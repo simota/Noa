@@ -351,6 +351,44 @@ impl Workspace {
         !self.undo.is_empty()
     }
 
+    /// Initial properties of a whole generated plan, in one transaction.
+    /// A retry preserves properties edited after the plan's first commit.
+    /// Its creation entry identifies those ids as belonging to this batch;
+    /// another task at the same id is a conflict, never an overwrite.
+    pub fn insert_plan(
+        &mut self,
+        entries: &[(TaskRef, TaskMeta)],
+        batch: &str,
+        at: Millis,
+    ) -> Result<bool, String> {
+        let marker = format!("Noa の計画 {batch} から作成");
+        let mut next = self.data.clone();
+        let mut seen = BTreeSet::new();
+        let mut changed = false;
+        for (task, meta) in entries {
+            let key = task_key(task);
+            if !seen.insert(key.clone()) {
+                return Err("計画に同じタスクが重複しています".into());
+            }
+            if let Some(existing) = next.tasks.get(&key) {
+                if !existing.activity.iter().any(|event| event.text == marker) {
+                    return Err(
+                        "計画の保存先に別のタスクの設定があります。上書きせず停止しました".into(),
+                    );
+                }
+                continue;
+            }
+            let mut meta = meta.clone();
+            push_activity(&mut meta, at, marker.clone());
+            next.tasks.insert(key, meta);
+            changed = true;
+        }
+        if changed {
+            self.commit(next)?;
+        }
+        Ok(changed)
+    }
+
     /// All changes on every selected task form one atomic operation and one
     /// undo item. A failed validation/write changes neither memory nor disk.
     pub fn apply(

@@ -35,7 +35,7 @@ use tasks::sibling::{self, Launcher};
 use tasks::task_links::{self, CHANGE_POLL_MS, LinkEvent, SessionKind, TaskKey};
 use tasks::timeline::{self, Publisher, RunSpec, Share, Status, TimelineApi};
 use tasks::workflow_links;
-use tasks::{code, runs, store, worktree};
+use tasks::{code, runs, store, task_plan, workspace, worktree};
 
 use noa_ipc::timeline::Outcome;
 
@@ -58,7 +58,14 @@ const WORKFLOW_HELPER: sibling::Helper = sibling::Helper {
 
 /// What the UI thread hands the worker.
 enum Job {
-    Create(LocalFile),
+    Create {
+        file: LocalFile,
+        project: Option<String>,
+    },
+    CreatePlan {
+        batch: task_plan::Batch,
+        reply: Sender<Result<Vec<TaskRef>, String>>,
+    },
     Edit {
         id: String,
         title: String,
@@ -420,6 +427,23 @@ impl<C: Connect + Send + 'static> Feed for LiveFeed<C> {
     fn workspace_path(&self) -> Option<PathBuf> {
         Some(self.workspace_file.clone())
     }
+
+    fn create_plan(&mut self, batch: task_plan::Batch) -> Receiver<Result<Vec<TaskRef>, String>> {
+        let (reply, result) = mpsc::channel();
+        if self
+            .jobs
+            .send(Job::CreatePlan {
+                batch,
+                reply: reply.clone(),
+            })
+            .is_err()
+        {
+            let _ = reply.send(Err("タスクの保存処理が終了しています".into()));
+            (self.wake)();
+        }
+        result
+    }
+
     fn poll(&mut self) -> Option<View> {
         while let Ok(up) = self.ups.try_recv() {
             match up {
@@ -502,13 +526,34 @@ impl<C: Connect + Send + 'static> Feed for LiveFeed<C> {
                 labels,
             } => {
                 let (title, body, labels) = file_fields(&title, &body, &labels);
-                self.send(Job::Create(LocalFile {
-                    title,
-                    state: State::Open,
-                    labels,
-                    extra: Vec::new(),
-                    body,
-                }));
+                self.send(Job::Create {
+                    file: LocalFile {
+                        title,
+                        state: State::Open,
+                        labels,
+                        extra: Vec::new(),
+                        body,
+                    },
+                    project: None,
+                });
+            }
+            Intent::CreateInProject {
+                title,
+                body,
+                labels,
+                project,
+            } => {
+                let (title, body, labels) = file_fields(&title, &body, &labels);
+                self.send(Job::Create {
+                    file: LocalFile {
+                        title,
+                        state: State::Open,
+                        labels,
+                        extra: Vec::new(),
+                        body,
+                    },
+                    project: Some(project),
+                });
             }
             Intent::Edit {
                 id,
@@ -758,6 +803,7 @@ impl<C: Connect> Worker<C> {
     fn run(mut self, jobs: Receiver<Job>) {
         self.reload_runs();
         self.name_repo();
+        self.recover_plans();
         loop {
             self.look();
             self.publish();
@@ -1354,9 +1400,27 @@ impl<C: Connect> Worker<C> {
             Job::ScanCode => {
                 self.code_at = None;
                 self.change_at = None;
+                self.recover_plans();
                 return;
             }
-            Job::Create(file) => self.create(file),
+            Job::Create { file, project } => self.create(file, project.as_deref()),
+            Job::CreatePlan { batch, reply } => {
+                let result = self.create_plan(&batch);
+                let notice = match &result {
+                    Ok(tasks) => format!(
+                        "「{}」の {} 工程を作成しました。各タスクから編集・追加できます",
+                        batch.plan.project,
+                        tasks.len()
+                    ),
+                    Err(why) => format!("工程を保存できません: {why}"),
+                };
+                self.look_now();
+                self.look();
+                self.publish();
+                let _ = reply.send(result);
+                self.say(notice);
+                return;
+            }
             Job::Edit {
                 id,
                 title,
@@ -1418,15 +1482,63 @@ impl<C: Connect> Worker<C> {
         }
     }
 
-    fn create(&mut self, file: LocalFile) -> Result<String, String> {
+    fn create(&mut self, file: LocalFile, project: Option<&str>) -> Result<String, String> {
         if file.title.is_empty() {
             return Err("タイトルが空です".to_owned());
         }
-        store::prepare_workdir(&self.repo).map_err(|e| e.to_string())?;
         let now = (self.clock)();
-        local::create(&self.repo, &file, now)
-            .map(|id| format!("{id} を作りました"))
-            .map_err(|e| format!("タスクを作れません: {e}"))
+        let mut project_workspace = if let Some(project) = project {
+            // Validate before creating the source file; a damaged workspace
+            // or invalid project must not silently create an ungrouped task.
+            workspace::Workspace::memory().apply(
+                &[TaskRef::Local("t-new".into())],
+                &[workspace::Change::Project(project.to_owned())],
+                now,
+            )?;
+            Some(self.plan_workspace()?)
+        } else {
+            None
+        };
+        store::prepare_workdir(&self.repo).map_err(|e| e.to_string())?;
+        let id = local::create(&self.repo, &file, now)
+            .map_err(|e| format!("タスクを作れません: {e}"))?;
+        if let (Some(project), Some(workspace)) = (project, project_workspace.as_mut()) {
+            let reference = TaskRef::Local(id.clone());
+            let change = workspace::Change::Project(project.to_owned());
+            if let Err(error) = workspace.apply(&[reference], &[change], now) {
+                return Err(format!(
+                    "{id} は作成しましたがプロジェクトを設定できません: {error}。「すべて」からタスクを開いて設定してください"
+                ));
+            }
+        }
+        Ok(format!("{id} を作りました"))
+    }
+
+    fn plan_workspace(&self) -> Result<workspace::Workspace, String> {
+        let path = self
+            .root
+            .join(store::repo_key(&self.repo))
+            .join(workspace::FILE_NAME);
+        workspace::Workspace::open(path)
+    }
+
+    fn create_plan(&mut self, batch: &task_plan::Batch) -> Result<Vec<TaskRef>, String> {
+        let mut workspace = self.plan_workspace()?;
+        task_plan::publish(&self.repo, &mut workspace, batch)
+    }
+
+    fn recover_plans(&mut self) {
+        let result = self
+            .plan_workspace()
+            .and_then(|mut workspace| task_plan::recover_pending(&self.repo, &mut workspace));
+        match result {
+            Ok(0) => {}
+            Ok(count) => {
+                self.look_now();
+                self.say(format!("保存途中だった {count} 件の計画を復元しました"));
+            }
+            Err(why) => self.say(format!("保存途中の計画を復元できません: {why}")),
+        }
     }
 
     fn edit(
@@ -2336,6 +2448,148 @@ mod tests {
             format!("---\ntitle: {title}\n---\n本文\n"),
         )
         .unwrap();
+    }
+
+    fn planned_batch() -> task_plan::Batch {
+        task_plan::Batch::new(
+            task_plan::Plan {
+                project: "検索改善".into(),
+                summary: "実装して検索結果を検証します".into(),
+                steps: vec![
+                    task_plan::Step {
+                        id: "implement".into(),
+                        title: "検索を実装する".into(),
+                        body: "検索条件を実装する。完了条件: 条件が結果に反映される。".into(),
+                        labels: vec!["search".into()],
+                        priority: workspace::Priority::High,
+                        estimate: 3,
+                        blocked_by: Vec::new(),
+                    },
+                    task_plan::Step {
+                        id: "verify".into(),
+                        title: "検索を検証する".into(),
+                        body: "空の結果と日本語を検証する。完了条件: 回帰テストが成功する。".into(),
+                        labels: vec!["test".into()],
+                        priority: workspace::Priority::Normal,
+                        estimate: 2,
+                        blocked_by: vec!["implement".into()],
+                    },
+                ],
+            },
+            "日本語でも検索できるようにしてほしい".into(),
+            START,
+        )
+    }
+
+    #[test]
+    fn a_saved_plan_creates_editable_tasks_with_dependencies_without_starting_agents() {
+        let mut rig = rig("plan-editable", |_, _, _| {});
+        rig.until("initial view", |_| true);
+        let batch = planned_batch();
+        let refs = rig
+            .feed
+            .create_plan(batch.clone())
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let view = rig.until("both planned tasks", |v| v.tasks.len() == 2);
+        assert!(view.runs.is_empty());
+        assert!(rig.noa.with(|s| s.spawned.is_empty()));
+        let path = rig.feed.workspace_path().unwrap();
+        let workspace = workspace::Workspace::open(path.clone()).unwrap();
+        assert_eq!(workspace.meta(&refs[0]).project, "検索改善");
+        assert_eq!(workspace.meta(&refs[0]).estimate, 3);
+        assert_eq!(
+            workspace.meta(&refs[1]).blocked_by,
+            [workspace::task_key(&refs[0])]
+        );
+        let TaskRef::Local(id) = &refs[0] else {
+            panic!("planned tasks must remain editable local tasks");
+        };
+        rig.feed.act(Intent::Edit {
+            id: id.clone(),
+            title: "検索条件を調整する".into(),
+            body: "変更した完了条件".into(),
+            labels: vec!["follow-up".into()],
+        });
+        rig.until("edited", |v| {
+            v.tasks.iter().any(|t| t.title == "検索条件を調整する")
+        });
+        let retried = rig
+            .feed
+            .create_plan(batch)
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried, refs);
+        assert!(
+            local::read(&rig.repo, id)
+                .unwrap()
+                .contains("変更した完了条件")
+        );
+        rig.feed.act(Intent::CreateInProject {
+            title: "追加の境界条件を確認する".into(),
+            body: "計画の登録後にも追加できる".into(),
+            labels: Vec::new(),
+            project: "検索改善".into(),
+        });
+        let view = rig.until("manual addition", |v| v.tasks.len() == 3);
+        assert!(view.runs.is_empty());
+        let added = view
+            .tasks
+            .iter()
+            .find(|task| task.title == "追加の境界条件を確認する")
+            .unwrap();
+        let workspace = workspace::Workspace::open(path).unwrap();
+        assert_eq!(workspace.meta(&added.r#ref).project, "検索改善");
+        assert_eq!(
+            workspace.meta(&refs[1]).blocked_by,
+            [workspace::task_key(&refs[0])]
+        );
+    }
+
+    #[test]
+    fn a_project_addition_keeps_a_damaged_workspace_without_creating_a_hidden_task() {
+        let mut rig = rig("plan-project-damaged", |_, _, _| {});
+        rig.until("initial view", |_| true);
+        let path = rig.feed.workspace_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "damaged workspace").unwrap();
+        rig.feed.act(Intent::CreateInProject {
+            title: "追加工程".into(),
+            body: "修復してから登録する".into(),
+            labels: Vec::new(),
+            project: "検索改善".into(),
+        });
+        let view = rig.until("workspace error", |v| {
+            v.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("ワークスペースを読めません"))
+        });
+        assert!(view.tasks.is_empty());
+        assert_eq!(fs::read_to_string(path).unwrap(), "damaged workspace");
+    }
+
+    #[test]
+    fn an_invalid_plan_returns_an_error_without_publishing_tasks_or_starting_agents() {
+        let mut rig = rig("plan-invalid", |_, _, _| {});
+        rig.until("initial view", |_| true);
+        let mut batch = planned_batch();
+        batch.plan.steps[0].blocked_by = vec!["verify".into()];
+        let result = rig
+            .feed
+            .create_plan(batch)
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(result.is_err(), "a dependency cycle must be rejected");
+        let view = rig.until("failure notice", |v| {
+            v.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("工程を保存できません"))
+        });
+        assert!(view.tasks.is_empty());
+        assert!(view.runs.is_empty());
+        assert!(rig.noa.with(|s| s.spawned.is_empty()));
     }
 
     #[test]

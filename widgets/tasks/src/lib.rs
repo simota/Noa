@@ -16,6 +16,7 @@ pub mod shell;
 pub mod sibling;
 pub mod store;
 pub mod task_links;
+pub mod task_plan;
 pub mod timeline;
 pub mod workflow_links;
 pub mod workspace;

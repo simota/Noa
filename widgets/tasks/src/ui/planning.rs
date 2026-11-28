@@ -21,6 +21,7 @@ use super::{Card, Feed, Form, Intent, Layout, Tasks, clear, style};
 
 #[derive(Clone)]
 enum Command {
+    Plan,
     New,
     Search,
     Open(TaskRef),
@@ -565,6 +566,9 @@ impl Tasks {
     }
 
     fn open_properties(&mut self, r: TaskRef, text: &mut TextStore) {
+        if self.form.as_ref().is_some_and(|form| !form.can_close()) {
+            return;
+        }
         let Some(task) = self.task(&r).cloned() else {
             return;
         };
@@ -597,6 +601,9 @@ impl Tasks {
     }
 
     fn open_save_view(&mut self, text: &mut TextStore) {
+        if self.form.as_ref().is_some_and(|form| !form.can_close()) {
+            return;
+        }
         self.narrow_sidebar_open = false;
         self.form = None;
         self.planning.property_form = None;
@@ -797,6 +804,7 @@ impl Tasks {
                 self.apply_planning(&tasks, &changes, text);
             }
             Action::NewTask => self.open_form(Form::new_task(), text),
+            Action::Plan => self.open_task_plan(text),
             Action::SaveView => self.open_save_view(text),
             Action::Cancel => self.close_planning_form(text),
         }
@@ -902,6 +910,11 @@ impl Tasks {
             }
         }
         if only.is_none() {
+            add(
+                "Noaに計画を依頼".into(),
+                "plan orchestrator request 計画 工程 自動",
+                Command::Plan,
+            );
             add("新規タスク".into(), "create new task 新規", Command::New);
             add("タスクを検索".into(), "search find 検索", Command::Search);
             if let Some(task) = self.selected.clone() {
@@ -1011,6 +1024,7 @@ impl Tasks {
 
     fn run_command(&mut self, command: Command, text: &mut TextStore) {
         match command {
+            Command::Plan => self.open_task_plan(text),
             Command::New => self.open_form(Form::new_task(), text),
             Command::Search => self.tree.set_focus(Some(self.text)),
             Command::Open(task) => {

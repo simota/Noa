@@ -23,6 +23,7 @@ pub mod forms;
 mod organizer;
 mod planning;
 pub mod style;
+pub mod task_plan;
 pub mod views;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,6 +81,13 @@ pub enum Intent {
         title: String,
         body: String,
         labels: Vec<String>,
+    },
+    /// Manual additions in a plan's project keep that project's grouping.
+    CreateInProject {
+        title: String,
+        body: String,
+        labels: Vec<String>,
+        project: String,
     },
     /// Other header keys of the file are kept.
     Edit {
@@ -172,6 +180,20 @@ pub trait Feed {
     fn planner(&self) -> Option<Box<auto::PlanFn>> {
         None
     }
+    /// Demo and tests replace the orchestrator without starting a real CLI.
+    fn task_planner(&self) -> Option<Box<task_plan::PlanFn>> {
+        None
+    }
+    /// The reply confirms a complete plan, keeping its preview available on
+    /// failure. Reusing the same batch makes a failed save safe to retry.
+    fn create_plan(
+        &mut self,
+        _batch: tasks::task_plan::Batch,
+    ) -> std::sync::mpsc::Receiver<task_plan::SaveResult> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(Err("この表示では計画を保存できません".into()));
+        rx
+    }
 }
 
 /// The filter line's source choices, in order.
@@ -214,6 +236,7 @@ pub struct Tasks {
     notice: WidgetId,
     repo_label: WidgetId,
     new_button: WidgetId,
+    plan_button: WidgetId,
     refresh_button: WidgetId,
     source: WidgetId,
     label_host: WidgetId,
@@ -252,6 +275,7 @@ pub struct Tasks {
     layout_scroll: Option<((Layout, i32), WidgetId)>,
     /// How 実行's 「自動で割り当て」 starts a planner, and its clock.
     auto_hooks: auto::Hooks,
+    task_plan_hooks: task_plan::Hooks,
     planning: planning::Planning,
     narrow: bool,
     narrow_sidebar_open: bool,
@@ -267,6 +291,10 @@ impl Tasks {
         let mut auto_hooks = auto::Hooks::system();
         if let Some(plan) = feed.planner() {
             auto_hooks.plan = plan;
+        }
+        let mut task_plan_hooks = task_plan::Hooks::system();
+        if let Some(plan) = feed.task_planner() {
+            task_plan_hooks.plan = plan;
         }
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, Theme::for_appearance(Appearance::Dark));
@@ -312,6 +340,7 @@ impl Tasks {
                 .max_lines(1),
         );
         style::spacer(&mut tree, header);
+        let plan_button = tree.insert(Some(header), Button::new("Noaに計画を依頼"));
         let new_button = tree.insert(Some(header), Button::new("新規 (C)"));
         let palette_button = tree.insert(Some(header), Button::new("コマンド ⌘K"));
         let refresh_button = tree.insert(Some(header), Button::new("再取得 (R)"));
@@ -469,6 +498,7 @@ impl Tasks {
             notice,
             repo_label,
             new_button,
+            plan_button,
             refresh_button,
             source,
             label_host,
@@ -496,6 +526,7 @@ impl Tasks {
             calendar_days: Vec::new(),
             layout_scroll: None,
             auto_hooks,
+            task_plan_hooks,
             planning,
             narrow: false,
             narrow_sidebar_open: false,
@@ -898,6 +929,22 @@ impl Tasks {
     // ------------------------------------------------------------ actions
 
     fn act(&mut self, intent: Intent) {
+        let intent = match (intent, self.planning.section.strip_prefix("project:")) {
+            (
+                Intent::Create {
+                    title,
+                    body,
+                    labels,
+                },
+                Some(project),
+            ) => Intent::CreateInProject {
+                title,
+                body,
+                labels,
+                project: project.to_owned(),
+            },
+            (intent, _) => intent,
+        };
         self.record_source_change(&intent);
         self.feed.act(intent);
     }
@@ -919,6 +966,9 @@ impl Tasks {
     }
 
     fn open_form(&mut self, mut form: Form, text: &mut TextStore) {
+        if self.form.as_ref().is_some_and(|form| !form.can_close()) {
+            return;
+        }
         self.narrow_sidebar_open = false;
         if self.planning.form_open() {
             self.close_planning_form(text);
@@ -930,9 +980,59 @@ impl Tasks {
     }
 
     fn close_form(&mut self, text: &mut TextStore) {
+        if self.form.as_ref().is_some_and(|form| !form.can_close()) {
+            return;
+        }
         self.form = None;
         clear(&mut self.tree, self.form_host, text);
         self.rebuild_detail(text);
+    }
+
+    fn open_task_plan(&mut self, text: &mut TextStore) {
+        match &self.view.agents {
+            Some(agents) => self.open_form(Form::task_plan(agents), text),
+            None => {
+                self.own_notice = Some(
+                    "計画に使えるエージェントを確認しています。少し待ってから開いてください".into(),
+                );
+                self.show_notice();
+            }
+        }
+    }
+
+    fn finish_task_plan(&mut self, saved: task_plan::SavedPlan, text: &mut TextStore) {
+        self.close_form(text);
+        let tasks = saved.tasks;
+        let reloaded = if self.feed.workspace_path().is_none() {
+            tasks::task_plan::apply_metadata(&mut self.planning.workspace, &saved.batch, &tasks)
+        } else {
+            self.planning.workspace.reload()
+        };
+        self.filter = Filter::default();
+        self.planning.section = if reloaded.is_ok() {
+            format!("project:{}", saved.batch.plan.project)
+        } else {
+            "all".into()
+        };
+        self.planning.checked.clear();
+        self.planning.sort = tasks::workspace::Sort::Manual;
+        self.detail = None;
+        self.sync_filter_controls();
+        self.set_layout(Layout::List, text);
+        if let Some(task) = tasks.first() {
+            self.select_ref(task);
+        }
+        self.own_notice = Some(match reloaded {
+            Ok(_) => format!(
+                "{} 工程を作成しました。各工程の編集・追加ができます",
+                tasks.len()
+            ),
+            Err(error) => format!(
+                "{} 工程を作成しました。計画属性を再取得できません: {error}",
+                tasks.len()
+            ),
+        });
+        self.rebuild(text);
     }
 
     /// 実行 on the selected task: the form, unless it is running or no
@@ -1296,6 +1396,10 @@ impl Screen for Tasks {
         if let Some(form) = &mut self.form {
             form.poll_auto(&mut self.tree, (self.auto_hooks.clock)());
         }
+        let saved_plan = self
+            .form
+            .as_mut()
+            .and_then(|form| form.poll_plan(&mut self.tree, (self.auto_hooks.clock)()));
         if let Some(view) = self.feed.poll() {
             let only_clock = View {
                 now: self.view.now,
@@ -1331,6 +1435,9 @@ impl Screen for Tasks {
             {
                 self.select_later = Some(id);
             }
+        }
+        if let Some(tasks) = saved_plan {
+            self.finish_task_plan(tasks, text);
         }
     }
 
@@ -1399,7 +1506,7 @@ impl Screen for Tasks {
                 wake: self.feed.waker(),
                 view: &self.view,
             };
-            match form.handle(&message, &mut self.tree, &env) {
+            match form.handle(&message, &mut self.tree, &env, &self.task_plan_hooks) {
                 FormOutcome::Pending => {}
                 FormOutcome::Cancel => {
                     self.close_form(text);
@@ -1420,6 +1527,14 @@ impl Screen for Tasks {
                     }
                     self.close_form(text);
                     self.act(intent);
+                    return;
+                }
+                FormOutcome::SubmitPlan(batch) => {
+                    let rx = self.feed.create_plan(batch);
+                    if let Some(form) = &mut self.form {
+                        form.saving_plan(rx, &mut self.tree);
+                    }
+                    self.woken(text);
                     return;
                 }
             }
@@ -1462,6 +1577,9 @@ impl Screen for Tasks {
             if source == self.sidebar_button {
                 self.toggle_sidebar();
             } else if source == self.back_button {
+                if self.form.as_ref().is_some_and(|form| !form.can_close()) {
+                    return;
+                }
                 self.form = None;
                 self.close_planning_form(text);
                 self.detail = None;
@@ -1469,6 +1587,8 @@ impl Screen for Tasks {
                 self.rebuild_detail(text);
             } else if source == self.new_button {
                 self.open_form(Form::new_task(), text);
+            } else if source == self.plan_button {
+                self.open_task_plan(text);
             } else if source == self.refresh_button {
                 self.act(Intent::Refresh);
             } else if let Some((_, day)) = self.calendar_days.iter().find(|(id, _)| *id == source) {

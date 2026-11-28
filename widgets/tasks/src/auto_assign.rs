@@ -530,6 +530,23 @@ pub struct Job {
     pub check: Box<Check>,
 }
 
+/// A bounded, read-only planner request whose response is validated by its
+/// caller. Task planning and slot assignment share the same process lifetime
+/// and CLI restrictions while keeping their response schemas separate.
+pub struct PromptJob {
+    pub planner: Planner,
+    pub shell: String,
+    pub cwd: PathBuf,
+    pub prompt: String,
+}
+
+/// Runs a planner without interpreting its response. Call off the UI thread;
+/// cancellation, timeout and output limits are the same as [`run`].
+pub fn run_prompt(job: PromptJob, cancel: &Cancel) -> Result<String, PlanError> {
+    let script = script(&job.planner);
+    run_prompt_script(job, cancel, &script, PLAN_TIMEOUT)
+}
+
 /// The widget's own check of a pick (`AgentSetup::check`): why its agent
 /// cannot start on that model and effort.
 pub type Check = dyn Fn(&Pick) -> Result<(), String> + Send;
@@ -645,8 +662,39 @@ fn run_script(
         check,
     } = job;
     let req = request();
+    let answer = run_prompt_script(
+        PromptJob {
+            planner,
+            shell,
+            cwd,
+            prompt: prompt(&req),
+        },
+        cancel,
+        script,
+        timeout,
+    )?;
+    validate(parse(&answer)?, &req, &planner, &*check)
+}
+
+fn run_prompt_script(
+    job: PromptJob,
+    cancel: &Cancel,
+    script: &str,
+    timeout: Duration,
+) -> Result<String, PlanError> {
+    let PromptJob {
+        planner,
+        shell,
+        cwd,
+        prompt,
+    } = job;
     if cancel.load(Ordering::Relaxed) {
         return Err(PlanError::Cancelled);
+    }
+    if prompt.len() > PROMPT_MAX || prompt.contains('\0') {
+        return Err(PlanError::Invalid(
+            "依頼文が上限を超えているか、NUL が含まれています".into(),
+        ));
     }
     let out_dir = match planner.agent {
         "codex" => Some(OutDir::new()?),
@@ -655,7 +703,7 @@ fn run_script(
     let mut cmd = Command::new(&shell);
     cmd.args(["-l", "-i", "-c", script])
         .current_dir(&cwd)
-        .env(PROMPT_VAR, prompt(&req))
+        .env(PROMPT_VAR, prompt)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -735,7 +783,7 @@ fn run_script(
     let err = std::mem::take(&mut *err.lock().unwrap_or_else(|e| e.into_inner()));
     let answer = answer_of(status, &out, &err, out_dir.as_ref().map(OutDir::file))?;
     drop(out_dir);
-    validate(parse(&answer)?, &req, &planner, &*check)
+    Ok(answer)
 }
 
 /// The planner's answer, from how its shell ended and what its streams
@@ -771,6 +819,9 @@ fn answer_of(
     let mut bytes = Vec::new();
     let read = std::fs::File::open(file)
         .and_then(|f| f.take(OUTPUT_MAX as u64 + 1).read_to_end(&mut bytes));
+    if bytes.len() > OUTPUT_MAX {
+        return Err(PlanError::Unparsable("出力が大きすぎます".to_owned()));
+    }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if read.is_err() || text.trim().is_empty() {
         return Err(PlanError::Unparsable(
@@ -1457,6 +1508,60 @@ mod tests {
 
     fn idle() -> Cancel {
         Arc::new(AtomicBool::new(false))
+    }
+
+    #[test]
+    fn a_general_planner_keeps_the_prompt_literal_and_returns_its_own_schema() {
+        let dir = scratch("general-prompt");
+        let prompt = "{\"steps\":[{\"title\":\"日本語 $(touch injected) `touch injected`\"}]}\n";
+        let got = run_prompt_script(
+            PromptJob {
+                planner: planner("claude").unwrap(),
+                shell: "/bin/sh".into(),
+                cwd: dir.clone(),
+                prompt: prompt.into(),
+            },
+            &idle(),
+            "printf '%s' \"$NOA_ASSIGN_PROMPT\"",
+            Duration::from_secs(10),
+        );
+        assert_eq!(got, Ok(prompt.into()));
+        assert!(!dir.join("injected").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_invalid_general_prompt_is_refused_before_starting_the_shell() {
+        for prompt in ["x".repeat(PROMPT_MAX + 1), "a\0b".into()] {
+            let got = run_prompt(
+                PromptJob {
+                    planner: planner("claude").unwrap(),
+                    shell: "/nonexistent/shell".into(),
+                    cwd: PathBuf::from("/nonexistent/directory"),
+                    prompt,
+                },
+                &idle(),
+            );
+            assert!(matches!(got, Err(PlanError::Invalid(_))), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn a_general_codex_response_file_past_the_cap_is_refused() {
+        let dir = scratch("general-codex-cap");
+        let got = run_prompt_script(
+            PromptJob {
+                planner: planner("codex").unwrap(),
+                shell: "/bin/sh".into(),
+                cwd: dir.clone(),
+                prompt: "計画を作る".into(),
+            },
+            &idle(),
+            &format!("head -c {} /dev/zero > \"${OUT_VAR}\"", OUTPUT_MAX + 1),
+            Duration::from_secs(10),
+        );
+        assert_eq!(got, Err(PlanError::Unparsable("出力が大きすぎます".into())));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn sh(job: Job, script: &str, timeout: Duration) -> Result<Assignment, PlanError> {

@@ -18,6 +18,7 @@ use tasks::model::types::{AgentKind, Isolation, Millis, Task, TaskRef};
 use super::Intent;
 use super::auto::{Auto, Env};
 use super::style::{self, DETAIL_WIDTH, gap};
+use super::task_plan::{self, PlanForm};
 
 /// What a message did to the form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub(super) enum FormOutcome {
     Pending,
     Cancel,
     Submit(Intent),
+    SubmitPlan(tasks::task_plan::Batch),
 }
 
 /// The isolation choices of 実行, in order: the default first.
@@ -75,6 +77,7 @@ pub(super) struct Form {
     ids: Cell<Option<Ids>>,
     /// 実行's 「自動で割り当て」.
     auto: Option<Auto>,
+    plan: Option<PlanForm>,
 }
 
 impl Form {
@@ -87,6 +90,7 @@ impl Form {
             labels,
             ids: Cell::new(None),
             auto: None,
+            plan: None,
         }
     }
 
@@ -99,6 +103,12 @@ impl Form {
             String::new(),
             String::new(),
         )
+    }
+
+    pub fn task_plan(agents: &[AgentKind]) -> Form {
+        let mut form = Self::new_task();
+        form.plan = Some(PlanForm::new(agents));
+        form
     }
 
     /// 編集 of local task `id`: its title, body and labels; submits `Intent::Edit`.
@@ -145,6 +155,10 @@ impl Form {
 
     /// Builds the form's widgets under `host`.
     pub fn insert(&mut self, tree: &mut UiTree, host: WidgetId) {
+        if let Some(plan) = &mut self.plan {
+            plan.insert(tree, host);
+            return;
+        }
         // Scrolls, as the detail does: the body field grows with its text,
         // and the side pane clips what does not fit.
         let column = tree.insert(
@@ -270,7 +284,16 @@ impl Form {
 
     /// Takes in `message` (from any widget; the form's own are recognised).
     /// `env` starts 実行's planner.
-    pub fn handle(&mut self, message: &Message, tree: &mut UiTree, env: &Env) -> FormOutcome {
+    pub fn handle(
+        &mut self,
+        message: &Message,
+        tree: &mut UiTree,
+        env: &Env,
+        plan_hooks: &task_plan::Hooks,
+    ) -> FormOutcome {
+        if let Some(plan) = &mut self.plan {
+            return plan.handle(message, tree, env, plan_hooks);
+        }
         let Some(ids) = self.ids.get() else {
             return FormOutcome::Pending;
         };
@@ -318,6 +341,24 @@ impl Form {
         {
             tree.update::<SegmentedControl, _>(agent, |c, cx| c.set_selected(cx, &[at]));
         }
+    }
+
+    pub fn poll_plan(&mut self, tree: &mut UiTree, now: Millis) -> Option<task_plan::SavedPlan> {
+        self.plan.as_mut()?.poll(tree, now)
+    }
+
+    pub fn saving_plan(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<task_plan::SaveResult>,
+        tree: &mut UiTree,
+    ) {
+        if let Some(plan) = &mut self.plan {
+            plan.saving(rx, tree);
+        }
+    }
+
+    pub fn can_close(&self) -> bool {
+        self.plan.as_ref().is_none_or(|plan| !plan.is_saving())
     }
 
     /// 実行's 「自動で割り当て」 (`None` in the other forms).
@@ -543,6 +584,25 @@ mod tests {
             }]
         );
         assert!(screen.form.is_none(), "closed on submit");
+    }
+
+    #[test]
+    fn task_plan_manual_addition_keeps_the_active_project() {
+        let (mut screen, log, mut text) = screen_on(demo::view());
+        screen.planning.section = "project:検索の改善".into();
+        screen.open_form(Form::new_task(), &mut text);
+        typed(&mut screen, &mut text, "追加の確認工程");
+        press(&mut screen, &mut text, "作成");
+        assert_eq!(
+            sent(&log),
+            [Intent::CreateInProject {
+                title: "追加の確認工程".into(),
+                body: String::new(),
+                labels: Vec::new(),
+                project: "検索の改善".into(),
+            }]
+        );
+        assert_eq!(screen.planning.section, "project:検索の改善");
     }
 
     #[test]

@@ -19,6 +19,60 @@ task-widget specification's statements that there is no stored planning
 state or due date. That specification still describes the source readers,
 agent execution, source-derived columns and run files.
 
+## Planning a request with Noa
+
+**Noaに計画を依頼** opens a request form from the header, navigation,
+empty list or command palette. Describe the desired result once and choose
+an installed Claude or Codex CLI as Noa's planning orchestrator. The
+planner returns the complete sequence of work, including relevant
+investigation, implementation and verification, instead of asking the
+person to enter every task separately.
+
+The planning request includes the available task summaries and bounded
+repository context. It uses the existing auto-assignment process runner:
+the prompt is passed as data, the CLI runs with its existing read-only
+restrictions, and cancellation, time and output limits remain enforced.
+Planning happens off the UI thread. The generation step does not create
+tasks or start their execution.
+
+The preview contains a project name, a summary and every proposed step.
+Each step has a title, Markdown instructions and completion conditions,
+labels, priority, an estimate and dependencies on other steps. The
+planner is not asked to invent assignees or deadlines. Empty or malformed
+steps, duplicate IDs, unknown dependencies and dependency cycles are
+rejected before registration.
+
+**工程を作成** registers the whole preview as ordinary local tasks with
+their planning properties and order. The list then shows the new work in
+manual order within the plan's project. The existing content editor and
+property editor can change any step, and **新規** adds further tasks to
+the project currently displayed. Dependencies use the existing
+run guards. Registering a plan does not start its implementation agents.
+
+A failed generation keeps the request for another attempt. A failed save
+keeps the preview and the same batch ID so retrying does not create a
+second copy of the steps. Pending batches are journaled under the local
+task directory and recovered when the live feed starts or is refreshed.
+Recovery only publishes missing tasks from the saved plan; it does not
+ask the planner again or overwrite subsequent task edits. Completed
+batches are left alone.
+
+Generated step files use `t-<batch-id>-<step-number>.md`; each keeps the
+batch and step IDs in the `plan` and `step` header fields. The existing
+content editor preserves these fields. A batch's manifest and publication
+records live in `.noa/tasks/plans/<batch-id>/`, outside the flat task scan.
+
+Demo uses a canned planner and in-memory task creation; it never invokes
+an installed CLI or persists a plan.
+
+The headless demo previews below show the generated plan at 1280 and
+720 logical pixels. The request can be reopened for changes, and the
+registration controls stay visible while the steps scroll.
+
+![Task plan preview](../images/tasks/plan-preview.jpg)
+
+![Compact task plan preview](../images/tasks/plan-compact.jpg)
+
 ## Three kinds of state
 
 | State | Owner and meaning | What changes it |

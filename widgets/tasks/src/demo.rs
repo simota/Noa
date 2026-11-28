@@ -394,6 +394,7 @@ pub struct DemoFeed {
     view: View,
     related: BTreeMap<TaskRef, Related>,
     changed: bool,
+    plans: BTreeMap<String, Vec<TaskRef>>,
 }
 
 impl Default for DemoFeed {
@@ -403,6 +404,7 @@ impl Default for DemoFeed {
             related: related_of(&view),
             view,
             changed: true,
+            plans: BTreeMap::new(),
         }
     }
 }
@@ -440,5 +442,84 @@ impl Feed for DemoFeed {
 
     fn planner(&self) -> Option<Box<PlanFn>> {
         Some(Box::new(|job, _wake| canned_plan(job)))
+    }
+
+    fn task_planner(&self) -> Option<Box<crate::ui::task_plan::PlanFn>> {
+        Some(Box::new(|job, _wake| canned_task_plan(job)))
+    }
+
+    fn create_plan(
+        &mut self,
+        batch: tasks::task_plan::Batch,
+    ) -> mpsc::Receiver<crate::ui::task_plan::SaveResult> {
+        let refs = self.plans.entry(batch.id.clone()).or_insert_with(|| {
+            let refs = batch.task_refs();
+            batch
+                .plan
+                .steps
+                .iter()
+                .zip(refs.iter())
+                .for_each(|(step, reference)| {
+                    let TaskRef::Local(id) = reference else {
+                        return;
+                    };
+                    let mut task = local(id, &step.title, &[], State::Open, NOW);
+                    task.body = Some(step.body.clone());
+                    task.labels = step.labels.clone();
+                    self.view.tasks.push(task);
+                });
+            refs
+        });
+        self.view.notice = Some(format!("{} 工程を作成しました（デモ）", refs.len()));
+        self.changed = true;
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(Ok(refs.clone()));
+        rx
+    }
+}
+
+/// A complete plan for the demo without launching a CLI or reading files.
+pub(crate) fn canned_task_plan(job: tasks::task_plan::Job) -> tasks::task_plan::Planning {
+    use tasks::task_plan::{Plan, Planning, Step};
+    use tasks::workspace::Priority;
+
+    let plan = Plan {
+        project: "Noaの計画デモ".into(),
+        summary: format!("依頼: {}\n調査から実装・検証までを順番に進めます。", job.request.objective),
+        steps: vec![
+            Step {
+                id: "research".into(),
+                title: "要件と現在の動作を整理".into(),
+                body: "関連する画面・処理・テストを確認し、変更する範囲をまとめる。\n完了条件: 実現する動作と確認項目が明確になっている。".into(),
+                labels: vec!["計画".into()],
+                priority: Priority::High,
+                estimate: 1,
+                blocked_by: Vec::new(),
+            },
+            Step {
+                id: "implement".into(),
+                title: "必要な変更を実装".into(),
+                body: "整理した要件に沿って画面と処理を変更する。\n完了条件: 依頼された操作が一通りでき、既存機能も利用できる。".into(),
+                labels: vec!["実装".into()],
+                priority: Priority::High,
+                estimate: 3,
+                blocked_by: vec!["research".into()],
+            },
+            Step {
+                id: "verify".into(),
+                title: "動作と回帰を検証".into(),
+                body: "正常操作・失敗時・追加編集を確認し、結果を記録する。\n完了条件: 必要なチェックが通り、未確認事項が明記されている。".into(),
+                labels: vec!["検証".into()],
+                priority: Priority::Normal,
+                estimate: 2,
+                blocked_by: vec!["implement".into()],
+            },
+        ],
+    };
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send(Ok(plan));
+    Planning {
+        rx,
+        cancel: Cancel::default(),
     }
 }

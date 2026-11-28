@@ -44,6 +44,7 @@ pub(super) enum Action {
         changes: Vec<Change>,
     },
     NewTask,
+    Plan,
     SaveView,
     Cancel,
 }
@@ -175,6 +176,11 @@ pub(super) fn sidebar(
     );
     muted(tree, scroll, "WORKSPACE");
     let mut controls = Controls::default();
+    let plan = tree.insert(
+        Some(scroll),
+        Button::new("Noaに計画を依頼").control_size(ControlSize::Small),
+    );
+    controls.buttons.push((plan, Action::Plan));
     let create = tree.insert(
         Some(scroll),
         Button::new("＋ 新規タスク  C").control_size(ControlSize::Small),
@@ -375,8 +381,10 @@ pub(super) fn list(
         muted(
             tree,
             empty,
-            "検索条件を変えるか、新しいタスクを作成してください。",
+            "依頼から全工程を自動で計画できます。検索条件の変更や、タスクの手動追加もできます。",
         );
+        let plan = tree.insert(Some(empty), Button::new("Noaに計画を依頼"));
+        controls.buttons.push((plan, Action::Plan));
         let new = tree.insert(Some(empty), Button::new("タスクを作成"));
         controls.buttons.push((new, Action::NewTask));
     }

@@ -443,7 +443,8 @@ impl Service {
         // Every unfinished run may still add its reply, and this run adds
         // the user's message (unless delegated) and its own reply.
         let pending = state.runs.iter().filter(|r| !r.status.terminal()).count();
-        let adds = usize::from(delegated.is_none()) + 1;
+        let delegated = inherited.is_some_and(|source| source.delegated.is_some());
+        let adds = usize::from(!delegated) + 1;
         if state.runs.len() >= MAX_RUNS || state.messages.len() + pending + adds > MAX_MESSAGES {
             return Err("履歴の件数上限です。完了した依頼を整理してください".into());
         }

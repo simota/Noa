@@ -129,10 +129,23 @@ fails the run as 要確認, naming up to 12 changed paths and saying the reply w
 not saved.
 
 - **Git projects** are compared by `HEAD`, `git status --porcelain=v2
-  --untracked-files=all`, and a SHA-256 of the content of every dirty or
-  untracked file. Git runs without hooks or fsmonitor, with `--no-optional-locks`,
-  no global or system config, and no inherited `GIT_*` variables.
-- **Other directories** are compared by a sorted listing of path, size and mtime.
+  --untracked-files=all`, and a SHA-256 and the permission bits of every dirty
+  or untracked file. The local branches and tags, the repository's config, its
+  `hooks/` and `info/`, the checkout's own `HEAD` file (a branch switch at the
+  same commit), an operation left in progress (`MERGE_HEAD`, `CHERRY_PICK_HEAD`,
+  `REVERT_HEAD`, `BISECT_LOG`, `rebase-*`, `sequencer`) and the excludes file git
+  reads (`core.excludesFile`, or `$XDG_CONFIG_HOME/git/ignore`) are compared
+  too. An untracked repository inside the project, which `git status` shows as
+  one directory, is compared by its listing. Git runs without hooks or
+  fsmonitor, with `--no-optional-locks`, no global or system config, no
+  inherited `GIT_*` variables and in the C locale.
+- **Other directories** are compared by a sorted listing of path, size, mtime
+  and permission bits. So is a project inside a repository that ignores it.
+- **Not compared:** files the repository ignores (`.gitignore`, `info/exclude`
+  or the excludes file: build output, `node_modules`, `.env`), because hashing
+  them would pass the bounds below in most projects and make every turn
+  incomplete; and the inside of a repository embedded as a gitlink without a
+  `.gitmodules` file. A write there is not found.
 - A comparison past its bounds (20,000 files, 1 GiB hashed, a file that cannot be
   read in full, a special file) is **incomplete**, and an incomplete comparison is
   never clean. If the snapshot taken before the turn is incomplete, the run is
@@ -244,8 +257,9 @@ reports, not Review/Verify widget evidence.
 The app does not infer permanent memories from ordinary conversation. Editing or
 deleting a saved memory advances the context generation: older replies and
 summaries are no longer automatically included in new briefs, and the long-lived
-conversation pane is closed and restarted so the agent's own session does not
-keep them. Existing visible history, already-produced documents, and anything the
+conversation pane is closed and restarted before the scope's next message (or
+when the service shuts down) so the agent's own session does not carry them
+into later turns. Until then the old pane stays open with that session. Existing visible history, already-produced documents, and anything the
 agent CLI already stored in its own history can still contain the old
 information. Delete the corresponding history and artifacts separately when
 removing those local copies is intended.
@@ -275,8 +289,9 @@ Before and after the turn Ember compares your checkout (including config and
 local branches and tags) and the repository's shared Git area (`config`,
 `config.worktree`, `hooks/`, `refs/`, `packed-refs`, `worktrees/` except Ember's
 own entry, `info/`). A difference is a 要確認 naming the paths. Not checked:
-`objects/`, `logs/`, the checkout's `HEAD` and `index`, `FETCH_HEAD`, and
-anything outside the repository. Your own commit or branch in another terminal,
+`objects/`, `logs/`, the checkout's `index`, `FETCH_HEAD`, files the
+repository ignores, and anything outside the repository (the checkout's `HEAD`
+and an operation left in progress there are compared with the checkout). Your own commit or branch in another terminal,
 or another Ember adding or removing a worktree of the same repository, during the
 turn also trips it (a false 要確認, never a missed change).
 
@@ -292,8 +307,11 @@ turn also trips it (a false 要確認, never a missed change).
   The card says エージェントのペインがまだ動いている可能性があります. While a run is
   held, its repository takes no new change, and the run cannot be deleted nor its
   conversation cleared; the refusal says why and its delete button is disabled.
-  A held run is released when its pane is seen gone, or when Noa restarted, or
-  by **確認済みにする** on its card, which asks Ember to treat the pane as dealt
+  A held run is released when its pane is seen gone (including after Noa
+  restarted, while the same service runs), or by **確認済みにする** on its card.
+  A run that was held when the service stopped stays held after the next start,
+  because the new service cannot tell whether its pane is still open; release
+  it with **確認済みにする**, which asks Ember to treat the pane as dealt
   with (an idle agent in a pane that is still open keeps holding the run).
 - Ember never merges, commits to your branch or pushes. **Workflow に引き継ぐ**
   on a completed change opens Workflow with the **worktree** as its repository
@@ -303,7 +321,8 @@ turn also trips it (a false 要確認, never a missed change).
   unmoved and that a push was not observed; it does not promise either.
 - **Removal.** Deleting a change run (or clearing its conversation scope) removes
   the worktree only if Ember owns it, the path is exactly the one it computes, and
-  git registers it. It runs a plain `git worktree remove`, never `--force`. If git
+  git registers it. It runs a plain `git worktree remove`, never `--force`, which
+  also deletes files the repository ignores (build output the agent left). If git
   refuses (uncommitted changes, `HEAD` moved from the base, not registered), **the
   worktree and the run are both kept**, the reason is shown on the card
   (`worktree:`), and the delete fails saying so. A path Ember did not make is

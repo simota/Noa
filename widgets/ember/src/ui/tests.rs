@@ -137,7 +137,15 @@ fn sharing_is_explicit_and_cannot_cross_a_changed_scope() {
         bytes: 18,
         ..Default::default()
     };
+    screen.preview_pending = Some(PendingPreview {
+        id: "shared-preview-1".into(),
+        scope: scope.clone(),
+        page: screen.page,
+        run_id: None,
+        invalidated: false,
+    });
     screen.receive(Update::Attachment {
+        request_id: "shared-preview-1".into(),
         scope: scope.clone(),
         result: Ok(attachment.clone()),
     });
@@ -149,7 +157,15 @@ fn sharing_is_explicit_and_cannot_cross_a_changed_scope() {
         std::slice::from_ref(&attachment.path)
     );
     screen.attachments.clear();
+    screen.preview_pending = Some(PendingPreview {
+        id: "shared-preview-2".into(),
+        scope: scope.clone(),
+        page: screen.page,
+        run_id: None,
+        invalidated: false,
+    });
     screen.receive(Update::Attachment {
+        request_id: "shared-preview-2".into(),
         scope,
         result: Ok(attachment),
     });
@@ -2344,6 +2360,436 @@ fn reuse_preview_and_summary_describe_the_selected_kind_in_both_directions() {
         assert_eq!(
             body.contains("送信すると現在の HEAD から新しい作業用 worktree を作ります"),
             selected == RunKind::Change
+        );
+    }
+}
+
+fn preview_fixture() -> (EmberScreen, TextStore, std::sync::mpsc::Receiver<Job>) {
+    let (mut screen, text) = prepared("requests");
+    let (feed, jobs) = Feed::fixture();
+    screen.feed = Some(feed);
+    screen.demo = false;
+    screen.connected = true;
+    screen.view.state.runs.push(ember::model::Run {
+        id: "preview-source".into(),
+        kind: RunKind::Document,
+        scope: screen.scope.clone(),
+        status: RunStatus::Completed,
+        objective: "保存された文書".into(),
+        answer: Some("保存された本文".into()),
+        artifact: Some(ember::model::Artifact {
+            path: "artifacts/preview-source.md".into(),
+            title: "保存された文書".into(),
+            digest: String::new(),
+        }),
+        ..Default::default()
+    });
+    screen.set_field(
+        screen.ids.attachment_path,
+        "/workspace/Noa/source.txt".into(),
+    );
+    (screen, text, jobs)
+}
+
+fn request_preview(screen: &mut EmberScreen, text: &mut TextStore, kind: &str) {
+    let action = match kind {
+        "artifact" => Action::Artifact("preview-source".into()),
+        "export" => Action::Export,
+        "attachment" => Action::PreviewFile,
+        "handoff" => Action::PrepareHandoff("preview-source".into()),
+        _ => panic!("unknown preview kind"),
+    };
+    screen.act(action, text).unwrap();
+}
+
+fn preview_update(job: Job, result: Result<String, String>) -> Update {
+    match job {
+        Job::Artifact {
+            request_id, title, ..
+        } => Update::Text {
+            request_id,
+            title,
+            result,
+        },
+        Job::Export { request_id } => Update::Text {
+            request_id,
+            title: "保存データ".into(),
+            result,
+        },
+        Job::PreviewFile {
+            request_id,
+            path,
+            scope,
+        } => Update::Attachment {
+            request_id,
+            scope,
+            result: result.map(|text| Attachment {
+                path,
+                bytes: text.len() as u64,
+                digest: ember::store::digest(text.as_bytes()),
+                text,
+                captured_at: 1,
+            }),
+        },
+        Job::PrepareHandoff { request_id, .. } => Update::Handoff {
+            request_id,
+            result: result.map(|objective| feed::HandoffPreview {
+                path: PathBuf::from("/ember/handoffs/preview-source.json"),
+                title: "引継ぎ".into(),
+                objective,
+                repo: PathBuf::from("/workspace/Noa"),
+            }),
+        },
+        _ => panic!("not a preview job"),
+    }
+}
+
+#[test]
+fn delayed_previews_do_not_replace_navigation_or_a_newer_preview() {
+    for kind in ["artifact", "export", "attachment", "handoff"] {
+        for changed in [
+            "scope",
+            "page",
+            "project_request",
+            "preview",
+            "confirmation",
+        ] {
+            let (mut screen, mut text, jobs) = preview_fixture();
+            request_preview(&mut screen, &mut text, kind);
+            let job = jobs.try_recv().unwrap();
+            match changed {
+                "scope" => {
+                    let previous = screen.scope.clone();
+                    screen.scope = Scope::Global;
+                    screen.sync_chrome();
+                    screen.scope = previous;
+                    screen.sync_chrome();
+                }
+                "page" => {
+                    screen.act(Action::Page(Page::Memory), &mut text).unwrap();
+                    screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+                }
+                "project_request" => {
+                    screen.set_field(screen.ids.project_path, "/next/project".into());
+                    screen.act(Action::ApplyProject, &mut text).unwrap();
+                }
+                "preview" => {
+                    screen.open_text("新しく開いた内容".into(), "保持するプレビュー".into(), "")
+                }
+                "confirmation" => {
+                    screen.act(Action::ClearConversation, &mut text).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = screen
+                .tree
+                .get::<TextView>(screen.ids.preview_body)
+                .unwrap()
+                .text()
+                .to_owned();
+            screen.receive(preview_update(job, Ok("遅れて届いた内容".into())));
+            assert_eq!(
+                screen
+                    .tree
+                    .get::<TextView>(screen.ids.preview_body)
+                    .unwrap()
+                    .text(),
+                before,
+                "{kind}: {changed}"
+            );
+            if changed == "confirmation" {
+                assert!(matches!(screen.preview, Some(Preview::Confirm(_))));
+            } else if changed == "preview" {
+                assert!(matches!(screen.preview, Some(Preview::Text)));
+            } else {
+                assert!(screen.preview.is_none(), "{kind}: {changed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn delayed_preview_errors_do_not_replace_current_notices() {
+    for kind in ["artifact", "export", "attachment", "handoff"] {
+        let (mut screen, mut text, jobs) = preview_fixture();
+        request_preview(&mut screen, &mut text, kind);
+        let job = jobs.try_recv().unwrap();
+        screen.act(Action::Page(Page::Settings), &mut text).unwrap();
+        screen.notice = "現在の操作の案内".into();
+        screen.receive(preview_update(job, Err("古い読込エラー".into())));
+        assert_eq!(screen.notice, "現在の操作の案内", "{kind}");
+        assert!(screen.preview.is_none());
+    }
+}
+
+#[test]
+fn a_preview_of_a_deleted_source_is_not_displayed() {
+    for kind in ["artifact", "handoff"] {
+        let (mut screen, mut text, jobs) = preview_fixture();
+        request_preview(&mut screen, &mut text, kind);
+        let job = jobs.try_recv().unwrap();
+        let mut view = screen.view.clone();
+        view.state.runs.retain(|run| run.id != "preview-source");
+        screen.receive(Update::View(view));
+        screen.receive(preview_update(job, Ok("削除済みの内容".into())));
+        assert!(screen.preview.is_none(), "{kind}");
+    }
+}
+
+#[test]
+fn the_current_preview_request_still_opens_its_result() {
+    for kind in ["artifact", "export", "attachment", "handoff"] {
+        let (mut screen, mut text, jobs) = preview_fixture();
+        request_preview(&mut screen, &mut text, kind);
+        screen.receive(preview_update(
+            jobs.try_recv().unwrap(),
+            Ok("現在の内容".into()),
+        ));
+        assert_eq!(
+            screen
+                .tree
+                .get::<TextView>(screen.ids.preview_body)
+                .unwrap()
+                .text(),
+            "現在の内容",
+            "{kind}"
+        );
+        assert!(screen.preview.is_some());
+    }
+}
+
+#[test]
+fn clearing_conversation_confirms_all_removed_data_in_the_selected_scope() {
+    let (mut screen, mut text) = prepared("requests");
+    screen.act(Action::ClearConversation, &mut text).unwrap();
+    let body = screen
+        .tree
+        .get::<TextView>(screen.ids.preview_body)
+        .unwrap()
+        .text();
+    assert!(body.contains(&scope_description(&screen.scope)));
+    for removed in ["会話", "依頼", "成果物", "引継ぎ", "worktree"] {
+        assert!(body.contains(removed), "missing deletion target: {removed}");
+    }
+    assert!(body.contains("記憶"));
+    assert!(matches!(
+        screen.preview,
+        Some(Preview::Confirm(Command::ClearConversation { .. }))
+    ));
+}
+
+#[test]
+fn a_retried_memory_receipt_does_not_adopt_an_unseen_external_revision() {
+    for reloaded in [false, true] {
+        let (mut screen, _text) = prepared("memory");
+        let memory = screen.view.state.memories[1].clone();
+        screen.edit_memory(memory.clone());
+        screen.pending = Some(Pending {
+            id: "retried-memory-save".into(),
+            command: Command::SaveMemory {
+                id: Some(memory.id.clone()),
+                expected_revision: Some(memory.revision),
+                scope: memory.scope.clone(),
+                text: memory.text.clone(),
+            },
+            completion: Completion::Memory {
+                id: Some(memory.id.clone()),
+                scope: memory.scope.clone(),
+                text: memory.text.clone(),
+            },
+            in_flight: true,
+        });
+        // Our save reached revision +1, but its acknowledgement was lost.
+        // Another window saved revision +2 before we retried the same receipt.
+        let mut view = screen.view.clone();
+        view.state.memories[1].revision = memory.revision + 2;
+        view.state.memories[1].text = "別の画面で保存した文章".into();
+        if reloaded {
+            screen.edit_memory(view.state.memories[1].clone());
+        }
+        screen.set_area(screen.ids.memory_text, "保存待ちの間の新しい下書き".into());
+        screen.receive(Update::Command {
+            request_id: "retried-memory-save".into(),
+            result: Ok(view),
+        });
+        assert_eq!(
+            screen.area(screen.ids.memory_text),
+            "保存待ちの間の新しい下書き"
+        );
+        assert_eq!(screen.memory_edit.as_deref(), Some(memory.id.as_str()));
+        assert_eq!(
+            screen.memory_revision,
+            Some(memory.revision + if reloaded { 2 } else { 1 }),
+            "the next save must detect an external revision unless the editor explicitly loaded it"
+        );
+    }
+}
+
+#[test]
+fn current_preview_failures_are_visible_and_release_the_worker_slot() {
+    for kind in ["artifact", "export", "attachment", "handoff"] {
+        let (mut screen, mut text, jobs) = preview_fixture();
+        request_preview(&mut screen, &mut text, kind);
+        screen.receive(preview_update(
+            jobs.try_recv().unwrap(),
+            Err("今回の読込エラー".into()),
+        ));
+        assert_eq!(screen.notice, "今回の読込エラー", "{kind}");
+        assert!(screen.preview_pending.is_none());
+        assert!(screen.preview.is_none());
+    }
+}
+
+#[test]
+fn preview_reads_remain_bounded_until_an_invalidated_worker_replies() {
+    let (mut screen, mut text, jobs) = preview_fixture();
+    request_preview(&mut screen, &mut text, "artifact");
+    let first = jobs.try_recv().unwrap();
+    screen.act(Action::Page(Page::Settings), &mut text).unwrap();
+    assert!(screen.act(Action::Export, &mut text).is_err());
+    assert!(
+        jobs.try_recv().is_err(),
+        "navigation must not queue another read"
+    );
+    screen.receive(preview_update(first, Ok("以前の内容".into())));
+    assert!(screen.preview_pending.is_none());
+    request_preview(&mut screen, &mut text, "export");
+    screen.receive(preview_update(
+        jobs.try_recv().unwrap(),
+        Ok("最新の内容".into()),
+    ));
+    assert_eq!(
+        screen
+            .tree
+            .get::<TextView>(screen.ids.preview_body)
+            .unwrap()
+            .text(),
+        "最新の内容"
+    );
+}
+
+#[test]
+fn an_older_preview_response_cannot_consume_the_current_request() {
+    for failed in [false, true] {
+        let (mut screen, mut text, jobs) = preview_fixture();
+        request_preview(&mut screen, &mut text, "artifact");
+        let old_id = screen.preview_pending.as_ref().unwrap().id.clone();
+        screen.receive(preview_update(
+            jobs.try_recv().unwrap(),
+            Ok("最初の内容".into()),
+        ));
+        screen.act(Action::ClosePreview, &mut text).unwrap();
+        request_preview(&mut screen, &mut text, "export");
+        let current_id = screen.preview_pending.as_ref().unwrap().id.clone();
+        screen.notice = "現在の読込を待機中".into();
+        screen.receive(Update::Text {
+            request_id: old_id,
+            title: "古い結果".into(),
+            result: if failed {
+                Err("古いエラー".into())
+            } else {
+                Ok("古い内容".into())
+            },
+        });
+        assert_eq!(screen.preview_pending.as_ref().unwrap().id, current_id);
+        assert_eq!(screen.notice, "現在の読込を待機中");
+        assert!(screen.preview.is_none());
+        screen.receive(preview_update(
+            jobs.try_recv().unwrap(),
+            Ok("最新の内容".into()),
+        ));
+        assert_eq!(
+            screen
+                .tree
+                .get::<TextView>(screen.ids.preview_body)
+                .unwrap()
+                .text(),
+            "最新の内容"
+        );
+    }
+}
+
+#[test]
+fn diff_and_other_preview_responses_respect_the_latest_selection_in_either_order() {
+    for latest in ["artifact", "diff"] {
+        for newest_first in [false, true] {
+            let (mut screen, mut text, jobs) = preview_fixture();
+            pending_diff(&mut screen);
+            let (ordinary, diff) = if latest == "artifact" {
+                request_preview(&mut screen, &mut text, "artifact");
+                (
+                    preview_update(jobs.try_recv().unwrap(), Ok("最新の内容".into())),
+                    Update::ChangePreview {
+                        request_id: "diff-request".into(),
+                        result: Ok("以前の内容".into()),
+                    },
+                )
+            } else {
+                screen.diff_pending = None;
+                request_preview(&mut screen, &mut text, "artifact");
+                let ordinary = preview_update(jobs.try_recv().unwrap(), Ok("以前の内容".into()));
+                screen
+                    .act(Action::ChangePreview("run-source".into()), &mut text)
+                    .unwrap();
+                let Job::ChangePreview { request_id, .. } = jobs.try_recv().unwrap() else {
+                    panic!("expected a diff request");
+                };
+                (
+                    ordinary,
+                    Update::ChangePreview {
+                        request_id,
+                        result: Ok("最新の内容".into()),
+                    },
+                )
+            };
+            let (older, newer) = if latest == "artifact" {
+                (diff, ordinary)
+            } else {
+                (ordinary, diff)
+            };
+            if newest_first {
+                screen.receive(newer);
+                screen.receive(older);
+            } else {
+                screen.receive(older);
+                screen.receive(newer);
+            }
+            assert_eq!(
+                screen
+                    .tree
+                    .get::<TextView>(screen.ids.preview_body)
+                    .unwrap()
+                    .text(),
+                "最新の内容",
+                "latest {latest}, newest_first {newest_first}"
+            );
+            assert!(screen.preview_pending.is_none());
+            assert!(screen.diff_pending.is_none());
+        }
+    }
+}
+
+#[test]
+fn the_clear_confirmation_keeps_the_scope_and_delete_controls_at_both_sizes() {
+    let (mut screen, mut text) = prepared("requests");
+    screen.act(Action::ClearConversation, &mut text).unwrap();
+    for size in [Size::new(1120.0, 780.0), Size::new(720.0, 640.0)] {
+        screen.prepare(size, &mut text);
+        let confirm = bounds(&screen, screen.ids.preview_confirm);
+        assert!(confirm.x >= 0.0 && confirm.y >= 0.0);
+        assert!(confirm.x + confirm.width <= size.width);
+        assert!(confirm.y + confirm.height <= size.height);
+        let body = screen
+            .tree
+            .get::<TextView>(screen.ids.preview_body)
+            .unwrap()
+            .text();
+        assert!(body.contains(&scope_description(&screen.scope)));
+        visual_snapshot(
+            &mut screen,
+            &mut text,
+            "clear-conversation-confirmation",
+            size,
         );
     }
 }

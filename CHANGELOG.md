@@ -21,6 +21,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Ember: refuse partial clone and promisor settings before project checks and
+  worktree operations, preventing missing Git objects from starting remote
+  helpers or writing fetched objects during those operations. Validate a new
+  worktree's conditional Git configuration before its first checkout, and
+  preserve unexpected files instead of overwriting them during setup.
+- Ember: discard stale artifact, export, attachment and Workflow handoff previews
+  after navigation or another preview, and retain memory edit conflicts when a
+  retried save receipt includes a newer revision from another window.
+- Ember: explain that clearing a scope removes its requests, artifacts, handoff
+  copies and removable owned worktrees as well as its conversation.
 - Ember: changes delegated by a conversation inherit its frozen attachments
   and explicit result reference. A delegation based on invalidated history or
   memory is refused with an explanation.

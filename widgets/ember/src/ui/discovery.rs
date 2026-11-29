@@ -31,9 +31,7 @@ impl EmberScreen {
         self.history_anchor = None;
         self.history_scroll_reset = Some(true);
         self.reuse_pending = None;
-        if let Some(pending) = &mut self.diff_pending {
-            pending.invalidated = true;
-        }
+        self.invalidate_previews();
         self.set_field(self.ids.history_search, String::new());
         self.set_field(self.ids.activity_search, String::new());
         self.refresh_needed = true;

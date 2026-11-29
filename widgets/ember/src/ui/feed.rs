@@ -15,10 +15,12 @@ pub(super) enum Job {
         intent: Command,
     },
     PreviewFile {
+        request_id: String,
         path: String,
         scope: Scope,
     },
     Artifact {
+        request_id: String,
         run_id: String,
         title: String,
     },
@@ -32,10 +34,15 @@ pub(super) enum Job {
         run_id: String,
     },
     Project(String),
-    PrepareHandoff(String),
+    PrepareHandoff {
+        request_id: String,
+        run_id: String,
+    },
     FocusRun(String),
     OpenHandoff(PathBuf),
-    Export,
+    Export {
+        request_id: String,
+    },
     Reconnect,
     Close,
 }
@@ -56,10 +63,12 @@ pub(super) enum Update {
         result: Result<View, ClientError>,
     },
     Attachment {
+        request_id: String,
         scope: Scope,
         result: Result<Attachment, String>,
     },
     Text {
+        request_id: String,
         title: String,
         result: Result<String, String>,
     },
@@ -75,7 +84,10 @@ pub(super) enum Update {
         initial: bool,
         result: Result<Scope, String>,
     },
-    Handoff(Result<HandoffPreview, String>),
+    Handoff {
+        request_id: String,
+        result: Result<HandoffPreview, String>,
+    },
     Focus(Result<(), String>),
     HandoffOpened(Result<(), String>),
 }
@@ -121,6 +133,13 @@ impl DiffWorker {
 }
 
 impl Feed {
+    #[cfg(test)]
+    pub(super) fn fixture() -> (Self, Receiver<Job>) {
+        let (jobs, receiver) = mpsc::channel();
+        let (_sender, updates) = mpsc::channel();
+        (Self { jobs, updates }, receiver)
+    }
+
     pub fn start(
         root: PathBuf,
         executable: PathBuf,
@@ -188,16 +207,32 @@ impl Feed {
                         }
                         notify(Update::Command { request_id, result });
                     }
-                    Ok(Job::PreviewFile { path, scope }) => {
+                    Ok(Job::PreviewFile {
+                        request_id,
+                        path,
+                        scope,
+                    }) => {
                         let result = ember::context::preview_file(&path, &scope);
-                        notify(Update::Attachment { scope, result });
+                        notify(Update::Attachment {
+                            request_id,
+                            scope,
+                            result,
+                        });
                     }
-                    Ok(Job::Artifact { run_id, title }) => {
+                    Ok(Job::Artifact {
+                        request_id,
+                        run_id,
+                        title,
+                    }) => {
                         let result = client
                             .as_ref()
                             .ok_or_else(disconnected)
                             .and_then(|client| client.artifact(&run_id));
-                        notify(Update::Text { title, result });
+                        notify(Update::Text {
+                            request_id,
+                            title,
+                            result,
+                        });
                     }
                     Ok(Job::PrepareReuse {
                         request_id,
@@ -235,7 +270,7 @@ impl Feed {
                         initial: false,
                         result: project(Path::new(&path)),
                     }),
-                    Ok(Job::PrepareHandoff(run_id)) => {
+                    Ok(Job::PrepareHandoff { request_id, run_id }) => {
                         prepared = None;
                         let result = client
                             .as_ref()
@@ -250,9 +285,15 @@ impl Feed {
                                     repo: value.repo.clone(),
                                 };
                                 prepared = Some(value);
-                                notify(Update::Handoff(Ok(preview)));
+                                notify(Update::Handoff {
+                                    request_id,
+                                    result: Ok(preview),
+                                });
                             }
-                            Err(error) => notify(Update::Handoff(Err(error))),
+                            Err(error) => notify(Update::Handoff {
+                                request_id,
+                                result: Err(error),
+                            }),
                         }
                     }
                     Ok(Job::FocusRun(run_id)) => {
@@ -272,12 +313,13 @@ impl Feed {
                             .and_then(ember::handoff::open);
                         notify(Update::HandoffOpened(result));
                     }
-                    Ok(Job::Export) => {
+                    Ok(Job::Export { request_id }) => {
                         let result = client
                             .as_ref()
                             .ok_or_else(disconnected)
                             .and_then(Client::export);
                         notify(Update::Text {
+                            request_id,
                             title: "エンバーの保存データ（コピーできます）".into(),
                             result,
                         });

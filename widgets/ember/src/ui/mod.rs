@@ -194,6 +194,14 @@ struct PendingDiff {
     invalidated: bool,
 }
 
+struct PendingPreview {
+    id: String,
+    scope: Scope,
+    page: Page,
+    run_id: Option<String>,
+    invalidated: bool,
+}
+
 enum Preview {
     Text,
     Attachment {
@@ -286,6 +294,7 @@ pub(crate) struct EmberScreen {
     attachments: Vec<Attachment>,
     share_open: bool,
     preview: Option<Preview>,
+    preview_pending: Option<PendingPreview>,
     pending: Option<Pending>,
     notice: String,
     show_archived: bool,
@@ -358,6 +367,7 @@ impl EmberScreen {
             attachments: Vec::new(),
             share_open: false,
             preview: None,
+            preview_pending: None,
             pending: None,
             notice: String::new(),
             show_archived: false,
@@ -435,6 +445,62 @@ impl EmberScreen {
         Ok(())
     }
 
+    fn request_preview(
+        &mut self,
+        run_id: Option<String>,
+        job: impl FnOnce(String) -> Job,
+    ) -> Result<(), String> {
+        // Navigation invalidates the result, but keeps this slot until the
+        // worker replies so repeated clicks cannot grow its queued reads.
+        if self.preview_pending.is_some() {
+            return Err(
+                "プレビューを読み込んでいます。完了してからもう一度開いてください。".into(),
+            );
+        }
+        let id = ember::client::request_id();
+        self.job(job(id.clone()))?;
+        self.invalidate_previews();
+        self.preview_pending = Some(PendingPreview {
+            id,
+            scope: self.scope.clone(),
+            page: self.page,
+            run_id,
+            invalidated: false,
+        });
+        Ok(())
+    }
+
+    fn invalidate_previews(&mut self) {
+        if let Some(pending) = &mut self.preview_pending {
+            pending.invalidated = true;
+        }
+        if let Some(pending) = &mut self.diff_pending {
+            pending.invalidated = true;
+        }
+    }
+
+    fn accept_preview(&mut self, request_id: &str) -> bool {
+        if self
+            .preview_pending
+            .as_ref()
+            .is_none_or(|pending| pending.id != request_id)
+        {
+            return false;
+        }
+        let pending = self.preview_pending.take().unwrap();
+        !pending.invalidated
+            && pending.scope == self.scope
+            && pending.page == self.page
+            && self.preview.is_none()
+            && pending.run_id.as_ref().is_none_or(|id| {
+                self.view
+                    .state
+                    .runs
+                    .iter()
+                    .any(|run| run.id == *id && run.scope == pending.scope)
+            })
+    }
+
     fn attachment_paths(&self) -> Vec<String> {
         self.attachments
             .iter()
@@ -477,11 +543,19 @@ impl EmberScreen {
 
     fn act(&mut self, action: Action, text: &mut TextStore) -> Result<(), String> {
         self.refresh_git();
+        if matches!(
+            action,
+            Action::Page(_)
+                | Action::ApplyProject
+                | Action::Suggest(_)
+                | Action::Remember(_)
+                | Action::EditMemory(_)
+                | Action::ClosePreview
+        ) {
+            self.invalidate_previews();
+        }
         match action {
             Action::Page(page) => {
-                if let Some(pending) = &mut self.diff_pending {
-                    pending.invalidated = true;
-                }
                 self.git = (Scope::Global, false);
                 self.refresh_git();
                 self.page = page;
@@ -524,6 +598,7 @@ impl EmberScreen {
                     request_id: id.clone(),
                     run_id: run_id.clone(),
                 })?;
+                self.invalidate_previews();
                 self.diff_pending = Some(PendingDiff {
                     id,
                     run_id,
@@ -645,9 +720,11 @@ impl EmberScreen {
                 if path.trim().is_empty() {
                     return Err("共有する資料の絶対パスを入力してください".into());
                 }
-                self.job(Job::PreviewFile {
+                let scope = self.scope.clone();
+                self.request_preview(None, |request_id| Job::PreviewFile {
+                    request_id,
                     path,
-                    scope: self.scope.clone(),
+                    scope,
                 })?;
                 self.notice = "資料を読み込んでいます。まだ共有していません。".into();
             }
@@ -692,7 +769,11 @@ impl EmberScreen {
                         "デモの成果物です。実際の調査結果ではありません。",
                     );
                 } else {
-                    self.job(Job::Artifact { run_id: id, title })?;
+                    self.request_preview(Some(id.clone()), |request_id| Job::Artifact {
+                        request_id,
+                        run_id: id,
+                        title,
+                    })?;
                     self.notice = "保存した成果物を確認しています…".into();
                 }
             }
@@ -839,7 +920,14 @@ impl EmberScreen {
                 self.preview = Some(Preview::Confirm(Command::DeleteRun { run_id }));
             }
             Action::ClearConversation => {
-                self.open_text("この範囲の会話を削除".into(),format!("対象: {}\n\nこの範囲の会話を削除し、今後の応答で参照しないようにします。保存した記憶は別に管理できます。",scope_description(&self.scope)),"実行中の依頼がある場合は、先に停止してください。");
+                self.open_text(
+                    "この範囲の会話と依頼を削除".into(),
+                    format!(
+                        "対象: {}\n\nこの範囲のすべての会話と依頼（保管済みを含む）、保存した成果物、引継ぎのコピーを削除し、今後の応答で参照しないようにします。\n\n変更の依頼に付属する削除可能な worktree も削除します。未コミットの変更などが残り Git が削除を拒否した場合は、会話と依頼を残します。\n\n保存した記憶と他の範囲の履歴は残ります。必要な内容は先にコピーしてください。",
+                        scope_description(&self.scope)
+                    ),
+                    "実行中の依頼がある場合は、先に停止してください。",
+                );
                 self.preview = Some(Preview::Confirm(Command::ClearConversation {
                     scope: self.scope.clone(),
                 }));
@@ -851,7 +939,10 @@ impl EmberScreen {
                 self.command(command, Completion::Other)?;
             }
             Action::PrepareHandoff(id) => {
-                self.job(Job::PrepareHandoff(id))?;
+                self.request_preview(Some(id.clone()), |request_id| Job::PrepareHandoff {
+                    request_id,
+                    run_id: id,
+                })?;
                 self.notice = "Workflowへの引継ぎ内容を準備しています…".into();
             }
             Action::OpenHandoff => {
@@ -862,7 +953,7 @@ impl EmberScreen {
             }
             Action::ClosePreview => self.preview = None,
             Action::Export => {
-                self.job(Job::Export)?;
+                self.request_preview(None, |request_id| Job::Export { request_id })?;
                 self.notice = "保存したデータを読み込んでいます…".into();
             }
         }
@@ -932,9 +1023,7 @@ impl EmberScreen {
     }
 
     fn open_text(&mut self, title: String, body: String, note: &str) {
-        if let Some(pending) = &mut self.diff_pending {
-            pending.invalidated = true;
-        }
+        self.invalidate_previews();
         self.label(self.ids.preview_title, visible(&title));
         self.label(self.ids.preview_note, note);
         self.tree
@@ -945,6 +1034,12 @@ impl EmberScreen {
     }
 
     fn complete(&mut self, pending: Pending, view: View) {
+        let saved_memory_revision = match &pending.command {
+            Command::SaveMemory {
+                expected_revision, ..
+            } => *expected_revision,
+            _ => None,
+        };
         match pending.completion {
             Completion::Composer(value, paths) => {
                 if self.area(self.ids.composer) == value && !self.composing(self.ids.composer) {
@@ -1018,10 +1113,14 @@ impl EmberScreen {
                     self.memory_edit = None;
                     self.memory_revision = None;
                 } else if self.memory_edit == id
-                    && let Some(id) = id
-                    && let Some(memory) = view.state.memories.iter().find(|memory| memory.id == id)
+                    && id.is_some()
+                    && self.memory_revision == saved_memory_revision
+                    && let Some(revision) = saved_memory_revision
                 {
-                    self.memory_revision = Some(memory.revision);
+                    // A retried receipt returns today's view, which may
+                    // include another window's later save. Only our own
+                    // accepted write advances this editor's baseline.
+                    self.memory_revision = revision.checked_add(1);
                 }
                 self.notice = "記憶を保存しました".into();
             }
@@ -1092,32 +1191,49 @@ impl EmberScreen {
                     }
                 }
             }
-            Update::Attachment { scope, result } => match result {
-                Ok(attachment) if scope == self.scope => {
-                    self.open_text("共有する資料を確認".into(),attachment.text.clone(),"「この内容を共有」で次の送信に添付します。送信時点のファイル内容が共有されます。");
-                    self.label(
-                        self.ids.preview_note,
-                        format!(
-                            "{} · {} bytes\n送信時のファイル内容を共有します。",
-                            visible(&attachment.path),
-                            attachment.bytes
+            Update::Attachment {
+                request_id,
+                scope,
+                result,
+            } => {
+                if self.accept_preview(&request_id) {
+                    match result {
+                        Ok(attachment) if scope == self.scope => {
+                            self.open_text("共有する資料を確認".into(),attachment.text.clone(),"「この内容を共有」で次の送信に添付します。送信時点のファイル内容が共有されます。");
+                            self.label(
+                                self.ids.preview_note,
+                                format!(
+                                    "{} · {} bytes\n送信時のファイル内容を共有します。",
+                                    visible(&attachment.path),
+                                    attachment.bytes
+                                ),
+                            );
+                            self.preview = Some(Preview::Attachment { attachment, scope });
+                        }
+                        Ok(_) => {
+                            self.notice =
+                                "参照範囲が変わったため、資料をもう一度確認してください".into()
+                        }
+                        Err(error) => self.notice = error,
+                    }
+                }
+            }
+            Update::Text {
+                request_id,
+                title,
+                result,
+            } => {
+                if self.accept_preview(&request_id) {
+                    match result {
+                        Ok(body) => self.open_text(
+                            title,
+                            body,
+                            "読み取り専用 · テキストを選択してコピーできます",
                         ),
-                    );
-                    self.preview = Some(Preview::Attachment { attachment, scope });
+                        Err(error) => self.notice = error,
+                    }
                 }
-                Ok(_) => {
-                    self.notice = "参照範囲が変わったため、資料をもう一度確認してください".into()
-                }
-                Err(error) => self.notice = error,
-            },
-            Update::Text { title, result } => match result {
-                Ok(body) => self.open_text(
-                    title,
-                    body,
-                    "読み取り専用 · テキストを選択してコピーできます",
-                ),
-                Err(error) => self.notice = error,
-            },
+            }
             Update::Reuse { request_id, result } => self.receive_reuse(request_id, result),
             Update::ChangePreview { request_id, result } => {
                 if self
@@ -1168,24 +1284,28 @@ impl EmberScreen {
                     Err(error) => format!("ペインを開けません: {}", excerpt(&error, 200)),
                 };
             }
-            Update::Handoff(result) => match result {
-                Ok(preview) => {
-                    self.open_text(
-                        preview.title,
-                        preview.objective,
-                        "Workflowの開始画面を開きます。ここでは開発を開始しません。",
-                    );
-                    self.label(
-                        self.ids.preview_note,
-                        format!(
-                            "{}\nWorkflowの開始画面で目的を確認してから実行します。",
-                            preview.repo.display()
-                        ),
-                    );
-                    self.preview = Some(Preview::Handoff(preview.path));
+            Update::Handoff { request_id, result } => {
+                if self.accept_preview(&request_id) {
+                    match result {
+                        Ok(preview) => {
+                            self.open_text(
+                                preview.title,
+                                preview.objective,
+                                "Workflowの開始画面を開きます。ここでは開発を開始しません。",
+                            );
+                            self.label(
+                                self.ids.preview_note,
+                                format!(
+                                    "{}\nWorkflowの開始画面で目的を確認してから実行します。",
+                                    preview.repo.display()
+                                ),
+                            );
+                            self.preview = Some(Preview::Handoff(preview.path));
+                        }
+                        Err(error) => self.notice = error,
+                    }
                 }
-                Err(error) => self.notice = error,
-            },
+            }
             Update::HandoffOpened(result) => {
                 self.notice=match result {
                     Ok(())=>"Workflowの起動を要求しました。開いた開始画面で実行してください。状況・結果はWorkflowで確認できます。".into(),

@@ -920,6 +920,32 @@ fn a_change_run_without_its_worktree_is_refused_before_anything_starts() {
     assert!(!root.join("runs/run-1").exists());
 }
 
+/// A directory that is lexically inside the worktree but reached through
+/// a link to elsewhere is not inside it: nothing starts, so neither the
+/// pane's cwd, `NOA_EMBER_WORKTREE` nor codex's `-C` names it.
+#[test]
+fn a_change_directory_through_a_link_out_of_the_worktree_is_refused() {
+    let (_temp, root) = root();
+    let fake = Fake::new();
+    let backend = backend(&fake, &root);
+    let (_project_dir, scope, _repo) = git_project();
+    let mut req = change("run-1", &scope, &root);
+    let target = req.worktree.clone().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), target.worktree.join("sub")).unwrap();
+    req.worktree = Some(ChangeTarget {
+        cwd: target.worktree.join("sub"),
+        worktree: target.worktree.clone(),
+    });
+    let result = backend.turn(&req, &AtomicBool::new(false));
+    assert!(
+        matches!(&result, Err(BackendError::Failed(m)) if m.contains("worktree")),
+        "{result:?}"
+    );
+    assert_eq!(fake.w().attempts, 0);
+    assert!(!root.join("runs/run-1").exists());
+}
+
 #[test]
 fn a_reply_that_breaks_the_contract_fails_and_closes_the_float() {
     let (_temp, root) = root();

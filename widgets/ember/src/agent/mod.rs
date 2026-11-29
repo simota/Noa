@@ -228,17 +228,24 @@ impl<C: Connect, K: Clock> NoaAgentBackend<C, K> {
     }
 
     /// A T2 run's worktree, which the service made and verified: the
-    /// agent's directory must be inside it and exist (D9).
+    /// agent's directory must be inside it, exist, and be already resolved
+    /// ([`worktree::scope_dir`]), so no link under the worktree takes the
+    /// agent (or `NOA_EMBER_WORKTREE`, codex's `-C`) outside it (D9).
     fn change_target<'r>(
         request: &'r CompletionRequest,
         project: Option<&Path>,
     ) -> Result<&'r ChangeTarget, BackendError> {
+        let inside = |target: &ChangeTarget| {
+            target
+                .cwd
+                .strip_prefix(&target.worktree)
+                .ok()
+                .and_then(Path::to_str)
+                .and_then(|subdir| worktree::scope_dir(&target.worktree, subdir).ok())
+                .is_some_and(|resolved| resolved == target.cwd)
+        };
         match (&request.worktree, project) {
-            (Some(target), Some(_))
-                if target.cwd.starts_with(&target.worktree) && target.cwd.is_dir() =>
-            {
-                Ok(target)
-            }
+            (Some(target), Some(_)) if inside(target) => Ok(target),
             _ => Err(BackendError::Failed(
                 "変更の依頼の作業用 worktree がないため、開始していません".into(),
             )),

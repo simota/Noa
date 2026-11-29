@@ -241,6 +241,52 @@ fn verify_made(
     }
 }
 
+/// The scope's directory `subdir` (relative to the repository's top) in
+/// the worktree at `worktree`, canonical: where a T2 agent starts and what
+/// `NOA_EMBER_WORKTREE` and codex's `-C` name. HEAD's tree decides what is
+/// at `subdir` in the worktree, and a link it restores is followed by
+/// anything that opens the path, so each link on the way, and the end,
+/// must resolve inside the worktree; otherwise the agent would start
+/// outside Ember's worktree with T2's permissions.
+pub fn scope_dir(worktree: &Path, subdir: &str) -> Result<PathBuf, String> {
+    let missing = || {
+        format!(
+            "選んだディレクトリ（{subdir}）が HEAD のコミットにないため、変更を開始していません"
+        )
+    };
+    let outside = || {
+        format!(
+            "選んだディレクトリ（{subdir}）は HEAD のコミットではシンボリックリンクなどで作業用 worktree の外を指すため、変更を開始していません"
+        )
+    };
+    let root = worktree.canonicalize().map_err(|e| {
+        format!("作業用 worktree を確認できないため、変更を開始していません（{e}）")
+    })?;
+    let mut at = root.clone();
+    for part in Path::new(subdir).components() {
+        match part {
+            std::path::Component::Normal(name) => at.push(name),
+            std::path::Component::CurDir => continue,
+            _ => return Err(outside()),
+        }
+        let meta = std::fs::symlink_metadata(&at).map_err(|_| missing())?;
+        if meta.file_type().is_symlink() {
+            let target = at.canonicalize().map_err(|_| missing())?;
+            if !target.starts_with(&root) {
+                return Err(outside());
+            }
+        }
+    }
+    let resolved = at.canonicalize().map_err(|_| missing())?;
+    if !resolved.starts_with(&root) {
+        return Err(outside());
+    }
+    if !resolved.is_dir() {
+        return Err(missing());
+    }
+    Ok(resolved)
+}
+
 /// The name of the worktree at `path`'s registration, which must be
 /// directly under `repo`'s `<common dir>/worktrees/`.
 fn admin_name(path: &Path, repo: &RepositoryId) -> Result<String, String> {
@@ -606,6 +652,54 @@ pub(crate) mod tests {
         assert_eq!(Path::new(&id.top), top);
         assert_eq!(id.subdir, "packages/a");
         assert_eq!(Path::new(&id.common_dir), top.join(".git"));
+    }
+
+    /// A directory in the user's checkout that HEAD records as a link to
+    /// elsewhere is a link in the worktree: the scope's directory there is
+    /// refused, whether the link is the directory or one on its way, while
+    /// a link that stays inside the worktree resolves to its target.
+    #[test]
+    fn a_scope_directory_through_a_committed_link_out_of_the_worktree_is_refused() {
+        let (_temp, top) = repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir(elsewhere.path().join("deep")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), top.join("sub")).unwrap();
+        std::fs::create_dir(top.join("real")).unwrap();
+        std::fs::write(top.join("real/file.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("real", top.join("inner")).unwrap();
+        git_in(&top, &["add", "sub", "real", "inner"]);
+        git_in(&top, &["commit", "-q", "-m", "links"]);
+        // The user's checkout has real directories where HEAD has links.
+        for name in ["sub", "inner"] {
+            std::fs::remove_file(top.join(name)).unwrap();
+            std::fs::create_dir_all(top.join(name).join("deep")).unwrap();
+        }
+        let (_s, store) = store();
+        let made = made(&top, &store, "run-1");
+        assert!(made.path.join("sub").is_dir(), "the link is followed");
+        for subdir in ["sub", "sub/deep", "./sub"] {
+            let error = scope_dir(&made.path, subdir).unwrap_err();
+            assert!(error.contains("シンボリックリンク"), "{subdir}: {error}");
+        }
+        assert_eq!(scope_dir(&made.path, "").unwrap(), made.path);
+        assert_eq!(
+            scope_dir(&made.path, "real").unwrap(),
+            made.path.join("real")
+        );
+        assert_eq!(
+            scope_dir(&made.path, "inner").unwrap(),
+            made.path.join("real")
+        );
+        assert!(
+            scope_dir(&made.path, "missing")
+                .unwrap_err()
+                .contains("HEAD のコミットにない")
+        );
+        assert!(
+            scope_dir(&made.path, "../x")
+                .unwrap_err()
+                .contains("シンボリックリンク")
+        );
     }
 
     /// Review 2 #8: the summary compares with the base commit, so a commit

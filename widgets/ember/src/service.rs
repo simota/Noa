@@ -1158,17 +1158,12 @@ fn run_change(
             ));
         }
     }
-    let cwd = made.path.join(&job.repository.subdir);
-    if !cwd.is_dir() {
-        return Some(failed_change(
-            &id,
-            format!(
-                "選んだディレクトリ（{}）が HEAD のコミットにないため、変更を開始していません",
-                job.repository.subdir
-            ),
-            Some(worktree::summarize(&made)),
-        ));
-    }
+    // Resolved, so a link HEAD restores never starts the agent outside
+    // the worktree.
+    let cwd = match worktree::scope_dir(&made.path, &job.repository.subdir) {
+        Ok(cwd) => cwd,
+        Err(why) => return Some(failed_change(&id, why, Some(worktree::summarize(&made)))),
+    };
     // Review 2 #1 (the human's decision): no sandbox bounds what the agent
     // writes, so the repository's shared Git area is recorded before the
     // turn and compared after it, like the checkout guard: any change
@@ -2363,6 +2358,39 @@ mod tests {
         let error = make_worktree(&job, "run-1").unwrap_err();
         assert!(error.contains("リポジトリが異なる"), "{error}");
         assert_eq!(worktrees(&a) + worktrees(&b), 2);
+    }
+
+    /// A scope directory that is real in the user's checkout but a link to
+    /// elsewhere at HEAD is a link in the new worktree: the run fails
+    /// before its turn (no agent starts outside the worktree), and its
+    /// worktree is summarized like the other refusals'.
+    #[test]
+    fn a_change_whose_directory_is_a_committed_link_out_of_the_worktree_is_refused() {
+        let (_repo_dir, repo) = worktree::tests::repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), repo.join("sub")).unwrap();
+        worktree::tests::git_in(&repo, &["add", "sub"]);
+        worktree::tests::git_in(&repo, &["commit", "-q", "-m", "link"]);
+        std::fs::remove_file(repo.join("sub")).unwrap();
+        std::fs::create_dir(repo.join("sub")).unwrap();
+        let (_temp, mut service, backend) = change_service();
+        backend.release.store(true, Ordering::SeqCst);
+        service
+            .command("change", start_change(&scope_of(&repo.join("sub"))))
+            .unwrap();
+        until(&mut service, |s| s.state.runs[0].status.terminal());
+        let done = &service.state.runs[0];
+        assert_eq!(done.status, RunStatus::Failed, "{done:?}");
+        assert!(
+            done.error
+                .as_deref()
+                .unwrap()
+                .contains("シンボリックリンク"),
+            "{done:?}"
+        );
+        assert!(done.change.is_some(), "{done:?}");
+        assert!(backend.targets.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
     /// Review 2 #8: a change whose agent committed is never completed; its

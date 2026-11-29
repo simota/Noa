@@ -385,6 +385,23 @@ impl Store {
             }
             dir.sync_all().map_err(|e| e.to_string())?;
         }
+        // A deleted run's brief holds its context: it goes with it.
+        let runs = self.root.join("runs");
+        if std::fs::symlink_metadata(&runs).is_ok_and(|m| m.is_dir()) {
+            for entry in std::fs::read_dir(&runs).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !state.runs.iter().any(|r| r.id == name)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                {
+                    std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        // The areas agents wrote go last, and one that cannot be removed
+        // does not keep the others.
+        let mut left = None;
         // A deleted run's work area and its replies in a T0 area go with it.
         let known = |id: &str| state.runs.iter().any(|r| r.id == id);
         // T1 and T2 reply areas are per run. A T2 run's worktree is not
@@ -399,8 +416,9 @@ impl Store {
                 let entry = entry.map_err(|e| e.to_string())?;
                 if !entry.file_name().to_str().is_some_and(known)
                     && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                    && let Err(e) = remove_agent_tree(&entry.path())
                 {
-                    remove_agent_tree(&entry.path()).map_err(|e| e.to_string())?;
+                    left.get_or_insert(e.to_string());
                 }
             }
         }
@@ -426,28 +444,17 @@ impl Store {
                         && std::fs::remove_file(entry.path()).is_err()
                     {
                         make_writable(&area.path());
-                        std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+                        if let Err(e) = std::fs::remove_file(entry.path()) {
+                            left.get_or_insert(e.to_string());
+                        }
                     }
-                }
-            }
-        }
-        // A deleted run's brief holds its context: it goes with it.
-        let runs = self.root.join("runs");
-        if std::fs::symlink_metadata(&runs).is_ok_and(|m| m.is_dir()) {
-            for entry in std::fs::read_dir(&runs).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if !state.runs.iter().any(|r| r.id == name)
-                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
-                {
-                    std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
                 }
             }
         }
         directory(&self.root, false)?
             .sync_all()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        left.map_or(Ok(()), Err)
     }
 
     pub fn write_artifact(
@@ -644,6 +651,29 @@ mod tests {
         result.unwrap();
         assert!(!base.join("work/t1/run-gone").exists());
         assert!(!t0.join("reply-run-gone.json").exists());
+    }
+
+    /// An agent area that cannot be removed at all used to stop the
+    /// cleanup before a deleted run's brief, which holds its context.
+    #[test]
+    fn an_area_that_cannot_be_removed_does_not_keep_a_deleted_runs_brief() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = root();
+        let base = temp.path().canonicalize().unwrap();
+        let store = Store::open(base.clone()).unwrap();
+        let areas = base.join("work/t1");
+        std::fs::create_dir_all(areas.join("run-gone")).unwrap();
+        std::fs::create_dir_all(base.join("runs/run-gone")).unwrap();
+        std::fs::write(base.join("runs/run-gone/brief.json"), "{}").unwrap();
+        std::fs::set_permissions(&areas, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let state = State {
+            revision: 1,
+            ..State::default()
+        };
+        let result = store.commit(0, &state);
+        let _ = std::fs::set_permissions(&areas, std::fs::Permissions::from_mode(0o755));
+        result.unwrap();
+        assert!(!base.join("runs/run-gone").exists());
     }
 
     #[test]

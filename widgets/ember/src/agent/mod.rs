@@ -154,7 +154,16 @@ impl NoaAgentBackend<IpcConnect, SystemClock> {
 /// `$TMPDIR`: codex's workspace-write sandbox would make those writable
 /// anyway, and other users or cleaners reach them.
 pub fn check_data_dir(root: &std::path::Path) -> Result<(), String> {
-    let resolve = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    // A root not made yet (the first start) resolves through its nearest
+    // existing ancestor, so `/var/…` still compares as `/private/var/…`.
+    let resolve = |p: &std::path::Path| {
+        p.ancestors()
+            .find_map(|a| {
+                let rest = p.strip_prefix(a).ok()?;
+                Some(a.canonicalize().ok()?.join(rest))
+            })
+            .unwrap_or_else(|| p.to_path_buf())
+    };
     let root = resolve(root);
     // `/private/tmp` is macOS's `/tmp`; refused everywhere, so the rule does
     // not depend on whether `/tmp` is a link (review #18).
@@ -1111,8 +1120,12 @@ impl<'a> Turn<'a> {
             if canceled {
                 return Some(Err(BackendError::Canceled));
             }
-            if let Some((reply, _)) = self.reply.take() {
-                return Some(self.completion(reply, id));
+            // The agent never reported the end, so a reply taken earlier
+            // may be a draft of work that did not finish (review #2).
+            if self.reply.take().is_some() {
+                return Some(Self::uncertain(
+                    "返答は届きましたが、エージェントが処理の終了を報告する前にペインが閉じたか、Noa の再起動で別のペインになりました。返答は保存していません。自動再送していません",
+                ));
             }
             return Some(Self::uncertain(
                 "返答を受け取る前にエージェントのペインが閉じたか、Noa の再起動で別のペインになりました。処理の結果は確認できません。自動再送していません",
@@ -1133,6 +1146,11 @@ impl<'a> Turn<'a> {
             self.held_since = None;
         }
         let idle_after = self.idle_after(view.as_ref());
+        // The reply file as the turn ended is the answer, not one the agent
+        // wrote earlier and may have replaced since.
+        if idle_after {
+            self.reply = None;
+        }
         if self.reply.is_none() {
             match self.check_reply(idle_after, now) {
                 Some(Ok(reply)) => self.reply = Some((reply, now)),

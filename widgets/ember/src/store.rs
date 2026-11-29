@@ -328,7 +328,10 @@ impl Store {
             &self.root.join("state.json"),
             &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?,
         )?;
-        self.collect(&snapshot, state)?;
+        // The new generation is durable: what follows only removes what it
+        // no longer refers to, and the next commit tries again whatever
+        // could not be removed now, so it cannot fail this commit.
+        let _ = self.collect(&snapshot, state);
         Ok(())
     }
 
@@ -382,6 +385,23 @@ impl Store {
             }
             dir.sync_all().map_err(|e| e.to_string())?;
         }
+        // A deleted run's brief holds its context: it goes with it.
+        let runs = self.root.join("runs");
+        if std::fs::symlink_metadata(&runs).is_ok_and(|m| m.is_dir()) {
+            for entry in std::fs::read_dir(&runs).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !state.runs.iter().any(|r| r.id == name)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                {
+                    std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        // The areas agents wrote go last, and one that cannot be removed
+        // does not keep the others.
+        let mut left = None;
         // A deleted run's work area and its replies in a T0 area go with it.
         let known = |id: &str| state.runs.iter().any(|r| r.id == id);
         // T1 and T2 reply areas are per run. A T2 run's worktree is not
@@ -396,8 +416,9 @@ impl Store {
                 let entry = entry.map_err(|e| e.to_string())?;
                 if !entry.file_name().to_str().is_some_and(known)
                     && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                    && let Err(e) = remove_agent_tree(&entry.path())
                 {
-                    std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+                    left.get_or_insert(e.to_string());
                 }
             }
         }
@@ -418,29 +439,22 @@ impl Store {
                     else {
                         continue;
                     };
-                    if !known(id) && entry.file_type().map_err(|e| e.to_string())?.is_file() {
-                        std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+                    if !known(id)
+                        && entry.file_type().map_err(|e| e.to_string())?.is_file()
+                        && std::fs::remove_file(entry.path()).is_err()
+                    {
+                        make_writable(&area.path());
+                        if let Err(e) = std::fs::remove_file(entry.path()) {
+                            left.get_or_insert(e.to_string());
+                        }
                     }
-                }
-            }
-        }
-        // A deleted run's brief holds its context: it goes with it.
-        let runs = self.root.join("runs");
-        if std::fs::symlink_metadata(&runs).is_ok_and(|m| m.is_dir()) {
-            for entry in std::fs::read_dir(&runs).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if !state.runs.iter().any(|r| r.id == name)
-                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
-                {
-                    std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
                 }
             }
         }
         directory(&self.root, false)?
             .sync_all()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        left.map_or(Ok(()), Err)
     }
 
     pub fn write_artifact(
@@ -546,6 +560,39 @@ pub fn migrate_v1(mut value: serde_json::Value) -> Result<State, String> {
     Ok(state)
 }
 
+/// Removes a tree an agent wrote, which may hold directories it made
+/// read-only: those are made writable (following no link) and the removal
+/// tried once more.
+fn remove_agent_tree(path: &Path) -> std::io::Result<()> {
+    if std::fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    let mut dirs = vec![path.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        make_writable(&dir);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            dirs.extend(
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| e.path()),
+            );
+        }
+    }
+    std::fs::remove_dir_all(path)
+}
+
+/// Gives the owner full access to a directory (not a link to one).
+fn make_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.is_dir()
+    {
+        let mode = meta.permissions().mode() | 0o700;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,6 +619,61 @@ mod tests {
         assert!(store.load().is_err());
         state.revision = 2;
         assert!(store.commit(1, &state).is_err());
+    }
+
+    /// An agent's own area could hold a directory it made read-only; the
+    /// cleanup after a durable commit used to fail the commit with it, and
+    /// every later one the same way.
+    #[test]
+    fn a_work_area_the_agent_made_read_only_does_not_fail_the_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = root();
+        let base = temp.path().canonicalize().unwrap();
+        let store = Store::open(base.clone()).unwrap();
+        let locked = base.join("work/t1/run-gone/locked");
+        let t0 = base.join("work/t0/area");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::create_dir_all(&t0).unwrap();
+        std::fs::write(locked.join("file"), "x").unwrap();
+        std::fs::write(t0.join("reply-run-gone.json"), "{}").unwrap();
+        for dir in [&locked, &t0] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let state = State {
+            revision: 1,
+            ..State::default()
+        };
+        let result = store.commit(0, &state);
+        // A failed test must not leave a tree tempfile cannot remove.
+        for dir in [&locked, &t0] {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
+        result.unwrap();
+        assert!(!base.join("work/t1/run-gone").exists());
+        assert!(!t0.join("reply-run-gone.json").exists());
+    }
+
+    /// An agent area that cannot be removed at all used to stop the
+    /// cleanup before a deleted run's brief, which holds its context.
+    #[test]
+    fn an_area_that_cannot_be_removed_does_not_keep_a_deleted_runs_brief() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = root();
+        let base = temp.path().canonicalize().unwrap();
+        let store = Store::open(base.clone()).unwrap();
+        let areas = base.join("work/t1");
+        std::fs::create_dir_all(areas.join("run-gone")).unwrap();
+        std::fs::create_dir_all(base.join("runs/run-gone")).unwrap();
+        std::fs::write(base.join("runs/run-gone/brief.json"), "{}").unwrap();
+        std::fs::set_permissions(&areas, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let state = State {
+            revision: 1,
+            ..State::default()
+        };
+        let result = store.commit(0, &state);
+        let _ = std::fs::set_permissions(&areas, std::fs::Permissions::from_mode(0o755));
+        result.unwrap();
+        assert!(!base.join("runs/run-gone").exists());
     }
 
     #[test]

@@ -440,7 +440,12 @@ impl Service {
         if objective.trim().is_empty() || objective.len() > MAX_TEXT_BYTES {
             return Err("依頼は空でない64 KiB以内の文章にしてください".into());
         }
-        if state.runs.len() >= MAX_RUNS || state.messages.len() + 2 > MAX_MESSAGES {
+        // Every unfinished run may still add its reply, and this run adds
+        // the user's message (unless delegated) and its own reply.
+        let pending = state.runs.iter().filter(|r| !r.status.terminal()).count();
+        let delegated = inherited.is_some_and(|source| source.delegated.is_some());
+        let adds = usize::from(!delegated) + 1;
+        if state.runs.len() >= MAX_RUNS || state.messages.len() + pending + adds > MAX_MESSAGES {
             return Err("履歴の件数上限です。完了した依頼を整理してください".into());
         }
         let mut snapshot = context::snapshot(scope, attachments, state.context_epoch)?;
@@ -1650,6 +1655,39 @@ mod tests {
             s.state.runs[0].status == RunStatus::Completed
         });
         assert_eq!(service.state.runs[0].pane_id, Some(7));
+    }
+
+    /// Each accepted run used to reserve room for its own reply only, so two
+    /// replies pending near the bound pushed the state past it and the
+    /// failed save stopped the service.
+    #[test]
+    fn replies_still_pending_count_toward_the_message_bound() {
+        let (_temp, mut service, backend) = setup(false);
+        let run_id = service.state.id("run").unwrap();
+        service.state.runs.push(Run {
+            id: run_id.clone(),
+            status: RunStatus::Completed,
+            answer: Some("done".into()),
+            ..Run::default()
+        });
+        for n in 0..MAX_MESSAGES - 3 {
+            let id = service.state.id("message").unwrap();
+            service.state.messages.push(Message {
+                id,
+                content: format!("filler {n}"),
+                run_id: run_id.clone(),
+                ..Message::default()
+            });
+        }
+        service.command("first", document()).unwrap();
+        let refused = service.command("second", document()).unwrap_err();
+        assert!(refused.contains("履歴の件数上限"), "{refused}");
+        backend.release.store(true, Ordering::SeqCst);
+        until(&mut service, |s| {
+            s.state.runs[1].status == RunStatus::Completed
+        });
+        assert!(service.failed.is_none(), "{:?}", service.failed);
+        assert_eq!(service.state.messages.len(), MAX_MESSAGES - 1);
     }
 
     struct NotReady;

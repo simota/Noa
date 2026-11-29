@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use noa_ipc::Panel;
 
 use crate::fleet::{Phase, State, Worker, minutes_text};
+use crate::instruction::{Instruction, SentRecord};
 
 use super::{Spawned, is_worker, model_and_effort, name_of, placement};
 
@@ -61,6 +62,7 @@ pub(super) struct Record {
     /// The first non-empty line of the last task sent (answers to prompts
     /// are not tasks).
     pub(super) task: String,
+    pub(super) instruction: Option<Instruction>,
     /// The `reason` of the last wait outcome.
     pub(super) outcome: Option<String>,
     /// The `close`'s `ts`.
@@ -135,13 +137,6 @@ pub(crate) fn default_dir() -> Option<PathBuf> {
     Some(noa_config::ctl_journal_path("_")?.parent()?.to_owned())
 }
 
-fn first_line(text: &str) -> &str {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-}
-
 fn text_of(event: &serde_json::Value, key: &str) -> Option<String> {
     event[key].as_str().map(str::to_owned)
 }
@@ -206,8 +201,16 @@ fn parse(text: &str) -> (Vec<Record>, Vec<(PathBuf, PathBuf)>) {
         };
         match event["ev"].as_str() {
             Some("send") if event["answer"].as_bool() != Some(true) => {
-                if let Some(text) = event["text"].as_str() {
-                    record.task = first_line(text).to_owned();
+                if let Some(instruction) = Instruction::from_record(SentRecord {
+                    text: event["text"].as_str(),
+                    full: event["full"].as_str(),
+                    bytes: event["bytes"].as_u64(),
+                    raw: event["raw"].as_bool(),
+                    answer: event["answer"].as_bool(),
+                    recorded_at: event["ts"].as_u64(),
+                }) {
+                    record.task = instruction.summary();
+                    record.instruction = Some(instruction);
                 }
             }
             Some("outcome") => {
@@ -239,6 +242,8 @@ fn spawns(records: &[Record]) -> HashMap<u64, Spawned> {
         .map(|record| {
             let spawned = Spawned {
                 task: record.task.clone(),
+                instruction: record.instruction.clone(),
+                spawned_at: (record.spawned_at != 0).then_some(record.spawned_at),
                 result: record.result.clone(),
             };
             (record.pane, spawned)
@@ -364,8 +369,9 @@ impl Archive {
 
 /// Whether a pane that started at `started_at` is the spawn journaled at
 /// `spawned_at` (see `SPAWN_LEAD_SECS`).
-fn same_spawn(started_at: u64, spawned_at: u64) -> bool {
-    started_at <= spawned_at + SPAWN_LAG_SECS && spawned_at <= started_at + SPAWN_LEAD_SECS
+pub(super) fn same_spawn(started_at: u64, spawned_at: u64) -> bool {
+    started_at <= spawned_at.saturating_add(SPAWN_LAG_SECS)
+        && spawned_at <= started_at.saturating_add(SPAWN_LEAD_SECS)
 }
 
 /// Whether the open pane `record` names is the worker it records, and not
@@ -572,6 +578,7 @@ pub(super) fn closed_worker(gone: &Gone, now: f64) -> Worker {
         },
         attention: false,
         task: record.task.clone(),
+        instruction: record.instruction.clone(),
         detail: record
             .outcome
             .as_ref()

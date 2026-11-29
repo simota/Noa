@@ -879,6 +879,8 @@ fn a_task_and_detail_with_a_paragraph_break_are_drawn_as_one_paragraph() {
         let (task, detail) = (format!("T{given}"), format!("D{given}"));
         let (dashboard, _text) = hostile(Grouping::Orchestrator, |worker| {
             worker.task = task.clone();
+            // Exercise the legacy summary when no recorded body exists.
+            worker.instruction = None;
             worker.detail = detail.clone();
         });
         let what = format!("{given:?}");
@@ -1143,6 +1145,7 @@ fn an_empty_task_says_so_inside_the_instructions() {
     let mut fleet = fleet::canned();
     let worker = fleet.workers.iter_mut().find(|w| w.pane == 11).unwrap();
     worker.task.clear();
+    worker.instruction = None;
     worker.label = "x".to_owned();
     let (mut dashboard, mut text) = live_of(fleet);
     dashboard.set_detail(Some(11), &mut text);

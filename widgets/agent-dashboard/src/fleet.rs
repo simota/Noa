@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::instruction::{Completeness, Instruction};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Running,
@@ -168,6 +170,10 @@ pub struct Worker {
     pub state: State,
     pub attention: bool,
     pub task: String,
+    /// The latest textual instruction the ctl journal retained, with
+    /// completeness and provenance. Its multiline body is never flattened
+    /// with the one-line fields above.
+    pub instruction: Option<Instruction>,
     pub detail: String,
     pub since: String,
     pub wait_minutes: f64,
@@ -498,6 +504,7 @@ pub fn canned() -> Fleet {
             state: State::Running,
             attention: false,
             task: "Handler の分割を noa-grid 側に反映し、テストを通す".into(),
+            instruction: None,
             detail: "cargo test -p noa-grid を実行中".into(),
             since: "8 秒前に出力".into(),
             wait_minutes: 0.0,
@@ -533,6 +540,7 @@ pub fn canned() -> Fleet {
             state: State::Running,
             attention: false,
             task: "機能一覧を実装に合わせて更新する".into(),
+            instruction: None,
             detail: "docs/FEATURES.md を更新中".into(),
             since: "2 秒前に出力".into(),
             wait_minutes: 0.0,
@@ -566,6 +574,7 @@ pub fn canned() -> Fleet {
             state: State::Running,
             attention: false,
             task: "reflow の計測を全端末で取り直す".into(),
+            instruction: None,
             detail: "bench/run_all.sh 3/8".into(),
             since: "出力なし 3 分".into(),
             wait_minutes: 3.0,
@@ -597,6 +606,7 @@ pub fn canned() -> Fleet {
             state: State::Permission,
             attention: false,
             task: "不安定な pty テストの原因を特定して直す".into(),
+            instruction: None,
             detail: "Bash: rm -rf target/tmp を実行してよいですか".into(),
             since: "2 分".into(),
             wait_minutes: 2.0,
@@ -631,6 +641,7 @@ pub fn canned() -> Fleet {
             state: State::Permission,
             attention: false,
             task: "設定キーの読み込みを新形式へ移す".into(),
+            instruction: None,
             detail: "apply_patch: crates/noa-config/src/lib.rs".into(),
             since: "40 秒".into(),
             wait_minutes: 0.7,
@@ -664,6 +675,7 @@ pub fn canned() -> Fleet {
             state: State::Input,
             attention: false,
             task: "仕様書の未決事項を洗い出して確認する".into(),
+            instruction: None,
             detail: "質問: 既定値は A と B のどちらにしますか".into(),
             since: "6 分".into(),
             wait_minutes: 6.0,
@@ -697,6 +709,7 @@ pub fn canned() -> Fleet {
             state: State::Finished,
             attention: false,
             task: "clippy の警告をすべて解消する".into(),
+            instruction: None,
             detail: "clippy 警告 0 件".into(),
             since: "4 分前に完了".into(),
             wait_minutes: 0.0,
@@ -731,6 +744,7 @@ pub fn canned() -> Fleet {
             state: State::Finished,
             attention: false,
             task: "次のリリースの変更履歴を書く".into(),
+            instruction: None,
             detail: "CHANGELOG を更新".into(),
             since: "11 分前に完了".into(),
             wait_minutes: 0.0,
@@ -760,6 +774,7 @@ pub fn canned() -> Fleet {
             state: State::Error,
             attention: false,
             task: "e2e シナリオを一通り流す".into(),
+            instruction: None,
             detail: "exit 1 · e2e スクリプトが失敗".into(),
             since: "1 分".into(),
             wait_minutes: 1.0,
@@ -783,6 +798,33 @@ pub fn canned() -> Fleet {
         worker.started_minutes = Some(worker.total_minutes());
         worker.took_minutes = Some(worker.minutes_where(|phase| phase != Phase::Ended));
         worker.has_result = worker.state == State::Finished;
+    }
+    // Synthetic ctl records exercise the complete, cut and legacy views
+    // without reading a user's journal or changing the list's summaries.
+    for (pane, body, completeness) in [
+        (
+            11,
+            "Handler の分割を noa-grid 側に反映し、テストを通す\n\n完了条件:\n- 入出力の互換性を維持する\n- cargo test -p noa-grid が成功する\n- 変更点と検証結果を報告する",
+            Completeness::Complete,
+        ),
+        (
+            16,
+            "仕様書の未決事項を洗い出して確認する\n\n確認したいこと:\n- 保存先の仕様\n- 既存データの読み込み\n- エラー時の回復手順",
+            Completeness::Complete,
+        ),
+        (
+            19,
+            "e2e シナリオを一通り流す\n\nこれは長い依頼の先頭だけを保持した記録です。",
+            Completeness::Truncated,
+        ),
+    ] {
+        if let Some(worker) = workers.iter_mut().find(|worker| worker.pane == pane) {
+            worker.instruction = Some(Instruction {
+                text: body.to_owned(),
+                recorded_at: Some(1_795_900_000),
+                completeness,
+            });
+        }
     }
     Fleet {
         workers,
@@ -810,6 +852,7 @@ pub fn canned_with_closed() -> Fleet {
         state: State::Finished,
         attention: false,
         task: String::new(),
+        instruction: None,
         detail: String::new(),
         since: String::new(),
         wait_minutes: 0.0,
@@ -862,6 +905,40 @@ fn lines(lines: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizing_display_fields_preserves_the_recorded_instruction_body() {
+        let mut worker = canned().workers.remove(0);
+        let body = "依頼\n\n```rust\n\tfn main() {}\n```\nA\u{2029}\u{5D0}";
+        worker.instruction.as_mut().unwrap().text = body.to_owned();
+        worker.task = "summary\nline".to_owned();
+        let normalized = worker.on_one_line();
+        assert_eq!(normalized.task, "summary line");
+        assert_eq!(normalized.instruction.unwrap().text, body);
+    }
+
+    #[test]
+    fn changing_only_a_recorded_body_or_its_completeness_rebuilds_the_view() {
+        let fleet = canned();
+        let mut changed = fleet.clone();
+        changed.workers[0]
+            .instruction
+            .as_mut()
+            .unwrap()
+            .text
+            .push_str("\n補足");
+        assert!(!fleet.same_structure(&changed));
+        let mut changed = fleet.clone();
+        changed.workers[0]
+            .instruction
+            .as_mut()
+            .unwrap()
+            .completeness = Completeness::Unknown;
+        assert!(!fleet.same_structure(&changed));
+        let mut changed = fleet.clone();
+        changed.workers[0].instruction.as_mut().unwrap().recorded_at = Some(1);
+        assert!(!fleet.same_structure(&changed));
+    }
 
     #[test]
     fn minutes_text_gives_seconds_under_a_minute() {

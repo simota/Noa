@@ -52,6 +52,101 @@ fn both_writes_of_a_message_refuse_a_shell() {
     assert!(unsent.try_recv().is_err(), "a delivered message stays sent");
 }
 
+#[test]
+fn a_refused_multiline_paste_returns_the_entire_draft_without_enter() {
+    let clock = TestClock::new();
+    let (mut feed, _published, commands, notices, unsent) = told_feed(&clock);
+    let mut noa = ScriptedNoa::showing("a", "$ starting", &clock);
+    noa.paste_unready = true;
+    let text = "依頼\n\n- 互換性を保つ\n- テストする";
+    send(&commands, text);
+    assert!(matches!(feed.follow(&mut noa), Err(Stop::Lost(_))));
+    assert!(
+        noa.sent.is_empty(),
+        "neither a partial task nor Enter is sent"
+    );
+    assert_eq!(unsent.try_recv().unwrap().text, text);
+    assert_eq!(
+        notices.try_iter().collect::<Vec<_>>(),
+        [MULTILINE_SEND_REFUSED]
+    );
+}
+
+/// Exercise the actual Client serialization, not only ScriptedNoa's
+/// behavior: the server must receive the paste-mode guard for CR and LF,
+/// but a single-line message and its submit key keep their old options.
+#[test]
+fn the_connection_requires_paste_mode_for_multiline_rpc_writes() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let hello: serde_json::Value =
+            serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+        let reply = serde_json::json!({
+            "jsonrpc": "2.0", "id": hello["id"],
+            "result": {
+                "protocolVersion": noa_ipc::PROTOCOL_VERSION,
+                "grantedScopes": ["input"], "serverVersion": "0.9.26",
+                "serverInstanceId": "multiline-test",
+            },
+        });
+        socket
+            .send(tungstenite::Message::Text(reply.to_string()))
+            .unwrap();
+        for (text, paste, guarded) in [
+            ("single line", true, false),
+            ("first\nsecond", true, true),
+            ("first\rsecond", true, true),
+            ("\r", false, false),
+        ] {
+            let request: serde_json::Value =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(request["method"], "noa.sendText");
+            let params = &request["params"];
+            assert_eq!(params["text"], text);
+            assert_eq!(params["paste"], paste);
+            assert_eq!(params["refuseShell"], true);
+            assert_eq!(
+                params["requirePasteMode"].as_bool().unwrap_or(false),
+                guarded
+            );
+            let reply = serde_json::json!({
+                "jsonrpc": "2.0", "id": request["id"], "result": { "ok": true },
+            });
+            socket
+                .send(tungstenite::Message::Text(reply.to_string()))
+                .unwrap();
+        }
+    });
+    let client = Client::connect(
+        &format!("ws://127.0.0.1:{port}/"),
+        "test-token",
+        ScopeSet::from_strings(["input"]),
+    )
+    .unwrap();
+    let mut connection = Connection {
+        client,
+        refuses_shell: true,
+    };
+    for (text, paste) in [
+        ("single line", true),
+        ("first\nsecond", true),
+        ("first\rsecond", true),
+        ("\r", false),
+    ] {
+        connection.send_text(2, text, paste, true).unwrap();
+    }
+    server.join().unwrap();
+}
+
 /// The agent exited back to the shell: Noa refuses the paste, nothing is
 /// typed there, and the message comes back as the draft with a notice.
 #[test]

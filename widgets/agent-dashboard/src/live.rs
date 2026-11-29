@@ -14,6 +14,7 @@ use noa_ipc::{
 };
 
 use crate::fleet::{Fleet, Orchestrator, Phase, State, Worker, minutes_text, one_line};
+use crate::instruction::Instruction;
 
 mod journal;
 use journal::{Archive, Gone, Journal};
@@ -351,7 +352,10 @@ impl Noa for Connection {
     ) -> Result<(), ClientError> {
         let options = SendTextOptions {
             paste,
-            require_paste_mode: false,
+            // A multiline task must arrive as one paste: otherwise its
+            // line breaks can submit partial instructions while the TUI
+            // is still starting. Keep single-line sends and Enter as-is.
+            require_paste_mode: paste && text.contains(['\n', '\r']),
             refuse_shell,
         };
         self.client.send_text_with(pane, text, options)
@@ -682,6 +686,10 @@ impl Feed {
                                 Err(err) => return Err(err.into()),
                             }
                         }
+                        Err(err) if text.contains(['\n', '\r']) && refused_as_shell(&err) => {
+                            self.notice(MULTILINE_SEND_REFUSED.to_owned());
+                            self.give_back(instance, pane, text);
+                        }
                         Err(err) if refused_as_shell(&err) => {
                             self.notice(SHELL_SEND_REFUSED.to_owned());
                             self.give_back(instance, pane, text);
@@ -919,9 +927,13 @@ pub(crate) const SHELL_SEND_REFUSED: &str =
 /// between the two writes, and its input (with the text) went with it.
 pub(crate) const SHELL_SUBMIT_REFUSED: &str =
     "送信の確定（Enter）をやめました: エージェントが終了してシェルに戻っています";
+/// `NotReady` on a multiline paste can mean a shell or that the agent
+/// has not enabled bracketed paste. Neither writes any of the task.
+pub(crate) const MULTILINE_SEND_REFUSED: &str = "複数行の指示を安全に入力できる状態ではないため送信しませんでした（下書きに戻しました。エージェントの起動と貼り付けモードを確認してください）";
 
 /// Whether `err` is Noa refusing a `refuseShell` write: `NotReady`, the one
-/// refusal such a write (without `requirePasteMode`) can get.
+/// refusal a single-line paste or raw Enter can get. A multiline paste
+/// also requires paste mode and reports the shared refusal separately.
 fn refused_as_shell(err: &ClientError) -> bool {
     matches!(err, ClientError::Rpc { code, .. } if *code == ErrorCode::NotReady.code())
 }
@@ -1055,6 +1067,10 @@ struct Tracker {
 struct Spawned {
     /// Empty until a task is sent.
     task: String,
+    instruction: Option<Instruction>,
+    /// A journal can outlive the pane ids of its server instance. When
+    /// both timestamps are known, do not attach another spawn's task.
+    spawned_at: Option<u64>,
     /// The worker's own result file (`$NOA_RESULT`).
     result: Option<PathBuf>,
 }
@@ -1194,13 +1210,13 @@ impl Tracker {
     fn spawned(&self, panel: &Panel) -> Option<&Spawned> {
         let parent = self.panels.get(&panel.parent_pane_id?.0)?;
         let journal = self.journals.get(parent.surface_id.as_ref()?)?;
-        journal.spawns.get(&panel.pane_id.0)
-    }
-
-    fn task(&self, panel: &Panel) -> String {
-        self.spawned(panel)
-            .map(|spawned| spawned.task.clone())
-            .unwrap_or_default()
+        let spawned = journal.spawns.get(&panel.pane_id.0)?;
+        if let (Some(recorded), Some(spawn)) = (spawned.spawned_at, &panel.spawn)
+            && !journal::same_spawn(spawn.started_at, recorded)
+        {
+            return None;
+        }
+        Some(spawned)
     }
 
     /// The workers now; each pane in `screens` gets its screen tail.
@@ -1223,7 +1239,7 @@ impl Tracker {
                     panel,
                     self.seen.get(&pane)?,
                     &self.panels,
-                    self.task(panel),
+                    self.spawned(panel),
                     tail,
                     self.results.get(&pane).cloned(),
                     now,
@@ -1516,12 +1532,14 @@ fn worker_of(
     panel: &Panel,
     seen: &Observed,
     panels: &HashMap<u64, Panel>,
-    task: String,
+    spawned: Option<&Spawned>,
     screen_tail: &[String],
     result: Option<PathBuf>,
     now: f64,
 ) -> Worker {
     let pane = panel.pane_id.0;
+    let task = spawned.map_or_else(String::new, |spawned| spawned.task.clone());
+    let instruction = spawned.and_then(|spawned| spawned.instruction.clone());
     let kind = kind_of(panel);
     let argv = panel.spawn.as_ref().map_or(&[][..], |spawn| &spawn.argv);
     let (model, effort) = model_and_effort(&kind, argv);
@@ -1568,6 +1586,7 @@ fn worker_of(
         state,
         attention: panel.attention,
         task,
+        instruction,
         detail: detail_of(panel),
         since: since_text(state, quiet, in_state, output),
         wait_minutes: wait_secs / 60.0,
@@ -2290,7 +2309,7 @@ pub(crate) mod tests {
         // A task is the first line of what was sent: every other break stays.
         let task = BROKEN.replace('\n', " ");
         let journal = [
-            spawn_line(2, None),
+            serde_json::json!({ "ev": "spawn", "pane": 2, "ts": 410 }).to_string(),
             serde_json::json!({ "ev": "send", "pane": 2, "text": task, "ts": 2 }).to_string(),
         ]
         .join("\n");
@@ -2539,6 +2558,8 @@ pub(crate) mod tests {
         /// number is how many writes go through first (an agent that exits
         /// between the paste and the Enter).
         shells: HashMap<u64, usize>,
+        /// The fake agent has not enabled bracketed paste yet.
+        paste_unready: bool,
         /// Whether this Noa honours `refuseShell` (an older one does not).
         refuses_shell_known: bool,
         /// The panes asked to be closed, in order.
@@ -2575,6 +2596,7 @@ pub(crate) mod tests {
                 sent: Vec::new(),
                 refuse_shell: Vec::new(),
                 shells: HashMap::new(),
+                paste_unready: false,
                 refuses_shell_known: true,
                 closed: Vec::new(),
                 after_close: None,
@@ -2653,6 +2675,12 @@ pub(crate) mod tests {
                     });
                 }
                 *left -= 1;
+            }
+            if self.paste_unready && paste && text.contains(['\n', '\r']) {
+                return Err(ClientError::Rpc {
+                    code: ErrorCode::NotReady.code(),
+                    message: format!("pane {pane} has not enabled bracketed paste yet"),
+                });
             }
             self.sent.push((pane, text.to_owned(), paste));
             Ok(())

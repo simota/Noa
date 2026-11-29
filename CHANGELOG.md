@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Agent Dashboard: inspect and search the recorded instruction body, copy it,
+  or prepare an editable multi-line draft with explicit sending. The original
+  record's completeness and timestamp are shown; partial and legacy records
+  cannot silently become complete prompts.
+- Agent Dashboard: preview, copy and save a frozen Markdown handoff for one
+  worker or the current scope and filter, including closed workers. Result
+  reads run off the UI thread; missing and truncated content is explicit.
+  Saves create private files without overwriting existing ones.
 - Tasks: **着手可能** and **依存待ち** queues resolve prerequisites across
   all available task sources. `ready:` / `is:ready` and `waiting:` /
   `is:waiting` can be combined with existing searches and saved views.
@@ -20,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agent Dashboard: strip exact internal Timeline headers from recorded task
+  summaries and reuse; reject journals belonging to a different known spawn.
+  Multi-line sending requires bracketed-paste mode and keeps rejected drafts.
 - Tasks: validate the persisted plan and current local/code task sources
   immediately before starting work. A newly unresolved prerequisite or
   damaged plan refuses the start before creating execution artifacts.

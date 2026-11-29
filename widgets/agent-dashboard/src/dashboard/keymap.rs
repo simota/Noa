@@ -15,6 +15,8 @@ pub(super) enum Mode {
     Filter,
     /// The drawer's send field has the focus: Enter sends, Esc leaves it.
     Send,
+    /// Enter edits a multi-line draft; Command+Enter explicitly sends it.
+    Multiline,
     /// The help overlay is open: keys not bound here are swallowed.
     Help,
 }
@@ -242,7 +244,23 @@ fn matches(trigger: Trigger, event: &Event) -> bool {
 /// Where `event` goes in `mode`. While an IME composition is in progress in
 /// a text field (`Filter` or `Send`), every event goes to the field.
 pub(super) fn route(mode: Mode, composing: bool, event: &Event) -> Route {
-    if matches!(mode, Mode::Filter | Mode::Send) && composing {
+    if matches!(mode, Mode::Filter | Mode::Send | Mode::Multiline) && composing {
+        return Route::Tree;
+    }
+    if mode == Mode::Multiline {
+        if let Event::KeyDown {
+            key: Key::Enter,
+            modifiers,
+        } = event
+            && modifiers.command
+            && !modifiers.alt
+            && !modifiers.shift
+        {
+            return Route::Act(Action::SubmitSend);
+        }
+        if matches(Trigger::Key(Key::Escape), event) {
+            return Route::Act(Action::CancelSend);
+        }
         return Route::Tree;
     }
     if mode == Mode::Send {

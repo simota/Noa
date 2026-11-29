@@ -15,8 +15,8 @@ use noa_gpui_core::style::{AlignItems, Rect as LayoutRect, Size as LayoutSize, a
 use noa_gpui_core::text_edit::TextEditor;
 use noa_gpui_core::widget::{MeasureCx, PaintCx, Widget};
 use noa_gpui_core::widgets::{
-    Button, Container, ControlSize, DisclosureGroup, Label, ScrollView, Tag, TagStyle, TextField,
-    Tone, Truncation,
+    Button, Container, ControlSize, DisclosureGroup, Label, ScrollView, Tag, TagStyle, TextArea,
+    TextField, Tone, Truncation,
 };
 use noa_gpui_core::{Key, MeasureInput, Modifiers, Role, Style, UiTree, WidgetId, accesskit};
 use noa_gpui_scene::{Point, Size};
@@ -120,6 +120,10 @@ pub(super) struct DrawerButtons {
     pub(super) tail_copy: Option<WidgetId>,
     pub(super) send_field: Option<WidgetId>,
     pub(super) send_button: Option<WidgetId>,
+    pub(super) multiline: Option<WidgetId>,
+    pub(super) instruction_copy: Option<WidgetId>,
+    pub(super) instruction_reuse: Option<WidgetId>,
+    pub(super) handoff: WidgetId,
     /// 指示と画面ログ and 実行情報 (`DISCLOSURES`).
     pub(super) disclosures: [WidgetId; 2],
 }
@@ -567,6 +571,7 @@ pub(super) struct DrawerInput<'a> {
     pub(super) feed: &'a Feed,
     pub(super) preview: Option<&'a Preview>,
     pub(super) draft: &'a str,
+    pub(super) multiline: bool,
     pub(super) send_caret: usize,
     pub(super) confirm_close: bool,
     /// How many ended workers the filter shows (a bulk close's targets),
@@ -633,6 +638,7 @@ pub(super) fn build(
         feed,
         preview,
         draft,
+        multiline,
         send_caret,
         confirm_close,
         close_ended,
@@ -754,6 +760,7 @@ pub(super) fn build(
             muted_line(tree, actions, NEEDS_CONTROL, 4);
         }
     }
+    let mut multiline_button = None;
     let (send_field, send_button) = if worker.is_closed() {
         muted_line(tree, actions, CLOSED_SEND_GUARD, 2);
         (None, None)
@@ -761,21 +768,58 @@ pub(super) fn build(
         muted_line(tree, actions, PERMISSION_SEND_GUARD, 3);
         (None, None)
     } else {
-        let row = tree.insert(
-            Some(actions),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(6.0)),
-        );
-        let field = tree.insert(
-            Some(row),
-            TextField::new("メッセージを入力（Enter で送信）", 268.0),
-        );
         let caret = send_caret.min(draft.len());
-        tree.update::<TextField, _>(field, |f, cx| {
-            f.set_text(cx, draft);
-            f.select(cx, caret..caret);
-        });
+        let (field, row) = if multiline {
+            let scroll = tree.insert(
+                Some(actions),
+                ScrollView::new(Style {
+                    flex_direction: noa_gpui_core::style::FlexDirection::Column,
+                    size: LayoutSize {
+                        width: noa_gpui_core::style::percent(1.0),
+                        height: length(150.0),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                }),
+            );
+            let field = tree.insert(
+                Some(scroll),
+                TextArea::new("依頼・返信を複数行で編集").min_lines(5),
+            );
+            tree.update::<TextArea, _>(field, |f, cx| {
+                f.set_text(cx, draft);
+                f.select(cx, caret..caret);
+            });
+            muted_line(
+                tree,
+                actions,
+                "Enter: 改行 · ⌘/Ctrl+Enter: 送信 · 最大 64 KiB",
+                2,
+            );
+            let row = tree.insert(Some(actions), Container::wrapping_row(6.0, 6.0));
+            if !draft.contains(['\n', '\r']) {
+                multiline_button = Some(small_button(tree, row, "短文入力へ", false));
+            }
+            (field, row)
+        } else {
+            let mode = tree.insert(Some(actions), Container::row());
+            multiline_button = Some(small_button(tree, mode, "複数行で編集", false));
+            let row = tree.insert(
+                Some(actions),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(6.0)),
+            );
+            let field = tree.insert(
+                Some(row),
+                TextField::new("メッセージを入力（Enter で送信）", 268.0),
+            );
+            tree.update::<TextField, _>(field, |f, cx| {
+                f.set_text(cx, draft);
+                f.select(cx, caret..caret);
+            });
+            (field, row)
+        };
         let send = small_button(tree, row, "送信", true);
         if feed.link.as_ref() == Some(&Link::Live) && !feed.can_input {
             muted_line(tree, actions, NEEDS_INPUT, 3);
@@ -805,6 +849,13 @@ pub(super) fn build(
         );
         small_button(tree, row, DIFF, false)
     });
+    let handoff = small_button(tree, results, "引継ぎを作成…", false);
+    muted_line(
+        tree,
+        results,
+        "依頼と結果ファイルを読み込み、コピー・保存する内容を確認します",
+        2,
+    );
 
     // 4. 指示と画面ログ (collapsed): the task and the screen tail.
     let instructions = disclosure(tree, scroll, DISCLOSURES[0], expanded[0]);
@@ -817,11 +868,72 @@ pub(super) fn build(
         }),
     );
     caption(tree, task, "依頼");
-    if worker.task.is_empty() {
+    let mut instruction_copy = None;
+    let mut instruction_reuse = None;
+    if let Some(instruction) = &worker.instruction {
+        muted_line(tree, task, "出典: ctl 記録の依頼", 1);
+        muted_line(tree, task, instruction_status(instruction), 2);
+        let recorded = instruction.recorded_at.map_or_else(
+            || "記録日時不明".to_owned(),
+            |ts| format!("記録日時: {}", crate::handoff::timestamp(ts)),
+        );
+        muted_line(tree, task, &recorded, 2);
+        let preview = tree.insert(
+            Some(task),
+            ScrollView::new(Style {
+                flex_direction: noa_gpui_core::style::FlexDirection::Column,
+                size: LayoutSize {
+                    width: noa_gpui_core::style::percent(1.0),
+                    height: length(150.0),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            }),
+        );
+        let mut preview_cut = instruction.text.lines().count() > 200;
+        for line in instruction.text.lines().take(200) {
+            let shown: String = line.chars().take(1000).collect();
+            preview_cut |= shown.len() < line.len();
+            let shown = if shown.len() < line.len() {
+                format!("{shown}…")
+            } else {
+                shown
+            };
+            tree.insert(
+                Some(preview),
+                Label::new(if shown.is_empty() {
+                    " ".into()
+                } else {
+                    one_line(&shown)
+                })
+                .font_size(crate::appearance::font(11.0))
+                .wrap(true),
+            );
+        }
+        if preview_cut {
+            muted_line(
+                tree,
+                task,
+                "表示は先頭200行・各行1000文字までです。「記録をコピー」は保存された本文全体を取得します",
+                3,
+            );
+        }
+        let row = tree.insert(Some(task), Container::wrapping_row(6.0, 6.0));
+        instruction_copy = Some(small_button(tree, row, "記録をコピー", false));
+        if instruction.can_reuse() && !worker.is_closed() && worker.state != State::Permission {
+            instruction_reuse = Some(small_button(tree, row, "編集して再利用", false));
+        }
+    } else if worker.task.is_empty() {
         muted_line(tree, task, NO_TASK, 1);
     } else {
         text_line(tree, task, &worker.task, 6);
     }
+    muted_line(
+        tree,
+        instructions,
+        "Dashboard からの送信・ターミナルでの直接入力はこの記録に含まれません",
+        3,
+    );
     let tail_copy = screen_tail(tree, instructions, worker, feed);
 
     // 5. 実行情報 (collapsed): model, branch, cwd, pane ID, times.
@@ -938,7 +1050,23 @@ pub(super) fn build(
         tail_copy,
         send_field,
         send_button,
+        multiline: multiline_button,
+        instruction_copy,
+        instruction_reuse,
+        handoff,
         disclosures: [instructions, run],
+    }
+}
+
+pub(super) fn instruction_status(instruction: &crate::instruction::Instruction) -> &'static str {
+    use crate::instruction::Completeness;
+    match instruction.completeness {
+        Completeness::Complete if instruction.can_reuse() => {
+            "全文を保存 · 再利用は下書きの準備のみ（自動送信しません）"
+        }
+        Completeness::Complete => "全文を保存 · 空の依頼または制御文字を含むため再利用できません",
+        Completeness::Truncated => "先頭のみ保存 · 全文がないため再利用できません",
+        Completeness::Unknown => "完全性不明 · 古い記録または情報不整合のため再利用できません",
     }
 }
 

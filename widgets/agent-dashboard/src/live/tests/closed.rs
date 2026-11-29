@@ -602,3 +602,162 @@ fn a_worker_whose_worktree_was_pruned_has_no_cwd() {
     assert_eq!(cwd_of("pruned"), "");
     assert_eq!(cwd_of("kept"), "/r");
 }
+
+fn whole_task(pane: u64, ts: u64, text: &str) -> String {
+    let mut value = serde_json::json!({
+        "ev": "send", "pane": pane, "ts": ts,
+        "text": text.chars().take(200).collect::<String>(),
+        "bytes": text.len(), "raw": false, "answer": false,
+    });
+    if text.chars().count() > 200 && text.len() <= crate::instruction::MAX_BYTES {
+        value["full"] = text.into();
+    }
+    line(value)
+}
+
+#[test]
+fn a_journal_keeps_the_whole_task_and_ignores_answers_keys_and_bare_enter() {
+    let body = format!("仕様を確認する\n\n{}", "条件を保つ。\n".repeat(100));
+    let text = [
+        spawn(4, 100, "worker"),
+        whole_task(4, 110, &body),
+        line(serde_json::json!({
+            "ev": "send", "pane": 4, "ts": 120, "text": "yes",
+            "raw": false, "answer": true, "bytes": 3,
+        })),
+        line(serde_json::json!({
+            "ev": "send", "pane": 4, "ts": 130, "text": "\u{1b}",
+            "raw": true, "answer": false, "bytes": 1,
+        })),
+        whole_task(4, 140, ""),
+    ]
+    .concat();
+    let records = records(&text);
+    let instruction = records[0].instruction.as_ref().unwrap();
+    assert_eq!(instruction.text, body);
+    assert_eq!(instruction.recorded_at, Some(110));
+    assert_eq!(records[0].task, "仕様を確認する");
+    assert!(instruction.can_reuse());
+}
+
+#[test]
+fn a_new_incomplete_task_replaces_the_previous_complete_task() {
+    let text = [
+        spawn(4, 100, "worker"),
+        whole_task(4, 110, "old task"),
+        whole_task(4, 120, &"新しい依頼".repeat(crate::instruction::MAX_BYTES)),
+    ]
+    .concat();
+    let records = records(&text);
+    let instruction = records[0].instruction.as_ref().unwrap();
+    assert!(instruction.text.starts_with("新しい依頼"));
+    assert_eq!(instruction.recorded_at, Some(120));
+    assert_eq!(
+        instruction.completeness,
+        crate::instruction::Completeness::Truncated
+    );
+    assert!(!instruction.can_reuse());
+}
+
+#[test]
+fn an_internal_timeline_header_never_becomes_the_list_task_or_reused_body() {
+    let header = "[noa-timeline board=bd-0123456789abcdef run=rn-0123456789abcdef] When done, \
+        publish a summary: \"$NOA_BIN\" +ctl timeline post --run rn-0123456789abcdef \
+        --file <summary.json>";
+    let body = "依頼を実装する\n\n- 既存APIを維持する\n- テストを行う";
+    let text = [
+        spawn(4, 100, "worker"),
+        whole_task(4, 110, &format!("{header}\n\n{body}")),
+    ]
+    .concat();
+    let journal = journal("s1", &text);
+    let instruction = journal.spawns[&4].instruction.as_ref().unwrap();
+    assert_eq!(instruction.text, body);
+    assert_eq!(journal.spawns[&4].task, "依頼を実装する");
+    assert!(!instruction.text.contains("rn-0123456789abcdef"));
+}
+
+#[test]
+fn closed_workers_retain_full_instructions_and_a_new_spawn_starts_without_one() {
+    let at = NOW as u64 - 600;
+    let body = "元の依頼\n\n- 検証する\n- 報告する";
+    let text = [
+        spawn(4, at, "closed"),
+        whole_task(4, at + 10, body),
+        close(4, at + 20),
+        spawn(4, at + 100, "new"),
+    ]
+    .concat();
+    let parsed = journal("s1", &text);
+    assert!(parsed.spawns[&4].instruction.is_none());
+    let mut tracker = Tracker::default();
+    tracker.merge(
+        vec![
+            panel(serde_json::json!({ "paneId": "1", "surfaceId": "s1" })),
+            open_worker("4", at + 100),
+        ],
+        NOW,
+    );
+    tracker.gone = gone(&[parsed], &tracker.panels, &tracker.vanished, NOW);
+    let fleet = tracker.fleet(NOW, None);
+    let closed = fleet
+        .workers
+        .iter()
+        .find(|worker| worker.is_closed())
+        .unwrap();
+    assert_eq!(closed.instruction.as_ref().unwrap().text, body);
+    assert!(closed.instruction.as_ref().unwrap().can_reuse());
+    assert!(fleet.worker(4).unwrap().instruction.is_none());
+}
+
+#[test]
+fn live_instructions_belong_to_the_recorded_spawn_and_server_instance() {
+    let at = NOW as u64 - 600;
+    let body = "新しい依頼\n次の手順";
+    let parent = panel(serde_json::json!({ "paneId": "1", "surfaceId": "s1" }));
+    let worker = open_worker("4", at + 100);
+    let mut tracker = Tracker::default();
+    tracker.serve("instance-a");
+    tracker.merge(vec![parent.clone(), worker.clone()], NOW);
+    with_journal(
+        &mut tracker,
+        "s1",
+        &[spawn(4, at, "old"), whole_task(4, at + 1, "old task")].concat(),
+    );
+    assert!(
+        tracker
+            .fleet(NOW, None)
+            .worker(4)
+            .unwrap()
+            .instruction
+            .is_none()
+    );
+    with_journal(
+        &mut tracker,
+        "s1",
+        &[spawn(4, at + 100, "new"), whole_task(4, at + 101, body)].concat(),
+    );
+    let fleet = tracker.fleet(NOW, None);
+    assert_eq!(fleet.worker(4).unwrap().task, "新しい依頼");
+    assert_eq!(
+        fleet.worker(4).unwrap().instruction.as_ref().unwrap().text,
+        body
+    );
+    tracker.serve("instance-b");
+    tracker.merge(vec![parent, worker], NOW);
+    assert!(
+        tracker
+            .fleet(NOW, None)
+            .worker(4)
+            .unwrap()
+            .instruction
+            .is_none()
+    );
+}
+
+#[test]
+fn spawn_timestamp_checks_do_not_overflow_at_the_u64_boundary() {
+    assert!(crate::live::journal::same_spawn(u64::MAX, u64::MAX));
+    assert!(!crate::live::journal::same_spawn(0, u64::MAX));
+    assert!(!crate::live::journal::same_spawn(u64::MAX, 0));
+}

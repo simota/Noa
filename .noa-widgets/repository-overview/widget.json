@@ -1,0 +1,546 @@
+{
+  "apiVersion": "noa.widget/v1",
+  "id": "repository-overview",
+  "version": "0.1.0",
+  "title": "リポジトリの状態",
+  "description": "カードと状態表現のサンプルです。表示する件数や結果はすべて架空の値です。",
+  "dataSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "project",
+      "branch",
+      "summary",
+      "status",
+      "statusTone",
+      "resultContext",
+      "passed",
+      "passedTone",
+      "failed",
+      "failedTone",
+      "changed",
+      "completed",
+      "total",
+      "progressLabel",
+      "checkSummary",
+      "checks",
+      "emptyChecks",
+      "attentionVisible",
+      "attentionTitle",
+      "attentionTone",
+      "attentionItems",
+      "busy",
+      "hasResults",
+      "runLabel"
+    ],
+    "properties": {
+      "project": {
+        "type": "string",
+        "maxLength": 100
+      },
+      "branch": {
+        "type": "string",
+        "maxLength": 200
+      },
+      "summary": {
+        "type": "string",
+        "maxLength": 600
+      },
+      "status": {
+        "type": "string",
+        "maxLength": 100
+      },
+      "statusTone": {
+        "type": "string",
+        "enum": [
+          "default",
+          "muted",
+          "success",
+          "warning",
+          "error"
+        ]
+      },
+      "resultContext": {
+        "type": "string",
+        "maxLength": 200
+      },
+      "passed": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "passedTone": {
+        "type": "string",
+        "enum": [
+          "default",
+          "muted",
+          "success",
+          "warning",
+          "error"
+        ]
+      },
+      "failed": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "failedTone": {
+        "type": "string",
+        "enum": [
+          "default",
+          "muted",
+          "success",
+          "warning",
+          "error"
+        ]
+      },
+      "changed": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "completed": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "total": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "progressLabel": {
+        "type": "string",
+        "maxLength": 200
+      },
+      "checkSummary": {
+        "type": "string",
+        "maxLength": 300
+      },
+      "checks": {
+        "type": "array",
+        "maxItems": 12,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "name",
+            "result",
+            "duration"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "name": {
+              "type": "string",
+              "maxLength": 120
+            },
+            "result": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "duration": {
+              "type": "string",
+              "maxLength": 60
+            }
+          }
+        }
+      },
+      "emptyChecks": {
+        "type": "string",
+        "maxLength": 300
+      },
+      "attentionVisible": {
+        "type": "boolean"
+      },
+      "attentionTitle": {
+        "type": "string",
+        "maxLength": 200
+      },
+      "attentionTone": {
+        "type": "string",
+        "enum": [
+          "default",
+          "muted",
+          "success",
+          "warning",
+          "error"
+        ]
+      },
+      "attentionItems": {
+        "type": "array",
+        "maxItems": 8,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "text"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 400
+            }
+          }
+        }
+      },
+      "busy": {
+        "type": "boolean"
+      },
+      "hasResults": {
+        "type": "boolean"
+      },
+      "runLabel": {
+        "type": "string",
+        "maxLength": 100
+      }
+    }
+  },
+  "initialData": {
+    "project": "Noa",
+    "branch": "main · サンプルのスナップショット",
+    "summary": "まだ結果を受け取っていません。担当エージェントに検証を依頼すると、この画面に進捗と結果が表示されます。",
+    "status": "未計測",
+    "statusTone": "muted",
+    "resultContext": "まだ計測していません",
+    "passed": 0,
+    "passedTone": "muted",
+    "failed": 0,
+    "failedTone": "muted",
+    "changed": 0,
+    "completed": 0,
+    "total": 3,
+    "progressLabel": "検証チェック · 開始待ち",
+    "checkSummary": "結果が届くと、チェックごとの状態を確認できます。",
+    "checks": [],
+    "emptyChecks": "検証結果はまだありません。「検証を依頼」から始めてください。",
+    "attentionVisible": false,
+    "attentionTitle": "次に確認すること",
+    "attentionTone": "warning",
+    "attentionItems": [],
+    "busy": false,
+    "hasResults": false,
+    "runLabel": "検証を依頼"
+  },
+  "view": {
+    "type": "column",
+    "id": "root",
+    "gap": "md",
+    "children": [
+      {
+        "type": "card",
+        "id": "overview",
+        "padding": "lg",
+        "gap": "sm",
+        "children": [
+          {
+            "type": "text",
+            "id": "eyebrow",
+            "text": "PROJECT OVERVIEW",
+            "variant": "caption",
+            "tone": "muted"
+          },
+          {
+            "type": "text",
+            "id": "project",
+            "text": {
+              "source": "data",
+              "pointer": "/project"
+            },
+            "variant": "title"
+          },
+          {
+            "type": "text",
+            "id": "branch",
+            "text": {
+              "source": "data",
+              "pointer": "/branch"
+            },
+            "variant": "caption",
+            "tone": "muted"
+          },
+          {
+            "type": "badge",
+            "id": "status",
+            "text": {
+              "source": "data",
+              "pointer": "/status"
+            },
+            "tone": {
+              "source": "data",
+              "pointer": "/statusTone"
+            }
+          },
+          {
+            "type": "text",
+            "id": "summary",
+            "text": {
+              "source": "data",
+              "pointer": "/summary"
+            }
+          },
+          {
+            "type": "progress",
+            "id": "progress",
+            "value": {
+              "source": "data",
+              "pointer": "/completed"
+            },
+            "max": {
+              "source": "data",
+              "pointer": "/total"
+            },
+            "label": {
+              "source": "data",
+              "pointer": "/progressLabel"
+            },
+            "tone": {
+              "source": "data",
+              "pointer": "/statusTone"
+            }
+          }
+        ]
+      },
+      {
+        "type": "row",
+        "id": "metrics",
+        "gap": "sm",
+        "minItemWidth": 160,
+        "align": "stretch",
+        "children": [
+          {
+            "type": "metric",
+            "id": "passed",
+            "label": "成功したテスト",
+            "value": {
+              "source": "data",
+              "pointer": "/passed"
+            },
+            "description": {
+              "source": "data",
+              "pointer": "/resultContext"
+            },
+            "tone": {
+              "source": "data",
+              "pointer": "/passedTone"
+            }
+          },
+          {
+            "type": "metric",
+            "id": "failed",
+            "label": "失敗したテスト",
+            "value": {
+              "source": "data",
+              "pointer": "/failed"
+            },
+            "description": {
+              "source": "data",
+              "pointer": "/resultContext"
+            },
+            "tone": {
+              "source": "data",
+              "pointer": "/failedTone"
+            }
+          },
+          {
+            "type": "metric",
+            "id": "changed",
+            "label": "変更ファイル",
+            "value": {
+              "source": "data",
+              "pointer": "/changed"
+            },
+            "description": "サンプルの変更件数"
+          }
+        ]
+      },
+      {
+        "type": "card",
+        "id": "checks",
+        "title": "検証の内訳",
+        "subtitle": {
+          "source": "data",
+          "pointer": "/checkSummary"
+        },
+        "gap": "sm",
+        "children": [
+          {
+            "type": "table",
+            "id": "check-table",
+            "rows": {
+              "source": "data",
+              "pointer": "/checks"
+            },
+            "rowKey": "/id",
+            "columns": [
+              {
+                "title": "チェック",
+                "pointer": "/name"
+              },
+              {
+                "title": "結果",
+                "pointer": "/result"
+              },
+              {
+                "title": "所要時間",
+                "pointer": "/duration"
+              }
+            ],
+            "emptyText": {
+              "source": "data",
+              "pointer": "/emptyChecks"
+            }
+          }
+        ]
+      },
+      {
+        "type": "card",
+        "id": "attention",
+        "visible": {
+          "source": "data",
+          "pointer": "/attentionVisible"
+        },
+        "tone": {
+          "source": "data",
+          "pointer": "/attentionTone"
+        },
+        "gap": "sm",
+        "children": [
+          {
+            "type": "text",
+            "id": "attention-title",
+            "text": {
+              "source": "data",
+              "pointer": "/attentionTitle"
+            },
+            "variant": "heading"
+          },
+          {
+            "type": "list",
+            "id": "attention-list",
+            "items": {
+              "source": "data",
+              "pointer": "/attentionItems"
+            },
+            "itemKey": "/id",
+            "textPointer": "/text",
+            "emptyText": "追加の確認事項はありません。"
+          },
+          {
+            "type": "button",
+            "id": "investigate",
+            "label": "原因の調査を依頼",
+            "action": "investigate",
+            "variant": "secondary",
+            "disabled": {
+              "source": "data",
+              "pointer": "/busy"
+            }
+          }
+        ]
+      },
+      {
+        "type": "divider",
+        "id": "actions-divider"
+      },
+      {
+        "type": "row",
+        "id": "actions",
+        "gap": "sm",
+        "minItemWidth": 160,
+        "children": [
+          {
+            "type": "button",
+            "id": "run",
+            "label": {
+              "source": "data",
+              "pointer": "/runLabel"
+            },
+            "action": "verify",
+            "variant": "primary",
+            "disabled": {
+              "source": "data",
+              "pointer": "/busy"
+            }
+          },
+          {
+            "type": "button",
+            "id": "report",
+            "label": "結果の要約を依頼",
+            "action": "summarize",
+            "variant": "secondary",
+            "visible": {
+              "source": "data",
+              "pointer": "/hasResults"
+            },
+            "disabled": {
+              "source": "data",
+              "pointer": "/busy"
+            }
+          },
+          {
+            "type": "button",
+            "id": "refresh",
+            "label": "状態を再取得",
+            "action": "refresh",
+            "variant": "quiet",
+            "disabled": {
+              "source": "data",
+              "pointer": "/busy"
+            }
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "id": "fixture-note",
+        "text": "これは架空のデータを使ったプレビューです。ボタンはイベントを表示するだけで、検証や調査を実行しません。",
+        "variant": "caption",
+        "tone": "muted"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "verify",
+      "kind": "agent-event",
+      "payloadSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "investigate",
+      "kind": "agent-event",
+      "payloadSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "summarize",
+      "kind": "agent-event",
+      "payloadSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "refresh",
+      "kind": "agent-event",
+      "payloadSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  ]
+}

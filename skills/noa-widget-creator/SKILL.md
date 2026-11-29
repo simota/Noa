@@ -31,6 +31,12 @@ skill was installed as a symlink outside the target repository.
    when a missing answer materially changes the result.
 3. Prefer the smallest existing component set that explains the data. Use
    stable IDs for table/list records. Bound strings and arrays in dataSchema.
+   Group related content in cards, use `text.variant` for hierarchy and keep
+   one primary action. Use semantic tones with labels, metric descriptions
+   and contextual empty text. Choose `row.minItemWidth` for wrapping and
+   `align: "stretch"` for comparable cards. For changing states, supply
+   enum-constrained tones and boolean `visible`/`disabled` bindings; see the
+   reference for their validation and input-preservation rules.
 4. Define each button as a named intent the agent can handle. Document its
    payload and meaning. Do not place a shell command, script, URL fetch or
    executable entry point in the manifest. When the person must write the
@@ -50,6 +56,7 @@ For a shared widget, create these tracked files under the target worktree:
 .noa-widgets/<id>/fixtures/empty.json
 .noa-widgets/<id>/fixtures/error.json
 .noa-widgets/<id>/fixtures/long.json
+.noa-widgets/<id>/fixtures/running.json # when controls depend on in-progress work
 .noa-widgets/<id>/assets/<image>      # only if the view shows images
 ```
 
@@ -83,9 +90,9 @@ Resolve the Noa executable: `$NOA_BIN` in a Noa pane, the user's installed
 widget_noa=${NOA_BIN:-Noa}
 "$widget_noa" +ctl widget schema
 "$widget_noa" +ctl widget validate "$package/widget.json"
-for state in normal empty error long; do
+for fixture in "$package"/fixtures/*.json; do
   "$widget_noa" +ctl widget validate "$package/widget.json" \
-    --data-file "$package/fixtures/$state.json" || exit 1
+    --data-file "$fixture" || exit 1
 done
 ```
 
@@ -100,6 +107,9 @@ unavailable result within the declared data contract; it is not malformed
 JSON. `empty.json` exercises zero results, `normal.json` a useful populated
 view, and `long.json` long text, CJK and multiple rows within the bounds.
 Check initialData separately as the initial/loading or empty state.
+Add fixtures for each visible/disabled/tone transition, including running
+work when present. Keep data for hidden nodes complete; hiding a component
+does not bypass its schema, payload checks or content budget.
 
 If the binary lacks widget commands, identify that limitation and provide
 the files plus checks still needed. Do not describe unrun commands as passed.
@@ -111,10 +121,12 @@ of the shared package unless the task explicitly needs them committed.
 
 ```sh
 preview_dir=$(mktemp -d)
-for state in normal empty error long; do
+for fixture in "$package"/fixtures/*.json; do
+  fixture_name=${fixture##*/}
+  fixture_name=${fixture_name%.json}
   "$widget_noa" +ctl widget preview "$package/widget.json" \
-    --data-file "$package/fixtures/$state.json" \
-    --snapshot "$preview_dir/$state.png" --size 960x720 || exit 1
+    --data-file "$fixture" \
+    --snapshot "$preview_dir/$fixture_name.png" --size 960x720 || exit 1
 done
 "$widget_noa" +ctl widget preview "$package/widget.json" \
   --data-file "$package/fixtures/long.json" \
@@ -126,6 +138,10 @@ and unreadable long data. Check an interactive preview when keyboard,
 scrolling or click behavior matters. Preview buttons display the action
 locally and do not perform a live side effect. A successful PNG command is
 not proof that the view was visually reviewed.
+Check light and dark appearances. When controls are conditional, verify that
+disabled buttons cannot submit by click or Enter, hidden inputs keep their
+drafts when shown again, and forms stay unavailable while a referenced input
+is hidden. A primary button changes emphasis; it adds no global Enter action.
 
 Revise the contract and all affected fixtures together, then repeat only the
 validation or preview needed to verify the change. If fonts or the helper are

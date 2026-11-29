@@ -272,11 +272,13 @@ impl Images {
         match node {
             Node::Column { children, .. }
             | Node::Row { children, .. }
-            | Node::Section { children, .. } => {
+            | Node::Section { children, .. }
+            | Node::Card { children, .. } => {
                 for child in children {
                     self.attach(child);
                 }
             }
+            Node::Hidden(child) => self.attach(child),
             Node::Image {
                 asset,
                 shape,
@@ -424,6 +426,29 @@ mod tests {
                     .any(|p| p[3] == 255 && p[..3] != [0, 0, 0])
             );
         }
+    }
+
+    #[test]
+    fn images_inside_cards_and_hidden_subtrees_keep_their_decoded_picture() {
+        let view = serde_json::json!({"type":"card","id":"card","children":[
+            {"type":"image","id":"logo","src":"logo","alt":"Logo","visible":false}
+        ]});
+        let images = Images::new(&[asset("logo", LOGO)], &view);
+        let mut node = crate::render::resolve(&view, &serde_json::json!({})).unwrap();
+        images.attach(&mut node);
+        let Node::Card { children, .. } = node else {
+            panic!("expected card")
+        };
+        let Node::Hidden(image) = &children[0] else {
+            panic!("expected hidden image")
+        };
+        assert!(matches!(
+            image.as_ref(),
+            Node::Image {
+                picture: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

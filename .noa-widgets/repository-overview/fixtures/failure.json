@@ -1,0 +1,54 @@
+{
+  "project": "Noa",
+  "branch": "main · サンプルのスナップショット",
+  "summary": "検証が完了し、2件のテスト失敗が見つかりました。失敗の内容を確認してから、原因の調査を依頼できます。",
+  "status": "要対応",
+  "statusTone": "error",
+  "resultContext": "今回の検証結果",
+  "passed": 126,
+  "passedTone": "success",
+  "failed": 2,
+  "failedTone": "error",
+  "changed": 7,
+  "completed": 3,
+  "total": 3,
+  "progressLabel": "検証チェック · 3 / 3 完了",
+  "checkSummary": "失敗したチェックと、次の確認事項をまとめています。",
+  "checks": [
+    {
+      "id": "format",
+      "name": "フォーマット",
+      "result": "成功",
+      "duration": "0.8 秒"
+    },
+    {
+      "id": "build",
+      "name": "ビルド",
+      "result": "成功",
+      "duration": "12.4 秒"
+    },
+    {
+      "id": "tests",
+      "name": "ユニットテスト",
+      "result": "2 件失敗",
+      "duration": "4.6 秒"
+    }
+  ],
+  "emptyChecks": "検証結果はまだありません。「検証を依頼」から始めてください。",
+  "attentionVisible": true,
+  "attentionTitle": "2件の失敗を確認",
+  "attentionTone": "warning",
+  "attentionItems": [
+    {
+      "id": "narrow-layout",
+      "text": "狭いウィンドウで、長い日本語のラベルが折り返されるかを確認する。"
+    },
+    {
+      "id": "disabled-submit",
+      "text": "処理中の操作ボタンが、Enter キーでも再送信されないことを確認する。"
+    }
+  ],
+  "busy": false,
+  "hasResults": true,
+  "runLabel": "修正後にもう一度検証"
+}

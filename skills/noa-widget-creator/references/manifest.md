@@ -5,6 +5,7 @@
 - [Package and top-level contract](#package-and-top-level-contract)
 - [Schema subset](#schema-subset)
 - [Bindings and components](#bindings-and-components)
+- [Presentation and state](#presentation-and-state)
 - [Images](#images)
 - [Actions and runtime](#actions-and-runtime)
 - [Limits and review](#limits-and-review)
@@ -63,24 +64,28 @@ Pointers use RFC 6901: `/a~1b` selects the property `a/b`, `/a~0b` selects
 declared schema location and resolve in each actual data object with the
 component's expected type. There is no expression or template evaluation.
 
-Every component has `type` and `id`.
+Every component has `type` and `id`, and accepts optional boolean/binding
+`visible` (default `true`).
 
 | Component | Required fields | Optional fields |
 | --- | --- | --- |
-| `column`, `row` | `children` array | `gap` |
+| `column` | `children` array | `gap` |
+| `row` | `children` array | `gap`, `minItemWidth`, `align` |
 | `section` | Bindable string `title`, `children` | `gap` |
-| `text`, `badge` | Bindable string `text` | `tone` |
-| `metric` | Bindable string `label`, bindable string/number `value` | None |
-| `progress` | Bindable numeric `value` | Bindable numeric `max` (default 1), bindable string `label` |
-| `table` | Array/binding `rows`, `rowKey`, nonempty `columns` | None |
-| `list` | Array/binding `items`, `itemKey`, `textPointer` | None |
-| `button` | Bindable string `label`, declared `action` ID | Object/binding `payload` (default `{}`), `inputs`, boolean `clearInputs` |
+| `card` | `children` | Bindable string `title` and `subtitle`, `gap`, `padding`, `tone` |
+| `text` | Bindable string `text` | `tone`, `variant` |
+| `badge` | Bindable string `text` | `tone` |
+| `metric` | Bindable string `label`, bindable string/number `value` | Bindable string `description`, `tone` |
+| `progress` | Bindable numeric `value` | Bindable numeric `max` (default 1), bindable string `label`, `tone` |
+| `table` | Array/binding `rows`, `rowKey`, nonempty `columns` | Bindable string `emptyText` |
+| `list` | Array/binding `items`, `itemKey`, `textPointer` | Bindable string `emptyText` |
+| `button` | Bindable string `label`, declared `action` ID | Object/binding `payload` (default `{}`), `inputs`, boolean `clearInputs`, `variant`, boolean/binding `disabled` |
 | `text-input` | None | Bindable string `label`, literal `placeholder`, boolean `multiline`, positive `maxLength`, `submit` button ID |
 | `image` | Asset ID or enum-bound `src`, bindable string `alt` | `size` or `width`+`height`, `shape` |
+| `divider` | None | None beyond common `visible` |
 
-`gap` is `none`, `xs`, `sm`, `md`, or `lg`. `tone` is `default`, `muted`,
-`success`, `warning`, or `error`. Progress requires `0 <= value <= max` and
-`max > 0` for every data state.
+`gap` is `none`, `xs`, `sm`, `md` (default), or `lg`. Progress requires
+`0 <= value <= max` and `max > 0` for every data state.
 
 Table/list arrays hold objects. `rowKey` / `itemKey` are pointers relative to
 each row, normally `/id`, resolving to a unique nonempty string or 64-bit
@@ -98,6 +103,36 @@ values are scalars; do not bind a table cell to an object or nested array.
   "columns": [{"title": "Result", "pointer": "/label"}]
 }
 ```
+
+## Presentation and state
+
+| Field | Contract |
+| --- | --- |
+| `card.padding` | `none`, `xs`, `sm`, `md` (default), `lg`; keep related content together with an optional title/subtitle |
+| `text.variant` | `caption` (12), `body` (14, default), `heading` (18), `title` (24 logical pixels), adjusted by the host's font scale |
+| `row.minItemWidth` | Optional integer 80–640 logical pixels; preferred child-slot width before wrapping; omission keeps existing component-specific widths |
+| `row.align` | `start`, `center` (default), `end`, `stretch`; cross-axis alignment of each wrapped line |
+| `table.emptyText`, `list.emptyText` | Bindable string, default `項目はありません`; explain missing data without implying success |
+| `button.variant` | `primary`, `secondary` (default), `quiet`; appearance only, without adding a global Enter shortcut |
+| `button.disabled` | Boolean/binding, default `false`; suppresses both clicks and keyboard submission |
+| `visible` | Boolean/binding, default `true`; hides the node and descendants from layout and keyboard navigation |
+
+Use `tone` on `text`, `badge`, `card`, `metric` or `progress`: `default`,
+`muted`, `success`, `warning`, `error`. A tone can be literal or a data binding;
+for a binding, declare a string `enum` containing only supported tones, such
+as `{"type":"string","enum":["success","error"]}`. Supply the final tone
+and state booleans in data; do not put comparisons or expressions in a view.
+The host chooses colors for its light or dark appearance.
+
+Hidden nodes still require complete data and count toward validation and
+expanded-content budgets. The host retains a hidden input's local draft
+until it is shown again, and disables a form while any referenced input is
+hidden. Connection and pending-action guards can also disable a button.
+These fields describe presentation, not authority to execute an action.
+
+The new fields are additive to v1; existing fields keep their defaults.
+An older host may reject a manifest using the new fields. Use `widget schema`
+and `widget validate` from the build that will display the widget.
 
 ## Images
 

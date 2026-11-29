@@ -613,7 +613,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     button(
         tree,
         data_actions,
-        "この範囲の会話を削除",
+        "この範囲の会話と依頼を削除",
         Action::ClearConversation,
         &mut actions,
     );
@@ -1030,7 +1030,9 @@ impl EmberScreen {
             .set_enabled(self.ids.settings_save, writable && self.settings_dirty);
         self.tree.set_enabled(
             self.ids.preview_file,
-            !self.demo && !self.field(self.ids.attachment_path).trim().is_empty(),
+            !self.demo
+                && self.preview_pending.is_none()
+                && !self.field(self.ids.attachment_path).trim().is_empty(),
         );
         self.tree.set_hidden(
             self.ids.retry,
@@ -1109,10 +1111,15 @@ impl EmberScreen {
                 | Action::Cancel(_)
                 | Action::Archive(..)
                 | Action::Confirm
-                | Action::PrepareHandoff(_)
                 | Action::OpenHandoff
-                | Action::ResolveChange(_)
-                | Action::Export => self.tree.set_enabled(*id, writable),
+                | Action::ResolveChange(_) => self.tree.set_enabled(*id, writable),
+                Action::PrepareHandoff(_) | Action::Export => self
+                    .tree
+                    .set_enabled(*id, writable && self.preview_pending.is_none()),
+                Action::Artifact(_) => self.tree.set_enabled(
+                    *id,
+                    (self.demo || self.connected) && self.preview_pending.is_none(),
+                ),
                 Action::PrepareReuse(..) => self
                     .tree
                     .set_enabled(*id, writable && self.reuse_pending.is_none()),

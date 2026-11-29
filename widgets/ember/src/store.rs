@@ -14,6 +14,10 @@ use sha2::{Digest, Sha256};
 
 use crate::model::{Artifact, MAX_CONTEXT_BYTES, MAX_STATE_BYTES, SCHEMA_VERSION, State};
 
+/// The schema-1 manifest is copied here when a schema-1 store is loaded, and
+/// removed once the first schema-2 generation is committed (D14).
+const V1_MANIFEST: &str = "state.v1.json";
+
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -259,7 +263,8 @@ impl Store {
         };
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| "保存 manifest が壊れています")?;
-        if manifest.schema_version != SCHEMA_VERSION
+        let v1 = manifest.schema_version == 1;
+        if !(v1 || manifest.schema_version == SCHEMA_VERSION)
             || manifest.snapshot
                 != format!("snapshot-{}-{}.json", manifest.revision, manifest.digest)
             || manifest.digest.len() != 64
@@ -267,13 +272,24 @@ impl Store {
         {
             return Err("保存 manifest の形式が不正です".into());
         }
-        let bytes = read(&self.root.join(&manifest.snapshot), MAX_STATE_BYTES)?
+        let snapshot = read(&self.root.join(&manifest.snapshot), MAX_STATE_BYTES)?
             .ok_or("保存 manifest が参照するデータがありません。元データを保持しています")?;
-        if digest(&bytes) != manifest.digest {
+        if digest(&snapshot) != manifest.digest {
             return Err("保存データのハッシュが一致しません".into());
         }
-        let state: State =
-            serde_json::from_slice(&bytes).map_err(|_| "保存データのJSONが不正です")?;
+        let state: State = if v1 {
+            let value: serde_json::Value =
+                serde_json::from_slice(&snapshot).map_err(|_| "保存データのJSONが不正です")?;
+            let state = migrate_v1(value)?;
+            // Kept until the first schema-2 commit replaces the manifest; the
+            // schema-1 snapshot it names is kept with it (see `collect`).
+            if read(&self.root.join(V1_MANIFEST), 16 * 1024)?.is_none() {
+                atomic_write(&self.root.join(V1_MANIFEST), &bytes)?;
+            }
+            state
+        } else {
+            serde_json::from_slice(&snapshot).map_err(|_| "保存データのJSONが不正です")?
+        };
         if state.revision != manifest.revision {
             return Err("保存データの版が一致しません".into());
         }
@@ -317,6 +333,12 @@ impl Store {
     }
 
     fn collect(&self, current: &str, state: &State) -> Result<(), String> {
+        // The manifest now names a schema-2 generation: the schema-1 copy and
+        // its snapshot (removed below with the other old ones) have served.
+        let v1 = self.root.join(V1_MANIFEST);
+        if std::fs::symlink_metadata(&v1).is_ok_and(|m| m.is_file()) {
+            std::fs::remove_file(&v1).map_err(|e| e.to_string())?;
+        }
         for entry in std::fs::read_dir(&self.root).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
@@ -359,6 +381,62 @@ impl Store {
                 }
             }
             dir.sync_all().map_err(|e| e.to_string())?;
+        }
+        // A deleted run's work area and its replies in a T0 area go with it.
+        let known = |id: &str| state.runs.iter().any(|r| r.id == id);
+        // T1 and T2 reply areas are per run. A T2 run's worktree is not
+        // collected here: it lives under `worktrees/` and goes only through
+        // `git worktree remove` (`agent::worktree`).
+        for tier in ["t1", "t2"] {
+            let areas = self.root.join("work").join(tier);
+            if !std::fs::symlink_metadata(&areas).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            for entry in std::fs::read_dir(&areas).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !entry.file_name().to_str().is_some_and(known)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                {
+                    std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        let t0 = self.root.join("work").join("t0");
+        if std::fs::symlink_metadata(&t0).is_ok_and(|m| m.is_dir()) {
+            for area in std::fs::read_dir(&t0).map_err(|e| e.to_string())? {
+                let area = area.map_err(|e| e.to_string())?;
+                if !area.file_type().map_err(|e| e.to_string())?.is_dir() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(area.path()).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let name = entry.file_name();
+                    let Some(id) = name
+                        .to_str()
+                        .and_then(|n| n.strip_prefix("reply-"))
+                        .and_then(|n| n.strip_suffix(".json"))
+                    else {
+                        continue;
+                    };
+                    if !known(id) && entry.file_type().map_err(|e| e.to_string())?.is_file() {
+                        std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        // A deleted run's brief holds its context: it goes with it.
+        let runs = self.root.join("runs");
+        if std::fs::symlink_metadata(&runs).is_ok_and(|m| m.is_dir()) {
+            for entry in std::fs::read_dir(&runs).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !state.runs.iter().any(|r| r.id == name)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                {
+                    std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+                }
+            }
         }
         directory(&self.root, false)?
             .sync_all()
@@ -406,6 +484,68 @@ impl Store {
     }
 }
 
+/// Schema 1 → 2 (D14): the OpenAI model setting becomes the agent choice
+/// (`claude`), each run's model is kept as `legacy_model`, and each run gets
+/// the tier its kind maps to. Nothing else changes.
+pub fn migrate_v1(mut value: serde_json::Value) -> Result<State, String> {
+    use serde_json::{Value, json};
+    let bad = |what: &str| {
+        format!("保存形式 1 のデータを移行できません（{what}）。元のデータは変更していません")
+    };
+    // The schema-1 rules are checked before anything is dropped, so a
+    // malformed value is never discarded into a valid-looking schema 2
+    // (review #16).
+    let v1_model = |model: &Value, allow_empty: bool| -> bool {
+        model.as_str().is_some_and(|m| {
+            (allow_empty && m.is_empty())
+                || (!m.is_empty()
+                    && m.len() <= 120
+                    && m.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)))
+        })
+    };
+    let object = value.as_object_mut().ok_or_else(|| bad("JSON の形"))?;
+    if object.get("schema_version") != Some(&json!(1)) {
+        return Err(bad("schema_version"));
+    }
+    object.insert("schema_version".into(), json!(SCHEMA_VERSION));
+    let settings = object
+        .get_mut("settings")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| bad("settings"))?;
+    let model = settings
+        .remove("model")
+        .ok_or_else(|| bad("settings.model"))?;
+    if !v1_model(&model, false) {
+        return Err(bad("settings.model"));
+    }
+    settings.insert("agent".into(), json!(crate::model::AgentKind::Claude));
+    for run in object
+        .get_mut("runs")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| bad("runs"))?
+    {
+        let run = run.as_object_mut().ok_or_else(|| bad("runs"))?;
+        let model = run.remove("model").ok_or_else(|| bad("run.model"))?;
+        if !v1_model(&model, true) {
+            return Err(bad("run.model"));
+        }
+        if let Some(model) = model.as_str().filter(|m| !m.is_empty()) {
+            run.insert("legacy_model".into(), json!(model));
+        }
+        let kind: crate::model::RunKind =
+            serde_json::from_value(run.get("kind").cloned().ok_or_else(|| bad("run.kind"))?)
+                .map_err(|_| bad("run.kind"))?;
+        if kind == crate::model::RunKind::Change {
+            return Err(bad("run.kind"));
+        }
+        run.insert("tier".into(), json!(kind.tier()));
+    }
+    let state: State = serde_json::from_value(value).map_err(|_| bad("項目の形"))?;
+    state.validate()?;
+    Ok(state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +583,137 @@ mod tests {
             .unwrap();
         assert!(store.load().is_err());
         assert!(atomic_write(&temp.path().join("state.json"), b"{}").is_err());
+    }
+
+    /// Writes a schema-1 store (manifest + snapshot) as today's code did.
+    fn write_v1(root: &Path) -> Vec<u8> {
+        let snapshot = include_bytes!("../tests/fixtures/state-v1.json");
+        let hash = digest(snapshot);
+        let name = format!("snapshot-4-{hash}.json");
+        std::fs::write(root.join(&name), snapshot).unwrap();
+        let manifest = serde_json::to_vec(&Manifest {
+            schema_version: 1,
+            revision: 4,
+            snapshot: name,
+            digest: hash,
+        })
+        .unwrap();
+        std::fs::write(root.join("state.json"), &manifest).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn a_schema_1_store_is_migrated_on_load_and_its_manifest_kept_until_a_v2_commit() {
+        use crate::model::{AgentKind, RunKind, Tier};
+        let temp = root();
+        let path = temp.path().canonicalize().unwrap();
+        let store = Store::open(path.clone()).unwrap();
+        let v1_manifest = write_v1(&path);
+        let state = store.load().unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION);
+        assert_eq!(state.revision, 4);
+        assert_eq!(state.settings.agent, AgentKind::Claude);
+        assert!(state.settings.notifications);
+        assert_eq!(state.runs.len(), 2);
+        let chat = &state.runs[0];
+        assert_eq!(chat.legacy_model.as_deref(), Some("gpt-5-mini"));
+        assert_eq!(chat.tier, Some(Tier::Converse));
+        assert_eq!(chat.agent, None);
+        assert_eq!(chat.input_tokens, Some(42));
+        assert_eq!(chat.answer.as_deref(), Some("Here is your week."));
+        assert_eq!(state.runs[1].kind, RunKind::Research);
+        assert_eq!(state.runs[1].tier, Some(Tier::Produce));
+        assert_eq!(state.runs[1].legacy_model.as_deref(), Some("gpt-5"));
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.memories[0].text, "Answer in Japanese");
+        assert_eq!(state.receipts[0].request_id, "request-a");
+        assert_eq!(state.next_id, 6);
+        // Loading again is idempotent; the v1 manifest copy is the original.
+        assert_eq!(store.load().unwrap().revision, 4);
+        assert_eq!(std::fs::read(path.join(V1_MANIFEST)).unwrap(), v1_manifest);
+
+        let mut next = state.clone();
+        next.revision = 5;
+        store.commit(4, &next).unwrap();
+        assert!(!path.join(V1_MANIFEST).exists());
+        let manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(path.join("state.json")).unwrap()).unwrap();
+        assert_eq!(manifest.schema_version, SCHEMA_VERSION);
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.revision, 5);
+        assert_eq!(reloaded.runs[0].legacy_model.as_deref(), Some("gpt-5-mini"));
+        assert_eq!(
+            std::fs::read_dir(&path)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("snapshot-"))
+                .count(),
+            1,
+            "the schema-1 snapshot went with its manifest"
+        );
+    }
+
+    /// Review #16: a malformed schema-1 value is refused before the
+    /// migration drops it, and the schema-1 files stay as they were.
+    #[test]
+    fn a_malformed_v1_value_fails_the_load_and_keeps_the_v1_files() {
+        let temp = root();
+        let path = temp.path().canonicalize().unwrap();
+        let store = Store::open(path.clone()).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../tests/fixtures/state-v1.json")).unwrap();
+        value["runs"][0]["model"] = serde_json::json!(5);
+        let snapshot = serde_json::to_vec(&value).unwrap();
+        let hash = digest(&snapshot);
+        let name = format!("snapshot-4-{hash}.json");
+        std::fs::write(path.join(&name), &snapshot).unwrap();
+        let manifest = serde_json::to_vec(&Manifest {
+            schema_version: 1,
+            revision: 4,
+            snapshot: name.clone(),
+            digest: hash,
+        })
+        .unwrap();
+        std::fs::write(path.join("state.json"), &manifest).unwrap();
+        assert!(store.load().unwrap_err().contains("run.model"));
+        assert_eq!(std::fs::read(path.join("state.json")).unwrap(), manifest);
+        assert_eq!(std::fs::read(path.join(&name)).unwrap(), snapshot);
+        assert!(!path.join(V1_MANIFEST).exists());
+        for bad in [
+            serde_json::json!(7),
+            serde_json::json!(""),
+            serde_json::json!("has space"),
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(include_bytes!("../tests/fixtures/state-v1.json")).unwrap();
+            value["settings"]["model"] = bad;
+            assert!(migrate_v1(value).unwrap_err().contains("settings.model"));
+        }
+    }
+
+    #[test]
+    fn unknown_schemas_and_broken_v1_data_stay_visible_errors() {
+        let temp = root();
+        let path = temp.path().canonicalize().unwrap();
+        let store = Store::open(path.clone()).unwrap();
+        write_v1(&path);
+        let mut manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(path.join("state.json")).unwrap()).unwrap();
+        manifest.schema_version = 3;
+        std::fs::write(
+            path.join("state.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(store.load().is_err());
+        let mut value: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../tests/fixtures/state-v1.json")).unwrap();
+        value["settings"].as_object_mut().unwrap().remove("model");
+        assert!(migrate_v1(value).is_err());
+        let mut value: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../tests/fixtures/state-v1.json")).unwrap();
+        value["runs"][0]["surprise"] = serde_json::json!(true);
+        assert!(migrate_v1(value).is_err());
     }
 
     #[test]

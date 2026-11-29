@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "revision": 4,
+  "settings": { "model": "gpt-5-mini", "notifications": true },
+  "messages": [
+    {
+      "id": "message-2",
+      "scope": { "kind": "global" },
+      "role": "user",
+      "content": "Summarize my week",
+      "run_id": "run-1",
+      "created_at": 1795843200000,
+      "context_epoch": 0
+    },
+    {
+      "id": "message-3",
+      "scope": { "kind": "global" },
+      "role": "assistant",
+      "content": "Here is your week.",
+      "run_id": "run-1",
+      "created_at": 1795843212000,
+      "context_epoch": 0
+    }
+  ],
+  "memories": [
+    {
+      "id": "memory-4",
+      "scope": { "kind": "global" },
+      "text": "Answer in Japanese",
+      "revision": 1,
+      "created_at": 1795843100000
+    }
+  ],
+  "runs": [
+    {
+      "id": "run-1",
+      "kind": "conversation",
+      "scope": { "kind": "global" },
+      "objective": "Summarize my week",
+      "status": "completed",
+      "answer": "Here is your week.",
+      "artifact": null,
+      "error": null,
+      "created_at": 1795843200000,
+      "updated_at": 1795843212000,
+      "archived": false,
+      "model": "gpt-5-mini",
+      "context": {
+        "scope": { "kind": "global" },
+        "captured_at": 1795843200000,
+        "context_epoch": 0,
+        "attachments": [],
+        "memory_ids": ["memory-4"],
+        "input": null,
+        "input_digest": null
+      },
+      "input_tokens": 42,
+      "output_tokens": 12,
+      "notified_at": null,
+      "notification_error": null
+    },
+    {
+      "id": "run-5",
+      "kind": "research",
+      "scope": { "kind": "global" },
+      "objective": "Compare the two specs",
+      "status": "failed",
+      "answer": null,
+      "artifact": null,
+      "error": "API キーまたはモデルの利用権限を確認してください",
+      "created_at": 1795843300000,
+      "updated_at": 1795843301000,
+      "archived": false,
+      "model": "gpt-5",
+      "context": {
+        "scope": { "kind": "global" },
+        "captured_at": 1795843300000,
+        "context_epoch": 0,
+        "attachments": [],
+        "memory_ids": [],
+        "input": null,
+        "input_digest": null
+      },
+      "input_tokens": null,
+      "output_tokens": null,
+      "notified_at": 1795843301500,
+      "notification_error": null
+    }
+  ],
+  "receipts": [
+    { "request_id": "request-a", "digest": "abc", "accepted_revision": 2 }
+  ],
+  "context_epoch": 0,
+  "next_id": 6
+}

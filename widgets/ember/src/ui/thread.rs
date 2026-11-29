@@ -1,10 +1,10 @@
-use ember::model::{Role as MessageRole, Run, RunKind, RunStatus, Scope};
+use ember::model::{Delegation, Role as MessageRole, Run, RunKind, RunStatus, Scope};
 use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, auto, length, percent};
 use noa_gpui_core::widgets::{Container, Label};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use super::views::{button, label, row};
-use super::{Action, EmberScreen, Page, Suggestion, excerpt, style};
+use super::{Action, EmberScreen, Page, Suggestion, excerpt, runcard, style};
 
 fn space(value: f32) -> f32 {
     crate::appearance::space(value)
@@ -33,7 +33,7 @@ impl EmberScreen {
                     .gap(space(14.0)),
             );
             style::wide(&mut self.tree, welcome);
-            style::avatar(&mut self.tree, welcome, 52.0);
+            style::avatar(&mut self.tree, welcome, 52.0, self.avatar);
             label(
                 &mut self.tree,
                 welcome,
@@ -53,6 +53,7 @@ impl EmberScreen {
                 ("考えを整理する", Suggestion::Conversation),
                 ("文書をまとめる", Suggestion::Document),
                 ("資料を調べる", Suggestion::Research),
+                ("変更を依頼", Suggestion::Change),
             ] {
                 button(
                     &mut self.tree,
@@ -60,6 +61,15 @@ impl EmberScreen {
                     title,
                     Action::Suggest(suggestion),
                     &mut self.actions,
+                );
+            }
+            if !self.git.1 {
+                label(
+                    &mut self.tree,
+                    welcome,
+                    "「変更を依頼」は、Git のプロジェクトを選ぶと使えます。",
+                    11.0,
+                    true,
                 );
             }
         } else {
@@ -116,6 +126,41 @@ impl EmberScreen {
                         .wrap(true),
                 );
                 style::wide(&mut self.tree, body);
+                if message.role == MessageRole::Assistant
+                    && let Some(delegation) = self
+                        .view
+                        .state
+                        .runs
+                        .iter()
+                        .find(|run| run.id == message.run_id)
+                        .and_then(|run| run.delegation.clone())
+                {
+                    let text = match delegation {
+                        Delegation::Started { run_id } => {
+                            let worktree = self
+                                .view
+                                .state
+                                .runs
+                                .iter()
+                                .find(|run| run.id == run_id)
+                                .and_then(|run| run.worktree.as_deref())
+                                .map(runcard::short_path);
+                            format!(
+                                "エンバーが変更の依頼 {run_id} を開始しました{}",
+                                worktree
+                                    .map(|path| format!(" · 作業用 worktree: {path}"))
+                                    .unwrap_or_default()
+                            )
+                        }
+                        Delegation::Refused { reason } => {
+                            format!(
+                                "エンバーは変更の依頼を開始していません: {}",
+                                excerpt(&reason, 300)
+                            )
+                        }
+                    };
+                    label(&mut self.tree, group, text, 12.0, true);
+                }
                 let controls = row(&mut self.tree, group);
                 button(
                     &mut self.tree,
@@ -194,7 +239,28 @@ impl EmberScreen {
                 .unwrap_or(&run.objective);
             label(&mut self.tree, card, excerpt(title, 140), 15.0, false);
             run_notice(&mut self.tree, card, &run);
+            runcard::details(&mut self.tree, card, &run);
             let controls = row(&mut self.tree, card);
+            runcard::controls(
+                &mut self.tree,
+                controls,
+                &run,
+                &self.view.state.messages,
+                &self.view.focusable_runs,
+                &mut self.actions,
+            );
+            if run.kind == RunKind::Change
+                && run.status == RunStatus::Completed
+                && matches!(run.scope, Scope::Project { .. })
+            {
+                button(
+                    &mut self.tree,
+                    controls,
+                    runcard::handoff_title(&run),
+                    Action::PrepareHandoff(run.id.clone()),
+                    &mut self.actions,
+                );
+            }
             if run.artifact.is_some() {
                 button(
                     &mut self.tree,
@@ -239,7 +305,7 @@ fn run_notice(tree: &mut UiTree, parent: WidgetId, run: &Run) {
             label(
                 tree,
                 parent,
-                "ローカルの応答受信を停止しました。API側の処理・利用料金は未確認です。",
+                "停止しました。この依頼の結果は保存していません。",
                 12.0,
                 true,
             );

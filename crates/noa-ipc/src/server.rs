@@ -2197,6 +2197,7 @@ mod tests {
     fn wire_panels() -> Vec<Panel> {
         use crate::protocol::{Attr, PanelAgent, PanelExit, PanelSpawn, Row, Span, SpanColor};
         let full = Panel {
+            auto_approve: None,
             window_group_id: WireId(3),
             window_id: WireId(4),
             pane_id: WireId(12),
@@ -2239,6 +2240,7 @@ mod tests {
             }),
         };
         let bare = Panel {
+            auto_approve: None,
             window_group_id: WireId(0),
             window_id: WireId(u64::MAX),
             pane_id: WireId(1),

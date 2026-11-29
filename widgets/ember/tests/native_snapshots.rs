@@ -1,4 +1,4 @@
-//! Offline entry points must render without touching a user's store or provider.
+//! Offline entry points must render without touching a user's store, Noa or an agent.
 
 #![cfg(feature = "native")]
 
@@ -23,7 +23,16 @@ fn every_demo_renders_at_minimum_size_without_creating_a_store() {
         "memory",
         "settings",
         "error",
+        "change",
+        "delegated",
+        "attention",
     ] {
+        render_at_minimum_size(kind);
+    }
+}
+
+fn render_at_minimum_size(kind: &str) {
+    {
         let home = tempfile::tempdir().unwrap();
         let png = home.path().join("preview.png");
         let output = Command::new(env!("CARGO_BIN_EXE_ember"))
@@ -33,8 +42,6 @@ fn every_demo_renders_at_minimum_size_without_creating_a_store() {
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path().join("data"))
             .env_remove("NOA_WIDGET_APPEARANCE_FILE")
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("NOA_EMBER_OPENAI_API_KEY")
             .output()
             .unwrap();
         assert!(
@@ -48,6 +55,29 @@ fn every_demo_renders_at_minimum_size_without_creating_a_store() {
             1,
             "{kind} wrote more than its PNG"
         );
+    }
+}
+
+#[test]
+fn the_new_demos_render_at_the_default_size_too() {
+    for kind in ["settings", "change", "delegated", "attention"] {
+        let home = tempfile::tempdir().unwrap();
+        let png = home.path().join("preview.png");
+        let output = Command::new(env!("CARGO_BIN_EXE_ember"))
+            .arg(format!("--demo={kind}"))
+            .arg("--size=1120x780")
+            .arg(format!("--snapshot={}", png.display()))
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env_remove("NOA_WIDGET_APPEARANCE_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(dimensions(&png), (2240, 1560));
     }
 }
 

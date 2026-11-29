@@ -72,6 +72,11 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
+/// Shown when the running service speaks another protocol version (an
+/// update while the old service still runs). The old service keeps its
+/// work and ends with Noa.
+pub const VERSION_MISMATCH: &str = "エンバーのサービスが別の版のまま動いています。Ember を再起動してください（Noa を終了して開き直すと、古いサービスも終了します）";
+
 impl Client {
     pub fn connect(root: PathBuf) -> Result<Self, String> {
         let socket = socket_path(&root)?;
@@ -85,9 +90,15 @@ impl Client {
             socket: socket_path(&root)?,
             root,
         };
-        if client.view().is_ok() {
-            client.refresh()?;
-            return Ok(client);
+        match client.view() {
+            Ok(_) => {
+                client.refresh()?;
+                return Ok(client);
+            }
+            // Another version holds the store: starting a second service
+            // cannot help, it would only wait for the lock.
+            Err(error) if error == VERSION_MISMATCH => return Err(error),
+            Err(_) => {}
         }
         let mut child = ProcessCommand::new(executable)
             .arg("--service")
@@ -176,11 +187,22 @@ impl Client {
         if bytes.len() > MAX_STATE_BYTES * 2 {
             return Err(unknown("応答が容量上限を超えています".into()));
         }
-        let response: Response = serde_json::from_slice(&bytes)
+        // The version is read before the shape: a service of another
+        // version answers in a shape this UI cannot decode (review #15).
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| unknown("エンバーの応答を確認できません".into()))?;
-        if response.protocol_version != PROTOCOL_VERSION {
-            return Err(unknown("エンバーの通信バージョンが一致しません".into()));
+        if value
+            .get("protocol_version")
+            .and_then(serde_json::Value::as_u64)
+            != Some(PROTOCOL_VERSION as u64)
+        {
+            return Err(ClientError {
+                message: VERSION_MISMATCH.into(),
+                outcome_unknown: matches!(request, Request::Command { .. }),
+            });
         }
+        let response: Response = serde_json::from_value(value)
+            .map_err(|_| unknown("エンバーの応答を確認できません".into()))?;
         if let Some(error) = response.error {
             return Err(ClientError {
                 message: error,
@@ -255,23 +277,59 @@ impl Client {
             .ok_or("引き継ぎ内容が応答にありません")?;
         serde_json::from_str(&text).map_err(|_| "引き継ぎ内容を確認できません".into())
     }
+
+    /// Brings the run's pane forward in Noa, only while it is still the
+    /// pane the run used (a 要確認 card's action).
+    pub fn focus_run(&self, run_id: &str) -> Result<(), String> {
+        self.call(&Request::FocusRun {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: run_id.into(),
+        })
+        .map(drop)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Backend, BackendError, Completion, CompletionRequest};
+    use crate::backend::{Backend, CompletionRequest, TurnOutcome};
     use std::sync::{Arc, atomic::AtomicBool};
 
     struct NoDispatch;
     impl Backend for NoDispatch {
-        fn complete(
-            &self,
-            _: &CompletionRequest,
-            _: &AtomicBool,
-        ) -> Result<Completion, BackendError> {
+        fn complete(&self, _: &CompletionRequest, _: &AtomicBool) -> TurnOutcome {
             panic!("viewing or acknowledging an existing request must not call a provider")
         }
+    }
+
+    /// Review #15: a schema-1 service answers with a View this UI cannot
+    /// decode; the user is told to restart instead of seeing a decode error.
+    #[test]
+    fn a_service_of_another_version_asks_for_a_restart() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            server.read_to_end(&mut bytes).unwrap();
+            let old = serde_json::json!({
+                "protocol_version": 1,
+                "accepted_revision": null,
+                "view": {"state": {}, "backend_available": true, "notice": null},
+                "text": null,
+                "error": null,
+                "outcome_unknown": false
+            });
+            server.write_all(old.to_string().as_bytes()).unwrap();
+        });
+        let error = Client::exchange(
+            client,
+            &Request::View {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap_err();
+        worker.join().unwrap();
+        assert_eq!(error.message, VERSION_MISMATCH);
+        assert!(error.message.contains("Ember を再起動してください"));
     }
 
     #[test]
@@ -283,7 +341,7 @@ mod tests {
         let server_root = root;
         let worker = std::thread::spawn(move || {
             let mut service =
-                crate::service::Service::open(server_root, Arc::new(NoDispatch), true).unwrap();
+                crate::service::Service::open(server_root, Arc::new(NoDispatch)).unwrap();
             for (attempt, mut stream) in [first_server, second_server].into_iter().enumerate() {
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes).unwrap();

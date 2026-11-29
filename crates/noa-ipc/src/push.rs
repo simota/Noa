@@ -648,6 +648,7 @@ mod tests {
 
     fn panel_with_id(pane_id: u64) -> Panel {
         Panel {
+            auto_approve: None,
             window_group_id: 0.into(),
             window_id: 0.into(),
             pane_id: pane_id.into(),

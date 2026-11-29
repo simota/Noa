@@ -1385,6 +1385,7 @@ mod tests {
 
     fn panel(pane_id: u64, name: &str) -> noa_ipc::Panel {
         noa_ipc::Panel {
+            auto_approve: None,
             window_group_id: noa_ipc::WireId(1),
             window_id: noa_ipc::WireId(1),
             pane_id: noa_ipc::WireId(pane_id),

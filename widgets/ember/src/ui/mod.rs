@@ -1,4 +1,6 @@
+pub(crate) mod avatar;
 mod feed;
+mod runcard;
 mod style;
 mod thread;
 mod views;
@@ -9,16 +11,19 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ember::model::{Attachment, Command, MemoryEntry, RunKind, RunStatus, Scope, Settings, View};
+use ember::model::{
+    AgentKind, Attachment, Command, MemoryEntry, RunKind, RunStatus, Scope, Settings, View,
+};
 use noa_gpui_core::widgets::{
     ButtonClicked, CheckState, Checkbox, CheckboxChanged, Container, Label, PopUpButton,
-    SelectionChanged, TextArea, TextChanged, TextField, TextView,
+    SelectionChanged, TextArea, TextField, TextView,
 };
 use noa_gpui_core::{Event, Key, Message, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
 use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
+use avatar::Avatar;
 use feed::{Feed, Job, Update};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +100,8 @@ enum Suggestion {
     Conversation,
     Document,
     Research,
+    /// 「変更を依頼」: a draft for a Change run (Git projects only).
+    Change,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +109,9 @@ enum Action {
     Page(Page),
     FilterActivity(ActivityFilter),
     Suggest(Suggestion),
+    PickAgent(AgentKind),
+    FocusRun(String),
+    ResolveChange(String),
     Send,
     Start,
     StopConversation,
@@ -142,6 +152,7 @@ enum Completion {
         text: String,
     },
     Settings(Settings),
+    Resolved,
     Other,
 }
 
@@ -193,7 +204,9 @@ struct Ids {
     memory_scope: WidgetId,
     memory_scope_label: WidgetId,
     memory_save: WidgetId,
-    model: WidgetId,
+    agents: [WidgetId; 3],
+    agent_notes: [WidgetId; 3],
+    form_note: WidgetId,
     notifications: WidgetId,
     project_path: WidgetId,
     settings_save: WidgetId,
@@ -213,6 +226,7 @@ struct Ids {
 
 pub(crate) struct EmberScreen {
     tree: UiTree,
+    avatar: Option<Avatar>,
     ids: Ids,
     actions: Vec<(WidgetId, Action)>,
     view: View,
@@ -227,6 +241,9 @@ pub(crate) struct EmberScreen {
     memory_edit: Option<String>,
     memory_revision: Option<u64>,
     settings_dirty: bool,
+    agent_choice: AgentKind,
+    /// Whether the scope is inside a Git repository (checked when the scope changes).
+    git: (Scope, bool),
     attachments: Vec<Attachment>,
     share_open: bool,
     preview: Option<Preview>,
@@ -239,13 +256,13 @@ pub(crate) struct EmberScreen {
 }
 
 impl EmberScreen {
-    pub fn demo(kind: &str) -> Self {
-        let mut screen = Self::new(crate::demo::view(kind), None, true);
+    pub fn demo(kind: &str, avatar: Option<Avatar>) -> Self {
+        let mut screen = Self::new(crate::demo::view(kind), None, true, avatar);
         screen.project = Some(crate::demo::scope());
         screen.scope = crate::demo::scope();
         screen.memory_scope = crate::demo::scope();
         screen.page = match kind {
-            "requests" | "error" => Page::Requests,
+            "requests" | "error" | "change" | "attention" => Page::Requests,
             "memory" => Page::Memory,
             "settings" => Page::Settings,
             _ => Page::Conversation,
@@ -260,17 +277,19 @@ impl EmberScreen {
         executable: PathBuf,
         repository: Option<PathBuf>,
         wake: Arc<dyn Fn() + Send + Sync>,
+        avatar: Option<Avatar>,
     ) -> Self {
         let feed = Feed::start(root, executable, repository, wake);
-        Self::new(View::default(), Some(feed), false)
+        Self::new(View::default(), Some(feed), false, avatar)
     }
 
-    fn new(view: View, feed: Option<Feed>, demo: bool) -> Self {
+    fn new(view: View, feed: Option<Feed>, demo: bool, avatar: Option<Avatar>) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, style::theme());
-        let (ids, actions) = views::build(&mut tree);
+        let (ids, actions) = views::build(&mut tree, avatar);
         let mut screen = Self {
             tree,
+            avatar,
             ids,
             actions,
             view,
@@ -285,6 +304,8 @@ impl EmberScreen {
             memory_edit: None,
             memory_revision: None,
             settings_dirty: false,
+            agent_choice: AgentKind::default(),
+            git: (Scope::Global, false),
             attachments: Vec::new(),
             share_open: false,
             preview: None,
@@ -376,9 +397,27 @@ impl EmberScreen {
             .map(|run| run.id.clone())
     }
 
+    /// Whether the selected scope is a Git project. Looked up again only when
+    /// the scope changes (or a page is opened), not on every frame.
+    fn refresh_git(&mut self) {
+        if self.git.0 != self.scope {
+            let git = match &self.scope {
+                Scope::Global => false,
+                Scope::Project { .. } if self.demo => true,
+                Scope::Project { root } => std::path::Path::new(root)
+                    .ancestors()
+                    .any(|dir| dir.join(".git").exists()),
+            };
+            self.git = (self.scope.clone(), git);
+        }
+    }
+
     fn act(&mut self, action: Action, text: &mut TextStore) -> Result<(), String> {
+        self.refresh_git();
         match action {
             Action::Page(page) => {
+                self.git = (Scope::Global, false);
+                self.refresh_git();
                 self.page = page;
                 self.preview = None;
                 if page == Page::Requests {
@@ -396,7 +435,27 @@ impl EmberScreen {
                 self.activity_filter = filter;
                 self.refresh_needed = true;
             }
+            Action::PickAgent(kind) => {
+                if !self.agent_installed(kind) {
+                    return Err(format!(
+                        "{} はログインシェルで見つかりません。インストールしてログインしてください",
+                        kind.command()
+                    ));
+                }
+                self.agent_choice = kind;
+                self.settings_dirty = true;
+            }
+            Action::ResolveChange(run_id) => {
+                self.command(Command::ResolveChange { run_id }, Completion::Resolved)?
+            }
+            Action::FocusRun(run_id) => {
+                self.job(Job::FocusRun(run_id))?;
+                self.notice = "ペインを開いています…".into();
+            }
             Action::Suggest(suggestion) => {
+                if suggestion == Suggestion::Change && !self.git.1 {
+                    return Err(NOT_GIT.into());
+                }
                 let (page, editor, prompt) = match suggestion {
                     Suggestion::Conversation => (
                         Page::Conversation,
@@ -413,6 +472,11 @@ impl EmberScreen {
                         self.ids.objective,
                         "添えた資料を調べて、要点と根拠を整理してください。\n\n",
                     ),
+                    Suggestion::Change => (
+                        Page::Requests,
+                        self.ids.objective,
+                        "次の変更を、専用の worktree で行ってください。\n\n",
+                    ),
                 };
                 // Suggestions start an editable draft. They never replace work in
                 // progress or confirm an IME composition on the user's behalf.
@@ -423,7 +487,11 @@ impl EmberScreen {
                             .update::<PopUpButton, _>(self.ids.kind, |picker, cx| {
                                 picker.set_selected(
                                     cx,
-                                    usize::from(suggestion == Suggestion::Research),
+                                    match suggestion {
+                                        Suggestion::Research => 1,
+                                        Suggestion::Change => 2,
+                                        _ => 0,
+                                    },
                                 )
                             });
                     }
@@ -456,33 +524,8 @@ impl EmberScreen {
                 )?;
             }
             Action::Start => {
-                let objective = self.area(self.ids.objective);
-                if objective.trim().is_empty() {
-                    return Err("依頼の目的を入力してください".into());
-                }
-                if objective.len() > ember::model::MAX_TEXT_BYTES {
-                    return Err("依頼の目的は64KiB以内に整理してください".into());
-                }
-                let kind = if self
-                    .tree
-                    .get::<PopUpButton>(self.ids.kind)
-                    .map_or(0, PopUpButton::selected)
-                    == 0
-                {
-                    RunKind::Document
-                } else {
-                    RunKind::Research
-                };
-                let paths = self.attachment_paths();
-                self.command(
-                    Command::StartRun {
-                        kind,
-                        objective: objective.clone(),
-                        scope: self.scope.clone(),
-                        attachments: paths.clone(),
-                    },
-                    Completion::Objective(objective, paths),
-                )?;
+                let (command, completion) = self.start_command()?;
+                self.command(command, completion)?;
             }
             Action::StopConversation => {
                 let run_id = self
@@ -637,13 +680,12 @@ impl EmberScreen {
             }
             Action::SaveSettings => {
                 let settings = Settings {
-                    model: self.field(self.ids.model).trim().into(),
+                    agent: self.picked_agent(),
                     notifications: self
                         .tree
                         .get::<Checkbox>(self.ids.notifications)
                         .is_some_and(|checkbox| checkbox.state() == CheckState::On),
                 };
-                settings.validate()?;
                 self.command(
                     Command::UpdateSettings {
                         settings: settings.clone(),
@@ -728,6 +770,51 @@ impl EmberScreen {
         Ok(())
     }
 
+    /// The request the 依頼 form would send, or why it cannot be sent.
+    fn start_command(&self) -> Result<(Command, Completion), String> {
+        let objective = self.area(self.ids.objective);
+        if objective.trim().is_empty() {
+            return Err("依頼の目的を入力してください".into());
+        }
+        if objective.len() > ember::model::MAX_TEXT_BYTES {
+            return Err("依頼の目的は64KiB以内に整理してください".into());
+        }
+        let kind = self.selected_kind();
+        if kind == RunKind::Change && !self.git.1 {
+            return Err(NOT_GIT.into());
+        }
+        let paths = self.attachment_paths();
+        Ok((
+            Command::StartRun {
+                kind,
+                objective: objective.clone(),
+                scope: self.scope.clone(),
+                attachments: paths.clone(),
+            },
+            Completion::Objective(objective, paths),
+        ))
+    }
+
+    fn selected_kind(&self) -> RunKind {
+        match self
+            .tree
+            .get::<PopUpButton>(self.ids.kind)
+            .map_or(0, PopUpButton::selected)
+        {
+            0 => RunKind::Document,
+            1 => RunKind::Research,
+            _ => RunKind::Change,
+        }
+    }
+
+    fn agent_installed(&self, kind: AgentKind) -> bool {
+        self.view
+            .readiness
+            .agents
+            .as_ref()
+            .is_none_or(|found| found.contains(&kind))
+    }
+
     fn edit_memory(&mut self, memory: MemoryEntry) {
         self.memory_edit = Some(memory.id);
         self.memory_revision = Some(memory.revision);
@@ -788,13 +875,18 @@ impl EmberScreen {
                 self.notice = "記憶を保存しました".into();
             }
             Completion::Settings(settings) => {
-                self.settings_dirty = self.field(self.ids.model).trim() != settings.model
+                self.settings_dirty = self.picked_agent() != settings.agent
                     || self
                         .tree
                         .get::<Checkbox>(self.ids.notifications)
                         .is_some_and(|checkbox| checkbox.state() == CheckState::On)
                         != settings.notifications;
                 self.notice = "設定を保存しました".into();
+            }
+            Completion::Resolved => {
+                self.notice =
+                    "確認済みにしました。このリポジトリの新しい変更と、この依頼の削除ができます"
+                        .into()
             }
             Completion::Other => self.notice = "操作を反映しました".into(),
         }
@@ -892,6 +984,12 @@ impl EmberScreen {
                 }
                 Err(error) => self.notice = error,
             },
+            Update::Focus(result) => {
+                self.notice = match result {
+                    Ok(()) => "ペインを前面に出しました".into(),
+                    Err(error) => format!("ペインを開けません: {}", excerpt(&error, 200)),
+                };
+            }
             Update::Handoff(result) => match result {
                 Ok(preview) => {
                     self.open_text(
@@ -920,15 +1018,13 @@ impl EmberScreen {
         self.sync_chrome();
     }
 
+    fn picked_agent(&self) -> AgentKind {
+        self.agent_choice
+    }
+
     fn sync_settings(&mut self) {
-        if !self.settings_dirty
-            && self.tree.focused() != Some(self.ids.model)
-            && self
-                .tree
-                .get::<TextField>(self.ids.model)
-                .is_none_or(|field| field.composition().is_empty())
-        {
-            self.set_field(self.ids.model, self.view.state.settings.model.clone());
+        if !self.settings_dirty {
+            self.agent_choice = self.view.state.settings.agent;
             let state = if self.view.state.settings.notifications {
                 CheckState::On
             } else {
@@ -1072,10 +1168,6 @@ impl Screen for EmberScreen {
                         "プロジェクト限定の記憶には、先にプロジェクトを選んでください".into();
                 }
             }
-        } else if message.downcast_ref::<TextChanged>().is_some() {
-            if message.source == self.ids.model {
-                self.settings_dirty = true;
-            }
         } else if message.downcast_ref::<CheckboxChanged>().is_some()
             && message.source == self.ids.notifications
         {
@@ -1084,6 +1176,8 @@ impl Screen for EmberScreen {
         self.sync_chrome();
     }
 }
+
+const NOT_GIT: &str = "変更の依頼には、Git リポジトリのプロジェクトを選んでください";
 
 fn scope_description(scope: &Scope) -> String {
     match scope {

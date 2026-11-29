@@ -19,6 +19,7 @@ fn message(run: &Run) -> Result<&'static str, String> {
     Ok(match run.kind {
         RunKind::Document => "文書ができました。エンバーで確認できます。",
         RunKind::Research => "資料の調査が終わりました。エンバーで確認できます。",
+        RunKind::Change => "変更の依頼が終わりました。エンバーで確認できます。",
         RunKind::Conversation => unreachable!(),
     })
 }
@@ -37,8 +38,6 @@ pub fn completed(run: &Run) -> Result<(), String> {
                 "--",
                 body,
             ])
-            .env_remove("NOA_EMBER_OPENAI_API_KEY")
-            .env_remove("OPENAI_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

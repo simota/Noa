@@ -1,7 +1,11 @@
-use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, length, percent};
-use noa_gpui_core::widgets::SvgIcon;
+use noa_gpui_core::style::{
+    AlignItems, FlexDirection, JustifyContent, Size as LayoutSize, length, percent,
+};
+use noa_gpui_core::widgets::{Container, Image, ImageScaling, Label};
 use noa_gpui_core::{Appearance, Length, Role, Style, StylePatch, Theme, UiTree, WidgetId};
-use noa_gpui_scene::{Color, VectorIcon};
+use noa_gpui_scene::{Color, Size};
+
+use super::avatar::Avatar;
 
 pub(super) fn fill() -> Style {
     Style {
@@ -67,17 +71,33 @@ pub(super) fn pill(tree: &mut UiTree, id: WidgetId, primary: bool) {
     tree.set_inline_style(id, patch);
 }
 
-pub(super) fn avatar(tree: &mut UiTree, parent: WidgetId, size: f32) -> WidgetId {
-    let icon = VectorIcon::from_svg(
-        r##"<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-<path fill="#edaa50" d="M34 5C32 15 43 14 46 22C49 28 56 29 55 39C54 51 45 58 32 58C18 58 9 50 9 38C9 26 19 22 22 14C25 17 25 21 26 23C31 18 27 10 34 5Z"/>
-<ellipse fill="#382519" cx="25" cy="37" rx="2.5" ry="4"/>
-<ellipse fill="#382519" cx="39" cy="37" rx="2.5" ry="4"/>
-<path fill="none" stroke="#382519" stroke-width="2" d="M28 45Q32 48 36 45"/>
-</svg>"##,
-    )
-    .expect("the built-in Ember avatar is valid SVG");
-    tree.insert(Some(parent), SvgIcon::new(icon, size).multicolor(true))
+pub(super) fn avatar(tree: &mut UiTree, parent: WidgetId, size: f32, avatar: Option<Avatar>) {
+    const NAME: &str = "エンバー";
+    if let Some(avatar) = avatar {
+        let id = tree.insert(
+            Some(parent),
+            Image::new(avatar.image, Size::new(size, size))
+                .natural_size(avatar.natural_size)
+                .scaling(ImageScaling::Fit),
+        );
+        tree.set_accessible_label(id, NAME);
+    } else {
+        let placeholder = tree.insert(
+            Some(parent),
+            Container::new(Style {
+                size: LayoutSize {
+                    width: length(size),
+                    height: length(size),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .align_items(AlignItems::CENTER)
+            .justify_content(JustifyContent::CENTER),
+        );
+        let label = tree.insert(Some(placeholder), Label::new(NAME).font_size(10.0));
+        tree.set_accessible_label(label, NAME);
+    }
 }
 
 pub(super) fn theme() -> Theme {

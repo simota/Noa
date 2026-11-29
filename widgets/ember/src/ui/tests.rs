@@ -1,15 +1,42 @@
 use super::*;
 use ember::client::ClientError;
-use ember::model::RunStatus;
+use ember::model::{NoaStatus, Readiness, RunStatus};
 use noa_gpui_core::Modifiers;
 use noa_gpui_core::widgets::Button;
 use noa_gpui_scene::Rect;
 
 fn prepared(kind: &str) -> (EmberScreen, TextStore) {
-    let mut screen = EmberScreen::demo(kind);
+    let mut screen = EmberScreen::demo(kind, None);
     let mut text = TextStore::new(Default::default());
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     (screen, text)
+}
+
+#[test]
+fn welcome_snapshot_draws_the_uploaded_avatar_at_both_sizes() {
+    use noa_gpui_platform::Headless;
+    use noa_gpui_scene::DrawCommand;
+
+    let mut renderer = Headless::software();
+    let avatar =
+        Avatar::upload(|width, height, rgba| Some(renderer.create_image(width, height, rgba)))
+            .unwrap();
+    let mut screen = EmberScreen::demo("welcome", Some(avatar));
+    let mut text = TextStore::new(Default::default());
+    let snapshot = renderer
+        .render_screen(&mut screen, &mut text, (720, 640), 2.0)
+        .unwrap();
+    let mut heights = Vec::new();
+    for command in screen.display_list().commands() {
+        if let DrawCommand::Image { rect, image } = command {
+            assert_eq!(*image, avatar.image);
+            heights.push(rect.height);
+            let x = (2.0 * rect.x + rect.width) as u32;
+            let y = (2.0 * rect.y + rect.height) as u32;
+            assert_ne!(snapshot.pixel(x, y), snapshot.pixel(0, 0));
+        }
+    }
+    assert_eq!(heights, [44.0, 52.0]);
 }
 
 fn bounds(screen: &EmberScreen, id: WidgetId) -> Rect {
@@ -67,7 +94,7 @@ fn page_switches_keep_each_editor_in_the_same_tree() {
         screen.ids.composer,
         screen.ids.objective,
         screen.ids.memory_text,
-        screen.ids.model,
+        screen.ids.project_path,
     ];
     screen.set_area(ids[0], "相談の下書き".into());
     screen.set_area(ids[1], "依頼の下書き".into());
@@ -184,15 +211,40 @@ fn remembering_a_message_preserves_its_project_and_requires_a_separate_save() {
     );
 }
 
+fn pick_agent(screen: &mut EmberScreen, agent: AgentKind) {
+    let mut text = TextStore::new(Default::default());
+    screen.act(Action::PickAgent(agent), &mut text).unwrap();
+}
+
+#[test]
+fn a_saved_agent_is_shown_and_the_readiness_guidance_replaces_key_text() {
+    let (mut screen, _text) = prepared("settings");
+    let mut view = screen.view.clone();
+    view.state.settings.agent = AgentKind::Codex;
+    view.readiness = Readiness {
+        noa: NoaStatus::ServerOff,
+        detail: None,
+        agents: None,
+    };
+    screen.demo = false;
+    screen.receive(Update::View(view));
+    assert_eq!(screen.picked_agent(), AgentKind::Codex);
+    let shown = labels_below(&screen, screen.ids.backend_notice);
+    assert!(shown.contains("server-enable = true"), "{shown}");
+    let settings = labels_below(&screen, screen.ids.pages[Page::Settings.index()]);
+    assert!(!settings.contains("キーチェーン"), "{settings}");
+    assert!(!settings.contains("OPENAI_API_KEY"), "{settings}");
+}
+
 #[test]
 fn editing_settings_survives_a_service_snapshot() {
     let (mut screen, _text) = prepared("settings");
-    screen.set_field(screen.ids.model, "my-model".into());
+    pick_agent(&mut screen, AgentKind::Codex);
     screen.settings_dirty = true;
     let mut view = screen.view.clone();
-    view.state.settings.model = "other-window-model".into();
+    view.state.settings.agent = AgentKind::Claude;
     screen.receive(Update::View(view));
-    assert_eq!(screen.field(screen.ids.model), "my-model");
+    assert_eq!(screen.picked_agent(), AgentKind::Codex);
 }
 
 #[test]
@@ -207,14 +259,14 @@ fn a_settings_receipt_preserves_edits_made_while_waiting() {
         completion: Completion::Settings(saved),
         in_flight: true,
     });
-    screen.set_field(screen.ids.model, "next-model".into());
+    pick_agent(&mut screen, AgentKind::Codex);
     screen.settings_dirty = true;
     screen.receive(Update::Command {
         request_id: "settings-1".into(),
         result: Ok(screen.view.clone()),
     });
     assert!(screen.settings_dirty);
-    assert_eq!(screen.field(screen.ids.model), "next-model");
+    assert_eq!(screen.picked_agent(), AgentKind::Codex);
 }
 
 #[test]
@@ -277,7 +329,7 @@ fn all_editors_fit_the_minimum_width_without_rebuilding() {
         (Page::Conversation, screen.ids.composer),
         (Page::Requests, screen.ids.objective),
         (Page::Memory, screen.ids.memory_text),
-        (Page::Settings, screen.ids.model),
+        (Page::Settings, screen.ids.project_path),
     ] {
         screen.act(Action::Page(page), &mut text).unwrap();
         for size in [Size::new(720.0, 640.0), Size::new(1120.0, 780.0)] {
@@ -760,4 +812,547 @@ fn recent_active_requests_do_not_hide_the_latest_completed_artifact() {
         }),
         "a ready artifact stays reachable from the conversation while other work runs"
     );
+}
+
+// ---- the agent picker, tiers, Change entry, Change cards and pane actions ----
+
+fn visible_text(screen: &EmberScreen, id: WidgetId) -> String {
+    fn walk(screen: &EmberScreen, id: WidgetId, out: &mut String) {
+        if screen.tree.is_hidden(id) {
+            return;
+        }
+        if let Some(label) = screen.tree.get::<Label>(id) {
+            out.push_str(label.text());
+            out.push('\n');
+        }
+        if let Some(button) = screen.tree.get::<Button>(id) {
+            out.push_str(button.label());
+            out.push('\n');
+        }
+        for child in screen.tree.children(id) {
+            walk(screen, *child, out);
+        }
+    }
+    let mut out = String::new();
+    walk(screen, id, &mut out);
+    out
+}
+
+fn button_with_label(screen: &EmberScreen, title: &str) -> Option<WidgetId> {
+    screen.actions.iter().map(|(id, _)| *id).find(|id| {
+        !screen.tree.is_hidden(*id)
+            && screen
+                .tree
+                .get::<Button>(*id)
+                .is_some_and(|button| button.label() == title)
+    })
+}
+
+#[test]
+fn an_agent_that_is_not_installed_is_disabled_with_its_reason() {
+    let (mut screen, mut text) = prepared("settings");
+    // The demo has claude and codex; agy is missing.
+    for (index, kind) in AgentKind::ALL.into_iter().enumerate() {
+        let installed = kind != AgentKind::Agy;
+        assert_eq!(
+            screen.tree.is_enabled(screen.ids.agents[index]),
+            installed,
+            "{kind:?}"
+        );
+    }
+    let notes = labels_below(&screen, screen.ids.pages[Page::Settings.index()]);
+    assert!(notes.contains("claude: 利用できます。"), "{notes}");
+    assert!(
+        notes.contains("agy: 見つかりません。インストールしてログインすると選べます。"),
+        "{notes}"
+    );
+    let error = screen
+        .act(Action::PickAgent(AgentKind::Agy), &mut text)
+        .unwrap_err();
+    assert!(error.contains("agy"), "{error}");
+    assert!(!screen.settings_dirty, "a refused pick changes nothing");
+    assert_eq!(screen.picked_agent(), AgentKind::Claude);
+    screen
+        .act(Action::PickAgent(AgentKind::Codex), &mut text)
+        .unwrap();
+    assert!(screen.settings_dirty);
+    assert_eq!(screen.picked_agent(), AgentKind::Codex);
+    let selected: Vec<bool> = screen
+        .ids
+        .agents
+        .iter()
+        .map(|id| screen.tree.get::<Button>(*id).unwrap().is_selected())
+        .collect();
+    assert_eq!(selected, [false, true, false]);
+}
+
+#[test]
+fn an_agent_whose_installation_is_unknown_stays_choosable() {
+    let (mut screen, mut text) = prepared("settings");
+    let mut view = screen.view.clone();
+    view.readiness.agents = None;
+    screen.receive(Update::View(view));
+    assert!(
+        screen
+            .ids
+            .agents
+            .iter()
+            .all(|id| screen.tree.is_enabled(*id))
+    );
+    screen
+        .act(Action::PickAgent(AgentKind::Agy), &mut text)
+        .unwrap();
+    let notes = labels_below(&screen, screen.ids.pages[Page::Settings.index()]);
+    assert!(
+        notes.contains("インストールは確認できていません"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn settings_say_what_each_tier_may_do() {
+    let (screen, _text) = prepared("settings");
+    let page = labels_below(&screen, screen.ids.pages[Page::Settings.index()]);
+    assert!(page.contains("会話: 読み取りのみ"), "{page}");
+    assert!(page.contains("調査・文書: 読み取りのみ"), "{page}");
+    assert!(page.contains("変更: 専用の worktree"), "{page}");
+    assert!(!page.contains("OpenAI"), "{page}");
+    assert!(!page.contains("API キー"), "{page}");
+}
+
+#[test]
+fn the_header_shows_the_selected_agent_not_a_model() {
+    let (mut screen, _text) = prepared("conversation");
+    screen.demo = false;
+    screen.connected = true;
+    let mut view = screen.view.clone();
+    view.state.settings.agent = AgentKind::Codex;
+    view.state.runs.clear();
+    screen.receive(Update::View(view));
+    let status = label_text(&screen, screen.ids.status);
+    assert!(status.starts_with("codex · "), "{status}");
+}
+
+fn label_text(screen: &EmberScreen, id: WidgetId) -> String {
+    screen.tree.get::<Label>(id).unwrap().text().to_owned()
+}
+
+#[test]
+fn the_change_entry_needs_a_git_project_scope() {
+    let (mut screen, mut text) = prepared("welcome");
+    let entry = button_with_label(&screen, "変更を依頼").expect("the empty state offers it");
+    assert!(
+        screen.tree.is_enabled(entry),
+        "the demo scope is a Git project"
+    );
+
+    screen.scope = Scope::Global;
+    screen.refresh_needed = true;
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    let entry = button_with_label(&screen, "変更を依頼").unwrap();
+    assert!(
+        !screen.tree.is_enabled(entry),
+        "a personal scope has no repository"
+    );
+    assert!(
+        visible_text(&screen, screen.ids.history).contains("Git のプロジェクトを選ぶと使えます")
+    );
+    assert!(
+        screen
+            .act(Action::Suggest(Suggestion::Change), &mut text)
+            .is_err()
+    );
+    assert!(screen.area(screen.ids.objective).is_empty());
+}
+
+#[test]
+fn a_project_outside_git_does_not_enable_the_change_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = Scope::Project {
+        root: dir.path().to_str().unwrap().into(),
+    };
+    let (mut screen, mut text) = prepared("conversation");
+    screen.demo = false;
+    screen.scope = plain;
+    screen.refresh_needed = true;
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    assert!(!screen.git.1);
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    screen
+        .act(Action::Page(Page::Conversation), &mut text)
+        .unwrap();
+    assert!(screen.git.1, "re-checked when a page is opened");
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    screen.scope = Scope::Project {
+        root: sub.to_str().unwrap().into(),
+    };
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    assert!(screen.git.1, "a subdirectory of a repository counts");
+}
+
+#[test]
+fn the_change_entry_opens_a_draft_and_sends_a_change_run() {
+    let (mut screen, mut text) = prepared("conversation");
+    screen
+        .act(Action::Suggest(Suggestion::Change), &mut text)
+        .unwrap();
+    assert_eq!(screen.page, Page::Requests);
+    assert_eq!(screen.selected_kind(), RunKind::Change);
+    assert!(screen.area(screen.ids.objective).contains("worktree"));
+    assert!(screen.pending.is_none(), "a draft is not a request");
+    screen.set_area(screen.ids.objective, "ctl に --json を足す".into());
+    let (command, _) = screen.start_command().unwrap();
+    match command {
+        Command::StartRun {
+            kind,
+            objective,
+            scope,
+            ..
+        } => {
+            assert_eq!(kind, RunKind::Change);
+            assert_eq!(objective, "ctl に --json を足す");
+            assert_eq!(scope, crate::demo::scope());
+        }
+        other => panic!("{other:?}"),
+    }
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(label_text(&screen, screen.ids.form_note).contains("専用の worktree"));
+    // Outside a Git project the form refuses it before anything is sent.
+    screen.scope = Scope::Global;
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert_eq!(screen.start_command().err().as_deref(), Some(NOT_GIT));
+    assert!(!screen.tree.is_enabled(screen.ids.start));
+    assert!(label_text(&screen, screen.ids.form_note).contains("Git"));
+}
+
+#[test]
+fn the_service_refusal_reason_reaches_the_notice_and_keeps_the_draft() {
+    let (mut screen, _text) = prepared("conversation");
+    screen.demo = false;
+    screen.set_area(screen.ids.objective, "変更したい".into());
+    pending_draft(&mut screen, "change-1", "変更したい");
+    let reason = "この範囲では前の変更の依頼 run-3 がまだ終わっていません。";
+    screen.receive(Update::Command {
+        request_id: "change-1".into(),
+        result: Err(ClientError {
+            message: reason.into(),
+            outcome_unknown: false,
+        }),
+    });
+    assert!(screen.pending.is_none());
+    assert_eq!(screen.notice, reason);
+    assert_eq!(screen.area(screen.ids.objective), "変更したい");
+    assert!(label_text(&screen, screen.ids.notice).contains(reason));
+}
+
+#[test]
+fn a_completed_change_shows_its_worktree_diff_and_handoff() {
+    let (mut screen, mut text) = prepared("change");
+    let cards = visible_text(&screen, screen.ids.request_list);
+    assert!(cards.contains("完了 · 変更"), "{cards}");
+    assert!(cards.contains("claude · opus · high"), "{cards}");
+    assert!(
+        cards.contains("専用の worktree で作業 · …/ember/worktrees/3f9a1c/run-demo-change"),
+        "{cards}"
+    );
+    assert!(
+        cards.contains("3 files changed, 44 insertions(+), 4 deletions(-)"),
+        "{cards}"
+    );
+    assert!(cards.contains("未追跡 1 件"), "{cards}");
+    assert!(cards.contains("crates/noa-app/src/ctl.rs"), "{cards}");
+    assert!(cards.contains("Workflow に引き継ぐ"), "{cards}");
+    assert!(
+        !cards.contains("エンバーが開始"),
+        "the user started this one: {cards}"
+    );
+    assert!(!cards.contains("ペインを開く"), "{cards}");
+    // The same card is among the conversation's recent cards.
+    screen
+        .act(Action::Page(Page::Conversation), &mut text)
+        .unwrap();
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    let history = visible_text(&screen, screen.ids.history);
+    assert!(history.contains("Workflow に引き継ぐ"), "{history}");
+}
+
+#[test]
+fn a_delegated_change_says_who_started_it_and_links_the_message() {
+    let (mut screen, mut text) = prepared("delegated");
+    let history = visible_text(&screen, screen.ids.history);
+    assert!(history.contains("エンバーが開始"), "{history}");
+    assert!(history.contains("専用の worktree で作業"), "{history}");
+    assert!(
+        history.contains("ペインを開く"),
+        "running and focusable: {history}"
+    );
+    assert!(
+        !history.contains("Workflow に引き継ぐ"),
+        "not completed: {history}"
+    );
+    let link = button_with_label(&screen, "開始した会話を見る").expect("the origin message");
+    let action = screen
+        .actions
+        .iter()
+        .find(|(id, _)| *id == link)
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(action, Action::ReadMessage("message-demo-assistant".into()));
+    screen.act(action, &mut text).unwrap();
+    assert!(matches!(screen.preview, Some(Preview::Text)));
+}
+
+#[test]
+fn a_worktree_note_is_shown_on_the_card() {
+    let (mut screen, mut text) = prepared("change");
+    let mut view = screen.view.clone();
+    let run = view.state.runs.last_mut().unwrap();
+    run.worktree_note =
+        Some("git が worktree の削除を断りました: 未コミットの変更があります".into());
+    screen.receive(Update::View(view));
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    let cards = visible_text(&screen, screen.ids.request_list);
+    assert!(
+        cards.contains("worktree: git が worktree の削除を断りました"),
+        "{cards}"
+    );
+}
+
+#[test]
+fn a_run_that_needs_attention_offers_its_pane_only_when_the_service_does() {
+    let (mut screen, mut text) = prepared("attention");
+    let pane = button_with_label(&screen, "ペインを開く").expect("focusable");
+    let action = screen
+        .actions
+        .iter()
+        .find(|(id, _)| *id == pane)
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(action, Action::FocusRun("run-demo-attention".into()));
+    assert!(screen.tree.is_enabled(pane));
+    // In the demo nothing is sent, and the reason is shown.
+    assert!(screen.act(action, &mut text).is_err());
+
+    let mut view = screen.view.clone();
+    view.focusable_runs.clear();
+    screen.receive(Update::View(view));
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    assert!(button_with_label(&screen, "ペインを開く").is_none());
+}
+
+#[test]
+fn a_refused_focus_shows_the_error_text() {
+    let (mut screen, _text) = prepared("attention");
+    screen.receive(Update::Focus(Err("ペインはもう開いていません".into())));
+    assert_eq!(
+        screen.notice,
+        "ペインを開けません: ペインはもう開いていません"
+    );
+    assert!(label_text(&screen, screen.ids.notice).contains("ペインはもう開いていません"));
+    screen.receive(Update::Focus(Ok(())));
+    assert_eq!(screen.notice, "ペインを前面に出しました");
+}
+
+/// Every visible widget lies inside its parent horizontally, and no two
+/// visible siblings overlap. A scroll view's content may extend below it.
+fn assert_laid_out(screen: &EmberScreen, id: WidgetId, size: Size, context: &str) {
+    laid_out(screen, id, size, context, false);
+}
+
+fn laid_out(screen: &EmberScreen, id: WidgetId, size: Size, context: &str, in_scroll: bool) {
+    if screen.tree.is_hidden(id) {
+        return;
+    }
+    let parent = bounds(screen, id);
+    let scrolls = screen
+        .tree
+        .get::<noa_gpui_core::widgets::ScrollView>(id)
+        .is_some();
+    let children: Vec<WidgetId> = screen
+        .tree
+        .children(id)
+        .iter()
+        .copied()
+        .filter(|child| !screen.tree.is_hidden(*child) && screen.tree.layout(*child).is_some())
+        .collect();
+    let rects: Vec<Rect> = children
+        .iter()
+        .map(|child| bounds(screen, *child))
+        .collect();
+    for (index, rect) in rects.iter().enumerate() {
+        assert!(
+            rect.x >= parent.x - 1.0 && rect.x + rect.width <= parent.x + parent.width + 1.0,
+            "{context}: child {rect:?} leaves its parent {parent:?} (size {size:?})"
+        );
+        if !in_scroll && !scrolls {
+            assert!(
+                rect.y >= parent.y - 1.0 && rect.y + rect.height <= parent.y + parent.height + 1.0,
+                "{context}: child {rect:?} leaves its parent {parent:?} vertically"
+            );
+        }
+        for other in &rects[index + 1..] {
+            let across =
+                rect.x.max(other.x) < (rect.x + rect.width).min(other.x + other.width) - 1.0;
+            let down =
+                rect.y.max(other.y) < (rect.y + rect.height).min(other.y + other.height) - 1.0;
+            assert!(!(across && down), "{context}: {rect:?} overlaps {other:?}");
+        }
+    }
+    for child in children {
+        laid_out(screen, child, size, context, in_scroll || scrolls);
+    }
+}
+
+#[test]
+fn the_new_pages_lay_out_without_overlap_at_both_sizes() {
+    for (kind, pages) in [
+        ("settings", vec![Page::Settings]),
+        ("change", vec![Page::Requests, Page::Conversation]),
+        ("delegated", vec![Page::Conversation, Page::Requests]),
+        ("attention", vec![Page::Requests, Page::Conversation]),
+        ("welcome", vec![Page::Conversation]),
+    ] {
+        for size in [Size::new(1120.0, 780.0), Size::new(720.0, 640.0)] {
+            let (mut screen, mut text) = prepared(kind);
+            for page in &pages {
+                screen.act(Action::Page(*page), &mut text).unwrap();
+                screen.prepare(size, &mut text);
+                let root = screen.ids.shell;
+                assert_laid_out(&screen, root, size, &format!("{kind}/{page:?}"));
+                let window = bounds(&screen, root);
+                assert!(
+                    window.x + window.width <= size.width + 1.0,
+                    "{kind}/{page:?}: {window:?} in {size:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_change_card_wraps_instead_of_clipping() {
+    let (mut screen, mut text) = prepared("change");
+    let mut view = screen.view.clone();
+    let run = view.state.runs.last_mut().unwrap();
+    run.objective = "長い目的です。".repeat(60);
+    run.worktree = Some(format!(
+        "/workspace/{}/ember/worktrees/3f9a1c/run-demo-change",
+        "deep/".repeat(40)
+    ));
+    run.change.as_mut().unwrap().stat = (0..12)
+        .map(|n| {
+            format!(
+                " crates/noa-app/src/very/long/{}/file-{n}.rs | 3 +++\n",
+                "dir".repeat(30)
+            )
+        })
+        .collect::<String>()
+        + " 12 files changed, 36 insertions(+)\n";
+    screen.receive(Update::View(view));
+    for size in [Size::new(1120.0, 780.0), Size::new(720.0, 640.0)] {
+        screen.prepare(size, &mut text);
+        assert_laid_out(&screen, screen.ids.shell, size, "long change card");
+        let cards = visible_text(&screen, screen.ids.request_list);
+        assert!(cards.contains("ほか 7 ファイル"), "{cards}");
+        assert!(
+            cards.contains("…/ember/worktrees/3f9a1c/run-demo-change") || cards.contains("…/deep"),
+            "{cards}"
+        );
+    }
+}
+
+// ---- round 3: delegation outcome, held runs, commits ----
+
+#[test]
+fn a_delegation_is_shown_beside_the_message_not_in_its_text() {
+    let (mut screen, mut text) = prepared("delegated");
+    let history = visible_text(&screen, screen.ids.history);
+    assert!(
+        history.contains("エンバーが変更の依頼 run-demo-change を開始しました"),
+        "{history}"
+    );
+    assert!(
+        history.contains("…/ember/worktrees/3f9a1c/run-demo-change"),
+        "{history}"
+    );
+    assert!(
+        !screen.view.state.messages[1]
+            .content
+            .contains("開始しました"),
+        "the reply text carries no note"
+    );
+    let mut view = screen.view.clone();
+    view.state.runs[0].delegation = Some(ember::model::Delegation::Refused {
+        reason: "この範囲では前の変更が終わっていません".into(),
+    });
+    screen.receive(Update::View(view));
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    let history = visible_text(&screen, screen.ids.history);
+    assert!(
+        history.contains(
+            "エンバーは変更の依頼を開始していません: この範囲では前の変更が終わっていません"
+        ),
+        "{history}"
+    );
+}
+
+#[test]
+fn a_held_change_says_so_and_can_be_confirmed_but_not_deleted() {
+    let (mut screen, mut text) = prepared("attention");
+    let cards = visible_text(&screen, screen.ids.request_list);
+    assert!(
+        cards.contains("エージェントのペインがまだ動いている可能性があります"),
+        "{cards}"
+    );
+    assert!(cards.contains("コミット 2 件"), "{cards}");
+    assert!(cards.contains("完了とせず要確認にしています"), "{cards}");
+    let resolve = button_with_label(&screen, "確認済みにする").expect("a held, ended run");
+    let action = screen
+        .actions
+        .iter()
+        .find(|(id, _)| *id == resolve)
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(action, Action::ResolveChange("run-demo-held".into()));
+    // The held run's delete button is disabled; the other run's is not
+    // (disabled only by the demo, so compare the two).
+    let deletes: Vec<(String, WidgetId)> = screen
+        .actions
+        .iter()
+        .filter_map(|(id, action)| match action {
+            Action::DeleteRun(run) => Some((run.clone(), *id)),
+            _ => None,
+        })
+        .collect();
+    assert!(deletes.iter().any(|(run, _)| run == "run-demo-held"));
+    screen.demo = false;
+    screen.connected = true;
+    screen.sync_chrome();
+    for (run, id) in deletes {
+        assert_eq!(screen.tree.is_enabled(id), run != "run-demo-held", "{run}");
+    }
+    // Resolving is a command to the service, and not available while a
+    // previous command is pending.
+    assert!(screen.tree.is_enabled(resolve));
+    let _ = &mut text;
+}
+
+#[test]
+fn a_service_refusal_for_a_held_run_is_readable() {
+    let (mut screen, _text) = prepared("attention");
+    screen.demo = false;
+    pending_draft(&mut screen, "delete-held", "x");
+    let reason = "変更のエージェントのペインが残っていて、まだ動いている可能性があります。ペインを閉じるか、確認済みにしてから操作してください";
+    screen.receive(Update::Command {
+        request_id: "delete-held".into(),
+        result: Err(ClientError {
+            message: reason.into(),
+            outcome_unknown: false,
+        }),
+    });
+    assert!(label_text(&screen, screen.ids.notice).contains("確認済みにしてから操作してください"));
 }

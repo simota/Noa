@@ -275,7 +275,9 @@ impl App {
                     key.0,
                     card,
                     attachable,
-                    surface.map(surface_facts).unwrap_or_default(),
+                    surface
+                        .map(|surface| surface_facts(surface, state))
+                        .unwrap_or_default(),
                 ));
                 if let Some(surface) = surface {
                     terminals.insert(key, surface.terminal.clone());
@@ -323,7 +325,7 @@ impl App {
                     attachable,
                     self.session_store
                         .pending_agent_kind(Self::session_card_id(window_id, pane_id)),
-                    surface_facts(surface),
+                    surface_facts(surface, state),
                 ));
                 terminals.insert(key, surface.terminal.clone());
             }
@@ -1403,8 +1405,15 @@ fn uncarded_panes(
 }
 
 /// `Panel` facts that live on the `Surface` (agent-orchestration D1).
-fn surface_facts(surface: &Surface) -> PanelSurfaceFacts {
+fn surface_facts(surface: &Surface, window: &WindowState) -> PanelSurfaceFacts {
     PanelSurfaceFacts {
+        // The tab's flag is an `AtomicBool` the UI thread owns the writes of;
+        // a relaxed load takes no lock, as `toggle_auto_approve` reads it.
+        auto_approve: Some(
+            window
+                .auto_approve_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ),
         surface_id: surface.surface_id.clone(),
         exit: surface.exited.then_some(surface.exit_status).flatten(),
         parent_pane_id: surface.orchestration.as_ref().and_then(|meta| meta.parent),

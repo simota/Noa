@@ -704,6 +704,8 @@ pub(crate) struct PanelSurfaceFacts {
     pub(crate) cwd: Option<String>,
     /// What an IPC spawn ran here (`Panel.spawn`).
     pub(crate) spawn: Option<noa_ipc::PanelSpawn>,
+    /// The tab's Toggle Auto Approve state (`Panel.autoApprove`).
+    pub(crate) auto_approve: Option<bool>,
 }
 
 /// `SessionCard` -> wire `Panel` (spec §L2 "ID モデル & Panel メタデータ":
@@ -746,6 +748,7 @@ pub(crate) fn card_to_panel(
         parent_pane_id: facts.parent_pane_id.map(WireId),
         label: facts.label,
         spawn: facts.spawn,
+        auto_approve: facts.auto_approve,
     }
 }
 
@@ -787,6 +790,7 @@ pub(crate) fn bare_panel(
         parent_pane_id: facts.parent_pane_id.map(WireId),
         label: facts.label,
         spawn: facts.spawn,
+        auto_approve: facts.auto_approve,
     }
 }
 
@@ -904,6 +908,7 @@ mod tests {
         });
         card.agent_seq = 4;
         let facts = PanelSurfaceFacts {
+            auto_approve: None,
             surface_id: Some("0x00000000000000aa".to_string()),
             exit: Some(crate::events::ChildExit {
                 runtime_ms: 10,
@@ -956,6 +961,27 @@ mod tests {
 
         assert!(panel.agent.is_none());
         assert!(panel.exit.is_none() && panel.parent_pane_id.is_none() && panel.label.is_none());
+    }
+
+    #[test]
+    fn a_panel_carries_its_tabs_auto_approve_state() {
+        let on = PanelSurfaceFacts {
+            auto_approve: Some(true),
+            ..PanelSurfaceFacts::default()
+        };
+        let card = agent_card(Some("claude"));
+        assert_eq!(
+            card_to_panel(8, 1, 2, &card, true, on.clone()).auto_approve,
+            Some(true)
+        );
+        assert_eq!(
+            bare_panel(8, 1, 2, true, AgentKind::Generic, on).auto_approve,
+            Some(true)
+        );
+        assert_eq!(
+            card_to_panel(8, 1, 2, &card, true, PanelSurfaceFacts::default()).auto_approve,
+            None
+        );
     }
 
     // Review finding: every spawned worker listed `"cwd":""`, since only

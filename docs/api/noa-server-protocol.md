@@ -342,6 +342,7 @@ When the subscription queue overflows, the oldest notifications are dropped and 
   "surfaceId": "0x2f9c0e5a7b1d4c33",
   "agent": { "kind": "claude", "state": "input", "detail": "", "seq": 7, "blocked": "question" },
   "exit": { "code": 0 },
+  "autoApprove": false,
   "parentPaneId": "1", "label": "fix-tests",
   "spawn": { "argv": ["claude", "--model", "sonnet"], "startedAt": 1763700000 }
 }
@@ -353,6 +354,7 @@ The last six keys are optional and omitted when they do not apply:
 - `agent`: present when the foreground process is a recognized coding agent (`kind` is `claude`, `codex`, or `agy`) or when an `OSC 777;noa-agent` report arrived. `state`/`detail` mirror the last report (`running`, `permission`, `input`, `finished`, `error`; absent after `clear`). `seq` counts reports for this pane, every report including `clear` adding one, so a client that sends input can ignore a report that predates it. `blocked` is `"permission"` or `"question"`, present only while the last report was an `OSC 7501` blocked report: `kind=permission` gives state `permission` with `blocked:"permission"`; any other kind (or none) gives state `input` with `blocked:"question"`, a dialog where Enter picks the first choice; `kind=auth` gives state `error` and no `blocked`. Any later report clears it, so a `state:"input"` without `blocked` is an agent idle at its prompt (or a hook report). When the foreground process is not known yet, `kind` comes from the report's `app=` or from `spawn.argv[0]`.
 - `exit`: present only while a pane whose child exited is held open (`config.waitAfterCommand`, or an abnormal exit). `code` is omitted when the platform reported none.
 - `parentPaneId` / `label`: as given to the spawn extensions.
+- `autoApprove`: the pane's tab's Toggle Auto Approve state (`true` while the tab auto-approves agent prompts). It is per tab, so every pane of a tab reports the same value, and it follows the user's toggles. Absent from a server that predates it: read absence as unknown, not as off. It is a `PanelField`, so a `fields` filter can name it.
 - `spawn`: for a pane a spawn extension started with `config.command`: the `argv` it ran and `startedAt`, Unix seconds when the pane was created. Absent for a pane started with a shell or any other way, and not kept across a relaunch.
 
 A pane is listed even before its first output (a pane spawned with `parentPaneId` or `label` from the moment the spawn returns); until then its `name` and `cwd` are empty and it has no `agent`.

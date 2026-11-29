@@ -14,7 +14,7 @@ use noa_gpui_text::TextStore;
 
 const DEFAULT_SIZE: (u32, u32) = (1120, 780);
 const MIN_SIZE: (u32, u32) = (720, 640);
-const USAGE: &str = "Usage: ember [--repo=PATH]\n       ember --demo[=welcome|conversation|requests|memory|settings|error] [--snapshot=PNG] [--size=1120x780]\n\nA personal assistant window for Noa.\nDemos and snapshots never start the service, read projects, or call a provider.\n--widget-settings opens the shared widget appearance settings.";
+const USAGE: &str = "Usage: ember [--repo=PATH]\n       ember --demo[=welcome|conversation|requests|memory|settings|error|change|delegated|attention] [--snapshot=PNG] [--size=1120x780]\n\nA personal assistant window for Noa.\nDemos and snapshots never start the service, read projects, or start an agent.\n--widget-settings opens the shared widget appearance settings.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -53,7 +53,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Args, String> {
             let kind = argument.strip_prefix("--demo=").unwrap_or("conversation");
             if !demo::KINDS.contains(&kind) {
                 return Err(
-                    "unknown demo; use welcome, conversation, requests, memory, settings or error"
+                    "unknown demo; use welcome, conversation, requests, memory, settings, error, change, delegated or attention"
                         .into(),
                 );
             }
@@ -128,7 +128,8 @@ fn main() -> Result<(), String> {
     }
     if args.service {
         let root = args.data_dir.ok_or("service data directory missing")?;
-        return ember::service::run(root, Arc::new(ember::backend::OpenAiBackend::new()));
+        let backend = ember::agent::NoaAgentBackend::new(root.clone())?;
+        return ember::service::run(root, Arc::new(backend));
     }
     let options = AppOptions {
         title: "Noa · エンバー".into(),
@@ -137,9 +138,12 @@ fn main() -> Result<(), String> {
         ..AppOptions::new("Noa Ember")
     };
     if let Some(kind) = args.demo {
-        let mut screen = ui::EmberScreen::demo(&kind);
         if let Some(path) = args.snapshot {
             let mut renderer = Headless::software();
+            let avatar = ui::avatar::Avatar::upload(|width, height, rgba| {
+                Some(renderer.create_image(width, height, rgba))
+            });
+            let mut screen = ui::EmberScreen::demo(&kind, avatar);
             let mut text = TextStore::new(Default::default());
             screen.prepare(Size::new(args.size.0 as f32, args.size.1 as f32), &mut text);
             renderer
@@ -150,9 +154,12 @@ fn main() -> Result<(), String> {
             println!("wrote {}", path.display());
             return Ok(());
         }
-        return App::new(options, move |_| Box::new(screen))
-            .run()
-            .map_err(|error| error.to_string());
+        return App::new(options, move |setup| {
+            let avatar = ui::avatar::Avatar::upload_to_gpu(setup);
+            Box::new(ui::EmberScreen::demo(&kind, avatar))
+        })
+        .run()
+        .map_err(|error| error.to_string());
     }
     let root = ember::client::default_root()?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -163,6 +170,7 @@ fn main() -> Result<(), String> {
             executable,
             args.repo,
             Arc::new(move || waker.wake()),
+            ui::avatar::Avatar::upload_to_gpu(setup),
         ))
     })
     .run()

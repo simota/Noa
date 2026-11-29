@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{MAX_TEXT_BYTES, Run, RunStatus, Scope, valid_id};
+use crate::model::{MAX_TEXT_BYTES, Run, RunKind, RunStatus, Scope, valid_id};
 use crate::store;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,8 +45,6 @@ fn repository(path: &Path) -> Result<PathBuf, String> {
         ])
         .arg(path)
         .args(["rev-parse", "--show-toplevel"])
-        .env_remove("NOA_EMBER_OPENAI_API_KEY")
-        .env_remove("OPENAI_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -83,28 +81,87 @@ fn repository(path: &Path) -> Result<PathBuf, String> {
     if !status.success() || bytes.len() > 4096 {
         return Err("選択したプロジェクトはGitリポジトリではありません".into());
     }
-    let value = std::str::from_utf8(&bytes)
-        .map_err(|_| "プロジェクトのパスはUTF-8である必要があります")?
-        .trim_end_matches(['\n', '\r']);
+    // Exactly one newline ends git's line; a path that itself ends in a
+    // newline then holds a control character and is refused below, never
+    // taken for its sibling without one (review 2 #4).
+    let value =
+        std::str::from_utf8(&bytes).map_err(|_| "プロジェクトのパスはUTF-8である必要があります")?;
+    let value = value.strip_suffix('\n').unwrap_or(value);
     if value.chars().any(char::is_control) {
         return Err("プロジェクトのパスに制御文字があります".into());
     }
     std::fs::canonicalize(value).map_err(|_| "プロジェクトの保存先を確認できません".into())
 }
 
-pub fn prepare(root: &Path, run: &Run) -> Result<PreparedHandoff, String> {
+/// What the service checked for a handoff that the run alone does not say.
+#[derive(Clone, Debug, Default)]
+pub struct Source {
+    /// A change run's worktree, verified as the one Ember made and still
+    /// registered (review 2 #10). Workflow is started on it.
+    pub worktree: Option<PathBuf>,
+    /// For a change a conversation delegated: what the user wrote in that
+    /// conversation (`None` inside when it was deleted). The run's own
+    /// objective was written by the agent.
+    pub original: Option<Option<String>>,
+}
+
+pub fn prepare(root: &Path, run: &Run, source: &Source) -> Result<PreparedHandoff, String> {
     if run.status != RunStatus::Completed || !valid_id(&run.id) {
         return Err("完了済みの依頼を選択してください".into());
     }
     let Scope::Project { root: project } = &run.scope else {
         return Err("Workflowに引き継ぐにはプロジェクトを選択して依頼してください".into());
     };
-    let repo = repository(Path::new(project))?;
     let answer = run.answer.as_deref().ok_or("引き継ぐ結果がありません")?;
-    let objective = format!(
-        "エンバーから引き継いだ依頼\n\n## ユーザーの依頼\n{}\n\n## 参考となる回答\n{}\n\n開始前に目的と対象リポジトリを確認してください。参考となる回答は未検証の下書きです。",
-        run.objective, answer
-    );
+    // The user's words and an agent's are never presented as the same.
+    let request = match &source.original {
+        None => format!("## ユーザーの依頼\n{}", run.objective),
+        Some(original) => format!(
+            "## ユーザーの依頼（会話での元の発言）\n{}\n\n## エージェントが書いた変更の指示\n{}",
+            original
+                .as_deref()
+                .unwrap_or("（元の発言は削除されています）"),
+            run.objective
+        ),
+    };
+    let (repo, objective) = if run.kind == RunKind::Change {
+        // D9: a change run's work is in its worktree; Workflow starts on
+        // that worktree, never on the user's checkout with a copy of the
+        // text alone.
+        let worktree = source
+            .worktree
+            .as_deref()
+            .ok_or("この変更の依頼には、エンバーが作った作業用 worktree がありません")?;
+        let repo = repository(worktree)?;
+        if repo != worktree {
+            return Err("作業用 worktree を Workflow の対象として確認できません".into());
+        }
+        let base = run.worktree_base.as_deref().unwrap_or("?");
+        let diff = run
+            .change
+            .as_ref()
+            .map(|c| {
+                let stat = if c.stat.trim().is_empty() {
+                    "（追跡中のファイルの変更なし）".to_owned()
+                } else {
+                    c.stat.trim_end().to_owned()
+                };
+                format!("{}\n\n```\n{stat}\n```", c.headline())
+            })
+            .unwrap_or_else(|| "差分の記録はありません".into());
+        let objective = format!(
+            "エンバーから引き継いだ変更\n\n{request}\n\n## 作業用 worktree\n{}\n\nエンバーのエージェントがこの worktree（コミット {base} から作った detached checkout）に変更を残しています。エージェントの作業後、HEAD は作成時のコミットのままで、変更は未コミットでした。push の有無は確認していません。\n\n## 差分の概要\n{diff}\n\n## エージェントの報告\n{}\n\n開始前に worktree の差分を確認してください。報告は未検証です。",
+            worktree.display(),
+            answer
+        );
+        (repo, objective)
+    } else {
+        let objective = format!(
+            "エンバーから引き継いだ依頼\n\n{request}\n\n## 参考となる回答\n{}\n\n開始前に目的と対象リポジトリを確認してください。参考となる回答は未検証の下書きです。",
+            answer
+        );
+        (repository(Path::new(project))?, objective)
+    };
     if objective.len() > MAX_TEXT_BYTES {
         return Err("引き継ぐ内容が64KiBを超えています。要約した依頼を作成してください".into());
     }
@@ -191,8 +248,6 @@ fn launch(program: &Path, prepared: &PreparedHandoff) -> Result<(), String> {
     let mut child = Command::new(program)
         .arg(format!("--repo={}", prepared.repo.display()))
         .arg(format!("--ember-origin={}", prepared.path.display()))
-        .env_remove("NOA_EMBER_OPENAI_API_KEY")
-        .env_remove("OPENAI_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -248,8 +303,8 @@ mod tests {
             status: RunStatus::Completed,
             ..Run::default()
         };
-        let a = prepare(&root.join("store"), &run).unwrap();
-        let b = prepare(&root.join("store"), &run).unwrap();
+        let a = prepare(&root.join("store"), &run, &Source::default()).unwrap();
+        let b = prepare(&root.join("store"), &run, &Source::default()).unwrap();
         assert_eq!(a.path, b.path);
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&a.path).unwrap()).unwrap();
@@ -265,9 +320,84 @@ mod tests {
         std::fs::remove_file(&a.path).unwrap();
         assert!(validate_prepared(&a).is_err());
         run.scope = Scope::Global;
-        assert!(prepare(&root.join("store"), &run).is_err());
+        assert!(prepare(&root.join("store"), &run, &Source::default()).is_err());
         run.status = RunStatus::Running;
-        assert!(prepare(&root.join("store"), &run).is_err());
+        assert!(prepare(&root.join("store"), &run, &Source::default()).is_err());
+    }
+
+    /// D9 + review 2 #10: a completed change run is handed over on its
+    /// worktree (Workflow's repository is the worktree, where the
+    /// uncommitted changes are), with the diff, and the user's words apart
+    /// from the agent's; the draft keeps the digest checks.
+    #[test]
+    fn a_change_run_hands_over_its_worktree_and_diff() {
+        let (_temp, top) = crate::agent::worktree::tests::repo();
+        let (_s, store) = crate::agent::worktree::tests::store();
+        let repository = crate::agent::worktree::repository(&top).unwrap();
+        let made = crate::agent::worktree::create(
+            &repository,
+            &crate::agent::worktree::path_for(&store, &repository, "run-2"),
+        )
+        .unwrap();
+        std::fs::write(made.path.join("tracked.txt"), "edited\n").unwrap();
+        let mut run = Run {
+            id: "run-2".into(),
+            kind: RunKind::Change,
+            scope: Scope::Project {
+                root: top.to_string_lossy().into_owned(),
+            },
+            objective: "入力の検証を足す".into(),
+            answer: Some("validate() を追加した。".into()),
+            status: RunStatus::Completed,
+            worktree: Some(made.path.to_string_lossy().into_owned()),
+            worktree_base: Some(made.base.clone()),
+            repository: Some(repository),
+            change: Some(crate::model::ChangeSummary {
+                stat: " src/lib.rs | 4 ++++\n 1 file changed, 4 insertions(+)\n".into(),
+                untracked: 2,
+                ..Default::default()
+            }),
+            ..Run::default()
+        };
+        let source = Source {
+            worktree: Some(made.path.clone()),
+            original: Some(Some("入力チェックを入れて".into())),
+        };
+        let prepared = prepare(&store, &run, &source).unwrap();
+        assert_eq!(prepared.repo, made.path, "Workflow opens the worktree");
+        let objective = &prepared.objective;
+        assert!(objective.contains(&made.path.to_string_lossy().into_owned()));
+        assert!(objective.contains("1 file changed, 4 insertions(+)"));
+        assert!(objective.contains("未追跡 2 件"));
+        assert!(objective.contains("validate() を追加した。"));
+        assert!(objective.contains(&made.base));
+        assert!(objective.contains("## ユーザーの依頼（会話での元の発言）\n入力チェックを入れて"));
+        assert!(objective.contains("## エージェントが書いた変更の指示\n入力の検証を足す"));
+        assert!(!objective.contains("コミット・プッシュはしていません"));
+        validate_prepared(&prepared).unwrap();
+        // The draft is still checked against its digest.
+        let mut changed = prepared.clone();
+        changed.objective.push('x');
+        assert!(validate_prepared(&changed).is_err());
+        // A change the user started is the user's request.
+        let own = prepare(
+            &store,
+            &run,
+            &Source {
+                original: None,
+                ..source.clone()
+            },
+        )
+        .unwrap();
+        assert!(
+            own.objective
+                .contains("## ユーザーの依頼\n入力の検証を足す")
+        );
+        assert!(!own.objective.contains("エージェントが書いた"));
+        // Without the verified worktree, nothing is handed over.
+        assert!(prepare(&store, &run, &Source::default()).is_err());
+        run.worktree = None;
+        assert!(prepare(&store, &run, &Source::default()).is_err());
     }
 
     #[test]

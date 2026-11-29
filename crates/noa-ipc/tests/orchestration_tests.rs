@@ -101,6 +101,7 @@ impl IpcBackend for SpawnBackend {
 
 fn panel(pane: u64, seq: u64) -> Panel {
     Panel {
+        auto_approve: None,
         window_group_id: WireId(1),
         window_id: WireId(1),
         pane_id: WireId(pane),

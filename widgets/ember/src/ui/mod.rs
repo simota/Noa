@@ -1,5 +1,7 @@
 pub(crate) mod avatar;
+mod discovery;
 mod feed;
+mod reuse;
 mod runcard;
 mod style;
 mod thread;
@@ -14,6 +16,7 @@ use std::sync::Arc;
 use ember::model::{
     AgentKind, Attachment, Command, MemoryEntry, RunKind, RunStatus, Scope, Settings, View,
 };
+use ember::reuse::{PreparedReuse, ReuseMode};
 use noa_gpui_core::widgets::{
     ButtonClicked, CheckState, Checkbox, CheckboxChanged, Container, Label, PopUpButton,
     SelectionChanged, TextArea, TextField, TextView,
@@ -108,6 +111,17 @@ enum Suggestion {
 enum Action {
     Page(Page),
     FilterActivity(ActivityFilter),
+    SearchHistory,
+    ClearHistorySearch,
+    OlderHistory,
+    NewerHistory,
+    LatestHistory,
+    SearchActivity,
+    ClearActivitySearch,
+    PrepareReuse(String, ReuseMode),
+    ReviewReuse(Page),
+    ClearReuse(Page),
+    ChangePreview(String),
     Suggest(Suggestion),
     PickAgent(AgentKind),
     FocusRun(String),
@@ -146,6 +160,15 @@ enum Action {
 enum Completion {
     Composer(String, Vec<String>),
     Objective(String, Vec<String>),
+    Reused {
+        page: Page,
+        kind: RunKind,
+        source: String,
+        mode: ReuseMode,
+        scope: Scope,
+        objective: String,
+        paths: Vec<String>,
+    },
     Memory {
         id: Option<String>,
         scope: Scope,
@@ -161,6 +184,14 @@ struct Pending {
     command: Command,
     completion: Completion,
     in_flight: bool,
+}
+
+struct PendingDiff {
+    id: String,
+    run_id: String,
+    scope: Scope,
+    page: Page,
+    invalidated: bool,
 }
 
 enum Preview {
@@ -187,12 +218,20 @@ struct Ids {
     scope_label: WidgetId,
     history: WidgetId,
     history_scroll: WidgetId,
+    history_search: WidgetId,
+    history_summary: WidgetId,
+    history_older: WidgetId,
+    history_newer: WidgetId,
+    history_latest: WidgetId,
     composer: WidgetId,
     send: WidgetId,
     stop: WidgetId,
     request_list: WidgetId,
     request_scroll: WidgetId,
     objective: WidgetId,
+    activity_search: WidgetId,
+    reuse_panels: [WidgetId; 2],
+    reuse_labels: [WidgetId; 2],
     kind: WidgetId,
     start: WidgetId,
     archive_toggle: WidgetId,
@@ -251,6 +290,16 @@ pub(crate) struct EmberScreen {
     notice: String,
     show_archived: bool,
     activity_filter: ActivityFilter,
+    discovery_scope: Scope,
+    history_query: String,
+    history_search_ids: std::collections::HashSet<String>,
+    history_anchor: Option<String>,
+    history_scroll_reset: Option<bool>,
+    activity_query: String,
+    activity_search_ids: std::collections::HashSet<String>,
+    reuse_drafts: [Option<PreparedReuse>; 2],
+    reuse_pending: Option<reuse::PendingReuse>,
+    diff_pending: Option<PendingDiff>,
     refresh_needed: bool,
     narrow: Option<bool>,
 }
@@ -313,6 +362,16 @@ impl EmberScreen {
             notice: String::new(),
             show_archived: false,
             activity_filter: ActivityFilter::All,
+            discovery_scope: Scope::Global,
+            history_query: String::new(),
+            history_search_ids: std::collections::HashSet::new(),
+            history_anchor: None,
+            history_scroll_reset: None,
+            activity_query: String::new(),
+            activity_search_ids: std::collections::HashSet::new(),
+            reuse_drafts: [None, None],
+            reuse_pending: None,
+            diff_pending: None,
             refresh_needed: true,
             narrow: None,
         };
@@ -404,9 +463,13 @@ impl EmberScreen {
             let git = match &self.scope {
                 Scope::Global => false,
                 Scope::Project { .. } if self.demo => true,
-                Scope::Project { root } => std::path::Path::new(root)
-                    .ancestors()
-                    .any(|dir| dir.join(".git").exists()),
+                Scope::Project { root } => std::path::Path::new(root).ancestors().any(|dir| {
+                    let marker = dir.join(".git");
+                    // Worktrees use a gitfile. A directory marker needs
+                    // HEAD; an empty .git directory is not a repository.
+                    // The service still performs the authoritative checks.
+                    marker.is_file() || (marker.is_dir() && marker.join("HEAD").is_file())
+                }),
             };
             self.git = (self.scope.clone(), git);
         }
@@ -416,6 +479,9 @@ impl EmberScreen {
         self.refresh_git();
         match action {
             Action::Page(page) => {
+                if let Some(pending) = &mut self.diff_pending {
+                    pending.invalidated = true;
+                }
                 self.git = (Scope::Global, false);
                 self.refresh_git();
                 self.page = page;
@@ -434,6 +500,38 @@ impl EmberScreen {
             Action::FilterActivity(filter) => {
                 self.activity_filter = filter;
                 self.refresh_needed = true;
+            }
+            Action::SearchHistory
+            | Action::ClearHistorySearch
+            | Action::OlderHistory
+            | Action::NewerHistory
+            | Action::LatestHistory
+            | Action::SearchActivity
+            | Action::ClearActivitySearch => self.discover(&action)?,
+            Action::PrepareReuse(run_id, mode) => self.prepare_reuse(run_id, mode)?,
+            Action::ReviewReuse(page) => self.review_reuse(page)?,
+            Action::ClearReuse(page) => {
+                self.reuse_drafts[reuse::index(page)] = None;
+                self.notice =
+                    "保存済みの資料・結果の参照を外しました。入力中の文章は残しています。".into();
+            }
+            Action::ChangePreview(run_id) => {
+                if self.diff_pending.is_some() {
+                    return Err("差分を読み取っています。会話や他の依頼は続けられます。".into());
+                }
+                let id = ember::client::request_id();
+                self.job(Job::ChangePreview {
+                    request_id: id.clone(),
+                    run_id: run_id.clone(),
+                })?;
+                self.diff_pending = Some(PendingDiff {
+                    id,
+                    run_id,
+                    scope: self.scope.clone(),
+                    page: self.page,
+                    invalidated: false,
+                });
+                self.notice = "保存された作業場所を確認し、現在の差分を読み取っています…".into();
             }
             Action::PickAgent(kind) => {
                 if !self.agent_installed(kind) {
@@ -514,14 +612,19 @@ impl EmberScreen {
                     return Err("入力は64KiB以内に整理してください".into());
                 }
                 let paths = self.attachment_paths();
-                self.command(
-                    Command::Send {
-                        text: draft.clone(),
-                        scope: self.scope.clone(),
-                        attachments: paths.clone(),
-                    },
-                    Completion::Composer(draft, paths),
-                )?;
+                let (command, completion) = self
+                    .reuse_command(Page::Conversation, RunKind::Conversation, &draft, &paths)?
+                    .unwrap_or_else(|| {
+                        (
+                            Command::Send {
+                                text: draft.clone(),
+                                scope: self.scope.clone(),
+                                attachments: paths.clone(),
+                            },
+                            Completion::Composer(draft, paths),
+                        )
+                    });
+                self.command(command, completion)?;
             }
             Action::Start => {
                 let (command, completion) = self.start_command()?;
@@ -784,6 +887,9 @@ impl EmberScreen {
             return Err(NOT_GIT.into());
         }
         let paths = self.attachment_paths();
+        if let Some(reused) = self.reuse_command(Page::Requests, kind, &objective, &paths)? {
+            return Ok(reused);
+        }
         Ok((
             Command::StartRun {
                 kind,
@@ -826,6 +932,9 @@ impl EmberScreen {
     }
 
     fn open_text(&mut self, title: String, body: String, note: &str) {
+        if let Some(pending) = &mut self.diff_pending {
+            pending.invalidated = true;
+        }
         self.label(self.ids.preview_title, visible(&title));
         self.label(self.ids.preview_note, note);
         self.tree
@@ -856,6 +965,48 @@ impl EmberScreen {
                 }
                 self.notice =
                     "依頼を受け付けました。アクティビティで進み具合を確認できます。".into();
+            }
+            Completion::Reused {
+                page,
+                kind,
+                source,
+                mode,
+                scope,
+                objective,
+                paths,
+            } => {
+                let index = reuse::index(page);
+                let editor = if page == Page::Conversation {
+                    self.ids.composer
+                } else {
+                    self.ids.objective
+                };
+                let same_source = self.reuse_drafts[index].as_ref().is_some_and(|draft| {
+                    draft.run_id == source && draft.mode == mode && draft.scope == scope
+                });
+                let same_kind = if page == Page::Conversation {
+                    kind == RunKind::Conversation
+                } else {
+                    self.selected_kind() == kind
+                };
+                if same_source
+                    && same_kind
+                    && self.scope == scope
+                    && self.area(editor) == objective
+                    && !self.composing(editor)
+                {
+                    self.set_area(editor, String::new());
+                    self.reuse_drafts[index] = None;
+                }
+                if same_source
+                    && same_kind
+                    && self.scope == scope
+                    && self.attachment_paths() == paths
+                {
+                    self.attachments.clear();
+                }
+                self.activity_filter = ActivityFilter::All;
+                self.notice = "元の依頼を残し、新しい依頼として受け付けました。".into();
             }
             Completion::Memory { id, scope, text } => {
                 if self.memory_edit == id
@@ -896,6 +1047,7 @@ impl EmberScreen {
     fn receive_view(&mut self, view: View) {
         self.connected = true;
         self.view = view;
+        self.refresh_search_results();
         self.sync_settings();
         self.refresh_needed = true;
     }
@@ -966,6 +1118,32 @@ impl EmberScreen {
                 ),
                 Err(error) => self.notice = error,
             },
+            Update::Reuse { request_id, result } => self.receive_reuse(request_id, result),
+            Update::ChangePreview { request_id, result } => {
+                if self
+                    .diff_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == request_id)
+                {
+                    let pending = self.diff_pending.take().unwrap();
+                    if !pending.invalidated
+                        && pending.scope == self.scope
+                        && pending.page == self.page
+                        && self.preview.is_none()
+                        && self.view.state.runs.iter().any(|run| {
+                            run.id == pending.run_id
+                                && run.scope == pending.scope
+                                && run.status.terminal()
+                                && !run.held
+                        })
+                    {
+                        match result {
+                            Ok(body) => self.open_text(format!("変更の差分 · {}", pending.run_id), body, "読み取り専用 · 現在の worktree と作成時のコミットとの差分です。変更や取り込みは行いません。"),
+                            Err(error) => self.notice = error,
+                        }
+                    }
+                }
+            }
             Update::Project { initial, result } => match result {
                 Ok(scope) => {
                     self.project = Some(scope.clone());
@@ -980,7 +1158,7 @@ impl EmberScreen {
                         self.set_field(self.ids.project_path, root);
                     }
                     self.refresh_needed = true;
-                    self.notice="プロジェクトを選びました。ファイルは明示的に添付したものだけを参照します。".into();
+                    self.notice="プロジェクトを選びました。依頼を実行するとエージェントはこの範囲のファイルを読み取れます。選んだだけでは送信しません。".into();
                 }
                 Err(error) => self.notice = error,
             },
@@ -1093,6 +1271,33 @@ impl Screen for EmberScreen {
         }
     }
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        if let Event::KeyDown {
+            key: Key::Enter,
+            modifiers,
+        } = &event
+            && !modifiers.command
+            && !self.in_overlay()
+            && self.preview.is_none()
+        {
+            let focused = self.tree.focused();
+            let action = if focused == Some(self.ids.history_search)
+                && !self.field_composing(self.ids.history_search)
+            {
+                Some(Action::SearchHistory)
+            } else if focused == Some(self.ids.activity_search)
+                && !self.field_composing(self.ids.activity_search)
+            {
+                Some(Action::SearchActivity)
+            } else {
+                None
+            };
+            if let Some(action) = action {
+                if let Err(error) = self.act(action, text) {
+                    self.notice = error;
+                }
+                return;
+            }
+        }
         if let Event::KeyDown {
             key: Key::Enter,
             modifiers,

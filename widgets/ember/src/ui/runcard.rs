@@ -2,6 +2,7 @@
 //! what it changed, who started it, and the pane actions.
 
 use ember::model::{Message, Role as MessageRole, Run, RunKind, RunStatus};
+use ember::reuse::ReuseMode;
 use noa_gpui_core::{UiTree, WidgetId};
 
 use super::views::{button, label};
@@ -80,6 +81,23 @@ pub(super) fn ran_on(run: &Run) -> Option<String> {
 pub(super) fn details(tree: &mut UiTree, card: WidgetId, run: &Run) {
     if let Some(line) = ran_on(run) {
         label(tree, card, line, 11.0, true);
+    }
+    if let Some(origin) = &run.origin {
+        label(
+            tree,
+            card,
+            format!(
+                "{} · 元の依頼 {}",
+                if origin.mode == ReuseMode::Request {
+                    "編集して再依頼"
+                } else {
+                    "結果を参照した依頼"
+                },
+                excerpt(&origin.run_id, 60)
+            ),
+            11.0,
+            true,
+        );
     }
     if run.kind != RunKind::Change {
         return;
@@ -179,6 +197,37 @@ pub(super) fn controls(
             Action::FocusRun(run.id.clone()),
             actions,
         );
+    }
+    if run.status.terminal() && !run.held {
+        button(
+            tree,
+            controls,
+            "依頼を編集して再利用",
+            Action::PrepareReuse(run.id.clone(), ReuseMode::Request),
+            actions,
+        );
+        if run.status == RunStatus::Completed && (run.answer.is_some() || run.artifact.is_some()) {
+            button(
+                tree,
+                controls,
+                "この結果で依頼",
+                Action::PrepareReuse(run.id.clone(), ReuseMode::Result),
+                actions,
+            );
+        }
+        if run.kind == RunKind::Change
+            && run.worktree_base.is_some()
+            && run.worktree.is_some()
+            && run.repository.is_some()
+        {
+            button(
+                tree,
+                controls,
+                "差分を確認",
+                Action::ChangePreview(run.id.clone()),
+                actions,
+            );
+        }
     }
 }
 

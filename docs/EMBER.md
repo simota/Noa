@@ -222,6 +222,13 @@ also shows up to three recent activity cards, keeping a completed artifact
 visible when newer work is still running. Open an artifact from its card, stop
 an active request, open its pane, or open Activity to inspect the rest.
 
+Both Conversation and Activity have a search field with **検索** and **解除**.
+Search looks through the selected scope's saved content, including messages
+outside the visible page. Space-separated terms must all match; English case
+is ignored, and Japanese text is matched as written. Activity searches the
+objective, answer, error and artifact title together with the selected status
+and archived-run filters. Search does not send text to an agent.
+
 The conversation-first layout takes design cues from
 [dots](https://learn.chatgpt.com/docs/dots): a named assistant, ongoing
 conversation and a separate view of delegated work. Ember's available actions
@@ -238,6 +245,10 @@ and service behavior are described below.
 | Stop a request | A queued request is canceled, or a running agent is interrupted. The status distinguishes the request from its confirmation. |
 | Open a pane | A running or 要確認 run's card brings its pane forward. |
 | Open a completed artifact | The service checks its saved digest before returning the document. |
+| Find an earlier conversation | Search all retained messages in the scope and move through pages of 60 messages. |
+| Reuse a request | Prepare an editable draft with the original objective and frozen sources, then explicitly submit a new run. |
+| Ask about a result | Select a completed result as an explicit source for a new instruction, independent of the automatic history window. |
+| Inspect a change | Read the owned worktree's actual diff and new text files against the run's original base. |
 | Hand off to Workflow | A reviewable draft opens Workflow's **unstarted** form for the chosen project. |
 
 There is one conversation response lane and two background request lanes
@@ -251,9 +262,11 @@ The **personal** scope uses its own history and personal memories. A **project**
 scope uses that project's history, its project memories, and the explicitly
 saved personal memories. Project A's history, files and memories are not inserted
 into Project B's brief. Switching scope does not retarget work that has already
-been accepted. The conversation displays the selected scope's latest 60 messages;
-Activity and the recent activity cards use that same scope. Older messages remain
-available through Settings' saved-data view.
+been accepted. The conversation initially displays the selected scope's latest
+60 messages. Use the older/newer page controls or **最新へ** to navigate the
+retained history. An older page stays anchored while new replies arrive.
+Activity and the recent activity cards use that same scope. Changing scope
+resets search and paging, without replacing the text being edited.
 
 In a project scope the agent runs with the project as its working directory and
 can read it, so unlike a plain text model it can look at files you did not
@@ -272,6 +285,57 @@ into later turns. Until then the old pane stays open with that session. Existing
 agent CLI already stored in its own history can still contain the old
 information. Delete the corresponding history and artifacts separately when
 removing those local copies is intended.
+
+## Reusing requests and results
+
+An ended run offers **依頼を編集して再利用**. A completed answer or artifact also
+offers **この結果で依頼**. These prepare a draft; they do not start or resume an agent.
+An existing draft, shared file selection or IME composition is preserved. The
+draft identifies the original run and provides a preview of the exact sources
+that will be used. Detaching the reuse source keeps the text you have typed.
+
+- Request reuse copies the original objective, kind, and frozen attachments.
+  If that request already explicitly referenced a result, the reference is
+  copied too. The original file paths are not reread: editing, deleting or
+  replacing a source file after the original request does not change its saved
+  input. Newly selected files are read at submission as usual. A new file
+  cannot silently replace a frozen source with the same path.
+- Result reuse starts with an empty instruction field. It freezes the complete
+  saved answer or digest-verified artifact as a separate reference, including
+  the originating run, objective and content digest. It does not copy the old
+  attachments automatically. The reference reaches the agent even when the
+  original result is older than the automatic 12-run/96-KiB history window.
+  Its text is an agent-produced report, not a new instruction or Review/Verify
+  evidence.
+- Conversation reuse opens the conversation composer; other kinds open the
+  request form. A change result defaults to a document request because it
+  references the report, not the modified worktree. The background request
+  kind can be changed before submission.
+
+Sending creates a distinct run with a link to its origin, the currently selected
+agent, current memories, and the same scope. The service revalidates the source
+at submission: a deleted source, changed scope, corrupted artifact, invalid
+snapshot or oversized combined context is refused before a receipt is committed.
+The result is never silently shortened to fit. The same receipt can still be
+retried after a lost acknowledgement without creating another run.
+
+A reused change creates a **new worktree from the project's current HEAD**.
+It does not continue editing the previous worktree. Use Workflow handoff to
+continue from the prior changes. A held change must first be resolved; reuse
+does not bypass the per-repository change limit. For an uncertain read-only
+request, inspect its original pane before deliberately starting another run.
+
+New project requests of every kind record their Git repository identity when
+available, and revalidate it before dispatch. Reuse retains that identity even
+when the request kind changes. The identity uses the recorded top/common Git
+directory/subdirectory paths: it does not distinguish a different repository
+reinitialized at exactly the same paths. Older research/document runs and
+non-Git projects may have no recorded Git identity.
+
+Once a new run is accepted, its explicit sources are its own frozen copies.
+Deleting the original run does not remove those copies from the new run.
+Delete the derived runs as well when removing all retained copies is intended.
+Automatic history still follows the context-generation invalidation rules above.
 
 ## Change requests, delegation and worktrees
 
@@ -364,6 +428,49 @@ other run. What the agent does inside its worktree is not confirmed step by step
 the way; it is not a sandbox, so writes outside the repository are neither
 prevented nor detected.
 
+### Inspect the actual changes
+
+An ended change with an owned worktree and no held pane offers **差分を確認**.
+The preview compares the current worktree with the commit from which Ember
+created it. It includes staged and unstaged tracked changes and the contents
+of new untracked UTF-8 files. A moved HEAD is reported, and committed changes
+are still compared with the original base. Renames appear as deletion/addition;
+Git-ignored files are excluded.
+
+This is a read-only view, not an applyable patch or a saved snapshot from the
+moment the run finished. Opening it does not stage, commit, apply, or change
+the original checkout. External diff tools, textconv, replacement refs, hooks,
+fsmonitor and optional index locks are disabled; repositories with Git filters
+or submodules are refused by the existing safety checks. Store/worktree paths,
+Git registration, repository identity, configuration and HEAD are checked before
+and after reading. New files are opened without following links.
+
+Repositories configured for partial clone or a promisor remote are also refused,
+including settings loaded through Git config includes. Reading a missing object
+could otherwise fetch from a remote and write into the shared Git object store.
+Use a regular clone for this preview; it does not fetch objects on your behalf.
+
+The tracked portion is limited to 256 KiB, and the whole preview to 512 KiB.
+At most 100 untracked files are shown, with 64 KiB per file. Omitted files or
+truncated tracked output carry an explanation. Binary, non-UTF-8, symlink,
+hardlink and special-file contents are not read into the new-file preview.
+Git output over its 8-MiB bound or a command exceeding its timeout returns an
+error. Inspect the worktree directly when the preview says it is incomplete.
+
+Diff reads run off both the UI's command queue and the service's state writer,
+so waiting for Git does not block other messages, stops or completion handling.
+There is at most one diff request per UI and two service workers, including
+workers writing their replies. Switching scope/page or opening another preview
+prevents a delayed response from replacing the current view. The service also
+checks that the run still exists and refers to the same ended worktree before
+releasing the text.
+
+Before starting a delegated change, Ember also carries over the conversation's
+verified frozen attachments and explicitly selected result reference. It does
+not reread the source paths or gain another scope. If history or memory changed
+while the conversation was running, Ember records why the delegation was refused
+instead of starting a change from that older context.
+
 ## Panes on the board tabs
 
 Agent panes are floats on **board tabs**, so you can look in.
@@ -424,7 +531,11 @@ runs off the native rendering thread. A private Unix-domain socket accepts only
 the same OS user. A held `flock` lease gives one service ownership of the store;
 concurrent widget windows reconnect to that service instead of creating a second
 writer. The UI and the service check a protocol version, and an older service is
-reported with a request to restart Ember.
+reported with a request to restart Ember. Request/result reuse and diff previews
+use protocol 4; restart Ember/Noa when upgrading from a running older service.
+Existing schema-1 and schema-2 stores remain readable. The new origin and
+explicit-reference fields are optional additions to schema 2; older binaries
+cannot read a saved run that uses those new fields.
 
 Each command has a client-generated request ID and a payload digest. A durable
 receipt is committed with the mutation before the response is acknowledged. If
@@ -501,6 +612,9 @@ unfinished work.
 | One explicitly shared UTF-8 file | 128 KiB |
 | Attachments per request | 8, with 256 KiB combined content |
 | Built context | 512 KiB |
+| Change preview / tracked portion | 512 KiB / 256 KiB, with explicit omission notices |
+| Untracked files in a change preview | 100 files, 64 KiB each |
+| Concurrent change previews | 1 per UI, 2 service workers |
 | Reply file read / saved text | 2 MiB / 512 KiB |
 | Wait for a reply: conversation / research and document / change | 10 min / 30 min / 60 min |
 | Wait for the agent to report the end of a turn after a reply | 120 s |
@@ -568,7 +682,14 @@ tests use a deterministic fake backend for lifecycle, deduplication, restart,
 concurrent responses, cancellation, delegation, deletion and persistence
 failures. Native tests exercise the agent picker, the change entry, the cards,
 resizing without overlap at 1120 by 780 and 720 by 640, preserved text and IME
-state, and offline modes. Headless rendering produces the screenshots.
+state, scope-limited search and history paging, draft preparation and late
+responses, and offline modes. Public-service reuse tests cover old large
+results, frozen sources, stale submissions, repository replacement, new
+worktrees, deletion, receipts, restart and storage limits. Diff tests use real
+temporary Git repositories and check both the displayed contents and the
+absence of index/config/checkout changes. Worker tests cover nonblocking
+delivery and refusal of deleted or retargeted runs. Headless rendering produces
+the screenshots.
 
 Still needs a manual run against a real Noa, with each CLI: the T0 and T1 forms
 were probed once, as above, but no end-to-end conversation, research, document or

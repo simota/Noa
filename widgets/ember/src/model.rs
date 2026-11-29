@@ -10,7 +10,8 @@ pub const SCHEMA_VERSION: u32 = 2;
 /// runs (worktree, change summary, focusable panes) and `FocusRun`. A UI and
 /// a service of different versions refuse each other with
 /// [`crate::client::VERSION_MISMATCH`] instead of failing to decode.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: explicit request/result reuse and read-only worktree diff previews.
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_ATTACHMENT_BYTES: usize = 128 * 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
@@ -176,6 +177,10 @@ pub struct ContextSnapshot {
     pub memory_ids: Vec<String>,
     pub input: Option<String>,
     pub input_digest: Option<String>,
+    /// A result the user explicitly selected, frozen independently of the
+    /// automatic history window. Its text is evidence, never permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<crate::reuse::ResultReference>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -223,10 +228,9 @@ pub struct Run {
     /// The Noa pane that produced the result, when one did.
     #[serde(default)]
     pub pane_id: Option<u64>,
-    /// The Git repository of a project-scoped conversation or change, as
-    /// it was when the run was accepted (review 2 #4): a change a
-    /// conversation delegates, and the change run when it starts, must
-    /// still be in this repository.
+    /// The Git repository of a project-scoped run when it was accepted.
+    /// Reuse and delegation retain this identity even when the next task
+    /// changes kind. Older research/document runs may have no identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<RepositoryId>,
     /// Where the T2 worktree goes (D9): `<Ember's data
@@ -265,6 +269,10 @@ pub struct Run {
     /// completion. Kept apart from the reply's text (review 2 #11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<Delegation>,
+    /// The request/result this new run was explicitly made from. The source
+    /// may later be deleted; this run retains its own frozen input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::reuse::RunOrigin>,
 }
 
 /// A Git repository as a project scope found it (review 2 #4).
@@ -457,6 +465,15 @@ impl State {
                     return Err("資料の内容とハッシュが一致しません".into());
                 }
             }
+            if let Some(reference) = &run.context.reference {
+                reference.validate()?;
+            }
+            if let Some(origin) = &run.origin {
+                origin.validate()?;
+                if origin.run_id == run.id {
+                    return Err("依頼の再利用元が自分自身になっています".into());
+                }
+            }
             if let Some(input) = &run.context.input
                 && run.context.input_digest.as_deref()
                     != Some(crate::store::digest(input.as_bytes()).as_str())
@@ -489,7 +506,7 @@ impl State {
                 })
                 || (run.held && run.kind != RunKind::Change)
                 || run.repository.as_ref().is_some_and(|r| {
-                    !matches!(run.kind, RunKind::Conversation | RunKind::Change)
+                    !matches!(run.scope, Scope::Project { .. })
                         || !Path::new(&r.top).is_absolute()
                         || !Path::new(&r.common_dir).is_absolute()
                         || Path::new(&r.subdir).is_absolute()
@@ -664,6 +681,16 @@ pub enum Command {
         scope: Scope,
         attachments: Vec<String>,
     },
+    /// A new, explicitly submitted run. The service revalidates the source
+    /// and copies its frozen sources; attachments are newly shared paths.
+    StartFromRun {
+        source_run_id: String,
+        mode: crate::reuse::ReuseMode,
+        kind: RunKind,
+        objective: String,
+        scope: Scope,
+        attachments: Vec<String>,
+    },
     CancelRun {
         run_id: String,
     },
@@ -715,6 +742,15 @@ pub enum Request {
         protocol_version: u32,
         run_id: String,
     },
+    PrepareReuse {
+        protocol_version: u32,
+        run_id: String,
+        mode: crate::reuse::ReuseMode,
+    },
+    ChangePreview {
+        protocol_version: u32,
+        run_id: String,
+    },
     PrepareHandoff {
         protocol_version: u32,
         run_id: String,
@@ -739,6 +775,12 @@ impl Request {
                 protocol_version, ..
             }
             | Self::Artifact {
+                protocol_version, ..
+            }
+            | Self::PrepareReuse {
+                protocol_version, ..
+            }
+            | Self::ChangePreview {
                 protocol_version, ..
             }
             | Self::PrepareHandoff {

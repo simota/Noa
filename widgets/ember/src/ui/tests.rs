@@ -12,6 +12,24 @@ fn prepared(kind: &str) -> (EmberScreen, TextStore) {
     (screen, text)
 }
 
+/// Optional fixture renders for a review; normal test runs write no images.
+fn visual_snapshot(screen: &mut EmberScreen, text: &mut TextStore, name: &str, size: Size) {
+    let Some(directory) = std::env::var_os("EMBER_UI_SNAPSHOT_DIR") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut renderer = noa_gpui_platform::Headless::software();
+    renderer
+        .render_screen(screen, text, (size.width as u32, size.height as u32), 2.0)
+        .unwrap()
+        .save_png(directory.join(format!(
+            "{name}-{}x{}.png",
+            size.width as u32, size.height as u32
+        )))
+        .unwrap();
+}
+
 #[test]
 fn welcome_snapshot_draws_the_uploaded_avatar_at_both_sizes() {
     use noa_gpui_platform::Headless;
@@ -978,6 +996,7 @@ fn a_project_outside_git_does_not_enable_the_change_entry() {
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     assert!(!screen.git.1);
     std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     screen
         .act(Action::Page(Page::Conversation), &mut text)
         .unwrap();
@@ -1355,4 +1374,754 @@ fn a_service_refusal_for_a_held_run_is_readable() {
         }),
     });
     assert!(label_text(&screen, screen.ids.notice).contains("確認済みにしてから操作してください"));
+}
+
+// ---- saved work discovery and explicit reuse ----
+
+#[test]
+fn older_history_pages_are_reachable_and_do_not_shift_when_a_reply_arrives() {
+    let (mut screen, mut text) = prepared("conversation");
+    screen.view.state.messages = (0..130)
+        .map(|index| ember::model::Message {
+            id: format!("history-{index}"),
+            scope: screen.scope.clone(),
+            content: format!("history:{index}:end"),
+            ..Default::default()
+        })
+        .collect();
+    screen.refresh_needed = true;
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(labels_below(&screen, screen.ids.history).contains("history:129:end"));
+    assert!(!labels_below(&screen, screen.ids.history).contains("history:69:end"));
+    screen.act(Action::OlderHistory, &mut text).unwrap();
+    let before = labels_below(&screen, screen.ids.history);
+    assert!(before.contains("history:10:end") && before.contains("history:69:end"));
+    assert!(!before.contains("history:70:end"));
+    let mut view = screen.view.clone();
+    view.state.messages.push(ember::model::Message {
+        id: "history-new".into(),
+        scope: screen.scope.clone(),
+        content: "新しく届いた回答".into(),
+        ..Default::default()
+    });
+    screen.receive(Update::View(view));
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert_eq!(labels_below(&screen, screen.ids.history), before);
+    screen.act(Action::OlderHistory, &mut text).unwrap();
+    let oldest = labels_below(&screen, screen.ids.history);
+    assert!(oldest.contains("history:0:end") && oldest.contains("history:9:end"));
+    assert!(!oldest.contains("history:10:end"));
+    screen.act(Action::NewerHistory, &mut text).unwrap();
+    assert!(labels_below(&screen, screen.ids.history).contains("history:69:end"));
+    screen.act(Action::LatestHistory, &mut text).unwrap();
+    assert!(labels_below(&screen, screen.ids.history).contains("新しく届いた回答"));
+}
+
+#[test]
+fn history_search_finds_old_unicode_text_only_in_the_selected_scope() {
+    let (mut screen, mut text) = prepared("conversation");
+    screen.view.state.messages = (0..130)
+        .map(|index| ember::model::Message {
+            id: format!("message-{index}"),
+            scope: screen.scope.clone(),
+            content: if index == 0 {
+                "日本語 PLAN の根拠".into()
+            } else {
+                format!("新しい相談 {index}")
+            },
+            ..Default::default()
+        })
+        .collect();
+    screen.view.state.messages.push(ember::model::Message {
+        id: "other-scope".into(),
+        scope: Scope::Global,
+        content: "日本語 plan 個人の秘密".into(),
+        ..Default::default()
+    });
+    screen.set_area(screen.ids.composer, "送信していない下書き".into());
+    screen.set_field(screen.ids.history_search, "  日本語 pLaN  ".into());
+    screen.act(Action::SearchHistory, &mut text).unwrap();
+    let found = labels_below(&screen, screen.ids.history);
+    assert!(found.contains("日本語 PLAN の根拠"));
+    assert!(!found.contains("個人の秘密") && !found.contains("新しい相談"));
+    assert_eq!(screen.area(screen.ids.composer), "送信していない下書き");
+    visual_snapshot(
+        &mut screen,
+        &mut text,
+        "history-search",
+        Size::new(1120.0, 780.0),
+    );
+    screen.set_field(screen.ids.history_search, "見つからない語".into());
+    screen.act(Action::SearchHistory, &mut text).unwrap();
+    assert!(labels_below(&screen, screen.ids.history).contains("一致する会話はありません"));
+    screen.act(Action::ClearHistorySearch, &mut text).unwrap();
+    assert!(labels_below(&screen, screen.ids.history).contains("新しい相談 129"));
+    assert!(screen.history_query.is_empty());
+}
+
+#[test]
+fn activity_search_combines_full_results_errors_titles_and_existing_filters() {
+    let (mut screen, mut text) = prepared("requests");
+    screen.view.state.runs = [
+        ("answer", RunStatus::Completed),
+        ("error", RunStatus::Failed),
+        ("title", RunStatus::Completed),
+        ("objective", RunStatus::Completed),
+        ("archived", RunStatus::Completed),
+        ("other", RunStatus::Completed),
+    ]
+    .into_iter()
+    .map(|(id, status)| ember::model::Run {
+        id: id.into(),
+        kind: RunKind::Document,
+        scope: if id == "other" {
+            Scope::Global
+        } else {
+            screen.scope.clone()
+        },
+        objective: if id == "objective" {
+            "依頼 objective 設定 TOKEN".into()
+        } else {
+            format!("依頼 {id}")
+        },
+        answer: (id == "answer" || id == "archived" || id == "other")
+            .then(|| "設定 token の説明".into()),
+        error: (id == "error").then(|| "設定 TOKEN に失敗".into()),
+        artifact: (id == "title").then(|| ember::model::Artifact {
+            title: "設定 Token のまとめ".into(),
+            ..Default::default()
+        }),
+        archived: id == "archived",
+        status,
+        ..Default::default()
+    })
+    .collect();
+    screen.set_field(screen.ids.activity_search, "設定 tOkEn".into());
+    screen.act(Action::SearchActivity, &mut text).unwrap();
+    let found = labels_below(&screen, screen.ids.request_list);
+    for id in ["answer", "error", "title", "objective"] {
+        assert!(found.contains(&format!("依頼 {id}")), "{id}: {found}");
+    }
+    assert!(!found.contains("依頼 archived") && !found.contains("依頼 other"));
+    screen
+        .act(
+            Action::FilterActivity(ActivityFilter::NeedsAttention),
+            &mut text,
+        )
+        .unwrap();
+    let found = labels_below(&screen, screen.ids.request_list);
+    assert!(found.contains("依頼 error") && !found.contains("依頼 answer"));
+    screen
+        .act(Action::FilterActivity(ActivityFilter::All), &mut text)
+        .unwrap();
+    screen.act(Action::ShowArchived, &mut text).unwrap();
+    assert!(labels_below(&screen, screen.ids.request_list).contains("依頼 archived"));
+    assert!(!labels_below(&screen, screen.ids.request_list).contains("依頼 other"));
+    let mut updated = screen.view.clone();
+    updated.state.revision += 1;
+    updated.state.runs[0].answer = Some("検索語を含まなくなった結果".into());
+    screen.receive(Update::View(updated));
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(
+        !labels_below(&screen, screen.ids.request_list).contains("依頼 answer"),
+        "updated results refresh the search cache"
+    );
+}
+
+#[test]
+fn searches_preserve_ime_and_reset_when_the_scope_changes() {
+    let (mut screen, mut text) = prepared("conversation");
+    screen.set_field(screen.ids.history_search, "以前の語".into());
+    screen.act(Action::SearchHistory, &mut text).unwrap();
+    screen.tree.set_focus(Some(screen.ids.history_search));
+    screen.dispatch(
+        Event::Composition {
+            text: "へんかん".into(),
+            cursor: Some((0, 12)),
+        },
+        &mut text,
+    );
+    assert!(screen.act(Action::SearchHistory, &mut text).is_err());
+    assert_eq!(screen.history_query, "以前の語");
+    assert_eq!(
+        screen
+            .tree
+            .get::<TextField>(screen.ids.history_search)
+            .unwrap()
+            .composition(),
+        "へんかん"
+    );
+    screen.set_area(screen.ids.composer, "維持する下書き".into());
+    screen.activity_query = "project-only".into();
+    screen.history_anchor = Some("old-page".into());
+    screen.scope = Scope::Global;
+    screen.sync_chrome();
+    assert!(screen.history_query.is_empty() && screen.activity_query.is_empty());
+    assert!(screen.history_anchor.is_none());
+    assert!(screen.field(screen.ids.history_search).is_empty());
+    assert_eq!(screen.area(screen.ids.composer), "維持する下書き");
+}
+
+fn prepared_reuse(screen: &EmberScreen, kind: RunKind, mode: ReuseMode) -> PreparedReuse {
+    let body = "検証済みの保存成果物の全文";
+    PreparedReuse {
+        run_id: "run-source".into(),
+        mode,
+        scope: screen.scope.clone(),
+        kind,
+        objective: if mode == ReuseMode::Request {
+            "元の依頼の目的".into()
+        } else {
+            String::new()
+        },
+        attachments: if mode == ReuseMode::Request {
+            vec![Attachment {
+                path: "/workspace/Noa/source.md".into(),
+                text: "当時の資料".into(),
+                bytes: "当時の資料".len() as u64,
+                digest: ember::store::digest("当時の資料".as_bytes()),
+                captured_at: 1,
+            }]
+        } else {
+            Vec::new()
+        },
+        reference: (mode == ReuseMode::Result).then(|| ember::reuse::ResultReference {
+            run_id: "run-source".into(),
+            kind,
+            objective: "元の依頼の目的".into(),
+            text: body.into(),
+            digest: ember::store::digest(body.as_bytes()),
+        }),
+    }
+}
+
+fn await_reuse(screen: &mut EmberScreen, draft: &PreparedReuse) -> String {
+    let id = ember::client::request_id();
+    screen.reuse_pending = Some(reuse::PendingReuse {
+        id: id.clone(),
+        run_id: draft.run_id.clone(),
+        mode: draft.mode,
+        scope: screen.scope.clone(),
+        target: if draft.kind == RunKind::Conversation {
+            Page::Conversation
+        } else {
+            Page::Requests
+        },
+        opened_from: screen.page,
+        selected_kind: screen.selected_kind(),
+    });
+    id
+}
+
+#[test]
+fn request_reuse_is_an_editable_draft_with_frozen_inputs_and_an_explicit_send() {
+    let (mut screen, mut text) = prepared("requests");
+    let before = screen.view.state.runs.len();
+    let draft = prepared_reuse(&screen, RunKind::Research, ReuseMode::Request);
+    let id = await_reuse(&mut screen, &draft);
+    screen.receive(Update::Reuse {
+        request_id: id,
+        result: Ok(draft),
+    });
+    assert_eq!(screen.page, Page::Requests);
+    assert_eq!(screen.area(screen.ids.objective), "元の依頼の目的");
+    assert_eq!(screen.selected_kind(), RunKind::Research);
+    assert!(screen.pending.is_none());
+    assert_eq!(screen.view.state.runs.len(), before);
+    assert!(
+        screen.attachments.is_empty(),
+        "frozen sources are not re-read by path"
+    );
+    screen.set_area(screen.ids.objective, "編集した次の依頼".into());
+    let (command, _) = screen.start_command().unwrap();
+    assert!(
+        matches!(command, Command::StartFromRun { source_run_id, mode: ReuseMode::Request, kind: RunKind::Research, objective, attachments, .. } if source_run_id == "run-source" && objective == "編集した次の依頼" && attachments.is_empty())
+    );
+    screen
+        .act(Action::ReviewReuse(Page::Requests), &mut text)
+        .unwrap();
+    let shown = screen
+        .tree
+        .get::<TextView>(screen.ids.preview_body)
+        .unwrap()
+        .text();
+    assert!(shown.contains("当時の資料") && shown.contains("元の依頼の目的"));
+    screen.act(Action::ClosePreview, &mut text).unwrap();
+    screen
+        .act(Action::ClearReuse(Page::Requests), &mut text)
+        .unwrap();
+    assert_eq!(screen.area(screen.ids.objective), "編集した次の依頼");
+    assert!(matches!(
+        screen.start_command().unwrap().0,
+        Command::StartRun { .. }
+    ));
+}
+
+#[test]
+fn result_reuse_requires_new_instructions_and_keeps_conversation_and_request_drafts_separate() {
+    let (mut screen, _text) = prepared("conversation");
+    let draft = prepared_reuse(&screen, RunKind::Conversation, ReuseMode::Result);
+    let id = await_reuse(&mut screen, &draft);
+    screen.receive(Update::Reuse {
+        request_id: id,
+        result: Ok(draft),
+    });
+    assert!(screen.area(screen.ids.composer).is_empty());
+    assert_eq!(
+        screen.reuse_drafts[0]
+            .as_ref()
+            .unwrap()
+            .reference
+            .as_ref()
+            .unwrap()
+            .text,
+        "検証済みの保存成果物の全文"
+    );
+    screen.set_area(screen.ids.composer, "この結果を詳しく説明して".into());
+    let request = prepared_reuse(&screen, RunKind::Document, ReuseMode::Result);
+    let id = await_reuse(&mut screen, &request);
+    screen.receive(Update::Reuse {
+        request_id: id,
+        result: Ok(request),
+    });
+    assert_eq!(screen.page, Page::Requests);
+    assert!(
+        screen.start_command().is_err(),
+        "additional instructions are required"
+    );
+    assert_eq!(screen.area(screen.ids.composer), "この結果を詳しく説明して");
+    assert!(screen.reuse_drafts[0].is_some() && screen.reuse_drafts[1].is_some());
+    screen.set_area(screen.ids.objective, "成果物を短くまとめて".into());
+    assert!(matches!(
+        screen.start_command().unwrap().0,
+        Command::StartFromRun {
+            mode: ReuseMode::Result,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_prepared_reply_never_overwrites_text_ime_or_newly_selected_sources() {
+    for changed in ["text", "ime", "attachment", "page", "kind"] {
+        let (mut screen, mut text) = prepared("requests");
+        let draft = prepared_reuse(&screen, RunKind::Document, ReuseMode::Request);
+        let id = await_reuse(&mut screen, &draft);
+        match changed {
+            "text" => screen.set_area(screen.ids.objective, "準備中に書いた目的".into()),
+            "ime" => {
+                screen.tree.set_focus(Some(screen.ids.objective));
+                screen.dispatch(
+                    Event::Composition {
+                        text: "へんかん".into(),
+                        cursor: Some((0, 12)),
+                    },
+                    &mut text,
+                );
+            }
+            "attachment" => screen.attachments.push(Attachment {
+                path: "/workspace/Noa/new.md".into(),
+                ..Default::default()
+            }),
+            "page" => screen.page = Page::Memory,
+            "kind" => {
+                screen
+                    .tree
+                    .update::<PopUpButton, _>(screen.ids.kind, |picker, cx| {
+                        picker.set_selected(cx, 1)
+                    });
+            }
+            _ => unreachable!(),
+        }
+        screen.receive(Update::Reuse {
+            request_id: id,
+            result: Ok(draft),
+        });
+        assert!(screen.reuse_drafts[1].is_none(), "{changed}");
+        assert!(screen.pending.is_none(), "{changed}");
+        assert!(
+            screen.notice.contains("置き換えていません"),
+            "{changed}: {}",
+            screen.notice
+        );
+        if changed == "text" {
+            assert_eq!(screen.area(screen.ids.objective), "準備中に書いた目的");
+        }
+        if changed == "ime" {
+            assert!(screen.composing(screen.ids.objective));
+        }
+        if changed == "attachment" {
+            assert_eq!(screen.attachments.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn scope_switch_invalidates_preparation_and_existing_reuse_cannot_cross_scopes() {
+    let (mut screen, _text) = prepared("requests");
+    let scope = screen.scope.clone();
+    let draft = prepared_reuse(&screen, RunKind::Document, ReuseMode::Request);
+    let id = await_reuse(&mut screen, &draft);
+    screen.scope = Scope::Global;
+    screen.sync_chrome();
+    screen.scope = scope.clone();
+    screen.sync_chrome();
+    screen.receive(Update::Reuse {
+        request_id: id,
+        result: Ok(draft.clone()),
+    });
+    assert!(
+        screen.reuse_drafts[1].is_none(),
+        "returning to the scope cannot revive a stale async result"
+    );
+    let id = await_reuse(&mut screen, &draft);
+    screen.receive(Update::Reuse {
+        request_id: id,
+        result: Ok(draft),
+    });
+    screen.scope = Scope::Global;
+    screen.sync_chrome();
+    assert!(
+        screen
+            .start_command()
+            .err()
+            .unwrap()
+            .contains("元の依頼の範囲")
+    );
+    assert_eq!(screen.area(screen.ids.objective), "元の依頼の目的");
+    screen.scope = scope;
+    screen.sync_chrome();
+    assert!(screen.start_command().is_ok());
+}
+
+#[test]
+fn accepting_reused_work_preserves_later_edits_and_deleted_source_drafts() {
+    let (mut screen, _text) = prepared("requests");
+    let draft = prepared_reuse(&screen, RunKind::Document, ReuseMode::Request);
+    let id = await_reuse(&mut screen, &draft);
+    screen.receive(Update::Reuse {
+        request_id: id,
+        result: Ok(draft),
+    });
+    let (command, completion) = screen.start_command().unwrap();
+    screen.pending = Some(Pending {
+        id: "new-request".into(),
+        command,
+        completion,
+        in_flight: true,
+    });
+    screen.set_area(screen.ids.objective, "受付後も書いている次の目的".into());
+    screen.receive(Update::Command {
+        request_id: "new-request".into(),
+        result: Ok(screen.view.clone()),
+    });
+    assert_eq!(
+        screen.area(screen.ids.objective),
+        "受付後も書いている次の目的"
+    );
+    assert!(screen.reuse_drafts[1].is_some());
+    let mut view = screen.view.clone();
+    view.state.runs.clear();
+    screen.receive(Update::View(view));
+    assert_eq!(
+        screen.area(screen.ids.objective),
+        "受付後も書いている次の目的"
+    );
+    assert!(
+        screen.reuse_drafts[1].is_some(),
+        "service updates do not erase an editable draft"
+    );
+}
+
+#[test]
+fn accepting_reused_work_preserves_a_kind_changed_while_the_receipt_was_pending() {
+    let (mut screen, _text) = prepared("requests");
+    let draft = prepared_reuse(&screen, RunKind::Research, ReuseMode::Request);
+    let id = await_reuse(&mut screen, &draft);
+    screen.receive(Update::Reuse {
+        request_id: id,
+        result: Ok(draft),
+    });
+    screen.attachments.push(Attachment {
+        path: "/workspace/Noa/new-source.md".into(),
+        ..Default::default()
+    });
+    let (command, completion) = screen.start_command().unwrap();
+    screen.pending = Some(Pending {
+        id: "kind-change".into(),
+        command,
+        completion,
+        in_flight: true,
+    });
+    screen
+        .tree
+        .update::<PopUpButton, _>(screen.ids.kind, |picker, cx| picker.set_selected(cx, 0));
+    screen.receive(Update::Command {
+        request_id: "kind-change".into(),
+        result: Ok(screen.view.clone()),
+    });
+    assert_eq!(screen.selected_kind(), RunKind::Document);
+    assert_eq!(screen.area(screen.ids.objective), "元の依頼の目的");
+    assert!(screen.reuse_drafts[1].is_some());
+    assert_eq!(screen.attachment_paths(), ["/workspace/Noa/new-source.md"]);
+    assert!(matches!(
+        screen.start_command().unwrap().0,
+        Command::StartFromRun {
+            kind: RunKind::Document,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn new_controls_fit_both_sizes_with_search_and_reuse_visible() {
+    for page in [Page::Conversation, Page::Requests] {
+        for size in [Size::new(1120.0, 780.0), Size::new(720.0, 640.0)] {
+            let (mut screen, mut text) = prepared("change");
+            screen.page = page;
+            let draft = prepared_reuse(
+                &screen,
+                if page == Page::Conversation {
+                    RunKind::Conversation
+                } else {
+                    RunKind::Document
+                },
+                ReuseMode::Result,
+            );
+            let id = await_reuse(&mut screen, &draft);
+            screen.receive(Update::Reuse {
+                request_id: id,
+                result: Ok(draft),
+            });
+            let editor = if page == Page::Conversation {
+                screen.ids.composer
+            } else {
+                screen.ids.objective
+            };
+            screen.set_area(
+                editor,
+                "この結果を踏まえて、初めて読む人にも分かる手順書を作ってください。".into(),
+            );
+            screen.prepare(size, &mut text);
+            assert_laid_out(&screen, screen.ids.shell, size, "search/reuse controls");
+            visual_snapshot(
+                &mut screen,
+                &mut text,
+                if page == Page::Conversation {
+                    "conversation-reuse"
+                } else {
+                    "request-reuse"
+                },
+                size,
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_git_directory_is_not_a_repository_but_a_worktree_gitfile_is_recognized() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join(".git");
+    std::fs::create_dir(&marker).unwrap();
+    let (mut screen, mut text) = prepared("conversation");
+    screen.demo = false;
+    screen.scope = Scope::Project {
+        root: dir.path().to_str().unwrap().into(),
+    };
+    screen
+        .act(Action::Page(Page::Conversation), &mut text)
+        .unwrap();
+    assert!(!screen.git.1, "an empty marker cannot enable changes");
+    std::fs::remove_dir(&marker).unwrap();
+    std::fs::write(&marker, "gitdir: /project/.git/worktrees/feature\n").unwrap();
+    screen
+        .act(Action::Page(Page::Conversation), &mut text)
+        .unwrap();
+    assert!(
+        screen.git.1,
+        "gitfiles remain an inexpensive hint; the service verifies ownership"
+    );
+}
+
+fn pending_diff(screen: &mut EmberScreen) {
+    screen.view.state.runs.push(ember::model::Run {
+        id: "run-source".into(),
+        kind: RunKind::Change,
+        scope: screen.scope.clone(),
+        status: RunStatus::Completed,
+        ..Default::default()
+    });
+    screen.diff_pending = Some(PendingDiff {
+        id: "diff-request".into(),
+        run_id: "run-source".into(),
+        scope: screen.scope.clone(),
+        page: screen.page,
+        invalidated: false,
+    });
+}
+
+#[test]
+fn a_late_diff_cannot_replace_a_new_scope_page_or_another_preview() {
+    for changed in ["scope", "page", "preview"] {
+        let (mut screen, mut text) = prepared("change");
+        pending_diff(&mut screen);
+        match changed {
+            "scope" => {
+                let scope = screen.scope.clone();
+                screen.scope = Scope::Global;
+                screen.sync_chrome();
+                screen.scope = scope;
+                screen.sync_chrome();
+            }
+            "page" => {
+                screen.act(Action::Page(Page::Memory), &mut text).unwrap();
+                screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+            }
+            "preview" => screen.open_text("別の内容".into(), "利用者が開いた資料".into(), ""),
+            _ => unreachable!(),
+        }
+        screen.receive(Update::ChangePreview {
+            request_id: "diff-request".into(),
+            result: Ok("古い差分".into()),
+        });
+        assert!(screen.diff_pending.is_none());
+        assert!(
+            !screen
+                .tree
+                .get::<TextView>(screen.ids.preview_body)
+                .unwrap()
+                .text()
+                .contains("古い差分"),
+            "{changed}"
+        );
+        if changed == "preview" {
+            assert_eq!(
+                screen
+                    .tree
+                    .get::<TextView>(screen.ids.preview_body)
+                    .unwrap()
+                    .text(),
+                "利用者が開いた資料"
+            );
+        }
+    }
+}
+
+#[test]
+fn waiting_for_a_diff_leaves_cancel_reconnect_and_send_controls_available() {
+    let (mut screen, mut text) = prepared("requests");
+    screen.demo = false;
+    screen.connected = true;
+    screen.view.readiness = Readiness::ready();
+    screen.set_area(screen.ids.composer, "別の相談".into());
+    screen.set_area(screen.ids.objective, "別の文書を作る".into());
+    // A conversation already in progress legitimately replaces Send with Stop.
+    screen
+        .view
+        .state
+        .runs
+        .retain(|run| run.kind != RunKind::Conversation);
+    pending_diff(&mut screen);
+    screen.refresh_needed = true;
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    assert!(screen.pending.is_none());
+    assert!(screen.tree.is_enabled(screen.ids.send));
+    assert!(screen.tree.is_enabled(screen.ids.start));
+    for (id, action) in &screen.actions {
+        if matches!(action, Action::Cancel(_) | Action::Reconnect) {
+            assert!(screen.tree.is_enabled(*id), "{action:?}");
+        }
+    }
+    assert!(screen.start_command().is_ok());
+    let diff = concat!(
+        "# 変更の差分（表示確認用のサンプル）\n\n",
+        "## 追跡中のファイル（ステージ済み・未ステージの両方）\n\n",
+        "diff --git a/widgets/ember/src/conversation/history/search/presentation/results.rs b/widgets/ember/src/conversation/history/search/presentation/results.rs\n",
+        "--- a/widgets/ember/src/conversation/history/search/presentation/results.rs\n",
+        "+++ b/widgets/ember/src/conversation/history/search/presentation/results.rs\n",
+        "@@ -1,3 +1,4 @@\n",
+        " fn page_size() -> usize {\n",
+        "-    30\n",
+        "+    // Preserve a predictable page size while browsing saved replies.\n",
+        "+    60\n",
+        " }\n\n",
+        "## 未追跡のファイル（1 件）\n\n",
+        "### \"docs/ember-history.md\"\n\n",
+        "# 保存した会話を探す\n\n",
+        "検索語を入力し、古い会話も同じ画面から開けます。\n",
+        "資料の確認と、新しい依頼の送信は別の操作です。\n",
+    );
+    screen.receive(Update::ChangePreview {
+        request_id: "diff-request".into(),
+        result: Ok(diff.into()),
+    });
+    assert!(matches!(screen.preview, Some(Preview::Text)));
+    assert_eq!(
+        screen
+            .tree
+            .get::<TextView>(screen.ids.preview_body)
+            .unwrap()
+            .text(),
+        diff
+    );
+    visual_snapshot(
+        &mut screen,
+        &mut text,
+        "diff-preview",
+        Size::new(1120.0, 780.0),
+    );
+}
+
+#[test]
+fn reuse_preview_and_summary_describe_the_selected_kind_in_both_directions() {
+    for (source, mode, selected) in [
+        (RunKind::Change, ReuseMode::Request, RunKind::Document),
+        (RunKind::Change, ReuseMode::Request, RunKind::Research),
+        (RunKind::Document, ReuseMode::Result, RunKind::Change),
+    ] {
+        let (mut screen, mut text) = prepared("change");
+        let draft = prepared_reuse(&screen, source, mode);
+        let id = await_reuse(&mut screen, &draft);
+        screen.receive(Update::Reuse {
+            request_id: id,
+            result: Ok(draft),
+        });
+        screen
+            .tree
+            .update::<PopUpButton, _>(screen.ids.kind, |picker, cx| {
+                picker.set_selected(
+                    cx,
+                    match selected {
+                        RunKind::Document => 0,
+                        RunKind::Research => 1,
+                        RunKind::Change => 2,
+                        RunKind::Conversation => unreachable!(),
+                    },
+                )
+            });
+        screen.set_area(screen.ids.objective, "今回選んだ種類で進める".into());
+        screen.sync_chrome();
+        assert!(
+            matches!(screen.start_command().unwrap().0, Command::StartFromRun { kind, .. } if kind == selected)
+        );
+        let summary = label_text(&screen, screen.ids.reuse_labels[1]);
+        assert_eq!(
+            summary.contains("新しい worktree を作成"),
+            selected == RunKind::Change
+        );
+        screen
+            .act(Action::ReviewReuse(Page::Requests), &mut text)
+            .unwrap();
+        let body = screen
+            .tree
+            .get::<TextView>(screen.ids.preview_body)
+            .unwrap()
+            .text();
+        assert!(body.contains(&format!("元の依頼の種類: {}", source.label())));
+        assert!(body.contains(&format!("今回の依頼の種類: {}", selected.label())));
+        assert_eq!(
+            body.contains("送信すると現在の HEAD から新しい作業用 worktree を作ります"),
+            selected == RunKind::Change
+        );
+    }
 }

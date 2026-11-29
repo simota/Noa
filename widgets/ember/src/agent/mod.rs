@@ -18,6 +18,7 @@
 //! as such ([`TurnOutcome::may_still_run`]), and the backend keeps watching
 //! for its pane to go ([`Backend::gone`]).
 
+pub mod change_preview;
 pub mod guard;
 pub mod installed;
 pub mod ipc;

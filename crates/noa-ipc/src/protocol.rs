@@ -181,6 +181,11 @@ pub struct Panel {
     #[serde(default = "default_attachable")]
     pub attachable: bool,
     pub attention: bool,
+    /// The Toggle Auto Approve state of the tab this pane is in (the
+    /// per-tab setting, shared by every pane of the tab). Absent from servers
+    /// that predate it, so a client must not read absence as "off".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approve: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub busy: bool,
@@ -284,6 +289,7 @@ pub enum PanelField {
     ParentPaneId,
     Label,
     Spawn,
+    AutoApprove,
 }
 
 /// The derived name → [`PanelField`] mapping, kept private so the only
@@ -311,6 +317,7 @@ enum PanelFieldName {
     ParentPaneId,
     Label,
     Spawn,
+    AutoApprove,
 }
 
 impl<'de> Deserialize<'de> for PanelField {
@@ -322,7 +329,7 @@ impl<'de> Deserialize<'de> for PanelField {
 
 impl PanelField {
     /// Every field, in discriminant order.
-    const ALL_FIELDS: [PanelField; 17] = [
+    const ALL_FIELDS: [PanelField; 18] = [
         PanelField::WindowGroupId,
         PanelField::WindowId,
         PanelField::PaneId,
@@ -340,6 +347,7 @@ impl PanelField {
         PanelField::ParentPaneId,
         PanelField::Label,
         PanelField::Spawn,
+        PanelField::AutoApprove,
     ];
 
     const fn bit(self) -> u32 {
@@ -392,6 +400,7 @@ impl Panel {
             parent_pane_id,
             label,
             spawn,
+            auto_approve,
         } = self;
         let Panel {
             window_group_id: prev_window_group_id,
@@ -411,6 +420,7 @@ impl Panel {
             parent_pane_id: prev_parent_pane_id,
             label: prev_label,
             spawn: prev_spawn,
+            auto_approve: prev_auto_approve,
         } = previous;
         let diffs = [
             (
@@ -436,6 +446,7 @@ impl Panel {
             ),
             (label != prev_label, PanelField::Label),
             (spawn != prev_spawn, PanelField::Spawn),
+            (auto_approve != prev_auto_approve, PanelField::AutoApprove),
         ];
         FieldMask(
             diffs
@@ -455,6 +466,7 @@ mod panel_tests {
             agent,
             attachable: false,
             attention: true,
+            auto_approve: Some(false),
             branch: Some("orch/x".to_string()),
             busy: true,
             cwd: "/tmp/é".to_string(),
@@ -520,6 +532,7 @@ mod panel_tests {
         bare.process = None;
         bare.spawn = None;
         bare.surface_id = None;
+        bare.auto_approve = None;
         let mut none = bare.clone();
         none.agent = None;
         none.exit = None;
@@ -1247,6 +1260,7 @@ mod subscription_tests {
             process: None,
             busy: false,
             attention: false,
+            auto_approve: None,
             attachable: true,
             preview: vec![],
             surface_id: None,
@@ -1297,6 +1311,7 @@ mod subscription_tests {
                     started_at: 1,
                 })
             }
+            PanelField::AutoApprove => panel.auto_approve = Some(true),
         }
     }
 
@@ -1349,6 +1364,7 @@ mod subscription_tests {
             process: Some("vim".into()),
             busy: false,
             attention: false,
+            auto_approve: Some(true),
             attachable: true,
             preview: vec![],
             surface_id: Some("s".into()),

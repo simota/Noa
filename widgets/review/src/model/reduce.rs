@@ -22,16 +22,30 @@ pub struct CreationContext {
     pub workdir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<AutoRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<Box<super::recheck::Recheck>>,
 }
 
 impl CreationContext {
-    pub(crate) fn new(workdir: Option<PathBuf>, auto: Option<AutoRecord>) -> Option<Self> {
-        (workdir.is_some() || auto.is_some()).then_some(Self { workdir, auto })
+    pub(crate) fn new(
+        workdir: Option<PathBuf>,
+        auto: Option<AutoRecord>,
+        recheck: Option<super::recheck::Recheck>,
+    ) -> Option<Self> {
+        (workdir.is_some() || auto.is_some() || recheck.is_some()).then_some(Self {
+            workdir,
+            auto,
+            recheck: recheck.map(Box::new),
+        })
     }
 
     fn read<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Self>, D::Error> {
         let context = Self::deserialize(de)?;
-        Ok(Self::new(context.workdir, context.auto))
+        Ok(Self::new(
+            context.workdir,
+            context.auto,
+            context.recheck.map(|baseline| *baseline),
+        ))
     }
 }
 
@@ -192,7 +206,12 @@ pub fn create(batch: &[Event]) -> Result<Session, ReduceError> {
             return err(format!("the {name} commit {sha:?} is not a git object id"));
         }
     }
+    let recheck = context.as_ref().and_then(|c| c.recheck.as_deref().cloned());
+    if let Some(baseline) = &recheck {
+        baseline.check(id).map_err(ReduceError)?;
+    }
     let mut session = Session {
+        recheck,
         id: id.clone(),
         request: request.clone(),
         target: (**target).clone(),
@@ -447,6 +466,21 @@ fn apply_lead(
                 });
             }
         }
+    }
+    let statuses = session
+        .findings
+        .iter()
+        .map(|f| (f.id.clone(), f.status))
+        .collect();
+    let problems = super::recheck::assessment_problems(
+        session,
+        &output.rechecks,
+        &statuses,
+        output.verdict.as_ref(),
+        session.is_last(round) || output.close || output.verdict.is_some(),
+    );
+    if !problems.is_empty() {
+        return err(problems.join("; "));
     }
     round_mut(session, round)?.outcome = Some(output.clone());
     Ok(())

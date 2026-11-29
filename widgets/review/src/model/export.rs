@@ -73,6 +73,7 @@ pub fn report_markdown(session: &Session) -> String {
         .collect();
     write_head(&mut out, session);
     write_verdict(&mut out, session);
+    write_recheck(&mut out, session);
     write_findings(&mut out, session, &ranked);
     write_lenses(&mut out, session, &ranked);
     write_disputed(&mut out, session, &ranked);
@@ -80,6 +81,108 @@ pub fn report_markdown(session: &Session) -> String {
     write_gaps(&mut out, session);
     write_rounds(&mut out, session);
     out
+}
+
+fn write_recheck(out: &mut String, session: &Session) {
+    let Some(comparison) = super::recheck::compare(session) else {
+        return;
+    };
+    let baseline = comparison.baseline;
+    let _ = writeln!(out, "## 前回指摘の確認\n");
+    let _ = writeln!(
+        out,
+        "- 比較元: `{}`（版 {}）\n- 前回の対象: {}\n- 前回スナップショット取得時刻（Unix ミリ秒）: {}\n",
+        baseline.parent,
+        baseline.parent_rev,
+        one_line(&baseline.manifest.label),
+        baseline.reviewed_at
+    );
+    if let Some(head) = &baseline.manifest.head_sha {
+        let _ = writeln!(out, "- 前回の head: `{head}`\n");
+    }
+    let _ = writeln!(
+        out,
+        "- 比較元スナップショット版: `{}`\n- 今回のスナップショット版: `{}`\n",
+        super::recheck::snapshot_version(&baseline.manifest),
+        super::recheck::snapshot_version(&session.manifest)
+    );
+    out.push_str(
+        "版は head・取得時刻・内容の FNV 識別子です。暗号学的な完全性の保証ではありません。\n\n",
+    );
+    match comparison.round {
+        Some(round) => { let _ = writeln!(out, "今回の R{round} の確認結果です。\n"); }
+        None => out.push_str("今回のラウンドの確認結果はまだありません。以前のラウンドの解消判定は引き継ぎません。\n\n"),
+    }
+    out.push_str("未確認・今回の対象外・再検出されなかった指摘は、解消確認に含めません。\n\n");
+    if comparison.findings.is_empty() {
+        out.push_str("比較元に確認対象の指摘はありません。\n\n");
+    }
+    for entry in &comparison.findings {
+        let previous = entry.previous;
+        let _ = writeln!(
+            out,
+            "### {} [{}] {}\n",
+            previous.id,
+            entry.outcome().label(),
+            one_line(&previous.claim)
+        );
+        let _ = writeln!(
+            out,
+            "- 前回の重大度: {}{}",
+            previous.severity.label(),
+            if previous.must_fix {
+                "・要修正"
+            } else {
+                ""
+            }
+        );
+        let _ = writeln!(
+            out,
+            "- 指摘の出典版: `{}`",
+            if previous.source_version.is_empty() {
+                "未記録"
+            } else {
+                &previous.source_version
+            }
+        );
+        if let Some(location) = &previous.location {
+            let _ = writeln!(out, "- 前回の場所: `{location}`");
+        }
+        match entry.assessment {
+            Some(assessment) => {
+                let _ = writeln!(out, "- 判断: {}", one_line(&assessment.rationale));
+                for evidence in &assessment.evidence {
+                    let _ = writeln!(
+                        out,
+                        "- 今回の根拠: `{}` — {}",
+                        evidence.location,
+                        one_line(&evidence.note)
+                    );
+                }
+                if !assessment.current_findings.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "- 今回の指摘: {}",
+                        assessment.current_findings.join(", ")
+                    );
+                }
+            }
+            None => out.push_str("- 判断: 今回のラウンドで未回答\n"),
+        }
+        out.push('\n');
+    }
+    if !comparison.unlinked_findings.is_empty() {
+        let ids: Vec<_> = comparison
+            .unlinked_findings
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        let _ = writeln!(
+            out,
+            "前回指摘に未関連の今回の指摘: {}（新規の欠陥とは断定しません）。\n",
+            ids.join(", ")
+        );
+    }
 }
 
 /// The title, and what was reviewed, by whom and how far.

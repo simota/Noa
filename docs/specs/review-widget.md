@@ -3,9 +3,9 @@
 | | |
 |---|---|
 | slug | review-widget |
-| status | implemented; initial design 2026-11-24, reliability updates 2026-11-28 |
+| status | implemented; initial design 2026-11-24, reliability updates 2026-11-28, structured re-review and coverage follow-up 2026-11-29 |
 | owner | simota |
-| as-of | 2026-11-28 (based on HEAD 04062e1) |
+| as-of | 2026-11-29 (follow-up changes based on HEAD 6ef3b6e) |
 | crate | `widgets/review` (binary `review`, bundled as `Noa Review`) |
 | request | 「ディスカッション、コンペ機能を元に複数エージェントでの徹底レビューウィジェットを作成してください。多角的なフィードバックとレポートが行えるようにしてください。」 |
 
@@ -38,7 +38,7 @@ What is copied and from where (adapted, then owned by `widgets/review`):
 | Start view panel rows (kind / model ComboBox / effort PopUp, 2–6 rows, remove/add), past list, progress strip, composer, agent cards with ペインを開く | `competition/src/ui/{start,progress,composer,leaderboard,judge}.rs` | lens column, target picker |
 | Stance tags, thread-like message rendering | `discussion/src/ui/{chat,tree}.rs` | |
 
-New code: target capture (`capture.rs`), the finding model and its fold, the reviewer/lead briefs and validation, the findings board, matrix/coverage, finding thread and report views, and the report export.
+New code: target capture (`capture.rs`), the finding model and its fold, the reviewer/lead briefs and validation, the findings board, matrix/coverage, finding thread and report views, and the report export. Structured re-review adds `model/recheck.rs` and `ui/comparison.rs`; `follow_up.rs` selects the captured files that coverage leaves unreviewed for a fresh review.
 
 ## Glossary
 
@@ -67,7 +67,7 @@ The start view offers three target kinds. Whatever the kind, the widget captures
    - The diff runs from `git merge-base <base> <head commit>` (three-dot semantics): `git diff --no-color --no-ext-diff --find-renames <merge-base> [<head ref>] -- <paths>`. In 作業ツリー mode untracked files (`git ls-files --others --exclude-standard -z`) are added as new files. No command writes to the index or the work tree.
    - Snapshot: `target/diff.patch`, and the post-image of every changed text file under `target/files/<path>` (read from disk in 作業ツリー mode, from `git show <ref>:<path>` otherwise). A deleted file appears in the diff only.
    - An empty diff refuses the start: 「差分がありません」.
-2. **ファイル / フォルダ** (`TargetKind::Files`): a root directory and an optional list of relative paths (files or directories, one per line; empty = the whole root). Inside a git work tree the files are `git ls-files -co --exclude-standard -z -- <paths>`; elsewhere a walk that skips hidden directories, `target` and `node_modules`. Copied to `target/files/<path>`.
+2. **ファイル / フォルダ** (`TargetKind::Files`): a root directory and an optional list of literal relative paths (files or directories, one per line; empty = the whole root). Inside a git work tree the files are `git --literal-pathspecs ls-files -co --exclude-standard -z -- <paths>`; elsewhere a walk that skips hidden directories, `target` and `node_modules`. Glob and exclusion syntax is not interpreted in Files mode. Copied to `target/files/<path>`.
 3. **文書・計画** (`TargetKind::Document`): text typed or pasted in the start view, or one file chosen by path, plus an optional working directory given to the agents as read-only context. Saved as `target/document.md`; the original file name, if any, is in the manifest.
 
 Common rules:
@@ -195,7 +195,7 @@ Rules:
 
 ### L1-5. UI views (Japanese labels)
 
-Window title 「Noa · 多角レビュー」 (Japanese locale) / "Noa · Multi-Agent Review", app name `Noa Review`. Minimum window as competition's (left 280 + center 520 + right 310 + dividers, 600 high).
+Window title 「Noa · 多角レビュー」 (Japanese locale) / "Noa · Multi-Agent Review", app name `Noa Review`. Minimum window is 720 × 600; the compact layout switches between the board, reviewers and detail panes rather than shrinking all three columns into that width.
 
 1. **開始ビュー** (no session yet):
    - 対象: a segmented control 「Git 差分 | ファイル / フォルダ | 文書・計画」 and the fields of L1-1 (repository / root / document file; the document file has 選択…, an open panel (the platform's panel has no folder mode, so the repository and root are typed); base ref with placeholder 「自動（origin の既定ブランチ）」; head 「作業ツリー（未コミットを含む）」 or a ref; path filter; document text area; context working directory).
@@ -211,7 +211,8 @@ Window title 「Noa · 多角レビュー」 (Japanese locale) / "Noa · Multi-A
    - Left, **レビュアーカード**: one per reviewer (id, agent · model · effort, lens tag, this round's badge, raw findings written, stances given, ペインを開く) and one for the lead (リード, badge, ペインを開く). ペインを開く brings the pane forward (`noa.focusPane`); without a pane or a link it shows a notice; a read-only stored review shows no button. Above them a target card: kind, base…head short SHAs, files (+additions −deletions), omitted count, スナップショットを開く (opens `target/` in Finder).
    - Center tabs:
      - **指摘** (findings board): filters by 重大度 (致命的 / 高 / 中 / 低 / 情報), 観点 (the session's lenses and その他), 状態 (未検証 / 合意 / 対立 / 却下 / 取り下げ / 統合; default all but 却下, 取り下げ and 統合), 合意度 (全員一致 / 多数 / 対立 / 単独, L2-4), and レビュアー; 「表示 n / 全 m」. A row per finding: id, severity, lens, status, the tally (支持 3 · 反論 1 · 未表明 1), location (`path:line`, with 差分外 or 対象外 tags), claim, origins. Sorted per L2-4. A click selects it for the thread.
-     - **マトリクス**: lens × severity counts of live findings (rows: the session's lenses, その他, and built-in lenses nobody holds, greyed 「担当なし」; columns 致命的…情報 and 計). A click on a cell opens 指摘 filtered to it. Below, file coverage: per target file, +/−, findings by severity, reviewers that reported it reviewed, reviewers that skipped it (with reason); a file no reviewer reported reviewing is marked 未レビュー; omitted files are listed greyed with the reason.
+     - **マトリクス**: lens × severity counts of live findings (rows: the session's lenses, その他, and built-in lenses nobody holds, greyed 「担当なし」; columns 致命的…情報 and 計). A click on a cell opens 指摘 filtered to it. Below, file coverage: per target file, +/−, findings by severity, reviewers that reported it reviewed, reviewers that skipped it (with reason); a file no reviewer reported reviewing is marked 未レビュー; omitted files are listed greyed with the reason. When captured files remain unreviewed, 未レビュー n 件を追加レビュー fills a new start form for those files (L1-13).
+     - **前回との比較**: offered when the session has a structured re-review baseline. Shows the previous and current snapshot versions, every inherited finding and its current assessment, outcome filters, evidence-file actions and links to current findings (L1-10). Missing assessments remain 未確認.
      - **レポート**: the report of L1-6 as it stands (headed 暫定 until a verdict), with コピー and 保存.
    - Right, **指摘スレッド** for the selected finding: id, claim, severity / lens / status / confidence, location (opens the snapshot file), the lead's rationale and fix; 出典: each raw finding (reviewer, round, proposed severity, claim, evidence, fix); スタンス: per reviewer, by round (支持 / 反論 / 補足 / 不明 / 取り下げ, note, evidence, proposed severity); 履歴: status and severity changes by round. With nothing selected: the lead's latest summary and the verdict.
    - Bottom: composer (宛先 全員 / each reviewer / リード; 送信) and ラウンド後に停止, 次のラウンドへ (while held), +1, +3, 再試行 (when something is retryable), 終了 (asks first: an alert whose default, キャンセル, answers Return and Escape, since a review ended before its last round can be neither resumed nor extended).
@@ -231,6 +232,8 @@ Window title 「Noa · 多角レビュー」 (Japanese locale) / "Noa · Multi-A
 8. `## ラウンド記録`: per round, its kind and the lead's summary.
 
 It is written to `<session dir>/report.md` (temporary file + rename) after every accepted lead output and when the review closes. コピー puts it on the clipboard; レポート保存 opens a save dialog with `<id>.md`. A read-only view renders it in memory and writes nothing.
+
+A session with a structured baseline inserts `## 前回指摘の確認` after 総合判定. It records the previous review and log revision, previous and current snapshot versions, each finding's source version, current outcome and rationale, current-snapshot evidence and linked current finding ids. Missing assessments are marked unanswered in this round. Current findings without a link are listed as 未関連, not asserted to be newly introduced defects. A session without a baseline retains the original eight-section report.
 
 ### L1-7. Storage, locking, resume, read-only view, flags
 
@@ -257,7 +260,7 @@ It is written to `<session dir>/report.md` (temporary file + rename) after every
 - Delivery: every brief paste and its Enter go with `refuseShell`, so nothing is typed into a pane back at its shell (a refused Enter leaves the brief pending); a Noa older than 0.9.12, which ignores the field, is not written to. A brief whose JSON encoding exceeds 128 KiB (the control server takes frames of at most 256 KiB) is written to `r<N>/brief-<part>.md` and the agent is sent a pointer to it.
 - Resume (再開, `Start::Resume`): refused when the log is held elsewhere, the workdir is gone, the log's id does not match its directory, a setup fails `check`, participant ids do not re-derive from the panel, a reply path is not the one the store gives, or the snapshot is missing or its diff/file digests differ from the manifest (「レビュー対象のスナップショットが変更されています」). Agents still in their labelled panes are taken up; the others start anew and get their open brief again. Resuming an ended review opens it read-only.
 - 新しいレビュー leaves the shown review (its runner stops, panes stay) and returns to a clean start view.
-- Command line: `review [--demo | --demo-start | --demo-held | --session=DIR | --repo=DIR] [--tab=findings|matrix|report] [--finding=ID] [--snapshot=FILE.png [--size=WxH]]`. `--session` shows a stored review read-only (no runner, no agents; a log that cannot be read fails before the window opens); `--demo` a canned three-round review, `--demo-start` the start view with canned past reviews, `--demo-held` the demo held after a round; `--tab` and `--finding` pick the center tab and the selected finding, so every view can be rendered headlessly with `--snapshot`. Mutually exclusive sources are refused as discussion refuses them.
+- Command line: `review [--demo | --demo-start | --demo-held | --session=DIR | --repo=DIR] [--tab=findings|matrix|comparison|report] [--finding=ID] [--snapshot=FILE.png [--size=WxH]]`. `--session` shows a stored review read-only (no runner, no agents; a log that cannot be read fails before the window opens); `--demo` a canned three-round review, `--demo-start` the start view with canned past reviews, `--demo-held` the demo held after a round; `--tab` and `--finding` pick the center tab and the selected finding, so every view can be rendered headlessly with `--snapshot`. `--tab=comparison` on a session without a baseline explains that there is no comparison source. Mutually exclusive sources are refused as discussion refuses them.
 
 ### L1-8. Noa integration
 
@@ -303,11 +306,58 @@ A stored review on screen in the live window takes another look at its log and i
 
 ### L1-10. Reviewing again (同じ設定で再レビュー)
 
-Added after v1: a review can be run again as it was set up, typically after its findings were fixed.
+Added after v1 and extended with structured fix assessments: a review can be run again as it was set up, typically after its findings were fixed. Reusing a setup and assessing whether a defect was fixed remain separate choices.
 
 - Where: 同じ設定で再レビュー in the board's status bar (the review on screen, running, finished or stored), and 再レビュー on every readable row of 過去のレビュー (an unreadable one has none).
 - What it does: leaves the review on screen as 新しいレビュー does (a running one is interrupted, resumable from the list), and fills the start view from the stored setup: the target (kind; repository, base — empty stays automatic —, head, path filter; root and paths; document text, file and working directory), the lead and every reviewer (kind, model, effort, lens; a custom lens with its text), the round limit (as it ended, after any +N: the form and the start then accept up to that limit, `Setup::round_cap`, where a new review stops at 10) and the request. Agents that are not installed are left out as for any form, with the usual notice; the panel counts as set by the person, so an agent check that reports later only drops kinds that are not installed and keeps the others' lenses. The start view scrolls to its top and the first field takes focus. Nothing starts until レビューを開始.
-- The request: what was asked, followed (after a blank line) by a note when the verdict had live must-fix findings: `（前回のレビュー <id> の総合判定: <decision>）`, a line asking to check whether they were fixed and whether the fix brought new problems, and one line per finding (`- F1 [高] claim（path:line）`). The note ends with the line 「（前回のレビューの要修正はここまで）」. An earlier such note (from a review that was itself a re-review) is replaced where it stands; only the text from its heading (alone on a line, with the fixed line under it) through that closing line is the widget's, and what the person wrote before or after it, `- ` lines included, or a sentence that merely mentions 前回のレビュー, is kept. A note without its closing line is not taken for one: the new note follows it, and when a later heading comes before any closing line the unclosed one is left as it is and the later one is matched from its own heading (so refilling twice from a request with an older note and the person's line after it keeps that line). With no must-fix findings to add, the request is kept as it was. The request stays editable; it reaches every brief as any request does. No log format changes.
+- The baseline: the form identifies the previous review and finding count. `Recheck::from_session` copies its id, log revision, target, manifest and verdict, all live consolidated findings (not only must-fix findings), and their source evidence. Each finding key is `<source_session>/<finding_id>`, so separate reviews' `F1` ids cannot collide. The baseline is embedded in the new `Created` event; loading or resuming the new review does not require the previous log or snapshot directory.
+- Repeated re-reviews also retain unresolved ancestors. A previous `resolved` assessment is not carried forward as an unresolved item. An ancestor marked `persists` with live current finding links is represented by those current findings, carrying its must-fix requirement forward; an unlinked, unanswered, unverified or out-of-scope ancestor is retained with its original scoped key and source version. An older round's result does not settle the current round.
+- 比較なしでレビュー removes the baseline while keeping the edited setup and request. It cannot change an already pending or started review. 新しいレビュー clears this context; choosing a re-review or coverage follow-up clears an unrelated Tasks handoff.
+- Legacy request notes: the refilled request may still display the familiar must-fix note headed `（前回のレビュー <id> の総合判定: <decision>）` and closed by `（前回のレビューの要修正はここまで）`. Before starting a structured re-review, `without_again_note` removes these complete generated blocks, including earlier complete blocks, while retaining the person's text before and after them. Choosing 比較なしでレビュー or a coverage follow-up also removes the complete blocks. The structured baseline is given to the lead after the blind reviewers submit and to reviewers from round 2, not inserted into their round-1 briefs. An unclosed old note or an edited block that cannot be recognized remains ordinary request text rather than being deleted as if it belonged to the widget; such text can still reach the blind reviewers. User-written instructions and interventions are not scrubbed.
+
+#### Lead assessments and evidence
+
+Only the lead writes top-level `rechecks` in its JSON reply; reviewers keep their existing reply shape. Cross-round reviewers receive the previous findings, explain fix evidence or uncertainty in their summaries, and report a remaining defect as a normal current finding. The lead may inspect the snapshot to adjudicate but does not invent current findings when none of the reviewers reported one. This excerpt shows the added field; the rest of the lead reply still follows L1-4.
+
+```json
+{
+  "rechecks": [
+    {
+      "previous_id": "rev-1730000000000/F1",
+      "outcome": "resolved",
+      "rationale": "The updated guard covers the previously failing path.",
+      "evidence": [
+        {"location": {"path": "src/store.rs", "line": 120, "end_line": 128},
+         "note": "These current snapshot lines reject the invalid input before the write."}
+      ],
+      "current_findings": []
+    }
+  ]
+}
+```
+
+| Outcome | UI label | Required meaning |
+|---|---|---|
+| `resolved` | 解消確認 | Explicit current-snapshot evidence supports that the previous defect is fixed |
+| `persists` | 残存 | The defect remains and links to at least one live current finding |
+| `unverified` | 未確認 | Verification is incomplete; the rationale explains the missing evidence |
+| `out_of_scope` | 今回の対象外 | The current target cannot establish the previous finding's result |
+
+- Every assessment needs a non-empty rationale; keys must belong to the baseline and occur at most once. Before a verdict, including an early close, every baseline key needs an assessment. Earlier rounds may submit a subset. A review without a baseline cannot accept non-empty `rechecks`.
+- Every evidence entry needs a note and a relative path in the current manifest's captured files. A non-empty file requires a valid current line number and ordered line range; a captured deletion or empty file is cited by path without lines. Omitted files and live worktree context cannot prove a fix.
+- `resolved` requires at least one evidence entry. If the previous finding names a file, that file or its captured rename/deletion must be in the current manifest, and at least one evidence entry must cite it. Narrowing away the file or citing a different file does not establish resolution. A target-wide finding without a location still needs current captured evidence.
+- The original target identity must match for `resolved` or `persists`: kind and captured root, plus the document source path for a file-backed document. A different source permits only `unverified` or `out_of_scope`. This identifies the reviewed source, not identical content; a changed revision is expected in a re-review.
+- Only `persists` may set `current_findings`, and every linked id must be live after the lead's operations. A previous must-fix that persists must link into the new verdict's must-fix list, except when the verdict is `reject`. `approve` requires every previous must-fix to be `resolved`; `approve_with_fixes` cannot leave one `unverified` or `out_of_scope`. The existing current-finding verdict rules still apply.
+- Reply validation and event replay apply the same assessment checks. A missing finding, missing reply, omitted file or absence of a link never becomes a resolution automatically. These checks enforce a consistent evidence contract; they do not independently establish that an agent's reasoning is correct.
+
+#### Comparison UI, versions and compatibility
+
+- 前回との比較 shows outcome counts and filters, the source key, previous claim/location/rationale/fix, its source version and the current rationale/evidence. Current finding links reveal the finding and its existing fix-request controls even when board filters had hidden it. Evidence opens the saved snapshot file; deletion evidence opens the saved `diff.patch`. Sessions without a baseline keep their existing tabs and behavior.
+- The UI, report and next re-review use only the current round's accepted lead assessments. A new current round starts with no assessments, so previous findings become unverified until new assessments arrive. Extending a completed review also invalidates its previous final result while waiting for the next round to start. The view distinguishes provisional assessments from a final verdict.
+- The comparison lists current findings without an explicit link as 未対応付け/未関連. They may be new or previously missed: the widget does not call them newly introduced defects solely because no link exists.
+- `snapshot_version(manifest)` is `<short-head-or-snapshot>@<captured_at>-<fingerprint>`. The capture time is Unix milliseconds. The fingerprint is the existing stable FNV-1a digest of normalized manifest content (commit ids, diff metadata, files sorted by path and omitted entries sorted by path/reason). It distinguishes worktree content with the same HEAD; capture time also distinguishes captures of identical content. It is a display/provenance identifier, not a cryptographic integrity guarantee.
+- Each `PreviousFinding.source_version` is the version of the snapshot that produced that finding. Inherited ancestors keep it even when the immediate parent is another review. An absent legacy value is shown as 未記録 in the report, not inferred from the parent's snapshot.
+- `Session.recheck`/the creation event's `recheck` are optional, and `LeadOutput.rechecks` defaults to an empty list. Old logs, replies, briefs and reports without a baseline retain their prior shape; no migration or previous-log lookup is required. Compatibility does not imply that an older binary understands or enforces the new assessment fields.
 
 ### L1-11. Opening where the person works (`--repo`)
 
@@ -324,6 +374,15 @@ Added after v1, on the 指摘 board:
 - An explicit finding link (`--finding` or a merged finding's destination) reveals that finding. If the current filters hide it, they are cleared so the board, detail pane and fix scope stay consistent; an unknown id selects nothing.
 - Both combine with the other five filters; every chip's count stays what choosing it shows, and 表示 n / 全 m counts with them. 条件をすべて解除 also clears the words and the file; a matrix cell keeps neither. The 表示中 scope of 修正を依頼 (L1-9) is what the board shows with them.
 
+### L1-13. Reviewing uncovered files (未レビュー n 件を追加レビュー)
+
+- The matrix offers this action only when at least one captured manifest file has no accumulated `reviewed` coverage from any reviewer. Exact files, directory prefixes ending in `/` and `*` use the same matching as the matrix and report. A later skip does not erase an earlier reviewed path. Coverage is the reviewers' declaration, not a guarantee that every property of a file was examined.
+- The action fills a new start form with the existing panel, request and round limit, narrowed to those captured filenames. It takes the captured root from the manifest rather than interpreting top-level Git filenames relative to an originally selected subdirectory. The base/head settings remain editable and otherwise unchanged; the new review captures the current target again when the person presses レビューを開始. It does not add rounds to or change the old snapshot, coverage, verdict or log.
+- Git filenames become literal top-level pathspecs (`:(top,literal)<path>`); Files selections remain literal relative filenames. Generated selections are retained as structured paths across form fills and agent detection, so spaces, Unicode, backslashes, glob-like characters and embedded newlines do not change the selected files. If the person edits the displayed path field, it returns to the normal one-path-per-line input convention.
+- A document follow-up keeps the original typed text or file and working directory; `document.md` is the snapshot's name and is never treated as a source path in that directory. The document is captured again as a whole.
+- Omitted files are not silently added and never counted as reviewed. Zero uncovered captured files produces no action and cannot become an empty filter that reviews everything. An unsafe manifest path or unknown absolute root is refused with a reason. If the current source disappeared or the selected Git range became empty, the normal capture refusal is shown.
+- Moving to the form interrupts a review running in this window, leaves it resumable in history, and starts no agent until confirmation in the form. This is a separate coverage follow-up, without a structured findings baseline or inherited Tasks origin; choosing 同じ設定で再レビュー is the route for explicit fix assessments.
+
 ### Reliability of starting, replies and coverage
 
 - While a start is pending, the start button is disabled and duplicate start actions are ignored. A refused start or leaving the form makes starting available again.
@@ -338,15 +397,17 @@ Added after v1, on the 指摘 board:
 ```text
 widgets/review/
   Cargo.toml  Cargo.lock  .gitignore
-  src/lib.rs            pub mod capture, engine, model, store
+  src/lib.rs            pub mod capture, engine, follow_up, model, store
   src/main.rs           flags, title, snapshot rendering
   src/demo.rs           canned sessions
   src/capture.rs        git / files / document capture → TargetManifest (I/O)
+  src/follow_up.rs      captured, uncovered files → literal target selection
   src/engine.rs         pure round state machine
   src/store.rs          log, lock, paths, listing
-  src/model/{types,reduce,brief,validate,export,lens}.rs
+  src/model/{types,reduce,brief,validate,export,lens,recheck}.rs
+  src/model/recheck_tests.rs  baseline, evidence, replay and repeated-review tests
   src/live.rs  src/live/{ipc,runner}.rs
-  src/ui/{mod,start,progress,cards,board,matrix,thread,report,composer}.rs
+  src/ui/{mod,start,progress,cards,board,matrix,comparison,thread,report,composer}.rs
   tests/golden.rs  tests/golden/{scenario.rs,briefs.txt,report.md}
 ```
 
@@ -409,6 +470,7 @@ pub struct Verdict { pub decision: Decision, pub rationale: String, pub must_fix
 pub enum RoundKind { Blind, Cross }                          // Blind iff no == 1
 pub enum Phase { Briefing, Reviewing, Consolidating, Closed }
 pub struct Session {
+    pub recheck: Option<Recheck>,      // absent in an ordinary or legacy review
     pub id: SessionId, pub request: String, pub target: Target, pub manifest: TargetManifest,
     pub workdir: Option<PathBuf>, pub max_rounds: RoundNo, pub rev: u64, pub created_at: Millis,
     pub lead: Participant, pub reviewers: Vec<Participant>,
@@ -423,9 +485,13 @@ pub struct Session {
 
 `Session::verdict()` is the verdict in the latest round's accepted lead output, and `None` when that round has none (for instance after +1 opened a new round), as competition's `final_verdict` leaves an earlier verdict with its round.
 
+Structured re-review types live in `model/recheck.rs`: `Recheck` owns the parent target/manifest/verdict and `PreviousFinding` values; each finding retains its scoped id, `TargetIdentity`, `source_version`, original evidence and must-fix flag. `Assessment` holds `previous_id`, `Outcome`, rationale, current `Evidence` locations and linked current ids. `LeadOutput.rechecks` stores the assessments with their round, and `compare(&Session)` derives the comparison for that round rather than mutating a finding's agreement status.
+
 ### L2-3. Events
 
 `Created { id, request, target, manifest, workdir, max_rounds, lead, reviewers, at }` (first and only first), `PaneAssigned`, `RoundStarted { no, kind, at }`, `MessagePosted`, the brief lifecycle events copied from competition, `ReviewRecorded { round, part, summary, findings: Vec<RawFinding>, stances: Vec<(String, Stance)>, coverage: Option<Coverage> }` (applies the raw findings, the stances to their findings, and `withdrawn` when every origin of a finding has withdrawn), `LeadAccepted { round, output: LeadOutput }` (applies `ops` in order, posts the summary, stores questions; sets the verdict), `PhaseChanged`, `HoldSet`, `RoundsExtended { max_rounds, at }`, `SessionClosed`. Each batch bumps `rev` once.
+
+The flattened optional creation context also carries `recheck` alongside existing `workdir` and `auto`. The first event validates baseline ids and previous must-fix membership. `LeadAccepted.output.rechecks` is validated after the finding operations against their resulting live ids. Both fields are omitted when unused, preserving the old serialized shape. Assessment validation on replay is the same as on an external lead reply.
 
 ### L2-4. Agreement and ranking
 
@@ -443,6 +509,8 @@ Section headings are constants (as discussion's `PANELIST_SECTIONS`), English li
 - Reviewer, round ≥ 2: sections 1–3, then `## 4. Findings so far` (each live finding with sources, lead status/rationale, every stance by round; rejected/withdrawn/merged listed by id and claim only) · `## 5. The lead's summary and your question` · `## 6. User interventions` · `## 7. How to reply` (stances required on: the list; rounds left; FINAL in the last round).
 - Lead: `## 1. Review request and round` · `## 2. Target` · `## 3. Panel` (reviewers, lenses, this round's receipt: replied / no reply: why) · `## 4. Raw findings this round` (every one, full text) · `## 5. Findings so far` (with this round's stances) · `## 6. User interventions` · `## 7. This round` (rounds left; verdict required or not; close rules; settle every open finding in the last round) · `## 8. Your output` (path, JSON shape, rules, next free `F<n>`).
 - Correction note: as discussion's `correction_note` ("Your review JSON / lead JSON could not be used: … Fix it and write the whole file again at: …").
+
+For a structured re-review, `### Previous review to verify` is added after the findings section in the lead's brief and in reviewers' cross-round briefs. It names the previous and current snapshot versions and each finding's original source version, evidence and must-fix requirement; a differing source is explicitly marked. Blind reviewer briefs receive no structured baseline. Only the lead's output format gains the optional `rechecks` field and the rules in L1-10; ordinary reviews keep their existing briefs.
 
 ## L3: Acceptance Criteria
 
@@ -469,7 +537,7 @@ Unit tests live beside the modules; golden tests in `tests/`; headless snapshots
 19. AC-19 Store: two `Store::open` on one log → the second gets `Busy`; a torn last line is cut; `read_session` works while locked; `list_sessions` orders newest first and lists an unreadable log with why (test).
 20. AC-20 Resume is refused for each case in L1-7 (one test each, including a changed snapshot digest), and takes up agents still in their labelled panes against the fake Noa (runner test).
 21. AC-21 Golden: `tests/golden/briefs.txt` pins every brief and correction note of a fixed three-round scenario (blind round with three reviewers and one rejected reply; consolidation with add, merge and dismiss; a cross round with a dispute, a refine, a withdraw and a new finding; a final round with a verdict and `must_fix`), and `tests/golden/report.md` pins the report at its close. The fixtures are generated once from the first implementation and reviewed by hand in its pull request; afterwards a difference is a behaviour change.
-22. AC-22 The report holds the eight sections of L1-6 in order; disputed findings list every stance; coverage gaps list unheld built-in lenses, unreviewed files, omitted files and failed reviewers (covered by AC-21 plus a unit test for the empty cases).
+22. AC-22 Without a re-review baseline, the report holds the eight sections of L1-6 in order; disputed findings list every stance; coverage gaps list unheld built-in lenses, unreviewed files, omitted files and failed reviewers (covered by AC-21 plus a unit test for the empty cases). A structured re-review inserts its assessment section after the verdict as L1-10 specifies.
 23. AC-23 `report.md` is rewritten after each accepted lead output and at close; a read-only view writes nothing to the session directory (runner test; file mtimes in the read-only test).
 24. AC-24 `review --demo-start --snapshot=…` renders the start view with the three target kinds, the panel rows and canned past reviews (snapshot, inspected by hand).
 25. AC-25 `review --demo --tab=findings|matrix|report --finding=F2 --snapshot=…` renders the board, the matrix (with a 担当なし row and a 未レビュー file), the report, and the thread of F2 with its stances (snapshots, inspected by hand); filtering by each of the five filters changes the shown count (UI test on the tree, like `discussion/src/ui/tests.rs`).
@@ -486,7 +554,7 @@ Unit tests live beside the modules; golden tests in `tests/`; headless snapshots
 36. AC-36 A request writes `fix-1.md`, then `fix-2.md`, with the findings ranked and the guard lines, and opens exactly one tab: new tab, the workdir, focus, no auto approval; refusals write and start nothing; a reply dir behind a link is refused; the prompt survives a quote in the path (tests against a fake Noa, `live/fix.rs`).
 37. AC-37 (manual) In a real Noa, 修正を依頼 opens a focused tab in which the agent reads the task and starts on the findings.
 38. AC-38 同じ設定で再レビュー fills the start view so that it gives back the stored target (git with a ref, a filter and a custom lens; files; a typed document with a working directory; a document file), lead, panel and limit; starting it sends a `Start` with them, in two steps (UI tests).
-39. AC-39 The request keeps what was asked and adds the live must-fix findings; a re-review of a re-review has one note; a review without a verdict keeps its request (UI tests).
+39. AC-39 The refilled request keeps what was asked and may display the legacy must-fix note; a re-review of a re-review replaces only its complete generated note. Before a structured start the generated blocks are removed from the submitted request and findings travel in the baseline instead; surrounding user text and unclosed notes remain (UI tests).
 40. AC-40 Every readable past row offers 再レビュー, an unreadable one does not; kinds not installed are left out (UI tests).
 41. AC-41 `review --repo=DIR` fills the repository, root and working directory fields and keeps them when the agent check reports; a relative `--repo` and `--repo` with a demo or `--session` exit non-zero (UI, flag and CLI tests). Noa passes `--repo=<focused pane's directory>` to the review only, none when the directory is unknown or relative; the other four widgets start with no argument (noa-app test).
 42. AC-42 (manual) Opening Review from a pane inside a repository shows that repository in the start view.
@@ -500,13 +568,26 @@ Unit tests live beside the modules; golden tests in `tests/`; headless snapshots
 50. AC-50 A fix request is judged on its own connection's version, read strictly (`0.9.13.invalid` is refused); each runner connection reports its Noa's version and the card follows it; two refills from a request with an older unclosed note keep the person's line after it; a past review that could not be read is read again; a stored review finished elsewhere drops 再開, and one taken up again elsewhere shows the running note with its fix buttons (tests, each failing without its fix).
 51. AC-51 A stored review finished while its view was being opened, or whose change could not be read at first, is caught at a later look; a report written before the writer let go is not offered again; a version from an older connection that arrives late does not replace the newest connection's (tests, each failing without its fix).
 52. AC-52 The first agent opens a board tab (unfocused, auto approval on the tab, only cwd and env) and floats on it with `parentPaneId` = the board and `maxChildren` 20, no `autoApprove`; later agents float on the same board; a board that is gone is forgotten and a new one opens; a resume takes the board from a taken-up agent's `parentPaneId`; a Noa whose `noa.hello` lists no `boardTab` capability (older than 0.9.16) is refused with nothing spawned; ペインをすべて閉じる also closes the board (runner and `ipc.rs` tests). (manual) The board tab opening and its floats stowing in the GUI.
+53. AC-53 A baseline survives creation, store reload and resume without its parent's directory, retaining scoped ids, manifest, evidence and source versions; invalid or duplicate source keys are rejected (model and runner tests).
+54. AC-54 Old creation events and lead replies omit the new fields and retain their prior serialization; ordinary-review golden briefs and reports remain unchanged (model and golden tests).
+55. AC-55 Final and early-close assessments contain each previous key exactly once; unknown/duplicate keys, empty rationale and invalid current-finding references are rejected by both reply validation and replay (model tests).
+56. AC-56 Resolution requires current captured evidence with valid lines and, for a located finding, its original file or captured rename/deletion. Omitted, narrowed-away or unrelated files cannot prove resolution; a different target identity permits only unverified/out-of-scope (model tests).
+57. AC-57 A previous must-fix cannot be approved while unverified or out-of-scope; a persisting must-fix links to live current findings and the new verdict's must-fix list. Other existing verdict rules continue to apply (model tests).
+58. AC-58 Unresolved ancestors survive repeated reviews with noncolliding keys and original source versions. Adding a round to a finished review invalidates its old comparison result, and only the current round's accepted assessments are displayed (model tests).
+59. AC-59 Structured previous findings are absent from blind briefs and present for the lead and cross rounds. The UI submits its baseline separately, removes only recognized complete request notes, and can clear the baseline before, but not during, starting (model, UI and runner tests).
+60. AC-60 Comparison filters retain unanswered findings as unverified; links reveal current findings and fix actions through board filters; deleted-file evidence opens the saved diff. At the supported narrow width, comparison actions remain reachable and keyboard focus survives rebuilding (UI tests and headless inspection).
+61. AC-61 UI, report and briefs identify previous/current snapshot versions and inherited findings' own source versions. Two captures with the same HEAD and different worktree contents have different fingerprints; unchanged normalized manifest content gives a stable fingerprint (model and UI tests).
+62. AC-62 Coverage follow-up selects exactly the captured files nobody has covered, using accumulated file/directory/`*` matching; it preserves panel and base/head settings, opens a form without starting agents and leaves the original review unchanged (follow-up and UI tests).
+63. AC-63 Generated selections retain literal spaces, Unicode, backslashes, glob/exclusion-like names and embedded newlines through UI refills and capture inside/outside Git; Git status remains unchanged by capture (capture and UI tests).
+64. AC-64 Zero uncovered captured files or omitted-only manifests never offer an unfiltered follow-up. Unsafe paths or unknown roots are refused, and a document follow-up retains the actual document source and workdir (follow-up and matrix tests).
 
 ## Scope
 
-In scope: L1-1 … L1-12 above.
+In scope: L1-1 … L1-13 above, including explicit fix assessments against a fresh snapshot and review of uncovered files.
 
 Out of scope:
-- Applying fixes inside the widget, or tracking whether a fix request was carried out: 修正を依頼 (L1-9) starts the agent and hands it the findings; the agent works in its own tab.
+- Applying fixes inside the widget or automatically observing whether a fix-request agent completed its work: 修正を依頼 (L1-9) hands findings to an agent in its own tab. A user-initiated re-review can assess the resulting snapshot per L1-10; it is not an execution-status tracker for that agent.
+- Automatically declaring absent findings resolved, declaring unlinked findings newly introduced, or cryptographically certifying an agent's assessment. The evidence and snapshot-version contracts in L1-10 do not make those claims.
 - Debates (discussion's pro/con rounds); the cross-examination rounds take their place.
 - Scores and a leaderboard of reviewers; a browser viewer (`compare.html`).
 - Posting findings to GitHub or any other service.

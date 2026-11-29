@@ -1,6 +1,7 @@
 use super::*;
 
 use std::cell::RefCell;
+use noa_gpui_core::widgets::TextArea;
 
 thread_local! {
     /// Run once right after a stored view read its log, before it goes on
@@ -346,10 +347,10 @@ fn reviewing_again_from_history_cancels_a_pending_start() {
     assert_eq!(commands(&link), [Command::Leave]);
     assert!(!screen.starting);
     assert!(screen.tree.is_enabled(screen.start.start_button));
-    assert_eq!(
-        start::read(&screen.tree, &screen.start),
-        start::Form::from_session(&stored)
-    );
+    let mut expected = start::Form::from_session(&stored);
+    expected.request = start::without_again_note(&expected.request);
+    assert_eq!(start::read(&screen.tree, &screen.start), expected);
+    assert_eq!(screen.start_recheck.as_ref().unwrap().parent, stored.id);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -1344,6 +1345,21 @@ fn the_matrix_fits_the_smallest_window() {
     assert_eq!(cut_off(&screen, screen.center_host), vec![]);
 }
 
+#[test]
+fn comparison_and_its_filters_fit_wide_and_compact_windows() {
+    use review::model::recheck::Outcome;
+    for size in [(1440.0, 900.0), SMALLEST] {
+        let mut screen = Review::demo_comparison().with_view(Some(CenterTab::Comparison), None);
+        let mut text = TextStore::new(Default::default());
+        for filter in std::iter::once(None).chain(Outcome::ALL.into_iter().map(Some)) {
+            screen.handle_action(Action::FilterComparison(filter), &mut text);
+            screen.prepare(noa_gpui_scene::Size::new(size.0, size.1), &mut text);
+            assert_eq!(cut_off(&screen, screen.center_host), vec![], "{size:?} {filter:?}");
+            assert_eq!(cut_off(&screen, screen.tabs_host), vec![], "{size:?} {filter:?}");
+        }
+    }
+}
+
 /// The height of the scrolled area under the center tabs.
 fn center_scroll_height(screen: &Review) -> f32 {
     let scroll = screen
@@ -2084,6 +2100,7 @@ fn starting_the_filled_form_starts_the_same_review_in_two_steps() {
     let [
         Command::Start {
             request,
+            recheck,
             target,
             max_rounds,
             lead,
@@ -2099,8 +2116,319 @@ fn starting_the_filled_form_starts_the_same_review_in_two_steps() {
     assert_eq!(lead.kind, session.lead.kind);
     assert_eq!(*panel, panel_of(&session));
     assert!(request.starts_with(session.request.trim_end()));
-    assert!(request.contains("（前回のレビュー rev-demo"));
+    assert!(!request.contains("（前回のレビュー rev-demo"));
+    assert_eq!(recheck.as_ref().unwrap().parent, session.id);
+    assert_eq!(
+        recheck.as_ref().unwrap().findings.len(),
+        session
+            .ranked()
+            .into_iter()
+            .filter(|f| f.status.is_live())
+            .count()
+    );
     let _ = std::fs::remove_dir_all(repo);
+}
+
+#[test]
+fn a_recheck_baseline_is_explicit_and_can_be_removed_before_starting() {
+    let repo = temp_dir("recheck-choice");
+    let original = demo_in(&repo);
+    let (mut screen, link) = live_with(original.clone());
+    act(&mut screen, Action::ReviewAgain(None));
+    assert_eq!(screen.start_recheck.as_ref().unwrap().parent, original.id);
+    assert!(acts(&screen).contains(&Action::ClearRecheck));
+    assert_eq!(
+        start::read(&screen.tree, &screen.start).request,
+        original.request.trim()
+    );
+    assert!(
+        !commands(&link)
+            .iter()
+            .any(|c| matches!(c, Command::Start { .. }))
+    );
+    act(&mut screen, Action::ClearRecheck);
+    assert!(screen.start_recheck.is_none());
+    let form = start::read(&screen.tree, &screen.start);
+    assert_eq!(form.target().unwrap(), original.target);
+    assert!(!form.request.contains(start::AGAIN_MARK));
+    act(&mut screen, Action::Start);
+    assert!(
+        commands(&link)
+            .iter()
+            .any(|c| matches!(c, Command::Start { recheck: None, .. }))
+    );
+    std::fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
+fn a_fresh_review_drops_the_previous_findings_baseline() {
+    let (mut screen, _) = live_with(crate::demo::session());
+    act(&mut screen, Action::ReviewAgain(None));
+    assert!(screen.start_recheck.is_some());
+    act(&mut screen, Action::NewReview);
+    assert!(screen.start_recheck.is_none());
+    assert!(screen.start_follow_up.is_none());
+    assert!(!acts(&screen).contains(&Action::ClearRecheck));
+}
+
+#[test]
+fn an_in_flight_start_keeps_the_baseline_that_was_sent() {
+    let repo = temp_dir("recheck-starting");
+    let (mut screen, link) = live_with(demo_in(&repo));
+    act(&mut screen, Action::ReviewAgain(None));
+    let baseline = screen.start_recheck.clone();
+    act(&mut screen, Action::Start);
+    assert!(screen.starting);
+    let clear = widget_for(&screen, &Action::ClearRecheck).unwrap();
+    assert!(!screen.tree.is_enabled(clear));
+    act(&mut screen, Action::ClearRecheck);
+    assert_eq!(screen.start_recheck, baseline);
+    let sent = commands(&link);
+    assert!(sent.iter().any(|c| matches!(c, Command::Start { recheck, .. } if recheck.as_deref() == baseline.as_ref())));
+    let Source::Live(channel) = &screen.source else {
+        unreachable!()
+    };
+    link.notices
+        .send((channel.generation(), "対象を読み取れません".into()))
+        .unwrap();
+    screen.poll_live(&mut TextStore::new(Default::default()));
+    assert!(!screen.starting);
+    let clear = widget_for(&screen, &Action::ClearRecheck).unwrap();
+    assert!(screen.tree.is_enabled(clear));
+    press_button(&mut screen, &Action::ClearRecheck);
+    assert!(screen.start_recheck.is_none());
+    std::fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
+fn deletion_evidence_opens_the_saved_diff_instead_of_a_missing_post_image() {
+    use review::model::recheck::{Assessment, Evidence, Outcome};
+    use review::model::types::{FileStatus, Location};
+    let mut current = crate::demo::recheck_session();
+    let previous = &current.recheck.as_ref().unwrap().findings[0];
+    let previous_id = previous.id.clone();
+    let path = previous.location.as_ref().unwrap().path.clone();
+    let file = current.manifest.files.iter_mut().find(|f| f.path == path).unwrap();
+    file.status = FileStatus::Deleted;
+    file.lines = 0;
+    current.manifest.diff_digest = Some(42);
+    current.rounds.last_mut().unwrap().outcome.as_mut().unwrap().rechecks = vec![Assessment {
+        previous_id,
+        outcome: Outcome::Resolved,
+        rationale: "The obsolete path was removed.".into(),
+        evidence: vec![Evidence {
+            location: Location { path: path.clone(), line: None, end_line: None },
+            note: "The captured diff removes the unsafe implementation.".into(),
+        }],
+        current_findings: Vec::new(),
+    }];
+    let (mut screen, _) = live_with(current);
+    screen.reply_root = Some(PathBuf::from("/saved/review"));
+    act(&mut screen, Action::ShowTab(CenterTab::Comparison));
+    assert!(acts(&screen).contains(&Action::OpenSnapshotDiff));
+    assert!(!acts(&screen).contains(&Action::OpenSnapshot(Some(path))));
+}
+
+#[test]
+fn structured_rechecks_remove_only_closed_generated_notes_from_the_blind_request() {
+    let original = crate::demo::session();
+    let note = start::again_note(&original).unwrap();
+    let request = format!("手で指定した要件\n\n{note}\n- 手で追記した制約\n末尾の依頼");
+    let clean = start::without_again_note(&request);
+    assert_eq!(clean, "手で指定した要件\n- 手で追記した制約\n末尾の依頼");
+    assert_eq!(
+        start::without_again_note("（前回のレビュー を参照）\n自分の文章"),
+        "（前回のレビュー を参照）\n自分の文章"
+    );
+    let unclosed = note.replace("（前回のレビューの要修正はここまで）", "");
+    assert_eq!(start::without_again_note(&unclosed), unclosed.trim());
+}
+
+#[test]
+fn coverage_follow_up_passes_the_exact_scope_to_a_fresh_review() {
+    let repo = temp_dir("follow-up-scope");
+    let mut original = demo_in(&repo);
+    original.manifest.repo = Some(repo.clone());
+    original.coverage.clear();
+    let wanted = review::follow_up::unreviewed_target(&original).unwrap();
+    let count = review::model::export::unreviewed_files(&original).len();
+    let (mut screen, link) = live_with(original.clone());
+    act(&mut screen, Action::ShowTab(CenterTab::Matrix));
+    assert!(acts(&screen).contains(&Action::ReviewUnreviewed));
+    act(&mut screen, Action::ReviewUnreviewed);
+    assert_eq!(
+        start::read(&screen.tree, &screen.start).target().unwrap(),
+        wanted
+    );
+    assert_eq!(
+        screen.start_follow_up,
+        Some((original.id.to_string(), count))
+    );
+    assert!(screen.start_recheck.is_none());
+    assert!(
+        !commands(&link)
+            .iter()
+            .any(|c| matches!(c, Command::Start { .. }))
+    );
+    act(&mut screen, Action::Start);
+    let starts = commands(&link);
+    let Some(Command::Start {
+        target,
+        recheck,
+        request,
+        ..
+    }) = starts.iter().find(|c| matches!(c, Command::Start { .. }))
+    else {
+        panic!("no start: {starts:?}");
+    };
+    assert_eq!(target.as_ref(), &wanted);
+    assert!(recheck.is_none());
+    assert!(!request.contains(start::AGAIN_MARK));
+    std::fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
+fn generated_paths_survive_refills_without_splitting_file_names() {
+    let repo = temp_dir("generated-paths");
+    let original = demo_in(&repo);
+    for kind in [TargetKind::Files, TargetKind::Git] {
+        let mut target = original.target.clone();
+        target.kind = kind;
+        target.paths = vec![
+            "src/改行\n, file.rs".into(),
+            " [literal]*?.rs ".into(),
+            ":(glob)*".into(),
+        ];
+        if kind == TargetKind::Files {
+            target.base = None;
+            target.head = review::model::types::Head::Worktree;
+        }
+        let mut form = start::Form::from_session(&original);
+        form.set_target(&target);
+        let mut screen = Review::demo_start();
+        let mut text = TextStore::new(Default::default());
+        start::fill(&mut screen.tree, &mut screen.start, &form, &mut text);
+        let read = start::read(&screen.tree, &screen.start);
+        assert_eq!(read.target().unwrap(), target);
+        // A delayed agent-detection refill keeps the original vector too.
+        start::apply_kinds(
+            &mut screen.tree,
+            &mut screen.start,
+            AgentKind::ALL.to_vec(),
+            &read,
+            &mut text,
+        );
+        assert_eq!(
+            start::read(&screen.tree, &screen.start).target().unwrap(),
+            target
+        );
+        let field = if kind == TargetKind::Git {
+            screen.start.filter
+        } else {
+            screen.start.paths
+        };
+        screen
+            .tree
+            .update::<TextArea, _>(field, |area, cx| area.set_text(cx, "new path.rs\nother.rs"));
+        let edited = start::read(&screen.tree, &screen.start);
+        assert!(edited.structured_paths.is_none());
+        assert_eq!(edited.target().unwrap().paths, ["new path.rs", "other.rs"]);
+    }
+    std::fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
+fn comparison_keeps_unanswered_findings_visible_and_filters_without_changing_them() {
+    use review::model::recheck::{Outcome, Recheck};
+    let original = crate::demo::session();
+    let mut current = original.clone();
+    current.recheck = Some(Recheck::from_session(&original));
+    current.id = review::model::types::SessionId::new("rev-current");
+    let expected = current.recheck.as_ref().unwrap().findings.len();
+    let (mut screen, _) = live_with(current);
+    assert!(acts(&screen).contains(&Action::ShowTab(CenterTab::Comparison)));
+    act(&mut screen, Action::ShowTab(CenterTab::Comparison));
+    let labels = labels_under(&screen.tree, screen.center_host);
+    assert!(labels.iter().any(|s| s.contains("比較元: rev-demo")));
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|s| s.starts_with("今回未確認:"))
+            .count(),
+        expected
+    );
+    act(
+        &mut screen,
+        Action::FilterComparison(Some(Outcome::Resolved)),
+    );
+    assert!(
+        labels_under(&screen.tree, screen.center_host)
+            .iter()
+            .any(|s| s.contains("該当する前回の指摘はありません"))
+    );
+    assert_eq!(
+        screen
+            .session
+            .as_ref()
+            .unwrap()
+            .recheck
+            .as_ref()
+            .unwrap()
+            .findings
+            .len(),
+        expected
+    );
+    act(
+        &mut screen,
+        Action::FilterComparison(Some(Outcome::Unverified)),
+    );
+    assert_eq!(
+        labels_under(&screen.tree, screen.center_host)
+            .iter()
+            .filter(|s| s.starts_with("今回未確認:"))
+            .count(),
+        expected
+    );
+}
+
+#[test]
+fn comparison_links_reveal_the_current_finding_and_its_fix_actions() {
+    use review::model::recheck::{Assessment, Outcome, Recheck};
+    let original = crate::demo::session();
+    let mut current = original.clone();
+    let baseline = Recheck::from_session(&original);
+    let previous_id = baseline.findings[0].id.clone();
+    let current_id = current
+        .ranked()
+        .into_iter()
+        .find(|f| f.status.is_live())
+        .unwrap()
+        .id
+        .clone();
+    current.recheck = Some(baseline);
+    current
+        .rounds
+        .last_mut()
+        .unwrap()
+        .outcome
+        .as_mut()
+        .unwrap()
+        .rechecks = vec![Assessment {
+        previous_id,
+        outcome: Outcome::Persists,
+        rationale: "今回も同じ条件で失敗する".into(),
+        evidence: Vec::new(),
+        current_findings: vec![current_id.clone()],
+    }];
+    let (mut screen, _) = live_with(current);
+    screen.filters.query = "no finding matches".into();
+    act(&mut screen, Action::ShowTab(CenterTab::Comparison));
+    let reveal = Action::RevealFinding(current_id.clone());
+    assert!(acts(&screen).contains(&reveal));
+    act(&mut screen, reveal);
+    assert_eq!(screen.tab, CenterTab::Findings);
+    assert_eq!(screen.selected.as_deref(), Some(current_id.as_str()));
+    assert!(screen.filters.query.is_empty());
 }
 
 #[test]
@@ -2399,6 +2727,22 @@ fn press_button(screen: &mut Review, action: &Action) {
         "{action:?} cannot take focus"
     );
     press(screen, noa_gpui_core::Key::Space);
+}
+
+#[test]
+fn comparison_filters_and_finding_links_work_from_the_keyboard() {
+    use review::model::recheck::Outcome;
+    let mut screen = Review::demo_comparison();
+    press_button(&mut screen, &Action::ShowTab(CenterTab::Comparison));
+    press_button(&mut screen, &Action::FilterComparison(Some(Outcome::Persists)));
+    assert_eq!(screen.comparison_filter, Some(Outcome::Persists));
+    let labels = labels_under(&screen.tree, screen.center_host);
+    assert!(labels.iter().any(|s| s == "rev-demo/F2"));
+    assert!(!labels.iter().any(|s| s == "rev-demo/F1"));
+    press_button(&mut screen, &Action::RevealFinding("F1".into()));
+    assert_eq!(screen.tab, CenterTab::Findings);
+    assert_eq!(screen.selected.as_deref(), Some("F1"));
+    assert!(screen.filters.query.is_empty());
 }
 
 /// ⌘F, as the keyboard sends it.

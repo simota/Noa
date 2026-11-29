@@ -72,6 +72,7 @@ mod timeline {
             round,
             output: LeadOutput {
                 summary: format!("round {round} consolidated"),
+                rechecks: Vec::new(),
                 ops,
                 questions: Default::default(),
                 verdict: verdict.map(|decision| Verdict {

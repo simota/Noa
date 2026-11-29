@@ -29,7 +29,7 @@ use crate::live::{Link, Snapshot};
 use crate::ui::{CenterTab, Review};
 
 const USAGE: &str = "usage: review [--demo | --demo-start | --demo-held | --session=DIR | --repo=DIR] \
-                     [--tab=findings|matrix|report] [--finding=ID] \
+                     [--tab=findings|matrix|comparison|report] [--finding=ID] \
                      [--base=SHA --revision=SHA] [--origin-repo=DIR --origin-task=ID --origin-run=ID] \
                      [--snapshot=FILE.png [--size=WxH]]\n  \
                      the live review by default; \
@@ -265,7 +265,9 @@ fn main() -> Result<(), String> {
     let (tab, finding) = (args.tab, args.finding.clone());
 
     if let Some(path) = &args.snapshot {
-        let screen = if args.demo {
+        let screen = if args.demo && tab == Some(CenterTab::Comparison) {
+            Review::demo_comparison()
+        } else if args.demo {
             Review::demo()
         } else if args.demo_start {
             Review::demo_start()
@@ -293,7 +295,9 @@ fn main() -> Result<(), String> {
     }
 
     App::new(options(), move |setup| {
-        let screen = if args.demo {
+        let screen = if args.demo && tab == Some(CenterTab::Comparison) {
+            Review::demo_comparison()
+        } else if args.demo {
             Review::demo()
         } else if args.demo_start {
             Review::demo_start()
@@ -377,6 +381,10 @@ mod tests {
         assert!(a.demo);
         assert_eq!(a.tab, Some(CenterTab::Matrix));
         assert_eq!(a.finding.as_deref(), Some("F2"));
+        assert_eq!(
+            args(&["--demo", "--tab=comparison"]).unwrap().tab,
+            Some(CenterTab::Comparison)
+        );
         assert!(args(&["--tab=nope"]).is_err());
         assert!(args(&["--demo", "--demo-start"]).is_err());
         assert!(args(&["--demo-held", "--session=/x"]).is_err());

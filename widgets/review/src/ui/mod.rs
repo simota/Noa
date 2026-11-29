@@ -10,6 +10,7 @@
 mod auto;
 mod board;
 mod cards;
+mod comparison;
 mod composer;
 mod fix;
 mod layout;
@@ -438,6 +439,8 @@ pub enum Action {
     RevealFinding(String),
     /// Opens a snapshot file (or the snapshot folder) in the OS.
     OpenSnapshot(Option<String>),
+    /// Deleted files have no post-image; their evidence is in the patch.
+    OpenSnapshotDiff,
     /// Opens a panel to choose the document file of a document review.
     PickDocument,
     CopyReport,
@@ -462,6 +465,11 @@ pub enum Action {
     /// Fills the start view to review again what the review shown
     /// (`None`) or the one stored in the folder reviewed, as it was set up.
     ReviewAgain(Option<PathBuf>),
+    /// Starts a new capture restricted to files no reviewer covered.
+    ReviewUnreviewed,
+    /// Keeps the reused settings but removes the previous-findings baseline.
+    ClearRecheck,
+    FilterComparison(Option<review::model::recheck::Outcome>),
     /// Lists more of the past reviews.
     MorePast,
     /// Starts `agent` on fixing the findings of `scope` in a new tab.
@@ -475,6 +483,7 @@ pub enum Action {
 pub enum CenterTab {
     Findings,
     Matrix,
+    Comparison,
     Report,
 }
 
@@ -483,6 +492,7 @@ impl CenterTab {
         Some(match name {
             "findings" => CenterTab::Findings,
             "matrix" => CenterTab::Matrix,
+            "comparison" => CenterTab::Comparison,
             "report" => CenterTab::Report,
             _ => return None,
         })
@@ -568,10 +578,13 @@ pub struct Review {
     session_dir: Option<PathBuf>,
     origin: Option<Origin>,
     start_origin: Option<task_links::OriginHint>,
+    start_recheck: Option<review::model::recheck::Recheck>,
+    start_follow_up: Option<(String, usize)>,
     /// Where the review's Board Timeline posts stand.
     timeline: Status,
     tab: CenterTab,
     filters: Filters,
+    comparison_filter: Option<review::model::recheck::Outcome>,
     progress_details: bool,
     filter_details: bool,
     session_tools: bool,
@@ -658,6 +671,14 @@ impl Review {
             Source::Demo,
             Link::Live,
             Some(Arc::new(crate::demo::session())),
+        )
+    }
+
+    pub fn demo_comparison() -> Self {
+        Self::build(
+            Source::Demo,
+            Link::Live,
+            Some(Arc::new(crate::demo::recheck_session())),
         )
     }
 
@@ -857,9 +878,12 @@ impl Review {
             session_dir: None,
             origin: None,
             start_origin: None,
+            start_recheck: None,
+            start_follow_up: None,
             timeline: Status::Idle,
             tab: CenterTab::Findings,
             filters: Filters::default(),
+            comparison_filter: None,
             progress_details: false,
             filter_details: false,
             session_tools: false,
@@ -989,6 +1013,45 @@ impl Review {
 
         self.built = Some(self.built_key());
         self.actions.clear();
+        clear_children(&mut self.tree, self.start.follow_up, text);
+        self.tree.set_hidden(
+            self.start.follow_up,
+            self.start_recheck.is_none() && self.start_follow_up.is_none(),
+        );
+        if let Some(previous) = &self.start_recheck {
+            caption(
+                &mut self.tree,
+                self.start.follow_up,
+                format!(
+                    "前回の指摘を再確認 · {} · {} 件",
+                    previous.parent,
+                    previous.findings.len()
+                ),
+            );
+            note(
+                &mut self.tree,
+                self.start.follow_up,
+                "今回の対象を取得し直し、前回の指摘ごとに解消・残存・未確認・対象外を記録します。前回の指摘は独立レビューの後に確認します。",
+            );
+            let clear = self.tree.insert(
+                Some(self.start.follow_up),
+                Button::new("比較なしでレビュー").control_size(ControlSize::Small),
+            );
+            self.tree.set_enabled(clear, !self.starting);
+            self.actions.push((clear, Action::ClearRecheck));
+        }
+        if let Some((parent, count)) = &self.start_follow_up {
+            caption(
+                &mut self.tree,
+                self.start.follow_up,
+                format!("未レビュー範囲の追加レビュー · {parent} · {count} ファイル"),
+            );
+            note(
+                &mut self.tree,
+                self.start.follow_up,
+                "現在の対象を新しく取得します。前回の結果・カバレッジは書き換えません。対象を確認して開始してください。",
+            );
+        }
         for (index, button) in self.navigation_buttons.into_iter().enumerate() {
             self.actions.push((button, Action::CompactPane(index)));
         }
@@ -1054,6 +1117,8 @@ impl Review {
     /// Leaves whatever review is on screen: its runner stops (an unfinished
     /// one stays resumable from the list).
     fn leave(&mut self) {
+        self.start_recheck = None;
+        self.start_follow_up = None;
         self.auto.reset();
         if let Source::Live(channel) = &self.source {
             channel.leave();
@@ -1072,6 +1137,7 @@ impl Review {
         self.starting = false;
         self.tab = CenterTab::Findings;
         self.filters = Filters::default();
+        self.comparison_filter = None;
         self.progress_details = false;
         self.filter_details = false;
         self.session_tools = false;
@@ -1340,18 +1406,22 @@ impl Review {
             .iter()
             .filter(|f| f.status.is_live())
             .count();
-        for (label, tab) in [
+        let mut center_tabs = vec![
             (format!("指摘 {live}"), CenterTab::Findings),
             ("観点×重大度".to_owned(), CenterTab::Matrix),
-            (
-                if session.verdict().is_some() || session.closed {
-                    "レポート".to_owned()
-                } else {
-                    "レポート（暫定）".to_owned()
-                },
-                CenterTab::Report,
-            ),
-        ] {
+        ];
+        if session.recheck.is_some() {
+            center_tabs.push(("前回との比較".to_owned(), CenterTab::Comparison));
+        }
+        center_tabs.push((
+            if session.verdict().is_some() || session.closed {
+                "レポート".to_owned()
+            } else {
+                "レポート（暫定）".to_owned()
+            },
+            CenterTab::Report,
+        ));
+        for (label, tab) in center_tabs {
             let btn = self.tree.insert(
                 Some(tabs),
                 Button::new(label)
@@ -1384,6 +1454,14 @@ impl Review {
                 &mut self.tree,
                 self.center_host,
                 &session,
+                &mut self.actions,
+            ),
+            CenterTab::Comparison => comparison::insert(
+                &mut self.tree,
+                self.center_host,
+                &session,
+                self.comparison_filter,
+                self.reply_root.is_some(),
                 &mut self.actions,
             ),
             CenterTab::Report => report::insert(&mut self.tree, self.center_host, &session),
@@ -1685,7 +1763,7 @@ impl Review {
         let again = self.tree.insert(
             Some(tools),
             small("同じ設定で再レビュー").tooltip(
-                "同じ対象・パネル・依頼で開始ビューを埋めます（前回の要修正を依頼に添えます）",
+                "同じ対象・パネル・依頼で開始ビューを埋め、前回の指摘を根拠付きで再確認します",
             ),
         );
         self.actions.push((again, Action::ReviewAgain(None)));
@@ -1840,6 +1918,13 @@ impl Review {
         if refused_start {
             self.starting = false;
             self.render_auto(text);
+            if let Some((button, _)) = self
+                .actions
+                .iter()
+                .find(|(_, action)| *action == Action::ClearRecheck)
+            {
+                self.tree.set_enabled(*button, true);
+            }
             start::show_refusal(&mut self.tree, &self.start, notices.last().unwrap(), text);
         }
         if released && self.session.is_none() {
@@ -2044,13 +2129,19 @@ impl Review {
                 self.send_cmd(Command::Start {
                     origin: self.start_origin.clone(),
                     auto,
-                    request: form.request,
+                    recheck: self.start_recheck.clone().map(Box::new),
+                    request: if self.start_recheck.is_some() {
+                        start::without_again_note(&form.request)
+                    } else {
+                        form.request
+                    },
                     target: Box::new(target),
                     max_rounds: form.max_rounds,
                     round_cap: form.round_cap,
                     lead: form.lead,
                     panel: form.panel,
                 });
+                self.rebuild(text);
             }
             Action::AddPanelRow => {
                 start::add_row(&mut self.tree, &mut self.start);
@@ -2321,10 +2412,13 @@ impl Review {
                 };
                 self.start_origin = None;
                 self.auto.reset();
-                let form = start::Form::from_session(&session);
+                let mut form = start::Form::from_session(&session);
+                form.request = start::without_again_note(&form.request);
                 if self.starting || self.session.is_some() {
                     self.leave();
                 }
+                self.start_recheck = Some(review::model::recheck::Recheck::from_session(&session));
+                self.start_follow_up = None;
                 let left_out = start::fill(&mut self.tree, &mut self.start, &form, text);
                 // Set by the person: the agent check that reports later
                 // only drops kinds that are not installed.
@@ -2338,6 +2432,60 @@ impl Review {
                 ));
                 self.rebuild(text);
                 start::show_top(&mut self.tree, &self.start, form.kind);
+            }
+            Action::ReviewUnreviewed => {
+                let Some(session) = self.session.clone() else {
+                    return;
+                };
+                let target = match review::follow_up::unreviewed_target(&session) {
+                    Ok(target) => target,
+                    Err(why) => return self.toast(why),
+                };
+                let count = review::model::export::unreviewed_files(&session).len();
+                let mut form = start::Form::from_session(&session);
+                form.set_target(&target);
+                form.request = start::without_again_note(&form.request);
+                self.start_origin = None;
+                self.auto.reset();
+                self.leave();
+                self.start_follow_up = Some((session.id.to_string(), count));
+                let left_out = start::fill(&mut self.tree, &mut self.start, &form, text);
+                self.start.refilled = true;
+                if !left_out.is_empty() {
+                    self.toast(start::left_out_message(&left_out));
+                }
+                self.rebuild(text);
+                start::show_top(&mut self.tree, &self.start, form.kind);
+            }
+            Action::ClearRecheck => {
+                if self.starting || self.session.is_some() {
+                    return;
+                }
+                self.start_recheck = None;
+                let mut form = start::read(&self.tree, &self.start);
+                form.request = start::without_again_note(&form.request);
+                start::fill(&mut self.tree, &mut self.start, &form, text);
+                self.rebuild(text);
+            }
+            Action::FilterComparison(outcome) => {
+                self.comparison_filter = outcome;
+                self.rebuild(text);
+            }
+            Action::OpenSnapshotDiff => {
+                let Some(root) = &self.reply_root else {
+                    return self.toast("デモ表示には実体ファイルがありません");
+                };
+                let path = store::target_dir(root).join(review::capture::DIFF_FILE);
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.manifest.diff_digest.is_some())
+                    && path.is_file()
+                {
+                    self.open_in_os(&path);
+                } else {
+                    self.toast("このレビューには保存済みの差分がありません");
+                }
             }
             Action::RequestFix { agent, scope } => {
                 let Some(session) = self.session.clone() else {

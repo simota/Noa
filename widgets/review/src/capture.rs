@@ -969,8 +969,18 @@ fn capture_files(target: &Target, dest: &Path, now: Millis) -> Result<TargetMani
     let mut links = Vec::new();
     if in_git {
         let mut cmd = git(&root);
-        cmd.args(["ls-files", "-co", "--exclude-standard", "-z", "--"])
-            .args(&target.paths);
+        // Files mode takes literal relative files/directories, just like
+        // the non-git walk. A filename from coverage must never become an
+        // exclusion or a glob when a follow-up selects it again.
+        cmd.args([
+            "--literal-pathspecs",
+            "ls-files",
+            "-co",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ])
+        .args(&target.paths);
         paths = nul_fields(&run(cmd, MAX_LISTING_BYTES)?)?;
         // `.noa/` holds review snapshots of its own; never review them.
         paths.retain(|p| !p.split('/').any(|part| part == ".noa"));
@@ -1434,6 +1444,114 @@ mod tests {
         assert_eq!(omitted, vec!["big.txt", "blob.bin"]);
         assert!(manifest.omitted[1].reason.contains("バイナリ"));
         assert!(manifest.omitted[0].reason.contains("1 MiB"));
+    }
+
+    #[test]
+    fn follow_up_git_keeps_deleted_files_and_literal_unreviewed_names() {
+        use crate::model::types::{Coverage, PartId};
+
+        let repo = repo();
+        let names = ["[one]*?.txt", " a,b\nc.txt ", ":(exclude)other", "a\\b.txt"];
+        for name in names {
+            fs::write(repo.join(name), "unreviewed\n").unwrap();
+        }
+        fs::write(repo.join("one-other.txt"), "already reviewed\n").unwrap();
+        let before = sh(&repo, &["status", "--porcelain=v1", "-z"]);
+        let target = git_target(&repo, Head::Worktree);
+        let snapshot = temp("follow-up-before").join("target");
+        let manifest = capture(&target, &snapshot, 1).unwrap();
+        let mut session = crate::testkit::Rig::new(3).engine.session().clone();
+        session.target = target;
+        session.manifest = manifest;
+        session.coverage.insert(
+            PartId::new("claude"),
+            Coverage {
+                reviewed: session
+                    .manifest
+                    .files
+                    .iter()
+                    .filter(|file| file.path != "gone.txt" && !names.contains(&file.path.as_str()))
+                    .map(|file| file.path.clone())
+                    .collect(),
+                skipped: Vec::new(),
+            },
+        );
+        let narrowed = crate::follow_up::unreviewed_target(&session).unwrap();
+        let next = temp("follow-up-after").join("target");
+        let captured = capture(&narrowed, &next, 2).unwrap();
+        assert_eq!(captured.files.len(), names.len() + 1);
+        assert_eq!(
+            captured.file("gone.txt").unwrap().status,
+            FileStatus::Deleted
+        );
+        for name in names {
+            assert!(captured.file(name).is_some(), "{name:?}");
+        }
+        assert!(captured.file("one-other.txt").is_none());
+        verify(&snapshot, &session.manifest).unwrap();
+        verify(&next, &captured).unwrap();
+        assert_eq!(sh(&repo, &["status", "--porcelain=v1", "-z"]), before);
+    }
+
+    #[test]
+    fn follow_up_files_preserve_literal_names_inside_and_outside_git() {
+        use crate::model::types::{Coverage, PartId};
+
+        let repo = repo();
+        let nested = repo.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let plain = temp("follow-up-plain");
+        let names = [
+            "*.txt",
+            "[a].txt",
+            " a,b\nc.txt ",
+            ":(exclude)unselected.txt",
+            "a\\b.txt",
+        ];
+        for root in [nested, plain] {
+            for name in names {
+                fs::write(root.join(name), "unreviewed\n").unwrap();
+            }
+            fs::write(root.join("unselected.txt"), "already reviewed\n").unwrap();
+            let target = Target {
+                kind: TargetKind::Files,
+                path: Some(root.clone()),
+                base: None,
+                head: Head::Worktree,
+                paths: Vec::new(),
+                text: None,
+                workdir: None,
+            };
+            let snapshot = temp("files-follow-up-before").join("target");
+            let mut session = crate::testkit::Rig::new(3).engine.session().clone();
+            session.manifest = capture(&target, &snapshot, 1).unwrap();
+            session.target = target;
+            session.coverage.insert(
+                PartId::new("codex"),
+                Coverage {
+                    reviewed: vec!["unselected.txt".into()],
+                    skipped: Vec::new(),
+                },
+            );
+            let narrowed = crate::follow_up::unreviewed_target(&session).unwrap();
+            let next = temp("files-follow-up-after").join("target");
+            let captured = capture(&narrowed, &next, 2).unwrap();
+            assert_eq!(captured.files.len(), names.len(), "{root:?}");
+            assert!(captured.file("unselected.txt").is_none());
+            for name in names {
+                assert!(captured.file(name).is_some(), "{name:?} in {root:?}");
+            }
+            verify(&snapshot, &session.manifest).unwrap();
+            verify(&next, &captured).unwrap();
+            for name in names {
+                fs::remove_file(root.join(name)).unwrap();
+            }
+            let vanished = temp("files-follow-up-vanished").join("target");
+            assert!(
+                capture(&narrowed, &vanished, 3).is_err(),
+                "a vanished selection must not expand to unselected.txt"
+            );
+        }
     }
 
     #[test]

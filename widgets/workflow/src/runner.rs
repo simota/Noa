@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::adapters::{Adapters, Observation, fs, git};
 use crate::engine::{Effect, Engine, Input};
 use crate::model::{AgentPreset, NodeKind, NodeState, Run, SCHEMA_VERSION, WorkflowDefinition};
+use crate::planning::Planning;
 use crate::store::{Store, StoredWorkflow};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub struct View {
     /// A Tasks handoff observes saved runs until an explicit Start or Resume.
     pub deferred: bool,
     pub presets: Vec<AgentPreset>,
+    /// A generated draft never changes the saved definition or starts a run.
+    pub planning: Option<Planning>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +47,14 @@ pub enum Intent {
         objective: String,
         origin_task: Option<crate::tasks::TaskOrigin>,
     },
+    Generate {
+        objective: String,
+        definition: WorkflowDefinition,
+        expected_version: u64,
+    },
+    CancelPlanning,
+    FocusPlanning,
+    ReconcilePlanning,
     SavePreset(AgentPreset),
     Pause,
     Resume,
@@ -151,6 +162,8 @@ impl Channel {
         let engine = restore_stored(&stored, &repository)?;
         let presets = read_presets(&root)?;
         let adapters = Adapters::new(repository.clone(), root.join("runs"))?;
+        let planning = read_planning(&root, &repository)?;
+        let planning_adapters = Adapters::new(repository.clone(), root.join("planning"))?;
         let (commands, receive) = mpsc::channel();
         let views = Arc::new(Mutex::new(None));
         let channel = Self(Arc::new(Shared {
@@ -165,6 +178,9 @@ impl Channel {
             stored,
             engine,
             adapters,
+            planning,
+            planning_adapters,
+            planning_suspended: deferred,
             views,
             wake: Arc::new(wake),
             notice: lease.is_none().then(|| OBSERVER_NOTICE.to_owned()),
@@ -247,6 +263,10 @@ struct Worker {
     stored: StoredWorkflow,
     engine: Option<Engine>,
     adapters: Adapters,
+    planning: Option<Planning>,
+    planning_adapters: Adapters,
+    /// Handoffs observe an earlier planning job until an explicit action.
+    planning_suspended: bool,
     views: Arc<Mutex<Option<View>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     notice: Option<String>,
@@ -275,6 +295,20 @@ fn read_presets(root: &std::path::Path) -> Result<Vec<AgentPreset>, String> {
         preset.validate()?;
     }
     Ok(presets)
+}
+
+fn read_planning(
+    root: &std::path::Path,
+    repository: &std::path::Path,
+) -> Result<Option<Planning>, String> {
+    fs::read(&root.join("planning.json"), 32 * 1024 * 1024)?
+        .map(|bytes| {
+            let planning: Planning = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("保存済みの計画作成を読めません: {e}"))?;
+            planning.validate(repository)?;
+            Ok(planning)
+        })
+        .transpose()
 }
 
 /// Opens a frozen run for inspection, without starting a runner or connecting
@@ -324,7 +358,13 @@ fn restore_stored(
 
 impl Worker {
     fn has_autonomous_work(&self) -> bool {
-        if self.deferred || self.persistence_failed || self.lease.is_none() {
+        if self.persistence_failed || self.lease.is_none() {
+            return false;
+        }
+        if !self.planning_suspended && self.planning.as_ref().is_some_and(Planning::autonomous) {
+            return true;
+        }
+        if self.deferred {
             return false;
         }
         let Some(run) = self.engine.as_ref().map(Engine::run) else {
@@ -348,13 +388,14 @@ impl Worker {
     fn publish(&self) {
         let connection = if self.lease.is_none() {
             Connection::Disconnected("別の実行サービスを監視しています".into())
-        } else if self.adapters.connected() {
+        } else if self.adapters.connected() || self.planning_adapters.connected() {
             Connection::Connected
         } else {
             Connection::Disconnected(
-                self.adapters
+                self.planning_adapters
                     .connection_message
                     .clone()
+                    .or_else(|| self.adapters.connection_message.clone())
                     .unwrap_or_else(|| "実行時にNoaへ接続します".into()),
             )
         };
@@ -368,11 +409,46 @@ impl Worker {
             can_control: self.lease.is_some() && !self.persistence_failed,
             deferred: self.deferred,
             presets: self.presets.clone(),
+            planning: self.planning.clone(),
         };
         if let Ok(mut latest) = self.views.lock() {
             *latest = Some(view);
         }
         (self.wake)();
+    }
+
+    fn save_planning(&mut self, planning: Planning) -> Result<(), String> {
+        planning.validate(&self.repository)?;
+        let bytes = serde_json::to_vec_pretty(&planning).map_err(|e| e.to_string())?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err("計画作成の保存サイズが上限を超えています".into());
+        }
+        match fs::atomic_write(&self.root.join("planning.json"), &bytes) {
+            Ok(()) => {
+                self.planning = Some(planning);
+                Ok(())
+            }
+            Err(error) => {
+                self.persistence_failed = true;
+                Err(format!(
+                    "計画作成を保存できないため新しい操作を停止しました: {error}"
+                ))
+            }
+        }
+    }
+
+    fn poll_planning(&mut self, reconcile: bool) -> Result<(), String> {
+        if self.planning_suspended || self.persistence_failed || self.lease.is_none() {
+            return Ok(());
+        }
+        let Some(mut planning) = self.planning.clone().filter(Planning::active) else {
+            return Ok(());
+        };
+        let result = planning.poll(&mut self.planning_adapters, reconcile);
+        if self.planning.as_ref() != Some(&planning) {
+            self.save_planning(planning)?;
+        }
+        result
     }
 
     fn save_engine(&mut self, engine: Engine) -> Result<(), String> {
@@ -561,6 +637,13 @@ impl Worker {
     }
 
     fn recover(&mut self) {
+        if let Err(error) = self.poll_planning(true) {
+            self.notice = Some(error);
+        }
+        if self.persistence_failed {
+            self.publish();
+            return;
+        }
         if self.deferred {
             self.publish();
             return;
@@ -606,13 +689,18 @@ impl Worker {
             }
             return;
         }
-        if self.deferred {
-            return;
-        }
         if self.persistence_failed {
             return;
         }
+        if let Err(error) = self.poll_planning(false) {
+            self.notice = Some(error);
+        }
+        if self.deferred || self.persistence_failed {
+            self.publish();
+            return;
+        }
         let Some(run) = self.engine.as_ref().map(|e| e.run().clone()) else {
+            self.publish();
             return;
         };
         let active: Vec<_> = run
@@ -673,6 +761,10 @@ impl Worker {
                 Intent::Save { .. }
                     | Intent::SavePreset(_)
                     | Intent::Start { .. }
+                    | Intent::Generate { .. }
+                    | Intent::CancelPlanning
+                    | Intent::FocusPlanning
+                    | Intent::ReconcilePlanning
                     | Intent::Resume
                     | Intent::Refresh
             )
@@ -683,6 +775,67 @@ impl Worker {
         let resume_deferred = self.deferred && matches!(intent, Intent::Resume);
         let now = now();
         let input = match intent {
+            Intent::Generate {
+                objective,
+                definition,
+                expected_version,
+            } => {
+                if expected_version != self.stored.version {
+                    return Err(
+                        "表示後に状態が更新されました。最新の内容で計画を作成してください".into(),
+                    );
+                }
+                if self.planning.as_ref().is_some_and(Planning::active) {
+                    return Err("計画作成が進行中です。結果を確認するか中断してください".into());
+                }
+                let base = git::head(&self.repository)?;
+                let target = git::snapshot(&self.repository, &base)?;
+                let mut id = format!("planning-{now}-{}", self.stored.version);
+                let mut suffix = 0u64;
+                while self.root.join("planning").join(&id).exists()
+                    || self.planning.as_ref().is_some_and(|plan| plan.id == id)
+                {
+                    suffix += 1;
+                    id = format!("planning-{now}-{}-{suffix}", self.stored.version);
+                }
+                let mut planning = Planning::new(
+                    id,
+                    self.repository.clone(),
+                    objective,
+                    definition,
+                    target,
+                    now,
+                )?;
+                // A crash after this write is observed, never replayed. The
+                // planning adapter also records its own dispatch receipt.
+                self.save_planning(planning.clone())?;
+                self.planning_suspended = false;
+                self.publish();
+                let result = planning.execute(&mut self.planning_adapters);
+                self.save_planning(planning)?;
+                return result;
+            }
+            Intent::CancelPlanning => {
+                let mut planning = self.planning.clone().ok_or("作成中の計画がありません")?;
+                if !planning.active() {
+                    return Err("計画作成はすでに終了しています".into());
+                }
+                self.planning_suspended = false;
+                let result = planning.cancel(&mut self.planning_adapters);
+                self.save_planning(planning)?;
+                return result;
+            }
+            Intent::FocusPlanning => {
+                return self
+                    .planning
+                    .as_ref()
+                    .ok_or("計画作成の記録がありません")?
+                    .focus(&mut self.planning_adapters);
+            }
+            Intent::ReconcilePlanning => {
+                self.planning_suspended = false;
+                return self.poll_planning(true);
+            }
             Intent::Save {
                 definition,
                 expected_version,
@@ -720,6 +873,9 @@ impl Worker {
                 objective,
                 origin_task,
             } => {
+                if self.planning.as_ref().is_some_and(Planning::active) {
+                    return Err("計画作成の完了を確認するか中断してから実行してください".into());
+                }
                 if let Some(origin) = &origin_task {
                     origin.validate(&self.repository, &objective)?;
                 }
@@ -832,6 +988,10 @@ impl Worker {
                     .answer(&run_id, &node_id, attempt, input_sequence, &answer);
             }
             Intent::Refresh => {
+                if !self.planning_suspended && self.planning.as_ref().is_some_and(Planning::active)
+                {
+                    self.poll_planning(true)?;
+                }
                 if self.deferred {
                     self.publish();
                     return Ok(());
@@ -857,6 +1017,7 @@ impl Worker {
     /// Read-only snapshots use atomic replacement and checksum validation;
     /// they do not take the store lock and cannot make the owner lose a save.
     fn poll_observer(&mut self) -> Result<(), String> {
+        self.planning = read_planning(&self.root, &self.repository)?;
         if let Some(stored) = self.store.observe().map_err(|e| e.to_string())? {
             let engine = restore_stored(&stored, &self.repository)?;
             self.stored = stored;
@@ -876,6 +1037,7 @@ impl Worker {
             // The old owner may have saved presets after this observer opened.
             // Reload under the lease before its first save can replace the file.
             self.presets = read_presets(&self.root)?;
+            self.planning = read_planning(&self.root, &self.repository)?;
             self.stored = stored;
             self.engine = engine;
             self.lease = Some(lease);
@@ -926,6 +1088,7 @@ mod tests {
             .save(0, &engine.run().definition, Some(engine.run()))
             .unwrap();
         let adapters = Adapters::new(repository.clone(), root.join("runs")).unwrap();
+        let planning_adapters = Adapters::new(repository.clone(), root.join("planning")).unwrap();
         let lease = fs::Lease::try_acquire(&root.join("runner.lock")).unwrap();
         Worker {
             repository,
@@ -934,6 +1097,9 @@ mod tests {
             stored,
             engine: Some(engine),
             adapters,
+            planning: None,
+            planning_adapters,
+            planning_suspended: false,
             views: Arc::new(Mutex::new(None)),
             wake: Arc::new(|| {}),
             notice: None,
@@ -942,6 +1108,164 @@ mod tests {
             presets: Vec::new(),
             deferred: false,
         }
+    }
+
+    fn idle_worker() -> (tempfile::TempDir, Worker) {
+        let (directory, repository, root) = repository();
+        let head = git::head(&repository).unwrap();
+        let engine = Engine::new(
+            "run-before-planning".into(),
+            WorkflowDefinition::standard(),
+            repository.clone(),
+            "An existing task".into(),
+            git::snapshot(&repository, &head).unwrap(),
+            now(),
+        )
+        .unwrap();
+        (directory, worker(repository, root, engine))
+    }
+
+    fn planning(worker: &Worker) -> Planning {
+        Planning::new(
+            "planning-before-dispatch".into(),
+            worker.repository.clone(),
+            "依頼から全工程を作成する".into(),
+            worker.stored.definition.clone(),
+            worker.engine.as_ref().unwrap().run().target.clone(),
+            now(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_persisted_planning_request_blocks_duplicate_dispatch_and_observes_on_recovery() {
+        let (_directory, mut worker) = idle_worker();
+        let before = worker.stored.clone();
+        let request = planning(&worker);
+        let id = request.id.clone();
+        worker.save_planning(request).unwrap();
+        for intent in [
+            Intent::Generate {
+                objective: "A second request".into(),
+                definition: worker.stored.definition.clone(),
+                expected_version: worker.stored.version,
+            },
+            Intent::Start {
+                objective: "Do not execute a draft still being planned".into(),
+                origin_task: None,
+            },
+        ] {
+            assert!(worker.intent(intent).unwrap_err().contains("計画作成"));
+        }
+        worker.recover();
+        let restored = read_planning(&worker.root, &worker.repository)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.state, NodeState::Uncertain);
+        assert!(!worker.root.join("planning").join(&id).exists());
+        assert!(!worker.planning_adapters.connected());
+        assert_eq!(worker.stored, before);
+        assert_eq!(
+            worker.engine.as_ref().unwrap().run(),
+            before.run.as_ref().unwrap()
+        );
+
+        worker.intent(Intent::CancelPlanning).unwrap();
+        assert_eq!(worker.planning.as_ref().unwrap().state, NodeState::Canceled);
+        assert_eq!(worker.stored, before);
+    }
+
+    #[test]
+    fn handoffs_suspend_older_planning_but_an_explicit_planning_action_does_not_resume_the_run() {
+        let (_directory, mut worker) = idle_worker();
+        let before = worker.stored.clone();
+        worker.save_planning(planning(&worker)).unwrap();
+        worker.deferred = true;
+        worker.planning_suspended = true;
+        worker.recover();
+        worker.poll_active();
+        assert_eq!(worker.planning.as_ref().unwrap().state, NodeState::Pending);
+        assert_eq!(worker.stored, before);
+
+        worker.intent(Intent::ReconcilePlanning).unwrap();
+        assert_eq!(
+            worker.planning.as_ref().unwrap().state,
+            NodeState::Uncertain
+        );
+        assert!(
+            worker.deferred,
+            "planning must not resume a previous workflow run"
+        );
+        assert_eq!(worker.stored, before);
+
+        let mut request = worker.planning.clone().unwrap();
+        request.state = NodeState::Running;
+        worker.save_planning(request).unwrap();
+        assert!(
+            worker.has_autonomous_work(),
+            "a newly requested plan can finish after closing a handoff"
+        );
+        worker.planning_suspended = true;
+        assert!(!worker.has_autonomous_work());
+    }
+
+    #[test]
+    fn observers_and_stale_requests_cannot_start_or_control_planning() {
+        let (_directory, mut worker) = idle_worker();
+        let before = worker.stored.clone();
+        assert!(
+            worker
+                .intent(Intent::Generate {
+                    objective: "A stale request".into(),
+                    definition: worker.stored.definition.clone(),
+                    expected_version: worker.stored.version - 1,
+                })
+                .is_err()
+        );
+        drop(worker.lease.take());
+        for intent in [
+            Intent::Generate {
+                objective: "An observer request".into(),
+                definition: worker.stored.definition.clone(),
+                expected_version: worker.stored.version,
+            },
+            Intent::CancelPlanning,
+            Intent::FocusPlanning,
+            Intent::ReconcilePlanning,
+        ] {
+            assert_eq!(worker.intent(intent).unwrap_err(), OBSERVER_NOTICE);
+        }
+        assert!(worker.planning.is_none());
+        assert!(!worker.root.join("planning.json").exists());
+        assert_eq!(worker.stored, before);
+    }
+
+    #[test]
+    fn planning_must_be_durable_before_an_agent_can_be_dispatched() {
+        use std::os::unix::fs::symlink;
+
+        let (_directory, mut worker) = idle_worker();
+        let before = worker.stored.clone();
+        let retained = worker.root.join("retained.txt");
+        std::fs::write(&retained, "keep this file").unwrap();
+        symlink(&retained, worker.root.join("planning.json")).unwrap();
+        let result = worker.intent(Intent::Generate {
+            objective: "Plan without replacing a linked state file".into(),
+            definition: worker.stored.definition.clone(),
+            expected_version: worker.stored.version,
+        });
+        assert!(result.unwrap_err().contains("保存"));
+        assert!(worker.persistence_failed);
+        assert!(worker.planning.is_none());
+        assert!(!worker.planning_adapters.connected());
+        assert_eq!(
+            std::fs::read_dir(worker.root.join("planning"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(std::fs::read_to_string(retained).unwrap(), "keep this file");
+        assert_eq!(worker.stored, before);
     }
 
     fn saved_attempt(

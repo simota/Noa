@@ -1,6 +1,6 @@
 # Workflow
 
-Workflow is Noa's native visual editor and runner for a development cycle. A graph describes the work, typed connections describe its inputs, and a saved run records which version of the graph and repository each result belongs to. The standard graph plans and implements a change, reviews and verifies that change in separate worktrees, waits for a person's approval, and creates a draft pull request.
+Workflow is Noa's native visual editor and runner for a development cycle. Start with an objective and ask Noa's orchestrator to prepare the stages, their instructions, and their connections. The generated graph remains editable before execution. A graph describes the work, typed connections describe its inputs, and a saved run records which version of the graph and repository each result belongs to. The standard graph plans and implements a change, reviews and verifies that change in separate worktrees, waits for a person's approval, and creates a draft pull request.
 
 Choose **Open Workflow** in Noa's command palette, or **Workflow** from the View menu on macOS. The application action is `workflow.open`; the helper is bundled as **Noa Workflow** on macOS and Linux. This editor is separate from the Board's read-only delegation visualization. Routine operation does not require entering terminal commands. The runner uses existing Noa agent panes, Git, and the GitHub CLI behind the interface; their installation, authentication, and permission configuration remain prerequisites for the stages that use them.
 
@@ -26,14 +26,25 @@ Reproduce these fixtures with `--demo=saved --snapshot=PATH.png` and
 
 ## Using a workflow
 
-1. Open Workflow for a repository. The first saved definition is the standard development cycle.
-2. Edit the graph, stage instructions, and execution limits. Connect compatible outputs and inputs. An incomplete draft can be saved; a run requires a valid graph.
-3. Enter a concrete objective and start a run. The runner captures the saved definition and the repository's current commit and file changes. Subsequent edits to the draft apply to a later run.
-4. Follow stage states and inspect their messages, artifacts, and evidence. An agent requesting input or permission remains a visible wait. An ordinary agent completion notification does not make a stage successful.
-5. When Review and Verify have succeeded for the same change, inspect the change and evidence before approving publication. Approval belongs to that exact run, definition, target, and set of input artifacts.
-6. Follow the draft PR result. If the server response is lost, reconcile the saved operation. An uncertain publication is not automatically submitted again.
+1. Open Workflow for a repository. In **依頼・計画**, enter what you want to achieve, including completion criteria. The first saved definition is the standard development cycle.
+2. Choose **Noaに工程を作成してもらう**. The orchestrator inspects the repository snapshot and prepares a complete graph with concrete instructions for every stage. This creates a plan for the workflow; implementation starts only when you explicitly start a run.
+3. Review the generated graph. Edit individual instructions or assignments, add or remove stages, and adjust their connections as needed. Undo returns to the draft from before the generated plan was applied. You can also construct and edit the graph manually.
+4. Save the draft, then choose **このフローで開始**. A run requires a valid graph. The runner captures the saved definition and the repository's current commit and file changes. Subsequent edits to the draft apply to a later run.
+5. Follow stage states and inspect their messages, artifacts, and evidence. An agent requesting input or permission remains a visible wait. An ordinary agent completion notification does not make a stage successful.
+6. When Review and Verify have succeeded for the same change, inspect the change and evidence before approving publication. Approval belongs to that exact run, definition, target, and set of input artifacts.
+7. Follow the draft PR result. If the server response is lost, reconcile the saved operation. An uncertain publication is not automatically submitted again.
 
 The workflow can focus an underlying agent pane when direct inspection is useful. Explicit answers use Noa's guarded agent-input API; the runner does not automatically accept agent permission prompts. A worker pane is an implementation detail during normal progress, but it remains available for an exceptional situation the structured workflow cannot resolve.
+
+### Generating a plan
+
+Planning runs through Noa's existing agent panes in a separate worktree. The orchestrator receives the objective, the current draft, and the workflow's graph contract. It prepares stage titles, concrete instructions, and typed connections, while retaining the draft's overall execution limits. A generated graph must pass the same structural validation as a manually edited graph, and every stage must have a nonempty instruction.
+
+The result is an editable draft. Planning does not schedule the implementation, review, verification, approval, or PR stages. The Plan stage inside a later run still writes that run's detailed implementation plan and acceptance criteria against its frozen target.
+
+If the objective, graph, or an open stage form changes while planning, the arriving result does not overwrite those edits. Review the retained candidate and choose **生成した計画を適用** when you want to replace the current graph. Applying a candidate is one undoable edit. Invalid or incomplete results leave the current draft intact and show the reason they were rejected.
+
+The planning view shows progress, input or permission waits, and failures. It can focus the existing agent pane, request cancellation, or reconcile an uncertain result. Reopening observes the saved planning request rather than submitting it again. A saved-run viewer and a window observing another controller cannot start or cancel planning.
 
 ### Editing and inspection
 
@@ -61,7 +72,7 @@ Open the workflow settings inspector to save a named **担当構成** (assignmen
 
 ### Starting from Tasks and following results
 
-Tasks can open Workflow with the selected task's title, body, repository, and stable task reference already filled in. This opens the new-run form; it does not start an agent or recover, retry, or advance a previous saved run. The handoff remains deferred even when it acquires ownership from another window. Closing it, refreshing, editing the graph, or a rejected start does not release that gate. Review the objective and assignments, save any graph edits, then choose **このフローで開始**. The run freezes the originating task identity and the exact objective used at start. **Tasksで元タスクを開く** returns to the same task.
+Tasks can open Workflow with the selected task's title, body, repository, and stable task reference already filled in. This opens the new-run form; it does not start an agent or recover, retry, or advance a previous saved run. The handoff remains deferred even when it acquires ownership from another window. Closing it, refreshing, editing the graph, or a rejected start does not release that gate. Review the objective, ask Noa to generate the stages if needed, then review and save the graph before choosing **このフローで開始**. Planning the new task does not resume the previous run. The run freezes the originating task identity and the exact objective used at start. **Tasksで元タスクを開く** returns to the same task. Ember drafts use the same planning and start form, with their objective retained.
 
 If an unfinished run already exists, the new task's form stays visible and its start action is disabled. **以前の実行を表示** opens that saved run separately; **以前の実行を再開** explicitly enables its recovery and scheduling. Its controls do not operate on the new task. The ordinary Workflow entry point keeps its existing automatic recovery behavior. A run already owned by another window can continue there; opening a handoff does not pause or start that other window.
 
@@ -190,6 +201,8 @@ The principal files are:
 | `runner.lock` | Lifetime lease allowing one controlling runner for this repository's state directory. Other open windows observe the saved state. |
 | `runs/<run-id>/run.json` | Read-only projection of each committed run state, retained after later runs start. |
 | `agent-presets.json` | Up to 32 named stage-assignment presets, separate from the graph. |
+| `planning.json` | The current planning request, its source draft and objective, status, and validated candidate definition. |
+| `planning/<planning-id>/` | Separate worktrees, request files, and durable adapter receipts for the planning agent. |
 | `runs/<run-id>/jobs/<node-id>-<attempt>/receipt.json` | Adapter identity, dispatch phase, worktree, pane reference, and accepted outcome for that attempt. |
 | `runs/<run-id>/jobs/<implement-id>-<attempt>/changes.patch` | Runner-captured committed diff from the starting base SHA to the implementation target HEAD SHA. |
 | `runs/<run-id>/implementation/` | The implementation worktree, reused for bounded repairs. |
@@ -222,6 +235,8 @@ The implementation separates four concerns:
 - `engine.rs` is a deterministic transition engine. Inputs produce a candidate state and explicit effects. Invalid transitions leave the previous state unchanged.
 - `store.rs` saves the definition and run with an optimistic version check and atomic replacement.
 - `runner.rs` persists transitions, dispatches effects through `adapters`, and publishes views to the GUI from a background thread.
+
+`planning.rs` uses the same Plan adapter and structured-report validation for a separate pre-execution request. The planner writes `workflow.json` beside its report and lists it among the report's evidence files. Its accepted hash and graph contents are checked before the definition becomes a candidate. This request is persisted separately from the saved editor definition and execution run, so generating a new plan does not replace either one.
 
 The GUI sends intents such as Save, Start, Pause, Resume, Cancel, Approve, Retry, Reconcile, and an explicit agent answer. Save includes the view's expected store version; Approve includes the digest the person reviewed. A view's `can_control` flag distinguishes a controller from a read-only observer; mutation intents are refused while observing rather than saved for later dispatch. Rendering and agent execution do not share the UI event loop.
 
@@ -276,7 +291,7 @@ Install and authenticate a supported agent and make it available in the login sh
 
 The launcher supplies `--repo=DIR` to the native helper. Developers may invoke the helper with that argument for diagnosis; users can open it from Noa. Run limits and node instructions belong to the saved definition, rather than a separate global Workflow configuration file.
 
-For offline UI inspection, the helper accepts `--demo`, `--demo=approval`, `--demo=failed`, and `--demo=saved`. The saved-run demo uses the same read-only display path as `--run`. `--snapshot=PATH.png` is available only with a demo, with an optional `--size=WIDTHxHEIGHT`; it cannot be combined with a live repository. Demos never spawn agents or publish changes.
+For offline UI inspection, the helper accepts `--demo`, `--demo=planning`, `--demo=approval`, `--demo=failed`, and `--demo=saved`. The planning demo opens the request form with an example objective; it does not generate a plan. The saved-run demo uses the same read-only display path as `--run`. `--snapshot=PATH.png` is available only with a demo, with an optional `--size=WIDTHxHEIGHT`; it cannot be combined with a live repository. Demos never spawn agents or publish changes.
 
 Objectives, instructions, repository paths, artifact summaries, logs, reports, and local copies of changed files are retained in the state and worktrees. These are not automatically encrypted, redacted, expired, or synchronized. Agent prompts and repository content are processed according to the selected agent's own service and authentication configuration. Publishing sends the branch and PR text to the configured GitHub repository. The workflow does not upload its local evidence files as PR attachments.
 
@@ -304,7 +319,7 @@ Treat agent output, repository instructions, and test commands according to the 
 
 ## Implemented scope and remaining work
 
-This release includes the native visual definition editor, typed DAG validation, immutable run definitions, separate worktrees, structured agent reports, a hash-checked read-only evidence viewer, runner-captured committed diffs, bounded retry and repair, exact-target change/evidence approval, draft PR publication and reconciliation, and local versioned persistence. The Board remains a separate view of existing delegation relationships.
+This release includes orchestrator-assisted generation of editable workflow definitions, the native visual definition editor, typed DAG validation, immutable run definitions, separate worktrees, structured agent reports, a hash-checked read-only evidence viewer, runner-captured committed diffs, bounded retry and repair, exact-target change/evidence approval, draft PR publication and reconciliation, and local versioned persistence. The Board remains a separate view of existing delegation relationships.
 
 The following are not implemented contracts: an always-running scheduler service; arbitrary commands or third-party stage plugins; conditional or looping graph syntax; independent execution of verification commands by the runner; cost collection or a hard spending guarantee; automatic deletion or retention policies; remote/multi-user workflow storage; GitHub Enterprise or non-GitHub publication; arbitrary publication of pre-existing, unmerged feature-branch commits; separate editing of the prepared PR title and body; and automatic recovery by resending every interrupted operation.
 

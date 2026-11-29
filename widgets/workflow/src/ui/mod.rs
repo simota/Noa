@@ -27,6 +27,7 @@ use editor::Editor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Plan,
     Build,
     Run,
     History,
@@ -35,6 +36,7 @@ enum Tab {
 #[derive(Clone, PartialEq)]
 enum Action {
     Tab(Tab),
+    Prepare,
     Select(String),
     SavedRun,
     Settings,
@@ -53,6 +55,12 @@ enum Action {
     Apply,
     Save,
     Validate,
+    Generate,
+    ApplyPlanning(String),
+    PreviewPlanning(String),
+    CancelPlanning,
+    FocusPlanning,
+    ReconcilePlanning,
     Start,
     Pause,
     Resume,
@@ -150,6 +158,9 @@ pub(crate) struct WorkflowScreen {
     selected_run: Option<String>,
     preparing_run: bool,
     start_pending: bool,
+    generation_pending: bool,
+    seen_plan: Option<String>,
+    applied_plan: Option<String>,
     objective: String,
     answers: BTreeMap<String, String>,
     form: Form,
@@ -212,9 +223,12 @@ impl WorkflowScreen {
         self.preparing_run = true;
         self.selected_run = None;
         self.start_pending = false;
-        self.tab = Tab::Run;
+        self.tab = Tab::Plan;
         self.detail_only = true;
-        self.view.notice = Some("エンバーから引き継いだ下書きです。目的を確認して開始してください。実行状況はWorkflowで確認できます。".into());
+        self.view.notice = Some(
+            "エンバーから引き継いだ下書きです。依頼を確認し、Noaに工程の作成を依頼できます。"
+                .into(),
+        );
         self
     }
 
@@ -224,7 +238,7 @@ impl WorkflowScreen {
         self.preparing_run = true;
         self.selected_run = None;
         self.start_pending = false;
-        self.tab = Tab::Run;
+        self.tab = Tab::Plan;
         self.detail_only = true;
         self
     }
@@ -243,6 +257,7 @@ impl WorkflowScreen {
                 can_control: false,
                 deferred: false,
                 presets: Vec::new(),
+                planning: None,
             },
             None,
             false,
@@ -276,9 +291,15 @@ impl WorkflowScreen {
             can_control: true,
             deferred: false,
             presets: Vec::new(),
+            planning: None,
         };
         let mut screen = Self::new(view, None, true);
-        if kind != "editor" {
+        if kind == "editor" {
+            screen.tab = Tab::Build;
+        } else if kind == "planning" {
+            screen.tab = Tab::Plan;
+            screen.objective = "検索結果を絞り込めるようにしたい。既存の検索操作を保ち、フィルタの解除と空の結果も確認したい。".into();
+        } else {
             screen.tab = Tab::Run;
             screen.selected_run = Some(
                 if kind == "failed" {
@@ -303,6 +324,7 @@ impl WorkflowScreen {
             can_control: false,
             deferred: false,
             presets: Vec::new(),
+            planning: None,
         });
         Self::new(view, Some(channel), false)
     }
@@ -319,6 +341,7 @@ impl WorkflowScreen {
                 can_control: false,
                 deferred: false,
                 presets: Vec::new(),
+                planning: None,
             },
             None,
             false,
@@ -365,14 +388,15 @@ impl WorkflowScreen {
         );
         let save_button = tree.insert(Some(buttons), Button::new("保存"));
         let validate = tree.insert(Some(buttons), Button::new("検証"));
-        let start_button = tree.insert(Some(buttons), Button::new("実行を準備"));
+        let start_button = tree.insert(Some(buttons), Button::new("依頼・計画"));
         let nav = tree.insert(
             Some(root),
             Container::wrapping_row(8.0, 6.0)
                 .padding(crate::appearance::space(12.0))
                 .background(Role::Surface),
         );
-        let build = tree.insert(Some(nav), Button::new("構築").selected(true));
+        let plan = tree.insert(Some(nav), Button::new("依頼・計画"));
+        let build = tree.insert(Some(nav), Button::new("構築"));
         let run = tree.insert(Some(nav), Button::new("実行"));
         let history = tree.insert(Some(nav), Button::new("履歴"));
         let status = tree.insert(
@@ -405,7 +429,8 @@ impl WorkflowScreen {
         let mut actions = vec![
             (save_button, Action::Save),
             (validate, Action::Validate),
-            (start_button, Action::Tab(Tab::Run)),
+            (start_button, Action::Prepare),
+            (plan, Action::Tab(Tab::Plan)),
             (build, Action::Tab(Tab::Build)),
             (run, Action::Tab(Tab::Run)),
             (history, Action::Tab(Tab::History)),
@@ -420,7 +445,19 @@ impl WorkflowScreen {
         tree.set_hidden(palette, true);
         let editor = Editor::new(view.definition.clone(), view.version);
         let notice = view.notice.clone().unwrap_or_default();
-        let preparing_run = view.run.is_none();
+        let preparing_run =
+            view.run.is_none() || view.planning.as_ref().is_some_and(|plan| plan.active());
+        let objective = view
+            .planning
+            .as_ref()
+            .map_or_else(String::new, |plan| plan.objective.clone());
+        // Restored candidates remain available for an explicit review. Only a
+        // newly arriving result may be adopted automatically by this window.
+        let seen_plan = view
+            .planning
+            .as_ref()
+            .and_then(|plan| (plan.state == NodeState::Succeeded).then(|| plan.id.clone()));
+        let tab = if preparing_run { Tab::Plan } else { Tab::Build };
         Self {
             tree,
             header,
@@ -442,11 +479,14 @@ impl WorkflowScreen {
             view,
             channel,
             demo,
-            tab: Tab::Build,
+            tab,
             selected_run: None,
             preparing_run,
             start_pending: false,
-            objective: String::new(),
+            generation_pending: false,
+            seen_plan,
+            applied_plan: None,
+            objective,
             answers: BTreeMap::new(),
             form: Form::default(),
             notice,
@@ -595,10 +635,13 @@ impl WorkflowScreen {
         lines: u32,
     ) -> WidgetId {
         self.label(parent, label, 11.0, true);
-        let id = self.tree.insert(
-            Some(parent),
-            TextArea::new(label).width(260.0).min_lines(lines),
-        );
+        let area = TextArea::new(label).min_lines(lines);
+        let area = if self.tab == Tab::Plan && matches!(&field, Field::Objective) {
+            area
+        } else {
+            area.width(260.0)
+        };
+        let id = self.tree.insert(Some(parent), area);
         self.tree
             .update::<TextArea, _>(id, |f, cx| f.set_text(cx, value));
         self.tree.set_accessible_label(id, label);
@@ -644,7 +687,9 @@ impl WorkflowScreen {
                 Connection::Disconnected(_) => "Noa 未接続",
             }
         };
-        let state = if self.preparing_run {
+        let state = if self.planning_busy() {
+            "Noaが工程を作成中"
+        } else if self.preparing_run {
             "新しい実行の準備"
         } else {
             self.view
@@ -668,6 +713,9 @@ impl WorkflowScreen {
             )
         } else if self.demo {
             "表示サンプル · 編集操作を試せます。実エージェントの起動・PR作成は行いません。".into()
+        } else if self.tab == Tab::Plan && self.view.planning.is_none() {
+            "依頼を入力してNoaに工程の作成を依頼できます。作成後も工程の変更・追加ができます。"
+                .into()
         } else if changed {
             "未保存の編集があります · ⌘/Ctrl S で保存 · 実行中のフローには影響しません".into()
         } else {
@@ -702,7 +750,7 @@ impl WorkflowScreen {
                     {
                         "実行を表示"
                     } else {
-                        "実行を準備"
+                        "依頼・計画"
                     },
                 )
             });
@@ -711,7 +759,8 @@ impl WorkflowScreen {
                 Action::Tab(tab) => {
                     self.tree
                         .update::<Button, _>(*id, |b, cx| b.set_selected(cx, *tab == self.tab));
-                    self.tree.set_enabled(*id, !read_only || *tab != Tab::Build);
+                    self.tree
+                        .set_enabled(*id, !read_only || matches!(tab, Tab::Run | Tab::History));
                 }
                 Action::Validate => self.tree.set_enabled(*id, !read_only),
                 Action::Undo => self
@@ -727,10 +776,39 @@ impl WorkflowScreen {
                         && self.view.can_control
                         && self.can_start_run()
                         && !self.start_pending
+                        && self.editor.pending_save.is_none()
+                        && !self.objective.trim().is_empty()
                         && !changed
                         && !self.editor.conflict
                         && self.editor.definition.validate().is_empty(),
                 ),
+                Action::Generate => self.tree.set_enabled(*id, self.can_generate()),
+                Action::ApplyPlanning(id) => self.tree.set_enabled(
+                    *id,
+                    !read_only
+                        && self.view.can_control
+                        && !self.planning_busy()
+                        && !self.editor.conflict
+                        && self.editor.pending_save.is_none()
+                        && self.view.planning.as_ref().is_some_and(|plan| {
+                            plan.id == *id
+                                && plan.state == NodeState::Succeeded
+                                && plan.definition.is_some()
+                        }),
+                ),
+                Action::CancelPlanning | Action::FocusPlanning | Action::ReconcilePlanning => {
+                    self.tree.set_enabled(
+                        *id,
+                        !self.demo
+                            && self.channel.is_some()
+                            && self.view.can_control
+                            && self
+                                .view
+                                .planning
+                                .as_ref()
+                                .is_some_and(|plan| plan.active()),
+                    );
+                }
                 Action::SavePreset => self.tree.set_enabled(
                     *id,
                     self.demo || (self.channel.is_some() && self.view.can_control),
@@ -820,6 +898,23 @@ impl WorkflowScreen {
         }
         if self.tab == Tab::History {
             self.build_history();
+            self.status();
+            return;
+        }
+        if self.tab == Tab::Plan {
+            let scroll = self.tree.insert(
+                Some(self.body),
+                ScrollView::new(style::fill()).vertical(true),
+            );
+            self.tree.set_autosave_name(scroll, "workflow/planning");
+            let content = self.tree.insert(
+                Some(scroll),
+                Container::column()
+                    .padding(crate::appearance::space(24.0))
+                    .gap(crate::appearance::space(12.0)),
+            );
+            self.inspector = Some(content);
+            self.build_inspector(text);
             self.status();
             return;
         }
@@ -1226,13 +1321,134 @@ impl WorkflowScreen {
         self.channel.is_none() && !self.demo && self.view.run.is_some()
     }
 
+    fn planning_busy(&self) -> bool {
+        self.generation_pending
+            || self
+                .view
+                .planning
+                .as_ref()
+                .is_some_and(|plan| plan.active())
+    }
+
+    fn can_generate(&self) -> bool {
+        !self.demo
+            && self.channel.is_some()
+            && self.view.can_control
+            && self.can_start_run()
+            && !self.start_pending
+            && !self.editor.conflict
+            && self.editor.pending_save.is_none()
+            && !self.objective.trim().is_empty()
+    }
+
     fn can_start_run(&self) -> bool {
         !self.is_saved_run()
+            && !self.planning_busy()
             && self.view.run.as_ref().is_none_or(|r| {
                 !r.nodes.values().any(|n| n.state.active())
                     && r.state != NodeState::Running
                     && (r.state != NodeState::Paused || r.limit_reason.is_some())
             })
+    }
+
+    fn build_planning_status(&mut self, host: WidgetId) {
+        if self.generation_pending {
+            self.label(host, "Noaに計画の作成を依頼しています…", 14.0, false);
+        }
+        let Some(plan) = self.view.planning.clone() else {
+            return;
+        };
+        self.section(host, "PLAN / Noaの計画");
+        let state = match plan.state {
+            NodeState::Pending | NodeState::Running => "工程と指示を作成しています",
+            NodeState::Waiting => "Noaから確認の依頼があります",
+            NodeState::Uncertain => "計画作成の状態を確認してください",
+            NodeState::Succeeded => "工程の計画ができました",
+            NodeState::Failed => "計画を作成できませんでした",
+            NodeState::Paused => "計画作成を一時停止しています",
+            NodeState::Canceled => "計画作成を中止しました",
+        };
+        self.label(host, state, 17.0, false);
+        self.label(host, &plan.message, 13.0, true);
+        if self.objective != plan.objective {
+            self.label(
+                host,
+                format!(
+                    "{}: {}",
+                    if plan.active() {
+                        "作成中の依頼"
+                    } else {
+                        "生成時の依頼"
+                    },
+                    clipped(&plan.objective, 240),
+                ),
+                13.0,
+                false,
+            );
+        }
+        if plan.active() {
+            self.button(host, "Noaのオーケストレーターを開く", Action::FocusPlanning);
+            self.button(host, "計画作成の状態を照合", Action::ReconcilePlanning);
+            self.button(host, "計画作成を中止", Action::CancelPlanning);
+        }
+        if let Some(definition) = &plan.definition {
+            self.label(
+                host,
+                format!(
+                    "{} · {}工程 / {}接続",
+                    definition.name,
+                    definition.nodes.len(),
+                    definition.edges.len(),
+                ),
+                15.0,
+                false,
+            );
+            self.button(
+                host,
+                "生成した計画を見る",
+                Action::PreviewPlanning(plan.id.clone()),
+            );
+            let applied = self.applied_plan.as_deref() == Some(&plan.id);
+            if !applied {
+                self.label(
+                    host,
+                    "生成した計画を確認して、現在の工程に適用できます。適用前の工程は「元に戻す」で復元できます。",
+                    12.0,
+                    true,
+                );
+                if self.objective != plan.objective {
+                    self.label(
+                        host,
+                        "依頼は生成時から変更されています。適用しても編集した依頼を保ちます。生成時の依頼と比較し、必要な工程を調整してください。",
+                        12.0,
+                        true,
+                    );
+                }
+            } else if self.editor.matches(definition) && !self.form.dirty {
+                self.label(
+                    host,
+                    "計画を工程に反映しました。各工程の指示や担当、接続を編集し、必要な工程を追加できます。",
+                    12.0,
+                    true,
+                );
+            } else {
+                self.label(
+                    host,
+                    "現在の工程には生成結果からの変更があります。生成した計画をもう一度適用することもできます。",
+                    12.0,
+                    true,
+                );
+            }
+            self.button(
+                host,
+                if applied {
+                    "生成した計画を再適用"
+                } else {
+                    "生成した計画を適用"
+                },
+                Action::ApplyPlanning(plan.id),
+            );
+        }
     }
 
     fn build_run_inspector(&mut self, host: WidgetId) {
@@ -1247,8 +1463,8 @@ impl WorkflowScreen {
         let run = self.view.run.clone();
         let can_start = self.can_start_run();
         if self.preparing_run || run.is_none() {
-            self.section(host, "START / 新しい実行");
-            self.label(host, "目的から始める", 21.0, false);
+            self.section(host, "PLAN / 依頼・計画");
+            self.label(host, "依頼から工程を作成", 24.0, false);
             if let Some(origin) = self.origin_task.clone() {
                 self.label(
                     host,
@@ -1258,7 +1474,7 @@ impl WorkflowScreen {
                 );
                 self.button(host, "Tasksで元タスクを開く", Action::OpenTask);
             }
-            self.label(host,"独立した作業領域で計画・実装・レビュー・検証を進めます。変更を確認してからPR作成を承認できます。",12.0,true);
+            self.label(host,"達成したいことを伝えると、Noaのオーケストレーターが必要な工程、各工程の指示、接続をまとめて作成します。生成後も細かな変更や工程の追加ができます。",14.0,true);
             self.area(
                 host,
                 "達成したいこと・完了条件",
@@ -1266,6 +1482,12 @@ impl WorkflowScreen {
                 Field::Objective,
                 7,
             );
+            self.button(host, "Noaに工程を作成してもらう", Action::Generate);
+            self.label(host, "ここでは計画を作成します。工程を確認して保存し、「このフローで開始」を押すと実行が始まります。", 12.0, true);
+            self.build_planning_status(host);
+            self.section(host, "WORKFLOW / 工程の確認と実行");
+            self.button(host, "工程を確認・編集", Action::Tab(Tab::Build));
+            self.label(host, "手動で工程を調整して開始することもできます。実行時は独立した作業領域で作業し、PR作成の前に変更と検証結果を確認できます。", 12.0, true);
             let start = self.button(host, "このフローで開始", Action::Start);
             self.tree.set_enabled(
                 start,
@@ -1813,11 +2035,79 @@ impl WorkflowScreen {
         Ok(())
     }
 
+    fn apply_planning(&mut self, id: &str) -> Result<(), String> {
+        if !self.view.can_control || self.is_saved_run() {
+            return Err("閲覧中のウィンドウでは計画を適用できません".into());
+        }
+        if self.planning_busy() || self.editor.pending_save.is_some() || self.editor.conflict {
+            return Err("計画の作成・保存が完了し、保存競合を解消してから適用してください".into());
+        }
+        let plan = self
+            .view
+            .planning
+            .as_ref()
+            .filter(|plan| plan.id == id && plan.state == NodeState::Succeeded)
+            .ok_or("生成した計画が更新されました。最新の計画を確認してください")?;
+        let definition = plan.definition.clone().ok_or("生成した工程がありません")?;
+        if !definition.validate().is_empty()
+            || definition
+                .nodes
+                .iter()
+                .any(|node| node.instruction.trim().is_empty())
+        {
+            return Err("生成した工程の内容を確認できません。計画を作成し直してください".into());
+        }
+        let count = definition.nodes.len();
+        self.editor.replace(definition);
+        self.form = Form::default();
+        self.applied_plan = Some(id.to_owned());
+        self.seen_plan = Some(id.to_owned());
+        self.preparing_run = true;
+        self.selected_run = None;
+        self.tab = Tab::Build;
+        self.detail_only = false;
+        self.notice = format!(
+            "Noaが作成した{count}工程を反映しました。指示や工程を調整して保存できます。「元に戻す」で適用前に戻せます。"
+        );
+        Ok(())
+    }
+
+    fn planning_preview(&self, id: &str) -> Result<String, String> {
+        let plan = self
+            .view
+            .planning
+            .as_ref()
+            .filter(|plan| plan.id == id)
+            .ok_or("生成した計画が更新されました。最新の計画を確認してください")?;
+        let definition = plan.definition.as_ref().ok_or("生成した工程がありません")?;
+        let mut body = format!("{}\n\n生成時の依頼\n{}\n", definition.name, plan.objective);
+        for node in &definition.nodes {
+            body.push_str(&format!(
+                "\n{} / {}\n{}\n",
+                node.title,
+                node.kind.label(),
+                node.instruction,
+            ));
+        }
+        body.push_str("\n工程間の接続\n");
+        for edge in &definition.edges {
+            let from = definition
+                .node(&edge.from)
+                .map_or(edge.from.as_str(), |node| node.title.as_str());
+            let to = definition
+                .node(&edge.to)
+                .map_or(edge.to.as_str(), |node| node.title.as_str());
+            body.push_str(&format!("{from} → {to} / {}\n", edge.artifact.label()));
+        }
+        Ok(body)
+    }
+
     fn act(&mut self, action: Action, text: &mut TextStore) -> Result<(), String> {
         if self.is_saved_run()
             && !matches!(
                 &action,
                 Action::Tab(Tab::Run | Tab::History)
+                    | Action::Prepare
                     | Action::SavedRun
                     | Action::Zoom(_)
                     | Action::Fit
@@ -1852,11 +2142,25 @@ impl WorkflowScreen {
                 | Action::Repair
                 | Action::Undo
                 | Action::Reload
+                | Action::CancelPlanning
+                | Action::FocusPlanning
+                | Action::ReconcilePlanning
+                | Action::PreviewPlanning(_)
         ) {
             self.apply_form()?;
         }
         self.notice.clear();
         match action {
+            Action::Prepare => {
+                if self.is_saved_run() || !self.can_start_run() && !self.planning_busy() {
+                    self.tab = Tab::Run;
+                } else {
+                    self.tab = Tab::Plan;
+                    self.preparing_run = true;
+                }
+                self.evidence_preview = None;
+                self.build_body(text);
+            }
             Action::SavePreset => {
                 let preset = AgentPreset::from_definition(
                     self.preset_name.trim().to_owned(),
@@ -1911,6 +2215,10 @@ impl WorkflowScreen {
             Action::Tab(tab) => {
                 self.evidence_preview = None;
                 self.tab = tab;
+                if tab == Tab::Plan {
+                    self.preparing_run = true;
+                    self.selected_run = None;
+                }
                 self.confirm_cancel = false;
                 self.build_body(text);
             }
@@ -1932,7 +2240,11 @@ impl WorkflowScreen {
                 } else {
                     self.preparing_run = id.is_empty();
                     self.selected_run = if id.is_empty() { None } else { Some(id) };
-                    if self.tab == Tab::History {
+                    if self.preparing_run {
+                        self.tab = Tab::Plan;
+                        self.build_body(text);
+                        return Ok(());
+                    } else if self.tab == Tab::History {
                         self.tab = Tab::Run;
                         self.build_body(text);
                     }
@@ -2089,6 +2401,9 @@ impl WorkflowScreen {
                 if self.editor.dirty() {
                     return Err("実行する前に編集内容を保存してください".into());
                 }
+                if self.editor.pending_save.is_some() || self.editor.conflict {
+                    return Err("保存が確定し、保存競合を解消してから開始してください".into());
+                }
                 if self.objective.trim().is_empty() {
                     return Err("達成したいことと完了条件を入力してください".into());
                 }
@@ -2102,6 +2417,34 @@ impl WorkflowScreen {
                 })?;
                 self.start_pending = true;
             }
+            Action::Generate => {
+                if !self.can_generate() {
+                    return Err(
+                        "依頼を入力し、前の実行・計画作成・保存の状態を確認してください".into(),
+                    );
+                }
+                self.send(Intent::Generate {
+                    objective: self.objective.clone(),
+                    definition: self.editor.definition.clone(),
+                    expected_version: self.editor.version,
+                })?;
+                self.generation_pending = true;
+                self.preparing_run = true;
+                self.tab = Tab::Plan;
+                self.build_body(text);
+            }
+            Action::ApplyPlanning(id) => {
+                self.apply_planning(&id)?;
+                self.build_body(text);
+            }
+            Action::PreviewPlanning(id) => {
+                self.evidence_preview =
+                    Some(("Noaが生成した計画".into(), self.planning_preview(&id)?));
+                self.build_body(text);
+            }
+            Action::CancelPlanning => self.send(Intent::CancelPlanning)?,
+            Action::FocusPlanning => self.send(Intent::FocusPlanning)?,
+            Action::ReconcilePlanning => self.send(Intent::ReconcilePlanning)?,
             Action::Pause => self.send(Intent::Pause)?,
             Action::Resume => self.send(Intent::Resume)?,
             Action::Cancel => {
@@ -2172,6 +2515,12 @@ impl WorkflowScreen {
     }
 
     fn receive(&mut self, view: View, text: &mut TextStore) {
+        let planning_changed = self.view.planning != view.planning;
+        let plan_replaced = self.view.planning.as_ref().map(|plan| &plan.id)
+            != view.planning.as_ref().map(|plan| &plan.id);
+        if self.generation_pending && (plan_replaced || view.notice.is_some()) {
+            self.generation_pending = false;
+        }
         let question_replaced = self.tree.focused().is_some_and(|focused| {
             self.fields.iter().any(|(id, field)| {
                 *id == focused
@@ -2213,12 +2562,50 @@ impl WorkflowScreen {
             if run_replaced {
                 self.start_pending = false;
                 self.preparing_run = false;
+                self.tab = Tab::Run;
             } else if view.notice.is_some() {
                 // A rejected start keeps the task objective visible for correction.
                 self.start_pending = false;
             }
         }
         self.view = view;
+        let candidate = self.view.planning.as_ref().filter(|plan| {
+            plan.state == NodeState::Succeeded
+                && plan.definition.is_some()
+                && self.seen_plan.as_deref() != Some(plan.id.as_str())
+        });
+        let mut plan_applied = false;
+        if let Some(plan) = candidate {
+            let id = plan.id.clone();
+            let can_adopt = self.preparing_run
+                && self.tab != Tab::History
+                && self.evidence_preview.is_none()
+                && self.view.can_control
+                && !self.generation_pending
+                && !self.form.dirty
+                && !self.text_focused()
+                && self.drag.is_none()
+                && self.editor.pending_save.is_none()
+                && !self.editor.conflict
+                && self.editor.matches(&plan.base_definition)
+                && self.objective == plan.objective;
+            // Decide once per result. A later notification must never replace
+            // an edit just because its field has since lost keyboard focus.
+            self.seen_plan = Some(id.clone());
+            if can_adopt {
+                match self.apply_planning(&id) {
+                    Ok(()) => plan_applied = true,
+                    Err(message) => self.notice = message,
+                }
+            } else {
+                self.notice = "Noaの計画ができました。編集中の内容は保持しています。「依頼・計画」で確認して適用できます。".into();
+            }
+        }
+        if plan_applied && self.built {
+            self.build_body(text);
+            self.status();
+            return;
+        }
         let mut adopted = self.editor.definition.clone();
         adopted.revision = before.revision;
         if adopted != before
@@ -2240,10 +2627,10 @@ impl WorkflowScreen {
                 self.build_inspector(text);
             }
         }
-        if changed && self.built && self.evidence_preview.is_none() {
+        if (changed || planning_changed) && self.built && self.evidence_preview.is_none() {
             if self.tab == Tab::History {
                 self.build_body(text);
-            } else if self.tab == Tab::Run {
+            } else if matches!(self.tab, Tab::Plan | Tab::Run) {
                 self.build_canvas(text);
                 if self.text_focused() && !question_replaced {
                     self.deferred_inspector = true;

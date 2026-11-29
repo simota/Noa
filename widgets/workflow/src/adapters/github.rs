@@ -385,6 +385,45 @@ mod tests {
     }
 
     #[test]
+    fn a_publication_that_fails_its_local_checks_has_not_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(directory.path()).unwrap();
+        let receipts = repo.join("receipts");
+        let repo = repo.join("repository");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&receipts).unwrap();
+        git::command(&repo, &["init", "-q"]).unwrap();
+        git::command(&repo, &["config", "user.name", "Workflow Test"]).unwrap();
+        git::command(&repo, &["config", "user.email", "workflow@example.invalid"]).unwrap();
+        std::fs::write(repo.join("README.md"), "fixture\n").unwrap();
+        git::command(&repo, &["add", "README.md"]).unwrap();
+        git::command(&repo, &["commit", "-qm", "fixture"]).unwrap();
+        let target = git::snapshot(&repo, &git::head(&repo).unwrap()).unwrap();
+        let prepared = PreparedPr {
+            repository: "owner/repo".into(),
+            push_url: "git@github.com:owner/repo.git".into(),
+            branch: "noa-workflow/run".into(),
+            base: "main".into(),
+            title: "title".into(),
+            body: "body".into(),
+            marker: "<!-- noa-workflow:op -->".into(),
+            target,
+        };
+        // No origin: the first reconcile fails before any push or request.
+        assert!(matches!(
+            publish(&repo, &receipts, &prepared),
+            Err(PublishError::NotStarted(_))
+        ));
+        // A changed checkout is caught before anything is sent as well.
+        std::fs::write(repo.join("README.md"), "edited\n").unwrap();
+        assert!(matches!(
+            publish(&repo, &receipts, &prepared),
+            Err(PublishError::NotStarted(_))
+        ));
+        assert!(!receipts.join("pull-request.md").exists());
+    }
+
+    #[test]
     fn pull_request_urls_match_the_repository_regardless_of_name_case() {
         assert!(is_pull_request_url(
             "https://github.com/simota/Noa/pull/12",

@@ -938,8 +938,11 @@ impl Worker {
                 let current_target = match kind {
                     Some(NodeKind::Implement) => Some(self.adapters.retry_target(run, &node_id)?),
                     // The completed writer was closed before its Change was
-                    // accepted, so the changed checkout is read as it is now.
-                    Some(NodeKind::Approval) => Some(self.adapters.current_target(run)?),
+                    // accepted, so the checkout is read as it is now; the
+                    // engine re-verifies from the writer only if it changed.
+                    Some(NodeKind::Approval | NodeKind::PullRequest) => {
+                        Some(self.adapters.current_target(run)?)
+                    }
                     _ => None,
                 };
                 match current_target {

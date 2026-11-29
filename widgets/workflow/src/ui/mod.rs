@@ -1350,7 +1350,16 @@ impl WorkflowScreen {
         };
         match action {
             Action::Approve(..) => !run.pause_requested && !run.cancel_requested,
-            Action::Retry(_) => !run.cancel_requested,
+            Action::Retry(id) => {
+                let kind = |id: &str| run.definition.node(id).map(|node| node.kind);
+                !run.cancel_requested
+                    // A retry waits until no other worker can still report.
+                    && !run.nodes.values().any(|node| {
+                        node.state.active() && kind(&node.node_id) != Some(NodeKind::Approval)
+                    })
+                    && (kind(id) != Some(NodeKind::PullRequest)
+                        || run.nodes.get(id).is_some_and(|node| node.retryable))
+            }
             Action::Repair => {
                 !run.cancel_requested
                     && run.repair_attempts < run.definition.limits.max_repair_attempts

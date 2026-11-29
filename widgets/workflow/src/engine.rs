@@ -846,8 +846,15 @@ impl Engine {
                 "PR操作の未実行を確認してから再試行してください".into(),
             ));
         }
-        if kind == NodeKind::Approval {
-            return self.retry_changed_target(current_target, now);
+        let mut current_target = current_target;
+        if matches!(kind, NodeKind::Approval | NodeKind::PullRequest) {
+            // A changed checkout must be re-verified from the writer. When the
+            // checkout matches the approved target again, retry this stage.
+            if let Some(target) = current_target.take()
+                && target != self.run.target
+            {
+                return self.retry_changed_target(target, now);
+            }
         }
         if let Some(target) = &current_target
             && (kind != NodeKind::Implement
@@ -878,25 +885,21 @@ impl Engine {
         Ok(())
     }
 
-    /// An approval fails only when the target changed after verification.
-    /// The writer's Change, its captured diff and the publication all name
-    /// the old target, so the writer runs again on the changed checkout and
-    /// every check and the approval follow it.
+    /// The checkout changed after verification. The writer's Change, its
+    /// captured diff and the publication all name the old target, so the
+    /// writer runs again on the changed checkout and every check, the
+    /// approval and the PR follow it.
     fn retry_changed_target(
         &mut self,
-        current_target: Option<TargetSnapshot>,
+        target: TargetSnapshot,
         now: Millis,
     ) -> Result<(), EngineError> {
-        let Some(target) = current_target.filter(|target| {
-            target.is_valid()
-                && target.base_sha == self.run.target.base_sha
-                && target != &self.run.target
-        }) else {
+        if !target.is_valid() || target.base_sha != self.run.target.base_sha {
             return Err(EngineError(
-                "承認後に変わった対象を確認できません。現在の対象を確認してから再試行してください"
+                "変わった対象を確認できません。同じベースの変更か確認してから再試行してください"
                     .into(),
             ));
-        };
+        }
         let implementation = self
             .run
             .definition
@@ -913,7 +916,7 @@ impl Engine {
             now,
             Some(&implementation),
             "retry_target",
-            "承認前に変わった対象を引き継ぎ、実装から再検証します",
+            "検証後に変わった対象を引き継ぎ、実装から再検証します",
         );
         Ok(())
     }
@@ -1691,6 +1694,46 @@ mod tests {
         assert_eq!(engine.run.nodes["approval"].state, NodeState::Succeeded);
     }
 
+    #[test]
+    fn a_pull_request_refused_for_a_changed_target_is_reverified_from_the_writer() {
+        let mut engine = Engine::restore(demo_waiting(0)).unwrap();
+        let digest = engine.approval_digest("approval").unwrap();
+        engine
+            .handle(Input::Approve {
+                node_id: "approval".into(),
+                digest,
+                current_target: engine.run.target.clone(),
+                now: 1,
+            })
+            .unwrap();
+        engine
+            .handle(Input::Failed {
+                node_id: "pr".into(),
+                attempt: 1,
+                message: "公開直前に対象が変わりました".into(),
+                retryable: true,
+                outputs: Vec::new(),
+                now: 2,
+            })
+            .unwrap();
+        let mut changed = engine.run.target.clone();
+        changed.dirty_digest = "edited after approval".into();
+        let effects = engine
+            .handle(Input::RetryAtTarget {
+                node_id: "pr".into(),
+                current_target: changed.clone(),
+                now: 3,
+            })
+            .unwrap();
+        assert_eq!(engine.run.target, changed);
+        assert!(effects.iter().any(
+            |e| matches!(e, Effect::Execute { node, .. } if node.kind == NodeKind::Implement)
+        ));
+        for id in ["approval", "pr"] {
+            assert_eq!(engine.run.nodes[id].state, NodeState::Pending, "{id}");
+        }
+    }
+
     fn transient_failure(engine: &Engine, id: &str, now: Millis) -> Input {
         Input::Failed {
             node_id: id.into(),
@@ -1754,7 +1797,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(engine.run.nodes["approval"].state, NodeState::Failed);
-        // Re-approving the old target would fail again, forever.
         let retry = |target: Option<TargetSnapshot>| match target {
             Some(current_target) => Input::RetryAtTarget {
                 node_id: "approval".into(),
@@ -1766,12 +1808,12 @@ mod tests {
                 now: 2,
             },
         };
-        assert!(engine.handle(retry(None)).is_err());
-        assert!(
-            engine
-                .handle(retry(Some(engine.run.target.clone())))
-                .is_err()
-        );
+        // Reverting the checkout to the approved target re-opens the approval.
+        let mut reverted = engine.clone();
+        let approved = reverted.run.target.clone();
+        reverted.handle(retry(Some(approved))).unwrap();
+        assert_eq!(reverted.run.nodes["approval"].state, NodeState::Waiting);
+        assert_eq!(reverted.run.nodes["implement"].attempt, 1);
         let effects = engine.handle(retry(Some(changed.clone()))).unwrap();
         assert_eq!(engine.run.target, changed);
         assert!(effects.iter().any(|e| matches!(

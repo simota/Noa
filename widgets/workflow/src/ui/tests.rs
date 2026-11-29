@@ -1335,6 +1335,20 @@ fn run_controls_the_engine_would_refuse_are_not_offered() {
     let run = screen.view.run.as_mut().unwrap();
     run.repair_attempts = run.definition.limits.max_repair_attempts;
     assert!(!screen.run_accepts(&Action::Repair));
+    // Another worker can still report: the engine refuses any retry.
+    let run = screen.view.run.as_mut().unwrap();
+    run.nodes.get_mut("verify").unwrap().state = NodeState::Running;
+    assert!(!screen.run_accepts(&retry));
+    let run = screen.view.run.as_mut().unwrap();
+    run.nodes.get_mut("verify").unwrap().state = NodeState::Succeeded;
+    // A PR failure whose publication may have begun is never retried.
+    let pr = Action::Retry("pr".into());
+    let run = screen.view.run.as_mut().unwrap();
+    run.nodes.get_mut("pr").unwrap().retryable = false;
+    assert!(!screen.run_accepts(&pr));
+    let run = screen.view.run.as_mut().unwrap();
+    run.nodes.get_mut("pr").unwrap().retryable = true;
+    assert!(screen.run_accepts(&pr));
     let run = screen.view.run.as_mut().unwrap();
     run.cancel_requested = true;
     assert!(!screen.run_accepts(&retry));

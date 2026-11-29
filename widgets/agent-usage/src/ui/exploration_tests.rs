@@ -682,11 +682,25 @@ fn token_charts_omit_missing_sources_but_keep_recorded_zero_series() {
             )
             .collect()
     }
+    fn notes(tree: &UiTree, id: WidgetId) -> Vec<WidgetId> {
+        tree.get::<Label>(id)
+            .filter(|label| label.text().starts_with("表示していない系列:"))
+            .map(|_| id)
+            .into_iter()
+            .chain(
+                tree.children(id)
+                    .iter()
+                    .flat_map(|child| notes(tree, *child)),
+            )
+            .collect()
+    }
     let mut h = Harness::new(Prefs::default(), None);
+    h.size = Size::new(960.0, 640.0);
     h.screen.report.project = Some("~/work/alpha".into());
     for (agent, _, availability) in &mut h.screen.report.per_agent {
         if *agent == Agent::Codex {
-            *availability = Availability::Missing("no project records".into());
+            *availability =
+                Availability::Missing("no activity for this project in the selected period".into());
         }
     }
     for (_, values) in h
@@ -710,8 +724,19 @@ fn token_charts_omit_missing_sources_but_keep_recorded_zero_series() {
     assert!(
         h.labels()
             .iter()
-            .any(|label| label.contains("表示していない系列: Codex: no project records"))
+            .any(|label| label.contains("表示していない系列: Codex: no activity for this project"))
     );
+    let notices = notes(&h.screen.tree, h.screen.stats_host);
+    assert_eq!(notices.len(), 2);
+    for note in notices {
+        let rect = window_rect(&h.screen.tree, note);
+        let card = window_rect(&h.screen.tree, h.screen.tree.parent(note).unwrap());
+        assert!(
+            rect.height > 22.0,
+            "a long missing-data explanation must wrap: {rect:?}"
+        );
+        assert!(rect.x >= card.x && rect.right() <= card.right() + 0.5);
+    }
 
     for (agent, _, availability) in &mut h.screen.report.per_agent {
         if *agent == Agent::Codex {

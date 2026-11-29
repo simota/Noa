@@ -422,7 +422,7 @@ fn no_tokens(tree: &mut UiTree, card: WidgetId, report: &StatsReport) -> bool {
         return true;
     }
     if !tokens_known(report) {
-        caption(tree, card, unavailable_reason(report, "トークン"));
+        token_note(tree, card, unavailable_reason(report, "トークン"));
         return true;
     }
     false
@@ -480,8 +480,18 @@ fn cumulative_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, fi
 fn missing_series_note(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
     let reason = unavailable_reason(report, "トークン");
     if !reason.is_empty() {
-        caption(tree, parent, format!("表示していない系列: {reason}"));
+        token_note(tree, parent, format!("表示していない系列: {reason}"));
     }
+}
+
+fn token_note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
+    tree.insert(
+        Some(parent),
+        Label::new(text.into())
+            .font_size(crate::appearance::font(11.0))
+            .color(Role::Muted)
+            .wrap(true),
+    );
 }
 
 /// Colours of the models, shades of their agent's colour by rank.

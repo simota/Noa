@@ -7,17 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.26] - 2026-11-29
+
+Ember can search and page through retained history, reuse an ended run as a
+new request, and preview a change's worktree diff.
+
 ### Added
 
 - Ember: search the selected scope's retained conversation and activity, and
   read older conversations in pages of 60 messages without exporting the store.
+  (#302)
 - Ember: prepare an editable request from an ended run, preserving its frozen
   sources, or explicitly reference a completed result for a new instruction.
   Submission creates a separate run and revalidates the source; preparing a
-  draft never starts an agent. See `docs/EMBER.md`.
+  draft never starts an agent. See `docs/EMBER.md`. (#302)
 - Ember: inspect an ended change's actual worktree diff and new text files
   against its original base. The bounded, read-only preview runs separately
-  from message/stop handling and rejects stale worktree identities.
+  from message/stop handling and rejects stale worktree identities. (#302)
 
 ### Fixed
 
@@ -25,18 +31,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worktree operations, preventing missing Git objects from starting remote
   helpers or writing fetched objects during those operations. Validate a new
   worktree's conditional Git configuration before its first checkout, and
-  preserve unexpected files instead of overwriting them during setup.
+  preserve unexpected files instead of overwriting them during setup. (#305)
 - Ember: discard stale artifact, export, attachment and Workflow handoff previews
   after navigation or another preview, and retain memory edit conflicts when a
-  retried save receipt includes a newer revision from another window.
+  retried save receipt includes a newer revision from another window. (#305)
 - Ember: explain that clearing a scope removes its requests, artifacts, handoff
-  copies and removable owned worktrees as well as its conversation.
+  copies and removable owned worktrees as well as its conversation. (#305)
 - Ember: changes delegated by a conversation inherit its frozen attachments
   and explicit result reference. A delegation based on invalidated history or
-  memory is refused with an explanation.
+  memory is refused with an explanation. (#302)
 - Ember: project requests retain their Git repository identity across request
   kinds and check it again before dispatch. An empty `.git` directory no longer
-  enables the change-request UI.
+  enables the change-request UI. (#302)
 
 ## [0.9.25] - 2026-11-29
 

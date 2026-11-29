@@ -11,7 +11,10 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
 use agent_usage::model::Agent;
-use agent_usage::stats::types::{AgentFilter, Availability, Counts, Period, StatsReport};
+use agent_usage::stats::types::{
+    AgentFilter, Availability, Counts, Period, PeriodComparison, StatsReport,
+};
+use agent_usage::time::Tz;
 
 use super::charts::{Heatmap, ShareBar, Swatch, WEEKDAYS_JA, fold_shares, heat_max};
 use super::limits::{filter_label, period_label};
@@ -158,7 +161,7 @@ pub fn kpis(report: &StatsReport) -> Vec<(&'static str, String, String)> {
     let l = logs_known(report);
     let k = tokens_known(report);
     let tk = &t.c.tokens;
-    let cost_detail = match (k, t.cost_usd) {
+    let mut cost_detail = match (k, t.cost_usd) {
         (true, Some(_)) if t.unpriced_tokens > 0 => {
             format!("API換算\n一部未計上 ({} tokens)", tokens(t.unpriced_tokens))
         }
@@ -167,6 +170,13 @@ pub fn kpis(report: &StatsReport) -> Vec<(&'static str, String, String)> {
         }
         _ => "API換算".to_owned(),
     };
+    if report
+        .per_agent
+        .iter()
+        .any(|(_, _, a)| *a == Availability::NoTokens)
+    {
+        cost_detail.push_str("\nagy分は不明");
+    }
     vec![
         ("セッション", or_dash(l, count(t.sessions)), String::new()),
         ("ターン", or_dash(l, count(t.c.turns)), String::new()),
@@ -233,7 +243,7 @@ pub fn agent_rows(report: &StatsReport) -> Vec<Vec<String>> {
                 or_dash(k, tokens(tk.reasoning)),
                 cost_text(c, k),
                 // From the ctl journals, not the logs.
-                count(c.workers),
+                or_dash(report.project.is_none(), count(c.workers)),
             ]
         })
         .collect()
@@ -248,6 +258,8 @@ pub fn build(
     report: &StatsReport,
     period: Period,
     filter: AgentFilter,
+    comparison: Option<&PeriodComparison>,
+    tz: &dyn Tz,
 ) -> Scrolls {
     let mut scrolls = Scrolls::new();
     let head = tree.insert(Some(parent), Container::new(style::row(10.0)));
@@ -270,6 +282,7 @@ pub fn build(
     }
 
     kpi_row(tree, parent, report);
+    super::explore::comparison(tree, parent, comparison, period, tz);
 
     let charts = tree.insert(Some(parent), Container::new(stretch_row()));
     daily_card(tree, charts, report, period, filter);
@@ -748,7 +761,14 @@ pub fn project_rows(report: &StatsReport) -> Vec<Vec<String>> {
                 count(r.counts.c.turns),
                 measured(count(r.counts.c.skills)),
                 measured(tokens(r.counts.c.tokens.total())),
-                cost_text(&r.counts, r.measured),
+                {
+                    let text = cost_text(&r.counts, r.measured);
+                    if r.measured && r.unmeasured {
+                        format!("{text} · agy分は不明")
+                    } else {
+                        text
+                    }
+                },
             ]
         })
         .collect()
@@ -776,13 +796,25 @@ fn project_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scro
     let rest =
         report.other_projects + report.per_project.len().saturating_sub(PROJECTS_SHOWN) as u64;
     if rest > 0 {
-        caption(tree, c, format!("その他 {}件", count(rest)));
+        caption(
+            tree,
+            c,
+            format!(
+                "その他 {}件 · 上の「プロジェクトを選択」で全件を検索",
+                count(rest)
+            ),
+        );
     }
 }
 
 fn tools_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scrolls: &mut Scrolls) {
     let c = card(tree, parent, table_item(&TOOL_COLUMNS, 1.0));
     heading(tree, c, "ツール上位");
+    if report.project.is_some() {
+        tree.insert(Some(c), Label::new("プロジェクト別のツール内訳は記録されていません。呼び出し総数は上の集計で確認できます。")
+            .font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+        return;
+    }
     if report.tools.is_empty() {
         let text = if tokens_known(report) {
             "ツール呼び出しの記録がありません".to_owned()
@@ -878,6 +910,11 @@ fn skills_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scrol
 fn workers_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scrolls: &mut Scrolls) {
     let c = card(tree, parent, table_item(&WORKER_COLUMNS, 1.0));
     heading(tree, c, "Noa ワーカー");
+    if report.project.is_some() {
+        tree.insert(Some(c), Label::new("プロジェクト別の起動数はジャーナルから関連付けられません。全プロジェクトで確認できます。")
+            .font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+        return;
+    }
     if report.per_agent.is_empty() {
         caption(tree, c, "この期間の起動はありません");
         return;

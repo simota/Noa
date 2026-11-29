@@ -18,13 +18,23 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-pub use aggregate::report;
+pub use aggregate::{analyze, comparison_ranges, report};
 pub use index::Index;
 
 use crate::paths::Roots;
 
 /// A pass is re-run this often (stat only; changed files parsed).
 const RESCAN_EVERY: Duration = Duration::from_secs(60);
+
+/// Reads the local logs once without starting limit providers, CLIs or a
+/// window. The same index cache and read-only source rules as the live view
+/// apply; callers choose whether `roots.own_dir` enables cache persistence.
+pub fn scan_once(roots: Roots) -> Index {
+    let mut indexer =
+        index::Indexer::new(roots, dirs::home_dir(), Arc::new(AtomicBool::new(false)));
+    indexer.pass(&mut |_| {});
+    indexer.snapshot()
+}
 
 struct Shared {
     index: Mutex<Arc<Index>>,
@@ -114,6 +124,9 @@ impl Drop for StatsHandle {
 
 #[cfg(test)]
 pub(crate) mod testutil;
+
+#[cfg(test)]
+mod analysis_tests;
 
 #[cfg(test)]
 mod tests {

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Agent Usage: search and page through every project, select one to inspect
+  its tokens, models, daily activity and skills, and restore that selection.
+  Compare completed hours against the corresponding previous day/week/month,
+  keeping missing measurements distinct from recorded zeroes.
+- Agent Usage: copy aggregate JSON/CSV reports or export them headlessly with
+  `--export`, `--format` and `--project`. Reports retain scope, coverage and
+  unknown/partial values; file exports refuse existing destinations and do
+  not launch provider CLIs or read credentials. See `docs/AGENT_USAGE.md`.
+
 - Tasks: **着手可能** and **依存待ち** queues resolve prerequisites across
   all available task sources. `ready:` / `is:ready` and `waiting:` /
   `is:waiting` can be combined with existing searches and saved views.

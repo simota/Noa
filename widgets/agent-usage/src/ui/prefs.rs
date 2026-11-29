@@ -1,4 +1,4 @@
-//! The view kept across runs: tab, period and agent, in
+//! The view kept across runs: tab, period, agent and project, in
 //! `<data dir>/noa/agent-usage/view.json` (`paths::prefs_path`). Flags win
 //! over what is saved; a missing or damaged file is the defaults.
 
@@ -65,11 +65,13 @@ pub fn cycle<T: PartialEq + Copy>(all: &[T], current: T) -> T {
     all[(at + 1) % all.len()]
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prefs {
     pub tab: Tab,
     pub period: Period,
     pub agent: AgentFilter,
+    /// Exact project label from the statistics index; none selects all.
+    pub project: Option<String>,
 }
 
 impl Default for Prefs {
@@ -78,16 +80,19 @@ impl Default for Prefs {
             tab: Tab::Limits,
             period: Period::Days7,
             agent: AgentFilter::All,
+            project: None,
         }
     }
 }
 
 /// What the command line asked for; each given value wins over the saved one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub tab: Option<Tab>,
     pub period: Option<Period>,
     pub agent: Option<AgentFilter>,
+    /// An explicitly empty value clears a saved project selection.
+    pub project: Option<String>,
 }
 
 impl Prefs {
@@ -96,15 +101,20 @@ impl Prefs {
             tab: o.tab.unwrap_or(self.tab),
             period: o.period.unwrap_or(self.period),
             agent: o.agent.unwrap_or(self.agent),
+            project: match o.project {
+                Some(project) => (!project.is_empty()).then_some(project),
+                None => self.project,
+            },
         }
     }
 
-    pub fn to_json(self) -> String {
+    pub fn to_json(&self) -> String {
         serde_json::json!({
             "version": 1,
             "tab": self.tab.id(),
             "period": self.period.id(),
             "agent": filter_id(self.agent),
+            "project": self.project,
         })
         .to_string()
     }
@@ -122,6 +132,9 @@ impl Prefs {
             agent: get("agent")
                 .and_then(AgentFilter::parse)
                 .unwrap_or(base.agent),
+            project: get("project")
+                .filter(|p| !p.is_empty() && p.len() <= 4096)
+                .map(str::to_owned),
         })
     }
 }
@@ -145,18 +158,21 @@ impl PrefsStore {
     /// The saved view, or the defaults when there is none or it is damaged.
     pub fn load(&mut self) -> Prefs {
         let prefs = read(&self.path).and_then(|t| Prefs::from_json(&t));
-        self.saved = prefs;
+        self.saved = prefs.clone();
         prefs.unwrap_or_default()
     }
 
     /// Writes `prefs` when it differs from the file; a failed write is tried
     /// again at the next change.
-    pub fn save(&mut self, prefs: &Prefs) {
+    pub fn save(&mut self, prefs: &Prefs) -> bool {
         if self.saved.as_ref() == Some(prefs) {
-            return;
+            return true;
         }
         if write(&self.path, &prefs.to_json()).is_ok() {
-            self.saved = Some(*prefs);
+            self.saved = Some(prefs.clone());
+            true
+        } else {
+            false
         }
     }
 }
@@ -171,13 +187,23 @@ fn read(path: &Path) -> Option<String> {
 
 /// Temp file + rename, so a reader never sees half a view.
 fn write(path: &Path, text: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let mut temp = path.as_os_str().to_owned();
     temp.push(format!(".{}.tmp", std::process::id()));
     let temp = PathBuf::from(temp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
     let result = (|| {
-        let mut file = std::fs::File::create(&temp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temp, path)
@@ -199,6 +225,7 @@ mod tests {
             tab: Tab::Stats,
             period: Period::Days30,
             agent: AgentFilter::One(Agent::Codex),
+            project: Some("~/work/alpha".into()),
         };
         assert_eq!(Prefs::from_json(&p.to_json()), Some(p));
         assert_eq!(Prefs::from_json("not json"), None);
@@ -219,5 +246,40 @@ mod tests {
     fn cycle_wraps() {
         assert_eq!(cycle(&PERIODS, Period::All), Period::Today);
         assert_eq!(cycle(&FILTERS, AgentFilter::All), FILTERS[1]);
+    }
+
+    #[test]
+    fn project_selection_is_backward_compatible_and_an_empty_override_clears_it() {
+        let old = Prefs::from_json(r#"{"version":1,"tab":"stats","agent":"codex"}"#).unwrap();
+        assert_eq!(old.project, None);
+        let selected = old.with(Overrides {
+            project: Some("~/仕事/Noa".into()),
+            ..Overrides::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("view.json");
+        let mut store = PrefsStore::at(path.clone());
+        assert!(store.save(&selected));
+        assert_eq!(PrefsStore::at(path).load(), selected);
+        assert_eq!(
+            selected
+                .with(Overrides {
+                    project: Some(String::new()),
+                    ..Overrides::default()
+                })
+                .project,
+            None
+        );
+    }
+
+    #[test]
+    fn failed_preference_save_is_reported_and_can_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("blocked");
+        std::fs::write(&parent, "not a directory").unwrap();
+        let mut store = PrefsStore::at(parent.join("view.json"));
+        assert!(!store.save(&Prefs::default()));
+        std::fs::remove_file(&parent).unwrap();
+        assert!(store.save(&Prefs::default()));
     }
 }

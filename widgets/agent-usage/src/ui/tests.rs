@@ -477,6 +477,7 @@ fn period_and_agent_keys_cycle_and_persist() {
             tab: Tab::Stats,
             period: Period::Days30,
             agent: AgentFilter::One(Agent::Claude),
+            project: None,
         }
     );
     // The segmented controls follow the keys.

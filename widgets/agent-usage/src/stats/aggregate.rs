@@ -11,11 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::index::{FileEntry, Index, Kind, codex_parents, session_root};
+use super::index::{FileEntry, Index, Kind, codex_parents, hour_of, session_root};
 use super::prices;
 use super::types::{
-    AgentFilter, Availability, Bucket, Counters, Counts, KeyRow, ModelRow, Period, SkillRow,
-    StatsReport,
+    AgentFilter, Availability, Bucket, Counters, Counts, KeyRow, ModelRow, Period,
+    PeriodComparison, SkillRow, StatsAnalysis, StatsQuery, StatsReport,
 };
 use crate::model::{Agent, Unix};
 use crate::time::{LocalDate, Tz, add_days, day_start, local};
@@ -228,7 +228,8 @@ fn mark(seen: &mut BTreeMap<u32, (bool, bool)>, project: u32, agent: Agent) {
     }
 }
 
-/// The report for `period` and `filter` at `now` in `tz`.
+/// The original overview API retains the top-15 project limit and its first-
+/// project session attribution. Interactive analysis uses [`analyze`].
 pub fn report(
     index: &Index,
     period: Period,
@@ -236,20 +237,201 @@ pub fn report(
     now: Unix,
     tz: &dyn Tz,
 ) -> StatsReport {
+    let query = StatsQuery {
+        period,
+        agent: filter,
+        project: None,
+    };
+    let mut report = build_report(
+        index,
+        &query,
+        period_range(index, &query, now, tz),
+        tz,
+        true,
+    );
+    report.other_projects = report.per_project.len().saturating_sub(TOP_PROJECTS) as u64;
+    report.per_project.truncate(TOP_PROJECTS);
+    report
+}
+
+fn period_range(index: &Index, query: &StatsQuery, now: Unix, tz: &dyn Tz) -> (Unix, Unix) {
     let today = local(now, tz).date;
-    let first = match period {
+    let first = match query.period {
         Period::Today => today,
         Period::Days7 => add_days(today, -6),
         Period::Days30 => add_days(today, -29),
-        Period::All => earliest(index, filter, now)
+        Period::All => earliest(index, query.agent, now)
             .map_or(today, |at| local(at, tz).date)
             .min(today),
     };
-    let start = day_start(first, tz);
-    let in_range = |hour: Unix| hour + 3600 > start && hour <= now;
-    let slots = Slots::new(period, first, today, |d| {
-        local(day_start(d, tz), tz).weekday
+    (day_start(first, tz), now)
+}
+
+/// The complete selection, project directory and a like-for-like calendar
+/// comparison. Neither report nor directory discards projects after rank 15.
+pub fn analyze(index: &Index, query: &StatsQuery, now: Unix, tz: &dyn Tz) -> StatsAnalysis {
+    let range = period_range(index, query, now, tz);
+    let overview = StatsQuery {
+        project: None,
+        ..query.clone()
+    };
+    let full = build_report(index, &overview, range, tz, false);
+    let projects = full.per_project.clone();
+    let report = if query.project.is_none() {
+        full
+    } else {
+        build_report(index, query, range, tz, false)
+    };
+    let comparison = comparison_ranges(query.period, range, tz).map(|(current, previous)| {
+        let mut comparison = PeriodComparison {
+            current: build_report(index, query, current, tz, false),
+            previous: build_report(index, query, previous, tz, false),
+        };
+        reconcile_empty_periods(&mut comparison);
+        comparison
     });
+    StatsAnalysis {
+        report,
+        projects,
+        comparison,
+    }
+}
+
+/// With a complete, clean index, an agent recorded in one side of the same
+/// project comparison has measured zero activity in the other empty side.
+/// Keep this evidence local to the pair: an agy-only ordinary report must not
+/// claim that its unknown token counts are a measured zero.
+fn reconcile_empty_periods(comparison: &mut PeriodComparison) {
+    let complete = |report: &StatsReport| {
+        let c = &report.coverage;
+        !c.running && c.files_done == c.files_total && c.lines_bad == 0 && c.lines_skipped == 0
+    };
+    if comparison.current.project.is_none()
+        || !complete(&comparison.current)
+        || !complete(&comparison.previous)
+    {
+        return;
+    }
+    let fill = |counts: &mut Counts,
+                availability: &mut Availability,
+                other: &Counts,
+                known: &Availability| {
+        if matches!(availability, Availability::Missing(_))
+            && !matches!(known, Availability::Missing(_))
+            && *counts == Counts::empty()
+        {
+            *availability = known.clone();
+            // No activity costs zero when this pair has priced activity; an
+            // entirely unpriced agent (or agy) keeps cost unavailable.
+            if other.cost_usd.is_some() {
+                counts.cost_usd = Some(0.0);
+            }
+        }
+    };
+    for (
+        (current_agent, current, current_availability),
+        (previous_agent, previous, previous_availability),
+    ) in comparison
+        .current
+        .per_agent
+        .iter_mut()
+        .zip(&mut comparison.previous.per_agent)
+    {
+        if current_agent != previous_agent {
+            continue;
+        }
+        let known_current = current_availability.clone();
+        let known_previous = previous_availability.clone();
+        fill(current, current_availability, previous, &known_previous);
+        fill(previous, previous_availability, current, &known_current);
+    }
+    for report in [&mut comparison.current, &mut comparison.previous] {
+        if report.total.cost_usd.is_none()
+            && report
+                .per_agent
+                .iter()
+                .any(|(_, c, _)| c.cost_usd.is_some())
+        {
+            report.total.cost_usd = Some(0.0);
+        }
+    }
+}
+
+/// Shift a wall-clock time by calendar days. As with `day_start`, a repeated
+/// time resolves to its first occurrence and a skipped time to the first
+/// instant after the jump. Offsets are read at each candidate, so crossing DST
+/// does not silently turn a calendar day into a fixed 24-hour duration.
+fn shift_days(at: Unix, days: i64, tz: &dyn Tz) -> Unix {
+    let date = add_days(local(at, tz).date, days);
+    let seconds = (at + i64::from(tz.offset_secs(at))).rem_euclid(86_400);
+    let naive = day_start(date, &crate::time::FixedTz(0)) + seconds;
+    let reached = |candidate: Unix| candidate + i64::from(tz.offset_secs(candidate)) >= naive;
+    let mut lo = naive - 16 * 3600;
+    let mut hi = lo + 900;
+    while !reached(hi) {
+        lo = hi;
+        hi += 900;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if reached(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+type Range = (Unix, Unix);
+
+/// Inclusive current/previous ranges containing only completed UTC hours,
+/// shifted by local calendar days. Shared with deterministic demo reports.
+pub fn comparison_ranges(period: Period, range: Range, tz: &dyn Tz) -> Option<(Range, Range)> {
+    let days = match period {
+        Period::Today => 1,
+        Period::Days7 => 7,
+        Period::Days30 => 30,
+        Period::All => return None,
+    };
+    // The live hour has only partly arrived. Exclude it from both sides so a
+    // partial current hour is never compared with an entire historical hour.
+    let end = hour_of(range.1);
+    if end <= range.0 {
+        return None;
+    }
+    let previous_start = day_start(add_days(local(range.0, tz).date, -days), tz);
+    let previous_end = hour_of(shift_days(end, -days, tz));
+    (previous_end > previous_start)
+        .then_some(((range.0, end - 1), (previous_start, previous_end - 1)))
+}
+
+fn build_report(
+    index: &Index,
+    query: &StatsQuery,
+    range: (Unix, Unix),
+    tz: &dyn Tz,
+    legacy_project_sessions: bool,
+) -> StatsReport {
+    let (start, end) = range;
+    let filter = query.agent;
+    let scoped = query.project.is_some();
+    let project_id = query.project.as_ref().and_then(|name| {
+        index
+            .strings
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(id, value)| (value == name).then_some(id as u32))
+    });
+    let matches_project = |project: u32| !scoped || project_id == Some(project);
+    let in_range = |hour: Unix| hour + 3600 > start && hour <= end;
+    let slots = Slots::new(
+        query.period,
+        local(start, tz).date,
+        local(end, tz).date,
+        |d| local(day_start(d, tz), tz).weekday,
+    );
 
     let mut agents: [Acc; 3] = Default::default();
     let mut models: BTreeMap<(Agent, u32), Acc> = BTreeMap::new();
@@ -260,11 +442,13 @@ pub fn report(
     let parents = codex_parents(index);
     let mut days = vec![[0u64; 3]; slots.len()];
     let mut heatmap = [[0u64; 24]; 7];
+    let mut active_agents = [false; 3];
 
     for b in buckets(index, filter) {
-        if !in_range(b.hour) {
+        if !in_range(b.hour) || !matches_project(b.project) {
             continue;
         }
+        active_agents[b.agent.index()] = true;
         let model = index.string(b.model);
         agents[b.agent.index()].add(&b.c, model);
         models
@@ -283,13 +467,18 @@ pub fn report(
     }
     for e in index.files.values() {
         let agent = file_agent(e.kind);
-        if agent.is_some_and(|a| filter.matches(a)) {
+        if !scoped && agent.is_some_and(|a| filter.matches(a)) {
             for t in e.data.tools.iter().filter(|t| in_range(t.hour)) {
                 *tools.entry(t.name).or_default() += t.count;
             }
         }
         if let Some(agent) = agent.filter(|a| filter.matches(*a)) {
-            for k in e.data.skills.iter().filter(|k| in_range(k.hour)) {
+            for k in e
+                .data
+                .skills
+                .iter()
+                .filter(|k| in_range(k.hour) && matches_project(k.project))
+            {
                 let acc = skills.entry((k.name, agent)).or_default();
                 acc.uses += k.count;
                 if k.session != 0 {
@@ -303,19 +492,30 @@ pub fn report(
             }
         }
         for w in &e.data.workers {
-            if filter.matches(w.agent) && w.ts >= start && w.ts <= now {
+            if !scoped && filter.matches(w.agent) && w.ts >= start && w.ts <= end {
                 agents[w.agent.index()].workers += 1;
             }
         }
     }
     for ((agent, _), s) in &index.sessions {
-        if !filter.matches(*agent) || !s.active_between(start, now) {
+        if !filter.matches(*agent) || !s.active_between(start, end) {
             continue;
         }
+        if scoped && !project_id.is_some_and(|p| s.active_in_project(p, start, end)) {
+            continue;
+        }
+        active_agents[agent.index()] = true;
         agents[agent.index()].sessions += 1;
-        if s.project != 0 {
+        if legacy_project_sessions && s.project != 0 {
             projects.entry(s.project).or_default().sessions += 1;
             mark(&mut seen, s.project, *agent);
+        } else if !legacy_project_sessions {
+            for &project in s.project_hours.keys() {
+                if matches_project(project) && s.active_in_project(project, start, end) {
+                    projects.entry(project).or_default().sessions += 1;
+                    mark(&mut seen, project, *agent);
+                }
+            }
         }
     }
 
@@ -329,7 +529,12 @@ pub fn report(
         total.unpriced += a.unpriced;
         total.sessions += a.sessions;
         total.workers += a.workers;
-        per_agent.push((agent, a.counts(), availability(index, agent)));
+        let availability = if scoped && !active_agents[agent.index()] {
+            Availability::Missing("no activity for this project in the selected period".to_owned())
+        } else {
+            availability(index, agent)
+        };
+        per_agent.push((agent, a.counts(), availability));
     }
 
     // Model 0 is the log naming no model: a row when it holds tokens, so the
@@ -372,8 +577,6 @@ pub fn report(
         let key = |r: &KeyRow| (r.counts.c.tokens.total(), r.counts.c.turns);
         key(b).cmp(&key(a)).then(a.key.cmp(&b.key))
     });
-    let other_projects = per_project.len().saturating_sub(TOP_PROJECTS) as u64;
-    per_project.truncate(TOP_PROJECTS);
 
     let mut tools: Vec<(String, u64)> = tools
         .into_iter()
@@ -416,12 +619,13 @@ pub fn report(
     let days = labels.into_iter().zip(days).collect();
 
     StatsReport {
-        range: (start, now),
+        range,
+        project: query.project.clone(),
         total: total.counts(),
         per_agent,
         per_model,
         per_project,
-        other_projects,
+        other_projects: 0,
         tools,
         skills,
         days,

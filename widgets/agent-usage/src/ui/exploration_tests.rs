@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use agent_usage::model::Agent;
 use agent_usage::stats::types::{Availability, Counts};
-use noa_gpui_core::widgets::Tag;
+use noa_gpui_core::widgets::{Chart, Tag};
 use noa_gpui_core::{Modifiers, PointerButton, StyleSheet};
 use noa_gpui_scene::{Point, Rect, Size};
 
@@ -661,4 +661,70 @@ fn comparison_shows_exact_elapsed_ranges_and_handles_a_zero_baseline() {
             .iter()
             .any(|s| s.contains("全期間には比較期間がありません"))
     );
+}
+
+#[test]
+fn token_charts_omit_missing_sources_but_keep_recorded_zero_series() {
+    fn series(tree: &UiTree, id: WidgetId) -> Vec<Vec<(String, Vec<f64>)>> {
+        tree.get::<Chart>(id)
+            .map(|chart| {
+                chart
+                    .series_list()
+                    .iter()
+                    .map(|s| (s.name.clone(), s.values.clone()))
+                    .collect()
+            })
+            .into_iter()
+            .chain(
+                tree.children(id)
+                    .iter()
+                    .flat_map(|child| series(tree, *child)),
+            )
+            .collect()
+    }
+    let mut h = Harness::new(Prefs::default(), None);
+    h.screen.report.project = Some("~/work/alpha".into());
+    for (agent, _, availability) in &mut h.screen.report.per_agent {
+        if *agent == Agent::Codex {
+            *availability = Availability::Missing("no project records".into());
+        }
+    }
+    for (_, values) in h
+        .screen
+        .report
+        .days
+        .iter_mut()
+        .chain(&mut h.screen.report.cumulative)
+    {
+        values[Agent::Codex.index()] = 0;
+    }
+    h.screen.rebuild(&mut h.text);
+    h.prepare();
+    let charts = series(&h.screen.tree, h.screen.stats_host);
+    assert_eq!(charts.len(), 2);
+    assert!(
+        charts
+            .iter()
+            .all(|chart| chart.len() == 1 && chart[0].0 == Agent::Claude.display())
+    );
+    assert!(
+        h.labels()
+            .iter()
+            .any(|label| label.contains("表示していない系列: Codex: no project records"))
+    );
+
+    for (agent, _, availability) in &mut h.screen.report.per_agent {
+        if *agent == Agent::Codex {
+            *availability = Availability::Full;
+        }
+    }
+    h.screen.rebuild(&mut h.text);
+    h.prepare();
+    let charts = series(&h.screen.tree, h.screen.stats_host);
+    assert!(charts.iter().all(|chart| {
+        chart.len() == 2
+            && chart.iter().any(|(name, values)| {
+                name == Agent::Codex.display() && values.iter().all(|value| *value == 0.0)
+            })
+    }));
 }

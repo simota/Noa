@@ -72,7 +72,8 @@ const PROJECT_COLUMNS: [(&str, f32); 6] = [
     ("ターン", 66.0),
     ("スキル", 56.0),
     ("トークン", 86.0),
-    ("推定コスト", 220.0),
+    // Keep both unpriced-token and agy exclusions visible in the same cell.
+    ("推定コスト", 340.0),
 ];
 const TOOL_COLUMNS: [(&str, f32); 2] = [("ツール", 150.0), ("回数", 70.0)];
 const SKILL_COLUMNS: [(&str, f32); 6] = [
@@ -393,11 +394,17 @@ fn kpi_row(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
 fn token_series(
     rows: &[(String, [u64; 3])],
     filter: AgentFilter,
+    report: &StatsReport,
 ) -> (Vec<String>, Vec<ChartSeries>) {
     let labels = rows.iter().map(|(l, _)| l.clone()).collect();
     let series = [Agent::Claude, Agent::Codex]
         .into_iter()
-        .filter(|a| filter.matches(*a))
+        .filter(|a| {
+            filter.matches(*a)
+                && report.per_agent.iter().any(|(agent, _, availability)| {
+                    agent == a && *availability == Availability::Full
+                })
+        })
         .map(|a| {
             ChartSeries::new(
                 a.display(),
@@ -443,7 +450,7 @@ fn daily_card(
     if no_tokens(tree, c, report) {
         return;
     }
-    let (labels, series) = token_series(&report.days, filter);
+    let (labels, series) = token_series(&report.days, filter, report);
     let mut chart = Chart::bar(labels)
         .stacked(true)
         .format(token_axis)
@@ -452,6 +459,7 @@ fn daily_card(
         chart = chart.series(s);
     }
     tree.insert(Some(c), chart);
+    missing_series_note(tree, c, report);
 }
 
 fn cumulative_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, filter: AgentFilter) {
@@ -460,12 +468,20 @@ fn cumulative_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, fi
     if no_tokens(tree, c, report) {
         return;
     }
-    let (labels, series) = token_series(&report.cumulative, filter);
+    let (labels, series) = token_series(&report.cumulative, filter, report);
     let mut chart = Chart::line(labels).format(token_axis).height(220.0);
     for s in series {
         chart = chart.series(s);
     }
     tree.insert(Some(c), chart);
+    missing_series_note(tree, c, report);
+}
+
+fn missing_series_note(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
+    let reason = unavailable_reason(report, "トークン");
+    if !reason.is_empty() {
+        caption(tree, parent, format!("表示していない系列: {reason}"));
+    }
 }
 
 /// Colours of the models, shades of their agent's colour by rank.

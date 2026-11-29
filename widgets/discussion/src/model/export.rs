@@ -75,6 +75,15 @@ pub fn result_markdown(session: &Session) -> String {
     if let Some(workdir) = &session.workdir {
         let _ = writeln!(out, "- 作業ディレクトリ: {}", workdir.display());
     }
+    if let Some(context) = &session.follow_up {
+        // A chain of follow-ups stays bounded: record provenance, but never
+        // recursively copy the predecessor's entire reference result here.
+        let _ = writeln!(
+            out,
+            "- 引き継ぎ元: {}（版 {}）・{}",
+            context.session_id, context.source_rev, context.source_topic
+        );
+    }
 
     if let Some(conclusion) = session
         .messages
@@ -201,7 +210,7 @@ pub fn implementation_task(session: &Session, path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::engine::{AgentState, Config, Engine, Input, Setup};
-    use crate::model::types::{AgentKind, PartId, SessionId};
+    use crate::model::types::{AgentKind, FollowUp, PartId, SessionId};
     use std::path::PathBuf;
 
     /// One round: claude and codex reply, the moderator adds an issue, a
@@ -293,6 +302,39 @@ mod tests {
         assert!(md.contains("## 対立点\n\n（なし）"));
         // The result leaves out the message log.
         assert!(!md.contains("Postgres, for JSONB."));
+    }
+
+    #[test]
+    fn a_follow_up_freezes_the_source_without_recursively_exporting_its_context() {
+        let mut source = discussed();
+        assert!(FollowUp::from_session(&source).is_err());
+        source.closed = true;
+        let source_before = source.clone();
+        let context = FollowUp::from_session(&source).unwrap();
+        assert_eq!(source, source_before);
+        assert_eq!(context.result_markdown, result_markdown(&source));
+        assert_eq!(context.source_rev, source.rev);
+        source.minutes.actions[0].text = "Changed after capture.".into();
+        assert!(!context.result_markdown.contains("Changed after capture."));
+
+        let mut next = discussed();
+        next.id = SessionId::new("disc-next");
+        next.closed = true;
+        next.follow_up = Some(FollowUp {
+            result_markdown: "Unique previous reference; do not copy recursively.".into(),
+            ..context
+        });
+        let result = result_markdown(&next);
+        assert!(result.contains("- 引き継ぎ元: disc-1（版 "));
+        assert!(!result.contains("Unique previous reference"));
+        let following = FollowUp::from_session(&next).unwrap();
+        assert_eq!(following.session_id, next.id);
+        assert_eq!(following.result_markdown, result);
+        assert!(
+            !following
+                .result_markdown
+                .contains("Unique previous reference")
+        );
     }
 
     #[test]

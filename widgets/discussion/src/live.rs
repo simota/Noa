@@ -17,7 +17,7 @@ use crate::session::runner::{self, Action, SessionHandle, Update};
 
 use discussion::auto_assign::AutoRecord;
 use discussion::model::types::{
-    AgentChoice, AgentKind, DebateId, IssueId, PartId, RoundNo, Session,
+    AgentChoice, AgentKind, DebateId, FollowUp, IssueId, PartId, RoundNo, Session,
 };
 use discussion::store::Summary;
 
@@ -47,6 +47,8 @@ pub enum Command {
     /// Create a session and spawn its agents (`Engine::create`, then `Start`).
     Start {
         auto: Option<AutoRecord>,
+        /// The frozen result of a separate, ended discussion, if selected.
+        follow_up: Option<Box<FollowUp>>,
         topic: String,
         /// The directory (or repository) the agents run in; `None` for the
         /// discussions directory.
@@ -299,6 +301,7 @@ fn run_commands(
             }
             Command::Start {
                 auto,
+                follow_up,
                 topic,
                 workdir,
                 max_rounds,
@@ -311,6 +314,7 @@ fn run_commands(
                 };
                 runner::Start::New {
                     auto: auto.map(Box::new),
+                    follow_up,
                     topic,
                     workdir,
                     max_rounds,
@@ -584,6 +588,7 @@ mod tests {
         );
         let start = || Command::Start {
             auto: None,
+            follow_up: None,
             topic: "t".into(),
             workdir: Some(file.clone()),
             max_rounds: None,
@@ -754,6 +759,39 @@ mod tests {
         let back = snapshot_within(&channel, Duration::from_secs(1)).unwrap();
         assert!(back.session.is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_start_command_forwards_the_frozen_follow_up_to_a_new_runner() {
+        let root = temp_root("follow-up-command");
+        let previous = stored(&root, "disc-previous", true);
+        let session = discussion::store::load(&previous).unwrap();
+        let context = FollowUp::from_session(&session).unwrap();
+        let (starts, received) = mpsc::channel();
+        let channel = start_with(
+            Some(root.clone()),
+            || {},
+            None,
+            fake_runner(session, None, starts),
+        );
+        channel.send(Command::Start {
+            auto: None,
+            follow_up: Some(Box::new(context.clone())),
+            topic: "A new question".into(),
+            workdir: None,
+            max_rounds: Some(3),
+            moderator: AgentKind::Codex.into(),
+            panel: vec![AgentKind::Claude.into()],
+        });
+        let started = received.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            started,
+            runner::Start::New { follow_up: Some(ref actual), ref topic, .. }
+                if actual.as_ref() == &context && topic == "A new question"
+        ));
+        assert_eq!(discussion::store::load(&previous).unwrap().follow_up, None);
+        drop(channel);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

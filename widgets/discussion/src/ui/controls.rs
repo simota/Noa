@@ -32,6 +32,37 @@ impl Discussion {
         self.actions.push((copy, Action::CopyResult));
         let export = self.tree.insert(Some(result), small("議事録を書き出す…"));
         self.actions.push((export, Action::ExportMinutes));
+        if navigates && (session.closed || read_only) {
+            let reuse = self.tree.insert(Some(result), small("設定を再利用"));
+            self.tree
+                .set_accessible_label(reuse, "この議論の設定で新しい議論を準備");
+            self.actions.push((reuse, Action::ReuseSettings));
+            if session.closed {
+                let follow_up = self.tree.insert(Some(result), small("この結果から議論"));
+                self.tree
+                    .set_accessible_label(follow_up, "この結果を引き継いで新しい議論を準備");
+                self.actions.push((follow_up, Action::FollowUp));
+            }
+        }
+        if let Some(source) = &session.follow_up {
+            let short = |text: &str, limit: usize| {
+                let mut chars = text.chars();
+                let mut label: String = chars.by_ref().take(limit).collect();
+                if chars.next().is_some() {
+                    label.push('…');
+                }
+                label.replace(['\n', '\r'], " ")
+            };
+            note(
+                &mut self.tree,
+                self.tools_host,
+                format!(
+                    "引き継ぎ元: {}（{}）",
+                    short(&source.source_topic, 80),
+                    short(source.session_id.as_str(), 48)
+                ),
+            );
+        }
         if !read_only && session.workdir.is_some() {
             caption(&mut self.tree, result, "実装を依頼");
             for kind in kinds {

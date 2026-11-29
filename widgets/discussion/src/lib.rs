@@ -6,3 +6,8 @@ pub mod auto_assign;
 pub mod engine;
 pub mod model;
 pub mod store;
+pub mod task_handoff;
+
+// Use the same no-follow, descriptor-based IO as the task reader/writer.
+#[path = "../../tasks/src/fsx.rs"]
+pub mod fsx;

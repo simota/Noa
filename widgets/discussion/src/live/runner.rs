@@ -24,11 +24,13 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use discussion::auto_assign::AutoRecord;
-use discussion::engine::{AgentState, Config, Effect, Engine, EngineError, Input, Setup};
+use discussion::engine::{
+    AgentState, Config, Effect, Engine, EngineError, Input, SessionContext, Setup,
+};
 use discussion::model::export;
 use discussion::model::types::{
-    AgentChoice, AgentKind, AgentSetup, DebateId, IssueId, Millis, PartId, Phase, RoundNo, Session,
-    SessionId,
+    AgentChoice, AgentKind, AgentSetup, DebateId, FollowUp, IssueId, Millis, PartId, Phase,
+    RoundNo, Session, SessionId,
 };
 use discussion::store::{self, Store};
 
@@ -87,6 +89,7 @@ pub enum Start {
     /// [`store::default_root`]).
     New {
         auto: Option<Box<AutoRecord>>,
+        follow_up: Option<Box<FollowUp>>,
         topic: String,
         /// The directory (or repository) the agents run in; `None` runs
         /// them in the discussions directory.
@@ -569,6 +572,7 @@ impl<C: Connect, K: Clock> Runner<C, K> {
         let (engine, store) = match start {
             Start::New {
                 auto,
+                follow_up,
                 topic,
                 workdir,
                 max_rounds,
@@ -576,6 +580,13 @@ impl<C: Connect, K: Clock> Runner<C, K> {
                 panel,
                 root,
             } => {
+                let id = SessionId::at(now);
+                if let Some(context) = &follow_up {
+                    context.check()?;
+                    if context.session_id == id {
+                        return Err("a discussion cannot follow up itself".into());
+                    }
+                }
                 if let Some(workdir) = &workdir {
                     if !workdir.is_dir() {
                         return Err(format!(
@@ -586,7 +597,6 @@ impl<C: Connect, K: Clock> Runner<C, K> {
                     store::prepare_workdir(workdir)
                         .map_err(|e| format!("{} に .noa を作れません: {e}", workdir.display()))?;
                 }
-                let id = SessionId::at(now);
                 let dir = store::session_dir(&root, &id);
                 let setup = Setup {
                     topic: &topic,
@@ -595,13 +605,16 @@ impl<C: Connect, K: Clock> Runner<C, K> {
                     moderator,
                     panel: &panel,
                 };
-                let (engine, out) = Engine::create_in_with_auto(
+                let (engine, out) = Engine::create_in_with_context(
                     id,
                     setup,
                     &dir,
                     config,
                     now,
-                    auto.map(|record| *record),
+                    SessionContext {
+                        auto: auto.map(|record| *record),
+                        follow_up: follow_up.map(|context| *context),
+                    },
                 )
                 .map_err(|e| format!("討論を始められません: {e}"))?;
                 let first = out.batches.first().map(Vec::as_slice).unwrap_or_default();
@@ -1912,6 +1925,7 @@ mod tests {
                     moderator: AgentKind::Codex.into(),
                     panel: vec![AgentKind::Agy.into()],
                     auto: auto.clone().map(Box::new),
+                    follow_up: None,
                     root: root.clone(),
                 },
             );
@@ -1931,6 +1945,103 @@ mod tests {
             drop(resumed);
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn follow_up_creates_a_new_log_and_panes_and_resumes_with_the_same_context() {
+        use discussion::model::reduce::Event;
+        let root = temp_root("follow-up");
+        let source_dir = root.join("disc-previous");
+        let (_, initial) = Engine::create(
+            SessionId::new("disc-previous"),
+            "First question",
+            AgentKind::Claude,
+            &[AgentKind::Codex],
+            &source_dir,
+            CONFIG,
+            1,
+        )
+        .unwrap();
+        let mut source_store = Store::create(&source_dir, &initial.batches[0]).unwrap();
+        source_store.append(&[Event::SessionClosed]).unwrap();
+        drop(source_store);
+        let source = store::load(&source_dir).unwrap();
+        let source_bytes = fs::read(source_dir.join(store::EVENTS_FILE)).unwrap();
+        let context = FollowUp::from_session(&source).unwrap();
+        let fake = Fake::new();
+        fake.w().now = 2_000;
+        let mut rig = Rig::open(
+            &fake,
+            Start::New {
+                auto: None,
+                follow_up: Some(Box::new(context.clone())),
+                topic: "What changes with ten times the users?".into(),
+                workdir: None,
+                max_rounds: Some(3),
+                moderator: AgentKind::Claude.into(),
+                panel: vec![AgentKind::Codex.into()],
+                root: root.clone(),
+            },
+        );
+        let next_dir = rig.dir();
+        assert_ne!(next_dir, source_dir);
+        assert_eq!(rig.session().follow_up.as_ref(), Some(&context));
+        assert!(rig.session().rounds.is_empty());
+        rig.until(40, |r| r.submitted(101) == 1);
+        assert!(fake.typed(101)[0].0.contains(&context.result_markdown));
+        assert_eq!(fake.0.borrow().spawned.len(), 2);
+        assert_eq!(store::load(&source_dir).unwrap(), source);
+        assert_eq!(
+            fs::read(source_dir.join(store::EVENTS_FILE)).unwrap(),
+            source_bytes
+        );
+        drop(rig);
+        assert_eq!(
+            store::load(&next_dir).unwrap().follow_up,
+            Some(context.clone())
+        );
+        let resumed = Rig::open(&fake, Start::Resume { dir: next_dir });
+        assert_eq!(resumed.session().follow_up.as_ref(), Some(&context));
+        drop(resumed);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_follow_up_is_refused_before_creating_files_or_agent_panes() {
+        let root = temp_root("invalid-follow-up");
+        let workdir = temp_root("invalid-follow-up-workdir");
+        fs::create_dir_all(&workdir).unwrap();
+        let fake = Fake::new();
+        let (_actions, action_rx) = mpsc::channel();
+        let (updates, _update_rx) = mpsc::channel();
+        let result = Runner::open(
+            Start::New {
+                auto: None,
+                follow_up: Some(Box::new(FollowUp {
+                    session_id: SessionId::new("disc-previous"),
+                    source_topic: "First question".into(),
+                    source_rev: 1,
+                    result_markdown: " ".into(),
+                })),
+                topic: "Next question".into(),
+                workdir: Some(workdir.clone()),
+                max_rounds: Some(3),
+                moderator: AgentKind::Claude.into(),
+                panel: vec![AgentKind::Codex.into()],
+                root: root.clone(),
+            },
+            fake.clone(),
+            fake.clone(),
+            CONFIG,
+            action_rx,
+            updates,
+            Rc::new(|| {}),
+        );
+        assert!(result.err().unwrap().contains("不足"));
+        assert!(!root.exists());
+        assert!(!workdir.join(".noa").exists());
+        assert!(fake.0.borrow().spawned.is_empty());
+        fs::remove_dir_all(workdir).unwrap();
     }
 
     fn p(id: &str) -> PartId {
@@ -1972,6 +2083,7 @@ mod tests {
                 fake,
                 Start::New {
                     auto: None,
+                    follow_up: None,
                     topic: "Pick a database".into(),
                     workdir: None,
                     max_rounds: None,
@@ -2344,6 +2456,7 @@ mod tests {
             &fake,
             Start::New {
                 auto: None,
+                follow_up: None,
                 topic: "Review this repo".into(),
                 workdir: Some(workdir.clone()),
                 max_rounds: None,
@@ -2427,6 +2540,7 @@ mod tests {
             &fake,
             Start::New {
                 auto: None,
+                follow_up: None,
                 topic: "Review this repo".into(),
                 workdir: Some(workdir.clone()),
                 max_rounds: None,
@@ -2459,6 +2573,7 @@ mod tests {
         let opened = Runner::open(
             Start::New {
                 auto: None,
+                follow_up: None,
                 topic: "t".into(),
                 workdir: Some(missing.clone()),
                 max_rounds: None,
@@ -2862,6 +2977,7 @@ mod tests {
             &fake,
             Start::New {
                 auto: None,
+                follow_up: None,
                 topic: "Review this repo".into(),
                 workdir: Some(workdir.clone()),
                 max_rounds: None,
@@ -2990,6 +3106,7 @@ mod tests {
             &fake,
             Start::New {
                 auto: None,
+                follow_up: None,
                 topic: "Pick a database".into(),
                 workdir: None,
                 max_rounds: Some(1),
@@ -3311,6 +3428,7 @@ mod tests {
             &fake,
             Start::New {
                 auto: None,
+                follow_up: None,
                 topic: "Pick a database".into(),
                 workdir: Some(workdir.clone()),
                 max_rounds: None,
@@ -3517,6 +3635,7 @@ mod tests {
         run_session(
             Start::New {
                 auto: None,
+                follow_up: None,
                 topic: "t".into(),
                 workdir: None,
                 max_rounds: None,

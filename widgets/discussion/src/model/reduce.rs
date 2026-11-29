@@ -6,19 +6,21 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::types::{
-    Brief, Debate, DebateId, DebateStatus, Issue, IssueId, IssueOp, IssueState, Message, Millis,
-    MinuteItem, MinuteSection, ModeratorOutput, MsgKind, PartId, Participant, Phase, Receipt,
-    Round, RoundKind, RoundNo, Session, SessionId, Stance, Verdict,
+    Brief, Debate, DebateId, DebateStatus, FollowUp, Issue, IssueId, IssueOp, IssueState, Message,
+    Millis, MinuteItem, MinuteSection, ModeratorOutput, MsgKind, PartId, Participant, Phase,
+    Receipt, Round, RoundKind, RoundNo, Session, SessionId, Stance, Verdict,
 };
 use crate::auto_assign::AutoRecord;
 
-/// The topic and its optional staffing decision are siblings on the wire.
-/// A manually created discussion can still supply just its topic.
+/// The topic and optional staffing decision and previous result are siblings
+/// on the wire. A manually created discussion can still supply just its topic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedTopic {
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<AutoRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<FollowUp>,
 }
 
 impl<T: Into<String>> From<T> for CreatedTopic {
@@ -26,6 +28,7 @@ impl<T: Into<String>> From<T> for CreatedTopic {
         Self {
             topic: topic.into(),
             auto: None,
+            follow_up: None,
         }
     }
 }
@@ -188,10 +191,17 @@ pub fn create(batch: &[Event]) -> Result<Session, ReduceError> {
     else {
         return err("the log does not start with a created event");
     };
+    if let Some(context) = &topic.follow_up {
+        context.check().map_err(ReduceError)?;
+        if context.session_id == *id {
+            return err("a discussion cannot follow up itself");
+        }
+    }
     let mut session = Session {
         id: id.clone(),
         topic: topic.topic.clone(),
         auto: topic.auto.clone(),
+        follow_up: topic.follow_up.clone(),
         workdir: workdir.clone(),
         max_rounds: *max_rounds,
         user_max_rounds: *max_rounds,
@@ -539,6 +549,7 @@ mod tests {
         let event: Event = serde_json::from_str(line).unwrap();
         let session = create(&[event]).unwrap();
         assert_eq!(session.workdir, None);
+        assert_eq!(session.follow_up, None);
         let back = serde_json::to_string(&Event::Created {
             id: SessionId::new("disc-1"),
             topic: "t".into(),
@@ -550,6 +561,39 @@ mod tests {
         })
         .unwrap();
         assert!(!back.contains("workdir"), "{back}");
+        assert!(!back.contains("follow_up"), "{back}");
+    }
+
+    #[test]
+    fn follow_up_context_round_trips_and_invalid_context_does_not_fold() {
+        let context = FollowUp {
+            session_id: SessionId::new("previous"),
+            source_topic: "前の議題".into(),
+            source_rev: 12,
+            result_markdown: "## 結論\n\n小さく開始する".into(),
+        };
+        let mut batch = created();
+        let Event::Created { topic, .. } = &mut batch[0] else {
+            unreachable!()
+        };
+        topic.follow_up = Some(context.clone());
+        let json = serde_json::to_string(&batch).unwrap();
+        let decoded: Vec<Event> = serde_json::from_str(&json).unwrap();
+        assert_eq!(create(&decoded).unwrap().follow_up, Some(context));
+
+        for field in 0..2 {
+            let mut invalid = decoded.clone();
+            let Event::Created { topic, .. } = &mut invalid[0] else {
+                unreachable!()
+            };
+            let context = topic.follow_up.as_mut().unwrap();
+            if field == 0 {
+                context.result_markdown.clear();
+            } else {
+                context.session_id = SessionId::new("s");
+            }
+            assert!(create(&invalid).is_err());
+        }
     }
 
     fn part(id: &str, kind: AgentKind, role: Role) -> Participant {

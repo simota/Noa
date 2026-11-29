@@ -33,6 +33,7 @@ pub(super) struct Parts {
     pub(super) topic: WidgetId,
     pub(super) workdir: WidgetId,
     pub(super) max_rounds: WidgetId,
+    round_ceiling: RoundNo,
     /// Holds the moderator's kind menu, so it can be rebuilt.
     moderator_host: WidgetId,
     pub(super) moderator: WidgetId,
@@ -49,6 +50,12 @@ pub(super) struct Parts {
     pub(super) note: WidgetId,
     /// The list of stored discussions; rebuilt when the list changes.
     pub(super) history: WidgetId,
+    /// These controls survive history refreshes so typing never loses focus.
+    pub(super) history_query: WidgetId,
+    pub(super) history_state: WidgetId,
+    history_count: WidgetId,
+    /// The source of an optional follow-up, separate from its new question.
+    pub(super) context: WidgetId,
     /// The kinds every agent menu offers, in menu order: a menu's index
     /// is a position in this list.
     pub(super) available: Vec<AgentKind>,
@@ -173,6 +180,11 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(card),
         TextArea::new("例: 社内ツールの永続化層を SQLite のままにするか").min_lines(3),
     );
+    let context = tree.insert(
+        Some(card),
+        Container::column().gap(crate::appearance::space(6.0)),
+    );
+    tree.set_hidden(context, true);
     caption(tree, card, "作業ディレクトリ（リポジトリ）");
     let workdir = tree.insert(
         Some(card),
@@ -287,12 +299,13 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(foot),
         Button::new("ディスカッションを開始").default_button(true),
     );
-    let history = insert_history_card(tree, cards);
+    let (history, history_query, history_state, history_count) = insert_history_card(tree, cards);
     let mut parts = Parts {
         root,
         topic,
         workdir,
         max_rounds,
+        round_ceiling: MAX_MAX_ROUNDS,
         moderator_host,
         moderator,
         moderator_setup,
@@ -303,6 +316,10 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         start_button,
         note,
         history,
+        history_query,
+        history_state,
+        history_count,
+        context,
         available,
     };
     sync_row_buttons(tree, &mut parts);
@@ -319,7 +336,10 @@ const HISTORY_HEIGHT: f32 = 600.0;
 
 /// The card beside the form that lists the stored discussions; returns the
 /// list's column.
-fn insert_history_card(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+fn insert_history_card(
+    tree: &mut UiTree,
+    parent: WidgetId,
+) -> (WidgetId, WidgetId, WidgetId, WidgetId) {
     let card = tree.insert(
         Some(parent),
         Container::new(Style {
@@ -344,7 +364,47 @@ fn insert_history_card(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
         .radius(10.0),
     );
     super::heading(tree, card, "過去の議論");
-    super::scroll_column(tree, card, 8.0)
+    let controls = tree.insert(
+        Some(card),
+        Container::column()
+            .gap(crate::appearance::space(6.0))
+            .padding(crate::appearance::space(12.0)),
+    );
+    let query = tree.insert(Some(controls), TextField::new("議題・ID を検索", 320.0));
+    tree.set_accessible_label(query, "過去の議論を議題または ID で検索");
+    let state = tree.insert(
+        Some(controls),
+        PopUpButton::new(["すべて", "未終了", "終了"]).control_size(ControlSize::Small),
+    );
+    tree.set_accessible_label(state, "過去の議論の終了状態");
+    let count = tree.insert(Some(controls), Container::row());
+    (super::scroll_column(tree, card, 8.0), query, state, count)
+}
+
+/// Match every whitespace-separated term, without changing the newest-first
+/// order. Damaged logs remain discoverable by ID in the unfiltered list.
+fn history_matches(summary: &Summary, query: &str, state: usize) -> bool {
+    let state_matches = match (state, &summary.state) {
+        (1, Ok(outline)) => !outline.closed,
+        (2, Ok(outline)) => outline.closed,
+        (1 | 2, Err(_)) => false,
+        _ => true,
+    };
+    if !state_matches {
+        return false;
+    }
+    let haystack = format!(
+        "{} {}",
+        summary.id,
+        summary
+            .state
+            .as_ref()
+            .map_or("", |outline| outline.topic.as_str()),
+    )
+    .to_lowercase();
+    query
+        .split_whitespace()
+        .all(|word| haystack.contains(&word.to_lowercase()))
 }
 
 /// Lists the stored discussions, newest first: each one opens read-only,
@@ -357,6 +417,23 @@ pub(super) fn rebuild_history(
     text: &mut TextStore,
 ) {
     clear_children(tree, parts.history, text);
+    clear_children(tree, parts.history_count, text);
+    let query = tree
+        .get::<TextField>(parts.history_query)
+        .map_or("", TextField::text)
+        .to_owned();
+    let state = tree
+        .get::<PopUpButton>(parts.history_state)
+        .map_or(0, PopUpButton::selected);
+    let shown: Vec<_> = history
+        .iter()
+        .filter(|summary| history_matches(summary, &query, state))
+        .collect();
+    caption(
+        tree,
+        parts.history_count,
+        format!("{} / {} 件", shown.len(), history.len()),
+    );
     if history.is_empty() {
         super::note(
             tree,
@@ -365,7 +442,14 @@ pub(super) fn rebuild_history(
         );
         return;
     }
-    for summary in history {
+    if shown.is_empty() {
+        super::note(
+            tree,
+            parts.history,
+            "条件に一致する議論がありません。検索語や終了状態を変更してください",
+        );
+    }
+    for summary in shown {
         history_row(tree, parts.history, summary, actions);
     }
 }
@@ -462,7 +546,14 @@ fn utc_offset(secs: i64) -> i64 {
         if libc::localtime_r(&time, &mut tm).is_null() {
             return 0;
         }
-        tm.tm_gmtoff as i64
+        #[cfg(target_pointer_width = "64")]
+        {
+            tm.tm_gmtoff
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            i64::from(tm.tm_gmtoff)
+        }
     }
 }
 
@@ -824,6 +915,36 @@ pub(super) fn clear_topic(tree: &mut UiTree, parts: &Parts) {
     tree.update::<TextArea, _>(parts.topic, |a, cx| a.set_text(cx, ""));
 }
 
+/// A saved session may have been extended beyond the new-form limit. Preserve
+/// its actual budget when reusing it instead of silently clamping it to 50.
+pub(super) fn fill_rounds(
+    tree: &mut UiTree,
+    parts: &mut Parts,
+    value: RoundNo,
+    text: &mut TextStore,
+) {
+    let ceiling = MAX_MAX_ROUNDS.max(value);
+    if ceiling != parts.round_ceiling {
+        let parent = tree
+            .parent(parts.max_rounds)
+            .expect("round input has a parent");
+        tree.remove(parts.max_rounds, text);
+        parts.max_rounds = tree.insert(
+            Some(parent),
+            NumberInput::new(1.0, f64::from(ceiling), f64::from(value))
+                .step(1.0)
+                .decimals(0)
+                .stepper(true)
+                .width(80.0),
+        );
+        parts.round_ceiling = ceiling;
+    } else {
+        tree.update::<NumberInput, _>(parts.max_rounds, |number, cx| {
+            number.set_value(cx, f64::from(value))
+        });
+    }
+}
+
 pub(super) fn read(tree: &UiTree, parts: &Parts) -> Form {
     let topic = tree
         .get::<TextArea>(parts.topic)
@@ -836,7 +957,7 @@ pub(super) fn read(tree: &UiTree, parts: &Parts) -> Form {
     let max_rounds = tree
         .get::<NumberInput>(parts.max_rounds)
         .map_or(DEFAULT_MAX_ROUNDS, |n| {
-            n.value().round().clamp(1.0, f64::from(MAX_MAX_ROUNDS)) as RoundNo
+            n.value().round().clamp(1.0, f64::from(parts.round_ceiling)) as RoundNo
         });
     let (moderator, panel) = read_agents(tree, parts);
     Form {

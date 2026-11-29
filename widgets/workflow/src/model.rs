@@ -732,6 +732,15 @@ pub struct NodeRun {
     /// The agent's sequence identifies the exact input request being answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_sequence: Option<u64>,
+    /// Attempts before the current round. Automatic retries of a transient
+    /// failure are counted from here, so a repair or manual retry starts a
+    /// fresh budget instead of inheriting every earlier attempt.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub round_start: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl NodeRun {
@@ -753,6 +762,7 @@ impl NodeRun {
             cancel_requested: false,
             timeout_reconciled_at: None,
             input_sequence: None,
+            round_start: 0,
         }
     }
 }
@@ -820,6 +830,7 @@ mod tests {
         assert!(!encoded.contains("origin_task"));
         assert!(!encoded.contains("timeout_reconciled_at"));
         assert!(!encoded.contains("input_sequence"));
+        assert!(!encoded.contains("round_start"));
         crate::engine::Engine::restore(serde_json::from_str(&encoded).unwrap()).unwrap();
     }
 

@@ -830,7 +830,8 @@ impl WorkflowScreen {
                     !self.demo
                         && self.channel.is_some()
                         && self.view.can_control
-                        && !self.view.deferred,
+                        && !self.view.deferred
+                        && self.run_accepts(action),
                 ),
                 _ => {}
             }
@@ -1341,6 +1342,32 @@ impl WorkflowScreen {
             && !self.objective.trim().is_empty()
     }
 
+    /// The engine refuses these on a paused or canceling run, and a repair
+    /// once its budget is spent. Disable them rather than offer a refusal.
+    fn run_accepts(&self, action: &Action) -> bool {
+        let Some(run) = self.view.run.as_ref() else {
+            return true;
+        };
+        match action {
+            Action::Approve(..) => !run.pause_requested && !run.cancel_requested,
+            Action::Retry(id) => {
+                let kind = |id: &str| run.definition.node(id).map(|node| node.kind);
+                !run.cancel_requested
+                    // A retry waits until no other worker can still report.
+                    && !run.nodes.values().any(|node| {
+                        node.state.active() && kind(&node.node_id) != Some(NodeKind::Approval)
+                    })
+                    && (kind(id) != Some(NodeKind::PullRequest)
+                        || run.nodes.get(id).is_some_and(|node| node.retryable))
+            }
+            Action::Repair => {
+                !run.cancel_requested
+                    && run.repair_attempts < run.definition.limits.max_repair_attempts
+            }
+            _ => true,
+        }
+    }
+
     fn can_start_run(&self) -> bool {
         !self.is_saved_run()
             && !self.planning_busy()
@@ -1515,6 +1542,10 @@ impl WorkflowScreen {
                     host,
                     if can_start {
                         "上のタスクは未開始です。新しい実行を開始すると、以前の実行は履歴に残ります。"
+                    } else if previous.state == NodeState::Paused
+                        && !previous.nodes.values().any(|n| n.state.active())
+                    {
+                        "上のタスクは未開始です。以前の実行が一時停止中のため、再開するか中断してから新しい実行を開始してください。"
                     } else {
                         "上のタスクは未開始です。以前の実行に動作中・判断待ちの工程があるため、新しい実行は開始できません。"
                     },
@@ -1933,23 +1964,40 @@ impl WorkflowScreen {
             return Ok(());
         }
         if let Some(id) = self.form.node.clone() {
-            let minutes = self
-                .form
-                .timeout
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| "タイムアウトは整数の分数で指定してください")?;
+            let current = self.editor.definition.node(&id).cloned();
+            // A generated plan may use any millisecond timeout and a longer
+            // title than this form offers. Keep values the user did not edit
+            // instead of rounding or rejecting them.
+            let timeout_ms = match current
+                .as_ref()
+                .filter(|node| self.form.timeout.trim() == (node.timeout_ms / 60_000).to_string())
+            {
+                Some(node) => node.timeout_ms,
+                None => {
+                    let minutes = self
+                        .form
+                        .timeout
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| "タイムアウトは整数の分数で指定してください")?;
+                    if !(1..=1440).contains(&minutes) {
+                        return Err("タイムアウトは1〜1440分で指定してください".into());
+                    }
+                    minutes * 60_000
+                }
+            };
             let retries = self
                 .form
                 .retries
                 .trim()
                 .parse::<u8>()
                 .map_err(|_| "再試行の上限は0〜5で指定してください")?;
-            if !(1..=1440).contains(&minutes) || retries > 5 {
-                return Err("タイムアウトは1〜1440分、再試行は0〜5回で指定してください".into());
+            if retries > 5 {
+                return Err("再試行は0〜5回で指定してください".into());
             }
             let title = self.form.title.trim().to_string();
-            if title.is_empty() || title.chars().count() > 100 {
+            let unchanged_title = current.as_ref().is_some_and(|node| node.title == title);
+            if title.is_empty() || (!unchanged_title && title.chars().count() > 100) {
                 return Err("工程名は1〜100文字で指定してください".into());
             }
             let instruction = self.form.instruction.clone();
@@ -1959,7 +2007,7 @@ impl WorkflowScreen {
                 if let Some(node) = d.nodes.iter_mut().find(|n| n.id == id) {
                     node.title = title;
                     node.instruction = instruction;
-                    node.timeout_ms = minutes * 60_000;
+                    node.timeout_ms = timeout_ms;
                     node.max_retries = retries;
                     node.agent = agent;
                 }

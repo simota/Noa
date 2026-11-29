@@ -132,7 +132,10 @@ fn capture(repo: &Path) -> Result<Capture, String> {
         if path.starts_with(".noa/workflow") {
             continue;
         }
-        let content = fs::read(&repo.join(&path), MAX_SNAPSHOT_BYTES as u64)?
+        // Untracked symlinks and nested repositories are refused, not
+        // followed; name the entry so the person can resolve it.
+        let content = fs::read(&repo.join(&path), MAX_SNAPSHOT_BYTES as u64)
+            .map_err(|e| format!("未追跡の {} を対象に含められません: {e}", path.display()))?
             .ok_or_else(|| format!("スナップショット中に {} が消えました", path.display()))?;
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(repo.join(&path))
@@ -295,6 +298,21 @@ mod tests {
             relative(b"src/main.rs").unwrap(),
             PathBuf::from("src/main.rs")
         );
+    }
+
+    #[test]
+    fn a_refused_untracked_symlink_is_named_in_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(directory.path()).unwrap();
+        command(&repo, &["init", "-q"]).unwrap();
+        command(&repo, &["config", "user.name", "Workflow Test"]).unwrap();
+        command(&repo, &["config", "user.email", "workflow@example.invalid"]).unwrap();
+        std::fs::write(repo.join("README.md"), "fixture\n").unwrap();
+        command(&repo, &["add", "README.md"]).unwrap();
+        command(&repo, &["commit", "-qm", "fixture"]).unwrap();
+        std::os::unix::fs::symlink("README.md", repo.join("linked-notes")).unwrap();
+        let error = snapshot(&repo, &head(&repo).unwrap()).unwrap_err();
+        assert!(error.contains("linked-notes"), "{error}");
     }
 
     #[test]

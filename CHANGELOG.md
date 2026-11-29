@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.25] - 2026-11-29
+
+Ember runs on Noa's own agent panes, and Tasks and Workflow can turn a single
+request into an editable plan.
+
+### Added
+
+- Tasks: **Noaに計画を依頼** sends one described result to an installed Claude
+  or Codex CLI, which returns a previewable plan of steps with instructions,
+  completion conditions, labels, priority, estimate and dependencies.
+  **工程を作成** registers the plan as ordinary local tasks without starting
+  any agent; an interrupted registration is recovered without duplicating
+  steps. See `docs/specs/tasks-workspace.md`. (#298)
+- Workflow: **Noaに工程を作成してもらう** asks Noa's orchestrator to build a
+  complete, validated graph with instructions for every stage from the
+  objective. The result stays an editable, undoable draft and starts nothing
+  until **このフローで開始**. See `docs/WORKFLOW.md`. (#299)
+- Control API: `Panel.autoApprove` reports a tab's agent auto approval. (#300)
+
+### Changed
+
+- Ember: requests run through claude, codex or agy (chosen in Settings) in
+  Noa agent panes instead of the OpenAI API, so no API key is needed and the
+  agent can read the project. Conversation, research and document runs are
+  read-only and fail as 要確認 if the project changes. Change requests run in
+  a dedicated git worktree with change detection on the user's checkout and
+  shared Git area, and hand off to Workflow when done. Noa's control server
+  must allow the `read`, `control` and `input` scopes. Ember's store moves to
+  schema 2 with an automatic migration. See `docs/EMBER.md`. (#300)
+
 ## [0.9.24] - 2026-11-29
 
 A conversation-first redesign of the Ember assistant.

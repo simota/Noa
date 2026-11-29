@@ -44,6 +44,10 @@ const MERGE_BRANCH_BG: Color = Color::rgba(0.14, 0.36, 0.20, 0.42);
 
 #[derive(Debug, Clone)]
 enum PaletteAction {
+    SetBase {
+        root: String,
+        reference: Option<String>,
+    },
     /// Resolved when chosen: the palette stays open across refreshes.
     SelectFile {
         root: String,
@@ -95,6 +99,11 @@ enum TerminalShown {
         branch: String,
         cwd: String,
     },
+    Local {
+        branch: String,
+        cwd: String,
+        reason: String,
+    },
     Nothing,
 }
 
@@ -120,6 +129,11 @@ pub struct RepoBrowser {
     can_focus: bool,
     can_send: bool,
     diff_mode: DiffMode,
+    comparisons: HashMap<String, crate::git::ComparisonInfo>,
+    /// A comparison change is not shown until the feed acknowledges it.
+    base_request: u64,
+    received_base_request: u64,
+    pending_bases: HashMap<String, Option<String>>,
     raw_data: RepoData,
     filtered: RepoData,
     tokens: Vec<String>,
@@ -169,6 +183,9 @@ pub struct RepoBrowser {
     sel_repo: usize,
     sel_wt: usize,
     sel_file: usize,
+    /// Selection identity survives a transient empty listing during IPC
+    /// reconnects; no old pane or file data is retained for that purpose.
+    remembered_selection: (Option<String>, Option<String>, Option<String>),
 
     // Map from BrowserView flat item index -> NodeKind.
     node_map: Vec<NodeKind>,
@@ -178,6 +195,12 @@ pub struct RepoBrowser {
     path_control: WidgetId,
     token_field: WidgetId,
     diff_mode_seg: WidgetId,
+    comparison_host: WidgetId,
+    base_btn: Option<WidgetId>,
+    base_actions: Vec<(String, Option<String>)>,
+    comparison_key: String,
+    /// Keeps comparison recovery available when a file filter hides every row.
+    comparison_repo: Option<String>,
     palette_btn: WidgetId,
     refresh_btn: WidgetId,
     focus_btn: WidgetId,
@@ -279,6 +302,7 @@ impl RepoBrowser {
             Some(root),
             Container::new(Style {
                 flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
                 align_items: AlignItems::CENTER,
                 flex_shrink: 0.0,
                 gap: LayoutSize {
@@ -317,7 +341,7 @@ impl RepoBrowser {
 
         let token_field = tree.insert(
             Some(toolbar),
-            TokenField::new("フィルタ (dirty, merge-conflict, no-pane…)", 280.0).completions([
+            TokenField::new("フィルタ (path:src/, status:M, dirty…)", 280.0).completions([
                 "dirty",
                 "conflict",
                 "merge-conflict",
@@ -325,13 +349,22 @@ impl RepoBrowser {
                 "agent:running",
                 "agent:waiting",
                 "agent:done",
+                "path:src/",
+                "-path:tests/",
+                "status:M",
+                "status:A",
+                "status:D",
+                "status:R",
+                "status:U",
+                "status:?",
+                "-status:D",
             ]),
         );
 
         let diff_mode_seg = tree.insert(
             Some(toolbar),
             SegmentedControl::new(
-                DiffMode::ALL.iter().map(|m| m.label()),
+                ["Unstaged", "Staged", "比較元との差分"],
                 SegmentMode::SelectOne,
             )
             .control_size(ControlSize::Small),
@@ -359,6 +392,32 @@ impl RepoBrowser {
         let toggle_side_btn = tree.insert(
             Some(toolbar),
             Button::new("右パネル").control_size(ControlSize::Small),
+        );
+
+        let comparison_host = tree.insert(
+            Some(root),
+            Container::new(Style {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                gap: LayoutSize {
+                    width: length(8.0),
+                    height: length(4.0),
+                },
+                padding: LayoutRect {
+                    left: length(10.0),
+                    right: length(10.0),
+                    top: length(4.0),
+                    bottom: length(4.0),
+                },
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            })
+            .background(Role::SurfaceAlt),
         );
 
         // ── Main body: horizontal SplitView (Explorer+Diff | Live Terminal+Composer) ──
@@ -677,6 +736,10 @@ impl RepoBrowser {
             can_focus,
             can_send,
             diff_mode: DiffMode::Unstaged,
+            comparisons: HashMap::new(),
+            base_request: 0,
+            received_base_request: 0,
+            pending_bases: HashMap::new(),
             raw_data,
             filtered,
             tokens: Vec::new(),
@@ -699,11 +762,17 @@ impl RepoBrowser {
             sel_repo: 0,
             sel_wt: 0,
             sel_file: 0,
+            remembered_selection: (None, None, None),
             node_map: Vec::new(),
             path_bar_host,
             path_control,
             token_field,
             diff_mode_seg,
+            comparison_host,
+            base_btn: None,
+            base_actions: Vec::new(),
+            comparison_key: String::new(),
+            comparison_repo: None,
             palette_btn,
             refresh_btn,
             focus_btn,
@@ -791,7 +860,7 @@ impl RepoBrowser {
         loop {
             screen.prepare(viewport, text);
             match &screen.link {
-                Link::Live if screen.pending_worktree.is_none() => break,
+                Link::Live | Link::Local(_) if screen.pending_worktree.is_none() => break,
                 Link::Down(why) => reason.clone_from(why),
                 _ => {}
             }
@@ -928,6 +997,163 @@ impl RepoBrowser {
 
     fn current_file(&self) -> Option<&ChangedFile> {
         self.current_worktree()?.files.get(self.sel_file)
+    }
+
+    fn comparison_pending(&self) -> bool {
+        self.base_request > self.received_base_request
+    }
+
+    fn comparison_info(&self) -> Option<&crate::git::ComparisonInfo> {
+        self.comparisons.get(&self.comparison_repo_data()?.root)
+    }
+
+    fn comparison_repo_data(&self) -> Option<&Repo> {
+        self.current_repo().or_else(|| {
+            let root = self.comparison_repo.as_ref()?;
+            self.raw_data.repos.iter().find(|repo| repo.root == *root)
+        })
+    }
+
+    fn comparison_name(&self) -> String {
+        if let Some(info) = self.comparison_info() {
+            if let Some(base) = &info.resolved {
+                return reference_label(&base.name);
+            }
+            if let Some(requested) = &info.requested {
+                return reference_label(requested);
+            }
+        }
+        if matches!(self.source, Source::Demo) {
+            "main".into()
+        } else {
+            "自動（未解決）".into()
+        }
+    }
+
+    fn diff_mode_label(&self, mode: DiffMode) -> String {
+        if mode == DiffMode::VsMain {
+            format!("vs {}", self.comparison_name())
+        } else {
+            mode.label().into()
+        }
+    }
+
+    fn rebuild_comparison(&mut self, text: &mut TextStore) {
+        let root = self.comparison_repo_data().map(|r| r.root.clone());
+        self.comparison_repo = root.clone();
+        let info = self.comparison_info();
+        let requested = info.and_then(|i| i.requested.clone());
+        let resolved = info.and_then(|i| i.resolved.clone());
+        let choices = info.map(|i| i.choices.clone()).unwrap_or_default();
+        let choices_limited = choices.len() >= crate::git::COMPARISON_REF_CAP;
+        let error = info.and_then(|i| i.error.clone());
+        let pending = root.as_ref().and_then(|r| self.pending_bases.get(r));
+        let key = format!(
+            "{:?}",
+            (
+                &root,
+                &requested,
+                &resolved,
+                &choices,
+                &error,
+                &pending,
+                &self.link,
+                self.comparison_pending(),
+                matches!(self.source, Source::Demo)
+            )
+        );
+        if key == self.comparison_key {
+            return;
+        }
+        self.comparison_key = key;
+        self.clear_children(self.comparison_host, text);
+        self.base_btn = None;
+        self.base_actions.clear();
+
+        if let Some(root) = root {
+            if matches!(self.source, Source::Demo) {
+                self.tree.insert(
+                    Some(self.comparison_host),
+                    Label::new("比較元: main（デモ固定）").font_size(crate::appearance::font(12.0)),
+                );
+            } else {
+                let mut items = vec![MenuItem::new("自動 (main / master / origin/HEAD)")];
+                self.base_actions.push((root.clone(), None));
+                for choice in choices {
+                    items.push(MenuItem::new(reference_label(&choice)));
+                    self.base_actions.push((root.clone(), Some(choice)));
+                }
+                self.base_btn = Some(
+                    self.tree.insert(
+                        Some(self.comparison_host),
+                        PullDownButton::new(format!("比較元: {}", self.comparison_name()), items)
+                            .control_size(ControlSize::Small),
+                    ),
+                );
+            }
+        }
+        let mut message = if self.comparison_pending() {
+            "比較元を切り替えています…（完了後に差分・コミット・マージ予測を更新）".into()
+        } else if let Some(error) = error {
+            error
+        } else if let Some(base) = resolved {
+            format!(
+                "{} · 差分・コミット・マージ予測の基準",
+                short_sha(&base.sha)
+            )
+        } else if matches!(self.source, Source::Demo) {
+            "サンプルデータの比較元は変更できません".into()
+        } else {
+            "比較元のブランチ・リモート・タグを選べます（任意の参照は --base=REF）".into()
+        };
+        if choices_limited {
+            message.push_str(&format!(
+                " · 候補は最大 {} 件（一覧外は --base=REF で指定）",
+                crate::git::COMPARISON_REF_CAP
+            ));
+        }
+        self.tree.insert(
+            Some(self.comparison_host),
+            Label::new(message)
+                .font_size(crate::appearance::font(11.5))
+                .color(Role::Muted)
+                .wrap(true),
+        );
+        if let Link::Local(why) = &self.link {
+            self.tree.insert(
+                Some(self.comparison_host),
+                Label::new(format!("ローカル閲覧 · Noa 未接続: {why}"))
+                    .font_size(crate::appearance::font(11.5))
+                    .color(Role::Muted)
+                    .wrap(true),
+            );
+        }
+    }
+
+    fn set_comparison(&mut self, root: String, reference: Option<String>, text: &mut TextStore) {
+        if matches!(self.source, Source::Demo) {
+            self.toast("デモの比較元は main 固定です。実際のリポジトリで変更できます");
+            return;
+        }
+        if !self.raw_data.repos.iter().any(|r| r.root == root) {
+            self.toast("比較元を変更するリポジトリはもう一覧にありません");
+            return;
+        }
+        self.base_request += 1;
+        self.pending_bases.insert(root.clone(), reference.clone());
+        self.diff_cache.clear();
+        self.requested_diff = None;
+        self.leave_commit();
+        self.leave_merge();
+        self.shown_diff = None;
+        if let Source::Live(ch) = &self.source {
+            ch.send(Command::SetBase {
+                repo_root: root,
+                reference,
+                request: self.base_request,
+            });
+        }
+        self.sync_views(text);
     }
 
     /// The commit the diff view shows, when it is one of the current
@@ -1083,7 +1309,12 @@ impl RepoBrowser {
     }
 
     fn sync_views(&mut self, text: &mut TextStore) {
-        let key = self.selection_key();
+        let mut key = self.selection_key();
+        if key.0.is_some() {
+            self.remembered_selection = key.clone();
+        } else {
+            key = self.remembered_selection.clone();
+        }
         self.filtered = self.raw_data.filtered(&self.tokens);
         self.restore_selection(key);
         self.clamp_selection();
@@ -1093,6 +1324,7 @@ impl RepoBrowser {
         if self.sel_merge.is_some() && self.current_merge().is_none() {
             self.leave_merge();
         }
+        self.rebuild_comparison(text);
         self.rebuild_browser(text);
         self.rebuild_path_control(text);
         self.rebuild_diff_view(text);
@@ -1232,10 +1464,19 @@ impl RepoBrowser {
         self.clear_children(self.browser_host, text);
         self.node_map.clear();
 
+        if self.comparison_pending() {
+            EmptyState::new("比較元を切り替えています…")
+                .message("更新された差分・コミット・マージ予測が揃ってから表示します")
+                .insert(&mut self.tree, self.browser_host);
+            self.browser = self.browser_host;
+            return;
+        }
+
         if self.filtered.repos.is_empty() {
             let msg = match &self.link {
                 Link::Connecting => "Noa サーバーに接続しています…",
                 Link::Down(why) => why.as_str(),
+                Link::Local(_) => "条件に一致するローカルのリポジトリ／worktree がありません",
                 Link::Live => "条件に一致するリポジトリ／worktree がありません",
             };
             EmptyState::new("表示できるリポジトリがありません")
@@ -1372,6 +1613,9 @@ impl RepoBrowser {
     /// The shown diff body: the commit's `git show`, else the selected file's
     /// inline diff, else the live cache.
     fn current_diff_text(&self) -> Option<String> {
+        if self.comparison_pending() {
+            return None;
+        }
         let wt = self.current_worktree()?;
         if let Some(path) = self.current_merge() {
             let (key, text) = self.merge_text.as_ref()?;
@@ -1398,6 +1642,19 @@ impl RepoBrowser {
     fn rebuild_diff_view(&mut self, text: &mut TextStore) {
         self.clear_children(self.diff_header, text);
         self.merge_btn = None;
+        if self.comparison_pending() {
+            let message = "比較元を切り替えています。新しい差分の表示後に引用できます";
+            self.tree.insert(
+                Some(self.diff_header),
+                Label::new(message).font_size(crate::appearance::font(12.5)),
+            );
+            self.gutter = None;
+            self.tree.update::<LogView, _>(self.diff_log, |log, cx| {
+                log.set_lines(cx, vec![colorize_diff_line(message)]);
+            });
+            self.shown_diff = None;
+            return;
+        }
         let merge_shown = self.current_merge().map(str::to_owned);
 
         // The live feed refreshes only the last requested file, so re-request
@@ -1469,7 +1726,8 @@ impl RepoBrowser {
                     && wt.is_merge_conflict(&file.path) =>
             {
                 Some(format!(
-                    "⛔ ベースへのマージで衝突: {}",
+                    "⛔ {} へのマージで衝突: {}",
+                    self.comparison_name(),
                     wt.merge_conflicts.join(", ")
                 ))
             }
@@ -1480,7 +1738,12 @@ impl RepoBrowser {
                 .current_diff_text()
                 .unwrap_or_else(|| "コミットを取得しています…".into());
             (
-                format!("{}  ·  コミット  ({} files)", commit.title(), commit.files),
+                format!(
+                    "{}  ·  コミット  ({} files) · 比較元 {}",
+                    commit.title(),
+                    commit.files,
+                    self.comparison_name()
+                ),
                 text,
             )
         });
@@ -1489,7 +1752,10 @@ impl RepoBrowser {
                 .current_diff_text()
                 .unwrap_or_else(|| "(マージ結果を予測しています…)".into());
             (
-                format!("{path}  ·  ⛔ マージ衝突（ベースへのマージ予測・読み取り専用）"),
+                format!(
+                    "{path}  ·  ⛔ マージ衝突（{} へのマージ予測・読み取り専用）",
+                    self.comparison_name()
+                ),
                 text,
             )
         });
@@ -1515,7 +1781,7 @@ impl RepoBrowser {
                         format!(
                             "{}  ·  {}  (+{} / -{})",
                             file.path,
-                            self.diff_mode.label(),
+                            self.diff_mode_label(self.diff_mode),
                             file.added,
                             file.deleted
                         ),
@@ -1524,7 +1790,16 @@ impl RepoBrowser {
                     )
                 }
                 (Some(wt), None) => (
-                    format!("{} ({}) — 変更ファイルなし", wt.branch, wt.cwd),
+                    format!(
+                        "{} ({}) — {}",
+                        wt.branch,
+                        wt.cwd,
+                        if wt.note.is_some() {
+                            "差分を確認できません"
+                        } else {
+                            "変更ファイルなし"
+                        }
+                    ),
                     None,
                     wt.note
                         .clone()
@@ -1589,7 +1864,21 @@ impl RepoBrowser {
 
     /// Fills the commit tab with the current worktree's commits.
     fn rebuild_commits(&mut self, text: &mut TextStore) {
+        if self.comparison_pending() {
+            self.clear_children(self.commit_head, text);
+            self.tree.insert(
+                Some(self.commit_head),
+                Label::new("比較元を切り替えています…").font_size(crate::appearance::font(12.0)),
+            );
+            self.tree
+                .update::<TableView, _>(self.commit_table, |table, cx| {
+                    table.set_data(cx, CommitRows::default());
+                });
+            self.shown_commits = None;
+            return;
+        }
         let now = now_secs();
+        let base = self.comparison_name();
         let (rows, summary) = match self.current_worktree() {
             Some(wt) => {
                 let rows: Vec<(String, String)> = wt
@@ -1597,21 +1886,24 @@ impl RepoBrowser {
                     .iter()
                     .map(|c| (c.title(), c.detail(now)))
                     .collect();
-                let summary = if wt.commits.is_empty() {
-                    "ベースブランチより先のコミットはありません".to_owned()
-                } else if wt.commits.len() >= crate::git::COMMIT_CAP {
-                    format!(
-                        "{}: ベースより先のコミット（新しい順・最新 {} 件まで）",
-                        wt.branch,
-                        wt.commits.len()
-                    )
-                } else {
-                    format!(
-                        "{}: ベースより先のコミット {} 件（新しい順）",
-                        wt.branch,
-                        wt.commits.len()
-                    )
-                };
+                let summary =
+                    if let Some(error) = self.comparison_info().and_then(|i| i.error.as_ref()) {
+                        error.clone()
+                    } else if wt.commits.is_empty() {
+                        format!("{base} より先のコミットはありません")
+                    } else if wt.commits.len() >= crate::git::COMMIT_CAP {
+                        format!(
+                            "{}: {base} より先のコミット（新しい順・最新 {} 件まで）",
+                            wt.branch,
+                            wt.commits.len()
+                        )
+                    } else {
+                        format!(
+                            "{}: {base} より先のコミット {} 件（新しい順）",
+                            wt.branch,
+                            wt.commits.len()
+                        )
+                    };
                 (rows, summary)
             }
             None => (Vec::new(), "ワークツリーが選択されていません".into()),
@@ -1652,6 +1944,14 @@ impl RepoBrowser {
 
     fn update_terminal(&mut self) {
         let next = match self.current_worktree() {
+            Some(wt) if matches!(self.link, Link::Local(_)) => TerminalShown::Local {
+                branch: wt.branch.clone(),
+                cwd: wt.cwd.clone(),
+                reason: match &self.link {
+                    Link::Local(reason) => reason.clone(),
+                    _ => String::new(),
+                },
+            },
             Some(wt) => match self.target() {
                 Some(p) => TerminalShown::Pane(p.pane_id, p.terminal_tail.clone()),
                 None => TerminalShown::NoPane {
@@ -1685,6 +1985,19 @@ impl RepoBrowser {
                     );
                     let _ = term.feed(cx, msg.as_bytes());
                 }
+                TerminalShown::Local {
+                    branch,
+                    cwd,
+                    reason,
+                } => {
+                    let msg = format!(
+                        "ローカル閲覧: {branch}\r\n  {cwd}\r\n\
+                         差分・コミット・マージ予測は引き続き確認できます。\r\n\
+                         ペイン操作とエージェント起動には Noa への接続が必要です。\r\n\
+                         接続は自動的に再試行します。\r\n{reason}\r\n"
+                    );
+                    let _ = term.feed(cx, msg.as_bytes());
+                }
                 TerminalShown::Nothing => {
                     let _ = term.feed(cx, "(紐づくペインがありません)\r\n".as_bytes());
                 }
@@ -1695,6 +2008,9 @@ impl RepoBrowser {
     /// The toast when the selection has no pane to `act` on: a worktree
     /// listed without a pane says so by name.
     fn no_pane_message(&self, act: &str) -> String {
+        if matches!(self.link, Link::Local(_)) {
+            return format!("現在はローカル閲覧です。{act}には Noa への接続が必要です");
+        }
         match self.current_worktree() {
             Some(wt) if !wt.has_pane() => format!(
                 "{} はペインなしの worktree です（開いているペインがないため{act}できません）",
@@ -1711,6 +2027,7 @@ impl RepoBrowser {
         let (badge_label, tone) = match (&self.source, &self.link) {
             (Source::Demo, _) => ("DEMO", Tone::Accent),
             (_, Link::Live) => ("LIVE", Tone::Success),
+            (_, Link::Local(_)) => ("ローカル閲覧", Tone::Warning),
             (_, Link::Connecting) => ("接続中", Tone::Warning),
             (_, Link::Down(_)) => ("オフライン", Tone::Critical),
         };
@@ -1732,7 +2049,11 @@ impl RepoBrowser {
                 Badge::text(format!("⚠ 衝突 {conflicts}")).tone(Tone::Warning),
             );
         }
-        let merge_conflicts = self.filtered.merge_conflict_count();
+        let merge_conflicts = if self.comparison_pending() {
+            0
+        } else {
+            self.filtered.merge_conflict_count()
+        };
         if merge_conflicts > 0 {
             self.tree.insert(
                 Some(self.status_leading),
@@ -1763,7 +2084,12 @@ impl RepoBrowser {
         let mut commands = Vec::new();
         let mut actions = Vec::new();
 
-        for repo in &self.filtered.repos {
+        for repo in self
+            .filtered
+            .repos
+            .iter()
+            .filter(|_| !self.comparison_pending())
+        {
             for wt in &repo.worktrees {
                 // The selected worktree's focus goes where its prompt does.
                 let pane = if self.current_worktree().is_some_and(|c| c.cwd == wt.cwd) {
@@ -1794,7 +2120,12 @@ impl RepoBrowser {
             }
         }
 
-        for repo in &self.filtered.repos {
+        for repo in self
+            .filtered
+            .repos
+            .iter()
+            .filter(|_| !self.comparison_pending())
+        {
             for wt in &repo.worktrees {
                 for commit in &wt.commits {
                     commands.push(
@@ -1814,7 +2145,12 @@ impl RepoBrowser {
             }
         }
 
-        for repo in &self.filtered.repos {
+        for repo in self
+            .filtered
+            .repos
+            .iter()
+            .filter(|_| !self.comparison_pending())
+        {
             for wt in &repo.worktrees {
                 for path in &wt.merge_conflicts {
                     commands.push(
@@ -1833,10 +2169,36 @@ impl RepoBrowser {
 
         for mode in DiffMode::ALL {
             commands.push(
-                PaletteCommand::new(format!("差分モード切替: {}", mode.label()))
-                    .keywords("diff mode staged unstaged main"),
+                PaletteCommand::new(format!("差分モード切替: {}", self.diff_mode_label(mode)))
+                    .keywords("diff mode staged unstaged base main"),
             );
             actions.push(PaletteAction::SwitchDiffMode(mode));
+        }
+        if !matches!(self.source, Source::Demo)
+            && let Some(repo) = self.comparison_repo_data()
+        {
+            commands.push(
+                PaletteCommand::new("比較元: 自動")
+                    .detail(repo.name.clone())
+                    .keywords("base comparison branch auto main master"),
+            );
+            actions.push(PaletteAction::SetBase {
+                root: repo.root.clone(),
+                reference: None,
+            });
+            if let Some(info) = self.comparisons.get(&repo.root) {
+                for reference in &info.choices {
+                    commands.push(
+                        PaletteCommand::new(format!("比較元: {}", reference_label(reference)))
+                            .detail(format!("{} · {reference}", repo.name))
+                            .keywords("base comparison branch remote tag"),
+                    );
+                    actions.push(PaletteAction::SetBase {
+                        root: repo.root.clone(),
+                        reference: Some(reference.clone()),
+                    });
+                }
+            }
         }
         if let Some(wt) = self.current_worktree() {
             commands.push(
@@ -1916,6 +2278,9 @@ impl RepoBrowser {
     }
 
     fn focus_selected_pane(&mut self) {
+        if self.refuse_disconnected_action("ペインを開く") {
+            return;
+        }
         let Some(pane) = self.target() else {
             self.toast(self.no_pane_message("フォーカス"));
             return;
@@ -1939,6 +2304,9 @@ impl RepoBrowser {
     /// A new Noa tab with a shell in the selected worktree's root. Works for
     /// a worktree without panes.
     fn open_shell_here(&mut self) {
+        if self.refuse_disconnected_action("シェルを開く") {
+            return;
+        }
         let Some(cwd) = self.current_worktree().map(|wt| wt.cwd.clone()) else {
             self.toast("worktree が選択されていません");
             return;
@@ -1959,6 +2327,9 @@ impl RepoBrowser {
     /// selected file (the commit's file of the selected line while a commit
     /// is shown), at the diff selection's line.
     fn open_in_editor(&mut self) {
+        if self.refuse_disconnected_action("エディタを開く") {
+            return;
+        }
         let (path, line) = match self.editor_target() {
             Ok(target) => target,
             Err(why) => return self.toast(why),
@@ -1989,6 +2360,9 @@ impl RepoBrowser {
     /// The (path, line) the editor opens, or why there is nothing to open.
     /// While a commit is shown it is never the file list's selection.
     fn editor_target(&self) -> Result<(String, u32), String> {
+        if self.comparison_pending() {
+            return Err("比較元を切り替えています。差分の更新後に開いてください".into());
+        }
         if self.current_commit().is_some() {
             return self.commit_editor_target();
         }
@@ -2109,10 +2483,33 @@ impl RepoBrowser {
     }
 
     fn quote_selected_diff(&mut self) {
+        if self.comparison_pending() {
+            self.toast("比較元を切り替えています。新しい差分が表示されてから引用してください");
+            return;
+        }
+        let cwd = self
+            .current_worktree()
+            .map(|w| w.cwd.clone())
+            .unwrap_or_default();
+        let current = self.prompt_text();
+        // Check the prompt's destination before waiting for file content, so
+        // changing worktrees still explains how to recover the existing draft.
+        let origins = self.origins_of(&current);
+        if !origins.is_empty() && origins != BTreeSet::from([cwd.clone()]) {
+            let origin = self.origin_names(&origins);
+            self.toast(format!(
+                "この指示は worktree {origin} の引用から作られています。別の worktree の引用は、送信するかクリアしてから足してください"
+            ));
+            return;
+        }
         // A merge preview is quoted only once the current prediction is in:
         // an earlier one would be cited as this one.
         if self.current_merge().is_some() && self.current_diff_text().is_none() {
             self.toast("マージ結果を取得しています。表示されてから引用してください");
+            return;
+        }
+        if self.current_diff_text().is_none() {
+            self.toast("引用できる差分を取得してから引用してください");
             return;
         }
         let log = self.tree.get::<LogView>(self.diff_log);
@@ -2156,12 +2553,25 @@ impl RepoBrowser {
             }
             _ => "[diff]".into(),
         };
+        // A saved review instruction must identify the comparison it quotes,
+        // even after the reference moves or the user chooses another base.
+        let header = if (merge.is_some()
+            || (self.current_commit().is_none() && self.diff_mode == DiffMode::VsMain))
+            && let Some(base) = self
+                .comparison_info()
+                .and_then(|info| info.resolved.as_ref())
+        {
+            format!(
+                "{} · 比較元 {} {}]",
+                header.strip_suffix(']').unwrap_or(&header),
+                header_path(&reference_label(&base.name)),
+                short_sha(&base.sha)
+            )
+        } else {
+            header
+        };
         // A merge preview is the file itself, not a diff.
         let fence = if merge.is_some() { "```" } else { "```diff" };
-        let cwd = self
-            .current_worktree()
-            .map(|w| w.cwd.clone())
-            .unwrap_or_default();
         // The header is what says which worktree a quote came from, and the
         // same branch and file in two repositories read alike: a header
         // another worktree already used is told apart by this one's path.
@@ -2193,19 +2603,8 @@ impl RepoBrowser {
             .update::<TabView, _>(self.side_tabs, |tabs, cx| tabs.set_selected(cx, 1));
         self.tree.set_focus(Some(self.prompt_area));
 
-        let current = self.prompt_text();
         if current.contains(&block) {
             self.toast("同じ範囲はすでに引用済みです");
-            return;
-        }
-        // One prompt goes to one worktree's pane, so it never holds another
-        // worktree's diff.
-        let origins = self.origins_of(&current);
-        if !origins.is_empty() && origins != BTreeSet::from([cwd.clone()]) {
-            let origin = self.origin_names(&origins);
-            self.toast(format!(
-                "この指示は worktree {origin} の引用から作られています。別の worktree の引用は、送信するかクリアしてから足してください"
-            ));
             return;
         }
         self.quote_origins
@@ -2344,6 +2743,9 @@ impl RepoBrowser {
     }
 
     fn send_review_prompt(&mut self) {
+        if self.refuse_disconnected_action("指示を送信") {
+            return;
+        }
         let text = match self.prompt_for_here() {
             Ok(text) => text,
             Err(why) => return self.toast(why),
@@ -2390,6 +2792,9 @@ impl RepoBrowser {
     /// with the prompt as its first prompt. Works for a worktree without
     /// panes. The prompt is cleared once Noa accepted the spawn.
     fn launch_agent(&mut self, agent: AgentKind) {
+        if self.refuse_disconnected_action("エージェントを起動") {
+            return;
+        }
         let text = match self.prompt_for_here() {
             Ok(text) => text,
             Err(why) => return self.toast(why),
@@ -2433,6 +2838,9 @@ impl RepoBrowser {
 
     fn send_dropped_files(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
+            return;
+        }
+        if self.refuse_disconnected_action("パスを送信") {
             return;
         }
         let joined = paths
@@ -2492,6 +2900,17 @@ impl RepoBrowser {
         Toast::new(message).show(&mut self.tree);
     }
 
+    fn refuse_disconnected_action(&mut self, action: &str) -> bool {
+        if matches!(self.source, Source::Live(_)) && self.link != Link::Live {
+            self.toast(format!(
+                "{action}には Noa への接続が必要です。接続後にもう一度操作してください"
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
     fn clear_children(&mut self, parent: WidgetId, text: &mut TextStore) {
         let children: Vec<WidgetId> = self.tree.children(parent).to_vec();
         for child in children {
@@ -2500,13 +2919,18 @@ impl RepoBrowser {
     }
 
     fn poll_live(&mut self, text: &mut TextStore) {
-        let mut latest = None;
+        let mut latest: Option<crate::live::Snapshot> = None;
         let mut notices = Vec::new();
         let mut delivered = Vec::new();
         let mut launched = Vec::new();
         if let Source::Live(ch) = &self.source {
             while let Ok(snap) = ch.snapshots.try_recv() {
-                latest = Some(snap);
+                if latest
+                    .as_ref()
+                    .is_none_or(|old| snap.base_request >= old.base_request)
+                {
+                    latest = Some(snap);
+                }
             }
             while let Ok(msg) = ch.notices.try_recv() {
                 notices.push(msg);
@@ -2541,29 +2965,60 @@ impl RepoBrowser {
             self.link = snap.link;
             self.can_focus = snap.can_focus;
             self.can_send = snap.can_send;
+            if snap.base_request < self.base_request {
+                self.rebuild_comparison(text);
+                self.rebuild_status_bar(text);
+                return self.show_notices(notices);
+            }
+            // Neither cached file text nor a merge preview remains valid
+            // when the resolved comparison commit changes in the repository.
+            let changed_base = self.comparisons.len() != snap.comparisons.len()
+                || snap.comparisons.iter().any(|(root, info)| {
+                    self.comparisons.get(root).is_none_or(|old| {
+                        old.requested != info.requested
+                            || old.resolved != info.resolved
+                            || old.error != info.error
+                    })
+                });
+            if changed_base {
+                self.diff_cache.clear();
+                self.requested_diff = None;
+                self.merge_text = None;
+            }
             // A commit's text does not depend on the diff mode, so a snapshot
             // built in another mode still carries a usable one.
             let got_commit = snap.selected_commit.is_some();
             if let Some((cwd, sha, diff)) = snap.selected_commit {
                 self.commit_diffs.insert((cwd, sha), diff);
             }
-            // Nor does a merge preview's.
-            let got_merge = snap.selected_merge.is_some();
+            // A merge preview ignores the diff mode, but still belongs to
+            // the comparison commit used to build it. When that commit
+            // moved, wait for a matching-mode listing before showing its
+            // text under the new comparison metadata.
+            let accept_merge = !changed_base || snap.diff_mode == self.diff_mode;
+            let got_merge = snap.selected_merge.is_some() && accept_merge;
             if let Some((cwd, path, merged, request)) = snap.selected_merge {
                 let key = (cwd, path);
-                if request == self.merge_request && self.sel_merge.as_ref() == Some(&key) {
+                if accept_merge
+                    && request == self.merge_request
+                    && self.sel_merge.as_ref() == Some(&key)
+                {
                     self.merge_text = Some((key, merged));
                 }
             }
             // The UI is the only source of mode changes; a snapshot in another
             // mode was built before the feed saw our SetDiffMode.
             if snap.diff_mode != self.diff_mode {
-                if got_commit || got_merge {
+                if got_commit || got_merge || changed_base {
                     self.rebuild_diff_view(text);
                 }
                 self.rebuild_status_bar(text);
                 return self.show_notices(notices);
             }
+            self.received_base_request = snap.base_request;
+            self.base_request = self.base_request.max(snap.base_request);
+            self.pending_bases.clear();
+            self.comparisons = snap.comparisons;
             self.raw_data = snap.data;
             if let Some((cwd, path, diff)) = snap.selected_diff {
                 self.diff_cache.insert((cwd, path), diff);
@@ -2571,7 +3026,7 @@ impl RepoBrowser {
             self.sync_views(text);
             // Whether `--worktree` names a listed worktree is known once Noa
             // answered with the listing.
-            if self.link == Link::Live {
+            if matches!(self.link, Link::Live | Link::Local(_)) {
                 self.apply_pending_worktree(text);
             }
         }
@@ -2586,6 +3041,9 @@ impl RepoBrowser {
 
     fn run_palette_action(&mut self, action: PaletteAction, text: &mut TextStore) {
         match action {
+            PaletteAction::SetBase { root, reference } => {
+                self.set_comparison(root, reference, text);
+            }
             PaletteAction::SelectFile { root, cwd, path } => {
                 let found = self.filtered.repos.iter().enumerate().find_map(|(ri, r)| {
                     if r.root != root {
@@ -2673,10 +3131,16 @@ impl RepoBrowser {
                 }
                 self.launch_agent(agent);
             }
-            PaletteAction::FocusPane(id) => match &self.source {
-                Source::Demo => self.toast(format!("[DEMO] ペイン #{id} にフォーカス")),
-                Source::Live(ch) => ch.send(Command::Focus(id)),
-            },
+            PaletteAction::FocusPane(id) => {
+                if self.refuse_disconnected_action("ペインへ移動") {
+                    return;
+                }
+                match &self.source {
+                    Source::Demo => self.toast(format!("[DEMO] ペイン #{id} にフォーカス")),
+                    Source::Live(ch) if self.can_focus => ch.send(Command::Focus(id)),
+                    Source::Live(_) => self.toast("server-scopes に control が必要です"),
+                }
+            }
             PaletteAction::OpenShell => self.open_shell_here(),
             PaletteAction::OpenEditor => self.open_in_editor(),
             PaletteAction::SwitchDiffMode(m) => self.set_diff_mode(m, text),
@@ -2691,6 +3155,15 @@ impl RepoBrowser {
 
     fn handle_message(&mut self, message: &Message, text: &mut TextStore) {
         if drive_find(&mut self.tree, self.find_bar, self.diff_log, message) {
+            return;
+        }
+
+        if self.base_btn == Some(message.source)
+            && let Some(MenuChosen(idx)) = message.downcast_ref::<MenuChosen>()
+        {
+            if let Some((root, reference)) = self.base_actions.get(*idx).cloned() {
+                self.set_comparison(root, reference, text);
+            }
             return;
         }
 
@@ -2784,6 +3257,7 @@ impl RepoBrowser {
                         self.sel_file = fi;
                     }
                 }
+                self.rebuild_comparison(text);
                 self.rebuild_path_control(text);
                 self.rebuild_diff_view(text);
                 self.rebuild_commits(text);
@@ -3005,6 +3479,19 @@ fn header_path(path: &str) -> Cow<'_, str> {
 
 fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
+}
+
+fn reference_label(reference: &str) -> String {
+    if let Some(tag) = reference.strip_prefix("refs/tags/") {
+        format!("tag:{tag}")
+    } else if let Some(remote) = reference.strip_prefix("refs/remotes/") {
+        format!("remote:{remote}")
+    } else {
+        reference
+            .strip_prefix("refs/heads/")
+            .unwrap_or(reference)
+            .to_owned()
+    }
 }
 
 /// Shell-escapes one word: single-quotes it (embedded `'` as `'\''`) unless
@@ -3647,6 +4134,8 @@ mod tests {
             can_focus: true,
             can_send: true,
             diff_mode: mode,
+            comparisons: HashMap::new(),
+            base_request: 0,
             selected_diff: selected.map(|(path, diff)| (CWD.into(), path.into(), diff.into())),
             selected_commit: None,
             selected_merge: None,
@@ -5242,8 +5731,25 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
     #[test]
     fn the_agent_menu_starts_the_agent_in_a_paneless_worktree_with_the_prompt() {
         let mut h = harness_on_paneless_worktree();
+        // The pane-less worktree's file loads asynchronously, just as a file
+        // in a worktree with a pane does. Quote only after its content arrives.
+        let mut loaded = snapshot_with_paneless_worktree();
+        loaded.selected_diff = Some((
+            "/repo-wt/foo".into(),
+            "a.rs".into(),
+            "+paneless change".into(),
+        ));
+        h.deliver(loaded);
         h.screen.quote_selected_diff();
         let mut prompt = prompt_text(&h.screen);
+        assert!(
+            prompt.contains("[orch/foo / a.rs]\n```diff\n+paneless change\n```"),
+            "{prompt}"
+        );
+        assert_eq!(
+            h.screen.origins_of(&prompt),
+            BTreeSet::from(["/repo-wt/foo".to_owned()])
+        );
         prompt.push_str("  直して\n\n");
         set_prompt(&mut h.screen, &prompt);
         choose_agent(&mut h, 1);
@@ -6085,6 +6591,400 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
         .err()
         .unwrap();
         assert_eq!(err, "server-enable がオフです");
+    }
+
+    fn compared_snapshot(request: u64, reference: &str, diff: &str) -> Snapshot {
+        let mut snap = snapshot(DiffMode::VsMain, Some(("a.rs", diff)));
+        snap.base_request = request;
+        snap.comparisons.insert(
+            CWD.into(),
+            crate::git::ComparisonInfo {
+                requested: Some(reference.into()),
+                resolved: Some(crate::git::BaseRef {
+                    name: reference.into(),
+                    sha: C_NEW.into(),
+                }),
+                choices: vec![
+                    "refs/heads/develop".into(),
+                    "refs/remotes/origin/release".into(),
+                    "refs/tags/v1".into(),
+                ],
+                error: None,
+            },
+        );
+        snap
+    }
+
+    fn labels_in(screen: &RepoBrowser, parent: WidgetId) -> Vec<String> {
+        screen
+            .tree
+            .children(parent)
+            .iter()
+            .filter_map(|id| {
+                screen
+                    .tree
+                    .get::<Label>(*id)
+                    .map(|label| label.text().to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn comparison_reference_labels_distinguish_local_remote_and_tag_names() {
+        assert_eq!(
+            reference_label("refs/heads/origin/release"),
+            "origin/release"
+        );
+        assert_eq!(
+            reference_label("refs/remotes/origin/release"),
+            "remote:origin/release"
+        );
+        assert_eq!(
+            reference_label("refs/tags/origin/release"),
+            "tag:origin/release"
+        );
+        assert_eq!(reference_label("release~2"), "release~2");
+        assert_eq!(reference_label(C_NEW), C_NEW);
+    }
+
+    #[test]
+    fn changing_the_base_hides_old_results_until_the_matching_snapshot_arrives() {
+        let mut h = LiveHarness::new();
+        h.screen.set_diff_mode(DiffMode::VsMain, &mut h.text);
+        h.deliver(compared_snapshot(0, "refs/heads/main", "+old base"));
+        h.drain();
+        h.screen
+            .set_comparison(CWD.into(), Some("refs/heads/develop".into()), &mut h.text);
+        assert!(h.screen.comparison_pending());
+        assert!(h.screen.current_diff_text().is_none());
+        assert!(!h.diff_lines().join("\n").contains("+old base"));
+        h.screen.quote_selected_diff();
+        assert!(prompt_text(&h.screen).is_empty());
+        assert!(
+            matches!(h.drain().as_slice(), [Command::SetBase { request: 1, reference: Some(reference), .. }] if reference == "refs/heads/develop")
+        );
+
+        let mut stale = compared_snapshot(0, "refs/heads/main", "+stale base");
+        stale.selected_commit = Some((CWD.into(), C_NEW.into(), "stale commit".into()));
+        h.deliver(stale);
+        assert!(h.screen.comparison_pending());
+        assert!(h.screen.commit_diffs.is_empty());
+        h.deliver(compared_snapshot(1, "refs/heads/develop", "+new base"));
+        assert!(!h.screen.comparison_pending());
+        assert_eq!(h.screen.current_diff_text().as_deref(), Some("+new base"));
+        assert!(
+            labels_in(&h.screen, h.screen.diff_header)
+                .join("\n")
+                .contains("vs develop")
+        );
+        assert!(
+            labels_in(&h.screen, h.screen.commit_head)
+                .join("\n")
+                .contains("develop より先")
+        );
+        h.screen.quote_selected_diff();
+        assert!(prompt_text(&h.screen).contains("+new base"));
+        assert!(prompt_text(&h.screen).contains("比較元 develop aaaaaaa"));
+
+        h.deliver(compared_snapshot(0, "refs/heads/main", "+late old base"));
+        assert_eq!(h.screen.current_diff_text().as_deref(), Some("+new base"));
+    }
+
+    #[test]
+    fn the_newest_comparison_answer_wins_even_if_an_old_one_is_queued_last() {
+        let mut h = LiveHarness::new();
+        h.screen.set_diff_mode(DiffMode::VsMain, &mut h.text);
+        h.deliver(compared_snapshot(0, "refs/heads/main", "+old"));
+        h.screen
+            .set_comparison(CWD.into(), Some("refs/heads/develop".into()), &mut h.text);
+        h.feed
+            .snapshots
+            .send(compared_snapshot(1, "refs/heads/develop", "+new"))
+            .unwrap();
+        h.feed
+            .snapshots
+            .send(compared_snapshot(0, "refs/heads/main", "+old"))
+            .unwrap();
+        h.screen.prepare(Size::new(1440.0, 900.0), &mut h.text);
+        assert_eq!(h.screen.current_diff_text().as_deref(), Some("+new"));
+        assert!(!h.screen.comparison_pending());
+    }
+
+    #[test]
+    fn the_base_menu_keeps_full_refs_and_the_palette_can_select_them_by_keyboard() {
+        let mut h = LiveHarness::new();
+        h.screen.set_diff_mode(DiffMode::VsMain, &mut h.text);
+        h.deliver(compared_snapshot(0, "refs/heads/main", "+old"));
+        assert_eq!(h.screen.base_actions[0], (CWD.into(), None));
+        assert!(
+            h.screen
+                .base_actions
+                .contains(&(CWD.into(), Some("refs/tags/v1".into())))
+        );
+        assert!(
+            h.screen
+                .base_actions
+                .contains(&(CWD.into(), Some("refs/remotes/origin/release".into())))
+        );
+        h.drain();
+        choose_in_palette(&mut h, "比較元: tag:v1");
+        assert!(h.drain().iter().any(|cmd| matches!(cmd,
+            Command::SetBase { repo_root, reference: Some(reference), request: 1 }
+            if repo_root == CWD && reference == "refs/tags/v1")));
+    }
+
+    #[test]
+    fn a_base_palette_action_changes_the_repository_it_named_before_selection_moves() {
+        let mut h = LiveHarness::new();
+        let mut snap = compared_snapshot(0, "refs/heads/main", "+one");
+        let mut other = snap.data.repos[0].clone();
+        other.root = "/other".into();
+        other.name = "other".into();
+        other.worktrees[0].cwd = "/other".into();
+        snap.data.repos.push(other);
+        h.screen.set_diff_mode(DiffMode::VsMain, &mut h.text);
+        h.deliver(snap);
+        h.screen.open_command_palette();
+        let action = h.screen.active_palette.as_ref().unwrap().1.iter().find(|action| {
+            matches!(action, PaletteAction::SetBase { reference: Some(reference), .. } if reference == "refs/heads/develop")
+        }).unwrap().clone();
+        h.screen.sel_repo = 1;
+        h.screen.sync_views(&mut h.text);
+        h.drain();
+        h.screen.run_palette_action(action, &mut h.text);
+        assert!(
+            h.drain()
+                .iter()
+                .any(|cmd| matches!(cmd, Command::SetBase { repo_root, .. } if repo_root == CWD))
+        );
+    }
+
+    #[test]
+    fn an_invalid_comparison_stays_visible_and_can_return_to_auto() {
+        let mut h = LiveHarness::new();
+        h.screen.set_diff_mode(DiffMode::VsMain, &mut h.text);
+        let mut snap = compared_snapshot(0, "missing", "");
+        let info = snap.comparisons.get_mut(CWD).unwrap();
+        info.resolved = None;
+        info.error = Some("比較元 missing が見つかりません".into());
+        snap.data.repos[0].worktrees[0].note = info.error.clone();
+        snap.data.repos[0].worktrees[0].files.clear();
+        snap.data.repos[0].worktrees[0].commits.clear();
+        snap.selected_diff = None;
+        h.deliver(snap);
+        assert!(
+            labels_in(&h.screen, h.screen.comparison_host)
+                .join("\n")
+                .contains("missing が見つかりません")
+        );
+        assert!(
+            labels_in(&h.screen, h.screen.commit_head)
+                .join("\n")
+                .contains("missing が見つかりません")
+        );
+        assert!(
+            !labels_in(&h.screen, h.screen.diff_header)
+                .join("\n")
+                .contains("変更ファイルなし")
+        );
+        h.screen.tokens = vec!["path:a.rs".into()];
+        h.screen.sync_views(&mut h.text);
+        assert!(h.screen.filtered.repos.is_empty());
+        assert!(h.screen.base_btn.is_some());
+        assert!(
+            labels_in(&h.screen, h.screen.comparison_host)
+                .join("\n")
+                .contains("missing が見つかりません")
+        );
+        h.drain();
+        h.screen.tree.set_focus(h.screen.base_btn);
+        dispatch(
+            &mut h,
+            vec![
+                key(noa_gpui_core::Key::Space),
+                key(noa_gpui_core::Key::ArrowDown),
+                key(noa_gpui_core::Key::Enter),
+            ],
+        );
+        assert!(matches!(
+            h.drain().as_slice(),
+            [Command::SetBase {
+                reference: None,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn local_browsing_keeps_diffs_and_quoting_but_never_sends_pane_commands() {
+        let mut h = LiveHarness::new();
+        let mut local = snapshot(DiffMode::Unstaged, Some(("a.rs", "+local change")));
+        local.link = Link::Local("server-enable がオフです".into());
+        local.can_focus = false;
+        local.can_send = false;
+        local.data.repos[0].worktrees[0].panes.clear();
+        h.deliver(local);
+        assert!(badge_labels(&h.screen, h.screen.status_leading).contains(&"ローカル閲覧".into()));
+        assert!(
+            labels_in(&h.screen, h.screen.comparison_host)
+                .join("\n")
+                .contains("Noa 未接続")
+        );
+        h.screen.quote_selected_diff();
+        assert!(prompt_text(&h.screen).contains("+local change"));
+        h.drain();
+        h.screen.open_shell_here();
+        h.screen.open_in_editor();
+        h.screen.focus_selected_pane();
+        h.screen.send_review_prompt();
+        h.screen.launch_agent(AgentKind::Codex);
+        h.screen
+            .send_dropped_files(&[PathBuf::from("/tmp/log.txt")]);
+        h.screen
+            .run_palette_action(PaletteAction::FocusPane(7), &mut h.text);
+        assert!(h.drain().is_empty());
+        assert!(
+            h.screen
+                .toasts
+                .iter()
+                .all(|t| t.contains("Noa への接続が必要"))
+        );
+
+        h.deliver(snapshot(
+            DiffMode::Unstaged,
+            Some(("a.rs", "+connected change")),
+        ));
+        assert_eq!(h.screen.current_worktree().unwrap().cwd, CWD);
+        h.drain();
+        h.screen.open_shell_here();
+        assert!(matches!(h.drain().as_slice(), [Command::OpenShell { .. }]));
+    }
+
+    #[test]
+    fn a_local_snapshot_selects_the_requested_worktree_without_waiting_for_noa() {
+        let (channel, feed) = test_channel();
+        let mut local = snapshot_with_paneless_worktree();
+        local.link = Link::Local("Noa is not running".into());
+        local.can_focus = false;
+        local.can_send = false;
+        local.selected_diff = Some(("/repo-wt/foo".into(), "a.rs".into(), "+local".into()));
+        feed.snapshots.send(local).unwrap();
+        let screen = RepoBrowser::live_snapshot(
+            channel,
+            Some("/repo-wt/foo".into()),
+            SnapshotView::Diff,
+            &mut TextStore::new(Default::default()),
+            Size::new(1440.0, 900.0),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(screen.current_worktree().unwrap().cwd, "/repo-wt/foo");
+        assert_eq!(screen.current_diff_text().as_deref(), Some("+local"));
+    }
+
+    #[test]
+    fn an_empty_disconnect_listing_keeps_only_selection_identity_for_local_recovery() {
+        let mut h = LiveHarness::new();
+        h.deliver(snapshot_with_two_worktrees());
+        h.screen.sel_wt = 1;
+        h.screen.sel_file = 1;
+        h.screen.sync_views(&mut h.text);
+        let selected = h.screen.selection_key();
+
+        let mut down = snapshot(DiffMode::Unstaged, None);
+        down.data = RepoData::default();
+        down.link = Link::Down("connection lost".into());
+        down.can_focus = false;
+        down.can_send = false;
+        h.deliver(down);
+        assert!(h.screen.filtered.repos.is_empty());
+        assert!(h.screen.target().is_none());
+        assert!(h.screen.current_diff_text().is_none());
+
+        let mut local = snapshot_with_two_worktrees();
+        local.link = Link::Local("Noa is restarting".into());
+        local.can_focus = false;
+        local.can_send = false;
+        for wt in &mut local.data.repos[0].worktrees {
+            wt.panes.clear();
+        }
+        local.selected_diff = Some(("/repo-wt-b".into(), "b.rs".into(), "+recovered".into()));
+        h.deliver(local);
+        assert_eq!(h.screen.selection_key(), selected);
+        assert_eq!(h.screen.current_diff_text().as_deref(), Some("+recovered"));
+        assert!(h.screen.target().is_none());
+
+        h.deliver(snapshot_with_two_worktrees());
+        assert_eq!(h.screen.selection_key(), selected);
+        assert_eq!(h.screen.target().unwrap().pane_id, 9);
+    }
+
+    #[test]
+    fn moving_a_comparison_ref_invalidates_cached_diffs_of_other_files() {
+        let mut h = LiveHarness::new();
+        h.screen.set_diff_mode(DiffMode::VsMain, &mut h.text);
+        h.deliver(compared_snapshot(0, "refs/heads/main", "+old a"));
+        h.screen
+            .diff_cache
+            .insert((CWD.into(), "b.rs".into()), "+old b".into());
+        let mut advanced = compared_snapshot(0, "refs/heads/main", "+new a");
+        advanced
+            .comparisons
+            .get_mut(CWD)
+            .unwrap()
+            .resolved
+            .as_mut()
+            .unwrap()
+            .sha = C_OLD.into();
+        h.deliver(advanced);
+        h.select_file(1);
+        assert!(h.screen.current_diff_text().is_none());
+        h.screen.quote_selected_diff();
+        assert!(prompt_text(&h.screen).is_empty());
+        assert!(!h.diff_lines().join("\n").contains("+old b"));
+    }
+
+    #[test]
+    fn a_merge_from_a_moved_base_waits_for_the_new_mode_before_it_can_be_quoted() {
+        let mut h = harness_on_paneless_worktree();
+        let mut initial = snapshot_with_paneless_worktree();
+        initial.comparisons = compared_snapshot(0, "refs/heads/main", "").comparisons;
+        h.deliver(initial.clone());
+        press_merge_button(&mut h);
+        let old_merge = "<<<<<<< main\nbase A\n=======\nbranch\n>>>>>>> feature\n";
+        let mut old = snapshot_with_merge(&h, old_merge);
+        old.comparisons = initial.comparisons.clone();
+        h.deliver(old);
+        assert_eq!(h.screen.current_diff_text().as_deref(), Some(old_merge));
+
+        h.screen.set_diff_mode(DiffMode::VsMain, &mut h.text);
+        let new_merge = "<<<<<<< main\nbase B\n=======\nbranch\n>>>>>>> feature\n";
+        let mut raced = snapshot_with_merge(&h, new_merge);
+        raced.comparisons = initial.comparisons;
+        raced
+            .comparisons
+            .get_mut(CWD)
+            .unwrap()
+            .resolved
+            .as_mut()
+            .unwrap()
+            .sha = C_OLD.into();
+        assert_eq!(raced.diff_mode, DiffMode::Unstaged);
+        h.deliver(raced.clone());
+        assert!(h.screen.current_diff_text().is_none());
+        assert!(!h.diff_lines().join("\n").contains("base B"));
+        h.screen.quote_selected_diff();
+        assert!(prompt_text(&h.screen).is_empty());
+
+        raced.diff_mode = DiffMode::VsMain;
+        h.deliver(raced);
+        assert_eq!(h.screen.current_diff_text().as_deref(), Some(new_merge));
+        h.screen.quote_selected_diff();
+        let prompt = prompt_text(&h.screen);
+        assert!(prompt.contains("base B"));
+        assert!(prompt.contains("比較元 main bbbbbbb"));
+        assert!(!prompt.contains("比較元 main aaaaaaa"));
     }
 
     /// A unified diff of about `bytes`, in hunks of 40 lines.

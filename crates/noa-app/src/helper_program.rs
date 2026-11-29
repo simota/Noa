@@ -104,11 +104,13 @@ pub(crate) const AGENT_USAGE: HelperProgram = HelperProgram {
 /// What `helper` is started with, given the working directory of the
 /// focused pane (local, an existing directory, as `App::focused_pane_cwd`
 /// gives it): repository-oriented helpers take it as `--repo=`, the place
-/// their start views offer first; every other program starts with no argument.
+/// their start views offer first. Repo Browser also uses it as its local
+/// worktree anchor when the control server is unavailable.
 pub(crate) fn launch_args(helper: HelperProgram, focused_cwd: Option<&str>) -> Vec<String> {
     match focused_cwd {
         Some(cwd)
             if (helper.crate_name == REVIEW.crate_name
+                || helper.crate_name == REPO_BROWSER.crate_name
                 || helper.crate_name == VERIFY.crate_name
                 || helper.crate_name == TASKS.crate_name
                 || helper.crate_name == SCAFFOLD.crate_name
@@ -630,6 +632,7 @@ mod tests {
     #[test]
     fn repository_helpers_are_given_the_focused_panes_directory() {
         for helper in [
+            REPO_BROWSER,
             REVIEW,
             VERIFY,
             TASKS,
@@ -655,13 +658,7 @@ mod tests {
                 helper.crate_name
             );
         }
-        for helper in [
-            AGENT_DASHBOARD,
-            REPO_BROWSER,
-            DISCUSSION,
-            COMPETITION,
-            AGENT_USAGE,
-        ] {
+        for helper in [AGENT_DASHBOARD, DISCUSSION, COMPETITION, AGENT_USAGE] {
             assert!(
                 launch_args(helper, Some("/Users/me/src/noa")).is_empty(),
                 "{}",
@@ -672,6 +669,19 @@ mod tests {
                 "{}",
                 helper.crate_name
             );
+        }
+    }
+
+    #[test]
+    fn repo_browser_receives_the_focused_worktree_as_one_argument() {
+        for cwd in ["/Users/me/src/noa", "/repo with spaces/日本語;literal"] {
+            assert_eq!(
+                launch_args(REPO_BROWSER, Some(cwd)),
+                [format!("--repo={cwd}")]
+            );
+        }
+        for cwd in [None, Some(""), Some("relative/dir")] {
+            assert!(launch_args(REPO_BROWSER, cwd).is_empty());
         }
     }
 

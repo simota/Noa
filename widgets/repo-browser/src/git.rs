@@ -156,6 +156,7 @@ pub fn inspect_worktree(
     // or `diff.relative` say, so run the listing commands from there.
     let top = Path::new(&toplevel);
 
+    let mut notes = Vec::new();
     let status_out = run_git(
         top,
         &[
@@ -165,38 +166,71 @@ pub fn inspect_worktree(
             "-z",
             "--untracked-files=all",
         ],
-    )
-    .unwrap_or_default();
+    );
+    if status_out.is_none() {
+        notes.push("Git の作業ツリー状態を取得できません".to_owned());
+    }
     let PorcelainStatus {
         mut branch,
         ahead,
         behind,
         files: mut status_map,
-    } = parse_porcelain_v2(&status_out);
+    } = parse_porcelain_v2(status_out.as_deref().unwrap_or_default());
     if branch.is_empty() {
         branch = run_git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
             .map(|s| s.trim().to_owned())
             .unwrap_or_else(|| "HEAD".into());
     }
 
-    // Only "vs main" compares against the base.
-    let range = (mode == DiffMode::VsMain)
-        .then(|| bases.get(&repo_root, top))
-        .flatten()
-        .map(|base| format!("{}...HEAD", base.name));
-    let note = (mode == DiffMode::VsMain && range.is_none())
-        .then(|| "比較元ブランチ (main / master / origin/HEAD) が見つかりません".to_owned());
-    let numstat = |args: &[&str]| parse_numstat(run_git(top, args).unwrap_or_default().split('\0'));
-    let (statuses, mut stats) = match mode {
-        DiffMode::Unstaged => (HashMap::new(), numstat(&["diff", "--numstat", "-z"])),
-        DiffMode::Staged => (
-            HashMap::new(),
-            numstat(&["diff", "--cached", "--numstat", "-z"]),
-        ),
+    // Resolve once per repository. Every worktree and every view uses
+    // that commit even when its branch moves during this refresh.
+    let range = if mode == DiffMode::VsMain {
+        match bases.get(&repo_root, top) {
+            Some(base) => match comparison_range(top, &base) {
+                Ok(range) => Some(range),
+                Err(error) => {
+                    notes.push(error);
+                    None
+                }
+            },
+            None => {
+                if let Some(error) = bases.by_repo.get(&repo_root).and_then(|c| c.error.clone()) {
+                    notes.push(error);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let numstat = |args: &[&str]| {
+        run_git(top, args)
+            .map(|out| (HashMap::new(), parse_numstat(out.split('\0'))))
+            .ok_or_else(|| "Git の差分一覧を取得できません".to_owned())
+    };
+    let changes = match mode {
+        DiffMode::Unstaged => {
+            numstat(&["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"])
+        }
+        DiffMode::Staged => numstat(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+            "--numstat",
+            "-z",
+        ]),
         DiffMode::VsMain => match &range {
             Some(range) => vs_main_changes(top, range),
-            None => (HashMap::new(), HashMap::new()),
+            None => Ok((HashMap::new(), HashMap::new())),
         },
+    };
+    let (statuses, mut stats) = match changes {
+        Ok(changes) => changes,
+        Err(error) => {
+            notes.push(error);
+            (HashMap::new(), HashMap::new())
+        }
     };
 
     let mut files = Vec::new();
@@ -255,7 +289,7 @@ pub fn inspect_worktree(
         ahead,
         behind,
         files,
-        note,
+        note: (!notes.is_empty()).then(|| notes.join(" / ")),
     })
 }
 
@@ -290,78 +324,263 @@ fn top_and_common_dir_with(
     Some((top, common))
 }
 
-/// `<base>...HEAD` for the "vs main" mode.
-fn base_range(dir: &Path) -> Option<String> {
-    Some(format!("{}...HEAD", resolve_base(dir)?.name))
-}
-
-/// The branch the "vs main" mode, the merge prediction and the commit list
-/// compare against, with the commit it points at.
+/// The reference the comparison, merge prediction and commit list use,
+/// resolved to one immutable commit for this refresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseRef {
     pub name: String,
     pub sha: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparisonInfo {
+    /// `None` means automatic main / master / origin/HEAD selection.
+    pub requested: Option<String>,
+    pub resolved: Option<BaseRef>,
+    /// Fully qualified refs, so a branch and tag with the same short name
+    /// can be selected without relying on Git's ambiguity precedence.
+    pub choices: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// The chooser is bounded independently of a repository's number of refs;
+/// `--base` can still select a ref not included in the chooser.
+pub const COMPARISON_REF_CAP: usize = 512;
+const COMPARISON_REF_BYTES: usize = 1024 * 1024;
+
 /// The base of each repository, resolved at most once: one is made per
 /// refresh, so every worktree of a repository compares against the same
 /// commit and git runs once for it, not once per worktree and use.
 #[derive(Debug, Default)]
 pub struct BaseRefs {
-    by_repo: HashMap<String, Option<BaseRef>>,
+    by_repo: HashMap<String, ComparisonInfo>,
+    default: Option<String>,
+    choices: HashMap<String, Option<String>>,
     /// How many times a base was resolved with git, for tests.
     #[cfg(test)]
     pub(crate) resolutions: usize,
 }
 
 impl BaseRefs {
+    /// A repository override of `None` explicitly selects automatic mode;
+    /// a repository absent from `choices` inherits `default`.
+    pub fn with_choices(default: Option<&str>, choices: &HashMap<String, Option<String>>) -> Self {
+        Self {
+            default: default.map(str::to_owned),
+            choices: choices.clone(),
+            ..Self::default()
+        }
+    }
+
     /// The base of the repository at `repo_root`, resolved from `dir` (any
     /// of its worktrees) the first time it is asked for.
     pub fn get(&mut self, repo_root: &str, dir: &Path) -> Option<BaseRef> {
-        if let Some(base) = self.by_repo.get(repo_root) {
-            return base.clone();
+        if let Some(comparison) = self.by_repo.get(repo_root) {
+            return comparison.resolved.clone();
         }
         #[cfg(test)]
         {
             self.resolutions += 1;
         }
-        let base = resolve_base(dir);
-        self.by_repo.insert(repo_root.to_owned(), base.clone());
-        base
+        let requested = self
+            .choices
+            .get(repo_root)
+            .cloned()
+            .unwrap_or_else(|| self.default.clone());
+        let resolved = match requested.as_deref() {
+            Some(reference) => resolve_comparison_commit(dir, reference).map(|sha| BaseRef {
+                name: reference.to_owned(),
+                sha,
+            }),
+            None => resolve_base(dir).ok_or_else(|| {
+                "比較元ブランチ (main / master / origin/HEAD) が見つかりません".to_owned()
+            }),
+        };
+        let (resolved, mut error) = match resolved {
+            Ok(base) => (Some(base), None),
+            Err(error) => (None, Some(error)),
+        };
+        let choices = match comparison_refs(dir) {
+            Ok(choices) => choices,
+            Err(message) => {
+                if error.is_none() {
+                    error = Some(message);
+                }
+                Vec::new()
+            }
+        };
+        self.by_repo.insert(
+            repo_root.to_owned(),
+            ComparisonInfo {
+                requested,
+                resolved: resolved.clone(),
+                choices,
+                error,
+            },
+        );
+        resolved
     }
+
+    pub fn comparisons(&self) -> HashMap<String, ComparisonInfo> {
+        self.by_repo.clone()
+    }
+}
+
+/// A repository-wide comparison must not depend on which worktree the
+/// refresh happens to inspect first. Named branch expressions (`topic~1`,
+/// `topic@{upstream}`) are shared; HEAD, checkout history and per-worktree
+/// refs are not. Their fully qualified shared-branch names remain usable.
+fn resolve_comparison_commit(dir: &Path, reference: &str) -> Result<String, String> {
+    let first = reference
+        .split(['~', '^', ':', '@'])
+        .next()
+        .unwrap_or_default();
+    if first.is_empty()
+        || matches!(
+            first,
+            "HEAD"
+                | "ORIG_HEAD"
+                | "FETCH_HEAD"
+                | "MERGE_HEAD"
+                | "REBASE_HEAD"
+                | "REVERT_HEAD"
+                | "CHERRY_PICK_HEAD"
+                | "BISECT_HEAD"
+                | "AUTO_MERGE"
+                | "MERGE_AUTOSTASH"
+                | "REBASE_AUTOSTASH"
+        )
+        || first.starts_with("worktrees/")
+        || first.starts_with("main-worktree/")
+        || (first.starts_with("refs/")
+            && !["refs/heads/", "refs/remotes/", "refs/tags/"]
+                .iter()
+                .any(|prefix| first.starts_with(prefix)))
+    {
+        return Err(
+            "HEAD・@ などワークツリーに依存する比較元は使えません。具体的なブランチ・タグ・SHA（または feature~1 など）を指定してください".to_owned(),
+        );
+    }
+    resolve_commit(dir, reference)
+}
+
+/// Accept commit-ish revisions, but never options, multiple revisions or
+/// ambiguous short names. `--verify` alone can still succeed after warning
+/// about a branch/tag collision, so warnings also make this a failed choice.
+fn resolve_commit(dir: &Path, reference: &str) -> Result<String, String> {
+    if reference.trim().is_empty() || reference.chars().any(char::is_control) {
+        return Err("比較元に有効なブランチ・タグ・コミットを指定してください".to_owned());
+    }
+    let out = git_command(dir)
+        .args([
+            "-c",
+            "core.warnAmbiguousRefs=true",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{reference}^{{commit}}"),
+        ])
+        .output()
+        .map_err(|_| "比較元を解決する Git コマンドを実行できません".to_owned())?;
+    if !out.status.success() {
+        return Err(format!(
+            "比較元をコミットとして解決できません: {reference}（不存在・曖昧な指定、または Git エラー）"
+        ));
+    }
+    if !out.stderr.is_empty() {
+        return Err(format!(
+            "比較元の指定に曖昧さまたは警告があります: {reference}。refs/heads/…、refs/tags/… または完全な SHA を指定してください"
+        ));
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !is_object_id(&sha) {
+        return Err(format!(
+            "比較元が一つのコミットに解決されません: {reference}"
+        ));
+    }
+    Ok(sha)
+}
+
+fn comparison_refs(dir: &Path) -> Result<Vec<String>, String> {
+    let count = format!("--count={}", COMPARISON_REF_CAP + 1);
+    let bytes = run_git_bytes_capped(
+        dir,
+        &[
+            "for-each-ref",
+            "--sort=refname",
+            &count,
+            "--format=%(refname)%00%(objecttype)%00%(*objecttype)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+        COMPARISON_REF_BYTES,
+    )
+    .ok_or_else(|| "比較元の候補一覧を取得できません".to_owned())?;
+    Ok(parse_comparison_refs(dir, &bytes))
+}
+
+fn parse_comparison_refs(dir: &Path, bytes: &[u8]) -> Vec<String> {
+    bytes[..bytes.len().min(COMPARISON_REF_BYTES)]
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            // A byte cap can stop inside a ref (or inside a UTF-8 code
+            // point). Never turn that prefix into a different candidate.
+            let line = line.strip_suffix(b"\n")?;
+            let line = std::str::from_utf8(line).ok()?;
+            let mut fields = line.split('\0');
+            let name = fields.next()?;
+            let kind = fields.next()?;
+            let target = fields.next()?;
+            (kind == "commit"
+                || target == "commit"
+                || (target == "tag" && resolve_commit(dir, name).is_ok()))
+            .then(|| name.to_owned())
+        })
+        .take(COMPARISON_REF_CAP)
+        .collect()
+}
+
+/// Both ends are immutable object IDs. A missing HEAD or merge base is a
+/// failed comparison, never an empty set of changes.
+fn comparison_range(dir: &Path, base: &BaseRef) -> Result<String, String> {
+    if !is_object_id(&base.sha) {
+        return Err("比較元のコミット ID が不正です".to_owned());
+    }
+    let head = resolve_commit(dir, "HEAD")
+        .map_err(|_| "HEAD のコミットを取得できません（未コミットのリポジトリなど）".to_owned())?;
+    let ancestor = run_git(dir, &["merge-base", &base.sha, &head]);
+    if ancestor
+        .as_deref()
+        .is_none_or(|sha| !is_object_id(sha.trim()))
+    {
+        return Err(format!(
+            "比較元 {} と HEAD の共通祖先を取得できません（無関係な履歴、浅い履歴、または Git エラー）",
+            base.name
+        ));
+    }
+    Ok(format!("{}...{head}", base.sha))
 }
 
 /// The local `main`, else the local `master`, else whatever `origin/HEAD`
 /// points at.
 fn resolve_base(dir: &Path) -> Option<BaseRef> {
-    let sha_of = |rev: &str| {
-        run_git(
-            dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{rev}^{{commit}}"),
-            ],
-        )
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    };
     for name in ["main", "master"] {
-        if let Some(sha) = sha_of(&format!("refs/heads/{name}")) {
+        if let Ok(sha) = resolve_commit(dir, &format!("refs/heads/{name}")) {
             return Some(BaseRef {
                 name: name.to_owned(),
                 sha,
             });
         }
     }
-    let name = run_git(
-        dir,
-        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-    )
-    .map(|s| s.trim().to_owned())
-    .filter(|s| !s.is_empty())?;
-    let sha = sha_of(&name)?;
+    let reference = run_git(dir, &["symbolic-ref", "refs/remotes/origin/HEAD"])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let sha = resolve_commit(dir, &reference).ok()?;
+    let name = reference
+        .strip_prefix("refs/remotes/")
+        .unwrap_or(&reference)
+        .to_owned();
     Some(BaseRef { name, sha })
 }
 
@@ -436,18 +655,26 @@ impl MergePredictions {
     pub fn predict(
         &mut self,
         worktree_root: &str,
-        branch: &str,
+        _branch: &str,
         base: Option<&BaseRef>,
     ) -> Option<Vec<String>> {
         let dir = Path::new(worktree_root);
-        let base = base?;
-        if branch == base.name {
+        let Some(base) = base else {
+            self.entries.remove(worktree_root);
+            return None;
+        };
+        let Some(head_sha) = run_git(dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .map(|s| s.trim().to_owned())
+            .filter(|s| is_object_id(s))
+        else {
+            self.entries.remove(worktree_root);
+            return None;
+        };
+        let base_sha = base.sha.clone();
+        if head_sha == base_sha {
+            self.entries.remove(worktree_root);
             return None;
         }
-        let head_sha = run_git(dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())?;
-        let base_sha = base.sha.clone();
         if let Some(entry) = self.entries.get(worktree_root)
             && entry.base == base_sha
             && entry.head == head_sha
@@ -651,7 +878,13 @@ pub const COMMIT_CAP: usize = 50;
 /// The commits on HEAD that the base branch lacks, newest first, capped at
 /// [`COMMIT_CAP`]. Empty when HEAD is on the base.
 pub fn branch_commits(dir: &Path, base: &str) -> Vec<CommitInfo> {
-    let range = format!("{base}..HEAD");
+    let Ok(base) = resolve_commit(dir, base) else {
+        return Vec::new();
+    };
+    let Ok(head) = resolve_commit(dir, "HEAD") else {
+        return Vec::new();
+    };
+    let range = format!("{base}..{head}");
     // `\x1e` opens each record, `\x1f` separates its fields; the file names
     // `--name-only` prints after the header line are only counted.
     let limit = COMMIT_CAP.to_string();
@@ -661,12 +894,15 @@ pub fn branch_commits(dir: &Path, base: &str) -> Vec<CommitInfo> {
             "-c",
             "log.showSignature=false",
             "log",
+            "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
             "-n",
             &limit,
             "--format=%x1e%H%x1f%h%x1f%an%x1f%ct%x1f%s",
             "--name-only",
             &range,
+            "--",
         ],
     )
     .unwrap_or_default();
@@ -732,7 +968,7 @@ impl CommitCache {
         {
             self.reads += 1;
         }
-        let commits = branch_commits(dir, &base.name);
+        let commits = branch_commits(dir, &base.sha);
         self.entries
             .insert(worktree_root.to_owned(), (key, commits.clone()));
         commits
@@ -757,6 +993,7 @@ pub fn commit_diff(cwd: &str, sha: &str) -> String {
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-color",
         sha,
         "--",
@@ -767,21 +1004,47 @@ pub fn commit_diff(cwd: &str, sha: &str) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn file_diff(cwd: &str, path: &str, mode: DiffMode) -> String {
-    let dir = Path::new(cwd);
-    let range = (mode == DiffMode::VsMain)
-        .then(|| base_range(dir))
+    let base = (mode == DiffMode::VsMain)
+        .then(|| resolve_base(Path::new(cwd)))
         .flatten();
+    file_diff_with_base(cwd, path, mode, base.as_ref())
+}
+
+/// The file diff using the same resolved base as the worktree listing.
+/// A missing explicit base never falls back to the repository's main.
+pub fn file_diff_with_base(
+    cwd: &str,
+    path: &str,
+    mode: DiffMode,
+    base: Option<&BaseRef>,
+) -> String {
+    let dir = Path::new(cwd);
+    let range = if mode == DiffMode::VsMain {
+        let Some(base) = base else {
+            return format!("(比較元を解決できないため差分を表示できません: {path})");
+        };
+        match comparison_range(dir, base) {
+            Ok(range) => Some(range),
+            Err(error) => return format!("({error}: {path})"),
+        }
+    } else {
+        None
+    };
     // Plain unified diff of exactly `path`: the path is a literal, not a
     // pathspec pattern, and no external diff tool or colour reformats it.
-    let mut args: Vec<&str> = vec!["--literal-pathspecs", "diff", "--no-ext-diff", "--no-color"];
+    let mut args: Vec<&str> = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+    ];
     match mode {
         DiffMode::Unstaged => {}
         DiffMode::Staged => args.push("--cached"),
-        DiffMode::VsMain => match &range {
-            Some(range) => args.push(range.as_str()),
-            None => return format!("(比較元ブランチ main / master が見つかりません: {path})"),
-        },
+        DiffMode::VsMain => args.extend(range.as_deref()),
     }
     // A rename is only paired, and its edits shown, when both of its paths
     // are in the pathspec.
@@ -791,7 +1054,9 @@ pub fn file_diff(cwd: &str, path: &str, mode: DiffMode) -> String {
     args.push("--");
     args.extend(orig.as_deref());
     args.push(path);
-    let out = run_git_capped(dir, &args, DIFF_CAP).unwrap_or_default();
+    let Some(out) = run_git_capped(dir, &args, DIFF_CAP) else {
+        return format!("(Git の差分を取得できません: {path})");
+    };
     if !out.trim().is_empty() {
         return out;
     }
@@ -929,16 +1194,41 @@ fn parse_porcelain_v2(text: &str) -> PorcelainStatus {
 fn vs_main_changes(
     top: &Path,
     range: &str,
-) -> (HashMap<String, String>, HashMap<String, (usize, usize)>) {
-    vs_main_changes_with(|args| run_git(top, args), range)
+) -> Result<(HashMap<String, String>, HashMap<String, (usize, usize)>), String> {
+    let mut failed = false;
+    let changes = vs_main_changes_with(
+        |args| {
+            let out = run_git(top, args);
+            // The combined query may fail on an older Git; successful
+            // fallback queries still give a complete answer.
+            if !args.contains(&"--raw") && out.is_none() {
+                failed = true;
+            }
+            out
+        },
+        range,
+    );
+    if failed {
+        Err("Git の比較差分一覧を取得できません".to_owned())
+    } else {
+        Ok(changes)
+    }
 }
 
 /// [`vs_main_changes`] running git through `git`.
 fn vs_main_changes_with(
-    git: impl Fn(&[&str]) -> Option<String>,
+    mut git: impl FnMut(&[&str]) -> Option<String>,
     range: &str,
 ) -> (HashMap<String, String>, HashMap<String, (usize, usize)>) {
-    if let Some(out) = git(&["diff", "--raw", "--numstat", "-z", range]) {
+    if let Some(out) = git(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--raw",
+        "--numstat",
+        "-z",
+        range,
+    ]) {
         let (statuses, stats) = parse_raw_numstat(&out);
         let paired =
             statuses.len() == stats.len() && stats.keys().all(|p| statuses.contains_key(p));
@@ -947,12 +1237,28 @@ fn vs_main_changes_with(
         }
     }
     let stats = parse_numstat(
-        git(&["diff", "--numstat", "-z", range])
-            .unwrap_or_default()
-            .split('\0'),
+        git(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            range,
+        ])
+        .unwrap_or_default()
+        .split('\0'),
     );
-    let statuses =
-        parse_name_status(&git(&["diff", "--name-status", "-z", range]).unwrap_or_default());
+    let statuses = parse_name_status(
+        &git(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            range,
+        ])
+        .unwrap_or_default(),
+    );
     (statuses, stats)
 }
 
@@ -1054,9 +1360,9 @@ u UU N... 100644 100644 100644 100644 a b c src/conflict.rs\0";
     #[test]
     fn vs_main_falls_back_to_numstat_and_name_status() {
         use std::cell::RefCell;
-        const RAW: &str = "diff --raw --numstat -z b...HEAD";
-        const NUMSTAT: &str = "diff --numstat -z b...HEAD";
-        const NAMES: &str = "diff --name-status -z b...HEAD";
+        const RAW: &str = "diff --no-ext-diff --no-textconv --raw --numstat -z b...HEAD";
+        const NUMSTAT: &str = "diff --no-ext-diff --no-textconv --numstat -z b...HEAD";
+        const NAMES: &str = "diff --no-ext-diff --no-textconv --name-status -z b...HEAD";
         let run = |answers: &[(&str, &str)]| {
             let asked = RefCell::new(Vec::new());
             let (statuses, stats) = vs_main_changes_with(
@@ -2222,5 +2528,444 @@ u UU N... 100644 100644 100644 100644 a b c src/conflict.rs\0";
         assert!(!diff.contains('\x1b'), "{diff:?}");
         assert!(commit_diff(cwd(&repo), "--output=x").starts_with("(不正なコミット指定"));
         assert!(commit_diff(cwd(&repo), "deadbeef").starts_with("(コミットを読めません"));
+    }
+
+    #[test]
+    fn comparison_candidates_include_branches_remotes_and_commit_tags() {
+        let repo = temp_repo("comparison-refs", "main");
+        git(&repo.0, &["branch", "develop"]);
+        git(
+            &repo.0,
+            &["update-ref", "refs/remotes/origin/develop", "HEAD"],
+        );
+        git(&repo.0, &["tag", "-a", "v1", "-m", "release"]);
+        let blob = run_git(&repo.0, &["rev-parse", "HEAD:old.rs"]).unwrap();
+        git(&repo.0, &["tag", "blob-only", blob.trim()]);
+        let mut bases = BaseRefs::default();
+        let root = canonical_or_raw(&repo.0);
+        bases.get(&root, &repo.0).unwrap();
+        let comparison = bases.comparisons().remove(&root).unwrap();
+        assert_eq!(comparison.requested, None);
+        assert_eq!(comparison.resolved.unwrap().name, "main");
+        assert_eq!(comparison.error, None);
+        assert_eq!(
+            comparison.choices,
+            [
+                "refs/heads/develop",
+                "refs/heads/main",
+                "refs/remotes/origin/develop",
+                "refs/tags/v1",
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_base_excludes_changes_already_in_the_chosen_branch() {
+        let repo = temp_repo("custom-base", "main");
+        git(&repo.0, &["checkout", "-q", "-b", "develop"]);
+        commit_msg_file(&repo, "upstream.rs", "upstream\n", "upstream change");
+        git(&repo.0, &["checkout", "-q", "-b", "feature"]);
+        commit_msg_file(&repo, "feature.rs", "feature\n", "feature change");
+        let automatic =
+            inspect_worktree(cwd(&repo), DiffMode::VsMain, &mut BaseRefs::default()).unwrap();
+        assert_eq!(automatic.files.len(), 2);
+        let mut bases = BaseRefs::with_choices(Some("refs/heads/develop"), &HashMap::new());
+        let custom = inspect_worktree(cwd(&repo), DiffMode::VsMain, &mut bases).unwrap();
+        assert_eq!(custom.files.len(), 1);
+        assert_eq!(custom.files[0].path, "feature.rs");
+        assert_eq!(custom.note, None);
+        let base = bases.get(&custom.repo_root, &repo.0).unwrap();
+        let diff = file_diff_with_base(cwd(&repo), "feature.rs", DiffMode::VsMain, Some(&base));
+        assert!(diff.contains("+feature\n"), "{diff}");
+        let mut commits = CommitCache::default();
+        let history = commits.commits(cwd(&repo), Some(&base));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].subject, "feature change");
+    }
+
+    #[test]
+    fn repository_choices_override_the_default_and_none_restores_auto() {
+        let first = temp_repo("choice-first", "main");
+        let second = temp_repo("choice-second", "main");
+        for repo in [&first, &second] {
+            git(&repo.0, &["branch", "develop"]);
+            git(&repo.0, &["tag", "release"]);
+        }
+        let first_root = canonical_or_raw(&first.0);
+        let second_root = canonical_or_raw(&second.0);
+        let choices = HashMap::from([(second_root.clone(), None)]);
+        let mut bases = BaseRefs::with_choices(Some("develop"), &choices);
+        assert_eq!(bases.get(&first_root, &first.0).unwrap().name, "develop");
+        assert_eq!(bases.get(&second_root, &second.0).unwrap().name, "main");
+        let info = bases.comparisons();
+        assert_eq!(info[&first_root].requested.as_deref(), Some("develop"));
+        assert_eq!(info[&second_root].requested, None);
+
+        let choices = HashMap::from([(second_root.clone(), Some("refs/tags/release".into()))]);
+        let mut bases = BaseRefs::with_choices(Some("develop"), &choices);
+        assert_eq!(bases.get(&first_root, &first.0).unwrap().name, "develop");
+        assert_eq!(
+            bases.get(&second_root, &second.0).unwrap().name,
+            "refs/tags/release"
+        );
+    }
+
+    #[test]
+    fn an_invalid_explicit_base_never_falls_back_to_main() {
+        let repo = temp_repo("invalid-base", "main");
+        git(&repo.0, &["checkout", "-q", "-b", "feature"]);
+        commit_msg_file(&repo, "feature.rs", "feature\n", "feature");
+        for reference in ["missing", "--output=unexpected", "HEAD\nmain", " "] {
+            let mut bases = BaseRefs::with_choices(Some(reference), &HashMap::new());
+            let info = inspect_worktree(cwd(&repo), DiffMode::VsMain, &mut bases).unwrap();
+            assert!(info.files.is_empty(), "{reference}");
+            assert!(info.note.as_deref().unwrap().contains("比較元"));
+            let comparison = bases.comparisons().remove(&info.repo_root).unwrap();
+            assert_eq!(comparison.requested.as_deref(), Some(reference));
+            assert_eq!(comparison.resolved, None);
+            assert!(comparison.error.is_some());
+            assert!(comparison.choices.contains(&"refs/heads/main".into()));
+            let diff = file_diff_with_base(cwd(&repo), "feature.rs", DiffMode::VsMain, None);
+            assert!(diff.contains("比較元を解決できない"), "{diff}");
+        }
+        assert!(!repo.0.join("unexpected").exists());
+    }
+
+    #[test]
+    fn ambiguous_names_are_rejected_even_when_git_warnings_are_disabled() {
+        let repo = temp_repo("ambiguous-base", "main");
+        git(&repo.0, &["tag", "topic"]);
+        commit_msg_file(&repo, "later.rs", "later\n", "later");
+        git(&repo.0, &["branch", "topic"]);
+        git(&repo.0, &["config", "core.warnAmbiguousRefs", "false"]);
+        let error = resolve_commit(&repo.0, "topic").unwrap_err();
+        assert!(error.contains("曖昧"), "{error}");
+        let branch = resolve_commit(&repo.0, "refs/heads/topic").unwrap();
+        let tag = resolve_commit(&repo.0, "refs/tags/topic").unwrap();
+        assert_ne!(branch, tag);
+        let mut bases = BaseRefs::with_choices(Some("topic"), &HashMap::new());
+        let root = canonical_or_raw(&repo.0);
+        assert!(bases.get(&root, &repo.0).is_none());
+        assert!(bases.comparisons()[&root].error.is_some());
+    }
+
+    #[test]
+    fn comparison_accepts_commit_expressions_and_tags_but_not_blobs() {
+        let repo = temp_repo("comparison-expressions", "trunk");
+        let original = resolve_commit(&repo.0, "HEAD").unwrap();
+        git(&repo.0, &["tag", "-a", "release", "-m", "release"]);
+        commit_msg_file(&repo, "later.rs", "later\n", "later");
+        for reference in [original.as_str(), "trunk~1", "refs/tags/release"] {
+            let mut bases = BaseRefs::with_choices(Some(reference), &HashMap::new());
+            let info = inspect_worktree(cwd(&repo), DiffMode::VsMain, &mut bases).unwrap();
+            assert_eq!(info.note, None, "{reference}");
+            assert_eq!(info.files.len(), 1, "{reference}");
+            assert_eq!(bases.get(&info.repo_root, &repo.0).unwrap().sha, original);
+        }
+        let blob = run_git(&repo.0, &["rev-parse", "HEAD:old.rs"]).unwrap();
+        assert!(resolve_commit(&repo.0, blob.trim()).is_err());
+        assert!(resolve_commit(&repo.0, "HEAD:old.rs").is_err());
+    }
+
+    #[test]
+    fn worktree_relative_revisions_cannot_be_a_repository_wide_comparison() {
+        let repo = temp_repo("relative-comparison", "main");
+        let _cleanup = TempRepo(PathBuf::from(format!("{}-wt", repo.0.display())));
+        let feature = add_worktree(&repo, "feature", "feature");
+        commit_file(&feature, "new.rs", "new\n");
+        for reference in [
+            "HEAD",
+            "HEAD~1",
+            "HEAD^",
+            "@",
+            "@~1",
+            "@{-1}",
+            "@{upstream}",
+            "ORIG_HEAD",
+            "FETCH_HEAD",
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "REVERT_HEAD",
+            "CHERRY_PICK_HEAD",
+            "BISECT_HEAD",
+            "AUTO_MERGE",
+            "MERGE_AUTOSTASH",
+            "refs/worktree/custom",
+            "refs/bisect/good",
+            "refs/rewritten/onto",
+            "worktrees/feature/HEAD",
+            "main-worktree/HEAD",
+            ":/new",
+        ] {
+            for dir in [&repo.0, &feature] {
+                let error = resolve_comparison_commit(dir, reference).unwrap_err();
+                assert!(error.contains("ワークツリーに依存"), "{reference}: {error}");
+            }
+            let mut bases = BaseRefs::with_choices(Some(reference), &HashMap::new());
+            let root = canonical_or_raw(&repo.0);
+            assert!(bases.get(&root, &feature).is_none(), "{reference}");
+            assert!(bases.get(&root, &repo.0).is_none(), "{reference}");
+        }
+        // The same commit is available through a branch expression or a
+        // fully qualified shared ref, whichever worktree is inspected first.
+        let expected = resolve_commit(&repo.0, "main").unwrap();
+        assert_eq!(
+            resolve_comparison_commit(&repo.0, "feature~1").unwrap(),
+            expected
+        );
+        assert_eq!(
+            resolve_comparison_commit(&feature, "feature~1").unwrap(),
+            expected
+        );
+        git(&repo.0, &["branch", "ORIG_HEAD"]);
+        assert_eq!(
+            resolve_comparison_commit(&feature, "refs/heads/ORIG_HEAD").unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn comparison_choices_are_bounded_but_an_omitted_ref_can_still_be_selected() {
+        use std::io::Write;
+        let repo = temp_repo("many-comparison-refs", "main");
+        let sha = resolve_commit(&repo.0, "HEAD").unwrap();
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&repo.0)
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for number in 0..COMPARISON_REF_CAP + 3 {
+            writeln!(input, "update refs/heads/candidate-{number:04} {sha}").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let choices = comparison_refs(&repo.0).unwrap();
+        assert_eq!(choices.len(), COMPARISON_REF_CAP);
+        let omitted = format!("refs/heads/candidate-{:04}", COMPARISON_REF_CAP + 2);
+        assert!(!choices.contains(&omitted));
+        let mut bases = BaseRefs::with_choices(Some(&omitted), &HashMap::new());
+        let selected = bases.get(cwd(&repo), &repo.0).unwrap();
+        assert_eq!(selected.name, omitted);
+        assert_eq!(selected.sha, sha);
+    }
+
+    #[test]
+    fn comparison_choices_never_include_truncated_or_invalid_utf8_names() {
+        let repo = temp_repo("bounded-ref-lines", "main");
+        let complete = b"refs/heads/complete\0commit\0\n";
+        let mut bytes = complete.to_vec();
+        bytes.extend_from_slice(b"refs/heads/partial\0commit\0");
+        assert_eq!(
+            parse_comparison_refs(&repo.0, &bytes),
+            ["refs/heads/complete"]
+        );
+        let mut bytes = complete.to_vec();
+        bytes.extend_from_slice(b"refs/heads/invalid\xff\0commit\0\n");
+        assert_eq!(
+            parse_comparison_refs(&repo.0, &bytes),
+            ["refs/heads/complete"]
+        );
+        let mut bytes = complete.to_vec();
+        bytes.extend_from_slice(b"refs/heads/too-long-");
+        bytes.resize(COMPARISON_REF_BYTES + 1, b'x');
+        bytes.extend_from_slice(b"\0commit\0\n");
+        assert_eq!(
+            parse_comparison_refs(&repo.0, &bytes),
+            ["refs/heads/complete"]
+        );
+    }
+
+    #[test]
+    fn every_comparison_uses_the_resolved_sha_after_the_named_branch_moves() {
+        let repo = temp_repo("pinned-comparison", "main");
+        git(&repo.0, &["branch", "develop"]);
+        git(&repo.0, &["checkout", "-q", "-b", "feature"]);
+        commit_msg_file(&repo, "feature.rs", "feature\n", "feature");
+        let root = canonical_or_raw(&repo.0);
+        let mut bases = BaseRefs::with_choices(Some("develop"), &HashMap::new());
+        let base = bases.get(&root, &repo.0).unwrap();
+        git(&repo.0, &["branch", "-f", "develop", "HEAD"]);
+        let info = inspect_worktree(cwd(&repo), DiffMode::VsMain, &mut bases).unwrap();
+        assert_eq!(info.files.len(), 1);
+        assert_eq!(bases.get(&root, &repo.0).unwrap(), base);
+        let diff = file_diff_with_base(cwd(&repo), "feature.rs", DiffMode::VsMain, Some(&base));
+        assert!(diff.contains("+feature\n"), "{diff}");
+        assert_eq!(
+            CommitCache::default()
+                .commits(cwd(&repo), Some(&base))
+                .len(),
+            1
+        );
+        let mut merges = MergePredictions::default();
+        assert_eq!(
+            merges.predict(cwd(&repo), "feature", Some(&base)),
+            Some(vec![])
+        );
+        assert_eq!(merges.runs(), 1);
+        let mut refreshed = BaseRefs::with_choices(Some("develop"), &HashMap::new());
+        let new_base = refreshed.get(&root, &repo.0).unwrap();
+        assert_ne!(new_base.sha, base.sha);
+        assert!(
+            inspect_worktree(cwd(&repo), DiffMode::VsMain, &mut refreshed)
+                .unwrap()
+                .files
+                .is_empty()
+        );
+        assert_eq!(merges.predict(cwd(&repo), "feature", Some(&new_base)), None);
+        assert!(merges.tree(cwd(&repo)).is_none());
+    }
+
+    #[test]
+    fn unrelated_histories_and_unborn_head_are_explained_not_shown_as_clean() {
+        let repo = temp_repo("unrelated-comparison", "main");
+        git(&repo.0, &["checkout", "-q", "--orphan", "unrelated"]);
+        git(
+            &repo.0,
+            &["commit", "-q", "--allow-empty", "-m", "unrelated root"],
+        );
+        git(&repo.0, &["checkout", "-q", "main"]);
+        let mut bases = BaseRefs::with_choices(Some("unrelated"), &HashMap::new());
+        let info = inspect_worktree(cwd(&repo), DiffMode::VsMain, &mut bases).unwrap();
+        assert!(info.files.is_empty());
+        assert!(info.note.as_deref().unwrap().contains("共通祖先"));
+        let base = bases.get(&info.repo_root, &repo.0).unwrap();
+        let diff = file_diff_with_base(cwd(&repo), "old.rs", DiffMode::VsMain, Some(&base));
+        assert!(diff.contains("共通祖先"), "{diff}");
+
+        git(
+            &repo.0,
+            &["checkout", "-q", "--orphan", "not-yet-committed"],
+        );
+        let info =
+            inspect_worktree(cwd(&repo), DiffMode::VsMain, &mut BaseRefs::default()).unwrap();
+        assert!(info.files.is_empty());
+        assert!(info.note.as_deref().unwrap().contains("HEAD"));
+    }
+
+    #[test]
+    fn a_failed_git_read_is_not_reported_as_a_clean_worktree() {
+        let repo = temp_repo("failed-read", "main");
+        std::fs::write(repo.0.join(".git/index"), "invalid index").unwrap();
+        let info =
+            inspect_worktree(cwd(&repo), DiffMode::Staged, &mut BaseRefs::default()).unwrap();
+        assert!(info.note.as_deref().unwrap().contains("取得できません"));
+        let diff = file_diff_with_base(cwd(&repo), "old.rs", DiffMode::Staged, None);
+        assert!(diff.contains("Git の差分を取得できません"), "{diff}");
+    }
+
+    #[test]
+    fn missing_comparison_or_head_discards_an_earlier_merge_prediction() {
+        let repo = temp_repo("discard-prediction", "main");
+        git(&repo.0, &["checkout", "-q", "-b", "feature"]);
+        commit_msg_file(&repo, "feature.rs", "feature\n", "feature");
+        let base = base_of(&repo.0).unwrap();
+        let mut merges = MergePredictions::default();
+        assert_eq!(
+            merges.predict(cwd(&repo), "feature", Some(&base)),
+            Some(vec![])
+        );
+        assert!(merges.tree(cwd(&repo)).is_some());
+        assert_eq!(merges.predict(cwd(&repo), "feature", None), None);
+        assert!(merges.tree(cwd(&repo)).is_none());
+        merges.predict(cwd(&repo), "feature", Some(&base));
+        assert!(merges.tree(cwd(&repo)).is_some());
+        git(&repo.0, &["checkout", "-q", "--orphan", "unborn"]);
+        assert_eq!(merges.predict(cwd(&repo), "unborn", Some(&base)), None);
+        assert!(merges.tree(cwd(&repo)).is_none());
+    }
+
+    #[test]
+    fn comparison_reads_preserve_refs_index_and_working_files() {
+        let repo = temp_repo("comparison-read-only", "main");
+        git(&repo.0, &["checkout", "-q", "-b", "feature"]);
+        commit_msg_file(&repo, "feature.rs", "committed feature\n", "feature");
+        std::fs::write(repo.0.join("old.rs"), "staged change\n").unwrap();
+        git(&repo.0, &["add", "old.rs"]);
+        std::fs::write(repo.0.join("old.rs"), "unstaged change\n").unwrap();
+        std::fs::write(repo.0.join("untracked.rs"), "untracked change\n").unwrap();
+        let state = || {
+            (
+                run_git(&repo.0, &["show-ref", "--head"]).unwrap(),
+                [
+                    ".git/HEAD",
+                    ".git/index",
+                    "old.rs",
+                    "feature.rs",
+                    "untracked.rs",
+                ]
+                .map(|path| std::fs::read(repo.0.join(path)).unwrap()),
+            )
+        };
+        let before = state();
+        let root = canonical_or_raw(&repo.0);
+        let mut bases = BaseRefs::with_choices(Some("refs/heads/main"), &HashMap::new());
+        let base = bases.get(&root, &repo.0).unwrap();
+        for mode in DiffMode::ALL {
+            let info = inspect_worktree(cwd(&repo), mode, &mut bases).unwrap();
+            for file in info.files {
+                let _ = file_diff_with_base(cwd(&repo), &file.path, mode, Some(&base));
+            }
+        }
+        for commit in CommitCache::default().commits(cwd(&repo), Some(&base)) {
+            let _ = commit_diff(cwd(&repo), &commit.sha);
+        }
+        assert!(
+            MergePredictions::default()
+                .predict(cwd(&repo), "feature", Some(&base))
+                .is_some()
+        );
+        assert_eq!(state(), before, "review changed repository state");
+    }
+
+    #[test]
+    fn diff_and_commit_previews_never_run_configured_text_converters() {
+        let repo = temp_repo("no-textconv", "main");
+        std::fs::write(repo.0.join(".gitattributes"), "old.rs diff=noa-preview\n").unwrap();
+        git(&repo.0, &["add", ".gitattributes"]);
+        git(&repo.0, &["commit", "-q", "-m", "attributes"]);
+        std::fs::write(
+            repo.0.join(".git/noa-textconv-test.sh"),
+            "#!/bin/sh\necho invoked > .git/textconv-called\ncat \"$1\"\n",
+        )
+        .unwrap();
+        git(
+            &repo.0,
+            &[
+                "config",
+                "diff.noa-preview.textconv",
+                "sh .git/noa-textconv-test.sh",
+            ],
+        );
+        git(&repo.0, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.0.join("old.rs"), "fn without_converter() {}\n").unwrap();
+        for mode in DiffMode::ALL {
+            if mode == DiffMode::Staged {
+                git(&repo.0, &["add", "old.rs"]);
+            } else if mode == DiffMode::VsMain {
+                git(&repo.0, &["commit", "-q", "-m", "feature"]);
+            }
+            let info = inspect_worktree(cwd(&repo), mode, &mut BaseRefs::default()).unwrap();
+            assert_eq!(info.note, None);
+            let diff = file_diff(cwd(&repo), "old.rs", mode);
+            assert!(
+                diff.contains("+fn without_converter() {}"),
+                "{mode:?}: {diff}"
+            );
+            assert!(!repo.0.join(".git/textconv-called").exists());
+        }
+        let sha = resolve_commit(&repo.0, "HEAD").unwrap();
+        assert!(commit_diff(cwd(&repo), &sha).contains("+fn without_converter() {}"));
+        assert_eq!(commits_of(&repo.0).len(), 1);
+        assert!(!repo.0.join(".git/textconv-called").exists());
     }
 }

@@ -251,11 +251,15 @@ pub fn prepare(
                 .unwrap_or("snapshot")
         ));
         fs::atomic_write(&patch, &delta.patch)?;
+        // Capture hashes tracked changes separately from untracked files.
+        // Update only this new worktree's index so additions, renames and
+        // deletions keep the same classification when its snapshot is read.
         let result = command(
             destination,
             &[
                 "apply",
                 "--binary",
+                "--index",
                 "--",
                 patch.to_str().ok_or("patchパスが不正です")?,
             ],

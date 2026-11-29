@@ -928,7 +928,9 @@ impl Engine {
             .nodes
             .get_mut(id)
             .expect("definition has runtime state");
-        if node.attempt > 0 {
+        // Pending retries already archived their failed attempt when they
+        // were scheduled; invalidation must not record that attempt twice.
+        if node.attempt > 0 && node.state != NodeState::Pending {
             node.history.push(AttemptRecord {
                 attempt: node.attempt,
                 state: node.state,
@@ -968,7 +970,8 @@ impl Engine {
             return Err(EngineError("変更に依存する工程がまだ動作しています".into()));
         }
         for descendant in descendants {
-            if self.run.nodes[&descendant].state != NodeState::Pending {
+            let node = &self.run.nodes[&descendant];
+            if node.state != NodeState::Pending || node.retry_at.is_some() {
                 self.reset_node(&descendant);
                 self.record(
                     now,

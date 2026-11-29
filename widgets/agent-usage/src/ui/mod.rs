@@ -9,6 +9,7 @@
 //! the index, the period or the filter changed.
 
 pub mod charts;
+pub mod explore;
 pub mod limits;
 pub mod prefs;
 pub mod stats;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged,
+    SegmentedControl, SelectionChanged, TextField,
 };
 use noa_gpui_core::{
     Appearance, Event, Key, Message, Role, Style, Theme, UiTree, Widget, WidgetId,
@@ -32,7 +33,9 @@ use agent_usage::history::{self, History, Series};
 use agent_usage::limits::LimitsHandle;
 use agent_usage::model::{Origin, SourceState, Unix, UsageSource};
 use agent_usage::paths::{self, Roots};
-use agent_usage::stats::types::{AgentFilter, Period, StatsReport};
+use agent_usage::stats::types::{
+    AgentFilter, KeyRow, Period, PeriodComparison, StatsAnalysis, StatsQuery, StatsReport,
+};
 use agent_usage::stats::{self as stats_index, Index, StatsHandle};
 use agent_usage::time::{self, FixedTz, SystemTz, Tz};
 
@@ -59,6 +62,22 @@ pub trait Feed {
         tz: &dyn Tz,
         force: bool,
     ) -> Option<StatsReport>;
+    /// The complete selection and its project catalog. Legacy/test feeds
+    /// can still provide an unscoped report through `report`.
+    fn analysis(
+        &mut self,
+        query: &StatsQuery,
+        now: Unix,
+        tz: &dyn Tz,
+        force: bool,
+    ) -> Option<StatsAnalysis> {
+        self.report(query.period, query.agent, now, tz, force)
+            .map(|report| StatsAnalysis {
+                projects: report.per_project.clone(),
+                report,
+                comparison: None,
+            })
+    }
     /// The limit history over `range`, one series per window.
     fn limit_series(&self, range: (Unix, Unix)) -> Vec<Series>;
     /// Offers a source to the history store.
@@ -137,6 +156,27 @@ impl Feed for LiveFeed {
         }
     }
 
+    fn analysis(
+        &mut self,
+        query: &StatsQuery,
+        now: Unix,
+        tz: &dyn Tz,
+        force: bool,
+    ) -> Option<StatsAnalysis> {
+        let index = self.stats.index();
+        let same = self
+            .last_index
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, &index));
+        if same && !force && now / 60 == self.last_minute {
+            return None;
+        }
+        self.last_minute = now / 60;
+        let analysis = stats_index::analyze(&index, query, now, tz);
+        self.last_index = Some(index);
+        Some(analysis)
+    }
+
     fn offer(&mut self, source: &UsageSource, now: Unix) {
         let Some(history) = &mut self.history else {
             return;
@@ -195,6 +235,18 @@ impl Feed for DemoFeed {
             .collect()
     }
 
+    fn analysis(
+        &mut self,
+        query: &StatsQuery,
+        now: Unix,
+        tz: &dyn Tz,
+        force: bool,
+    ) -> Option<StatsAnalysis> {
+        force.then(|| {
+            crate::demo::analysis(query.period, query.agent, query.project.as_deref(), now, tz)
+        })
+    }
+
     fn offer(&mut self, _source: &UsageSource, _now: Unix) {}
 
     fn is_demo(&self) -> bool {
@@ -241,10 +293,14 @@ pub struct AgentUsage {
     clock: Clock,
     prefs: Prefs,
     store: Option<PrefsStore>,
+    prefs_failed: bool,
     /// The latest of each source, in `Agent::ALL` order; `None` until its first
     /// answer, which the card shows as being fetched.
     sources: [Option<UsageSource>; 3],
     report: StatsReport,
+    projects: Vec<KeyRow>,
+    comparison: Option<PeriodComparison>,
+    explorer: explore::Explorer,
     tabs: WidgetId,
     period: WidgetId,
     agent: WidgetId,
@@ -252,6 +308,7 @@ pub struct AgentUsage {
     status: WidgetId,
     limits_host: WidgetId,
     stats_host: WidgetId,
+    stats_shell: WidgetId,
     /// The minute the shown tab was built for (ages and "today" move).
     built_minute: Option<Unix>,
     /// Each source's state, aged, when the tab was built: a value going stale
@@ -284,7 +341,7 @@ impl AgentUsage {
                     top: length(10.0),
                     bottom: length(10.0),
                 },
-                ..style::row(14.0)
+                ..style::wrap_row(10.0)
             })
             .background(Role::Surface),
         );
@@ -339,7 +396,9 @@ impl AgentUsage {
             ..fill()
         };
         let limits_host = tree.insert(Some(body), ScrollView::new(scroll_style()));
-        let stats_host = tree.insert(Some(body), ScrollView::new(scroll_style()));
+        let stats_shell = tree.insert(Some(body), Container::new(fill()));
+        let explorer = explore::Explorer::new(&mut tree, stats_shell);
+        let stats_host = tree.insert(Some(stats_shell), ScrollView::new(scroll_style()));
 
         let now = clock.now();
         let mut screen = AgentUsage {
@@ -348,8 +407,12 @@ impl AgentUsage {
             clock,
             prefs,
             store,
+            prefs_failed: false,
             sources: Default::default(),
             report: StatsReport::empty((now, now)),
+            projects: Vec::new(),
+            comparison: None,
+            explorer,
             tabs,
             period,
             agent,
@@ -357,6 +420,7 @@ impl AgentUsage {
             status,
             limits_host,
             stats_host,
+            stats_shell,
             built_minute: None,
             built_states: Vec::new(),
             stats_scrolls: Vec::new(),
@@ -388,14 +452,14 @@ impl AgentUsage {
             self.sources[at] = Some(source);
             changed = true;
         }
-        if let Some(report) = self.feed.report(
-            self.prefs.period,
-            self.prefs.agent,
-            now,
-            self.clock.tz(),
-            force_report,
-        ) {
-            self.report = report;
+        let query = self.query();
+        if let Some(analysis) = self
+            .feed
+            .analysis(&query, now, self.clock.tz(), force_report)
+        {
+            self.report = analysis.report;
+            self.projects = analysis.projects;
+            self.comparison = analysis.comparison;
             changed = true;
         }
         let minute = now / 60;
@@ -449,6 +513,7 @@ impl AgentUsage {
         self.built_states = self.aged_states(now);
         let shown = self.prefs.tab;
         self.tree.set_hidden(self.limits_host, shown != Tab::Limits);
+        self.tree.set_hidden(self.stats_shell, shown != Tab::Stats);
         self.tree.set_hidden(self.stats_host, shown != Tab::Stats);
         let status = self.status_text();
         self.tree
@@ -478,6 +543,12 @@ impl AgentUsage {
                 );
             }
             Tab::Stats => {
+                self.explorer.update(
+                    &mut self.tree,
+                    text,
+                    &self.projects,
+                    self.prefs.project.as_deref(),
+                );
                 // The tables are rebuilt every minute: keep where each one
                 // was scrolled sideways.
                 let saved: Vec<(&str, String)> = self
@@ -495,6 +566,8 @@ impl AgentUsage {
                     &self.report,
                     self.prefs.period,
                     self.prefs.agent,
+                    self.comparison.as_ref(),
+                    self.clock.tz(),
                 );
                 for (name, id) in &self.stats_scrolls {
                     if let Some((_, state)) = saved.iter().find(|(n, _)| n == name) {
@@ -513,8 +586,13 @@ impl AgentUsage {
         } else {
             format!("ログ {} ファイル", c.files_total)
         };
-        if self.feed.is_demo() {
+        let files = if self.feed.is_demo() {
             format!("デモ表示 · {files}")
+        } else {
+            files
+        };
+        if self.prefs_failed {
+            format!("{files} · 表示設定を保存できません")
         } else {
             files
         }
@@ -524,16 +602,22 @@ impl AgentUsage {
         if prefs == self.prefs {
             return;
         }
-        let report_changed = prefs.period != self.prefs.period || prefs.agent != self.prefs.agent;
-        self.prefs = prefs;
+        let report_changed = prefs.period != self.prefs.period
+            || prefs.agent != self.prefs.agent
+            || prefs.project != self.prefs.project;
         if let Some(store) = &mut self.store {
-            store.save(&prefs);
+            self.prefs_failed = !store.save(&prefs);
         }
         let (tab, period, agent) = (
             prefs.tab.index(),
             period_index(prefs.period),
             filter_index(prefs.agent),
         );
+        self.prefs = prefs;
+        if report_changed {
+            self.explorer.page = 0;
+            self.explorer.notice(&mut self.tree, "");
+        }
         let select = |tree: &mut UiTree, id: WidgetId, i: usize| {
             tree.update::<SegmentedControl, _>(id, |s, cx| {
                 if s.selected().get(i) != Some(&true) {
@@ -552,7 +636,7 @@ impl AgentUsage {
     }
 
     pub fn press(&mut self, c: char, text: &mut TextStore) -> bool {
-        let p = self.prefs;
+        let p = self.prefs.clone();
         match c {
             '1' => self.set_prefs(
                 Prefs {
@@ -590,6 +674,7 @@ impl AgentUsage {
                 text,
             ),
             'r' => self.refresh_all(text),
+            '/' if p.tab == Tab::Stats => self.explorer.set_open(&mut self.tree, true),
             _ => return false,
         }
         true
@@ -598,6 +683,35 @@ impl AgentUsage {
     fn refresh_all(&mut self, text: &mut TextStore) {
         self.feed.refresh();
         self.poll(true, text);
+    }
+
+    fn query(&self) -> StatsQuery {
+        StatsQuery {
+            period: self.prefs.period,
+            agent: self.prefs.agent,
+            project: self.prefs.project.clone(),
+        }
+    }
+
+    fn copy_report(&mut self, format: agent_usage::export::Format) {
+        let analysis = StatsAnalysis {
+            report: self.report.clone(),
+            projects: Vec::new(),
+            comparison: self.comparison.clone(),
+        };
+        let notice =
+            match agent_usage::export::render(&analysis, &self.query(), self.clock.now(), format) {
+                Ok(report) => {
+                    self.tree.clipboard().write_text(&report);
+                    if self.tree.clipboard().read_text().as_deref() == Some(report.as_str()) {
+                        "選択中の条件・比較・欠測情報を含むレポートをコピーしました".to_owned()
+                    } else {
+                        "レポートをコピーできませんでした。もう一度お試しください".to_owned()
+                    }
+                }
+                Err(error) => format!("レポートをコピーできませんでした: {error}"),
+            };
+        self.explorer.notice(&mut self.tree, notice);
     }
 }
 
@@ -646,14 +760,46 @@ impl Screen for AgentUsage {
 
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
         if let Event::KeyDown {
+            key: Key::Escape, ..
+        } = &event
+            && self.prefs.tab == Tab::Stats
+            && self.explorer.open
+            && self
+                .tree
+                .get::<TextField>(self.explorer.search)
+                .is_none_or(|field| field.composition().is_empty())
+        {
+            self.explorer.set_open(&mut self.tree, false);
+            return;
+        }
+        if let Event::KeyDown {
             key: Key::Char(c),
             modifiers,
         } = &event
             && !(modifiers.ctrl || modifiers.alt || modifiers.meta || modifiers.command)
+            && self.tree.focused() != Some(self.explorer.search)
             && self.press(c.to_ascii_lowercase(), text)
         {
             return;
         }
+        // Buttons in the pinned toolkit activate with Space. Also accept
+        // Enter on the focused button, including project results.
+        let event = match event {
+            Event::KeyDown {
+                key: Key::Enter,
+                modifiers,
+            } if !(modifiers.ctrl || modifiers.alt || modifiers.meta || modifiers.command)
+                && self.tree.focused().is_some_and(|id| {
+                    self.tree.is_enabled(id) && self.tree.get::<Button>(id).is_some()
+                }) =>
+            {
+                Event::KeyDown {
+                    key: Key::Space,
+                    modifiers,
+                }
+            }
+            event => event,
+        };
         self.tree.dispatch(event, text);
         for message in self.tree.take_messages() {
             self.handle(message, text);
@@ -661,7 +807,28 @@ impl Screen for AgentUsage {
     }
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
-        let p = self.prefs;
+        if self.prefs.tab == Tab::Stats
+            && let Some(action) = self.explorer.handle(
+                &mut self.tree,
+                &message,
+                text,
+                &self.projects,
+                self.prefs.project.as_deref(),
+            )
+        {
+            match action {
+                explore::Action::Select(project) => {
+                    let prefs = Prefs {
+                        project,
+                        ..self.prefs.clone()
+                    };
+                    self.set_prefs(prefs, text);
+                }
+                explore::Action::Copy(format) => self.copy_report(format),
+            }
+            return;
+        }
+        let p = self.prefs.clone();
         if let Some(SelectionChanged(i)) = message.downcast_ref::<SelectionChanged>() {
             let i = *i;
             if message.source == self.tabs {
@@ -697,3 +864,7 @@ pub fn default_prefs_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "exploration_tests.rs"]
+mod exploration_tests;

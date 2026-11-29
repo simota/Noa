@@ -58,6 +58,33 @@ impl AgentFilter {
     }
 }
 
+/// A reusable statistics selection. Project names are the exact display paths
+/// in the index (for example `~/work/noa`), not filesystem paths to open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatsQuery {
+    pub period: Period,
+    pub agent: AgentFilter,
+    pub project: Option<String>,
+}
+
+/// Comparable, completed UTC hours in the selected local-calendar period and
+/// the same period shifted back by 1, 7 or 30 calendar days. Report ranges
+/// include both endpoints; the end is one second before the cutoff hour.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeriodComparison {
+    pub current: StatsReport,
+    pub previous: StatsReport,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatsAnalysis {
+    /// The selected report, including its current, potentially incomplete hour.
+    pub report: StatsReport,
+    /// Every project in the selected period and agent, before project filtering.
+    pub projects: Vec<KeyRow>,
+    pub comparison: Option<PeriodComparison>,
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tokens {
     /// Fresh, uncached input.
@@ -187,6 +214,9 @@ pub struct Coverage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatsReport {
     pub range: (Unix, Unix),
+    /// A project-scoped report cannot attribute tool names or Noa workers:
+    /// `tools` is empty and worker counts are zero, meaning unavailable here.
+    pub project: Option<String>,
     pub total: Counts,
     pub per_agent: Vec<(Agent, Counts, Availability)>,
     pub per_model: Vec<ModelRow>,
@@ -220,6 +250,7 @@ impl StatsReport {
     pub fn empty(range: (Unix, Unix)) -> StatsReport {
         StatsReport {
             range,
+            project: None,
             total: Counts::empty(),
             per_agent: Vec::new(),
             per_model: Vec::new(),

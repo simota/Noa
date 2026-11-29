@@ -152,7 +152,8 @@ not saved.
   because hashing them would pass the bounds below in most projects and make
   every turn incomplete; the inside of a repository embedded as a gitlink
   without a `.gitmodules` file; and the inside of a nested repository that has
-  submodules or a filter in its own config (its status could run them). A write
+  submodules, a filter, or partial clone/promisor settings in its own config
+  (its status could run a filter or fetch missing objects). A write
   there is not found. The guard's git
   reads no global config, so a `core.excludesFile` set only in `~/.gitconfig`
   does not apply: what it hides is compared like any untracked file.
@@ -165,6 +166,12 @@ not saved.
   `.gitmodules` file is refused before a pane opens, because `git status` could
   run a filter program or read a submodule's own config. The message names the
   filter.
+- **Partial clones and promisor remotes are refused.** Ember checks the presence
+  of these settings, including Git config includes, before taking a project
+  snapshot, creating a change worktree, summarizing or removing one, or opening
+  its diff. Reading a missing object could otherwise start a repository-configured
+  remote helper and write into the shared Git object store before any agent runs.
+  Use a regular clone; Ember does not fetch missing objects on your behalf.
 - **Your own edits count.** The guard cannot tell the agent's writes from yours.
   Editing the project in another pane, or a build or formatter running, during a
   turn fails that turn. This is most likely in conversations. A turn whose agent
@@ -272,6 +279,12 @@ retained history. An older page stays anchored while new replies arrive.
 Activity and the recent activity cards use that same scope. Changing scope
 resets search and paging, without replacing the text being edited.
 
+Artifact, export, attachment and Workflow handoff previews belong to the request
+that opened them. Changing page or scope, opening another preview, or closing a
+preview invalidates the pending display, including a late error. A result from
+an older request cannot replace a newer preview or a deletion confirmation.
+Artifact and handoff results are also discarded if their source run was deleted.
+
 In a project scope the agent runs with the project as its working directory and
 can read it, so unlike a plain text model it can look at files you did not
 attach. Ember does not choose which files; the agent does. The personal scope runs
@@ -289,6 +302,12 @@ into later turns. Until then the old pane stays open with that session. Existing
 agent CLI already stored in its own history can still contain the old
 information. Delete the corresponding history and artifacts separately when
 removing those local copies is intended.
+
+Memory edits use the revision that was loaded into the editor. If a save's
+acknowledgement is lost and retried while another window edits the same memory,
+the receipt advances the draft only to the revision saved by that operation.
+It does not adopt the other window's newer revision without loading it into the
+editor, so the next save still detects a conflict and preserves the draft.
 
 ## Reusing requests and results
 
@@ -354,13 +373,25 @@ is not a Git project, or the repository is refused by the guard).
 `<data dir>/worktrees/<repo-hash>/<run-id>` (under Ember's data directory,
 normally `~/Library/Application Support/noa/ember/worktrees/…`, never inside your
 repository; the hash identifies the repository's common Git directory) when it
-accepts the run. The backend creates it with `git worktree add --detach` from
-`HEAD`, verifies it (canonical path, registered by git, detached at the base),
-and only then records it as **owned** together with the **base commit**, and
-only then starts the agent. The agent's working directory is the worktree at the
+accepts the run. The backend registers it with
+`git worktree add --detach --no-checkout` from `HEAD`, verifies its ownership,
+and checks the new worktree's effective Git configuration before populating any
+files. This catches filters and promisor remotes enabled only by a conditional
+include for the new worktree. The initial checkout refuses unexpected files
+instead of overwriting another writer's work. Ember verifies the path,
+registration, base commit and configuration again, records it as **owned**
+together with the **base commit**, and only then starts the agent.
+The agent's working directory is the worktree at the
 scope's subdirectory (`<worktree>/<subdir>`), and its brief limits the change to
 that directory; a subdirectory missing from `HEAD` is refused before the turn.
 Cards show the path shortened to its last four parts.
+
+If setup fails after registration, Ember leaves that registration and directory
+at the path reported in the error. A configuration refusal before checkout
+leaves the worktree unpopulated; a later failure may leave some files. No agent
+starts. Ember does not force-remove that directory or prune other registrations.
+Because this setup never reached the owned state, deleting the failed request
+does not remove it either; inspect the reported path before removing it manually.
 
 Before and after the turn Ember compares your checkout (including config and
 local branches and tags) and the repository's shared Git area (`config`,
@@ -410,6 +441,18 @@ turn also trips it (a false 要確認, never a missed change).
   clean unowned worktree stays under the data directory and is not removed
   automatically.
 
+The confirmation for clearing a scope names all of its deletion targets:
+conversation, requests (including research, documents and changes), saved
+artifacts, Workflow handoff copies and owned worktrees that can be removed.
+Saved memories are managed separately. Pending work, held agents and worktrees
+that cannot be safely removed still prevent clearing the scope.
+
+![Scope deletion confirmation naming requests, artifacts, handoffs and worktrees, at 1120 by 780](images/ember/clear-scope.png)
+
+![The same confirmation at the minimum 720 by 640 size](images/ember/clear-scope-small.png)
+
+These are offline fixture renders; the delete button is disabled in demo mode.
+
 **Delegation without confirmation.** In a Git project, the conversation agent may
 return a request to change files in its reply, and Ember then starts a change run
 **without asking you**. The brief tells the agent to do this only when you
@@ -450,10 +493,10 @@ or submodules are refused by the existing safety checks. Store/worktree paths,
 Git registration, repository identity, configuration and HEAD are checked before
 and after reading. New files are opened without following links.
 
-Repositories configured for partial clone or a promisor remote are also refused,
-including settings loaded through Git config includes. Reading a missing object
-could otherwise fetch from a remote and write into the shared Git object store.
-Use a regular clone for this preview; it does not fetch objects on your behalf.
+The shared guard also refuses repositories configured for partial clone or a
+promisor remote, including settings loaded through Git config includes. This
+check applies to both execution setup and previews; neither fetches missing
+objects on your behalf.
 
 The tracked portion is limited to 256 KiB, and the whole preview to 512 KiB.
 At most 100 untracked files are shown, with 64 KiB per file. Omitted files or
@@ -602,7 +645,9 @@ contain history, memories and shared text. An agent writes its reply only in its
 own area under `work/` (`t0/<scope>/`, `t1/<run>/`, `t2/<run>/`), with a
 per-turn nonce that the reply must repeat; a reply for another turn or scope is
 rejected. Deleting a run removes its brief, reply area and artifact. Worktrees are
-not in the store proper; they live beside it under `worktrees/`. Export returns the
+not part of the immutable state snapshots; they live under the data directory's
+`worktrees/`.
+Export returns the
 local state. Archived runs remain stored and consume the retention allowance;
 deleting completed runs removes their local messages, artifact and stored handoff
 copies. Clearing a conversation is scoped and is refused while that scope has

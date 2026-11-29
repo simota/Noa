@@ -1001,7 +1001,7 @@ fn git_state(
     };
     let mut state = BTreeMap::new();
     for (base, roots) in [
-        (&common, &["hooks", "info"][..]),
+        (&common, &["info"][..]),
         (
             &own,
             &[
@@ -1053,35 +1053,15 @@ fn git_state(
             })
             .next_back())
     };
-    // Hooks set elsewhere (husky's `.husky/_`, which it ignores) run too.
-    if let Some(hooks) = configured("core.hooksPath")? {
-        let mut entries = BTreeMap::new();
-        // Not a directory (`/dev/null` turns hooks off): only what it is.
-        if !std::fs::symlink_metadata(&hooks).is_ok_and(|m| m.is_dir()) {
-            let kind = match std::fs::symlink_metadata(&hooks) {
-                Ok(meta) => format!("{:?} {:o}", meta.file_type(), meta.mode()),
-                Err(_) => "missing".into(),
-            };
-            state.insert(format!("core.hooksPath {}", shown(&hooks)), kind);
-        } else if let (Some(parent), Some(name)) = (hooks.parent(), hooks.file_name()) {
-            let name = name.to_string_lossy();
-            walk(
-                parent,
-                &[&name],
-                None,
-                limits,
-                budget,
-                &mut entries,
-                incomplete,
-            );
-        }
-        let prefix = hooks.parent().map(shown).unwrap_or_default();
-        state.extend(
-            entries
-                .into_iter()
-                .map(|(key, print)| (format!("core.hooksPath {prefix}/{key}"), print)),
-        );
-    }
+    // The hooks git runs: `core.hooksPath` when the repository's own
+    // config sets it (husky's `.husky/_`, which it ignores), else the
+    // common directory's `hooks/`.
+    let hooks = match configured("core.hooksPath")? {
+        Some(path) => path,
+        None => common.join("hooks"),
+    };
+    let label = shown(&hooks);
+    hooks_state(&hooks, &label, limits, budget, &mut state, incomplete);
     let excludes = match configured("core.excludesFile")? {
         Some(path) => Some(path),
         None => default_excludes(
@@ -1115,6 +1095,57 @@ fn git_state(
         }
     }
     Ok(state)
+}
+
+/// The hooks at `path` under `label`: a directory's contents, followed
+/// through a link (git runs what it leads to), or for anything else
+/// (`/dev/null` turns hooks off) only what it is.
+fn hooks_state(
+    path: &Path,
+    label: &str,
+    limits: Limits,
+    budget: &mut u64,
+    state: &mut BTreeMap<String, String>,
+    incomplete: &mut Vec<String>,
+) {
+    let kind = |meta: &std::fs::Metadata| format!("{:?} {:o}", meta.file_type(), meta.mode());
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        state.insert(label.to_owned(), "missing".into());
+        return;
+    };
+    let dir = if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)
+            .map(|t| t.display().to_string())
+            .unwrap_or_default();
+        state.insert(label.to_owned(), format!("link:{target}"));
+        match std::fs::canonicalize(path) {
+            Ok(resolved) => match std::fs::metadata(&resolved) {
+                Ok(meta) if meta.is_dir() => resolved,
+                Ok(meta) => {
+                    state.insert(format!("{label} →"), kind(&meta));
+                    return;
+                }
+                Err(_) => return,
+            },
+            Err(_) => {
+                state.insert(format!("{label} →"), "missing".into());
+                return;
+            }
+        }
+    } else if meta.is_dir() {
+        path.to_path_buf()
+    } else {
+        state.insert(label.to_owned(), kind(&meta));
+        return;
+    };
+    let mut entries = BTreeMap::new();
+    walk(&dir, &[""], None, limits, budget, &mut entries, incomplete);
+    state.extend(
+        entries
+            .into_iter()
+            .filter(|(key, _)| !key.is_empty())
+            .map(|(key, print)| (format!("{label}/{key}"), print)),
+    );
 }
 
 /// Whether the repository around `root` ignores it.
@@ -1692,6 +1723,35 @@ mod tests {
         git_in(&clone, &["status"]);
         let diff = before.diff().unwrap();
         assert!(diff.clean(), "{diff:?}");
+    }
+
+    /// A hooks directory reached through a link runs the hooks of what it
+    /// leads to: those are compared, for `core.hooksPath` and `.git/hooks`.
+    #[test]
+    fn hooks_behind_a_link_are_compared() {
+        let (_temp, root) = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("hooks");
+        std::fs::create_dir(&target).unwrap();
+        let link = root.join(".git/linked-hooks");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        git_in(
+            &root,
+            &["config", "core.hooksPath", &link.display().to_string()],
+        );
+        let before = Snapshot::take(&root).unwrap();
+        std::fs::write(target.join("pre-commit"), "#!/bin/sh\n").unwrap();
+        assert!(!before.diff().unwrap().clean());
+
+        let (_temp, root) = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("hooks");
+        std::fs::create_dir(&target).unwrap();
+        let _ = std::fs::remove_dir_all(root.join(".git/hooks"));
+        std::os::unix::fs::symlink(&target, root.join(".git/hooks")).unwrap();
+        let before = Snapshot::take(&root).unwrap();
+        std::fs::write(target.join("pre-commit"), "#!/bin/sh\n").unwrap();
+        assert!(!before.diff().unwrap().clean());
     }
 
     /// Git's messages follow the locale, and the guard reads one of them.

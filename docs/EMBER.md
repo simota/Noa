@@ -131,7 +131,8 @@ not saved.
 - **Git projects** are compared by `HEAD`, `git status --porcelain=v2
   --untracked-files=all`, and a SHA-256 and the permission bits of every dirty
   or untracked file. The local branches and tags, the repository's config, its
-  `hooks/` (and a `core.hooksPath` its own config sets) and `info/`, the
+  hooks (`hooks/`, or a `core.hooksPath` its own config sets; a link is
+  followed to the directory it leads to) and `info/`, the
   checkout's own `HEAD` file (a branch switch at the same commit), an operation
   left in progress (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
   `BISECT_LOG`, `rebase-*`, `sequencer`) and the excludes file the guard's git

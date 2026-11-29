@@ -1,7 +1,7 @@
 //! Draft PR publication is a separate, approved effect. Its marker, branch
 //! and target SHA make a lost response observable without creating again.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -273,10 +273,11 @@ pub fn reconcile(directory: &Path, prepared: &PreparedPr) -> Result<Found, Strin
 /// Why a publication did not end with a confirmed pull request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishError {
-    /// Stopped before `gh pr create`. A branch push alone is not the PR
-    /// effect, and a later attempt reconciles the same marker first.
-    NotCreated(String),
-    /// `gh pr create` may have run; only a reconcile can tell.
+    /// Stopped before the push, so publication never began. Only this case
+    /// may be retried by a person; the retry reconciles the marker first.
+    NotStarted(String),
+    /// The push or `gh pr create` may have taken effect; only a reconcile
+    /// can tell, and an absent PR still does not authorize recreation.
     Unknown(String),
 }
 
@@ -285,15 +286,55 @@ pub fn publish(
     receipt_dir: &Path,
     prepared: &PreparedPr,
 ) -> Result<Found, PublishError> {
-    let found =
-        push_for_publication(directory, receipt_dir, prepared).map_err(PublishError::NotCreated)?;
-    if let Some(found) = found {
+    if let Some(found) = check_before_push(directory, prepared).map_err(PublishError::NotStarted)? {
         return Ok(found);
     }
-    let body = receipt_dir.join("pull-request.md");
-    let body = body
-        .to_str()
-        .ok_or_else(|| PublishError::NotCreated("PR本文のパスが不正です".into()))?;
+    push_and_create(directory, receipt_dir, prepared).map_err(PublishError::Unknown)
+}
+
+/// Every check that runs before anything is sent. `Some` is an already
+/// published PR for the same marker.
+fn check_before_push(directory: &Path, prepared: &PreparedPr) -> Result<Option<Found>, String> {
+    if let found @ Found::Present { .. } = reconcile(directory, prepared)? {
+        return Ok(Some(found));
+    }
+    ensure_base_contains_start(
+        directory,
+        &prepared.repository,
+        &prepared.base,
+        &prepared.target.base_sha,
+    )?;
+    let current = git::snapshot(directory, &prepared.target.base_sha)?;
+    if current != prepared.target {
+        return Err("公開直前に対象が変わりました".into());
+    }
+    Ok(None)
+}
+
+fn push_and_create(
+    directory: &Path,
+    receipt_dir: &Path,
+    prepared: &PreparedPr,
+) -> Result<Found, String> {
+    // A normal push is never forced. A lost acknowledgement remains
+    // uncertain; callers must reconcile this prepared operation.
+    let reference = format!(
+        "{}:refs/heads/{}",
+        prepared.target.head_sha, prepared.branch
+    );
+    let mut push = Command::new("git");
+    push.args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(directory)
+        .args(["push", "--", &prepared.push_url, &reference]);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            push.env_remove(name);
+        }
+    }
+    process::output(&mut push, Duration::from_secs(25))?;
+    let body: PathBuf = receipt_dir.join("pull-request.md");
+    fs::atomic_write(&body, prepared.body.as_bytes())?;
+    let body = body.to_str().ok_or("PR本文のパスが不正です")?;
     gh(
         directory,
         &[
@@ -311,57 +352,13 @@ pub fn publish(
             body,
             "--draft",
         ],
-    )
-    .map_err(PublishError::Unknown)?;
-    match reconcile(directory, prepared).map_err(PublishError::Unknown)? {
-        Found::Absent => Err(PublishError::Unknown(
-            "PR作成応答後も対象PRを確認できません。再作成せず照合してください".into(),
-        )),
+    )?;
+    match reconcile(directory, prepared)? {
+        Found::Absent => {
+            Err("PR作成応答後も対象PRを確認できません。再作成せず照合してください".into())
+        }
         found => Ok(found),
     }
-}
-
-/// Every step that runs before the PR is requested. `Some` is an already
-/// published PR for the same marker.
-fn push_for_publication(
-    directory: &Path,
-    receipt_dir: &Path,
-    prepared: &PreparedPr,
-) -> Result<Option<Found>, String> {
-    if let found @ Found::Present { .. } = reconcile(directory, prepared)? {
-        return Ok(Some(found));
-    }
-    ensure_base_contains_start(
-        directory,
-        &prepared.repository,
-        &prepared.base,
-        &prepared.target.base_sha,
-    )?;
-    let current = git::snapshot(directory, &prepared.target.base_sha)?;
-    if current != prepared.target {
-        return Err("公開直前に対象が変わりました".into());
-    }
-    // A normal push is never forced. A lost acknowledgement remains
-    // uncertain; callers must reconcile this prepared operation.
-    let reference = format!(
-        "{}:refs/heads/{}",
-        prepared.target.head_sha, prepared.branch
-    );
-    let mut push = Command::new("git");
-    push.args(["-c", "core.hooksPath=/dev/null", "-C"])
-        .arg(directory)
-        .args(["push", "--", &prepared.push_url, &reference]);
-    for (name, _) in std::env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"GIT_") {
-            push.env_remove(name);
-        }
-    }
-    process::output(&mut push, Duration::from_secs(25))?;
-    fs::atomic_write(
-        &receipt_dir.join("pull-request.md"),
-        prepared.body.as_bytes(),
-    )?;
-    Ok(None)
 }
 
 #[cfg(test)]

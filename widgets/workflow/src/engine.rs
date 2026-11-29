@@ -1654,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_confirmed_absent_can_be_retried_without_reapproval() {
+    fn a_publication_that_never_began_can_be_retried_without_reapproval() {
         let mut engine = Engine::restore(demo_waiting(0)).unwrap();
         let digest = engine.approval_digest("approval").unwrap();
         engine
@@ -1670,7 +1670,7 @@ mod tests {
             .handle(Input::Failed {
                 node_id: "pr".into(),
                 attempt: 1,
-                message: "push rejected before the PR request".into(),
+                message: "gh auth expired before the push".into(),
                 retryable: true,
                 outputs: Vec::new(),
                 now: 2,

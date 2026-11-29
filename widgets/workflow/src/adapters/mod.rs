@@ -661,7 +661,7 @@ impl Adapters {
             validate_saved_evidence(&job.outputs)?;
             return Ok(Observation::Failed {
                 message: job.failure.unwrap_or_else(|| "工程が失敗しました".into()),
-                // A failed PR job is always a confirmed absence (pr_outcome).
+                // A failed PR job never began publishing (pr_outcome).
                 retryable: job.node.kind == NodeKind::PullRequest,
                 outputs: job.outputs,
             });
@@ -677,15 +677,10 @@ impl Adapters {
                 .prepared_pr
                 .as_ref()
                 .ok_or("PRの公開内容が保存されていません")?;
-            // Absence is confirmed only by a reconcile that could read the
-            // remote. Retrying then reconciles the same marker before creating.
-            let result = match github::reconcile(&job.worktree, prepared) {
-                Ok(github::Found::Absent) => Err(github::PublishError::NotCreated(
-                    "同じ操作のPRは作成されていません。内容を確認して再試行できます".into(),
-                )),
-                Ok(found) => Ok(found),
-                Err(message) => Err(github::PublishError::Unknown(message)),
-            };
+            // An absent PR after the push began stays uncertain: the
+            // runner never infers that creating another one is safe.
+            let result =
+                github::reconcile(&job.worktree, prepared).map_err(github::PublishError::Unknown);
             return self.pr_outcome(job, result);
         }
         if job.phase == Phase::Prepared {
@@ -937,8 +932,8 @@ impl Adapters {
         result: Result<github::Found, github::PublishError>,
     ) -> Result<Observation, String> {
         match result {
-            Err(github::PublishError::NotCreated(message)) => {
-                // Without this, an unpublished PR stays uncertain forever:
+            Err(github::PublishError::NotStarted(message)) => {
+                // Nothing was sent. Leaving this uncertain would lock the run:
                 // cancel refuses PrIntent and a new run refuses uncertainty.
                 job.phase = Phase::Failed;
                 job.failure = Some(message.clone());
@@ -1883,7 +1878,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_never_created_becomes_a_retryable_failure_across_restarts() {
+    fn a_publication_stopped_before_the_push_becomes_a_retryable_failure_across_restarts() {
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let mut adapters = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
@@ -1892,7 +1887,7 @@ mod tests {
         let observed = adapters
             .pr_outcome(
                 job,
-                Err(github::PublishError::NotCreated("push rejected".into())),
+                Err(github::PublishError::NotStarted("gh auth expired".into())),
             )
             .unwrap();
         assert!(matches!(
@@ -1924,7 +1919,9 @@ mod tests {
         let observed = adapters
             .pr_outcome(
                 job,
-                Err(github::PublishError::Unknown("gh timed out".into())),
+                Err(github::PublishError::Unknown(
+                    "push acknowledgement lost".into(),
+                )),
             )
             .unwrap();
         assert!(matches!(observed, Observation::Uncertain { .. }));

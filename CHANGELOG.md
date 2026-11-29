@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Workflow: a PR stage that stops before its push (expired GitHub
+  authentication, a failed base check or a changed target) fails and can be
+  retried instead of locking the run as uncertain. PR URLs are matched to
+  the repository regardless of name case.
+- Workflow: approval waits for every Review and Verify stage, retrying an
+  approval refused for a changed target re-verifies that change from
+  Implement, automatic retries are bounded per round, and a run canceled
+  before it started ends as canceled.
+- Workflow: approval, retry and repair are disabled when the run would
+  refuse them; editing a stage keeps generated timeouts and titles that
+  were not changed; a worker that exited with an unknown status is no
+  longer shown as working; snapshot errors name the refused untracked entry.
 - Tasks: validate the persisted plan and current local/code task sources
   immediately before starting work. A newly unresolved prerequisite or
   damaged plan refuses the start before creating execution artifacts.

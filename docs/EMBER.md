@@ -218,10 +218,13 @@ controls for opening its full text and preparing an explicitly saved memory.
 Activity shows requests in the selected scope. Its filters are **すべて** (All),
 **進行中** (Active), **完了** (Completed) and **要確認** (Needs attention).
 Active includes queued work and requests waiting for a stop confirmation; Needs
-attention includes failed requests and uncertain outcomes. The conversation
-also shows up to three recent activity cards, keeping a completed artifact
-visible when newer work is still running. Open an artifact from its card, stop
-an active request, open its pane, or open Activity to inspect the rest.
+attention includes failed requests and uncertain outcomes, including conversation
+turns. These conversation turns remain in Activity after a newer turn finishes,
+with their reason and a pane action when the service can still identify that pane.
+The conversation also shows up to three recent activity cards, keeping a
+completed artifact visible when newer work is still running. Open an artifact from
+its card, stop an active request, open its pane, or open Activity to inspect the
+rest.
 
 Both Conversation and Activity have a search field with **検索** and **解除**.
 Search looks through the selected scope's saved content, including messages
@@ -390,7 +393,8 @@ turn also trips it (a false 要確認, never a missed change).
   with (an idle agent in a pane that is still open keeps holding the run).
 - Ember never merges, commits to your branch or pushes. **Workflow に引き継ぐ**
   on a completed change opens Workflow with the **worktree** as its repository
-  (only if Ember owns it and git still registers it), and an objective that keeps
+  (only if Ember owns it, it still belongs to the recorded repository, and its
+  Git registration points back to that same worktree), and an objective that keeps
   your original conversation message apart from the instruction the agent wrote,
   and includes the diff summary and the agent's report. It says that `HEAD` was
   unmoved and that a push was not observed; it does not promise either.

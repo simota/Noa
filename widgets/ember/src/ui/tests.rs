@@ -777,6 +777,228 @@ fn activity_filters_combine_status_scope_and_archived_visibility() {
 }
 
 #[test]
+fn failed_conversations_remain_reviewable_after_a_newer_success() {
+    let (mut screen, mut text) = prepared("requests");
+    let statuses = [
+        ("failed", RunStatus::Failed),
+        ("uncertain", RunStatus::Uncertain),
+        ("queued", RunStatus::Queued),
+        ("running", RunStatus::Running),
+        ("stopping", RunStatus::CancelRequested),
+        ("canceled", RunStatus::Canceled),
+        ("newer-success", RunStatus::Completed),
+    ];
+    let mut view = screen.view.clone();
+    view.state.messages.clear();
+    view.state.runs = statuses
+        .iter()
+        .map(|(name, status)| ember::model::Run {
+            id: (*name).into(),
+            kind: RunKind::Conversation,
+            scope: screen.scope.clone(),
+            objective: format!("conversation:{name}:end"),
+            status: *status,
+            error: matches!(status, RunStatus::Failed | RunStatus::Uncertain)
+                .then(|| format!("reason:{name}:end")),
+            ..Default::default()
+        })
+        .collect();
+    view.focusable_runs = vec!["failed".into()];
+    view.state.messages.push(ember::model::Message {
+        id: "message-failed".into(),
+        scope: screen.scope.clone(),
+        run_id: "failed".into(),
+        content: "conversation:failed:end".into(),
+        ..Default::default()
+    });
+    screen.receive(Update::View(view));
+
+    for filter in [ActivityFilter::All, ActivityFilter::NeedsAttention] {
+        screen
+            .act(Action::FilterActivity(filter), &mut text)
+            .unwrap();
+        let cards = visible_text(&screen, screen.ids.request_list);
+        for (name, status) in statuses {
+            assert_eq!(
+                cards.contains(&format!("conversation:{name}:end")),
+                matches!(status, RunStatus::Failed | RunStatus::Uncertain),
+                "{filter:?}: {name}: {cards}"
+            );
+        }
+        assert!(cards.contains("reason:failed:end"), "{cards}");
+        assert!(cards.contains("reason:uncertain:end"), "{cards}");
+        assert!(cards.contains("自動では同じ処理をやり直しません"));
+        for (id, expected) in screen.ids.activity_filters.into_iter().zip([
+            "すべて 2",
+            "進行中 0",
+            "完了 0",
+            "要確認 2",
+        ]) {
+            assert_eq!(screen.tree.get::<Button>(id).unwrap().label(), expected);
+        }
+        let focusable: Vec<_> = screen
+            .actions
+            .iter()
+            .filter(|(id, _)| {
+                screen
+                    .tree
+                    .ancestors(*id)
+                    .any(|parent| parent == screen.ids.request_list)
+            })
+            .filter_map(|(_, action)| match action {
+                Action::FocusRun(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(focusable, ["failed"]);
+    }
+
+    let pane = screen
+        .actions
+        .iter()
+        .find(|(_, action)| *action == Action::FocusRun("failed".into()))
+        .unwrap()
+        .0;
+    for size in [Size::new(720.0, 640.0), Size::new(1120.0, 780.0)] {
+        screen.tree.set_focus(None);
+        screen.tree.set_focus(Some(pane));
+        assert_eq!(screen.tree.focused(), Some(pane));
+        visual_snapshot(&mut screen, &mut text, "conversation-attention", size);
+    }
+
+    let mut view = screen.view.clone();
+    view.focusable_runs.clear();
+    screen.receive(Update::View(view));
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(!visible_text(&screen, screen.ids.request_list).contains("ペインを開く"));
+    assert!(labels_below(&screen, screen.ids.request_list).contains("reason:failed:end"));
+}
+
+#[test]
+fn conversation_attention_respects_scope_archive_search_and_empty_states() {
+    let (mut screen, mut text) = prepared("requests");
+    let mut view = screen.view.clone();
+    view.state.messages.clear();
+    view.state.runs = ["current", "archived", "other-scope"]
+        .map(|name| ember::model::Run {
+            id: name.into(),
+            kind: RunKind::Conversation,
+            scope: if name == "other-scope" {
+                Scope::Global
+            } else {
+                screen.scope.clone()
+            },
+            objective: format!("conversation:{name}:end"),
+            status: RunStatus::Uncertain,
+            error: Some(format!("reason:{name}:end")),
+            archived: name == "archived",
+            ..Default::default()
+        })
+        .into();
+    screen.receive(Update::View(view));
+    screen
+        .act(
+            Action::FilterActivity(ActivityFilter::NeedsAttention),
+            &mut text,
+        )
+        .unwrap();
+    let cards = labels_below(&screen, screen.ids.request_list);
+    assert!(cards.contains("conversation:current:end"));
+    assert!(!cards.contains("conversation:archived:end"));
+    assert!(!cards.contains("conversation:other-scope:end"));
+    assert!(labels_below(&screen, screen.ids.activity_summary).contains("1件"));
+
+    screen.act(Action::ShowArchived, &mut text).unwrap();
+    let cards = labels_below(&screen, screen.ids.request_list);
+    assert!(cards.contains("conversation:current:end"));
+    assert!(cards.contains("conversation:archived:end"));
+    assert!(!cards.contains("conversation:other-scope:end"));
+    assert!(labels_below(&screen, screen.ids.activity_summary).contains("2件"));
+
+    screen.set_field(screen.ids.activity_search, "reason:archived:end".into());
+    screen.act(Action::SearchActivity, &mut text).unwrap();
+    let cards = labels_below(&screen, screen.ids.request_list);
+    assert!(cards.contains("conversation:archived:end"));
+    assert!(!cards.contains("conversation:current:end"));
+    assert!(labels_below(&screen, screen.ids.activity_summary).contains("1件"));
+
+    screen.act(Action::ShowArchived, &mut text).unwrap();
+    let cards = labels_below(&screen, screen.ids.request_list);
+    assert!(cards.contains("検索に一致する依頼はありません"), "{cards}");
+    assert!(labels_below(&screen, screen.ids.activity_summary).contains("0件"));
+
+    screen.act(Action::ClearActivitySearch, &mut text).unwrap();
+    for filter in [ActivityFilter::Active, ActivityFilter::Completed] {
+        screen
+            .act(Action::FilterActivity(filter), &mut text)
+            .unwrap();
+        let cards = labels_below(&screen, screen.ids.request_list);
+        assert!(cards.contains("この状態の依頼はありません"), "{cards}");
+    }
+}
+
+#[test]
+fn activity_reuse_keeps_focus_after_conversation_history_refreshes() {
+    let (mut screen, mut text) = prepared("requests");
+    screen.demo = false;
+    let mut view = screen.view.clone();
+    view.state.runs = vec![ember::model::Run {
+        id: "failed-conversation".into(),
+        scope: screen.scope.clone(),
+        kind: RunKind::Conversation,
+        status: RunStatus::Failed,
+        objective: "確認したい会話".into(),
+        ..Default::default()
+    }];
+    view.state.messages = vec![ember::model::Message {
+        id: "failed-message".into(),
+        run_id: "failed-conversation".into(),
+        scope: screen.scope.clone(),
+        content: "確認したい会話".into(),
+        ..Default::default()
+    }];
+    screen.receive(Update::View(view));
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    let action = Action::PrepareReuse("failed-conversation".into(), ReuseMode::Request);
+    let activity_control = screen
+        .actions
+        .iter()
+        .find(|(id, candidate)| {
+            *candidate == action
+                && screen
+                    .tree
+                    .ancestors(*id)
+                    .any(|parent| parent == screen.ids.request_list)
+        })
+        .unwrap()
+        .0;
+    screen.tree.set_focus(Some(activity_control));
+    assert_eq!(screen.tree.focused(), Some(activity_control));
+
+    let mut view = screen.view.clone();
+    view.state.revision += 1;
+    screen.receive(Update::View(view));
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    let focused = screen
+        .tree
+        .focused()
+        .expect("the reuse control stays focused");
+    assert!(
+        screen
+            .tree
+            .ancestors(focused)
+            .any(|parent| parent == screen.ids.request_list),
+        "the hidden conversation has the same action but is not the focused page"
+    );
+    assert!(
+        screen
+            .actions
+            .iter()
+            .any(|(id, candidate)| *id == focused && *candidate == action)
+    );
+}
+
+#[test]
 fn live_activity_changes_leave_the_request_draft_and_ime_in_place() {
     let (mut screen, mut text) = prepared("requests");
     let objective = screen.ids.objective;

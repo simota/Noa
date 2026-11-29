@@ -422,22 +422,6 @@ impl<C: Connect> Shared<C> {
         }
     }
 
-    /// Takes in the state changes Noa sent, only while the link is up: never
-    /// connects. For a quick answer (the view), not for a turn.
-    pub fn drain(&mut self, now: Millis) {
-        while let Some(conn) = self.conn.as_mut() {
-            match conn.changes(EVENT_WAIT) {
-                Ok(None) => return,
-                Ok(Some(changes)) => {
-                    if let Err(err) = self.apply(changes) {
-                        self.lost(now, err.to_string());
-                    }
-                }
-                Err(err) => self.lost(now, err.to_string()),
-            }
-        }
-    }
-
     /// The pane `run` used, if it is still that pane: same Noa instance and
     /// a surface that was seen and still matches. An unknown surface cannot
     /// prove it, so it does not count.

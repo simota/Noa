@@ -455,10 +455,12 @@ where
         let Ok(mut shared) = self.shared.try_lock() else {
             return Vec::new();
         };
-        if !shared.up() {
+        // A held run is often one whose link stayed down, and then no turn
+        // may come to bring it back: the link is retried here, with the
+        // same backoff, so its closed pane is still seen once Noa is back.
+        if !shared.sync(self.clock.now(), &self.readiness) {
             return Vec::new();
         }
-        shared.drain(self.clock.now());
         let left = self.left_open.lock().unwrap_or_else(|e| e.into_inner());
         // `shared.runs` keeps a run's pane while Noa lists it; once a left
         // open pane closes, or its Noa is gone, it is forgotten.
@@ -488,9 +490,13 @@ where
 
     fn focusable(&self) -> Vec<String> {
         let mut cache = self.focusable.lock().unwrap_or_else(|e| e.into_inner());
-        // A turn holding the connection is never waited for.
+        // A turn holding the connection is never waited for. A link that is
+        // down is retried (with its backoff), as in [`Backend::gone`], but
+        // only for a run's pane: an idle view never connects.
         if let Ok(mut shared) = self.shared.try_lock() {
-            shared.drain(self.clock.now());
+            if !shared.runs.is_empty() {
+                shared.sync(self.clock.now(), &self.readiness);
+            }
             *cache = shared.focusable();
         }
         cache.clone()

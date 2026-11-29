@@ -1900,6 +1900,62 @@ fn a_turn_left_running_is_reported_until_its_pane_is_gone() {
     assert!(outcome.result.is_ok() && !outcome.may_still_run);
 }
 
+/// A held run's pane that closes while the link is down is still seen gone
+/// once Noa is back, with no other turn to reconnect: `gone` (and
+/// `focusable`) retry the link themselves, never before the backoff.
+#[test]
+fn a_held_run_is_released_after_the_link_comes_back() {
+    let (_temp, root) = root();
+    let (_repo, scope, _) = git_project();
+    let fake = Fake::new();
+    fake.w().dialog_on_submit = true;
+    let backend = backend(&fake, &root);
+    let go = AtomicBool::new(false);
+    let outcome = Backend::complete(&backend, &change("run-1", &scope, &root), &go);
+    assert!(outcome.may_still_run, "{outcome:?}");
+    let pane = fake.w().spawned[0].0;
+    let ids = ["run-1".to_owned()];
+    assert_eq!(backend.focusable(), ["run-1"]);
+
+    // The link drops, and the pane closes while it is down.
+    fake.w().up = false;
+    assert!(backend.gone(&ids).is_empty());
+    fake.w().panes.remove(&pane);
+    let attempts = fake.w().attempts;
+    assert!(backend.gone(&ids).is_empty());
+    assert!(backend.focusable().is_empty());
+    assert_eq!(
+        fake.w().attempts,
+        attempts,
+        "not retried before the backoff"
+    );
+
+    // Noa is back: past the backoff the link is retried and the run's pane
+    // is found gone.
+    fake.w().up = true;
+    fake.w().now += 10_000;
+    assert_eq!(backend.gone(&ids), ["run-1"]);
+    assert!(fake.w().attempts > attempts, "the backend reconnected");
+}
+
+/// A run at 要確認 whose pane stays open can be brought forward again once
+/// a dropped link is back, without another turn reconnecting it.
+#[test]
+fn a_pane_is_focusable_again_after_the_link_comes_back() {
+    let (_temp, root) = root();
+    let fake = Fake::new();
+    fake.w().dialog = Some(("question", "Trust this directory?"));
+    let backend = backend(&fake, &root);
+    let go = AtomicBool::new(false);
+    let _ = backend.turn(&request("run-1", RunKind::Research, Scope::Global, 0), &go);
+    assert_eq!(backend.focusable(), ["run-1"]);
+    fake.w().up = false;
+    assert!(backend.focusable().is_empty());
+    fake.w().up = true;
+    fake.w().now += 10_000;
+    assert_eq!(backend.focusable(), ["run-1"]);
+}
+
 /// FocusRun: a run's pane is brought forward only while it is the same
 /// pane (same instance and surface); a closed pane, a number reused by
 /// another surface, or a restarted Noa is refused and nothing is focused.

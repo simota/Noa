@@ -329,16 +329,30 @@ impl RepoData {
         if tokens.is_empty() {
             return self.clone();
         }
+        let mut file_filters = Vec::new();
+        let mut worktree_tokens = Vec::new();
+        for token in tokens {
+            if let Some(filter) = FileFilter::parse(token) {
+                file_filters.push(filter);
+            } else {
+                worktree_tokens.push(token.as_str());
+            }
+        }
         let mut repos = Vec::new();
         for repo in &self.repos {
             let mut worktrees = Vec::new();
             for wt in &repo.worktrees {
-                if !worktree_matches(repo, wt, tokens) {
+                if !worktree_matches(repo, wt, &worktree_tokens) {
                     continue;
                 }
                 let mut cloned_wt = wt.clone();
-                if tokens.iter().any(|t| t.eq_ignore_ascii_case("conflict")) {
-                    cloned_wt.files.retain(|f| !f.conflict_worktrees.is_empty());
+                if !file_filters.is_empty() {
+                    cloned_wt
+                        .files
+                        .retain(|file| file_filters.iter().all(|filter| filter.matches(file)));
+                    if cloned_wt.files.is_empty() {
+                        continue;
+                    }
                 }
                 worktrees.push(cloned_wt);
             }
@@ -354,7 +368,59 @@ impl RepoData {
     }
 }
 
-fn worktree_matches(repo: &Repo, wt: &Worktree, tokens: &[String]) -> bool {
+enum FileFilter {
+    Path { query: String, exclude: bool },
+    Status { code: String, exclude: bool },
+    Conflict,
+    Invalid,
+}
+
+impl FileFilter {
+    fn parse(raw: &str) -> Option<Self> {
+        let token = raw.trim();
+        if token.eq_ignore_ascii_case("conflict") {
+            return Some(Self::Conflict);
+        }
+        let (exclude, token) = token
+            .strip_prefix('-')
+            .map_or((false, token), |token| (true, token));
+        let (key, value) = token.split_once(':')?;
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("path") {
+            Some(if value.is_empty() {
+                Self::Invalid
+            } else {
+                Self::Path {
+                    query: value.to_lowercase(),
+                    exclude,
+                }
+            })
+        } else if key.eq_ignore_ascii_case("status") {
+            let code = value.to_ascii_uppercase();
+            Some(
+                if matches!(code.as_str(), "A" | "M" | "D" | "R" | "C" | "T" | "U" | "?") {
+                    Self::Status { code, exclude }
+                } else {
+                    Self::Invalid
+                },
+            )
+        } else {
+            None
+        }
+    }
+
+    fn matches(&self, file: &ChangedFile) -> bool {
+        match self {
+            Self::Path { query, exclude } => file.path.to_lowercase().contains(query) != *exclude,
+            Self::Status { code, exclude } => file.status.eq_ignore_ascii_case(code) != *exclude,
+            Self::Conflict => !file.conflict_worktrees.is_empty(),
+            // A malformed exclusion must not turn a failed match into "show all".
+            Self::Invalid => false,
+        }
+    }
+}
+
+fn worktree_matches(repo: &Repo, wt: &Worktree, tokens: &[&str]) -> bool {
     for raw in tokens {
         let t = raw.trim().to_ascii_lowercase();
         if t.is_empty() {
@@ -362,7 +428,6 @@ fn worktree_matches(repo: &Repo, wt: &Worktree, tokens: &[String]) -> bool {
         }
         let matched = match t.as_str() {
             "dirty" => !wt.files.is_empty(),
-            "conflict" => wt.has_conflict(),
             "merge-conflict" => !wt.merge_conflicts.is_empty(),
             "no-pane" => !wt.has_pane(),
             "agent:running" => wt.activity() == AgentActivity::Running,
@@ -989,6 +1054,235 @@ mod tests {
         assert_eq!(
             only_waiting.repos[0].worktrees[0].branch,
             "fix/ipc-reconnect"
+        );
+    }
+
+    fn filter_data(files: &[(&str, &str)]) -> RepoData {
+        RepoData {
+            repos: vec![Repo {
+                name: "Noa".into(),
+                root: "/repo".into(),
+                worktrees: vec![Worktree {
+                    name: "review".into(),
+                    cwd: "/repo/review".into(),
+                    branch: "feature/input".into(),
+                    files: files
+                        .iter()
+                        .map(|(path, status)| ChangedFile {
+                            path: (*path).into(),
+                            status: (*status).into(),
+                            added: 1,
+                            deleted: 2,
+                            diff: "unchanged preview".into(),
+                            conflict_worktrees: Vec::new(),
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+            }],
+        }
+    }
+
+    fn filter_paths(data: &RepoData, tokens: &[&str]) -> Vec<String> {
+        data.filtered(&tokens.iter().map(|t| (*t).into()).collect::<Vec<_>>())
+            .repos
+            .iter()
+            .flat_map(|r| &r.worktrees)
+            .flat_map(|w| &w.files)
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn path_filter_keeps_only_matching_files_case_insensitively() {
+        let data = filter_data(&[("src/Input.rs", "M"), ("tests/input.rs", "A")]);
+        let filtered = data.filtered(&["PATH:SRC/".into()]);
+        assert_eq!(filtered.totals(), (1, 1, 1, 0));
+        assert_eq!(
+            filtered.repos[0].worktrees[0].files,
+            data.repos[0].worktrees[0].files[..1]
+        );
+        assert_eq!(data.totals().2, 2, "filtering must not discard source data");
+    }
+
+    #[test]
+    fn path_filter_handles_unicode_and_literal_metacharacters() {
+        let data = filter_data(&[
+            ("src/Ångström.rs", "R"),
+            ("docs/日本語.md", "M"),
+            ("assets/[draft].svg", "?"),
+            ("assets/d.svg", "?"),
+        ]);
+        assert_eq!(filter_paths(&data, &["path:ÅNGSTRÖM"]), ["src/Ångström.rs"]);
+        assert_eq!(filter_paths(&data, &["path:日本語"]), ["docs/日本語.md"]);
+        assert_eq!(
+            filter_paths(&data, &["path:[draft]"]),
+            ["assets/[draft].svg"]
+        );
+        assert!(filter_paths(&data, &["path:*.svg"]).is_empty());
+    }
+
+    #[test]
+    fn status_filter_supports_each_git_change_kind() {
+        let data = filter_data(&[
+            ("added", "A"),
+            ("modified", "M"),
+            ("deleted", "D"),
+            ("renamed", "R"),
+            ("copied", "C"),
+            ("type-changed", "T"),
+            ("unmerged", "U"),
+            ("untracked", "?"),
+        ]);
+        for file in &data.repos[0].worktrees[0].files {
+            let token = format!("STATUS:{}", file.status.to_ascii_lowercase());
+            assert_eq!(
+                filter_paths(&data, &[&token]),
+                [file.path.as_str()],
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_conditions_must_match_the_same_file() {
+        let data = filter_data(&[("src/Input.rs", "M"), ("tests/input.rs", "A")]);
+        assert!(filter_paths(&data, &["path:src/", "status:A"]).is_empty());
+        assert!(filter_paths(&data, &["path:src/", "path:tests/"]).is_empty());
+        assert!(filter_paths(&data, &["status:A", "status:M"]).is_empty());
+        assert_eq!(
+            filter_paths(&data, &["path:INPUT", "path:src/", "status:m"]),
+            ["src/Input.rs"]
+        );
+    }
+
+    #[test]
+    fn exclusion_filters_combine_with_positive_file_conditions() {
+        let data = filter_data(&[
+            ("src/input.rs", "M"),
+            ("src/input_test.rs", "A"),
+            ("src/old_input.rs", "D"),
+            ("docs/input.md", "M"),
+        ]);
+        let tokens = ["path:src/", "-PATH:_TEST", "-STATUS:d"];
+        assert_eq!(filter_paths(&data, &tokens), ["src/input.rs"]);
+        let reversed: Vec<&str> = tokens.into_iter().rev().collect();
+        assert_eq!(filter_paths(&data, &reversed), ["src/input.rs"]);
+        assert_eq!(
+            filter_paths(&data, &["-status:m"]),
+            ["src/input_test.rs", "src/old_input.rs"]
+        );
+        assert!(filter_paths(&data, &["path:src/", "-path:SRC/"]).is_empty());
+    }
+
+    #[test]
+    fn malformed_file_conditions_do_not_reveal_all_files() {
+        let data = filter_data(&[("src/input.rs", "M")]);
+        for token in [
+            "path:",
+            "path:   ",
+            "-path:",
+            "-path:   ",
+            "status:",
+            "status:Z",
+            "status:MM",
+            "status:M|A",
+            "status:modified",
+            "-status:",
+            "-status:z",
+            "-status:m|a",
+            "-status:*",
+            "STATUS:日",
+        ] {
+            assert!(filter_paths(&data, &[token]).is_empty(), "{token:?}");
+        }
+    }
+
+    #[test]
+    fn file_filters_compose_with_repository_and_branch_conditions() {
+        let mut data = filter_data(&[("src/input.rs", "M"), ("tests/input.rs", "A")]);
+        let mut other_repo = data.repos[0].clone();
+        other_repo.name = "Other".into();
+        other_repo.root = "/other".into();
+        other_repo.worktrees[0].cwd = "/other/review".into();
+        data.repos.push(other_repo);
+        let mut other_branch = data.repos[0].worktrees[0].clone();
+        other_branch.cwd = "/repo/fix".into();
+        other_branch.branch = "fix/input".into();
+        data.repos[0].worktrees.push(other_branch);
+        let filtered = data.filtered(
+            &[
+                "repo:noa",
+                "branch:feature/",
+                "dirty",
+                "path:src/",
+                "status:M",
+            ]
+            .map(str::to_owned),
+        );
+        assert_eq!(filtered.totals(), (1, 1, 1, 0));
+        assert_eq!(filtered.repos[0].root, "/repo");
+        assert_eq!(filtered.repos[0].worktrees[0].cwd, "/repo/review");
+        assert_eq!(filtered.repos[0].worktrees[0].files[0].path, "src/input.rs");
+    }
+
+    #[test]
+    fn clean_worktrees_survive_only_worktree_conditions() {
+        let mut data = filter_data(&[("src/input.rs", "M")]);
+        data.repos[0].worktrees.push(Worktree {
+            cwd: "/repo/main".into(),
+            branch: "main".into(),
+            ..Default::default()
+        });
+        assert_eq!(data.filtered(&["repo:noa".into()]).totals().1, 2);
+        assert_eq!(data.filtered(&["no-pane".into()]).totals().1, 2);
+        assert_eq!(data.filtered(&["-status:D".into()]).totals().1, 1);
+        assert_eq!(data.filtered(&["-path:tests/".into()]).totals().1, 1);
+        assert!(data.filtered(&["path:absent".into()]).repos.is_empty());
+        assert!(data.filtered(&["-path:src/".into()]).repos.is_empty());
+    }
+
+    #[test]
+    fn unqualified_search_still_keeps_the_whole_matching_worktree() {
+        let data = filter_data(&[("src/input.rs", "M"), ("docs/guide.md", "A")]);
+        assert_eq!(
+            filter_paths(&data, &["input.rs"]),
+            ["src/input.rs", "docs/guide.md"]
+        );
+        assert_eq!(
+            filter_paths(&data, &["input.rs", "status:A"]),
+            ["docs/guide.md"]
+        );
+        assert_eq!(data.filtered(&[]), data);
+        assert_eq!(data.filtered(&[" ".into()]), data);
+    }
+
+    #[test]
+    fn conflict_filters_intersect_on_the_file_without_losing_hidden_conflicts() {
+        let data = demo_data(DiffMode::Unstaged);
+        let filtered = data
+            .filtered(&["branch:subscriptions", "conflict", "path:protocol.rs"].map(str::to_owned));
+        assert_eq!(filtered.totals(), (1, 1, 1, 1));
+        assert_eq!(
+            filtered.repos[0].worktrees[0].files[0].conflict_worktrees,
+            ["fix/ipc-reconnect"]
+        );
+        assert!(filter_paths(&data, &["conflict", "path:push.rs"]).is_empty());
+        assert_eq!(data.totals().3, 2);
+    }
+
+    #[test]
+    fn merge_prediction_filter_stays_at_worktree_scope() {
+        let data = demo_data(DiffMode::Unstaged);
+        let filtered = data.filtered(&["merge-conflict".into(), "path:protocol.rs".into()]);
+        assert_eq!(filtered.totals().2, 1);
+        assert_eq!(
+            filtered.repos[0].worktrees[0].files[0].path,
+            "crates/noa-ipc/src/protocol.rs"
+        );
+        assert_eq!(
+            filtered.repos[0].worktrees[0].merge_conflicts,
+            ["crates/noa-ipc/src/push.rs"]
         );
     }
 

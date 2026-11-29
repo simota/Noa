@@ -30,6 +30,8 @@ const SCREEN_MAX_BYTES: usize = 8192;
 pub enum Link {
     Connecting,
     Live,
+    /// Git inspection remains available; pane actions require reconnection.
+    Local(String),
     Down(String),
 }
 
@@ -45,6 +47,9 @@ pub struct Snapshot {
     pub selected_commit: Option<(String, String, String)>,
     /// The predicted merge result of the merge conflict being viewed.
     pub selected_merge: Option<MergeAnswer>,
+    pub comparisons: HashMap<String, git::ComparisonInfo>,
+    /// Acknowledges the UI's comparison choice, including empty/error results.
+    pub base_request: u64,
 }
 
 /// (worktree cwd, path, predicted merge result, the request it answers).
@@ -54,6 +59,11 @@ pub type MergeAnswer = (String, String, String, u64);
 pub enum Command {
     Refresh,
     SetDiffMode(DiffMode),
+    SetBase {
+        repo_root: String,
+        reference: Option<String>,
+        request: u64,
+    },
     LoadDiff {
         cwd: String,
         path: String,
@@ -119,6 +129,14 @@ impl Channel {
 /// The live feed. `asked` (`--worktree=PATH`) is listed with its
 /// repository's worktrees also when no pane is in that repository.
 pub fn start(asked: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> Channel {
+    start_with_base(asked, None, wake)
+}
+
+pub fn start_with_base(
+    asked: Option<String>,
+    base: Option<String>,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> Channel {
     let (snapshot_tx, snapshots) = mpsc::channel();
     let (notice_tx, notices) = mpsc::channel();
     let (delivered_tx, delivered) = mpsc::channel();
@@ -132,7 +150,7 @@ pub fn start(asked: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> 
     };
     std::thread::Builder::new()
         .name("repo-browser-live".into())
-        .spawn(move || run(snapshot_tx, outbox, command_rx, asked, wake))
+        .spawn(move || run(snapshot_tx, outbox, command_rx, asked, base, wake))
         .expect("spawn repo-browser-live thread");
     Channel {
         snapshots,
@@ -150,12 +168,47 @@ struct Outbox {
     launched: Sender<String>,
 }
 
+#[derive(Default)]
+struct ComparisonSelection {
+    default: Option<String>,
+    by_repo: HashMap<String, Option<String>>,
+    request: u64,
+}
+
+impl ComparisonSelection {
+    fn bases(&self) -> git::BaseRefs {
+        git::BaseRefs::with_choices(self.default.as_deref(), &self.by_repo)
+    }
+
+    fn set(&mut self, repo_root: String, reference: Option<String>, request: u64) -> bool {
+        if request <= self.request {
+            return false;
+        }
+        self.by_repo.insert(repo_root, reference);
+        self.request = request;
+        true
+    }
+}
+
 fn run(
     snapshot_tx: Sender<Snapshot>,
     outbox: Outbox,
     command_rx: Receiver<Command>,
     asked: Option<String>,
+    base: Option<String>,
     wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    run_with_connector(snapshot_tx, outbox, command_rx, asked, base, wake, connect);
+}
+
+fn run_with_connector(
+    snapshot_tx: Sender<Snapshot>,
+    outbox: Outbox,
+    command_rx: Receiver<Command>,
+    asked: Option<String>,
+    base: Option<String>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    mut connector: impl FnMut() -> Result<Client, String>,
 ) {
     let Outbox {
         notices: notice_tx,
@@ -172,6 +225,13 @@ fn run(
     let mut commit_cache = git::CommitCache::default();
     let mut selected_merge: Option<(String, String, u64)> = None;
     let mut merge_memo: Option<MergeMemo> = None;
+    let mut comparison = ComparisonSelection {
+        default: base,
+        ..Default::default()
+    };
+    // Keep the last discovered repositories readable across an IPC outage.
+    // No filesystem-wide scan and no pane commands are needed for these roots.
+    let mut remembered_roots = Vec::new();
 
     let _ = snapshot_tx.send(Snapshot {
         data: RepoData::default(),
@@ -182,11 +242,13 @@ fn run(
         selected_diff: None,
         selected_commit: None,
         selected_merge: None,
+        comparisons: HashMap::new(),
+        base_request: 0,
     });
     wake();
 
     loop {
-        match connect() {
+        match connector() {
             Ok(mut client) => {
                 backoff = BACKOFF_MIN;
                 let scopes = client.granted_scopes();
@@ -212,14 +274,30 @@ fn run(
                                 mode = m;
                                 dirty = true;
                             }
+                            Command::SetBase {
+                                repo_root,
+                                reference,
+                                request,
+                            } => {
+                                if comparison.set(repo_root, reference, request) {
+                                    selected_commit = None;
+                                    selected_merge = None;
+                                    merge_memo = None;
+                                    merges = git::MergePredictions::default();
+                                    last = None;
+                                    dirty = true;
+                                }
+                            }
                             // Answered at once from the last refresh; the
                             // worktrees are rescanned on the usual schedule.
                             Command::LoadDiff { cwd, path } => {
                                 selected_commit = None;
                                 selected_merge = None;
-                                match last.as_mut().filter(|l| l.mode == mode) {
+                                match last.as_mut().filter(|l| {
+                                    l.mode == mode && l.base_request == comparison.request
+                                }) {
                                     Some(l) => {
-                                        let diff = git::file_diff(&cwd, &path, mode);
+                                        let diff = l.file_diff(&cwd, &path);
                                         l.selected_diff = Some((cwd.clone(), path.clone(), diff));
                                         if !deliver(l.snapshot(can_focus, can_send, None, None)) {
                                             return;
@@ -255,6 +333,7 @@ fn run(
                                             selected_merge.as_ref(),
                                             &mut merges,
                                             &l.data,
+                                            &l.comparisons,
                                         );
                                         if !deliver(l.snapshot(can_focus, can_send, None, merge)) {
                                             return;
@@ -383,22 +462,20 @@ fn run(
                             selected_file.as_ref(),
                             &mut merges,
                             &mut commit_cache,
+                            &comparison,
                         );
                         match built {
-                            Ok((data, selected_diff)) => {
+                            Ok(build) => {
+                                remembered_roots = repository_anchors(&build.data);
                                 let selected_commit =
                                     commit_entry(&mut commit_diff, selected_commit.as_ref());
                                 let selected_merge = merge_entry(
                                     &mut merge_memo,
                                     selected_merge.as_ref(),
                                     &mut merges,
-                                    &data,
+                                    &build.data,
+                                    &build.comparisons,
                                 );
-                                let build = LastBuild {
-                                    data,
-                                    mode,
-                                    selected_diff,
-                                };
                                 let snapshot = build.snapshot(
                                     can_focus,
                                     can_send,
@@ -423,6 +500,8 @@ fn run(
                                     selected_diff: None,
                                     selected_commit: None,
                                     selected_merge: None,
+                                    comparisons: HashMap::new(),
+                                    base_request: comparison.request,
                                 });
                                 wake();
                                 break;
@@ -443,6 +522,8 @@ fn run(
                                 selected_diff: None,
                                 selected_commit: None,
                                 selected_merge: None,
+                                comparisons: HashMap::new(),
+                                base_request: comparison.request,
                             });
                             wake();
                             break;
@@ -451,49 +532,152 @@ fn run(
                 }
             }
             Err(why) => {
-                if snapshot_tx
-                    .send(Snapshot {
-                        data: RepoData::default(),
-                        link: Link::Down(why),
-                        can_focus: false,
-                        can_send: false,
-                        diff_mode: mode,
-                        selected_diff: None,
-                        selected_commit: None,
-                        selected_merge: None,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                wake();
                 let until = Instant::now() + backoff;
-                while Instant::now() < until {
-                    match command_rx.try_recv() {
-                        Ok(Command::SetDiffMode(m)) => mode = m,
+                let mut local_dirty = true;
+                let mut last: Option<LastBuild> = None;
+                loop {
+                    if local_dirty {
+                        let build = build_local_snapshot(
+                            asked.as_deref(),
+                            &remembered_roots,
+                            mode,
+                            selected_file.as_ref(),
+                            &mut merges,
+                            &mut commit_cache,
+                            &comparison,
+                        );
+                        // Keep missing roots as recovery anchors: a removable
+                        // drive or worktree can become readable again later.
+                        remember_local_repositories(&mut remembered_roots, &build.data);
+                        let commit = commit_entry(&mut commit_diff, selected_commit.as_ref());
+                        let merge = merge_entry(
+                            &mut merge_memo,
+                            selected_merge.as_ref(),
+                            &mut merges,
+                            &build.data,
+                            &build.comparisons,
+                        );
+                        let snapshot = build.local_snapshot(&why, asked.as_deref(), commit, merge);
+                        if snapshot_tx.send(snapshot).is_err() {
+                            return;
+                        }
+                        wake();
+                        last = Some(build);
+                        local_dirty = false;
+                    }
+                    let (command, retry_due) = local_command_before_retry(&command_rx, until);
+                    match command {
+                        Ok(Command::SetDiffMode(m)) => {
+                            mode = m;
+                            local_dirty = true;
+                        }
+                        Ok(Command::SetBase {
+                            repo_root,
+                            reference,
+                            request,
+                        }) => {
+                            if comparison.set(repo_root, reference, request) {
+                                selected_commit = None;
+                                selected_merge = None;
+                                merge_memo = None;
+                                merges = git::MergePredictions::default();
+                                local_dirty = true;
+                            }
+                        }
                         Ok(Command::LoadDiff { cwd, path }) => {
-                            selected_file = Some((cwd, path));
+                            selected_file = Some((cwd.clone(), path.clone()));
                             selected_commit = None;
                             selected_merge = None;
+                            if let Some(build) = last.as_mut() {
+                                let diff = build.file_diff(&cwd, &path);
+                                build.selected_diff = Some((cwd, path, diff));
+                                if snapshot_tx
+                                    .send(build.local_snapshot(&why, asked.as_deref(), None, None))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                wake();
+                            } else {
+                                local_dirty = true;
+                            }
                         }
                         Ok(Command::LoadCommit { cwd, sha }) => {
                             selected_commit = Some((cwd, sha));
                             selected_merge = None;
+                            if let Some(build) = &last {
+                                let commit =
+                                    commit_entry(&mut commit_diff, selected_commit.as_ref());
+                                if snapshot_tx
+                                    .send(build.local_snapshot(
+                                        &why,
+                                        asked.as_deref(),
+                                        commit,
+                                        None,
+                                    ))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                wake();
+                            } else {
+                                local_dirty = true;
+                            }
                         }
                         Ok(Command::LoadMergePreview { cwd, path, request }) => {
                             selected_merge = Some((cwd, path, request));
                             selected_commit = None;
+                            if let Some(build) = &last {
+                                let merge = merge_entry(
+                                    &mut merge_memo,
+                                    selected_merge.as_ref(),
+                                    &mut merges,
+                                    &build.data,
+                                    &build.comparisons,
+                                );
+                                if snapshot_tx
+                                    .send(build.local_snapshot(&why, asked.as_deref(), None, merge))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                wake();
+                            } else {
+                                local_dirty = true;
+                            }
                         }
-                        Ok(Command::Refresh) => break,
-                        Ok(_) => {}
+                        Ok(Command::Refresh) => local_dirty = true,
+                        Ok(_) => {
+                            // Never replay a pane action after reconnecting:
+                            // its target may no longer be the same process.
+                            let _ = notice_tx.send("Noa 未接続のためペイン操作はできません。ローカルの差分は閲覧できます".into());
+                            wake();
+                        }
                         Err(TryRecvError::Disconnected) => return,
-                        Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(100)),
+                        Err(TryRecvError::Empty) if !retry_due => {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        Err(TryRecvError::Empty) => {}
+                    }
+                    if retry_due {
+                        break;
                     }
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX);
             }
         }
     }
+}
+
+/// A slow Git scan may have consumed the whole retry interval. Still take
+/// one queued action before reconnecting, or every scan can starve input.
+/// Take at most one: a continuous stream of actions must not defer retries.
+fn local_command_before_retry(
+    commands: &Receiver<Command>,
+    until: Instant,
+) -> (Result<Command, TryRecvError>, bool) {
+    let command = commands.try_recv();
+    (command, Instant::now() >= until)
 }
 
 /// Whether the refresh loop rebuilds now, `since_last` after its last
@@ -510,9 +694,35 @@ struct LastBuild {
     /// The mode `data` was built in.
     mode: DiffMode,
     selected_diff: Option<DiffEntry>,
+    comparisons: HashMap<String, git::ComparisonInfo>,
+    base_request: u64,
 }
 
 impl LastBuild {
+    fn file_diff(&self, cwd: &str, path: &str) -> String {
+        let Some(repo) = self
+            .data
+            .repos
+            .iter()
+            .find(|repo| repo.worktrees.iter().any(|wt| wt.cwd == cwd))
+        else {
+            return "(このワークツリーは現在の一覧にありません)".into();
+        };
+        let comparison = self.comparisons.get(&repo.root);
+        if self.mode == DiffMode::VsMain
+            && comparison.is_none_or(|info| info.resolved.is_none())
+            && let Some(error) = comparison.and_then(|info| info.error.as_ref())
+        {
+            return format!("({error})");
+        }
+        git::file_diff_with_base(
+            cwd,
+            path,
+            self.mode,
+            comparison.and_then(|info| info.resolved.as_ref()),
+        )
+    }
+
     fn snapshot(
         &self,
         can_focus: bool,
@@ -529,7 +739,28 @@ impl LastBuild {
             selected_diff: self.selected_diff.clone(),
             selected_commit,
             selected_merge,
+            comparisons: self.comparisons.clone(),
+            base_request: self.base_request,
         }
+    }
+
+    fn local_snapshot(
+        &self,
+        why: &str,
+        asked: Option<&str>,
+        selected_commit: Option<DiffEntry>,
+        selected_merge: Option<MergeAnswer>,
+    ) -> Snapshot {
+        let mut snapshot = self.snapshot(false, false, selected_commit, selected_merge);
+        snapshot.link = if self.data.repos.is_empty() {
+            Link::Down(match asked {
+                Some(path) => format!("Git worktree を読めません: {path} · {why}"),
+                None => format!("{why} · --worktree=PATH でローカル閲覧できます"),
+            })
+        } else {
+            Link::Local(why.to_owned())
+        };
+        snapshot
     }
 }
 
@@ -869,13 +1100,14 @@ fn merge_entry(
     wanted: Option<&(String, String, u64)>,
     merges: &mut git::MergePredictions,
     data: &RepoData,
+    comparisons: &HashMap<String, git::ComparisonInfo>,
 ) -> Option<MergeAnswer> {
     let (cwd, path, request) = wanted?;
     let entry = |text: String| Some((cwd.clone(), path.clone(), text, *request));
     let mut predicted_again = false;
     loop {
         let Some(tree) = merges.tree(cwd).map(str::to_owned) else {
-            if !predicted_again && predict_again(merges, data, cwd) {
+            if !predicted_again && predict_again(merges, data, comparisons, cwd) {
                 predicted_again = true;
                 continue;
             }
@@ -901,7 +1133,7 @@ fn merge_entry(
             None if !predicted_again => {
                 predicted_again = true;
                 merges.forget(cwd);
-                predict_again(merges, data, cwd);
+                predict_again(merges, data, comparisons, cwd);
             }
             None => return entry(format!("(予測したマージ結果を読めません: {path})")),
         }
@@ -910,7 +1142,12 @@ fn merge_entry(
 
 /// Runs the merge prediction for the worktree at `cwd` (as listed in `data`)
 /// now; whether it left a merged tree.
-fn predict_again(merges: &mut git::MergePredictions, data: &RepoData, cwd: &str) -> bool {
+fn predict_again(
+    merges: &mut git::MergePredictions,
+    data: &RepoData,
+    comparisons: &HashMap<String, git::ComparisonInfo>,
+    cwd: &str,
+) -> bool {
     let Some((repo, wt)) = data
         .repos
         .iter()
@@ -918,8 +1155,10 @@ fn predict_again(merges: &mut git::MergePredictions, data: &RepoData, cwd: &str)
     else {
         return false;
     };
-    let base = git::BaseRefs::default().get(&repo.root, Path::new(cwd));
-    merges.predict(cwd, &wt.branch, base.as_ref());
+    let base = comparisons
+        .get(&repo.root)
+        .and_then(|info| info.resolved.as_ref());
+    merges.predict(cwd, &wt.branch, base);
     merges.tree(cwd).is_some()
 }
 
@@ -930,33 +1169,133 @@ fn build_snapshot(
     selected: Option<&(String, String)>,
     merges: &mut git::MergePredictions,
     commit_cache: &mut git::CommitCache,
-) -> Result<(RepoData, Option<DiffEntry>), ClientError> {
+    comparison: &ComparisonSelection,
+) -> Result<LastBuild, ClientError> {
     let panels = client.list_panels()?;
-    let mut bases = git::BaseRefs::default();
+    let mut bases = comparison.bases();
     let mut by_worktree = place_panes(&panels, mode, &mut bases, |panel| {
         pane_summary(panel, fetch_pane_tail(client, panel))
     });
     add_paneless_worktrees(&mut by_worktree, asked, mode, &mut bases);
-    let data = repo_data(by_worktree, merges, commit_cache, &mut bases);
+    Ok(finish_build(
+        by_worktree,
+        mode,
+        selected,
+        merges,
+        commit_cache,
+        bases,
+        comparison.request,
+    ))
+}
 
-    let selected_diff = selected
-        .map(|(cwd, path)| (cwd.clone(), path.clone(), git::file_diff(cwd, path, mode)))
+struct RepositoryAnchor {
+    root: String,
+    worktrees: Vec<String>,
+}
+
+fn repository_anchors(data: &RepoData) -> Vec<RepositoryAnchor> {
+    data.repos
+        .iter()
+        .map(|repo| RepositoryAnchor {
+            root: repo.root.clone(),
+            worktrees: repo
+                .worktrees
+                .iter()
+                .filter(|wt| wt.cwd != repo.root)
+                .map(|wt| wt.cwd.clone())
+                .collect(),
+        })
+        .collect()
+}
+
+fn remember_local_repositories(remembered: &mut Vec<RepositoryAnchor>, data: &RepoData) {
+    for anchor in repository_anchors(data) {
+        if let Some(existing) = remembered
+            .iter_mut()
+            .find(|known| known.root == anchor.root)
+        {
+            *existing = anchor;
+        } else {
+            remembered.push(anchor);
+        }
+    }
+}
+
+fn build_local_snapshot(
+    asked: Option<&str>,
+    remembered_roots: &[RepositoryAnchor],
+    mode: DiffMode,
+    selected: Option<&(String, String)>,
+    merges: &mut git::MergePredictions,
+    commit_cache: &mut git::CommitCache,
+    comparison: &ComparisonSelection,
+) -> LastBuild {
+    let mut bases = comparison.bases();
+    let mut by_worktree = HashMap::new();
+    for anchor in remembered_roots {
+        // Prefer the repository's main checkout. For a bare repository,
+        // missing main checkout or removed worker, any surviving worktree
+        // remains an anchor; inspect just one, then discover its siblings.
+        for path in std::iter::once(&anchor.root).chain(&anchor.worktrees) {
+            if let Some(info) = git::inspect_worktree(path, mode, &mut bases) {
+                by_worktree.insert(info.worktree_root.clone(), (info, Vec::new()));
+                break;
+            }
+        }
+    }
+    add_paneless_worktrees(&mut by_worktree, asked, mode, &mut bases);
+    finish_build(
+        by_worktree,
+        mode,
+        selected,
+        merges,
+        commit_cache,
+        bases,
+        comparison.request,
+    )
+}
+
+fn finish_build(
+    by_worktree: ByWorktree,
+    mode: DiffMode,
+    selected: Option<&(String, String)>,
+    merges: &mut git::MergePredictions,
+    commit_cache: &mut git::CommitCache,
+    mut bases: git::BaseRefs,
+    base_request: u64,
+) -> LastBuild {
+    let data = repo_data(by_worktree, merges, commit_cache, &mut bases);
+    let wanted = selected
+        .filter(|(cwd, path)| {
+            data.repos.iter().any(|repo| {
+                repo.worktrees
+                    .iter()
+                    .any(|wt| wt.cwd == *cwd && wt.files.iter().any(|file| file.path == *path))
+            })
+        })
+        .cloned()
         .or_else(|| {
             data.repos
-                .first()
-                .and_then(|r| r.worktrees.first())
-                .and_then(|w| {
-                    w.files.first().map(|f| {
-                        (
-                            w.cwd.clone(),
-                            f.path.clone(),
-                            git::file_diff(&w.cwd, &f.path, mode),
-                        )
-                    })
+                .iter()
+                .flat_map(|repo| &repo.worktrees)
+                .find_map(|wt| {
+                    wt.files
+                        .first()
+                        .map(|file| (wt.cwd.clone(), file.path.clone()))
                 })
         });
-
-    Ok((data, selected_diff))
+    let mut build = LastBuild {
+        data,
+        mode,
+        selected_diff: None,
+        comparisons: bases.comparisons(),
+        base_request,
+    };
+    if let Some((cwd, path)) = wanted {
+        let diff = build.file_diff(&cwd, &path);
+        build.selected_diff = Some((cwd, path, diff));
+    }
+    build
 }
 
 /// The worktree of each panel's cwd, with the panes in it as `summary` makes
@@ -1419,8 +1758,9 @@ mod tests {
                     "{mode:?}"
                 );
             }
-            // The second refresh is answered from the caches.
-            assert_eq!(merges.runs(), 2, "{mode:?}");
+            // Only orch/foo needs a prediction. The detached worktree is
+            // already at the base commit, and the second refresh is cached.
+            assert_eq!(merges.runs(), 1, "{mode:?}");
         }
     }
 
@@ -1666,6 +2006,8 @@ mod tests {
             },
             mode: DiffMode::Staged,
             selected_diff: Some(("/repo".into(), "a.rs".into(), "+new".into())),
+            comparisons: HashMap::new(),
+            base_request: 0,
         };
         let commit = Some(("/repo".into(), "abc".into(), "commit abc".into()));
         let merge = Some(("/repo".into(), "a.rs".into(), "<<<<<<< main".into(), 3));
@@ -2204,11 +2546,14 @@ mod tests {
             &mut commits,
         );
         let foo_root = data.repos[0].worktrees[1].cwd.clone();
+        let mut bases = git::BaseRefs::default();
+        bases.get(&data.repos[0].root, Path::new(&foo_root));
+        let comparisons = bases.comparisons();
         assert_eq!(data.repos[0].worktrees[1].merge_conflicts, vec!["old.rs"]);
         let wanted = (foo_root.clone(), "old.rs".to_owned(), 5);
         let mut memo = None;
         let (cwd, path, text, request) =
-            merge_entry(&mut memo, Some(&wanted), &mut merges, &data).unwrap();
+            merge_entry(&mut memo, Some(&wanted), &mut merges, &data, &comparisons).unwrap();
         assert_eq!(
             (cwd.as_str(), path.as_str(), request),
             (foo_root.as_str(), "old.rs", 5)
@@ -2218,7 +2563,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(merges.runs(), 1);
-        assert!(merge_entry(&mut None, None, &mut merges, &data).is_none());
+        assert!(merge_entry(&mut None, None, &mut merges, &data, &comparisons).is_none());
 
         // The tree object pruned since: predicted again once, same result.
         let tree = merges.tree(&foo_root).unwrap().to_owned();
@@ -2228,16 +2573,19 @@ mod tests {
             .join(&tree[..2])
             .join(&tree[2..]);
         std::fs::remove_file(&object).unwrap();
-        let (_, _, again, _) = merge_entry(&mut None, Some(&wanted), &mut merges, &data).unwrap();
+        let (_, _, again, _) =
+            merge_entry(&mut None, Some(&wanted), &mut merges, &data, &comparisons).unwrap();
         assert_eq!(again, text);
         assert_eq!(merges.runs(), 2);
         // Answered from the memo while the tree stays the same.
-        let (_, _, cached, _) = merge_entry(&mut memo, Some(&wanted), &mut merges, &data).unwrap();
+        let (_, _, cached, _) =
+            merge_entry(&mut memo, Some(&wanted), &mut merges, &data, &comparisons).unwrap();
         assert_eq!(cached, text);
 
         // No prediction yet (a fresh feed): one is made.
         let mut fresh = git::MergePredictions::default();
-        let (_, _, text, _) = merge_entry(&mut None, Some(&wanted), &mut fresh, &data).unwrap();
+        let (_, _, text, _) =
+            merge_entry(&mut None, Some(&wanted), &mut fresh, &data, &comparisons).unwrap();
         assert!(text.contains("<<<<<<< "), "{text}");
         // A worktree no longer listed says so instead.
         let gone = ("/nowhere".to_owned(), "old.rs".to_owned(), 6);
@@ -2246,6 +2594,7 @@ mod tests {
             Some(&gone),
             &mut git::MergePredictions::default(),
             &data,
+            &comparisons,
         )
         .unwrap();
         assert!(note.contains("マージ予測がありません"), "{note}");
@@ -2270,3 +2619,7 @@ mod tests {
         assert_eq!(editor_argv(None, "a", 1, None)[0], "/bin/zsh");
     }
 }
+
+#[cfg(test)]
+#[path = "live_tests.rs"]
+mod local_tests;

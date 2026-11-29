@@ -44,7 +44,7 @@ impl Planning {
             && !base_definition.limits.allow_unknown_cost
         {
             return Err(
-                "計画生成の料金は事前に確認できません。料金不明時の実行設定を確認してください"
+                "計画生成の費用は取得できないため、費用上限があると計画を作成できません。実行ポリシーの費用上限を空欄にしてから作成してください"
                     .into(),
             );
         }

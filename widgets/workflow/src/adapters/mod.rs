@@ -475,13 +475,8 @@ impl Adapters {
             job.prepared_pr = Some(prepared.clone());
             job.phase = Phase::PrIntent;
             self.save(&job)?;
-            return match github::publish(&job.worktree, &directory, &prepared) {
-                Ok(found) => self.pr_found(job, found),
-                Err(message) => Ok(Observation::Uncertain {
-                    external_ref: None,
-                    message,
-                }),
-            };
+            let result = github::publish(&job.worktree, &directory, &prepared);
+            return self.pr_outcome(job, result);
         }
         if job.worktree != job.source {
             let branch = format!("noa-workflow/{}", run.id);
@@ -666,7 +661,8 @@ impl Adapters {
             validate_saved_evidence(&job.outputs)?;
             return Ok(Observation::Failed {
                 message: job.failure.unwrap_or_else(|| "工程が失敗しました".into()),
-                retryable: false,
+                // A failed PR job never began publishing (pr_outcome).
+                retryable: job.node.kind == NodeKind::PullRequest,
                 outputs: job.outputs,
             });
         }
@@ -681,13 +677,11 @@ impl Adapters {
                 .prepared_pr
                 .as_ref()
                 .ok_or("PRの公開内容が保存されていません")?;
-            return match github::reconcile(&job.worktree, prepared) {
-                Ok(found) => self.pr_found(job, found),
-                Err(message) => Ok(Observation::Uncertain {
-                    external_ref,
-                    message,
-                }),
-            };
+            // An absent PR after the push began stays uncertain: the
+            // runner never infers that creating another one is safe.
+            let result =
+                github::reconcile(&job.worktree, prepared).map_err(github::PublishError::Unknown);
+            return self.pr_outcome(job, result);
         }
         if job.phase == Phase::Prepared {
             return Ok(Observation::Uncertain {
@@ -751,8 +745,9 @@ impl Adapters {
             self.save(&job)?;
             return self.finish_job(job);
         }
-        let complete = state == Some("finished")
-            || pane.exit.as_ref().is_some_and(|exit| exit.code == Some(0));
+        // `exit` is present only after the child exited. An unknown status
+        // (a pty read error) is still an exit: its receipt decides the result.
+        let complete = state == Some("finished") || pane.exit.is_some();
         let Some(bytes) = fs::read(&job.report, fs::MAX_REPORT_BYTES)? else {
             return Ok(if complete {
                 Observation::Waiting {
@@ -931,14 +926,34 @@ impl Adapters {
         Ok(())
     }
 
-    fn pr_found(&mut self, mut job: Job, found: github::Found) -> Result<Observation, String> {
-        match found {
-            github::Found::Absent => Ok(Observation::Uncertain {
+    fn pr_outcome(
+        &mut self,
+        mut job: Job,
+        result: Result<github::Found, github::PublishError>,
+    ) -> Result<Observation, String> {
+        match result {
+            Err(github::PublishError::NotStarted(message)) => {
+                // Nothing was sent. Leaving this uncertain would lock the run:
+                // cancel refuses PrIntent and a new run refuses uncertainty.
+                job.phase = Phase::Failed;
+                job.failure = Some(message.clone());
+                self.save(&job)?;
+                Ok(Observation::Failed {
+                    message,
+                    retryable: true,
+                    outputs: Vec::new(),
+                })
+            }
+            Err(github::PublishError::Unknown(message)) => Ok(Observation::Uncertain {
+                external_ref: None,
+                message,
+            }),
+            Ok(github::Found::Absent) => Ok(Observation::Uncertain {
                 external_ref: None,
                 message: "同じ操作のPRはまだ確認できません。重複作成を避けるため自動再送しません"
                     .into(),
             }),
-            github::Found::Present { url, number } => {
+            Ok(github::Found::Present { url, number }) => {
                 let mut artifact = Artifact::new(
                     ArtifactKind::PullRequest,
                     job.target.digest(),
@@ -1544,6 +1559,29 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_exited_with_an_unknown_status_is_not_reported_as_working() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        adapters.connection = Some(cancellation_connection(&server));
+        let mut job = job(&adapters.root);
+        job.phase = Phase::Running;
+        job.pane_id = Some(7);
+        job.server_instance = Some(adapters.connection.as_ref().unwrap().instance());
+        fs::plain_dirs(&job.worktree).unwrap();
+        adapters.save(&job).unwrap();
+        let mut panel = worker_panel(&job);
+        panel.exit = Some(noa_ipc::PanelExit { code: None });
+        backend.panels.lock().unwrap().push(panel);
+        let observed = adapters.observe("run", "verify", 1, false);
+        assert!(
+            matches!(&observed, Observation::Waiting { message, .. } if message.contains("終了")),
+            "{observed:?}"
+        );
+    }
+
+    #[test]
     fn cancellation_records_a_late_worker_before_an_uncertain_close() {
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
@@ -1828,6 +1866,78 @@ mod tests {
             adapters.load("run", "implement", 1).unwrap().unwrap().phase,
             Phase::Finishing
         );
+    }
+
+    fn pull_request_job(adapters: &Adapters) -> Job {
+        let mut job = job(&adapters.root);
+        job.node = Node::new("pr", NodeKind::PullRequest, 0.0, 0.0);
+        job.request_id = "run-pr-1".into();
+        job.label = "wf:run:pr:1".into();
+        job.phase = Phase::PrIntent;
+        job
+    }
+
+    #[test]
+    fn a_publication_stopped_before_the_push_becomes_a_retryable_failure_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let mut adapters = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        let job = pull_request_job(&adapters);
+        adapters.save(&job).unwrap();
+        let observed = adapters
+            .pr_outcome(
+                job,
+                Err(github::PublishError::NotStarted("gh auth expired".into())),
+            )
+            .unwrap();
+        assert!(matches!(
+            observed,
+            Observation::Failed { retryable: true, ref outputs, .. } if outputs.is_empty()
+        ));
+        drop(adapters);
+        let mut reopened = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        assert!(matches!(
+            reopened.observe("run", "pr", 1, false),
+            Observation::Failed {
+                retryable: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            reopened.cancel("run", "pr", 1),
+            Observation::Canceled
+        ));
+    }
+
+    #[test]
+    fn a_pull_request_that_may_exist_stays_uncertain_and_uncancelable() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let mut adapters = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        let job = pull_request_job(&adapters);
+        adapters.save(&job).unwrap();
+        let observed = adapters
+            .pr_outcome(
+                job,
+                Err(github::PublishError::Unknown(
+                    "push acknowledgement lost".into(),
+                )),
+            )
+            .unwrap();
+        assert!(matches!(observed, Observation::Uncertain { .. }));
+        assert_eq!(
+            adapters.load("run", "pr", 1).unwrap().unwrap().phase,
+            Phase::PrIntent
+        );
+        // The worktree has no origin: absence cannot be confirmed.
+        assert!(matches!(
+            adapters.observe("run", "pr", 1, true),
+            Observation::Uncertain { .. }
+        ));
+        assert!(matches!(
+            adapters.cancel("run", "pr", 1),
+            Observation::Uncertain { .. }
+        ));
     }
 
     #[test]

@@ -11,7 +11,10 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
 use agent_usage::model::Agent;
-use agent_usage::stats::types::{AgentFilter, Availability, Counts, Period, StatsReport};
+use agent_usage::stats::types::{
+    AgentFilter, Availability, Counts, Period, PeriodComparison, StatsReport,
+};
+use agent_usage::time::Tz;
 
 use super::charts::{Heatmap, ShareBar, Swatch, WEEKDAYS_JA, fold_shares, heat_max};
 use super::limits::{filter_label, period_label};
@@ -69,7 +72,8 @@ const PROJECT_COLUMNS: [(&str, f32); 6] = [
     ("ターン", 66.0),
     ("スキル", 56.0),
     ("トークン", 86.0),
-    ("推定コスト", 220.0),
+    // Keep both unpriced-token and agy exclusions visible in the same cell.
+    ("推定コスト", 340.0),
 ];
 const TOOL_COLUMNS: [(&str, f32); 2] = [("ツール", 150.0), ("回数", 70.0)];
 const SKILL_COLUMNS: [(&str, f32); 6] = [
@@ -158,7 +162,7 @@ pub fn kpis(report: &StatsReport) -> Vec<(&'static str, String, String)> {
     let l = logs_known(report);
     let k = tokens_known(report);
     let tk = &t.c.tokens;
-    let cost_detail = match (k, t.cost_usd) {
+    let mut cost_detail = match (k, t.cost_usd) {
         (true, Some(_)) if t.unpriced_tokens > 0 => {
             format!("API換算\n一部未計上 ({} tokens)", tokens(t.unpriced_tokens))
         }
@@ -167,6 +171,13 @@ pub fn kpis(report: &StatsReport) -> Vec<(&'static str, String, String)> {
         }
         _ => "API換算".to_owned(),
     };
+    if report
+        .per_agent
+        .iter()
+        .any(|(_, _, a)| *a == Availability::NoTokens)
+    {
+        cost_detail.push_str("\nagy分は不明");
+    }
     vec![
         ("セッション", or_dash(l, count(t.sessions)), String::new()),
         ("ターン", or_dash(l, count(t.c.turns)), String::new()),
@@ -233,7 +244,7 @@ pub fn agent_rows(report: &StatsReport) -> Vec<Vec<String>> {
                 or_dash(k, tokens(tk.reasoning)),
                 cost_text(c, k),
                 // From the ctl journals, not the logs.
-                count(c.workers),
+                or_dash(report.project.is_none(), count(c.workers)),
             ]
         })
         .collect()
@@ -248,6 +259,8 @@ pub fn build(
     report: &StatsReport,
     period: Period,
     filter: AgentFilter,
+    comparison: Option<&PeriodComparison>,
+    tz: &dyn Tz,
 ) -> Scrolls {
     let mut scrolls = Scrolls::new();
     let head = tree.insert(Some(parent), Container::new(style::row(10.0)));
@@ -270,6 +283,7 @@ pub fn build(
     }
 
     kpi_row(tree, parent, report);
+    super::explore::comparison(tree, parent, comparison, period, tz);
 
     let charts = tree.insert(Some(parent), Container::new(stretch_row()));
     daily_card(tree, charts, report, period, filter);
@@ -380,11 +394,17 @@ fn kpi_row(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
 fn token_series(
     rows: &[(String, [u64; 3])],
     filter: AgentFilter,
+    report: &StatsReport,
 ) -> (Vec<String>, Vec<ChartSeries>) {
     let labels = rows.iter().map(|(l, _)| l.clone()).collect();
     let series = [Agent::Claude, Agent::Codex]
         .into_iter()
-        .filter(|a| filter.matches(*a))
+        .filter(|a| {
+            filter.matches(*a)
+                && report.per_agent.iter().any(|(agent, _, availability)| {
+                    agent == a && *availability == Availability::Full
+                })
+        })
         .map(|a| {
             ChartSeries::new(
                 a.display(),
@@ -402,7 +422,7 @@ fn no_tokens(tree: &mut UiTree, card: WidgetId, report: &StatsReport) -> bool {
         return true;
     }
     if !tokens_known(report) {
-        caption(tree, card, unavailable_reason(report, "トークン"));
+        token_note(tree, card, unavailable_reason(report, "トークン"));
         return true;
     }
     false
@@ -430,7 +450,7 @@ fn daily_card(
     if no_tokens(tree, c, report) {
         return;
     }
-    let (labels, series) = token_series(&report.days, filter);
+    let (labels, series) = token_series(&report.days, filter, report);
     let mut chart = Chart::bar(labels)
         .stacked(true)
         .format(token_axis)
@@ -439,6 +459,7 @@ fn daily_card(
         chart = chart.series(s);
     }
     tree.insert(Some(c), chart);
+    missing_series_note(tree, c, report);
 }
 
 fn cumulative_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, filter: AgentFilter) {
@@ -447,12 +468,30 @@ fn cumulative_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, fi
     if no_tokens(tree, c, report) {
         return;
     }
-    let (labels, series) = token_series(&report.cumulative, filter);
+    let (labels, series) = token_series(&report.cumulative, filter, report);
     let mut chart = Chart::line(labels).format(token_axis).height(220.0);
     for s in series {
         chart = chart.series(s);
     }
     tree.insert(Some(c), chart);
+    missing_series_note(tree, c, report);
+}
+
+fn missing_series_note(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
+    let reason = unavailable_reason(report, "トークン");
+    if !reason.is_empty() {
+        token_note(tree, parent, format!("表示していない系列: {reason}"));
+    }
+}
+
+fn token_note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
+    tree.insert(
+        Some(parent),
+        Label::new(text.into())
+            .font_size(crate::appearance::font(11.0))
+            .color(Role::Muted)
+            .wrap(true),
+    );
 }
 
 /// Colours of the models, shades of their agent's colour by rank.
@@ -748,7 +787,14 @@ pub fn project_rows(report: &StatsReport) -> Vec<Vec<String>> {
                 count(r.counts.c.turns),
                 measured(count(r.counts.c.skills)),
                 measured(tokens(r.counts.c.tokens.total())),
-                cost_text(&r.counts, r.measured),
+                {
+                    let text = cost_text(&r.counts, r.measured);
+                    if r.measured && r.unmeasured {
+                        format!("{text} · agy分は不明")
+                    } else {
+                        text
+                    }
+                },
             ]
         })
         .collect()
@@ -776,13 +822,25 @@ fn project_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scro
     let rest =
         report.other_projects + report.per_project.len().saturating_sub(PROJECTS_SHOWN) as u64;
     if rest > 0 {
-        caption(tree, c, format!("その他 {}件", count(rest)));
+        caption(
+            tree,
+            c,
+            format!(
+                "その他 {}件 · 上の「プロジェクトを選択」で全件を検索",
+                count(rest)
+            ),
+        );
     }
 }
 
 fn tools_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scrolls: &mut Scrolls) {
     let c = card(tree, parent, table_item(&TOOL_COLUMNS, 1.0));
     heading(tree, c, "ツール上位");
+    if report.project.is_some() {
+        tree.insert(Some(c), Label::new("プロジェクト別のツール内訳は記録されていません。呼び出し総数は上の集計で確認できます。")
+            .font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+        return;
+    }
     if report.tools.is_empty() {
         let text = if tokens_known(report) {
             "ツール呼び出しの記録がありません".to_owned()
@@ -878,6 +936,11 @@ fn skills_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scrol
 fn workers_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scrolls: &mut Scrolls) {
     let c = card(tree, parent, table_item(&WORKER_COLUMNS, 1.0));
     heading(tree, c, "Noa ワーカー");
+    if report.project.is_some() {
+        tree.insert(Some(c), Label::new("プロジェクト別の起動数はジャーナルから関連付けられません。全プロジェクトで確認できます。")
+            .font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+        return;
+    }
     if report.per_agent.is_empty() {
         caption(tree, c, "この期間の起動はありません");
         return;

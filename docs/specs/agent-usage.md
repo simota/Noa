@@ -3,9 +3,9 @@
 | | |
 |---|---|
 | slug | agent-usage |
-| status | draft (design only, 2026-11-24). No code yet. No owner sign-off |
+| status | implemented; original design retained below. Current behavior and analysis/export workflow: [Agent Usage guide](../AGENT_USAGE.md) |
 | owner | simota |
-| as-of | 2026-11-24 (HEAD 655eae2, branch `orch/design`) |
+| as-of | original design 2026-11-24; implementation guide updated 2026-11-29 |
 | crate | new `widgets/agent-usage` (binary `agent-usage`, bundled as `Noa Agent Usage`); integration in `crates/noa-app`, `scripts/`, docs |
 | request | Noa が動かすコーディングエージェント (Claude Code, Codex CLI, Antigravity CLI `agy`) の使用量制限と、エージェント別の統計・グラフを出すウィジェット (AC1–AC8) |
 | reference | `~/repos/github.com/llm-usage` (README, `docs/feasibility.md`, `linux/src/{model,claude,codex,agy,cli}.rs`), read only |
@@ -438,7 +438,7 @@ Order: **D0 → (A ∥ B ∥ C ∥ D1)**. D0 is the integrating unit's skeleton,
 
 ## Scope
 
-In: L1-1 … L1-7. Out: writing to any agent's files or credentials; refreshing tokens; reading agy's SQLite/protobuf conversation stores; OpenAI price table; a Linux package for widgets; live (non-demo) snapshots; notifications or a menu-bar/tray item; account e-mails in the UI.
+In: L1-1 … L1-7, Linux helper packaging, project exploration, complete-hour period comparisons and aggregate JSON/CSV reports (see the current guide). Out: writing to any agent's files or credentials; refreshing tokens; reading agy's SQLite/protobuf conversation stores; OpenAI price table; live (non-demo) snapshots; notifications or a menu-bar/tray item; account e-mails in the UI.
 
 ## Decisions taken by default
 

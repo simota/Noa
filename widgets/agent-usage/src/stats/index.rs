@@ -212,6 +212,9 @@ pub(crate) struct Session {
     pub project: u32,
     /// UTC hours with activity, ascending.
     pub hours: Vec<Unix>,
+    /// Activity hours by project, derived from events rather than assigning
+    /// every resumed/subagent activity to the session's first project.
+    pub project_hours: BTreeMap<u32, Vec<Unix>>,
     /// Active time: buckets holding only `active_secs`.
     pub active: Vec<Bucket>,
 }
@@ -221,6 +224,13 @@ impl Session {
     pub fn active_between(&self, start: Unix, end: Unix) -> bool {
         let first = self.hours.partition_point(|h| h + 3600 <= start);
         self.hours.get(first).is_some_and(|h| *h <= end)
+    }
+
+    pub fn active_in_project(&self, project: u32, start: Unix, end: Unix) -> bool {
+        self.project_hours.get(&project).is_some_and(|hours| {
+            let first = hours.partition_point(|h| h + 3600 <= start);
+            hours.get(first).is_some_and(|h| *h <= end)
+        })
     }
 }
 
@@ -1124,10 +1134,31 @@ fn derive_sessions(
         project: u32,
         hours: Vec<Unix>,
         events: Vec<EventAt>,
+        project_hours: BTreeMap<u32, Vec<Unix>>,
     }
     let wanted = |key: &(Agent, u64)| only.is_none_or(|o| o.contains(key));
     let mut parts: BTreeMap<(Agent, u64), Parts> = BTreeMap::new();
     for e in index.files.values() {
+        let agent = e.kind.agent();
+        let mut event_hours: HashMap<u64, BTreeSet<Unix>> = HashMap::new();
+        for a in e.data.activity.iter().filter(|a| a.key != 0) {
+            let key = (agent, session_root(parents, agent, a.key));
+            if wanted(&key) {
+                let p = parts.entry(key).or_default();
+                p.events.extend_from_slice(&a.events);
+                let hours = event_hours.entry(a.key).or_default();
+                for &(ts, _, project) in &a.events {
+                    let hour = hour_of(ts);
+                    hours.insert(hour);
+                    if project != 0 {
+                        let project_hours = p.project_hours.entry(project).or_default();
+                        if project_hours.last() != Some(&hour) {
+                            project_hours.push(hour);
+                        }
+                    }
+                }
+            }
+        }
         for s in &e.data.sessions {
             let key = (s.agent, session_root(parents, s.agent, s.key));
             if wanted(&key) {
@@ -1136,17 +1167,17 @@ fn derive_sessions(
                     p.project = s.project;
                 }
                 p.hours.extend_from_slice(&s.hours);
-            }
-        }
-        let agent = e.kind.agent();
-        for a in e.data.activity.iter().filter(|a| a.key != 0) {
-            let key = (agent, session_root(parents, agent, a.key));
-            if wanted(&key) {
-                parts
-                    .entry(key)
-                    .or_default()
-                    .events
-                    .extend_from_slice(&a.events);
+                // A session can exist without an event (agy slash commands).
+                // Use its recorded project only for such hours; event hours
+                // above retain the actual project when a session changes cwd.
+                if s.project != 0 {
+                    let target = p.project_hours.entry(s.project).or_default();
+                    target.extend(
+                        s.hours.iter().copied().filter(|hour| {
+                            !event_hours.get(&s.key).is_some_and(|h| h.contains(hour))
+                        }),
+                    );
+                }
             }
         }
     }
@@ -1166,9 +1197,14 @@ fn derive_sessions(
         p.hours.dedup();
         // Stable: of one second in several files, the first file's event.
         p.events.sort_by_key(|e| e.0);
+        for hours in p.project_hours.values_mut() {
+            hours.sort_unstable();
+            hours.dedup();
+        }
         Arc::new(Session {
             project: p.project,
             hours: p.hours,
+            project_hours: p.project_hours,
             active: active_time(agent, &p.events),
         })
     };

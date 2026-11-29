@@ -471,15 +471,18 @@ impl Engine {
                 node.retryable = retryable;
                 node.outputs = outputs;
                 node.input_sequence = None;
+                let round_start = node.round_start;
                 self.record(now, Some(&node_id), "failed", &message);
                 if retryable
                     && definition.kind != NodeKind::PullRequest
-                    && attempt <= u32::from(definition.max_retries)
+                    && attempt.saturating_sub(round_start) <= u32::from(definition.max_retries)
                     && !self.run.cancel_requested
                     && !self.run.pause_requested
                 {
                     self.reset_node(&node_id);
                     let node = self.run.nodes.get_mut(&node_id).expect("validated node");
+                    // An automatic retry continues the same round.
+                    node.round_start = round_start;
                     node.retry_at =
                         Some(now.saturating_add(1_000_u64.saturating_mul(1_u64 << attempt.min(5))));
                     node.message = "一時的な問題を再試行します".into();
@@ -718,6 +721,10 @@ impl Engine {
                     );
                 }
                 self.cancel_workers(now, &mut effects);
+                if self.run.state == NodeState::Pending {
+                    // advance() leaves a not-yet-started run alone.
+                    self.run.state = NodeState::Canceled;
+                }
             }
             Input::Canceled {
                 node_id, attempt, ..
@@ -839,6 +846,16 @@ impl Engine {
                 "PR操作の未実行を確認してから再試行してください".into(),
             ));
         }
+        let mut current_target = current_target;
+        if matches!(kind, NodeKind::Approval | NodeKind::PullRequest) {
+            // A changed checkout must be re-verified from the writer. When the
+            // checkout matches the approved target again, retry this stage.
+            if let Some(target) = current_target.take()
+                && target != self.run.target
+            {
+                return self.retry_changed_target(target, now);
+            }
+        }
         if let Some(target) = &current_target
             && (kind != NodeKind::Implement
                 || !target.is_valid()
@@ -864,6 +881,42 @@ impl Engine {
             Some(id),
             "retry",
             "失敗した工程と影響する工程を再実行します",
+        );
+        Ok(())
+    }
+
+    /// The checkout changed after verification. The writer's Change, its
+    /// captured diff and the publication all name the old target, so the
+    /// writer runs again on the changed checkout and every check, the
+    /// approval and the PR follow it.
+    fn retry_changed_target(
+        &mut self,
+        target: TargetSnapshot,
+        now: Millis,
+    ) -> Result<(), EngineError> {
+        if !target.is_valid() || target.base_sha != self.run.target.base_sha {
+            return Err(EngineError(
+                "変わった対象を確認できません。同じベースの変更か確認してから再試行してください"
+                    .into(),
+            ));
+        }
+        let implementation = self
+            .run
+            .definition
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Implement)
+            .expect("validated single writer")
+            .id
+            .clone();
+        self.invalidate_descendants(&implementation, now)?;
+        self.reset_node(&implementation);
+        self.run.target = target;
+        self.record(
+            now,
+            Some(&implementation),
+            "retry_target",
+            "検証後に変わった対象を引き継ぎ、実装から再検証します",
         );
         Ok(())
     }
@@ -899,6 +952,7 @@ impl Engine {
         node.cancel_requested = false;
         node.timeout_reconciled_at = None;
         node.input_sequence = None;
+        node.round_start = node.attempt;
     }
 
     fn invalidate_descendants(&mut self, id: &str, now: Millis) -> Result<(), EngineError> {
@@ -1154,6 +1208,14 @@ impl Engine {
                 || (definition.kind == NodeKind::Implement
                     && self.run.definition.nodes.iter().any(|node| {
                         node.kind == NodeKind::Plan
+                            && self.run.nodes[&node.id].state != NodeState::Succeeded
+                    }))
+                // Approval needs evidence from at least one Review and Verify,
+                // but a check that does not feed it can still be running or
+                // fail later. Never let the PR be approved ahead of any check.
+                || (definition.kind == NodeKind::Approval
+                    && self.run.definition.nodes.iter().any(|node| {
+                        matches!(node.kind, NodeKind::Review | NodeKind::Verify)
                             && self.run.nodes[&node.id].state != NodeState::Succeeded
                     }))
                 || !self
@@ -1592,6 +1654,209 @@ mod tests {
         assert!(effects.iter().any(
             |e| matches!(e, Effect::Execute { node, .. } if node.kind == NodeKind::PullRequest)
         ));
+    }
+
+    #[test]
+    fn a_publication_that_never_began_can_be_retried_without_reapproval() {
+        let mut engine = Engine::restore(demo_waiting(0)).unwrap();
+        let digest = engine.approval_digest("approval").unwrap();
+        engine
+            .handle(Input::Approve {
+                node_id: "approval".into(),
+                digest,
+                current_target: engine.run.target.clone(),
+                now: 1,
+            })
+            .unwrap();
+        assert_eq!(engine.run.nodes["pr"].state, NodeState::Running);
+        engine
+            .handle(Input::Failed {
+                node_id: "pr".into(),
+                attempt: 1,
+                message: "gh auth expired before the push".into(),
+                retryable: true,
+                outputs: Vec::new(),
+                now: 2,
+            })
+            .unwrap();
+        // A PR is never resent automatically, but it is no longer stuck.
+        assert_eq!(engine.run.nodes["pr"].state, NodeState::Failed);
+        assert_eq!(engine.run.state, NodeState::Failed);
+        let effects = engine
+            .handle(Input::Retry {
+                node_id: "pr".into(),
+                now: 3,
+            })
+            .unwrap();
+        assert!(effects.iter().any(
+            |e| matches!(e, Effect::Execute { node, attempt: 2, .. } if node.kind == NodeKind::PullRequest)
+        ));
+        assert_eq!(engine.run.nodes["approval"].state, NodeState::Succeeded);
+    }
+
+    #[test]
+    fn a_pull_request_refused_for_a_changed_target_is_reverified_from_the_writer() {
+        let mut engine = Engine::restore(demo_waiting(0)).unwrap();
+        let digest = engine.approval_digest("approval").unwrap();
+        engine
+            .handle(Input::Approve {
+                node_id: "approval".into(),
+                digest,
+                current_target: engine.run.target.clone(),
+                now: 1,
+            })
+            .unwrap();
+        engine
+            .handle(Input::Failed {
+                node_id: "pr".into(),
+                attempt: 1,
+                message: "公開直前に対象が変わりました".into(),
+                retryable: true,
+                outputs: Vec::new(),
+                now: 2,
+            })
+            .unwrap();
+        let mut changed = engine.run.target.clone();
+        changed.dirty_digest = "edited after approval".into();
+        let effects = engine
+            .handle(Input::RetryAtTarget {
+                node_id: "pr".into(),
+                current_target: changed.clone(),
+                now: 3,
+            })
+            .unwrap();
+        assert_eq!(engine.run.target, changed);
+        assert!(effects.iter().any(
+            |e| matches!(e, Effect::Execute { node, .. } if node.kind == NodeKind::Implement)
+        ));
+        for id in ["approval", "pr"] {
+            assert_eq!(engine.run.nodes[id].state, NodeState::Pending, "{id}");
+        }
+    }
+
+    fn transient_failure(engine: &Engine, id: &str, now: Millis) -> Input {
+        Input::Failed {
+            node_id: id.into(),
+            attempt: engine.run.nodes[id].attempt,
+            message: "worker could not start".into(),
+            retryable: true,
+            outputs: Vec::new(),
+            now,
+        }
+    }
+
+    #[test]
+    fn approval_waits_for_a_check_that_does_not_feed_it() {
+        let mut definition = WorkflowDefinition::standard();
+        definition.nodes.push(crate::model::Node::new(
+            "review2",
+            NodeKind::Review,
+            0.0,
+            0.0,
+        ));
+        definition.edges.push(crate::model::Edge {
+            from: "implement".into(),
+            to: "review2".into(),
+            artifact: ArtifactKind::Change,
+        });
+        definition.limits.max_parallel_nodes = 3;
+        assert!(definition.validate().is_empty());
+        let mut engine = Engine::new(
+            "run-1".into(),
+            definition,
+            PathBuf::from("/example/repo"),
+            "objective".into(),
+            engine().run.target.clone(),
+            0,
+        )
+        .unwrap();
+        to_review(&mut engine);
+        assert_eq!(engine.run.nodes["review2"].state, NodeState::Running);
+        for id in ["review", "verify"] {
+            let input = completion(&engine, id, 3);
+            engine.handle(input).unwrap();
+        }
+        assert_eq!(engine.run.nodes["approval"].state, NodeState::Pending);
+        let input = completion(&engine, "review2", 4);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["approval"].state, NodeState::Waiting);
+    }
+
+    #[test]
+    fn a_target_changed_before_approval_is_reverified_from_the_writer() {
+        let mut engine = Engine::restore(demo_waiting(0)).unwrap();
+        let mut changed = engine.run.target.clone();
+        changed.dirty_digest = "edited after verification".into();
+        let digest = engine.approval_digest("approval").unwrap();
+        engine
+            .handle(Input::Approve {
+                node_id: "approval".into(),
+                digest,
+                current_target: changed.clone(),
+                now: 1,
+            })
+            .unwrap();
+        assert_eq!(engine.run.nodes["approval"].state, NodeState::Failed);
+        let retry = |target: Option<TargetSnapshot>| match target {
+            Some(current_target) => Input::RetryAtTarget {
+                node_id: "approval".into(),
+                current_target,
+                now: 2,
+            },
+            None => Input::Retry {
+                node_id: "approval".into(),
+                now: 2,
+            },
+        };
+        // Reverting the checkout to the approved target re-opens the approval.
+        let mut reverted = engine.clone();
+        let approved = reverted.run.target.clone();
+        reverted.handle(retry(Some(approved))).unwrap();
+        assert_eq!(reverted.run.nodes["approval"].state, NodeState::Waiting);
+        assert_eq!(reverted.run.nodes["implement"].attempt, 1);
+        let effects = engine.handle(retry(Some(changed.clone()))).unwrap();
+        assert_eq!(engine.run.target, changed);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Execute { node, target, .. } if node.kind == NodeKind::Implement && target == &changed
+        )));
+        for id in ["review", "verify", "approval", "pr"] {
+            assert_eq!(engine.run.nodes[id].state, NodeState::Pending, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_repair_round_gets_its_own_transient_retry_budget() {
+        let mut engine = engine();
+        to_review(&mut engine);
+        let input = completion(&engine, "verify", 5);
+        engine.handle(input).unwrap();
+        // Three transient failures use up the first round (max_retries = 2).
+        for now in [10_000, 20_000, 30_000] {
+            let input = transient_failure(&engine, "review", now);
+            engine.handle(input).unwrap();
+            engine.handle(Input::Tick { now: now + 9_000 }).unwrap();
+        }
+        assert_eq!(engine.run.nodes["review"].attempt, 3);
+        // The exhausted check starts an automatic repair: the writer runs again.
+        assert_eq!(engine.run.repair_attempts, 1);
+        assert_eq!(engine.run.nodes["implement"].state, NodeState::Running);
+        let input = completion(&engine, "implement", 40_000);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["review"].attempt, 4);
+        let input = transient_failure(&engine, "review", 41_000);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["review"].state, NodeState::Pending);
+        assert!(engine.run.nodes["review"].retry_at.is_some());
+        assert_eq!(engine.run.repair_attempts, 1);
+    }
+
+    #[test]
+    fn canceling_before_start_ends_the_run() {
+        let mut engine = engine();
+        engine.handle(Input::Cancel { now: 1 }).unwrap();
+        assert_eq!(engine.run.state, NodeState::Canceled);
+        assert!(engine.handle(Input::Start { now: 2 }).is_err());
     }
 
     #[test]

@@ -8,7 +8,8 @@ mod appearance;
 mod demo;
 mod ui;
 
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,15 +17,21 @@ use noa_gpui_platform::{App, AppOptions, Headless, Screen};
 use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
+use agent_usage::export::{self, Format};
 use agent_usage::paths::Roots;
-use agent_usage::stats::types::{AgentFilter, Period};
+use agent_usage::stats::types::{AgentFilter, Period, StatsQuery};
+use agent_usage::{stats, time};
 
 use ui::prefs::{Overrides, Prefs, PrefsStore, Tab};
 use ui::{AgentUsage, Clock, LiveFeed};
 
 const USAGE: &str = "usage: agent-usage [--demo] [--tab=limits|stats] [--period=today|7d|30d|all] \
-                     [--agent=all|claude|codex|agy] [--prefs=FILE] \
-                     [--snapshot=FILE.png [--size=WxH]]";
+                     [--agent=all|claude|codex|agy] [--project=EXACT_DISPLAY_PATH] [--prefs=FILE] \
+                     [--snapshot=FILE.png [--size=WxH]]\n\
+                     or: agent-usage [--demo] --export=FILE.json|FILE.csv|- [--format=json|csv] \
+                     [--period=today|7d|30d|all] [--agent=all|claude|codex|agy] [--project=EXACT_DISPLAY_PATH]\n\
+                     Export reads local statistics only; defaults to 7d/all, uses only explicit flags, and never replaces a file. \
+                     Use --project= to select all projects; '-' writes to stdout (JSON by default).";
 const DEFAULT_SIZE: (u32, u32) = (1280, 860);
 const SNAPSHOT_SCALE: f32 = 2.0;
 /// How often the window redraws on its own, so ages and "today" move.
@@ -83,6 +90,8 @@ struct Args {
     prefs: Option<PathBuf>,
     snapshot: Option<PathBuf>,
     size: Option<(u32, u32)>,
+    export: Option<PathBuf>,
+    format: Option<Format>,
     help: bool,
 }
 
@@ -107,17 +116,40 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             a.overrides.period = Some(Period::parse(v).ok_or_else(|| bad("period", v))?);
         } else if let Some(v) = arg.strip_prefix("--agent=") {
             a.overrides.agent = Some(AgentFilter::parse(v).ok_or_else(|| bad("agent", v))?);
+        } else if let Some(v) = arg.strip_prefix("--project=") {
+            a.overrides.project = Some(v.to_owned());
         } else if let Some(v) = arg.strip_prefix("--prefs=") {
             a.prefs = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--snapshot=") {
             a.snapshot = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--size=") {
             a.size = Some(parse_size(v)?);
+        } else if let Some(v) = arg.strip_prefix("--export=") {
+            if v.is_empty() {
+                return Err(format!("--export needs a file path or '-'\n{USAGE}"));
+            }
+            a.export = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--format=") {
+            a.format = Some(Format::parse(v).ok_or_else(|| bad("format", v))?);
         } else if arg == "--help" || arg == "-h" {
             a.help = true;
         } else {
             return Err(format!("unknown option {arg:?}\n{USAGE}"));
         }
+    }
+    if a.export.is_some() {
+        if a.snapshot.is_some()
+            || a.size.is_some()
+            || a.prefs.is_some()
+            || a.overrides.tab.is_some()
+        {
+            return Err(format!(
+                "--export cannot be combined with --snapshot, --size, --prefs or --tab\n{USAGE}"
+            ));
+        }
+        export_format(&a)?;
+    } else if a.format.is_some() {
+        return Err(format!("--format requires --export\n{USAGE}"));
     }
     // A snapshot never starts CLIs or reads credentials.
     if a.snapshot.is_some() && !a.demo {
@@ -127,6 +159,55 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         return Err(format!("--size goes with --snapshot\n{USAGE}"));
     }
     Ok(a)
+}
+
+fn export_format(args: &Args) -> Result<Format, String> {
+    if let Some(format) = args.format {
+        return Ok(format);
+    }
+    let path = args.export.as_deref().ok_or("No export destination")?;
+    if path == Path::new("-") {
+        return Ok(Format::Json);
+    }
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(|extension| Format::parse(&extension.to_ascii_lowercase()))
+        .ok_or_else(|| "Use a .json or .csv destination, or specify --format=json|csv".to_owned())
+}
+
+fn export_report(args: &Args) -> Result<(), String> {
+    let query = StatsQuery {
+        period: args.overrides.period.unwrap_or(Period::Days7),
+        agent: args.overrides.agent.unwrap_or(AgentFilter::All),
+        project: args.overrides.project.clone().filter(|p| !p.is_empty()),
+    };
+    let generated_at = if args.demo { demo::now() } else { time::now() };
+    let analysis = if args.demo {
+        demo::analysis(
+            query.period,
+            query.agent,
+            query.project.as_deref(),
+            generated_at,
+            &demo::tz(),
+        )
+    } else {
+        // No LiveFeed, providers, credentials or native window are created.
+        let index = stats::scan_once(Roots::system());
+        stats::analyze(&index, &query, generated_at, &time::SystemTz)
+    };
+    let contents = export::render(&analysis, &query, generated_at, export_format(args)?)?;
+    let path = args.export.as_deref().ok_or("No export destination")?;
+    if path == Path::new("-") {
+        // Keep stdout machine-readable; completion messages belong on stderr.
+        std::io::stdout()
+            .lock()
+            .write_all(contents.as_bytes())
+            .map_err(|e| format!("Could not write report to stdout: {e}"))?;
+    } else {
+        export::write_new(path, &contents)?;
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(())
 }
 
 /// The view to start with: what `store` holds (defaults without one), the
@@ -159,6 +240,9 @@ fn main() -> Result<(), String> {
     if args.help {
         println!("{USAGE}");
         return Ok(());
+    }
+    if args.export.is_some() {
+        return export_report(&args);
     }
 
     // The demo and the snapshot touch prefs only when `--prefs` names a file.
@@ -273,6 +357,7 @@ mod tests {
                 tab: Tab::Limits,
                 period: Period::All,
                 agent: AgentFilter::One(Agent::Claude),
+                project: None,
             }
         );
         // No flags: what was saved. No store: the defaults with the flags.
@@ -289,5 +374,31 @@ mod tests {
                 ..Prefs::default()
             }
         );
+    }
+
+    #[test]
+    fn export_options_are_explicit_and_do_not_mix_with_gui_state() {
+        let json = args(&["--export=-"]).unwrap();
+        assert_eq!(export_format(&json).unwrap(), Format::Json);
+        let csv = args(&["--export=report.CSV", "--project=~/work/alpha"]).unwrap();
+        assert_eq!(export_format(&csv).unwrap(), Format::Csv);
+        assert_eq!(csv.overrides.project.as_deref(), Some("~/work/alpha"));
+        assert_eq!(
+            args(&["--project="]).unwrap().overrides.project,
+            Some(String::new())
+        );
+        for other in [
+            "--snapshot=x.png",
+            "--size=800x600",
+            "--prefs=view.json",
+            "--tab=stats",
+        ] {
+            assert!(args(&["--demo", "--export=-", other]).is_err(), "{other}");
+        }
+        assert!(args(&["--format=json"]).is_err());
+        assert!(args(&["--export="]).is_err());
+        assert!(args(&["--export=unknown.txt"]).is_err());
+        assert!(args(&["--export=report.data", "--format=csv"]).is_ok());
+        assert!(args(&["--export=-", "--format=xml"]).is_err());
     }
 }

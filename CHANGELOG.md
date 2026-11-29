@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worker or the current scope and filter, including closed workers. Result
   reads run off the UI thread; missing and truncated content is explicit.
   Saves create private files without overwriting existing ones.
+- Agent Usage: search and page through every project, select one to inspect
+  its tokens, models, daily activity and skills, and restore that selection.
+  Compare completed hours against the corresponding previous day/week/month,
+  keeping missing measurements distinct from recorded zeroes.
+- Agent Usage: copy aggregate JSON/CSV reports or export them headlessly with
+  `--export`, `--format` and `--project`. Reports retain scope, coverage and
+  unknown/partial values; file exports refuse existing destinations and do
+  not launch provider CLIs or read credentials. See `docs/AGENT_USAGE.md`.
+
 - Tasks: **着手可能** and **依存待ち** queues resolve prerequisites across
   all available task sources. `ready:` / `is:ready` and `waiting:` /
   `is:waiting` can be combined with existing searches and saved views.
@@ -31,6 +40,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agent Dashboard: strip exact internal Timeline headers from recorded task
   summaries and reuse; reject journals belonging to a different known spawn.
   Multi-line sending requires bracketed-paste mode and keeps rejected drafts.
+- Workflow: a PR stage that stops before its push (expired GitHub
+  authentication, a failed base check or a changed target) fails and can be
+  retried instead of locking the run as uncertain. PR URLs are matched to
+  the repository regardless of name case.
+- Workflow: approval waits for every Review and Verify stage, retrying an
+  approval refused for a changed target re-verifies that change from
+  Implement, automatic retries are bounded per round, and a run canceled
+  before it started ends as canceled.
+- Workflow: approval, retry and repair are disabled when the run would
+  refuse them; editing a stage keeps generated timeouts and titles that
+  were not changed; a worker that exited with an unknown status is no
+  longer shown as working; snapshot errors name the refused untracked entry.
 - Tasks: validate the persisted plan and current local/code task sources
   immediately before starting work. A newly unresolved prerequisite or
   damaged plan refuses the start before creating execution artifacts.

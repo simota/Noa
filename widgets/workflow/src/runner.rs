@@ -934,19 +934,24 @@ impl Worker {
             }
             Intent::Retry { node_id } => {
                 let run = self.engine.as_ref().ok_or("実行がありません")?.run();
-                if run
-                    .definition
-                    .node(&node_id)
-                    .is_some_and(|node| node.kind == NodeKind::Implement)
-                {
-                    let current_target = self.adapters.retry_target(run, &node_id)?;
-                    Input::RetryAtTarget {
+                let kind = run.definition.node(&node_id).map(|node| node.kind);
+                let current_target = match kind {
+                    Some(NodeKind::Implement) => Some(self.adapters.retry_target(run, &node_id)?),
+                    // The completed writer was closed before its Change was
+                    // accepted, so the checkout is read as it is now; the
+                    // engine re-verifies from the writer only if it changed.
+                    Some(NodeKind::Approval | NodeKind::PullRequest) => {
+                        Some(self.adapters.current_target(run)?)
+                    }
+                    _ => None,
+                };
+                match current_target {
+                    Some(current_target) => Input::RetryAtTarget {
                         node_id,
                         current_target,
                         now,
-                    }
-                } else {
-                    Input::Retry { node_id, now }
+                    },
+                    None => Input::Retry { node_id, now },
                 }
             }
             Intent::Repair => Input::Repair { now },

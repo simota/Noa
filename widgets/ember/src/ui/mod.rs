@@ -10,10 +10,12 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ember::model::{Attachment, Command, MemoryEntry, RunKind, RunStatus, Scope, Settings, View};
+use ember::model::{
+    AgentKind, Attachment, Command, MemoryEntry, RunKind, RunStatus, Scope, Settings, View,
+};
 use noa_gpui_core::widgets::{
     ButtonClicked, CheckState, Checkbox, CheckboxChanged, Container, Label, PopUpButton,
-    SelectionChanged, TextArea, TextChanged, TextField, TextView,
+    SelectionChanged, TextArea, TextField, TextView,
 };
 use noa_gpui_core::{Event, Key, Message, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
@@ -195,7 +197,7 @@ struct Ids {
     memory_scope: WidgetId,
     memory_scope_label: WidgetId,
     memory_save: WidgetId,
-    model: WidgetId,
+    agent: WidgetId,
     notifications: WidgetId,
     project_path: WidgetId,
     settings_save: WidgetId,
@@ -642,13 +644,12 @@ impl EmberScreen {
             }
             Action::SaveSettings => {
                 let settings = Settings {
-                    model: self.field(self.ids.model).trim().into(),
+                    agent: self.picked_agent(),
                     notifications: self
                         .tree
                         .get::<Checkbox>(self.ids.notifications)
                         .is_some_and(|checkbox| checkbox.state() == CheckState::On),
                 };
-                settings.validate()?;
                 self.command(
                     Command::UpdateSettings {
                         settings: settings.clone(),
@@ -793,7 +794,7 @@ impl EmberScreen {
                 self.notice = "記憶を保存しました".into();
             }
             Completion::Settings(settings) => {
-                self.settings_dirty = self.field(self.ids.model).trim() != settings.model
+                self.settings_dirty = self.picked_agent() != settings.agent
                     || self
                         .tree
                         .get::<Checkbox>(self.ids.notifications)
@@ -925,15 +926,21 @@ impl EmberScreen {
         self.sync_chrome();
     }
 
+    fn picked_agent(&self) -> AgentKind {
+        AgentKind::from_index(
+            self.tree
+                .get::<PopUpButton>(self.ids.agent)
+                .map_or(0, PopUpButton::selected),
+        )
+    }
+
     fn sync_settings(&mut self) {
-        if !self.settings_dirty
-            && self.tree.focused() != Some(self.ids.model)
-            && self
-                .tree
-                .get::<TextField>(self.ids.model)
-                .is_none_or(|field| field.composition().is_empty())
-        {
-            self.set_field(self.ids.model, self.view.state.settings.model.clone());
+        if !self.settings_dirty {
+            let index = self.view.state.settings.agent.index();
+            self.tree
+                .update::<PopUpButton, _>(self.ids.agent, |picker, cx| {
+                    picker.set_selected(cx, index)
+                });
             let state = if self.view.state.settings.notifications {
                 CheckState::On
             } else {
@@ -1067,6 +1074,8 @@ impl Screen for EmberScreen {
                 } else {
                     self.notice = "設定でプロジェクトのフォルダーを選んでください".into();
                 }
+            } else if message.source == self.ids.agent {
+                self.settings_dirty = true;
             } else if message.source == self.ids.memory_scope {
                 if selected == 0 {
                     self.memory_scope = Scope::Global;
@@ -1076,10 +1085,6 @@ impl Screen for EmberScreen {
                     self.notice =
                         "プロジェクト限定の記憶には、先にプロジェクトを選んでください".into();
                 }
-            }
-        } else if message.downcast_ref::<TextChanged>().is_some() {
-            if message.source == self.ids.model {
-                self.settings_dirty = true;
             }
         } else if message.downcast_ref::<CheckboxChanged>().is_some()
             && message.source == self.ids.notifications

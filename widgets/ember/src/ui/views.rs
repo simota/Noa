@@ -14,7 +14,7 @@ use super::{
     Action, ActivityFilter, EmberScreen, Ids, Page, Preview, excerpt, scope_description, style,
     visible,
 };
-use ember::model::{RunKind, RunStatus, Scope};
+use ember::model::{AgentKind, RunKind, RunStatus, Scope};
 
 fn space(value: f32) -> f32 {
     crate::appearance::space(value)
@@ -387,8 +387,19 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         12.0,
         true,
     );
-    label(tree, settings_body, "モデル", 13.0, false);
-    let model = input(tree, settings_body, "OpenAIのモデル名");
+    label(tree, settings_body, "エージェント", 13.0, false);
+    let agent = tree.insert(
+        Some(settings_body),
+        PopUpButton::new(AgentKind::ALL.map(AgentKind::command)).control_size(ControlSize::Small),
+    );
+    tree.set_accessible_label(agent, "応答するエージェント");
+    label(
+        tree,
+        settings_body,
+        "モデルと思考量は、依頼の種類に合わせてエンバーが選びます。",
+        12.0,
+        true,
+    );
     let notifications = tree.insert(
         Some(settings_body),
         Checkbox::new("依頼の完了・失敗を知らせる"),
@@ -396,7 +407,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     let settings_save = button(
         tree,
         settings_body,
-        "モデルと通知を保存",
+        "エージェントと通知を保存",
         Action::SaveSettings,
         &mut actions,
     );
@@ -430,14 +441,17 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     label(
         tree,
         connection,
-        "OpenAI APIキーは NOA_EMBER_OPENAI_API_KEY または OPENAI_API_KEY から読み取ります。キーを会話や記憶に入力しないでください。",
+        "エンバーは選んだエージェントを Noa のペイン（エンバーのボード）で動かします。API キーは使いません。各エージェントにはログインしておいてください。",
         12.0,
         true,
     );
     label(
         tree,
         connection,
-        "macOSではキーチェーンのサービス noa.ember.openai、アカウント api-key も利用できます。設定後は再接続してください。",
+        format!(
+            "Noa の設定ファイルに次の2行が必要です。追加後は Noa を再起動して再接続してください。\n{}",
+            ember::model::SERVER_CONFIG_LINES
+        ),
         12.0,
         true,
     );
@@ -606,7 +620,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             memory_scope,
             memory_scope_label,
             memory_save,
-            model,
+            agent,
             notifications,
             project_path,
             settings_save,
@@ -646,7 +660,7 @@ impl EmberScreen {
             "デモ · 外部通信なし".into()
         } else if !self.connected {
             "未接続 · 設定から再接続".into()
-        } else if !self.view.backend_available {
+        } else if !self.view.backend_available() {
             "設定から接続してください".into()
         } else if counts[1] > 0 {
             format!("{}件の依頼を進めています", counts[1])
@@ -792,7 +806,7 @@ impl EmberScreen {
         );
         let pending = self.pending.is_some();
         let writable = self.connected && !self.demo && !pending;
-        let can_send = writable && self.view.backend_available;
+        let can_send = writable && self.view.backend_available();
         self.tree.set_enabled(
             self.ids.send,
             can_send
@@ -827,13 +841,12 @@ impl EmberScreen {
                 .as_ref()
                 .is_none_or(|pending| pending.in_flight),
         );
-        self.label(self.ids.backend_notice,if self.demo {
-            "接続状態のサンプルです。キーは読み取っていません。"
-        }else if self.view.backend_available {
-            "接続設定を読み込みました。モデルの利用可否は送信時に確認されます。"
-        }else {
-            "接続設定を確認してください。APIキーを設定して再接続すると、会話と依頼を送信できます。"
-        });
+        let readiness = if self.demo {
+            "接続状態のサンプルです。Noa には接続していません。".to_owned()
+        } else {
+            self.view.readiness.guidance(self.view.state.settings.agent)
+        };
+        self.label(self.ids.backend_notice, readiness);
         for (id, action) in &self.actions {
             match action {
                 Action::DeleteMemory(_)
@@ -986,7 +999,7 @@ impl EmberScreen {
                 label(
                     &mut self.tree,
                     card,
-                    "ローカルの応答受信を停止しました。API側の処理・利用料金は未確認です。",
+                    "停止しました。この依頼の結果は保存していません。",
                     12.0,
                     true,
                 );

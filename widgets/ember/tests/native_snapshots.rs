@@ -1,4 +1,4 @@
-//! Offline entry points must render without touching a user's store or provider.
+//! Offline entry points must render without touching a user's store, Noa or an agent.
 
 #![cfg(feature = "native")]
 
@@ -33,8 +33,6 @@ fn every_demo_renders_at_minimum_size_without_creating_a_store() {
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path().join("data"))
             .env_remove("NOA_WIDGET_APPEARANCE_FILE")
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("NOA_EMBER_OPENAI_API_KEY")
             .output()
             .unwrap();
         assert!(

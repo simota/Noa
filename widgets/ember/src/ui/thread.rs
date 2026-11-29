@@ -239,7 +239,7 @@ fn run_notice(tree: &mut UiTree, parent: WidgetId, run: &Run) {
             label(
                 tree,
                 parent,
-                "ローカルの応答受信を停止しました。API側の処理・利用料金は未確認です。",
+                "停止しました。この依頼の結果は保存していません。",
                 12.0,
                 true,
             );

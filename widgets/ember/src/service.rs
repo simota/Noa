@@ -11,7 +11,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use crate::backend::{Backend, BackendError, Completion, CompletionRequest, OpenAiBackend};
+use crate::agent::plan::Plan;
+use crate::backend::{Backend, BackendError, Completion, CompletionRequest};
 use crate::model::*;
 use crate::{
     client, context, memory,
@@ -27,7 +28,6 @@ pub struct Service {
     store: Store,
     state: State,
     backend: Arc<dyn Backend>,
-    available: bool,
     failed: Option<String>,
     active: HashMap<String, Arc<AtomicBool>>,
     finished_tx: mpsc::Sender<Finished>,
@@ -36,7 +36,7 @@ pub struct Service {
 
 impl Service {
     /// The caller owns service.lock before constructing this controller.
-    pub fn open(root: PathBuf, backend: Arc<dyn Backend>, available: bool) -> Result<Self, String> {
+    pub fn open(root: PathBuf, backend: Arc<dyn Backend>) -> Result<Self, String> {
         let store = Store::open(root)?;
         let mut state = store.load()?;
         let mut interrupted = false;
@@ -50,8 +50,10 @@ impl Service {
                 run.updated_at = now();
                 interrupted = true;
             } else if matches!(run.status, RunStatus::Running | RunStatus::CancelRequested) {
+                // Never replayed (D11). Its pane, if still on the board, is
+                // left for the user; the next service adopts the board.
                 run.status = RunStatus::Uncertain;
-                run.error = Some("前の実行サービスが終了しました。応答・費用の確定はできないため、自動再送していません".into());
+                run.error = Some("前の実行サービスが終了しました。エージェントのペインが残っていれば、エンバーのボードで結果を確認できます。自動再送していません".into());
                 run.updated_at = now();
                 interrupted = true;
             }
@@ -66,7 +68,6 @@ impl Service {
             store,
             state,
             backend,
-            available,
             failed: None,
             active: HashMap::new(),
             finished_tx,
@@ -77,7 +78,7 @@ impl Service {
     pub fn view(&self) -> View {
         View {
             state: self.state.clone(),
-            backend_available: self.available,
+            readiness: self.backend.readiness(),
             notice: self.failed.clone(),
         }
     }
@@ -215,7 +216,6 @@ impl Service {
                 memory::delete(state, id)
             }
             Command::UpdateSettings { settings } => {
-                settings.validate()?;
                 state.settings = settings.clone();
                 Ok(())
             }
@@ -278,8 +278,10 @@ impl Service {
         scope: &Scope,
         attachments: &[String],
     ) -> Result<(), String> {
-        if !self.available {
-            return Err("OpenAI API の接続設定が必要です。設定を確認して再接続してください".into());
+        let agent = state.settings.agent;
+        let readiness = self.backend.readiness();
+        if !readiness.ready_for(agent) {
+            return Err(readiness.guidance(agent));
         }
         if objective.trim().is_empty() || objective.len() > MAX_TEXT_BYTES {
             return Err("依頼は空でない64 KiB以内の文章にしてください".into());
@@ -308,7 +310,9 @@ impl Service {
             status: RunStatus::Queued,
             created_at: time,
             updated_at: time,
-            model: state.settings.model.clone(),
+            agent: Some(agent),
+            setup: Plan::resolve(agent, kind).setup,
+            tier: Some(kind.tier()),
             context: snapshot,
             ..Run::default()
         });
@@ -376,8 +380,14 @@ impl Service {
         run.context.input_digest = Some(store::digest(input.as_bytes()));
         run.context.input = Some(input.clone());
         run.context.memory_ids = memory_ids;
+        // The agent was fixed when the run was accepted; the tier is a
+        // function of its kind, never of the brief (D4).
         let request = CompletionRequest {
-            model: run.model.clone(),
+            run_id: run.id.clone(),
+            kind: run.kind,
+            scope: run.scope.clone(),
+            generation: candidate.context_epoch,
+            plan: Plan::resolve(run.agent.unwrap_or_default(), run.kind),
             instructions: context::instructions(run.kind),
             input,
         };
@@ -409,10 +419,13 @@ impl Service {
             .position(|r| r.id == finished.run_id)
             .ok_or("依頼がありません")?;
         let run = &mut candidate.runs[index];
-        let result = if run.status == RunStatus::CancelRequested {
-            Err(BackendError::Canceled)
-        } else {
-            finished.result
+        // A late success after a stop is not committed. A stop the backend
+        // could not confirm stays uncertain, and a failure (such as a project
+        // change found after the turn) stays a failure: only a confirmed
+        // stop or a discarded success is recorded as stopped (D11, review #7).
+        let result = match (run.status, finished.result) {
+            (RunStatus::CancelRequested, Ok(_)) => Err(BackendError::Canceled),
+            (_, result) => result,
         };
         match result {
             Ok(result)
@@ -440,8 +453,9 @@ impl Service {
                 run.status = RunStatus::Completed;
                 run.answer = Some(result.text.clone());
                 run.artifact = artifact;
-                run.input_tokens = result.input_tokens;
-                run.output_tokens = result.output_tokens;
+                run.agent = Some(result.agent);
+                run.setup = result.setup;
+                run.pane_id = result.pane_id;
                 let scope = run.scope.clone();
                 let run_id = run.id.clone();
                 let epoch = run.context.context_epoch;
@@ -528,10 +542,28 @@ impl Service {
         crate::handoff::prepare(self.store.root(), run)
     }
 
+    /// Standalone mode ends after five idle minutes with no work, through
+    /// the same cleanup as any other exit, so its T0 panes do not outlive it
+    /// (review #13). `true` when the service should stop.
+    fn exit_when_idle(&mut self, idle: Duration) -> bool {
+        let idle = self.active.is_empty()
+            && !self
+                .state
+                .runs
+                .iter()
+                .any(|r| r.status == RunStatus::Queued)
+            && idle >= Duration::from_secs(300);
+        if idle {
+            self.shutdown();
+        }
+        idle
+    }
+
     fn shutdown(&mut self) {
         for cancel in self.active.values() {
             cancel.store(true, Ordering::Release);
         }
+        self.backend.shutdown();
         if self.failed.is_some() {
             return;
         }
@@ -575,22 +607,18 @@ impl Service {
                 Ok(())
             }
             Request::RefreshBackend { .. } => {
-                self.available = OpenAiBackend::available();
+                // The check runs in the background; the UI's next view
+                // shows its result.
+                self.backend.refresh();
                 response.view = Some(self.view());
                 Ok(())
             }
             Request::Command {
                 request_id, intent, ..
-            } => {
-                let settings = matches!(intent, Command::UpdateSettings { .. });
-                self.command(&request_id, intent).map(|revision| {
-                    response.accepted_revision = Some(revision);
-                    if settings {
-                        self.available = OpenAiBackend::available();
-                    }
-                    response.view = Some(self.view());
-                })
-            }
+            } => self.command(&request_id, intent).map(|revision| {
+                response.accepted_revision = Some(revision);
+                response.view = Some(self.view());
+            }),
             Request::Artifact { run_id, .. } => self
                 .artifact(&run_id)
                 .map(|text| response.text = Some(text)),
@@ -659,7 +687,8 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
         }
         std::fs::remove_file(&socket).map_err(|e| e.to_string())?;
     }
-    let mut service = Service::open(root, backend, OpenAiBackend::available())?;
+    backend.refresh();
+    let mut service = Service::open(root, backend)?;
     let listener = UnixListener::bind(&socket).map_err(|e| e.to_string())?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| e.to_string())?;
@@ -718,15 +747,7 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
                 return Err(e.to_string());
             }
         }
-        if owner.is_none()
-            && service.active.is_empty()
-            && !service
-                .state
-                .runs
-                .iter()
-                .any(|r| r.status == RunStatus::Queued)
-            && last_client.elapsed() >= Duration::from_secs(300)
-        {
+        if owner.is_none() && service.exit_when_idle(last_client.elapsed()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -775,8 +796,9 @@ mod tests {
             }
             Ok(Completion {
                 text: "# A complete document\n\nThe requested result.".into(),
-                input_tokens: Some(12),
-                output_tokens: Some(9),
+                agent: request.plan.agent,
+                setup: request.plan.setup.clone(),
+                pane_id: Some(7),
             })
         }
     }
@@ -784,8 +806,7 @@ mod tests {
     fn setup(release: bool) -> (tempfile::TempDir, Service, Arc<FakeBackend>) {
         let temp = tempfile::tempdir().unwrap();
         let backend = FakeBackend::new(release);
-        let service =
-            Service::open(temp.path().canonicalize().unwrap(), backend.clone(), true).unwrap();
+        let service = Service::open(temp.path().canonicalize().unwrap(), backend.clone()).unwrap();
         (temp, service, backend)
     }
 
@@ -805,6 +826,175 @@ mod tests {
             assert!(Instant::now() < deadline, "service condition timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_run_records_the_planned_agent_tier_and_its_pane() {
+        let (_temp, mut service, _backend) = setup(true);
+        service
+            .command(
+                "pick-codex",
+                Command::UpdateSettings {
+                    settings: Settings {
+                        agent: AgentKind::Codex,
+                        notifications: false,
+                    },
+                },
+            )
+            .unwrap();
+        service.command("planned-document", document()).unwrap();
+        let run = &service.state.runs[0];
+        assert_eq!(run.agent, Some(AgentKind::Codex));
+        assert_eq!(run.tier, Some(Tier::Produce));
+        assert_eq!(run.setup, AgentSetup::new("gpt-6.1-terra", "medium"));
+        until(&mut service, |s| {
+            s.state.runs[0].status == RunStatus::Completed
+        });
+        assert_eq!(service.state.runs[0].pane_id, Some(7));
+    }
+
+    struct NotReady;
+
+    impl Backend for NotReady {
+        fn complete(
+            &self,
+            _: &CompletionRequest,
+            _: &AtomicBool,
+        ) -> Result<Completion, BackendError> {
+            unreachable!("nothing is dispatched while Noa is not ready")
+        }
+
+        fn readiness(&self) -> Readiness {
+            Readiness {
+                noa: NoaStatus::ServerOff,
+                detail: None,
+                agents: None,
+            }
+        }
+    }
+
+    #[test]
+    fn sending_without_a_ready_noa_is_refused_with_the_setup_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut service =
+            Service::open(temp.path().canonicalize().unwrap(), Arc::new(NotReady)).unwrap();
+        let error = service.command("too-early", document()).unwrap_err();
+        assert!(error.contains("server-enable = true"), "{error}");
+        assert!(service.state.runs.is_empty());
+        assert_eq!(service.view().readiness.noa, NoaStatus::ServerOff);
+    }
+
+    /// Stops are never confirmed.
+    struct StubbornStop;
+
+    impl Backend for StubbornStop {
+        fn complete(
+            &self,
+            _: &CompletionRequest,
+            canceled: &AtomicBool,
+        ) -> Result<Completion, BackendError> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !canceled.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "test did not cancel");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(BackendError::Uncertain("停止を確認できませんでした".into()))
+        }
+    }
+
+    #[test]
+    fn a_stop_the_backend_cannot_confirm_stays_uncertain() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut service =
+            Service::open(temp.path().canonicalize().unwrap(), Arc::new(StubbornStop)).unwrap();
+        service.command("long-document", document()).unwrap();
+        until(&mut service, |s| {
+            s.state.runs[0].status == RunStatus::Running
+        });
+        let run_id = service.state.runs[0].id.clone();
+        service
+            .command("stop-it", Command::CancelRun { run_id })
+            .unwrap();
+        until(&mut service, |s| s.active.is_empty());
+        assert_eq!(service.state.runs[0].status, RunStatus::Uncertain);
+    }
+
+    /// Review #7: a failure the backend found after a stop (a project
+    /// change) is not overwritten as "stopped".
+    struct ChangedAfterStop;
+
+    impl Backend for ChangedAfterStop {
+        fn complete(
+            &self,
+            _: &CompletionRequest,
+            canceled: &AtomicBool,
+        ) -> Result<Completion, BackendError> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !canceled.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "test did not cancel");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(BackendError::Failed(
+                "要確認: プロジェクトが変わりました: a.txt".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_failure_found_after_a_stop_stays_a_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut service = Service::open(
+            temp.path().canonicalize().unwrap(),
+            Arc::new(ChangedAfterStop),
+        )
+        .unwrap();
+        service.command("doc", document()).unwrap();
+        until(&mut service, |s| {
+            s.state.runs[0].status == RunStatus::Running
+        });
+        let run_id = service.state.runs[0].id.clone();
+        service
+            .command("stop", Command::CancelRun { run_id })
+            .unwrap();
+        until(&mut service, |s| s.active.is_empty());
+        assert_eq!(service.state.runs[0].status, RunStatus::Failed);
+        assert!(
+            service.state.runs[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("a.txt")
+        );
+    }
+
+    /// Review #13: the standalone idle exit goes through shutdown, so the
+    /// backend can close its T0 panes.
+    struct CountsShutdown(AtomicUsize);
+
+    impl Backend for CountsShutdown {
+        fn complete(
+            &self,
+            _: &CompletionRequest,
+            _: &AtomicBool,
+        ) -> Result<Completion, BackendError> {
+            unreachable!()
+        }
+
+        fn shutdown(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_idle_exit_runs_the_shutdown_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(CountsShutdown(AtomicUsize::new(0)));
+        let mut service =
+            Service::open(temp.path().canonicalize().unwrap(), backend.clone()).unwrap();
+        assert!(!service.exit_when_idle(Duration::from_secs(10)));
+        assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+        assert!(service.exit_when_idle(Duration::from_secs(301)));
+        assert_eq!(backend.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -830,7 +1020,7 @@ mod tests {
         );
         drop(service);
         let mut service =
-            Service::open(temp.path().canonicalize().unwrap(), backend.clone(), true).unwrap();
+            Service::open(temp.path().canonicalize().unwrap(), backend.clone()).unwrap();
         assert_eq!(
             service.command("request-one", document()).unwrap(),
             revision
@@ -897,7 +1087,7 @@ mod tests {
         until(&mut service, |_| backend.calls.load(Ordering::SeqCst) == 1);
         drop(service);
         let mut reopened =
-            Service::open(temp.path().canonicalize().unwrap(), backend.clone(), true).unwrap();
+            Service::open(temp.path().canonicalize().unwrap(), backend.clone()).unwrap();
         assert_eq!(reopened.state.runs[0].status, RunStatus::Uncertain);
         reopened.tick();
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);

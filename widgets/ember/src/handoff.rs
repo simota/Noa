@@ -45,8 +45,6 @@ fn repository(path: &Path) -> Result<PathBuf, String> {
         ])
         .arg(path)
         .args(["rev-parse", "--show-toplevel"])
-        .env_remove("NOA_EMBER_OPENAI_API_KEY")
-        .env_remove("OPENAI_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -191,8 +189,6 @@ fn launch(program: &Path, prepared: &PreparedHandoff) -> Result<(), String> {
     let mut child = Command::new(program)
         .arg(format!("--repo={}", prepared.repo.display()))
         .arg(format!("--ember-origin={}", prepared.path.display()))
-        .env_remove("NOA_EMBER_OPENAI_API_KEY")
-        .env_remove("OPENAI_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

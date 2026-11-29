@@ -1,6 +1,6 @@
 use super::*;
 use ember::client::ClientError;
-use ember::model::RunStatus;
+use ember::model::{NoaStatus, Readiness, RunStatus};
 use noa_gpui_core::Modifiers;
 use noa_gpui_core::widgets::Button;
 use noa_gpui_scene::Rect;
@@ -94,7 +94,7 @@ fn page_switches_keep_each_editor_in_the_same_tree() {
         screen.ids.composer,
         screen.ids.objective,
         screen.ids.memory_text,
-        screen.ids.model,
+        screen.ids.project_path,
     ];
     screen.set_area(ids[0], "相談の下書き".into());
     screen.set_area(ids[1], "依頼の下書き".into());
@@ -211,15 +211,43 @@ fn remembering_a_message_preserves_its_project_and_requires_a_separate_save() {
     );
 }
 
+fn pick_agent(screen: &mut EmberScreen, agent: AgentKind) {
+    screen
+        .tree
+        .update::<PopUpButton, _>(screen.ids.agent, |picker, cx| {
+            picker.set_selected(cx, agent.index())
+        });
+}
+
+#[test]
+fn a_saved_agent_is_shown_and_the_readiness_guidance_replaces_key_text() {
+    let (mut screen, _text) = prepared("settings");
+    let mut view = screen.view.clone();
+    view.state.settings.agent = AgentKind::Codex;
+    view.readiness = Readiness {
+        noa: NoaStatus::ServerOff,
+        detail: None,
+        agents: None,
+    };
+    screen.demo = false;
+    screen.receive(Update::View(view));
+    assert_eq!(screen.picked_agent(), AgentKind::Codex);
+    let shown = labels_below(&screen, screen.ids.backend_notice);
+    assert!(shown.contains("server-enable = true"), "{shown}");
+    let settings = labels_below(&screen, screen.ids.pages[Page::Settings.index()]);
+    assert!(!settings.contains("キーチェーン"), "{settings}");
+    assert!(!settings.contains("OPENAI_API_KEY"), "{settings}");
+}
+
 #[test]
 fn editing_settings_survives_a_service_snapshot() {
     let (mut screen, _text) = prepared("settings");
-    screen.set_field(screen.ids.model, "my-model".into());
+    pick_agent(&mut screen, AgentKind::Codex);
     screen.settings_dirty = true;
     let mut view = screen.view.clone();
-    view.state.settings.model = "other-window-model".into();
+    view.state.settings.agent = AgentKind::Agy;
     screen.receive(Update::View(view));
-    assert_eq!(screen.field(screen.ids.model), "my-model");
+    assert_eq!(screen.picked_agent(), AgentKind::Codex);
 }
 
 #[test]
@@ -234,14 +262,14 @@ fn a_settings_receipt_preserves_edits_made_while_waiting() {
         completion: Completion::Settings(saved),
         in_flight: true,
     });
-    screen.set_field(screen.ids.model, "next-model".into());
+    pick_agent(&mut screen, AgentKind::Agy);
     screen.settings_dirty = true;
     screen.receive(Update::Command {
         request_id: "settings-1".into(),
         result: Ok(screen.view.clone()),
     });
     assert!(screen.settings_dirty);
-    assert_eq!(screen.field(screen.ids.model), "next-model");
+    assert_eq!(screen.picked_agent(), AgentKind::Agy);
 }
 
 #[test]
@@ -304,7 +332,7 @@ fn all_editors_fit_the_minimum_width_without_rebuilding() {
         (Page::Conversation, screen.ids.composer),
         (Page::Requests, screen.ids.objective),
         (Page::Memory, screen.ids.memory_text),
-        (Page::Settings, screen.ids.model),
+        (Page::Settings, screen.ids.project_path),
     ] {
         screen.act(Action::Page(page), &mut text).unwrap();
         for size in [Size::new(720.0, 640.0), Size::new(1120.0, 780.0)] {

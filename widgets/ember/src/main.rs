@@ -14,7 +14,7 @@ use noa_gpui_text::TextStore;
 
 const DEFAULT_SIZE: (u32, u32) = (1120, 780);
 const MIN_SIZE: (u32, u32) = (720, 640);
-const USAGE: &str = "Usage: ember [--repo=PATH]\n       ember --demo[=welcome|conversation|requests|memory|settings|error] [--snapshot=PNG] [--size=1120x780]\n\nA personal assistant window for Noa.\nDemos and snapshots never start the service, read projects, or call a provider.\n--widget-settings opens the shared widget appearance settings.";
+const USAGE: &str = "Usage: ember [--repo=PATH]\n       ember --demo[=welcome|conversation|requests|memory|settings|error] [--snapshot=PNG] [--size=1120x780]\n\nA personal assistant window for Noa.\nDemos and snapshots never start the service, read projects, or start an agent.\n--widget-settings opens the shared widget appearance settings.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -128,7 +128,8 @@ fn main() -> Result<(), String> {
     }
     if args.service {
         let root = args.data_dir.ok_or("service data directory missing")?;
-        return ember::service::run(root, Arc::new(ember::backend::OpenAiBackend::new()));
+        let backend = ember::agent::NoaAgentBackend::new(root.clone())?;
+        return ember::service::run(root, Arc::new(backend));
     }
     let options = AppOptions {
         title: "Noa · エンバー".into(),

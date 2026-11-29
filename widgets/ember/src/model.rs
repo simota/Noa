@@ -1,7 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 1;
-pub const PROTOCOL_VERSION: u32 = 1;
+pub use crate::agent::kind::{AgentKind, AgentSetup};
+pub use crate::agent::plan::Tier;
+
+pub const SCHEMA_VERSION: u32 = 2;
+/// 2: View carries readiness and Settings the agent (schema 2). A UI and a
+/// service of different versions refuse each other with
+/// [`crate::client::VERSION_MISMATCH`] instead of failing to decode.
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_ATTACHMENT_BYTES: usize = 128 * 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
@@ -91,6 +97,9 @@ pub enum RunKind {
     Conversation,
     Research,
     Document,
+    /// T2: a change in a dedicated worktree (D4). Modelled only: the backend
+    /// refuses it until T2 execution exists.
+    Change,
 }
 
 impl RunKind {
@@ -99,7 +108,12 @@ impl RunKind {
             Self::Conversation => "会話",
             Self::Research => "資料の調査",
             Self::Document => "文書の作成",
+            Self::Change => "変更",
         }
+    }
+
+    pub fn tier(self) -> Tier {
+        Tier::of(self)
     }
 }
 
@@ -182,43 +196,39 @@ pub struct Run {
     pub created_at: u64,
     pub updated_at: u64,
     pub archived: bool,
-    pub model: String,
     pub context: ContextSnapshot,
+    /// Token counts a schema-1 (OpenAI) run recorded. An agent CLI in a pane
+    /// does not report them, so new runs leave them empty.
+    #[serde(default)]
     pub input_tokens: Option<u64>,
+    #[serde(default)]
     pub output_tokens: Option<u64>,
     pub notified_at: Option<u64>,
     pub notification_error: Option<String>,
+    /// The OpenAI model a schema-1 run used, kept for display (D14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_model: Option<String>,
+    /// The agent the run was planned on (D2); `None` for schema-1 runs.
+    #[serde(default)]
+    pub agent: Option<AgentKind>,
+    #[serde(default)]
+    pub setup: AgentSetup,
+    #[serde(default)]
+    pub tier: Option<Tier>,
+    /// The Noa pane that produced the result, when one did.
+    #[serde(default)]
+    pub pane_id: Option<u64>,
+    /// The T2 worktree (D9); always `None` until T2 runs exist.
+    #[serde(default)]
+    pub worktree: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The user picks the agent; model and effort follow the task tier (D3/D4).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    pub model: String,
+    pub agent: AgentKind,
     pub notifications: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            model: "gpt-5-mini".into(),
-            notifications: false,
-        }
-    }
-}
-
-impl Settings {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.model.is_empty()
-            || self.model.len() > 120
-            || !self
-                .model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-        {
-            return Err("モデル名を確認してください".into());
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -270,7 +280,6 @@ impl State {
         if self.schema_version != SCHEMA_VERSION {
             return Err("未対応の保存形式です".into());
         }
-        self.settings.validate()?;
         if self.messages.len() > MAX_MESSAGES
             || self.runs.len() > MAX_RUNS
             || self.memories.len() > MAX_MEMORIES
@@ -328,6 +337,9 @@ impl State {
             {
                 return Err("成果物の保存先が不正です".into());
             }
+            run.setup
+                .check(run.agent.unwrap_or_default())
+                .map_err(|_| "依頼の実行設定が不正です".to_string())?;
         }
         let mut message_ids = std::collections::HashSet::new();
         for message in &self.messages {
@@ -370,12 +382,101 @@ impl State {
     }
 }
 
+/// Whether Noa's control server can run agents for Ember (D10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoaStatus {
+    /// Not checked yet.
+    #[default]
+    Checking,
+    Ready,
+    /// `server-enable` is off (Noa's default).
+    ServerOff,
+    /// The server does not grant `control` and `input`.
+    ScopesMissing,
+    /// Noa is not running, not reachable, or too old.
+    Unreachable,
+}
+
+/// The config lines Ember needs (Noa's defaults are off and `read`).
+pub const SERVER_CONFIG_LINES: &str = "server-enable = true\nserver-scopes = read,control,input";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Readiness {
+    pub noa: NoaStatus,
+    /// Why, in the user's words, when the server is not ready.
+    pub detail: Option<String>,
+    /// The agent CLIs the login shell finds; `None` while unknown.
+    pub agents: Option<Vec<AgentKind>>,
+}
+
+impl Readiness {
+    /// Ready, with every agent installed: what a test backend reports.
+    pub fn ready() -> Self {
+        Self {
+            noa: NoaStatus::Ready,
+            detail: None,
+            agents: Some(AgentKind::ALL.to_vec()),
+        }
+    }
+
+    /// Whether `agent` can be asked now. An installation that could not be
+    /// checked does not block: the pane would show the shell's error.
+    pub fn ready_for(&self, agent: AgentKind) -> bool {
+        self.noa == NoaStatus::Ready && self.agents.as_ref().is_none_or(|a| a.contains(&agent))
+    }
+
+    /// What the user should do before asking `agent`, or what is ready.
+    pub fn guidance(&self, agent: AgentKind) -> String {
+        let detail = self
+            .detail
+            .as_deref()
+            .map(|d| format!("（{d}）"))
+            .unwrap_or_default();
+        match self.noa {
+            NoaStatus::Checking => "Noa の接続を確認しています。".into(),
+            NoaStatus::ServerOff | NoaStatus::ScopesMissing => format!(
+                "エンバーは Noa のペインでエージェントを動かします。Noa の設定ファイルに次の2行を加え、Noa を再起動してから再接続してください。\n{SERVER_CONFIG_LINES}"
+            ),
+            NoaStatus::Unreachable => {
+                format!(
+                    "Noa の操作サーバーに接続できません{detail}。Noa を起動し、再接続してください。"
+                )
+            }
+            NoaStatus::Ready => match &self.agents {
+                Some(found) if !found.contains(&agent) => format!(
+                    "{} がログインシェルで見つかりません。インストールしてログインするか、設定で別のエージェントを選んでください。",
+                    agent.command()
+                ),
+                Some(found) => format!(
+                    "Noa に接続しています。利用できるエージェント: {}",
+                    found
+                        .iter()
+                        .map(|k| k.command())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                None => "Noa に接続しています。エージェントのインストールは確認できませんでした。"
+                    .into(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
     pub state: State,
-    pub backend_available: bool,
+    pub readiness: Readiness,
     pub notice: Option<String>,
+}
+
+impl View {
+    /// Whether new messages and requests can be sent with the chosen agent.
+    pub fn backend_available(&self) -> bool {
+        self.readiness.ready_for(self.state.settings.agent)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -489,4 +590,64 @@ pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_maps_each_state_to_what_the_user_does() {
+        let mut r = Readiness {
+            noa: NoaStatus::ServerOff,
+            detail: Some("server off".into()),
+            agents: Some(vec![AgentKind::Claude]),
+        };
+        assert!(!r.ready_for(AgentKind::Claude));
+        assert!(
+            r.guidance(AgentKind::Claude)
+                .contains("server-enable = true")
+        );
+        assert!(
+            r.guidance(AgentKind::Claude)
+                .contains("server-scopes = read,control,input")
+        );
+        r.noa = NoaStatus::ScopesMissing;
+        assert!(
+            r.guidance(AgentKind::Claude)
+                .contains("server-scopes = read,control,input")
+        );
+        r.noa = NoaStatus::Unreachable;
+        assert!(r.guidance(AgentKind::Claude).contains("Noa を起動"));
+        r.noa = NoaStatus::Ready;
+        assert!(r.ready_for(AgentKind::Claude));
+        assert!(!r.ready_for(AgentKind::Codex));
+        assert!(
+            r.guidance(AgentKind::Codex)
+                .contains("codex がログインシェルで見つかりません")
+        );
+        assert!(r.guidance(AgentKind::Claude).contains("claude"));
+        // An installation that could not be checked does not block.
+        r.agents = None;
+        assert!(r.ready_for(AgentKind::Agy));
+        assert!(!Readiness::default().ready_for(AgentKind::Claude));
+    }
+
+    #[test]
+    fn settings_are_the_agent_and_notifications_only() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"agent":"codex","notifications":true}"#).unwrap();
+        assert_eq!(settings.agent, AgentKind::Codex);
+        assert!(
+            serde_json::from_str::<Settings>(r#"{"model":"gpt-5-mini","notifications":true}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Settings>(
+                r#"{"agent":"codex","notifications":true,"model":"x"}"#
+            )
+            .is_err()
+        );
+        assert_eq!(Settings::default().agent, AgentKind::Claude);
+    }
 }

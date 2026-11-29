@@ -798,14 +798,25 @@ impl<'a> Turn<'a> {
                 .view(t0.pane)
                 .is_some_and(|view| pane::same_surface(t0.surface.as_deref(), &view));
             if current && t0.generation == self.request.generation && t0.plan == self.request.plan {
-                self.surface = t0.surface.clone();
-                self.took(shared, t0.pane);
-                self.fresh = false;
-                self.enter_prepare(now);
-                return None;
+                // Its board may have had auto approval turned on since the
+                // pane started: a read-only conversation goes on only where
+                // Noa confirms it is still off, like a new float (D6).
+                match shared.board_of_confirmed(now, BoardKind::Read, t0.pane) {
+                    Ok(true) => {
+                        self.surface = t0.surface.clone();
+                        self.took(shared, t0.pane);
+                        self.fresh = false;
+                        self.enter_prepare(now);
+                        return None;
+                    }
+                    // Asked again once the link is back.
+                    Err(NoaError::Link(_)) => return None,
+                    Ok(false) | Err(_) => {}
+                }
             }
-            // Memories changed (or the agent did): the CLI's own session
-            // still holds the old context, so it is not reused (D6).
+            // Memories changed (or the agent did, or its board's auto
+            // approval): the CLI's own session still holds the old context
+            // or the board's setting is wrong, so it is not reused (D6).
             shared.t0.remove(&key);
             if current {
                 let _ = shared.close(now, t0.pane);

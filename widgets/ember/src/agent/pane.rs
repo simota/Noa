@@ -267,6 +267,22 @@ impl<C: Connect> Shared<C> {
         Ok(self.call(now, |c| c.board_auto_approve(board))? == Some(kind.auto_approve()))
     }
 
+    /// Whether Noa confirms that the board `pane` floats on auto-approves
+    /// exactly as `kind` needs, for a pane put to use again (a T0 pane):
+    /// the user may have toggled it since the pane was started. A pane not
+    /// known to float on a board is `false`.
+    pub fn board_of_confirmed(
+        &mut self,
+        now: Millis,
+        kind: BoardKind,
+        pane: u64,
+    ) -> Result<bool, NoaError> {
+        match self.panes.get(&pane).and_then(|view| view.parent_pane_id) {
+            Some(board) => self.confirmed(now, kind, board),
+            None => Ok(false),
+        }
+    }
+
     /// Stops using `board` for `kind`; it is closed only when no pane is
     /// stowed on it (a pane left for the user keeps its tab).
     fn retire_board(&mut self, now: Millis, kind: BoardKind, board: u64) {

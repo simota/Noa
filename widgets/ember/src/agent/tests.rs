@@ -1712,6 +1712,46 @@ fn the_change_board_is_opened_once_with_auto_approve() {
     assert_eq!(fake.w().boards.iter().filter(|b| b.2).count(), 1);
 }
 
+/// A conversation pane is handed the next message only while Noa confirms
+/// that its board's auto approval is still off: once the user turns it on,
+/// or Noa cannot say, the pane is closed and the conversation goes on in a
+/// new pane on a read board without it.
+#[test]
+fn a_t0_pane_on_a_board_that_now_auto_approves_is_not_reused() {
+    for unknown in [false, true] {
+        let (_temp, root) = root();
+        let fake = Fake::new();
+        let backend = backend(&fake, &root);
+        let go = AtomicBool::new(false);
+        let say = |id: &str| {
+            backend
+                .turn(&request(id, RunKind::Conversation, Scope::Global, 0), &go)
+                .unwrap()
+                .pane_id
+                .unwrap()
+        };
+        let first = say("run-1");
+        let board = fake.w().boards[0].0;
+        if unknown {
+            fake.w().approval_unknown = true;
+        } else {
+            fake.w().boards[0].2 = true;
+        }
+        let second = say("run-2");
+        assert_ne!(second, first, "unknown: {unknown}");
+        assert_eq!(fake.pastes(first), 1, "unknown: {unknown}");
+        let w = fake.w();
+        assert!(w.closed.contains(&first), "unknown: {unknown}");
+        let (_, on) = *w.floats.iter().find(|(f, _)| *f == second).unwrap();
+        assert_ne!(on, board, "unknown: {unknown}");
+        assert!(
+            w.boards.iter().any(|b| b.0 == on && !b.2),
+            "the new board does not auto-approve: {:?}",
+            w.boards
+        );
+    }
+}
+
 /// Review 2 #12: a board whose auto approval was toggled, or that Noa does
 /// not report, gets no new float: a new board with the right setting is
 /// opened, and the old one is closed only when nothing is left on it.

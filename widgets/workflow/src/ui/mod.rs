@@ -783,7 +783,7 @@ impl WorkflowScreen {
                         && self.editor.definition.validate().is_empty(),
                 ),
                 Action::Generate => self.tree.set_enabled(*id, self.can_generate()),
-                Action::ApplyPlanning(id) => self.tree.set_enabled(
+                Action::ApplyPlanning(plan_id) => self.tree.set_enabled(
                     *id,
                     !read_only
                         && self.view.can_control
@@ -791,7 +791,7 @@ impl WorkflowScreen {
                         && !self.editor.conflict
                         && self.editor.pending_save.is_none()
                         && self.view.planning.as_ref().is_some_and(|plan| {
-                            plan.id == *id
+                            plan.id == *plan_id
                                 && plan.state == NodeState::Succeeded
                                 && plan.definition.is_some()
                         }),

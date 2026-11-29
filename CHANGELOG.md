@@ -7,56 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.27] - 2026-11-29
+
+Repository widgets gain richer layout and state controls, and the Review,
+Discussion, Repo Browser, Agent Dashboard, Agent Usage and Tasks widgets let
+earlier results feed the next piece of work.
+
 ### Added
 
+- Repository widgets: `card` and `divider` components, text variants, semantic
+  tones, metric descriptions, empty-state text, row wrapping/alignment, button
+  variants, data-bound `disabled` and `visible` on every node. Existing
+  `noa.widget/v1` definitions remain valid; hidden inputs keep drafts,
+  selections and IME composition, and disabled or hidden controls reject
+  submissions. (#307)
+- Review: re-reviews assess each previous finding as resolved, persists,
+  unverified or out of scope against the current snapshot, shown in a
+  comparison tab and the Markdown report. The coverage matrix can start a
+  follow-up review limited to files no reviewer covered. (#308)
+- Discussion: search history, reuse a discussion's settings, start a follow-up
+  carrying a frozen outcome, and save individual next actions to Tasks through
+  a preview. None of these start an agent automatically. (#310)
+- Repo Browser: choose a per-repository comparison base (branch, remote
+  branch, tag or commit; also `--base=REF`), filter files with `path:`,
+  `status:`, `-path:` and `-status:`, and keep inspecting local Git state while
+  the Noa control server is unavailable. See `docs/REPO_BROWSER.md`. (#314)
 - Agent Dashboard: inspect and search the recorded instruction body, copy it,
   or prepare an editable multi-line draft with explicit sending. The original
   record's completeness and timestamp are shown; partial and legacy records
-  cannot silently become complete prompts.
+  cannot silently become complete prompts. (#312)
 - Agent Dashboard: preview, copy and save a frozen Markdown handoff for one
   worker or the current scope and filter, including closed workers. Result
   reads run off the UI thread; missing and truncated content is explicit.
-  Saves create private files without overwriting existing ones.
+  Saves create private files without overwriting existing ones. (#312)
 - Agent Usage: search and page through every project, select one to inspect
   its tokens, models, daily activity and skills, and restore that selection.
   Compare completed hours against the corresponding previous day/week/month,
-  keeping missing measurements distinct from recorded zeroes.
+  keeping missing measurements distinct from recorded zeroes. (#311)
 - Agent Usage: copy aggregate JSON/CSV reports or export them headlessly with
   `--export`, `--format` and `--project`. Reports retain scope, coverage and
   unknown/partial values; file exports refuse existing destinations and do
-  not launch provider CLIs or read credentials. See `docs/AGENT_USAGE.md`.
-
+  not launch provider CLIs or read credentials. See `docs/AGENT_USAGE.md`. (#311)
 - Tasks: **着手可能** and **依存待ち** queues resolve prerequisites across
   all available task sources. `ready:` / `is:ready` and `waiting:` /
-  `is:waiting` can be combined with existing searches and saved views.
+  `is:waiting` can be combined with existing searches and saved views. (#309)
 - Tasks: follow parents, children, prerequisites and dependents from task
   detail, see child progress, and return to the previous view. Missing
-  source tasks are shown explicitly and never assumed complete.
+  source tasks are shown explicitly and never assumed complete. (#309)
 - Tasks: **今日が期限**, **期限超過**, due-date sorting, relative due searches
-  and date-range queries make stored plans usable for daily work.
+  and date-range queries make stored plans usable for daily work. (#309)
 
 ### Fixed
 
 - Agent Dashboard: strip exact internal Timeline headers from recorded task
   summaries and reuse; reject journals belonging to a different known spawn.
-  Multi-line sending requires bracketed-paste mode and keeps rejected drafts.
+  Multi-line sending requires bracketed-paste mode and keeps rejected drafts. (#312)
 - Workflow: a PR stage that stops before its push (expired GitHub
   authentication, a failed base check or a changed target) fails and can be
   retried instead of locking the run as uncertain. PR URLs are matched to
-  the repository regardless of name case.
+  the repository regardless of name case. (#313)
 - Workflow: approval waits for every Review and Verify stage, retrying an
   approval refused for a changed target re-verifies that change from
   Implement, automatic retries are bounded per round, and a run canceled
-  before it started ends as canceled.
+  before it started ends as canceled. (#313)
 - Workflow: approval, retry and repair are disabled when the run would
   refuse them; editing a stage keeps generated timeouts and titles that
   were not changed; a worker that exited with an unknown status is no
-  longer shown as working; snapshot errors name the refused untracked entry.
+  longer shown as working; snapshot errors name the refused untracked entry. (#313)
 - Tasks: validate the persisted plan and current local/code task sources
   immediately before starting work. A newly unresolved prerequisite or
   damaged plan refuses the start before creating execution artifacts.
   GitHub checks use the latest fetched submission snapshot and do not
-  combine a changed issue listing with an older cached description.
+  combine a changed issue listing with an older cached description. (#309)
 
 ## [0.9.26] - 2026-11-29
 

@@ -194,27 +194,7 @@ fn untracked_header(relative: &Path) -> Result<String, String> {
 
 fn safe_repository(path: &Path) -> Result<(), String> {
     guard::refuse_unsafe_repository(path)
-        .map_err(|why| why.replace("読み取り専用の依頼を送っていません", "差分を開いていません"))?;
-    // A missing promisor object makes otherwise read-only commands such as
-    // cat-file or diff fetch from a remote and write shared Git objects.
-    // Refuse the setting's presence, including in included config, both
-    // before object reads and during the final revalidation. This does not
-    // depend on a recent Git version supporting --no-lazy-fetch.
-    let promisor = guard::git(
-        path,
-        &[
-            "config",
-            "--includes",
-            "--name-only",
-            "--get-regexp",
-            r"^(extensions\.partialclone|remote\..*\.promisor)$",
-        ],
-    )
-    .map_err(guard::failed)?;
-    if !promisor.is_empty() {
-        return Err("このリポジトリには partial clone または promisor の設定があります。差分表示中の自動取得が共有 Git 領域へ書き込む可能性があるため、差分を開いていません。通常のクローンで確認してください".into());
-    }
-    Ok(())
+        .map_err(|why| why.replace("読み取り専用の依頼を送っていません", "差分を開いていません"))
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>, String> {

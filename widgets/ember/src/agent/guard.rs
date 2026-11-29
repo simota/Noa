@@ -20,8 +20,10 @@
 //! git runs without system or global config, hooks, fsmonitor or optional
 //! locks, and a repository whose own config defines a filter (clean/smudge
 //! or a long-running process, which `git status` may start to compare a
-//! dirty file) or that has submodules (whose own config `git status` would
-//! read) is refused before any pane opens. The comparison after the turn
+//! dirty file), uses a partial clone/promisor remote (whose missing objects
+//! can start a remote helper and write shared Git objects), or has submodules
+//! (whose own config `git status` would read) is refused before any pane opens.
+//! The comparison after the turn
 //! checks again before it runs `git status`: a filter, or any other change
 //! to the repository's config, added during the turn is 要確認 and nothing
 //! else is run (review 2 #2). The config and the local branches and tags
@@ -466,6 +468,25 @@ pub(super) fn refuse_unsafe_repository(top: &Path) -> Result<(), String> {
             "このリポジトリには Git のフィルター（{name}）が設定されています。変更の検査がフィルターのプログラムを起動しうるため、読み取り専用の依頼を送っていません。フィルターを外すか、Git 管理外のフォルダーで依頼してください"
         ));
     }
+    // Object reads, status and worktree checkout can fetch missing objects
+    // through repository-configured remote helpers. Keep this refusal shared
+    // by snapshots, worktree creation/summary/removal and diff previews. Test
+    // the setting's presence, including included config and dotted remote
+    // names, without relying on newer Git's --no-lazy-fetch support.
+    let promisor = git(
+        top,
+        &[
+            "config",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        ],
+    )
+    .map_err(failed)?;
+    if !promisor.is_empty() {
+        return Err("このリポジトリには partial clone または promisor の設定があります。変更の検査がリモートの取得処理を起動し、共有 Git 領域へ書き込む可能性があるため、読み取り専用の依頼を送っていません。通常のクローンで確認してください".into());
+    }
     if std::fs::symlink_metadata(top.join(".gitmodules")).is_ok() {
         return Err(
             "このリポジトリにはサブモジュールがあり、変更を完全には検査できないため、読み取り専用の依頼を送っていません"
@@ -557,9 +578,9 @@ fn git_snapshot(
                 }
                 let inner = top.join(base);
                 hashes.insert(path.clone(), print);
-                // Its status could start a filter or read a submodule's
-                // config: such a repository is not compared inside (as the
-                // documentation says), rather than refusing every turn.
+                // Its status could start a filter/remote helper or read a
+                // submodule's config: such a repository is not compared
+                // inside, rather than refusing every turn.
                 if refuse_unsafe_repository(&inner).is_err() {
                     continue;
                 }
@@ -1305,6 +1326,90 @@ mod tests {
                 .unwrap_err()
                 .contains("サブモジュール")
         );
+    }
+
+    #[test]
+    fn partial_clone_and_promisor_settings_are_refused_before_a_snapshot() {
+        let (_temp, root) = repo();
+        for (key, value) in [
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.promisor", "true"),
+            ("remote.with.dots.promisor", "false"),
+        ] {
+            git_in(&root, &["config", key, value]);
+            assert!(
+                Snapshot::take(&root)
+                    .unwrap_err()
+                    .contains("partial clone または promisor"),
+                "{key} must be refused before reading objects"
+            );
+            git_in(&root, &["config", "--unset", key]);
+        }
+        let outside = tempfile::tempdir().unwrap();
+        let included = outside.path().join("promisor.conf");
+        std::fs::write(&included, "[remote \"with.dots\"]\n\tpromisor = false\n").unwrap();
+        git_in(
+            &root,
+            &["config", "include.path", included.to_str().unwrap()],
+        );
+        assert!(
+            Snapshot::take(&root)
+                .unwrap_err()
+                .contains("partial clone または promisor")
+        );
+        git_in(&root, &["config", "--unset", "include.path"]);
+        assert!(Snapshot::take(&root).unwrap().diff().unwrap().clean());
+    }
+
+    #[test]
+    fn a_nested_promisor_repository_never_fetches_while_the_guard_runs() {
+        let (_temp, root) = repo();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        git_in(&nested, &["init", "-q", "--template="]);
+        std::fs::write(nested.join("tracked.txt"), "one\n").unwrap();
+        git_in(&nested, &["add", "tracked.txt"]);
+        git_in(&nested, &["commit", "-q", "-m", "init"]);
+        let outside = tempfile::tempdir().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let marker = crate::agent::worktree::tests::promisor_remote(&nested, &outside);
+        let tree = output_line(&git(&nested, &["rev-parse", "HEAD^{tree}"]).ok().unwrap());
+        let missing = nested
+            .join(".git/objects")
+            .join(&tree[..2])
+            .join(&tree[2..]);
+        std::fs::remove_file(&missing).unwrap();
+
+        let snapshot = Snapshot::take(&root).unwrap();
+        assert!(
+            !marker.exists(),
+            "a nested repository must not start a remote helper"
+        );
+        assert!(snapshot.diff().unwrap().clean());
+        assert!(
+            !marker.exists(),
+            "the comparison must not start a remote helper"
+        );
+        assert!(!missing.exists());
+
+        // Match the existing exclusion of nested repositories whose config
+        // cannot be safely inspected. The explicit command below proves the
+        // fixture would fetch if the guard descended into this repository.
+        assert!(snapshot.incomplete.is_empty(), "{:?}", snapshot.incomplete);
+        let output = run_git(
+            &nested,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=all",
+            ],
+            GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(output.code, Some(0), "{}", output.stderr);
+        assert!(marker.exists());
     }
 
     #[test]

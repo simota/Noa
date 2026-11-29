@@ -17,9 +17,13 @@
 //!
 //! Git runs as the guard runs it (`guard::run_git`: no system or global
 //! config, no hooks, no fsmonitor, no `GIT_*` of Ember's), and a repository
-//! the guard refuses (a filter or submodules) is refused here too, before
-//! every git command that could start a filter: checking out, diffing and
-//! removing compare file contents. The check and git's own read of the
+//! the guard refuses (a filter, partial clone/promisor setting or submodules)
+//! is refused here too: checking out, diffing and removing compare file
+//! contents, and missing objects can start remote helpers. Creation registers
+//! an empty worktree first: `includeIf.gitdir` can enable a filter or promisor
+//! remote only in that new directory, so its effective config is checked before
+//! any files are checked out. A rejected registration is left at the reported
+//! path without starting an agent. The check and git's own read of the
 //! config are separate steps; an agent still running could change the
 //! config between them, which is why a run whose agent may still run holds
 //! its worktree (review 2 #7).
@@ -91,7 +95,7 @@ pub fn repository(root: &Path) -> Result<RepositoryId, String> {
     Ok(id)
 }
 
-/// The guard's refusal of a repository whose check could start a filter,
+/// The guard's refusal of a repository whose check could start project code,
 /// worded for what was not done.
 fn refuse(dir: &Path, not_done: &str) -> Result<(), String> {
     guard::refuse_unsafe_repository(dir)
@@ -189,7 +193,15 @@ pub fn create(repo: &RepositoryId, path: &Path) -> Result<Made, String> {
         .ok_or("worktree の場所は UTF-8 である必要があります")?;
     let added = guard::run_git(
         top,
-        &["worktree", "add", "--detach", "--", target, &base],
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--no-checkout",
+            "--",
+            target,
+            &base,
+        ],
         ADD_TIMEOUT,
     )?;
     if added.code != Some(0) {
@@ -198,16 +210,65 @@ pub fn create(repo: &RepositoryId, path: &Path) -> Result<Made, String> {
             first_line(&added.stderr, "git worktree add が失敗しました")
         ));
     }
-    verify_made(&parent, parent_path, &name, path, repo, &base)?;
-    refuse(path, "変更の依頼を開始していません")?;
-    let config = guard::config_fingerprint(path)?;
-    let admin = admin_name(path, repo)?;
-    Ok(Made {
-        path: path.to_path_buf(),
-        base,
-        config,
-        admin,
+    let mut checkout_started = false;
+    let initialized = (|| {
+        verify_made(&parent, parent_path, &name, path, repo, &base)?;
+        verify_owned(path, repo)?;
+        // A conditional include can be inactive in the source checkout and
+        // active in this worktree. Check here before reading file contents.
+        refuse(path, "変更の依頼を開始していません")?;
+        let config = guard::config_fingerprint(path)?;
+        checkout_started = true;
+        checkout(path, &base)?;
+        verify_made(&parent, parent_path, &name, path, repo, &base)?;
+        verify_owned(path, repo)?;
+        refuse(path, "変更の依頼を開始していません")?;
+        if guard::config_fingerprint(path)? != config {
+            return Err(
+                "worktree の展開中に Git の設定が変わったため、変更を開始していません".into(),
+            );
+        }
+        let admin = admin_name(path, repo)?;
+        Ok(Made {
+            path: path.to_path_buf(),
+            base,
+            config,
+            admin,
+        })
+    })();
+    initialized.map_err(|why: String| {
+        // Plain worktree remove treats an unpopulated index as dirty. Do not
+        // force-remove a directory another process might have written to, or
+        // prune unrelated registrations to hide a failed initialization.
+        format!(
+            "{why}。作成した worktree（{}）の登録を自動削除していません。{}エージェントは開始していません",
+            path.display(),
+            if checkout_started {
+                "ファイルの展開が完了していない可能性があります。内容を確認してください。"
+            } else {
+                "ファイルは展開していません。"
+            },
+        )
     })
+}
+
+/// Populate the just-registered worktree. A one-tree merge into its empty
+/// index aborts on unexpected files instead of overwriting another writer's
+/// work, unlike read-tree --reset or reset --hard.
+fn checkout(path: &Path, base: &str) -> Result<(), String> {
+    let output = guard::run_git(
+        path,
+        &["read-tree", "--no-recurse-submodules", "-m", "-u", base],
+        ADD_TIMEOUT,
+    )?;
+    if output.code == Some(0) {
+        Ok(())
+    } else {
+        Err(format!(
+            "作業用 worktree にファイルを展開できません（{}）",
+            first_line(&output.stderr, "git read-tree が失敗しました")
+        ))
+    }
 }
 
 /// What [`create`] checks once git made the worktree: the new directory is
@@ -569,6 +630,40 @@ pub(crate) mod tests {
         (temp, root)
     }
 
+    /// A local promisor remote whose upload-pack records a fetch. No network
+    /// is involved, and the remote has its own copies of the loose objects.
+    pub(crate) fn promisor_remote(top: &Path, outside: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let origin = outside.join("origin.git");
+        git_in(
+            outside,
+            &[
+                "clone",
+                "--bare",
+                "--no-hardlinks",
+                top.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
+        let program = outside.join("upload-pack");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n: > \"${0%/*}/fetch-ran\"\nexec git upload-pack \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let quoted = format!("'{}'", program.to_str().unwrap().replace('\'', "'\\''"));
+        for (key, value) in [
+            ("remote.origin.url", origin.to_str().unwrap()),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", quoted.as_str()),
+        ] {
+            git_in(top, &["config", key, value]);
+        }
+        outside.join("fetch-ran")
+    }
+
     fn made(top: &Path, store: &Path, id: &str) -> Made {
         let repo = repository(top).unwrap();
         create(&repo, &path_for(store, &repo, id)).unwrap()
@@ -635,6 +730,226 @@ pub(crate) mod tests {
             1,
             "only .git: nothing was written into the checkout"
         );
+    }
+
+    #[test]
+    fn a_promisor_worktree_is_refused_before_fetching_or_creating_files() {
+        let (_temp, top) = repo();
+        let (_s, store) = store();
+        let repo = repository(&top).unwrap();
+        let marker = promisor_remote(&top, &store);
+        let blob = git_out(&top, &["rev-parse", "HEAD:tracked.txt"]);
+        let blob = blob.trim();
+        let missing = top.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        std::fs::remove_file(&missing).unwrap();
+        let target = path_for(&store, &repo, "run-1");
+
+        let result = create(&repo, &target);
+        assert!(
+            !marker.exists(),
+            "worktree creation must not run a remote helper"
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .contains("partial clone または promisor")
+        );
+        assert!(!target.exists());
+        assert!(!store.join(WORKTREES_DIR).exists());
+        assert!(!missing.exists());
+        assert_eq!(git_out(&top, &["worktree", "list"]).lines().count(), 1);
+
+        // Prove that this exact checkout would fetch without the refusal.
+        let output = guard::run_git(
+            &top,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--",
+                target.to_str().unwrap(),
+                "HEAD",
+            ],
+            ADD_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(output.code, Some(0), "{}", output.stderr);
+        assert!(marker.exists());
+        assert!(target.join("tracked.txt").is_file());
+    }
+
+    #[test]
+    fn a_promisor_setting_blocks_summary_and_removal_without_fetching() {
+        let (_temp, top) = repo();
+        let (_s, store) = store();
+        let repo = repository(&top).unwrap();
+        let made = made(&top, &store, "run-1");
+        let marker = promisor_remote(&top, &store);
+        let summary = summarize(&made);
+        let removal = remove(&made.path, &made.base, &repo);
+
+        assert!(
+            !marker.exists(),
+            "summary and removal must not run a remote helper"
+        );
+        assert!(
+            summary
+                .error
+                .unwrap()
+                .contains("partial clone または promisor")
+        );
+        assert!(
+            removal
+                .unwrap_err()
+                .contains("partial clone または promisor")
+        );
+        assert!(made.path.join("tracked.txt").is_file());
+        assert!(registered(&top, &made.path).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_conditional_promisor_is_refused_before_the_new_worktree_checks_out() {
+        let (_temp, top) = repo();
+        let (_s, store) = store();
+        let repo = repository(&top).unwrap();
+        let marker = promisor_remote(&top, &store);
+        let included = store.join("worktree-only.conf");
+        for key in [
+            "remote.origin.url",
+            "remote.origin.promisor",
+            "remote.origin.uploadpack",
+        ] {
+            let value = git_out(&top, &["config", "--get", key]);
+            git_in(
+                &top,
+                &[
+                    "config",
+                    "--file",
+                    included.to_str().unwrap(),
+                    key,
+                    value.trim_end(),
+                ],
+            );
+        }
+        git_in(&top, &["config", "--remove-section", "remote.origin"]);
+        git_in(
+            &top,
+            &[
+                "config",
+                &format!("includeIf.gitdir:{}/worktrees/.path", repo.common_dir),
+                included.to_str().unwrap(),
+            ],
+        );
+        // The source's effective config is safe; only the new worktree's
+        // administration directory activates the promisor remote.
+        repository(&top).unwrap();
+        let blob = git_out(&top, &["rev-parse", "HEAD:tracked.txt"]);
+        let blob = blob.trim();
+        let missing = top.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        std::fs::remove_file(&missing).unwrap();
+        let target = path_for(&store, &repo, "run-conditional");
+
+        let result = create(&repo, &target);
+        assert!(
+            !marker.exists(),
+            "conditional config must not start a remote helper during checkout"
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("partial clone または promisor"));
+        assert!(error.contains(target.to_str().unwrap()));
+        assert!(error.contains("登録を自動削除していません"));
+        assert!(error.contains("ファイルは展開していません"));
+        assert!(error.contains("エージェントは開始していません"));
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+        assert!(target.join(".git").is_file());
+        assert!(!target.join("tracked.txt").exists());
+        assert!(!missing.exists());
+        assert_eq!(
+            std::fs::read_dir(top.join(".git/objects/pack"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(registered(&top, &target).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_conditional_filter_is_refused_before_the_new_worktree_checks_out() {
+        let (_temp, top) = repo();
+        std::fs::write(top.join(".gitattributes"), "*.txt filter=side\n").unwrap();
+        git_in(&top, &["add", ".gitattributes"]);
+        git_in(&top, &["commit", "-q", "-m", "attributes"]);
+        let (_s, store) = store();
+        let repo = repository(&top).unwrap();
+        let included = store.join("worktree-only.conf");
+        let marker = store.join("filter-ran");
+        let command = format!(
+            "touch '{}'; cat",
+            marker.to_str().unwrap().replace('\'', "'\\''")
+        );
+        git_in(
+            &top,
+            &[
+                "config",
+                "--file",
+                included.to_str().unwrap(),
+                "filter.side.smudge",
+                &command,
+            ],
+        );
+        git_in(
+            &top,
+            &[
+                "config",
+                &format!("includeIf.gitdir:{}/worktrees/.path", repo.common_dir),
+                included.to_str().unwrap(),
+            ],
+        );
+        repository(&top).unwrap();
+        let target = path_for(&store, &repo, "run-conditional");
+
+        let result = create(&repo, &target);
+        assert!(
+            !marker.exists(),
+            "conditional config must not start a filter during checkout"
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("filter.side.smudge"));
+        assert!(error.contains("ファイルは展開していません"));
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+        assert!(target.join(".git").is_file());
+        assert!(!target.join("tracked.txt").exists());
+        assert!(registered(&top, &target).unwrap().is_some());
+    }
+
+    #[test]
+    fn initial_checkout_keeps_files_created_after_registration() {
+        let (_temp, top) = repo();
+        let (_s, store) = store();
+        let repo = repository(&top).unwrap();
+        let target = path_for(&store, &repo, "run-1");
+        let base = git_out(&top, &["rev-parse", "HEAD"]);
+        let base = base.trim();
+        git_in(
+            &top,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--no-checkout",
+                "--",
+                target.to_str().unwrap(),
+                base,
+            ],
+        );
+        std::fs::write(target.join("tracked.txt"), "another writer's work\n").unwrap();
+        assert!(checkout(&target, base).is_err());
+        assert_eq!(
+            std::fs::read_to_string(target.join("tracked.txt")).unwrap(),
+            "another writer's work\n"
+        );
+        assert!(registered(&top, &target).unwrap().is_some());
+        assert_eq!(git_out(&target, &["rev-parse", "HEAD"]).trim(), base);
     }
 
     /// Review 2 #5: a link in the worktree's parent is never followed.

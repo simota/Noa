@@ -38,6 +38,16 @@ impl Editor {
     pub fn dirty(&self) -> bool {
         !same_content(&self.definition, &self.saved)
     }
+
+    pub fn matches(&self, definition: &WorkflowDefinition) -> bool {
+        same_content(&self.definition, definition)
+    }
+
+    /// Generated plans are one reversible edit, just like a graph operation.
+    pub fn replace(&mut self, definition: WorkflowDefinition) {
+        self.change(|draft| *draft = definition);
+        self.reselect();
+    }
     pub fn can_undo(&self) -> bool {
         !self.past.is_empty()
     }

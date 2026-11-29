@@ -359,6 +359,59 @@ fn a_task_handoff_keeps_its_form_separate_from_an_older_active_run() {
     assert_eq!(screen.objective, objective);
 }
 
+#[test]
+fn run_navigation_opens_the_existing_run_and_preserves_the_handoff_draft() {
+    for from_tasks in [true, false] {
+        let mut screen = WorkflowScreen::demo("approval");
+        screen.view.deferred = true;
+        let previous = screen.view.run.clone();
+        let objective = "次の依頼の工程を作成したい".to_owned();
+        let origin = from_tasks.then(|| workflow::tasks::TaskOrigin {
+            repo: screen.view.repository.clone(),
+            task: "t-next".into(),
+            task_key: "{\"local\":\"t-next\"}".into(),
+            title: "次のタスク".into(),
+            objective_digest: workflow::model::digest_bytes(objective.as_bytes()),
+        });
+        let mut screen = match origin.clone() {
+            Some(origin) => screen.with_task(origin, objective.clone()),
+            None => screen.with_ember(objective.clone()),
+        };
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(Size::new(1280.0, 860.0), &mut text);
+        for action in [Action::Prepare, Action::Tab(Tab::Run)] {
+            assert!(screen.tab == Tab::Plan && screen.preparing_run);
+            screen.selected_run = Some("verify".into());
+            screen.act(action, &mut text).unwrap();
+            assert!(screen.tab == Tab::Run && !screen.preparing_run);
+            assert!(screen.selected_run.is_none());
+            assert!(
+                !screen
+                    .fields
+                    .iter()
+                    .any(|(_, field)| matches!(field, Field::Objective))
+            );
+            assert_eq!(screen.view.run, previous);
+            assert_eq!(screen.objective, objective);
+            assert_eq!(screen.origin_task, origin);
+
+            screen.act(Action::Tab(Tab::Plan), &mut text).unwrap();
+            assert!(screen.preparing_run);
+            let field = screen
+                .fields
+                .iter()
+                .find(|(_, field)| matches!(field, Field::Objective))
+                .unwrap()
+                .0;
+            assert_eq!(
+                screen.tree.get::<TextArea>(field).unwrap().text(),
+                objective
+            );
+            assert_eq!(screen.origin_task, origin);
+        }
+    }
+}
+
 fn type_title(screen: &mut WorkflowScreen, text: &mut TextStore, value: &str) -> WidgetId {
     let field = screen
         .fields
@@ -966,4 +1019,271 @@ fn background_updates_do_not_replace_an_open_evidence_preview() {
         screen.tree.get::<TextView>(evidence).unwrap().text(),
         "Reviewed changes"
     );
+}
+
+fn generated_plan(screen: &WorkflowScreen, id: &str) -> workflow::planning::Planning {
+    let mut plan = workflow::planning::Planning::new(
+        id.into(),
+        screen.view.repository.clone(),
+        screen.objective.clone(),
+        screen.editor.definition.clone(),
+        workflow::model::TargetSnapshot {
+            base_sha: "a".repeat(40),
+            head_sha: "a".repeat(40),
+            dirty_digest: "b".repeat(64),
+        },
+        now(),
+    )
+    .unwrap();
+    let mut definition = plan.base_definition.clone();
+    definition.name = "検索フィルタを追加する計画".into();
+    for node in &mut definition.nodes {
+        node.instruction = format!(
+            "{}: 検索フィルタの目的と完了条件を確認する",
+            node.kind.label()
+        );
+    }
+    plan.state = NodeState::Succeeded;
+    plan.message = "工程と各工程への指示を作成しました".into();
+    plan.definition = Some(definition);
+    plan
+}
+
+#[test]
+fn planning_entry_gives_the_request_the_full_width_and_demo_never_dispatches() {
+    let (mut screen, mut text) = prepared("planning");
+    assert!(screen.tab == Tab::Plan);
+    assert!(screen.canvas.is_none());
+    for size in [Size::new(1280.0, 860.0), Size::new(720.0, 600.0)] {
+        screen.prepare(size, &mut text);
+        let objective = screen
+            .fields
+            .iter()
+            .find(|(_, field)| matches!(field, Field::Objective))
+            .unwrap()
+            .0;
+        let bounds = screen.bounds(objective).unwrap();
+        assert!(bounds.width > size.width / 2.0, "{bounds:?}");
+        assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= size.width);
+        let generate = screen
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Generate))
+            .unwrap()
+            .0;
+        assert!(!screen.tree.is_enabled(generate));
+        assert!(screen.act(Action::Generate, &mut text).is_err());
+        assert!(!screen.generation_pending);
+        assert!(screen.view.planning.is_none());
+    }
+}
+
+#[test]
+fn generated_stages_are_one_undoable_edit_and_notifications_do_not_reapply_them() {
+    let (mut screen, mut text) = prepared("planning");
+    let before = screen.editor.definition.clone();
+    let plan = generated_plan(&screen, "plan-test");
+    let generated = plan.definition.clone().unwrap();
+    let mut view = screen.view.clone();
+    view.planning = Some(plan);
+    screen.receive(view.clone(), &mut text);
+    assert_eq!(screen.editor.definition, generated);
+    assert_eq!(
+        screen.view.definition, before,
+        "the saved definition is unchanged"
+    );
+    assert!(screen.tab == Tab::Build);
+    assert!(screen.editor.dirty());
+    assert!(screen.view.run.is_none());
+
+    screen.act(Action::Undo, &mut text).unwrap();
+    assert_eq!(screen.editor.definition, before);
+    screen.receive(view, &mut text);
+    assert_eq!(
+        screen.editor.definition, before,
+        "a repeated result cannot defeat Undo"
+    );
+    screen.act(Action::Redo, &mut text).unwrap();
+    assert_eq!(screen.editor.definition, generated);
+    screen
+        .act(Action::Add(NodeKind::Review), &mut text)
+        .unwrap();
+    assert_eq!(
+        screen.editor.definition.nodes.len(),
+        generated.nodes.len() + 1
+    );
+    screen.act(Action::Undo, &mut text).unwrap();
+    screen.act(Action::Undo, &mut text).unwrap();
+    screen
+        .editor
+        .change(|definition| definition.name = "元に戻して追加編集".into());
+    assert!(!screen.editor.can_redo());
+    let edited = screen.editor.definition.clone();
+    screen.act(Action::Tab(Tab::Plan), &mut text).unwrap();
+    let (button, apply) = screen
+        .actions
+        .iter()
+        .find(|(_, action)| matches!(action, Action::ApplyPlanning(id) if id == "plan-test"))
+        .cloned()
+        .expect("Undo and later edits keep the original candidate available");
+    assert!(screen.tree.is_enabled(button));
+    screen.act(apply, &mut text).unwrap();
+    assert_eq!(screen.editor.definition, generated);
+    screen.act(Action::Undo, &mut text).unwrap();
+    assert_eq!(screen.editor.definition, edited);
+}
+
+#[test]
+fn a_generated_plan_preserves_a_focused_form_until_explicit_application() {
+    let (mut screen, mut text) = prepared("editor");
+    screen.objective = "検索フィルタを追加する".into();
+    let plan = generated_plan(&screen, "plan-form");
+    let original = screen.editor.definition.clone();
+    let field = type_title(&mut screen, &mut text, "編集中のタスク名");
+    let mut view = screen.view.clone();
+    view.planning = Some(plan);
+    screen.receive(view.clone(), &mut text);
+    assert_eq!(screen.tree.focused(), Some(field));
+    assert_eq!(screen.form.title, "編集中のタスク名");
+    assert!(screen.form.dirty);
+    assert_eq!(screen.editor.definition, original);
+
+    screen.tree.set_focus(None);
+    screen.receive(view, &mut text);
+    assert_eq!(screen.editor.definition, original);
+    screen
+        .act(Action::ApplyPlanning("plan-form".into()), &mut text)
+        .unwrap();
+    assert_eq!(screen.editor.definition.name, "検索フィルタを追加する計画");
+    screen.act(Action::Undo, &mut text).unwrap();
+    assert_eq!(
+        screen.editor.definition.node("task").unwrap().title,
+        "編集中のタスク名"
+    );
+}
+
+#[test]
+fn editing_the_request_or_graph_keeps_the_generated_plan_as_a_separate_candidate() {
+    for edit_objective in [true, false] {
+        let (mut screen, mut text) = prepared("planning");
+        let plan = generated_plan(&screen, "plan-changed");
+        let requested = plan.objective.clone();
+        if edit_objective {
+            screen.objective = "検索に加えて並び替えも変更したい".into();
+        } else {
+            screen
+                .editor
+                .change(|definition| definition.nodes[0].title = "編集した工程".into());
+        }
+        let objective = screen.objective.clone();
+        let before = screen.editor.definition.clone();
+        let mut view = screen.view.clone();
+        view.planning = Some(plan);
+        screen.receive(view, &mut text);
+        assert_eq!(screen.editor.definition, before);
+        assert_eq!(screen.objective, objective);
+        assert!(
+            screen
+                .planning_preview("plan-changed")
+                .unwrap()
+                .contains(&requested)
+        );
+        screen
+            .act(Action::ApplyPlanning("plan-changed".into()), &mut text)
+            .unwrap();
+        assert_eq!(
+            screen.objective, objective,
+            "explicit application keeps the edited request"
+        );
+        screen.act(Action::Undo, &mut text).unwrap();
+        assert_eq!(screen.editor.definition, before);
+    }
+}
+
+#[test]
+fn a_focused_request_keeps_its_field_and_selection_when_a_plan_arrives() {
+    let (mut screen, mut text) = prepared("planning");
+    let plan = generated_plan(&screen, "plan-focused");
+    let field = screen
+        .fields
+        .iter()
+        .find(|(_, field)| matches!(field, Field::Objective))
+        .unwrap()
+        .0;
+    screen.tree.set_focus(Some(field));
+    let before = screen.editor.definition.clone();
+    let mut view = screen.view.clone();
+    view.planning = Some(plan);
+    screen.receive(view.clone(), &mut text);
+    assert_eq!(screen.tree.focused(), Some(field));
+    assert_eq!(screen.editor.definition, before);
+    assert!(screen.deferred_inspector);
+    screen.tree.set_focus(None);
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    screen.receive(view, &mut text);
+    assert_eq!(screen.editor.definition, before);
+    assert!(
+        screen
+            .actions
+            .iter()
+            .any(|(_, action)| matches!(action, Action::ApplyPlanning(id) if id == "plan-focused"))
+    );
+}
+
+#[test]
+fn planning_locks_start_and_observers_cannot_dispatch_or_apply_candidates() {
+    let (mut screen, mut text) = prepared("planning");
+    let mut plan = generated_plan(&screen, "plan-observer");
+    plan.state = NodeState::Pending;
+    plan.definition = None;
+    screen.view.planning = Some(plan.clone());
+    assert!(screen.planning_busy());
+    assert!(!screen.can_start_run());
+    assert!(screen.act(Action::Start, &mut text).is_err());
+    screen.view.planning = None;
+    screen.generation_pending = true;
+    assert!(!screen.can_start_run());
+    screen.generation_pending = false;
+
+    let plan = generated_plan(&screen, "plan-ready");
+    let before = screen.editor.definition.clone();
+    let mut view = screen.view.clone();
+    view.can_control = false;
+    view.planning = Some(plan);
+    screen.receive(view, &mut text);
+    assert_eq!(screen.editor.definition, before);
+    for action in [
+        Action::Generate,
+        Action::ApplyPlanning("plan-ready".into()),
+        Action::CancelPlanning,
+        Action::FocusPlanning,
+        Action::ReconcilePlanning,
+    ] {
+        assert!(screen.act(action, &mut text).is_err());
+    }
+    assert_eq!(screen.editor.definition, before);
+}
+
+#[test]
+fn restored_candidates_require_review_and_stale_apply_buttons_cannot_replace_edits() {
+    let (screen, _) = prepared("planning");
+    let mut view = screen.view.clone();
+    view.planning = Some(generated_plan(&screen, "plan-restored"));
+    let mut screen = WorkflowScreen::new(view.clone(), None, true);
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    assert_eq!(screen.objective, view.planning.as_ref().unwrap().objective);
+    screen.receive(view, &mut text);
+    assert!(!screen.editor.dirty());
+    assert!(
+        screen.actions.iter().any(
+            |(_, action)| matches!(action, Action::ApplyPlanning(id) if id == "plan-restored")
+        )
+    );
+    assert!(
+        screen
+            .act(Action::ApplyPlanning("plan-older".into()), &mut text)
+            .is_err()
+    );
+    assert!(!screen.editor.dirty());
 }

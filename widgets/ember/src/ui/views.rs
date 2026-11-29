@@ -14,7 +14,7 @@ use super::{
     Action, ActivityFilter, EmberScreen, Ids, NOT_GIT, Page, Preview, Suggestion, excerpt, runcard,
     scope_description, style, visible,
 };
-use ember::model::{AgentKind, RunKind, RunStatus, Scope};
+use ember::model::{AgentKind, Run, RunKind, RunStatus, Scope};
 
 fn space(value: f32) -> f32 {
     crate::appearance::space(value)
@@ -776,6 +776,15 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
 }
 
 impl EmberScreen {
+    fn activity_run_matches(&self, run: &Run, filter: ActivityFilter) -> bool {
+        run.scope == self.scope
+            && (run.kind != RunKind::Conversation
+                || ActivityFilter::NeedsAttention.matches(run.status))
+            && (self.show_archived || !run.archived)
+            && filter.matches(run.status)
+            && self.activity_matches(run)
+    }
+
     pub(super) fn sync_chrome(&mut self) {
         self.reset_discovery_scope();
         let counts = ActivityFilter::ALL.map(|filter| {
@@ -783,13 +792,7 @@ impl EmberScreen {
                 .state
                 .runs
                 .iter()
-                .filter(|run| {
-                    run.scope == self.scope
-                        && run.kind != RunKind::Conversation
-                        && (self.show_archived || !run.archived)
-                        && filter.matches(run.status)
-                        && self.activity_matches(run)
-                })
+                .filter(|run| self.activity_run_matches(run, filter))
                 .count()
         });
         let status = if self.demo {
@@ -1182,7 +1185,7 @@ impl EmberScreen {
             && let Some((id, _)) = self
                 .actions
                 .iter()
-                .find(|(_, candidate)| *candidate == action)
+                .find(|(id, candidate)| *candidate == action && !self.tree.is_hidden(*id))
         {
             self.tree.set_focus(Some(*id));
         }
@@ -1197,13 +1200,7 @@ impl EmberScreen {
             .runs
             .iter()
             .rev()
-            .filter(|run| {
-                run.kind != RunKind::Conversation
-                    && run.scope == self.scope
-                    && (self.show_archived || !run.archived)
-                    && self.activity_filter.matches(run.status)
-                    && self.activity_matches(run)
-            })
+            .filter(|run| self.activity_run_matches(run, self.activity_filter))
             .cloned()
             .collect::<Vec<_>>();
         if runs.is_empty() {

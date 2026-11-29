@@ -444,14 +444,38 @@ pub fn summarize(made: &Made) -> ChangeSummary {
 }
 
 /// Checks that `path` is still the worktree Ember made for `repo`: it
-/// exists at its canonical path and git registers it there. For handing it
-/// to Workflow (review 2 #10).
+/// exists at its canonical path, belongs to the recorded repository, and
+/// its own Git registration points back to it. Used before Workflow handoff
+/// and diff previews; a stale entry in `worktree list` is not ownership.
 pub fn verify_owned(path: &Path, repo: &RepositoryId) -> Result<(), String> {
     let canonical = path
         .canonicalize()
         .map_err(|_| format!("作業用 worktree {} がありません", path.display()))?;
     if canonical != path {
         return Err("作業用 worktree の場所が記録と一致しません".into());
+    }
+    let original = identify(Path::new(&repo.top))?;
+    if original.top != repo.top || original.common_dir != repo.common_dir {
+        return Err("元のリポジトリが作成時と異なります".into());
+    }
+    let current = identify(path)?;
+    if Path::new(&current.top) != path || current.common_dir != repo.common_dir {
+        return Err("作業用 worktree が記録したリポジトリを参照していません".into());
+    }
+    // A copied .git file can still select a sibling worktree's index/HEAD
+    // in the same repository. Check the selected administration directory's
+    // backlink too; Git also supports links relative to that directory.
+    let admin = Path::new(&repo.common_dir)
+        .join("worktrees")
+        .join(admin_name(path, repo)?);
+    let backlink = crate::store::read(&admin.join("gitdir"), 4096)?
+        .ok_or("作業用 worktree の登録先を確認できません")?;
+    let backlink = admin
+        .join(guard::output_line(&backlink))
+        .canonicalize()
+        .map_err(|_| "作業用 worktree の登録先を確認できません")?;
+    if backlink != path.join(".git") {
+        return Err("作業用 worktree が別の worktree の登録を参照しています".into());
     }
     match registered(Path::new(&repo.top), path)? {
         Some(_) => Ok(()),
@@ -768,6 +792,57 @@ pub(crate) mod tests {
         let diff = before.diff().unwrap();
         assert_eq!(diff.paths, ["tracked.txt"]);
         assert!(diff.change_message(Some(5)).contains("worktree の外"));
+    }
+
+    #[test]
+    fn owned_worktree_verification_rejects_a_different_repository() {
+        let (_first, top) = repo();
+        let (_second, other_top) = repo();
+        let (_s, store) = store();
+        let repo = repository(&top).unwrap();
+        let owned = made(&top, &store, "run-1");
+        let other = made(&other_top, &store, "run-2");
+        verify_owned(&owned.path, &repo).unwrap();
+
+        std::fs::copy(other.path.join(".git"), owned.path.join(".git")).unwrap();
+        // Registration in the original repository and the checkout path
+        // survive, even though Git now uses the other repository's index/HEAD.
+        assert!(registered(&top, &owned.path).unwrap().is_some());
+        let current = identify(&owned.path).unwrap();
+        assert_eq!(Path::new(&current.top), owned.path);
+        assert_ne!(current.common_dir, repo.common_dir);
+        assert!(verify_owned(&owned.path, &repo).is_err());
+        assert!(owned.path.join("tracked.txt").is_file());
+        assert!(other.path.join("tracked.txt").is_file());
+    }
+
+    #[test]
+    fn owned_worktree_verification_rejects_a_sibling_registration() {
+        let (_temp, top) = repo();
+        let (_s, store) = store();
+        let repo = repository(&top).unwrap();
+        let owned = made(&top, &store, "run-1");
+        let sibling = made(&top, &store, "run-2");
+        verify_owned(&owned.path, &repo).unwrap();
+
+        std::fs::copy(sibling.path.join(".git"), owned.path.join(".git")).unwrap();
+        assert!(registered(&top, &owned.path).unwrap().is_some());
+        let current = identify(&owned.path).unwrap();
+        assert_eq!(Path::new(&current.top), owned.path);
+        assert_eq!(current.common_dir, repo.common_dir);
+        assert!(verify_owned(&owned.path, &repo).is_err());
+        assert!(owned.path.join("tracked.txt").is_file());
+        assert!(sibling.path.join("tracked.txt").is_file());
+    }
+
+    #[test]
+    fn owned_worktree_verification_accepts_a_linked_source_checkout() {
+        let (_temp, top) = repo();
+        let (_s, store) = store();
+        let source = made(&top, &store, "run-source");
+        let repo = repository(&source.path).unwrap();
+        let owned = create(&repo, &path_for(&store, &repo, "run-next")).unwrap();
+        verify_owned(&owned.path, &repo).unwrap();
     }
 
     /// Removal is plain, needs git's registration and an unmoved HEAD, and

@@ -11,6 +11,22 @@ Review、Verify、Repo Browser、Agent Usage の経路を調べたうえで、
 想定ユーザーは複数の coding agent を運用する開発者。これは実装からの仮説であり、
 利用頻度・操作時間・利用者満足度の計測結果ではない。
 
+### リポジトリ全体との関係
+
+| 既存の能力 | 主な利用経路 | Dashboard との関係・今回の判断 |
+| --- | --- | --- |
+| ターミナル・ペイン | `noa-app`、PTY、VT/grid、GPU描画 | エージェントが実際に動く実行基盤。描画・端末意味論の変更は不要 |
+| エージェントの起動・送信・停止 | `+ctl`、`noa-ipc`、agent hook、journal | 依頼全文と状態がすでに存在。既存の認可・shell拒否・instance判定を再利用 |
+| 状態確認と運用 | Dashboard の一覧、要対応、閉じたworker、詳細、統計・マップ・Timeline | 監視後に依頼を確認して次の作業へ進む経路を補う |
+| 作業・実行の整理 | Tasks、Board、Workflow | 独立した永続タスク／実行モデルを持つ。Dashboard に同等の管理機構を増設しない |
+| 議論・レビュー・検証 | Discussion、Competition、Review、Verify | 専用の入力・結果を持つ。今回の汎用引継ぎは参照用文書に留め、結果を自動で合格や具体的タスクとみなさない |
+| 成果と作業ツリーの確認 | 結果ファイル、Repo Browser | 既存の安全な結果読込と差分への導線を活用。依頼・結果・実行情報を一緒に持ち出せるようにする |
+| 利用状況の確認 | Agent Usage | 実測に基づく専用機能。Dashboard に根拠のない費用・ETAを増やさない |
+
+README、機能一覧・feature map、各widgetとCLI/IPCの実装、関連テスト、TODOと
+既存PRの利用経路を確認した。公開Issueの調査で今回の機能の利用頻度を裏付ける
+データは得られていない。採用理由は既存データと実際の欠落経路に基づく。
+
 ### 現状と採用理由
 
 - 一覧、要対応、構造化検索、終了済み worker、結果のプレビュー、送信、終了、
@@ -124,12 +140,54 @@ Markdown は未信頼の内容を長さが動的なコードフェンスに閉�
 | GUI / E2E / 実際の agent CLI / 性能 | 未検証 |
 
 直接実行した36件は、UI・IPCを含む Dashboard 全体のテスト成功を意味しない。
-追加したテスト数はCI確定後に記録する。直接実行した36件以外の UI・Live 統合テストも追加した。
+追加したテストは82件。直接実行した36件以外に、UI・Live・モデル統合の46件を追加した。
 既存テストは削除・skip・期待値緩和を行っていない。旧形式 `task` を検証する2件では、
 新しい canned 本文を持たない条件を明示した。
 
-全体CIの結果を確認後、受入条件・完成判定・FVIを評価する。
+全体CIの各実行結果・最終的な受入判定とFVIは
+[PR #312 の Verification](https://github.com/simota/Noa/pull/312) に記録する。
+この節の数値は上記のローカル測定であり、CIの結果と混同しない。
 利用者の操作時間・満足度・実環境の性能は未測定であり、推測値を実測として報告しない。
+
+### 受入条件と検証経路
+
+| 条件 | 主な検証ファイル |
+| --- | --- |
+| AC1–3: 完全性、旧形式、raw/answer、spawn、Timelineヘッダー | `instruction.rs`、`live/tests/closed.rs` |
+| AC4–7: 本文検索、原文コピー、再利用、複数行、ガード・下書き | `dashboard/tests/instructions.rs`、`fleet.rs`、`live/tests/actions.rs` |
+| AC8–9: 個別／一覧、出典・省略、閉じたworker、結果読込 | `handoff.rs`、`dashboard/report.rs`、`dashboard/tests/handoff_flow.rs` |
+| AC10–11: 文書固定、保存・取消・既存パスの保護 | `handoff.rs`、`dashboard/tests/handoff_flow.rs` |
+| AC12: キーボード・IME・再描画・小さい画面・回帰 | `dashboard/tests/instructions.rs`、`dashboard/tests/handoff_flow.rs`、既存全体CI。実機目視は未検証 |
+
+### 変更ファイルと目的
+
+以下のパスは特記のないものは `widgets/agent-dashboard/src/` 配下。
+
+| ファイル | 役割・変更目的 |
+| --- | --- |
+| `instruction.rs` | 記録本文と完全性、安全な再利用、内部ヘッダーの除去。純粋テスト15件 |
+| `fleet.rs` | 本文を一覧向け正規化から分離し、本文の変化を更新検出に含める。2件追加 |
+| `live/journal.rs` | journalから全文・日時・完全性を復元し、終了済みworkerにも保持 |
+| `live.rs` | spawnの同一性を確認し、複数行の貼付にpaste-modeガードを要求 |
+| `live/tests/actions.rs` | 拒否時の復帰と実RPCの送信オプション。2件追加 |
+| `live/tests/closed.rs` | 完全・部分・旧記録、閉じたworker、spawn/instanceの分離。6件追加 |
+| `dashboard/filter.rs` | 通常検索とtask指定で全文を利用 |
+| `dashboard/drawer.rs` | 本文の出典・日時・完全性、コピー・再利用、複数行入力、引継ぎへの入口 |
+| `dashboard/keymap.rs` | 単一行の操作を維持して複数行のEnterと明示送信を分離 |
+| `dashboard/list.rs` | 現在の一覧範囲の引継ぎへの入口 |
+| `dashboard/mod.rs` | 下書き・モーダル・IME・保存ダイアログ・再描画を既存の状態管理へ接続 |
+| `handoff.rs` | 上限付きのMarkdown、UTF-8、出典、通常ファイル読込、保護付き新規保存。純粋テスト21件 |
+| `dashboard/report.rs` | 選択したworkerと結果の取り込み、固定プレビュー、表示上限。7件追加 |
+| `dashboard/report_flow.rs` | 非同期取り込み、コピー・保存、IME待機、再描画後の読書位置保持 |
+| `dashboard/tests/instructions.rs` | 再利用・送信・下書き・検索・IMEの18件 |
+| `dashboard/tests/handoff_flow.rs` | 個別／一括・文書固定・保存・modal・keyboard・resizeの11件 |
+| `dashboard/tests/details.rs` | 旧taskだけの表示を検証する既存fixture2件を明示化。期待値は維持 |
+| `dashboard/tests/mod.rs` | 新しいUIテストmoduleの登録 |
+| `main.rs` | 新moduleとバックグラウンド完了時の描画通知を接続 |
+| `/docs/FEATURES.md` | 利用手順・上限・出典と制約 |
+| `/docs/feature-map.md` | 実装・受入テストへの経路 |
+| `/CHANGELOG.md` | 利用可能になる能力と互換性上の説明 |
+| `/docs/reports/agent-dashboard-feature-expansion-2026-11-29.md` | 固定した評価尺度、選定理由、検証範囲、未検証項目 |
 
 ## 見送った候補
 

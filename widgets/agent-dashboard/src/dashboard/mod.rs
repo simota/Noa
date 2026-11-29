@@ -11,8 +11,8 @@ use noa_gpui_core::widgets::{
     SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, Toggled, Truncation,
 };
 use noa_gpui_core::{
-    Appearance, Dirty, Edge, Event, Message, OverlayOptions, Placement, PointerButton, Role, Style,
-    Theme, UiTree, WidgetId,
+    Appearance, Dirty, Edge, Event, Key, Message, OverlayOptions, Placement, PointerButton, Role,
+    Style, Theme, UiTree, WidgetId,
 };
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{Color, Point, Size};

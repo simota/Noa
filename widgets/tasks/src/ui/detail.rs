@@ -29,25 +29,38 @@ use std::collections::BTreeMap;
 
 use super::Intent;
 use super::columns::age;
+use super::organizer::Controls;
+use super::relations::{self, Summary};
 use super::style::{self, gap};
 
 /// A problem's or a failure's colour.
 const PROBLEM: Color = Color::hex(0xff9f0a);
 
+pub(super) struct DetailLinks<'a> {
+    pub artifacts: Option<&'a Related>,
+    pub tasks: &'a Summary,
+}
+
+pub(super) struct DetailBuilt {
+    pub actions: Vec<(WidgetId, Intent)>,
+    pub relations: Controls,
+}
+
 /// Fills `host` with `task`'s detail; `runs` are the task's, newest first;
 /// `detail` is an issue's loaded body and comments (`None` until it
-/// loads, and for a local task); `related` its 関連成果 (`None`: nothing
-/// linked); `runs.1` where each run's Board Timeline share stands
-/// ([`Shares`]). The buttons it made, each with what a click does.
+/// loads, and for a local task); `links` contains the task relationships
+/// and 関連成果; `runs.1` is where each run's Board Timeline share stands
+/// ([`Shares`]). Returns both kinds of controls without mixing navigation
+/// with actions that write to a source or start an agent.
 pub(super) fn insert(
     tree: &mut UiTree,
     host: WidgetId,
     task: &Task,
     runs: (&[&RunView], Shares<'_>),
     detail: Option<&Result<IssueDetail, GhFailure>>,
-    related: Option<&Related>,
+    links: DetailLinks<'_>,
     now: Millis,
-) -> Vec<(WidgetId, Intent)> {
+) -> DetailBuilt {
     let (runs, shares) = runs;
     let mut actions = Vec::new();
     let pane = tree.insert(
@@ -169,12 +182,13 @@ pub(super) fn insert(
         }
     }
 
+    let relations = relations::insert(tree, pane, links.tasks);
     let none = Related::default();
     insert_related(
         tree,
         pane,
         &task.r#ref,
-        related.unwrap_or(&none),
+        links.artifacts.unwrap_or(&none),
         runs,
         &mut actions,
     );
@@ -229,7 +243,7 @@ pub(super) fn insert(
         let share = shares.map(|all| all.get(&run.run.run));
         insert_run(tree, pane, run, share, now, &mut actions);
     }
-    actions
+    DetailBuilt { actions, relations }
 }
 
 /// One line of 関連成果: its text and its buttons.

@@ -30,6 +30,7 @@ use tasks::model::types::{
     AgentKind, Liveness, Millis, POLL_MS, PaneFact, Report, ResultFact, Run, RunEvent, RunId,
     RunView, State, Task, TaskRef,
 };
+use tasks::readiness::TaskGraph;
 use tasks::related::{self, LinkScan, Related};
 use tasks::sibling::{self, Launcher};
 use tasks::task_links::{self, CHANGE_POLL_MS, LinkEvent, SessionKind, TaskKey};
@@ -76,7 +77,12 @@ enum Job {
         id: String,
         state: State,
     },
-    Run(Box<RunRequest>),
+    Run {
+        request: Box<RunRequest>,
+        /// The GitHub feed's latest listing at submission. The worker
+        /// refreshes local sources itself; this does not fetch remote data.
+        issues: Vec<Task>,
+    },
     OpenPane(RunId),
     ClosePane(RunId),
     OpenWorktree(RunId),
@@ -584,7 +590,10 @@ impl<C: Connect + Send + 'static> Feed for LiveFeed<C> {
                         isolation,
                         auto,
                     };
-                    self.send(Job::Run(Box::new(req)));
+                    self.send(Job::Run {
+                        request: Box::new(req),
+                        issues: self.issues.view().tasks,
+                    });
                 }
                 None => self.say("そのタスクが見つかりません"),
             },
@@ -1433,7 +1442,7 @@ impl<C: Connect> Worker<C> {
                     State::Open => format!("{id} を再開しました"),
                 })
                 .map_err(|e| format!("{id} を書き換えられません: {e}")),
-            Job::Run(req) => self.start(&req),
+            Job::Run { request, issues } => self.start(&request, &issues),
             Job::OpenPane(run) => self.open_pane(&run),
             Job::ClosePane(run) => self.close_pane(&run),
             Job::OpenWorktree(run) => match self.runs.iter().find(|r| r.run == run) {
@@ -1564,7 +1573,7 @@ impl<C: Connect> Worker<C> {
             .map_err(|e| format!("{id} を書けません: {e}"))
     }
 
-    fn start(&mut self, req: &RunRequest) -> Result<String, String> {
+    fn start(&mut self, req: &RunRequest, issues: &[Task]) -> Result<String, String> {
         // Another window on this repository may be starting the same task:
         // from reading the log to logging RunStarted is one step for all
         // of them. Held until this run is logged and spawned.
@@ -1576,18 +1585,74 @@ impl<C: Connect> Worker<C> {
         self.refresh_panes()
             .map_err(|why| format!("Noa に接続できないため起動できません: {why}"))?;
         let now = (self.clock)();
-        let last = self
-            .views(now)
-            .into_iter()
+        // A form may outlive edits in another window or by an agent. Read
+        // planning state and local sources again on the worker, before a
+        // worktree, brief, RunStarted or pane can be created.
+        self.scan = Scan::new(self.repo.clone());
+        self.tasks = self.scan.poll(now).unwrap_or_default();
+        let workspace = self
+            .plan_workspace()
+            .map_err(|why| format!("作業管理を確認できないため起動できません: {why}"))?;
+        let needs_code = matches!(req.task.r#ref, TaskRef::Code { .. })
+            || workspace
+                .meta(&req.task.r#ref)
+                .blocked_by
+                .iter()
+                .any(|key| {
+                    matches!(
+                        serde_json::from_str::<TaskRef>(key),
+                        Ok(TaskRef::Code { .. })
+                    )
+                });
+        if needs_code {
+            self.code = code::scan(&self.repo).map_err(|why| {
+                format!("コードのマーカーを確認できないため起動できません: {why}")
+            })?;
+            self.code_at = Some(now);
+            self.code_failure = None;
+        }
+        let gone = self.markers_gone();
+        let tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .chain(&self.code)
+            .chain(&gone)
+            .chain(issues)
+            .collect();
+        let current = tasks
+            .iter()
+            .find(|task| task.r#ref == req.task.r#ref)
+            .ok_or("そのタスクは一覧にありません。再取得してから操作してください")?;
+        let same_version = req.task.updated == current.updated;
+        let mut req = req.clone();
+        let body = req.task.body.take();
+        req.task = (*current).clone();
+        // The asynchronous issue listing can advance between reading its
+        // detail and submitting the request. A newer listing must not inherit
+        // an older version's instructions; the brief asks the agent to load it.
+        if same_version
+            && matches!(req.task.r#ref, TaskRef::GitHub { .. })
+            && req.task.body.is_none()
+        {
+            req.task.body = body;
+        }
+        let views = self.views(now);
+        if let Some(why) =
+            TaskGraph::new(tasks, &views, workspace.data()).blocked_reason(&req.task.r#ref)
+        {
+            return Err(why);
+        }
+        let last = views
+            .iter()
             .filter(|v| v.run.task == req.task.r#ref)
             .max_by_key(|v| v.run.started);
-        runs::may_start(&req.task, last.as_ref())?;
+        runs::may_start(&req.task, last)?;
         let log = self.log.clone();
         let mut board = self.board;
         let conn = self
             .conn()
             .map_err(|why| format!("Noa に接続できないため起動できません: {why}"))?;
-        let started = start::start(conn, &mut board, &log, req, now);
+        let started = start::start(conn, &mut board, &log, &req, now);
         self.board = board;
         self.reload_runs();
         if let Ok((run, _)) = &started {
@@ -2439,6 +2504,384 @@ mod tests {
                 .count();
             assert_eq!(n, 1, "{id} started {n} runs");
         }
+    }
+
+    fn saved_workspace(rig: &Rig) -> workspace::Workspace {
+        workspace::Workspace::open(rig.log.parent().unwrap().join(workspace::FILE_NAME)).unwrap()
+    }
+
+    fn request_run(rig: &mut Rig, id: &str) {
+        rig.feed.act(Intent::Run {
+            task: local_ref(id),
+            agent: AgentKind::Codex,
+            isolation: Isolation::Worktree,
+            auto: None,
+        });
+    }
+
+    fn no_run_started(rig: &Rig) {
+        assert!(runs::replay(&rig.log).unwrap().is_empty());
+        assert!(rig.noa.with(|state| state.spawned.is_empty()));
+        assert!(!local::tasks_dir(&rig.repo).join("runs").exists());
+        let worktrees = start::git(&rig.repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert_eq!(
+            String::from_utf8(worktrees)
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn run_rechecks_manual_completion_saved_after_the_form_was_opened() {
+        for state in [workspace::Workflow::Done, workspace::Workflow::Canceled] {
+            let mut rig = rig("run-latest-workflow", |repo, _, _| {
+                write_task(repo, "t-1", "one");
+            });
+            rig.until("task observed before the external edit", |v| {
+                v.tasks.len() == 1
+            });
+            saved_workspace(&rig)
+                .apply(
+                    &[local_ref("t-1")],
+                    &[workspace::Change::Workflow(Some(state))],
+                    START,
+                )
+                .unwrap();
+            request_run(&mut rig, "t-1");
+            rig.until("latest manual state refuses the run", |v| {
+                v.notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("完了・キャンセル"))
+            });
+            no_run_started(&rig);
+        }
+    }
+
+    #[test]
+    fn run_preserves_and_refuses_a_workspace_damaged_after_the_form_was_opened() {
+        let mut rig = rig("run-damaged-workspace", |repo, _, _| {
+            write_task(repo, "t-1", "one");
+        });
+        rig.until("task before damaged metadata", |v| v.tasks.len() == 1);
+        let path = rig.log.parent().unwrap().join(workspace::FILE_NAME);
+        fs::write(&path, b"{broken planning state").unwrap();
+        request_run(&mut rig, "t-1");
+        rig.until("damaged workspace refuses the run", |v| {
+            v.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("作業管理を確認できないため起動できません"))
+        });
+        no_run_started(&rig);
+        assert_eq!(fs::read(path).unwrap(), b"{broken planning state");
+    }
+
+    #[test]
+    fn run_rechecks_reopened_and_closed_local_dependencies_without_waiting_for_poll() {
+        let mut rig = rig("run-latest-dependency", |repo, _, _| {
+            write_task(repo, "t-1", "implementation");
+            write_task(repo, "t-2", "prerequisite");
+            local::set_state(repo, "t-2", State::Closed).unwrap();
+        });
+        rig.until("dependency observed closed", |v| {
+            v.tasks
+                .iter()
+                .any(|task| task.r#ref == local_ref("t-2") && task.state == State::Closed)
+        });
+        saved_workspace(&rig)
+            .apply(
+                &[local_ref("t-1")],
+                &[workspace::Change::BlockedBy(vec![workspace::task_key(
+                    &local_ref("t-2"),
+                )])],
+                START,
+            )
+            .unwrap();
+        local::set_state(&rig.repo, "t-2", State::Open).unwrap();
+        request_run(&mut rig, "t-1");
+        rig.until("reopened dependency refuses the run", |v| {
+            v.notice.as_deref().is_some_and(|notice| {
+                notice.contains("先に完了") && notice.contains("prerequisite")
+            })
+        });
+        no_run_started(&rig);
+
+        // The UI still has the open prerequisite. The worker must read the
+        // source again rather than requiring a timer tick or a refresh first.
+        local::set_state(&rig.repo, "t-2", State::Closed).unwrap();
+        request_run(&mut rig, "t-1");
+        rig.until("closed dependency permits the run", |v| {
+            v.runs.iter().any(|run| run.run.task == local_ref("t-1"))
+        });
+        assert_eq!(runs::replay(&rig.log).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn run_refuses_a_missing_dependency_even_when_its_old_metadata_says_done() {
+        let mut rig = rig("run-missing-dependency", |repo, _, _| {
+            write_task(repo, "t-1", "implementation");
+            write_task(repo, "t-2", "prerequisite");
+        });
+        rig.until("both tasks observed", |v| v.tasks.len() == 2);
+        let mut workspace = saved_workspace(&rig);
+        workspace
+            .apply(
+                &[local_ref("t-1")],
+                &[workspace::Change::BlockedBy(vec![workspace::task_key(
+                    &local_ref("t-2"),
+                )])],
+                START,
+            )
+            .unwrap();
+        workspace
+            .apply(
+                &[local_ref("t-2")],
+                &[workspace::Change::Workflow(Some(workspace::Workflow::Done))],
+                START,
+            )
+            .unwrap();
+        fs::remove_file(local::tasks_dir(&rig.repo).join("t-2.md")).unwrap();
+        request_run(&mut rig, "t-1");
+        rig.until("missing dependency refuses the run", |v| {
+            v.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("先に完了"))
+        });
+        no_run_started(&rig);
+    }
+
+    #[test]
+    fn run_refuses_unreadable_dependencies_despite_old_finished_planning_states() {
+        use std::os::unix::fs::symlink;
+
+        for state in [workspace::Workflow::Done, workspace::Workflow::Canceled] {
+            for replace_with_link in [false, true] {
+                let mut rig = rig("run-unreadable-dependency", |repo, _, _| {
+                    write_task(repo, "t-1", "implementation");
+                    write_task(repo, "t-2", "prerequisite");
+                });
+                rig.until("both sources observed", |v| v.tasks.len() == 2);
+                let mut workspace = saved_workspace(&rig);
+                workspace
+                    .apply(
+                        &[local_ref("t-1")],
+                        &[workspace::Change::BlockedBy(vec![workspace::task_key(
+                            &local_ref("t-2"),
+                        )])],
+                        START,
+                    )
+                    .unwrap();
+                workspace
+                    .apply(
+                        &[local_ref("t-2")],
+                        &[workspace::Change::Workflow(Some(state))],
+                        START,
+                    )
+                    .unwrap();
+                let path = local::tasks_dir(&rig.repo).join("t-2.md");
+                let original = fs::read(&path).unwrap();
+                let target = rig.repo.join("original-prerequisite.md");
+                if replace_with_link {
+                    fs::rename(&path, &target).unwrap();
+                    symlink(&target, &path).unwrap();
+                } else {
+                    fs::write(&path, b"broken prerequisite").unwrap();
+                }
+                request_run(&mut rig, "t-1");
+                rig.until("unreadable prerequisite refuses the run", |v| {
+                    v.notice.as_deref().is_some_and(|notice| {
+                        notice.contains("先に完了") && notice.contains("読込不可")
+                    })
+                });
+                no_run_started(&rig);
+                assert_eq!(
+                    saved_workspace(&rig).meta(&local_ref("t-2")).workflow,
+                    Some(state)
+                );
+                if replace_with_link {
+                    assert_eq!(fs::read(&target).unwrap(), original);
+                    fs::remove_file(&path).unwrap();
+                }
+                fs::write(&path, original).unwrap();
+                request_run(&mut rig, "t-1");
+                rig.until("repaired source permits the saved completion", |v| {
+                    !v.runs.is_empty()
+                });
+                assert_eq!(runs::replay(&rig.log).unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn run_uses_the_latest_local_title_and_body_in_its_brief() {
+        let mut rig = rig("run-current-brief", |repo, _, _| {
+            write_task(repo, "t-1", "old title");
+        });
+        rig.until("old task observed", |v| {
+            v.tasks.iter().any(|task| task.title == "old title")
+        });
+        fs::write(
+            local::tasks_dir(&rig.repo).join("t-1.md"),
+            "---\ntitle: current title\nlabels: current\n---\nCurrent instructions.\n",
+        )
+        .unwrap();
+        request_run(&mut rig, "t-1");
+        let view = rig.until("run with updated instructions", |v| !v.runs.is_empty());
+        let run = &view.runs[0].run;
+        let brief = fs::read_to_string(runs::task_file(&run.workdir, &run.run)).unwrap();
+        assert!(brief.starts_with("# current title\n"));
+        assert!(brief.contains("Current instructions."));
+        assert!(brief.contains("- Labels: current"));
+        assert!(!brief.contains("old title"));
+    }
+
+    #[test]
+    fn run_refuses_deleted_or_damaged_local_sources_without_creating_artifacts() {
+        for deleted in [true, false] {
+            let mut rig = rig("run-current-source", |repo, _, _| {
+                write_task(repo, "t-1", "one");
+            });
+            rig.until("source observed before its change", |v| v.tasks.len() == 1);
+            let path = local::tasks_dir(&rig.repo).join("t-1.md");
+            if deleted {
+                fs::remove_file(path).unwrap();
+            } else {
+                fs::write(path, b"broken source").unwrap();
+            }
+            request_run(&mut rig, "t-1");
+            rig.until("changed source refuses the run", |v| {
+                v.notice.as_deref().is_some_and(|notice| {
+                    notice.contains(if deleted {
+                        "そのタスクは一覧にありません"
+                    } else {
+                        "実行できません"
+                    })
+                })
+            });
+            no_run_started(&rig);
+        }
+    }
+
+    #[test]
+    fn run_checks_the_submitted_github_dependency_snapshot() {
+        let mut rig = rig("run-github-dependency", |repo, _, _| {
+            write_task(repo, "t-1", "implementation");
+        });
+        rig.until("local task observed", |v| v.tasks.len() == 1);
+        let dependency = TaskRef::GitHub {
+            repo: "o/r".into(),
+            number: 42,
+        };
+        saved_workspace(&rig)
+            .apply(
+                &[local_ref("t-1")],
+                &[workspace::Change::BlockedBy(vec![workspace::task_key(
+                    &dependency,
+                )])],
+                START,
+            )
+            .unwrap();
+        let issue = Task {
+            r#ref: dependency,
+            title: "remote prerequisite".into(),
+            body: None,
+            state: State::Open,
+            labels: Vec::new(),
+            updated: START,
+            url: None,
+            closed: None,
+            problem: None,
+        };
+        let issues = |task| -> Box<dyn IssueFeed> {
+            Box::new(Issues {
+                view: GitHubView {
+                    tasks: vec![task],
+                    ..GitHubView::default()
+                },
+                asked: Arc::default(),
+            })
+        };
+        rig.feed.issues = issues(issue.clone());
+        request_run(&mut rig, "t-1");
+        rig.until("open issue refuses the run", |v| {
+            v.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("remote prerequisite"))
+        });
+        no_run_started(&rig);
+        rig.feed.issues = issues(Task {
+            state: State::Closed,
+            ..issue
+        });
+        request_run(&mut rig, "t-1");
+        rig.until("closed issue permits the run", |v| !v.runs.is_empty());
+        assert_eq!(runs::replay(&rig.log).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn run_never_combines_an_updated_issue_listing_with_an_old_loaded_body() {
+        for updated in [START, START + 1] {
+            let mut rig = rig("run-issue-version", |_, _, _| {});
+            let loaded = Task {
+                r#ref: TaskRef::GitHub {
+                    repo: "o/r".into(),
+                    number: 42,
+                },
+                title: "issue title".into(),
+                body: Some("Instructions from the loaded issue version.".into()),
+                state: State::Open,
+                labels: Vec::new(),
+                updated: START,
+                url: None,
+                closed: None,
+                problem: None,
+            };
+            let listing = Task {
+                body: None,
+                updated,
+                ..loaded.clone()
+            };
+            rig.feed.send(Job::Run {
+                request: Box::new(RunRequest {
+                    task: loaded,
+                    repo: rig.repo.clone(),
+                    agent: AgentKind::Codex,
+                    isolation: Isolation::Worktree,
+                    auto: None,
+                }),
+                issues: vec![listing],
+            });
+            let view = rig.until("issue run recorded", |v| !v.runs.is_empty());
+            let run = &view.runs[0].run;
+            let brief = fs::read_to_string(runs::task_file(&run.workdir, &run.run)).unwrap();
+            assert_eq!(
+                brief.contains("Instructions from the loaded issue version."),
+                updated == START
+            );
+            assert_eq!(
+                brief.contains("gh issue view 42 --repo o/r --json title,body,comments"),
+                updated != START
+            );
+        }
+    }
+
+    #[test]
+    fn run_keeps_source_closed_retry_compatible_without_a_manual_finished_state() {
+        let mut rig = rig("run-source-closed", |repo, _, _| {
+            write_task(repo, "t-1", "closed source");
+            local::set_state(repo, "t-1", State::Closed).unwrap();
+        });
+        rig.until("closed source observed", |v| {
+            v.tasks.iter().any(|task| task.state == State::Closed)
+        });
+        request_run(&mut rig, "t-1");
+        rig.until("source closed still permits an explicit run", |v| {
+            !v.runs.is_empty()
+        });
+        assert_eq!(runs::replay(&rig.log).unwrap().len(), 1);
+        assert_eq!(saved_workspace(&rig).meta(&local_ref("t-1")).workflow, None);
     }
 
     fn write_task(repo: &Path, id: &str, title: &str) {

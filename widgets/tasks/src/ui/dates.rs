@@ -38,6 +38,12 @@ pub(super) fn day_of(at: Millis) -> Day {
     }
 }
 
+/// Date-only planning fields use the same local day as the calendar.
+pub(super) fn iso_day(at: Millis) -> String {
+    let day = day_of(at);
+    format!("{:04}-{:02}-{:02}", day.year, day.month, day.day)
+}
+
 /// Local midnight of `year`-`month`-`day`; `month` and `day` may run over
 /// (day 0 is the last of the month before, month 13 January next year),
 /// as `mktime` normalises them.

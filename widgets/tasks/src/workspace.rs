@@ -184,10 +184,17 @@ pub enum Sort {
     Priority,
     Title,
     Manual,
+    Due,
 }
 
 impl Sort {
-    pub const ALL: [Self; 4] = [Self::Activity, Self::Priority, Self::Title, Self::Manual];
+    pub const ALL: [Self; 5] = [
+        Self::Activity,
+        Self::Priority,
+        Self::Title,
+        Self::Manual,
+        Self::Due,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -195,6 +202,7 @@ impl Sort {
             Self::Priority => "優先度順",
             Self::Title => "タイトル順",
             Self::Manual => "手動順",
+            Self::Due => "期限順",
         }
     }
 
@@ -204,6 +212,7 @@ impl Sort {
             Self::Priority => "priority",
             Self::Title => "title",
             Self::Manual => "manual",
+            Self::Due => "due",
         }
     }
 
@@ -650,6 +659,13 @@ pub fn compare_tasks(sort: Sort, a: TaskSortItem<'_>, b: TaskSortItem<'_>) -> Or
             }
             Sort::Title => a.0.title.to_lowercase().cmp(&b.0.title.to_lowercase()),
             Sort::Manual => a.2.rank.cmp(&b.2.rank),
+            Sort::Due => {
+                a.2.due
+                    .is_empty()
+                    .cmp(&b.2.due.is_empty())
+                    .then_with(|| a.2.due.cmp(&b.2.due))
+                    .then_with(|| a.2.priority.rank().cmp(&b.2.priority.rank()))
+            }
         })
         .then_with(|| a.0.r#ref.cmp(&b.0.r#ref))
 }
@@ -657,6 +673,38 @@ pub fn compare_tasks(sort: Sort, a: TaskSortItem<'_>, b: TaskSortItem<'_>) -> Or
 /// AND terms, quoted phrases and -negation. Qualifiers are deliberately
 /// small; an unknown qualifier is literal text, not an ignored condition.
 pub fn matches_query(query: &str, task: &Task, last: Option<&RunView>, meta: &TaskMeta) -> bool {
+    // Without the other source tasks, every dependency is unresolved. Callers
+    // with a complete view use matches_query_in with the graph's actual facts.
+    let context = QueryContext {
+        blocked: !effective_workflow(task, last, meta).is_finished() && !meta.blocked_by.is_empty(),
+        ready: matches!(
+            effective_workflow(task, last, meta),
+            Workflow::Todo | Workflow::Backlog
+        ) && crate::runs::may_start(task, last).is_ok()
+            && meta.blocked_by.is_empty(),
+        today: None,
+    };
+    matches_query_in(query, task, last, meta, context)
+}
+
+/// Facts computed from the complete, unfiltered task view and the local
+/// calendar. Keeping the clock explicit makes date searches deterministic.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QueryContext<'a> {
+    /// Actual unresolved work for waiting:/is:waiting. The legacy blocked:
+    /// qualifier keeps checking stored links independently of this fact.
+    pub blocked: bool,
+    pub ready: bool,
+    pub today: Option<&'a str>,
+}
+
+pub fn matches_query_in(
+    query: &str,
+    task: &Task,
+    last: Option<&RunView>,
+    meta: &TaskMeta,
+    context: QueryContext<'_>,
+) -> bool {
     let contains = |haystack: &str, needle: &str| haystack.to_lowercase().contains(needle);
     let workflow = effective_workflow(task, last, meta);
     let id = match &task.r#ref {
@@ -712,13 +760,24 @@ pub fn matches_query(query: &str, task: &Task, last: Option<&RunView>, meta: &Ta
             "cycle" => contains(&meta.cycle, value),
             "assignee" => contains(&meta.assignee, value),
             "source" => contains(source, value),
-            "due" => contains(&meta.due, value),
+            "due" => matches_due(value, &meta.due, workflow, context.today),
             "pinned" => boolean(value, meta.pinned),
             "blocked" => boolean(value, !meta.blocked_by.is_empty()),
+            "waiting" => boolean(value, context.blocked),
+            "ready" => boolean(value, context.ready),
+            "has" => match value {
+                "dependencies" => !meta.blocked_by.is_empty(),
+                "parent" => meta.parent.is_some(),
+                "due" => !meta.due.is_empty(),
+                _ => false,
+            },
             "attention" => boolean(value, needs_attention(last)),
             "is" => match value {
                 "pinned" => meta.pinned,
                 "blocked" => !meta.blocked_by.is_empty(),
+                "waiting" => context.blocked,
+                "ready" => context.ready,
+                "overdue" => matches_due("overdue", &meta.due, workflow, context.today),
                 "attention" => needs_attention(last),
                 "active" => matches!(
                     workflow,
@@ -734,11 +793,353 @@ pub fn matches_query(query: &str, task: &Task, last: Option<&RunView>, meta: &Ta
     })
 }
 
+/// Relative dates only select unfinished work. Exact dates and ranges can
+/// also find completed work, and existing partial-date queries stay valid.
+pub fn matches_due(value: &str, due: &str, workflow: Workflow, today: Option<&str>) -> bool {
+    match value {
+        "none" => return due.is_empty(),
+        "any" => return !due.is_empty(),
+        "today" | "overdue" | "upcoming" => {
+            let Some(today) = today.filter(|day| !day.is_empty() && valid_date(day)) else {
+                return false;
+            };
+            if due.is_empty() || !valid_date(due) || workflow.is_finished() {
+                return false;
+            }
+            return match value {
+                "today" => due == today,
+                "overdue" => due < today,
+                _ => due > today,
+            };
+        }
+        _ => {}
+    }
+    for operator in ["<=", ">=", "<", ">", "="] {
+        if let Some(date) = value.strip_prefix(operator) {
+            if due.is_empty() || !valid_date(due) || date.is_empty() || !valid_date(date) {
+                return false;
+            }
+            return match operator {
+                "<=" => due <= date,
+                ">=" => due >= date,
+                "<" => due < date,
+                ">" => due > date,
+                _ => due == date,
+            };
+        }
+    }
+    due.contains(value)
+}
+
 fn boolean(value: &str, actual: bool) -> bool {
     match value {
         "true" | "yes" | "1" => actual,
         "false" | "no" | "0" => !actual,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod actionable_query_tests {
+    use super::*;
+    use crate::readiness::TaskGraph;
+    use crate::testkit::{TempDir, local};
+
+    #[test]
+    fn relative_deadlines_use_the_injected_local_date_and_unfinished_work() {
+        let today = Some("2026-12-01");
+        for (due, query, matches) in [
+            ("2026-11-30", "overdue", true),
+            ("2026-12-01", "overdue", false),
+            ("2026-12-01", "today", true),
+            ("2026-12-02", "today", false),
+            ("2026-12-02", "upcoming", true),
+            ("2026-12-01", "upcoming", false),
+            ("", "overdue", false),
+            ("2026-02-30", "overdue", false),
+        ] {
+            assert_eq!(matches_due(query, due, Workflow::Todo, today), matches);
+            for state in [Workflow::Done, Workflow::Canceled] {
+                assert!(!matches_due(query, due, state, today));
+            }
+        }
+        assert!(!matches_due("today", "2026-12-01", Workflow::Todo, None));
+        assert!(!matches_due(
+            "overdue",
+            "2026-12-01",
+            Workflow::Todo,
+            Some("invalid")
+        ));
+    }
+
+    #[test]
+    fn date_ranges_are_inclusive_only_when_requested_and_validate_dates() {
+        let due = "2028-02-29";
+        for (query, expected) in [
+            (">=2028-02-29", true),
+            ("<=2028-02-29", true),
+            ("<2028-02-29", false),
+            (">2028-02-29", false),
+            ("=2028-02-29", true),
+            (">2028-02-28", true),
+            ("<2028-03-01", true),
+            ("<=2027-02-29", false),
+            (">=", false),
+            ("2028-02", true),
+            ("any", true),
+            ("none", false),
+        ] {
+            assert_eq!(
+                matches_due(query, due, Workflow::Done, None),
+                expected,
+                "{query}"
+            );
+        }
+        assert!(matches_due("none", "", Workflow::Todo, None));
+        assert!(!matches_due("<2028-03-01", "", Workflow::Todo, None));
+    }
+
+    #[test]
+    fn graph_queries_distinguish_unresolved_dependencies_from_existing_links() {
+        let first = local("t-first", "Design");
+        let next = local("t-next", "Build");
+        let mut data = WorkspaceData::default();
+        data.tasks.insert(
+            task_key(&next.r#ref),
+            TaskMeta {
+                blocked_by: vec![task_key(&first.r#ref)],
+                due: "2026-12-01".into(),
+                ..TaskMeta::default()
+            },
+        );
+        for (state, blocked) in [
+            (Workflow::Todo, true),
+            (Workflow::Done, false),
+            (Workflow::Canceled, false),
+        ] {
+            data.tasks
+                .entry(task_key(&first.r#ref))
+                .or_default()
+                .workflow = Some(state);
+            let graph = TaskGraph::new([&first, &next], &[], &data);
+            let context = QueryContext {
+                blocked: graph.is_blocked(&next),
+                ready: graph.is_ready(&next),
+                today: Some("2026-12-02"),
+            };
+            let meta = &data.tasks[&task_key(&next.r#ref)];
+            assert_eq!(
+                matches_query_in("is:waiting", &next, None, meta, context),
+                blocked
+            );
+            assert_eq!(
+                matches_query_in("waiting:true", &next, None, meta, context),
+                blocked
+            );
+            assert_eq!(
+                matches_query_in("waiting:false", &next, None, meta, context),
+                !blocked
+            );
+            assert_eq!(
+                matches_query_in("ready:true -is:waiting", &next, None, meta, context),
+                !blocked
+            );
+            assert!(matches_query_in(
+                "has:dependencies due:overdue due:>=2026-12-01 -due:none",
+                &next,
+                None,
+                meta,
+                context
+            ));
+            assert!(!matches_query_in(
+                "ready:perhaps",
+                &next,
+                None,
+                meta,
+                context
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_blocked_queries_keep_link_presence_when_work_or_dependencies_finish() {
+        let first = local("t-first", "Design");
+        let next = local("t-next", "Build");
+        let mut data = WorkspaceData::default();
+        for has_dependency in [false, true] {
+            for dependency_state in [Workflow::Todo, Workflow::Done, Workflow::Canceled] {
+                for task_state in [Workflow::Todo, Workflow::Done, Workflow::Canceled] {
+                    data.tasks
+                        .entry(task_key(&first.r#ref))
+                        .or_default()
+                        .workflow = Some(dependency_state);
+                    let meta = data.tasks.entry(task_key(&next.r#ref)).or_default();
+                    meta.workflow = Some(task_state);
+                    meta.blocked_by = if has_dependency {
+                        vec![task_key(&first.r#ref)]
+                    } else {
+                        Vec::new()
+                    };
+                    let graph = TaskGraph::new([&first, &next], &[], &data);
+                    let context = QueryContext {
+                        blocked: graph.is_blocked(&next),
+                        ready: graph.is_ready(&next),
+                        today: None,
+                    };
+                    let meta = &data.tasks[&task_key(&next.r#ref)];
+                    for (query, expected) in [
+                        ("is:blocked", has_dependency),
+                        ("blocked:true", has_dependency),
+                        ("blocked:yes", has_dependency),
+                        ("blocked:1", has_dependency),
+                        ("-blocked:false", has_dependency),
+                        ("-blocked:no", has_dependency),
+                        ("-blocked:0", has_dependency),
+                        ("blocked:false", !has_dependency),
+                        ("blocked:no", !has_dependency),
+                        ("blocked:0", !has_dependency),
+                        ("-is:blocked", !has_dependency),
+                        ("-blocked:true", !has_dependency),
+                        ("has:dependencies", has_dependency),
+                    ] {
+                        assert_eq!(
+                            matches_query_in(query, &next, None, meta, context),
+                            expected,
+                            "{query}, {task_state:?}, {dependency_state:?}"
+                        );
+                        assert_eq!(matches_query(query, &next, None, meta), expected, "{query}");
+                    }
+                    let waiting = has_dependency
+                        && !dependency_state.is_finished()
+                        && !task_state.is_finished();
+                    for (query, expected) in [
+                        ("is:waiting", waiting),
+                        ("waiting:true", waiting),
+                        ("waiting:false", !waiting),
+                        ("-is:waiting", !waiting),
+                        ("-waiting:false", waiting),
+                    ] {
+                        assert_eq!(
+                            matches_query_in(query, &next, None, meta, context),
+                            expected,
+                            "{query}, {task_state:?}, {dependency_state:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_saved_blocked_views_keep_their_results_without_query_migration() {
+        let temp = TempDir::new("legacy-blocked-views");
+        let path = temp.path().join(FILE_NAME);
+        let bytes = br#"{
+            "version": 1,
+            "views": [
+                {"id":"linked","name":"Dependencies","query":"is:blocked"},
+                {"id":"no-links","name":"Independent","query":"blocked:false"},
+                {"id":"negation","name":"No dependencies","query":"-is:blocked"},
+                {"id":"double-negative","name":"With dependencies","query":"-blocked:false"}
+            ]
+        }"#;
+        fs::write(&path, bytes).unwrap();
+        let mut workspace = Workspace::open(path.clone()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let first = local("t-first", "Design");
+        let next = local("t-next", "Build");
+        let independent = local("t-independent", "Independent task");
+        workspace
+            .apply(
+                std::slice::from_ref(&next.r#ref),
+                &[Change::BlockedBy(vec![task_key(&first.r#ref)])],
+                1,
+            )
+            .unwrap();
+        workspace
+            .apply(
+                std::slice::from_ref(&first.r#ref),
+                &[Change::Workflow(Some(Workflow::Done))],
+                2,
+            )
+            .unwrap();
+        let reopened = Workspace::open(path).unwrap();
+        let graph = TaskGraph::new([&first, &next, &independent], &[], reopened.data());
+        assert!(!graph.is_blocked(&next));
+        for (view, (query, linked_matches)) in reopened.data().views.iter().zip([
+            ("is:blocked", true),
+            ("blocked:false", false),
+            ("-is:blocked", false),
+            ("-blocked:false", true),
+        ]) {
+            assert_eq!(view.query, query);
+            for (task, expected) in [(&next, linked_matches), (&independent, !linked_matches)] {
+                let context = QueryContext {
+                    blocked: graph.is_blocked(task),
+                    ready: graph.is_ready(task),
+                    today: None,
+                };
+                assert_eq!(
+                    matches_query_in(
+                        &view.query,
+                        task,
+                        None,
+                        &reopened.meta(&task.r#ref),
+                        context
+                    ),
+                    expected,
+                    "{}: {}",
+                    view.id,
+                    task.title
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn due_order_keeps_pins_first_then_dates_priority_and_undated_work() {
+        let tasks: Vec<_> = (0..5).map(|i| local(&format!("t-{i}"), "Task")).collect();
+        let mut metas = vec![TaskMeta::default(); 5];
+        metas[0].due = "2026-12-02".into();
+        metas[1].due = "2026-12-01".into();
+        metas[2].due = "2026-12-01".into();
+        metas[2].priority = Priority::Urgent;
+        metas[4].pinned = true;
+        let mut order: Vec<_> = (0..5).collect();
+        order.sort_by(|a, b| {
+            compare_tasks(
+                Sort::Due,
+                (&tasks[*a], None, &metas[*a]),
+                (&tasks[*b], None, &metas[*b]),
+            )
+        });
+        assert_eq!(order, [4, 2, 1, 0, 3]);
+    }
+
+    #[test]
+    fn ready_saved_view_and_due_sort_survive_reopening_without_rewriting_query() {
+        let temp = TempDir::new("ready-view");
+        let path = temp.path().join("repo").join(FILE_NAME);
+        let mut workspace = Workspace::open(path.clone()).unwrap();
+        workspace
+            .save_view(SavedView {
+                id: "next".into(),
+                name: "次に着手".into(),
+                query: "is:ready -due:none".into(),
+                section: "ready".into(),
+                layout: "list".into(),
+                sort: Sort::Due,
+                ..SavedView::default()
+            })
+            .unwrap();
+        workspace
+            .set_preferences(Preferences {
+                section: "saved:next".into(),
+                sort: Sort::Due,
+                ..Preferences::default()
+            })
+            .unwrap();
+        assert_eq!(Workspace::open(path).unwrap().data(), workspace.data());
     }
 }
 

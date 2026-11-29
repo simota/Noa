@@ -1852,6 +1852,62 @@ mod tests {
     }
 
     #[test]
+    fn repair_clears_a_pending_checks_old_retry_delay_and_budget() {
+        let mut engine = engine();
+        engine
+            .run
+            .definition
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "review")
+            .unwrap()
+            .max_retries = 1;
+        engine.run.definition_digest = engine.run.definition.digest();
+        to_review(&mut engine);
+
+        let input = transient_failure(&engine, "review", 3);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["review"].state, NodeState::Pending);
+        assert!(engine.run.nodes["review"].retry_at.is_some());
+        engine
+            .handle(Input::Failed {
+                node_id: "verify".into(),
+                attempt: 1,
+                message: "implementation needs a boundary fix".into(),
+                retryable: false,
+                outputs: Vec::new(),
+                now: 4,
+            })
+            .unwrap();
+        assert_eq!(engine.run.repair_attempts, 1);
+        assert_eq!(engine.run.nodes["implement"].state, NodeState::Running);
+        assert!(engine.run.nodes["review"].retry_at.is_none());
+        assert_eq!(engine.run.nodes["review"].history.len(), 1);
+        assert_eq!(engine.run.nodes["review"].history[0].state, NodeState::Failed);
+
+        // A repair starts a new round immediately, even when a sibling check
+        // was waiting to retry its failed attempt against the previous change.
+        let input = completion(&engine, "implement", 5);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["review"].state, NodeState::Running);
+        assert_eq!(engine.run.nodes["review"].attempt, 2);
+        let input = transient_failure(&engine, "review", 6);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["review"].state, NodeState::Pending);
+        let retry_at = engine.run.nodes["review"].retry_at.unwrap();
+        engine.handle(Input::Tick { now: retry_at }).unwrap();
+        assert_eq!(engine.run.nodes["review"].attempt, 3);
+
+        // The new round allows exactly one automatic retry, retaining the
+        // configured limit rather than discarding or expanding its budget.
+        let input = transient_failure(&engine, "review", retry_at + 1);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["review"].state, NodeState::Failed);
+        assert!(engine.run.nodes["review"].retry_at.is_none());
+        assert_eq!(engine.run.repair_attempts, 1);
+    }
+
+    #[test]
     fn canceling_before_start_ends_the_run() {
         let mut engine = engine();
         engine.handle(Input::Cancel { now: 1 }).unwrap();

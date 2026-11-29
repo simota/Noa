@@ -487,4 +487,110 @@ mod tests {
         command(&source, &["add", ".noa/workflow/project-owned.txt"]).unwrap();
         assert!(snapshot(&source, &base).is_err());
     }
+
+    #[test]
+    fn isolated_snapshot_keeps_staged_additions_renames_and_mixed_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = std::fs::canonicalize(directory.path()).unwrap();
+        let source = directory.join("source");
+        std::fs::create_dir(&source).unwrap();
+        command(&source, &["init", "-q"]).unwrap();
+        command(&source, &["config", "user.name", "Workflow Test"]).unwrap();
+        command(
+            &source,
+            &["config", "user.email", "workflow@example.invalid"],
+        )
+        .unwrap();
+        std::fs::write(source.join("original.txt"), "rename me\n").unwrap();
+        std::fs::write(source.join("tracked.txt"), "initial\n").unwrap();
+        std::fs::write(source.join("removed.txt"), "remove me\n").unwrap();
+        command(&source, &["add", "."]).unwrap();
+        command(&source, &["commit", "-qm", "initial"]).unwrap();
+        let base = head(&source).unwrap();
+
+        command(&source, &["mv", "original.txt", "renamed.txt"]).unwrap();
+        command(&source, &["rm", "removed.txt"]).unwrap();
+        std::fs::write(source.join("added.txt"), "staged addition\n").unwrap();
+        std::fs::write(source.join("tracked.txt"), "staged edit\n").unwrap();
+        command(&source, &["add", "added.txt", "tracked.txt"]).unwrap();
+        std::fs::write(source.join("added.txt"), "staged addition\nunstaged edit\n").unwrap();
+        std::fs::write(source.join("tracked.txt"), "unstaged final edit\n").unwrap();
+        std::fs::write(source.join("untracked.txt"), "keep untracked\n").unwrap();
+        let staged = command(&source, &["ls-files", "--stage", "-z"]).unwrap();
+        let status = command(&source, &["status", "--porcelain=v1", "-z"]).unwrap();
+        let target = snapshot(&source, &base).unwrap();
+        let isolated = directory.join("isolated");
+
+        prepare(&source, &isolated, Some("noa-workflow/staged"), &target).unwrap();
+
+        assert_eq!(snapshot(&isolated, &base).unwrap(), target);
+        for (name, content) in [
+            ("renamed.txt", "rename me\n"),
+            ("added.txt", "staged addition\nunstaged edit\n"),
+            ("tracked.txt", "unstaged final edit\n"),
+            ("untracked.txt", "keep untracked\n"),
+        ] {
+            assert_eq!(std::fs::read_to_string(isolated.join(name)).unwrap(), content);
+            assert_eq!(std::fs::read_to_string(source.join(name)).unwrap(), content);
+        }
+        for name in ["original.txt", "removed.txt"] {
+            assert!(!isolated.join(name).exists());
+            assert!(!source.join(name).exists());
+        }
+        assert_eq!(
+            command(&isolated, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
+            b"untracked.txt\0"
+        );
+        assert_eq!(command(&source, &["ls-files", "--stage", "-z"]).unwrap(), staged);
+        assert_eq!(
+            command(&source, &["status", "--porcelain=v1", "-z"]).unwrap(),
+            status
+        );
+        assert_eq!(snapshot(&source, &base).unwrap(), target);
+    }
+
+    #[test]
+    fn isolated_snapshot_keeps_a_staged_deletion_with_an_untracked_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = std::fs::canonicalize(directory.path()).unwrap();
+        let source = directory.join("source");
+        std::fs::create_dir(&source).unwrap();
+        command(&source, &["init", "-q"]).unwrap();
+        command(&source, &["config", "user.name", "Workflow Test"]).unwrap();
+        command(
+            &source,
+            &["config", "user.email", "workflow@example.invalid"],
+        )
+        .unwrap();
+        std::fs::write(source.join("replaced.txt"), "initial\n").unwrap();
+        command(&source, &["add", "replaced.txt"]).unwrap();
+        command(&source, &["commit", "-qm", "initial"]).unwrap();
+        let base = head(&source).unwrap();
+        command(&source, &["rm", "replaced.txt"]).unwrap();
+        std::fs::write(source.join("replaced.txt"), "untracked replacement\n").unwrap();
+        let staged = command(&source, &["ls-files", "--stage", "-z"]).unwrap();
+        let status = command(&source, &["status", "--porcelain=v1", "-z"]).unwrap();
+        let target = snapshot(&source, &base).unwrap();
+        let isolated = directory.join("isolated");
+
+        prepare(&source, &isolated, None, &target).unwrap();
+
+        assert_eq!(snapshot(&isolated, &base).unwrap(), target);
+        assert_eq!(
+            command(&isolated, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
+            b"replaced.txt\0"
+        );
+        for repository in [&source, &isolated] {
+            assert_eq!(
+                std::fs::read_to_string(repository.join("replaced.txt")).unwrap(),
+                "untracked replacement\n"
+            );
+        }
+        assert_eq!(command(&source, &["ls-files", "--stage", "-z"]).unwrap(), staged);
+        assert_eq!(
+            command(&source, &["status", "--porcelain=v1", "-z"]).unwrap(),
+            status
+        );
+        assert_eq!(snapshot(&source, &base).unwrap(), target);
+    }
 }

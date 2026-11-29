@@ -139,7 +139,8 @@ not saved.
   `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`; a link is compared
   with what it leads to) are compared too. An untracked repository inside the
   project, which `git status` shows as one directory, is compared the same way
-  with its own status, up to two levels deep and 16 repositories. Git runs without hooks or
+  with its own status, up to two levels deep and 16 repositories in all, within
+  the same bounds as the project. Git runs without hooks or
   fsmonitor, with `--no-optional-locks`, no global or system config, no
   inherited `GIT_*` variables and in the C locale.
 - **Other directories** are compared by a sorted listing of path, size, mtime
@@ -148,8 +149,10 @@ not saved.
 - **Not compared:** files the repository ignores through `.gitignore`,
   `info/exclude` or that excludes file (build output, `node_modules`, `.env`),
   because hashing them would pass the bounds below in most projects and make
-  every turn incomplete; and the inside of a repository embedded as a gitlink
-  without a `.gitmodules` file. A write there is not found. The guard's git
+  every turn incomplete; the inside of a repository embedded as a gitlink
+  without a `.gitmodules` file; and the inside of a nested repository that has
+  submodules or a filter in its own config (its status could run them). A write
+  there is not found. The guard's git
   reads no global config, so a `core.excludesFile` set only in `~/.gitconfig`
   does not apply: what it hides is compared like any untracked file.
 - A comparison past its bounds (20,000 files, 1 GiB hashed, a file that cannot be

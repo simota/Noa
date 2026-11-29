@@ -124,7 +124,7 @@ impl Snapshot {
                 // `git status` lists nothing in a directory its repository
                 // ignores, so such a project is listed as well.
                 let scope = ignored(root)?.then_some(root);
-                git_snapshot(&top, limits, scope, 0)
+                git_snapshot(&top, limits, scope, 0, &mut Budget::new(limits))
             }
             Err(GitError::NotARepository) => Ok(listing(root, limits)),
             Err(GitError::Failed(why)) => Err(why),
@@ -151,7 +151,13 @@ impl Snapshot {
                         incomplete: Vec::new(),
                     });
                 }
-                git_snapshot(top, self.limits, scope.as_deref(), 0)?
+                git_snapshot(
+                    top,
+                    self.limits,
+                    scope.as_deref(),
+                    0,
+                    &mut Budget::new(self.limits),
+                )?
             }
             Kind::Listing { root, .. } => listing(root, self.limits),
         };
@@ -473,11 +479,30 @@ pub(super) fn refuse_unsafe_repository(top: &Path) -> Result<(), String> {
 const NESTED_DEPTH: u8 = 2;
 const NESTED_REPOSITORIES: usize = 16;
 
+/// What one snapshot may still spend, shared with the repositories nested
+/// in it so the bounds hold for the whole comparison.
+struct Budget {
+    bytes: u64,
+    files: usize,
+    nested: usize,
+}
+
+impl Budget {
+    fn new(limits: Limits) -> Self {
+        Self {
+            bytes: limits.bytes,
+            files: 0,
+            nested: 0,
+        }
+    }
+}
+
 fn git_snapshot(
     top: &Path,
     limits: Limits,
     scope: Option<&Path>,
     depth: u8,
+    budget: &mut Budget,
 ) -> Result<Snapshot, String> {
     // An unborn branch has no HEAD.
     let head = git(top, &["rev-parse", "--verify", "-q", "HEAD"])
@@ -513,28 +538,32 @@ fn git_snapshot(
     let status = parse_status(&raw);
     let mut hashes = BTreeMap::new();
     let mut incomplete = Vec::new();
-    let mut nested = 0;
-    let mut budget = limits.bytes;
-    for (i, path) in status.keys().enumerate() {
-        if i >= limits.files {
+    for path in status.keys() {
+        if budget.files >= limits.files {
             incomplete.push(format!("変更ファイルが {} 件を超えています", limits.files));
             break;
         }
-        match fingerprint(&top.join(path), &mut budget) {
+        budget.files += 1;
+        match fingerprint(&top.join(path), &mut budget.bytes) {
             // An untracked repository inside this one is a single
             // directory to `git status`: it is checked the same way, with
             // its own ignore rules.
             Ok(print) if print == "dir" && top.join(path).join(".git").exists() => {
                 let base = path.trim_end_matches('/');
-                nested += 1;
-                if depth >= NESTED_DEPTH || nested > NESTED_REPOSITORIES {
+                budget.nested += 1;
+                if depth >= NESTED_DEPTH || budget.nested > NESTED_REPOSITORIES {
                     incomplete.push(format!("{base}: 入れ子のリポジトリが多すぎるか深すぎます"));
                     continue;
                 }
                 let inner = top.join(base);
-                match refuse_unsafe_repository(&inner)
-                    .and_then(|()| git_snapshot(&inner, limits, None, depth + 1))
-                {
+                hashes.insert(path.clone(), print);
+                // Its status could start a filter or read a submodule's
+                // config: such a repository is not compared inside (as the
+                // documentation says), rather than refusing every turn.
+                if refuse_unsafe_repository(&inner).is_err() {
+                    continue;
+                }
+                match git_snapshot(&inner, limits, None, depth + 1, budget) {
                     Ok(snapshot) => {
                         incomplete
                             .extend(snapshot.incomplete.iter().map(|w| format!("{base}: {w}")));
@@ -544,7 +573,6 @@ fn git_snapshot(
                     }
                     Err(why) => incomplete.push(format!("{base}: {why}")),
                 }
-                hashes.insert(path.clone(), print);
             }
             Ok(print) if print == "missing" && path.contains('\u{FFFD}') => {
                 incomplete.push(format!("{path}: 名前を読めません"));
@@ -554,14 +582,16 @@ fn git_snapshot(
             }
             Err(why) => {
                 incomplete.push(format!("{path}: {why}"));
-                if budget == 0 {
+                if budget.bytes == 0 {
                     break;
                 }
             }
         }
     }
     if let Some(scope) = scope {
-        let listed = listing(scope, limits);
+        // Clones in it are listed without their `.git`, which a plain `git
+        // status` there touches.
+        let listed = listing_with(scope, limits, true);
         let base = scope
             .strip_prefix(top)
             .map(Path::to_path_buf)
@@ -576,7 +606,7 @@ fn git_snapshot(
             }
         }
     }
-    let state = git_state(top, limits, &mut budget, &mut incomplete)?;
+    let state = git_state(top, limits, &mut budget.bytes, &mut incomplete)?;
     Ok(Snapshot {
         kind: Kind::Git {
             top: top.to_path_buf(),
@@ -607,17 +637,22 @@ fn flatten(snapshot: &Snapshot) -> BTreeMap<String, String> {
         ..
     } = &snapshot.kind
     {
-        // Not paths: marked so they cannot meet a file's name.
-        out.insert("@HEAD".into(), head.clone().unwrap_or_default());
-        out.insert(format!("@{CONFIG_CHANGED}"), config.clone());
-        out.extend(refs.iter().map(|(k, v)| (format!("@{k}"), v.clone())));
+        // Each kind under its own leading `//`, which no relative path
+        // git prints starts with, so no entry overwrites another.
+        out.insert("//HEAD".into(), head.clone().unwrap_or_default());
+        out.insert(format!("//{CONFIG_CHANGED}"), config.clone());
+        out.extend(refs.iter().map(|(k, v)| (format!("//{k}"), v.clone())));
         out.extend(
             status
                 .iter()
-                .map(|(k, v)| (k.clone(), format!("status {v}"))),
+                .map(|(k, v)| (format!("//status/{k}"), v.clone())),
         );
         out.extend(hashes.iter().map(|(k, v)| (k.clone(), v.clone())));
-        out.extend(state.iter().map(|(k, v)| (k.clone(), v.clone())));
+        out.extend(
+            state
+                .iter()
+                .map(|(k, v)| (format!("//state/{k}"), v.clone())),
+        );
     }
     out
 }
@@ -712,6 +747,11 @@ fn mtime(meta: &std::fs::Metadata) -> i128 {
 /// A sorted, breadth-first listing that follows no symlinks and opens no
 /// file, bounded at [`Limits::listing`] entries.
 fn listing(root: &Path, limits: Limits) -> Snapshot {
+    listing_with(root, limits, false)
+}
+
+/// [`listing`], leaving out every `.git` when `skip_git`.
+fn listing_with(root: &Path, limits: Limits, skip_git: bool) -> Snapshot {
     let mut files = BTreeMap::new();
     let mut incomplete = Vec::new();
     let mut queue = std::collections::VecDeque::from([PathBuf::new()]);
@@ -738,6 +778,9 @@ fn listing(root: &Path, limits: Limits) -> Snapshot {
                     limits.listing
                 ));
                 break 'walk;
+            }
+            if skip_git && entry.file_name() == ".git" {
+                continue;
             }
             let path = relative.join(entry.file_name());
             let Ok(meta) = entry.metadata() else {
@@ -1013,7 +1056,14 @@ fn git_state(
     // Hooks set elsewhere (husky's `.husky/_`, which it ignores) run too.
     if let Some(hooks) = configured("core.hooksPath")? {
         let mut entries = BTreeMap::new();
-        if let (Some(parent), Some(name)) = (hooks.parent(), hooks.file_name()) {
+        // Not a directory (`/dev/null` turns hooks off): only what it is.
+        if !std::fs::symlink_metadata(&hooks).is_ok_and(|m| m.is_dir()) {
+            let kind = match std::fs::symlink_metadata(&hooks) {
+                Ok(meta) => format!("{:?} {:o}", meta.file_type(), meta.mode()),
+                Err(_) => "missing".into(),
+            };
+            state.insert(format!("core.hooksPath {}", shown(&hooks)), kind);
+        } else if let (Some(parent), Some(name)) = (hooks.parent(), hooks.file_name()) {
             let name = name.to_string_lossy();
             walk(
                 parent,
@@ -1045,11 +1095,13 @@ fn git_state(
         // which is what git reads.
         let print = fingerprint(&excludes, budget).and_then(|print| {
             if print.starts_with("link:") {
-                let target =
-                    std::fs::canonicalize(&excludes).map_err(|_| "リンク先を読めません".to_owned());
-                match target {
+                // A link to nothing is a missing file, which git skips.
+                match std::fs::canonicalize(&excludes) {
                     Ok(target) => Ok(format!("{print} {}", fingerprint(&target, budget)?)),
-                    Err(why) => Err(why),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(format!("{print} missing"))
+                    }
+                    Err(_) => Err("リンク先を読めません".to_owned()),
                 }
             } else {
                 Ok(print)
@@ -1549,6 +1601,97 @@ mod tests {
             diff.paths.iter().any(|p| p == "refs/heads/side"),
             "{diff:?}"
         );
+    }
+
+    /// Nested repositories spend the same file bound as the project.
+    #[test]
+    fn nested_repositories_share_the_bounds() {
+        let (_temp, root) = repo();
+        for name in ["a", "b"] {
+            let nested = root.join(name);
+            std::fs::create_dir(&nested).unwrap();
+            git_in(&nested, &["init", "-q", "--template="]);
+            std::fs::write(nested.join("one"), "1").unwrap();
+            std::fs::write(nested.join("two"), "2").unwrap();
+        }
+        let limits = Limits {
+            files: 4,
+            ..Limits::default()
+        };
+        let snapshot = Snapshot::take_with(&root, limits).unwrap();
+        assert!(!snapshot.incomplete.is_empty());
+        assert!(Snapshot::take(&root).unwrap().incomplete.is_empty());
+    }
+
+    /// Staging an unchanged file in a nested repository changes its status
+    /// record only.
+    #[test]
+    fn staging_in_a_nested_repository_is_a_change() {
+        let (_temp, root) = repo();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        git_in(&nested, &["init", "-q", "--template="]);
+        std::fs::write(nested.join("f"), "one").unwrap();
+        git_in(&nested, &["add", "f"]);
+        git_in(&nested, &["commit", "-q", "-m", "f"]);
+        std::fs::write(nested.join("f"), "two").unwrap();
+        let before = Snapshot::take(&root).unwrap();
+        git_in(&nested, &["add", "f"]);
+        assert!(!before.diff().unwrap().clean());
+    }
+
+    /// A nested clone whose own status could run project code is not
+    /// compared inside, and does not refuse every turn.
+    #[test]
+    fn a_nested_repository_with_submodules_does_not_refuse_the_turn() {
+        let (_temp, root) = repo();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        git_in(&nested, &["init", "-q", "--template="]);
+        std::fs::write(nested.join(".gitmodules"), "").unwrap();
+        let snapshot = Snapshot::take(&root).unwrap();
+        assert!(snapshot.incomplete.is_empty(), "{:?}", snapshot.incomplete);
+    }
+
+    /// A hooks path that is not a directory (it turns hooks off) and an
+    /// excludes link to nothing are recorded, not uncomparable.
+    #[test]
+    fn a_hooks_path_that_is_no_directory_and_a_dangling_excludes_link_are_recorded() {
+        let (_temp, root) = repo();
+        let fifo = root.join(".git/no-hooks");
+        let name = std::ffi::CString::new(fifo.display().to_string()).unwrap();
+        // SAFETY: mkfifo only creates a FIFO at this NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        git_in(
+            &root,
+            &["config", "core.hooksPath", &fifo.display().to_string()],
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let link = outside.path().join("ignore");
+        std::os::unix::fs::symlink(outside.path().join("gone"), &link).unwrap();
+        git_in(
+            &root,
+            &["config", "core.excludesFile", &link.display().to_string()],
+        );
+        let snapshot = Snapshot::take(&root).unwrap();
+        assert!(snapshot.incomplete.is_empty(), "{:?}", snapshot.incomplete);
+        assert!(snapshot.diff().unwrap().clean());
+    }
+
+    /// In a project its repository ignores, `git status` in a clone touches
+    /// only that clone's `.git`.
+    #[test]
+    fn git_status_in_a_clone_inside_an_ignored_project_is_not_a_change() {
+        let (_temp, root) = repo();
+        std::fs::write(root.join(".gitignore"), "/proj/\n").unwrap();
+        let clone = root.join("proj/clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        git_in(&clone, &["init", "-q", "--template="]);
+        let before = Snapshot::take(&root.join("proj")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        git_in(&clone, &["status"]);
+        let diff = before.diff().unwrap();
+        assert!(diff.clean(), "{diff:?}");
     }
 
     /// Git's messages follow the locale, and the guard reads one of them.

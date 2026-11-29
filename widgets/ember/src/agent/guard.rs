@@ -1876,4 +1876,51 @@ mod tests {
         assert_eq!(output_line(b"/a/repo\n\n"), "/a/repo\n");
         assert_eq!(output_line(b"/a/repo"), "/a/repo");
     }
+
+    #[test]
+    fn hidden_index_entries_are_refused_before_a_turn() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, root) = repo();
+            git_in(&root, &["update-index", flag, "tracked.txt"]);
+            let index = std::fs::read(root.join(".git/index")).unwrap();
+            let error = Snapshot::take(&root).unwrap_err();
+            assert!(
+                error.contains("assume-unchanged") && error.contains("skip-worktree"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+        }
+    }
+
+    #[test]
+    fn hidden_index_entries_added_during_a_turn_are_never_clean() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, root) = repo();
+            let before = Snapshot::take(&root).unwrap();
+            git_in(&root, &["update-index", flag, "tracked.txt"]);
+            std::fs::write(root.join("tracked.txt"), "hidden edit").unwrap();
+            assert!(before.diff().is_err(), "{flag} hid a project edit");
+        }
+    }
+
+    #[test]
+    fn hidden_index_entries_in_nested_repositories_make_the_check_incomplete() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, root) = repo();
+            let nested = root.join("nested");
+            std::fs::create_dir(&nested).unwrap();
+            git_in(&nested, &["init", "-q", "--template="]);
+            std::fs::write(nested.join("tracked.txt"), "one").unwrap();
+            git_in(&nested, &["add", "tracked.txt"]);
+            git_in(&nested, &["commit", "-q", "-m", "init"]);
+            let before = Snapshot::take(&root).unwrap();
+            assert!(before.incomplete.is_empty());
+            git_in(&nested, &["update-index", flag, "tracked.txt"]);
+            std::fs::write(nested.join("tracked.txt"), "hidden edit").unwrap();
+            let diff = before.diff().unwrap();
+            assert!(!diff.clean(), "{flag} hid a nested project edit");
+            assert!(diff.incomplete.iter().any(|why| why.contains("nested")));
+            assert!(!Snapshot::take(&root).unwrap().incomplete.is_empty());
+        }
+    }
 }

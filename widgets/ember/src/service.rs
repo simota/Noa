@@ -1416,6 +1416,23 @@ fn configure_connection(stream: &UnixStream) -> std::io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))
 }
 
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+fn read_request(stream: &mut UnixStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
+    stream.set_read_timeout(Some(timeout))?;
+    let mut bytes = Vec::new();
+    stream
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request exceeds 1 MiB",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -1466,15 +1483,10 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
                     continue;
                 }
                 configure_connection(&stream).map_err(|e| e.to_string())?;
-                let mut bytes = Vec::new();
-                if (&mut stream)
-                    .take(1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .is_err()
-                    || bytes.len() > 1024 * 1024
-                {
-                    continue;
-                }
+                let bytes = match read_request(&mut stream, Duration::from_secs(2)) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
                 let response = match serde_json::from_slice::<Request>(&bytes) {
                     Ok(request) => {
                         last_client = Instant::now();
@@ -1564,6 +1576,67 @@ mod tests {
         let flags = unsafe { libc::fcntl(server.as_raw_fd(), libc::F_GETFL) };
         assert_ne!(flags, -1);
         assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    fn request_from_peer(payload: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let middle = payload.len() / 2;
+            let _ = client.write_all(&payload[..middle]);
+            let _ = client.write_all(&payload[middle..]);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        let result = read_request(&mut server, Duration::from_secs(5));
+        drop(server);
+        writer.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn request_reader_preserves_split_requests_until_eof() {
+        let payload = serde_json::to_vec(&Request::View {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .unwrap();
+        assert_eq!(request_from_peer(payload.clone()).unwrap(), payload);
+    }
+
+    #[test]
+    fn request_reader_keeps_the_one_mib_size_limit() {
+        let payload = vec![b'x'; MAX_REQUEST_BYTES];
+        assert_eq!(request_from_peer(payload.clone()).unwrap(), payload);
+        let error = request_from_peer(vec![b'x'; MAX_REQUEST_BYTES + 1]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn trickled_requests_cannot_extend_the_total_read_deadline() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            client.write_all(b"x").unwrap();
+            ready_tx.send(()).unwrap();
+            // Every gap is much shorter than the read budget, while the
+            // complete request lasts twice as long. A per-read timeout alone
+            // would accept it and block cancellation for the entire stream.
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(20));
+                if client.write_all(b"x").is_err() {
+                    return;
+                }
+            }
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        ready_rx.recv().unwrap();
+        let result = read_request(&mut server, Duration::from_millis(600));
+        drop(server);
+        writer.join().unwrap();
+        // Unix socket timeouts are WouldBlock on Linux and can be TimedOut
+        // on other platforms; either must end this connection, not the actor.
+        assert!(matches!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
     }
 
     struct FakeBackend {

@@ -2793,3 +2793,104 @@ fn the_clear_confirmation_keeps_the_scope_and_delete_controls_at_both_sizes() {
         );
     }
 }
+
+#[test]
+fn ordinary_receipts_preserve_drafts_after_a_scope_change() {
+    for page in [Page::Conversation, Page::Requests] {
+        let (mut screen, mut text, jobs) = preview_fixture();
+        screen.page = page;
+        let editor = if page == Page::Conversation {
+            screen.ids.composer
+        } else {
+            screen.ids.objective
+        };
+        screen.set_area(editor, "Keep this draft".into());
+        let attachment = Attachment {
+            path: "/workspace/Noa/source.txt".into(),
+            ..Default::default()
+        };
+        screen.attachments.push(attachment.clone());
+        let action = if page == Page::Conversation {
+            Action::Send
+        } else {
+            Action::Start
+        };
+        screen.act(action, &mut text).unwrap();
+        let Job::Command { request_id, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected a command");
+        };
+
+        screen.scope = Scope::Global;
+        screen.sync_chrome();
+        // The user selects the same source for the new scope while the old
+        // command's receipt is still in flight.
+        screen.attachments = vec![attachment];
+        screen.receive(Update::Command {
+            request_id,
+            result: Ok(screen.view.clone()),
+        });
+        assert!(screen.pending.is_none());
+        assert_eq!(screen.area(editor), "Keep this draft", "{page:?}");
+        assert_eq!(screen.attachment_paths(), ["/workspace/Noa/source.txt"]);
+    }
+}
+
+#[test]
+fn an_ordinary_receipt_preserves_a_new_request_kind_and_its_sources() {
+    let (mut screen, mut text, jobs) = preview_fixture();
+    screen.set_area(screen.ids.objective, "Keep this draft".into());
+    screen.attachments.push(Attachment {
+        path: "/workspace/Noa/source.txt".into(),
+        ..Default::default()
+    });
+    assert_eq!(screen.selected_kind(), RunKind::Document);
+    screen.act(Action::Start, &mut text).unwrap();
+    let Job::Command { request_id, .. } = jobs.try_recv().unwrap() else {
+        panic!("expected a command");
+    };
+    screen
+        .tree
+        .update::<PopUpButton, _>(screen.ids.kind, |picker, cx| picker.set_selected(cx, 1));
+    screen.receive(Update::Command {
+        request_id,
+        result: Ok(screen.view.clone()),
+    });
+    assert!(screen.pending.is_none());
+    assert_eq!(screen.selected_kind(), RunKind::Research);
+    assert_eq!(screen.area(screen.ids.objective), "Keep this draft");
+    assert_eq!(screen.attachment_paths(), ["/workspace/Noa/source.txt"]);
+}
+
+#[test]
+fn ordinary_receipts_clear_unchanged_drafts_and_sources() {
+    for page in [Page::Conversation, Page::Requests] {
+        let (mut screen, mut text, jobs) = preview_fixture();
+        screen.page = page;
+        let editor = if page == Page::Conversation {
+            screen.ids.composer
+        } else {
+            screen.ids.objective
+        };
+        screen.set_area(editor, "Accepted draft".into());
+        screen.attachments.push(Attachment {
+            path: "/workspace/Noa/source.txt".into(),
+            ..Default::default()
+        });
+        let action = if page == Page::Conversation {
+            Action::Send
+        } else {
+            Action::Start
+        };
+        screen.act(action, &mut text).unwrap();
+        let Job::Command { request_id, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected a command");
+        };
+        screen.receive(Update::Command {
+            request_id,
+            result: Ok(screen.view.clone()),
+        });
+        assert!(screen.pending.is_none());
+        assert!(screen.area(editor).is_empty(), "{page:?}");
+        assert!(screen.attachments.is_empty(), "{page:?}");
+    }
+}

@@ -673,4 +673,19 @@ mod tests {
         assert!(text.contains("追跡中のファイルに変更はありません"));
         assert!(text.contains("未追跡のファイルはありません"));
     }
+
+    #[test]
+    fn hidden_index_entries_never_produce_an_empty_change_preview() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_repo, _store, store, run) = setup();
+            let path = Path::new(run.worktree.as_deref().unwrap());
+            git_in(path, &["update-index", flag, "tracked.txt"]);
+            std::fs::write(path.join("tracked.txt"), "hidden edit").unwrap();
+            let error = preview(&store, &run).unwrap_err();
+            assert!(
+                error.contains("assume-unchanged") && error.contains("skip-worktree"),
+                "{error}"
+            );
+        }
+    }
 }

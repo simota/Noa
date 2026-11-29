@@ -2,7 +2,7 @@
 //! and next actions, each item linked to its issues.
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length};
-use noa_gpui_core::widgets::{Container, Label};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Label};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use discussion::model::types::{MinuteSection, Session};
@@ -52,7 +52,7 @@ pub(super) fn insert(
                 .weight(600),
         );
         caption(tree, title, items.len().to_string());
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             let entry = tree.insert(
                 Some(block),
                 Container::new(Style {
@@ -89,6 +89,17 @@ pub(super) fn insert(
                 issue_link(tree, links, issue, actions);
             }
             caption(tree, links, format!("R{}〜", item.since));
+            if section == MinuteSection::Actions {
+                let save = tree.insert(
+                    Some(links),
+                    Button::new("Tasks に登録…").control_size(ControlSize::Small),
+                );
+                tree.set_accessible_label(
+                    save,
+                    format!("次のアクションを Tasks に登録する前に確認: {}", item.text),
+                );
+                actions.push((save, Action::PreviewTask(index)));
+            }
         }
     }
 }

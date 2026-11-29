@@ -13,7 +13,9 @@ mod controls;
 mod debate;
 mod map;
 mod minutes;
+mod reuse;
 mod start;
+mod tasks;
 mod tree;
 
 #[cfg(test)]
@@ -37,8 +39,8 @@ use noa_gpui_scene::{Color, Size};
 use noa_gpui_text::TextStore;
 
 use discussion::model::types::{
-    AgentKind, Author, DebateId, DebateStatus, IssueId, IssueState, MODERATOR_ID, Message, MsgKind,
-    PartId, Phase, Position, Receipt, RoundNo, Session,
+    AgentKind, Author, DebateId, DebateStatus, FollowUp, IssueId, IssueState, MODERATOR_ID,
+    Message, MsgKind, PartId, Phase, Position, Receipt, RoundNo, Session,
 };
 
 use discussion::store::Summary;
@@ -102,6 +104,17 @@ pub enum Action {
     Resume(PathBuf),
     /// Leave the discussion shown and go back to the start view.
     NewDiscussion,
+    /// Populate an editable new form with this discussion's settings.
+    ReuseSettings,
+    /// Keep this completed result as context for a separate discussion.
+    FollowUp,
+    ClearContext,
+    ToggleContext,
+    /// Inspect one next action before creating a persistent Tasks item.
+    PreviewTask(usize),
+    SaveTask,
+    OpenTask,
+    CancelTask,
     /// Bring a participant's pane to the front in Noa.
     Focus(PartId),
     /// Hold the discussion after each round (`true`), or stop holding it.
@@ -202,6 +215,10 @@ pub struct Discussion {
     /// Which agents are installed; `None` while the live check runs. The
     /// demo and one-off renders take every kind as installed.
     installed: Option<Installed>,
+    follow_up: Option<FollowUp>,
+    pending_reuse: Option<reuse::Draft>,
+    context_open: bool,
+    task_transfer: tasks::Transfer,
 
     start: start::Parts,
     auto: auto::Auto,
@@ -354,6 +371,10 @@ impl Discussion {
             timeline_state: None,
             history: Arc::new(Vec::new()),
             installed,
+            follow_up: None,
+            pending_reuse: None,
+            context_open: false,
+            task_transfer: tasks::Transfer::default(),
             auto,
             start,
             meeting,
@@ -432,6 +453,7 @@ impl Discussion {
             self.rebuild_composer(text);
         } else {
             self.render_auto(text);
+            self.render_context(text);
             self.tree
                 .set_enabled(self.start.start_button, self.agents_ready());
             start::actions(&self.start, &mut self.actions);
@@ -639,6 +661,15 @@ impl Discussion {
 
     fn rebuild_minutes(&mut self, text: &mut TextStore) {
         clear_children(&mut self.tree, self.minutes_host, text);
+        if self.task_transfer.visible() {
+            tasks::insert(
+                &mut self.tree,
+                self.minutes_host,
+                &self.task_transfer,
+                &mut self.actions,
+            );
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -719,6 +750,9 @@ impl Discussion {
             }
             self.link = snapshot.link;
             self.session = snapshot.session;
+            if self.session.is_none() {
+                self.apply_pending_reuse(text);
+            }
             self.note_debates();
             self.settle_intervention();
             stale |= self.built != Some((self.session_key(), self.link.clone()));
@@ -755,6 +789,9 @@ impl Discussion {
         self.center = Center::Chat;
         self.shown_debates.clear();
         self.pending_intervention = None;
+        self.follow_up = None;
+        self.context_open = false;
+        self.task_transfer.clear();
         self.built = None;
         composer::clear(&mut self.tree, &self.composer);
         if to_start {
@@ -782,6 +819,22 @@ impl Discussion {
 
     fn run(&mut self, action: Action, text: &mut TextStore) {
         match action {
+            Action::PreviewTask(index) => self.preview_task(index, text),
+            Action::SaveTask => self.save_task(text),
+            Action::OpenTask => self.open_task(text),
+            Action::CancelTask => self.cancel_task(text),
+            Action::ReuseSettings => self.reuse_session(false, text),
+            Action::FollowUp => self.reuse_session(true, text),
+            Action::ClearContext => {
+                self.follow_up = None;
+                self.context_open = false;
+                self.rebuild(text);
+                self.tree.set_focus(Some(self.start.topic));
+            }
+            Action::ToggleContext => {
+                self.context_open = !self.context_open;
+                self.rebuild(text);
+            }
             Action::ToggleTools => {
                 self.tools_open = !self.tools_open;
                 self.rebuild(text);
@@ -887,7 +940,10 @@ impl Discussion {
                 Command::Resume { dir: dir.clone() },
                 format!("{} を再開します", dir.display()),
             ),
-            Action::NewDiscussion => self.send(Command::NewDiscussion, "開始画面に戻ります"),
+            Action::NewDiscussion => {
+                self.pending_reuse = None;
+                self.send(Command::NewDiscussion, "開始画面に戻ります");
+            }
             Action::SetHold(hold) => self.send(
                 Command::SetHold { hold },
                 if hold {
@@ -987,6 +1043,15 @@ impl Discussion {
     }
 
     fn start_session(&mut self, text: &mut TextStore) {
+        // TextField submits Return without consuming the default-button
+        // action. Searching the history must never start the draft beside it.
+        if self
+            .tree
+            .focused()
+            .is_some_and(|id| id == self.start.history_query || id == self.start.history_state)
+        {
+            return;
+        }
         if !self.agents_ready() {
             // The start button is disabled meanwhile; its note says why.
             return;
@@ -1013,6 +1078,7 @@ impl Discussion {
         self.send(
             Command::Start {
                 auto,
+                follow_up: self.follow_up.clone().map(Box::new),
                 topic: form.topic,
                 workdir,
                 max_rounds: Some(form.max_rounds),
@@ -1025,6 +1091,16 @@ impl Discussion {
 
     fn handle_message(&mut self, message: &UiMessage, text: &mut TextStore) {
         if self.session.is_none() {
+            if (message.source == self.start.history_query
+                && message
+                    .downcast_ref::<noa_gpui_core::widgets::TextChanged>()
+                    .is_some())
+                || (message.source == self.start.history_state
+                    && message.downcast_ref::<SelectionChanged>().is_some())
+            {
+                self.rebuild(text);
+                return;
+            }
             if self.handle_auto(message, text) {
                 return;
             }
@@ -1096,6 +1172,7 @@ impl Screen for Discussion {
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.poll_live(text);
+        self.poll_tasks(text);
         self.tree.prepare(viewport, text).is_some()
     }
 

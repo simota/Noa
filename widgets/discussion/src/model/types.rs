@@ -783,10 +783,67 @@ pub struct ModeratorOutput {
     pub close: bool,
 }
 
+/// The largest previous result a new discussion can carry. It is repeated in
+/// every brief, so an oversized result is refused rather than silently cut.
+pub const MAX_FOLLOW_UP_BYTES: usize = 256 * 1024;
+
+/// A frozen result from an ended discussion. Only the immediate predecessor's
+/// result is copied; exports name earlier sources without embedding them again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUp {
+    pub session_id: SessionId,
+    pub source_topic: String,
+    pub source_rev: u64,
+    pub result_markdown: String,
+}
+
+impl FollowUp {
+    /// Captures the result the user is reading, without changing its session or
+    /// reading its log again. Later changes to that source cannot change this.
+    pub fn from_session(session: &Session) -> Result<Self, String> {
+        if !session.closed {
+            return Err("結果を引き継ぐには、先に議論を終了してください".into());
+        }
+        let context = Self {
+            session_id: session.id.clone(),
+            source_topic: session.topic.clone(),
+            source_rev: session.rev,
+            result_markdown: super::export::result_markdown(session),
+        };
+        context.check()?;
+        Ok(context)
+    }
+
+    /// Validate both newly captured results and context loaded from a log.
+    pub fn check(&self) -> Result<(), String> {
+        if self.session_id.as_str().trim().is_empty()
+            || self.source_topic.trim().is_empty()
+            || self.result_markdown.trim().is_empty()
+            || self.source_rev == 0
+        {
+            return Err("引き継ぐ議論の ID・議題・版・結果が不足しています".into());
+        }
+        let bytes = self
+            .session_id
+            .as_str()
+            .len()
+            .saturating_add(self.source_topic.len())
+            .saturating_add(self.result_markdown.len());
+        if bytes > MAX_FOLLOW_UP_BYTES {
+            return Err(format!(
+                "引き継ぐ結果が大きすぎます（{bytes} bytes、上限 {MAX_FOLLOW_UP_BYTES} bytes）。結果をコピーし、必要な内容を新しい議題にまとめてください"
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<crate::auto_assign::AutoRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<FollowUp>,
     pub id: SessionId,
     pub topic: String,
     /// The directory (or repository) the agents run in, when the user named
@@ -998,6 +1055,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn follow_up_context_requires_a_source_and_a_nonempty_bounded_result() {
+        let valid = FollowUp {
+            session_id: SessionId::new("disc-old"),
+            source_topic: "前の問い".into(),
+            source_rev: 4,
+            result_markdown: "前の結論".into(),
+        };
+        valid.check().unwrap();
+        for field in 0..4 {
+            let mut invalid = valid.clone();
+            match field {
+                0 => invalid.session_id = SessionId::new(" "),
+                1 => invalid.source_topic = "\n".into(),
+                2 => invalid.source_rev = 0,
+                _ => invalid.result_markdown = "\t".into(),
+            }
+            assert!(invalid.check().is_err(), "field {field}");
+        }
+        let mut boundary = valid;
+        let overhead = boundary.session_id.as_str().len() + boundary.source_topic.len();
+        boundary.result_markdown = "x".repeat(MAX_FOLLOW_UP_BYTES - overhead);
+        boundary.check().unwrap();
+        boundary.result_markdown.push('あ');
+        assert!(boundary.check().unwrap_err().contains("大きすぎます"));
+    }
+
+    #[test]
     fn only_plain_model_names_and_known_efforts_pass() {
         let setup = |model: &str, effort: Option<&str>| AgentSetup {
             model: Some(model.into()),
@@ -1123,6 +1207,7 @@ mod tests {
         };
         let mut session = Session {
             auto: None,
+            follow_up: None,
             id: SessionId::new("s"),
             topic: "t".into(),
             workdir: None,

@@ -9,6 +9,8 @@ use discussion::model::types::{
 use super::*;
 use crate::live::{TestFeed, test_channel};
 
+include!("expansion_tests.rs");
+
 fn window() -> Size {
     Size::new(1440.0, 900.0)
 }
@@ -579,6 +581,7 @@ fn without_a_session_the_start_view_shows_and_starts_one() {
         h.drain(),
         vec![Command::Start {
             auto: None,
+            follow_up: None,
             topic: "テストの方針".into(),
             workdir: None,
             max_rounds: Some(5),
@@ -643,6 +646,7 @@ fn the_start_view_sends_each_agents_model_and_effort() {
         h.drain(),
         vec![Command::Start {
             auto: None,
+            follow_up: None,
             topic: "テストの方針".into(),
             workdir: None,
             max_rounds: Some(5),

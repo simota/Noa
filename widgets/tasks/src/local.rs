@@ -558,6 +558,47 @@ mod tests {
     }
 
     #[test]
+    fn discussion_action_tasks_keep_their_source_when_edited_and_closed() {
+        // Discussion's golden test compares its actual preview output with
+        // this same fixture; this side exercises the real Tasks file path.
+        let fixture = include_str!("../../discussion/src/testdata/action-task.md");
+        let original = parse(fixture).unwrap();
+        assert_eq!(original.state, State::Open);
+        assert_eq!(original.labels, ["discussion"]);
+        assert!(original.body.contains("[A] 条件付き合意"));
+        let source = original.extra.clone();
+        assert!(
+            source
+                .iter()
+                .any(|(key, value)| { key == "discussion-session" && value == "\"disc-42\"" })
+        );
+        let repo = TempDir::new("discussion-handoff-contract");
+        let id = create(repo.path(), &original, 100).unwrap();
+        let mut scan = Scan::new(repo.path().to_owned());
+        let listed = scan.poll(0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].r#ref, TaskRef::Local(id.clone()));
+        assert_eq!(listed[0].body.as_deref(), Some(original.body.as_str()));
+
+        let mut edited = original;
+        edited.title = "利用者が具体化した測定タスク".into();
+        edited
+            .body
+            .push_str("\n## 測定条件\n\n100 万件で比較する。\n");
+        write(repo.path(), &id, &edited).unwrap();
+        set_state(repo.path(), &id, State::Closed).unwrap();
+        let closed = parse(&read(repo.path(), &id).unwrap()).unwrap();
+        assert_eq!(closed.extra, source);
+        assert_eq!(closed.state, State::Closed);
+        assert_eq!(closed.title, edited.title);
+        assert_eq!(closed.body, edited.body);
+        set_state(repo.path(), &id, State::Open).unwrap();
+        let reopened = parse(&read(repo.path(), &id).unwrap()).unwrap();
+        assert_eq!(reopened.extra, source);
+        assert_eq!(reopened.state, State::Open);
+    }
+
+    #[test]
     fn ac09_the_skills_example_task_file_parses() {
         let skill = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/noa-tasks/SKILL.md");
         let text = fs::read_to_string(&skill).unwrap();

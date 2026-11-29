@@ -17,9 +17,9 @@ use crate::auto_assign::AutoRecord;
 use crate::model::brief;
 use crate::model::reduce::{self, CreatedTopic, Event, ReduceError};
 use crate::model::types::{
-    AgentChoice, AgentKind, Author, Brief, DebateId, DebateStatus, IssueId, IssueOp, MODERATOR_ID,
-    Message, Millis, MsgKind, PartId, Participant, Phase, Position, Role, RoundKind, RoundNo,
-    Session, SessionId,
+    AgentChoice, AgentKind, Author, Brief, DebateId, DebateStatus, FollowUp, IssueId, IssueOp,
+    MODERATOR_ID, Message, Millis, MsgKind, PartId, Participant, Phase, Position, Role, RoundKind,
+    RoundNo, Session, SessionId,
 };
 use crate::model::validate;
 use crate::store;
@@ -248,6 +248,13 @@ pub struct Setup<'a> {
     pub panel: &'a [AgentChoice],
 }
 
+/// Optional context captured when the user confirms a new discussion.
+#[derive(Debug, Clone, Default)]
+pub struct SessionContext {
+    pub auto: Option<AutoRecord>,
+    pub follow_up: Option<FollowUp>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Engine {
     session: Session,
@@ -303,6 +310,38 @@ impl Engine {
         now: Millis,
         auto: Option<AutoRecord>,
     ) -> Result<(Engine, Output), EngineError> {
+        Self::create_in_with_context(
+            id,
+            setup,
+            dir,
+            config,
+            now,
+            SessionContext {
+                auto,
+                follow_up: None,
+            },
+        )
+    }
+
+    /// Creates an independent session with the previous result the user chose
+    /// to carry forward. Its issues, rounds, messages and panes start empty.
+    pub fn create_in_with_context(
+        id: SessionId,
+        setup: Setup<'_>,
+        dir: &Path,
+        config: Config,
+        now: Millis,
+        context: SessionContext,
+    ) -> Result<(Engine, Output), EngineError> {
+        let SessionContext { auto, follow_up } = context;
+        if let Some(context) = &follow_up {
+            if let Err(why) = context.check() {
+                return rejected(why);
+            }
+            if context.session_id == id {
+                return rejected("a discussion cannot follow up itself");
+            }
+        }
         let Setup {
             topic,
             workdir,
@@ -328,6 +367,7 @@ impl Engine {
             topic: CreatedTopic {
                 topic: topic.to_owned(),
                 auto,
+                follow_up,
             },
             workdir,
             max_rounds,
@@ -1399,6 +1439,94 @@ mod tests {
         }
         // Without a workdir the replies stay in the session directory.
         assert_eq!(self::engine().reply_dir(), Path::new("/d"));
+    }
+
+    #[test]
+    fn a_follow_up_starts_fresh_and_keeps_the_source_result_in_its_log_and_briefs() {
+        let mut previous = engine();
+        previous.handle(Input::Start { now: 1 }).unwrap();
+        previous.handle(Input::UserClose).unwrap();
+        let before = previous.session().clone();
+        let context = FollowUp::from_session(&before).unwrap();
+        let panel = [AgentKind::Claude.into(), AgentKind::Codex.into()];
+        let setup = Setup {
+            topic: "How should we migrate the data?",
+            workdir: Some(PathBuf::from("/new-repo")),
+            max_rounds: Some(3),
+            moderator: AgentKind::Codex.into(),
+            panel: &panel,
+        };
+        let (mut next, created) = Engine::create_in_with_context(
+            SessionId::new("disc-next"),
+            setup,
+            Path::new("/next"),
+            CONFIG,
+            3,
+            SessionContext {
+                auto: None,
+                follow_up: Some(context.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(previous.session(), &before);
+        assert_eq!(next.session().follow_up.as_ref(), Some(&context));
+        assert_ne!(next.session().id, before.id);
+        assert_eq!(next.session().rev, 1);
+        assert!(!next.session().closed);
+        assert!(next.session().rounds.is_empty());
+        assert!(next.session().messages.is_empty());
+        assert!(next.session().issues.issues.is_empty());
+        assert!(next.session().debates.is_empty());
+        assert!(next.session().moderator.pane_id.is_none());
+        assert!(next.session().panelists.iter().all(|p| p.pane_id.is_none()));
+        let persisted: Vec<Vec<Event>> =
+            serde_json::from_str(&serde_json::to_string(&created.batches).unwrap()).unwrap();
+        assert_eq!(reduce::replay(persisted).unwrap(), *next.session());
+        let started = next.handle(Input::Start { now: 4 }).unwrap();
+        assert_eq!(next.session().current_round().unwrap().no, 1);
+        for (_, body) in sends(&started) {
+            assert!(body.contains("Topic: How should we migrate the data?"));
+            assert!(body.contains(&context.result_markdown));
+        }
+    }
+
+    #[test]
+    fn invalid_follow_up_context_is_refused_before_a_session_is_created() {
+        let valid = FollowUp {
+            session_id: SessionId::new("disc-previous"),
+            source_topic: "First question".into(),
+            source_rev: 1,
+            result_markdown: "Keep the original conclusion.".into(),
+        };
+        for field in 0..3 {
+            let mut context = valid.clone();
+            match field {
+                0 => context.result_markdown.clear(),
+                1 => {
+                    context.result_markdown =
+                        "x".repeat(crate::model::types::MAX_FOLLOW_UP_BYTES + 1);
+                }
+                _ => context.session_id = SessionId::new("disc-next"),
+            }
+            let result = Engine::create_in_with_context(
+                SessionId::new("disc-next"),
+                Setup {
+                    topic: "Next question",
+                    workdir: None,
+                    max_rounds: Some(3),
+                    moderator: AgentKind::Codex.into(),
+                    panel: &[AgentKind::Claude.into()],
+                },
+                Path::new("/next"),
+                CONFIG,
+                2,
+                SessionContext {
+                    auto: None,
+                    follow_up: Some(context),
+                },
+            );
+            assert!(matches!(result, Err(EngineError::Rejected(_))));
+        }
     }
 
     const CONFIG: Config = Config {

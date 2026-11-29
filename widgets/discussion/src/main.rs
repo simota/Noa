@@ -7,6 +7,8 @@ mod appearance;
 mod demo;
 mod installed;
 mod live;
+#[path = "../../tasks/src/sibling.rs"]
+pub mod sibling;
 /// The live session runner (`src/live/`): `ipc` is the Noa port and its
 /// `noa-ipc` implementation, `runner` drives one discussion against it.
 /// [`live::start`] bridges it to the UI.

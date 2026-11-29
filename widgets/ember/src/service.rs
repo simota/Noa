@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -1423,27 +1423,64 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 fn read_request(stream: &mut UnixStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
-    let mut buffer = [0; 8192];
+    let mut buffer = [0_u8; 8192];
     loop {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
-        stream.set_read_timeout(Some(remaining))?;
-        match stream.read(&mut buffer) {
-            Ok(0) => return Ok(bytes),
-            Ok(count) => {
-                if bytes.len() + count > MAX_REQUEST_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "request exceeds 1 MiB",
-                    ));
-                }
-                bytes.extend_from_slice(&buffer[..count]);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+        if Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
+        // macOS can reject socket-option changes after the peer closes.
+        // Receive without changing the socket's blocking mode or timeouts;
+        // buffered bytes and the final EOF remain readable after that close.
+        // SAFETY: the socket is retained and the buffer is writable for its length.
+        let received = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if received >= 0 {
+            let count = received as usize;
+            if count == 0 {
+                return Ok(bytes);
+            }
+            if bytes.len() + count > MAX_REQUEST_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "request exceeds 1 MiB",
+                ));
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives one live descriptor and a nonnegative timeout.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        // Readiness, hangup, timeout and interruption all recheck the same
+        // deadline before the next nonblocking receive.
     }
 }
 
@@ -1621,6 +1658,18 @@ mod tests {
         assert_eq!(request_from_peer(payload.clone()).unwrap(), payload);
         let error = request_from_peer(vec![b'x'; MAX_REQUEST_BYTES + 1]).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn request_reader_drains_a_peer_that_closed_before_reading() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let payload = b"finished request";
+        client.write_all(payload).unwrap();
+        drop(client);
+        assert_eq!(
+            read_request(&mut server, Duration::from_secs(5)).unwrap(),
+            payload.to_vec()
+        );
     }
 
     #[test]

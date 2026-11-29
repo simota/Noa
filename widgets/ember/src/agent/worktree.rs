@@ -563,7 +563,6 @@ pub fn remove(path: &Path, base: &str, repo: &RepositoryId) -> Result<(), String
     }
     // Git compares file contents before removing: no filter may be set.
     refuse(top, "worktree を削除していません")?;
-    refuse(path, "worktree を削除していません")?;
     match registered(top, path)? {
         None => {
             return Err("Git に登録された worktree と一致しないため削除していません".into());
@@ -573,6 +572,8 @@ pub fn remove(path: &Path, base: &str, repo: &RepositoryId) -> Result<(), String
         }
         Some(_) => {}
     }
+    // An unregistered directory has no worktree index to inspect.
+    refuse(path, "worktree を削除していません")?;
     let target = path.to_str().ok_or("worktree の場所が不正です")?;
     let output = guard::run_git(top, &["worktree", "remove", "--", target], TIMEOUT)?;
     if output.code == Some(0) {

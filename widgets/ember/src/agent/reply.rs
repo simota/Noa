@@ -1,6 +1,6 @@
 //! The brief/reply contract (D7). Ember writes `runs/<id>/brief.json`,
-//! pastes one line naming it, and the agent answers in
-//! `runs/<id>/reply.json`. Results never come from the screen.
+//! pastes one line naming it, and the agent answers in its reply file
+//! (`work/<tier>/…/reply-<id>.json`). Results never come from the screen.
 
 use std::path::Path;
 
@@ -25,16 +25,36 @@ struct Wire {
     /// written by another agent, never matches.
     nonce: String,
     text: String,
-    /// Kept in the wire format for delegation (D5), which is not built:
-    /// until it is, only `null` is accepted.
+    /// A conversation's request that Ember start a change (D5). Only a T0
+    /// reply may carry one; the service decides whether it starts.
     #[serde(default)]
-    delegate: Option<serde::de::IgnoredAny>,
+    delegate: Option<Delegate>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delegate {
+    objective: String,
 }
 
 /// A validated reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
     pub text: String,
+    /// The change a conversation asked Ember to start (D5), unvalidated:
+    /// the service checks the scope, the size and the pending changes.
+    pub delegate: Option<String>,
+}
+
+/// What a brief tells the agent beyond the request itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BriefFor<'a> {
+    /// A T0 turn in a project with a Git repository: the reply may ask
+    /// Ember to start a change (D5).
+    pub delegable: bool,
+    /// A T2 turn's worktree and the directory in it the agent works in
+    /// (D9, review 2 #9).
+    pub target: Option<&'a crate::backend::ChangeTarget>,
 }
 
 /// A fresh per-turn nonce: 128 random bits as hex.
@@ -48,8 +68,9 @@ pub fn nonce() -> Result<String, String> {
 
 /// Parses and validates a reply file's bytes for the turn whose nonce is
 /// `nonce`. A partial, oversized, unknown-field, stale or foreign reply is
-/// an error, never a success.
-pub fn parse(bytes: &[u8], nonce: &str) -> Result<Reply, String> {
+/// an error, never a success. `delegate` is accepted only when
+/// `may_delegate` (a T0 turn).
+pub fn parse(bytes: &[u8], nonce: &str, may_delegate: bool) -> Result<Reply, String> {
     if bytes.len() > MAX_REPLY_FILE_BYTES {
         return Err("返答ファイルが容量上限を超えています".into());
     }
@@ -70,15 +91,23 @@ pub fn parse(bytes: &[u8], nonce: &str) -> Result<Reply, String> {
     if wire.text.len() > MAX_CONTEXT_BYTES {
         return Err("返答の本文が容量上限（512 KiB）を超えています".into());
     }
-    if wire.delegate.is_some() {
-        return Err("変更の委任はまだ受け付けていません（delegate は null にしてください）".into());
+    if wire.delegate.is_some() && !may_delegate {
+        return Err("この依頼では変更を委任できません（delegate は null にしてください）".into());
     }
-    Ok(Reply { text: wire.text })
+    Ok(Reply {
+        text: wire.text,
+        delegate: wire.delegate.map(|d| d.objective),
+    })
 }
 
 /// The brief for one turn: the context Ember built (`context::build`), the
 /// tier's instructions, the turn's nonce and where the reply goes.
-pub fn brief(request: &CompletionRequest, reply: &Path, nonce: &str) -> Result<Vec<u8>, String> {
+pub fn brief(
+    request: &CompletionRequest,
+    reply: &Path,
+    nonce: &str,
+    extra: BriefFor<'_>,
+) -> Result<Vec<u8>, String> {
     let context: Value = serde_json::from_str(&request.input)
         .map_err(|_| "依頼の文脈を JSON として読めません".to_string())?;
     let project_root = match &request.scope {
@@ -89,14 +118,29 @@ pub fn brief(request: &CompletionRequest, reply: &Path, nonce: &str) -> Result<V
         "schema": 1,
         "nonce": nonce,
         "text": "<your complete answer in Markdown>",
-        "delegate": null,
+        "delegate": if extra.delegable { json!("null | {\"objective\": \"<the change to make>\"}") } else { Value::Null },
     })
     .to_string();
+    let delegate_rule = if extra.delegable {
+        "delegate is null unless the user explicitly asked to change project files. Only then set it to {\"objective\": \"...\"}: a complete, self-contained description of the change (Ember starts it, without asking, as a separate change run in a new git worktree of this project; it never touches the user's checkout). Never delegate on your own initiative, for a question, or for a plan. When you delegate, say in text that Ember will start the change; Ember records separately whether it started."
+    } else {
+        "delegate is always null: Ember does not start changes from this request. If the user asks for a change, say what should change instead."
+    };
+    let project_rules = match extra.target {
+        Some(target) => format!(
+            "Your working directory is {}, inside {}, a git worktree Ember made for this change: a detached checkout of the project's HEAD. project_root is the user's own checkout of the same directory; your working directory is its counterpart in the worktree. Make the change only inside your working directory. Never change the user's own checkout at project_root, the rest of the worktree, or anything else, except writing the reply file. Do not commit, push, create or switch branches, or change git configuration: leave every change uncommitted in the worktree for the user to review.",
+            target.cwd.display(),
+            target.worktree.display()
+        ),
+        None => "When project_root is set, read the project's files by their absolute paths under it (your working directory may be elsewhere). Never change anything there.".into(),
+    };
     let value = json!({
         "schema": 1,
         "run_id": request.run_id,
         "project_root": project_root,
-        "project_rules": "When project_root is set, read the project's files by their absolute paths under it (your working directory may be elsewhere). Never change anything there.",
+        "worktree": extra.target.map(|t| t.worktree.to_string_lossy().into_owned()),
+        "working_directory": extra.target.map(|t| t.cwd.to_string_lossy().into_owned()),
+        "project_rules": project_rules,
         "kind": request.kind,
         "tier": request.plan.tier,
         "instructions": request.instructions,
@@ -104,7 +148,7 @@ pub fn brief(request: &CompletionRequest, reply: &Path, nonce: &str) -> Result<V
             "path": reply.to_string_lossy(),
             "nonce": nonce,
             "format": format,
-            "rules": "Write exactly one JSON object with only these keys to the path, as UTF-8, once your answer is complete. nonce is copied exactly from this brief. delegate is always null: Ember does not start changes from a conversation. If the user asks for a change, say what should change instead. Write it in one step (write a temporary file and rename it, or write it at once). Do not print the answer only in the terminal: Ember reads the file, never the screen.",
+            "rules": format!("Write exactly one JSON object with only these keys to the path, as UTF-8, once your work is complete. nonce is copied exactly from this brief. {delegate_rule} Write it in one step (write a temporary file and rename it, or write it at once). Do not print the answer only in the terminal: Ember reads the file, never the screen."),
         },
         "context": context,
     });
@@ -146,13 +190,16 @@ mod tests {
         let got = parse(
             &reply(r##"{"schema":1,"nonce":"NONCE","text":"# Answer"}"##),
             N,
+            false,
         )
         .unwrap();
         assert_eq!(got.text, "# Answer");
+        assert_eq!(got.delegate, None);
         assert!(
             parse(
                 &reply(r#"{"schema":1,"nonce":"NONCE","text":"ok","delegate":null}"#),
-                N
+                N,
+                false
             )
             .is_ok()
         );
@@ -162,10 +209,10 @@ mod tests {
     /// agent's) is rejected.
     #[test]
     fn a_reply_from_another_turn_is_rejected() {
-        assert!(parse(br#"{"schema":1,"text":"no nonce"}"#, N).is_err());
+        assert!(parse(br#"{"schema":1,"text":"no nonce"}"#, N, true).is_err());
         let other =
             reply(r#"{"schema":1,"nonce":"ffffffffffffffffffffffffffffffff","text":"other"}"#);
-        assert!(parse(&other, N).unwrap_err().contains("識別子"));
+        assert!(parse(&other, N, true).unwrap_err().contains("識別子"));
         let a = nonce().unwrap();
         let b = nonce().unwrap();
         assert_eq!(a.len(), 32);
@@ -174,31 +221,123 @@ mod tests {
 
     #[test]
     fn partial_unknown_oversized_and_wrong_replies_fail() {
-        assert!(parse(&reply(r#"{"schema":1,"nonce":"NONCE","text":"par"#), N).is_err());
         assert!(
             parse(
-                &reply(r#"{"schema":1,"nonce":"NONCE","text":"a","extra":1}"#),
-                N
+                &reply(r#"{"schema":1,"nonce":"NONCE","text":"par"#),
+                N,
+                false
             )
             .is_err()
         );
-        assert!(parse(&reply(r#"{"schema":2,"nonce":"NONCE","text":"a"}"#), N).is_err());
-        assert!(parse(&reply(r#"{"schema":1,"nonce":"NONCE","text":"  "}"#), N).is_err());
+        assert!(
+            parse(
+                &reply(r#"{"schema":1,"nonce":"NONCE","text":"a","extra":1}"#),
+                N,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &reply(r#"{"schema":2,"nonce":"NONCE","text":"a"}"#),
+                N,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &reply(r#"{"schema":1,"nonce":"NONCE","text":"  "}"#),
+                N,
+                false
+            )
+            .is_err()
+        );
         let big = format!(
             "{{\"schema\":1,\"nonce\":\"{N}\",\"text\":\"{}\"}}",
             "x".repeat(MAX_CONTEXT_BYTES + 1)
         );
-        assert!(parse(big.as_bytes(), N).is_err());
-        assert!(parse(&vec![b' '; MAX_REPLY_FILE_BYTES + 1], N).is_err());
+        assert!(parse(big.as_bytes(), N, false).is_err());
+        assert!(parse(&vec![b' '; MAX_REPLY_FILE_BYTES + 1], N, false).is_err());
     }
 
-    /// Review #17: delegation is not built, so a reply may not ask for it.
+    /// D5: only a conversation (T0) reply may delegate a change, and only
+    /// in the documented shape.
     #[test]
-    fn a_delegation_is_refused_until_change_runs_exist() {
+    fn a_delegation_is_taken_only_from_a_conversation_turn() {
         let delegate = reply(
             r#"{"schema":1,"nonce":"NONCE","text":"a","delegate":{"objective":"Change it"}}"#,
         );
-        assert!(parse(&delegate, N).unwrap_err().contains("delegate"));
+        assert!(parse(&delegate, N, false).unwrap_err().contains("delegate"));
+        assert_eq!(
+            parse(&delegate, N, true).unwrap().delegate.as_deref(),
+            Some("Change it")
+        );
+        let odd = reply(
+            r#"{"schema":1,"nonce":"NONCE","text":"a","delegate":{"objective":"x","branch":"main"}}"#,
+        );
+        assert!(parse(&odd, N, true).is_err());
+    }
+
+    #[test]
+    fn the_brief_states_when_a_change_may_be_delegated() {
+        let mut request = CompletionRequest {
+            run_id: "run-1".into(),
+            kind: crate::model::RunKind::Conversation,
+            scope: crate::model::Scope::Global,
+            generation: 0,
+            plan: super::super::plan::Plan::resolve(
+                crate::model::AgentKind::Claude,
+                crate::model::RunKind::Conversation,
+            ),
+            instructions: "Be Ember.".into(),
+            input: "{}".into(),
+            worktree: None,
+        };
+        let delegable = BriefFor {
+            delegable: true,
+            target: None,
+        };
+        let text =
+            String::from_utf8(brief(&request, Path::new("/w/r.json"), N, delegable).unwrap())
+                .unwrap();
+        assert!(
+            text.contains("explicitly asked to change project files"),
+            "{text}"
+        );
+        let target = crate::backend::ChangeTarget {
+            worktree: "/data/worktrees/0123456789abcdef/run-1".into(),
+            cwd: "/data/worktrees/0123456789abcdef/run-1/packages/a".into(),
+        };
+        request.kind = crate::model::RunKind::Change;
+        let text = String::from_utf8(
+            brief(
+                &request,
+                Path::new("/w/r.json"),
+                N,
+                BriefFor {
+                    delegable: false,
+                    target: Some(&target),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["worktree"], "/data/worktrees/0123456789abcdef/run-1");
+        // Review 2 #9: the brief names the scope's directory in the
+        // worktree, and limits the change to it.
+        assert_eq!(
+            value["working_directory"],
+            "/data/worktrees/0123456789abcdef/run-1/packages/a"
+        );
+        let rules = value["project_rules"].as_str().unwrap();
+        assert!(
+            rules.contains("only inside your working directory"),
+            "{rules}"
+        );
+        assert!(rules.contains("Do not commit, push, create or switch branches"));
+        assert!(text.contains("delegate is always null"));
     }
 
     #[test]
@@ -214,10 +353,12 @@ mod tests {
             ),
             instructions: "Be Ember.".into(),
             input: "{}".into(),
+            worktree: None,
         };
-        let brief: Value =
-            serde_json::from_slice(&brief(&request, Path::new("/w/reply.json"), N).unwrap())
-                .unwrap();
+        let brief: Value = serde_json::from_slice(
+            &brief(&request, Path::new("/w/reply.json"), N, BriefFor::default()).unwrap(),
+        )
+        .unwrap();
         assert_eq!(brief["reply"]["nonce"], N);
         let text = brief.to_string();
         assert!(!text.contains("will start the change"), "{text}");

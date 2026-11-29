@@ -1,5 +1,5 @@
-//! The connection, the read board and the panes on it (D6, D11), shared by
-//! the service's lanes behind one mutex.
+//! The connection, Ember's two boards (read and change) and the panes on
+//! them (D6, D11), shared by the service's lanes behind one mutex.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,9 +36,49 @@ pub struct T0Pane {
     pub plan: Plan,
 }
 
-/// Which board tab is Ember's, kept in the store (`board.json`) so a new
-/// service finds it again, even empty, and never takes another tab for it
-/// (review #12). It is only valid under the same Noa instance.
+/// Ember's board tabs (D6): T0 and T1 floats go on the read board (auto
+/// approval off), T2 floats on the change board (auto approval on), opened
+/// on the first change run. Auto approval is per tab in Noa, and the user
+/// can toggle it: a board opened earlier (or recorded by an earlier
+/// service) gets another float only while Noa confirms its setting; when
+/// Noa cannot say, or it differs, a new board is opened with the right one
+/// (review 2 #12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardKind {
+    Read,
+    Change,
+}
+
+impl BoardKind {
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn auto_approve(self) -> bool {
+        self == BoardKind::Change
+    }
+
+    fn file(self) -> &'static str {
+        match self {
+            BoardKind::Read => "board.json",
+            BoardKind::Change => "change-board.json",
+        }
+    }
+}
+
+/// The pane a run used, so a 要確認 card can bring it forward only while it
+/// is still that pane: same connection epoch (Noa instance) and surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunPane {
+    pub pane: u64,
+    pub epoch: u64,
+    pub surface: Option<String>,
+}
+
+/// Which board tab is Ember's, kept in the store (`board.json`, and
+/// `change-board.json` for the change board) so a new service finds it
+/// again, even empty, and never takes another tab for it (review #12). It
+/// is only valid under the same Noa instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoardRecord {
@@ -56,20 +96,24 @@ pub struct Shared<C: Connect> {
     pub down_since: Option<Millis>,
     /// Why the link is down, for an error message.
     pub link_detail: String,
-    board: Option<u64>,
+    /// The read and change boards, by [`BoardKind`].
+    boards: [Option<u64>; 2],
     panes: HashMap<u64, PaneView>,
     /// T0 panes by scope key.
     pub t0: HashMap<String, T0Pane>,
+    /// The pane each run used, while it is listed.
+    pub runs: HashMap<String, RunPane>,
     /// The Noa instance the remembered panes belong to.
     instance: Option<String>,
     /// Advances whenever the instance changes (or cannot be confirmed):
     /// a turn holding a pane from an older epoch has lost it.
     pub epoch: u64,
-    board_file: PathBuf,
+    /// Where the board records live (Ember's store).
+    store: PathBuf,
 }
 
 impl<C: Connect> Shared<C> {
-    pub fn new(connect: C, board_file: PathBuf) -> Self {
+    pub fn new(connect: C, store: PathBuf) -> Self {
         Self {
             connect,
             conn: None,
@@ -77,12 +121,13 @@ impl<C: Connect> Shared<C> {
             backoff: BACKOFF_MIN,
             down_since: None,
             link_detail: "未接続".into(),
-            board: None,
+            boards: [None, None],
             panes: HashMap::new(),
             t0: HashMap::new(),
+            runs: HashMap::new(),
             instance: None,
             epoch: 0,
-            board_file,
+            store,
         }
     }
 
@@ -107,8 +152,9 @@ impl<C: Connect> Shared<C> {
                         && (id.is_empty() || self.instance.as_deref() != Some(id.as_str()))
                     {
                         self.epoch += 1;
-                        self.board = None;
+                        self.boards = [None, None];
                         self.t0.clear();
+                        self.runs.clear();
                         self.panes.clear();
                     }
                     self.instance = Some(id);
@@ -171,11 +217,14 @@ impl<C: Connect> Shared<C> {
         let conn = self.conn.as_mut().ok_or(NoaError::Link("未接続".into()))?;
         let listed = conn.panes()?;
         self.panes = listed.into_iter().map(|p| (p.pane_id, p)).collect();
-        if self.board.is_some_and(|b| !self.panes.contains_key(&b)) {
-            self.board = None;
-        }
-        if self.board.is_none() {
-            self.board = self.recorded_board();
+        for kind in [BoardKind::Read, BoardKind::Change] {
+            let slot = kind.index();
+            if self.boards[slot].is_some_and(|b| !self.panes.contains_key(&b)) {
+                self.boards[slot] = None;
+            }
+            if self.boards[slot].is_none() {
+                self.boards[slot] = self.recorded_board(kind);
+            }
         }
         let panes = &self.panes;
         self.t0.retain(|_, t0| {
@@ -183,22 +232,51 @@ impl<C: Connect> Shared<C> {
                 .get(&t0.pane)
                 .is_some_and(|view| same_surface(t0.surface.as_deref(), view))
         });
+        self.runs.retain(|_, run| {
+            panes
+                .get(&run.pane)
+                .is_some_and(|view| same_surface(run.surface.as_deref(), view))
+        });
         Ok(())
     }
 
-    fn recorded_board(&self) -> Option<u64> {
+    fn recorded_board(&mut self, kind: BoardKind) -> Option<u64> {
         let instance = self.instance.as_deref().filter(|i| !i.is_empty())?;
-        let bytes = crate::store::read(&self.board_file, 4096).ok()??;
+        let bytes = crate::store::read(&self.store.join(kind.file()), 4096).ok()??;
         let record: BoardRecord = serde_json::from_slice(&bytes).ok()?;
         let view = self.panes.get(&record.pane)?;
-        (record.instance == instance
+        // The other board's record never names the same tab.
+        let other = self.boards[1 - kind.index()];
+        let same = record.instance == instance
+            && other != Some(record.pane)
             && view.parent_pane_id.is_none()
             && view.label.as_deref() == Some(format!("board:{}", record.pane).as_str())
-            && same_surface(record.surface.as_deref(), view))
-        .then_some(record.pane)
+            && same_surface(record.surface.as_deref(), view);
+        // Its auto approval may have been toggled since it was recorded.
+        let setting = self
+            .conn
+            .as_mut()
+            .and_then(|c| c.board_auto_approve(record.pane).ok())
+            .flatten();
+        (same && setting == Some(kind.auto_approve())).then_some(record.pane)
     }
 
-    fn record_board(&mut self, board: u64) {
+    /// Whether Noa confirms that `board` auto-approves exactly as `kind`
+    /// needs. A lost link is an error; Noa not saying is `false`.
+    fn confirmed(&mut self, now: Millis, kind: BoardKind, board: u64) -> Result<bool, NoaError> {
+        Ok(self.call(now, |c| c.board_auto_approve(board))? == Some(kind.auto_approve()))
+    }
+
+    /// Stops using `board` for `kind`; it is closed only when no pane is
+    /// stowed on it (a pane left for the user keeps its tab).
+    fn retire_board(&mut self, now: Millis, kind: BoardKind, board: u64) {
+        self.boards[kind.index()] = None;
+        if !self.panes.values().any(|p| p.parent_pane_id == Some(board)) {
+            let _ = self.close(now, board);
+        }
+    }
+
+    fn record_board(&mut self, kind: BoardKind, board: u64) {
         let Some(instance) = self.instance.clone().filter(|i| !i.is_empty()) else {
             return;
         };
@@ -216,16 +294,19 @@ impl<C: Connect> Shared<C> {
             surface,
         };
         if let Ok(bytes) = serde_json::to_vec(&record) {
-            let _ = crate::store::atomic_write(&self.board_file, &bytes);
+            let _ = crate::store::atomic_write(&self.store.join(kind.file()), &bytes);
         }
     }
 
     fn forget(&mut self, id: u64) {
         self.panes.remove(&id);
-        if self.board == Some(id) {
-            self.board = None;
+        for board in &mut self.boards {
+            if *board == Some(id) {
+                *board = None;
+            }
         }
         self.t0.retain(|_, t0| t0.pane != id);
+        self.runs.retain(|_, run| run.pane != id);
     }
 
     fn lost(&mut self, now: Millis, why: String) {
@@ -267,22 +348,29 @@ impl<C: Connect> Shared<C> {
         self.forget(pane);
     }
 
-    /// Starts a float on the read board, opening the board first when there
-    /// is none (or it closed).
+    /// Starts a float on the `kind` board, opening that board first when
+    /// there is none (or it closed).
     pub fn spawn(
         &mut self,
         now: Millis,
+        kind: BoardKind,
         board_cwd: &Path,
         spec: &PaneSpec,
     ) -> Result<u64, NoaError> {
         let mut opened_here = false;
+        let slot = kind.index();
         loop {
-            let board = match self.board {
-                Some(board) => board,
+            let current = self.boards[slot];
+            let board = match current {
+                Some(board) if opened_here || self.confirmed(now, kind, board)? => board,
+                Some(board) => {
+                    self.retire_board(now, kind, board);
+                    continue;
+                }
                 None => {
-                    let board = self.call(now, |c| c.open_board(board_cwd))?;
-                    self.board = Some(board);
-                    self.record_board(board);
+                    let board = self.call(now, |c| c.open_board(board_cwd, kind.auto_approve()))?;
+                    self.boards[slot] = Some(board);
+                    self.record_board(kind, board);
                     opened_here = true;
                     board
                 }
@@ -297,7 +385,7 @@ impl<C: Connect> Shared<C> {
                 }
                 // The board closed: forget it and open a new one, once.
                 Err(NoaError::PaneGone) => {
-                    self.board = None;
+                    self.boards[slot] = None;
                     if opened_here {
                         return Err(NoaError::PaneGone);
                     }
@@ -316,6 +404,45 @@ impl<C: Connect> Shared<C> {
             }
             Err(other) => Err(other),
         }
+    }
+
+    /// Takes in the state changes Noa sent, only while the link is up: never
+    /// connects. For a quick answer (the view), not for a turn.
+    pub fn drain(&mut self, now: Millis) {
+        while let Some(conn) = self.conn.as_mut() {
+            match conn.changes(EVENT_WAIT) {
+                Ok(None) => return,
+                Ok(Some(changes)) => {
+                    if let Err(err) = self.apply(changes) {
+                        self.lost(now, err.to_string());
+                    }
+                }
+                Err(err) => self.lost(now, err.to_string()),
+            }
+        }
+    }
+
+    /// The pane `run` used, if it is still that pane: same Noa instance and
+    /// a surface that was seen and still matches. An unknown surface cannot
+    /// prove it, so it does not count.
+    pub fn run_pane(&self, run: &str) -> Option<u64> {
+        let known = self.runs.get(run)?;
+        let surface = known.surface.as_deref()?;
+        let view = self.panes.get(&known.pane)?;
+        (self.up() && known.epoch == self.epoch && view.surface_id.as_deref() == Some(surface))
+            .then_some(known.pane)
+    }
+
+    /// The runs whose pane [`Self::run_pane`] still finds.
+    pub fn focusable(&self) -> Vec<String> {
+        let mut runs: Vec<String> = self
+            .runs
+            .keys()
+            .filter(|run| self.run_pane(run).is_some())
+            .cloned()
+            .collect();
+        runs.sort();
+        runs
     }
 
     /// Closes every T0 pane (the service stops).

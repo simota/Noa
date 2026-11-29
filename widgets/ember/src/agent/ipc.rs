@@ -171,9 +171,15 @@ pub trait Noa {
     fn panes(&mut self) -> Result<Vec<PaneView>, NoaError>;
     /// The next state change, waiting up to `wait`; `None` when none came.
     fn changes(&mut self, wait: Duration) -> Result<Option<Changes>, NoaError>;
-    /// Opens a board tab (`noa.newTab` `board: true`) in `cwd`, with the
-    /// tab's auto approval off (D6: the read board never auto-approves).
-    fn open_board(&mut self, cwd: &Path) -> Result<u64, NoaError>;
+    /// Opens a board tab (`noa.newTab` `board: true`) in `cwd`. D6: the read
+    /// board never auto-approves; the change board does (`auto_approve`).
+    /// Auto approval is per tab, so the two tiers need two boards.
+    fn open_board(&mut self, cwd: &Path, auto_approve: bool) -> Result<u64, NoaError>;
+    /// Whether `board`'s tab auto-approves now, as Noa reports it; `None`
+    /// when Noa does not say. The user can toggle it at any time, so a
+    /// board is put to use again only when this confirms the setting its
+    /// tier needs (review 2 #12).
+    fn board_auto_approve(&mut self, board: u64) -> Result<Option<bool>, NoaError>;
     /// Starts a float stowed on `board`; keyboard focus stays where it was.
     fn spawn_float(&mut self, board: u64, spec: &PaneSpec) -> Result<u64, NoaError>;
     /// Whether `pane` takes a paste as one (it has enabled bracketed paste).
@@ -187,6 +193,8 @@ pub trait Noa {
     /// process is a plain shell: text meant for an agent would run there.
     fn type_text(&mut self, pane: u64, text: &str, paste: bool) -> Result<(), NoaError>;
     fn close_pane(&mut self, pane: u64) -> Result<(), NoaError>;
+    /// Brings `pane` forward (`noa.focusPane`).
+    fn focus_pane(&mut self, pane: u64) -> Result<(), NoaError>;
 }
 
 /// Opens connections to Noa; the backend calls it again after a lost one.
@@ -369,19 +377,26 @@ impl Noa for IpcNoa {
         }
     }
 
-    fn open_board(&mut self, cwd: &Path) -> Result<u64, NoaError> {
+    fn open_board(&mut self, cwd: &Path, auto_approve: bool) -> Result<u64, NoaError> {
         let params = SpawnParams {
             config: Some(SpawnConfig {
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 ..SpawnConfig::default()
             }),
             focus: Some(false),
-            auto_approve: Some(false),
+            auto_approve: Some(auto_approve),
             ..SpawnParams::default()
         };
         self.client
             .spawn_board_tab(None, &params)
             .map_err(noa_error)
+    }
+
+    fn board_auto_approve(&mut self, _board: u64) -> Result<Option<bool>, NoaError> {
+        // Noa's control server does not report a tab's auto approval:
+        // `Panel` (noa-ipc protocol.rs) carries no such field, and no method
+        // returns it. Unknown, so a board is never reused.
+        Ok(None)
     }
 
     fn spawn_float(&mut self, board: u64, spec: &PaneSpec) -> Result<u64, NoaError> {
@@ -430,6 +445,10 @@ impl Noa for IpcNoa {
 
     fn close_pane(&mut self, pane: u64) -> Result<(), NoaError> {
         self.client.close_pane(pane).map_err(noa_error)
+    }
+
+    fn focus_pane(&mut self, pane: u64) -> Result<(), NoaError> {
+        self.client.focus_pane(pane).map_err(noa_error)
     }
 }
 

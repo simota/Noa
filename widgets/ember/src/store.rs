@@ -384,9 +384,15 @@ impl Store {
         }
         // A deleted run's work area and its replies in a T0 area go with it.
         let known = |id: &str| state.runs.iter().any(|r| r.id == id);
-        let t1 = self.root.join("work").join("t1");
-        if std::fs::symlink_metadata(&t1).is_ok_and(|m| m.is_dir()) {
-            for entry in std::fs::read_dir(&t1).map_err(|e| e.to_string())? {
+        // T1 and T2 reply areas are per run. A T2 run's worktree is not
+        // collected here: it lives under `worktrees/` and goes only through
+        // `git worktree remove` (`agent::worktree`).
+        for tier in ["t1", "t2"] {
+            let areas = self.root.join("work").join(tier);
+            if !std::fs::symlink_metadata(&areas).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            for entry in std::fs::read_dir(&areas).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 if !entry.file_name().to_str().is_some_and(known)
                     && entry.file_type().map_err(|e| e.to_string())?.is_dir()

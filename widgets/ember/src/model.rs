@@ -1,13 +1,16 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 pub use crate::agent::kind::{AgentKind, AgentSetup};
 pub use crate::agent::plan::Tier;
 
 pub const SCHEMA_VERSION: u32 = 2;
-/// 2: View carries readiness and Settings the agent (schema 2). A UI and a
-/// service of different versions refuse each other with
+/// 2: View carries readiness and Settings the agent (schema 2). 3: T2 change
+/// runs (worktree, change summary, focusable panes) and `FocusRun`. A UI and
+/// a service of different versions refuse each other with
 /// [`crate::client::VERSION_MISMATCH`] instead of failing to decode.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_ATTACHMENT_BYTES: usize = 128 * 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
@@ -17,6 +20,8 @@ pub const MAX_RUNS: usize = 200;
 pub const MAX_MEMORIES: usize = 200;
 pub const MAX_RECEIPTS: usize = 16_384;
 pub const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
+/// What a T2 run keeps of `git diff --stat <base>` in its worktree.
+pub const MAX_STAT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -97,8 +102,8 @@ pub enum RunKind {
     Conversation,
     Research,
     Document,
-    /// T2: a change in a dedicated worktree (D4). Modelled only: the backend
-    /// refuses it until T2 execution exists.
+    /// T2: a change in a dedicated git worktree (D4, D9), started by the
+    /// user or delegated by a conversation (D5).
     Change,
 }
 
@@ -218,9 +223,135 @@ pub struct Run {
     /// The Noa pane that produced the result, when one did.
     #[serde(default)]
     pub pane_id: Option<u64>,
-    /// The T2 worktree (D9); always `None` until T2 runs exist.
+    /// The Git repository of a project-scoped conversation or change, as
+    /// it was when the run was accepted (review 2 #4): a change a
+    /// conversation delegates, and the change run when it starts, must
+    /// still be in this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<RepositoryId>,
+    /// Where the T2 worktree goes (D9): `<Ember's data
+    /// directory>/worktrees/<repository key>/<run id>`, recorded when the
+    /// run is accepted. Only a plan: the worktree is Ember's only once
+    /// `worktree_base` is set.
     #[serde(default)]
     pub worktree: Option<String>,
+    /// The commit the T2 worktree was made from, recorded only once Ember
+    /// itself made the worktree at `worktree` and verified it (registered
+    /// with git there, detached at this commit). This is the ownership
+    /// marker: a worktree without it is never removed or handed over
+    /// (review 2 #3, #8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base: Option<String>,
+    /// A T2 run whose agent may still be running: its turn was sent and
+    /// its end was never confirmed (a dialog, a timeout, a restart of the
+    /// service). Until its pane is seen gone or the user resolves the run
+    /// (`ResolveChange`), the repository takes no other change and the run
+    /// and its worktree are not deleted (review 2 #7).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// What the T2 agent left in its worktree, taken after its turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ChangeSummary>,
+    /// Why the worktree was kept when the run was to be deleted (git refused
+    /// a plain `git worktree remove`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_note: Option<String>,
+    /// The conversation run whose reply delegated this change (D5); `None`
+    /// when the user started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_from: Option<String>,
+    /// For a conversation whose reply asked for a change (D5): whether Ember
+    /// started it, decided in the same commit as the conversation's
+    /// completion. Kept apart from the reply's text (review 2 #11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<Delegation>,
+}
+
+/// A Git repository as a project scope found it (review 2 #4).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryId {
+    /// The checkout's top level, canonical.
+    pub top: String,
+    /// The repository's common Git directory, canonical: one repository
+    /// across all its checkouts. A change slot is per repository (review 2
+    /// #9).
+    pub common_dir: String,
+    /// The scope's directory relative to `top`; empty for the top itself.
+    pub subdir: String,
+}
+
+/// What became of a conversation's request to start a change (D5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Delegation {
+    Started { run_id: String },
+    Refused { reason: String },
+}
+
+/// A T2 worktree after its turn (D9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeSummary {
+    /// `git diff --stat <base>` in the worktree (the commit it was made
+    /// from, so committed work shows too), at most [`MAX_STAT_BYTES`];
+    /// empty when nothing tracked changed.
+    pub stat: String,
+    /// Untracked files (not ignored) in the worktree.
+    pub untracked: u64,
+    /// HEAD is no longer the commit the worktree was made from: the agent
+    /// committed or switched despite the rules. Never a completed run.
+    pub head_moved: bool,
+    /// Commits HEAD has that the base does not.
+    #[serde(default)]
+    pub commits: u64,
+    /// Why the summary is missing or partial.
+    pub error: Option<String>,
+}
+
+impl ChangeSummary {
+    /// One line for a card or a handoff.
+    pub fn headline(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("差分を確認できません（{error}）");
+        }
+        let tracked = self
+            .stat
+            .lines()
+            .last()
+            .filter(|line| line.contains("changed"))
+            .map(str::trim)
+            .unwrap_or("追跡中のファイルの変更なし");
+        let moved = match (self.head_moved, self.commits) {
+            (false, _) => String::new(),
+            (true, 0) => "。HEAD が作成時のコミットから移動しています".into(),
+            (true, n) => format!("。HEAD が作成時のコミットから移動しています（コミット {n} 件）"),
+        };
+        format!("{tracked}、未追跡 {} 件{moved}", self.untracked)
+    }
+}
+
+/// Whether `path` has the shape of run `id`'s worktree: an absolute
+/// `…/worktrees/<16 hex digits>/<id>`. The service also requires the exact
+/// path it computes from its data directory and the repository.
+pub fn worktree_path_for(path: &str, id: &str) -> bool {
+    let path = std::path::Path::new(path);
+    let key = path.parent();
+    path.is_absolute()
+        && path.file_name().and_then(|n| n.to_str()) == Some(id)
+        && key
+            .and_then(|k| k.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|k| k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+        && key
+            .and_then(Path::parent)
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "worktrees")
+}
+
+/// Whether `value` is a full commit id (SHA-1 or SHA-256, hex).
+fn commit_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The user picks the agent; model and effort follow the task tier (D3/D4).
@@ -340,6 +471,42 @@ impl State {
             run.setup
                 .check(run.agent.unwrap_or_default())
                 .map_err(|_| "依頼の実行設定が不正です".to_string())?;
+            if run
+                .worktree
+                .as_deref()
+                .is_some_and(|w| run.kind != RunKind::Change || !worktree_path_for(w, &run.id))
+                || run
+                    .change
+                    .as_ref()
+                    .is_some_and(|c| c.stat.len() > MAX_STAT_BYTES || run.kind != RunKind::Change)
+                || run.worktree_note.as_ref().is_some_and(|n| n.len() > 4096)
+                || run
+                    .delegated_from
+                    .as_deref()
+                    .is_some_and(|d| run.kind != RunKind::Change || !valid_id(d))
+                || run.worktree_base.as_deref().is_some_and(|b| {
+                    run.kind != RunKind::Change || run.worktree.is_none() || !commit_id(b)
+                })
+                || (run.held && run.kind != RunKind::Change)
+                || run.repository.as_ref().is_some_and(|r| {
+                    !matches!(run.kind, RunKind::Conversation | RunKind::Change)
+                        || !Path::new(&r.top).is_absolute()
+                        || !Path::new(&r.common_dir).is_absolute()
+                        || Path::new(&r.subdir).is_absolute()
+                        || [&r.top, &r.common_dir, &r.subdir]
+                            .iter()
+                            .any(|p| p.len() > 4096)
+                })
+                || run.delegation.as_ref().is_some_and(|d| {
+                    run.kind != RunKind::Conversation
+                        || match d {
+                            Delegation::Started { run_id } => !valid_id(run_id),
+                            Delegation::Refused { reason } => reason.len() > 4096,
+                        }
+                })
+            {
+                return Err("変更の依頼の保存内容が不正です".into());
+            }
         }
         let mut message_ids = std::collections::HashSet::new();
         for message in &self.messages {
@@ -470,6 +637,10 @@ pub struct View {
     pub state: State,
     pub readiness: Readiness,
     pub notice: Option<String>,
+    /// Runs whose pane is still open in the same Noa (same instance and
+    /// surface), so `FocusRun` can bring it forward; a 要確認 card offers it.
+    #[serde(default)]
+    pub focusable_runs: Vec<String>,
 }
 
 impl View {
@@ -519,6 +690,11 @@ pub enum Command {
     ClearConversation {
         scope: Scope,
     },
+    /// The user has dealt with a held change run's pane (review 2 #7): its
+    /// repository takes changes again and the run may be deleted.
+    ResolveChange {
+        run_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -546,6 +722,12 @@ pub enum Request {
     Export {
         protocol_version: u32,
     },
+    /// Brings the run's pane forward (`noa.focusPane`), only while it is
+    /// still the pane the run used. Changes nothing in the store.
+    FocusRun {
+        protocol_version: u32,
+        run_id: String,
+    },
 }
 
 impl Request {
@@ -560,6 +742,9 @@ impl Request {
                 protocol_version, ..
             }
             | Self::PrepareHandoff {
+                protocol_version, ..
+            }
+            | Self::FocusRun {
                 protocol_version, ..
             }
             | Self::Export { protocol_version } => *protocol_version,

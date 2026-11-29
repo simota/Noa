@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use super::ipc::{Changes, Connect, ConnectError, Noa, NoaError, PaneSpec, PaneView};
 use super::pane::Millis;
-use super::plan::{CHANGE_UNSUPPORTED, DIR_VAR, Plan};
+use super::plan::{DIR_VAR, Plan, WORKTREE_VAR};
 use super::{Clock, NoaAgentBackend};
-use crate::backend::{Backend, BackendError, CompletionRequest};
+use crate::backend::{Backend, BackendError, ChangeTarget, CompletionRequest};
 use crate::model::{AgentKind, AgentSetup, NoaStatus, Readiness, RunKind, Scope};
 
 /// An agent at its input box, as Claude Code draws it.
@@ -67,8 +67,14 @@ struct World {
     spawned: Vec<(u64, PaneSpec)>,
     /// (float, the board it went on).
     floats: Vec<(u64, u64)>,
-    boards: Vec<(u64, PathBuf)>,
+    /// (board, its cwd, its auto approval).
+    boards: Vec<(u64, PathBuf, bool)>,
+    /// Noa does not report a board's auto approval (the real server).
+    approval_unknown: bool,
     closed: Vec<u64>,
+    focused: Vec<u64>,
+    /// New panes report this cwd instead of the one they were started in.
+    cwd_override: Option<String>,
     capacity: usize,
     agent: Agent,
     /// The text a reply carries; `None`: the pane's label.
@@ -81,6 +87,8 @@ struct World {
     /// The Noa that comes back is a new process: new instance id, every
     /// pane gone, and the old numbers handed to other panes.
     restart_on_relink: bool,
+    /// The number the restarted Noa gives to another worker's pane.
+    restart_reuses: Option<u64>,
     ctrl_c_idles: bool,
     /// New panes start on Claude Code's folder trust prompt.
     trust_prompt: bool,
@@ -117,7 +125,10 @@ impl Fake {
             spawned: Vec::new(),
             floats: Vec::new(),
             boards: Vec::new(),
+            approval_unknown: false,
             closed: Vec::new(),
+            focused: Vec::new(),
+            cwd_override: None,
             capacity: 20,
             agent: Agent::Reply,
             answer: Some("answer".into()),
@@ -126,6 +137,7 @@ impl Fake {
             relink_after: None,
             relink_at: None,
             restart_on_relink: false,
+            restart_reuses: None,
             ctrl_c_idles: false,
             trust_prompt: false,
             dialog: None,
@@ -359,8 +371,9 @@ impl Connect for Fake {
                 w.panes.clear();
                 w.events.clear();
                 w.boards.clear();
-                w.insert(100, "someone-else", None);
-                w.next_pane = 101;
+                let number = w.restart_reuses.unwrap_or(100);
+                w.insert(number, "someone-else", None);
+                w.next_pane = number + 1;
             }
         }
         if !w.up || w.refuse_connects > 0 {
@@ -393,12 +406,21 @@ impl Noa for Fake {
         Ok(w.events.pop_front())
     }
 
-    fn open_board(&mut self, cwd: &Path) -> Result<u64, NoaError> {
+    fn board_auto_approve(&mut self, board: u64) -> Result<Option<bool>, NoaError> {
+        let w = self.w();
+        w.up()?;
+        if w.approval_unknown {
+            return Ok(None);
+        }
+        Ok(w.boards.iter().find(|b| b.0 == board).map(|b| b.2))
+    }
+
+    fn open_board(&mut self, cwd: &Path, auto_approve: bool) -> Result<u64, NoaError> {
         let mut w = self.w();
         w.up()?;
         let id = 900 + w.boards.len() as u64;
         w.insert(id, &format!("board:{id}"), None);
-        w.boards.push((id, cwd.to_path_buf()));
+        w.boards.push((id, cwd.to_path_buf(), auto_approve));
         Ok(id)
     }
 
@@ -419,10 +441,14 @@ impl Noa for Fake {
             .into_iter()
             .find(|k| spec.argv[4].starts_with(&format!("exec {k} ")));
         let shell = w.shell_panes;
+        let cwd = w
+            .cwd_override
+            .clone()
+            .unwrap_or_else(|| spec.cwd.display().to_string());
         if let Some(p) = w.panes.get_mut(&id) {
             p.shell = shell;
             p.kind = kind.map(Into::into);
-            p.cwd = Some(spec.cwd.display().to_string());
+            p.cwd = Some(cwd);
             if trust {
                 p.screen = FAKE_TRUST.into();
             }
@@ -502,6 +528,28 @@ impl Noa for Fake {
         w.remove(pane);
         Ok(())
     }
+
+    fn focus_pane(&mut self, pane: u64) -> Result<(), NoaError> {
+        let mut w = self.w();
+        w.up()?;
+        if !w.panes.contains_key(&pane) {
+            return Err(NoaError::PaneGone);
+        }
+        w.focused.push(pane);
+        Ok(())
+    }
+}
+
+impl NoaAgentBackend<Fake, Fake> {
+    /// The turn's result, for a test that does not look at whether its
+    /// agent may still run.
+    fn turn(
+        &self,
+        request: &CompletionRequest,
+        canceled: &AtomicBool,
+    ) -> Result<crate::backend::Completion, BackendError> {
+        Backend::complete(self, request, canceled).result
+    }
 }
 
 fn backend(fake: &Fake, root: &Path) -> NoaAgentBackend<Fake, Fake> {
@@ -522,6 +570,7 @@ fn request(id: &str, kind: RunKind, scope: Scope, generation: u64) -> Completion
         plan: Plan::resolve(AgentKind::Claude, kind),
         instructions: "Be Ember.".into(),
         input: r#"{"objective":"hello"}"#.into(),
+        worktree: None,
     }
 }
 
@@ -567,7 +616,7 @@ fn a_t0_pane_is_reused_per_scope_and_restarted_when_the_generation_changes() {
     let backend = backend(&fake, &root);
     let go = AtomicBool::new(false);
     let first = backend
-        .complete(
+        .turn(
             &request("run-1", RunKind::Conversation, Scope::Global, 0),
             &go,
         )
@@ -577,7 +626,7 @@ fn a_t0_pane_is_reused_per_scope_and_restarted_when_the_generation_changes() {
     assert_eq!(first.setup, AgentSetup::new("haiku", "low"));
     let pane = first.pane_id.unwrap();
     let again = backend
-        .complete(
+        .turn(
             &request("run-2", RunKind::Conversation, Scope::Global, 0),
             &go,
         )
@@ -588,7 +637,7 @@ fn a_t0_pane_is_reused_per_scope_and_restarted_when_the_generation_changes() {
 
     // Another scope has a pane of its own.
     let other = backend
-        .complete(
+        .turn(
             &request("run-3", RunKind::Conversation, project.clone(), 0),
             &go,
         )
@@ -598,7 +647,7 @@ fn a_t0_pane_is_reused_per_scope_and_restarted_when_the_generation_changes() {
 
     // Memories changed: the old session is closed and a new one started.
     let fresh = backend
-        .complete(
+        .turn(
             &request("run-4", RunKind::Conversation, Scope::Global, 1),
             &go,
         )
@@ -610,6 +659,7 @@ fn a_t0_pane_is_reused_per_scope_and_restarted_when_the_generation_changes() {
     let w = fake.w();
     assert_eq!(w.boards.len(), 1, "one read board for every pane");
     assert_eq!(w.boards[0].1, root.join("work"));
+    assert!(!w.boards[0].2, "the read board never auto-approves");
     let (_, spec) = &w.spawned[0];
     assert_eq!(spec.label, "ember:personal:conversation");
     // A T0 pane writes only in its scope's area, never where briefs live.
@@ -639,7 +689,7 @@ fn a_t1_run_spawns_a_disposable_float_that_closes_with_the_reply() {
     fake.w().answer = Some("# Document".into());
     let backend = backend(&fake, &root);
     let done = backend
-        .complete(
+        .turn(
             &request("run-doc", RunKind::Document, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -670,7 +720,7 @@ fn a_stopped_t1_run_gets_ctrl_c_and_then_its_pane_is_closed() {
         w.cancel_on_submit = Some(stop.clone());
     }
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-r", RunKind::Research, Scope::Global, 0),
         &stop,
     );
@@ -692,7 +742,7 @@ fn a_stopped_t0_run_keeps_its_pane_once_the_agent_is_idle_again() {
         w.cancel_on_submit = Some(stop.clone());
     }
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &stop,
     );
@@ -700,7 +750,7 @@ fn a_stopped_t0_run_keeps_its_pane_once_the_agent_is_idle_again() {
     assert!(fake.w().closed.is_empty());
     fake.w().agent = Agent::Reply;
     let next = backend
-        .complete(
+        .turn(
             &request("run-2", RunKind::Conversation, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -723,7 +773,7 @@ fn a_stop_that_comes_while_the_link_is_down_sends_ctrl_c_after_reconnecting() {
         w.cancel_on_submit = Some(stop.clone());
     }
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &stop,
     );
@@ -744,7 +794,7 @@ fn a_stop_no_pane_state_confirms_is_uncertain() {
         w.cancel_on_submit = Some(stop.clone());
     }
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &stop,
     );
@@ -758,7 +808,7 @@ fn a_pane_that_vanishes_before_its_reply_makes_the_run_uncertain() {
     fake.w().agent = Agent::Vanish;
     let backend = backend(&fake, &root);
     let go = AtomicBool::new(false);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &go,
     );
@@ -766,7 +816,7 @@ fn a_pane_that_vanishes_before_its_reply_makes_the_run_uncertain() {
     // The next message starts a new T0 pane and is never a replay.
     fake.w().agent = Agent::Reply;
     let next = backend
-        .complete(
+        .turn(
             &request("run-2", RunKind::Conversation, Scope::Global, 0),
             &go,
         )
@@ -781,7 +831,7 @@ fn a_down_noa_is_reconnected_with_backoff_before_the_brief_goes_in() {
     let fake = Fake::new();
     fake.w().refuse_connects = 2;
     let backend = backend(&fake, &root);
-    let done = backend.complete(
+    let done = backend.turn(
         &request("run-1", RunKind::Document, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -796,7 +846,7 @@ fn a_noa_that_stays_down_fails_the_run_without_sending_anything() {
     let fake = Fake::new();
     fake.w().up = false;
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -815,7 +865,7 @@ fn a_link_lost_while_waiting_for_the_reply_makes_the_run_uncertain() {
         w.drop_link_on_submit = true;
     }
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Research, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -829,7 +879,7 @@ fn a_full_board_is_an_actionable_failure() {
     let fake = Fake::new();
     fake.w().capacity = 0;
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Document, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -840,16 +890,32 @@ fn a_full_board_is_an_actionable_failure() {
     assert!(fake.w().typed.is_empty());
 }
 
+/// D9: a change runs only in the worktree the service made; without one
+/// (or with a directory outside it) nothing starts.
 #[test]
-fn a_change_run_is_refused_before_anything_starts() {
+fn a_change_run_without_its_worktree_is_refused_before_anything_starts() {
     let (_temp, root) = root();
     let fake = Fake::new();
     let backend = backend(&fake, &root);
-    let result = backend.complete(
-        &request("run-1", RunKind::Change, project().1, 0),
-        &AtomicBool::new(false),
+    let (_project_dir, plain) = project();
+    let go = AtomicBool::new(false);
+    let mut req = request("run-1", RunKind::Change, plain.clone(), 0);
+    let result = backend.turn(&req, &go);
+    assert!(
+        matches!(&result, Err(BackendError::Failed(m)) if m.contains("worktree")),
+        "{result:?}"
     );
-    assert_eq!(result, Err(BackendError::Failed(CHANGE_UNSUPPORTED.into())));
+    // A directory that is not inside the worktree.
+    req.worktree = Some(ChangeTarget {
+        worktree: root.join("worktrees/0123456789abcdef/run-1"),
+        cwd: project_root(&plain),
+    });
+    assert!(matches!(
+        backend.turn(&req, &go),
+        Err(BackendError::Failed(_))
+    ));
+    let result = backend.turn(&request("run-2", RunKind::Change, Scope::Global, 0), &go);
+    assert!(matches!(result, Err(BackendError::Failed(_))), "{result:?}");
     assert_eq!(fake.w().attempts, 0);
     assert!(!root.join("runs/run-1").exists());
 }
@@ -860,7 +926,7 @@ fn a_reply_that_breaks_the_contract_fails_and_closes_the_float() {
     let fake = Fake::new();
     fake.w().agent = Agent::Invalid;
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Document, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -878,12 +944,12 @@ fn claudes_trust_prompt_is_answered_only_in_embers_own_directory() {
     let go = AtomicBool::new(false);
     assert!(
         backend
-            .complete(&request("run-1", RunKind::Document, Scope::Global, 0), &go)
+            .turn(&request("run-1", RunKind::Document, Scope::Global, 0), &go)
             .is_ok()
     );
     // In the user's repository the prompt is the user's: nothing is typed,
     // the run needs attention and its pane stays open.
-    let result = backend.complete(&request("run-2", RunKind::Document, project, 0), &go);
+    let result = backend.turn(&request("run-2", RunKind::Document, project, 0), &go);
     let pane = fake.w().spawned[1].0;
     assert!(
         matches!(&result, Err(BackendError::Failed(m)) if m.starts_with("要確認") && m.contains(&format!("ペイン {pane}"))),
@@ -901,7 +967,7 @@ fn any_other_first_run_dialog_needs_attention_and_is_never_answered() {
     fake.w().dialog = Some(("question", "Trust this directory?"));
     let backend = backend(&fake, &root);
     let started = fake.now();
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Research, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -925,7 +991,7 @@ fn a_dialog_during_the_turn_makes_the_run_uncertain_with_its_pane() {
     let fake = Fake::new();
     fake.w().dialog_on_submit = true;
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -937,7 +1003,7 @@ fn a_dialog_during_the_turn_makes_the_run_uncertain_with_its_pane() {
     // The next message does not reuse the pane waiting on a dialog.
     fake.w().dialog_on_submit = false;
     backend
-        .complete(
+        .turn(
             &request("run-2", RunKind::Conversation, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -954,7 +1020,7 @@ fn a_turn_that_changed_the_project_is_not_a_success() {
     let fake = Fake::new();
     fake.w().touch_on_submit = Some(dir.join("written.txt"));
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Document, project.clone(), 0),
         &AtomicBool::new(false),
     );
@@ -967,7 +1033,7 @@ fn a_turn_that_changed_the_project_is_not_a_success() {
     fake.w().touch_on_submit = None;
     assert!(
         backend
-            .complete(
+            .turn(
                 &request("run-2", RunKind::Document, project, 0),
                 &AtomicBool::new(false)
             )
@@ -1002,7 +1068,7 @@ fn a_git_project_changed_during_a_codex_turn_names_the_paths() {
     let backend = backend(&fake, &root);
     let mut request = request("run-1", RunKind::Research, project, 0);
     request.plan = Plan::resolve(AgentKind::Codex, RunKind::Research);
-    let result = backend.complete(&request, &AtomicBool::new(false));
+    let result = backend.turn(&request, &AtomicBool::new(false));
     assert!(
         matches!(&result, Err(BackendError::Failed(m)) if m.contains("main.go")),
         "{result:?}"
@@ -1019,7 +1085,7 @@ fn the_brief_is_pasted_without_a_timeline_header_and_names_the_project() {
     let fake = Fake::new();
     let backend = backend(&fake, &root);
     let done = backend
-        .complete(
+        .turn(
             &request("run-1", RunKind::Document, project.clone(), 0),
             &AtomicBool::new(false),
         )
@@ -1058,7 +1124,7 @@ fn shutdown_closes_the_conversation_panes() {
     let fake = Fake::new();
     let backend = backend(&fake, &root);
     let done = backend
-        .complete(
+        .turn(
             &request("run-1", RunKind::Conversation, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -1072,14 +1138,14 @@ fn a_restarted_backend_takes_back_embers_board() {
     let (_temp, root) = root();
     let fake = Fake::new();
     backend(&fake, &root)
-        .complete(
+        .turn(
             &request("run-1", RunKind::Conversation, Scope::Global, 0),
             &AtomicBool::new(false),
         )
         .unwrap();
     // A new service: its conversation pane is not reused, but the board is.
     backend(&fake, &root)
-        .complete(
+        .turn(
             &request("run-2", RunKind::Conversation, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -1152,7 +1218,7 @@ fn two_concurrent_runs_each_take_their_own_reply() {
     let chat = {
         let backend = backend.clone();
         std::thread::spawn(move || {
-            backend.complete(
+            backend.turn(
                 &request("run-a", RunKind::Conversation, Scope::Global, 0),
                 &AtomicBool::new(false),
             )
@@ -1161,7 +1227,7 @@ fn two_concurrent_runs_each_take_their_own_reply() {
     let doc = {
         let backend = backend.clone();
         std::thread::spawn(move || {
-            backend.complete(
+            backend.turn(
                 &request("run-b", RunKind::Document, Scope::Global, 0),
                 &AtomicBool::new(false),
             )
@@ -1190,7 +1256,7 @@ fn a_reply_with_another_turns_nonce_is_rejected() {
     let fake = Fake::new();
     fake.w().agent = Agent::ForeignReply;
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-b", RunKind::Document, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -1212,7 +1278,7 @@ fn a_stale_reply_at_the_path_is_not_taken() {
     let fake = Fake::new();
     fake.w().agent = Agent::Silent;
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Document, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -1236,7 +1302,7 @@ fn a_change_made_after_the_reply_but_before_the_turn_ends_is_caught() {
         w.touch_on_submit = Some(dir.join("late.txt"));
     }
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, project, 0),
         &AtomicBool::new(false),
     );
@@ -1259,7 +1325,7 @@ fn a_failed_turn_that_changed_the_project_is_reported_with_the_paths() {
         w.touch_on_submit = Some(dir.join("edited.txt"));
     }
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Document, project, 0),
         &AtomicBool::new(false),
     );
@@ -1283,7 +1349,7 @@ fn a_project_that_cannot_be_compared_in_full_is_refused_before_any_pane() {
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     let fake = Fake::new();
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Document, project, 0),
         &AtomicBool::new(false),
     );
@@ -1310,7 +1376,7 @@ fn a_restarted_noa_is_never_sent_input_for_a_remembered_pane() {
         w.cancel_on_submit = Some(stop.clone());
     }
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &stop,
     );
@@ -1324,7 +1390,7 @@ fn a_restarted_noa_is_never_sent_input_for_a_remembered_pane() {
         w.drop_link_on_submit = false;
     }
     let next = backend
-        .complete(
+        .turn(
             &request("run-2", RunKind::Conversation, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -1340,7 +1406,7 @@ fn a_pane_with_a_shell_in_the_foreground_gets_no_input() {
     let fake = Fake::new();
     fake.w().shell_panes = true;
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Document, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -1360,7 +1426,7 @@ fn a_stop_with_the_reply_in_the_same_poll_wins_and_keeps_the_guard() {
     let stop = Arc::new(AtomicBool::new(false));
     fake.w().cancel_on_submit = Some(stop.clone());
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &stop,
     );
@@ -1375,7 +1441,7 @@ fn a_stop_with_the_reply_in_the_same_poll_wins_and_keeps_the_guard() {
         w.cancel_on_submit = Some(stop.clone());
         w.touch_on_submit = Some(project_root(&project).join("x.txt"));
     }
-    let result = backend.complete(&request("run-2", RunKind::Conversation, project, 0), &stop);
+    let result = backend.turn(&request("run-2", RunKind::Conversation, project, 0), &stop);
     assert!(
         matches!(&result, Err(BackendError::Failed(m)) if m.contains("x.txt") && m.contains("停止済み")),
         "{result:?}"
@@ -1390,7 +1456,7 @@ fn a_paste_with_an_unknown_outcome_is_not_resent_and_its_pane_is_retired() {
     let fake = Fake::new();
     fake.w().paste_lands_then_link_drops = true;
     let backend = backend(&fake, &root);
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-1", RunKind::Conversation, Scope::Global, 0),
         &AtomicBool::new(false),
     );
@@ -1401,7 +1467,7 @@ fn a_paste_with_an_unknown_outcome_is_not_resent_and_its_pane_is_retired() {
     let first = fake.w().spawned[0].0;
     assert_eq!(fake.pastes(first), 1);
     let next = backend
-        .complete(
+        .turn(
             &request("run-2", RunKind::Conversation, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -1419,7 +1485,7 @@ fn a_t0_pane_that_stays_busy_is_given_up_and_retired() {
     let backend = backend(&fake, &root);
     let go = AtomicBool::new(false);
     let first = backend
-        .complete(
+        .turn(
             &request("run-1", RunKind::Conversation, Scope::Global, 0),
             &go,
         )
@@ -1428,7 +1494,7 @@ fn a_t0_pane_that_stays_busy_is_given_up_and_retired() {
         .unwrap();
     fake.report(first, "running");
     let started = fake.now();
-    let result = backend.complete(
+    let result = backend.turn(
         &request("run-2", RunKind::Conversation, Scope::Global, 0),
         &go,
     );
@@ -1438,7 +1504,7 @@ fn a_t0_pane_that_stays_busy_is_given_up_and_retired() {
     );
     assert!(fake.now() - started < 5 * 60_000);
     let next = backend
-        .complete(
+        .turn(
             &request("run-3", RunKind::Conversation, Scope::Global, 0),
             &go,
         )
@@ -1459,7 +1525,7 @@ fn the_recorded_board_is_taken_back_and_no_other_tab_is() {
         w.insert(951, "ember:other:document", Some(950));
     }
     backend(&fake, &root)
-        .complete(
+        .turn(
             &request("run-1", RunKind::Document, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -1469,7 +1535,7 @@ fn the_recorded_board_is_taken_back_and_no_other_tab_is() {
     // The T1 float closed: the board is empty when the next service starts.
     assert!(!fake.w().panes.values().any(|p| p.parent == Some(ours)));
     backend(&fake, &root)
-        .complete(
+        .turn(
             &request("run-2", RunKind::Document, Scope::Global, 0),
             &AtomicBool::new(false),
         )
@@ -1491,11 +1557,351 @@ fn another_agent_showing_the_trust_text_gets_no_answer() {
     let backend = backend(&fake, &root);
     let mut request = request("run-1", RunKind::Document, Scope::Global, 0);
     request.plan = Plan::resolve(AgentKind::Codex, RunKind::Document);
-    let result = backend.complete(&request, &AtomicBool::new(false));
+    let result = backend.turn(&request, &AtomicBool::new(false));
     assert!(
         matches!(&result, Err(BackendError::Failed(m)) if m.starts_with("要確認")),
         "{result:?}"
     );
     let pane = fake.w().spawned[0].0;
     assert!(fake.typed(pane).is_empty());
+}
+
+// ---- T2: change runs ----
+
+/// A Git project with one commit, and the scope for it.
+fn git_project() -> (tempfile::TempDir, Scope, PathBuf) {
+    let (temp, root) = super::worktree::tests::repo();
+    (
+        temp,
+        Scope::Project {
+            root: root.display().to_string(),
+        },
+        root,
+    )
+}
+
+/// A change request in the worktree the service would have made for it, in
+/// Ember's store `store`.
+fn change(id: &str, scope: &Scope, store: &Path) -> CompletionRequest {
+    let mut req = request(id, RunKind::Change, scope.clone(), 0);
+    let repo = super::worktree::repository(&project_root(scope)).unwrap();
+    let made =
+        super::worktree::create(&repo, &super::worktree::path_for(store, &repo, id)).unwrap();
+    req.worktree = Some(ChangeTarget {
+        cwd: made.path.join(&repo.subdir),
+        worktree: made.path,
+    });
+    req
+}
+
+/// D9 + D6 + D8 + review 2 #9: the pane starts in the scope's directory
+/// inside the run's worktree, on the change board; the brief names both.
+#[test]
+fn a_change_run_works_in_its_directory_of_the_worktree_on_the_change_board() {
+    let (_temp, root) = root();
+    let (_repo, _, repo) = git_project();
+    std::fs::create_dir(repo.join("packages")).unwrap();
+    std::fs::write(repo.join("packages/README.md"), "a").unwrap();
+    super::worktree::tests::git_in(&repo, &["add", "packages"]);
+    super::worktree::tests::git_in(&repo, &["commit", "-q", "-m", "packages"]);
+    let scope = Scope::Project {
+        root: repo.join("packages").display().to_string(),
+    };
+    let fake = Fake::new();
+    let req = change("run-c1", &scope, &root);
+    let target = req.worktree.clone().unwrap();
+    assert_eq!(target.cwd, target.worktree.join("packages"));
+    fake.w().touch_on_submit = Some(target.cwd.join("added.txt"));
+    let backend = backend(&fake, &root);
+    let outcome = Backend::complete(&backend, &req, &AtomicBool::new(false));
+    assert!(!outcome.may_still_run);
+    let done = outcome.result.unwrap();
+    assert_eq!(done.setup, AgentSetup::new("opus", "high"));
+    assert_eq!(done.delegate, None);
+    assert!(target.cwd.join("added.txt").is_file());
+    let w = fake.w();
+    let (pane, spec) = &w.spawned[0];
+    assert_eq!(spec.cwd, target.cwd);
+    assert_eq!(
+        spec.label,
+        crate::agent::pane::label(&scope, RunKind::Change)
+    );
+    assert!(spec.argv[4].contains("--permission-mode auto"));
+    assert!(
+        spec.env
+            .contains(&(WORKTREE_VAR.to_owned(), target.cwd.display().to_string()))
+    );
+    assert_eq!(area_of(spec), root.join("work/t2/run-c1"));
+    assert_eq!(w.boards.len(), 1);
+    assert!(w.boards[0].2, "the change board auto-approves");
+    assert_eq!(w.floats, [(*pane, w.boards[0].0)]);
+    assert_eq!(w.closed, [*pane], "the float closes with its run");
+    drop(w);
+    let brief: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("runs/run-c1/brief.json")).unwrap())
+            .unwrap();
+    assert_eq!(brief["worktree"], target.worktree.display().to_string());
+    assert_eq!(brief["working_directory"], target.cwd.display().to_string());
+    assert_eq!(brief["tier"], "change");
+    // The user's checkout shows nothing of it.
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["status", "--porcelain", "--ignored"])
+        .output()
+        .unwrap();
+    assert!(status.stdout.is_empty(), "{status:?}");
+}
+
+/// D6: the change board is opened once, with auto approval, and only for
+/// T2; T0/T1 stay on the read board.
+#[test]
+fn the_change_board_is_opened_once_with_auto_approve() {
+    let (_temp, root) = root();
+    let (_repo, scope, _) = git_project();
+    let fake = Fake::new();
+    let backend = backend(&fake, &root);
+    let go = AtomicBool::new(false);
+    backend
+        .turn(&request("run-1", RunKind::Document, Scope::Global, 0), &go)
+        .unwrap();
+    backend.turn(&change("run-2", &scope, &root), &go).unwrap();
+    backend.turn(&change("run-3", &scope, &root), &go).unwrap();
+    backend
+        .turn(&request("run-4", RunKind::Research, Scope::Global, 0), &go)
+        .unwrap();
+    let w = fake.w();
+    let read: Vec<_> = w.boards.iter().filter(|b| !b.2).collect();
+    let changes: Vec<_> = w.boards.iter().filter(|b| b.2).collect();
+    assert_eq!((read.len(), changes.len()), (1, 1), "{:?}", w.boards);
+    let on = |board: u64| w.floats.iter().filter(|(_, b)| *b == board).count();
+    assert_eq!(on(changes[0].0), 2);
+    assert_eq!(on(read[0].0), 2);
+    drop(w);
+    // A new service takes the recorded change board back.
+    drop(backend);
+    super::tests::backend(&fake, &root)
+        .turn(&change("run-5", &scope, &root), &go)
+        .unwrap();
+    assert_eq!(fake.w().boards.iter().filter(|b| b.2).count(), 1);
+}
+
+/// Review 2 #12: a board whose auto approval was toggled, or that Noa does
+/// not report, gets no new float: a new board with the right setting is
+/// opened, and the old one is closed only when nothing is left on it.
+#[test]
+fn a_toggled_or_unconfirmed_board_is_never_reused() {
+    let (_temp, root) = root();
+    let (_repo, scope, _) = git_project();
+    let fake = Fake::new();
+    let go = AtomicBool::new(false);
+    let backend = backend(&fake, &root);
+    backend.turn(&change("run-1", &scope, &root), &go).unwrap();
+    backend
+        .turn(&request("run-2", RunKind::Document, Scope::Global, 0), &go)
+        .unwrap();
+    let (change_board, read_board) = {
+        let w = fake.w();
+        (w.boards[0].0, w.boards[1].0)
+    };
+    // The user turns the change board's auto approval off and the read
+    // board's on.
+    fake.w().boards[0].2 = false;
+    fake.w().boards[1].2 = true;
+    backend.turn(&change("run-3", &scope, &root), &go).unwrap();
+    backend
+        .turn(&request("run-4", RunKind::Document, Scope::Global, 0), &go)
+        .unwrap();
+    {
+        let w = fake.w();
+        assert_eq!(w.boards.len(), 4, "{:?}", w.boards);
+        assert!(w.boards[2].2, "a new change board auto-approves");
+        assert!(!w.boards[3].2, "a new read board does not");
+        let boards_used: Vec<u64> = w.floats.iter().map(|(_, b)| *b).collect();
+        assert_eq!(
+            boards_used,
+            [change_board, read_board, w.boards[2].0, w.boards[3].0]
+        );
+        // The old boards were empty: closed.
+        assert!(w.closed.contains(&change_board) && w.closed.contains(&read_board));
+    }
+    // After a restart, a recorded board whose setting changed is not
+    // taken back.
+    fake.w().boards[2].2 = false;
+    drop(backend);
+    super::tests::backend(&fake, &root)
+        .turn(&change("run-5", &scope, &root), &go)
+        .unwrap();
+    assert_eq!(fake.w().boards.len(), 5);
+    assert!(fake.w().boards[4].2);
+
+    // Noa that does not report the setting: a new board every time; one
+    // that still holds a pane left for the user stays open.
+    fake.w().approval_unknown = true;
+    let backend = super::tests::backend(&fake, &root);
+    fake.w().dialog = Some(("question", "Trust this directory?"));
+    assert!(
+        backend
+            .turn(&request("run-6", RunKind::Research, Scope::Global, 0), &go)
+            .is_err()
+    );
+    fake.w().dialog = None;
+    let held_board = fake.w().boards.last().unwrap().0;
+    backend
+        .turn(&request("run-7", RunKind::Research, Scope::Global, 0), &go)
+        .unwrap();
+    let w = fake.w();
+    assert_ne!(w.boards.last().unwrap().0, held_board);
+    assert!(!w.closed.contains(&held_board), "its pane is the user's");
+}
+
+/// D9 guard: during a T2 turn only the worktree may change; a change to
+/// the user's own checkout is 要確認.
+#[test]
+fn a_change_to_the_main_checkout_during_a_t2_turn_trips_the_guard() {
+    let (_temp, root) = root();
+    let (_repo, scope, repo) = git_project();
+    let fake = Fake::new();
+    fake.w().touch_on_submit = Some(repo.join("tracked.txt"));
+    let backend = backend(&fake, &root);
+    let result = backend.turn(&change("run-c", &scope, &root), &AtomicBool::new(false));
+    assert!(
+        matches!(&result, Err(BackendError::Failed(m))
+            if m.starts_with("要確認") && m.contains("tracked.txt") && m.contains("worktree の外")),
+        "{result:?}"
+    );
+}
+
+/// The folder-trust answer covers the directory Ember made for this run,
+/// and nothing else: a pane whose cwd is not that directory gets no key.
+#[test]
+fn claudes_trust_prompt_is_answered_only_for_embers_worktree() {
+    let (_temp, root) = root();
+    let (_repo, scope, repo) = git_project();
+    let fake = Fake::new();
+    fake.w().trust_prompt = true;
+    let backend = backend(&fake, &root);
+    let go = AtomicBool::new(false);
+    let done = backend.turn(&change("run-1", &scope, &root), &go).unwrap();
+    let typed = fake.typed(done.pane_id.unwrap());
+    assert_eq!(typed[0], "\r", "the trust prompt was answered: {typed:?}");
+
+    // The same prompt in a pane that is not in Ember's worktree.
+    fake.w().cwd_override = Some(repo.display().to_string());
+    let result = backend.turn(&change("run-2", &scope, &root), &go);
+    let pane = fake.w().spawned[1].0;
+    assert!(
+        matches!(&result, Err(BackendError::Failed(m)) if m.starts_with("要確認")),
+        "{result:?}"
+    );
+    assert!(fake.typed(pane).is_empty());
+    // Nor in the user's checkout for a read-only run.
+    fake.w().cwd_override = None;
+    let result = backend.turn(&request("run-3", RunKind::Document, scope, 0), &go);
+    assert!(
+        matches!(&result, Err(BackendError::Failed(_))),
+        "{result:?}"
+    );
+    let third = fake.w().spawned[2].0;
+    assert!(fake.typed(third).is_empty());
+}
+
+/// Review 2 #7: a turn whose end is not confirmed says its agent may still
+/// run, and the backend reports its pane gone only once it is.
+#[test]
+fn a_turn_left_running_is_reported_until_its_pane_is_gone() {
+    let (_temp, root) = root();
+    let (_repo, scope, _) = git_project();
+    let fake = Fake::new();
+    fake.w().dialog_on_submit = true;
+    let backend = backend(&fake, &root);
+    let go = AtomicBool::new(false);
+    let outcome = Backend::complete(&backend, &change("run-1", &scope, &root), &go);
+    assert!(
+        matches!(&outcome.result, Err(BackendError::Uncertain(m)) if m.starts_with("要確認")),
+        "{outcome:?}"
+    );
+    assert!(outcome.may_still_run);
+    let pane = fake.w().spawned[0].0;
+    let ids = ["run-1".to_owned(), "run-unknown".to_owned()];
+    assert!(backend.gone(&ids).is_empty(), "its pane is still open");
+    fake.w().remove(pane);
+    assert_eq!(backend.gone(&ids), ["run-1"]);
+
+    // A turn whose end was confirmed never was left running.
+    fake.w().dialog_on_submit = false;
+    let outcome = Backend::complete(&backend, &change("run-2", &scope, &root), &go);
+    assert!(outcome.result.is_ok() && !outcome.may_still_run);
+}
+
+/// FocusRun: a run's pane is brought forward only while it is the same
+/// pane (same instance and surface); a closed pane, a number reused by
+/// another surface, or a restarted Noa is refused and nothing is focused.
+#[test]
+fn focus_run_refuses_a_stale_pane() {
+    let (_temp, root) = root();
+    let fake = Fake::new();
+    // A run left at 要確認 with its pane open.
+    fake.w().dialog = Some(("question", "Trust this directory?"));
+    let backend = backend(&fake, &root);
+    let go = AtomicBool::new(false);
+    assert!(
+        backend
+            .turn(&request("run-1", RunKind::Research, Scope::Global, 0), &go)
+            .is_err()
+    );
+    let pane = fake.w().spawned[0].0;
+    assert_eq!(backend.focusable(), ["run-1"]);
+    backend.focus("run-1").unwrap();
+    assert_eq!(fake.w().focused, [pane]);
+    assert!(backend.focus("run-unknown").is_err());
+
+    // The number now belongs to another surface.
+    {
+        let mut w = fake.w();
+        w.panes.get_mut(&pane).unwrap().surface = "surface-other".into();
+        w.report(pane, "input", None, None);
+    }
+    assert!(backend.focusable().is_empty());
+    assert!(
+        backend
+            .focus("run-1")
+            .unwrap_err()
+            .contains("前面には出していません")
+    );
+    assert_eq!(fake.w().focused, [pane]);
+
+    // A second run's pane, then Noa restarts and hands that pane's number
+    // to another worker.
+    fake.w().dialog = Some(("question", "Trust this directory?"));
+    let _ = backend.turn(&request("run-2", RunKind::Research, Scope::Global, 0), &go);
+    let second = fake.w().spawned[1].0;
+    assert_eq!(backend.focusable(), ["run-2"]);
+    {
+        let mut w = fake.w();
+        w.up = false;
+        w.relink_at = Some(w.now);
+        w.restart_on_relink = true;
+        w.restart_reuses = Some(second);
+    }
+    // The first look finds the link gone.
+    assert!(backend.focus("run-2").is_err());
+    assert!(backend.focusable().is_empty());
+    // Past the backoff the backend reconnects, to the new Noa, which lists
+    // another pane under the run's old number (review 2 #13).
+    let attempts = fake.w().attempts;
+    fake.w().now += 10_000;
+    let error = backend.focus("run-2").unwrap_err();
+    {
+        let w = fake.w();
+        assert!(w.attempts > attempts, "the backend reconnected");
+        assert_eq!(w.instance, "noa-2");
+        assert_eq!(w.panes[&second].label, "someone-else");
+    }
+    assert!(error.contains("前面には出していません"), "{error}");
+    assert!(
+        backend.focusable().is_empty(),
+        "the same number on another Noa is not the run's pane"
+    );
+    assert_eq!(fake.w().focused, [pane], "nothing else was focused");
 }

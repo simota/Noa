@@ -5,10 +5,18 @@
 //! puts the run on a pane of Ember's read board (T0: the scope's long-lived
 //! pane, restarted when the context generation changes; T1: a disposable
 //! float), pastes one line naming the brief, and takes the result from a
-//! reply file in the agent's own writable area (`work/t0/<scope>/` or
-//! `work/t1/<run>/`), checked against the turn's nonce (D6, D7). The run is
-//! only a success once its turn has ended and the project is unchanged
-//! (`guard`). The service's lanes share one control connection.
+//! reply file in the agent's own writable area (`work/t0/<scope>/`,
+//! `work/t1/<run>/` or `work/t2/<run>/`), checked against the turn's nonce
+//! (D6, D7). The run is only a success once its turn has ended and the
+//! project is unchanged (`guard`). The service's lanes share one control
+//! connection.
+//!
+//! A T2 (change) run works in the detached worktree the service made for it
+//! (`worktree`, D9), on a float on the change board, whose auto approval is
+//! on (D6). The user's checkout is guarded like a read-only turn's: only
+//! the worktree may change. A turn whose end is never confirmed is reported
+//! as such ([`TurnOutcome::may_still_run`]), and the backend keeps watching
+//! for its pane to go ([`Backend::gone`]).
 
 pub mod guard;
 pub mod installed;
@@ -17,20 +25,24 @@ pub mod kind;
 pub mod pane;
 pub mod plan;
 pub mod reply;
+pub mod worktree;
 
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::backend::{Backend, BackendError, Completion, CompletionRequest};
+use crate::backend::{
+    Backend, BackendError, ChangeTarget, Completion, CompletionRequest, TurnOutcome,
+};
 use crate::model::{AgentKind, NoaStatus, Readiness, Scope, valid_id};
 use crate::store;
 use ipc::{Connect, IpcConnect, Noa, NoaError, PaneSpec, PaneView};
-use pane::{Millis, Shared, T0Pane};
+use pane::{BoardKind, Millis, RunPane, Shared, T0Pane};
 use plan::Tier;
 
 /// How long a lane sleeps between steps, with the shared lock released.
@@ -68,9 +80,11 @@ const LINK_GRACE: Millis = 30_000;
 /// hold may be a report in passing.
 const HELD_GRACE: Millis = 2_000;
 /// Claude Code's folder trust prompt, as Noa reports it, and the choice
-/// that trusts the folder. Answered only for a fresh personal-scope claude
-/// pane whose foreground agent is claude in Ember's own directory, never in
-/// a user's repository or for another agent (D8, review #14).
+/// that trusts the folder. Answered only for a fresh claude pane whose
+/// foreground agent is claude in the directory Ember started it in, and
+/// only where that directory is Ember's own: its store (personal scope) or
+/// the worktree it made for this T2 run. Never in a user's checkout or for
+/// another agent (D8, review #14).
 const CLAUDE_TRUST_DETAIL: &str = "trust this folder";
 const CLAUDE_TRUST_YES: &str = "Yes, I trust this folder";
 const TRUST_KEYS_MAX: u8 = 4;
@@ -110,7 +124,16 @@ pub struct NoaAgentBackend<C: Connect, K: Clock = SystemClock> {
     readiness: Arc<Mutex<Readiness>>,
     probe: Probe,
     probing: Arc<AtomicBool>,
+    /// Runs whose turn ended with the agent maybe still running
+    /// ([`TurnOutcome::may_still_run`]), for [`Backend::gone`].
+    left_open: Mutex<HashSet<String>>,
+    /// The last [`Backend::focusable`] answer, for when a turn holds the
+    /// connection.
+    focusable: Mutex<Vec<String>>,
 }
+
+/// Why a run's pane cannot be brought forward.
+const PANE_NOT_OPEN: &str = "この依頼のペインはもう開いていないか、Noa の再起動で別のペインになりました。前面には出していません";
 
 impl NoaAgentBackend<IpcConnect, SystemClock> {
     /// The backend for Ember's store at `root`, which must not be a
@@ -170,12 +193,14 @@ fn probe() -> Readiness {
 impl<C: Connect, K: Clock> NoaAgentBackend<C, K> {
     pub fn with(root: PathBuf, connect: C, clock: K, probe: Probe) -> Self {
         Self {
-            shared: Mutex::new(Shared::new(connect, root.join("board.json"))),
+            shared: Mutex::new(Shared::new(connect, root.clone())),
             root,
             clock,
             readiness: Arc::new(Mutex::new(Readiness::default())),
             probe,
             probing: Arc::new(AtomicBool::new(false)),
+            left_open: Mutex::new(HashSet::new()),
+            focusable: Mutex::new(Vec::new()),
         }
     }
 
@@ -197,7 +222,26 @@ impl<C: Connect, K: Clock> NoaAgentBackend<C, K> {
                 let key = store::digest(pane::scope_key(&request.scope).as_bytes());
                 work.join("t0").join(&key[..16])
             }
-            _ => work.join("t1").join(&request.run_id),
+            Tier::Produce => work.join("t1").join(&request.run_id),
+            Tier::Change => work.join("t2").join(&request.run_id),
+        }
+    }
+
+    /// A T2 run's worktree, which the service made and verified: the
+    /// agent's directory must be inside it and exist (D9).
+    fn change_target<'r>(
+        request: &'r CompletionRequest,
+        project: Option<&Path>,
+    ) -> Result<&'r ChangeTarget, BackendError> {
+        match (&request.worktree, project) {
+            (Some(target), Some(_))
+                if target.cwd.starts_with(&target.worktree) && target.cwd.is_dir() =>
+            {
+                Ok(target)
+            }
+            _ => Err(BackendError::Failed(
+                "変更の依頼の作業用 worktree がないため、開始していません".into(),
+            )),
         }
     }
 
@@ -208,6 +252,7 @@ impl<C: Connect, K: Clock> NoaAgentBackend<C, K> {
         result: Result<Completion, BackendError>,
         before: Option<&guard::Snapshot>,
         pane: Option<u64>,
+        tier: Tier,
     ) -> Result<Completion, BackendError> {
         let Some(before) = before else {
             return result;
@@ -223,7 +268,11 @@ impl<C: Connect, K: Clock> NoaAgentBackend<C, K> {
             Ok(diff) if diff.clean() => result,
             Ok(diff) => Err(BackendError::Failed(format!(
                 "{}{outcome}",
-                diff.message(pane)
+                if tier == Tier::Change {
+                    diff.change_message(pane)
+                } else {
+                    diff.message(pane)
+                }
             ))),
             Err(why) => Err(BackendError::Failed(format!(
                 "要確認: 実行後のプロジェクトの状態を確認できません（{why}）。返答は保存していません{outcome}"
@@ -232,30 +281,70 @@ impl<C: Connect, K: Clock> NoaAgentBackend<C, K> {
     }
 }
 
-impl<C, K> Backend for NoaAgentBackend<C, K>
+impl<C, K> NoaAgentBackend<C, K>
 where
     C: Connect + Send,
     C::Conn: Send,
     K: Clock,
 {
-    fn complete(
+    /// One turn: the brief, the pane, the reply, and the guard over the
+    /// project. `target` is a T2 run's worktree, already made.
+    fn run_turn(
         &self,
         request: &CompletionRequest,
         canceled: &AtomicBool,
-    ) -> Result<Completion, BackendError> {
-        if canceled.load(Ordering::Acquire) {
-            return Err(BackendError::Canceled);
-        }
-        if !valid_id(&request.run_id) {
-            return Err(BackendError::Failed("依頼の識別子が不正です".into()));
-        }
-        let area = self.area(request);
-        let project = match &request.scope {
-            Scope::Project { root } => Some(PathBuf::from(root)),
-            Scope::Global => None,
+        project: Option<&Path>,
+        target: Option<&ChangeTarget>,
+    ) -> TurnOutcome {
+        let (mut turn, before) = match self.start_turn(request, project, target) {
+            Ok(started) => started,
+            Err(error) => return Err(error).into(),
         };
-        let launch =
-            plan::launch(&request.plan, &area, project.as_deref()).map_err(BackendError::Failed)?;
+        let result = loop {
+            let outcome = {
+                let mut shared = self.lock();
+                turn.step(&mut shared, &self.clock, &self.readiness, canceled)
+            };
+            match outcome {
+                Some(result) => break result,
+                None => self.clock.sleep(POLL),
+            }
+        };
+        let may_still_run = turn.sent && !turn.ended;
+        if may_still_run {
+            self.left_open
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(request.run_id.clone());
+        }
+        let result = if turn.sent {
+            Self::guarded(result, before.as_ref(), turn.pane, request.plan.tier)
+        } else {
+            result
+        };
+        TurnOutcome {
+            result,
+            may_still_run,
+        }
+    }
+
+    /// Everything before the pane: the brief on disk, the project's state
+    /// recorded, and the turn ready to step.
+    fn start_turn<'r>(
+        &self,
+        request: &'r CompletionRequest,
+        project: Option<&Path>,
+        target: Option<&ChangeTarget>,
+    ) -> Result<(Turn<'r>, Option<guard::Snapshot>), BackendError> {
+        let tier = request.plan.tier;
+        let area = self.area(request);
+        let launch = plan::launch(
+            &request.plan,
+            &area,
+            project,
+            target.map(|t| t.cwd.as_path()),
+        )
+        .map_err(BackendError::Failed)?;
         let run_dir = self.runs().join(&request.run_id);
         store::private_directory(&run_dir).map_err(BackendError::Failed)?;
         store::private_directory(&area).map_err(BackendError::Failed)?;
@@ -270,18 +359,20 @@ where
                 )));
             }
         }
-        let brief_path = run_dir.join(reply::BRIEF_FILE);
-        let brief = reply::brief(request, &reply_path, &nonce).map_err(BackendError::Failed)?;
-        store::atomic_write(&brief_path, &brief).map_err(BackendError::Failed)?;
-        // The project's state before the turn: a read-only turn that changed
-        // it is never a success, and one that cannot be compared in full is
-        // not sent at all.
-        let before = match &project {
+        // The project's state before the turn: a turn that changed it (for
+        // T2: the user's checkout, outside the worktree) is never a success,
+        // and one that cannot be compared in full is not sent at all.
+        let before = match project {
             Some(root) => {
                 let snapshot = guard::Snapshot::take(root).map_err(BackendError::Failed)?;
                 if !snapshot.incomplete.is_empty() {
+                    let what = if tier == Tier::Change {
+                        "変更の依頼"
+                    } else {
+                        "読み取り専用の依頼"
+                    };
                     return Err(BackendError::Failed(format!(
-                        "要確認: このプロジェクトは変更を完全には検査できないため、読み取り専用の依頼を送っていません（{}）",
+                        "要確認: このプロジェクトは変更を完全には検査できないため、{what}を送っていません（{}）",
                         snapshot.incomplete.join("、")
                     )));
                 }
@@ -289,15 +380,27 @@ where
             }
             None => None,
         };
-        let auto_trust =
-            request.plan.agent == AgentKind::Claude && matches!(request.scope, Scope::Global);
+        let brief_path = run_dir.join(reply::BRIEF_FILE);
+        let extra = reply::BriefFor {
+            // D5: a conversation may delegate a change only in a project
+            // with a Git repository; the service checks again.
+            delegable: tier == Tier::Converse && before.as_ref().is_some_and(|b| b.is_git()),
+            target,
+        };
+        let brief =
+            reply::brief(request, &reply_path, &nonce, extra).map_err(BackendError::Failed)?;
+        store::atomic_write(&brief_path, &brief).map_err(BackendError::Failed)?;
+        // Claude's folder trust is answered only in Ember's own directories:
+        // the store (personal scope) or this run's worktree.
+        let auto_trust = request.plan.agent == AgentKind::Claude
+            && (matches!(request.scope, Scope::Global) || tier == Tier::Change);
         let spec = PaneSpec {
             argv: launch.argv,
             cwd: launch.cwd,
             env: launch.env,
             label: pane::label(&request.scope, request.kind),
         };
-        let mut turn = Turn::new(
+        let turn = Turn::new(
             request,
             spec,
             Sent {
@@ -309,21 +412,81 @@ where
             auto_trust,
             self.clock.now(),
         );
-        let result = loop {
-            let outcome = {
-                let mut shared = self.lock();
-                turn.step(&mut shared, &self.clock, &self.readiness, canceled)
-            };
-            match outcome {
-                Some(result) => break result,
-                None => self.clock.sleep(POLL),
-            }
-        };
-        if turn.sent {
-            Self::guarded(result, before.as_ref(), turn.pane)
-        } else {
-            result
+        Ok((turn, before))
+    }
+}
+
+impl<C, K> Backend for NoaAgentBackend<C, K>
+where
+    C: Connect + Send,
+    C::Conn: Send,
+    K: Clock,
+{
+    fn complete(&self, request: &CompletionRequest, canceled: &AtomicBool) -> TurnOutcome {
+        if canceled.load(Ordering::Acquire) {
+            return Err(BackendError::Canceled).into();
         }
+        if !valid_id(&request.run_id) {
+            return Err(BackendError::Failed("依頼の識別子が不正です".into())).into();
+        }
+        let project = match &request.scope {
+            Scope::Project { root } => Some(PathBuf::from(root)),
+            Scope::Global => None,
+        };
+        let target = match request.plan.tier {
+            Tier::Change => match Self::change_target(request, project.as_deref()) {
+                Ok(target) => Some(target),
+                Err(error) => return Err(error).into(),
+            },
+            Tier::Converse | Tier::Produce => None,
+        };
+        self.run_turn(request, canceled, project.as_deref(), target)
+    }
+
+    fn gone(&self, runs: &[String]) -> Vec<String> {
+        // A turn holding the connection is never waited for.
+        let Ok(mut shared) = self.shared.try_lock() else {
+            return Vec::new();
+        };
+        if !shared.up() {
+            return Vec::new();
+        }
+        shared.drain(self.clock.now());
+        let left = self.left_open.lock().unwrap_or_else(|e| e.into_inner());
+        // `shared.runs` keeps a run's pane while Noa lists it; once a left
+        // open pane closes, or its Noa is gone, it is forgotten.
+        runs.iter()
+            .filter(|run| left.contains(*run) && !shared.runs.contains_key(*run))
+            .cloned()
+            .collect()
+    }
+
+    fn focus(&self, run_id: &str) -> Result<(), String> {
+        let now = self.clock.now();
+        let mut shared = self.lock();
+        if !shared.runs.contains_key(run_id) {
+            return Err(PANE_NOT_OPEN.into());
+        }
+        if !shared.sync(now, &self.readiness) {
+            return Err(format!(
+                "Noa に接続できないため、ペインを前面に出せません（{}）",
+                shared.link_detail
+            ));
+        }
+        let pane = shared.run_pane(run_id).ok_or(PANE_NOT_OPEN)?;
+        shared
+            .call(now, |c| c.focus_pane(pane))
+            .map_err(|e| format!("ペイン {pane} を前面に出せません: {e}"))
+    }
+
+    fn focusable(&self) -> Vec<String> {
+        let mut cache = self.focusable.lock().unwrap_or_else(|e| e.into_inner());
+        // A turn holding the connection is never waited for.
+        if let Ok(mut shared) = self.shared.try_lock() {
+            shared.drain(self.clock.now());
+            *cache = shared.focusable();
+        }
+        cache.clone()
     }
 
     fn readiness(&self) -> Readiness {
@@ -476,9 +639,35 @@ impl<'a> Turn<'a> {
         self.request.plan.tier
     }
 
-    /// T1 panes belong to their run and close with it; a T0 pane stays.
+    /// T1 and T2 panes belong to their run and close with it; a T0 pane
+    /// stays.
     fn owned(&self) -> bool {
         self.tier() != Tier::Converse
+    }
+
+    /// T2 floats go on the change board (auto approval on), the others on
+    /// the read board (D6).
+    fn board(&self) -> BoardKind {
+        if self.tier() == Tier::Change {
+            BoardKind::Change
+        } else {
+            BoardKind::Read
+        }
+    }
+
+    /// Records the pane this run took, so its 要確認 card can bring it
+    /// forward while it is still that pane.
+    fn took<C: Connect>(&mut self, shared: &mut Shared<C>, pane: u64) {
+        self.pane = Some(pane);
+        self.epoch = shared.epoch;
+        shared.runs.insert(
+            self.request.run_id.clone(),
+            RunPane {
+                pane,
+                epoch: shared.epoch,
+                surface: self.surface.clone(),
+            },
+        );
     }
 
     fn step<C: Connect>(
@@ -525,6 +714,11 @@ impl<'a> Turn<'a> {
                     if let Some(t0) = shared.t0.values_mut().find(|t0| t0.pane == id) {
                         t0.surface.get_or_insert_with(|| surface.clone());
                     }
+                    if let Some(run) = shared.runs.get_mut(&self.request.run_id)
+                        && run.pane == id
+                    {
+                        run.surface.get_or_insert_with(|| surface.clone());
+                    }
                 }
             }
         }
@@ -566,6 +760,7 @@ impl<'a> Turn<'a> {
             agent: self.request.plan.agent,
             setup: self.request.plan.setup.clone(),
             pane_id: Some(pane),
+            delegate: reply.delegate,
         })
     }
 
@@ -596,9 +791,8 @@ impl<'a> Turn<'a> {
                 .view(t0.pane)
                 .is_some_and(|view| pane::same_surface(t0.surface.as_deref(), &view));
             if current && t0.generation == self.request.generation && t0.plan == self.request.plan {
-                self.pane = Some(t0.pane);
-                self.epoch = shared.epoch;
                 self.surface = t0.surface.clone();
+                self.took(shared, t0.pane);
                 self.fresh = false;
                 self.enter_prepare(now);
                 return None;
@@ -616,11 +810,10 @@ impl<'a> Turn<'a> {
             ));
         }
         self.spawns += 1;
-        match shared.spawn(now, &self.board_cwd, &self.spec) {
+        match shared.spawn(now, self.board(), &self.board_cwd, &self.spec) {
             Ok(id) => {
-                self.pane = Some(id);
-                self.epoch = shared.epoch;
                 self.surface = None;
+                self.took(shared, id);
                 self.fresh = true;
                 if self.tier() == Tier::Converse {
                     shared.t0.insert(
@@ -1042,7 +1235,7 @@ impl<'a> Turn<'a> {
             }
         };
         let settled = now.saturating_sub(since);
-        match reply::parse(&bytes, &self.nonce) {
+        match reply::parse(&bytes, &self.nonce, self.tier() == Tier::Converse) {
             Ok(reply) if idle_after || settled >= REPLY_STABLE_FOR => Some(Ok(reply)),
             Err(error)
                 if (idle_after && settled >= REPLY_STABLE_FOR) || settled >= INVALID_STABLE_FOR =>

@@ -17,7 +17,12 @@
 //! locks, and a repository whose own config defines a filter (clean/smudge
 //! or a long-running process, which `git status` may start to compare a
 //! dirty file) or that has submodules (whose own config `git status` would
-//! read) is refused before any pane opens.
+//! read) is refused before any pane opens. The comparison after the turn
+//! checks again before it runs `git status`: a filter, or any other change
+//! to the repository's config, added during the turn is 要確認 and nothing
+//! else is run (review 2 #2). The config and the local branches and tags
+//! are part of the snapshot, so a turn that changed the shared Git state
+//! without touching a file is not clean either.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -60,6 +65,10 @@ enum Kind {
     Git {
         top: PathBuf,
         head: Option<String>,
+        /// [`config_fingerprint`] of the repository.
+        config: String,
+        /// Local branch or tag → the object it names.
+        refs: BTreeMap<String, String>,
         /// Path → its status record.
         status: BTreeMap<String, String>,
         /// Path → content fingerprint.
@@ -100,7 +109,7 @@ impl Snapshot {
         }
         match git(root, &["rev-parse", "--show-toplevel"]) {
             Ok(top) => {
-                let top = PathBuf::from(String::from_utf8_lossy(&top).trim_end_matches('\n'));
+                let top = PathBuf::from(output_line(&top));
                 refuse_unsafe_repository(&top)?;
                 git_snapshot(&top, limits)
             }
@@ -109,10 +118,26 @@ impl Snapshot {
         }
     }
 
-    /// Takes the state again and names what differs.
+    /// Whether the project is a Git repository (not a plain listing).
+    pub fn is_git(&self) -> bool {
+        matches!(self.kind, Kind::Git { .. })
+    }
+
+    /// Takes the state again and names what differs. A repository whose
+    /// config changed since the snapshot (a filter added, say) is reported
+    /// as changed without running `git status`, which could start it.
     pub fn diff(&self) -> Result<Diff, String> {
         let now = match &self.kind {
-            Kind::Git { top, .. } => git_snapshot(top, self.limits)?,
+            Kind::Git { top, config, .. } => {
+                refuse_unsafe_repository(top)?;
+                if config_fingerprint(top)? != *config {
+                    return Ok(Diff {
+                        paths: vec![CONFIG_CHANGED.into()],
+                        incomplete: Vec::new(),
+                    });
+                }
+                git_snapshot(top, self.limits)?
+            }
             Kind::Listing { root, .. } => listing(root, self.limits),
         };
         Ok(compare(self, &now))
@@ -124,9 +149,19 @@ impl Diff {
         self.paths.is_empty() && self.incomplete.is_empty()
     }
 
-    /// The 要確認 message for a turn whose project changed or could not be
-    /// compared in full.
+    /// The 要確認 message for a read-only turn whose project changed or
+    /// could not be compared in full.
     pub fn message(&self, pane: Option<u64>) -> String {
+        self.describe(pane, "読み取り専用の実行")
+    }
+
+    /// The same for a T2 turn: its agent may write only in Ember's
+    /// worktree, so any change to the user's own checkout is 要確認.
+    pub fn change_message(&self, pane: Option<u64>) -> String {
+        self.describe(pane, "変更の実行（作業用 worktree の外）")
+    }
+
+    fn describe(&self, pane: Option<u64>, during: &str) -> String {
         let pane = pane.map(|p| format!("ペイン {p} の")).unwrap_or_default();
         let incomplete = if self.incomplete.is_empty() {
             String::new()
@@ -138,7 +173,7 @@ impl Diff {
         };
         if self.paths.is_empty() {
             return format!(
-                "要確認: {pane}読み取り専用の実行の前後で、プロジェクトの状態を{incomplete}変更がなかったことを確認できないため、返答は保存していません"
+                "要確認: {pane}{during}の前後で、プロジェクトの状態を{incomplete}変更がなかったことを確認できないため、返答は保存していません"
             );
         }
         let mut named: Vec<&str> = self.paths.iter().take(NAMED).map(String::as_str).collect();
@@ -150,7 +185,7 @@ impl Diff {
             String::new()
         };
         format!(
-            "要確認: {pane}読み取り専用の実行中にプロジェクトが変わりました: {}{rest}。{incomplete}エージェント以外（ご自身の編集など）による変更の可能性もあります。差分を確認してください。返答は保存していません",
+            "要確認: {pane}{during}中にプロジェクトが変わりました: {}{rest}。{incomplete}エージェント以外（ご自身の編集など）による変更の可能性もあります。差分を確認してください。返答は保存していません",
             named.join(", ")
         )
     }
@@ -175,12 +210,16 @@ fn compare(before: &Snapshot, after: &Snapshot) -> Diff {
         (
             Kind::Git {
                 head: h1,
+                config: g1,
+                refs: r1,
                 status: s1,
                 hashes: c1,
                 ..
             },
             Kind::Git {
                 head: h2,
+                config: g2,
+                refs: r2,
                 status: s2,
                 hashes: c2,
                 ..
@@ -189,9 +228,21 @@ fn compare(before: &Snapshot, after: &Snapshot) -> Diff {
             changed(s1, s2);
             changed(c1, c2);
             paths.sort();
+            let mut shared: Vec<String> = Vec::new();
             if h1 != h2 {
-                paths.insert(0, "HEAD".into());
+                shared.push("HEAD".into());
             }
+            if g1 != g2 {
+                shared.push(CONFIG_CHANGED.into());
+            }
+            shared.extend(
+                r1.keys()
+                    .chain(r2.keys().filter(|k| !r1.contains_key(*k)))
+                    .filter(|k| r1.get(*k) != r2.get(*k))
+                    .cloned(),
+            );
+            shared.append(&mut paths);
+            paths = shared;
         }
         (Kind::Listing { files: f1, .. }, Kind::Listing { files: f2, .. }) => {
             paths = f1
@@ -209,16 +260,42 @@ fn compare(before: &Snapshot, after: &Snapshot) -> Diff {
     Diff { paths, incomplete }
 }
 
-enum GitError {
+/// How a config change is named among the changed paths.
+const CONFIG_CHANGED: &str = "Git の設定";
+
+/// One path or name git printed on a line: exactly one trailing newline is
+/// the separator, so a name that itself ends in a newline is kept whole
+/// (review 2 #4).
+pub(super) fn output_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
+}
+
+/// A fingerprint of the configuration git sees in `dir` (the repository's
+/// own config and what it includes; never system or global config), so a
+/// change made during a turn is found before git runs again.
+pub(super) fn config_fingerprint(dir: &Path) -> Result<String, String> {
+    let list = git(dir, &["config", "--list", "--includes", "-z"]).map_err(failed)?;
+    Ok(crate::store::digest(&list))
+}
+
+pub(super) enum GitError {
     NotARepository,
     Failed(String),
+}
+
+/// What one bounded git run ended with.
+pub(super) struct GitOutput {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
 }
 
 /// Runs git bounded in time and output, reading only the repository's own
 /// config (no system or global config, no `GIT_*` from the caller), with
 /// hooks and fsmonitor off and no optional locks, so `git status` never
-/// rewrites the index.
-fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+/// rewrites the index. The T2 worktree commands run the same way.
+pub(super) fn run_git(dir: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, String> {
     let mut command = Command::new("git");
     command
         .args([
@@ -245,7 +322,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
         .env("GIT_TERMINAL_PROMPT", "0");
     let mut child = command
         .spawn()
-        .map_err(|e| GitError::Failed(format!("git を起動できません: {e}")))?;
+        .map_err(|e| format!("git を起動できません: {e}"))?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let out = std::thread::spawn(move || {
@@ -260,7 +337,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
         let _ = (&mut stderr).take(4096).read_to_end(&mut bytes);
         bytes
     });
-    let deadline = Instant::now() + GIT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -268,41 +345,54 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(GitError::Failed(
-                    "要確認: プロジェクトの Git 状態を時間内に確認できませんでした".into(),
-                ));
+                return Err("要確認: Git の処理が時間内に終わりませんでした".into());
             }
         }
     };
-    let bytes = out
+    let stdout = out
         .join()
         .ok()
         .and_then(Result::ok)
-        .ok_or_else(|| GitError::Failed("git の出力を読めません".into()))?;
-    let stderr = err.join().unwrap_or_default();
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
-        if stderr.contains("not a git repository") {
+        .ok_or_else(|| "git の出力を読めません".to_owned())?;
+    if stdout.len() > MAX_STATUS_BYTES {
+        return Err("要確認: Git の出力が多すぎて記録できません".into());
+    }
+    let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+    Ok(GitOutput {
+        code: status.code(),
+        stdout,
+        stderr,
+    })
+}
+
+/// [`run_git`] for a command that must succeed, as the guard runs it.
+pub(super) fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let output = run_git(dir, args, GIT_TIMEOUT).map_err(|why| {
+        GitError::Failed(if why.contains("時間内") {
+            "要確認: プロジェクトの Git 状態を時間内に確認できませんでした".into()
+        } else if why.contains("多すぎ") {
+            "要確認: プロジェクトの変更が多すぎて Git 状態を記録できません".into()
+        } else {
+            why
+        })
+    })?;
+    if output.code != Some(0) {
+        if output.stderr.contains("not a git repository") {
             return Err(GitError::NotARepository);
         }
         // `git config --get-regexp` with no match.
-        if args.first() == Some(&"config") && status.code() == Some(1) {
+        if args.first() == Some(&"config") && output.code == Some(1) {
             return Ok(Vec::new());
         }
         return Err(GitError::Failed(format!(
             "プロジェクトの Git 状態を確認できません（{}）",
-            stderr.lines().next().unwrap_or("git が失敗しました")
+            output.stderr.lines().next().unwrap_or("git が失敗しました")
         )));
     }
-    if bytes.len() > MAX_STATUS_BYTES {
-        return Err(GitError::Failed(
-            "要確認: プロジェクトの変更が多すぎて Git 状態を記録できません".into(),
-        ));
-    }
-    Ok(bytes)
+    Ok(output.stdout)
 }
 
-fn failed(error: GitError) -> String {
+pub(super) fn failed(error: GitError) -> String {
     match error {
         GitError::NotARepository => "プロジェクトが Git リポジトリではなくなりました".to_owned(),
         GitError::Failed(why) => why,
@@ -311,7 +401,7 @@ fn failed(error: GitError) -> String {
 
 /// A repository whose check could start project code, or could not cover
 /// it, is refused before the turn.
-fn refuse_unsafe_repository(top: &Path) -> Result<(), String> {
+pub(super) fn refuse_unsafe_repository(top: &Path) -> Result<(), String> {
     let filters =
         git(top, &["config", "--includes", "--get-regexp", r"^filter\."]).map_err(failed)?;
     let filters = String::from_utf8_lossy(&filters);
@@ -335,6 +425,22 @@ fn git_snapshot(top: &Path, limits: Limits) -> Result<Snapshot, String> {
     let head = git(top, &["rev-parse", "--verify", "-q", "HEAD"])
         .ok()
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned());
+    let config = config_fingerprint(top)?;
+    let refs = git(
+        top,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            "refs/heads",
+            "refs/tags",
+        ],
+    )
+    .map_err(failed)?;
+    let refs = String::from_utf8_lossy(&refs)
+        .lines()
+        .filter_map(|line| line.split_once('\0'))
+        .map(|(name, object)| (name.to_owned(), object.to_owned()))
+        .collect();
     let raw = git(
         top,
         &[
@@ -371,6 +477,8 @@ fn git_snapshot(top: &Path, limits: Limits) -> Result<Snapshot, String> {
         kind: Kind::Git {
             top: top.to_path_buf(),
             head,
+            config,
+            refs,
             status,
             hashes,
         },
@@ -511,6 +619,147 @@ fn listing(root: &Path, limits: Limits) -> Snapshot {
         limits,
         incomplete,
     }
+}
+
+/// The parts of a repository's common Git directory that every checkout
+/// shares and that a T2 agent could change from its worktree without
+/// touching a file the checkout guard sees (review 2 #1): the config and
+/// `config.worktree`, the hooks, the refs and `packed-refs`, the worktree
+/// registry and `info/`. Objects, logs and the main checkout's own `HEAD`
+/// and index are not covered.
+const SHARED: &[&str] = &[
+    "config",
+    "config.worktree",
+    "hooks",
+    "info",
+    "packed-refs",
+    "refs",
+    "worktrees",
+];
+
+/// The shared Git area of a repository at one moment, recorded around a T2
+/// turn: path → content fingerprint, bounded like the checkout guard and
+/// incomplete past a bound or on anything it cannot read. Ember's own
+/// worktree registration (`worktrees/<own>/`, which the agent's own work in
+/// its worktree updates) is left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedGit {
+    common: PathBuf,
+    own: String,
+    limits: Limits,
+    entries: BTreeMap<String, String>,
+    /// Why this record does not cover everything.
+    pub incomplete: Vec<String>,
+}
+
+impl SharedGit {
+    /// Records `common` (a canonical common Git directory) leaving out the
+    /// registration `worktrees/<own>`.
+    pub fn take(common: &Path, own: &str) -> Self {
+        Self::take_with(common, own, Limits::default())
+    }
+
+    pub fn take_with(common: &Path, own: &str, limits: Limits) -> Self {
+        let (entries, incomplete) = shared_entries(common, own, limits);
+        Self {
+            common: common.to_path_buf(),
+            own: own.to_owned(),
+            limits,
+            entries,
+            incomplete,
+        }
+    }
+
+    /// Records the area again and names what differs, as paths under the
+    /// common directory's own name (`.git/config`).
+    pub fn diff(&self) -> Diff {
+        let (now, incomplete_now) = shared_entries(&self.common, &self.own, self.limits);
+        let mut incomplete = self.incomplete.clone();
+        for why in incomplete_now {
+            if !incomplete.contains(&why) {
+                incomplete.push(why);
+            }
+        }
+        let name = self
+            .common
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut paths: Vec<String> = self
+            .entries
+            .keys()
+            .chain(now.keys().filter(|k| !self.entries.contains_key(*k)))
+            .filter(|k| self.entries.get(*k) != now.get(*k))
+            .map(|k| format!("{name}/{k}"))
+            .collect();
+        paths.sort();
+        Diff { paths, incomplete }
+    }
+}
+
+impl Diff {
+    /// The 要確認 message for a T2 turn during which the repository's
+    /// shared Git area changed or could not be compared in full.
+    pub fn shared_message(&self) -> String {
+        self.describe(None, "変更の実行（リポジトリの共有 Git 領域）")
+    }
+}
+
+fn shared_entries(
+    common: &Path,
+    own: &str,
+    limits: Limits,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut entries = BTreeMap::new();
+    let mut incomplete = Vec::new();
+    let mut budget = limits.bytes;
+    let skip = PathBuf::from("worktrees").join(own);
+    let mut queue: std::collections::VecDeque<PathBuf> = SHARED.iter().map(PathBuf::from).collect();
+    while let Some(relative) = queue.pop_front() {
+        if relative == skip {
+            continue;
+        }
+        if entries.len() >= limits.listing {
+            incomplete.push(format!(
+                "共有 Git 領域の項目が {} 件の上限を超えています",
+                limits.listing
+            ));
+            break;
+        }
+        let path = common.join(&relative);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            // Absent: nothing to record (it shows as new if it appears).
+            continue;
+        };
+        let key = relative.display().to_string();
+        if meta.is_dir() {
+            entries.insert(key.clone(), "dir".into());
+            match std::fs::read_dir(&path) {
+                Ok(children) => {
+                    let mut children: Vec<_> = children
+                        .filter_map(Result::ok)
+                        .map(|e| relative.join(e.file_name()))
+                        .collect();
+                    children.sort();
+                    queue.extend(children);
+                }
+                Err(_) => incomplete.push(format!("{key} を読めません")),
+            }
+            continue;
+        }
+        match fingerprint(&path, &mut budget) {
+            Ok(print) => {
+                entries.insert(key, print);
+            }
+            Err(why) => {
+                incomplete.push(format!("{key}: {why}"));
+                if budget == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    (entries, incomplete)
 }
 
 #[cfg(test)]
@@ -695,5 +944,86 @@ mod tests {
             keys,
             ["a b.txt", "conflict.txt", "new.txt", "old.txt", "x y.txt"]
         );
+    }
+
+    /// Review 2 #1: the shared Git area's config, hooks, refs, info and
+    /// other worktree registrations are compared; Ember's own registration
+    /// is not; past a bound the record is incomplete.
+    #[test]
+    fn the_shared_git_area_names_what_changed_except_embers_own_entry() {
+        let (_temp, root) = repo();
+        let common = root.join(".git");
+        std::fs::create_dir_all(common.join("worktrees/run-1")).unwrap();
+        std::fs::write(common.join("worktrees/run-1/HEAD"), "a").unwrap();
+        let before = SharedGit::take(&common, "run-1");
+        assert!(before.incomplete.is_empty(), "{:?}", before.incomplete);
+        assert!(before.diff().clean());
+        // Ember's own registration changes with the agent's work.
+        std::fs::write(common.join("worktrees/run-1/HEAD"), "b").unwrap();
+        std::fs::write(common.join("worktrees/run-1/index"), "i").unwrap();
+        assert!(before.diff().clean(), "{:?}", before.diff());
+        git_in(&root, &["config", "core.pager", "less"]);
+        std::fs::create_dir_all(common.join("hooks")).unwrap();
+        std::fs::write(common.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        git_in(&root, &["branch", "side"]);
+        std::fs::create_dir_all(common.join("info")).unwrap();
+        std::fs::write(common.join("info/exclude"), "*\n").unwrap();
+        std::fs::create_dir_all(common.join("worktrees/other")).unwrap();
+        let diff = before.diff();
+        for path in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".git/refs/heads/side",
+            ".git/info/exclude",
+            ".git/worktrees/other",
+        ] {
+            assert!(diff.paths.iter().any(|p| p == path), "{path}: {diff:?}");
+        }
+        assert!(!diff.paths.iter().any(|p| p.contains("run-1")), "{diff:?}");
+        assert!(diff.shared_message().starts_with("要確認"));
+        let tight = Limits {
+            listing: 2,
+            ..Limits::default()
+        };
+        assert!(
+            !SharedGit::take_with(&common, "run-1", tight)
+                .incomplete
+                .is_empty()
+        );
+    }
+
+    /// Review 2 #2: a filter added during the turn is found before the
+    /// comparison runs `git status`, which would start it; any other config
+    /// change is named without running status either.
+    #[test]
+    fn a_filter_or_config_added_during_the_turn_is_found_before_status_runs() {
+        let (_temp, root) = repo();
+        let before = Snapshot::take(&root).unwrap();
+        let marker = root.join("filter-ran");
+        std::fs::write(root.join(".gitattributes"), "*.txt filter=side\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "dirty").unwrap();
+        git_in(
+            &root,
+            &[
+                "config",
+                "filter.side.clean",
+                &format!("touch '{}'; cat", marker.display()),
+            ],
+        );
+        let error = before.diff().unwrap_err();
+        assert!(error.contains("filter.side.clean"), "{error}");
+        assert!(!marker.exists(), "the filter must not run");
+
+        let (_temp, root) = repo();
+        let before = Snapshot::take(&root).unwrap();
+        git_in(&root, &["config", "core.pager", "less"]);
+        assert_eq!(before.diff().unwrap().paths, [CONFIG_CHANGED]);
+    }
+
+    #[test]
+    fn one_newline_ends_a_line_of_git_output() {
+        assert_eq!(output_line(b"/a/repo\n"), "/a/repo");
+        assert_eq!(output_line(b"/a/repo\n\n"), "/a/repo\n");
+        assert_eq!(output_line(b"/a/repo"), "/a/repo");
     }
 }

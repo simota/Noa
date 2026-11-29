@@ -98,5 +98,6 @@ pub(crate) fn view(kind: &str) -> View {
             Readiness::ready()
         },
         notice: Some("デモ表示です。外部への送信や実行は行いません。".into()),
+        focusable_runs: Vec::new(),
     }
 }

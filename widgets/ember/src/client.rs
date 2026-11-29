@@ -277,21 +277,27 @@ impl Client {
             .ok_or("引き継ぎ内容が応答にありません")?;
         serde_json::from_str(&text).map_err(|_| "引き継ぎ内容を確認できません".into())
     }
+
+    /// Brings the run's pane forward in Noa, only while it is still the
+    /// pane the run used (a 要確認 card's action).
+    pub fn focus_run(&self, run_id: &str) -> Result<(), String> {
+        self.call(&Request::FocusRun {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: run_id.into(),
+        })
+        .map(drop)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Backend, BackendError, Completion, CompletionRequest};
+    use crate::backend::{Backend, CompletionRequest, TurnOutcome};
     use std::sync::{Arc, atomic::AtomicBool};
 
     struct NoDispatch;
     impl Backend for NoDispatch {
-        fn complete(
-            &self,
-            _: &CompletionRequest,
-            _: &AtomicBool,
-        ) -> Result<Completion, BackendError> {
+        fn complete(&self, _: &CompletionRequest, _: &AtomicBool) -> TurnOutcome {
             panic!("viewing or acknowledging an existing request must not call a provider")
         }
     }

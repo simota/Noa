@@ -624,8 +624,8 @@ fn disclosure(tree: &mut UiTree, parent: WidgetId, title: &str, expanded: bool) 
 /// Fills the drawer overlay `root` for `input.worker`, its result file
 /// shown as `input.preview` when one was read (dashboard-worker-list AC9):
 /// the head (mark, label, kind), then 状態, 操作, 結果・差分, and the
-/// collapsed 指示と画面ログ and 実行情報; まとめて閉じる and 閉じる stay below
-/// the scrolling content. What time changes registers `Pulse::Drawer` in
+/// collapsed 指示と画面ログ and 実行情報; まとめて閉じる, 引継ぎ and 閉じる stay
+/// below the scrolling content. What time changes registers `Pulse::Drawer` in
 /// `reg.pulses`, each label with its [`Slot`].
 pub(super) fn build(
     tree: &mut UiTree,
@@ -736,6 +736,7 @@ pub(super) fn build(
     // send field with its guards and hints.
     let actions = section(tree, scroll, "操作");
     let (mut open, mut start_send, mut close_pane) = (None, None, None);
+    let mut multiline_button = None;
     if worker.is_closed() {
         muted_line(tree, actions, CLOSED_PANE, 2);
     } else {
@@ -756,11 +757,13 @@ pub(super) fn build(
             "ペインを閉じる"
         };
         close_pane = Some(small_button(tree, row, close_label, confirm_close));
+        if !multiline && worker.state != State::Permission {
+            multiline_button = Some(small_button(tree, row, "複数行で編集", false));
+        }
         if feed.link.as_ref() == Some(&Link::Live) && !feed.can_focus {
             muted_line(tree, actions, NEEDS_CONTROL, 4);
         }
     }
-    let mut multiline_button = None;
     let (send_field, send_button) = if worker.is_closed() {
         muted_line(tree, actions, CLOSED_SEND_GUARD, 2);
         (None, None)
@@ -802,8 +805,6 @@ pub(super) fn build(
             }
             (field, row)
         } else {
-            let mode = tree.insert(Some(actions), Container::row());
-            multiline_button = Some(small_button(tree, mode, "複数行で編集", false));
             let row = tree.insert(
                 Some(actions),
                 Container::row()
@@ -849,14 +850,6 @@ pub(super) fn build(
         );
         small_button(tree, row, DIFF, false)
     });
-    let handoff = small_button(tree, results, "引継ぎを作成…", false);
-    muted_line(
-        tree,
-        results,
-        "依頼と結果ファイルを読み込み、コピー・保存する内容を確認します",
-        2,
-    );
-
     // 4. 指示と画面ログ (collapsed): the task and the screen tail.
     let instructions = disclosure(tree, scroll, DISCLOSURES[0], expanded[0]);
     let task = tree.insert(
@@ -1019,7 +1012,8 @@ pub(super) fn build(
         small_button(tree, row, &label, armed)
     });
 
-    // 閉じる stays below the scrolling content, always reachable.
+    // Both actions stay reachable while reading long instructions or
+    // results; they add no rows to the worker's scrolling details.
     let buttons = tree.insert(
         Some(root),
         Container::new(Style {
@@ -1035,6 +1029,7 @@ pub(super) fn build(
             ..Default::default()
         }),
     );
+    let handoff = small_button(tree, buttons, "引継ぎを作成…", false);
     spacer(tree, buttons);
     let close = small_button(tree, buttons, "閉じる", false);
     DrawerButtons {

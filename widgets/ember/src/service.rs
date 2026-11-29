@@ -1403,6 +1403,14 @@ fn same_user(stream: &UnixStream) -> bool {
     }
 }
 
+fn configure_connection(stream: &UnixStream) -> std::io::Result<()> {
+    // macOS accepts sockets with the listener's nonblocking mode. Restore
+    // blocking I/O so a split request can finish within the existing limits.
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))
+}
+
 fn alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -1452,12 +1460,7 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
                 if !same_user(&stream) {
                     continue;
                 }
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .map_err(|e| e.to_string())?;
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .map_err(|e| e.to_string())?;
+                configure_connection(&stream).map_err(|e| e.to_string())?;
                 let mut bytes = Vec::new();
                 if (&mut stream)
                     .take(1024 * 1024 + 1)
@@ -1540,6 +1543,23 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::{Mutex, atomic::AtomicUsize};
+
+    #[test]
+    fn accepted_connections_use_bounded_blocking_io() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        // Reproduce the mode inherited by accept on macOS on every platform.
+        server.set_nonblocking(true).unwrap();
+        configure_connection(&server).unwrap();
+        assert_eq!(server.read_timeout().unwrap(), Some(Duration::from_secs(2)));
+        assert_eq!(
+            server.write_timeout().unwrap(),
+            Some(Duration::from_secs(5))
+        );
+        // SAFETY: F_GETFL reads flags from the live descriptor without writing.
+        let flags = unsafe { libc::fcntl(server.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
 
     struct FakeBackend {
         calls: AtomicUsize,

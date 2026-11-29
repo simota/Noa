@@ -398,6 +398,25 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::{UnixListener, UnixStream};
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        fn next_response(feed: &Feed) -> Update {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("timed out waiting for a feed response");
+                match feed
+                    .updates
+                    .recv_timeout(remaining)
+                    .expect("feed did not respond before the deadline")
+                {
+                    // Polling may run before the test gets scheduled again.
+                    Update::View(_) => continue,
+                    update => return update,
+                }
+            }
+        }
 
         fn reply(mut stream: UnixStream, text: Option<String>) {
             let response = Response {
@@ -448,6 +467,8 @@ mod tests {
             while !stopping.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // macOS inherits the listener's nonblocking mode.
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();
@@ -458,7 +479,7 @@ mod tests {
                             started.send(()).unwrap();
                             let release = release.take().expect("one preview worker per feed");
                             workers.push(std::thread::spawn(move || {
-                                let _ = release.recv_timeout(Duration::from_secs(10));
+                                release.recv().expect("diff is explicitly released");
                                 reply(stream, Some("diff is ready".into()));
                             }));
                         } else {
@@ -476,10 +497,7 @@ mod tests {
             }
         });
         let feed = Feed::start(root, PathBuf::from("/not-used"), None, Arc::new(|| {}));
-        assert!(matches!(
-            feed.updates.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Update::Connected(_)
-        ));
+        assert!(matches!(next_response(&feed), Update::Connected(_)));
         feed.send(Job::ChangePreview {
             request_id: "diff-1".into(),
             run_id: "run-1".into(),
@@ -508,21 +526,18 @@ mod tests {
             })
             .unwrap();
             assert!(
-                matches!(feed.updates.recv_timeout(Duration::from_secs(2)).unwrap(), Update::Command { request_id, result: Ok(_)} if request_id == id)
+                matches!(next_response(&feed), Update::Command { request_id, result: Ok(_)} if request_id == id)
             );
         }
         feed.send(Job::Reconnect).unwrap();
-        assert!(matches!(
-            feed.updates.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Update::Connected(_)
-        ));
+        assert!(matches!(next_response(&feed), Update::Connected(_)));
         feed.send(Job::ChangePreview {
             request_id: "diff-2".into(),
             run_id: "run-2".into(),
         })
         .unwrap();
         assert!(
-            matches!(feed.updates.recv_timeout(Duration::from_secs(2)).unwrap(), Update::ChangePreview { request_id, result: Err(_) } if request_id == "diff-2")
+            matches!(next_response(&feed), Update::ChangePreview { request_id, result: Err(_) } if request_id == "diff-2")
         );
         assert!(
             started_rx.try_recv().is_err(),
@@ -530,7 +545,7 @@ mod tests {
         );
         finish.release.take().unwrap().send(()).unwrap();
         assert!(
-            matches!(feed.updates.recv_timeout(Duration::from_secs(2)).unwrap(), Update::ChangePreview { request_id, result: Ok(_) } if request_id == "diff-1")
+            matches!(next_response(&feed), Update::ChangePreview { request_id, result: Ok(_) } if request_id == "diff-1")
         );
         drop(feed);
         drop(finish);

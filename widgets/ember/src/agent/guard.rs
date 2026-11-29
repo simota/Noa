@@ -5,9 +5,13 @@
 //! every agent.
 //!
 //! A Git project is compared by `HEAD`, `git status --porcelain=v2 -z
-//! --untracked-files=all` and a content hash of every dirty or untracked
-//! file. Any other directory is compared by a bounded listing of path, size
-//! and modification time (the human's decision). Whatever could not be
+//! --untracked-files=all`, a content hash and the permission bits of every
+//! dirty or untracked file, and the Git files outside the status that change
+//! what a later git command does ([`git_state`]); an untracked repository in
+//! it is compared by its listing. Files the repository ignores are not
+//! compared. Any other directory, or a project its repository ignores, is
+//! compared by a bounded listing of path, size, modification time and
+//! permission bits (the human's decision). Whatever could not be
 //! compared in full (a bound, a read error, a special file, a file swapped
 //! during the check) makes the comparison incomplete, which is never a
 //! success.
@@ -73,11 +77,14 @@ enum Kind {
         status: BTreeMap<String, String>,
         /// Path → content fingerprint.
         hashes: BTreeMap<String, String>,
+        /// [`git_state`]: Git files outside the status that change what a
+        /// later git command does in this checkout.
+        state: BTreeMap<String, String>,
     },
     Listing {
         root: PathBuf,
-        /// Path → (type, size, mtime in ns).
-        files: BTreeMap<String, (char, u64, i128)>,
+        /// Path → (type, size, mtime in ns, permission bits).
+        files: BTreeMap<String, (char, u64, i128, u32)>,
     },
 }
 
@@ -111,6 +118,11 @@ impl Snapshot {
             Ok(top) => {
                 let top = PathBuf::from(output_line(&top));
                 refuse_unsafe_repository(&top)?;
+                // `git status` lists nothing in a directory its repository
+                // ignores, so such a project is compared as a plain one.
+                if ignored(root)? {
+                    return Ok(listing(root, limits));
+                }
                 git_snapshot(&top, limits)
             }
             Err(GitError::NotARepository) => Ok(listing(root, limits)),
@@ -214,6 +226,7 @@ fn compare(before: &Snapshot, after: &Snapshot) -> Diff {
                 refs: r1,
                 status: s1,
                 hashes: c1,
+                state: t1,
                 ..
             },
             Kind::Git {
@@ -222,12 +235,21 @@ fn compare(before: &Snapshot, after: &Snapshot) -> Diff {
                 refs: r2,
                 status: s2,
                 hashes: c2,
+                state: t2,
                 ..
             },
         ) => {
             changed(s1, s2);
             changed(c1, c2);
             paths.sort();
+            let mut state: Vec<String> = Vec::new();
+            for key in t1.keys().chain(t2.keys().filter(|k| !t1.contains_key(*k))) {
+                if t1.get(key) != t2.get(key) {
+                    state.push(key.clone());
+                }
+            }
+            state.sort();
+            paths.splice(0..0, state);
             let mut shared: Vec<String> = Vec::new();
             if h1 != h2 {
                 shared.push("HEAD".into());
@@ -296,30 +318,12 @@ pub(super) struct GitOutput {
 /// hooks and fsmonitor off and no optional locks, so `git status` never
 /// rewrites the index. The T2 worktree commands run the same way.
 pub(super) fn run_git(dir: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, String> {
-    let mut command = Command::new("git");
+    let mut command = git_command(dir);
     command
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-C",
-        ])
-        .arg(dir)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"GIT_") {
-            command.env_remove(key);
-        }
-    }
-    command
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0");
     let mut child = command
         .spawn()
         .map_err(|e| format!("git を起動できません: {e}"))?;
@@ -363,6 +367,48 @@ pub(super) fn run_git(dir: &Path, args: &[&str], timeout: Duration) -> Result<Gi
         stdout,
         stderr,
     })
+}
+
+/// `git -C dir` with the guard's fixed options and environment, before the
+/// command's own arguments.
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+        ])
+        .arg(dir);
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    command
+}
+
+/// The excludes file git reads when no config names one:
+/// `$XDG_CONFIG_HOME/git/ignore`, or `$HOME/.config/git/ignore` when that
+/// variable is unset or empty.
+fn default_excludes(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    match xdg.filter(|x| !x.is_empty()) {
+        Some(xdg) => Some(PathBuf::from(xdg).join("git/ignore")),
+        None => home
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".config/git/ignore")),
+    }
 }
 
 /// [`run_git`] for a command that must succeed, as the guard runs it.
@@ -455,6 +501,7 @@ fn git_snapshot(top: &Path, limits: Limits) -> Result<Snapshot, String> {
     let status = parse_status(&raw);
     let mut hashes = BTreeMap::new();
     let mut incomplete = Vec::new();
+    let mut listed = 0;
     let mut budget = limits.bytes;
     for (i, path) in status.keys().enumerate() {
         if i >= limits.files {
@@ -462,6 +509,46 @@ fn git_snapshot(top: &Path, limits: Limits) -> Result<Snapshot, String> {
             break;
         }
         match fingerprint(&top.join(path), &mut budget) {
+            // An untracked directory in the status is a repository of its
+            // own, which `git status` does not look into.
+            Ok(print) if print == "dir" => {
+                // Every nested repository shares one listing bound.
+                let left = limits.listing.saturating_sub(listed);
+                if left == 0 {
+                    incomplete.push(format!(
+                        "入れ子のリポジトリのファイル数が {} 件の上限を超えています",
+                        limits.listing
+                    ));
+                    break;
+                }
+                let nested = listing(
+                    &top.join(path),
+                    Limits {
+                        listing: left,
+                        ..limits
+                    },
+                );
+                incomplete.extend(
+                    nested
+                        .incomplete
+                        .into_iter()
+                        .map(|w| format!("{path}: {w}")),
+                );
+                if let Kind::Listing { files, .. } = nested.kind {
+                    listed += files.len();
+                    let base = path.trim_end_matches('/');
+                    for (name, (kind, size, mtime, mode)) in files {
+                        hashes.insert(
+                            format!("{base}/{name}"),
+                            format!("{kind} {size} {mtime} {mode:o}"),
+                        );
+                    }
+                }
+                hashes.insert(path.clone(), print);
+            }
+            Ok(print) if print == "missing" && path.contains('\u{FFFD}') => {
+                incomplete.push(format!("{path}: 名前を読めません"));
+            }
             Ok(print) => {
                 hashes.insert(path.clone(), print);
             }
@@ -473,6 +560,7 @@ fn git_snapshot(top: &Path, limits: Limits) -> Result<Snapshot, String> {
             }
         }
     }
+    let state = git_state(top, limits, &mut budget, &mut incomplete)?;
     Ok(Snapshot {
         kind: Kind::Git {
             top: top.to_path_buf(),
@@ -481,6 +569,7 @@ fn git_snapshot(top: &Path, limits: Limits) -> Result<Snapshot, String> {
             refs,
             status,
             hashes,
+            state,
         },
         limits,
         incomplete,
@@ -525,8 +614,10 @@ fn parse_status(raw: &[u8]) -> BTreeMap<String, String> {
 /// The content hash of a regular file, read without following a link or
 /// blocking on a FIFO, or what makes it uncomparable.
 fn fingerprint(path: &Path, budget: &mut u64) -> Result<String, String> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Ok("missing".into());
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("missing".into()),
+        Err(_) => return Err("読めません".into()),
     };
     let kind = meta.file_type();
     if kind.is_symlink() {
@@ -561,7 +652,11 @@ fn fingerprint(path: &Path, budget: &mut u64) -> Result<String, String> {
         return Err("検査する容量の上限を超えています".into());
     }
     *budget -= read;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(format!(
+        "{:x} {:o}",
+        hasher.finalize(),
+        meta.mode() & 0o7777
+    ))
 }
 
 fn mtime(meta: &std::fs::Metadata) -> i128 {
@@ -582,7 +677,13 @@ fn listing(root: &Path, limits: Limits) -> Snapshot {
                 continue;
             }
         };
-        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        let mut entries: Vec<_> = match entries.collect::<Result<_, _>>() {
+            Ok(entries) => entries,
+            Err(_) => {
+                incomplete.push(format!("{} を読めません", relative.display()));
+                continue;
+            }
+        };
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             if files.len() >= limits.listing {
@@ -608,7 +709,10 @@ fn listing(root: &Path, limits: Limits) -> Snapshot {
                 's'
             };
             let size = if kind == 'd' { 0 } else { meta.len() };
-            files.insert(path.display().to_string(), (kind, size, mtime(&meta)));
+            files.insert(
+                path.display().to_string(),
+                (kind, size, mtime(&meta), meta.mode() & 0o7777),
+            );
         }
     }
     Snapshot {
@@ -714,30 +818,53 @@ fn shared_entries(
     let mut incomplete = Vec::new();
     let mut budget = limits.bytes;
     let skip = PathBuf::from("worktrees").join(own);
-    let mut queue: std::collections::VecDeque<PathBuf> = SHARED.iter().map(PathBuf::from).collect();
+    walk(
+        common,
+        SHARED,
+        Some(&skip),
+        limits,
+        &mut budget,
+        &mut entries,
+        &mut incomplete,
+    );
+    (entries, incomplete)
+}
+
+/// Records `roots` under `base` (path relative to `base` → fingerprint),
+/// following no symlink, leaving out `skip`, bounded like the checkout
+/// guard. An absent root records nothing and shows as new if it appears.
+fn walk(
+    base: &Path,
+    roots: &[&str],
+    skip: Option<&Path>,
+    limits: Limits,
+    budget: &mut u64,
+    entries: &mut BTreeMap<String, String>,
+    incomplete: &mut Vec<String>,
+) {
+    let mut queue: std::collections::VecDeque<PathBuf> = roots.iter().map(PathBuf::from).collect();
     while let Some(relative) = queue.pop_front() {
-        if relative == skip {
+        if Some(relative.as_path()) == skip {
             continue;
         }
         if entries.len() >= limits.listing {
             incomplete.push(format!(
-                "共有 Git 領域の項目が {} 件の上限を超えています",
+                "Git 領域の項目が {} 件の上限を超えています",
                 limits.listing
             ));
             break;
         }
-        let path = common.join(&relative);
+        let path = base.join(&relative);
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            // Absent: nothing to record (it shows as new if it appears).
             continue;
         };
         let key = relative.display().to_string();
         if meta.is_dir() {
             entries.insert(key.clone(), "dir".into());
-            match std::fs::read_dir(&path) {
+            match std::fs::read_dir(&path).and_then(|c| c.collect::<Result<Vec<_>, _>>()) {
                 Ok(children) => {
                     let mut children: Vec<_> = children
-                        .filter_map(Result::ok)
+                        .iter()
                         .map(|e| relative.join(e.file_name()))
                         .collect();
                     children.sort();
@@ -747,19 +874,104 @@ fn shared_entries(
             }
             continue;
         }
-        match fingerprint(&path, &mut budget) {
+        match fingerprint(&path, budget) {
             Ok(print) => {
                 entries.insert(key, print);
             }
             Err(why) => {
                 incomplete.push(format!("{key}: {why}"));
-                if budget == 0 {
+                if *budget == 0 {
                     break;
                 }
             }
         }
     }
-    (entries, incomplete)
+}
+
+/// Files in the Git directories that change what a later git command does
+/// in the checkout without changing `git status`: the hooks and `info/`
+/// (`info/exclude` hides new files), the checkout's own `HEAD` (a branch
+/// switch at the same commit), an operation left in progress (the next
+/// commit becomes a merge) and the excludes file git reads. Keys are paths
+/// as seen from the checkout (`.git/hooks/pre-commit`).
+fn git_state(
+    top: &Path,
+    limits: Limits,
+    budget: &mut u64,
+    incomplete: &mut Vec<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let dir = |which: &str| -> Result<PathBuf, String> {
+        let out = git(top, &["rev-parse", "--path-format=absolute", which]).map_err(failed)?;
+        Ok(PathBuf::from(output_line(&out)))
+    };
+    let common = dir("--git-common-dir")?;
+    let own = dir("--git-dir")?;
+    let shown = |path: &Path| match path.strip_prefix(top) {
+        Ok(relative) => relative.display().to_string(),
+        Err(_) => path.display().to_string(),
+    };
+    let mut state = BTreeMap::new();
+    for (base, roots) in [
+        (&common, &["hooks", "info"][..]),
+        (
+            &own,
+            &[
+                "HEAD",
+                "MERGE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "BISECT_LOG",
+                "rebase-merge",
+                "rebase-apply",
+                "sequencer",
+            ][..],
+        ),
+    ] {
+        let mut entries = BTreeMap::new();
+        walk(base, roots, None, limits, budget, &mut entries, incomplete);
+        let prefix = shown(base);
+        state.extend(
+            entries
+                .into_iter()
+                .map(|(key, print)| (format!("{prefix}/{key}"), print)),
+        );
+    }
+    let configured = git(
+        top,
+        &["config", "--type=path", "--get", "core.excludesFile"],
+    )
+    .map_err(failed)?;
+    let excludes = if configured.is_empty() {
+        default_excludes(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+        )
+    } else {
+        Some(PathBuf::from(output_line(&configured)))
+    };
+    if let Some(excludes) = excludes {
+        let key = format!("core.excludesFile ({})", excludes.display());
+        match fingerprint(&excludes, budget) {
+            Ok(print) => {
+                state.insert(key, print);
+            }
+            Err(why) => incomplete.push(format!("{key}: {why}")),
+        }
+    }
+    Ok(state)
+}
+
+/// Whether the repository around `root` ignores it.
+fn ignored(root: &Path) -> Result<bool, String> {
+    let output = run_git(root, &["check-ignore", "-q", "."], GIT_TIMEOUT)?;
+    match output.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "プロジェクトの Git 状態を確認できません（{}）",
+            output.stderr.lines().next().unwrap_or("git が失敗しました")
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1018,6 +1230,160 @@ mod tests {
         let before = Snapshot::take(&root).unwrap();
         git_in(&root, &["config", "core.pager", "less"]);
         assert_eq!(before.diff().unwrap().paths, [CONFIG_CHANGED]);
+    }
+
+    /// A read-only turn could install a hook, hide a new file through
+    /// `info/exclude`, switch branches at the same commit or leave a merge
+    /// in progress without changing `git status`.
+    #[test]
+    fn git_state_outside_the_status_is_compared_in_read_only_turns() {
+        let (_temp, root) = repo();
+        let before = Snapshot::take(&root).unwrap();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let diff = before.diff().unwrap();
+        assert!(
+            diff.paths.iter().any(|p| p == ".git/hooks/pre-commit"),
+            "{diff:?}"
+        );
+
+        let (_temp, root) = repo();
+        let before = Snapshot::take(&root).unwrap();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "hidden\n").unwrap();
+        std::fs::write(root.join("hidden"), "x").unwrap();
+        assert!(!before.diff().unwrap().clean());
+
+        let (_temp, root) = repo();
+        let before = Snapshot::take(&root).unwrap();
+        git_in(&root, &["checkout", "-q", "-b", "other"]);
+        let diff = before.diff().unwrap();
+        assert!(diff.paths.iter().any(|p| p == ".git/HEAD"), "{diff:?}");
+
+        let (_temp, root) = repo();
+        let before = Snapshot::take(&root).unwrap();
+        let head = git(&root, &["rev-parse", "HEAD"]).ok().unwrap();
+        std::fs::write(root.join(".git/MERGE_HEAD"), head).unwrap();
+        let diff = before.diff().unwrap();
+        assert!(
+            diff.paths.iter().any(|p| p == ".git/MERGE_HEAD"),
+            "{diff:?}"
+        );
+    }
+
+    /// Making an existing hook executable changes no content.
+    #[test]
+    fn a_mode_change_is_a_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, root) = repo();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = Snapshot::take(&root).unwrap();
+        let shared = SharedGit::take(&root.join(".git"), "none");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!before.diff().unwrap().clean());
+        assert!(!shared.diff().clean());
+
+        let temp = tempfile::tempdir().unwrap();
+        let plain = temp.path().canonicalize().unwrap();
+        std::fs::write(plain.join("run.sh"), "x").unwrap();
+        std::fs::set_permissions(plain.join("run.sh"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let before = Snapshot::take(&plain).unwrap();
+        std::fs::set_permissions(plain.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(!before.diff().unwrap().clean());
+    }
+
+    /// The excludes file git reads decides which new files `git status`
+    /// shows; editing it hid a new file.
+    #[test]
+    fn the_excludes_file_is_part_of_the_snapshot() {
+        let (_temp, root) = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let excludes = outside.path().join("ignore");
+        std::fs::write(&excludes, "").unwrap();
+        git_in(
+            &root,
+            &[
+                "config",
+                "core.excludesFile",
+                &excludes.display().to_string(),
+            ],
+        );
+        let before = Snapshot::take(&root).unwrap();
+        std::fs::write(&excludes, "hidden\n").unwrap();
+        std::fs::write(root.join("hidden"), "x").unwrap();
+        assert!(!before.diff().unwrap().clean());
+
+        assert_eq!(
+            default_excludes(Some("/x".into()), Some("/home/u".into())),
+            Some(PathBuf::from("/x/git/ignore"))
+        );
+        assert_eq!(
+            default_excludes(Some("".into()), Some("/home/u".into())),
+            Some(PathBuf::from("/home/u/.config/git/ignore"))
+        );
+        assert_eq!(default_excludes(None, None), None);
+    }
+
+    /// `git status` shows an untracked repository inside the project as one
+    /// directory, so a file written inside it changed nothing it compared.
+    #[test]
+    fn a_nested_repository_is_compared_by_its_listing() {
+        let (_temp, root) = repo();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        git_in(&nested, &["init", "-q", "--template="]);
+        std::fs::write(nested.join("f"), "one").unwrap();
+        let before = Snapshot::take(&root).unwrap();
+        assert!(before.incomplete.is_empty(), "{:?}", before.incomplete);
+        assert!(before.diff().unwrap().clean());
+        std::fs::write(nested.join("g"), "new").unwrap();
+        let diff = before.diff().unwrap();
+        assert!(diff.paths.iter().any(|p| p == "nested/g"), "{diff:?}");
+        // Nested repositories share one bound.
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        git_in(&other, &["init", "-q", "--template="]);
+        let fits = Snapshot::take(&root).unwrap();
+        assert!(fits.incomplete.is_empty(), "{:?}", fits.incomplete);
+        let tight = Snapshot::take_with(
+            &root,
+            Limits {
+                listing: 5,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert!(!tight.incomplete.is_empty());
+    }
+
+    /// A project inside a repository that ignores it showed nothing in
+    /// `git status`, so every write in it compared clean.
+    #[test]
+    fn a_project_its_repository_ignores_is_compared_by_a_listing() {
+        let (_temp, root) = repo();
+        std::fs::write(root.join(".gitignore"), "/proj/\n").unwrap();
+        let project = root.join("proj");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("a"), "a").unwrap();
+        let before = Snapshot::take(&project).unwrap();
+        std::fs::write(project.join("b"), "b").unwrap();
+        assert!(!before.diff().unwrap().clean());
+    }
+
+    /// Git's messages follow the locale, and the guard reads one of them.
+    #[test]
+    fn git_runs_in_the_c_locale() {
+        let command = git_command(Path::new("/"));
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == "LC_ALL" && v == Some(std::ffi::OsStr::new("C")))
+        );
     }
 
     #[test]

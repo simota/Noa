@@ -4,10 +4,12 @@
 
 use std::collections::BTreeSet;
 
-use noa_gpui_core::style::{FlexWrap, Size as LayoutSize, auto, length};
+use noa_gpui_core::style::{AlignItems, FlexWrap, Size as LayoutSize, auto, length};
 use noa_gpui_core::styling::{Length, StylePatch};
-use noa_gpui_core::widgets::{Button, Container, Label, Tag, TextArea, TextField, Tone};
-use noa_gpui_core::{Appearance, Paint, PaintCx, Role, Style, UiTree, Widget, WidgetId};
+use noa_gpui_core::widgets::{
+    Button, ButtonStyle, Container, Label, Tag, TextArea, TextField, Tone,
+};
+use noa_gpui_core::{Appearance, Paint, PaintCx, Role, Style, Theme, UiTree, Widget, WidgetId};
 use noa_gpui_scene::{Border, Color, Rect};
 use serde_json::{Value, json};
 
@@ -23,12 +25,17 @@ pub struct Action {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
+    /// Keep controls in the tree so hiding an input does not discard its
+    /// draft, selection or composition. The subtree takes no layout space.
+    Hidden(Box<Node>),
     Column {
         gap: f32,
         children: Vec<Node>,
     },
     Row {
         gap: f32,
+        min_item_width: Option<f32>,
+        align: String,
         children: Vec<Node>,
     },
     Section {
@@ -36,13 +43,25 @@ pub enum Node {
         gap: f32,
         children: Vec<Node>,
     },
+    Card {
+        title: Option<String>,
+        subtitle: Option<String>,
+        gap: f32,
+        padding: f32,
+        tone: String,
+        children: Vec<Node>,
+    },
+    Divider,
     Text {
         text: String,
         tone: String,
+        variant: String,
     },
     Metric {
         label: String,
         value: String,
+        description: Option<String>,
+        tone: String,
     },
     Badge {
         text: String,
@@ -51,16 +70,23 @@ pub enum Node {
     Progress {
         label: Option<String>,
         fraction: f64,
+        tone: String,
     },
     Table {
         columns: Vec<String>,
         rows: Vec<Vec<String>>,
+        empty_text: String,
     },
-    List(Vec<String>),
+    List {
+        items: Vec<String>,
+        empty_text: String,
+    },
     Button {
         id: String,
         label: String,
         action: Action,
+        variant: String,
+        disabled: bool,
     },
     /// A button whose payload also carries the text of `inputs`
     /// (payload property, text-input node id).
@@ -70,6 +96,8 @@ pub enum Node {
         action: Action,
         inputs: Vec<(String, String)>,
         clear: bool,
+        variant: String,
+        disabled: bool,
     },
     TextInput {
         id: String,
@@ -99,6 +127,10 @@ pub struct Inputs {
     /// Stable manifest node identities for all keyboard-focusable controls.
     pub focus_nodes: Vec<(String, WidgetId)>,
     pub tones: Vec<(WidgetId, String)>,
+    pub card_tones: Vec<(WidgetId, String)>,
+    /// Producer-disabled buttons remain disabled when connection state or
+    /// event receipts are refreshed by the host.
+    pub disabled_buttons: Vec<WidgetId>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,13 +262,55 @@ fn children(view: &Value, data: &Value) -> Result<Vec<Node>, String> {
 }
 
 fn gap(view: &Value) -> f32 {
-    match view.get("gap").and_then(Value::as_str).unwrap_or("md") {
+    spacing(view, "gap")
+}
+
+fn spacing(view: &Value, key: &str) -> f32 {
+    match view.get(key).and_then(Value::as_str).unwrap_or("md") {
         "none" => 0.0,
         "xs" => 4.0,
         "sm" => 8.0,
         "lg" => 24.0,
         _ => 16.0,
     }
+}
+
+fn optional_text(view: &Value, key: &str, data: &Value) -> Result<Option<String>, String> {
+    view.get(key)
+        .map(|_| {
+            bound(view, key, data)?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{key} must resolve to a string"))
+        })
+        .transpose()
+}
+
+fn boolean(view: &Value, key: &str, data: &Value, default: bool) -> Result<bool, String> {
+    match view.get(key) {
+        Some(_) => bound(view, key, data)?
+            .as_bool()
+            .ok_or_else(|| format!("{key} must resolve to a boolean")),
+        None => Ok(default),
+    }
+}
+
+fn resolved_tone(view: &Value, data: &Value) -> Result<String, String> {
+    let tone = optional_text(view, "tone", data)?.unwrap_or_else(|| "default".into());
+    if !matches!(
+        tone.as_str(),
+        "default" | "muted" | "success" | "warning" | "error"
+    ) {
+        return Err(format!("unsupported tone {tone:?}"));
+    }
+    Ok(tone)
+}
+
+fn variant(view: &Value, default: &str) -> String {
+    view.get("variant")
+        .and_then(Value::as_str)
+        .unwrap_or(default)
+        .into()
 }
 
 fn rows(view: &Value, key: &str, data: &Value) -> Result<Vec<Value>, String> {
@@ -266,6 +340,16 @@ fn unique_keys(rows: &[Value], pointer: &str) -> Result<(), String> {
 }
 
 pub fn resolve(view: &Value, data: &Value) -> Result<Node, String> {
+    let visible = boolean(view, "visible", data, true)?;
+    let node = resolve_component(view, data)?;
+    Ok(if visible {
+        node
+    } else {
+        Node::Hidden(Box::new(node))
+    })
+}
+
+fn resolve_component(view: &Value, data: &Value) -> Result<Node, String> {
     match field(view, "type")?
         .as_str()
         .ok_or("view type must be a string")?
@@ -276,6 +360,15 @@ pub fn resolve(view: &Value, data: &Value) -> Result<Node, String> {
         }),
         "row" => Ok(Node::Row {
             gap: gap(view),
+            min_item_width: view
+                .get("minItemWidth")
+                .and_then(Value::as_u64)
+                .map(|n| n as f32),
+            align: view
+                .get("align")
+                .and_then(Value::as_str)
+                .unwrap_or("center")
+                .into(),
             children: children(view, data)?,
         }),
         "section" => Ok(Node::Section {
@@ -283,25 +376,29 @@ pub fn resolve(view: &Value, data: &Value) -> Result<Node, String> {
             gap: gap(view),
             children: children(view, data)?,
         }),
+        "card" => Ok(Node::Card {
+            title: optional_text(view, "title", data)?,
+            subtitle: optional_text(view, "subtitle", data)?,
+            gap: gap(view),
+            padding: spacing(view, "padding"),
+            tone: resolved_tone(view, data)?,
+            children: children(view, data)?,
+        }),
+        "divider" => Ok(Node::Divider),
         "text" => Ok(Node::Text {
             text: display(&bound(view, "text", data)?)?,
-            tone: view
-                .get("tone")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .into(),
+            tone: resolved_tone(view, data)?,
+            variant: variant(view, "body"),
         }),
         "metric" => Ok(Node::Metric {
             label: display(&bound(view, "label", data)?)?,
             value: display(&bound(view, "value", data)?)?,
+            description: optional_text(view, "description", data)?,
+            tone: resolved_tone(view, data)?,
         }),
         "badge" => Ok(Node::Badge {
             text: display(&bound(view, "text", data)?)?,
-            tone: view
-                .get("tone")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .into(),
+            tone: resolved_tone(view, data)?,
         }),
         "progress" => {
             let value = bound(view, "value", data)?
@@ -324,6 +421,7 @@ pub fn resolve(view: &Value, data: &Value) -> Result<Node, String> {
             Ok(Node::Progress {
                 label,
                 fraction: (value / maximum).clamp(0.0, 1.0),
+                tone: resolved_tone(view, data)?,
             })
         }
         "table" => {
@@ -352,23 +450,30 @@ pub fn resolve(view: &Value, data: &Value) -> Result<Node, String> {
             Ok(Node::Table {
                 columns: titles,
                 rows,
+                empty_text: optional_text(view, "emptyText", data)?
+                    .unwrap_or_else(|| "項目はありません".into()),
             })
         }
         "list" => {
             let rows = rows(view, "items", data)?;
             unique_keys(&rows, &string(view, "itemKey")?)?;
             let pointer = string(view, "textPointer")?;
-            Ok(Node::List(
-                rows.iter()
+            Ok(Node::List {
+                items: rows
+                    .iter()
                     .map(|row| display(row_value(row, &pointer)?))
                     .collect::<Result<_, _>>()?,
-            ))
+                empty_text: optional_text(view, "emptyText", data)?
+                    .unwrap_or_else(|| "項目はありません".into()),
+            })
         }
         "button" if view.get("inputs").is_some() => form_button(view, data),
         "text-input" => text_input(view, data),
         "button" => Ok(Node::Button {
             id: string(view, "id")?,
             label: display(&bound(view, "label", data)?)?,
+            variant: variant(view, "secondary"),
+            disabled: boolean(view, "disabled", data, false)?,
             action: Action {
                 id: string(view, "action")?,
                 payload: match view.get("payload") {
@@ -413,6 +518,8 @@ fn form_button(view: &Value, data: &Value) -> Result<Node, String> {
             .get("clearInputs")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        variant: variant(view, "secondary"),
+        disabled: boolean(view, "disabled", data, false)?,
     })
 }
 
@@ -470,6 +577,59 @@ pub fn refresh_tones(tree: &mut UiTree, inputs: &Inputs) {
         let color = text_color(tone, tree.theme().appearance);
         tree.update::<Label, _>(*id, |label, cx| label.set_color(cx, color));
     }
+    for (id, tone) in &inputs.card_tones {
+        let (fill, border) = card_colors(tone, tree.theme());
+        tree.update::<Container, _>(*id, |card, cx| {
+            card.set_background(cx, Some(fill));
+            card.set_border(cx, Some((1.0, border)));
+        });
+    }
+}
+
+fn card_colors(tone: &str, theme: &Theme) -> (Paint, Paint) {
+    match tone {
+        "default" => (Role::Surface.into(), Role::Separator.into()),
+        "muted" => (Role::SurfaceAlt.into(), Role::Separator.into()),
+        _ => {
+            let ink = theme.resolve(text_color(tone, theme.appearance));
+            (
+                noa_gpui_core::theme::mix(theme.surface, ink, 0.07).into(),
+                noa_gpui_core::theme::mix(theme.separator, ink, 0.45).into(),
+            )
+        }
+    }
+}
+
+fn insert_button(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    label: &str,
+    variant: &str,
+    disabled: bool,
+    inputs: &mut Inputs,
+) -> WidgetId {
+    let button = tree.insert(
+        Some(parent),
+        Button::new(label).style(if variant == "quiet" {
+            ButtonStyle::Recessed
+        } else {
+            ButtonStyle::Push
+        }),
+    );
+    if variant == "primary" {
+        // A visual priority must not register a global Return shortcut:
+        // text-input.submit remains the sole implicit form activation.
+        let mut emphasis = StylePatch::default();
+        emphasis.background_color = Some(Role::Accent.into());
+        emphasis.color = Some(Role::OnAccent.into());
+        emphasis.border_width = Some(0.0);
+        tree.set_inline_style(button, emphasis);
+    }
+    if disabled {
+        inputs.disabled_buttons.push(button);
+        tree.set_enabled(button, false);
+    }
+    button
 }
 
 pub fn insert(
@@ -480,13 +640,35 @@ pub fn insert(
     inputs: &mut Inputs,
 ) {
     match node {
-        Node::Column { gap, children } | Node::Row { gap, children } => {
+        Node::Hidden(child) => {
+            let container = tree.insert(
+                Some(parent),
+                Container::new(style::wide(style::column(0.0))),
+            );
+            insert(tree, container, child, actions, inputs);
+            tree.set_hidden(container, true);
+        }
+        Node::Column { gap, children } | Node::Row { gap, children, .. } => {
             let row = matches!(node, Node::Row { .. });
+            let (min_item_width, align) = match node {
+                Node::Row {
+                    min_item_width,
+                    align,
+                    ..
+                } => (*min_item_width, align.as_str()),
+                _ => (None, "center"),
+            };
             let container = tree.insert(
                 Some(parent),
                 Container::new(style::wide(if row {
                     Style {
                         flex_wrap: FlexWrap::Wrap,
+                        align_items: match align {
+                            "start" => AlignItems::START,
+                            "end" => AlignItems::END,
+                            "stretch" => AlignItems::STRETCH,
+                            _ => AlignItems::CENTER,
+                        },
                         ..style::row(*gap)
                     }
                 } else {
@@ -494,15 +676,15 @@ pub fn insert(
                 })),
             );
             for child in children {
-                if row {
+                if row && !matches!(child, Node::Hidden(_)) {
                     // A readable minimum basis makes a narrow row wrap into
                     // full-width slots. Inputs then size to the slot, never
                     // to a hard-coded 360 px field width.
-                    let basis = match child {
-                        Node::TextInput { .. } | Node::Section { .. } => 260.0,
+                    let basis = min_item_width.unwrap_or(match child {
+                        Node::TextInput { .. } | Node::Section { .. } | Node::Card { .. } => 260.0,
                         Node::Button { .. } | Node::FormButton { .. } => 160.0,
                         _ => 180.0,
-                    };
+                    });
                     let slot = tree.insert(
                         Some(container),
                         Container::new(Style {
@@ -515,6 +697,69 @@ pub fn insert(
                     insert(tree, container, child, actions, inputs);
                 }
             }
+        }
+        Node::Card {
+            title,
+            subtitle,
+            gap,
+            padding,
+            tone,
+            children,
+        } => {
+            let (fill, border) = card_colors(tone, tree.theme());
+            let container = tree.insert(
+                Some(parent),
+                Container::new(Style {
+                    align_items: AlignItems::START,
+                    ..style::wide(style::column(*gap))
+                })
+                .background(fill)
+                .border(1.0, border)
+                .radius(12.0)
+                .padding(space(*padding)),
+            );
+            inputs.card_tones.push((container, tone.clone()));
+            if title.is_some() || subtitle.is_some() {
+                let header = tree.insert(
+                    Some(container),
+                    Container::new(style::wide(style::column(4.0))),
+                );
+                if let Some(title) = title {
+                    tree.insert(
+                        Some(header),
+                        Label::new(title)
+                            .font_size(font(16.0))
+                            .weight(700)
+                            .max_lines(8),
+                    );
+                }
+                if let Some(subtitle) = subtitle {
+                    tree.insert(
+                        Some(header),
+                        Label::new(subtitle)
+                            .font_size(font(12.0))
+                            .color(Role::Muted)
+                            .max_lines(12),
+                    );
+                }
+            }
+            for child in children {
+                insert(tree, container, child, actions, inputs);
+            }
+        }
+        Node::Divider => {
+            tree.insert(
+                Some(parent),
+                Container::new(Style {
+                    size: LayoutSize {
+                        width: noa_gpui_core::style::percent(1.0),
+                        height: length(1.0),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                })
+                .background(Role::Separator),
+            );
         }
         Node::Section {
             title,
@@ -537,18 +782,34 @@ pub fn insert(
                 insert(tree, container, child, actions, inputs);
             }
         }
-        Node::Text { text, tone } => {
+        Node::Text {
+            text,
+            tone,
+            variant,
+        } => {
             let color = text_color(tone, tree.theme().appearance);
+            let (size, weight) = match variant.as_str() {
+                "caption" => (12.0, 400),
+                "title" => (24.0, 700),
+                "heading" => (18.0, 600),
+                _ => (14.0, 400),
+            };
             let id = tree.insert(
                 Some(parent),
                 Label::new(text)
-                    .font_size(font(14.0))
+                    .font_size(font(size))
+                    .weight(weight)
                     .max_lines(24)
                     .color(color),
             );
             inputs.tones.push((id, tone.clone()));
         }
-        Node::Metric { label, value } => {
+        Node::Metric {
+            label,
+            value,
+            description,
+            tone,
+        } => {
             let container = tree.insert(
                 Some(parent),
                 Container::new(style::wide(style::column(6.0)))
@@ -561,15 +822,33 @@ pub fn insert(
                 Some(container),
                 Label::new(label).font_size(font(12.0)).color(Role::Muted),
             );
-            tree.insert(
+            let color = text_color(tone, tree.theme().appearance);
+            let value = tree.insert(
                 Some(container),
-                Label::new(value).font_size(font(30.0)).weight(700),
+                Label::new(value)
+                    .font_size(font(30.0))
+                    .weight(700)
+                    .color(color),
             );
+            inputs.tones.push((value, tone.clone()));
+            if let Some(description) = description {
+                tree.insert(
+                    Some(container),
+                    Label::new(description)
+                        .font_size(font(12.0))
+                        .color(Role::Muted)
+                        .max_lines(8),
+                );
+            }
         }
         Node::Badge { text, tone: name } => {
             tree.insert(Some(parent), Tag::new(text).tone(tone(name)));
         }
-        Node::Progress { label, fraction } => {
+        Node::Progress {
+            label,
+            fraction,
+            tone,
+        } => {
             let container = tree.insert(
                 Some(parent),
                 Container::new(style::wide(style::column(6.0))),
@@ -577,7 +856,13 @@ pub fn insert(
             if let Some(label) = label {
                 tree.insert(Some(container), Label::new(label).font_size(font(12.0)));
             }
-            tree.insert(Some(container), Progress(*fraction));
+            tree.insert(
+                Some(container),
+                Progress {
+                    fraction: *fraction,
+                    tone: tone.clone(),
+                },
+            );
             tree.insert(
                 Some(container),
                 Label::new(format!("{:.0}%", fraction * 100.0))
@@ -585,7 +870,11 @@ pub fn insert(
                     .color(Role::Muted),
             );
         }
-        Node::Table { columns, rows } => {
+        Node::Table {
+            columns,
+            rows,
+            empty_text,
+        } => {
             let table = tree.insert(
                 Some(parent),
                 Container::new(style::wide(style::column(0.0)))
@@ -594,10 +883,15 @@ pub fn insert(
             );
             table_row(tree, table, columns, true);
             if rows.is_empty() {
-                tree.insert(
+                let empty = tree.insert(
                     Some(table),
-                    Label::new("項目はありません")
+                    Container::new(style::wide(style::column(0.0))).padding(space(12.0)),
+                );
+                tree.insert(
+                    Some(empty),
+                    Label::new(empty_text)
                         .font_size(font(13.0))
+                        .max_lines(8)
                         .color(Role::Muted),
                 );
             }
@@ -605,7 +899,7 @@ pub fn insert(
                 table_row(tree, table, cells, false);
             }
         }
-        Node::List(items) => {
+        Node::List { items, empty_text } => {
             let list = tree.insert(
                 Some(parent),
                 Container::new(style::wide(style::column(8.0))),
@@ -613,7 +907,7 @@ pub fn insert(
             if items.is_empty() {
                 tree.insert(
                     Some(list),
-                    Label::new("項目はありません").color(Role::Muted),
+                    Label::new(empty_text).color(Role::Muted).max_lines(8),
                 );
             }
             for item in items {
@@ -625,8 +919,14 @@ pub fn insert(
                 );
             }
         }
-        Node::Button { id, label, action } => {
-            let button = tree.insert(Some(parent), Button::new(label));
+        Node::Button {
+            id,
+            label,
+            action,
+            variant,
+            disabled,
+        } => {
+            let button = insert_button(tree, parent, label, variant, *disabled, inputs);
             actions.push((button, action.clone()));
             inputs.focus_nodes.push((id.clone(), button));
         }
@@ -636,8 +936,10 @@ pub fn insert(
             action,
             inputs: fields,
             clear,
+            variant,
+            disabled,
         } => {
-            let button = tree.insert(Some(parent), Button::new(label));
+            let button = insert_button(tree, parent, label, variant, *disabled, inputs);
             actions.push((button, action.clone()));
             inputs.focus_nodes.push((id.clone(), button));
             inputs.buttons.push(FormButton {
@@ -728,7 +1030,10 @@ fn table_row(tree: &mut UiTree, parent: WidgetId, cells: &[String], header: bool
     }
 }
 
-struct Progress(f64);
+struct Progress {
+    fraction: f64,
+    tone: String,
+}
 
 impl Widget for Progress {
     fn style(&self) -> Style {
@@ -745,9 +1050,13 @@ impl Widget for Progress {
         let rect = cx.bounds();
         let track = cx.color(Role::SurfaceAlt);
         cx.rounded_rect(rect, 5.0, track, Border::default());
-        let width = rect.width * self.0 as f32;
+        let width = rect.width * self.fraction as f32;
         if width > 0.0 {
-            let color = cx.color(Role::Accent);
+            let color = if self.tone == "default" {
+                cx.color(Role::Accent)
+            } else {
+                cx.color(text_color(&self.tone, cx.theme().appearance))
+            };
             cx.rounded_rect(
                 Rect::new(rect.x, rect.y, width, rect.height),
                 5.0_f32.min(width / 2.0),
@@ -770,7 +1079,8 @@ mod tests {
             resolve(&view, &json!({"text":literal})).unwrap(),
             Node::Text {
                 text: literal.into(),
-                tone: "default".into()
+                tone: "default".into(),
+                variant: "body".into(),
             }
         );
         assert!(resolve(&view, &json!({})).is_err());
@@ -784,7 +1094,8 @@ mod tests {
             resolve(&view, &data).unwrap(),
             Node::Table {
                 columns: vec!["Name".into()],
-                rows: vec![vec!["first".into()], vec!["second".into()]]
+                rows: vec![vec!["first".into()], vec!["second".into()]],
+                empty_text: "項目はありません".into(),
             }
         );
         assert!(
@@ -809,7 +1120,9 @@ mod tests {
                 action: Action {
                     id: "retry".into(),
                     payload: json!({"test":"one"})
-                }
+                },
+                variant: "secondary".into(),
+                disabled: false,
             }
         );
         assert_eq!(data, json!({"request":{"test":"one"}}));

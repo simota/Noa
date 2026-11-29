@@ -259,7 +259,7 @@ impl WidgetScreen {
                 total: 0,
             }
         });
-        Ok(Self {
+        let mut screen = Self {
             tree,
             body,
             status,
@@ -279,7 +279,9 @@ impl WidgetScreen {
             close: false,
             images,
             operation_ui,
-        })
+        };
+        screen.update_buttons();
+        Ok(screen)
     }
 
     /// Upload the decoded images. Call once, where the screen is set up
@@ -313,7 +315,27 @@ impl WidgetScreen {
                 .as_ref()
                 .is_none_or(|instance| instance.valid && instance.pending.is_none());
         for (button, _) in &self.actions {
-            self.tree.set_enabled(*button, enabled);
+            let inputs_visible = self
+                .inputs
+                .buttons
+                .iter()
+                .find(|form| form.widget == *button)
+                .is_none_or(|form| {
+                    form.inputs.iter().all(|(_, input)| {
+                        self.inputs
+                            .fields
+                            .iter()
+                            .find(|field| field.id == *input)
+                            .is_some_and(|field| !self.tree.is_hidden(field.widget))
+                    })
+                });
+            self.tree.set_enabled(
+                *button,
+                enabled
+                    && !self.inputs.disabled_buttons.contains(button)
+                    && !self.tree.is_hidden(*button)
+                    && inputs_visible,
+            );
         }
         if let Some(retry) = self.retry {
             let enabled = !self.close
@@ -447,6 +469,7 @@ impl WidgetScreen {
                 self.tree.set_focus(Some(*widget));
             }
             self.rendered = view;
+            self.update_buttons();
         }
     }
 
@@ -748,7 +771,7 @@ impl WidgetScreen {
         let Some((_, action)) = self.actions.iter().find(|(id, _)| *id == form.widget) else {
             return;
         };
-        if !self.tree.is_enabled(form.widget) {
+        if !self.tree.is_enabled(form.widget) || self.tree.is_hidden(form.widget) {
             return;
         }
         let mut action = action.clone();
@@ -758,12 +781,17 @@ impl WidgetScreen {
             .expect("validated button payloads are objects");
         let mut sent = Vec::new();
         for (property, input) in &form.inputs {
-            let field = self
+            let Some(field) = self
                 .inputs
                 .fields
                 .iter()
                 .find(|field| field.id == *input)
-                .expect("validated inputs name text-input nodes");
+                .filter(|field| !self.tree.is_hidden(field.widget))
+            else {
+                // A form can remain visible while one of its inputs is
+                // conditionally hidden. Never submit an unseen draft.
+                return;
+            };
             let value = field.text(&self.tree);
             let count = value.chars().count();
             if let Some(max) = field.max_length
@@ -987,6 +1015,8 @@ impl Screen for WidgetScreen {
         }
         if message.downcast_ref::<ButtonClicked>().is_some()
             && let Some((_, action)) = self.actions.iter().find(|(id, _)| *id == message.source)
+            && self.tree.is_enabled(message.source)
+            && !self.tree.is_hidden(message.source)
         {
             self.activate(action.clone());
         }
@@ -1044,6 +1074,9 @@ mod text_input_tests;
 
 #[cfg(test)]
 mod usability_tests;
+
+#[cfg(test)]
+mod expressiveness_tests;
 
 #[cfg(test)]
 mod tests {

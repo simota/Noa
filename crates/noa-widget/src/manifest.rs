@@ -14,6 +14,7 @@ use crate::{
 const MAX_JSON_NODES: usize = 20_000;
 const MAX_STRING_BYTES: usize = 64 * 1024;
 const MAX_COLUMNS: usize = 32;
+const TONES: &[&str] = &["default", "muted", "success", "warning", "error"];
 /// A button sends at most this many text inputs with its event.
 const MAX_BUTTON_INPUTS: usize = 16;
 
@@ -629,6 +630,28 @@ fn expression<'a>(
     }
 }
 
+fn choice(value: &Value, choices: &[&str], name: &str) -> Result<(), WidgetError> {
+    if !choices.contains(&string(value, name)?) {
+        return fail(format!("unsupported {name} value"));
+    }
+    Ok(())
+}
+
+fn validate_tone(value: &Value, schema: &Value) -> Result<(), WidgetError> {
+    match expression(value, schema, &["string"], "tone")? {
+        Some(target) => {
+            let values = target["enum"].as_array().ok_or_else(|| {
+                WidgetError::new("tone binding requires a string schema with enum")
+            })?;
+            for value in values {
+                choice(value, TONES, "tone enum")?;
+            }
+            Ok(())
+        }
+        None => choice(value, TONES, "tone"),
+    }
+}
+
 fn validate_node(
     node: &Value,
     schema: &Value,
@@ -649,41 +672,78 @@ fn validate_node(
         return fail(format!("duplicate view node id {id:?}"));
     }
     let extra: &[&str] = match kind {
-        "column" | "row" => &["children", "gap"],
+        "column" => &["children", "gap"],
+        "row" => &["children", "gap", "minItemWidth", "align"],
         "section" => &["title", "children", "gap"],
-        "text" => &["text", "tone"],
-        "metric" => &["label", "value"],
+        "card" => &["title", "subtitle", "children", "gap", "padding", "tone"],
+        "text" => &["text", "tone", "variant"],
+        "metric" => &["label", "value", "description", "tone"],
         "badge" => &["text", "tone"],
-        "progress" => &["value", "max", "label"],
-        "table" => &["rows", "rowKey", "columns"],
-        "list" => &["items", "itemKey", "textPointer"],
-        "button" => &["label", "action", "payload", "inputs", "clearInputs"],
+        "progress" => &["value", "max", "label", "tone"],
+        "table" => &["rows", "rowKey", "columns", "emptyText"],
+        "list" => &["items", "itemKey", "textPointer", "emptyText"],
+        "button" => &[
+            "label",
+            "action",
+            "payload",
+            "inputs",
+            "clearInputs",
+            "variant",
+            "disabled",
+        ],
         "text-input" => &["label", "placeholder", "multiline", "maxLength", "submit"],
         "image" => &["src", "alt", "size", "width", "height", "shape"],
+        "divider" => &[],
         _ => return fail(format!("unsupported component {kind:?}")),
     };
-    let allowed: Vec<_> = ["type", "id"]
+    let allowed: Vec<_> = ["type", "id", "visible"]
         .into_iter()
         .chain(extra.iter().copied())
         .collect();
     fields(node, &allowed, "view node")?;
     for (key, choices) in [
         ("gap", &["none", "xs", "sm", "md", "lg"][..]),
-        (
-            "tone",
-            &["default", "muted", "success", "warning", "error"][..],
-        ),
+        ("padding", &["none", "xs", "sm", "md", "lg"][..]),
+        ("align", &["start", "center", "end", "stretch"][..]),
     ] {
-        if let Some(value) = node.get(key)
-            && !choices.contains(&string(value, key)?)
-        {
-            return fail(format!("unsupported {key} value"));
+        if let Some(value) = node.get(key) {
+            choice(value, choices, key)?;
         }
     }
+    if let Some(value) = node.get("variant") {
+        let choices = if kind == "text" {
+            &["caption", "body", "title", "heading"][..]
+        } else {
+            &["primary", "secondary", "quiet"][..]
+        };
+        choice(value, choices, "variant")?;
+    }
+    if let Some(value) = node.get("tone") {
+        validate_tone(value, schema)?;
+    }
+    for key in ["visible", "disabled"] {
+        if let Some(value) = node.get(key) {
+            expression(value, schema, &["boolean"], key)?;
+        }
+    }
+    for key in ["subtitle", "description", "emptyText"] {
+        if let Some(value) = node.get(key) {
+            expression(value, schema, &["string"], key)?;
+        }
+    }
+    if let Some(value) = node.get("minItemWidth")
+        && !value.as_u64().is_some_and(|n| (80..=640).contains(&n))
+    {
+        return fail("row minItemWidth must be an integer in 80..=640");
+    }
     match kind {
-        "column" | "row" | "section" => {
+        "column" | "row" | "section" | "card" => {
             if kind == "section" {
                 expression(field(node, "title")?, schema, &["string"], "section title")?;
+            } else if kind == "card"
+                && let Some(title) = node.get("title")
+            {
+                expression(title, schema, &["string"], "card title")?;
             }
             let children = field(node, "children")?
                 .as_array()
@@ -778,6 +838,7 @@ fn validate_node(
         }
         "text-input" => validate_text_input_fields(node, schema, id)?,
         "image" => validate_image(node, schema)?,
+        "divider" => {}
         _ => unreachable!(),
     }
     Ok(())
@@ -1002,16 +1063,44 @@ fn validate_rendered(
     remaining: &mut RenderBudget,
 ) -> Result<(), WidgetError> {
     render_budget(remaining, 1)?;
-    for key in ["text", "title", "label", "value", "max"] {
+    // Visibility changes presentation, not the complete-snapshot contract:
+    // hidden bindings, actions and expanded content retain the same limits.
+    for key in ["visible", "disabled"] {
+        if let Some(value) = node.get(key) {
+            resolved(value, data, &["boolean"], key)?;
+        }
+    }
+    if let Some(value) = node.get("tone") {
+        choice(&resolved(value, data, &["string"], "tone")?, TONES, "tone")?;
+    }
+    for key in ["subtitle", "description", "emptyText"] {
+        if let Some(value) = node.get(key) {
+            resolved(value, data, &["string"], key)?;
+        }
+    }
+    for key in [
+        "text",
+        "title",
+        "subtitle",
+        "label",
+        "value",
+        "max",
+        "description",
+        "emptyText",
+    ] {
         if let Some(value) = node.get(key) {
             remaining.value(resolve_ref(value, data)?)?;
         }
     }
     let kind = string(&node["type"], "node type")?;
     match kind {
-        "column" | "row" | "section" => {
+        "column" | "row" | "section" | "card" => {
             if kind == "section" {
                 resolved(&node["title"], data, &["string"], "section title")?;
+            } else if kind == "card"
+                && let Some(title) = node.get("title")
+            {
+                resolved(title, data, &["string"], "card title")?;
             }
             if let Some(children) = node["children"].as_array() {
                 for child in children {
@@ -1126,6 +1215,7 @@ fn validate_rendered(
             }
         }
         "image" => validate_rendered_image(node, data, manifest, remaining)?,
+        "divider" => {}
         _ => return fail(format!("unsupported component {kind:?}")),
     }
     Ok(())
@@ -1351,10 +1441,11 @@ impl<'de> Deserialize<'de> for StrictValue {
 /// unique IDs, row keys and resource limits) still run in Manifest::from_slice.
 pub fn schema_document() -> Value {
     fn node(extra: Value, required: &[&str], kinds: &[&str]) -> Value {
-        let mut properties = json!({"type":{"enum":kinds},"id":{"$ref":"#/$defs/id"}})
-            .as_object()
-            .unwrap()
-            .clone();
+        let mut properties = json!({"type":{"enum":kinds},"id":{"$ref":"#/$defs/id"},
+            "visible":{"anyOf":[{"type":"boolean"},{"$ref":"#/$defs/binding"}]}})
+        .as_object()
+        .unwrap()
+        .clone();
         properties.extend(extra.as_object().unwrap().clone());
         let required: Vec<_> = ["type", "id"]
             .into_iter()
@@ -1364,16 +1455,23 @@ pub fn schema_document() -> Value {
     }
     let text = json!({"anyOf":[{"type":"string"},{"$ref":"#/$defs/binding"}]});
     let number = json!({"anyOf":[{"type":"number"},{"$ref":"#/$defs/binding"}]});
+    let boolean = json!({"anyOf":[{"type":"boolean"},{"$ref":"#/$defs/binding"}]});
     let rows = json!({"anyOf":[{"type":"array","maxItems":MAX_TABLE_ROWS,"items":{"type":"object"}},{"$ref":"#/$defs/binding"}]});
     let gap = json!({"enum":["none","xs","sm","md","lg"]});
-    let tone = json!({"enum":["default","muted","success","warning","error"]});
+    let tone = json!({"anyOf":[{"enum":TONES},{"$ref":"#/$defs/binding"}]});
     let children =
         json!({"type":"array","maxItems":MAX_VIEW_NODES,"items":{"$ref":"#/$defs/node"}});
     let mut nodes = vec![
         node(
             json!({"children":children,"gap":gap}),
             &["children"],
-            &["column", "row"],
+            &["column"],
+        ),
+        node(
+            json!({"children":children,"gap":gap,"minItemWidth":{"type":"integer","minimum":80,"maximum":640},
+                "align":{"enum":["start","center","end","stretch"]}}),
+            &["children"],
+            &["row"],
         ),
         node(
             json!({"children":children,"gap":gap,"title":text}),
@@ -1381,34 +1479,40 @@ pub fn schema_document() -> Value {
             &["section"],
         ),
         node(
-            json!({"text":text,"tone":tone}),
-            &["text"],
-            &["text", "badge"],
+            json!({"children":children,"gap":gap,"padding":gap,"title":text,"subtitle":text,"tone":tone}),
+            &["children"],
+            &["card"],
         ),
         node(
-            json!({"label":text,"value":{"anyOf":[{"type":"string"},{"type":"number"},{"$ref":"#/$defs/binding"}]}}),
+            json!({"text":text,"tone":tone,"variant":{"enum":["caption","body","title","heading"]}}),
+            &["text"],
+            &["text"],
+        ),
+        node(json!({"text":text,"tone":tone}), &["text"], &["badge"]),
+        node(
+            json!({"label":text,"description":text,"tone":tone,"value":{"anyOf":[{"type":"string"},{"type":"number"},{"$ref":"#/$defs/binding"}]}}),
             &["label", "value"],
             &["metric"],
         ),
         node(
-            json!({"value":number,"max":number,"label":text}),
+            json!({"value":number,"max":number,"label":text,"tone":tone}),
             &["value"],
             &["progress"],
         ),
         node(
-            json!({"rows":rows,"rowKey":{"type":"string"},"columns":{"type":"array","minItems":1,"maxItems":MAX_COLUMNS,"items":{"type":"object","additionalProperties":false,"required":["title","pointer"],"properties":{"title":{"type":"string","minLength":1,"maxLength":200},"pointer":{"type":"string"}}}}}),
+            json!({"rows":rows,"rowKey":{"type":"string"},"emptyText":text,"columns":{"type":"array","minItems":1,"maxItems":MAX_COLUMNS,"items":{"type":"object","additionalProperties":false,"required":["title","pointer"],"properties":{"title":{"type":"string","minLength":1,"maxLength":200},"pointer":{"type":"string"}}}}}),
             &["rows", "rowKey", "columns"],
             &["table"],
         ),
         node(
-            json!({"items":rows,"itemKey":{"type":"string"},"textPointer":{"type":"string"}}),
+            json!({"items":rows,"itemKey":{"type":"string"},"textPointer":{"type":"string"},"emptyText":text}),
             &["items", "itemKey", "textPointer"],
             &["list"],
         ),
         node(
             json!({"label":text,"action":{"$ref":"#/$defs/id"},"payload":{"type":"object"},
                 "inputs":{"type":"object","minProperties":1,"maxProperties":MAX_BUTTON_INPUTS,"propertyNames":{"minLength":1},"additionalProperties":{"$ref":"#/$defs/id"}},
-                "clearInputs":{"type":"boolean"}}),
+                "clearInputs":{"type":"boolean"},"disabled":boolean,"variant":{"enum":["primary","secondary","quiet"]}}),
             &["label", "action"],
             &["button"],
         ),
@@ -1418,6 +1522,7 @@ pub fn schema_document() -> Value {
             &[],
             &["text-input"],
         ),
+        node(json!({}), &[], &["divider"]),
     ];
     let pixels = json!({"type":"integer","minimum":1,"maximum":MAX_IMAGE_BOX});
     nodes.push(node(

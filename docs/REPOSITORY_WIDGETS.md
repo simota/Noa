@@ -168,25 +168,95 @@ type. Supply complete data on each update; this API does not merge patches.
 ### Components
 
 Every component requires `id` and `type`. Containers have `children` and may
-set `gap` to `none`, `xs`, `sm`, `md` or `lg`.
+set `gap` to `none`, `xs`, `sm`, `md` or `lg`. Every component also accepts
+`visible`, a boolean or data binding, with a default of `true`.
 
 | Component | Main fields |
 | --- | --- |
-| `column`, `row` | `children`, optional `gap` |
+| `column` | `children`, optional `gap` |
+| `row` | `children`, optional `gap`, `minItemWidth` and `align` |
 | `section` | `title`, `children`, optional `gap` |
-| `text` | `text`, optional `tone` |
-| `metric` | `label`, string or numeric `value` |
+| `card` | `children`, optional `title`, `subtitle`, `gap`, `padding` and `tone` |
+| `text` | `text`, optional `tone` and `variant` |
+| `metric` | `label`, string or numeric `value`, optional `description` and `tone` |
 | `badge` | `text`, optional `tone` |
-| `progress` | Numeric `value`, optional positive `max` (default 1) and `label` |
-| `table` | Object-array `rows`, `rowKey` pointer, `columns` with `title` and row-relative `pointer` |
-| `list` | Object-array `items`, `itemKey` pointer and row-relative `textPointer` |
-| `button` | `label`, declared `action`, optional object `payload` (default `{}`), `inputs` and `clearInputs` |
+| `progress` | Numeric `value`, optional positive `max` (default 1), `label` and `tone` |
+| `table` | Object-array `rows`, `rowKey` pointer, `columns` with `title` and row-relative `pointer`, optional `emptyText` |
+| `list` | Object-array `items`, `itemKey` pointer, row-relative `textPointer`, optional `emptyText` |
+| `button` | `label`, declared `action`, optional object `payload` (default `{}`), `inputs`, `clearInputs`, `variant` and `disabled` |
 | `text-input` | Optional `label`, literal `placeholder`, `multiline`, `maxLength` and `submit` |
 | `image` | Asset ID `src`, string `alt`, optional `size` or `width`/`height`, optional `shape` |
+| `divider` | A horizontal separator; no component-specific fields |
 
 Tones are `default`, `muted`, `success`, `warning` and `error` where supported.
 Table/list keys must exist and be unique in the supplied rows. Keep row IDs
 stable when updating the same logical items.
+
+### Presentation and state
+
+These fields extend `noa.widget/v1`; existing definitions keep their previous
+defaults. An older host may reject a definition using the new fields, so
+validate it with the Noa version that will display it.
+
+| Field | Values and behavior |
+| --- | --- |
+| `card.title`, `card.subtitle` | Optional bindable strings above the children; a card can also contain only children |
+| `card.padding` | `none`, `xs`, `sm`, `md` (default), `lg`; `gap` uses the same tokens and defaults to `md` |
+| `text.variant` | `caption` (12), `body` (14, default), `heading` (18), `title` (24 logical pixels); the host font scale applies |
+| `metric.description` | Optional bindable supporting text below the value |
+| `row.minItemWidth` | Optional integer from 80 to 640 logical pixels; sets each child's preferred minimum slot width before wrapping |
+| `row.align` | `start`, `center` (default), `end`, `stretch`; cross-axis alignment within each wrapped line |
+| `table.emptyText`, `list.emptyText` | Optional bindable string shown when there are no entries; defaults to `項目はありません` |
+| `button.variant` | `primary`, `secondary` (default), `quiet`; visual emphasis only, with the same event contract and no global Enter shortcut |
+| `button.disabled` | Boolean or data binding, default `false`; prevents clicks and keyboard submission |
+| `visible` | Boolean or data binding on any component, default `true`; `false` removes that node and its descendants from layout and keyboard navigation |
+
+A row still wraps automatically. Without `minItemWidth` it uses the existing
+component-specific widths. A slot can shrink below its preferred width when
+the window is narrower, so an oversized preference does not force horizontal
+overflow. Use `align: "stretch"` for a row of cards and a smaller `gap` for
+related controls. Colors follow the host's light or dark appearance; the
+manifest does not supply arbitrary CSS or raw color values.
+
+`tone` on text, badges, cards, metrics and progress can be literal or bound to
+data. A bound tone must point to a string schema with an `enum` containing
+only supported tones. For example:
+
+```json
+"dataSchema": {
+  "type": "object",
+  "required": ["statusTone", "busy"],
+  "properties": {
+    "statusTone": {"type": "string", "enum": ["success", "warning", "error"]},
+    "busy": {"type": "boolean"}
+  }
+}
+```
+
+Then a badge can use `"tone": {"source": "data", "pointer": "/statusTone"}`,
+and a button can use `"disabled": {"source": "data", "pointer": "/busy"}`.
+The producer supplies the final booleans and tone names; the host does not
+evaluate comparisons or expressions.
+
+Hidden nodes are still validated, including bindings, payloads and resource
+limits. Updates must supply complete data for the entire definition. Hiding
+an input preserves its local draft for when it reappears; a form button is
+unavailable while any of its referenced inputs is hidden. Live connection
+and pending-action guards also keep a button unavailable even when its
+`disabled` field is `false`. Visibility and disabled state describe the UI,
+not controller permissions or new authority to perform an action.
+
+The [repository-overview example](../.noa-widgets/repository-overview/README.md)
+combines cards, typography, semantic tones, wrapping metrics, empty states
+and conditional actions. Its normal, running, failure and empty fixtures are
+synthetic design examples, not live repository health data.
+
+![Repository overview using cards, text hierarchy and semantic status colors](images/repository-widget-overview.png)
+
+The same definition also has previews of the
+[running state in light appearance](images/repository-widget-running-light.png)
+and the [failure state at 480 pixels wide](images/repository-widget-failure-narrow.png).
+These images use the included synthetic fixtures and the host's software renderer.
 
 ### Text inputs
 

@@ -1,0 +1,45 @@
+{
+  "project": "Noa",
+  "branch": "main · サンプルのスナップショット",
+  "summary": "3つのチェックが完了しました。テストはすべて成功し、変更内容をレビューできる状態です。",
+  "status": "確認完了",
+  "statusTone": "success",
+  "resultContext": "今回の検証結果",
+  "passed": 128,
+  "passedTone": "success",
+  "failed": 0,
+  "failedTone": "muted",
+  "changed": 7,
+  "completed": 3,
+  "total": 3,
+  "progressLabel": "検証チェック · 3 / 3 完了",
+  "checkSummary": "同じスナップショットに対して実行したチェックの結果です。",
+  "checks": [
+    {
+      "id": "format",
+      "name": "フォーマット",
+      "result": "成功",
+      "duration": "0.8 秒"
+    },
+    {
+      "id": "build",
+      "name": "ビルド",
+      "result": "成功",
+      "duration": "12.4 秒"
+    },
+    {
+      "id": "tests",
+      "name": "ユニットテスト",
+      "result": "128 件成功",
+      "duration": "4.2 秒"
+    }
+  ],
+  "emptyChecks": "検証結果はまだありません。「検証を依頼」から始めてください。",
+  "attentionVisible": false,
+  "attentionTitle": "次に確認すること",
+  "attentionTone": "warning",
+  "attentionItems": [],
+  "busy": false,
+  "hasResults": true,
+  "runLabel": "もう一度検証"
+}

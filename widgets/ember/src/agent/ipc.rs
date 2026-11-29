@@ -392,11 +392,15 @@ impl Noa for IpcNoa {
             .map_err(noa_error)
     }
 
-    fn board_auto_approve(&mut self, _board: u64) -> Result<Option<bool>, NoaError> {
-        // Noa's control server does not report a tab's auto approval:
-        // `Panel` (noa-ipc protocol.rs) carries no such field, and no method
-        // returns it. Unknown, so a board is never reused.
-        Ok(None)
+    fn board_auto_approve(&mut self, board: u64) -> Result<Option<bool>, NoaError> {
+        // `Panel.autoApprove` is the tab's Toggle Auto Approve state; absent
+        // from a Noa that predates it (unknown, so the board is not reused).
+        // Listed afresh: the user can toggle it at any time.
+        let panels = self.client.list_panels().map_err(noa_error)?;
+        Ok(panels
+            .iter()
+            .find(|panel| panel.pane_id.0 == board)
+            .and_then(|panel| panel.auto_approve))
     }
 
     fn spawn_float(&mut self, board: u64, spec: &PaneSpec) -> Result<u64, NoaError> {

@@ -52,6 +52,9 @@ struct FakePane {
     shell: bool,
 }
 
+/// (when, pane, touch file, (reply path, nonce)).
+type Later = (Millis, u64, Option<PathBuf>, (PathBuf, String));
+
 struct World {
     now: Millis,
     up: bool,
@@ -102,8 +105,13 @@ struct World {
     paste_lands_then_link_drops: bool,
     /// New panes come up with a plain shell in the foreground.
     shell_panes: bool,
-    /// Agent work due later: (when, pane, touch file, then report idle).
-    later: Vec<(Millis, u64, Option<PathBuf>)>,
+    /// Agent work due later: (when, pane, touch file, the reply's path and
+    /// nonce, then report idle).
+    later: Vec<Later>,
+    /// The later work closes the pane instead of reporting idle.
+    vanish_later: bool,
+    /// The later work rewrites the reply with this text first.
+    rewrite_later: Option<String>,
 }
 
 #[derive(Clone)]
@@ -146,6 +154,8 @@ impl Fake {
             paste_lands_then_link_drops: false,
             shell_panes: false,
             later: Vec::new(),
+            vanish_later: false,
+            rewrite_later: None,
         })))
     }
 
@@ -284,7 +294,8 @@ impl World {
                 let (path, nonce) = Self::brief(&pasted);
                 write(&nonce, &path);
                 let touch = self.touch_on_submit.clone();
-                self.later.push((self.now + after, pane, touch));
+                self.later
+                    .push((self.now + after, pane, touch, (path, nonce)));
                 return;
             }
             Agent::ForeignReply => {
@@ -336,9 +347,17 @@ impl World {
             .cloned()
             .collect();
         self.later.retain(|(at, ..)| *at > now);
-        for (_, pane, touch) in due {
+        for (_, pane, touch, (reply, nonce)) in due {
             if let Some(path) = touch {
                 std::fs::write(path, "changed after the reply").unwrap();
+            }
+            if self.vanish_later {
+                self.remove(pane);
+                continue;
+            }
+            if let Some(text) = &self.rewrite_later {
+                let body = serde_json::json!({"schema": 1, "nonce": nonce, "text": text, "delegate": null});
+                std::fs::write(reply, body.to_string()).unwrap();
             }
             self.report(pane, "input", None, None);
         }
@@ -1135,6 +1154,8 @@ fn run_directories_never_live_in_a_temporary_directory() {
     let temp = tempfile::tempdir().unwrap();
     if std::env::var_os("TMPDIR").is_some() {
         assert!(super::check_data_dir(temp.path()).is_err());
+        // Not made yet, as on the first start: it cannot be resolved.
+        assert!(super::check_data_dir(&temp.path().join("not-yet/ember")).is_err());
     }
     assert!(
         super::check_data_dir(Path::new(
@@ -1336,6 +1357,50 @@ fn a_change_made_after_the_reply_but_before_the_turn_ends_is_caught() {
         matches!(&result, Err(BackendError::Failed(m)) if m.starts_with("要確認") && m.contains("late.txt")),
         "{result:?}"
     );
+}
+
+/// A reply taken while the agent keeps working is not a success when its
+/// pane closes (or Noa restarts) before the agent reports the end.
+#[test]
+fn a_pane_that_closes_after_the_reply_but_before_the_end_is_uncertain() {
+    let (_temp, root) = root();
+    let fake = Fake::new();
+    {
+        let mut w = fake.w();
+        w.agent = Agent::ReplyThenWork(5_000);
+        w.vanish_later = true;
+    }
+    let backend = backend(&fake, &root);
+    let result = backend.turn(
+        &request("run-1", RunKind::Document, Scope::Global, 0),
+        &AtomicBool::new(false),
+    );
+    assert!(
+        matches!(&result, Err(BackendError::Uncertain(m)) if m.contains("閉じた")),
+        "{result:?}"
+    );
+}
+
+/// The reply the agent leaves when its turn ends is the one taken, not a
+/// draft it wrote first and replaced.
+#[test]
+fn a_reply_rewritten_before_the_turn_ends_is_taken_as_rewritten() {
+    let (_temp, root) = root();
+    let fake = Fake::new();
+    {
+        let mut w = fake.w();
+        w.agent = Agent::ReplyThenWork(5_000);
+        w.answer = Some("DRAFT".into());
+        w.rewrite_later = Some("FINAL".into());
+    }
+    let backend = backend(&fake, &root);
+    let done = backend
+        .turn(
+            &request("run-1", RunKind::Document, Scope::Global, 0),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(done.text, "FINAL");
 }
 
 /// Review #2: the comparison also covers a turn that ended badly.

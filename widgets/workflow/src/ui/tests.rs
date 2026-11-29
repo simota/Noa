@@ -1287,3 +1287,55 @@ fn restored_candidates_require_review_and_stale_apply_buttons_cannot_replace_edi
     );
     assert!(!screen.editor.dirty());
 }
+
+#[test]
+fn applying_a_node_form_keeps_generated_values_the_user_did_not_edit() {
+    let (mut screen, _text) = prepared("editor");
+    let id = screen
+        .form
+        .node
+        .clone()
+        .expect("the editor demo selects a stage");
+    let long_title = "生成された長い工程名".repeat(12);
+    for (timeout_ms, title) in [(150_000, "生成された工程".to_owned()), (45_000, long_title)]
+    {
+        screen.editor.change(|d| {
+            let node = d.nodes.iter_mut().find(|n| n.id == id).unwrap();
+            node.timeout_ms = timeout_ms;
+            node.title = title.clone();
+        });
+        // What the inspector shows for this stage, with one field edited.
+        screen.form.timeout = (timeout_ms / 60_000).to_string();
+        screen.form.title = title.clone();
+        screen.form.instruction = "編集した指示".into();
+        screen.form.dirty = true;
+        screen.apply_form().unwrap();
+        let node = screen.editor.definition.node(&id).unwrap();
+        assert_eq!(node.timeout_ms, timeout_ms);
+        assert_eq!(node.title, title);
+        assert_eq!(node.instruction, "編集した指示");
+    }
+    // An edited value is still checked against the form's bounds.
+    screen.form.timeout = "2000".into();
+    screen.form.dirty = true;
+    assert!(screen.apply_form().is_err());
+}
+
+#[test]
+fn run_controls_the_engine_would_refuse_are_not_offered() {
+    let (mut screen, _text) = prepared("approval");
+    let approve = Action::Approve("approval".into(), String::new());
+    let retry = Action::Retry("review".into());
+    assert!(screen.run_accepts(&approve));
+    assert!(screen.run_accepts(&Action::Repair));
+    let run = screen.view.run.as_mut().unwrap();
+    run.pause_requested = true;
+    assert!(!screen.run_accepts(&approve));
+    assert!(screen.run_accepts(&retry));
+    let run = screen.view.run.as_mut().unwrap();
+    run.repair_attempts = run.definition.limits.max_repair_attempts;
+    assert!(!screen.run_accepts(&Action::Repair));
+    let run = screen.view.run.as_mut().unwrap();
+    run.cancel_requested = true;
+    assert!(!screen.run_accepts(&retry));
+}

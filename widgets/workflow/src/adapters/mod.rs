@@ -750,8 +750,9 @@ impl Adapters {
             self.save(&job)?;
             return self.finish_job(job);
         }
-        let complete = state == Some("finished")
-            || pane.exit.as_ref().is_some_and(|exit| exit.code == Some(0));
+        // `exit` is present only after the child exited. An unknown status
+        // (a pty read error) is still an exit: its receipt decides the result.
+        let complete = state == Some("finished") || pane.exit.is_some();
         let Some(bytes) = fs::read(&job.report, fs::MAX_REPORT_BYTES)? else {
             return Ok(if complete {
                 Observation::Waiting {
@@ -1560,6 +1561,29 @@ mod tests {
             Observation::Canceled
         ));
         assert_eq!(*backend.closed.lock().unwrap(), vec![7]);
+    }
+
+    #[test]
+    fn a_worker_that_exited_with_an_unknown_status_is_not_reported_as_working() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        adapters.connection = Some(cancellation_connection(&server));
+        let mut job = job(&adapters.root);
+        job.phase = Phase::Running;
+        job.pane_id = Some(7);
+        job.server_instance = Some(adapters.connection.as_ref().unwrap().instance());
+        fs::plain_dirs(&job.worktree).unwrap();
+        adapters.save(&job).unwrap();
+        let mut panel = worker_panel(&job);
+        panel.exit = Some(noa_ipc::PanelExit { code: None });
+        backend.panels.lock().unwrap().push(panel);
+        let observed = adapters.observe("run", "verify", 1, false);
+        assert!(
+            matches!(&observed, Observation::Waiting { message, .. } if message.contains("終了")),
+            "{observed:?}"
+        );
     }
 
     #[test]

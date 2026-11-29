@@ -14,6 +14,7 @@ pub(super) enum Job {
     Artifact { run_id: String, title: String },
     Project(String),
     PrepareHandoff(String),
+    FocusRun(String),
     OpenHandoff(PathBuf),
     Export,
     Reconnect,
@@ -48,6 +49,7 @@ pub(super) enum Update {
         result: Result<Scope, String>,
     },
     Handoff(Result<HandoffPreview, String>),
+    Focus(Result<(), String>),
     HandoffOpened(Result<(), String>),
 }
 
@@ -158,6 +160,13 @@ impl Feed {
                             Err(error) => notify(Update::Handoff(Err(error))),
                         }
                     }
+                    Ok(Job::FocusRun(run_id)) => {
+                        let result = client
+                            .as_ref()
+                            .ok_or_else(disconnected)
+                            .and_then(|client| client.focus_run(&run_id));
+                        notify(Update::Focus(result));
+                    }
                     Ok(Job::OpenHandoff(expected)) => {
                         let result = prepared
                             .as_ref()
@@ -236,12 +245,17 @@ fn project(path: &Path) -> Result<Scope, String> {
 }
 
 /// What a polled view is compared by: the store revision, and the
-/// readiness, which changes in the background without a store commit
+/// readiness and the focusable panes, which change in the background
+/// without a store commit
 /// (review #9).
-type Seen = (u64, ember::model::Readiness);
+type Seen = (u64, ember::model::Readiness, Vec<String>);
 
 fn seen(view: &View) -> Seen {
-    (view.state.revision, view.readiness.clone())
+    (
+        view.state.revision,
+        view.readiness.clone(),
+        view.focusable_runs.clone(),
+    )
 }
 
 fn changed(last: &Option<Seen>, view: &View) -> bool {
@@ -252,6 +266,21 @@ fn changed(last: &Option<Seen>, view: &View) -> bool {
 mod tests {
     use super::*;
     use ember::model::{NoaStatus, Readiness};
+
+    #[test]
+    fn closing_a_held_pane_refreshes_the_pane_button_without_a_commit() {
+        let mut view = View {
+            focusable_runs: vec!["run-1".into()],
+            ..Default::default()
+        };
+        let last = Some(seen(&view));
+        assert!(!changed(&last, &view));
+        view.focusable_runs.clear();
+        assert!(
+            changed(&last, &view),
+            "same revision, pane no longer focusable"
+        );
+    }
 
     #[test]
     fn a_readiness_change_without_a_commit_reaches_the_ui() {

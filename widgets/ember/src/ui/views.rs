@@ -11,14 +11,23 @@ use noa_gpui_text::TextStore;
 
 use super::avatar::Avatar;
 use super::{
-    Action, ActivityFilter, EmberScreen, Ids, Page, Preview, excerpt, scope_description, style,
-    visible,
+    Action, ActivityFilter, EmberScreen, Ids, NOT_GIT, Page, Preview, Suggestion, excerpt, runcard,
+    scope_description, style, visible,
 };
 use ember::model::{AgentKind, RunKind, RunStatus, Scope};
 
 fn space(value: f32) -> f32 {
     crate::appearance::space(value)
 }
+
+/// What Ember lets the agent do, per task tier (memo D4/D8/D9).
+const TIER_LINES: [&str; 5] = [
+    "会話: 読み取りのみ。プロジェクトのファイルは変更できず、変更を検出すると要確認にします。",
+    "調査・文書: 読み取りのみ。成果物はエンバーの保存領域に書き出します。",
+    "変更: 専用の worktree で編集します。OS のサンドボックスでは囲っていません。リポジトリの作業ツリーと共有 Git 領域（設定・フック・参照・worktree 一覧）は前後で確認し、変わっていれば要確認にします。リポジトリの外への書き込みは防げず、検出もしません。",
+    "変更の開始: 会話から確認なしで始まることがあります。上限はリポジトリごとに未完了の変更1件です。",
+    "開発の続き: 完了した変更は Workflow に引き継げます。",
+];
 
 pub(super) fn shell_style(_narrow: bool) -> Style {
     Style {
@@ -225,6 +234,14 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::Attachments,
         &mut actions,
     );
+    let change = button(
+        tree,
+        compose_actions,
+        "変更を依頼",
+        Action::Suggest(Suggestion::Change),
+        &mut actions,
+    );
+    tree.set_accessible_label(change, "専用の worktree での変更を依頼する下書きを開く");
     label(
         tree,
         compose_actions,
@@ -289,7 +306,8 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     label(tree, kind_row, "新しい依頼", 13.0, false);
     let kind = tree.insert(
         Some(kind_row),
-        PopUpButton::new(["文書の作成", "選択資料の調査"]).control_size(ControlSize::Small),
+        PopUpButton::new(["文書の作成", "選択資料の調査", "変更（専用の worktree）"])
+            .control_size(ControlSize::Small),
     );
     tree.set_accessible_label(kind, "依頼の種類");
     let objective = area(
@@ -315,13 +333,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         &mut actions,
     );
     style::pill(tree, start, true);
-    label(
-        tree,
-        request_form,
-        "Noaと端末が稼働している間は、画面を閉じても依頼が進みます。",
-        11.0,
-        true,
-    );
+    let form_note = label(tree, request_form, "", 11.0, true);
 
     let memory = pages[Page::Memory.index()];
     let memory_heading = column(tree, memory, 16.0);
@@ -388,11 +400,40 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         true,
     );
     label(tree, settings_body, "エージェント", 13.0, false);
-    let agent = tree.insert(
+    let agent_row = row(tree, settings_body);
+    let agents = AgentKind::ALL.map(|kind| {
+        let id = button(
+            tree,
+            agent_row,
+            kind.command(),
+            Action::PickAgent(kind),
+            &mut actions,
+        );
+        tree.set_accessible_label(
+            id,
+            format!("{} を応答するエージェントにする", kind.command()),
+        );
+        id
+    });
+    let agent_notes = AgentKind::ALL.map(|_| label(tree, settings_body, "", 12.0, true));
+    let responsibilities = tree.insert(
         Some(settings_body),
-        PopUpButton::new(AgentKind::ALL.map(AgentKind::command)).control_size(ControlSize::Small),
+        Container::column()
+            .padding(space(14.0))
+            .gap(space(7.0))
+            .background(Role::Surface)
+            .radius(8.0),
     );
-    tree.set_accessible_label(agent, "応答するエージェント");
+    label(
+        tree,
+        responsibilities,
+        "エージェントにさせること",
+        13.0,
+        false,
+    );
+    for line in TIER_LINES {
+        label(tree, responsibilities, line, 12.0, true);
+    }
     label(
         tree,
         settings_body,
@@ -441,7 +482,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     label(
         tree,
         connection,
-        "エンバーは選んだエージェントを Noa のペイン（エンバーのボード）で動かします。API キーは使いません。各エージェントにはログインしておいてください。",
+        "エンバーは選んだエージェントを Noa のペイン（エンバーのボード）で動かします。各エージェントにはログインしておいてください。",
         12.0,
         true,
     );
@@ -452,22 +493,6 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             "Noa の設定ファイルに次の2行が必要です。追加後は Noa を再起動して再接続してください。\n{}",
             ember::model::SERVER_CONFIG_LINES
         ),
-        12.0,
-        true,
-    );
-    let responsibilities = tree.insert(
-        Some(settings_body),
-        Container::column()
-            .padding(space(14.0))
-            .gap(space(7.0))
-            .background(Role::Surface)
-            .radius(8.0),
-    );
-    label(tree, responsibilities, "仕事の進め方", 13.0, false);
-    label(
-        tree,
-        responsibilities,
-        "文章・選択資料の調査：エンバーで成果物を作成\n開発：Workflowの開始画面へ引き継ぐ\nコード公開：対応するWorkflowで内容を確認",
         12.0,
         true,
     );
@@ -620,7 +645,9 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             memory_scope,
             memory_scope_label,
             memory_save,
-            agent,
+            agents,
+            agent_notes,
+            form_note,
             notifications,
             project_path,
             settings_save,
@@ -657,15 +684,19 @@ impl EmberScreen {
                 .count()
         });
         let status = if self.demo {
-            "デモ · 外部通信なし".into()
+            format!("デモ · {} · 外部通信なし", self.picked_agent().command())
         } else if !self.connected {
             "未接続 · 設定から再接続".into()
         } else if !self.view.backend_available() {
             "設定から接続してください".into()
         } else if counts[1] > 0 {
-            format!("{}件の依頼を進めています", counts[1])
+            format!(
+                "{} · {}件の依頼を進めています",
+                self.picked_agent().command(),
+                counts[1]
+            )
         } else {
-            "相談を受け付けています".into()
+            format!("{} · 相談を受け付けています", self.picked_agent().command())
         };
         self.label(self.ids.status, status);
         let notice = if !self.notice.is_empty() {
@@ -814,10 +845,6 @@ impl EmberScreen {
                 && self.active_conversation().is_none(),
         );
         self.tree.set_enabled(
-            self.ids.start,
-            can_send && !self.area(self.ids.objective).trim().is_empty(),
-        );
-        self.tree.set_enabled(
             self.ids.stop,
             writable && self.active_conversation().is_some(),
         );
@@ -841,6 +868,41 @@ impl EmberScreen {
                 .as_ref()
                 .is_none_or(|pending| pending.in_flight),
         );
+        self.refresh_git();
+        for (index, kind) in AgentKind::ALL.into_iter().enumerate() {
+            let installed = self.agent_installed(kind);
+            self.tree
+                .update::<Button, _>(self.ids.agents[index], |button, cx| {
+                    button.set_selected(cx, self.agent_choice == kind)
+                });
+            self.tree.set_enabled(self.ids.agents[index], installed);
+            let note = if !installed {
+                format!(
+                    "{}: 見つかりません。インストールしてログインすると選べます。",
+                    kind.command()
+                )
+            } else if self.view.readiness.agents.is_none() {
+                format!("{}: インストールは確認できていません。", kind.command())
+            } else {
+                format!("{}: 利用できます。", kind.command())
+            };
+            self.label(self.ids.agent_notes[index], note);
+        }
+        let change_kind = self.selected_kind() == RunKind::Change;
+        let form_note = if change_kind && !self.git.1 {
+            NOT_GIT.to_owned()
+        } else if change_kind {
+            "専用の worktree で編集します。作業ツリーと共有 Git 領域は前後で確認します。リポジトリの外への書き込みは防げません。完了後に差分を確認し、Workflow に引き継げます。".to_owned()
+        } else {
+            "Noaと端末が稼働している間は、画面を閉じても依頼が進みます。".to_owned()
+        };
+        self.label(self.ids.form_note, form_note);
+        self.tree.set_enabled(
+            self.ids.start,
+            can_send
+                && !self.area(self.ids.objective).trim().is_empty()
+                && (!change_kind || self.git.1),
+        );
         let readiness = if self.demo {
             "接続状態のサンプルです。Noa には接続していません。".to_owned()
         } else {
@@ -849,22 +911,43 @@ impl EmberScreen {
         self.label(self.ids.backend_notice, readiness);
         for (id, action) in &self.actions {
             match action {
+                Action::DeleteRun(run_id) => {
+                    // A held run cannot be deleted (its agent may still run).
+                    let held = self
+                        .view
+                        .state
+                        .runs
+                        .iter()
+                        .any(|r| r.id == *run_id && r.held);
+                    self.tree.set_enabled(*id, writable && !held)
+                }
+                Action::ClearConversation => {
+                    let held = self
+                        .view
+                        .state
+                        .runs
+                        .iter()
+                        .any(|r| r.scope == self.scope && r.held);
+                    self.tree.set_enabled(*id, writable && !held)
+                }
                 Action::DeleteMemory(_)
                 | Action::Cancel(_)
                 | Action::Archive(..)
-                | Action::DeleteRun(_)
-                | Action::ClearConversation
                 | Action::Confirm
                 | Action::PrepareHandoff(_)
                 | Action::OpenHandoff
+                | Action::ResolveChange(_)
                 | Action::Export => self.tree.set_enabled(*id, writable),
                 Action::Reconnect | Action::ApplyProject => self.tree.set_enabled(*id, !self.demo),
+                Action::Suggest(Suggestion::Change) => self.tree.set_enabled(*id, self.git.1),
+                Action::FocusRun(_) => self.tree.set_enabled(*id, self.connected && !pending),
                 _ => {}
             }
         }
     }
 
     pub(super) fn refresh_lists(&mut self, text: &mut TextStore) {
+        self.refresh_git();
         let focused = self.tree.focused().and_then(|focused| {
             self.actions
                 .iter()
@@ -1004,7 +1087,16 @@ impl EmberScreen {
                     true,
                 );
             }
+            runcard::details(&mut self.tree, card, &run);
             let controls = row(&mut self.tree, card);
+            runcard::controls(
+                &mut self.tree,
+                controls,
+                &run,
+                &self.view.state.messages,
+                &self.view.focusable_runs,
+                &mut self.actions,
+            );
             if run.artifact.is_some() {
                 button(
                     &mut self.tree,
@@ -1027,7 +1119,7 @@ impl EmberScreen {
                 button(
                     &mut self.tree,
                     controls,
-                    "開発の引継ぎを準備",
+                    runcard::handoff_title(&run),
                     Action::PrepareHandoff(run.id.clone()),
                     &mut self.actions,
                 );

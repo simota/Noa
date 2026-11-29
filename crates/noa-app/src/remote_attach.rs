@@ -3990,7 +3990,7 @@ mod tests {
     #[test]
     fn transient_scrollback_failure_is_retried_for_the_active_generation() {
         let connects = Arc::new(AtomicUsize::new(0));
-        let (started_tx, _started_rx) = crossbeam_channel::bounded(1);
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
         let state = Arc::new(Mutex::new(RemoteAttachState::Detached));
         let handle = spawn_connection_manager(
@@ -4014,7 +4014,16 @@ mod tests {
             connects.load(Ordering::Acquire) >= 2
                 && matches!(*state.lock(), RemoteAttachState::Connected)
         });
-        handle.scrollback_wake_tx.try_send(()).unwrap();
+        // The worker can observe requested_generation before consuming the
+        // initial wake token. A failed connection does not imply that the
+        // wake channel is empty, so synchronize with its receiver here.
+        handle
+            .scrollback_wake_tx
+            .send_timeout((), Duration::from_secs(1))
+            .expect("scrollback worker did not consume the pending wake signal");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("scrollback retry did not start");
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut recovered = false;

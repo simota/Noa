@@ -82,11 +82,14 @@ use noa_gpui_text::TextStore;
 
 use crate::ui::{RepoBrowser, SnapshotView};
 
-const USAGE: &str = "usage: repo-browser [--demo] [--worktree=PATH] \
+const USAGE: &str = "usage: repo-browser [--demo] [--worktree=PATH] [--base=REF] \
                      [--snapshot=FILE.png [--size=WxH] [--merge | --commit] [--composer]]\n  \
                      live data from the running Noa control server by default; \
                      --demo shows canned multi-worktree data;\n  \
-                     --worktree selects the worktree holding PATH;\n  \
+                     --worktree selects the worktree holding PATH, including local browsing without Noa;\n  \
+                     --repo=PATH is the equivalent shared Noa helper launch argument;\n  \
+                     --base sets the initial comparison ref for discovered repositories; --worktree selects the intended worktree;\n  \
+                     comparison refs may name branches, remotes, tags or commits (not with --demo);\n  \
                      --merge shows a predicted merge conflict, --commit the newest commit, \
                      --composer quotes the selection into the review prompt";
 const DEFAULT_SIZE: (u32, u32) = (1440, 900);
@@ -124,6 +127,30 @@ fn parse_size(arg: &str) -> Result<(u32, u32), String> {
     }
 }
 
+fn parse_base(arg: &str) -> Result<String, String> {
+    if arg.trim().is_empty() || arg.starts_with('-') || arg.contains(char::is_control) {
+        Err(format!(
+            "--base needs a nonempty Git reference, not an option\n{USAGE}"
+        ))
+    } else {
+        Ok(arg.to_owned())
+    }
+}
+
+/// `--repo` follows the shared Noa helper launch contract; keep the existing
+/// `--worktree` argument used by Agent Dashboard and command-line callers.
+fn parse_worktree_arg(arg: &str) -> Option<Result<String, String>> {
+    arg.strip_prefix("--worktree=")
+        .or_else(|| arg.strip_prefix("--repo="))
+        .map(|path| {
+            if path.trim().is_empty() {
+                Err(format!("--worktree / --repo needs a path\n{USAGE}"))
+            } else {
+                Ok(path.to_owned())
+            }
+        })
+}
+
 /// Renders `screen` with the text store it was prepared with, if any.
 fn render_snapshot(
     path: &PathBuf,
@@ -150,6 +177,7 @@ fn main() -> Result<(), String> {
     let mut composer = false;
     let mut view = None;
     let mut worktree = None;
+    let mut base = None;
     let mut size = DEFAULT_SIZE;
 
     for arg in std::env::args().skip(1) {
@@ -157,11 +185,10 @@ fn main() -> Result<(), String> {
             snapshot_path = Some(PathBuf::from(path));
         } else if let Some(raw) = arg.strip_prefix("--size=") {
             size = parse_size(raw)?;
-        } else if let Some(path) = arg.strip_prefix("--worktree=") {
-            if path.trim().is_empty() {
-                return Err(format!("--worktree needs a path\n{USAGE}"));
-            }
-            worktree = Some(path.to_owned());
+        } else if let Some(path) = parse_worktree_arg(&arg) {
+            worktree = Some(path?);
+        } else if let Some(reference) = arg.strip_prefix("--base=") {
+            base = Some(parse_base(reference)?);
         } else if arg == "--composer" {
             composer = true;
         } else if arg == "--merge" || arg == "--commit" {
@@ -177,6 +204,12 @@ fn main() -> Result<(), String> {
         } else {
             return Err(format!("unknown option {arg:?}\n{USAGE}"));
         }
+    }
+
+    if demo && base.is_some() {
+        return Err(format!(
+            "--base cannot be used with --demo (demo comparisons use main)\n{USAGE}"
+        ));
     }
 
     if let Some(path) = snapshot_path {
@@ -201,7 +234,11 @@ fn main() -> Result<(), String> {
         } else {
             // The live feed stays connected until the selection's text is in.
             RepoBrowser::live_snapshot(
-                live::start(worktree.clone(), || {}),
+                if base.is_some() {
+                    live::start_with_base(worktree.clone(), base.clone(), || {})
+                } else {
+                    live::start(worktree.clone(), || {})
+                },
                 worktree,
                 view,
                 &mut text,
@@ -223,7 +260,11 @@ fn main() -> Result<(), String> {
             RepoBrowser::demo()
         } else {
             let waker = setup.waker.clone();
-            let channel = live::start(worktree.clone(), move || waker.wake());
+            let channel = if base.is_some() {
+                live::start_with_base(worktree.clone(), base.clone(), move || waker.wake())
+            } else {
+                live::start(worktree.clone(), move || waker.wake())
+            };
             RepoBrowser::live(channel)
         };
         if let Some(path) = worktree.take() {
@@ -234,4 +275,44 @@ fn main() -> Result<(), String> {
     })
     .run()
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_repo_and_existing_worktree_arguments_select_the_same_path() {
+        for path in ["/repo", "/repo with spaces/日本語;literal", "relative/repo"] {
+            for flag in ["--repo", "--worktree"] {
+                assert_eq!(
+                    parse_worktree_arg(&format!("{flag}={path}"))
+                        .unwrap()
+                        .unwrap(),
+                    path
+                );
+            }
+        }
+        for flag in ["--repo", "--worktree"] {
+            assert!(parse_worktree_arg(&format!("{flag}=")).unwrap().is_err());
+            assert!(parse_worktree_arg(&format!("{flag}=  ")).unwrap().is_err());
+        }
+        assert!(parse_worktree_arg("--base=develop").is_none());
+        assert!(parse_worktree_arg("--repository=/repo").is_none());
+    }
+
+    #[test]
+    fn comparison_arguments_accept_refs_and_reject_missing_or_option_like_values() {
+        for reference in [
+            "develop",
+            "refs/remotes/origin/release",
+            "refs/tags/v1",
+            "develop~2",
+        ] {
+            assert_eq!(parse_base(reference).unwrap(), reference);
+        }
+        for reference in ["", "  ", "--output=/tmp/file", "main\n", "main\0other"] {
+            assert!(parse_base(reference).is_err());
+        }
+    }
 }

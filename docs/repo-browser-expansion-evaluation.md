@@ -2,6 +2,9 @@
 
 ## 対象と評価の前提
 
+本書の点数・受入条件の集計は、PR 作成前のローカル検証時点の記録である。
+その後のプラットフォーム別 CI の結果と修正は [PR #314](https://github.com/simota/Noa/pull/314) を参照する。
+
 - 対象: Repo Browser と、それに接続する Git・Noa IPC・通常メニューの起動経路。
 - 改善前: `142d09043201f8456990babd9406776e952225cd`。初回 checkout は未コミット変更なし。
 - 作業ブランチ: `feat/repo-browser-review-context`。
@@ -156,12 +159,12 @@ FCI / FRI の減点は確認済みの動作劣化を意味しない。既存版�
 | 13 | index・refs・作業ファイルを変えず external diff / textconv を実行しない | 確認済み: byte / ref 不変と副作用検知の Git テスト |
 | 14 | 既存の引用・由来制約・prompt 処理・出力上限を維持する | 一部: prompt / escaping / 出力上限は成功。引用・由来の UI は未実行 |
 
-### 実行結果
+### PR 作成前のローカル実行結果
 
 - 元の Git / model: **50 成功、0 失敗**。元 commit の実ソースを使った標準ライブラリ harness。
 - 変更後の Cargo harness: **133 成功、0 失敗、既存ベンチマーク `bench_refresh` 1 件未実行**。Git 60 / model 16 / live 38 / helper 19。実 `noa-ipc` / `noa-config` と production の Git / model / live / helper module を使用。
 - CLI 解析: **2 成功、0 失敗**。production の関数・usage・テストを変更せず抽出した最小 harness。
-- 新 UI 回帰テスト: **11 件追加、未実行**。GUI 用依存関係・native 環境を含む全 binary の検証は別途必要。
+- 新 UI 回帰テスト: **11 件追加、ローカルでは未実行**。GUI 用依存関係・native 環境を含む全 binary の検証は別途必要。
 - registration checker: **不整合 0**。agent hook **6**、skill installer **9**、registration fixture **18** の Python テスト成功。
 - workspace / widget の rustfmt、依存境界、`git diff --check`: 成功。
 - `scripts/verify.sh --full`: 未通過。Rust 1.92.0 は用意したが、未取得の依存関係、clippy、`appstreamcli`、空き容量が制約。製品側の依存・lockfile・gate は変更していない。

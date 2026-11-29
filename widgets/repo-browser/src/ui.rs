@@ -5731,8 +5731,25 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
     #[test]
     fn the_agent_menu_starts_the_agent_in_a_paneless_worktree_with_the_prompt() {
         let mut h = harness_on_paneless_worktree();
+        // The pane-less worktree's file loads asynchronously, just as a file
+        // in a worktree with a pane does. Quote only after its content arrives.
+        let mut loaded = snapshot_with_paneless_worktree();
+        loaded.selected_diff = Some((
+            "/repo-wt/foo".into(),
+            "a.rs".into(),
+            "+paneless change".into(),
+        ));
+        h.deliver(loaded);
         h.screen.quote_selected_diff();
         let mut prompt = prompt_text(&h.screen);
+        assert!(
+            prompt.contains("[orch/foo / a.rs]\n```diff\n+paneless change\n```"),
+            "{prompt}"
+        );
+        assert_eq!(
+            h.screen.origins_of(&prompt),
+            BTreeSet::from(["/repo-wt/foo".to_owned()])
+        );
         prompt.push_str("  直して\n\n");
         set_prompt(&mut h.screen, &prompt);
         choose_agent(&mut h, 1);

@@ -2154,10 +2154,13 @@ impl WorkflowScreen {
             Action::Prepare => {
                 if self.is_saved_run() || !self.can_start_run() && !self.planning_busy() {
                     self.tab = Tab::Run;
+                    self.preparing_run = false;
                 } else {
                     self.tab = Tab::Plan;
                     self.preparing_run = true;
                 }
+                self.selected_run = None;
+                self.confirm_cancel = false;
                 self.evidence_preview = None;
                 self.build_body(text);
             }
@@ -2217,6 +2220,9 @@ impl WorkflowScreen {
                 self.tab = tab;
                 if tab == Tab::Plan {
                     self.preparing_run = true;
+                    self.selected_run = None;
+                } else if tab == Tab::Run && self.view.run.is_some() {
+                    self.preparing_run = false;
                     self.selected_run = None;
                 }
                 self.confirm_cancel = false;

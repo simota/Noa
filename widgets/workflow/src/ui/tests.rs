@@ -359,6 +359,59 @@ fn a_task_handoff_keeps_its_form_separate_from_an_older_active_run() {
     assert_eq!(screen.objective, objective);
 }
 
+#[test]
+fn run_navigation_opens_the_existing_run_and_preserves_the_handoff_draft() {
+    for from_tasks in [true, false] {
+        let mut screen = WorkflowScreen::demo("approval");
+        screen.view.deferred = true;
+        let previous = screen.view.run.clone();
+        let objective = "次の依頼の工程を作成したい".to_owned();
+        let origin = from_tasks.then(|| workflow::tasks::TaskOrigin {
+            repo: screen.view.repository.clone(),
+            task: "t-next".into(),
+            task_key: "{\"local\":\"t-next\"}".into(),
+            title: "次のタスク".into(),
+            objective_digest: workflow::model::digest_bytes(objective.as_bytes()),
+        });
+        let mut screen = match origin.clone() {
+            Some(origin) => screen.with_task(origin, objective.clone()),
+            None => screen.with_ember(objective.clone()),
+        };
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(Size::new(1280.0, 860.0), &mut text);
+        for action in [Action::Prepare, Action::Tab(Tab::Run)] {
+            assert!(screen.tab == Tab::Plan && screen.preparing_run);
+            screen.selected_run = Some("verify".into());
+            screen.act(action, &mut text).unwrap();
+            assert!(screen.tab == Tab::Run && !screen.preparing_run);
+            assert!(screen.selected_run.is_none());
+            assert!(
+                !screen
+                    .fields
+                    .iter()
+                    .any(|(_, field)| matches!(field, Field::Objective))
+            );
+            assert_eq!(screen.view.run, previous);
+            assert_eq!(screen.objective, objective);
+            assert_eq!(screen.origin_task, origin);
+
+            screen.act(Action::Tab(Tab::Plan), &mut text).unwrap();
+            assert!(screen.preparing_run);
+            let field = screen
+                .fields
+                .iter()
+                .find(|(_, field)| matches!(field, Field::Objective))
+                .unwrap()
+                .0;
+            assert_eq!(
+                screen.tree.get::<TextArea>(field).unwrap().text(),
+                objective
+            );
+            assert_eq!(screen.origin_task, origin);
+        }
+    }
+}
+
 fn type_title(screen: &mut WorkflowScreen, text: &mut TextStore, value: &str) -> WidgetId {
     let field = screen
         .fields

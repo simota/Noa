@@ -1042,20 +1042,35 @@ impl EmberScreen {
         };
         match pending.completion {
             Completion::Composer(value, paths) => {
-                if self.area(self.ids.composer) == value && !self.composing(self.ids.composer) {
+                let same_scope = matches!(
+                    &pending.command,
+                    Command::Send { scope, .. } if scope == &self.scope
+                );
+                if same_scope
+                    && self.area(self.ids.composer) == value
+                    && !self.composing(self.ids.composer)
+                {
                     self.set_area(self.ids.composer, String::new());
                 }
-                if self.attachment_paths() == paths {
+                if same_scope && self.attachment_paths() == paths {
                     self.attachments.clear();
                 }
                 self.notice = "相談を受け付けました".into();
             }
             Completion::Objective(value, paths) => {
                 self.activity_filter = ActivityFilter::All;
-                if self.area(self.ids.objective) == value && !self.composing(self.ids.objective) {
+                let same_target = matches!(
+                    &pending.command,
+                    Command::StartRun { scope, kind, .. }
+                        if scope == &self.scope && *kind == self.selected_kind()
+                );
+                if same_target
+                    && self.area(self.ids.objective) == value
+                    && !self.composing(self.ids.objective)
+                {
                     self.set_area(self.ids.objective, String::new());
                 }
-                if self.attachment_paths() == paths {
+                if same_target && self.attachment_paths() == paths {
                     self.attachments.clear();
                 }
                 self.notice =

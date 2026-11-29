@@ -194,6 +194,7 @@ fn untracked_header(relative: &Path) -> Result<String, String> {
 
 fn safe_repository(path: &Path) -> Result<(), String> {
     guard::refuse_unsafe_repository(path)
+        .and_then(|()| guard::refuse_hidden_index_entries(path))
         .map_err(|why| why.replace("読み取り専用の依頼を送っていません", "差分を開いていません"))
 }
 
@@ -672,5 +673,20 @@ mod tests {
         let text = preview(&store, &run).unwrap();
         assert!(text.contains("追跡中のファイルに変更はありません"));
         assert!(text.contains("未追跡のファイルはありません"));
+    }
+
+    #[test]
+    fn hidden_index_entries_never_produce_an_empty_change_preview() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_repo, _store, store, run) = setup();
+            let path = Path::new(run.worktree.as_deref().unwrap());
+            git_in(path, &["update-index", flag, "tracked.txt"]);
+            std::fs::write(path.join("tracked.txt"), "hidden edit").unwrap();
+            let error = preview(&store, &run).unwrap_err();
+            assert!(
+                error.contains("assume-unchanged") && error.contains("skip-worktree"),
+                "{error}"
+            );
+        }
     }
 }

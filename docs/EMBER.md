@@ -172,6 +172,14 @@ not saved.
   its diff. Reading a missing object could otherwise start a repository-configured
   remote helper and write into the shared Git object store before any agent runs.
   Use a regular clone; Ember does not fetch missing objects on your behalf.
+- **Hidden index entries are refused.** Tracked files marked
+  `assume-unchanged` or `skip-worktree` can hide edits from Git's status and diff,
+  and even let a plain worktree removal delete them. Ember refuses project
+  snapshots, change worktree creation, summaries, removal and diff previews
+  while either flag is present. A nested repository with these flags makes the
+  guard incomplete. This also excludes sparse checkouts that use
+  `skip-worktree`. Review the affected files and their flags before retrying;
+  Ember does not clear the flags or rewrite the index for you.
 - **Your own edits count.** The guard cannot tell the agent's writes from yours.
   Editing the project in another pane, or a build or formatter running, during a
   turn fails that turn. This is most likely in conversations. A turn whose agent
@@ -219,8 +227,10 @@ and **変更を依頼**. These open an editable draft in the appropriate page; t
 not send a message or start a request, and an existing draft is preserved.
 Enter inserts a newline; Command+Enter sends on macOS (Control+Enter on Linux).
 Native text controls survive state updates and resizing so a service update
-does not replace the current draft or IME composition. Each message keeps
-controls for opening its full text and preparing an explicitly saved memory.
+does not replace the current draft or IME composition. A delayed acknowledgement
+also preserves the draft and selected sources when you have changed its scope
+or request kind while waiting. Each message keeps controls for opening its full
+text and preparing an explicitly saved memory.
 
 Activity shows requests in the selected scope. Its filters are **すべて** (All),
 **進行中** (Active), **完了** (Completed) and **要確認** (Needs attention).
@@ -431,8 +441,10 @@ turn also trips it (a false 要確認, never a missed change).
   unmoved and that a push was not observed; it does not promise either.
 - **Removal.** Deleting a change run (or clearing its conversation scope) removes
   the worktree only if Ember owns it, the path is exactly the one it computes, and
-  git registers it. It runs a plain `git worktree remove`, never `--force`, which
-  also deletes files the repository ignores (build output the agent left). If git
+  git registers it. Ember first refuses index flags that could hide edited
+  tracked files, leaving the worktree and run intact. It then runs a plain
+  `git worktree remove`, never `--force`, which also deletes files the repository
+  ignores (build output the agent left). If git
   refuses (uncommitted changes, `HEAD` moved from the base, not registered), **the
   worktree and the run are both kept**, the reason is shown on the card
   (`worktree:`), and the delete fails saying so. A path Ember did not make is
@@ -578,7 +590,12 @@ The UI is a client of a separate local `ember --service` process. All socket wor
 runs off the native rendering thread. A private Unix-domain socket accepts only
 the same OS user. A held `flock` lease gives one service ownership of the store;
 concurrent widget windows reconnect to that service instead of creating a second
-writer. The UI and the service check a protocol version, and an older service is
+writer. Once request reading begins, the service allows two seconds in total
+to receive the complete request, including EOF, with a limit of 1 MiB. Sending
+additional chunks does not extend that deadline. Connection setup or read errors,
+including incomplete, oversized or timed-out requests, close only that connection
+without applying a command so that the service can resume cancellation and state
+updates. The UI and the service check a protocol version, and an older service is
 reported with a request to restart Ember. Request/result reuse and diff previews
 use protocol 4; restart Ember/Noa when upgrading from a running older service.
 Existing schema-1 and schema-2 stores remain readable. The new origin and

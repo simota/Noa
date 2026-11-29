@@ -496,6 +496,20 @@ pub(super) fn refuse_unsafe_repository(top: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Index flags can hide modified tracked files from status and diff, and even
+/// let a plain worktree remove delete them. Never clear the user's flags here.
+pub(super) fn refuse_hidden_index_entries(top: &Path) -> Result<(), String> {
+    let entries = git(top, &["ls-files", "--cached", "-v", "-z"]).map_err(failed)?;
+    if entries.split(|b| *b == 0).any(|entry| {
+        entry
+            .first()
+            .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())
+    }) {
+        return Err("このリポジトリの追跡ファイルには assume-unchanged または skip-worktree が設定されています。Git が変更を報告しない可能性があるため、読み取り専用の依頼を送っていません。対象ファイルの設定と変更を確認してください".into());
+    }
+    Ok(())
+}
+
 /// How deep repositories nested in a project are followed, and how many.
 const NESTED_DEPTH: u8 = 2;
 const NESTED_REPOSITORIES: usize = 16;
@@ -525,6 +539,7 @@ fn git_snapshot(
     depth: u8,
     budget: &mut Budget,
 ) -> Result<Snapshot, String> {
+    refuse_hidden_index_entries(top)?;
     // An unborn branch has no HEAD.
     let head = git(top, &["rev-parse", "--verify", "-q", "HEAD"])
         .ok()
@@ -1875,5 +1890,52 @@ mod tests {
         assert_eq!(output_line(b"/a/repo\n"), "/a/repo");
         assert_eq!(output_line(b"/a/repo\n\n"), "/a/repo\n");
         assert_eq!(output_line(b"/a/repo"), "/a/repo");
+    }
+
+    #[test]
+    fn hidden_index_entries_are_refused_before_a_turn() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, root) = repo();
+            git_in(&root, &["update-index", flag, "tracked.txt"]);
+            let index = std::fs::read(root.join(".git/index")).unwrap();
+            let error = Snapshot::take(&root).unwrap_err();
+            assert!(
+                error.contains("assume-unchanged") && error.contains("skip-worktree"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+        }
+    }
+
+    #[test]
+    fn hidden_index_entries_added_during_a_turn_are_never_clean() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, root) = repo();
+            let before = Snapshot::take(&root).unwrap();
+            git_in(&root, &["update-index", flag, "tracked.txt"]);
+            std::fs::write(root.join("tracked.txt"), "hidden edit").unwrap();
+            assert!(before.diff().is_err(), "{flag} hid a project edit");
+        }
+    }
+
+    #[test]
+    fn hidden_index_entries_in_nested_repositories_make_the_check_incomplete() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, root) = repo();
+            let nested = root.join("nested");
+            std::fs::create_dir(&nested).unwrap();
+            git_in(&nested, &["init", "-q", "--template="]);
+            std::fs::write(nested.join("tracked.txt"), "one").unwrap();
+            git_in(&nested, &["add", "tracked.txt"]);
+            git_in(&nested, &["commit", "-q", "-m", "init"]);
+            let before = Snapshot::take(&root).unwrap();
+            assert!(before.incomplete.is_empty());
+            git_in(&nested, &["update-index", flag, "tracked.txt"]);
+            std::fs::write(nested.join("tracked.txt"), "hidden edit").unwrap();
+            let diff = before.diff().unwrap();
+            assert!(!diff.clean(), "{flag} hid a nested project edit");
+            assert!(diff.incomplete.iter().any(|why| why.contains("nested")));
+            assert!(!Snapshot::take(&root).unwrap().incomplete.is_empty());
+        }
     }
 }

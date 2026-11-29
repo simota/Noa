@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -1416,6 +1416,74 @@ fn configure_connection(stream: &UnixStream) -> std::io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))
 }
 
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// Bound the whole request, not just each pause between chunks. Otherwise a
+/// slow peer can keep the single service actor from ticking or canceling runs.
+fn read_request(stream: &mut UnixStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        // macOS can reject socket-option changes after the peer closes.
+        // Receive without changing the socket's blocking mode or timeouts;
+        // buffered bytes and the final EOF remain readable after that close.
+        // SAFETY: the socket is retained and the buffer is writable for its length.
+        let received = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if received >= 0 {
+            let count = received as usize;
+            if count == 0 {
+                return Ok(bytes);
+            }
+            if bytes.len() + count > MAX_REQUEST_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "request exceeds 1 MiB",
+                ));
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives one live descriptor and a nonnegative timeout.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        // Readiness, hangup, timeout and interruption all recheck the same
+        // deadline before the next nonblocking receive.
+    }
+}
+
 fn alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -1465,16 +1533,14 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
                 if !same_user(&stream) {
                     continue;
                 }
-                configure_connection(&stream).map_err(|e| e.to_string())?;
-                let mut bytes = Vec::new();
-                if (&mut stream)
-                    .take(1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .is_err()
-                    || bytes.len() > 1024 * 1024
+                // A peer may disappear during setup; one bad connection must
+                // not take down the service or abandon its active runs.
+                let bytes = match configure_connection(&stream)
+                    .and_then(|()| read_request(&mut stream, Duration::from_secs(2)))
                 {
-                    continue;
-                }
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
                 let response = match serde_json::from_slice::<Request>(&bytes) {
                     Ok(request) => {
                         last_client = Instant::now();
@@ -1564,6 +1630,79 @@ mod tests {
         let flags = unsafe { libc::fcntl(server.as_raw_fd(), libc::F_GETFL) };
         assert_ne!(flags, -1);
         assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    fn request_from_peer(payload: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let middle = payload.len() / 2;
+            let _ = client.write_all(&payload[..middle]);
+            let _ = client.write_all(&payload[middle..]);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        let result = read_request(&mut server, Duration::from_secs(5));
+        drop(server);
+        writer.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn request_reader_preserves_split_requests_until_eof() {
+        let payload = serde_json::to_vec(&Request::View {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .unwrap();
+        assert_eq!(request_from_peer(payload.clone()).unwrap(), payload);
+    }
+
+    #[test]
+    fn request_reader_keeps_the_one_mib_size_limit() {
+        let payload = vec![b'x'; MAX_REQUEST_BYTES];
+        assert_eq!(request_from_peer(payload.clone()).unwrap(), payload);
+        let error = request_from_peer(vec![b'x'; MAX_REQUEST_BYTES + 1]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn request_reader_drains_a_peer_that_closed_before_reading() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let payload = b"finished request";
+        client.write_all(payload).unwrap();
+        drop(client);
+        assert_eq!(
+            read_request(&mut server, Duration::from_secs(5)).unwrap(),
+            payload.to_vec()
+        );
+    }
+
+    #[test]
+    fn trickled_requests_cannot_extend_the_total_read_deadline() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            client.write_all(b"x").unwrap();
+            ready_tx.send(()).unwrap();
+            // Every gap is much shorter than the read budget, while the
+            // complete request lasts twice as long. A per-read timeout alone
+            // would accept it and block cancellation for the entire stream.
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(20));
+                if client.write_all(b"x").is_err() {
+                    return;
+                }
+            }
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        ready_rx.recv().unwrap();
+        let result = read_request(&mut server, Duration::from_millis(600));
+        drop(server);
+        writer.join().unwrap();
+        // Unix socket timeouts are WouldBlock on Linux and can be TimedOut
+        // on other platforms; either must end this connection, not the actor.
+        assert!(matches!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
     }
 
     struct FakeBackend {

@@ -99,6 +99,7 @@ pub fn repository(root: &Path) -> Result<RepositoryId, String> {
 /// worded for what was not done.
 fn refuse(dir: &Path, not_done: &str) -> Result<(), String> {
     guard::refuse_unsafe_repository(dir)
+        .and_then(|()| guard::refuse_hidden_index_entries(dir))
         .map_err(|why| why.replace("読み取り専用の依頼を送っていません", not_done))
 }
 
@@ -562,7 +563,6 @@ pub fn remove(path: &Path, base: &str, repo: &RepositoryId) -> Result<(), String
     }
     // Git compares file contents before removing: no filter may be set.
     refuse(top, "worktree を削除していません")?;
-    refuse(path, "worktree を削除していません")?;
     match registered(top, path)? {
         None => {
             return Err("Git に登録された worktree と一致しないため削除していません".into());
@@ -572,6 +572,8 @@ pub fn remove(path: &Path, base: &str, repo: &RepositoryId) -> Result<(), String
         }
         Some(_) => {}
     }
+    // An unregistered directory has no worktree index to inspect.
+    refuse(path, "worktree を削除していません")?;
     let target = path.to_str().ok_or("worktree の場所が不正です")?;
     let output = guard::run_git(top, &["worktree", "remove", "--", target], TIMEOUT)?;
     if output.code == Some(0) {
@@ -1199,5 +1201,53 @@ pub(crate) mod tests {
         assert!(stranger.join("keep.txt").exists());
         assert!(verify_owned(&stranger, &repo).is_err());
         verify_owned(&dirty.path, &repo).unwrap();
+    }
+
+    #[test]
+    fn hidden_index_entries_block_worktree_creation() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, top) = repo();
+            let (_s, store) = store();
+            let repository = repository(&top).unwrap();
+            git_in(&top, &["update-index", flag, "tracked.txt"]);
+            let path = path_for(&store, &repository, "blocked");
+            assert!(create(&repository, &path).is_err());
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn hidden_index_entries_block_change_summaries() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, top) = repo();
+            let (_s, store) = store();
+            let made = made(&top, &store, "run-1");
+            git_in(&made.path, &["update-index", flag, "tracked.txt"]);
+            std::fs::write(made.path.join("tracked.txt"), "hidden edit").unwrap();
+            assert!(summarize(&made).error.is_some(), "{flag} hid a change summary");
+        }
+    }
+
+    #[test]
+    fn removal_keeps_worktrees_with_hidden_index_changes() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_temp, top) = repo();
+            let (_s, store) = store();
+            let repository = repository(&top).unwrap();
+            let made = made(&top, &store, "run-1");
+            git_in(&made.path, &["update-index", flag, "tracked.txt"]);
+            std::fs::write(made.path.join("tracked.txt"), "hidden edit").unwrap();
+            let index_path = top.join(".git/worktrees").join(&made.admin).join("index");
+            let index = std::fs::read(&index_path).unwrap();
+            assert!(
+                remove(&made.path, &made.base, &repository).is_err(),
+                "{flag} allowed an edited worktree to be deleted"
+            );
+            assert_eq!(
+                std::fs::read_to_string(made.path.join("tracked.txt")).unwrap(),
+                "hidden edit"
+            );
+            assert_eq!(std::fs::read(&index_path).unwrap(), index);
+        }
     }
 }

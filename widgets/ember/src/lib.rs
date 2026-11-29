@@ -8,5 +8,7 @@ pub mod handoff;
 pub mod memory;
 pub mod model;
 pub mod notifications;
+mod preview_job;
+pub mod reuse;
 pub mod service;
 pub mod store;

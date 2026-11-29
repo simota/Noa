@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Ember: search the selected scope's retained conversation and activity, and
+  read older conversations in pages of 60 messages without exporting the store.
+- Ember: prepare an editable request from an ended run, preserving its frozen
+  sources, or explicitly reference a completed result for a new instruction.
+  Submission creates a separate run and revalidates the source; preparing a
+  draft never starts an agent. See `docs/EMBER.md`.
+- Ember: inspect an ended change's actual worktree diff and new text files
+  against its original base. The bounded, read-only preview runs separately
+  from message/stop handling and rejects stale worktree identities.
+
+### Fixed
+
+- Ember: changes delegated by a conversation inherit its frozen attachments
+  and explicit result reference. A delegation based on invalidated history or
+  memory is refused with an explanation.
+- Ember: project requests retain their Git repository identity across request
+  kinds and check it again before dispatch. An empty `.git` directory no longer
+  enables the change-request UI.
+
 ## [0.9.25] - 2026-11-29
 
 Ember runs on Noa's own agent panes, and Tasks and Workflow can turn a single

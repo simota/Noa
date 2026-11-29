@@ -5,6 +5,7 @@
 pub mod auto_assign;
 pub mod capture;
 pub mod engine;
+pub mod follow_up;
 pub mod fsx;
 pub mod model;
 pub mod sibling;

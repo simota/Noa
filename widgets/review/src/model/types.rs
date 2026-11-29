@@ -1035,6 +1035,8 @@ pub enum LeadOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeadOutput {
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rechecks: Vec<super::recheck::Assessment>,
     #[serde(default)]
     pub ops: Vec<LeadOp>,
     #[serde(default)]
@@ -1276,6 +1278,8 @@ impl Tally {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<super::recheck::Recheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<crate::auto_assign::AutoRecord>,
     pub id: SessionId,

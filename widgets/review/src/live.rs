@@ -45,6 +45,7 @@ pub enum Command {
     Start {
         origin: Option<review::task_links::OriginHint>,
         auto: Option<review::auto_assign::AutoRecord>,
+        recheck: Option<Box<review::model::recheck::Recheck>>,
         request: String,
         target: Box<Target>,
         max_rounds: RoundNo,
@@ -324,6 +325,7 @@ fn run_commands(commands: Receiver<(u64, Command)>, outlets: Outlets) {
                 Command::Start {
                     origin,
                     auto,
+                    recheck,
                     request,
                     target,
                     max_rounds,
@@ -340,6 +342,7 @@ fn run_commands(commands: Receiver<(u64, Command)>, outlets: Outlets) {
                 runner::Start::New(Box::new(runner::NewReview {
                     origin,
                     auto,
+                    recheck: recheck.map(|baseline| *baseline),
                     request,
                     target: *target,
                     max_rounds,

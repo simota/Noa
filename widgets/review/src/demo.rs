@@ -402,6 +402,173 @@ pub fn session() -> Session {
     d.engine.session().clone()
 }
 
+/// A completed follow-up with all comparison states. Like the original
+/// demo, every reply passes through the engine and its output validator.
+fn recheck_driver() -> Driver {
+    let previous = session();
+    let baseline = review::model::recheck::Recheck::from_session(&previous);
+    let mut target = target();
+    target.head = Head::Ref("feat/store-fixes".into());
+    target.paths = vec![
+        "src/store.rs".into(),
+        "src/engine.rs".into(),
+        "src/live/runner.rs".into(),
+    ];
+    let mut manifest = manifest();
+    manifest.label = "feat/store-fixes … main（3 ファイル）".into();
+    manifest.head_ref = Some("feat/store-fixes".into());
+    manifest.head_sha = Some("b82cf10e3d6a5f29".into());
+    manifest.captured_at = T0 + 86_400_000;
+    manifest
+        .files
+        .retain(|file| target.paths.contains(&file.path));
+    manifest.omitted.clear();
+    // The follow-up moves the old inline test module to a separate file,
+    // outside the three source files selected for this review.
+    let store = manifest
+        .files
+        .iter_mut()
+        .find(|file| file.path == "src/store.rs")
+        .unwrap();
+    store.lines = 170;
+    store.bytes = 170 * 34;
+    store.changed = vec![(96, 140)];
+    store.additions = 45;
+    manifest.diff_bytes = 18_640;
+    manifest.diff_digest = Some(2);
+    let now = manifest.captured_at;
+    let (engine, first) = Engine::create_in_with_recheck(
+        SessionId::new("rev-demo-recheck"),
+        Setup {
+            request: "修正後のストアと実行処理を確認してください。",
+            target,
+            manifest,
+            workdir: previous.workdir.clone(),
+            max_rounds: 2,
+            round_cap: review::model::types::MAX_MAX_ROUNDS,
+            lead: AgentChoice {
+                kind: previous.lead.kind,
+                setup: previous.lead.setup.clone(),
+            },
+            panel: &panel(),
+        },
+        &Path::new(DIR).join("rev-demo-recheck"),
+        Config::default(),
+        now,
+        None,
+        Some(baseline),
+    )
+    .expect("the recheck demo setup is valid");
+    let mut d = Driver {
+        engine,
+        now,
+        log: first.batches,
+    };
+    d.feed(Input::Start { now });
+    d.deliver();
+    d.reply("claude", json!({
+        "summary": "ログの切り詰め処理を確認しました。取得したコードでは追記前に不完全な行を除いています。",
+        "findings": [],
+        "coverage": {"reviewed": ["src/store.rs", "src/engine.rs"]}
+    }));
+    d.reply("codex", json!({
+        "summary": "実行処理にシェル注入の経路が残っています。",
+        "findings": [finding!("1", "src/live/runner.rs", 212, Some(219),
+            "critical", "security", "high", "依頼文をシェルコードへ直接埋め込む経路が残る",
+            "launch_argv の文字列結合は修正されておらず、引用符を含む依頼文をコードとして解釈する。",
+            "固定したスクリプトへ環境変数で依頼文を渡す")],
+        "coverage": {"reviewed": ["src/live/runner.rs"]}
+    }));
+    d.reply(
+        "agy",
+        json!({
+            "summary": "失敗時のレポート保存を確認しました。保存エラーが画面へ届きません。",
+            "findings": [finding!("1", "src/live/runner.rs", 300, None::<u32>,
+                "medium", "ux_docs", "high", "レポート保存失敗を利用者へ通知していない",
+                "report.md の書き込みエラーを破棄しており、保存済みかどうか画面から判断できない。",
+                "保存失敗の通知と再試行操作を表示する")],
+            "coverage": {"reviewed": ["src/live/runner.rs", "src/engine.rs"]}
+        }),
+    );
+    d.reply("lead", json!({
+        "summary": "今回の指摘を2件にまとめました。次のラウンドで相互確認と前回の指摘の再確認を行います。",
+        "ops": [
+            {"op": "add", "id": "F1", "from": ["codex/1"],
+             "claim": "依頼文をシェルコードへ直接埋め込む経路が残る",
+             "location": {"path": "src/live/runner.rs", "line": 212, "end_line": 219},
+             "severity": "critical", "category": "security", "confidence": "high", "status": "open",
+             "rationale": "依頼文の引用符がスクリプトとして解釈される経路を確認しました。"},
+            {"op": "add", "id": "F2", "from": ["agy/1"],
+             "claim": "レポート保存失敗を利用者へ通知していない",
+             "location": {"path": "src/live/runner.rs", "line": 300},
+             "severity": "medium", "category": "ux_docs", "confidence": "high", "status": "open",
+             "rationale": "保存結果を確認する操作が必要です。"}
+        ]
+    }));
+    d.deliver();
+    d.reply(
+        "claude",
+        json!({
+            "summary": "F1・F2 の指摘を確認しました。",
+            "stances": [
+                {"finding": "F1", "stance": "confirm", "note": "依頼文の展開経路が残っています。"},
+                {"finding": "F2", "stance": "confirm", "note": "保存エラーが通知されません。"}
+            ]
+        }),
+    );
+    d.reply(
+        "codex",
+        json!({
+            "summary": "F2 の保存失敗時の通知不足を確認しました。",
+            "stances": [{"finding": "F2", "stance": "confirm"}]
+        }),
+    );
+    d.reply(
+        "agy",
+        json!({
+            "summary": "F1 のシェル注入経路を確認しました。",
+            "stances": [{"finding": "F1", "stance": "confirm"}]
+        }),
+    );
+    d.reply("lead", json!({
+        "summary": "前回の4件は解消1・残存1・未確認1・対象外1です。シェル注入への対応と、未確認事項の追加確認が必要です。",
+        "ops": [
+            {"op": "update", "id": "F1", "status": "agreed"},
+            {"op": "update", "id": "F2", "status": "agreed"}
+        ],
+        "rechecks": [
+            {"previous_id": "rev-demo/F1", "outcome": "resolved",
+             "rationale": "追記前に不完全な最終行を切り詰める処理が入り、行が連結される経路はなくなりました。",
+             "evidence": [{"location": {"path": "src/store.rs", "line": 128, "end_line": 134},
+                           "note": "torn の場合は必ず kept まで切り詰めてから追記します。"}]},
+            {"previous_id": "rev-demo/F2", "outcome": "persists", "current_findings": ["F1"],
+             "rationale": "シェルスクリプトへの依頼文の埋め込みが残っています。今回の F1 で修正を追跡します。",
+             "evidence": [{"location": {"path": "src/live/runner.rs", "line": 212, "end_line": 219},
+                           "note": "固定スクリプトと環境変数への変更がまだありません。"}]},
+            {"previous_id": "rev-demo/F3", "outcome": "unverified",
+             "rationale": "最終ラウンドの取りまとめ中に +N を押す操作を再現できていません。解消とは判断しません。"},
+            {"previous_id": "rev-demo/F5", "outcome": "out_of_scope",
+             "rationale": "回帰テストが別ファイルへ移されましたが、そのファイルは今回選択した3ファイルに含まれていません。追加レビューが必要です。"}
+        ],
+        "verdict": {
+            "decision": "request_changes", "must_fix": ["F1"],
+            "rationale": "前回のログ破損は解消を確認しましたが、シェル注入の修正が必要です。未確認と対象外の指摘も残っています。"
+        }
+    }));
+    d
+}
+
+/// A follow-up review for the comparison tab's interactive and headless demos.
+pub fn recheck_session() -> Session {
+    recheck_driver().engine.session().clone()
+}
+
+/// The comparison demo's real event log, including its immutable baseline.
+#[cfg(test)]
+pub fn recheck_log() -> Vec<Vec<review::model::reduce::Event>> {
+    recheck_driver().log
+}
+
 /// The finished demo review's event log, for tests that need it on disk.
 #[cfg(test)]
 pub fn log() -> Vec<Vec<review::model::reduce::Event>> {
@@ -500,5 +667,27 @@ mod tests {
         let h = held();
         assert!(h.waits_to_continue());
         assert_eq!(h.findings.len(), 4);
+    }
+
+    #[test]
+    fn the_recheck_demo_accepts_each_outcome_and_replays_its_comparison() {
+        use review::model::{recheck, reduce};
+
+        let session = recheck_session();
+        assert!(session.closed);
+        assert_eq!(session.rounds.len(), 2);
+        assert_eq!(
+            session.verdict().unwrap().decision,
+            Decision::RequestChanges
+        );
+        assert_eq!(session.verdict().unwrap().must_fix, ["F1"]);
+        let comparison = recheck::compare(&session).unwrap();
+        assert_eq!(comparison.baseline.parent.as_str(), "rev-demo");
+        for outcome in recheck::Outcome::ALL {
+            assert_eq!(comparison.count(outcome), 1, "{outcome:?}");
+        }
+        assert_eq!(comparison.unlinked_findings.len(), 1);
+        assert_eq!(comparison.unlinked_findings[0].id, "F2");
+        assert_eq!(reduce::replay(recheck_log()).unwrap(), session);
     }
 }

@@ -36,6 +36,7 @@ const FIELD_WIDTH: f32 = 612.0;
 pub(super) struct Parts {
     pub(super) root: WidgetId,
     pub(super) handoff: WidgetId,
+    pub(super) follow_up: WidgetId,
     cards: WidgetId,
     stacked: bool,
     pub(super) kind: WidgetId,
@@ -48,6 +49,9 @@ pub(super) struct Parts {
     pub(super) filter: WidgetId,
     pub(super) root_dir: WidgetId,
     pub(super) paths: WidgetId,
+    /// A generated selection is kept as paths, not split again at newlines
+    /// that may themselves be part of a file name.
+    structured_paths: Option<PathSelection>,
     pub(super) text: WidgetId,
     pub(super) document_file: WidgetId,
     /// 選択…: picks the document file in an open panel.
@@ -202,6 +206,7 @@ pub(crate) struct Form {
     pub filter: String,
     pub root: String,
     pub paths: String,
+    pub structured_paths: Option<PathSelection>,
     pub text: String,
     pub document_file: String,
     pub document_workdir: String,
@@ -212,6 +217,13 @@ pub(crate) struct Form {
     pub round_cap: RoundNo,
     pub lead: AgentChoice,
     pub panel: Vec<ReviewerChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PathSelection {
+    kind: TargetKind,
+    displayed: String,
+    paths: Vec<String>,
 }
 
 impl Default for Form {
@@ -274,6 +286,7 @@ impl Form {
             filter: String::new(),
             root: String::new(),
             paths: String::new(),
+            structured_paths: None,
             text: String::new(),
             document_file: String::new(),
             document_workdir: String::new(),
@@ -372,6 +385,17 @@ fn again_block(request: &str) -> Option<std::ops::Range<usize>> {
     None
 }
 
+/// The previous findings now travel in a structured baseline, shown to the
+/// lead after the blind round. Remove only the widget's closed note, keeping
+/// every line the person wrote before or after it.
+pub(super) fn without_again_note(request: &str) -> String {
+    let mut out = request.to_owned();
+    while let Some(block) = again_block(&out) {
+        out.replace_range(block, "");
+    }
+    out.trim().to_owned()
+}
+
 /// What a review again asks on top of `session`'s request: that its
 /// verdict's live must-fix findings be checked. `None` without any.
 pub(super) fn again_note(session: &Session) -> Option<String> {
@@ -465,6 +489,7 @@ impl Form {
                 form.document_workdir = path(&target.workdir);
             }
         }
+        form.remember_paths(target);
         let request = session.request.as_str();
         form.request = match (again_block(request), again_note(session)) {
             // Nothing to add: the request as it was, note and all.
@@ -491,6 +516,59 @@ impl Form {
             },
         };
         form
+    }
+
+    /// Refill just the target, retaining the panel and the person's request.
+    pub(super) fn set_target(&mut self, target: &Target) {
+        self.kind = target.kind;
+        let path = target
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        match target.kind {
+            TargetKind::Git => {
+                self.repo = path;
+                self.base = target.base.clone().unwrap_or_default();
+                self.head = match &target.head {
+                    Head::Worktree => String::new(),
+                    Head::Ref(head) => head.clone(),
+                };
+                self.filter = target.paths.join("\n");
+            }
+            TargetKind::Files => {
+                self.root = path;
+                self.paths = target.paths.join("\n");
+            }
+            TargetKind::Document => {
+                self.document_file = path;
+                self.text = target.text.clone().unwrap_or_default();
+                self.document_workdir = target
+                    .workdir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+            }
+        }
+        self.remember_paths(target);
+    }
+
+    fn remember_paths(&mut self, target: &Target) {
+        self.structured_paths = match target.kind {
+            TargetKind::Git | TargetKind::Files => Some(PathSelection {
+                kind: target.kind,
+                displayed: target.paths.join("\n"),
+                paths: target.paths.clone(),
+            }),
+            TargetKind::Document => None,
+        };
+    }
+
+    fn selected_paths(&self, displayed: &str) -> Vec<String> {
+        self.structured_paths
+            .as_ref()
+            .filter(|selection| selection.kind == self.kind && selection.displayed == displayed)
+            .map_or_else(|| lines(displayed), |selection| selection.paths.clone())
     }
 }
 
@@ -522,12 +600,12 @@ impl Form {
                     "" => Head::Worktree,
                     other => Head::Ref(other.to_owned()),
                 },
-                paths: lines(&self.filter),
+                paths: self.selected_paths(&self.filter),
                 ..blank
             },
             TargetKind::Files => Target {
                 path: Some(dir_path(&self.root, "ルートのフォルダ")?),
-                paths: lines(&self.paths),
+                paths: self.selected_paths(&self.paths),
                 ..blank
             },
             TargetKind::Document => {
@@ -687,6 +765,8 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             .wrap(true),
     );
     tree.set_hidden(handoff, true);
+    let follow_up = tree.insert(Some(card), Container::column().gap(6.0));
+    tree.set_hidden(follow_up, true);
     tree.insert(
         Some(card),
         Label::new("新しいレビュー")
@@ -891,6 +971,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     let mut parts = Parts {
         root,
         handoff,
+        follow_up,
         cards,
         stacked: false,
         kind,
@@ -903,6 +984,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         filter,
         root_dir,
         paths,
+        structured_paths: None,
         text,
         document_file,
         pick_document,
@@ -1208,6 +1290,7 @@ pub(super) fn fill(
     form: &Form,
     text: &mut TextStore,
 ) -> Vec<AgentKind> {
+    parts.structured_paths = form.structured_paths.clone();
     let kind = TargetKind::ALL
         .iter()
         .position(|k| *k == form.kind)
@@ -1415,6 +1498,14 @@ pub(super) fn read(tree: &UiTree, parts: &Parts) -> Form {
         filter: area(parts.filter),
         root: path(parts.root_dir),
         paths: area(parts.paths),
+        structured_paths: parts.structured_paths.clone().filter(|selection| {
+            let displayed = match selection.kind {
+                TargetKind::Git => area(parts.filter),
+                TargetKind::Files => area(parts.paths),
+                TargetKind::Document => return false,
+            };
+            selection.kind == selected_target(tree, parts) && selection.displayed == displayed
+        }),
         text: area(parts.text),
         document_file: path(parts.document_file),
         document_workdir: path(parts.document_workdir),
@@ -1536,7 +1627,7 @@ pub(super) fn rebuild_past(
         let again = tree.insert(
             Some(buttons),
             small("再レビュー").tooltip(
-                "同じ対象・パネル・依頼で開始ビューを埋めます（前回の要修正を依頼に添えます）",
+                "同じ対象・パネル・依頼で開始ビューを埋め、前回の指摘を根拠付きで再確認します",
             ),
         );
         tree.set_accessible_label(again, format!("{} を同じ設定で再レビュー", summary.label));

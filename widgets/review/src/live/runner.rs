@@ -1772,6 +1772,7 @@ fn workdir_of(target: &Target) -> Result<Option<PathBuf>, String> {
 pub struct NewReview {
     pub origin: Option<task_links::OriginHint>,
     pub auto: Option<review::auto_assign::AutoRecord>,
+    pub recheck: Option<review::model::recheck::Recheck>,
     pub request: String,
     pub target: Target,
     pub max_rounds: RoundNo,
@@ -1789,6 +1790,7 @@ fn new_review(new: NewReview, config: Config, now: Millis) -> Result<(Engine, St
     let NewReview {
         origin: _,
         auto,
+        recheck,
         request,
         target,
         max_rounds,
@@ -1829,13 +1831,14 @@ fn new_review(new: NewReview, config: Config, now: Millis) -> Result<(Engine, St
         lead,
         panel: &panel,
     };
-    let (engine, output) = match Engine::create_in_with_auto(id, setup, &dir, config, now, auto) {
-        Ok(created) => created,
-        Err(e) => {
-            undo();
-            return Err(e.to_string());
-        }
-    };
+    let (engine, output) =
+        match Engine::create_in_with_recheck(id, setup, &dir, config, now, auto, recheck) {
+            Ok(created) => created,
+            Err(e) => {
+                undo();
+                return Err(e.to_string());
+            }
+        };
     let store = Store::create(&dir, &output.batches[0]).map_err(|e| {
         undo();
         format!("create {}: {e}", dir.display())
@@ -2623,6 +2626,7 @@ mod tests {
         Start::New(Box::new(NewReview {
             origin: None,
             auto: None,
+            recheck: None,
             request: "Review the migration plan".into(),
             target,
             max_rounds,
@@ -2686,6 +2690,36 @@ mod tests {
             let resumed = Engine::resume(loaded, &dir, CONFIG);
             assert_eq!(resumed.session().auto, auto);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_review_persists_its_recheck_baseline_before_any_agent_starts() {
+        let root = temp_root();
+        let Start::New(mut new) = new_start(
+            &root,
+            vec![AgentKind::Claude.into(), AgentKind::Codex.into()],
+        ) else {
+            unreachable!()
+        };
+        let previous = crate::demo::session();
+        let baseline = review::model::recheck::Recheck::from_session(&previous);
+        new.recheck = Some(baseline.clone());
+        let (engine, store) = new_review(*new, CONFIG, 6).unwrap();
+        assert_eq!(engine.session().recheck, Some(baseline.clone()));
+        assert!(engine.session().rounds.is_empty());
+        let dir = store.dir().to_owned();
+        drop(store);
+        let restored = store::read_session(&dir).unwrap();
+        assert_eq!(restored.recheck, Some(baseline));
+        assert!(
+            review::model::recheck::compare(&restored)
+                .unwrap()
+                .findings
+                .iter()
+                .all(|row| row.outcome() == review::model::recheck::Outcome::Unverified)
+        );
+        review::engine::check_resumable(&restored, &dir).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3787,6 +3821,7 @@ mod tests {
         let new = NewReview {
             origin: None,
             auto: None,
+            recheck: None,
             request: "r".into(),
             target: Target {
                 kind: TargetKind::Files,

@@ -8,6 +8,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
+use super::recheck::{self, Assessment, Evidence, Outcome};
 use super::types::{
     Confidence, Coverage, Decision, FileStatus, FindingStatus, LeadOp, LeadOutput, Location,
     PartId, RawFinding, RawKey, RoundKind, RoundNo, Session, Severity, Stance, StanceKind,
@@ -525,6 +526,8 @@ pub fn parse_review(
 struct RawLead {
     summary: String,
     #[serde(default)]
+    rechecks: Vec<RawAssessment>,
+    #[serde(default)]
     ops: Vec<RawOp>,
     #[serde(default)]
     questions: BTreeMap<String, String>,
@@ -532,6 +535,25 @@ struct RawLead {
     verdict: Option<RawVerdict>,
     #[serde(default)]
     close: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAssessment {
+    previous_id: String,
+    outcome: String,
+    rationale: String,
+    #[serde(default)]
+    evidence: Vec<RawEvidence>,
+    #[serde(default)]
+    current_findings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEvidence {
+    location: RawLocation,
+    note: String,
 }
 
 #[derive(Deserialize)]
@@ -1040,11 +1062,54 @@ pub fn parse_lead(
         }
     };
 
+    let mut rechecks = Vec::new();
+    for (i, assessment) in raw.rechecks.into_iter().enumerate() {
+        let at = format!("rechecks[{i}]");
+        let Some(outcome) = Outcome::parse(assessment.outcome.trim()) else {
+            problems.push(format!(
+                "{at}.outcome must be resolved, persists, unverified or out_of_scope"
+            ));
+            continue;
+        };
+        let mut evidence = Vec::new();
+        for (n, item) in assessment.evidence.into_iter().enumerate() {
+            if let Some(location) = check_location(
+                Some(item.location),
+                session,
+                &format!("{at}.evidence[{n}].location"),
+                &mut problems,
+            ) {
+                evidence.push(Evidence {
+                    location,
+                    note: item.note.trim().to_owned(),
+                });
+            }
+        }
+        rechecks.push(Assessment {
+            previous_id: assessment.previous_id.trim().to_owned(),
+            outcome,
+            rationale: assessment.rationale.trim().to_owned(),
+            evidence,
+            current_findings: assessment
+                .current_findings
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .collect(),
+        });
+    }
+    problems.extend(recheck::assessment_problems(
+        session,
+        &rechecks,
+        &shadow.status,
+        verdict.as_ref(),
+        last || raw.close || verdict.is_some(),
+    ));
     if !problems.is_empty() {
         return Err(ValidationError { problems });
     }
     Ok(LeadOutput {
         summary,
+        rechecks,
         ops,
         questions,
         verdict,

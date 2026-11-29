@@ -6,6 +6,7 @@ use noa_gpui_core::style::{AlignItems, Size as LayoutSize, auto, length};
 use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
+use review::model::export;
 use review::model::types::{Session, Severity, covers};
 
 use super::{Action, caption, heading, keep_scroll, note, scroll_column, severity_tone, tag};
@@ -180,6 +181,41 @@ pub(super) fn insert(
 
     heading(tree, list, "ファイルのカバレッジ");
     let m = &session.manifest;
+    let unreviewed = export::unreviewed_files(session).len();
+    if unreviewed > 0 {
+        note(
+            tree,
+            list,
+            format!("未レビュー {unreviewed} 件 / 取得済み {} 件", m.files.len()),
+        );
+        match review::follow_up::unreviewed_target(session) {
+            Ok(_) => {
+                let follow_up = tree.insert(
+                    Some(list),
+                    Button::new(format!("未レビュー {unreviewed} 件を追加レビュー"))
+                        .control_size(ControlSize::Small),
+                );
+                tree.set_accessible_label(
+                    follow_up,
+                    format!("未レビュー {unreviewed} 件に絞った新しいレビューの開始画面を開く"),
+                );
+                actions.push((follow_up, Action::ReviewUnreviewed));
+                note(
+                    tree,
+                    list,
+                    "現在の対象を取り直して別のレビューを開始します。元のレビューのカバレッジ・判定は変わりません。スナップショット外のファイルは含みません",
+                );
+                if !session.closed {
+                    note(
+                        tree,
+                        list,
+                        "元のレビューを実行中の場合は中断します。履歴から再開できます",
+                    );
+                }
+            }
+            Err(why) => note(tree, list, why),
+        }
+    }
     if m.files.is_empty() && m.omitted.is_empty() {
         note(tree, list, "対象のファイルはありません");
     }
@@ -336,4 +372,57 @@ fn cell(
             .grow(1.0),
     );
     tag(tree, inner, n.to_string(), tone);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use noa_gpui_text::TextStore;
+    use review::model::types::{Coverage, PartId};
+
+    use super::*;
+    use crate::ui::{CenterTab, Review};
+
+    fn has_follow_up(screen: &Review) -> bool {
+        screen
+            .actions
+            .iter()
+            .any(|(_, action)| *action == Action::ReviewUnreviewed)
+    }
+
+    #[test]
+    fn a_coverage_gap_offers_a_fresh_review_with_its_scope_explained() {
+        let screen = Review::demo().with_view(Some(CenterTab::Matrix), None);
+        assert!(has_follow_up(&screen));
+        let labels = crate::ui::tests::labels_under(&screen.tree, screen.center_host);
+        assert!(labels.iter().any(|text| text.contains("未レビュー 1 件")));
+        assert!(labels.iter().any(|text| {
+            text.contains("現在の対象を取り直して別のレビュー")
+                && text.contains("元のレビューのカバレッジ・判定は変わりません")
+        }));
+    }
+
+    #[test]
+    fn covered_or_only_omitted_files_do_not_offer_an_unfiltered_follow_up() {
+        let mut screen = Review::demo().with_view(Some(CenterTab::Matrix), None);
+        let session = Arc::make_mut(screen.session.as_mut().unwrap());
+        session.coverage.insert(
+            PartId::new("claude"),
+            Coverage {
+                reviewed: vec!["*".into()],
+                skipped: Vec::new(),
+            },
+        );
+        let mut text = TextStore::new(Default::default());
+        screen.rebuild(&mut text);
+        assert!(!has_follow_up(&screen));
+
+        let session = Arc::make_mut(screen.session.as_mut().unwrap());
+        session.manifest.files.clear();
+        session.coverage.clear();
+        assert!(!session.manifest.omitted.is_empty());
+        screen.rebuild(&mut text);
+        assert!(!has_follow_up(&screen));
+    }
 }

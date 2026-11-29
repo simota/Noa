@@ -1533,8 +1533,11 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
                 if !same_user(&stream) {
                     continue;
                 }
-                configure_connection(&stream).map_err(|e| e.to_string())?;
-                let bytes = match read_request(&mut stream, Duration::from_secs(2)) {
+                // A peer may disappear during setup; one bad connection must
+                // not take down the service or abandon its active runs.
+                let bytes = match configure_connection(&stream)
+                    .and_then(|()| read_request(&mut stream, Duration::from_secs(2)))
+                {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };

@@ -207,7 +207,7 @@ pub(super) fn build(
     );
     let toolbar = tree.insert(
         Some(panel),
-        Container::row()
+        Container::wrapping_row(10.0, 6.0)
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(10.0)),
     );
@@ -241,6 +241,10 @@ pub(super) fn build(
     }
     spacer(tree, toolbar);
     let indicator = indicator(tree, toolbar);
+    reg.report_button = Some(tree.insert(
+        Some(toolbar),
+        Button::new("一覧を引継ぎ…").control_size(ControlSize::Small),
+    ));
     reg.analysis_button = Some(tree.insert(
         Some(toolbar),
         Button::new("分析").control_size(ControlSize::Small),

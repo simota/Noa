@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use noa_gpui_core::style::{
@@ -7,13 +8,13 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, TextChanged, TextField, Toggled, Truncation,
+    SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, Toggled, Truncation,
 };
 use noa_gpui_core::{
-    Appearance, Dirty, Edge, Event, Message, OverlayOptions, Placement, PointerButton, Role, Style,
-    Theme, UiTree, WidgetId,
+    Appearance, Dirty, Edge, Event, Key, Message, OverlayOptions, Placement, PointerButton, Role,
+    Style, Theme, UiTree, WidgetId,
 };
-use noa_gpui_platform::Screen;
+use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{Color, Point, Size};
 use noa_gpui_text::TextStore;
 
@@ -35,6 +36,8 @@ mod mindmap;
 mod pager;
 mod panel;
 mod prefs;
+mod report;
+mod report_flow;
 mod select;
 mod style;
 mod timeline;
@@ -56,6 +59,7 @@ use style::{GUTTER, HEADER_HEIGHT, caption, fill_remaining, gap, set_label, spac
 #[derive(Default)]
 struct Drafts {
     text: HashMap<u64, String>,
+    multiline: HashSet<u64>,
     caret: Option<(u64, usize)>,
     /// The bulk close waiting for its second press (`Dashboard::close_ended`):
     /// the drawer's button says so from its first build.
@@ -216,6 +220,45 @@ const HELP_WIDTH: f32 = 520.0;
 /// Where `cancel_press` lets go of a press: outside the window, over no
 /// widget.
 const OUTSIDE: Point = Point::new(-1.0, -1.0);
+
+/// The editable representation. TextArea normalizes CR and strips tabs;
+/// do that explicitly before storing a draft so its visible text and the
+/// payload agree. Original instructions remain untouched for copying.
+fn multiline_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\u{0085}' | '\u{2028}' | '\u{2029}' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            '\n' => out.push('\n'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn multiline_input(event: Event) -> Event {
+    match event {
+        Event::Text(value) => Event::Text(multiline_text(&value)),
+        Event::Composition { text, cursor } => {
+            let at = |i| text.get(..i).map_or(i, |head| multiline_text(head).len());
+            let cursor = cursor.map(|(start, end)| (at(start), at(end)));
+            Event::Composition {
+                text: multiline_text(&text),
+                cursor,
+            }
+        }
+        event => event,
+    }
+}
 
 /// What becomes of a selected pane that leaves the order J / K walk
 /// (`Dashboard::reselect`).
@@ -381,6 +424,11 @@ pub struct Registry {
     /// The drawer's send input field and 送信 button.
     send_field: Option<(WidgetId, u64)>,
     send_button: Option<(WidgetId, u64)>,
+    multiline_button: Option<(WidgetId, u64)>,
+    instruction_copy: Option<WidgetId>,
+    instruction_reuse: Option<WidgetId>,
+    handoff_button: Option<WidgetId>,
+    report_button: Option<WidgetId>,
     /// The list toolbar's 分析 (dashboard-worker-list AC10).
     analysis_button: Option<WidgetId>,
     /// An analysis tab's first row: 一覧へ戻る, the 統計 / マップ /
@@ -407,6 +455,7 @@ impl Registry {
         self.outside_note = None;
         self.clear_filter = None;
         self.analysis_button = None;
+        self.report_button = None;
         self.back_button = None;
         self.tab_control = None;
         self.grouping_control = None;
@@ -576,6 +625,8 @@ pub struct Dashboard {
     preview: Option<(u64, PathBuf, drawer::Preview)>,
     /// Unsent message drafts per worker pane, kept when switching workers.
     drafts: HashMap<u64, String>,
+    /// Explicit multi-line editing, also retained after a failed send.
+    multiline: HashSet<u64>,
     /// The send field's caret across rebuilds, with the pane whose draft it
     /// is in: another worker's field puts its caret at its draft's end.
     send_caret: Option<(u64, usize)>,
@@ -621,6 +672,16 @@ pub struct Dashboard {
     prefs_store: Option<PrefsStore>,
     /// Starts the Repo Browser for 差分を見る.
     repo_browser: Box<dyn Launcher>,
+    /// A frozen handoff survives live changes and rebuilding the view.
+    report: Option<report::Frozen>,
+    report_parts: Option<report::Parts>,
+    report_shielded: Vec<WidgetId>,
+    report_pending: Option<std::sync::mpsc::Receiver<report::Frozen>>,
+    file_dialogs: Vec<FileDialogRequest>,
+    /// The exact preview whose save dialog is outstanding.
+    report_save: Option<String>,
+    report_notice: String,
+    wake: Arc<dyn Fn() + Send + Sync>,
     /// Lets the tests drive `wheel` as if the pager took the event: U1's
     /// pager stub takes none (U3 fills `pager::wheel` in).
     #[cfg(test)]
@@ -713,6 +774,11 @@ impl Dashboard {
     pub fn persisting(mut self, mut store: PrefsStore) -> Self {
         store.start_from(self.prefs());
         self.prefs_store = Some(store);
+        self
+    }
+
+    pub fn with_waker(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.wake = Arc::new(wake);
         self
     }
 
@@ -911,6 +977,7 @@ impl Dashboard {
         self.view.anchor = None;
         self.view.first = 0;
         self.drafts.clear();
+        self.multiline.clear();
         self.send_caret = None;
     }
 
@@ -941,6 +1008,7 @@ impl Dashboard {
     /// long the frame took (a rebuild under load can take a second).
     fn frame(&mut self, now: Instant, text: &mut TextStore) {
         self.take_snapshots(now, text);
+        self.poll_report(text);
         if self.close_until.is_some_and(|until| now >= until) {
             self.disarm_close(text);
         }
@@ -1148,6 +1216,8 @@ impl Dashboard {
     /// list it presents is the new tree's, reassembled from what this layout
     /// painted. The filter's text, caret and focus carry over to the new field.
     fn rebuilt(&mut self, view: View, text: &mut TextStore) {
+        let report_position = self.report_position();
+        let report_focus = self.report_focus();
         let field = self.header.filter_field;
         let refocus = self.filter_had_focus || self.tree.focused() == Some(field);
         let refocus_send = !refocus
@@ -1159,7 +1229,11 @@ impl Dashboard {
             self.filter.caret = caret;
         }
         if let Some((id, pane)) = self.registry.send_field
-            && let Some(caret) = self.tree.get::<TextField>(id).map(TextField::caret)
+            && let Some(caret) = self
+                .tree
+                .get::<TextField>(id)
+                .map(TextField::caret)
+                .or_else(|| self.tree.get::<TextArea>(id).map(TextArea::caret))
         {
             self.send_caret = Some((pane, caret));
         }
@@ -1178,6 +1252,7 @@ impl Dashboard {
         let preview = self.preview.take();
         let drafts = Drafts {
             text: std::mem::take(&mut self.drafts),
+            multiline: std::mem::take(&mut self.multiline),
             caret: self.send_caret,
             close_ended: self.close_ended.take(),
         };
@@ -1200,6 +1275,16 @@ impl Dashboard {
         self.pressed_in_filter = old.pressed_in_filter;
         self.prefs_store = old.prefs_store;
         self.repo_browser = old.repo_browser;
+        self.report = old.report;
+        self.report_pending = old.report_pending;
+        self.report_save = old.report_save;
+        self.report_notice = old.report_notice;
+        self.file_dialogs = old.file_dialogs;
+        self.wake = old.wake;
+        if self.report.is_some() {
+            self.open_report();
+            self.restore_report(report_position, report_focus);
+        }
         self.watch();
         self.lay_out_again(text);
     }
@@ -1256,6 +1341,7 @@ impl Dashboard {
             notice,
             preview,
             drafts: drafts.text,
+            multiline: drafts.multiline,
             send_caret: drafts.caret,
             registry,
             viewport: None,
@@ -1272,6 +1358,14 @@ impl Dashboard {
             pressed_in_filter: false,
             prefs_store: None,
             repo_browser: Box::new(repo_browser::System),
+            report: None,
+            report_parts: None,
+            report_shielded: Vec::new(),
+            report_pending: None,
+            file_dialogs: Vec::new(),
+            report_save: None,
+            report_notice: String::new(),
+            wake: Arc::new(|| {}),
             #[cfg(test)]
             pager_takes_wheel: false,
         };
@@ -1504,6 +1598,7 @@ impl Dashboard {
                 feed: &self.feed,
                 preview,
                 draft,
+                multiline: self.multiline.contains(&pane) || draft.contains(['\n', '\r']),
                 send_caret: match self.send_caret {
                     Some((of, caret)) if of == pane => caret,
                     _ => draft.len(),
@@ -1527,6 +1622,10 @@ impl Dashboard {
         self.registry.tail_copy = buttons.tail_copy;
         self.registry.send_field = buttons.send_field.map(|id| (id, pane));
         self.registry.send_button = buttons.send_button.map(|id| (id, pane));
+        self.registry.multiline_button = buttons.multiline.map(|id| (id, pane));
+        self.registry.instruction_copy = buttons.instruction_copy;
+        self.registry.instruction_reuse = buttons.instruction_reuse;
+        self.registry.handoff_button = Some(buttons.handoff);
         self.registry.start_send_button = buttons.start_send.map(|id| (id, pane));
         self.registry.disclosures = Some(buttons.disclosures);
         self.fit_body();
@@ -1554,6 +1653,10 @@ impl Dashboard {
         self.registry.tail_copy = None;
         self.registry.send_field = None;
         self.registry.send_button = None;
+        self.registry.multiline_button = None;
+        self.registry.instruction_copy = None;
+        self.registry.instruction_reuse = None;
+        self.registry.handoff_button = None;
         self.registry.start_send_button = None;
         self.registry.disclosures = None;
         self.registry
@@ -1567,6 +1670,12 @@ impl Dashboard {
     /// it, so the new drawer lies under the help and is disabled as the
     /// old one was (`open_help`).
     fn reopen_drawer(&mut self, text: &mut TextStore) {
+        let report_position = self.report_position();
+        let report_focus = self.report_focus();
+        let report = self.report.take();
+        if self.report_parts.is_some() {
+            self.close_report(text);
+        }
         let help = self.view.help;
         if help {
             self.close_help(text);
@@ -1576,6 +1685,11 @@ impl Dashboard {
         if help {
             self.view.help = true;
             self.open_help();
+        }
+        self.report = report;
+        if self.report.is_some() {
+            self.open_report();
+            self.restore_report(report_position, report_focus);
         }
         self.lay_out_again(text);
         self.watch();
@@ -1740,7 +1854,15 @@ impl Dashboard {
             .send_field
             .is_some_and(|(id, _)| self.tree.focused() == Some(id))
         {
-            Mode::Send
+            if self
+                .registry
+                .send_field
+                .is_some_and(|(id, _)| self.tree.get::<TextArea>(id).is_some())
+            {
+                Mode::Multiline
+            } else {
+                Mode::Send
+            }
         } else {
             Mode::Browse
         }
@@ -1756,6 +1878,10 @@ impl Dashboard {
             self.tree
                 .get::<TextField>(id)
                 .is_some_and(|f| !f.composition().is_empty())
+                || self
+                    .tree
+                    .get::<TextArea>(id)
+                    .is_some_and(|f| !f.composition().is_empty())
         });
         in_filter || in_send
     }
@@ -1776,13 +1902,22 @@ impl Dashboard {
             self.show_notice(drawer::PERMISSION_SEND_GUARD.to_owned());
             return;
         }
-        let message = self
-            .drafts
-            .get(&pane)
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        if message.is_empty() {
+        let draft = self.drafts.get(&pane).cloned().unwrap_or_default();
+        let multiline = self.multiline.contains(&pane) || draft.contains(['\n', '\r']);
+        let message = if multiline {
+            draft
+        } else {
+            draft.trim().to_owned()
+        };
+        if message.trim().is_empty() {
             self.show_notice("送信するメッセージを入力してください".to_owned());
+            return;
+        }
+        if multiline && message.len() > crate::instruction::MAX_BYTES {
+            self.show_notice(
+                "複数行のメッセージは 64 KiB 以内にしてください（下書きは保持しています）"
+                    .to_owned(),
+            );
             return;
         }
         match (&self.feed.channel, &self.feed.instance) {
@@ -1814,6 +1949,10 @@ impl Dashboard {
             && field_pane == pane
         {
             self.tree.update::<TextField, _>(field, |f, cx| {
+                f.set_text(cx, "");
+                f.select(cx, 0..0);
+            });
+            self.tree.update::<TextArea, _>(field, |f, cx| {
                 f.set_text(cx, "");
                 f.select(cx, 0..0);
             });
@@ -2045,10 +2184,75 @@ impl Dashboard {
         self.show_notice("結果をコピーしました".to_owned());
     }
 
+    fn copy_instruction(&mut self) {
+        let Some(instruction) = self
+            .view
+            .detail
+            .and_then(|pane| self.feed.fleet.worker(pane))
+            .and_then(|worker| worker.instruction.as_ref())
+        else {
+            return;
+        };
+        let body = instruction.text.clone();
+        let status = drawer::instruction_status(instruction);
+        self.tree.clipboard().write_text(&body);
+        self.show_notice(format!("ctl 記録の依頼をコピーしました（{status}）"));
+    }
+
+    fn reuse_instruction(&mut self, text: &mut TextStore) {
+        let Some(pane) = self.view.detail else {
+            return;
+        };
+        let Some(worker) = self.feed.fleet.worker(pane) else {
+            return;
+        };
+        if worker.is_closed() || worker.state == State::Permission {
+            self.show_notice(
+                "このペインには再利用できません。記録のコピーをご利用ください".to_owned(),
+            );
+            return;
+        }
+        let Some(instruction) = worker
+            .instruction
+            .as_ref()
+            .filter(|instruction| instruction.can_reuse())
+        else {
+            self.show_notice(
+                "依頼の全文を確認できないため再利用しません。記録を確認してください".to_owned(),
+            );
+            return;
+        };
+        if self
+            .drafts
+            .get(&pane)
+            .is_some_and(|draft| !draft.is_empty())
+        {
+            self.show_notice("既存の下書きを保持しました。再利用するには、先に下書きをコピーしてから入力欄を空にしてください".to_owned());
+            self.start_send(pane, text);
+            return;
+        }
+        let body = multiline_text(&instruction.text);
+        let normalized = body != instruction.text;
+        if body.len() > crate::instruction::MAX_BYTES {
+            self.show_notice("編集用に整形した依頼が 64 KiB を超えます。記録をコピーして必要な範囲を貼り付けてください".into());
+            return;
+        }
+        self.send_caret = Some((pane, body.len()));
+        self.drafts.insert(pane, body);
+        self.multiline.insert(pane);
+        self.reopen_drawer(text);
+        self.start_send(pane, text);
+        self.show_notice(if normalized {
+            "下書きを用意しました（改行は LF、タブは空白4つに整形）。内容を確認して送信してください。原文は「記録をコピー」で取得できます"
+        } else {
+            "下書きを用意しました。内容を編集・確認してから送信してください（まだ送信していません）"
+        }.to_owned());
+    }
+
     /// Handles a direct click on a list row (not its button), a timeline
     /// lane or a マップ (mindmap) node without changing any widget layout.
     fn try_direct_click(&mut self, pos: Point, text: &mut TextStore) -> bool {
-        if self.view.help {
+        if self.view.help || self.report_parts.is_some() {
             return false;
         }
         let Some(hit) = self.tree.hit_test(pos) else {
@@ -2254,6 +2458,10 @@ impl Dashboard {
                 let end = f.text().len();
                 f.select(cx, end..end);
             });
+            self.tree.update::<TextArea, _>(field, |f, cx| {
+                let end = f.text().len();
+                f.select(cx, end..end);
+            });
             let end = self.drafts.get(&pane).map_or(0, String::len);
             self.send_caret = Some((pane, end));
         }
@@ -2344,6 +2552,15 @@ impl Screen for Dashboard {
         &mut self.tree
     }
 
+    fn take_file_dialogs(&mut self) -> Vec<FileDialogRequest> {
+        std::mem::take(&mut self.file_dialogs)
+    }
+
+    fn file_dialog_finished(&mut self, result: FileDialogResult, text: &mut TextStore) {
+        self.finish_report_save(result);
+        self.lay_out_again(text);
+    }
+
     /// Every key goes through the key map first (`keymap::route`): the tree
     /// has no shortcuts, so a digit typed into the filter field never
     /// switches the scope.
@@ -2351,6 +2568,18 @@ impl Screen for Dashboard {
         let Some(event) = self.track_press(event) else {
             return;
         };
+        if self.report_parts.is_some() {
+            if matches!(&event, Event::KeyDown { key: Key::Escape, modifiers } if !(modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.meta))
+            {
+                self.close_report(text);
+            } else {
+                self.tree.dispatch(event, text);
+                for message in self.tree.take_messages() {
+                    self.handle(message, text);
+                }
+            }
+            return;
+        }
         if let Event::ModifiersChanged(modifiers) = &event
             && !modifiers.shift
         {
@@ -2367,7 +2596,17 @@ impl Screen for Dashboard {
             self.pressed_in_filter = in_filter;
         }
         self.filter_had_focus = in_filter || (release && self.pressed_in_filter);
-        match keymap::route(mode, self.composing(), &event) {
+        let button_key = self
+            .tree
+            .focused()
+            .is_some_and(|id| self.tree.get::<Button>(id).is_some())
+            && matches!(&event, Event::KeyDown { key: Key::Enter | Key::Space, modifiers } if !(modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.meta || modifiers.shift));
+        let route = if button_key {
+            Route::Tree
+        } else {
+            keymap::route(mode, self.composing(), &event)
+        };
+        match route {
             Route::Act(action) => {
                 self.act(action, text);
                 let typing_on = matches!(action, Action::StartFilter | Action::StartSend)
@@ -2387,7 +2626,23 @@ impl Screen for Dashboard {
                     self.after_input();
                     return;
                 }
-                let event = if matches!(mode, Mode::Filter | Mode::Send) {
+                let event = if mode == Mode::Multiline {
+                    match event {
+                        Event::KeyDown {
+                            key: Key::Char('v'),
+                            modifiers,
+                        } if modifiers.command && !modifiers.alt && !self.composing() => {
+                            let Some(value) = self.tree.clipboard().read_text() else {
+                                // An unavailable text clipboard must not replace
+                                // the current selection with an empty string.
+                                self.after_input();
+                                return;
+                            };
+                            Event::Text(multiline_text(&value))
+                        }
+                        event => multiline_input(event),
+                    }
+                } else if matches!(mode, Mode::Filter | Mode::Send) {
                     filter::one_line_input(event)
                 } else {
                     event
@@ -2408,7 +2663,17 @@ impl Screen for Dashboard {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let resized = self.viewport.is_some_and(|old| old != viewport);
         self.viewport = Some(viewport);
+        if resized && self.report_parts.is_some() {
+            let position = self.report_position();
+            let focus = self.report_focus();
+            let frozen = self.report.take();
+            self.close_report(text);
+            self.report = frozen;
+            self.open_report();
+            self.restore_report(position, focus);
+        }
         let mut changed = self.tree.prepare(viewport, text).is_some();
         let header = header::fit(&mut self.tree, text, viewport, &self.header);
         let pages = pager::fit(
@@ -2438,6 +2703,23 @@ impl Screen for Dashboard {
     }
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
+        if let Some(parts) = &self.report_parts {
+            if message.downcast_ref::<ButtonClicked>().is_some() {
+                if message.source == parts.close {
+                    self.close_report(text);
+                } else if message.source == parts.copy {
+                    if let Some(report) = &self.report {
+                        self.tree.clipboard().write_text(&report.markdown);
+                        self.report_feedback(
+                            "プレビューと同じ引継ぎ全文をコピーしました".to_owned(),
+                        );
+                    }
+                } else if message.source == parts.save {
+                    self.save_report();
+                }
+            }
+            return;
+        }
         if let Some(TextChanged(query)) = message.downcast_ref::<TextChanged>()
             && message.source == self.header.filter_field
         {
@@ -2465,6 +2747,26 @@ impl Screen for Dashboard {
             && let Some((field, pane)) = self.registry.send_field
             && message.source == field
         {
+            if let Some(area) = self.tree.get::<TextArea>(field) {
+                let caret = area.caret();
+                let normalized = multiline_text(value);
+                let caret = value
+                    .get(..caret)
+                    .map_or(normalized.len(), |head| multiline_text(head).len());
+                if normalized != *value {
+                    self.tree.update::<TextArea, _>(field, |f, cx| {
+                        f.set_text(cx, normalized.as_str());
+                        f.select(cx, caret..caret);
+                    });
+                }
+                if normalized.is_empty() {
+                    self.drafts.remove(&pane);
+                } else {
+                    self.drafts.insert(pane, normalized);
+                }
+                self.send_caret = Some((pane, caret));
+                return;
+            }
             let caret = self
                 .tree
                 .get::<TextField>(field)
@@ -2611,6 +2913,10 @@ impl Dashboard {
             self.clear_filter(text);
         } else if self.registry.analysis_button == Some(source) {
             self.show_tab(Tab::Analytics, text);
+        } else if self.registry.report_button == Some(source) {
+            self.request_report(None, text);
+        } else if self.registry.handoff_button == Some(source) {
+            self.request_report(self.view.detail, text);
         } else if self.registry.back_button == Some(source) {
             self.show_tab(Tab::Operations, text);
         } else if let Some(pane) = button_pane(&self.registry.open_buttons, source) {
@@ -2630,6 +2936,20 @@ impl Dashboard {
             self.copy_result();
         } else if self.registry.tail_copy == Some(source) {
             self.copy_screen_tail();
+        } else if self.registry.instruction_copy == Some(source) {
+            self.copy_instruction();
+        } else if self.registry.instruction_reuse == Some(source) {
+            self.reuse_instruction(text);
+        } else if let Some((_, pane)) = self
+            .registry
+            .multiline_button
+            .filter(|(id, _)| *id == source)
+        {
+            if !self.multiline.remove(&pane) {
+                self.multiline.insert(pane);
+            }
+            self.reopen_drawer(text);
+            self.start_send(pane, text);
         } else if let Some((_, pane)) = self.registry.send_button.filter(|(id, _)| *id == source) {
             self.submit_send(pane, text);
         } else if let Some((_, pane)) = self

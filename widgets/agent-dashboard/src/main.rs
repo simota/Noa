@@ -3,6 +3,8 @@ mod appearance;
 
 mod dashboard;
 mod fleet;
+mod handoff;
+mod instruction;
 mod live;
 mod repo_browser;
 
@@ -344,13 +346,17 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
     App::new(options(), move |setup| {
+        let report_waker = setup.waker.clone();
         if demo {
-            return Box::new(persisting(Dashboard::with_prefs(&prefs, canned()), store));
+            return Box::new(persisting(
+                Dashboard::with_prefs(&prefs, canned()).with_waker(move || report_waker.wake()),
+                store,
+            ));
         }
         let waker = setup.waker.clone();
         let channel = live::start(move || waker.wake());
         Box::new(persisting(
-            Dashboard::live_with_prefs(&prefs, channel),
+            Dashboard::live_with_prefs(&prefs, channel).with_waker(move || report_waker.wake()),
             store,
         ))
     })

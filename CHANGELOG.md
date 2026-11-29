@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Agent Dashboard: inspect and search the recorded instruction body, copy it,
+  or prepare an editable multi-line draft with explicit sending. The original
+  record's completeness and timestamp are shown; partial and legacy records
+  cannot silently become complete prompts.
+- Agent Dashboard: preview, copy and save a frozen Markdown handoff for one
+  worker or the current scope and filter, including closed workers. Result
+  reads run off the UI thread; missing and truncated content is explicit.
+  Saves create private files without overwriting existing ones.
 - Agent Usage: search and page through every project, select one to inspect
   its tokens, models, daily activity and skills, and restore that selection.
   Compare completed hours against the corresponding previous day/week/month,
@@ -29,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agent Dashboard: strip exact internal Timeline headers from recorded task
+  summaries and reuse; reject journals belonging to a different known spawn.
+  Multi-line sending requires bracketed-paste mode and keeps rejected drafts.
 - Workflow: a PR stage that stops before its push (expired GitHub
   authentication, a failed base check or a changed target) fails and can be
   retried instead of locking the run as uncertain. PR URLs are matched to

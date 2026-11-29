@@ -39,11 +39,14 @@ impl Filter {
 /// path. An empty query matches every worker.
 pub(super) fn matches(worker: &Worker, query: &str) -> bool {
     let fields = [
-        &worker.label,
-        &worker.kind,
-        &worker.model,
-        &worker.branch,
-        &worker.task,
+        worker.label.as_str(),
+        worker.kind.as_str(),
+        worker.model.as_str(),
+        worker.branch.as_str(),
+        worker
+            .instruction
+            .as_ref()
+            .map_or(worker.task.as_str(), |task| &task.text),
     ]
     .map(|field| field.to_lowercase());
     query
@@ -106,7 +109,12 @@ fn match_qualified(worker: &Worker, term: &str) -> Option<bool> {
         "cwd" | "c" => worker.cwd.to_lowercase().contains(value),
         "parent" | "p" => worker.orchestrator.to_lowercase().contains(value),
         "label" | "l" => worker.label.to_lowercase().contains(value),
-        "task" | "t" => worker.task.to_lowercase().contains(value),
+        "task" | "t" => worker
+            .instruction
+            .as_ref()
+            .map_or(worker.task.as_str(), |task| &task.text)
+            .to_lowercase()
+            .contains(value),
         "result" | "r" => match value {
             "yes" | "true" | "1" | "あり" => worker.has_result,
             "no" | "false" | "0" | "なし" => !worker.has_result,

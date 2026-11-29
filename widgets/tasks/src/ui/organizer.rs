@@ -38,6 +38,8 @@ pub(super) enum Action {
     Navigate(String),
     ToggleSelection(TaskRef),
     Open(TaskRef),
+    OpenRelated(TaskRef),
+    BackToTask,
     Edit(TaskRef),
     Apply {
         tasks: Vec<TaskRef>,
@@ -249,6 +251,8 @@ pub(super) struct Row<'a> {
     pub task: &'a Task,
     pub last: Option<&'a RunView>,
     pub meta: TaskMeta,
+    pub ready: bool,
+    pub unresolved: usize,
 }
 
 pub(super) struct ListBuilt {
@@ -549,11 +553,16 @@ pub(super) fn list(
                 Tag::new(format!("{agent} · {status}")).tone(tone),
             );
         }
-        if !card.meta.blocked_by.is_empty() {
+        if card.ready {
+            tree.insert(Some(props), Tag::new("着手可能").tone(Tone::Success));
+        }
+        if card.unresolved > 0 {
             tree.insert(
                 Some(props),
-                Tag::new(format!("依存 {}", card.meta.blocked_by.len())).tone(Tone::Warning),
+                Tag::new(format!("未解決の依存 {}", card.unresolved)).tone(Tone::Warning),
             );
+        } else if !card.meta.blocked_by.is_empty() {
+            tree.insert(Some(props), Tag::new("依存解決済み").tone(Tone::Success));
         }
         if !card.meta.due.is_empty() {
             muted(tree, props, format!("期限 {}", card.meta.due));

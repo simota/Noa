@@ -12,8 +12,10 @@ use noa_gpui_core::{Key, Message, Role, WidgetId};
 use noa_gpui_text::TextStore;
 
 use tasks::model::types::{Source, State, Task, TaskRef};
+use tasks::readiness::TaskGraph;
 use tasks::workspace::{
-    self, Change, Preferences, Priority, SavedView, Sort, TaskMeta, Workflow, Workspace,
+    self, Change, Preferences, Priority, QueryContext, SavedView, Sort, TaskMeta, Workflow,
+    Workspace,
 };
 
 use super::organizer::{self, Action, Controls, NavItem, PropertyForm};
@@ -42,6 +44,19 @@ enum Command {
     Help,
 }
 
+/// A relation detour keeps the saved view, filters and scroll positions to
+/// return to. This navigation history belongs only to this window.
+pub(super) struct RelatedVisit {
+    task: TaskRef,
+    preferences: Preferences,
+    month: i32,
+    calendar_mode: super::views::CalendarMode,
+    calendar_day: Option<tasks::model::types::Millis>,
+    list_scroll: Option<noa_gpui_scene::Point>,
+    column_scrolls: Option<[noa_gpui_scene::Point; 4]>,
+    detail_scroll: Option<noa_gpui_scene::Point>,
+}
+
 pub(super) struct Planning {
     pub workspace: Workspace,
     pub section: String,
@@ -54,6 +69,9 @@ pub(super) struct Planning {
     pub nav_controls: Controls,
     pub row_controls: Controls,
     pub properties_controls: Controls,
+    pub relation_controls: Controls,
+    pub relation_trail: Vec<RelatedVisit>,
+    pub preserve_empty_selection: bool,
     pub property_form: Option<PropertyForm>,
     pub notice: Option<String>,
     pub sidebar_hidden: bool,
@@ -100,6 +118,9 @@ impl Planning {
             nav_controls: Controls::default(),
             row_controls: Controls::default(),
             properties_controls: Controls::default(),
+            relation_controls: Controls::default(),
+            relation_trail: Vec::new(),
+            preserve_empty_selection: false,
             property_form: None,
             notice,
             sidebar_hidden: false,
@@ -178,11 +199,22 @@ impl Tasks {
             });
     }
 
-    fn section_matches(&self, section: &str, task: &Task, meta: &TaskMeta) -> bool {
+    fn section_matches(
+        &self,
+        section: &str,
+        task: &Task,
+        meta: &TaskMeta,
+        graph: &TaskGraph<'_>,
+        today: &str,
+    ) -> bool {
         let last = self.last_run(&task.r#ref);
         let workflow = workspace::effective_workflow(task, last, meta);
         match section {
             "all" => true,
+            "ready" => graph.is_ready(task),
+            "blocked" => graph.is_blocked(task),
+            "due_today" => workspace::matches_due("today", &meta.due, workflow, Some(today)),
+            "overdue" => workspace::matches_due("overdue", &meta.due, workflow, Some(today)),
             "inbox" => workspace::needs_attention(last),
             "triage" => {
                 meta.workflow.is_none()
@@ -213,7 +245,7 @@ impl Tasks {
                         .is_some_and(|view| {
                             // Saved views cannot recursively refer to another saved view.
                             !view.section.starts_with("saved:")
-                                && self.section_matches(&view.section, task, meta)
+                                && self.section_matches(&view.section, task, meta, graph, today)
                         })
                 } else {
                     true
@@ -223,6 +255,8 @@ impl Tasks {
     }
 
     pub(super) fn planning_cards(&self, recent_done: bool) -> Vec<Card<'_>> {
+        let graph = self.task_graph();
+        let today = super::dates::iso_day(self.view.now);
         let mut cards: Vec<_> = self
             .all_tasks()
             .into_iter()
@@ -232,12 +266,18 @@ impl Tasks {
                 let mut source_filter = self.filter.clone();
                 source_filter.text.clear();
                 if !super::matches(task, &source_filter)
-                    || !self.section_matches(&self.planning.section, task, &meta)
+                    || !self.section_matches(&self.planning.section, task, &meta, &graph, &today)
                 {
                     return None;
                 }
                 let searchable = self.searchable_task(task);
-                if !workspace::matches_query(&self.filter.text, &searchable, last, &meta) {
+                if !workspace::matches_query_in(
+                    &self.filter.text,
+                    &searchable,
+                    last,
+                    &meta,
+                    query_context(task, &graph, &today),
+                ) {
                     return None;
                 }
                 if recent_done
@@ -288,9 +328,15 @@ impl Tasks {
 
     fn navigation(&self) -> Vec<NavItem> {
         let tasks = self.all_tasks();
+        let graph = self.task_graph();
+        let today = super::dates::iso_day(self.view.now);
         let mut entries = Vec::new();
         for (key, label) in [
             ("all", "すべてのタスク"),
+            ("ready", "着手可能"),
+            ("blocked", "依存待ち"),
+            ("due_today", "今日が期限"),
+            ("overdue", "期限超過"),
             ("inbox", "要対応"),
             ("triage", "Triage"),
             ("active", "アクティブ"),
@@ -301,7 +347,15 @@ impl Tasks {
         ] {
             let count = tasks
                 .iter()
-                .filter(|t| self.section_matches(key, t, &self.planning.workspace.meta(&t.r#ref)))
+                .filter(|t| {
+                    self.section_matches(
+                        key,
+                        t,
+                        &self.planning.workspace.meta(&t.r#ref),
+                        &graph,
+                        &today,
+                    )
+                })
                 .count();
             entries.push(NavItem {
                 key: key.into(),
@@ -328,7 +382,13 @@ impl Tasks {
                 let count = tasks
                     .iter()
                     .filter(|t| {
-                        self.section_matches(&key, t, &self.planning.workspace.meta(&t.r#ref))
+                        self.section_matches(
+                            &key,
+                            t,
+                            &self.planning.workspace.meta(&t.r#ref),
+                            &graph,
+                            &today,
+                        )
                     })
                     .count();
                 entries.push(NavItem {
@@ -345,7 +405,7 @@ impl Tasks {
                 .iter()
                 .filter(|task| {
                     let meta = self.planning.workspace.meta(&task.r#ref);
-                    self.section_matches(&key, task, &meta)
+                    self.section_matches(&key, task, &meta, &graph, &today)
                         && view
                             .source
                             .as_deref()
@@ -356,11 +416,12 @@ impl Tasks {
                                 .iter()
                                 .any(|value| value.eq_ignore_ascii_case(label))
                         })
-                        && workspace::matches_query(
+                        && workspace::matches_query_in(
                             &view.query,
                             &self.searchable_task(task),
                             self.last_run(&task.r#ref),
                             &meta,
+                            query_context(task, &graph, &today),
                         )
                 })
                 .count();
@@ -480,6 +541,16 @@ impl Tasks {
                 &meta,
                 last.as_ref(),
             );
+            if !self.planning.relation_trail.is_empty() {
+                let back = self.tree.insert(
+                    Some(self.planning.properties_host),
+                    Button::new("元のタスクへ戻る").control_size(ControlSize::Small),
+                );
+                self.planning
+                    .properties_controls
+                    .buttons
+                    .push((back, Action::BackToTask));
+            }
         }
         self.tree.set_hidden(
             self.planning.properties_host,
@@ -530,6 +601,8 @@ impl Tasks {
     }
 
     fn navigate(&mut self, section: &str, text: &mut TextStore) {
+        self.planning.relation_trail.clear();
+        self.planning.preserve_empty_selection = false;
         self.narrow_sidebar_open = false;
         self.detail = None;
         self.planning.section = section.into();
@@ -591,6 +664,116 @@ impl Tasks {
         form.insert(&mut self.tree, self.form_host);
         self.planning.property_form = Some(form);
         self.rebuild_detail(text);
+    }
+
+    fn open_related_task(&mut self, task: TaskRef, text: &mut TextStore) {
+        if self.task(&task).is_none() {
+            self.own_notice = Some(
+                "関連タスクを取得できません。再取得するか、プロパティで関係を確認してください"
+                    .into(),
+            );
+            self.show_notice();
+            return;
+        }
+        if let Some(previous) = self.detail.clone().filter(|r| r != &task) {
+            let visit = RelatedVisit {
+                task: previous,
+                preferences: Preferences {
+                    section: self.planning.section.clone(),
+                    query: self.filter.text.clone(),
+                    layout: self.layout.word().into(),
+                    sort: self.planning.sort,
+                    source: self.filter.source.map(|s| source_word(s).into()),
+                    label: self.filter.label.clone(),
+                    calendar_mode: self.calendar_mode.word().into(),
+                },
+                month: self.month,
+                calendar_mode: self.calendar_mode,
+                calendar_day: self.calendar_day,
+                list_scroll: self
+                    .layout_scroll
+                    .map(|(_, id)| super::scroll_position(&self.tree, id)),
+                column_scrolls: self
+                    .column_scrolls
+                    .map(|ids| ids.map(|id| super::scroll_position(&self.tree, id))),
+                detail_scroll: self
+                    .detail_scroll
+                    .as_ref()
+                    .map(|(_, id)| super::scroll_position(&self.tree, *id)),
+            };
+            if self.planning.relation_trail.len() == 32 {
+                self.planning.relation_trail.remove(0);
+            }
+            self.planning.relation_trail.push(visit);
+        }
+        // A related task may be outside the saved view or calendar period.
+        // Show it in the list so all task shortcuts refer to the opened task.
+        self.filter = super::Filter::default();
+        self.planning.section = "all".into();
+        self.planning.checked.clear();
+        self.layout = Layout::List;
+        self.selected = Some(task.clone());
+        self.sync_filter_controls();
+        self.mark_preferences_dirty();
+        self.persist_preferences();
+        self.open_detail(task, text);
+    }
+
+    pub(super) fn back_to_related_task(&mut self, text: &mut TextStore) {
+        let Some(visit) = self.planning.relation_trail.pop() else {
+            return;
+        };
+        self.planning.section = visit.preferences.section;
+        self.planning.sort = visit.preferences.sort;
+        self.filter.text = visit.preferences.query;
+        self.filter.source = visit
+            .preferences
+            .source
+            .as_deref()
+            .and_then(source_from_word);
+        self.filter.label = visit.preferences.label;
+        self.layout = Layout::from_word(&visit.preferences.layout).unwrap_or(Layout::List);
+        self.month = visit.month;
+        self.calendar_mode = visit.calendar_mode;
+        self.calendar_day = visit.calendar_day;
+        self.planning.checked.clear();
+        self.selected = Some(visit.task.clone());
+        self.detail = self.task(&visit.task).map(|_| visit.task.clone());
+        self.sync_filter_controls();
+        self.mark_preferences_dirty();
+        self.persist_preferences();
+        self.rebuild(text);
+        // Completing a prerequisite can remove the original task from its
+        // waiting view. The detail and keyboard target must still agree:
+        // never let the board silently choose another task on this return.
+        if !self.shows(&visit.task) {
+            self.detail = None;
+            self.selected = None;
+            self.planning.preserve_empty_selection = true;
+            self.own_notice = Some(
+                if self.task(&visit.task).is_some() {
+                    "元のタスクは表示条件から外れました。詳細を閉じ、元のビューを復元しました"
+                } else {
+                    "元のタスクを取得できなくなりました。詳細を閉じ、元のビューを復元しました"
+                }
+                .into(),
+            );
+            self.rebuild(text);
+        }
+        if let (Some(at), Some((_, id))) = (visit.list_scroll, self.layout_scroll) {
+            super::set_scroll_position(&mut self.tree, id, at);
+        }
+        if let (Some(offsets), Some(ids)) = (visit.column_scrolls, self.column_scrolls) {
+            for (id, at) in ids.into_iter().zip(offsets) {
+                super::set_scroll_position(&mut self.tree, id, at);
+            }
+        }
+        if let (Some(at), Some((_, id))) = (visit.detail_scroll, &self.detail_scroll) {
+            super::set_scroll_position(&mut self.tree, *id, at);
+        }
+        if self.narrow && self.detail.is_some() {
+            self.tree.set_focus(Some(self.back_button));
+        }
     }
 
     pub(super) fn close_planning_form(&mut self, text: &mut TextStore) {
@@ -732,6 +915,7 @@ impl Tasks {
             .nav_controls
             .action(&self.tree, message)
             .or_else(|| self.planning.row_controls.action(&self.tree, message))
+            .or_else(|| self.planning.relation_controls.action(&self.tree, message))
             .or_else(|| {
                 self.planning
                     .properties_controls
@@ -796,9 +980,12 @@ impl Tasks {
                 self.rebuild(text);
             }
             Action::Open(task) => {
+                self.planning.relation_trail.clear();
                 self.select_ref(&task);
                 self.open_detail(task, text);
             }
+            Action::OpenRelated(task) => self.open_related_task(task, text),
+            Action::BackToTask => self.back_to_related_task(text),
             Action::Edit(task) => self.open_properties(task, text),
             Action::Apply { tasks, changes } => {
                 self.apply_planning(&tasks, &changes, text);
@@ -1028,6 +1215,7 @@ impl Tasks {
             Command::New => self.open_form(Form::new_task(), text),
             Command::Search => self.tree.set_focus(Some(self.text)),
             Command::Open(task) => {
+                self.planning.relation_trail.clear();
                 self.filter = super::Filter::default();
                 self.planning.section = "all".into();
                 self.sync_filter_controls();
@@ -1088,7 +1276,7 @@ impl Tasks {
                 self.toggle_sidebar();
             }
             Command::Help => {
-                self.own_notice = Some("⌘/Ctrl K: 操作検索 · C/N: 新規 · J/K: 移動 · S: 状態 · P: 優先度 · E: 属性 · Space: 複数選択 · X: 実行 · R: 再取得 · ⌘/Ctrl Z: 取り消し · 検索 state: priority: label: project: agent: -語句".into());
+                self.own_notice = Some("⌘/Ctrl K: 操作検索 · C/N: 新規 · J/K: 移動 · S: 状態 · P: 優先度 · E: 属性 · Space: 複数選択 · X: 実行 · R: 再取得 · ⌘/Ctrl Z: 取り消し · 検索 is:ready is:waiting has:dependencies due:today due:overdue due:none due:>=2026-01-01 · -語句で除外".into());
                 self.show_notice();
             }
         }
@@ -1175,38 +1363,23 @@ impl Tasks {
     }
 
     pub(super) fn blocked_reason(&self, task: &TaskRef) -> Option<String> {
-        let meta = self.planning.workspace.meta(task);
-        if meta.workflow.is_some_and(Workflow::is_finished) {
-            return Some(
-                "完了・キャンセルしたタスクです。作業状態を変更してから実行してください".into(),
-            );
-        }
-        let blocked: Vec<_> = meta
-            .blocked_by
-            .iter()
-            .filter_map(|key| {
-                match self
-                    .all_tasks()
-                    .into_iter()
-                    .find(|t| workspace::task_key(&t.r#ref) == *key)
-                {
-                    Some(t)
-                        if workspace::effective_workflow(
-                            t,
-                            self.last_run(&t.r#ref),
-                            &self.planning.workspace.meta(&t.r#ref),
-                        )
-                        .is_finished() =>
-                    {
-                        None
-                    }
-                    Some(t) => Some(t.title.clone()),
-                    None => Some("一覧にない依存タスク".into()),
-                }
-            })
-            .collect();
-        (!blocked.is_empty())
-            .then(|| format!("先に完了するタスクがあります: {}", blocked.join("、")))
+        self.task_graph().blocked_reason(task)
+    }
+
+    pub(super) fn task_graph(&self) -> TaskGraph<'_> {
+        TaskGraph::new(
+            self.all_tasks(),
+            &self.view.runs,
+            self.planning.workspace.data(),
+        )
+    }
+}
+
+fn query_context<'a>(task: &Task, graph: &TaskGraph<'_>, today: &'a str) -> QueryContext<'a> {
+    QueryContext {
+        blocked: graph.is_blocked(task),
+        ready: graph.is_ready(task),
+        today: Some(today),
     }
 }
 

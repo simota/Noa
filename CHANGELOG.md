@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Tasks: **着手可能** and **依存待ち** queues resolve prerequisites across
+  all available task sources. `ready:` / `is:ready` and `waiting:` /
+  `is:waiting` can be combined with existing searches and saved views.
+- Tasks: follow parents, children, prerequisites and dependents from task
+  detail, see child progress, and return to the previous view. Missing
+  source tasks are shown explicitly and never assumed complete.
+- Tasks: **今日が期限**, **期限超過**, due-date sorting, relative due searches
+  and date-range queries make stored plans usable for daily work.
+
+### Fixed
+
+- Tasks: validate the persisted plan and current local/code task sources
+  immediately before starting work. A newly unresolved prerequisite or
+  damaged plan refuses the start before creating execution artifacts.
+  GitHub checks use the latest fetched submission snapshot and do not
+  combine a changed issue listing with an older cached description.
+
 ## [0.9.26] - 2026-11-29
 
 Ember can search and page through retained history, reuse an ended run as a

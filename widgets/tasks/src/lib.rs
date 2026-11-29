@@ -10,6 +10,7 @@ pub mod fsx;
 pub mod github;
 pub mod local;
 pub mod model;
+pub mod readiness;
 pub mod related;
 pub mod runs;
 pub mod shell;

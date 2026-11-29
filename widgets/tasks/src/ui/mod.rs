@@ -22,6 +22,7 @@ pub mod detail;
 pub mod forms;
 mod organizer;
 mod planning;
+mod relations;
 pub mod style;
 pub mod task_plan;
 pub mod views;
@@ -552,6 +553,7 @@ impl Tasks {
             return false;
         };
         let r = task.r#ref.clone();
+        self.planning.relation_trail.clear();
         self.filter = Filter::default();
         self.planning.section = "all".into();
         self.planning.checked.clear();
@@ -720,12 +722,19 @@ impl Tasks {
         let now = self.view.now;
         let built = match self.layout {
             Layout::List => {
+                let graph = tasks::readiness::TaskGraph::new(
+                    all_tasks(&view),
+                    &view.runs,
+                    self.planning.workspace.data(),
+                );
                 let rows: Vec<_> = cards
                     .iter()
                     .map(|c| organizer::Row {
                         task: c.task,
                         last: c.last,
                         meta: self.planning.workspace.meta(&c.task.r#ref),
+                        ready: graph.is_ready(c.task),
+                        unresolved: graph.blockers(&c.task.r#ref).len(),
                     })
                     .collect();
                 let built = organizer::list(
@@ -847,12 +856,14 @@ impl Tasks {
             .map(|(_, id)| scroll_position(&self.tree, id));
         clear(&mut self.tree, self.detail_host, text);
         self.detail_actions.clear();
+        self.planning.relation_controls = organizer::Controls::default();
         let shown = self.form.is_none()
             && !self.planning.form_open()
             && self.detail.as_ref().is_some_and(|r| self.task(r).is_some());
         if shown && let Some(r) = self.detail.clone() {
             let task = self.task(&r).cloned();
             if let Some(task) = task {
+                let relationships = relations::Summary::new(&self.task_graph(), &task);
                 let mut runs: Vec<&RunView> =
                     self.view.runs.iter().filter(|v| v.run.task == r).collect();
                 runs.sort_by(|a, b| b.run.started.cmp(&a.run.started));
@@ -861,15 +872,20 @@ impl Tasks {
                     TaskRef::Local(_) | TaskRef::Code { .. } => None,
                 };
                 let related = self.feed.related().and_then(|all| all.get(&r));
-                self.detail_actions = detail::insert(
+                let built = detail::insert(
                     &mut self.tree,
                     self.detail_host,
                     &task,
                     (&runs, self.feed.timeline()),
                     loaded,
-                    related,
+                    detail::DetailLinks {
+                        artifacts: related,
+                        tasks: &relationships,
+                    },
                     self.view.now,
                 );
+                self.detail_actions = built.actions;
+                self.planning.relation_controls = built.relations;
                 if let Some(&scroll) = self.tree.children(self.detail_host).first() {
                     if let Some(at) = kept {
                         set_scroll_position(&mut self.tree, scroll, at);
@@ -893,6 +909,13 @@ impl Tasks {
     /// Keeps the selection on a card that is shown: the same task when it
     /// still is, else the first card of the selected column.
     fn keep_selection(&mut self) {
+        // After returning to a task that left the view, wait for an explicit
+        // selection. A later refresh or shortcut must not select a substitute.
+        if self.selected.is_some() {
+            self.planning.preserve_empty_selection = false;
+        } else if self.planning.preserve_empty_selection {
+            return;
+        }
         // The list, timeline and calendar keep a selection only while one
         // of their rows shows it: checked once their rows are built.
         if self.layout != Layout::Board {
@@ -1265,6 +1288,8 @@ impl Tasks {
             self.close_form(text);
         } else if self.tree.focused() == Some(self.text) {
             self.tree.set_focus(None);
+        } else if self.detail.is_some() && !self.planning.relation_trail.is_empty() {
+            self.back_to_related_task(text);
         } else if self.detail.take().is_some() {
             self.rebuild_detail(text);
         } else {
@@ -1580,6 +1605,13 @@ impl Screen for Tasks {
                 if self.form.as_ref().is_some_and(|form| !form.can_close()) {
                     return;
                 }
+                if self.form.is_none()
+                    && !self.planning.form_open()
+                    && !self.planning.relation_trail.is_empty()
+                {
+                    self.back_to_related_task(text);
+                    return;
+                }
                 self.form = None;
                 self.close_planning_form(text);
                 self.detail = None;
@@ -1612,6 +1644,7 @@ impl Screen for Tasks {
                 };
                 self.rebuild(text);
             } else if let Some((_, r)) = self.cards.iter().find(|(id, _)| *id == source).cloned() {
+                self.planning.relation_trail.clear();
                 self.select_ref(&r);
                 self.open_detail(r, text);
             } else if let Some((_, intent)) = self
@@ -1714,6 +1747,7 @@ impl Tasks {
             &self.planning.nav_controls,
             &self.planning.row_controls,
             &self.planning.properties_controls,
+            &self.planning.relation_controls,
         ]
         .into_iter()
         .find_map(|c| c.remember_focus(id))
@@ -1739,6 +1773,7 @@ impl Tasks {
                 &self.planning.nav_controls,
                 &self.planning.row_controls,
                 &self.planning.properties_controls,
+                &self.planning.relation_controls,
             ]
             .into_iter()
             .find_map(|c| c.restore_focus(&control)),

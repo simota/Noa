@@ -105,6 +105,10 @@ A new workspace opens as **List**. The sidebar offers:
 | Destination | Membership |
 |---|---|
 | All tasks | Every task currently available from the sources |
+| Ready (着手可能) | Effective Todo or Backlog, allowed by the current task/run state, with no unresolved prerequisite |
+| Waiting (依存待ち) | An unfinished task with at least one unresolved or unavailable prerequisite |
+| Due today (今日が期限) | An unfinished task due on the local calendar day |
+| Overdue (期限超過) | An unfinished task due before the local calendar day |
 | Needs attention | The latest run is waiting for permission or input, reports an agent error, or its pane is gone without a result |
 | Triage | An open GitHub issue or code marker with no run and no manual work state |
 | Active | Effective work state Todo, In progress or In review |
@@ -120,7 +124,8 @@ inbox. A normally finished run is not an unread notification. There are no
 read/unread controls or notification delivery in this change.
 
 List rows show a task's identifier and title, source labels, work state,
-priority, project, assignee, latest agent state, dependency count and due
+priority, project, assignee, latest agent state, readiness, unresolved
+dependency count (or resolved dependencies) and due
 date where present. The state and priority menus edit a row directly;
 selection and pin controls are separate from opening its detail. The
 property editor is available from a row, the detail pane or the command
@@ -133,13 +138,15 @@ The four layouts have different purposes:
 | `list` | Personal work planning, including old source-closed tasks while the source still lists them |
 | `board` (実行ボード) | The existing four source/run-derived columns: 未着手 / 実行中 / 確認待ち / 完了; source-closed tasks older than seven days are omitted |
 | `timeline` | The existing fourteen-day history of agent runs and source close events |
-| `calendar` | The existing month view of run starts and source close events |
+| `calendar` | Month view with planned due dates, actual run starts/source closes, or both |
 
 Board is an execution-status view. A manual work-state edit does not move
 a card between its columns. In particular, a source-closed task can have a
 manual active work state and still belong to Board's Done column, or be
-outside its seven-day window. Timeline and Calendar show events that
-happened; due dates and manual Done transitions are not placed on them.
+outside its seven-day window. Timeline and Calendar's actual mode show
+events that happened; Calendar's planned and combined modes also place
+personal due dates on the local calendar. A manual Done transition does
+not create an actual completion event.
 
 The source, label and text filters combine with the sidebar destination.
 Changing to a normal destination clears those filters; opening a saved
@@ -176,12 +183,43 @@ cycles are rejected separately before any part of a transaction is saved.
 Parent links do not create a nested task tree, and completing a parent does
 not complete its children.
 
+Task detail shows the parent, children, prerequisites and dependents with
+their resolved effective states. Child progress separates Done,
+unfinished, Canceled and unavailable tasks. A missing source is never
+counted as complete, including when its retained metadata says Done.
+An unreadable source is also unresolved and counted separately as
+**読込不可**. Its diagnostic link and saved work state remain available;
+repairing the source restores the normal state calculation.
+Available relationships have **開く** controls; unavailable ones show a
+reason instead. Following a relationship temporarily opens an unfiltered
+List, so another project's or source's task is reachable. **元のタスクへ戻る**
+or `Esc` restores the previous filters, layout, selection and scroll
+positions, including Board columns. If the task no longer appears in the
+restored view, detail and selection are cleared with an explanation.
+This per-window navigation history retains up to 32 visits.
+
 The widget refuses a new run when the task has a manual Done/Canceled
 state, or a dependency's effective work state is not Done/Canceled. A
 dependency outside the available task list also blocks the run. These
-checks apply when opening the run form and again when submitting it.
+checks apply when opening the run form, submitting it, and in the worker
+before creating any worktree, brief, run record or agent pane. The worker
+rereads the saved workspace and local task files and rescans code markers
+when the target or a direct prerequisite is a code task. Invalid saved
+planning data refuses a start without replacing the damaged file.
+GitHub uses the latest fetched listing passed with the submission, not a
+new remote request. Cached issue detail is reused only when it belongs
+to the same issue update; otherwise the normal issue link remains in the
+brief until current detail is available.
 Existing checks for a malformed task or an already active run remain in
 place. Dependencies do not schedule work or launch agents automatically.
+
+The same resolved graph drives the sidebar, rows, relationship detail,
+`waiting:` / `ready:` searches and run guards. Filters never hide a
+prerequisite from this calculation. Ready is a planning queue for Todo
+and Backlog, not a guarantee of CLI installation or control connectivity.
+In progress / In review tasks stay outside that queue; existing explicit
+retry behavior is preserved. As before, Canceled satisfies a prerequisite
+but is shown separately from Done in child progress.
 
 Comments are local to this workspace; they are not posted to GitHub or to
 an agent. The property editor displays the latest twenty comments and
@@ -234,9 +272,11 @@ two edits. A bulk change is one validated, atomic transaction and one undo
 entry. Selection is limited to tasks drawn by the current layout, including
 when a date layout omits otherwise matching tasks.
 
-Sort orders are latest activity, priority, title and manual order.
+Sort orders are latest activity, priority, title, due date and manual order.
 Latest activity includes the source update, the latest run start and the
-latest local property activity. Pins always lead. Manual moves do not
+latest local property activity. Due date orders earlier dates first,
+then higher priority, with undated tasks last in each pin group.
+Pins always lead. Manual moves do not
 cross the pinned/unpinned boundary, and filtered-out tasks keep their
 existing rank. Manual moves are available in List only. There is no
 drag-and-drop reordering or column move.
@@ -267,22 +307,33 @@ loaded. Typing a search does not fetch every issue's detail.
 | `agent:` | Latest run's agent command, such as `codex` |
 | `project:`, `cycle:`, `assignee:` | The corresponding local property |
 | `source:` | `local`, `github`, `code`, or the source's searchable label |
-| `due:` | Text within the stored date; no date arithmetic |
+| `due:` | Partial date text; `today`, `overdue`, `upcoming`, `none`, `any`; or `<`, `<=`, `>`, `>=`, `=` followed by a real `YYYY-MM-DD` date |
 | `pinned:` | Whether the task is pinned |
 | `blocked:` | Whether any dependency reference exists |
+| `waiting:` | Whether unfinished work has an unresolved or unavailable prerequisite |
+| `ready:` | Whether the task belongs to the Ready planning queue |
+| `has:` | `dependencies`, `parent`, or `due` |
 | `attention:` | The same run facts used by Needs attention |
-| `is:` | `pinned`, `blocked`, `attention`, `active`, or `done` |
+| `is:` | `pinned`, `blocked`, `waiting`, `ready`, `overdue`, `attention`, `active`, or `done` |
 
 Boolean qualifiers accept `true/false`, `yes/no` and `1/0`.
 `is:done` includes Done and Canceled. `blocked:true` and
 `is:blocked` mean a dependency relation exists, even when every dependency
 has finished. They do not mean that execution is currently blocked. The
-run check resolves the dependencies' actual states separately.
+new `waiting:` / `is:waiting` conditions resolve the dependencies' actual
+states. Existing saved `blocked:` searches keep their meaning.
+
+Relative due searches use the local calendar day and exclude Done and
+Canceled work. Exact dates and ranges can include finished work; add
+`-is:done` when needed. A range is two ANDed terms, for example
+`due:>=2026-12-01 due:<=2026-12-07`. Undated tasks match `due:none`, but
+not a relative date or comparison. Invalid comparison dates match no
+tasks. Existing partial-date searches such as `due:2026-12` remain valid.
 
 String qualifiers use substring matching. State words use underscores,
 for example `state:in_review`. An unknown qualifier is treated as literal
-search text; it is not silently discarded. There is no OR, grouping,
-comparison operator or remote search.
+search text; it is not silently discarded. There is no OR, grouping or
+remote search. Comparison operators apply only to `due:`.
 
 Examples:
 
@@ -291,6 +342,10 @@ state:in_review priority:high -source:code
 project:"Tasks 改善" assignee:自分 -is:done
 agent:codex attention:true
 due:2026-12 pinned:true
+is:ready project:"Tasks 改善"
+is:waiting has:parent
+due:today priority:high
+due:>=2026-12-01 due:<=2026-12-07 -is:done
 ```
 
 ## Saved views and startup
@@ -376,8 +431,11 @@ its failure and can be retried.
 | Defaults, independent work state, task identity and property search | `src/workspace.rs` inline tests |
 | Atomic bulk changes, undo, dates, cycles, persistence, conflicts and damaged files | `src/workspace.rs` inline tests |
 | Property deltas, agent labels and draft conflict checks | `src/ui/organizer.rs` inline tests |
+| Resolved prerequisites, missing/unreadable sources, parent/child/dependent indexes | `src/readiness.rs` inline tests |
+| Relationship controls, progress and narrow-width keyboard access | `src/ui/relations.rs` inline tests |
 | Inline row controls, navigation, keyboard commands, selection and saved views | `src/ui/planning_tests.rs` |
 | Run guards and command dispatch | `src/ui/planning.rs`, `src/ui/mod.rs`; native interaction still needs verification |
+| Persisted plan/source validation at dispatch, unchanged failure side effects | `src/live.rs` preflight tests |
 | Existing source/agent behavior and dated layouts | `src/ui/tests.rs`, `src/live.rs` tests |
 | Changed GitHub detail invalidation and retry | `src/github/tests.rs` |
 

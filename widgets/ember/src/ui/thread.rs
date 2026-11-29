@@ -1,4 +1,5 @@
 use ember::model::{Delegation, Role as MessageRole, Run, RunKind, RunStatus, Scope};
+use ember::reuse::ReuseMode;
 use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, auto, length, percent};
 use noa_gpui_core::widgets::{Container, Label};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
@@ -14,17 +15,22 @@ impl EmberScreen {
     pub(super) fn history(&mut self) {
         let parent = self.ids.history;
         style::reading_width(&mut self.tree, parent, 760.0);
-        let messages = self
-            .view
-            .state
-            .messages
+        let all_messages = self.history_matches();
+        let (start, end) = self.history_range(&all_messages);
+        let messages: Vec<_> = all_messages[start..end]
             .iter()
-            .filter(|message| message.scope == self.scope)
-            .cloned()
-            .collect::<Vec<_>>();
-        let skip = messages.len().saturating_sub(60);
+            .map(|message| (*message).clone())
+            .collect();
 
-        if messages.is_empty() {
+        if messages.is_empty() && !self.history_query.is_empty() {
+            label(
+                &mut self.tree,
+                parent,
+                "一致する会話はありません。検索語を変更するか「解除」で全会話に戻れます。",
+                14.0,
+                true,
+            );
+        } else if messages.is_empty() {
             let welcome = self.tree.insert(
                 Some(parent),
                 Container::column()
@@ -73,18 +79,7 @@ impl EmberScreen {
                 );
             }
         } else {
-            if skip > 0 {
-                label(
-                    &mut self.tree,
-                    parent,
-                    format!(
-                        "この範囲の直近60件を表示中。以前の{skip}件は設定の「保存データを表示」で確認できます。"
-                    ),
-                    11.0,
-                    true,
-                );
-            }
-            for message in messages.into_iter().skip(skip) {
+            for message in messages {
                 let user = message.role == MessageRole::User;
                 let group = self.tree.insert(
                     Some(parent),
@@ -173,9 +168,51 @@ impl EmberScreen {
                     &mut self.tree,
                     controls,
                     "記憶に保存…",
-                    Action::Remember(message.id),
+                    Action::Remember(message.id.clone()),
                     &mut self.actions,
                 );
+                if let Some(run) = self
+                    .view
+                    .state
+                    .runs
+                    .iter()
+                    .find(|run| run.id == message.run_id)
+                {
+                    if run.status.terminal() && !run.held && user {
+                        button(
+                            &mut self.tree,
+                            controls,
+                            "依頼を編集して再利用",
+                            Action::PrepareReuse(run.id.clone(), ReuseMode::Request),
+                            &mut self.actions,
+                        );
+                    } else if !user && run.status == RunStatus::Completed && !run.held {
+                        button(
+                            &mut self.tree,
+                            controls,
+                            "この結果で依頼",
+                            Action::PrepareReuse(run.id.clone(), ReuseMode::Result),
+                            &mut self.actions,
+                        );
+                    }
+                    if let Some(origin) = &run.origin {
+                        label(
+                            &mut self.tree,
+                            group,
+                            format!(
+                                "{} · 元の依頼 {}",
+                                if origin.mode == ReuseMode::Request {
+                                    "編集して再依頼"
+                                } else {
+                                    "結果を参照した依頼"
+                                },
+                                excerpt(&origin.run_id, 60)
+                            ),
+                            11.0,
+                            true,
+                        );
+                    }
+                }
             }
         }
 

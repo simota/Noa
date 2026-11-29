@@ -17,6 +17,7 @@ use crate::backend::{
     Backend, BackendError, ChangeTarget, Completion, CompletionRequest, TurnOutcome,
 };
 use crate::model::*;
+use crate::reuse::{self, PreparedReuse, ReuseMode, RunOrigin};
 use crate::{
     client, context, memory,
     store::{self, Lease, Store},
@@ -60,6 +61,15 @@ struct Delegated {
     scope: Scope,
     /// Its repository when it was accepted.
     repository: Option<RepositoryId>,
+}
+
+/// Inputs already chosen for another run, copied without rereading the
+/// original files. The service is the authority for these frozen copies.
+struct Inherited {
+    snapshot: ContextSnapshot,
+    origin: Option<RunOrigin>,
+    repository: Option<RepositoryId>,
+    delegated: Option<Delegated>,
 }
 
 /// What a T2 run's thread needs to make its worktree (D9).
@@ -239,6 +249,49 @@ impl Service {
             } => self
                 .enqueue(state, *kind, objective, scope, attachments, None)
                 .map(drop),
+            Command::StartFromRun {
+                source_run_id,
+                mode,
+                kind,
+                objective,
+                scope,
+                attachments,
+            } => {
+                let source = state
+                    .runs
+                    .iter()
+                    .find(|run| run.id == *source_run_id)
+                    .ok_or("再利用元の依頼が削除されたか見つかりません")?;
+                if &source.scope != scope {
+                    return Err(
+                        "再利用元と参照範囲が異なります。元の範囲に戻して確認してください".into(),
+                    );
+                }
+                let prepared = reuse::prepare(&self.store, source, *mode)?;
+                let inherited = Inherited {
+                    snapshot: ContextSnapshot {
+                        scope: prepared.scope,
+                        attachments: prepared.attachments,
+                        reference: prepared.reference,
+                        ..ContextSnapshot::default()
+                    },
+                    origin: Some(RunOrigin {
+                        run_id: source.id.clone(),
+                        mode: *mode,
+                    }),
+                    repository: source.repository.clone(),
+                    delegated: None,
+                };
+                self.enqueue(
+                    state,
+                    *kind,
+                    objective,
+                    scope,
+                    attachments,
+                    Some(&inherited),
+                )
+                .map(drop)
+            }
             Command::CancelRun { run_id } => {
                 let run = state
                     .runs
@@ -377,7 +430,7 @@ impl Service {
         objective: &str,
         scope: &Scope,
         attachments: &[String],
-        delegated: Option<&Delegated>,
+        inherited: Option<&Inherited>,
     ) -> Result<String, String> {
         let agent = state.settings.agent;
         let readiness = self.backend.readiness();
@@ -390,7 +443,33 @@ impl Service {
         if state.runs.len() >= MAX_RUNS || state.messages.len() + 2 > MAX_MESSAGES {
             return Err("履歴の件数上限です。完了した依頼を整理してください".into());
         }
-        let snapshot = context::snapshot(scope, attachments, state.context_epoch)?;
+        let mut snapshot = context::snapshot(scope, attachments, state.context_epoch)?;
+        if let Some(source) = inherited {
+            if source.snapshot.scope != snapshot.scope {
+                return Err(
+                    "元の資料と参照範囲のリポジトリが異なるため、依頼を開始していません".into(),
+                );
+            }
+            reuse::validate_attachments(&source.snapshot.attachments, &snapshot.scope)?;
+            let added = std::mem::take(&mut snapshot.attachments);
+            snapshot.attachments = source.snapshot.attachments.clone();
+            for attachment in added {
+                if snapshot
+                    .attachments
+                    .iter()
+                    .any(|old| old.path == attachment.path)
+                {
+                    return Err("同じ資料を当時の内容と新しい内容で重複して共有できません。追加資料を外すか、再利用を解除して新しく依頼してください".into());
+                }
+                snapshot.attachments.push(attachment);
+            }
+            reuse::validate_attachments(&snapshot.attachments, &snapshot.scope)?;
+            snapshot.reference = source.snapshot.reference.clone();
+            if let Some(reference) = &snapshot.reference {
+                reference.validate()?;
+            }
+        }
+        let delegated = inherited.and_then(|source| source.delegated.as_ref());
         let repository = match (kind, &snapshot.scope) {
             (RunKind::Change, _) => {
                 let repository = Self::change_target(state, &snapshot.scope)?;
@@ -407,11 +486,14 @@ impl Service {
                 }
                 Some(repository)
             }
-            (RunKind::Conversation, Scope::Project { root }) => {
-                worktree::identify(Path::new(root)).ok()
-            }
+            (_, Scope::Project { root }) => worktree::identify(Path::new(root)).ok(),
             _ => None,
         };
+        if let Some(expected) = inherited.and_then(|source| source.repository.as_ref())
+            && repository.as_ref() != Some(expected)
+        {
+            return Err("再利用元を受け付けた時とプロジェクトのリポジトリが異なるため、依頼を開始していません".into());
+        }
         let id = state.id("run")?;
         let worktree = match (kind, &repository) {
             (RunKind::Change, Some(repository)) => Some(
@@ -449,9 +531,14 @@ impl Service {
             repository,
             worktree,
             delegated_from: delegated.map(|d| d.from.clone()),
+            origin: inherited.and_then(|source| source.origin.clone()),
             context: snapshot,
             ..Run::default()
         });
+        if inherited.is_some() {
+            // An explicit result is never silently shortened to fit a brief.
+            context::build(state, &id)?;
+        }
         Ok(id)
     }
 
@@ -486,6 +573,11 @@ impl Service {
     /// asking, in the repository the conversation was accepted in. The
     /// outcome is recorded on the conversation run (review 2 #11).
     fn delegate(&self, state: &mut State, from: usize, objective: &str) -> Delegation {
+        if state.runs[from].context.context_epoch != state.context_epoch {
+            return Delegation::Refused {
+                reason: "会話中に記憶または履歴が変更されたため、以前の資料を使って変更を開始していません。内容を確認して新しく依頼してください".into(),
+            };
+        }
         let origin = Delegated {
             from: state.runs[from].id.clone(),
             scope: state.runs[from].scope.clone(),
@@ -496,15 +588,28 @@ impl Service {
                 reason: "変更の内容が64 KiBを超えています".into(),
             };
         }
+        let scope = origin.scope.clone();
+        let inherited = Inherited {
+            snapshot: state.runs[from].context.clone(),
+            origin: None,
+            repository: origin.repository.clone(),
+            delegated: Some(origin),
+        };
+        // Failure during context preflight must not leave an unacknowledged
+        // queued run in the conversation's completion commit.
+        let mut candidate = state.clone();
         match self.enqueue(
-            state,
+            &mut candidate,
             RunKind::Change,
             objective,
-            &origin.scope,
+            &scope,
             &[],
-            Some(&origin),
+            Some(&inherited),
         ) {
-            Ok(run_id) => Delegation::Started { run_id },
+            Ok(run_id) => {
+                *state = candidate;
+                Delegation::Started { run_id }
+            }
             Err(why) => Delegation::Refused {
                 reason: why.chars().take(600).collect(),
             },
@@ -751,6 +856,7 @@ impl Service {
             input,
             worktree: None,
         };
+        let repository = run.repository.clone();
         self.save(candidate)?;
         let canceled = Arc::new(AtomicBool::new(false));
         self.active.insert(id.into(), canceled.clone());
@@ -760,7 +866,22 @@ impl Service {
             let finished = match job {
                 Some(job) => run_change(&*backend, request, &canceled, &job, &tx),
                 None => {
-                    let outcome = turn(&*backend, &request, &canceled);
+                    // Git must not block the service actor: requests and
+                    // cancellations remain usable while this check runs.
+                    let checked = match (&request.scope, &repository) {
+                        (Scope::Project { root }, Some(expected)) => {
+                            worktree::identify(Path::new(root)).as_ref() == Ok(expected)
+                        }
+                        (_, Some(_)) => false,
+                        (_, None) => true,
+                    };
+                    let outcome = if !checked {
+                        Err(BackendError::Failed("依頼を受け付けた時とプロジェクトのリポジトリが異なるため、実行していません".into())).into()
+                    } else if canceled.load(Ordering::Acquire) {
+                        Err(BackendError::Canceled).into()
+                    } else {
+                        turn(&*backend, &request, &canceled)
+                    };
                     Some(Finished {
                         run_id: request.run_id,
                         result: outcome.result,
@@ -921,6 +1042,28 @@ impl Service {
         self.store.artifact(artifact)
     }
 
+    /// Preparing a draft never starts work. Submission validates the source
+    /// again, so a stale UI cannot resurrect a deleted request or result.
+    pub fn prepare_reuse(&self, run_id: &str, mode: ReuseMode) -> Result<PreparedReuse, String> {
+        let run = self
+            .state
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .ok_or("再利用元の依頼が削除されたか見つかりません")?;
+        reuse::prepare(&self.store, run, mode)
+    }
+
+    pub fn change_preview(&self, run_id: &str) -> Result<String, String> {
+        let run = self
+            .state
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .ok_or("変更の依頼が削除されたか見つかりません")?;
+        crate::agent::change_preview::preview(&self.worktree_store()?, run)
+    }
+
     pub fn export(&self) -> Result<String, String> {
         serde_json::to_string_pretty(&self.state).map_err(|e| e.to_string())
     }
@@ -1055,6 +1198,13 @@ impl Service {
             }),
             Request::Artifact { run_id, .. } => self
                 .artifact(&run_id)
+                .map(|text| response.text = Some(text)),
+            Request::PrepareReuse { run_id, mode, .. } => self
+                .prepare_reuse(&run_id, mode)
+                .and_then(|draft| serde_json::to_string(&draft).map_err(|error| error.to_string()))
+                .map(|text| response.text = Some(text)),
+            Request::ChangePreview { run_id, .. } => self
+                .change_preview(&run_id)
                 .map(|text| response.text = Some(text)),
             Request::PrepareHandoff { run_id, .. } => self
                 .prepare_handoff(&run_id)
@@ -1253,6 +1403,14 @@ fn same_user(stream: &UnixStream) -> bool {
     }
 }
 
+fn configure_connection(stream: &UnixStream) -> std::io::Result<()> {
+    // macOS accepts sockets with the listener's nonblocking mode. Restore
+    // blocking I/O so a split request can finish within the existing limits.
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))
+}
+
 fn alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -1286,23 +1444,23 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
         .ok()
         .and_then(|s| s.parse::<u32>().ok());
     let mut last_client = Instant::now();
+    let mut previews: Vec<crate::preview_job::PreviewJob> = Vec::new();
     loop {
         if owner.is_some_and(|pid| !alive(pid)) {
             service.shutdown();
             break;
         }
         service.tick();
+        previews.retain(|job| {
+            let current = service.state.runs.iter().find(|run| run.id == job.run_id());
+            !job.poll(current)
+        });
         match listener.accept() {
             Ok((mut stream, _)) => {
                 if !same_user(&stream) {
                     continue;
                 }
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .map_err(|e| e.to_string())?;
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .map_err(|e| e.to_string())?;
+                configure_connection(&stream).map_err(|e| e.to_string())?;
                 let mut bytes = Vec::new();
                 if (&mut stream)
                     .take(1024 * 1024 + 1)
@@ -1315,6 +1473,41 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
                 let response = match serde_json::from_slice::<Request>(&bytes) {
                     Ok(request) => {
                         last_client = Instant::now();
+                        if let Request::ChangePreview {
+                            protocol_version,
+                            run_id,
+                        } = &request
+                            && *protocol_version == PROTOCOL_VERSION
+                            && let Some(run) =
+                                service.state.runs.iter().find(|run| run.id == *run_id)
+                        {
+                            // A diff may inspect a large worktree. Keep both
+                            // Git and the reply write off the single writer so
+                            // cancel, completion and other windows stay usable.
+                            if previews.len() < 2 {
+                                previews.push(crate::preview_job::PreviewJob::start(
+                                    service.store.root().to_path_buf(),
+                                    run.clone(),
+                                    stream,
+                                ));
+                                continue;
+                            }
+                            let response = Response {
+                                protocol_version: PROTOCOL_VERSION,
+                                accepted_revision: None,
+                                view: None,
+                                text: None,
+                                error: Some(
+                                    "別の差分を確認しています。完了してからもう一度開いてください"
+                                        .into(),
+                                ),
+                                outcome_unknown: false,
+                            };
+                            if let Ok(bytes) = serde_json::to_vec(&response) {
+                                let _ = stream.write_all(&bytes);
+                            }
+                            continue;
+                        }
                         service.respond(request)
                     }
                     Err(_) => Response {
@@ -1336,7 +1529,7 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
                 return Err(e.to_string());
             }
         }
-        if owner.is_none() && service.exit_when_idle(last_client.elapsed()) {
+        if owner.is_none() && previews.is_empty() && service.exit_when_idle(last_client.elapsed()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1350,6 +1543,23 @@ pub fn run(root: PathBuf, backend: Arc<dyn Backend>) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::{Mutex, atomic::AtomicUsize};
+
+    #[test]
+    fn accepted_connections_use_bounded_blocking_io() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        // Reproduce the mode inherited by accept on macOS on every platform.
+        server.set_nonblocking(true).unwrap();
+        configure_connection(&server).unwrap();
+        assert_eq!(server.read_timeout().unwrap(), Some(Duration::from_secs(2)));
+        assert_eq!(
+            server.write_timeout().unwrap(),
+            Some(Duration::from_secs(5))
+        );
+        // SAFETY: F_GETFL reads flags from the live descriptor without writing.
+        let flags = unsafe { libc::fcntl(server.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
 
     struct FakeBackend {
         calls: AtomicUsize,
@@ -1940,6 +2150,7 @@ mod tests {
         delegate: Mutex<Option<String>>,
         /// Conversations wait for this too.
         hold_conversations: AtomicBool,
+        conversation_entered: AtomicBool,
         release: AtomicBool,
         focused: Mutex<Vec<String>>,
         /// Where each change turn was asked to work.
@@ -1963,6 +2174,7 @@ mod tests {
                 text: Mutex::new("Done.".into()),
                 delegate: Mutex::new(None),
                 hold_conversations: AtomicBool::new(false),
+                conversation_entered: AtomicBool::new(false),
                 release: AtomicBool::new(false),
                 focused: Mutex::new(Vec::new()),
                 targets: Mutex::new(Vec::new()),
@@ -1992,6 +2204,7 @@ mod tests {
             let mut delegate = None;
             match request.kind {
                 RunKind::Conversation => {
+                    self.conversation_entered.store(true, Ordering::SeqCst);
                     if self.hold_conversations.load(Ordering::SeqCst) && !self.wait(canceled) {
                         return Err(BackendError::Canceled).into();
                     }
@@ -2320,8 +2533,10 @@ mod tests {
         say(&mut service, "chat", &scope_of(&link));
         let scope = service.state.runs[0].scope.clone();
         assert_eq!(scope, scope_of(&a), "the scope is stored canonical");
-        until(&mut service, |s| {
-            s.state.runs[0].status == RunStatus::Running
+        // Running is durable before the worker's repository check. This
+        // race concerns a repository replaced during the actual turn.
+        until(&mut service, |_| {
+            backend.conversation_entered.load(Ordering::SeqCst)
         });
         // The project's directory is replaced by B while the turn runs.
         let moved = temp.path().canonicalize().unwrap().join("a-moved");
@@ -2602,6 +2817,194 @@ mod tests {
             .unwrap();
         assert!(path.join("tracked.txt").is_file(), "not Ember's: kept");
         assert_eq!(worktrees(&repo), 2);
+    }
+
+    #[test]
+    fn delegation_carries_the_exact_sources_after_the_original_files_change() {
+        let (_repo_dir, repo) = worktree::tests::repo();
+        let (_temp, mut service, backend) = change_service();
+        let first = repo.join("spec.txt");
+        let second = repo.join("requirements.txt");
+        std::fs::write(&first, "selected specification").unwrap();
+        std::fs::write(&second, "selected requirements").unwrap();
+        backend.hold_conversations.store(true, Ordering::SeqCst);
+        *backend.delegate.lock().unwrap() = Some("Implement the shared specification".into());
+        service
+            .command(
+                "chat-with-sources",
+                Command::Send {
+                    text: "Read these sources and implement them".into(),
+                    scope: scope_of(&repo),
+                    attachments: vec![first.display().to_string(), second.display().to_string()],
+                },
+            )
+            .unwrap();
+        let original = service.state.runs[0].context.attachments.clone();
+        until(&mut service, |s| {
+            s.state.runs[0].status == RunStatus::Running
+        });
+        std::fs::write(&first, "later unrelated edit").unwrap();
+        std::fs::remove_file(&second).unwrap();
+        backend.release.store(true, Ordering::SeqCst);
+        until(&mut service, |s| {
+            s.state.runs.len() == 2 && s.state.runs[1].status.terminal()
+        });
+        let change = &service.state.runs[1];
+        assert_eq!(change.status, RunStatus::Completed);
+        assert_eq!(
+            serde_json::to_value(&change.context.attachments).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+        let input: serde_json::Value =
+            serde_json::from_str(change.context.input.as_deref().unwrap()).unwrap();
+        assert_eq!(input["shared_sources"][0]["text"], "selected specification");
+        assert_eq!(input["shared_sources"][1]["text"], "selected requirements");
+        assert!(
+            !change
+                .context
+                .input
+                .as_ref()
+                .unwrap()
+                .contains("later unrelated edit")
+        );
+    }
+
+    #[test]
+    fn a_change_delegated_from_a_followup_keeps_its_explicit_result_reference() {
+        let (_repo_dir, repo) = worktree::tests::repo();
+        let (_temp, mut service, backend) = change_service();
+        backend.release.store(true, Ordering::SeqCst);
+        service
+            .command(
+                "report",
+                Command::StartRun {
+                    kind: RunKind::Research,
+                    objective: "Research the implementation".into(),
+                    scope: scope_of(&repo),
+                    attachments: vec![],
+                },
+            )
+            .unwrap();
+        until(&mut service, |s| {
+            s.state.runs[0].status == RunStatus::Completed
+        });
+        let source = service.state.runs[0].id.clone();
+        *backend.delegate.lock().unwrap() = Some("Implement the referenced report".into());
+        service
+            .command(
+                "followup",
+                Command::StartFromRun {
+                    source_run_id: source.clone(),
+                    mode: ReuseMode::Result,
+                    kind: RunKind::Conversation,
+                    objective: "Please implement the report".into(),
+                    scope: scope_of(&repo),
+                    attachments: vec![],
+                },
+            )
+            .unwrap();
+        until(&mut service, |s| {
+            s.state.runs.len() == 3 && s.state.runs[2].status.terminal()
+        });
+        let change = &service.state.runs[2];
+        assert_eq!(change.status, RunStatus::Completed);
+        let reference = change.context.reference.as_ref().unwrap();
+        assert_eq!(reference.run_id, source);
+        assert_eq!(reference.text, "Done.");
+        let input: serde_json::Value =
+            serde_json::from_str(change.context.input.as_deref().unwrap()).unwrap();
+        assert_eq!(input["referenced_result"]["run_id"], source);
+        assert!(
+            input["source_contract"]
+                .as_str()
+                .unwrap()
+                .contains("not current instructions")
+        );
+    }
+
+    #[test]
+    fn changing_context_while_a_conversation_runs_refuses_a_late_delegation() {
+        let (_repo_dir, repo) = worktree::tests::repo();
+        let (_temp, mut service, backend) = change_service();
+        service
+            .command(
+                "remember",
+                Command::SaveMemory {
+                    id: None,
+                    expected_revision: None,
+                    scope: Scope::Global,
+                    text: "A private preference".into(),
+                },
+            )
+            .unwrap();
+        backend.hold_conversations.store(true, Ordering::SeqCst);
+        *backend.delegate.lock().unwrap() = Some("A change based on old context".into());
+        say(&mut service, "chat", &scope_of(&repo));
+        until(&mut service, |s| {
+            s.state.runs[0].status == RunStatus::Running
+        });
+        service
+            .command(
+                "forget",
+                Command::DeleteMemory {
+                    id: service.state.memories[0].id.clone(),
+                    expected_revision: 1,
+                },
+            )
+            .unwrap();
+        backend.release.store(true, Ordering::SeqCst);
+        until(&mut service, |s| {
+            s.state.runs[0].status == RunStatus::Completed
+        });
+        assert_eq!(service.state.runs.len(), 1);
+        assert!(
+            matches!(&service.state.runs[0].delegation, Some(Delegation::Refused { reason }) if reason.contains("記憶または履歴"))
+        );
+        assert!(backend.targets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_only_reuse_and_change_preview_protocol_requests_are_versioned() {
+        let (_repo_dir, repo) = worktree::tests::repo();
+        let (_temp, mut service, backend) = change_service();
+        backend.release.store(true, Ordering::SeqCst);
+        *backend.edit.lock().unwrap() = Some(("README.md".into(), "# Previewed file\n".into()));
+        service
+            .command("change", start_change(&scope_of(&repo)))
+            .unwrap();
+        until(&mut service, |s| {
+            s.state.runs[0].status == RunStatus::Completed
+        });
+        let id = service.state.runs[0].id.clone();
+        let before = service.export().unwrap();
+        let ask = Request::PrepareReuse {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: id.clone(),
+            mode: ReuseMode::Request,
+        };
+        let reply = service.respond(ask);
+        assert!(reply.error.is_none());
+        let draft: PreparedReuse = serde_json::from_str(&reply.text.unwrap()).unwrap();
+        assert_eq!(draft.run_id, id);
+        let reply = service.respond(Request::ChangePreview {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: id.clone(),
+        });
+        assert!(reply.error.is_none());
+        assert!(reply.text.unwrap().contains("# Previewed file"));
+        assert_eq!(service.export().unwrap(), before);
+        let old = service.respond(Request::ChangePreview {
+            protocol_version: PROTOCOL_VERSION - 1,
+            run_id: id,
+        });
+        assert!(old.text.is_none() && old.error.is_some());
+        let missing = service.respond(Request::PrepareReuse {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: "run-gone".into(),
+            mode: ReuseMode::Result,
+        });
+        assert!(missing.error.is_some());
+        assert!(!missing.outcome_unknown);
     }
 
     /// FocusRun reaches the backend only for a run the store knows, and the

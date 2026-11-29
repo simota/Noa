@@ -109,6 +109,60 @@ fn input(tree: &mut UiTree, parent: WidgetId, name: &str) -> WidgetId {
     id
 }
 
+fn search_controls(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    name: &str,
+    search: Action,
+    clear: Action,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> WidgetId {
+    let controls = row(tree, parent);
+    let field = tree.insert(Some(controls), TextField::new(name, 220.0));
+    let mut patch = StylePatch::default();
+    patch.flex_grow = Some(1.0);
+    patch.min_width = Some(Length::Px(180.0));
+    patch.max_width = Some(Length::Percent(1.0));
+    tree.set_inline_style(field, patch);
+    tree.set_accessible_label(field, name);
+    button(tree, controls, "検索", search, actions);
+    button(tree, controls, "解除", clear, actions);
+    field
+}
+
+fn reuse_controls(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    page: Page,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> (WidgetId, WidgetId) {
+    let panel = tree.insert(Some(parent), Container::column().gap(space(4.0)));
+    let label = tree.insert(
+        Some(panel),
+        Label::new("")
+            .font_size(crate::appearance::font(11.0))
+            .color(Role::Muted)
+            .wrap(true)
+            .max_lines(2),
+    );
+    let controls = row(tree, panel);
+    button(
+        tree,
+        controls,
+        "参照内容を確認",
+        Action::ReviewReuse(page),
+        actions,
+    );
+    button(
+        tree,
+        controls,
+        "利用を解除",
+        Action::ClearReuse(page),
+        actions,
+    );
+    (panel, label)
+}
+
 fn area(tree: &mut UiTree, parent: WidgetId, name: &str, lines: u32, height: f32) -> WidgetId {
     let scroller = tree.insert(
         Some(parent),
@@ -199,6 +253,39 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     let pages = Page::ALL.map(|_| tree.insert(Some(content), Container::new(style::column())));
 
     let conversation = pages[Page::Conversation.index()];
+    let history_header = column(tree, conversation, 8.0);
+    style::reading_width(tree, history_header, 780.0);
+    let history_search = search_controls(
+        tree,
+        history_header,
+        "この範囲の全会話を検索",
+        Action::SearchHistory,
+        Action::ClearHistorySearch,
+        &mut actions,
+    );
+    let history_navigation = row(tree, history_header);
+    let history_summary = label(tree, history_navigation, "", 11.0, true);
+    let history_older = button(
+        tree,
+        history_navigation,
+        "前の60件",
+        Action::OlderHistory,
+        &mut actions,
+    );
+    let history_newer = button(
+        tree,
+        history_navigation,
+        "次の60件",
+        Action::NewerHistory,
+        &mut actions,
+    );
+    let history_latest = button(
+        tree,
+        history_navigation,
+        "最新へ",
+        Action::LatestHistory,
+        &mut actions,
+    );
     let history_scroll = tree.insert(
         Some(conversation),
         ScrollView::new(style::fill())
@@ -217,6 +304,8 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             .border(1.0, Role::Separator)
             .radius(24.0),
     );
+    let (conversation_reuse, conversation_reuse_label) =
+        reuse_controls(tree, compose_card, Page::Conversation, &mut actions);
     let composer = area(tree, compose_card, "エンバーにメッセージ…", 2, 64.0);
     let mut composer_style = StylePatch::default();
     composer_style.width = Some(Length::Percent(1.0));
@@ -294,6 +383,14 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             &mut actions,
         )
     });
+    let activity_search = search_controls(
+        tree,
+        request_header,
+        "依頼・結果・エラー・成果物名を検索",
+        Action::SearchActivity,
+        Action::ClearActivitySearch,
+        &mut actions,
+    );
     let request_scroll = tree.insert(
         Some(requests),
         ScrollView::new(style::fill()).vertical(true),
@@ -310,6 +407,8 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             .control_size(ControlSize::Small),
     );
     tree.set_accessible_label(kind, "依頼の種類");
+    let (request_reuse, request_reuse_label) =
+        reuse_controls(tree, request_form, Page::Requests, &mut actions);
     let objective = area(
         tree,
         request_form,
@@ -465,7 +564,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     label(
         tree,
         settings_body,
-        "選ぶだけではファイルを送信しません。資料は内容を確認してから添えます。",
+        "選ぶだけでは送信しません。依頼を実行すると、エージェントはこのプロジェクト内のファイルを読み取れます。添付する資料は内容を確認してから選べます。",
         12.0,
         true,
     );
@@ -628,12 +727,20 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             scope_label,
             history,
             history_scroll,
+            history_search,
+            history_summary,
+            history_older,
+            history_newer,
+            history_latest,
             composer,
             send,
             stop,
             request_list,
             request_scroll,
             objective,
+            activity_search,
+            reuse_panels: [conversation_reuse, request_reuse],
+            reuse_labels: [conversation_reuse_label, request_reuse_label],
             kind,
             start,
             archive_toggle,
@@ -670,6 +777,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
 
 impl EmberScreen {
     pub(super) fn sync_chrome(&mut self) {
+        self.reset_discovery_scope();
         let counts = ActivityFilter::ALL.map(|filter| {
             self.view
                 .state
@@ -680,6 +788,7 @@ impl EmberScreen {
                         && run.kind != RunKind::Conversation
                         && (self.show_archived || !run.archived)
                         && filter.matches(run.status)
+                        && self.activity_matches(run)
                 })
                 .count()
         });
@@ -720,13 +829,68 @@ impl EmberScreen {
         self.label(
             self.ids.activity_summary,
             format!(
-                "{} · 進行中 {} · 完了 {} · 要確認 {}",
+                "{} · {}件 · 進行中 {} · 完了 {} · 要確認 {}{}",
                 excerpt(&self.scope.label(), 32),
+                counts[0],
                 counts[1],
                 counts[2],
-                counts[3]
+                counts[3],
+                if self.activity_query.is_empty() {
+                    ""
+                } else {
+                    " · 検索中"
+                },
             ),
         );
+        let messages = self.history_matches();
+        let (start, end) = self.history_range(&messages);
+        let total = messages.len();
+        self.label(
+            self.ids.history_summary,
+            if total == 0 {
+                if self.history_query.is_empty() {
+                    "会話はまだありません"
+                } else {
+                    "一致する会話はありません"
+                }
+                .into()
+            } else {
+                format!(
+                    "{}–{} / {}件{}",
+                    start + 1,
+                    end,
+                    total,
+                    if self.history_query.is_empty() {
+                        ""
+                    } else {
+                        " · 検索中"
+                    }
+                )
+            },
+        );
+        self.tree.set_enabled(self.ids.history_older, start > 0);
+        self.tree.set_enabled(self.ids.history_newer, end < total);
+        self.tree
+            .set_enabled(self.ids.history_latest, self.history_anchor.is_some());
+        for (index, page) in [Page::Conversation, Page::Requests].into_iter().enumerate() {
+            self.tree.set_hidden(
+                self.ids.reuse_panels[index],
+                self.reuse_drafts[index].is_none(),
+            );
+            if let Some(draft) = &self.reuse_drafts[index] {
+                let message = self.reuse_summary(draft, page);
+                self.label(self.ids.reuse_labels[index], message);
+            }
+            let compatible = self.reuse_drafts[index]
+                .as_ref()
+                .is_none_or(|draft| draft.scope == self.scope);
+            if !compatible && self.page == page {
+                self.label(
+                    self.ids.reuse_labels[index],
+                    "再利用する依頼の範囲が異なります。元の範囲へ戻すか、利用を解除してください。",
+                );
+            }
+        }
         for ((id, filter), count) in self
             .ids
             .activity_filters
@@ -842,7 +1006,10 @@ impl EmberScreen {
             self.ids.send,
             can_send
                 && !self.area(self.ids.composer).trim().is_empty()
-                && self.active_conversation().is_none(),
+                && self.active_conversation().is_none()
+                && self.reuse_drafts[0]
+                    .as_ref()
+                    .is_none_or(|draft| draft.scope == self.scope),
         );
         self.tree.set_enabled(
             self.ids.stop,
@@ -891,6 +1058,8 @@ impl EmberScreen {
         let change_kind = self.selected_kind() == RunKind::Change;
         let form_note = if change_kind && !self.git.1 {
             NOT_GIT.to_owned()
+        } else if change_kind && self.reuse_drafts[1].is_some() {
+            "現在の HEAD から新しい作業用 worktree を作って編集します。元の worktree は残ります。リポジトリの外への書き込みは防げません。".to_owned()
         } else if change_kind {
             "専用の worktree で編集します。作業ツリーと共有 Git 領域は前後で確認します。リポジトリの外への書き込みは防げません。完了後に差分を確認し、Workflow に引き継げます。".to_owned()
         } else {
@@ -901,7 +1070,10 @@ impl EmberScreen {
             self.ids.start,
             can_send
                 && !self.area(self.ids.objective).trim().is_empty()
-                && (!change_kind || self.git.1),
+                && (!change_kind || self.git.1)
+                && self.reuse_drafts[1]
+                    .as_ref()
+                    .is_none_or(|draft| draft.scope == self.scope),
         );
         let readiness = if self.demo {
             "接続状態のサンプルです。Noa には接続していません。".to_owned()
@@ -938,6 +1110,14 @@ impl EmberScreen {
                 | Action::OpenHandoff
                 | Action::ResolveChange(_)
                 | Action::Export => self.tree.set_enabled(*id, writable),
+                Action::PrepareReuse(..) => self
+                    .tree
+                    .set_enabled(*id, writable && self.reuse_pending.is_none()),
+                Action::ClearReuse(_) => self.tree.set_enabled(*id, !pending),
+                Action::ChangePreview(_) => self.tree.set_enabled(
+                    *id,
+                    self.connected && !self.demo && self.diff_pending.is_none(),
+                ),
                 Action::Reconnect | Action::ApplyProject => self.tree.set_enabled(*id, !self.demo),
                 Action::Suggest(Suggestion::Change) => self.tree.set_enabled(*id, self.git.1),
                 Action::FocusRun(_) => self.tree.set_enabled(*id, self.connected && !pending),
@@ -988,6 +1168,16 @@ impl EmberScreen {
                 });
             }
         }
+        if let Some(latest) = self.history_scroll_reset.take() {
+            self.tree
+                .update::<ScrollView, _>(self.ids.history_scroll, |scroll, cx| {
+                    if latest {
+                        scroll.scroll_to_end(cx);
+                    } else {
+                        scroll.set_offset(cx, 0.0);
+                    }
+                });
+        }
         if let Some(action) = focused
             && let Some((id, _)) = self
                 .actions
@@ -1012,6 +1202,7 @@ impl EmberScreen {
                     && run.scope == self.scope
                     && (self.show_archived || !run.archived)
                     && self.activity_filter.matches(run.status)
+                    && self.activity_matches(run)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -1019,7 +1210,9 @@ impl EmberScreen {
             label(
                 &mut self.tree,
                 self.ids.request_list,
-                if self.activity_filter == ActivityFilter::All {
+                if !self.activity_query.is_empty() {
+                    "検索に一致する依頼はありません。検索語、状態、保管済みの表示を確認してください。"
+                } else if self.activity_filter == ActivityFilter::All {
                     "この会話の依頼はまだありません。下の入力欄から、文書の作成や資料の調査を任せられます。"
                 } else {
                     "この状態の依頼はありません。「すべて」で他の依頼を確認できます。"

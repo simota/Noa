@@ -161,8 +161,13 @@ impl Client {
             message,
             outcome_unknown: matches!(request, Request::Command { .. }),
         };
+        let read_timeout = if matches!(request, Request::ChangePreview { .. }) {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(15)
+        };
         stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
+            .set_read_timeout(Some(read_timeout))
             .map_err(|e| refused(e.to_string()))?;
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
@@ -257,6 +262,31 @@ impl Client {
         })?
         .text
         .ok_or("成果物が応答にありません".into())
+    }
+
+    pub fn prepare_reuse(
+        &self,
+        run_id: &str,
+        mode: crate::reuse::ReuseMode,
+    ) -> Result<crate::reuse::PreparedReuse, String> {
+        let text = self
+            .call(&Request::PrepareReuse {
+                protocol_version: PROTOCOL_VERSION,
+                run_id: run_id.into(),
+                mode,
+            })?
+            .text
+            .ok_or("再利用する依頼の内容が応答にありません")?;
+        serde_json::from_str(&text).map_err(|_| "再利用する依頼の内容を確認できません".into())
+    }
+
+    pub fn change_preview(&self, run_id: &str) -> Result<String, String> {
+        self.call(&Request::ChangePreview {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: run_id.into(),
+        })?
+        .text
+        .ok_or_else(|| "変更の差分が応答にありません".into())
     }
 
     pub fn export(&self) -> Result<String, String> {

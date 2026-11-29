@@ -1595,6 +1595,44 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_confirmed_absent_can_be_retried_without_reapproval() {
+        let mut engine = Engine::restore(demo_waiting(0)).unwrap();
+        let digest = engine.approval_digest("approval").unwrap();
+        engine
+            .handle(Input::Approve {
+                node_id: "approval".into(),
+                digest,
+                current_target: engine.run.target.clone(),
+                now: 1,
+            })
+            .unwrap();
+        assert_eq!(engine.run.nodes["pr"].state, NodeState::Running);
+        engine
+            .handle(Input::Failed {
+                node_id: "pr".into(),
+                attempt: 1,
+                message: "push rejected before the PR request".into(),
+                retryable: true,
+                outputs: Vec::new(),
+                now: 2,
+            })
+            .unwrap();
+        // A PR is never resent automatically, but it is no longer stuck.
+        assert_eq!(engine.run.nodes["pr"].state, NodeState::Failed);
+        assert_eq!(engine.run.state, NodeState::Failed);
+        let effects = engine
+            .handle(Input::Retry {
+                node_id: "pr".into(),
+                now: 3,
+            })
+            .unwrap();
+        assert!(effects.iter().any(
+            |e| matches!(e, Effect::Execute { node, attempt: 2, .. } if node.kind == NodeKind::PullRequest)
+        ));
+        assert_eq!(engine.run.nodes["approval"].state, NodeState::Succeeded);
+    }
+
+    #[test]
     fn changing_dirty_bytes_invalidates_the_gate_without_publishing() {
         let mut engine = Engine::restore(demo_waiting(0)).unwrap();
         let mut current = engine.run.target.clone();

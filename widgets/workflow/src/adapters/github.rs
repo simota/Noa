@@ -1,7 +1,7 @@
 //! Draft PR publication is a separate, approved effect. Its marker, branch
 //! and target SHA make a lost response observable without creating again.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -197,6 +197,18 @@ pub enum Found {
     Present { url: String, number: u64 },
 }
 
+/// GitHub owner and repository names are case-insensitive: an origin of
+/// `owner/noa` is answered with the canonical `Owner/Noa` URL.
+fn is_pull_request_url(url: &str, repository: &str) -> bool {
+    let prefix = format!("https://github.com/{repository}/pull/");
+    url.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+        && url[prefix.len()..]
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit())
+}
+
 pub fn reconcile(directory: &Path, prepared: &PreparedPr) -> Result<Found, String> {
     git::same_snapshot(directory, &prepared.target)?;
     if repository(&git::text(directory, &["remote", "get-url", "origin"])?)? != prepared.repository
@@ -239,8 +251,7 @@ pub fn reconcile(directory: &Path, prepared: &PreparedPr) -> Result<Found, Strin
                 return Err("同じ操作のPRが別の変更版を指しています。自動で更新しません".into());
             }
             let url = entry["url"].as_str().ok_or("PR URLがありません")?;
-            let prefix = format!("https://github.com/{}/pull/", prepared.repository);
-            if !url.starts_with(&prefix) {
+            if !is_pull_request_url(url, &prepared.repository) {
                 return Err("PR URLの公開先が一致しません".into());
             }
             let number = entry["number"].as_u64().ok_or("PR番号がありません")?;
@@ -259,13 +270,66 @@ pub fn reconcile(directory: &Path, prepared: &PreparedPr) -> Result<Found, Strin
     }
 }
 
+/// Why a publication did not end with a confirmed pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishError {
+    /// Stopped before `gh pr create`. A branch push alone is not the PR
+    /// effect, and a later attempt reconciles the same marker first.
+    NotCreated(String),
+    /// `gh pr create` may have run; only a reconcile can tell.
+    Unknown(String),
+}
+
 pub fn publish(
     directory: &Path,
     receipt_dir: &Path,
     prepared: &PreparedPr,
-) -> Result<Found, String> {
-    if let found @ Found::Present { .. } = reconcile(directory, prepared)? {
+) -> Result<Found, PublishError> {
+    let found =
+        push_for_publication(directory, receipt_dir, prepared).map_err(PublishError::NotCreated)?;
+    if let Some(found) = found {
         return Ok(found);
+    }
+    let body = receipt_dir.join("pull-request.md");
+    let body = body
+        .to_str()
+        .ok_or_else(|| PublishError::NotCreated("PR本文のパスが不正です".into()))?;
+    gh(
+        directory,
+        &[
+            "pr",
+            "create",
+            "--repo",
+            &prepared.repository,
+            "--head",
+            &prepared.branch,
+            "--base",
+            &prepared.base,
+            "--title",
+            &prepared.title,
+            "--body-file",
+            body,
+            "--draft",
+        ],
+    )
+    .map_err(PublishError::Unknown)?;
+    match reconcile(directory, prepared).map_err(PublishError::Unknown)? {
+        Found::Absent => Err(PublishError::Unknown(
+            "PR作成応答後も対象PRを確認できません。再作成せず照合してください".into(),
+        )),
+        found => Ok(found),
+    }
+}
+
+/// Every step that runs before the PR is requested. `Some` is an already
+/// published PR for the same marker.
+fn push_for_publication(
+    directory: &Path,
+    receipt_dir: &Path,
+    prepared: &PreparedPr,
+) -> Result<Option<Found>, String> {
+    if let found @ Found::Present { .. } = reconcile(directory, prepared)? {
+        return Ok(Some(found));
     }
     ensure_base_contains_start(
         directory,
@@ -293,33 +357,11 @@ pub fn publish(
         }
     }
     process::output(&mut push, Duration::from_secs(25))?;
-    let body: PathBuf = receipt_dir.join("pull-request.md");
-    fs::atomic_write(&body, prepared.body.as_bytes())?;
-    let body = body.to_str().ok_or("PR本文のパスが不正です")?;
-    gh(
-        directory,
-        &[
-            "pr",
-            "create",
-            "--repo",
-            &prepared.repository,
-            "--head",
-            &prepared.branch,
-            "--base",
-            &prepared.base,
-            "--title",
-            &prepared.title,
-            "--body-file",
-            body,
-            "--draft",
-        ],
+    fs::atomic_write(
+        &receipt_dir.join("pull-request.md"),
+        prepared.body.as_bytes(),
     )?;
-    match reconcile(directory, prepared)? {
-        Found::Absent => {
-            Err("PR作成応答後も対象PRを確認できません。再作成せず照合してください".into())
-        }
-        found => Ok(found),
-    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -342,6 +384,27 @@ mod tests {
             "https://github.com/a/b/extra",
         ] {
             assert!(repository(remote).is_err());
+        }
+    }
+
+    #[test]
+    fn pull_request_urls_match_the_repository_regardless_of_name_case() {
+        assert!(is_pull_request_url(
+            "https://github.com/simota/Noa/pull/12",
+            "simota/noa"
+        ));
+        assert!(is_pull_request_url(
+            "https://github.com/simota/Noa/pull/12",
+            "simota/Noa"
+        ));
+        for url in [
+            "https://github.com/simota/Noa-fork/pull/12",
+            "https://github.com/other/Noa/pull/12",
+            "https://github.com/simota/Noa/pull/",
+            "https://github.com/simota/Noa/issues/12",
+            "https://github.com/simota/Noa/pull/日本",
+        ] {
+            assert!(!is_pull_request_url(url, "simota/noa"), "{url}");
         }
     }
 

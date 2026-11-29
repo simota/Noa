@@ -496,6 +496,20 @@ pub(super) fn refuse_unsafe_repository(top: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Index flags can hide modified tracked files from status and diff, and even
+/// let a plain worktree remove delete them. Never clear the user's flags here.
+pub(super) fn refuse_hidden_index_entries(top: &Path) -> Result<(), String> {
+    let entries = git(top, &["ls-files", "--cached", "-v", "-z"]).map_err(failed)?;
+    if entries.split(|b| *b == 0).any(|entry| {
+        entry
+            .first()
+            .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())
+    }) {
+        return Err("このリポジトリの追跡ファイルには assume-unchanged または skip-worktree が設定されています。Git が変更を報告しない可能性があるため、読み取り専用の依頼を送っていません。対象ファイルの設定と変更を確認してください".into());
+    }
+    Ok(())
+}
+
 /// How deep repositories nested in a project are followed, and how many.
 const NESTED_DEPTH: u8 = 2;
 const NESTED_REPOSITORIES: usize = 16;
@@ -525,6 +539,7 @@ fn git_snapshot(
     depth: u8,
     budget: &mut Budget,
 ) -> Result<Snapshot, String> {
+    refuse_hidden_index_entries(top)?;
     // An unborn branch has no HEAD.
     let head = git(top, &["rev-parse", "--verify", "-q", "HEAD"])
         .ok()

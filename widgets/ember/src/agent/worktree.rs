@@ -99,6 +99,7 @@ pub fn repository(root: &Path) -> Result<RepositoryId, String> {
 /// worded for what was not done.
 fn refuse(dir: &Path, not_done: &str) -> Result<(), String> {
     guard::refuse_unsafe_repository(dir)
+        .and_then(|()| guard::refuse_hidden_index_entries(dir))
         .map_err(|why| why.replace("読み取り専用の依頼を送っていません", not_done))
 }
 

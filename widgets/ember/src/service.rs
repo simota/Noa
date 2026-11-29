@@ -1418,19 +1418,33 @@ fn configure_connection(stream: &UnixStream) -> std::io::Result<()> {
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
+/// Bound the whole request, not just each pause between chunks. Otherwise a
+/// slow peer can keep the single service actor from ticking or canceling runs.
 fn read_request(stream: &mut UnixStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
-    stream.set_read_timeout(Some(timeout))?;
+    let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
-    stream
-        .take(MAX_REQUEST_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_REQUEST_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "request exceeds 1 MiB",
-        ));
+    let mut buffer = [0; 8192];
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => {
+                if bytes.len() + count > MAX_REQUEST_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "request exceeds 1 MiB",
+                    ));
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
-    Ok(bytes)
 }
 
 fn alive(pid: u32) -> bool {

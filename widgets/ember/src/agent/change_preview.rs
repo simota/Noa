@@ -194,6 +194,7 @@ fn untracked_header(relative: &Path) -> Result<String, String> {
 
 fn safe_repository(path: &Path) -> Result<(), String> {
     guard::refuse_unsafe_repository(path)
+        .and_then(|()| guard::refuse_hidden_index_entries(path))
         .map_err(|why| why.replace("読み取り専用の依頼を送っていません", "差分を開いていません"))
 }
 

@@ -131,21 +131,27 @@ not saved.
 - **Git projects** are compared by `HEAD`, `git status --porcelain=v2
   --untracked-files=all`, and a SHA-256 and the permission bits of every dirty
   or untracked file. The local branches and tags, the repository's config, its
-  `hooks/` and `info/`, the checkout's own `HEAD` file (a branch switch at the
-  same commit), an operation left in progress (`MERGE_HEAD`, `CHERRY_PICK_HEAD`,
-  `REVERT_HEAD`, `BISECT_LOG`, `rebase-*`, `sequencer`) and the excludes file git
-  reads (`core.excludesFile`, or `$XDG_CONFIG_HOME/git/ignore`) are compared
-  too. An untracked repository inside the project, which `git status` shows as
-  one directory, is compared by its listing. Git runs without hooks or
+  `hooks/` (and a `core.hooksPath` its own config sets) and `info/`, the
+  checkout's own `HEAD` file (a branch switch at the same commit), an operation
+  left in progress (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
+  `BISECT_LOG`, `rebase-*`, `sequencer`) and the excludes file the guard's git
+  reads (a `core.excludesFile` in the repository's own config, else
+  `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`; a link is compared
+  with what it leads to) are compared too. An untracked repository inside the
+  project, which `git status` shows as one directory, is compared the same way
+  with its own status, up to two levels deep and 16 repositories. Git runs without hooks or
   fsmonitor, with `--no-optional-locks`, no global or system config, no
   inherited `GIT_*` variables and in the C locale.
 - **Other directories** are compared by a sorted listing of path, size, mtime
-  and permission bits. So is a project inside a repository that ignores it.
-- **Not compared:** files the repository ignores (`.gitignore`, `info/exclude`
-  or the excludes file: build output, `node_modules`, `.env`), because hashing
-  them would pass the bounds below in most projects and make every turn
-  incomplete; and the inside of a repository embedded as a gitlink without a
-  `.gitmodules` file. A write there is not found.
+  and permission bits. A project inside a repository that ignores it is listed
+  this way as well as compared as part of that repository.
+- **Not compared:** files the repository ignores through `.gitignore`,
+  `info/exclude` or that excludes file (build output, `node_modules`, `.env`),
+  because hashing them would pass the bounds below in most projects and make
+  every turn incomplete; and the inside of a repository embedded as a gitlink
+  without a `.gitmodules` file. A write there is not found. The guard's git
+  reads no global config, so a `core.excludesFile` set only in `~/.gitconfig`
+  does not apply: what it hides is compared like any untracked file.
 - A comparison past its bounds (20,000 files, 1 GiB hashed, a file that cannot be
   read in full, a special file) is **incomplete**, and an incomplete comparison is
   never clean. If the snapshot taken before the turn is incomplete, the run is
@@ -290,8 +296,9 @@ local branches and tags) and the repository's shared Git area (`config`,
 `config.worktree`, `hooks/`, `refs/`, `packed-refs`, `worktrees/` except Ember's
 own entry, `info/`). A difference is a 要確認 naming the paths. Not checked:
 `objects/`, `logs/`, the checkout's `index`, `FETCH_HEAD`, files the
-repository ignores, and anything outside the repository (the checkout's `HEAD`
-and an operation left in progress there are compared with the checkout). Your own commit or branch in another terminal,
+repository ignores, and anything outside the repository other than the
+excludes file (the checkout's `HEAD` and an operation left in progress there
+are compared with the checkout). Your own commit or branch in another terminal,
 or another Ember adding or removing a worktree of the same repository, during the
 turn also trips it (a false 要確認, never a missed change).
 

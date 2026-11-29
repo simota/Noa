@@ -153,15 +153,22 @@ mod tests {
         }
     }
 
+    fn stream_pair() -> (UnixStream, UnixStream) {
+        let (client, server) = UnixStream::pair().unwrap();
+        // macOS can reject socket options after the peer closes. Set the
+        // read bound while both ends are held, before starting the worker.
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        (client, server)
+    }
+
     fn finish(job: &PreviewJob, current: Option<&Run>, mut client: UnixStream) -> Response {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !job.poll(current) {
             assert!(Instant::now() < deadline, "preview worker did not finish");
             std::thread::sleep(Duration::from_millis(1));
         }
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
         let mut bytes = Vec::new();
         client.read_to_end(&mut bytes).unwrap();
         serde_json::from_slice(&bytes).unwrap()
@@ -170,7 +177,7 @@ mod tests {
     #[test]
     fn polling_does_not_wait_for_a_slow_reader() {
         let run = run();
-        let (client, server) = UnixStream::pair().unwrap();
+        let (client, server) = stream_pair();
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let job = PreviewJob::with_reader(run.clone(), server, move |_| {
@@ -194,7 +201,7 @@ mod tests {
 
     #[test]
     fn a_deleted_run_cannot_release_a_finished_preview() {
-        let (client, server) = UnixStream::pair().unwrap();
+        let (client, server) = stream_pair();
         let job = PreviewJob::with_reader(run(), server, |_| Ok("deleted private content".into()));
         let response = finish(&job, None, client);
         assert!(response.text.is_none());
@@ -225,7 +232,7 @@ mod tests {
         changed.scope = Scope::Global;
         variants.push(changed);
         for changed in variants {
-            let (client, server) = UnixStream::pair().unwrap();
+            let (client, server) = stream_pair();
             let job = PreviewJob::with_reader(original.clone(), server, |_| Ok("private".into()));
             let response = finish(&job, Some(&changed), client);
             assert!(response.text.is_none());
@@ -237,7 +244,7 @@ mod tests {
     #[test]
     fn a_read_failure_is_a_normal_error_not_an_uncertain_mutation() {
         let run = run();
-        let (client, server) = UnixStream::pair().unwrap();
+        let (client, server) = stream_pair();
         let job =
             PreviewJob::with_reader(run.clone(), server, |_| Err("worktree がありません".into()));
         let response = finish(&job, Some(&run), client);
@@ -264,13 +271,10 @@ mod tests {
 
     #[test]
     fn dropping_the_job_closes_a_worker_waiting_for_actor_approval() {
-        let (mut client, server) = UnixStream::pair().unwrap();
+        let (mut client, server) = stream_pair();
         let job = PreviewJob::with_reader(run(), server, |_| Ok("unused diff".into()));
         let _ = job.ready.recv_timeout(Duration::from_secs(1)).unwrap();
         drop(job);
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
         let mut bytes = Vec::new();
         client.read_to_end(&mut bytes).unwrap();
         assert!(bytes.is_empty());

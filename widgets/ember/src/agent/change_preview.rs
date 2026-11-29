@@ -144,15 +144,7 @@ pub fn preview(store: &Path, run: &Run) -> Result<String, String> {
         .take(MAX_UNTRACKED_FILES)
     {
         let relative = Path::new(OsStr::from_bytes(raw));
-        if relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Err("Git が返した未追跡ファイルの場所が不正です".into());
-        }
-        // Debug formatting escapes newlines, controls and non-UTF-8 names:
-        // a filename cannot masquerade as the next file's heading.
-        let header = format!("\n### {:?}\n\n", relative);
+        let header = untracked_header(relative)?;
         let content = read_untracked(path, relative)?;
         let available = MAX_PREVIEW_BYTES
             .saturating_sub(FOOTER_RESERVE)
@@ -186,6 +178,18 @@ pub fn preview(store: &Path, run: &Run) -> Result<String, String> {
     }
     worktree::verify_owned(path, repository)?;
     Ok(text)
+}
+
+fn untracked_header(relative: &Path) -> Result<String, String> {
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("Git が返した未追跡ファイルの場所が不正です".into());
+    }
+    // Debug formatting escapes newlines, controls and non-UTF-8 names:
+    // a filename cannot masquerade as the next file's heading.
+    Ok(format!("\n### {:?}\n\n", relative))
 }
 
 fn safe_repository(path: &Path) -> Result<(), String> {
@@ -632,16 +636,39 @@ mod tests {
         let path = Path::new(run.worktree.as_deref().unwrap());
         std::fs::write(path.join("--output=elsewhere"), "option-looking filename").unwrap();
         std::fs::write(path.join("a\nheading.txt"), "newline filename").unwrap();
-        std::fs::write(
-            path.join(OsStr::from_bytes(b"not-utf8-\xff.txt")),
-            "non UTF-8 filename",
-        )
-        .unwrap();
+        std::fs::write(path.join("日本語.txt"), "non-ASCII filename").unwrap();
         let text = preview(&store, &run).unwrap();
+        assert!(text.contains("\n### \"--output=elsewhere\"\n\n"));
         assert!(text.contains("option-looking filename"));
-        assert!(text.contains("a\\nheading.txt"));
-        assert!(text.contains("non UTF-8 filename"));
+        assert!(text.contains("\n### \"a\\nheading.txt\"\n\n"));
+        assert!(text.contains("newline filename"));
+        assert!(text.contains("\n### \"日本語.txt\"\n\n"));
+        assert!(text.contains("non-ASCII filename"));
+        assert_eq!(text.matches("\n### ").count(), 3);
         assert!(!path.join("elsewhere").exists());
+    }
+
+    #[test]
+    fn non_utf8_untracked_names_are_quoted_and_cannot_escape_the_worktree() {
+        // Some filesystems reject non-UTF-8 filenames before the preview can
+        // run. Exercise the same path validation and heading formatter from
+        // raw Git bytes without requiring such a name on disk.
+        let relative = Path::new(OsStr::from_bytes(b"nested/not-utf8-\xff\nheading.txt"));
+        assert_eq!(
+            untracked_header(relative).unwrap(),
+            "\n### \"nested/not-utf8-\\xFF\\nheading.txt\"\n\n"
+        );
+        for raw in [
+            b"/not-utf8-\xff.txt".as_slice(),
+            b"../not-utf8-\xff.txt".as_slice(),
+            b"nested/../../not-utf8-\xff.txt".as_slice(),
+        ] {
+            let relative = Path::new(OsStr::from_bytes(raw));
+            assert!(
+                untracked_header(relative).is_err(),
+                "must refuse a path outside the worktree: {relative:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+pub(crate) mod avatar;
 mod feed;
 mod style;
 mod thread;
@@ -19,6 +20,7 @@ use noa_gpui_platform::Screen;
 use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
+use avatar::Avatar;
 use feed::{Feed, Job, Update};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +215,7 @@ struct Ids {
 
 pub(crate) struct EmberScreen {
     tree: UiTree,
+    avatar: Option<Avatar>,
     ids: Ids,
     actions: Vec<(WidgetId, Action)>,
     view: View,
@@ -239,8 +242,8 @@ pub(crate) struct EmberScreen {
 }
 
 impl EmberScreen {
-    pub fn demo(kind: &str) -> Self {
-        let mut screen = Self::new(crate::demo::view(kind), None, true);
+    pub fn demo(kind: &str, avatar: Option<Avatar>) -> Self {
+        let mut screen = Self::new(crate::demo::view(kind), None, true, avatar);
         screen.project = Some(crate::demo::scope());
         screen.scope = crate::demo::scope();
         screen.memory_scope = crate::demo::scope();
@@ -260,17 +263,19 @@ impl EmberScreen {
         executable: PathBuf,
         repository: Option<PathBuf>,
         wake: Arc<dyn Fn() + Send + Sync>,
+        avatar: Option<Avatar>,
     ) -> Self {
         let feed = Feed::start(root, executable, repository, wake);
-        Self::new(View::default(), Some(feed), false)
+        Self::new(View::default(), Some(feed), false, avatar)
     }
 
-    fn new(view: View, feed: Option<Feed>, demo: bool) -> Self {
+    fn new(view: View, feed: Option<Feed>, demo: bool, avatar: Option<Avatar>) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, style::theme());
-        let (ids, actions) = views::build(&mut tree);
+        let (ids, actions) = views::build(&mut tree, avatar);
         let mut screen = Self {
             tree,
+            avatar,
             ids,
             actions,
             view,

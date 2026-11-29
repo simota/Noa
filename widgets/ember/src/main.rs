@@ -137,9 +137,12 @@ fn main() -> Result<(), String> {
         ..AppOptions::new("Noa Ember")
     };
     if let Some(kind) = args.demo {
-        let mut screen = ui::EmberScreen::demo(&kind);
         if let Some(path) = args.snapshot {
             let mut renderer = Headless::software();
+            let avatar = ui::avatar::Avatar::upload(|width, height, rgba| {
+                Some(renderer.create_image(width, height, rgba))
+            });
+            let mut screen = ui::EmberScreen::demo(&kind, avatar);
             let mut text = TextStore::new(Default::default());
             screen.prepare(Size::new(args.size.0 as f32, args.size.1 as f32), &mut text);
             renderer
@@ -150,9 +153,12 @@ fn main() -> Result<(), String> {
             println!("wrote {}", path.display());
             return Ok(());
         }
-        return App::new(options, move |_| Box::new(screen))
-            .run()
-            .map_err(|error| error.to_string());
+        return App::new(options, move |setup| {
+            let avatar = ui::avatar::Avatar::upload_to_gpu(setup);
+            Box::new(ui::EmberScreen::demo(&kind, avatar))
+        })
+        .run()
+        .map_err(|error| error.to_string());
     }
     let root = ember::client::default_root()?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -163,6 +169,7 @@ fn main() -> Result<(), String> {
             executable,
             args.repo,
             Arc::new(move || waker.wake()),
+            ui::avatar::Avatar::upload_to_gpu(setup),
         ))
     })
     .run()

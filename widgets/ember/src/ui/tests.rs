@@ -6,10 +6,37 @@ use noa_gpui_core::widgets::Button;
 use noa_gpui_scene::Rect;
 
 fn prepared(kind: &str) -> (EmberScreen, TextStore) {
-    let mut screen = EmberScreen::demo(kind);
+    let mut screen = EmberScreen::demo(kind, None);
     let mut text = TextStore::new(Default::default());
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     (screen, text)
+}
+
+#[test]
+fn welcome_snapshot_draws_the_uploaded_avatar_at_both_sizes() {
+    use noa_gpui_platform::Headless;
+    use noa_gpui_scene::DrawCommand;
+
+    let mut renderer = Headless::software();
+    let avatar =
+        Avatar::upload(|width, height, rgba| Some(renderer.create_image(width, height, rgba)))
+            .unwrap();
+    let mut screen = EmberScreen::demo("welcome", Some(avatar));
+    let mut text = TextStore::new(Default::default());
+    let snapshot = renderer
+        .render_screen(&mut screen, &mut text, (720, 640), 2.0)
+        .unwrap();
+    let mut heights = Vec::new();
+    for command in screen.display_list().commands() {
+        if let DrawCommand::Image { rect, image } = command {
+            assert_eq!(*image, avatar.image);
+            heights.push(rect.height);
+            let x = (2.0 * rect.x + rect.width) as u32;
+            let y = (2.0 * rect.y + rect.height) as u32;
+            assert_ne!(snapshot.pixel(x, y), snapshot.pixel(0, 0));
+        }
+    }
+    assert_eq!(heights, [44.0, 52.0]);
 }
 
 fn bounds(screen: &EmberScreen, id: WidgetId) -> Rect {

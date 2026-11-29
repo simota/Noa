@@ -33,7 +33,7 @@ impl EmberScreen {
                     .gap(space(14.0)),
             );
             style::wide(&mut self.tree, welcome);
-            style::avatar(&mut self.tree, welcome, 52.0);
+            style::avatar(&mut self.tree, welcome, 52.0, self.avatar);
             label(
                 &mut self.tree,
                 welcome,

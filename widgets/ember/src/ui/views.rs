@@ -9,6 +9,7 @@ use noa_gpui_core::widgets::{
 use noa_gpui_core::{Length, Role, Style, StylePatch, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 
+use super::avatar::Avatar;
 use super::{
     Action, ActivityFilter, EmberScreen, Ids, Page, Preview, excerpt, scope_description, style,
     visible,
@@ -122,7 +123,7 @@ fn area(tree: &mut UiTree, parent: WidgetId, name: &str, lines: u32, height: f32
     id
 }
 
-pub(super) fn build(tree: &mut UiTree) -> (Ids, Vec<(WidgetId, Action)>) {
+pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(WidgetId, Action)>) {
     let mut actions = Vec::new();
     let root = tree.insert(
         None,
@@ -136,7 +137,7 @@ pub(super) fn build(tree: &mut UiTree) -> (Ids, Vec<(WidgetId, Action)>) {
             .align_items(AlignItems::CENTER)
             .justify_content(JustifyContent::CENTER),
     );
-    style::avatar(tree, top, 44.0);
+    style::avatar(tree, top, 44.0, avatar);
     let brand = tree.insert(Some(top), Container::column().gap(space(1.0)));
     let profile = button(
         tree,

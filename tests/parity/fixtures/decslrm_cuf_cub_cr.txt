@@ -11,3 +11,11 @@ O L  P
 Inside left/right margins CUF/CUB stop at the margins and CR goes to the
 left margin; from outside the margins (column 1) CUF stops at the right
 margin.
+## ghostty-divergence:
+unverified: the Ghostty reference build (ghostty-web 0.4.0) moves CUB from
+inside the margins to column 1, ignoring the left margin (CR still stops at
+it), so L lands in column 1 and C in column 1. noa, like xterm, stops CUB at
+the left margin. Current Ghostty main clamps cursorLeft to the left margin
+(read from Terminal.zig via a summarising fetch, not verbatim), so the
+reference build likely predates that; which side shipping Ghostty is on is
+not confirmed.

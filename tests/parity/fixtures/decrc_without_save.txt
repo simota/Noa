@@ -1,0 +1,14 @@
+## cols: 9
+## rows: 3
+## mode: attrs
+## input:
+\e[43m\e[2;8H\e8X\e[44m\e[2;5H\e[u\e[2BY\e[45m\e[2;5H\e[?1048l\e[BZ
+## expect:
+0: [0-0] "X"
+1: [0-0] "Z"
+2: [0-0] "Y"
+# cursor: 1,1
+## why:
+DECRC (ESC 8), SCORC (CSI u) and ?1048l with nothing saved restore the
+power-on cursor: home and the default pen, so X lands at home and Y and Z,
+moved down from home, land in column 1, all unstyled. Found by differential fuzzing; xterm and Ghostty agree.

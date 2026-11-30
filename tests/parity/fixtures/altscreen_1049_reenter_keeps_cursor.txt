@@ -1,0 +1,14 @@
+## cols: 9
+## rows: 3
+## mode: text
+## input:
+\e[?1049hX\r\nY\e[?1049hZ\e[?1049lP
+## expect:
+P
+
+
+# cursor: 0,1
+## why:
+Setting ?1049 while already on the alternate screen clears it but keeps the
+cursor where it was (Z lands right after the erased Y); leaving restores
+the cursor saved on the second entry. xterm and Ghostty agree.

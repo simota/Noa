@@ -11,7 +11,7 @@ AA
 REP repeats the last printed character even after a control moved the
 cursor; a wide character repeats as wide.
 ## divergence:
-unverified: xterm 390 ignores REP unless the character right before it was a
+reference: xterm 390 ignores REP unless the character right before it was a
 graphic character (here a CR intervened), so row 1 keeps a single "A"; noa
-repeats the last printed character regardless. Ghostty's rule is not
-confirmed.
+repeats the last printed character regardless, as Ghostty does:
+the Ghostty reference (parity-oracle --reference ghostty) matches noa.

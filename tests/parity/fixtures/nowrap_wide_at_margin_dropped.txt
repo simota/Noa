@@ -1,0 +1,11 @@
+## cols: 6
+## rows: 1
+## mode: text
+## input:
+HOSY\e[?7lCVTU字
+## expect:
+HOSYCU
+# cursor: 0,5
+## why:
+With autowrap off, a wide character that does not fit before the right
+margin is dropped and the last cell keeps "U" (xterm and Ghostty agree).

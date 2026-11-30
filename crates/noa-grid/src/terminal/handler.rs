@@ -323,6 +323,11 @@ impl Handler for Terminal {
         self.active_mut().screen_alignment_test();
     }
 
+    fn vertical_position_relative(&mut self, n: u16) {
+        let origin = self.modes.origin_mode();
+        self.active_mut().vertical_position_relative(n, origin);
+    }
+
     fn set_attributes(&mut self, attrs: &[SgrAttr]) {
         self.apply_sgr(attrs);
     }
@@ -454,17 +459,24 @@ impl Handler for Terminal {
                     if on {
                         let origin = self.modes.origin_mode();
                         self.active_mut().save_cursor(origin);
-                    } else if let Some(origin) = self.active_mut().restore_cursor() {
+                    } else {
+                        let origin = self.active_mut().restore_cursor();
                         self.modes.set(6, false, origin);
                     }
                 }
                 1049 => {
                     if on {
+                        // DECSC into the screen that is active now: the
+                        // primary normally, the alternate one when ?1049 is
+                        // set again from there (xterm, Ghostty).
                         let origin = self.modes.origin_mode();
-                        self.primary.save_cursor(origin);
+                        self.active_mut().save_cursor(origin);
                         self.enter_alt_screen(true);
                     } else {
-                        self.leave_alt_screen(true, true);
+                        // ?1049 clears the alternate screen on entry only;
+                        // leaving keeps it, so a later ?47h shows it again
+                        // (xterm, Ghostty).
+                        self.leave_alt_screen(true, false);
                     }
                 }
                 _ => {}
@@ -492,9 +504,8 @@ impl Handler for Terminal {
         self.active_mut().save_cursor(origin);
     }
     fn restore_cursor(&mut self) {
-        if let Some(origin) = self.active_mut().restore_cursor() {
-            self.modes.set(6, false, origin);
-        }
+        let origin = self.active_mut().restore_cursor();
+        self.modes.set(6, false, origin);
     }
     fn set_tab_stop(&mut self) {
         self.active_mut().set_tab_stop();

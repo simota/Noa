@@ -15,12 +15,27 @@ pub enum DivergenceKind {
     /// `unverified:` xterm differs and Ghostty's behavior has not been
     /// confirmed, so it is not known which side is right.
     Unverified,
+    /// `harness:` (`## ghostty-divergence:` only) the Ghostty reference
+    /// build or its API differs from the shipping Ghostty app here, so the
+    /// difference says nothing about noa (say how that is known).
+    Harness,
 }
 
 impl DivergenceKind {
+    /// Kinds a `## divergence:` (xterm) note may declare.
     pub const ALL: [DivergenceKind; 3] = [
         DivergenceKind::Reference,
         DivergenceKind::Gap,
+        DivergenceKind::Unverified,
+    ];
+
+    /// Kinds a `## ghostty-divergence:` note may declare: open parity work,
+    /// a known limitation of the reference build, or (`unverified:`) a
+    /// difference where the reference build may lag the shipping Ghostty and
+    /// it is not confirmed which side the shipping app is on.
+    pub const GHOSTTY: [DivergenceKind; 3] = [
+        DivergenceKind::Gap,
+        DivergenceKind::Harness,
         DivergenceKind::Unverified,
     ];
 
@@ -29,7 +44,24 @@ impl DivergenceKind {
             DivergenceKind::Reference => "reference",
             DivergenceKind::Gap => "gap",
             DivergenceKind::Unverified => "unverified",
+            DivergenceKind::Harness => "harness",
         }
+    }
+
+    /// The kind a `## ghostty-divergence:` note declares.
+    pub fn of_ghostty(note: &str) -> Result<DivergenceKind, String> {
+        DivergenceKind::GHOSTTY
+            .into_iter()
+            .find(|kind| kind.declared_by(note))
+            .ok_or_else(|| {
+                "`## ghostty-divergence:` must start with `gap:`, `harness:` or `unverified:`"
+                    .into()
+            })
+    }
+
+    fn declared_by(self, note: &str) -> bool {
+        note.strip_prefix(self.label())
+            .is_some_and(|rest| rest.starts_with(':'))
     }
 
     /// The kind a `## divergence:` note declares with its leading
@@ -37,10 +69,7 @@ impl DivergenceKind {
     pub fn of(note: &str) -> Result<DivergenceKind, String> {
         DivergenceKind::ALL
             .into_iter()
-            .find(|kind| {
-                note.strip_prefix(kind.label())
-                    .is_some_and(|rest| rest.starts_with(':'))
-            })
+            .find(|kind| kind.declared_by(note))
             .ok_or_else(|| {
                 "`## divergence:` must start with `reference:`, `gap:` or `unverified:`".into()
             })
@@ -60,9 +89,12 @@ pub struct Fixture {
     /// The `## why:` section — what behavior the fixture pins, free text.
     pub why: String,
     /// The optional `## divergence:` section: why noa's result is known to
-    /// differ from the reference terminal the oracle compares against
+    /// differ from xterm, the oracle's default reference
     /// (`src/bin/parity-oracle.rs`). `None` means the fixture must match it.
     pub divergence: Option<String>,
+    /// The optional `## ghostty-divergence:` section: the same for the
+    /// Ghostty reference (`parity-oracle --reference ghostty`).
+    pub ghostty_divergence: Option<String>,
 }
 
 impl Fixture {
@@ -74,6 +106,7 @@ impl Fixture {
             Expect,
             Why,
             Divergence,
+            GhosttyDivergence,
         }
         let mut section = Section::Preamble;
         let mut cols: Option<u16> = None;
@@ -85,6 +118,7 @@ impl Fixture {
         let mut expect_lines: Vec<&str> = Vec::new();
         let mut why_lines: Vec<&str> = Vec::new();
         let mut divergence_lines: Option<Vec<&str>> = None;
+        let mut ghostty_lines: Option<Vec<&str>> = None;
 
         for (idx, line) in source.lines().enumerate() {
             let lineno = idx + 1;
@@ -112,6 +146,9 @@ impl Fixture {
                 } else if marker == "divergence:" {
                     section = Section::Divergence;
                     divergence_lines.get_or_insert_with(Vec::new);
+                } else if marker == "ghostty-divergence:" {
+                    section = Section::GhosttyDivergence;
+                    ghostty_lines.get_or_insert_with(Vec::new);
                 } else {
                     return Err(format!("line {lineno}: unknown marker `## {marker}`"));
                 }
@@ -130,6 +167,10 @@ impl Fixture {
                 Section::Expect => expect_lines.push(line),
                 Section::Why => why_lines.push(line),
                 Section::Divergence => divergence_lines
+                    .as_mut()
+                    .expect("set when the section opens")
+                    .push(line),
+                Section::GhosttyDivergence => ghostty_lines
                     .as_mut()
                     .expect("set when the section opens")
                     .push(line),
@@ -154,17 +195,12 @@ impl Fixture {
         if why_lines.iter().all(|l| l.trim().is_empty()) {
             return Err("missing or empty `## why:` section".into());
         }
-        let divergence = match divergence_lines {
-            Some(lines) if lines.iter().all(|l| l.trim().is_empty()) => {
-                return Err("empty `## divergence:` section".into());
-            }
-            Some(lines) => {
-                let note = lines.join("\n").trim().to_string();
-                DivergenceKind::of(&note)?;
-                Some(note)
-            }
-            None => None,
-        };
+        let divergence = note_of(divergence_lines, "divergence", DivergenceKind::of)?;
+        let ghostty_divergence = note_of(
+            ghostty_lines,
+            "ghostty-divergence",
+            DivergenceKind::of_ghostty,
+        )?;
         Ok(Fixture {
             cols,
             rows,
@@ -173,7 +209,27 @@ impl Fixture {
             expect: expect_lines.join("\n"),
             why: why_lines.join("\n"),
             divergence,
+            ghostty_divergence,
         })
+    }
+}
+
+/// A divergence section's note, checked to declare an allowed kind.
+fn note_of(
+    lines: Option<Vec<&str>>,
+    marker: &str,
+    kind_of: fn(&str) -> Result<DivergenceKind, String>,
+) -> Result<Option<String>, String> {
+    match lines {
+        Some(lines) if lines.iter().all(|l| l.trim().is_empty()) => {
+            Err(format!("empty `## {marker}:` section"))
+        }
+        Some(lines) => {
+            let note = lines.join("\n").trim().to_string();
+            kind_of(&note)?;
+            Ok(Some(note))
+        }
+        None => Ok(None),
     }
 }
 
@@ -246,4 +302,37 @@ pub fn bless(source: &str, actual: &str) -> Result<String, String> {
     let mut text = out.join("\n");
     text.push('\n');
     Ok(text)
+}
+
+/// Encode raw bytes as one `## input:` line (the inverse of [`unescape`]):
+/// ESC, CR, LF, TAB and backslash by name, other controls and bytes that
+/// are not valid UTF-8 as `\xNN`, everything else as literal UTF-8.
+pub fn escape_input(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\x1b' => out.push_str("\\e"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\\' => out.push_str("\\\\"),
+                c if (c as u32) < 0x20 || c == '\x7f' => {
+                    out.push_str(&format!("\\x{:02x}", c as u32))
+                }
+                // C1 controls as their UTF-8 bytes, so they decode back to
+                // the same two bytes rather than to one raw byte.
+                c if ('\u{80}'..='\u{9f}').contains(&c) => {
+                    for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out
 }

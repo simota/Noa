@@ -1,0 +1,14 @@
+## cols: 12
+## rows: 3
+## mode: text
+## input:
+\eE\e[?47h\e[?1049h\e[uX
+## expect:
+
+X
+
+# cursor: 1,1
+## why:
+Setting ?1049 while on the alternate screen saves the cursor there (DECSC
+on the active screen), so SCORC on the new alternate screen finds it: X
+lands on row 2 (xterm and Ghostty agree).

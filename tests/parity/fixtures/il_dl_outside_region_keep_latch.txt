@@ -1,0 +1,15 @@
+## cols: 5
+## rows: 4
+## mode: text
+## input:
+\e[3;4r\e[1;1Habcde\e[MX\e[2;1Hfghij\e[LY
+## expect:
+abcde
+fghij
+Y
+
+# cursor: 2,1
+## why:
+IL and DL with the cursor outside the scroll region do nothing, not even
+clear the deferred-wrap latch: X and Y wrap to the next row (xterm and
+Ghostty agree).

@@ -4,8 +4,9 @@ Fixture-based regression tests for the fidelity core (`noa-vt` + `noa-grid`).
 Each fixture feeds a raw byte stream through the real parse→state pipeline
 (`noa_vt::Stream` → `noa_grid::Terminal`) and pins the resulting screen as a
 plain-text dump. The same fixture inputs are also replayed in a real xterm
-by the reference oracle (below), so an expectation is checked against an
-independent terminal, not only against noa's own earlier output.
+and in Ghostty's own VT core by the reference oracle (below), so an
+expectation is checked against independent terminals, not only against
+noa's own earlier output.
 
 ```bash
 cargo test -p noa-parity                      # run all fixtures + unit tests
@@ -44,8 +45,11 @@ Autowrap boundary: the 11th character resolves the pending wrap ...
 - `## why:` is required free text: which xterm/Ghostty behavior the fixture
   pins, and any known noa gap the expectation deliberately records.
 - `## divergence:` is optional: why the outcome is known to differ from the
-  reference oracle, starting with `reference:`, `gap:` or `unverified:` (see
+  xterm reference, starting with `reference:`, `gap:` or `unverified:` (see
   "Declaring a divergence").
+- `## ghostty-divergence:` is optional: the same for the Ghostty reference,
+  starting with `gap:`, `harness:` or `unverified:` (see "Ghostty
+  reference").
 
 ## Dump formats
 
@@ -114,7 +118,8 @@ scripts/parity-oracle.sh -v tests/parity/fixtures/rep.txt  # some, with diffs
 ```
 
 It needs `xterm` and an X display; without `DISPLAY` the script runs it
-under `xvfb-run`. It is not part of `scripts/verify.sh` or CI. Exit status:
+under `xvfb-run`. Neither reference is part of `scripts/verify.sh` or CI.
+Exit status:
 0 = every fixture matches or diverges as declared, 1 = an undeclared or
 stale divergence or a case that could not run, 2 = xterm or a display is
 unavailable (nothing was compared, which is never reported as a pass).
@@ -173,11 +178,85 @@ The oracle lists declared divergences by kind. A declared fixture that
 starts matching is reported as `STALE` and fails, so notes cannot outlive
 the divergence they describe.
 
-## Future: Ghostty oracle, esctest2, vttest
+## Ghostty reference: noa vs Ghostty's own VT core
 
-- Ghostty oracle: a second backend next to `src/xterm.rs` that produces the
-  same `Snapshot` from Ghostty's VT core would turn every `unverified:`
-  note into a decided case.
+```bash
+scripts/parity-oracle.sh --reference ghostty                       # every fixture (<1 s)
+scripts/parity-oracle.sh --reference ghostty -v tests/parity/fixtures/rep.txt
+scripts/parity-oracle.sh --reference ghostty --fuzz 1000 --seed 7  # random cases
+```
+
+xterm is a stand-in. This reference runs Ghostty's terminal core itself:
+the `ghostty-web` npm package compiles Ghostty's `Terminal`/`Screen`/stream
+source to WebAssembly behind a small C API. The script fetches the pinned
+version with `npm pack` into `target/parity-ghostty/`, refuses it unless its
+sha512 matches the pinned npm integrity, and `ghostty/driver.mjs` runs it
+under Node, one fresh wasm instance per case (terminals created one after
+another in one instance were seen to share cells). It needs `node` and
+`npm`; without them, or when the fetch or the hash check fails, it exits 2
+and compares nothing. Nothing of Ghostty is vendored or linked into noa.
+
+### What is compared
+
+The wasm API reports every cell of the active screen (codepoints, width,
+resolved foreground/background RGB, eight style flags) and the replies the
+core writes back, so `Snapshot::as_ghostty_reports` projects both sides to:
+
+- every cell with its text and colours, including trailing erased cells
+  with a background: background colour erase is compared here, unlike
+  against xterm;
+- colours as `default`, palette index or `#rrggbb`: the driver configures
+  sentinel default colours and base palette entries outside the 256-colour
+  table, and an RGB equal to a table entry (16-255) names that entry on both
+  sides;
+- the flags bold, faint, italic, underline (every style), blink, inverse,
+  invisible and strike;
+- the CPR probe and only CPR and `CSI 0 n` replies: the build answers no
+  other query (DA, DECRQM, DECRQSS, XTVERSION, OSC queries).
+
+It cannot see overline, the underline style or colour, any other reply, or
+the deferred-wrap latch (only its effects).
+
+### Declaring a Ghostty divergence
+
+`## ghostty-divergence:` starts with:
+
+- `gap:` noa lacks a behavior Ghostty has: open parity work;
+- `harness:` the reference build or its API differs from the shipping
+  Ghostty here (say how that is known), e.g. its stream ignores DECSTR and
+  its RIS leaves stale alternate-screen cells;
+- `unverified:` Ghostty's reference build differs from xterm here and noa
+  follows xterm. The build's Ghostty version is not pinned (`ghostty-web`
+  does not report it), so whether shipping Ghostty behaves the same is not
+  confirmed. Pinning that version would decide these.
+
+As with xterm, a declared fixture that starts matching is `STALE`.
+
+### Differential fuzzing
+
+`--fuzz N` generates `N` random cases (seeded, `--seed`, `--fuzz-len`
+tokens each) from everyday controls: text with wide and combining
+characters, C0 controls, cursor motion, erase/insert/delete, scroll regions,
+tabs, modes, SGR, save/restore and the alternate screens. Each case is run
+in noa and in Ghostty, and every divergence is shrunk to a minimal token
+sequence and printed once. RIS and the sequences behind a declared Ghostty
+divergence (DECSCA, DECSTR, DECSLRM) are not generated.
+
+A Ghostty divergence alone does not prove noa wrong (see `unverified:`
+above). Triage replays the shrunk cases in xterm too:
+
+```bash
+scripts/parity-oracle.sh --reference ghostty --fuzz 1000 --seed 1 --fuzz-out /tmp/fz
+scripts/parity-oracle.sh /tmp/fz/*.txt      # which also differ from xterm
+```
+
+A case that differs from both references, with xterm and Ghostty showing the
+same outcome, is a noa bug; fix it and keep the shrunk case as a fixture. A
+case only Ghostty differs on belongs to one of the classes declared
+`unverified:` above, or is a new one to declare.
+
+## Future: esctest2, vttest
+
 - esctest2: its per-sequence assertions map onto small fixtures;
   a converter can emit this format directly.
 - vttest: interactive menus don't convert directly, but captured

@@ -15,3 +15,6 @@ supports.
 reference: xterm 390 supports none of overline (53), underline styles
 (4:x) or underline color (58): it drops 53 and misparses the rest into
 other attributes. Ghostty supports all three, and noa records them.
+The Ghostty reference matches noa for the facets its wasm API reports
+(underline of any style, colours); overline and the underline colour are
+not reported there.

@@ -1,0 +1,14 @@
+## cols: 6
+## rows: 3
+## mode: text
+## input:
+ab\r\ncd\e[?1049lX
+## expect:
+Xb
+cd
+
+# cursor: 0,1
+## why:
+Resetting ?1049 while already on the primary screen still restores the
+saved cursor; with nothing saved that is home, so X overwrites "a". xterm
+and Ghostty agree.

@@ -1,0 +1,16 @@
+## cols: 5
+## rows: 2
+## mode: text
+## input:
+UF\e[?1049h\e[1b
+## expect:
+
+
+# cursor: 0,2
+## why:
+REP after switching to a freshly cleared alternate screen repeats nothing:
+nothing has been printed on that screen, as in xterm.
+## ghostty-divergence:
+unverified: the Ghostty reference build repeats the "F" printed on the
+primary screen (its last-printed character survives the switch); xterm 390
+repeats nothing. Not confirmed for shipping Ghostty.

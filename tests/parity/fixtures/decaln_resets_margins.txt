@@ -1,0 +1,17 @@
+## cols: 8
+## rows: 6
+## mode: text
+## input:
+\e[1;2r\e[?69h\e[3;5s\e#8\eD\x0b\e[1;4H\e[9CX
+## expect:
+EEEEEEEX
+EEEEEEEE
+EEEEEEEE
+EEEEEEEE
+EEEEEEEE
+EEEEEEEE
+# cursor: 0,7 (pending-wrap)
+## why:
+DECALN resets the scroll region and the left/right margins: IND and VT
+then move down instead of scrolling rows 1-2, and CUF from column 4 runs to
+the last column (xterm and Ghostty agree).

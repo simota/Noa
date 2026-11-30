@@ -4,6 +4,7 @@
 use crate::diff::render_diff;
 use crate::dump::{DumpMode, run_fixture, run_fixture_with_mode};
 use crate::fixture::{DivergenceKind, Fixture, bless, unescape};
+use crate::ghostty::parse_case;
 use crate::oracle::{Snapshot, compare, parse_xterm_print, split_replies};
 
 #[test]
@@ -205,4 +206,178 @@ fn split_replies_separates_probe_from_case_replies() {
         "probe status reply missing"
     );
     assert!(split_replies(b"\x1b[0n").is_err(), "probe CPR missing");
+}
+
+#[test]
+fn parse_reads_ghostty_divergence_kinds() {
+    let with = format!("{SAMPLE}## ghostty-divergence:\nharness: the wasm build ignores it.\n");
+    let fixture = Fixture::parse(&with).unwrap();
+    assert_eq!(
+        DivergenceKind::of_ghostty(fixture.ghostty_divergence.as_deref().unwrap()),
+        Ok(DivergenceKind::Harness)
+    );
+    assert!(fixture.divergence.is_none(), "sections are independent");
+    // `reference:` names xterm-vs-Ghostty and has no meaning against Ghostty;
+    // `harness:` has no meaning against xterm.
+    assert!(Fixture::parse(&format!("{SAMPLE}## ghostty-divergence:\nreference: x\n")).is_err());
+    assert!(Fixture::parse(&format!("{SAMPLE}## divergence:\nharness: x\n")).is_err());
+    assert!(Fixture::parse(&format!("{SAMPLE}## ghostty-divergence:\n\n")).is_err());
+}
+
+/// Driver output for one case, as `ghostty/driver.mjs` prints it.
+fn driver_lines(rows: &[&str], replies: &str) -> Vec<String> {
+    rows.iter()
+        .map(|row| format!("R {row}"))
+        .chain([format!("P {replies}")])
+        .collect()
+}
+
+const D: &str = "0c0d0e/0e0d0c"; // default fg/bg sentinels
+
+#[test]
+fn ghostty_cells_decode_colours_flags_and_wide_cells() {
+    // a (default), b bold palette 1, c 256-colour 200 (ff00d7), d truecolor
+    // bg, 漢 (width 2 + spacer), e+U+0301 grapheme, then never-written cells.
+    let row = [
+        format!("61/{D}/0/1"),
+        "62/0a0b02/0e0d0c/1/1".to_string(),
+        "63/ff00d7/0e0d0c/0/1".to_string(),
+        "64/0c0d0e/010203/0/1".to_string(),
+        format!("6f22/{D}/0/2"),
+        format!("0/{D}/0/0"),
+        format!("65+301/{D}/0/1"),
+        format!("0/{D}/0/1"),
+    ]
+    .join(" ");
+    // CPR 1;8 then DSR 5, hex.
+    let replies: String = b"\x1b[1;8R\x1b[0n"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let snap = parse_case(&driver_lines(&[&row], &replies), 8, 1).unwrap();
+    assert_eq!(
+        snap.render(),
+        "0: \"a\" \"b\"{fg=1 attrs=bold} \"c\"{fg=200} \"d\"{bg=#010203} \"漢\\x00e\u{301} \"\n\
+         # cursor-report: \\e[1;8R\n# replies: "
+    );
+    // The same screen from noa compares equal under the projection.
+    let noa = Snapshot::from_noa(
+        "a\x1b[1;31mb\x1b[0;38;5;200mc\x1b[0;48;2;1;2;3md\x1b[0m漢e\u{301}".as_bytes(),
+        8,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        compare(&noa.as_ghostty_reports(), &snap.as_ghostty_reports()),
+        None
+    );
+}
+
+#[test]
+fn ghostty_driver_errors_are_reported() {
+    let bad_width = driver_lines(&[&format!("61/{D}/0/1")], "1b5b313b3252 1b5b306e");
+    assert!(
+        parse_case(&bad_width, 2, 1).is_err(),
+        "row shorter than cols"
+    );
+    let no_probe = driver_lines(&[&format!("61/{D}/0/1")], "");
+    assert!(
+        parse_case(&no_probe, 1, 1).is_err(),
+        "probe replies missing"
+    );
+    let rows_missing = driver_lines(&[], "1b5b313b3252 1b5b306e");
+    assert!(parse_case(&rows_missing, 1, 1).is_err());
+}
+
+#[test]
+fn ghostty_projection_keeps_only_reportable_facets() {
+    // Underline styles collapse to `underline`, overline and the underline
+    // colour vanish, an RGB that is a 256-colour table entry names it, and
+    // only CPR / DSR 5 replies survive.
+    let noa = Snapshot::from_noa(
+        b"\x1b[4:3;53;58;5;1mA\x1b[0;38;2;255;0;215mB\x1b[0m\x1b[c\x1b[6n",
+        4,
+        1,
+    )
+    .unwrap();
+    let projected = noa.as_ghostty_reports();
+    assert_eq!(
+        projected.render(),
+        "0: \"A\"{attrs=underline} \"B\"{fg=200}\n# cursor-report: \\e[1;3R\n# replies: \\e[1;3R"
+    );
+    assert!(
+        !noa.replies.starts_with(b"\x1b[1;3R"),
+        "DA1 reply is dropped"
+    );
+}
+
+#[test]
+fn ghostty_projection_compares_erased_backgrounds() {
+    // xterm cannot see BCE; the Ghostty API can, so a trailing erased cell
+    // with a background stays in the row and a missing BCE is a divergence.
+    let with_bce = Snapshot::from_noa(b"a\x1b[44m\x1b[K\x1b[0m", 3, 1).unwrap();
+    let without = Snapshot::from_noa(b"a", 3, 1).unwrap();
+    let diff = compare(
+        &with_bce.as_ghostty_reports(),
+        &without.as_ghostty_reports(),
+    )
+    .expect("BCE must be visible to the Ghostty projection");
+    assert!(diff.contains("bg=4"), "{diff}");
+    assert_eq!(
+        compare(&with_bce.as_xterm_prints(), &without.as_xterm_prints()),
+        None,
+        "xterm's projection cannot see it"
+    );
+}
+
+#[test]
+fn ghostty_spacer_head_is_a_blank_cell() {
+    // 3 columns: "a" then a wide character that wraps, leaving a spacer
+    // head (width 0, not after a wide lead) in the pen's background.
+    let rows = [
+        format!("61/{D}/0/1 0/0c0d0e/0e0d0c/0/1 0/0c0d0e/0a0b03/0/0"),
+        format!("6f22/0c0d0e/0a0b03/0/2 0/0c0d0e/0a0b03/0/0 0/{D}/0/1"),
+    ];
+    let replies: String = b"\x1b[2;3R\x1b[0n"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let snap = parse_case(&driver_lines(&[&rows[0], &rows[1]], &replies), 3, 2).unwrap();
+    assert_eq!(snap.rows[0].len(), 3, "spacer head kept");
+    assert_eq!(snap.rows[1].len(), 3, "spacer tail kept as a width marker");
+    assert_eq!(snap.rows[1][1].text, crate::oracle::SPACER);
+    assert_eq!(snap.rows[0][2].style.bg, crate::oracle::OColor::Palette(2));
+}
+
+#[test]
+fn ghostty_comparison_sees_cell_widths() {
+    // noa prints 漢 two columns wide; a reference that made it one column
+    // wide must diverge even though the row text is the same and CR leaves
+    // both cursors in column 1 (CPR identical).
+    let noa = Snapshot::from_noa("漢X\r".as_bytes(), 4, 1).unwrap();
+    let narrow = [
+        format!("6f22/{D}/0/1"),
+        format!("58/{D}/0/1"),
+        format!("0/{D}/0/1"),
+        format!("0/{D}/0/1"),
+    ]
+    .join(" ");
+    let wide = [
+        format!("6f22/{D}/0/2"),
+        format!("0/{D}/0/0"),
+        format!("58/{D}/0/1"),
+        format!("0/{D}/0/1"),
+    ]
+    .join(" ");
+    let replies: String = b"\x1b[1;1R\x1b[0n"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let narrow = parse_case(&driver_lines(&[&narrow], &replies), 4, 1).unwrap();
+    let wide = parse_case(&driver_lines(&[&wide], &replies), 4, 1).unwrap();
+    assert!(compare(&noa.as_ghostty_reports(), &narrow.as_ghostty_reports()).is_some());
+    assert_eq!(
+        compare(&noa.as_ghostty_reports(), &wide.as_ghostty_reports()),
+        None
+    );
 }

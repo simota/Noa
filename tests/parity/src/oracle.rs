@@ -13,8 +13,12 @@
 //! its media-copy screen print (`CSI 0 i` with `printAttributes: 2`), which
 //! lists each row's characters with full SGR (including 256-color and direct
 //! color). That print cannot show the deferred-wrap latch, the exact width
-//! of a cell, or erased-but-coloured trailing cells, so the snapshot leaves
-//! those out on both sides (see [`Snapshot::from_noa`] for the trim rule).
+//! of a cell, or erased-but-coloured trailing cells, so the comparison leaves
+//! those out on both sides (see [`Snapshot::as_xterm_prints`]).
+//!
+//! The second reference is Ghostty's own VT core (see [`crate::ghostty`]),
+//! which reports every cell of the active screen with resolved colours but
+//! only DSR replies; [`Snapshot::as_ghostty_reports`] is its projection.
 
 use noa_core::{CellAttrs, Color, GridSize};
 use noa_grid::{Cell, Terminal};
@@ -125,7 +129,9 @@ impl OCell {
 /// The canonical outcome of one byte stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Rows of the active screen, top to bottom, trailing blanks trimmed.
+    /// Rows of the active screen, top to bottom. [`Snapshot::from_noa`]
+    /// keeps every cell; each reference's projection trims the trailing
+    /// cells that reference cannot report.
     pub rows: Vec<Vec<OCell>>,
     /// The CPR reply to [`PROBE`], verbatim (`ESC [ row ; col R`). Under
     /// DECOM it is margin-relative on both sides, which is the point: it is
@@ -162,11 +168,21 @@ impl Snapshot {
     /// keeps the comparison symmetric: such a cell compares as "inherits
     /// the previous style" on both sides, so the print's blind spot can
     /// neither invent a divergence nor hide one in any other facet.
+    ///
+    /// Trailing spaces without attribute flags are dropped first: xterm's
+    /// print omits erased (BCE) cells, and noa cannot tell an erased cell
+    /// from a written space.
     pub fn as_xterm_prints(&self) -> Snapshot {
         let rows = self
             .rows
             .iter()
             .map(|row| {
+                let mut row: Vec<OCell> = row
+                    .iter()
+                    .filter(|cell| cell.text != SPACER)
+                    .cloned()
+                    .collect();
+                trim_row(&mut row);
                 let mut last = OStyle::default();
                 row.iter()
                     .map(|cell| {
@@ -189,6 +205,47 @@ impl Snapshot {
             rows,
             cursor_report: self.cursor_report.clone(),
             replies: self.replies.clone(),
+        }
+    }
+
+    /// The snapshot as Ghostty's VT core (through the `ghostty-web` wasm
+    /// API, see [`crate::ghostty`]) can report it. That API resolves every
+    /// colour to RGB, keeps only eight style flags, and answers only DSR 5
+    /// and 6, so the projection, applied to both sides, keeps exactly that:
+    ///
+    /// - an RGB colour equal to a 256-colour table entry (16–255) names that
+    ///   entry, because the core reports the entry as its RGB value;
+    /// - every underline style is `underline`; overline and the underline
+    ///   colour are dropped;
+    /// - only CPR and `CSI 0 n` replies are kept;
+    /// - trailing blank cells are trimmed only when their style is fully
+    ///   default: the core reports erased cells with their background, so
+    ///   background colour erase *is* compared.
+    pub fn as_ghostty_reports(&self) -> Snapshot {
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| {
+                let mut row: Vec<OCell> = row
+                    .iter()
+                    .map(|cell| OCell {
+                        text: cell.text.clone(),
+                        style: ghostty_style(&cell.style),
+                    })
+                    .collect();
+                while row
+                    .last()
+                    .is_some_and(|cell| cell.text == " " && cell.style == OStyle::default())
+                {
+                    row.pop();
+                }
+                row
+            })
+            .collect();
+        Snapshot {
+            rows,
+            cursor_report: self.cursor_report.clone(),
+            replies: status_replies(&self.replies),
         }
     }
 
@@ -221,17 +278,124 @@ impl Snapshot {
     }
 }
 
+/// Text of the cell behind a wide character. The snapshot keeps it so the
+/// Ghostty comparison sees each character's width (a one-column and a
+/// two-column `漢` would otherwise render the same); it takes its lead's
+/// style, so only the width is compared. xterm's print shows no widths, so
+/// [`Snapshot::as_xterm_prints`] drops it.
+pub const SPACER: &str = "\0";
+
 fn noa_row(cells: &[Cell]) -> Vec<OCell> {
-    let mut out: Vec<OCell> = cells
+    let mut row: Vec<OCell> = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let spacer = cell.attrs.contains(CellAttrs::WIDE_SPACER);
+        let style = match row.last() {
+            Some(lead) if spacer => lead.style.clone(),
+            _ => noa_style(cell),
+        };
+        let text = if spacer { SPACER.into() } else { cell.text() };
+        row.push(OCell { text, style });
+    }
+    row
+}
+
+fn ghostty_style(style: &OStyle) -> OStyle {
+    let mut flags: Vec<&'static str> = style
+        .flags
         .iter()
-        .filter(|cell| !cell.attrs.contains(CellAttrs::WIDE_SPACER))
-        .map(|cell| OCell {
-            text: cell.text(),
-            style: noa_style(cell),
+        .filter_map(|&flag| match flag {
+            "overline" => None,
+            "double-underline" | "curly-underline" | "dotted-underline" | "dashed-underline" => {
+                Some("underline")
+            }
+            other => Some(other),
         })
         .collect();
-    trim_row(&mut out);
+    flags.sort_unstable();
+    flags.dedup();
+    OStyle {
+        fg: indexed_if_table(style.fg),
+        bg: indexed_if_table(style.bg),
+        underline_color: None,
+        flags,
+    }
+}
+
+/// `Rgb` equal to an entry of the fixed part (16–255) of the 256-colour
+/// table becomes that entry. The first such index wins; the table has no
+/// duplicate RGB values in that range.
+fn indexed_if_table(color: OColor) -> OColor {
+    match color {
+        OColor::Rgb(r, g, b) => (16..=255u8)
+            .find(|&n| xterm_256(n) == (r, g, b))
+            .map_or(color, OColor::Palette),
+        other => other,
+    }
+}
+
+/// The xterm 256-colour table for indices 16–255: a 6×6×6 cube with
+/// levels 0, 95, 135, 175, 215, 255, then 24 greys 8, 18, … 238. Ghostty
+/// uses the same default table.
+pub fn xterm_256(n: u8) -> (u8, u8, u8) {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    match n {
+        16..=231 => {
+            let i = n - 16;
+            (
+                LEVELS[(i / 36) as usize],
+                LEVELS[(i / 6 % 6) as usize],
+                LEVELS[(i % 6) as usize],
+            )
+        }
+        232..=255 => {
+            let v = 8 + 10 * (n - 232);
+            (v, v, v)
+        }
+        _ => panic!("xterm_256 covers 16-255, got {n}"),
+    }
+}
+
+/// Keep only the replies the Ghostty wasm API produces: CPR
+/// (`CSI row ; col R`) and operating status (`CSI 0 n`).
+fn status_replies(replies: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = replies;
+    while !rest.is_empty() {
+        let len = reply_len(rest);
+        let (reply, tail) = rest.split_at(len);
+        if is_cpr(reply) || reply == b"\x1b[0n" {
+            out.extend_from_slice(reply);
+        }
+        rest = tail;
+    }
     out
+}
+
+/// Length of the reply at the start of `bytes`: a CSI sequence through its
+/// final byte, a string sequence (DCS/OSC/APC) through ST or BEL, or one
+/// byte when it starts with anything else.
+fn reply_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [0x1b, b'[', rest @ ..] => rest
+            .iter()
+            .position(|b| (0x40..=0x7e).contains(b))
+            .map_or(bytes.len(), |at| at + 3),
+        [0x1b, b'P' | b']' | b'_' | b'^', rest @ ..] => {
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == 0x07 {
+                    return i + 3;
+                }
+                if rest[i] == 0x1b && rest.get(i + 1) == Some(&b'\\') {
+                    return i + 4;
+                }
+                i += 1;
+            }
+            bytes.len()
+        }
+        [0x1b, _, ..] => 2,
+        _ => 1,
+    }
 }
 
 fn trim_row(row: &mut Vec<OCell>) {

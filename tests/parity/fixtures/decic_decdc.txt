@@ -10,6 +10,6 @@ ghijkl
 ## why:
 DECIC/DECDC insert/delete a column in every row of the scroll region.
 ## divergence:
-unverified: xterm 390 implements DECIC/DECDC (insert/delete a column in
-every row of the scroll region); noa ignores both. Not confirmed whether
-Ghostty implements them.
+reference: xterm 390 implements DECIC/DECDC (insert/delete a column in
+every row of the scroll region); noa ignores both, and so does Ghostty:
+the Ghostty reference (parity-oracle --reference ghostty) matches noa.

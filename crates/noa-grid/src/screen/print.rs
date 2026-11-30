@@ -135,13 +135,11 @@ impl Screen {
                 self.cursor.x = left;
                 self.cursor.pending_wrap = false;
             } else {
-                let blank = self.blank();
-                let (x, y) = (self.cursor.x as usize, self.cursor.y as usize);
-                let Some(row) = self.grid.get_mut(y) else {
-                    return;
-                };
-                Self::clear_wide_at(row, x, &blank);
-                row.dirty = true;
+                // Without autowrap a wide character that does not fit before
+                // the right margin is dropped: the cell keeps what it had
+                // (xterm and Ghostty agree). The latch is cleared as xterm
+                // does; Ghostty keeps it, which only shows if autowrap is
+                // turned back on before the next character.
                 self.cursor.pending_wrap = false;
                 self.last_printed = Some(c);
                 return;
@@ -840,14 +838,8 @@ impl Screen {
                     self.cursor.pending_wrap = false;
                 } else {
                     // No room before the margin and no autowrap: the scalar
-                    // drops, clearing any wide pair under the cursor (matches
-                    // the per-scalar path).
-                    let x = self.cursor.x as usize;
-                    let Some(row) = self.grid.get_mut(self.cursor.y as usize) else {
-                        return;
-                    };
-                    Self::clear_wide_at(row, x, &blank);
-                    row.dirty = true;
+                    // drops and the cell keeps what it had (matches the
+                    // per-scalar path).
                     self.cursor.pending_wrap = false;
                     self.last_printed = Some(first);
                     pending = chars.next();

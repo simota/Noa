@@ -100,11 +100,16 @@ fn ac_aln_002_homes_cursor() {
     assert_eq!(t.primary.cursor.x, 0);
 }
 
+/// DECALN resets the scroll region and the left/right margins. This test
+/// used to pin the opposite; xterm 390 and Ghostty's own VT core both reset
+/// them (`tests/parity/fixtures/decaln_resets_margins.txt` shows it through
+/// scrolling and the cursor report on both references).
 #[test]
-fn ac_aln_003_leaves_scroll_region_unchanged() {
-    let t = run_size(5, 8, b"\x1b[2;5r\x1b#8");
-    assert_eq!(t.primary.region.top, 1);
-    assert_eq!(t.primary.region.bottom, 4);
+fn ac_aln_003_resets_scroll_region_and_margins() {
+    let t = run_size(5, 8, b"\x1b[2;5r\x1b[?69h\x1b[2;4s\x1b#8");
+    assert_eq!(t.primary.region.top, 0);
+    assert_eq!(t.primary.region.bottom, 7);
+    assert_eq!(t.primary.horizontal_margins, None);
 }
 
 #[test]

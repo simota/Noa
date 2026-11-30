@@ -2,10 +2,12 @@
 ## rows: 2
 ## mode: text
 ## input:
-abcde\e[1K
+abcde\e[1KX
 ## expect:
-
+    X
 
 # cursor: 0,4 (pending-wrap)
 ## why:
-EL 1 with the deferred-wrap latch set erases through the last column.
+EL 1 with the deferred-wrap latch set erases through the last column and,
+like every ED and EL, clears the latch: X overwrites the last column
+instead of wrapping (xterm and Ghostty agree).

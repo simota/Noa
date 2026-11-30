@@ -1,0 +1,16 @@
+## cols: 5
+## rows: 5
+## mode: text
+## input:
+abcde\e[KX\r\n\nfghij\e[2KY\r\n\nklmno\e[JZ
+## expect:
+abcdX
+
+    Y
+
+klmnZ
+# cursor: 4,4 (pending-wrap)
+## why:
+EL 0, EL 2 and ED 0 issued with the deferred-wrap latch set clear it, so the
+next character overwrites the last column instead of wrapping (found by
+differential fuzzing; xterm and Ghostty agree).

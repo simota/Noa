@@ -12,3 +12,5 @@ Primary device attributes reply.
 reference: the device-attributes reply is an identity, not shared behavior:
 xterm 390 reports a VT420 with its feature list; noa replies in the shape of
 Ghostty's VT220-class reply (62 ... 22), adding 4 for its Sixel support.
+The Ghostty reference cannot confirm the reply: its wasm API answers only
+DSR 5 and 6, so replies are not compared there.

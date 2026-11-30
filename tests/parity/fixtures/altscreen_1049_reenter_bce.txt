@@ -1,0 +1,18 @@
+## cols: 4
+## rows: 3
+## mode: text
+## input:
+\e[?47h\e[45m\e[?1049hX
+## expect:
+X
+
+
+# cursor: 0,1
+## why:
+Clearing the alternate screen on ?1049 entry leaves default-coloured cells
+(the pen background is not used), as in xterm.
+## ghostty-divergence:
+unverified: the Ghostty reference build clears the alternate screen with the
+pen background (magenta) when ?1049 is set while already on it, as its
+erase commands do; xterm 390 clears to default colours. Not confirmed for
+shipping Ghostty.

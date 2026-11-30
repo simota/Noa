@@ -3,13 +3,16 @@
 //! Feeds raw byte streams through the real parse→state pipeline
 //! ([`noa_vt::Stream`] → [`noa_grid::Terminal`]) and renders the final screen
 //! as a stable, diffable text dump. Fixture files under `fixtures/` pin the
-//! observable behavior; the same runner is the seam where a Ghostty oracle
-//! (and esctest2/vttest corpora) plugs in later. See `README.md` in this
-//! directory for the fixture format and the bless workflow.
+//! observable behavior. The `parity-oracle` binary replays the same inputs
+//! in two reference terminals, xterm ([`xterm`]) and Ghostty's own VT core
+//! ([`ghostty`]), and fuzzes against Ghostty ([`fuzz`]). See `README.md` in
+//! this directory for the fixture format, the bless workflow and the oracle.
 
 pub mod diff;
 pub mod dump;
 pub mod fixture;
+pub mod fuzz;
+pub mod ghostty;
 pub mod oracle;
 pub mod xterm;
 

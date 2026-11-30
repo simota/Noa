@@ -15,3 +15,6 @@ gap: noa has no protected-cell attribute (DECSCA) and its DECSEL/DECSED
 erase everything, so A and C are erased. xterm keeps them, and Ghostty
 implements protected cells (DECSCA, and ISO SPA/EPA) with selective erase.
 Needs a per-cell protected bit; Cell is held at 24 bytes.
+## ghostty-divergence:
+gap: the Ghostty reference keeps A and C through DECSEL/DECSED, as xterm
+does; noa has no protected-cell attribute and erases them.

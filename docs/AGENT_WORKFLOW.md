@@ -491,3 +491,7 @@ With no `--agent` or `--dir`, an agent whose home directory (`~/.claude`,
 `~/.codex`, `~/.gemini/antigravity-cli`) does not exist is skipped. Each skill
 is a symbolic link to the checkout, so it follows `git pull`. The script
 leaves anything else already at the destination alone.
+Repeat `--dir` or `--agent` to select multiple destinations. Quote directory
+paths: each `--dir` value is used literally, including spaces, wildcard
+characters and newlines. An empty directory or invalid argument is rejected
+before any links are changed; `--uninstall` can appear before or after targets.

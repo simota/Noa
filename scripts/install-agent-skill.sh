@@ -15,59 +15,50 @@
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd -P)
-agents=""
-dirs=""
 uninstall=0
+explicit_targets=0
 
 agent_dir() {
   case $1 in
-    claude) echo "$HOME/.claude/skills" ;;
-    codex) echo "$HOME/.codex/skills" ;;
-    agy) echo "$HOME/.gemini/antigravity-cli/skills" ;;
+    claude) printf '%s\n' "$HOME/.claude/skills" ;;
+    codex) printf '%s\n' "$HOME/.codex/skills" ;;
+    agy) printf '%s\n' "$HOME/.gemini/antigravity-cli/skills" ;;
     *) echo "unknown agent: $1 (claude, codex or agy)" >&2; exit 2 ;;
   esac
 }
 
-while [ $# -gt 0 ]; do
-  case $1 in
-    --agent) [ $# -ge 2 ] || { echo "--agent needs a name" >&2; exit 2; }; agent_dir "$2" >/dev/null; agents="$agents $2"; shift 2 ;;
-    --dir) [ $# -ge 2 ] || { echo "--dir needs a directory" >&2; exit 2; }; dirs="$dirs
-$2"; shift 2 ;;
-    --uninstall) uninstall=1; shift ;;
-    -h | --help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "unknown argument: $1" >&2; exit 2 ;;
-  esac
-done
+# Validate every argument before writing, and find --uninstall regardless of
+# its position. A function keeps the original argument boundaries for later:
+# a quoted directory may contain glob characters or even a newline.
+validate_args() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --agent) [ $# -ge 2 ] || { echo "--agent needs a name" >&2; exit 2; }; agent_dir "$2" >/dev/null; explicit_targets=1; shift 2 ;;
+      --dir) [ $# -ge 2 ] && [ -n "$2" ] || { echo "--dir needs a non-empty directory" >&2; exit 2; }; explicit_targets=1; shift 2 ;;
+      --uninstall) uninstall=1; shift ;;
+      -h | --help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+  done
+}
+validate_args "$@"
 
-# With neither --agent nor --dir, every agent installed on this machine.
-if [ -z "$agents" ] && [ -z "$dirs" ]; then
-  agents="claude codex agy"
-  skip_missing=1
-else
-  skip_missing=0
-fi
-for agent in $agents; do
-  dir=$(agent_dir "$agent")
-  if [ "$skip_missing" = 1 ] && [ ! -d "$(dirname "$dir")" ]; then
-    echo "skip $agent ($(dirname "$dir") not found)"
-    continue
-  fi
-  dirs="$dirs
-$dir"
+found_skill=0
+for manifest in "$here"/skills/*/SKILL.md; do
+  if [ -f "$manifest" ]; then found_skill=1; break; fi
 done
-
-skills=$(for f in "$here"/skills/*/SKILL.md; do [ -f "$f" ] && basename "$(dirname "$f")"; done)
-[ -n "$skills" ] || { echo "no skills found under $here/skills" >&2; exit 1; }
+[ "$found_skill" = 1 ] || { echo "no skills found under $here/skills" >&2; exit 1; }
 
 status=0
-old_ifs=$IFS
-IFS='
-'
-for dir in $dirs; do
-  [ -n "$dir" ] || continue
-  for name in $skills; do
-    source="$here/skills/$name"
-    link="$dir/$name"
+install_dir() {
+  destination=$1
+  # Keep relative paths beginning with '-' from becoming utility options.
+  case $destination in -*) destination="./$destination" ;; esac
+  for manifest in "$here"/skills/*/SKILL.md; do
+    [ -f "$manifest" ] || continue
+    source=${manifest%/SKILL.md}
+    name=${source##*/}
+    link="$destination/$name"
     if [ -L "$link" ] && [ "$(readlink "$link")" = "$source" ]; then
       if [ "$uninstall" = 1 ]; then
         rm "$link"
@@ -81,11 +72,30 @@ for dir in $dirs; do
     elif [ "$uninstall" = 1 ]; then
       echo "$link is not installed"
     else
-      mkdir -p "$dir"
+      mkdir -p "$destination"
       ln -s "$source" "$link"
       echo "installed: $link -> $source"
     fi
   done
-done
-IFS=$old_ifs
+}
+
+if [ "$explicit_targets" = 0 ]; then
+  # With neither --agent nor --dir, every agent installed on this machine.
+  for agent in claude codex agy; do
+    dir=$(agent_dir "$agent")
+    if [ ! -d "$(dirname "$dir")" ]; then
+      echo "skip $agent ($(dirname "$dir") not found)"
+      continue
+    fi
+    install_dir "$dir"
+  done
+else
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --agent) install_dir "$(agent_dir "$2")"; shift 2 ;;
+      --dir) install_dir "$2"; shift 2 ;;
+      --uninstall) shift ;;
+    esac
+  done
+fi
 exit "$status"

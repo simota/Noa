@@ -13,12 +13,13 @@ AGENT_DIRS = {
 }
 
 
-def run(*args, home):
+def run(*args, home, cwd=None):
     return subprocess.run(
         ["sh", str(SCRIPT), *args],
         capture_output=True,
         text=True,
         env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        cwd=cwd,
     )
 
 
@@ -89,6 +90,83 @@ class InstallAgentSkillTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLinked(skills)
         self.assertFalse(self.skills_dir("claude").exists())
+
+    def literal_destinations(self):
+        cases = [
+            ("skills[12]", ["skills1", "skills2"]),
+            ("skills*", ["skills-one", "skills-two"]),
+            ("skills?", ["skills1", "skills2"]),
+            ("skills with spaces", []),
+            ("skills\nwith\nnewlines", []),
+        ]
+        for index, (name, siblings) in enumerate(cases):
+            root = self.home / str(index)
+            root.mkdir()
+            destination = root / name
+            neighbors = [root / sibling for sibling in siblings]
+            for directory in [destination, *neighbors]:
+                directory.mkdir()
+            yield destination, neighbors
+
+    def test_install_keeps_directory_arguments_literal(self):
+        for destination, neighbors in self.literal_destinations():
+            with self.subTest(directory=destination.name):
+                for _ in range(2):
+                    result = run("--dir", str(destination), home=self.home, cwd=self.home)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertLinked(destination)
+                    for neighbor in neighbors:
+                        self.assertEqual(list(neighbor.iterdir()), [])
+                self.assertEqual(sorted(p.name for p in destination.iterdir()), NAMES)
+
+    def test_uninstall_keeps_directory_arguments_literal(self):
+        for destination, neighbors in self.literal_destinations():
+            with self.subTest(directory=destination.name):
+                for directory in [destination, *neighbors]:
+                    for name in NAMES:
+                        (directory / name).symlink_to(SKILLS / name)
+                result = run("--dir", str(destination), "--uninstall", home=self.home, cwd=self.home)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(list(destination.iterdir()), [])
+                for neighbor in neighbors:
+                    self.assertLinked(neighbor)
+
+    def test_relative_directory_can_start_with_a_dash(self):
+        destination = self.home / "-skills"
+        result = run("--dir", "-skills", home=self.home, cwd=self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLinked(destination)
+        result = run("--dir", "-skills", "--uninstall", home=self.home, cwd=self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(destination.iterdir()), [])
+
+    def test_empty_directory_is_refused_before_changes(self):
+        result = run("--agent", "codex", "--dir", "", home=self.home)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(self.skills_dir("codex").exists())
+
+    def test_invalid_arguments_are_refused_before_changes(self):
+        destination = self.home / "selected"
+        for args in [("--dir",), ("--agent",), ("--agent", "vim"), ("--unknown",)]:
+            with self.subTest(args=args):
+                result = run("--dir", str(destination), *args, home=self.home)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(destination.exists())
+
+    def test_multiple_targets_and_a_trailing_uninstall_flag(self):
+        first = self.home / "first destination"
+        second = self.home / "second destination"
+        args = ("--agent", "codex", "--dir", str(first), "--agent", "agy", "--dir", str(second))
+        destinations = [first, second, self.skills_dir("codex"), self.skills_dir("agy")]
+        result = run(*args, home=self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for destination in destinations:
+            self.assertLinked(destination)
+        self.assertFalse(self.skills_dir("claude").exists())
+        result = run(*args, "--uninstall", home=self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for destination in destinations:
+            self.assertEqual(list(destination.iterdir()), [])
 
     def test_something_else_in_the_way_is_left_alone(self):
         self.install_hosts("claude", "codex")

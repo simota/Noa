@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+a\xc2\x9b2Cb
+## expect:
+a2Cb
+
+# cursor: 0,5
+## why:
+U+009B (C1 CSI) arriving as UTF-8.
+## divergence:
+unverified: xterm 390 drops U+009B (C1 CSI decoded from UTF-8) without a
+cell or any effect; noa prints it as a one-cell glyph. Whether Ghostty
+executes it as CSI, drops it, or prints it is not confirmed.

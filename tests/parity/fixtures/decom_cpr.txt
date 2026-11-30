@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 6
+## mode: text
+## input:
+\e[3;5r\e[?6h\e[2;3H
+## expect:
+
+
+
+
+
+
+# cursor: 3,2
+## why:
+Under DECOM the CPR reply is relative to the top margin.

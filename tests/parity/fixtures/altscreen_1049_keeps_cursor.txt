@@ -1,0 +1,12 @@
+## cols: 5
+## rows: 2
+## mode: text
+## input:
+P\e[?1049hA
+## expect:
+ A
+
+# cursor: 0,2
+## why:
+1049 saves the cursor and clears the alternate screen but does not move
+the cursor: text printed right after entering continues at the same column.

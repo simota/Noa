@@ -1,0 +1,13 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+abc\e[?47h\e[2;5HX\e[?47lY
+## expect:
+abc
+     Y
+
+# cursor: 1,6
+## why:
+xterm has one cursor shared by both screens: switching with mode 47 keeps
+the position, so Y lands where X left the cursor on the alternate screen.

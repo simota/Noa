@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e]0;title\x07A\e]2;t\e\\B\e]8;;http://x\e\\L\e]8;;\e\\
+## expect:
+ABL
+
+# cursor: 0,3
+## why:
+OSC strings terminated by BEL or ST print nothing.

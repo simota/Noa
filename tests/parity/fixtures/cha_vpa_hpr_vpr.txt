@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+\e[5GA\e[3dB\e[2aC\e[eD\e[1`E\e[0GF
+## expect:
+    A
+
+     B  C
+F        D
+
+# cursor: 3,1
+## why:
+CHA (G), VPA (d), HPR (a), VPR (e) and HPA (`) are absolute/relative moves
+that leave the other coordinate alone; 0 means 1.

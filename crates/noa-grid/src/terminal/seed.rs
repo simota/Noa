@@ -127,10 +127,10 @@ impl Terminal {
         // Restoring a screen without explicit horizontal margins disables
         // DECLRMM. Preserve the global mode when the active screen uses the
         // full width so subsequent live DECSLRM sequences keep their meaning.
-        if screen.horizontal_margins.is_none()
-            && self.modes.left_right_margin()
-            && !restore_declrmm_from_inactive_screen(&mut seed, self)
-        {
+        // (Enabling it leaves the margins unset, and the hidden screen's
+        // margins need no restoring: switching screens carries the active
+        // screen's margins over.)
+        if screen.horizontal_margins.is_none() && self.modes.left_right_margin() {
             write_private_mode(&mut seed, 69, true);
         }
 
@@ -168,32 +168,6 @@ fn write_progress(seed: &mut String, progress: Option<TerminalProgress>) {
         TerminalProgress::Paused(None) => write!(seed, "\x1b]9;4;4\x1b\\"),
     }
     .expect("writing to String cannot fail");
-}
-
-fn restore_declrmm_from_inactive_screen(seed: &mut String, terminal: &Terminal) -> bool {
-    let inactive = if terminal.active_is_alt {
-        Some(&terminal.primary)
-    } else {
-        terminal.alt.as_ref()
-    };
-    let Some(inactive) = inactive.filter(|screen| screen.horizontal_margins.is_some()) else {
-        return false;
-    };
-
-    // DECLRMM is global but enabling it materializes margins on the current
-    // Screen. Toggle to the inactive screen, restore its already-present
-    // margins and cursor, then return without changing the active screen's
-    // intentional `None` geometry.
-    write_private_mode(seed, 47, !terminal.active_is_alt);
-    write_horizontal_margins(seed, inactive);
-    if terminal.modes.origin_mode() {
-        write_cursor_origin_relative(seed, inactive, inactive.cursor, terminal.modes.autowrap());
-    } else {
-        write_cursor(seed, inactive, inactive.cursor, terminal.modes.autowrap());
-    }
-    write_cursor_style_exact(seed, inactive.cursor.style);
-    write_private_mode(seed, 47, terminal.active_is_alt);
-    true
 }
 
 fn write_screen_snapshot(seed: &mut String, screen: &Screen, autowrap: bool) {

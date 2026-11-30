@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+abc\x08\x08X\r\nY\x08\x08Z
+## expect:
+aXc
+Z
+
+# cursor: 1,1
+## why:
+BS moves left one column and stops at column 0; CR returns to column 0.

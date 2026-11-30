@@ -1,0 +1,10 @@
+## cols: 6
+## rows: 1
+## mode: text
+## input:
+abcdef\e[1;1H\e[4hXY\e[4l
+## expect:
+XYabcd
+# cursor: 0,2
+## why:
+IRM insertion drops the characters pushed past the right edge.

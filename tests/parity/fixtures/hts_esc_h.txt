@@ -1,0 +1,10 @@
+## cols: 12
+## rows: 1
+## mode: text
+## input:
+\e[3g\e[4G\eH\e[1G\tA\tB
+## expect:
+   A       B
+# cursor: 0,11 (pending-wrap)
+## why:
+HTS (ESC H) sets a stop at the cursor column.

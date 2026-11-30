@@ -1,0 +1,11 @@
+## cols: 6
+## rows: 1
+## mode: text
+## input:
+abcd\e[1;2H\e[4h漢\e[4l
+## expect:
+a漢bcd
+# cursor: 0,3
+## why:
+IRM inserting a wide character shifts the rest of the line by two cells and
+drops what falls off the edge.

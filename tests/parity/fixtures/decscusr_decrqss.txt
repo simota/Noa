@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 1
+## mode: text
+## input:
+\e[3 q\eP$q q\e\\\e[0 q\eP$q q\e\\
+## expect:
+
+# cursor: 0,0
+## why:
+DECSCUSR sets the cursor style; DECRQSS SP q reports it (0 reads back as
+the default style).

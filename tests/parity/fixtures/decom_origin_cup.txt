@@ -1,0 +1,16 @@
+## cols: 10
+## rows: 6
+## mode: text
+## input:
+\e[2;4r\e[?6h\e[1;1HA\e[99;1HB\e[?6l\e[1;1HC
+## expect:
+C
+A
+
+B
+
+
+# cursor: 0,1
+## why:
+DECOM makes CUP relative to the scroll region and confines it there;
+resetting DECOM homes the cursor to the screen origin.

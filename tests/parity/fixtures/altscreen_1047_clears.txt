@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+\e[?1047hA\e[?1047l\e[?1047hB
+## expect:
+ B
+
+
+# cursor: 0,2
+## why:
+Mode 1047 clears the alternate screen when leaving it.

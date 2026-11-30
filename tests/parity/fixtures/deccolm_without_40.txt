@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+abc\e[?3hX
+## expect:
+abcX
+
+# cursor: 0,4
+## why:
+DECCOLM (?3) is ignored unless mode 40 allows 80/132 switching, so the screen
+is neither cleared nor resized.

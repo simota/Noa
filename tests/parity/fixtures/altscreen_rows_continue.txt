@@ -1,0 +1,13 @@
+## cols: 5
+## rows: 3
+## mode: text
+## input:
+A\r\nB\r\nC\r\nD\e[?1049hX\r\nY\r\nZ
+## expect:
+ X
+Y
+Z
+# cursor: 2,1
+## why:
+Entering 1049 on the bottom row keeps the cursor there, so the following
+line feeds scroll the (fresh) alternate screen.

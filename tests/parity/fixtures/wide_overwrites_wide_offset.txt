@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 1
+## mode: text
+## input:
+漢字\e[1;2H漢
+## expect:
+ 漢
+# cursor: 0,3
+## why:
+A wide character printed one column into an existing wide pair clears
+both wide characters it overlaps.

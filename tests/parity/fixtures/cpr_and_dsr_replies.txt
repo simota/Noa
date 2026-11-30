@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+\e[2;3H\e[6n\e[5n
+## expect:
+
+
+
+# cursor: 1,2
+## why:
+DSR 6 (CPR) and DSR 5 replies.

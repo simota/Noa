@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+👍x\r\né😀
+## expect:
+👍x
+é😀
+# cursor: 1,3
+## why:
+Emoji in the wide (East Asian Wide) range occupy two cells.

@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+a\r\nb\r\nc\e[9S\e[3;1Hz\e[9T
+## expect:
+
+
+
+# cursor: 2,1
+## why:
+SU/SD counts larger than the region clear it entirely.

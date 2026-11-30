@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+漢字\e[1;2HX\e[2;1H漢字\e[2;3HY
+## expect:
+ X字
+漢Y
+# cursor: 1,3
+## why:
+Printing over either half of a wide character erases the whole wide
+character.

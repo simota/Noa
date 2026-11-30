@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+\e[2;5H\e[sA\e[3;1HB\e[uC
+## expect:
+
+    C
+B
+# cursor: 1,5
+## why:
+SCOSC/SCORC (CSI s / CSI u) save and restore the cursor position.

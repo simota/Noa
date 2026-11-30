@@ -231,9 +231,11 @@ source code. Compatibility targets observable terminal behavior, not
 source-level equivalence.
 
 - Parity is protected by fixture-based regression tests
-  ([tests/parity](tests/parity/README.md)). Automated differential comparison
-  against a running Ghostty is not implemented yet, and some advanced terminal
-  behavior may still differ.
+  ([tests/parity](tests/parity/README.md)), and `scripts/parity-oracle.sh`
+  replays the same fixtures in a real xterm and diffs the screens and
+  replies. Automated comparison against a running Ghostty is not implemented
+  yet; fixtures where xterm and Ghostty may differ are marked, and some
+  advanced terminal behavior may still differ.
 - macOS is the primary platform.
 
 On Linux, as listed in

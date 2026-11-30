@@ -1,0 +1,17 @@
+## cols: 12
+## rows: 2
+## mode: text
+## input:
+漢\e[2b\r\nA\r\e[2b
+## expect:
+漢漢漢
+AA
+# cursor: 1,2
+## why:
+REP repeats the last printed character even after a control moved the
+cursor; a wide character repeats as wide.
+## divergence:
+unverified: xterm 390 ignores REP unless the character right before it was a
+graphic character (here a CR intervened), so row 1 keeps a single "A"; noa
+repeats the last printed character regardless. Ghostty's rule is not
+confirmed.

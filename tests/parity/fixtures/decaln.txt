@@ -1,0 +1,12 @@
+## cols: 5
+## rows: 3
+## mode: text
+## input:
+ab\e[2;3r\e#8X
+## expect:
+XEEEE
+EEEEE
+EEEEE
+# cursor: 0,1
+## why:
+DECALN fills the screen with E, resets the margins and homes the cursor.

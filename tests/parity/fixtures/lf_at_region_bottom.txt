@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+R0\r\nR1\r\nR2\r\nR3\r\nR4\e[2;3r\e[3;1H\nX\e[5;1H\nY
+## expect:
+R0
+R2
+X
+R3
+Y4
+# cursor: 4,1
+## why:
+LF at the region's bottom margin scrolls the region; LF on the last screen
+row below the region does not scroll anything.

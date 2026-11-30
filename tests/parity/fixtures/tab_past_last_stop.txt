@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\t\t\tX\r\n\e[3g\tY
+## expect:
+         X
+         Y
+# cursor: 1,9 (pending-wrap)
+## why:
+HT with no further tab stop goes to the last column; after TBC 3 (clear all)
+HT also goes to the last column.

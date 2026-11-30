@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e(0lqk\e(Bx\r\n\e)0\x0eqx\x0fq
+## expect:
+┌─┐x
+─│q
+# cursor: 1,3
+## why:
+DEC Special Graphics in G0 (ESC ( 0) and G1 shifted in with SO/SI map
+line-drawing letters to box-drawing characters.

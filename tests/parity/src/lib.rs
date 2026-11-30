@@ -10,10 +10,12 @@
 pub mod diff;
 pub mod dump;
 pub mod fixture;
+pub mod oracle;
+pub mod xterm;
 
 #[cfg(test)]
 mod tests;
 
 pub use diff::render_diff;
 pub use dump::{DumpMode, run_fixture, run_fixture_with_mode};
-pub use fixture::Fixture;
+pub use fixture::{DivergenceKind, Fixture};

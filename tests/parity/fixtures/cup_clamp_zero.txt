@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+\e[3;4HA\e[99;99HB\e[HC\e[0;0HD\e[5;0HE
+## expect:
+D
+
+   A
+
+E        B
+# cursor: 4,1
+## why:
+CUP clamps rows/columns past the edge to the last row/column, and a 0
+parameter means 1 (so CSI 0;0 H is home).

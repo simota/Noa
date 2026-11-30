@@ -837,7 +837,10 @@ impl Screen {
     pub fn cursor_up(&mut self, n: u16) {
         self.cursor.pending_wrap = false;
         let n = n.max(1);
-        let top = if self.cursor.y >= self.region.top && self.cursor.y <= self.region.bottom {
+        // The top margin stops the cursor whenever it starts at or below it,
+        // including from below the region (xterm, Ghostty); only a cursor
+        // above the region can reach row 0.
+        let top = if self.cursor.y >= self.region.top {
             self.region.top
         } else {
             0
@@ -848,7 +851,9 @@ impl Screen {
     pub fn cursor_down(&mut self, n: u16) {
         self.cursor.pending_wrap = false;
         let n = n.max(1);
-        let bottom = if self.cursor.y >= self.region.top && self.cursor.y <= self.region.bottom {
+        // Mirror of `cursor_up`: the bottom margin stops a cursor that starts
+        // at or above it, including from above the region.
+        let bottom = if self.cursor.y <= self.region.bottom {
             self.region.bottom
         } else {
             self.rows.saturating_sub(1)
@@ -957,8 +962,9 @@ impl Screen {
         )
     }
 
+    // HT/CHT/CBT leave the deferred-wrap latch alone (xterm, Ghostty): at
+    // the right margin a tab does not move, and the next print still wraps.
     pub fn tab(&mut self, n: u16) {
-        self.cursor.pending_wrap = false;
         for _ in 0..n.max(1) {
             self.cursor.x = self
                 .tabstops
@@ -968,7 +974,6 @@ impl Screen {
     }
 
     pub fn tab_back(&mut self, n: u16) {
-        self.cursor.pending_wrap = false;
         for _ in 0..n.max(1) {
             self.cursor.x = self
                 .tabstops
@@ -989,11 +994,10 @@ impl Screen {
         self.tabstops.clear_all();
     }
 
+    /// DECLRMM on. Margins stay unset (`None` already means the full width,
+    /// which is what enabling the mode leaves in effect) until DECSLRM sets
+    /// them; so does any margin a previous DECSLRM left in place.
     pub fn enable_horizontal_margins(&mut self) {
-        self.horizontal_margins = Some(HorizontalMargins {
-            left: 0,
-            right: self.cols.saturating_sub(1),
-        });
         self.cursor.x = self.clamp_x_to_margins(self.cursor.x);
     }
 
@@ -1191,6 +1195,9 @@ impl Screen {
         {
             return;
         }
+        // IL/DL that act return the cursor to the left margin (VT510; xterm,
+        // Ghostty).
+        self.cursor.x = self.left_margin();
         let start = self.cursor.y as usize;
         let bottom = self.region.bottom as usize;
         let len = bottom - start + 1;
@@ -1220,6 +1227,9 @@ impl Screen {
         {
             return;
         }
+        // IL/DL that act return the cursor to the left margin (VT510; xterm,
+        // Ghostty).
+        self.cursor.x = self.left_margin();
         let start = self.cursor.y as usize;
         let bottom = self.region.bottom as usize;
         let len = bottom - start + 1;

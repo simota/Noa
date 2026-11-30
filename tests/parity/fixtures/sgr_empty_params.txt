@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: attrs
+## input:
+\e[31m\e[;1ma\e[mb
+## expect:
+0: [0-0] "a" attrs=bold
+0: [1-1] "b"
+# cursor: 0,2
+## why:
+Empty SGR parameters are 0: CSI ; 1 m resets then bolds; CSI m resets.

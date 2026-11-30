@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 1
+## mode: attrs
+## input:
+\e[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;1mA
+## expect:
+0: [0-0] "A"
+# cursor: 0,1
+## why:
+An SGR with more parameters than the parser keeps.
+## divergence:
+reference: xterm 390 still applies the 36th SGR parameter (bold). noa keeps
+at most 32 CSI parameters (noa_vt::csi::MAX_PARAMS) and ignores a longer
+sequence; Ghostty's parser also caps the parameter count below 36, so
+neither applies the trailing bold.

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/parity-oracle.sh` replays the parity fixtures in a real xterm and
+  diffs screen contents, renditions, cursor reports and replies against noa.
+  The fixture corpus grows from 20 to 104 cases; fixtures that are known to
+  differ from xterm say why (`## divergence:`).
+
+### Fixed
+
+- Terminal: the cursor (position, pending wrap, SGR pen), scroll margins and
+  tab stops are shared by the primary and alternate screens, as in xterm and
+  Ghostty. Leaving `?47`/`?1047` no longer puts the cursor back where the
+  primary screen last had it, and `?1049h` no longer starts the alternate
+  screen with its own margins and tab stops.
+- Terminal: CUU from below the scroll region stops at the top margin, and CUD
+  from above it at the bottom margin.
+- Terminal: IL and DL move the cursor to the left margin.
+- Terminal: HT, CHT and CBT keep the pending-wrap state, so the next
+  character still wraps.
+
 ## [0.9.27] - 2026-11-29
 
 Repository widgets gain richer layout and state controls, and the Review,

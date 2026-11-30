@@ -1,0 +1,17 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+a\xffb\xe6\xbcc\xc0\xafd
+## expect:
+a�b�c��d
+
+# cursor: 0,8
+## why:
+Malformed UTF-8 (a stray byte, a truncated sequence, an overlong form) prints
+U+FFFD replacement characters.
+## divergence:
+reference: xterm 390 renders malformed UTF-8 with its own substitutions
+("#" for some bytes, one U+FFFD per byte for others). noa emits one U+FFFD
+per maximal subpart (the Unicode-recommended practice that Ghostty's UTF-8
+decoder follows).

@@ -1,0 +1,11 @@
+## cols: 5
+## rows: 2
+## mode: text
+## input:
+abcde\e[1K
+## expect:
+
+
+# cursor: 0,4 (pending-wrap)
+## why:
+EL 1 with the deferred-wrap latch set erases through the last column.

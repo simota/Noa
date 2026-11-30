@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+abcdef\e[1;2H\e[4hXY\e[4lZ
+## expect:
+aXYZcdef
+
+# cursor: 0,4
+## why:
+IRM (SM 4) shifts the rest of the line right on print; RM 4 restores
+replace mode.

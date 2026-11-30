@@ -1,0 +1,12 @@
+## cols: 20
+## rows: 2
+## mode: text
+## input:
+\e[3g\e[5G\eH\e[?1049h\r\tX
+## expect:
+    X
+
+# cursor: 0,5
+## why:
+Tab stops belong to the terminal: a stop set on the primary screen applies
+on the alternate screen.

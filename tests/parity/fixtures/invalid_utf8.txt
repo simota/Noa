@@ -15,3 +15,5 @@ reference: xterm 390 renders malformed UTF-8 with its own substitutions
 ("#" for some bytes, one U+FFFD per byte for others). noa emits one U+FFFD
 per maximal subpart (the Unicode-recommended practice that Ghostty's UTF-8
 decoder follows).
+Confirmed: the Ghostty reference matches noa (one U+FFFD per maximal
+subpart).

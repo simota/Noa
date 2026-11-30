@@ -1,0 +1,14 @@
+## cols: 4
+## rows: 3
+## mode: text
+## input:
+ab\r\ncd\e[0T\e[TX
+## expect:
+
+abX
+cd
+# cursor: 1,3
+## why:
+SD with an explicit 0 scrolls nothing (xterm and Ghostty agree); SD with no
+parameter scrolls one line, so "ab"/"cd" move down once and X lands on the
+cursor row.

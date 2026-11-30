@@ -1,0 +1,14 @@
+## cols: 5
+## rows: 3
+## mode: text
+## input:
+\e[?1049habcde\e[?1047lC
+## expect:
+    C
+
+
+# cursor: 0,4 (pending-wrap)
+## why:
+Leaving the alternate screen with ?1047 clears it first, so the latch the
+cursor carries back is cleared and C overwrites the last column (xterm and
+Ghostty agree).

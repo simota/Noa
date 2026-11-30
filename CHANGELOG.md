@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   diffs screen contents, renditions, cursor reports and replies against noa.
   The fixture corpus grows from 20 to 104 cases; fixtures that are known to
   differ from xterm say why (`## divergence:`).
+- `scripts/parity-oracle.sh --reference ghostty` replays the fixtures in
+  Ghostty's own VT core (the `ghostty-web` npm package's WebAssembly build,
+  fetched at run time and checked against a pinned sha512) and compares every
+  cell, colour and style flag, background colour erase included. Known
+  differences are declared per fixture (`## ghostty-divergence:`). The four
+  fixtures whose Ghostty behavior was unverified now match Ghostty.
+- `--fuzz N` generates random control sequences, compares noa with Ghostty,
+  and shrinks each divergence to a minimal case (`--fuzz-out` writes them as
+  fixtures for triage against xterm). The corpus grows to 123 fixtures.
 
 ### Fixed
 
@@ -26,6 +35,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Terminal: IL and DL move the cursor to the left margin.
 - Terminal: HT, CHT and CBT keep the pending-wrap state, so the next
   character still wraps.
+- Terminal, found by fuzzing against Ghostty and confirmed by xterm:
+  - DECRC, SCORC, `?1048l` and `?1049l` with nothing saved restore the
+    power-on cursor (home, default pen, origin mode off) instead of nothing.
+  - EL and ED clear the pending-wrap state, so the next character overwrites
+    the last column instead of wrapping.
+  - IL and DL outside the scroll region leave the pending-wrap state alone.
+  - SD with an explicit 0 scrolls nothing.
+  - VPR is stopped by the bottom margin only in origin mode.
+  - DECALN resets the scroll region and left/right margins and clears the
+    pen's attribute flags.
+  - With autowrap off, a wide character that does not fit is dropped without
+    erasing the last cell.
+  - `?1049l` no longer clears the alternate screen (only `?1049h` does, on
+    entry); setting `?1049` again while on the alternate screen keeps the
+    cursor, saves it on that screen and clears the pending-wrap state, as
+    does leaving with `?1047l`.
 
 ## [0.9.27] - 2026-11-29
 

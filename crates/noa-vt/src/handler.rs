@@ -354,6 +354,12 @@ pub trait Handler {
     // ── cursor movement ────────────────────────────────────────────
     fn cursor_up(&mut self, n: u16);
     fn cursor_down(&mut self, n: u16);
+    /// `VPR` — down `n` rows. Unlike CUD it is not stopped by the bottom
+    /// margin unless origin mode is on (xterm, Ghostty); handlers without
+    /// margins can keep the CUD default.
+    fn vertical_position_relative(&mut self, n: u16) {
+        self.cursor_down(n);
+    }
     fn cursor_forward(&mut self, n: u16);
     fn cursor_backward(&mut self, n: u16);
     /// `CNL` — down `n` lines and to column 1.

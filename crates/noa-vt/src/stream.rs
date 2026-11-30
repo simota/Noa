@@ -523,7 +523,8 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
     match csi.final_byte {
         b'@' if plain => h.insert_blank_chars(csi.param(0, 1)),
         b'A' => h.cursor_up(csi.param(0, 1)),
-        b'B' | b'e' => h.cursor_down(csi.param(0, 1)),
+        b'B' => h.cursor_down(csi.param(0, 1)),
+        b'e' => h.vertical_position_relative(csi.param(0, 1)),
         b'C' | b'a' => h.cursor_forward(csi.param(0, 1)),
         b'D' => h.cursor_backward(csi.param(0, 1)),
         b'E' => h.cursor_next_line(csi.param(0, 1)),
@@ -534,7 +535,12 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
         b'M' if plain => h.delete_lines(csi.param(0, 1)),
         b'P' if plain => h.delete_chars(csi.param(0, 1)),
         b'S' if plain => h.scroll_up(csi.param(0, 1)),
-        b'T' if plain => h.scroll_down(csi.param(0, 1)),
+        // SD: an explicit 0 scrolls nothing (xterm and Ghostty agree), unlike
+        // most controls, where 0 means the default of 1.
+        b'T' if plain => match csi.params().first() {
+            Some(0) => {}
+            _ => h.scroll_down(csi.param(0, 1)),
+        },
         b'X' if plain => h.erase_chars(csi.param(0, 1)),
         b'Z' if plain => h.tab_back(csi.param(0, 1)),
         b'b' if plain => h.repeat_preceding_char(csi.param(0, 1)),

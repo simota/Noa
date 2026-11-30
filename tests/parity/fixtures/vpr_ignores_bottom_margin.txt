@@ -1,0 +1,17 @@
+## cols: 6
+## rows: 6
+## mode: text
+## input:
+\e[2;3r\e[13eA\e[2;3r\e[?6h\e[9eB
+## expect:
+
+
+B
+
+
+A
+# cursor: 2,1
+## why:
+VPR is not stopped by the bottom margin (unlike CUD): A lands on the last
+row. In origin mode it stays inside the region, so B lands on its bottom
+row (xterm and Ghostty agree).

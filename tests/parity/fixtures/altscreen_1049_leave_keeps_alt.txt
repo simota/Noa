@@ -1,0 +1,13 @@
+## cols: 6
+## rows: 2
+## mode: text
+## input:
+\e[?1049hPNH\e[?1049l\e[?47h
+## expect:
+PNH
+
+# cursor: 0,0
+## why:
+Resetting ?1049 does not clear the alternate screen (only setting it
+clears it, on entry), so switching back with ?47 shows PNH again (xterm and
+Ghostty agree).

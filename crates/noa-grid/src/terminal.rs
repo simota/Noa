@@ -1282,6 +1282,16 @@ impl Terminal {
         if clear || self.alt.is_none() {
             let mut alt = Screen::alternate(self.size.cols, self.size.rows);
             alt.cursor.visible = self.modes.cursor_visible();
+            // Re-entering while already on the alternate screen (`?1049h`
+            // after `?1049h` or `?47h`) clears it but, as in xterm and
+            // Ghostty, keeps the cursor, margins and tab stops it had.
+            if !was_primary && let Some(old) = &self.alt {
+                carry_terminal_state(old, &mut alt);
+                // The clear erases the display, which clears the latch; the
+                // cursor ?1049 just saved there survives it.
+                alt.cursor.pending_wrap = false;
+                alt.saved_cursor = old.saved_cursor;
+            }
             self.alt = Some(alt);
         } else if let Some(alt) = &mut self.alt {
             alt.cursor.visible = self.modes.cursor_visible();
@@ -1312,9 +1322,15 @@ impl Terminal {
         self.primary.scroll_viewport_to_bottom();
         if was_alt && let Some(alt) = &self.alt {
             carry_terminal_state(alt, &mut self.primary);
+            // ?1047l clears the alternate screen before switching, which
+            // clears the latch the cursor carries (xterm, Ghostty).
+            if clear_alt {
+                self.primary.cursor.pending_wrap = false;
+            }
         }
         self.primary.cursor.visible = self.modes.cursor_visible();
-        if restore_cursor && let Some(origin) = self.primary.restore_cursor() {
+        if restore_cursor {
+            let origin = self.primary.restore_cursor();
             self.modes.set(6, false, origin);
         }
         if clear_alt && was_alt {

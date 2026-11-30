@@ -1,0 +1,14 @@
+## cols: 5
+## rows: 3
+## mode: text
+## input:
+S漢UX\e[?1047h\e[?1049hC
+## expect:
+    C
+
+
+# cursor: 0,4 (pending-wrap)
+## why:
+Setting ?1049 again while on the alternate screen clears it, which clears
+the deferred-wrap latch the cursor carried: C overwrites the last column
+instead of wrapping (xterm and Ghostty agree).

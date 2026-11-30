@@ -231,11 +231,16 @@ source code. Compatibility targets observable terminal behavior, not
 source-level equivalence.
 
 - Parity is protected by fixture-based regression tests
-  ([tests/parity](tests/parity/README.md)), and `scripts/parity-oracle.sh`
-  replays the same fixtures in a real xterm and diffs the screens and
-  replies. Automated comparison against a running Ghostty is not implemented
-  yet; fixtures where xterm and Ghostty may differ are marked, and some
-  advanced terminal behavior may still differ.
+  ([tests/parity](tests/parity/README.md)). `scripts/parity-oracle.sh`
+  replays the same fixtures in a real xterm, and with `--reference ghostty`
+  in Ghostty's own VT core (the `ghostty-web` npm package's WebAssembly
+  build, fetched at run time and checked against a pinned hash; nothing of
+  it is vendored or linked). `--fuzz` compares random control sequences
+  against Ghostty and shrinks each divergence. That build's Ghostty version
+  is not pinned, its API answers only DSR queries, and it does not report
+  overline, underline styles or underline colour, so some behavior is
+  still compared against xterm only; fixtures record every known difference
+  from either reference.
 - macOS is the primary platform.
 
 On Linux, as listed in

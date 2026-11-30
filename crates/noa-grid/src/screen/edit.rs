@@ -861,6 +861,18 @@ impl Screen {
         self.cursor.y = self.cursor.y.saturating_add(n).min(bottom);
     }
 
+    /// `VPR`: down `n` rows, stopped only by the last row, or by the bottom
+    /// margin in origin mode.
+    pub fn vertical_position_relative(&mut self, n: u16, origin: bool) {
+        self.cursor.pending_wrap = false;
+        let bottom = if origin {
+            self.region.bottom
+        } else {
+            self.rows.saturating_sub(1)
+        };
+        self.cursor.y = self.cursor.y.saturating_add(n.max(1)).min(bottom);
+    }
+
     pub fn cursor_forward(&mut self, n: u16) {
         self.cursor.pending_wrap = false;
         let n = n.max(1);
@@ -1026,13 +1038,16 @@ impl Screen {
         self.saved_cursor = Some(saved);
     }
 
-    pub fn restore_cursor(&mut self) -> Option<bool> {
-        if let Some(saved) = self.saved_cursor {
-            self.cursor.restore_from(saved);
-            Some(saved.origin_mode)
-        } else {
-            None
-        }
+    /// Restore the saved cursor (DECRC, SCORC, `?1048l`, `?1049l`) and
+    /// return the origin mode it was saved with. With nothing saved, both
+    /// xterm and Ghostty restore the power-on state instead: home, default
+    /// pen, origin mode off.
+    pub fn restore_cursor(&mut self) -> bool {
+        let saved = self
+            .saved_cursor
+            .unwrap_or_else(|| crate::cursor::Cursor::default().into());
+        self.cursor.restore_from(saved);
+        saved.origin_mode
     }
 
     // ── erase ────────────────────────────────────────────────────────
@@ -1048,6 +1063,12 @@ impl Screen {
             if end.y >= self.scrollback.len() {
                 self.selection = None;
             }
+        }
+        // Erasing in the display clears the deferred-wrap latch, so the
+        // next character overwrites the last column instead of wrapping
+        // (xterm and Ghostty agree). ED 3 leaves the screen alone.
+        if mode != EraseDisplay::Scrollback {
+            self.cursor.pending_wrap = false;
         }
         let blank = self.blank();
         let (x, y) = (self.cursor.x as usize, self.cursor.y as usize);
@@ -1089,6 +1110,8 @@ impl Screen {
     }
 
     pub fn erase_line(&mut self, mode: EraseLine) {
+        // Like ED, every EL clears the deferred-wrap latch.
+        self.cursor.pending_wrap = false;
         let blank = self.blank();
         let (x, y) = (self.cursor.x as usize, self.cursor.y as usize);
         let row = &mut self.grid[y];
@@ -1104,8 +1127,16 @@ impl Screen {
     }
 
     /// `DECALN` — fill every cell of the active screen with `'E'` (default
-    /// attributes) and home the cursor. Margins and modes are untouched.
+    /// attributes), reset the scroll region and left/right margins, and
+    /// home the cursor. Modes are untouched; the pen loses its attribute
+    /// flags but keeps its colours. xterm and Ghostty agree on all of this.
     pub fn screen_alignment_test(&mut self) {
+        self.cursor.attrs = CellAttrs::empty();
+        self.region = ScrollRegion {
+            top: 0,
+            bottom: self.rows.saturating_sub(1),
+        };
+        self.horizontal_margins = None;
         let template = Cell {
             ch: 'E',
             ..Cell::default()
@@ -1187,7 +1218,8 @@ impl Screen {
     }
 
     pub fn insert_lines(&mut self, n: u16) {
-        self.cursor.pending_wrap = false;
+        // Outside the scroll region IL/DL do nothing at all, not even clear
+        // the deferred-wrap latch (xterm and Ghostty agree).
         if self.cursor.y < self.region.top
             || self.cursor.y > self.region.bottom
             || self.cursor.x < self.left_margin()
@@ -1195,6 +1227,7 @@ impl Screen {
         {
             return;
         }
+        self.cursor.pending_wrap = false;
         // IL/DL that act return the cursor to the left margin (VT510; xterm,
         // Ghostty).
         self.cursor.x = self.left_margin();
@@ -1219,7 +1252,8 @@ impl Screen {
     }
 
     pub fn delete_lines(&mut self, n: u16) {
-        self.cursor.pending_wrap = false;
+        // Outside the scroll region IL/DL do nothing at all, not even clear
+        // the deferred-wrap latch (xterm and Ghostty agree).
         if self.cursor.y < self.region.top
             || self.cursor.y > self.region.bottom
             || self.cursor.x < self.left_margin()
@@ -1227,6 +1261,7 @@ impl Screen {
         {
             return;
         }
+        self.cursor.pending_wrap = false;
         // IL/DL that act return the cursor to the left margin (VT510; xterm,
         // Ghostty).
         self.cursor.x = self.left_margin();

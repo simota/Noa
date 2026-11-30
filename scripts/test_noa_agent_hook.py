@@ -3,6 +3,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -37,6 +39,33 @@ class AgentHookTests(unittest.TestCase):
         with mock.patch.object(hook.os, "open", side_effect=OSError(6, "Device not configured")), contextlib.redirect_stdout(out):
             hook.deliver(b"\x1b]777;noa-agent;finished;\x1b\\")
         self.assertEqual(json.loads(out.getvalue()), {"terminalSequence": "\x1b]777;noa-agent;finished;\x1b\\"})
+
+    def run_hook(self, data):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", hook.__file__],
+            input=data,
+            capture_output=True,
+            start_new_session=True,
+            timeout=5,
+        )
+
+    def test_cli_reports_without_a_controlling_terminal(self):
+        result = self.run_hook(b'{"hook_event_name":"Stop"}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(json.loads(result.stdout), {"terminalSequence": "\x1b]777;noa-agent;finished;\x1b\\"})
+
+    def test_cli_ignores_unreadable_or_unusable_input(self):
+        deep_input = (
+            b'{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":'
+            + b"[" * 10000 + b"0" + b"]" * 10000 + b"}"
+        )
+        for data in [b"{", b"[]", b"x" * (1024 * 1024 + 1), deep_input]:
+            with self.subTest(bytes=len(data)):
+                result = self.run_hook(data)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr, b"")
 
 
 if __name__ == "__main__":

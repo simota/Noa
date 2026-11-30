@@ -137,8 +137,9 @@ output, which Claude Code writes to the terminal for it (it writes to the
 controlling terminal directly when it has one). Claude Code honours
 `terminalSequence` only for hooks in user settings (`~/.claude/settings.json`),
 not project settings. Agent settings are not changed automatically.
-Malformed, oversized or excessively nested JSON is ignored without producing
-a report or failing the hook.
+Input that is malformed, oversized, or rejected by the JSON decoder's nesting
+limit is ignored without producing a report or failing the hook. Successfully
+decoded events are handled normally.
 
 Merge the following with the existing hooks in `~/.claude/settings.json`,
 replacing the example script path with an absolute path to this checkout. Quote

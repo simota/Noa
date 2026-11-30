@@ -257,7 +257,7 @@ fn ghostty_cells_decode_colours_flags_and_wide_cells() {
     let snap = parse_case(&driver_lines(&[&row], &replies), 8, 1).unwrap();
     assert_eq!(
         snap.render(),
-        "0: \"a\" \"b\"{fg=1 attrs=bold} \"c\"{fg=200} \"d\"{bg=#010203} \"漢e\u{301} \"\n\
+        "0: \"a\" \"b\"{fg=1 attrs=bold} \"c\"{fg=200} \"d\"{bg=#010203} \"漢\\x00e\u{301} \"\n\
          # cursor-report: \\e[1;8R\n# replies: "
     );
     // The same screen from noa compares equal under the projection.
@@ -344,6 +344,40 @@ fn ghostty_spacer_head_is_a_blank_cell() {
         .collect();
     let snap = parse_case(&driver_lines(&[&rows[0], &rows[1]], &replies), 3, 2).unwrap();
     assert_eq!(snap.rows[0].len(), 3, "spacer head kept");
-    assert_eq!(snap.rows[1].len(), 2, "spacer tail skipped");
+    assert_eq!(snap.rows[1].len(), 3, "spacer tail kept as a width marker");
+    assert_eq!(snap.rows[1][1].text, crate::oracle::SPACER);
     assert_eq!(snap.rows[0][2].style.bg, crate::oracle::OColor::Palette(2));
+}
+
+#[test]
+fn ghostty_comparison_sees_cell_widths() {
+    // noa prints 漢 two columns wide; a reference that made it one column
+    // wide must diverge even though the row text is the same and CR leaves
+    // both cursors in column 1 (CPR identical).
+    let noa = Snapshot::from_noa("漢X\r".as_bytes(), 4, 1).unwrap();
+    let narrow = [
+        format!("6f22/{D}/0/1"),
+        format!("58/{D}/0/1"),
+        format!("0/{D}/0/1"),
+        format!("0/{D}/0/1"),
+    ]
+    .join(" ");
+    let wide = [
+        format!("6f22/{D}/0/2"),
+        format!("0/{D}/0/0"),
+        format!("58/{D}/0/1"),
+        format!("0/{D}/0/1"),
+    ]
+    .join(" ");
+    let replies: String = b"\x1b[1;1R\x1b[0n"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let narrow = parse_case(&driver_lines(&[&narrow], &replies), 4, 1).unwrap();
+    let wide = parse_case(&driver_lines(&[&wide], &replies), 4, 1).unwrap();
+    assert!(compare(&noa.as_ghostty_reports(), &narrow.as_ghostty_reports()).is_some());
+    assert_eq!(
+        compare(&noa.as_ghostty_reports(), &wide.as_ghostty_reports()),
+        None
+    );
 }

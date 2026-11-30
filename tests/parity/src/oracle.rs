@@ -177,7 +177,11 @@ impl Snapshot {
             .rows
             .iter()
             .map(|row| {
-                let mut row = row.clone();
+                let mut row: Vec<OCell> = row
+                    .iter()
+                    .filter(|cell| cell.text != SPACER)
+                    .cloned()
+                    .collect();
                 trim_row(&mut row);
                 let mut last = OStyle::default();
                 row.iter()
@@ -274,15 +278,25 @@ impl Snapshot {
     }
 }
 
+/// Text of the cell behind a wide character. The snapshot keeps it so the
+/// Ghostty comparison sees each character's width (a one-column and a
+/// two-column `漢` would otherwise render the same); it takes its lead's
+/// style, so only the width is compared. xterm's print shows no widths, so
+/// [`Snapshot::as_xterm_prints`] drops it.
+pub const SPACER: &str = "\0";
+
 fn noa_row(cells: &[Cell]) -> Vec<OCell> {
-    cells
-        .iter()
-        .filter(|cell| !cell.attrs.contains(CellAttrs::WIDE_SPACER))
-        .map(|cell| OCell {
-            text: cell.text(),
-            style: noa_style(cell),
-        })
-        .collect()
+    let mut row: Vec<OCell> = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let spacer = cell.attrs.contains(CellAttrs::WIDE_SPACER);
+        let style = match row.last() {
+            Some(lead) if spacer => lead.style.clone(),
+            _ => noa_style(cell),
+        };
+        let text = if spacer { SPACER.into() } else { cell.text() };
+        row.push(OCell { text, style });
+    }
+    row
 }
 
 fn ghostty_style(style: &OStyle) -> OStyle {

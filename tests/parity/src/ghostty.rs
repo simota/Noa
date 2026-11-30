@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::oracle::{OCell, OColor, OStyle, PROBE, Snapshot, split_replies};
+use crate::oracle::{OCell, OColor, OStyle, PROBE, SPACER, Snapshot, split_replies};
 
 /// Default colours and the 16 base palette entries the driver configures.
 /// Keep in lockstep with `ghostty/driver.mjs`. They are chosen to be
@@ -152,13 +152,21 @@ fn parse_row(cells: &str, cols: u16) -> Result<Vec<OCell>, String> {
         let width: u8 = width
             .parse()
             .map_err(|_| format!("bad width in `{field}`"))?;
-        // Width 0 is either the spacer behind a wide character, which noa's
-        // snapshot skips the same way, or the spacer head a wide character
-        // leaves in the last column when it wraps, which (like noa's
-        // WIDE_PAD cell) is a blank in the pen's colours and is kept.
+        // Width 0 is either the spacer behind a wide character, kept as a
+        // `SPACER` cell in its lead's style exactly as noa's snapshot keeps
+        // its own (so a width disagreement shows), or the spacer head a wide
+        // character leaves in the last column when it wraps, which (like
+        // noa's WIDE_PAD cell) is a blank in the pen's colours.
         let spacer_tail = width == 0 && after_wide;
         after_wide = width == 2;
         if spacer_tail {
+            let style = row
+                .last()
+                .map_or_else(OStyle::default, |lead: &OCell| lead.style.clone());
+            row.push(OCell {
+                text: SPACER.into(),
+                style,
+            });
             continue;
         }
         let mut text = String::new();

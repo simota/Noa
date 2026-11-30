@@ -32,5 +32,10 @@ if ! command -v xvfb-run >/dev/null 2>&1; then
   echo "parity-oracle: DISPLAY is unset and xvfb-run is not installed; nothing was compared" >&2
   exit 2
 fi
-# xvfb-run passes the program's exit status through.
-exec xvfb-run -a "$BIN" "$@"
+# xvfb-run can replace the program's exit status with its own when it fails
+# to clean up its temporary directory, so carry the status in a file.
+STATUS="$(mktemp)"
+trap 'rm -f "$STATUS"' EXIT
+xvfb-run -a sh -c '"$@"; echo $? > "$0"' "$STATUS" "$BIN" "$@" || true
+code="$(cat "$STATUS")"
+exit "${code:-2}"

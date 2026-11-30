@@ -50,7 +50,8 @@ def main():
         if payload is None:
             return
         deliver(payload)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
+        # Even an input under the byte limit can exceed JSON's nesting limit.
         return
 
 

@@ -137,6 +137,9 @@ output, which Claude Code writes to the terminal for it (it writes to the
 controlling terminal directly when it has one). Claude Code honours
 `terminalSequence` only for hooks in user settings (`~/.claude/settings.json`),
 not project settings. Agent settings are not changed automatically.
+Input that is malformed, oversized, or rejected by the JSON decoder's nesting
+limit is ignored without producing a report or failing the hook. Successfully
+decoded events are handled normally.
 
 Merge the following with the existing hooks in `~/.claude/settings.json`,
 replacing the example script path with an absolute path to this checkout. Quote
@@ -491,3 +494,7 @@ With no `--agent` or `--dir`, an agent whose home directory (`~/.claude`,
 `~/.codex`, `~/.gemini/antigravity-cli`) does not exist is skipped. Each skill
 is a symbolic link to the checkout, so it follows `git pull`. The script
 leaves anything else already at the destination alone.
+Repeat `--dir` or `--agent` to select multiple destinations. Quote directory
+paths: each `--dir` value is used literally, including spaces, wildcard
+characters and newlines. An empty directory or invalid argument is rejected
+before any links are changed; `--uninstall` can appear before or after targets.

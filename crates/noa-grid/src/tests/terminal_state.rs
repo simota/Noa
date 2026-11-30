@@ -793,7 +793,10 @@ fn active_screen_returns_alternate_while_enabled() {
 
     assert!(t.active_is_alt);
     assert_eq!(t.primary.grid[0].cells[0].ch, 'P');
-    assert_eq!(t.active().grid[0].cells[0].ch, 'A');
+    // The cursor is shared across screens (xterm, Ghostty): entering 1049
+    // does not home it, so `A` follows where `P` left off.
+    assert_eq!(t.active().grid[0].cells[0].ch, ' ');
+    assert_eq!(t.active().grid[0].cells[1].ch, 'A');
 }
 
 #[test]
@@ -819,8 +822,12 @@ fn alternate_screen_1047_clears_on_reset() {
     let t = run(b"\x1b[?47hOLD\x1b[?47l\x1b[?1047h\x1b[?1047l\x1b[?47hN");
 
     assert!(t.active_is_alt);
-    assert_eq!(t.active().grid[0].cells[0].ch, 'N');
-    assert_eq!(t.active().grid[0].cells[1].ch, ' ');
+    // OLD was cleared when 1047 was left; the shared cursor is still at the
+    // column OLD ended on, so N lands there.
+    for x in 0..3 {
+        assert_eq!(t.active().grid[0].cells[x].ch, ' ', "column {x}");
+    }
+    assert_eq!(t.active().grid[0].cells[3].ch, 'N');
 }
 
 #[test]
@@ -1415,7 +1422,7 @@ fn alternate_screen_clear_is_a_complete_noop() {
     let mut t = run_size(
         5,
         3,
-        b"A\r\nB\r\nC\r\nD\x1b[?2004h\x1b]0;alt title\x07\x1b[?1049hALT",
+        b"A\r\nB\r\nC\r\nD\x1b[?2004h\x1b]0;alt title\x07\x1b[?1049h\x1b[HALT",
     );
     t.colors.set_default_fg(Rgb::new(1, 2, 3));
     t.pending_writes.extend_from_slice(b"reply");

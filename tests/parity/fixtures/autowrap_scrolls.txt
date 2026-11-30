@@ -1,0 +1,11 @@
+## cols: 5
+## rows: 2
+## mode: text
+## input:
+abcdefghijklm
+## expect:
+fghij
+klm
+# cursor: 1,3
+## why:
+Autowrap at the bottom row scrolls the screen up.

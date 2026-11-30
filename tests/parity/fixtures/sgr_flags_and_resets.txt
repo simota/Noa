@@ -1,0 +1,22 @@
+## cols: 30
+## rows: 3
+## mode: attrs
+## input:
+\e[1mB\e[22m\e[2mF\e[22m\e[3mI\e[23m\e[4mU\e[24m\e[5mK\e[25m\e[7mR\e[27m\e[8mH\e[28m\e[9mS\e[29m\e[21mD\e[24mn\e[1;2mX\e[22mY
+## expect:
+0: [0-0] "B" attrs=bold
+0: [1-1] "F" attrs=faint
+0: [2-2] "I" attrs=italic
+0: [3-3] "U" attrs=underline
+0: [4-4] "K" attrs=blink
+0: [5-5] "R" attrs=inverse
+0: [6-6] "H" attrs=invisible
+0: [7-7] "S" attrs=strike
+0: [8-8] "D" attrs=double-underline
+0: [9-9] "n"
+0: [10-10] "X" attrs=bold+faint
+0: [11-11] "Y"
+# cursor: 0,12
+## why:
+Each SGR rendition flag and its specific reset (22-29); 22 clears both bold
+and faint; 24 clears double underline too.

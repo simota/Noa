@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+abcdef\r\nghijkl\e[1;2H\e['}\e[2;4H\e['~
+## expect:
+abcdef
+ghijkl
+# cursor: 1,3
+## why:
+DECIC/DECDC insert/delete a column in every row of the scroll region.
+## divergence:
+unverified: xterm 390 implements DECIC/DECDC (insert/delete a column in
+every row of the scroll region); noa ignores both. Not confirmed whether
+Ghostty implements them.

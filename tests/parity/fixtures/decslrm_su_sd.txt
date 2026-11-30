@@ -1,0 +1,14 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+0123456789\r\nabcdefghij\r\nABCDEFGHIJ\r\nklmnopqrst\e[?69h\e[3;6s\e[2;3r\e[1S\e[2;4r\e[1T\e[?69l
+## expect:
+0123456789
+ab    ghij
+ABCDEFGHIJ
+kl    qrst
+# cursor: 0,0
+## why:
+SU/SD with left/right margins scroll only the rectangle inside both the
+vertical and the horizontal margins.

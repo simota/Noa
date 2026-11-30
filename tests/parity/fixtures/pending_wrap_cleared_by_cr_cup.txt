@@ -1,0 +1,13 @@
+## cols: 5
+## rows: 3
+## mode: text
+## input:
+abcde\rX\e[2;1Hfghij\e[2;5HY
+## expect:
+Xbcde
+fghiY
+
+# cursor: 1,4 (pending-wrap)
+## why:
+CR and CUP clear the deferred-wrap latch, so the next print overwrites
+instead of wrapping.

@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e[31\x18mX\e[1\x1aY
+## expect:
+mXY
+
+# cursor: 0,3
+## why:
+CAN and SUB abort an escape sequence; the following bytes print.

@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+abcdef\e[1;1H\e6X\e[1;10H\e9Y
+## expect:
+Xbcdef   Y
+
+# cursor: 0,9 (pending-wrap)
+## why:
+DECBI at the left edge / DECFI at the right edge scroll the line contents.
+## divergence:
+unverified: xterm 390 implements DECBI/DECFI (at the left/right margin they
+shift the line contents right/left); noa ignores both, so X overwrites "a"
+and Y lands without a shift. Not confirmed whether Ghostty implements them.

@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+abc\e[20h\ndef\e[20l\nghi
+## expect:
+abc
+def
+   ghi
+# cursor: 2,6
+## why:
+LNM (SM 20): LF also returns to column 0; RM 20 restores plain LF.

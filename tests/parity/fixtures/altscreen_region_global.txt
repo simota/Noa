@@ -1,0 +1,14 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+R0\r\nR1\r\nR2\r\nR3\e[2;3r\e[?1049h\e[3;1HA\nB
+## expect:
+
+A
+ B
+
+# cursor: 2,2
+## why:
+DECSTBM margins belong to the terminal, not to one screen: the region set
+on the primary screen still bounds scrolling on the alternate screen.

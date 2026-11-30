@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e[?47hOLD\e[?47l\e[?1047h\e[?1047l\e[?47hN
+## expect:
+   N
+
+# cursor: 0,4
+## why:
+Leaving 1047 clears the alternate screen (OLD is gone when 47 shows it
+again); the shared cursor keeps the column OLD left it at.

@@ -1,0 +1,14 @@
+## cols: 10
+## rows: 1
+## mode: text
+## input:
+\e[c
+## expect:
+
+# cursor: 0,0
+## why:
+Primary device attributes reply.
+## divergence:
+reference: the device-attributes reply is an identity, not shared behavior:
+xterm 390 reports a VT420 with its feature list; noa replies in the shape of
+Ghostty's VT220-class reply (62 ... 22), adding 4 for its Sixel support.

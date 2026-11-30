@@ -1,0 +1,10 @@
+## cols: 10
+## rows: 1
+## mode: text
+## input:
+\e[5n
+## expect:
+
+# cursor: 0,0
+## why:
+DSR 5 alone: the operating-status reply.

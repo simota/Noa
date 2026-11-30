@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+漢字漢\e[1;2H\e[@
+## expect:
+   字漢
+
+# cursor: 0,1
+## why:
+ICH with the cursor on the spacer half of a wide character: the split wide
+character cannot survive as half a glyph.

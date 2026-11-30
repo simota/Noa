@@ -1,0 +1,17 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e[1"qA\e[0"qB\e[1;1H\e[?K\e[2;1H\e[1"qC\e[0"qD\e[2;1H\e[?2J
+## expect:
+
+
+# cursor: 1,0
+## why:
+DECSCA protects characters from DECSEL/DECSED; plain erase-protected cells
+survive.
+## divergence:
+gap: noa has no protected-cell attribute (DECSCA) and its DECSEL/DECSED
+erase everything, so A and C are erased. xterm keeps them, and Ghostty
+implements protected cells (DECSCA, and ISO SPA/EPA) with selective erase.
+Needs a per-cell protected bit; Cell is held at 24 bytes.

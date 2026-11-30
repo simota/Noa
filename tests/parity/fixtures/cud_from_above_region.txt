@@ -1,0 +1,16 @@
+## cols: 10
+## rows: 6
+## mode: text
+## input:
+\e[3;5r\e[1;1H\e[9BD\e[3;5r\e[4;1H\e[9BE
+## expect:
+
+
+
+
+E
+
+# cursor: 4,1
+## why:
+CUD from above the scroll region stops at the bottom margin (the cursor is
+not below it); from inside the region it stops there too.

@@ -1,0 +1,13 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+0123456789\r\nabcdefghij\r\nABCDEFGHIJ\e[?69h\e[4;7s\e[1;5H\eM\e[3;5H\eD\e[?69l
+## expect:
+0123456789
+abcdefghij
+ABC    HIJ
+# cursor: 2,4
+## why:
+RI at the top margin and IND at the bottom margin scroll only the columns
+between the left and right margins.

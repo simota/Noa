@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+漢字漢\e[1;4H\e[K\e[2;1H漢字漢\e[2;4H\e[1K
+## expect:
+漢
+    漢
+# cursor: 1,3
+## why:
+EL 0/1 starting on the spacer half of a wide character.

@@ -1,0 +1,17 @@
+## cols: 10
+## rows: 1
+## mode: attrs
+## input:
+\e[53mO\e[55m\e[4:3mC\e[4:0m\e[58;5;3m\e[4mU
+## expect:
+0: [0-0] "O" attrs=overline
+0: [1-1] "C" attrs=curly-underline
+0: [2-2] "U" ul=3 attrs=underline
+# cursor: 0,3
+## why:
+Overline (53/55), curly underline (4:3) and underline color (58), which Ghostty
+supports.
+## divergence:
+reference: xterm 390 supports none of overline (53), underline styles
+(4:x) or underline color (58): it drops 53 and misparses the rest into
+other attributes. Ghostty supports all three, and noa records them.

@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+A\r\nB\e[H\eMC
+## expect:
+C
+A
+B
+# cursor: 0,1
+## why:
+RI at the top row scrolls the screen down, inserting a blank top row.

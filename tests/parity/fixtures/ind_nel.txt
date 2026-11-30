@@ -1,0 +1,13 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+A\eEB\eDC\e[4;1H\eDD
+## expect:
+B
+ C
+
+D
+# cursor: 3,1
+## why:
+NEL is CR+LF; IND is LF without CR; IND at the bottom row scrolls.

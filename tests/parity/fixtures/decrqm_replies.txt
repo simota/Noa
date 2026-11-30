@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e[?7$p\e[?25$p\e[?1049$p\e[4$p\e[?9999$p
+## expect:
+
+
+# cursor: 0,0
+## why:
+DECRQM reports set (1) / reset (2) / unrecognized (0) for DEC and ANSI modes.

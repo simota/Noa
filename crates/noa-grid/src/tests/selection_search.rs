@@ -130,7 +130,7 @@ fn scrollback_text_tail_never_walks_past_the_budget_boundary() {
 
 #[test]
 fn select_all_alternate_selects_visible_grid_only() {
-    let mut t = run_size(5, 3, b"A\r\nB\r\nC\r\nD\x1b[?1049hX\r\nY\r\nZ");
+    let mut t = run_size(5, 3, b"A\r\nB\r\nC\r\nD\x1b[?1049h\x1b[HX\r\nY\r\nZ");
     let primary_scrollback_len = t.primary.scrollback_len();
 
     t.select_all();

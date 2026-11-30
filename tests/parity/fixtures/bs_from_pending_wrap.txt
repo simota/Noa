@@ -1,0 +1,12 @@
+## cols: 5
+## rows: 2
+## mode: text
+## input:
+abcde\x08X
+## expect:
+abcXe
+
+# cursor: 0,4
+## why:
+BS while the deferred-wrap latch is set: the latch is cleared and the cursor
+moves one column left of the last column.

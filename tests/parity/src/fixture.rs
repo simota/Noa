@@ -3,6 +3,50 @@
 
 use crate::dump::DumpMode;
 
+/// Why a fixture is allowed to differ from the reference terminal: the
+/// first word of its `## divergence:` section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DivergenceKind {
+    /// `reference:` the reference terminal (xterm) itself differs from
+    /// Ghostty here, and noa follows Ghostty.
+    Reference,
+    /// `gap:` noa lacks a behavior Ghostty has: known parity work.
+    Gap,
+    /// `unverified:` xterm differs and Ghostty's behavior has not been
+    /// confirmed, so it is not known which side is right.
+    Unverified,
+}
+
+impl DivergenceKind {
+    pub const ALL: [DivergenceKind; 3] = [
+        DivergenceKind::Reference,
+        DivergenceKind::Gap,
+        DivergenceKind::Unverified,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DivergenceKind::Reference => "reference",
+            DivergenceKind::Gap => "gap",
+            DivergenceKind::Unverified => "unverified",
+        }
+    }
+
+    /// The kind a `## divergence:` note declares with its leading
+    /// `<kind>:` word.
+    pub fn of(note: &str) -> Result<DivergenceKind, String> {
+        DivergenceKind::ALL
+            .into_iter()
+            .find(|kind| {
+                note.strip_prefix(kind.label())
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+            .ok_or_else(|| {
+                "`## divergence:` must start with `reference:`, `gap:` or `unverified:`".into()
+            })
+    }
+}
+
 /// One parsed fixture file.
 pub struct Fixture {
     pub cols: u16,
@@ -15,6 +59,10 @@ pub struct Fixture {
     pub expect: String,
     /// The `## why:` section — what behavior the fixture pins, free text.
     pub why: String,
+    /// The optional `## divergence:` section: why noa's result is known to
+    /// differ from the reference terminal the oracle compares against
+    /// (`src/bin/parity-oracle.rs`). `None` means the fixture must match it.
+    pub divergence: Option<String>,
 }
 
 impl Fixture {
@@ -25,6 +73,7 @@ impl Fixture {
             Input,
             Expect,
             Why,
+            Divergence,
         }
         let mut section = Section::Preamble;
         let mut cols: Option<u16> = None;
@@ -35,6 +84,7 @@ impl Fixture {
         let mut saw_expect = false;
         let mut expect_lines: Vec<&str> = Vec::new();
         let mut why_lines: Vec<&str> = Vec::new();
+        let mut divergence_lines: Option<Vec<&str>> = None;
 
         for (idx, line) in source.lines().enumerate() {
             let lineno = idx + 1;
@@ -59,6 +109,9 @@ impl Fixture {
                     saw_expect = true;
                 } else if marker == "why:" {
                     section = Section::Why;
+                } else if marker == "divergence:" {
+                    section = Section::Divergence;
+                    divergence_lines.get_or_insert_with(Vec::new);
                 } else {
                     return Err(format!("line {lineno}: unknown marker `## {marker}`"));
                 }
@@ -76,6 +129,10 @@ impl Fixture {
                 }
                 Section::Expect => expect_lines.push(line),
                 Section::Why => why_lines.push(line),
+                Section::Divergence => divergence_lines
+                    .as_mut()
+                    .expect("set when the section opens")
+                    .push(line),
             }
         }
 
@@ -97,6 +154,17 @@ impl Fixture {
         if why_lines.iter().all(|l| l.trim().is_empty()) {
             return Err("missing or empty `## why:` section".into());
         }
+        let divergence = match divergence_lines {
+            Some(lines) if lines.iter().all(|l| l.trim().is_empty()) => {
+                return Err("empty `## divergence:` section".into());
+            }
+            Some(lines) => {
+                let note = lines.join("\n").trim().to_string();
+                DivergenceKind::of(&note)?;
+                Some(note)
+            }
+            None => None,
+        };
         Ok(Fixture {
             cols,
             rows,
@@ -104,6 +172,7 @@ impl Fixture {
             input,
             expect: expect_lines.join("\n"),
             why: why_lines.join("\n"),
+            divergence,
         })
     }
 }

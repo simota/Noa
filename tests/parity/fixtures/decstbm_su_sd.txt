@@ -1,0 +1,16 @@
+## cols: 10
+## rows: 6
+## mode: text
+## input:
+R0\r\nR1\r\nR2\r\nR3\r\nR4\r\nR5\e[2;5r\e[2S\e[1T
+## expect:
+R0
+
+R3
+R4
+
+R5
+# cursor: 0,0
+## why:
+SU/SD scroll only the region set by DECSTBM; rows outside it stay put.
+DECSTBM homes the cursor.

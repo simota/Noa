@@ -1,0 +1,12 @@
+## cols: 5
+## rows: 3
+## mode: text
+## input:
+abcde\e[LX
+## expect:
+X
+abcde
+
+# cursor: 0,1
+## why:
+IL resets the column to the left margin and clears the deferred-wrap latch.

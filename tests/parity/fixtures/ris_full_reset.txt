@@ -1,0 +1,10 @@
+## cols: 10
+## rows: 3
+## mode: attrs
+## input:
+abc\e[31m\e[2;3r\ecX
+## expect:
+0: [0-0] "X"
+# cursor: 0,1
+## why:
+RIS clears the screen, homes the cursor and resets SGR.

@@ -1278,12 +1278,16 @@ impl Terminal {
 
     fn enter_alt_screen(&mut self, clear: bool) {
         let changes_active_space = !self.active_is_alt || clear || self.alt.is_none();
+        let was_primary = !self.active_is_alt;
         if clear || self.alt.is_none() {
             let mut alt = Screen::alternate(self.size.cols, self.size.rows);
             alt.cursor.visible = self.modes.cursor_visible();
             self.alt = Some(alt);
         } else if let Some(alt) = &mut self.alt {
             alt.cursor.visible = self.modes.cursor_visible();
+        }
+        if was_primary && let Some(alt) = &mut self.alt {
+            carry_terminal_state(&self.primary, alt);
         }
         self.active_is_alt = true;
         if changes_active_space {
@@ -1306,6 +1310,9 @@ impl Terminal {
             self.invalidate_grid_coordinate_space();
         }
         self.primary.scroll_viewport_to_bottom();
+        if was_alt && let Some(alt) = &self.alt {
+            carry_terminal_state(alt, &mut self.primary);
+        }
         self.primary.cursor.visible = self.modes.cursor_visible();
         if restore_cursor && let Some(origin) = self.primary.restore_cursor() {
             self.modes.set(6, false, origin);
@@ -1324,6 +1331,23 @@ impl Terminal {
             }
         }
     }
+}
+
+/// Copy the state xterm keeps once per terminal rather than per screen from
+/// the screen being left to the one being entered: the cursor (position,
+/// deferred-wrap latch, SGR pen, shape), the scroll margins and the tab
+/// stops. Ghostty likewise copies the cursor on every screen switch and keeps
+/// margins and tab stops on the terminal. Without this, `CSI ? 47 l` (or
+/// `1047 l`) put the cursor back where the primary screen last had it, and a
+/// tab stop or margin set before entering the alternate screen did not apply
+/// there. Mode 1049's save/restore runs around this, so it still wins.
+fn carry_terminal_state(from: &Screen, to: &mut Screen) {
+    let visible = to.cursor.visible;
+    to.cursor = from.cursor;
+    to.cursor.visible = visible;
+    to.region = from.region;
+    to.horizontal_margins = from.horizontal_margins;
+    to.tabstops = from.tabstops.clone();
 }
 
 /// `CSI ? 999 ; Ps n`: 1 = potentially visible, 2 = not visible.

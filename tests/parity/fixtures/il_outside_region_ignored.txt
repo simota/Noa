@@ -1,0 +1,14 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+R0\r\nR1\r\nR2\r\nR3\r\nR4\e[2;3r\e[5;1H\e[L\e[1;1H\e[M
+## expect:
+R0
+R1
+R2
+R3
+R4
+# cursor: 0,0
+## why:
+IL/DL with the cursor outside the scroll region do nothing.

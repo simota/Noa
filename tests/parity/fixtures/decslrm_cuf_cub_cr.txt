@@ -1,0 +1,13 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e[?69h\e[3;6s\e[1;4H\e[9CR\e[9DL\r\nC\e[1;1HO\e[9CP
+## expect:
+O L  P
+  C
+# cursor: 0,5 (pending-wrap)
+## why:
+Inside left/right margins CUF/CUB stop at the margins and CR goes to the
+left margin; from outside the margins (column 1) CUF stops at the right
+margin.

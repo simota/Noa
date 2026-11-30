@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+éä\r\nx̣̂y
+## expect:
+éä
+x̣̂y
+# cursor: 1,2
+## why:
+Combining marks attach to the preceding cell instead of advancing.

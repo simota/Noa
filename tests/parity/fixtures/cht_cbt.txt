@@ -1,0 +1,11 @@
+## cols: 20
+## rows: 2
+## mode: text
+## input:
+\e[2Ia\e[Ib\e[2Zc\e[9Zd
+## expect:
+                a  b
+d
+# cursor: 1,1
+## why:
+CHT moves forward N tab stops, CBT back N, clamping at column 0.

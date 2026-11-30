@@ -1,0 +1,13 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+\e[?69h\e[3;6s\e[1;3Habcdefg\e[?69l
+## expect:
+  abcd
+  efg
+
+# cursor: 1,5
+## why:
+With DECLRMM on and DECSLRM 3..6, printing wraps at the right margin back
+to the left margin.

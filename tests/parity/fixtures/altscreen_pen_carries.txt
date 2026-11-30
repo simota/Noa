@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 3
+## mode: attrs
+## input:
+\e[31m\e[?1049hX
+## expect:
+0: [0-0] "X" fg=1
+# cursor: 0,1
+## why:
+The SGR pen is part of the single cursor: text printed right after entering
+the alternate screen keeps the rendition set before the switch.

@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+ab\e[2\r;5HX\e[\n1;1HY
+## expect:
+Yb
+    X
+
+# cursor: 0,1
+## why:
+C0 controls inside a CSI are executed immediately and the sequence continues.

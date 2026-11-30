@@ -1,0 +1,17 @@
+## cols: 10
+## rows: 6
+## mode: text
+## input:
+\e[2;4r\e[3;1H\e[9AU\e[9BD\e[6;1H\e[9AE
+## expect:
+
+E
+
+ D
+
+
+# cursor: 1,1
+## why:
+Inside the scroll region CUU/CUD stop at the margins. From below the region
+CUU still stops at the top margin: only a cursor above the top margin may
+reach row 0.

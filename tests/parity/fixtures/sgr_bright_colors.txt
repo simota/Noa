@@ -1,0 +1,15 @@
+## cols: 20
+## rows: 2
+## mode: attrs
+## input:
+\e[90ma\e[97mb\e[100mc\e[107md\e[39me\e[49mf
+## expect:
+0: [0-0] "a" fg=8
+0: [1-1] "b" fg=15
+0: [2-2] "c" fg=15 bg=8
+0: [3-3] "d" fg=15 bg=15
+0: [4-4] "e" bg=15
+0: [5-5] "f"
+# cursor: 0,6
+## why:
+Bright colors 90-97 / 100-107 map to palette 8-15; 39/49 restore defaults.

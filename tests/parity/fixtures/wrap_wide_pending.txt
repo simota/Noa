@@ -1,0 +1,12 @@
+## cols: 5
+## rows: 2
+## mode: text
+## input:
+abcd漢
+## expect:
+abcd
+漢
+# cursor: 1,2
+## why:
+A wide character that does not fit in the last column wraps to the next row
+and the last column of the first row is left blank.

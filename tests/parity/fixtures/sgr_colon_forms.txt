@@ -1,0 +1,14 @@
+## cols: 20
+## rows: 2
+## mode: attrs
+## input:
+\e[38:5:100ma\e[48:2::1:2:3mb\e[38:2:4:5:6mc\e[0m\e[38;2;7;8;9;1md
+## expect:
+0: [0-0] "a" fg=100
+0: [1-1] "b" fg=100 bg=#010203
+0: [2-2] "c" fg=#040506 bg=#010203
+0: [3-3] "d" fg=#070809 attrs=bold
+# cursor: 0,4
+## why:
+Colon-separated extended colors (with and without the colorspace slot) and
+the semicolon form followed by another SGR in the same sequence.

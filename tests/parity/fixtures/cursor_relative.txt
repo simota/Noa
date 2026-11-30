@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+\e[3;3H\e[AU\e[2BD\e[5CF\e[20DL\e[9AT\e[9BZ
+## expect:
+ T
+  U
+
+L  D     F
+  Z
+# cursor: 4,3
+## why:
+CUU/CUD/CUF/CUB move relative to the cursor and clamp at the screen edges
+(no scroll region set).

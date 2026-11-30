@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+abcdefghij\e[Ix
+## expect:
+abcdefghij
+x
+# cursor: 1,1
+## why:
+CHT with the deferred-wrap latch set.

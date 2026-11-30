@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+abcdefgh\e[1;3H\e[3X\e[1;7H\e[20X\e[2;1Hxyz\e[2;2H\e[0X
+## expect:
+ab   f
+x z
+# cursor: 1,1
+## why:
+ECH erases N cells from the cursor without moving it, clamps at the right
+edge, and 0 means 1.

@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+\e[?47hA\e[?47l\e[?47hB
+## expect:
+AB
+
+
+# cursor: 0,2
+## why:
+Mode 47 switches screens without clearing the alternate screen.

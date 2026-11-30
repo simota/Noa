@@ -1,0 +1,13 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+abc\e[?1049hX\e[3;3HY\e[?1049lZ
+## expect:
+abcZ
+
+
+# cursor: 0,4
+## why:
+1049 saves the cursor, switches to a cleared alt screen; leaving restores
+the primary screen and the saved cursor.

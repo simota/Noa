@@ -1,0 +1,14 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+\e[2;5HX\e[2EA\e[1FB\e[9FC
+## expect:
+C
+    X
+B
+A
+
+# cursor: 0,1
+## why:
+CNL/CPL move down/up and to column 1, clamping at the screen edges.

@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 4
+## mode: attrs
+## input:
+\e[1;31m\e[4h\e[2;3r\e[?6h\e[!pA\e[1;1Hz
+## expect:
+0: [0-0] "z"
+1: [0-0] "A"
+# cursor: 0,1
+## why:
+DECSTR resets SGR, IRM, DECOM and the margins; xterm also leaves the
+cursor where it was.

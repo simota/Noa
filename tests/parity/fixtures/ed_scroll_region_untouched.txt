@@ -1,0 +1,14 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+R0\r\nR1\r\nR2\r\nR3\e[2;3r\e[3;1H\e[J
+## expect:
+R0
+R1
+
+
+# cursor: 2,0
+## why:
+ED 0 ignores the scroll region: it erases from the cursor to the end of the
+screen.

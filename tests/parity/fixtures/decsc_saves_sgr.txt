@@ -1,0 +1,10 @@
+## cols: 10
+## rows: 3
+## mode: attrs
+## input:
+\e[31;1m\e7\e[0m\e[3;5H\e8X
+## expect:
+0: [0-0] "X" fg=1 attrs=bold
+# cursor: 0,1
+## why:
+DECSC saves the rendition with the position; DECRC restores both.

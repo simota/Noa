@@ -1,0 +1,13 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+\e[2;3r\e[1;31m\eP$qm\e\\\eP$qr\e\\\e[0m
+## expect:
+
+
+
+
+# cursor: 0,0
+## why:
+DECRQSS reports the current SGR and DECSTBM.

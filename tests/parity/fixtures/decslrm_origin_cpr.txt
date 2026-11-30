@@ -1,0 +1,14 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+\e[?69h\e[3;6s\e[2;3r\e[?6h\e[1;1HA\e[6n\e[?6l\e[?69l
+## expect:
+
+  A
+
+
+# cursor: 0,0
+## why:
+DECOM with left/right margins: CUP 1;1 is the margin corner, and CPR is
+relative to it.

@@ -1,0 +1,12 @@
+## cols: 5
+## rows: 2
+## mode: text
+## input:
+\e[?7labcd漢\e[?7h
+## expect:
+abcd
+
+# cursor: 0,4
+## why:
+With autowrap off a wide character that does not fit in the last column is
+not printed past the edge.

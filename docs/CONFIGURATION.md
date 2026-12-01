@@ -10,7 +10,8 @@ Noa reads `$XDG_CONFIG_HOME/noa/config` at startup. If `XDG_CONFIG_HOME` is unse
 
 The format is Ghostty-compatible line-oriented `key = value`. Blank lines and lines starting with `#`
 (after leading whitespace is stripped) are ignored. The entire value can be wrapped in double quotes, but
-escape sequences and trailing comments are not interpreted.
+escape sequences and trailing comments are not interpreted. An empty value (`key =`) resets the key to its
+default; for a repeatable key it clears the entries so far (`config-file` needs a path). The reset applies within the config file: a command-line flag cannot clear what the file set.
 
 ```conf
 # Window size is measured in terminal cells.
@@ -27,7 +28,7 @@ CLI options take precedence over the config file.
 
 | Key | Accepted values | Default | Description |
 |---|---|---|---|
-| `config-file` | path, optionally prefixed with `?` | none | Includes another config file at this point: its keys apply where the include appears. Relative paths resolve against the including file's directory. With the `?` prefix a missing file is skipped silently; otherwise it shows a diagnostic. Repeatable. Include cycles, chains past the depth cap (10), and more than 256 included files are rejected with a diagnostic. Live reload also watches included files |
+| `config-file` | path, optionally prefixed with `?` | none | Includes another config file at this point: its keys apply where the include appears. Relative paths resolve against the including file's directory. With the `?` prefix a missing file is skipped silently; otherwise it shows a diagnostic. In double quotes the `?` is part of the name (`config-file = "?name"` requires the file `?name`). Repeatable. Include cycles, chains past the depth cap (10), and more than 256 included files are rejected with a diagnostic. Live reload also watches included files |
 
 You can inspect the currently resolved configuration with:
 
@@ -70,6 +71,12 @@ listed here. Each key in the table has a config value that restores Ghostty pari
 
 Behavioral (non-key) deviation: the config-file [live reload](#live-reload) cadence. Ghostty
 reloads on `reload_config` / its own file-watch cadence. No config value changes noa's cadence.
+
+Behavioral (non-key) deviation: where `config-file` takes effect. Ghostty loads included files
+after the whole file that includes them, so a key after `config-file` cannot override an included
+one; noa applies an included file's keys at the line of the include, so a later key does override
+them (the `+list-themes` `w` flow relies on this order). To get Ghostty's result, put
+`config-file` lines last.
 
 ## Window and session
 
@@ -128,8 +135,8 @@ env = HOMEBREW_NO_ANALYTICS=1
 | `font-family-bold` | non-empty family name | unspecified | Priority order for the bold-specific family |
 | `font-family-italic` | non-empty family name | unspecified | Priority order for the italic-specific family |
 | `font-family-bold-italic` | non-empty family name | unspecified | Priority order for the bold-italic-specific family |
-| `font-feature` | 4-character ASCII tag, or `-` + tag | none | e.g. `calt`, `liga`, `-dlig`. Repeatable |
-| `font-variation` | `<4-char ASCII axis>=<finite decimal>` | none | e.g. `wght=650`. Repeatable |
+| `font-feature` | comma-separated features: a 4-character ASCII tag, `+tag`, `-tag`, `tag=N` or `tag on`/`tag off` | none | e.g. `calt`, `-calt, -liga, -dlig`, `ss01=1`. Repeatable; an empty value clears the list |
+| `font-variation` | `<4-char ASCII axis>=<finite decimal>` | none | e.g. `wght=650`. Repeatable; an empty value clears the list |
 | `font-variation-bold` | same as above | none | Variable-font axis for bold |
 | `font-variation-italic` | same as above | none | Variable-font axis for italic |
 | `font-variation-bold-italic` | same as above | none | Variable-font axis for bold italic |
@@ -153,12 +160,12 @@ font-variation = wght=550
 | Key | Accepted values | Default | Description |
 |---|---|---|---|
 | `theme` | one bundled theme name | unspecified | Name of a `.conf` file under `crates/noa-theme/vendor/themes/` or `crates/noa-theme/themes/` (Noa's own `Noa` theme), minus the extension. `light:NAME,dark:NAME` picks one of two themes by the system appearance |
-| `background` | `#RRGGBB` or `RRGGBB` | theme value | Background color override |
-| `foreground` | `#RRGGBB` or `RRGGBB` | theme value | Foreground color override |
-| `cursor-color` | `#RRGGBB` or `RRGGBB` | theme value | Cursor color override |
-| `selection-foreground` | `#RRGGBB` or `RRGGBB` | theme value | Selected text color override |
-| `selection-background` | `#RRGGBB` or `RRGGBB` | theme value | Selected background color override |
-| `palette` | `N=#RRGGBB` (`N` is `0`–`255`) | theme value | Repeatable. Overrides one entry of the 256-color palette on top of the theme |
+| `background` | `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB` or an X11 color name (`red`, `DarkSlateGray`) | theme value | Background color override |
+| `foreground` | `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB` or an X11 color name (`red`, `DarkSlateGray`) | theme value | Foreground color override |
+| `cursor-color` | `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB` or an X11 color name (`red`, `DarkSlateGray`) | theme value | Cursor color override |
+| `selection-foreground` | `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB` or an X11 color name (`red`, `DarkSlateGray`) | theme value | Selected text color override |
+| `selection-background` | `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB` or an X11 color name (`red`, `DarkSlateGray`) | theme value | Selected background color override |
+| `palette` | `N=<color>` (`N` is `0`–`255`; a color as for `background`) | theme value | Repeatable. Overrides one entry of the 256-color palette on top of the theme; an empty value clears the entries so far |
 | `minimum-contrast` | finite decimal `1.0..=21.0` | `1.0` | Lower bound of the WCAG contrast ratio. `1.0` means no correction |
 | `cursor-style` | `block`, `bar`, `underline` | blinking block | `block_hollow` is recognized but ignored as unsupported |
 | `cursor-style-blink` | `true`, `false` | equivalent to `true` | Cursor blinking. It also blinks when only the shape is specified |
@@ -299,7 +306,7 @@ On non-macOS platforms, macOS-specific display and window behaviors are no-ops.
 
 | Key | Accepted values | Default | Description |
 |---|---|---|---|
-| `keybind` | `<chord>=<action>`, `<chord>=unbind`, `clear` | Noa's default bindings | Repeatable. Adds or overrides a chord, unbinds one, or clears every binding so far. See [KEYBINDINGS.md](KEYBINDINGS.md) |
+| `keybind` | `<chord>=<action>`, `<chord>=unbind`, `clear`, empty | Noa's default bindings | Repeatable. Adds or overrides a chord, unbinds one, or clears every binding so far; an empty value restores the default bindings. See [KEYBINDINGS.md](KEYBINDINGS.md) |
 
 ```conf
 keybind = cmd+i=tab.set-title

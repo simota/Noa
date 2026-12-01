@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+a\r\n\r\nb\e[2 Ac\e[2!Hd\e[>3`e\e[2$Gf\e[2#df\e[1*Eg\e[1+ah
+## expect:
+a
+
+bcdeffgh
+
+# cursor: 2,8
+## why:
+A standard control with an intermediate or a private marker is a different control, not the plain one: `CSI 2 SP A` is SR (scroll right), `CSI 2 ! H` and the other forms here are ignored. Ghostty v1.3.1 dispatches CUU, CUP, HPA, CHA, VPA, CNL and HPR only with no intermediates. noa used to read them as the plain motions.
+## divergence:
+reference: xterm 390 implements `CSI Ps SP A` as SR (scroll right) and shifts row 0; Ghostty v1.3.1 (the Ghostty reference) has no SR and ignores it, as noa does.

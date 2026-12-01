@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 1
+## mode: text
+## input:
+\e]10;#fff;#123456\e\\\e]10;?;?\e\\\e]11;red\e\\\e]11;?\e\\\e]10;#123456789abc\e\\\e]10;?\e\\
+## expect:
+
+# cursor: 0,0
+## why:
+OSC 10/11/12 colour specs follow `XParseColor`: `#` with one to four hex
+digits per component (the digits are the high bits, so `#fff` is f0f0f0)
+and X11 colour names (`red`). Each further parameter applies to the next
+dynamic colour, so `OSC 10 ; ? ; ? ST` reports the foreground and the
+background (xterm ctlseqs). noa used to take only `#rrggbb`, `rgb:` and a
+single parameter.

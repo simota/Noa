@@ -1177,7 +1177,10 @@ pub(super) struct Surface {
     /// and cleared with it, so a captured drag released outside the window
     /// still reports where the pointer last was.
     pub(super) last_mouse_pixel: Option<crate::mouse::MousePos>,
-    pub(super) pressed_mouse_button: Option<MouseButton>,
+    pub(super) pressed_mouse_buttons: crate::mouse::PressedButtons,
+    /// The fraction of a row the wheel has turned past the last whole row
+    /// (see `mouse_wheel_viewport_scroll`).
+    pub(super) wheel_pending_rows: f32,
     pub(super) ime_state: input::ImeState,
     pub(super) last_output_at: Instant,
     pub(super) auto_approve_guards: Arc<Mutex<crate::auto_approve::AutoApproveInputGuards>>,
@@ -1495,7 +1498,8 @@ impl Surface {
             selection_anchor: None,
             last_mouse_cell: None,
             last_mouse_pixel: None,
-            pressed_mouse_button: None,
+            pressed_mouse_buttons: crate::mouse::PressedButtons::default(),
+            wheel_pending_rows: 0.0,
             ime_state: input::ImeState::default(),
             last_output_at: Instant::now(),
             auto_approve_guards,

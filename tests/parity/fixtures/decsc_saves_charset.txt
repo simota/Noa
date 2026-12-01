@@ -1,0 +1,13 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+\e(0\e7\e(Bq\e8q\r\n\e)0\x0e\e7\x0f\e8qq\x0fq\r\n\e(0\e[s\e(B\e[uq\e(B\r\n\e7\e(0\e[?1048h\e(B\e[?1048lq
+## expect:
+─
+───
+─
+─
+# cursor: 3,1
+## why:
+DECSC/DECRC (and SCOSC/SCORC, `?1048`) save and restore the character sets: the G0/G1 designations and which is shifted in, as the VT100 defines DECSC (Ghostty v1.3.1, xterm). noa used to leave the current sets on restore.

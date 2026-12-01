@@ -38,16 +38,19 @@ fn parse_directives_handles_ghostty_line_rules() {
                 line: 1,
                 key: "window-width".to_string(),
                 value: Some("120".to_string()),
+                quoted: false,
             },
             Directive {
                 line: 3,
                 key: "font-size".to_string(),
                 value: Some("14 # not a comment".to_string()),
+                quoted: false,
             },
             Directive {
                 line: 5,
                 key: "window-height".to_string(),
                 value: Some("30".to_string()),
+                quoted: true,
             },
         ]
     );
@@ -164,7 +167,7 @@ fn keybind_entries_are_retained_in_order() {
 
 #[test]
 fn keybind_rejects_malformed_values() {
-    for source in ["keybind =", "keybind = cmd+t", "keybind = =tab.new"] {
+    for source in ["keybind = cmd+t", "keybind = =tab.new"] {
         let (overrides, diagnostics) = parse_overrides(path(), source);
 
         assert!(overrides.keybinds.is_empty(), "{source:?}");
@@ -280,7 +283,7 @@ fn font_feature_parses_enabled_and_disabled_tags() {
 
 #[test]
 fn malformed_font_feature_tag_produces_a_diagnostic() {
-    for value in ["ca", "toolong", ""] {
+    for value in ["ca", "toolong", "-calt=1", "liga=x", "calt,,liga"] {
         let (overrides, diagnostics) = parse_overrides(path(), &format!("font-feature = {value}"));
 
         assert!(overrides.font.features.is_empty(), "{value:?}");
@@ -2581,4 +2584,131 @@ fn invalid_env_diagnostics_never_print_the_value() {
     for diagnostic in &diagnostics {
         assert!(!diagnostic.message.contains("hunter"), "{diagnostic:?}");
     }
+}
+
+// R-3: an empty value resets a list key to its default (Ghostty: "for
+// list-type keys it clears the accumulated list"), with no diagnostic.
+#[test]
+fn empty_value_resets_list_keys() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "keybind = clear\nkeybind = cmd+t=new_tab\nkeybind =\n\
+         palette = 1=#ff0000\npalette =\n\
+         font-feature = -calt\nfont-feature =\n\
+         font-variation = wght=500\nfont-variation =\n",
+    );
+    assert_eq!(diagnostics, vec![]);
+    assert!(overrides.keybinds.is_empty());
+    assert!(overrides.palette.is_empty());
+    assert!(overrides.font.features.is_empty());
+    assert!(overrides.font.variations.is_empty());
+}
+
+// R-3 / R-8: an empty value resets `theme` and the launch keys too, rather
+// than leaving the earlier value in place.
+#[test]
+fn empty_value_resets_theme_and_launch_keys() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "theme = Dracula\ntheme =\ncommand = tmux\ncommand =\n\
+         initial-command = htop\ninitial-command =\nworking-directory = home\n\
+         working-directory =\nterm = xterm\nterm =\nshell-integration = none\n\
+         shell-integration =\nselection-word-chars = abc\nselection-word-chars =\n\
+         window-inherit-working-directory = false\nwindow-inherit-working-directory =\n",
+    );
+    assert_eq!(diagnostics, vec![]);
+    assert_eq!(overrides.theme, None);
+    assert_eq!(overrides.launch.command, None);
+    assert_eq!(overrides.launch.initial_command, None);
+    assert_eq!(overrides.launch.working_directory, None);
+    assert_eq!(overrides.launch.term, None);
+    assert_eq!(overrides.launch.shell_integration, None);
+    assert_eq!(overrides.launch.window_inherit_working_directory, None);
+    assert_eq!(overrides.selection_word_chars, None);
+}
+
+// Ghostty takes `font-feature` as a comma-separated HarfBuzz feature list.
+#[test]
+fn font_feature_takes_a_harfbuzz_style_list() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "font-feature = -calt, +liga, dlig=1, ss01=0, zero on, onum off\n",
+    );
+    assert_eq!(diagnostics, vec![]);
+    let got: Vec<(&[u8], bool)> = overrides
+        .font
+        .features
+        .iter()
+        .map(|f| (&f.tag[..], f.enabled))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (&b"calt"[..], false),
+            (&b"liga"[..], true),
+            (&b"dlig"[..], true),
+            (&b"ss01"[..], false),
+            (&b"zero"[..], true),
+            (&b"onum"[..], false),
+        ]
+    );
+}
+
+// Ghostty config colours: `#RGB` doubles each digit, and X11 names work.
+#[test]
+fn colors_take_short_hex_and_x11_names() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "background = black\nforeground = #fff\ncursor-color = DarkSlateGray\npalette = 1=red\npalette = 2 = #123\n",
+    );
+    assert_eq!(diagnostics, vec![]);
+    assert_eq!(overrides.background, Some(Rgb::new(0, 0, 0)));
+    assert_eq!(overrides.foreground, Some(Rgb::new(0xff, 0xff, 0xff)));
+    assert_eq!(overrides.cursor_color, Some(Rgb::new(47, 79, 79)));
+    assert_eq!(overrides.palette[0].color, Rgb::new(255, 0, 0));
+    assert_eq!(overrides.palette[1].color, Rgb::new(0x11, 0x22, 0x33));
+}
+
+// Whitespace after `light:` / `dark:` and around a variation's `=` is not
+// part of the value.
+#[test]
+fn theme_pair_and_variation_ignore_spaces_around_separators() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "theme = light: Alpha, dark: Beta\nfont-variation = wght = 700\n",
+    );
+    assert_eq!(diagnostics, vec![]);
+    match overrides.theme {
+        Some(ThemeSetting::Pair(pair)) => {
+            assert_eq!(pair.light, "Alpha");
+            assert_eq!(pair.dark, "Beta");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(overrides.font.variations[0].value, 700.0);
+}
+
+// Ghostty: quote a `config-file` path whose name starts with `?` to include
+// it as a required file; unquoted, the `?` marks the include optional.
+#[test]
+fn quoted_question_mark_path_is_a_required_literal_include() {
+    let dir = unique_temp_dir("config-file-quoted-question");
+    fs::create_dir_all(&dir).unwrap();
+    let main_path = dir.join("config");
+    fs::write(dir.join("?odd"), "font-size = 21").unwrap();
+    fs::write(&main_path, "config-file = \"?odd\"").unwrap();
+    let (overrides, diagnostics) = crate::load_overrides_from_path(&main_path).unwrap();
+    assert_eq!(diagnostics, vec![]);
+    assert_eq!(overrides.font_size, Some(21.0));
+
+    fs::remove_file(dir.join("?odd")).unwrap();
+    let (_, diagnostics) = crate::load_overrides_from_path(&main_path).unwrap();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].message.contains("could not be read"));
+
+    // Unquoted, `?odd` is the optional include of `odd`.
+    fs::write(&main_path, "config-file = ?odd").unwrap();
+    let (_, diagnostics) = crate::load_overrides_from_path(&main_path).unwrap();
+    assert_eq!(diagnostics, vec![]);
+    fs::remove_dir_all(&dir).unwrap();
 }

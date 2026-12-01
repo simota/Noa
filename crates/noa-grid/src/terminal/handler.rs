@@ -16,10 +16,11 @@ use super::{ShellIntegrationMarkKind, Terminal};
 
 impl Handler for Terminal {
     fn print(&mut self, c: char) {
+        self.rep_source = None;
         let autowrap = self.modes.autowrap();
         let grapheme_clustering = self.modes.grapheme_clustering();
         let insert_mode = self.modes.insert_mode();
-        let c = self.charset.translate(c);
+        let c = self.translate_for_print(c);
         if insert_mode {
             self.active_mut()
                 .print_with_insert(c, autowrap, grapheme_clustering);
@@ -34,12 +35,13 @@ impl Handler for Terminal {
     /// [`Screen::print_ascii_run`]'s chunked cell writes. Semantically
     /// identical to per-scalar [`Handler::print`].
     fn print_str(&mut self, s: &str) {
+        self.rep_source = None;
         let autowrap = self.modes.autowrap();
         let grapheme_clustering = self.modes.grapheme_clustering();
         let insert_mode = self.modes.insert_mode();
         if insert_mode {
             for c in s.chars() {
-                let c = self.charset.translate(c);
+                let c = self.translate_for_print(c);
                 self.active_mut()
                     .print_with_insert(c, autowrap, grapheme_clustering);
             }
@@ -49,7 +51,7 @@ impl Handler for Terminal {
             // DEC Special Graphics (or any future set) rewrites scalars —
             // stay on the per-scalar path.
             for c in s.chars() {
-                let c = self.charset.translate(c);
+                let c = self.translate_for_print(c);
                 self.active_mut().print(c, autowrap, grapheme_clustering);
             }
             return;
@@ -110,6 +112,7 @@ impl Handler for Terminal {
     /// autowrap off, …) is replayed through the canonical per-line calls —
     /// so the batch is semantically identical to the default trait body.
     fn print_ascii_lines(&mut self, data: &[u8]) {
+        self.rep_source = None;
         let autowrap = self.modes.autowrap();
         let lnm = self.modes.linefeed_newline();
         let grapheme_clustering = self.modes.grapheme_clustering();
@@ -160,6 +163,7 @@ impl Handler for Terminal {
     /// any line the batch cannot take replays through the canonical
     /// per-unit calls — semantically identical to the default trait body.
     fn print_sgr_ascii_lines(&mut self, data: &[u8]) {
+        self.rep_source = None;
         let autowrap = self.modes.autowrap();
         let lnm = self.modes.linefeed_newline();
         let grapheme_clustering = self.modes.grapheme_clustering();
@@ -222,12 +226,13 @@ impl Handler for Terminal {
     /// same DEC-Special-Graphics guard, since that remaps ASCII *bytes* to
     /// line-drawing glyphs regardless of their own ASCII-ness.
     fn print_ascii_str(&mut self, s: &str) {
+        self.rep_source = None;
         let autowrap = self.modes.autowrap();
         let grapheme_clustering = self.modes.grapheme_clustering();
         let insert_mode = self.modes.insert_mode();
         if insert_mode {
             for c in s.chars() {
-                let c = self.charset.translate(c);
+                let c = self.translate_for_print(c);
                 self.active_mut()
                     .print_with_insert(c, autowrap, grapheme_clustering);
             }
@@ -235,7 +240,7 @@ impl Handler for Terminal {
         }
         if !self.charset.active_is_ascii() {
             for c in s.chars() {
-                let c = self.charset.translate(c);
+                let c = self.translate_for_print(c);
                 self.active_mut().print(c, autowrap, grapheme_clustering);
             }
             return;
@@ -487,11 +492,9 @@ impl Handler for Terminal {
                 }
                 1048 => {
                     if on {
-                        let origin = self.modes.origin_mode();
-                        self.active_mut().save_cursor(origin);
+                        self.save_cursor();
                     } else {
-                        let origin = self.active_mut().restore_cursor();
-                        self.modes.set(6, false, origin);
+                        self.restore_cursor();
                     }
                 }
                 1049 => {
@@ -499,8 +502,7 @@ impl Handler for Terminal {
                         // DECSC into the screen that is active now: the
                         // primary normally, the alternate one when ?1049 is
                         // set again from there (xterm, Ghostty).
-                        let origin = self.modes.origin_mode();
-                        self.active_mut().save_cursor(origin);
+                        self.save_cursor();
                         self.enter_alt_screen(true);
                     } else {
                         // ?1049 clears the alternate screen on entry only;
@@ -532,11 +534,13 @@ impl Handler for Terminal {
     }
     fn save_cursor(&mut self) {
         let origin = self.modes.origin_mode();
-        self.active_mut().save_cursor(origin);
+        let charset = self.charset;
+        self.active_mut().save_cursor(origin, charset);
     }
     fn restore_cursor(&mut self) {
-        let origin = self.active_mut().restore_cursor();
+        let (origin, charset) = self.active_mut().restore_cursor();
         self.modes.set(6, false, origin);
+        self.charset = charset;
     }
     fn set_tab_stop(&mut self) {
         self.active_mut().set_tab_stop();
@@ -554,6 +558,7 @@ impl Handler for Terminal {
 
     fn full_reset(&mut self) {
         self.set_progress(None);
+        self.rep_source = None;
         self.invalidate_grid_coordinate_space();
         let scrollback_limit = self.primary.scrollback_limit_bytes();
         let scrollback_limit_lines = self.primary.scrollback_limit_lines();
@@ -651,6 +656,21 @@ impl Handler for Terminal {
         self.active_mut().erase_chars(n);
     }
     fn repeat_preceding_char(&mut self, n: u16) {
+        // REP repeats the character as received, mapped through the
+        // character set in effect now (Ghostty v1.3.1): `x` printed as `│`
+        // under DEC Special Graphics repeats as `x` once ASCII is back, and
+        // the reverse.
+        if let Some(last) = self.active().last_printed() {
+            let raw = match self.rep_source {
+                Some((shown, raw)) if shown == last => raw,
+                _ => last,
+            };
+            let mapped = self.charset.translate(raw);
+            if mapped != last {
+                self.active_mut().set_last_printed(mapped);
+            }
+            self.rep_source = (mapped != raw).then_some((mapped, raw));
+        }
         let autowrap = self.modes.autowrap();
         let grapheme_clustering = self.modes.grapheme_clustering();
         let insert_mode = self.modes.insert_mode();
@@ -659,19 +679,38 @@ impl Handler for Terminal {
     }
 
     fn seed_set_last_printed(&mut self, ch: char) {
+        if !self.seed_input {
+            return;
+        }
         self.active_mut().set_last_printed(ch);
     }
 
+    fn seed_set_rep_source(&mut self, shown: char, raw: char) {
+        if !self.seed_input {
+            return;
+        }
+        self.rep_source = Some((shown, raw));
+    }
+
     fn seed_print_cell(&mut self, ch: char, width: u8) {
+        if !self.seed_input {
+            return;
+        }
         let autowrap = self.modes.autowrap();
         self.active_mut().seed_print_cell(ch, width, autowrap);
     }
 
     fn seed_append_combining(&mut self, ch: char) {
+        if !self.seed_input {
+            return;
+        }
         self.active_mut().seed_append_combining(ch);
     }
 
     fn seed_set_cursor_hollow(&mut self) {
+        if !self.seed_input {
+            return;
+        }
         let cursor = &mut self.active_mut().cursor;
         cursor.style = match cursor.style {
             crate::cursor::CursorStyle::BlinkingBlock => {
@@ -685,10 +724,16 @@ impl Handler for Terminal {
     }
 
     fn seed_mark_wide_pad(&mut self) {
+        if !self.seed_input {
+            return;
+        }
         self.active_mut().seed_mark_wide_pad();
     }
 
     fn seed_set_default_cursor_style(&mut self, ps: u16, hollow: bool) {
+        if !self.seed_input {
+            return;
+        }
         use crate::cursor::CursorStyle;
         // Mirrors the `DECSCUSR` numbering `write_cursor_style` emits, plus
         // the seed-only `hollow` bit for the two block variants standard

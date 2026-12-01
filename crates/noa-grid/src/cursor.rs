@@ -1,5 +1,6 @@
 //! The cursor (position + pen state) and the scroll region.
 
+use crate::charset::CharsetState;
 use noa_core::{CellAttrs, Color};
 
 use crate::cell::HyperlinkId;
@@ -145,7 +146,9 @@ impl Default for Cursor {
 }
 
 /// What `DECSC` (`ESC 7` / `CSI s`) saves and `DECRC` (`ESC 8` / `CSI u`)
-/// restores: position, the deferred-wrap latch, pen state, and DECOM. Deliberately
+/// restores: position, the deferred-wrap latch, pen state, DECOM, and the
+/// character sets (G0/G1 designations and which one is shifted in), as the
+/// VT100 defines DECSC and Ghostty v1.3.1 and xterm do. Deliberately
 /// narrower than [`Cursor`] — per xterm/ECMA-48 (and Ghostty's `SavedCursor`),
 /// cursor visibility (DECTCEM) and shape (DECSCUSR) are *not* part of the
 /// saved-cursor state, so DECRC must not roll them back.
@@ -160,6 +163,7 @@ pub struct SavedCursor {
     pub hyperlink: Option<HyperlinkId>,
     pub attrs: CellAttrs,
     pub origin_mode: bool,
+    pub charset: CharsetState,
 }
 
 impl From<Cursor> for SavedCursor {
@@ -174,6 +178,7 @@ impl From<Cursor> for SavedCursor {
             hyperlink: c.hyperlink,
             attrs: c.attrs,
             origin_mode: false,
+            charset: CharsetState::default(),
         }
     }
 }

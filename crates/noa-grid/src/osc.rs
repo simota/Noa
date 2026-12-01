@@ -233,15 +233,15 @@ pub(crate) fn handle_color_osc(
             true
         }
         b"10" => {
-            handle_single_color(b"10", ColorSlot::DefaultFg, params, colors, pending_writes);
+            handle_single_color(b"10", params, colors, pending_writes);
             true
         }
         b"11" => {
-            handle_single_color(b"11", ColorSlot::DefaultBg, params, colors, pending_writes);
+            handle_single_color(b"11", params, colors, pending_writes);
             true
         }
         b"12" => {
-            handle_single_color(b"12", ColorSlot::Cursor, params, colors, pending_writes);
+            handle_single_color(b"12", params, colors, pending_writes);
             true
         }
         b"104" => {
@@ -1167,35 +1167,42 @@ fn handle_palette_reset(params: &[&[u8]], colors: &mut TerminalColors) {
     }
 }
 
+/// OSC 10/11/12. Each further parameter applies to the next dynamic colour
+/// (xterm ctlseqs: `OSC 10 ; ? ; ? ST` queries the foreground and the
+/// background); noa has the foreground, background and cursor colours, so
+/// parameters past the cursor colour are ignored.
 fn handle_single_color(
     code: &'static [u8],
-    slot: ColorSlot,
     params: &[&[u8]],
     colors: &mut TerminalColors,
     pending_writes: &mut Vec<u8>,
 ) {
-    if params.len() != 1 {
-        return;
-    }
-
-    let value = params[0];
-    if value == b"?" {
-        let rgb = match slot {
-            ColorSlot::DefaultFg => colors.query_default_fg(),
-            ColorSlot::DefaultBg => colors.query_default_bg(),
-            ColorSlot::Cursor => colors.query_cursor(),
-        };
-        push_single_color_reply(pending_writes, code, rgb);
-        return;
-    }
-
-    let Some(rgb) = parse_color_spec(value) else {
+    const SLOTS: [(&[u8], ColorSlot); 3] = [
+        (b"10", ColorSlot::DefaultFg),
+        (b"11", ColorSlot::DefaultBg),
+        (b"12", ColorSlot::Cursor),
+    ];
+    let Some(first) = SLOTS.iter().position(|(c, _)| *c == code) else {
         return;
     };
-    match slot {
-        ColorSlot::DefaultFg => colors.set_default_fg(rgb),
-        ColorSlot::DefaultBg => colors.set_default_bg(rgb),
-        ColorSlot::Cursor => colors.set_cursor(rgb),
+    for (&value, &(code, slot)) in params.iter().zip(&SLOTS[first..]) {
+        if value == b"?" {
+            let rgb = match slot {
+                ColorSlot::DefaultFg => colors.query_default_fg(),
+                ColorSlot::DefaultBg => colors.query_default_bg(),
+                ColorSlot::Cursor => colors.query_cursor(),
+            };
+            push_single_color_reply(pending_writes, code, rgb);
+            continue;
+        }
+        let Some(rgb) = parse_color_spec(value) else {
+            continue;
+        };
+        match slot {
+            ColorSlot::DefaultFg => colors.set_default_fg(rgb),
+            ColorSlot::DefaultBg => colors.set_default_bg(rgb),
+            ColorSlot::Cursor => colors.set_cursor(rgb),
+        }
     }
 }
 
@@ -1216,6 +1223,8 @@ fn parse_palette_index(bytes: &[u8]) -> Option<u8> {
     Some(value as u8)
 }
 
+/// A colour spec as `XParseColor` reads it (xterm, Ghostty): `rgb:r/g/b`,
+/// `#` with 1-4 hex digits per component, or an X11 colour name.
 fn parse_color_spec(bytes: &[u8]) -> Option<Rgb> {
     if let Some(hex) = bytes.strip_prefix(b"#") {
         return parse_hash_color(hex);
@@ -1223,18 +1232,26 @@ fn parse_color_spec(bytes: &[u8]) -> Option<Rgb> {
     if let Some(rest) = bytes.strip_prefix(b"rgb:") {
         return parse_rgb_color(rest);
     }
-    None
+    noa_core::x11_color(std::str::from_utf8(bytes).ok()?)
 }
 
+/// `#RGB`, `#RRGGBB`, `#RRRGGGBBB` or `#RRRRGGGGBBBB`. Unlike `rgb:`, the
+/// digits are the high bits of each component, not a scaled value: `#fff`
+/// is `f0f0f0` (`XParseColor`).
 fn parse_hash_color(hex: &[u8]) -> Option<Rgb> {
-    if hex.len() != 6 || !hex.iter().all(u8::is_ascii_hexdigit) {
+    if !matches!(hex.len(), 3 | 6 | 9 | 12) || !hex.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    Some(Rgb::new(
-        parse_hex_byte(&hex[0..2])?,
-        parse_hex_byte(&hex[2..4])?,
-        parse_hex_byte(&hex[4..6])?,
-    ))
+    let width = hex.len() / 3;
+    let component = |i: usize| -> Option<u8> {
+        let digits = &hex[i * width..(i + 1) * width];
+        if width == 1 {
+            Some(hex_value(digits[0])? << 4)
+        } else {
+            parse_hex_byte(&digits[..2])
+        }
+    };
+    Some(Rgb::new(component(0)?, component(1)?, component(2)?))
 }
 
 fn parse_rgb_color(rest: &[u8]) -> Option<Rgb> {

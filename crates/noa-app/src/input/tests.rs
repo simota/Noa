@@ -819,6 +819,37 @@ fn alt_with_extra_modifiers_keeps_modified_arrow_encoding() {
 }
 
 #[test]
+fn home_and_end_follow_application_cursor_mode() {
+    for (named, app, normal) in [
+        (NamedKey::Home, b"\x1bOH".as_slice(), b"\x1b[H".as_slice()),
+        (NamedKey::End, b"\x1bOF", b"\x1b[F"),
+    ] {
+        let key = Key::Named(named);
+        assert_eq!(
+            encode_key(&key, None, ModifiersState::empty(), true),
+            Some(app.to_vec()),
+            "{named:?} under DECCKM"
+        );
+        assert_eq!(
+            encode_key(&key, None, ModifiersState::empty(), false),
+            Some(normal.to_vec()),
+            "{named:?} normal"
+        );
+        // A modifier still forces the CSI 1;m form.
+        assert_eq!(
+            encode_key(&key, None, ModifiersState::SHIFT, true),
+            Some(
+                format!(
+                    "\x1b[1;2{}",
+                    if named == NamedKey::Home { 'H' } else { 'F' }
+                )
+                .into_bytes()
+            )
+        );
+    }
+}
+
+#[test]
 fn modified_arrow_uses_csi_even_in_app_cursor_mode() {
     let key = Key::Named(NamedKey::ArrowUp);
     assert_eq!(
@@ -829,9 +860,14 @@ fn modified_arrow_uses_csi_even_in_app_cursor_mode() {
 
 #[test]
 fn paste_is_plain_without_bracketed_paste() {
+    // Unbracketed, newlines become CR (Enter), as in xterm and Ghostty.
     assert_eq!(
         encode_paste("echo hi\n", false),
-        Some(b"echo hi\n".to_vec())
+        Some(b"echo hi\r".to_vec())
+    );
+    assert_eq!(
+        encode_paste("a\nb\r\nc", false),
+        Some(b"a\rb\r\rc".to_vec())
     );
 }
 
@@ -872,9 +908,10 @@ fn paste_strips_bracket_markers_reassembled_by_removal() {
                     nested,
                     &marker[split..]
                 );
+                // Unbracketed, the newline is sent as Enter (CR).
                 assert_eq!(
                     encode_paste(&text, false),
-                    Some("日本echo harmless\n".as_bytes().to_vec()),
+                    Some("日本echo harmless\r".as_bytes().to_vec()),
                     "{text:?}"
                 );
                 assert_eq!(
@@ -903,9 +940,10 @@ fn paste_with_only_bracket_markers_emits_no_bytes() {
 // raw on the primary screen, ESC[200~/201~-wrapped under DECSET 2004.
 #[test]
 fn applescript_input_matches_paste_encoding() {
+    // Like a paste, unbracketed text sends its newline as Enter (CR).
     assert_eq!(
         applescript_input_bytes("echo hi\n", false),
-        Some(b"echo hi\n".to_vec())
+        Some(b"echo hi\r".to_vec())
     );
     assert_eq!(
         applescript_input_bytes("echo hi\n", true),
@@ -2093,4 +2131,48 @@ fn deckpam_keypad_sends_digits_until_mode_1035_is_reset() {
     assert_eq!(kp1(&terminal), Some(b"1".to_vec()));
     stream.feed(b"\x1b[?1035l", &mut terminal);
     assert_eq!(kp1(&terminal), Some(b"\x1bOq".to_vec()));
+}
+
+// With Num Lock off a keypad digit types a navigation key, which the Kitty
+// protocol reports with its keypad code point (KP_UP 57419 ...), not the
+// digit's (KP_8 57407).
+#[test]
+fn kitty_keypad_navigation_keys_use_their_keypad_codes() {
+    let press = |logical: NamedKey, physical: KeyCode| {
+        encode_key_with_modes(
+            &Key::Named(logical),
+            None,
+            Some(PhysicalKey::Code(physical)),
+            None,
+            ModifiersState::empty(),
+            true,
+            false,
+            false,
+            KITTY_DISAMBIGUATE,
+            false,
+            false,
+            true,
+            false,
+        )
+    };
+    for (logical, physical, code) in [
+        (NamedKey::ArrowUp, KeyCode::Numpad8, 57419),
+        (NamedKey::ArrowLeft, KeyCode::Numpad4, 57417),
+        (NamedKey::Home, KeyCode::Numpad7, 57423),
+        (NamedKey::PageDown, KeyCode::Numpad3, 57422),
+        (NamedKey::Insert, KeyCode::Numpad0, 57425),
+        (NamedKey::Delete, KeyCode::NumpadDecimal, 57426),
+        (NamedKey::Clear, KeyCode::Numpad5, 57427),
+    ] {
+        assert_eq!(
+            press(logical, physical),
+            Some(format!("\x1b[{code}u").into_bytes()),
+            "{logical:?}"
+        );
+    }
+    // The main-block arrow keeps its own encoding.
+    assert_eq!(
+        press(NamedKey::ArrowUp, KeyCode::ArrowUp),
+        Some(b"\x1b[A".to_vec())
+    );
 }

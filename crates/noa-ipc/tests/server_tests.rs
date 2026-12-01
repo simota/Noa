@@ -407,12 +407,22 @@ fn ac1_timeline_scopes_and_dispatch_per_method() {
         let resp = recv_json(denied);
         assert_eq!(resp["error"]["code"], -32003, "{method}: {resp}");
         assert!(resp["error"].get("data").is_none());
+        // Malformed params are still a scope denial for a caller without the
+        // scope, not a -32602 that describes the params.
+        send_rpc(denied, 4, method, json!(["bad"]));
+        let resp = recv_json(denied);
+        assert_eq!(resp["error"]["code"], -32003, "{method}: {resp}");
         send_rpc(granted, 3, method, params);
         let resp = recv_json(granted);
         assert_eq!(resp["result"], json!({"method":method}), "{resp}");
         assert_eq!(*backend.timeline_calls.lock().unwrap(), [method]);
         backend.timeline_calls.lock().unwrap().clear();
     }
+    // The same for widget writes: a read-only caller is denied before its
+    // params are decoded.
+    send_rpc(&mut reader, 5, "noa.widget.open", json!(["bad"]));
+    let resp = recv_json(&mut reader);
+    assert_eq!(resp["error"]["code"], -32003, "{resp}");
 }
 
 #[test]
@@ -2662,5 +2672,38 @@ fn fix5_r3_invalid_id_types_rejected_without_backend_side_effect() {
         resp.get("result").is_some(),
         "connection stays open: {resp:?}"
     );
+    let _ = sock.close(None);
+}
+
+// FR-18: a response too large for one WebSocket message is answered with
+// -32005 instead of failing the send and dropping the connection.
+#[test]
+fn oversized_response_is_payload_too_large_and_the_connection_survives() {
+    let backend = Arc::new(MockBackend::default());
+    let handle = start_test_server(backend.clone(), "tok", ScopeSet::default_read_only());
+    let mut sock = connect_plain(handle.port());
+    hello(&mut sock, 1, PROTOCOL_VERSION, Some("tok"), &["read"]);
+    {
+        let mut panels = backend.panels.lock().unwrap();
+        for pane in 0..40 {
+            let mut panel = test_panel(pane);
+            panel.cwd = format!("/{}", "x".repeat(32 * 1024));
+            panels.push(panel);
+        }
+    }
+
+    send_rpc(&mut sock, 2, "noa.listPanels", json!({}));
+    let resp = recv_json(&mut sock);
+    assert_eq!(
+        resp["error"]["code"],
+        -32005,
+        "{}",
+        &resp.to_string()[..200]
+    );
+
+    backend.panels.lock().unwrap().truncate(1);
+    send_rpc(&mut sock, 3, "noa.listPanels", json!({}));
+    let resp = recv_json(&mut sock);
+    assert!(resp.get("result").is_some(), "{resp:?}");
     let _ = sock.close(None);
 }

@@ -1,0 +1,16 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+abc\r\ndef\r\n\r\nghi\e[2;3r\e[5;4H\e[22JX\r\nY
+## expect:
+   X
+Y
+
+
+
+# cursor: 1,1
+## why:
+ED 22 (Ghostty `scroll_complete`): the rows down to the last one with content (4 here) scroll into the scrollback whatever the scroll region, and the cursor moves with its row. Ghostty v1.3.1.
+## divergence:
+reference: xterm 390 has no ED 22 and ignores it; Ghostty v1.3.1 (the Ghostty reference) scrolls, as noa does.

@@ -1,0 +1,17 @@
+## cols: 12
+## rows: 6
+## mode: attrs
+## input:
+\e[1:2ma\e[m\r\n\e[3:1;4:6mb\e[m\r\n\e[4:3:1mc\e[m\r\n\e[38:2;1;2;3md\e[m\r\n\e[38:5;9me\e[m\r\n\e[38:2:255:0;1mf
+## expect:
+0: [0-0] "a"
+1: [0-0] "b" attrs=underline
+2: [0-0] "c"
+3: [0-0] "d" attrs=bold+faint+italic
+4: [0-0] "e" fg=9
+5: [0-0] "f" attrs=bold
+# cursor: 5,1
+## why:
+SGR colon sub-parameters follow Ghostty v1.3.1: only 4, 38, 48 and 58 take them (`1:2` and `3:1` set nothing); an unknown underline style is a single underline (`4:6`); a colon after the style makes the group unknown (`4:3:1`); a direct colour needs five parameters and the colon form three or four colons, else the group is skipped and what follows applies on its own (`38:2;1;2;3` is bold+faint+italic); `38:5;9` is palette 9.
+## divergence:
+reference: xterm 390 decodes colon sub-parameters its own way (it ignores `1:2` and others by setting nothing but resolves `38:5;9` differently and treats some groups as colour 0); Ghostty v1.3.1 (the Ghostty reference) is the parity target and noa follows it.

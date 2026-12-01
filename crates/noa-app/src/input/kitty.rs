@@ -92,7 +92,7 @@ pub(super) fn encode_kitty(
     // form, exactly like their main-block twins; the non-text ones
     // (KP_Enter) always escape-encode under any flag, per the disambiguate
     // rule for keypad keys (N11).
-    let keypad = keypad_key_code(physical_key).map(|number| KittyKey {
+    let keypad = keypad_key_code(physical_key, logical_key).map(|number| KittyKey {
         number,
         suffix: b'u',
         shifted: None,
@@ -362,10 +362,46 @@ fn modifier_key_code(physical_key: Option<PhysicalKey>) -> Option<u32> {
 }
 
 /// Kitty dedicated keypad code points (`KP_0`=57399 ...), by physical key.
-fn keypad_key_code(physical_key: Option<PhysicalKey>) -> Option<u32> {
+/// With Num Lock off a digit key types a navigation key instead, which has
+/// its own keypad code point (`KP_UP`=57419 ...), per the Kitty protocol's
+/// functional key table.
+fn keypad_key_code(physical_key: Option<PhysicalKey>, logical_key: &Key) -> Option<u32> {
     let PhysicalKey::Code(code) = physical_key? else {
         return None;
     };
+    let navigation = matches!(
+        code,
+        KeyCode::Numpad0
+            | KeyCode::Numpad1
+            | KeyCode::Numpad2
+            | KeyCode::Numpad3
+            | KeyCode::Numpad4
+            | KeyCode::Numpad5
+            | KeyCode::Numpad6
+            | KeyCode::Numpad7
+            | KeyCode::Numpad8
+            | KeyCode::Numpad9
+            | KeyCode::NumpadDecimal
+    );
+    if navigation && let Key::Named(named) = logical_key {
+        let number = match named {
+            NamedKey::ArrowLeft => Some(57417),
+            NamedKey::ArrowRight => Some(57418),
+            NamedKey::ArrowUp => Some(57419),
+            NamedKey::ArrowDown => Some(57420),
+            NamedKey::PageUp => Some(57421),
+            NamedKey::PageDown => Some(57422),
+            NamedKey::Home => Some(57423),
+            NamedKey::End => Some(57424),
+            NamedKey::Insert => Some(57425),
+            NamedKey::Delete => Some(57426),
+            NamedKey::Clear => Some(57427), // KP_BEGIN, the 5 key
+            _ => None,
+        };
+        if number.is_some() {
+            return number;
+        }
+    }
     let number = match code {
         KeyCode::Numpad0 => 57399,
         KeyCode::Numpad1 => 57400,

@@ -60,6 +60,11 @@ pub struct Parser {
     apc_overflow: bool,
     /// Index in `apc` just past the first `;`, where the payload starts.
     apc_data_start: Option<usize>,
+    /// The CSI parameter in flight has digits. A parameter opened by a
+    /// separator and never given one (the trailing `;` of `CSI 1 ; m`) is
+    /// dropped at dispatch, as Ghostty v1.3.1 does: `CSI 1 ; m` is bold,
+    /// not bold then reset.
+    param_digits: bool,
     utf8_acc: u32,
     utf8_rem: u8,
     utf8_min: u32,
@@ -94,6 +99,7 @@ impl Parser {
             apc: Vec::new(),
             apc_overflow: false,
             apc_data_start: None,
+            param_digits: false,
             utf8_acc: 0,
             utf8_rem: 0,
             utf8_min: 0,
@@ -631,6 +637,7 @@ impl Parser {
         if let Some(last) = self.params.last_mut() {
             *last = last.saturating_mul(10).saturating_add(d);
         }
+        self.param_digits = true;
     }
 
     /// Batch-consume a run of CSI parameter bytes (digits / `;` / `:`) while
@@ -726,6 +733,7 @@ impl Parser {
         if self.params.is_empty() {
             self.params.push(0);
         }
+        self.param_digits = false;
         if self.params.len() < MAX_PARAMS {
             self.params.push(0);
             self.sep_colon.push(colon);
@@ -739,9 +747,15 @@ impl Parser {
         self.sep_colon.clear();
         self.intermediates.clear();
         self.private = 0;
+        self.param_digits = false;
     }
 
     fn csi_dispatch<F: FnMut(Action)>(&mut self, final_byte: u8, sink: &mut F) {
+        // A trailing separator does not open a parameter (Ghostty v1.3.1);
+        // its colon flag stays, as there.
+        if !self.param_digits && self.params.len() > 1 {
+            self.params.pop();
+        }
         sink(Action::CsiDispatch(Csi::from_parts(
             self.params,
             self.sep_colon,

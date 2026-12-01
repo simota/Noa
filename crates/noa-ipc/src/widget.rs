@@ -225,10 +225,21 @@ impl WidgetCall {
     }
 
     pub fn scope(&self) -> Scope {
-        match self {
-            Self::List(_) | Self::Describe(_) | Self::Get(_) => Scope::Read,
+        Self::method_scope(self.method()).unwrap_or(Scope::Control)
+    }
+
+    /// The scope a `noa.widget.*` method needs, known from its name alone so
+    /// the server can refuse an unauthorized caller before decoding (and
+    /// reporting on) its params. `None` for a method that is not one.
+    pub fn method_scope(method: &str) -> Option<Scope> {
+        match method {
+            "noa.widget.list" | "noa.widget.describe" | "noa.widget.get" => Some(Scope::Read),
             // Reading events claims the instance's single consumer.
-            _ => Scope::Control,
+            "noa.widget.open" | "noa.widget.set" | "noa.widget.events" | "noa.widget.ack"
+            | "noa.widget.report" | "noa.widget.close" | "noa.widget.forget" => {
+                Some(Scope::Control)
+            }
+            _ => None,
         }
     }
 

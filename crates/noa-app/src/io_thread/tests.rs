@@ -98,7 +98,11 @@ fn raw_attach_seed_and_live_output_have_an_atomic_terminal_lock_boundary() {
     assert_eq!(output.chunks.lock().as_slice(), &[b"B".to_vec()]);
     let mut replica = Terminal::new(GridSize::new(8, 2));
     let mut replica_stream = noa_vt::Stream::new();
+    // As the attach client does (`feed_remote_seed`): the seed's private
+    // controls act only while it is marked as one.
+    replica.set_seed_input(true);
     replica_stream.feed(&seed, &mut replica);
+    replica.set_seed_input(false);
     for chunk in output.chunks.lock().iter() {
         replica_stream.feed(chunk, &mut replica);
     }
@@ -130,7 +134,9 @@ fn raw_attach_seed_carries_partial_csi_and_utf8_parser_prefixes() {
         assert_eq!(output.chunks.lock().as_slice(), &[suffix.to_vec()]);
         let mut replica = Terminal::new(GridSize::new(8, 2));
         let mut replica_stream = noa_vt::Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&seed, &mut replica);
+        replica.set_seed_input(false);
         for chunk in output.chunks.lock().iter() {
             replica_stream.feed(chunk, &mut replica);
         }

@@ -79,6 +79,13 @@ impl Terminal {
             } else {
                 47
             };
+            // `?1049h` saves the cursor again, character sets included: have
+            // the primary's saved sets selected so that save keeps them.
+            if mode == 1049
+                && let Some(saved) = self.primary.saved_cursor
+            {
+                write_charset(&mut seed, saved.charset.designations());
+            }
             write_private_mode(&mut seed, mode, true);
             write_private_mode(&mut seed, 6, false);
             write_private_mode(&mut seed, 7, false);
@@ -135,6 +142,22 @@ impl Terminal {
         }
 
         write_charset(&mut seed, self.charset.designations());
+        // REP's mapped character, last: it names the active screen's last
+        // printed character, which the repaint above has settled.
+        if let Some((shown, raw)) = self.rep_source
+            && self.active().last_printed() == Some(shown)
+        {
+            let (s, r) = (shown as u32, raw as u32);
+            write!(
+                seed,
+                "\x1b[>{};{};{};{}$s",
+                s >> 16,
+                s & 0xffff,
+                r >> 16,
+                r & 0xffff
+            )
+            .expect("writing to String cannot fail");
+        }
         if self.modify_other_keys_2 {
             seed.push_str("\x1b[>4;2m");
         }
@@ -370,7 +393,11 @@ fn write_saved_cursor(seed: &mut String, screen: &Screen, cursor: SavedCursor, a
         cursor.attrs,
         autowrap,
     );
+    // DECSC captures the character sets too; designate the saved ones for
+    // the save, then return to ASCII so later repainting is not translated.
+    write_charset(seed, cursor.charset.designations());
     seed.push_str("\x1b7");
+    seed.push_str("\x1b(B\x1b)B\x0f");
     if cursor.origin_mode {
         write_private_mode(seed, 6, false);
         write!(
@@ -648,7 +675,9 @@ mod tests {
             stream.feed(sequence, &mut source);
             assert_eq!(source.mouse_shift_capture, expected);
             let mut replica = super::Terminal::new(noa_core::GridSize::new(80, 24));
+            replica.set_seed_input(true);
             noa_vt::Stream::new().feed(&source.synthetic_seed(), &mut replica);
+            replica.set_seed_input(false);
             assert_eq!(replica.mouse_shift_capture, expected);
         }
     }
@@ -679,7 +708,9 @@ mod tests {
         let seed = source.synthetic_seed();
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&seed, &mut replica);
+        replica.set_seed_input(false);
 
         assert_eq!(replica.active_is_alt, source.active_is_alt);
         assert_screen_state(source.active(), replica.active());
@@ -706,7 +737,9 @@ mod tests {
         let seed = source.synthetic_seed();
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&seed, &mut replica);
+        replica.set_seed_input(false);
 
         assert_screen_state(source.active(), replica.active());
     }
@@ -718,7 +751,9 @@ mod tests {
         Stream::new().feed("abc界Z".as_bytes(), &mut source);
 
         let mut replica = Terminal::new(size);
+        replica.set_seed_input(true);
         Stream::new().feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         assert_screen_state(source.active(), replica.active());
         replica.select_all();
@@ -737,7 +772,9 @@ mod tests {
         let mut source = Terminal::new(size);
         Stream::new().feed(bytes, &mut source);
         let mut replica = Terminal::new(size);
+        replica.set_seed_input(true);
         Stream::new().feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert_screen_state(source.active(), replica.active());
         replica
     }
@@ -779,9 +816,11 @@ mod tests {
             for chunk in [1, 17, seed.len()] {
                 let mut replica = Terminal::new(source.size);
                 let mut stream = Stream::new();
+                replica.set_seed_input(true);
                 for bytes in seed.chunks(chunk) {
                     stream.feed(bytes, &mut replica);
                 }
+                replica.set_seed_input(false);
                 assert_screen_state(source.active(), replica.active());
                 assert_screen_state(&source.primary, &replica.primary);
                 assert_eq!(
@@ -805,7 +844,9 @@ mod tests {
         source.resize(GridSize::new(4, 3));
 
         let mut replica = Terminal::new(GridSize::new(4, 3));
+        replica.set_seed_input(true);
         Stream::new().feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         assert_screen_state(source.active(), replica.active());
     }
@@ -901,7 +942,9 @@ mod tests {
             &mut source,
         );
         let mut replica = Terminal::new(size);
+        replica.set_seed_input(true);
         Stream::new().feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         let pad = source.active().grid[1].cells[3];
         assert!(pad.attrs.contains(CellAttrs::WIDE_PAD));
@@ -923,7 +966,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         source_stream.feed(b"\x1b8\x1b[2;2H", &mut source);
         replica_stream.feed(b"\x1b8\x1b[2;2H", &mut replica);
@@ -941,7 +986,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert_screen_state(source.active(), replica.active());
 
         source_stream.feed(b"\x1b[?1049l", &mut source);
@@ -963,7 +1010,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert!(!replica.active_is_alt);
         assert_screen_state(source.active(), replica.active());
 
@@ -982,7 +1031,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert_screen_state(source.active(), replica.active());
 
         source_stream.feed(b"\x1b8X", &mut source);
@@ -999,7 +1050,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert_screen_state(source.active(), replica.active());
 
         source.resize(GridSize::new(3, 3));
@@ -1019,7 +1072,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         for mode in [66, 1004, 1007] {
             assert_eq!(
                 replica.modes.get(mode, false),
@@ -1049,7 +1104,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         assert!(replica.modes.linefeed_newline());
         assert!(replica.modes.left_right_margin());
@@ -1085,7 +1142,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert_screen_state(source.active(), replica.active());
 
         source_stream.feed(b"\x1b[?47h", &mut source);
@@ -1109,7 +1168,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         assert_eq!(replica.colors, source.colors);
         assert_screen_state(source.active(), replica.active());
@@ -1123,7 +1184,9 @@ mod tests {
             let mut replica = Terminal::new(source.size);
             replica.set_scrollback_limit_bytes(limit);
             let mut stream = Stream::new();
+            replica.set_seed_input(true);
             stream.feed(&source.synthetic_seed(), &mut replica);
+            replica.set_seed_input(false);
 
             assert_eq!(replica.primary.scrollback_limit_bytes(), limit);
         }
@@ -1138,7 +1201,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert!(replica.modes.synchronized_output());
 
         source_stream.feed(b"live\x1b[?2026l", &mut source);
@@ -1192,6 +1257,65 @@ mod tests {
         assert_eq!(actual.underline_color, expected.underline_color);
         assert_eq!(actual.attrs, expected.attrs);
         assert_eq!(actual.origin_mode, expected.origin_mode);
+        assert_eq!(actual.charset, expected.charset);
+    }
+
+    #[test]
+    fn seed_carries_reps_mapped_character() {
+        // After `ESC ( 0 x` the source repeats `x` once ASCII is back; the
+        // replica must too.
+        let size = GridSize::new(8, 2);
+        let mut source = Terminal::new(size);
+        let mut source_stream = Stream::new();
+        source_stream.feed(b"\x1b(0x", &mut source);
+        let mut replica = Terminal::new(size);
+        let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
+        replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
+        source_stream.feed(b"\x1b(B\x1b[3b", &mut source);
+        replica_stream.feed(b"\x1b(B\x1b[3b", &mut replica);
+        assert_eq!(source.active().grid[0].cells[1].ch, 'x');
+        assert_screen_state(source.active(), replica.active());
+    }
+
+    #[test]
+    fn seed_keeps_the_primary_saved_charset_under_1049() {
+        // Leaving `?1049` restores the character sets saved on entry; the
+        // seed's own `?1049h` must not replace them with the repaint's ASCII.
+        let size = GridSize::new(8, 2);
+        let mut source = Terminal::new(size);
+        let mut source_stream = Stream::new();
+        source_stream.feed(b"\x1b(0\x1b[?1049h\x1b(B", &mut source);
+        let mut replica = Terminal::new(size);
+        let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
+        replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
+        source_stream.feed(b"\x1b[?1049lq", &mut source);
+        replica_stream.feed(b"\x1b[?1049lq", &mut replica);
+        assert_eq!(source.active().grid[0].cells[0].ch, '\u{2500}');
+        assert_screen_state(source.active(), replica.active());
+    }
+
+    #[test]
+    fn seed_only_controls_are_ignored_in_program_output() {
+        // Only a seed marked with `set_seed_input` may write cells past the
+        // print path or replace the configured default cursor style; from a
+        // program they would override the user's configuration.
+        let mut t = Terminal::new(GridSize::new(6, 2));
+        t.set_default_cursor_style(CursorStyle::SteadyBar);
+        let mut stream = Stream::new();
+        stream.feed(b"\x1b[>2$q\x1b[>0;65;2$v\x1b[>0;66$s", &mut t);
+        assert_eq!(t.default_cursor_style, CursorStyle::SteadyBar);
+        assert_eq!(t.active().grid[0].cells[0].ch, ' ');
+        stream.feed(b"\x1b[0 q", &mut t);
+        assert_eq!(t.active().cursor.style, CursorStyle::SteadyBar);
+
+        t.set_seed_input(true);
+        stream.feed(b"\x1b[>0;65;1$v", &mut t);
+        t.set_seed_input(false);
+        assert_eq!(t.active().grid[0].cells[0].ch, 'A');
     }
 
     #[test]
@@ -1206,7 +1330,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         // A live REP after attach must repeat the same character on both:
         // if the replica's `last_printed` had been left as 'Z' by the
@@ -1228,7 +1354,9 @@ mod tests {
 
         let mut replica = Terminal::new(size);
         let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         source_stream.feed(b"\x1b[2;1H\x1b[3b", &mut source);
         replica_stream.feed(b"\x1b[2;1H\x1b[3b", &mut replica);
@@ -1258,7 +1386,9 @@ mod tests {
 
             let mut replica = Terminal::new(size);
             let mut replica_stream = Stream::new();
+            replica.set_seed_input(true);
             replica_stream.feed(&source.synthetic_seed(), &mut replica);
+            replica.set_seed_input(false);
             assert_eq!(
                 replica.active().cursor.style,
                 style,
@@ -1288,7 +1418,9 @@ mod tests {
             let mut replica = Terminal::new(size);
             replica.set_default_cursor_style(CursorStyle::BlinkingBar);
             let mut replica_stream = Stream::new();
+            replica.set_seed_input(true);
             replica_stream.feed(&source.synthetic_seed(), &mut replica);
+            replica.set_seed_input(false);
 
             assert_eq!(replica.active().cursor.style, source.active().cursor.style);
 
@@ -1313,7 +1445,9 @@ mod tests {
 
         let mut replica = Terminal::new(source.size);
         let mut stream = Stream::new();
+        replica.set_seed_input(true);
         stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         assert_eq!(replica.primary.grid[0].cells, source.primary.grid[0].cells);
     }
@@ -1329,7 +1463,9 @@ mod tests {
         let mut replica_stream = Stream::new();
         replica_stream.feed(b"\x1b]9;4;2;80\x07", &mut replica);
         let _ = replica.take_pending_progress_update();
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
 
         assert_eq!(replica.progress(), source.progress());
         let progress = replica.progress().unwrap();
@@ -1340,7 +1476,9 @@ mod tests {
         );
 
         source_stream.feed(b"\x1b]9;4;4\x07", &mut source);
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert_eq!(
             replica.progress(),
             Some(crate::TerminalProgress::Paused(None))
@@ -1353,7 +1491,9 @@ mod tests {
         );
 
         source_stream.feed(b"\x1b]9;4;0;0\x07", &mut source);
+        replica.set_seed_input(true);
         replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
         assert_eq!(replica.progress(), None);
         assert_eq!(
             replica.take_pending_progress_update(),

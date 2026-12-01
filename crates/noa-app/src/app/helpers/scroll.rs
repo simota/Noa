@@ -56,27 +56,38 @@ pub(crate) fn apply_viewport_scroll_and_snapshot(
     Arc::new(FrameSnapshot::peek(terminal))
 }
 
+/// Turn a wheel event into whole rows, carrying the fraction of a row in
+/// `pending` (per pane) to the next event, as Ghostty does: a trackpad's
+/// small pixel deltas add up to a row instead of each scrolling (or
+/// reporting) one, and a fractional line delta does the same.
 pub(crate) fn mouse_wheel_viewport_scroll(
     delta: MouseScrollDelta,
     cell_height: f32,
+    pending: &mut f32,
 ) -> Option<MouseWheelViewportScroll> {
-    let (delta_y, rows) = match delta {
-        MouseScrollDelta::LineDelta(_, y) => (y, y.abs().ceil() as usize),
-        MouseScrollDelta::PixelDelta(position) => {
-            let y = position.y as f32;
-            let rows = (y.abs() / cell_height.max(f32::EPSILON)).ceil() as usize;
-            (y, rows)
-        }
+    let rows = match delta {
+        MouseScrollDelta::LineDelta(_, y) => y,
+        MouseScrollDelta::PixelDelta(position) => position.y as f32 / cell_height.max(f32::EPSILON),
     };
-
-    if !delta_y.is_finite() || delta_y == 0.0 || rows == 0 {
+    if !rows.is_finite() || rows == 0.0 {
         return None;
     }
-
-    if delta_y > 0.0 {
-        Some(MouseWheelViewportScroll::Up(rows))
-    } else {
-        Some(MouseWheelViewportScroll::Down(rows))
+    // A turn the other way starts over rather than first paying back the
+    // fraction left from this one.
+    if pending.signum() != rows.signum() {
+        *pending = 0.0;
+    }
+    let total = *pending + rows;
+    let whole = total.trunc();
+    *pending = total - whole;
+    // A runaway delta (a broken device or synthetic event) must not ask for
+    // billions of reports or rows; no screen needs more than this at once.
+    const MAX_ROWS_PER_EVENT: f32 = 10_000.0;
+    let count = whole.abs().min(MAX_ROWS_PER_EVENT) as usize;
+    match count {
+        0 => None,
+        _ if whole > 0.0 => Some(MouseWheelViewportScroll::Up(count)),
+        _ => Some(MouseWheelViewportScroll::Down(count)),
     }
 }
 

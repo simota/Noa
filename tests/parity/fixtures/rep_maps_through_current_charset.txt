@@ -1,0 +1,20 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+\e(0x\e(B\e[b\r\nx\e(0\e[b\e(B\r\n\e(0x\e[2b\e(B
+## expect:
+│x
+x│
+│││
+# cursor: 2,3
+## why:
+REP repeats the last character as it was received, mapped through the
+character set selected now: `x` shown as `│` under DEC Special Graphics
+repeats as `x` once ASCII is back, a plain `x` repeats as `│` after DEC
+Special Graphics is selected, and with no change it repeats as shown
+(Ghostty v1.3.1). noa used to repeat the shown glyph.
+## divergence:
+reference: xterm 390 does not repeat after the character set changes (rows
+0 and 1 keep one character); Ghostty v1.3.1 (the Ghostty reference) maps the
+repeated character through the current set, as noa does.

@@ -80,6 +80,12 @@ fn set_default_cursor_style_applies_and_decscusr_zero_resets_to_it() {
     // DECSCUSR 0 resets to the configured default, not a hardcoded block.
     s.feed(b"\x1b[0 q", &mut t);
     assert_eq!(t.primary.cursor.style, CursorStyle::SteadyBar);
+    // An omitted parameter is 0 (ECMA-48, Ghostty v1.3.1), not a block.
+    s.feed(b"\x1b[2 q\x1b[ q", &mut t);
+    assert_eq!(t.primary.cursor.style, CursorStyle::SteadyBar);
+    // A style past 6 is ignored.
+    s.feed(b"\x1b[4 q\x1b[7 q", &mut t);
+    assert_eq!(t.primary.cursor.style, CursorStyle::SteadyUnderline);
 }
 
 #[test]

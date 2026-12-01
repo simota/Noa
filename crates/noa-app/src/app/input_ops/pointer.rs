@@ -337,7 +337,7 @@ impl App {
             return;
         };
         if let Some(surface) = state.surfaces.get_mut(&pane_id) {
-            surface.pressed_mouse_button = None;
+            surface.pressed_mouse_buttons.clear();
             let _ = surface.mouse_selection.left_released();
         }
         self.release_mouse_capture(window_id);

@@ -323,13 +323,15 @@ fn try_scan_csi(bytes: &[u8]) -> Option<(Csi, usize)> {
     // committed per separator / at sequence end, which lands in the same
     // `Params` the per-byte `param_digit` / `param_sep` pair builds.
     let mut cur: u16 = 0;
-    let mut any_params = false;
+    // Digits since the last separator: a trailing separator opens no
+    // parameter (same rule as the DFA's dispatch).
+    let mut digits = false;
     loop {
         let b = *bytes.get(i)?;
         match b {
             0x30..=0x39 => {
                 cur = cur.saturating_mul(10).saturating_add(u16::from(b - 0x30));
-                any_params = true;
+                digits = true;
             }
             0x3a | 0x3b => {
                 params.push(cur);
@@ -340,13 +342,13 @@ fn try_scan_csi(bytes: &[u8]) -> Option<(Csi, usize)> {
                 }
                 sep_colon.push(b == 0x3a);
                 cur = 0;
-                any_params = true;
+                digits = false;
             }
             _ => break,
         }
         i += 1;
     }
-    if any_params {
+    if digits {
         params.push(cur);
     }
     // Intermediate bytes, then the final byte.
@@ -528,53 +530,81 @@ fn nonzero(csi: &Csi, f: impl FnOnce(u16)) {
 
 fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) {
     let plain = csi.private == 0 && csi.intermediates().is_empty();
+    // Ghostty v1.3.1 ignores a standard control that carries an
+    // intermediate or a private marker (`CSI 2 SP A` is SR, not CUU) or more
+    // parameters than it takes (`CSI 2;3 b`, `CSI 1;2;3 H`), rather than
+    // reading it as the plain control.
+    let one = plain && csi.params().len() <= 1;
+    let two = plain && csi.params().len() <= 2;
     match csi.final_byte {
-        b'@' if plain => h.insert_blank_chars(csi.param(0, 1)),
-        b'A' => h.cursor_up(csi.param(0, 1)),
-        b'B' => h.cursor_down(csi.param(0, 1)),
+        b'@' if one => h.insert_blank_chars(csi.param(0, 1)),
+        b'A' if one => h.cursor_up(csi.param(0, 1)),
+        b'B' if one => h.cursor_down(csi.param(0, 1)),
         // HPR and VPR take an explicit 0 literally (Ghostty v1.3.1: the
         // cursor stays, the deferred-wrap latch is cleared).
-        b'e' => h.vertical_position_relative(csi.literal_param(0)),
-        b'a' => h.horizontal_position_relative(csi.literal_param(0)),
-        b'C' => h.cursor_forward(csi.param(0, 1)),
-        b'D' => h.cursor_backward(csi.param(0, 1)),
-        b'E' => h.cursor_next_line(csi.param(0, 1)),
-        b'F' => h.cursor_prev_line(csi.param(0, 1)),
-        b'G' | b'`' => h.cursor_col_abs(csi.param(0, 1)),
+        b'e' if one => h.vertical_position_relative(csi.literal_param(0)),
+        b'a' if one => h.horizontal_position_relative(csi.literal_param(0)),
+        b'C' if one => h.cursor_forward(csi.param(0, 1)),
+        b'D' if one => h.cursor_backward(csi.param(0, 1)),
+        b'E' if one => h.cursor_next_line(csi.param(0, 1)),
+        b'F' if one => h.cursor_prev_line(csi.param(0, 1)),
+        b'G' | b'`' if one => h.cursor_col_abs(csi.param(0, 1)),
         // CHT, CBT, IL, DL, DCH, SU and SD with an explicit 0 do nothing at
         // all, not even clear the latch: Ghostty v1.3.1 takes the count
         // literally (xterm treats 0 as 1). ICH, ECH and REP treat 0 as 1
         // there, like the cursor motions above.
-        b'I' if plain => nonzero(csi, |n| h.tab(n)),
-        b'L' if plain => nonzero(csi, |n| h.insert_lines(n)),
-        b'M' if plain => nonzero(csi, |n| h.delete_lines(n)),
-        b'P' if plain => nonzero(csi, |n| h.delete_chars(n)),
-        b'S' if plain => nonzero(csi, |n| h.scroll_up(n)),
-        b'T' if plain => nonzero(csi, |n| h.scroll_down(n)),
-        b'X' if plain => h.erase_chars(csi.param(0, 1)),
-        b'Z' if plain => nonzero(csi, |n| h.tab_back(n)),
-        b'b' if plain => h.repeat_preceding_char(csi.param(0, 1)),
-        b'd' => h.cursor_row_abs(csi.param(0, 1)),
-        b'H' | b'f' => h.cursor_position(csi.param(0, 1), csi.param(1, 1)),
-        b'J' => h.erase_display(match csi.param(0, 0) {
-            1 => EraseDisplay::Above,
-            2 => EraseDisplay::Complete,
-            3 => EraseDisplay::Scrollback,
-            _ => EraseDisplay::Below,
-        }),
-        b'K' => h.erase_line(match csi.param(0, 0) {
-            1 => EraseLine::Left,
-            2 => EraseLine::Complete,
-            _ => EraseLine::Right,
-        }),
+        b'I' if one => nonzero(csi, |n| h.tab(n)),
+        b'L' if one => nonzero(csi, |n| h.insert_lines(n)),
+        b'M' if one => nonzero(csi, |n| h.delete_lines(n)),
+        b'P' if one => nonzero(csi, |n| h.delete_chars(n)),
+        b'S' if one => nonzero(csi, |n| h.scroll_up(n)),
+        b'T' if one => nonzero(csi, |n| h.scroll_down(n)),
+        b'X' if one => h.erase_chars(csi.param(0, 1)),
+        b'Z' if one => nonzero(csi, |n| h.tab_back(n)),
+        b'b' if one => h.repeat_preceding_char(csi.param(0, 1)),
+        b'd' if one => h.cursor_row_abs(csi.param(0, 1)),
+        b'H' | b'f' if two => h.cursor_position(csi.param(0, 1), csi.param(1, 1)),
+        // ED and EL (and their `?` selective forms, which erase alike without
+        // protected cells) take one parameter from their defined modes;
+        // anything else is ignored rather than erasing (Ghostty v1.3.1,
+        // xterm).
+        b'J' | b'K'
+            if csi.intermediates().is_empty()
+                && matches!(csi.private, 0 | b'?')
+                && csi.params().len() <= 1 =>
+        {
+            let mode = csi.params().first().copied().unwrap_or(0);
+            if csi.final_byte == b'J' {
+                let mode = match mode {
+                    0 => EraseDisplay::Below,
+                    1 => EraseDisplay::Above,
+                    2 => EraseDisplay::Complete,
+                    3 => EraseDisplay::Scrollback,
+                    22 => EraseDisplay::ScrollComplete,
+                    _ => return,
+                };
+                h.erase_display(mode);
+            } else {
+                let mode = match mode {
+                    0 => EraseLine::Right,
+                    1 => EraseLine::Left,
+                    2 => EraseLine::Complete,
+                    _ => return,
+                };
+                h.erase_line(mode);
+            }
+        }
         b'm' if plain => {
             // Lone truecolor pen (`38;2;r;g;b` / `48;2;r;g;b`) — the
             // per-cell shape SGR-dense floods emit two of per cell.
             // Dispatch straight off the stack, skipping the shared vec's
             // clear/push/deref round-trip; the decoded attr is identical to
-            // `parse_sgr_into`'s fast arm (same slots, both separator
-            // forms).
-            if let [code @ (38 | 48), 2, r, g, b] = *csi.params() {
+            // `parse_sgr_into`'s fast arm. Semicolon form only: a colon
+            // group (`38:2;1;2;3`) groups differently and must take the
+            // general decoder.
+            if let [code @ (38 | 48), 2, r, g, b] = *csi.params()
+                && (0..4).all(|k| !csi.separator_is_colon(k))
+            {
                 let color = noa_core::Color::Rgb(noa_core::Rgb::new(r as u8, g as u8, b as u8));
                 let attr = if code == 38 {
                     SgrAttr::Fg(color)
@@ -623,17 +653,18 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
             }
         }
         b'q' if csi.private == 0 && csi.intermediates() == [b' '] => {
-            // `param` collapses an explicit `0` to its default, but DECSCUSR 0
-            // must reset to the configured default, so match the raw param:
-            // an explicit `0` is `Default`, an absent param is blinking block.
-            let style = match csi.params().first().copied() {
-                Some(0) => CursorStyle::Default,
-                Some(3) => CursorStyle::BlinkingUnderline,
-                Some(4) => CursorStyle::SteadyUnderline,
-                Some(5) => CursorStyle::BlinkingBar,
-                Some(6) => CursorStyle::SteadyBar,
-                Some(2) => CursorStyle::SteadyBlock,
-                _ => CursorStyle::BlinkingBlock,
+            // DECSCUSR 0 resets to the configured default, and an omitted
+            // parameter is 0 (ECMA-48; Ghostty v1.3.1 reads no parameter as
+            // the default style). A style past 6 is ignored.
+            let style = match csi.params().first().copied().unwrap_or(0) {
+                0 => CursorStyle::Default,
+                1 => CursorStyle::BlinkingBlock,
+                2 => CursorStyle::SteadyBlock,
+                3 => CursorStyle::BlinkingUnderline,
+                4 => CursorStyle::SteadyUnderline,
+                5 => CursorStyle::BlinkingBar,
+                6 => CursorStyle::SteadyBar,
+                _ => return,
             };
             h.set_cursor_style(style);
         }
@@ -644,7 +675,9 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
             h.seed_set_default_cursor_style(csi.param(0, 1), csi.param(1, 0) != 0);
         }
         b'q' if csi.private == b'>' && csi.intermediates().is_empty() => h.xtversion_query(),
-        b'h' | b'l' => {
+        // SM/RM and DECSET/DECRST: an intermediate or another private
+        // marker (`CSI > 4 h`, `CSI 4 $ h`) is a different control.
+        b'h' | b'l' if csi.intermediates().is_empty() && matches!(csi.private, 0 | b'?') => {
             let on = csi.final_byte == b'h';
             let ansi = csi.private != b'?';
             for &value in csi.params() {
@@ -665,9 +698,9 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
             (b'?', 998) => h.device_status_report(DsrKind::Visibility),
             _ => {}
         },
-        b'r' if csi.private == 0 => h.set_scroll_region(csi.param(0, 1), csi.param(1, 0)),
-        b's' if csi.private == 0 && csi.params().is_empty() => h.save_cursor_or_reset_margins(),
-        b's' if csi.private == 0 => h.set_horizontal_margins(csi.param(0, 1), csi.param(1, 0)),
+        b'r' if two => h.set_scroll_region(csi.param(0, 1), csi.param(1, 0)),
+        b's' if plain && csi.params().is_empty() => h.save_cursor_or_reset_margins(),
+        b's' if two => h.set_horizontal_margins(csi.param(0, 1), csi.param(1, 0)),
         b's' if csi.private == b'>' && csi.intermediates().is_empty() => {
             if csi.params().len() <= 1 {
                 match csi.param(0, 0) {
@@ -684,6 +717,12 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
             let codepoint = (u32::from(csi.param(0, 0)) << 16) | u32::from(csi.param(1, 0));
             if let Some(ch) = char::from_u32(codepoint) {
                 h.seed_set_last_printed(ch);
+                let raw = (u32::from(csi.param(2, 0)) << 16) | u32::from(csi.param(3, 0));
+                if csi.params().len() == 4
+                    && let Some(raw) = char::from_u32(raw)
+                {
+                    h.seed_set_rep_source(ch, raw);
+                }
             }
         }
         // Plain `CSI u` is SCORC (restore cursor). The private markers select

@@ -1,9 +1,11 @@
 //! `config-file` recursive includes: splices an included file's directives
-//! in at the point of the `config-file = <path>` directive (Ghostty
-//! precedence — an included file's keys apply exactly where the include
-//! appears, not before or after the whole document), with relative-path
-//! resolution against the including file's directory, a `?`-prefixed
-//! optional form, and cycle/depth guards.
+//! in at the point of the `config-file = <path>` directive — an included
+//! file's keys apply exactly where the include appears (docs/CONFIGURATION.md).
+//! This deliberately differs from Ghostty, which loads includes after the
+//! whole file, so there a later key cannot override an included one; the
+//! difference is listed under the documented deviations. Also: relative-path
+//! resolution against the including file's directory, a `?`-prefixed optional
+//! form (a quoted `"?name"` is a literal path), and cycle/depth guards.
 
 use std::collections::HashSet;
 use std::fs;
@@ -100,9 +102,11 @@ fn expand(
             diagnostics.push(config_file_diagnostic(path, "", "requires a path"));
             continue;
         };
+        // `?` marks an optional include; in quotes it is part of the path
+        // (Ghostty: quote a path whose name starts with `?`).
         let (optional, raw) = match raw.strip_prefix('?') {
-            Some(rest) => (true, rest),
-            None => (false, raw),
+            Some(rest) if !directive.quoted => (true, rest),
+            _ => (false, raw),
         };
         if raw.is_empty() {
             diagnostics.push(config_file_diagnostic(path, raw, "requires a path"));

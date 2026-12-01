@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+abcd\e[H\e[>4h\e[4$h\e[4 hX
+## expect:
+Xbcd
+
+# cursor: 0,1
+## why:
+`CSI > 4 h`, `CSI 4 $ h` and `CSI 4 SP h` are not SM 4 (IRM): only no marker (ANSI) or `?` (DEC private) select a mode (Ghostty v1.3.1). noa used to turn insert mode on for all of them, so X was inserted rather than overwriting a.

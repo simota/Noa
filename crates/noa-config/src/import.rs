@@ -134,7 +134,7 @@ fn import_line(line: &str) -> (String, ImportLineKind) {
 }
 
 fn is_supported_import_key(key: &str) -> bool {
-    is_supported_scalar_key(key) || matches!(key, "keybind" | "command-palette-entry" | "env")
+    is_supported_scalar_key(key)
 }
 
 #[cfg(test)]
@@ -143,6 +143,39 @@ mod tests {
 
     fn unique_temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("noa-config-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn import_keeps_every_key_the_parser_reads() {
+        // List keys and recently added keys are kept, not commented out:
+        // recognition comes from the parser itself.
+        let (output, stats) = build_import_output(&[String::from(
+            "font-family = JetBrains Mono\npalette = 1=#ff0000\nfont-feature = -calt\n\
+             font-variation = wght=500\nfont-thicken = true\nfont-synthetic-style = false\n\
+             font-thicken-strength = 200\nconfig-file = other\nno-such-key = 1\n",
+        )]);
+        for line in [
+            "font-family = JetBrains Mono\n",
+            "palette = 1=#ff0000\n",
+            "font-feature = -calt\n",
+            "font-variation = wght=500\n",
+            "font-thicken = true\n",
+            "font-synthetic-style = false\n",
+            "font-thicken-strength = 200\n",
+        ] {
+            assert!(
+                output.contains(&format!("\n{line}")) || output.starts_with(line),
+                "{line:?} in {output}"
+            );
+            assert!(
+                !output.contains(&format!("# {line}")),
+                "{line:?} in {output}"
+            );
+        }
+        assert!(output.contains("# config-file = other\n"));
+        assert!(output.contains("# no-such-key = 1\n"));
+        assert_eq!(stats.supported, 7);
+        assert_eq!(stats.commented_out, 2);
     }
 
     #[test]

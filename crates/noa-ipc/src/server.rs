@@ -924,6 +924,15 @@ fn run_connection_loop(
 
         for item in queue.drain() {
             let text = notification_text(item);
+            if text.len() > MAX_WS_TEXT_PAYLOAD_SIZE {
+                // Sending it would fail and drop the connection. The update
+                // is lost instead; `noa.listPanels` still reads the state.
+                log::warn!(
+                    "noa-ipc: dropping a {}-byte notification over the {MAX_WS_TEXT_PAYLOAD_SIZE}-byte limit",
+                    text.len()
+                );
+                continue;
+            }
             ws.send(Message::Text(text)).map_err(ws_err_to_io)?;
         }
 
@@ -1418,6 +1427,25 @@ fn success_response<R: serde::Serialize>(id: &Value, result: &R) -> String {
     .expect("a response result always serializes")
 }
 
+/// [`success_response`], or the payload-too-large error (-32005, FR-18) when
+/// the response would not fit one WebSocket message: sending it would fail
+/// and drop the connection. `getText` truncates instead
+/// ([`capped_get_text_response`]).
+fn bounded_success_response<T: serde::Serialize>(id: Value, result: &T) -> String {
+    let response = success_response(&id, result);
+    if response.len() <= MAX_WS_TEXT_PAYLOAD_SIZE {
+        return response;
+    }
+    RpcFail::new(
+        ErrorCode::PayloadTooLarge,
+        format!(
+            "response of {} bytes exceeds the {MAX_WS_TEXT_PAYLOAD_SIZE}-byte limit",
+            response.len()
+        ),
+    )
+    .response(id)
+}
+
 fn capped_get_text_response(id: &Value, mut result: Value) -> String {
     let response = success_response(id, &result);
     if response.len() <= MAX_WS_TEXT_PAYLOAD_SIZE {
@@ -1601,8 +1629,8 @@ fn dispatch(
     // directly rather than through a `Value`: same bytes, a third the work.
     if req.method == "noa.listPanels" {
         return Some(match require_scope(session, Scope::Read) {
-            Ok(()) => success_response(
-                &id,
+            Ok(()) => bounded_success_response(
+                id,
                 &ListPanelsReply {
                     panels: &backend.list_panels(),
                 },
@@ -1666,16 +1694,24 @@ fn dispatch(
                 require_scope(session, Scope::Read)?;
                 handle_unsubscribe(broadcaster, conn_id, req.params)
             }
+            // Scope first, as for every other method: an unauthorized caller
+            // gets -32003, not param validation details.
             method if method.starts_with("noa.widget.") => {
+                let scope = crate::widget::WidgetCall::method_scope(method)
+                    .ok_or_else(|| RpcFail::unknown_method(method))?;
+                require_scope(session, scope)?;
                 let call = crate::widget::WidgetCall::parse(method, req.params)?
                     .ok_or_else(|| RpcFail::unknown_method(method))?;
-                require_scope(session, call.scope())?;
+                debug_assert_eq!(call.scope(), scope);
                 backend.widget(call).map_err(Into::into)
             }
             method if method.starts_with("noa.timeline.") => {
+                let scope = TimelineCall::method_scope(method)
+                    .ok_or_else(|| RpcFail::unknown_method(method))?;
+                require_scope(session, scope)?;
                 let call = TimelineCall::parse(method, req.params)?
                     .ok_or_else(|| RpcFail::unknown_method(method))?;
-                require_scope(session, call.scope())?;
+                debug_assert_eq!(call.scope(), scope);
                 if matches!(call, TimelineCall::Post(_)) {
                     check_post_params_size(raw)?;
                 }
@@ -1687,7 +1723,7 @@ fn dispatch(
 
     Some(match outcome {
         Ok(result) if is_get_text => capped_get_text_response(&id, result),
-        Ok(result) => success_response(&id, &result),
+        Ok(result) => bounded_success_response(id, &result),
         Err(fail) => fail.response(id),
     })
 }

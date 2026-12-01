@@ -537,7 +537,10 @@ fn a_wrap_at_a_narrow_right_margin_leaves_a_plain_blank() {
 
 #[test]
 fn seed_mark_wide_pad_keeps_the_occupancy_watermark() {
-    let mut t = run_size(4, 3, b"\x1b[1;4H\x1b[>$w");
+    let mut t = run_size(4, 3, b"");
+    t.set_seed_input(true);
+    Stream::new().feed(b"\x1b[1;4H\x1b[>$w", &mut t);
+    t.set_seed_input(false);
 
     assert!(t.primary.grid[0].occupied() >= 4);
     Stream::new().feed(b"\x1b[2J", &mut t);
@@ -597,4 +600,148 @@ fn reflow_routes_rows_around_a_cursor_line_longer_than_the_window() {
     let bottom = term.active().visible_rows();
     let last: String = bottom[2].cells.iter().map(|cell| cell.ch).collect();
     assert_eq!(last, text[90..].to_string());
+}
+
+/// The latch survives a resize and the cursor stays on its character, so the
+/// next print starts a new line instead of overwriting it (Ghostty v1.3.1,
+/// checked against its VT core with a resize step).
+#[test]
+fn resize_keeps_the_deferred_wrap_latch_on_its_character() {
+    // Narrower: `h` ends up at the end of the second row, latch still set.
+    let mut t = run_size(8, 3, b"abcdefgh");
+    t.resize(GridSize::new(4, 3));
+    Stream::new().feed(b"Z", &mut t);
+    assert_eq!(row_text(&t, 0, 4), "abcd");
+    assert_eq!(row_text(&t, 1, 4), "efgh");
+    assert_eq!(row_text(&t, 2, 4), "Z   ");
+
+    // Wider: the cursor stays on `l` rather than moving past it.
+    let mut t = run_size(4, 3, b"abcdefghijkl");
+    t.resize(GridSize::new(8, 3));
+    assert_eq!((t.primary.cursor.x, t.primary.cursor.y), (3, 1));
+    assert!(t.primary.cursor.pending_wrap);
+    Stream::new().feed(b"Z", &mut t);
+    assert_eq!(row_text(&t, 1, 8), "ijkl    ");
+    assert_eq!(row_text(&t, 2, 8), "Z       ");
+
+    // Rows only.
+    let mut t = run_size(4, 3, b"abcd");
+    t.resize(GridSize::new(4, 5));
+    Stream::new().feed(b"Z", &mut t);
+    assert_eq!(row_text(&t, 0, 4), "abcd");
+    assert_eq!(row_text(&t, 1, 4), "Z   ");
+}
+
+/// A saved latch settles onto the next cell once the screen is wider, so a
+/// later DECRC continues the line (Ghostty v1.3.1).
+#[test]
+fn resize_wider_settles_a_saved_deferred_wrap() {
+    let mut t = run_size(4, 4, b"abcd\x1b7\x1b[3;1H");
+    t.resize(GridSize::new(8, 4));
+    Stream::new().feed(b"\x1b8Z", &mut t);
+    assert_eq!(row_text(&t, 0, 8), "abcdZ   ");
+}
+
+/// Growing the rows with the cursor on the last row brings history back,
+/// with or without a column change (Ghostty v1.3.1).
+#[test]
+fn resize_rows_only_grow_pulls_history_when_cursor_is_on_last_row() {
+    let mut t = run_size(10, 5, b"L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\nL7\r\nL8");
+    assert_eq!(t.scrollback_len(), 3);
+    t.resize(GridSize::new(10, 9));
+    assert_eq!(t.scrollback_len(), 0);
+    assert_eq!(row_text(&t, 0, 2), "L1");
+    assert_eq!(row_text(&t, 7, 2), "L8");
+    assert_eq!(t.primary.cursor.y, 7);
+
+    // Above the last row, the top stays and rows are added below.
+    let mut t = run_size(10, 3, b"L1\r\nL2\r\nL3\r\nL4\r\nL5\x1b[1;1H");
+    t.resize(GridSize::new(10, 5));
+    assert_eq!(t.scrollback_len(), 2);
+    assert_eq!(row_text(&t, 0, 2), "L3");
+    assert_eq!(t.primary.cursor.y, 0);
+}
+
+/// The alternate screen never reflows, and the primary does not with DECAWM
+/// off: rows are cut or padded, each keeping its own line (Ghostty v1.3.1).
+#[test]
+fn resize_does_not_reflow_the_alternate_screen_or_without_autowrap() {
+    let mut t = run_size(4, 3, b"\x1b[?1049habcdefgh");
+    t.resize(GridSize::new(8, 3));
+    assert_eq!(active_row_text(&t, 0, 8), "abcd    ");
+    assert_eq!(active_row_text(&t, 1, 8), "efgh    ");
+
+    let mut t = run_size(8, 3, b"\x1b[?1049habcdefgh\r\nxy");
+    t.resize(GridSize::new(4, 3));
+    assert_eq!(active_row_text(&t, 0, 4), "abcd");
+    assert_eq!(active_row_text(&t, 1, 4), "xy  ");
+
+    let mut t = run_size(4, 3, b"abcdefgh\x1b[?7l");
+    t.resize(GridSize::new(8, 3));
+    assert_eq!(row_text(&t, 0, 8), "abcd    ");
+    assert_eq!(row_text(&t, 1, 8), "efgh    ");
+
+    // Cut rows keep their soft wrap; a later reflow still joins them.
+    let mut t = run_size(4, 3, b"abcdefgh\x1b[?7l");
+    t.resize(GridSize::new(2, 3));
+    Stream::new().feed(b"\x1b[?7h", &mut t);
+    t.resize(GridSize::new(8, 3));
+    assert_eq!(row_text(&t, 0, 8), "abef    ");
+}
+
+/// Cells a resize creates are default blanks, not the pen's background:
+/// padding with the pen painted history, and the painted tails then wrapped
+/// into extra rows on every later resize, growing the scrollback without
+/// bound.
+#[test]
+fn resize_pads_with_default_blanks_not_the_pen() {
+    let mut t = run_size(6, 3, b"ab\r\nxy\x1b[41m");
+    t.resize(GridSize::new(3, 3));
+    t.resize(GridSize::new(8, 3));
+    for y in 0..3 {
+        for x in 2..8 {
+            assert_eq!(cell(&t, x, y).bg, noa_core::Color::Default, "{x},{y}");
+        }
+    }
+
+    let mut t = run_size(20, 3, b"");
+    let mut s = Stream::new();
+    for i in 0..40 {
+        s.feed(format!("line {i}\r\n").as_bytes(), &mut t);
+    }
+    s.feed(b"\x1b[41m", &mut t);
+    let before = t.scrollback_len();
+    for _ in 0..10 {
+        t.resize(GridSize::new(7, 3));
+        t.resize(GridSize::new(20, 3));
+    }
+    assert_eq!(t.scrollback_len(), before);
+}
+
+/// Pulling history back on a rows-only grow keeps every row's coordinates,
+/// so a selection made before it still selects the same text.
+#[test]
+fn resize_rows_only_grow_pull_keeps_the_selection() {
+    let mut t = run_size(10, 3, b"L1\r\nL2\r\nL3\r\nL4\r\nL5");
+    let top = t.scrollback_len();
+    t.set_selection(
+        crate::SelectionPoint::new(0, top),
+        crate::SelectionPoint::new(1, top + 1),
+    );
+    let before = t.selected_text();
+    assert_eq!(before.as_deref(), Some("L3\nL4"));
+    t.resize(GridSize::new(10, 5));
+    assert_eq!(t.scrollback_len(), 0);
+    assert_eq!(t.selected_text(), before);
+}
+
+/// A rows-only grow that pulls history back keeps every soft wrap, so a
+/// later width change still joins the wrapped line (Ghostty v1.3.1).
+#[test]
+fn resize_rows_only_grow_pull_keeps_soft_wraps() {
+    let mut t = run_size(4, 3, b"abcdefgh\r\n1\r\n2\r\n3");
+    t.resize(GridSize::new(4, 5));
+    assert!(t.primary.grid[0].wrapped);
+    t.resize(GridSize::new(8, 5));
+    assert_eq!(row_text(&t, 0, 8), "abcdefgh");
 }

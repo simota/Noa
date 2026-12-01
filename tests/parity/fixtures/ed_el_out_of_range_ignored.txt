@@ -1,0 +1,14 @@
+## cols: 8
+## rows: 3
+## mode: text
+## input:
+abcdefgh\r\nijklmnop\e[1;4H\e[3K\e[9K\e[0;1K\e[4J\e[5J\e[9J\e[65535J\e[1;2J\e[>J
+## expect:
+abcdefgh
+ijklmnop
+
+# cursor: 0,3
+## why:
+ED takes 0-3 (and 22) and EL takes 0-2, one parameter, no marker but `?`: anything else is ignored, not read as "erase below" / "erase right" (Ghostty v1.3.1, xterm).
+## divergence:
+reference: xterm 390 reads `CSI 0;1 K` by its first parameter and erases to the right; Ghostty v1.3.1 (the Ghostty reference) ignores ED/EL with more than one parameter, as noa does.

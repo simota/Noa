@@ -1,0 +1,11 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e[?1049h\e(0\e[?1049lq\r\n\e(0\e[?1049h\e(B\e[?1049lq
+## expect:
+q
+─
+# cursor: 1,1
+## why:
+Leaving `?1049` restores the cursor saved on entry with its character sets: line drawing selected on the alternate screen does not leak back to the shell, and the one selected before entering returns (Ghostty v1.3.1).

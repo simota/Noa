@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 4
+## mode: attrs
+## input:
+\e[41mabc\e[K\e[m\r\n\r\n\e[42m\e[K\e[2;2H\e[22JX
+## expect:
+0: [0-0] "X" bg=2
+# cursor: 0,1
+## why:
+ED 22 counts a row holding only erased cells with a background as content, and the rows it brings in are default blanks, not in the pen background (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 has no ED 22 and ignores it; Ghostty v1.3.1 (the Ghostty reference) scrolls, as noa does.

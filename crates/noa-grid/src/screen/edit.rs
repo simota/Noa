@@ -1076,22 +1076,23 @@ impl Screen {
         }
     }
 
-    pub fn save_cursor(&mut self, origin_mode: bool) {
+    pub fn save_cursor(&mut self, origin_mode: bool, charset: crate::charset::CharsetState) {
         let mut saved: crate::cursor::SavedCursor = self.cursor.into();
         saved.origin_mode = origin_mode;
+        saved.charset = charset;
         self.saved_cursor = Some(saved);
     }
 
     /// Restore the saved cursor (DECRC, SCORC, `?1048l`, `?1049l`) and
-    /// return the origin mode it was saved with. With nothing saved, both
-    /// xterm and Ghostty restore the power-on state instead: home, default
-    /// pen, origin mode off.
-    pub fn restore_cursor(&mut self) -> bool {
+    /// return the origin mode and character sets it was saved with. With
+    /// nothing saved, both xterm and Ghostty restore the power-on state
+    /// instead: home, default pen, origin mode off, ASCII character sets.
+    pub fn restore_cursor(&mut self) -> (bool, crate::charset::CharsetState) {
         let saved = self
             .saved_cursor
             .unwrap_or_else(|| crate::cursor::Cursor::default().into());
         self.cursor.restore_from(saved);
-        saved.origin_mode
+        (saved.origin_mode, saved.charset)
     }
 
     // ── erase ────────────────────────────────────────────────────────
@@ -1145,6 +1146,7 @@ impl Screen {
                 let last = self.rows as usize - 1;
                 self.remove_placements_intersecting_grid_rows(0, last);
             }
+            EraseDisplay::ScrollComplete => self.scroll_clear(),
             EraseDisplay::Scrollback => {
                 let old_len = self.collapse_scrollback();
                 // Same collapse for the selection: a live-area selection
@@ -1152,6 +1154,43 @@ impl Screen {
                 self.selection = self
                     .selection
                     .and_then(|selection| selection.shift_rows_up(old_len));
+            }
+        }
+    }
+
+    /// `ED 22`: scroll the screen up by the rows that hold content — every
+    /// row down to the last one with a non-blank cell (a background colour
+    /// counts) — ignoring the scroll region and margins, the way new output
+    /// would push them into the scrollback (the alternate screen has none,
+    /// so they are dropped). The rows come in default-blank, not in the
+    /// pen's background. The cursor moves with its row; when that row left
+    /// the screen it goes to the top left (Ghostty v1.3.1).
+    fn scroll_clear(&mut self) {
+        let Some(last) = (0..self.rows as usize).rev().find(|&y| {
+            self.grid[y]
+                .cells
+                .iter()
+                .any(|cell| !cell.is_blank() || cell.bg != noa_core::Color::Default)
+        }) else {
+            return;
+        };
+        let n = last + 1;
+        let (region, margins, bg) = (self.region, self.horizontal_margins, self.cursor.bg);
+        self.region = ScrollRegion {
+            top: 0,
+            bottom: self.rows - 1,
+        };
+        self.horizontal_margins = None;
+        self.cursor.bg = noa_core::Color::Default;
+        self.scroll_up_region(n as u16);
+        self.region = region;
+        self.horizontal_margins = margins;
+        self.cursor.bg = bg;
+        match (self.cursor.y as usize).checked_sub(n) {
+            Some(y) => self.cursor.y = y as u16,
+            None => {
+                self.cursor.x = 0;
+                self.cursor.y = 0;
             }
         }
     }

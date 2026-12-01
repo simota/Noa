@@ -521,14 +521,16 @@ impl FontGrid {
         let coords = shape::variation_coords_for(&self.font_cfg, cell.style);
         let cfg_digest = self.cfg_digest_for(cell.style);
         let glyphs = shape::shape_with_rustybuzz(
-            data,
+            self.font_stack.hb_face(index, &coords),
             FaceId(index as u16),
             self.px_size,
             std::slice::from_ref(cell),
-            &coords,
             (&self.font_cfg, cfg_digest),
             &mut self.shape_plans,
         );
+        let font = self.font_stack.faces()[index]
+            .font_ref()
+            .expect("validated font");
         let style = FontStyle::from_bold_italic(cell.style.bold, cell.style.italic);
         let synthesis = synthesis_for(
             &self.font_cfg,
@@ -708,13 +710,12 @@ impl FontGrid {
 
         let face_id = self.resolve_face_for_cluster(first.ch, &first.combining, style);
         let variation_coords = self.variation_coords(style);
-        let font_data = &self.font_stack.faces()[face_id.0 as usize];
         let glyphs = shape::shape_with_rustybuzz(
-            font_data,
+            self.font_stack
+                .hb_face(face_id.0 as usize, &variation_coords),
             face_id,
             self.px_size,
             cells,
-            &variation_coords,
             (&self.font_cfg, cfg_digest),
             &mut self.shape_plans,
         );

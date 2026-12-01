@@ -23,7 +23,6 @@ use rustybuzz::{
 };
 
 use crate::config::{FontConfig, FontVariation};
-use crate::face::FontData;
 
 /// Index into the font stack's resolved faces (primary + fallbacks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -178,10 +177,15 @@ pub(crate) fn shape_run_hash(cells: &[ShapeCell], style: StyleKey, cfg_digest: u
 /// Full-equality check between a cached entry's text and a candidate run.
 pub(crate) fn run_matches(entry_text: &[(char, Vec<char>)], cells: &[ShapeCell]) -> bool {
     entry_text.len() == cells.len()
-        && entry_text
-            .iter()
-            .zip(cells)
-            .all(|((ch, combining), cell)| *ch == cell.ch && *combining == cell.combining)
+        && entry_text.iter().zip(cells).all(|((ch, combining), cell)| {
+            // Almost every cell has no marks; settle that case without
+            // the slice compare, whose `memcmp` call costs far more than
+            // the comparison itself on some platforms (~130ns for zero
+            // bytes on x86-64 glibc, measured with `bench_shape`).
+            *ch == cell.ch
+                && combining.len() == cell.combining.len()
+                && (combining.is_empty() || *combining == cell.combining)
+        })
 }
 
 /// Folds the style-relevant families/features/variations into a digest for
@@ -249,25 +253,16 @@ fn feature_list(cfg: &FontConfig) -> Vec<HbFeature> {
         .collect()
 }
 
-/// Shape `cells` (already resolved to a single face by the caller — a run
-/// is single-face by construction, segmentation breaks at face boundaries)
-/// against `font_data` via `rustybuzz`.
-///
-/// Pure function — no `FontGrid` access — so `FontGrid::shape_run` just
-/// resolves the face + coords and memoizes the result via the shape cache.
-pub(crate) fn shape_with_rustybuzz(
-    font_data: &FontData,
-    face_id: FaceId,
-    px: f32,
-    cells: &[ShapeCell],
+/// Parse `bytes` (face `index` of a font file) into a `rustybuzz` face with
+/// `variation_coords` applied. Parsing builds the GSUB/GPOS lookup tables, so
+/// callers that shape repeatedly keep the result (see
+/// [`crate::FontStack::hb_face`]) instead of calling this per run.
+pub(crate) fn parse_hb_face<'a>(
+    bytes: &'a [u8],
+    index: usize,
     variation_coords: &[(u32, f32)],
-    (cfg, cfg_digest): (&FontConfig, u64),
-    plans: &mut ShapePlans,
-) -> Vec<ShapedGlyph> {
-    let Some(mut face) = HbFace::from_slice(&font_data.bytes, font_data.index as u32) else {
-        return Vec::new();
-    };
-
+) -> Option<HbFace<'a>> {
+    let mut face = HbFace::from_slice(bytes, index as u32)?;
     if !variation_coords.is_empty() {
         let variations: Vec<HbVariation> = variation_coords
             .iter()
@@ -278,6 +273,28 @@ pub(crate) fn shape_with_rustybuzz(
             .collect();
         face.set_variations(&variations);
     }
+    Some(face)
+}
+
+/// Shape `cells` (already resolved to a single face by the caller — a run
+/// is single-face by construction, segmentation breaks at face boundaries)
+/// against `face` (parsed by [`parse_hb_face`] with the run's variation
+/// coords) via `rustybuzz`; `None` (a face that failed to parse) shapes to
+/// nothing.
+///
+/// Pure function — no `FontGrid` access — so `FontGrid::shape_run` just
+/// resolves the face + coords and memoizes the result via the shape cache.
+pub(crate) fn shape_with_rustybuzz(
+    face: Option<&HbFace<'_>>,
+    face_id: FaceId,
+    px: f32,
+    cells: &[ShapeCell],
+    (cfg, cfg_digest): (&FontConfig, u64),
+    plans: &mut ShapePlans,
+) -> Vec<ShapedGlyph> {
+    let Some(face) = face else {
+        return Vec::new();
+    };
 
     let units_per_em = face.units_per_em().max(1) as f32;
     let scale = px / units_per_em;
@@ -299,8 +316,8 @@ pub(crate) fn shape_with_rustybuzz(
     // run is shaped left-to-right regardless of the guessed script.
     buffer.set_direction(Direction::LeftToRight);
 
-    let plan = plans.get_or_build(&face, face_id, cfg, cfg_digest, &buffer);
-    let output = rustybuzz::shape_with_plan(&face, plan, buffer);
+    let plan = plans.get_or_build(face, face_id, cfg, cfg_digest, &buffer);
+    let output = rustybuzz::shape_with_plan(face, plan, buffer);
 
     output
         .glyph_infos()
@@ -330,6 +347,62 @@ mod tests {
         }
     }
 
+    /// A face the stack keeps shapes exactly like one parsed for the run,
+    /// with and without variation coords.
+    #[test]
+    fn kept_hb_faces_shape_like_fresh_ones() {
+        let mut stack = crate::load_font_stack(&FontConfig::default()).expect("font stack");
+        let cfg = FontConfig::default();
+        let digest = config_digest(&cfg, StyleKey::default());
+        let wght = [(u32::from_be_bytes(*b"wght"), 700.0)];
+
+        assert!(stack.hb_face(stack.faces().len(), &[]).is_none());
+
+        let cells: Vec<ShapeCell> = "fn main() -> != e\u{301}".chars().map(cell).collect();
+        for coords in [&[][..], &wght[..]] {
+            let mut plans = ShapePlans::default();
+            let kept = shape_with_rustybuzz(
+                stack.hb_face(0, coords),
+                FaceId(0),
+                14.0,
+                &cells,
+                (&cfg, digest),
+                &mut plans,
+            );
+            let data = &stack.faces()[0];
+            let fresh = parse_hb_face(&data.bytes, data.index, coords);
+            let mut plans = ShapePlans::default();
+            let expected = shape_with_rustybuzz(
+                fresh.as_ref(),
+                FaceId(0),
+                14.0,
+                &cells,
+                (&cfg, digest),
+                &mut plans,
+            );
+            assert_eq!(kept, expected, "{coords:?}");
+        }
+    }
+
+    /// A run matches a cached entry only with the same marks on every cell.
+    #[test]
+    fn run_matches_compares_combining_marks() {
+        let marked = |marks: Vec<char>| ShapeCell {
+            ch: 'e',
+            combining: marks,
+            style: StyleKey::default(),
+        };
+        let entry = [('e', vec!['\u{301}'])];
+        assert!(run_matches(&entry, &[marked(vec!['\u{301}'])]));
+        assert!(!run_matches(&entry, &[marked(Vec::new())]));
+        assert!(!run_matches(&entry, &[marked(vec!['\u{300}'])]));
+        assert!(!run_matches(
+            &[('e', Vec::new())],
+            &[marked(vec!['\u{301}'])]
+        ));
+        assert!(run_matches(&[('e', Vec::new())], &[marked(Vec::new())]));
+    }
+
     /// A reused plan must shape as `rustybuzz::shape` does, whatever script,
     /// mix of marks and order the runs arrive in.
     #[test]
@@ -352,12 +425,12 @@ mod tests {
         ];
         for text in runs {
             let cells: Vec<ShapeCell> = text.chars().map(cell).collect();
+            let parsed = parse_hb_face(&font_data.bytes, font_data.index, &[]);
             let shaped = shape_with_rustybuzz(
-                font_data,
+                parsed.as_ref(),
                 FaceId(0),
                 14.0,
                 &cells,
-                &[],
                 (&cfg, digest),
                 &mut plans,
             );

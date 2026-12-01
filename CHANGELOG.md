@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.28] - 2026-12-01
+
+The VT core now matches the released Ghostty v1.3.1 under differential
+fuzzing, and Ghostty's launch settings (`command`, `working-directory`,
+`env`, `term`, `shell-integration`) and `selection-word-chars` are supported.
+
 ### Added
 
 - Launch settings from Ghostty's config: `command` (another shell, still
@@ -19,24 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pane, including after a live reload, are kept by
   `--import-ghostty-config`, and are printed by `+show-config`. The CLI
   gains `--working-directory=DIR`, which also opens a fresh window instead
-  of restoring the session.
+  of restoring the session. (#321)
 - `selection-word-chars` sets the characters that end a double-clicked word
   (and a Quick Look lookup), replacing the built-in boundary set; it
-  applies to open panes on reload.
-
+  applies to open panes on reload. (#321)
 - `scripts/parity-oracle.sh` replays the parity fixtures in a real xterm and
   diffs screen contents, renditions, cursor reports and replies against noa.
   The fixture corpus grows from 20 to 104 cases; fixtures that are known to
-  differ from xterm say why (`## divergence:`).
+  differ from xterm say why (`## divergence:`). (#319)
 - `scripts/parity-oracle.sh --reference ghostty` replays the fixtures in
   Ghostty's own VT core (the `ghostty-web` npm package's WebAssembly build,
   fetched at run time and checked against a pinned sha512) and compares every
   cell, colour and style flag, background colour erase included. Known
   differences are declared per fixture (`## ghostty-divergence:`). The four
-  fixtures whose Ghostty behavior was unverified now match Ghostty.
+  fixtures whose Ghostty behavior was unverified now match Ghostty. (#320)
 - `--fuzz N` generates random control sequences, compares noa with Ghostty,
   and shrinks each divergence to a minimal case (`--fuzz-out` writes them as
-  fixtures for triage against xterm). The corpus grows to 123 fixtures.
+  fixtures for triage against xterm). The corpus grows to 123 fixtures. (#320)
 - The Ghostty reference is now the released Ghostty v1.3.1 (the
   `@wterm/ghostty` npm package's WebAssembly build, pinned by its sha512)
   instead of an unpinned `ghostty-web` build, and it also compares
@@ -44,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fixtures can declare a Ghostty difference as `extension:` or `defect:`;
   `unverified:` is gone for Ghostty. The fuzzer also generates DECSLRM,
   origin and insert modes, mode 2027, RIS and underline styles. The corpus
-  grows to 150 fixtures.
+  grows to 150 fixtures. (#322)
 
 ### Changed
 
@@ -76,7 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     character keeps the halves' style;
   - in insert mode a wide character inserts before it wraps and not when
     dropped; combining marks attach where Ghostty attaches them, with and
-    without mode 2027.
+    without mode 2027. (#322)
 
 ### Fixed
 
@@ -84,12 +89,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tab stops are shared by the primary and alternate screens, as in xterm and
   Ghostty. Leaving `?47`/`?1047` no longer puts the cursor back where the
   primary screen last had it, and `?1049h` no longer starts the alternate
-  screen with its own margins and tab stops.
+  screen with its own margins and tab stops. (#319)
 - Terminal: CUU from below the scroll region stops at the top margin, and CUD
-  from above it at the bottom margin.
-- Terminal: IL and DL move the cursor to the left margin.
+  from above it at the bottom margin. (#319)
+- Terminal: IL and DL move the cursor to the left margin. (#319)
 - Terminal: HT, CHT and CBT keep the pending-wrap state, so the next
-  character still wraps.
+  character still wraps. (#319)
 - Terminal, found by fuzzing against Ghostty and confirmed by xterm:
   - DECRC, SCORC, `?1048l` and `?1049l` with nothing saved restore the
     power-on cursor (home, default pen, origin mode off) instead of nothing.
@@ -105,7 +110,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `?1049l` no longer clears the alternate screen (only `?1049h` does, on
     entry); setting `?1049` again while on the alternate screen keeps the
     cursor, saves it on that screen and clears the pending-wrap state, as
-    does leaving with `?1047l`.
+    does leaving with `?1047l`. (#320)
+- Workflow: snapshots keep staged additions, renames and deletions, also
+  when mixed with unstaged edits. A repair that invalidates a check already
+  waiting for an automatic retry starts a fresh retry round instead of
+  waiting for the old deadline or recording the failed attempt twice. (#316)
+- Ember: refuse snapshots, change worktrees, summaries, removal and diff
+  previews while tracked files are marked `assume-unchanged` or
+  `skip-worktree`, so hidden edits cannot be lost. A control request has two
+  seconds in total to arrive; a delayed acknowledgement keeps the draft and
+  selected sources when its scope changed meanwhile. (#317)
+- `scripts/install-agent-skill.sh` uses each `--dir` path literally
+  (spaces, wildcards, newlines), and the agent notification hook ignores JSON
+  nested beyond the decoder's limit instead of failing. (#318)
+
+### Performance
+
+- Scrollback: a two-entry style memo in the scrollback style table cuts
+  lookups when output alternates between two styles. (#323)
 
 ## [0.9.27] - 2026-11-29
 

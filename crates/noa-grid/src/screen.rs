@@ -286,7 +286,7 @@ pub struct Screen {
     /// renderer treat such a scroll as a translation of its cached row
     /// instances instead of a full-pane rebuild.
     scroll_shift: usize,
-    last_printed: Option<char>,
+    pub(crate) last_printed: Option<char>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,8 +457,19 @@ impl Screen {
             .map_or(self.cols.saturating_sub(1), |m| m.right)
     }
 
-    fn clamp_x_to_margins(&self, x: u16) -> u16 {
-        x.max(self.left_margin()).min(self.right_margin())
+    /// Mark the cursor row as soft-wrapped into the next one, as an
+    /// autowrap from the cursor's column does. Ghostty records the wrap
+    /// only when that column is the screen's last: text wrapping at a
+    /// DECSLRM right margin inside the screen, or from a column the latch
+    /// was kept at after the cursor moved (CBT keeps it), leaves the row
+    /// unwrapped, so reflow and selection treat it as a hard line end.
+    fn mark_soft_wrap(&mut self) {
+        if self.cursor.x != self.cols.saturating_sub(1) {
+            return;
+        }
+        if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
+            row.wrapped = true;
+        }
     }
 
     fn clear_wide_at(row: &mut Row, x: usize, blank: &Cell) {
@@ -491,6 +502,34 @@ impl Screen {
         Self::clear_wide_at(row, x, blank);
         if x + 1 == row.cells.len() {
             row.cells[x].attrs.insert(CellAttrs::WIDE_PAD);
+        }
+    }
+
+    /// [`Self::mark_wide_pad`] for a wide glyph being printed: the skipped
+    /// cell takes the whole pen (colours, underline colour and attribute
+    /// flags), not only its background, as in Ghostty v1.3.1, at the screen
+    /// edge and at a DECSLRM right margin alike.
+    pub(super) fn mark_wide_pad_with_pen(row: &mut Row, x: usize, blank: &Cell, pen: &Cell) {
+        if x >= row.cells.len() {
+            return;
+        }
+        Self::mark_wide_pad(row, x, blank);
+        let cell = &mut row.cells[x];
+        let layout = cell.attrs & CellAttrs::WIDE_PAD;
+        cell.fg = pen.fg;
+        cell.underline_color = pen.underline_color;
+        cell.attrs = pen.attrs | layout;
+    }
+
+    /// The pen as a blank cell (see [`Self::mark_wide_pad_with_pen`]).
+    pub(super) fn pen_blank(&self) -> Cell {
+        Cell {
+            ch: ' ',
+            fg: self.cursor.fg,
+            bg: self.cursor.bg,
+            underline_color: self.cursor.underline_color,
+            attrs: self.pen_attrs(),
+            ..Cell::default()
         }
     }
 
@@ -536,6 +575,38 @@ impl Screen {
                 && (x == 0 || !row.cells[x - 1].attrs.contains(CellAttrs::WIDE))
             {
                 row.cells[x].set_from(blank);
+            }
+            x += 1;
+        }
+    }
+
+    /// After a DECSLRM rectangle scroll split wide characters at a margin:
+    /// each orphaned half (a lead without its spacer, a spacer without its
+    /// lead) becomes an empty narrow cell that keeps its own style (Ghostty
+    /// v1.3.1), where an edit inside the row (ICH, DCH) erases it with the
+    /// pen's background instead ([`Self::sanitize_wide_row`]).
+    fn unpair_split_wide_cells(row: &mut Row) {
+        let end = row.occupied();
+        let mut x = 0;
+        while x < end {
+            let attrs = row.cells[x].attrs;
+            let orphan = if attrs.contains(CellAttrs::WIDE) {
+                if x + 1 < row.cells.len()
+                    && row.cells[x + 1].attrs.contains(CellAttrs::WIDE_SPACER)
+                {
+                    x += 2;
+                    continue;
+                }
+                true
+            } else {
+                attrs.contains(CellAttrs::WIDE_SPACER)
+                    && (x == 0 || !row.cells[x - 1].attrs.contains(CellAttrs::WIDE))
+            };
+            if orphan {
+                let cell = &mut row.cells[x];
+                cell.ch = ' ';
+                cell.grapheme = None;
+                cell.attrs.remove(CellAttrs::WIDE | CellAttrs::WIDE_SPACER);
             }
             x += 1;
         }

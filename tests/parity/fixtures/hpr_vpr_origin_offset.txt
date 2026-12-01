@@ -1,0 +1,20 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+\e[2;4r\e[?6h\e[1;1H\e[1aX\e[?6l\e[?69h\e[3;6s\e[?6h\e[1;1H\e[1eY
+## expect:
+
+
+ X
+    Y
+
+# cursor: 3,5
+## why:
+HPR, VPR, CHA, HPA and VPA move like a CUP to the cursor's screen-absolute
+position plus the move, so in origin mode the other coordinate gains the
+margin offset again: HPR from the top margin row (row 2) lands on row 3,
+VPR from the left margin column (3) lands in column 5 (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 keeps the other coordinate as it is; Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

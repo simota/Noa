@@ -4,16 +4,14 @@
 ## input:
 \e[1;4;31m\e#8AB
 ## expect:
-0: [0-1] "AB" fg=1
-0: [2-5] "EEEE"
-1: [0-5] "EEEEEE"
+0: [0-5] "ABEEEE" fg=1
+1: [0-5] "EEEEEE" fg=1
 # cursor: 0,2
 ## why:
-DECALN fills with plain E and clears the pen's attribute flags but keeps its
-colours, so AB is red without bold or underline (xterm and Ghostty agree on
-AB; Ghostty also paints the E cells with the pen colours, see below).
-## ghostty-divergence:
-unverified: the Ghostty reference build fills the DECALN cells with the pen
-colours (here every E is red); xterm 390 fills with default colours, as noa
-does. AB itself agrees on all three. Which colours shipping Ghostty paints
-is not confirmed.
+DECALN fills every cell with E in the pen's colours, clears the pen's
+attribute flags and underline colour but keeps its colours, and turns origin
+mode off (Ghostty v1.3.1): AB and every E are red, without bold or
+underline.
+## divergence:
+reference: xterm 390 fills the E cells with default colours; Ghostty v1.3.1
+(the Ghostty reference) paints them with the pen colours, as noa does.

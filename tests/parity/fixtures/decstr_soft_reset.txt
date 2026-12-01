@@ -11,8 +11,9 @@
 DECSTR resets SGR, IRM, DECOM and the margins; xterm also leaves the
 cursor where it was.
 ## ghostty-divergence:
-harness: the Ghostty reference build ignores DECSTR: its stream logs
-"ignoring unimplemented CSI p with intermediates: !" (run the driver with
-NOA_PARITY_GHOSTTY_LOG=1), the same path it takes for DECRQM, which its wasm
-API is known not to answer. Ghostty's stream has a soft_reset action for
-`CSI ! p`, so the reset state here says nothing about noa.
+extension: Ghostty v1.3.1 ignores DECSTR. Its stream logs "ignoring
+unimplemented CSI p with intermediates: !" (run the driver with
+NOA_PARITY_GHOSTTY_LOG=1); that message is one of the stream parser's own
+"ignoring unimplemented CSI" warnings compiled into the reference, not the
+export layer's, so the control never reaches the terminal. noa keeps
+xterm's soft reset, which `reset`/`tput rs2` rely on.

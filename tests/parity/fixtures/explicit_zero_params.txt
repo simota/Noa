@@ -4,17 +4,15 @@
 ## input:
 abc\e[0Zd\e[0Ie\r\nfg\e[0Lh
 ## expect:
-dbc    e
-h
-fg
+abcde
+fgh
 
-# cursor: 1,1
+
+# cursor: 1,3
 ## why:
-An explicit 0 parameter means the default of 1 for CBT, CHT and IL, as in
-xterm: d lands one tab stop back at column 1, e at the last column (no stop
-after column 1), and IL inserts one line, moving "fg" down before h.
-## ghostty-divergence:
-unverified: the Ghostty reference build takes an explicit 0 literally for
-CBT, CHT and IL (and SU, DL, DCH, ICH, HPR, VPR, REP in fuzzing): they do
-nothing, so d and e follow "abc" and h follows "fg". xterm 390 treats 0 as
-1, as noa does. Not confirmed for shipping Ghostty.
+Ghostty v1.3.1 takes an explicit 0 literally for CBT, CHT and IL (and for
+DL, DCH, SU and SD): they do nothing at all, so d and e follow "abc" and h
+follows "fg".
+## divergence:
+reference: xterm 390 treats an explicit 0 as 1 here; Ghostty v1.3.1 (the
+Ghostty reference) takes it literally, as noa does.

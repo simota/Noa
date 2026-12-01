@@ -10,8 +10,3 @@ RAS\ec\e[?47h
 ## why:
 RIS clears both screens, so switching to the alternate screen afterwards
 shows a blank screen, as in xterm.
-## ghostty-divergence:
-harness: in the Ghostty reference build RIS leaves the alternate screen with
-stale cells ("RAS" reappears here), and other RIS-then-switch inputs trap
-with an out-of-bounds memory access in the wasm, so its RIS is not a usable
-reference. The fuzzer leaves RIS out for the same reason.

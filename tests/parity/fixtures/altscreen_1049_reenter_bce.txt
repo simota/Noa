@@ -9,10 +9,5 @@ X
 
 # cursor: 0,1
 ## why:
-Clearing the alternate screen on ?1049 entry leaves default-coloured cells
-(the pen background is not used), as in xterm.
-## ghostty-divergence:
-unverified: the Ghostty reference build clears the alternate screen with the
-pen background (magenta) when ?1049 is set while already on it, as its
-erase commands do; xterm 390 clears to default colours. Not confirmed for
-shipping Ghostty.
+?1049h while already on the alternate screen erases it with the pen's
+background (magenta), as an ED 2 would (Ghostty v1.3.1).

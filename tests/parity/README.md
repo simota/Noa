@@ -48,7 +48,7 @@ Autowrap boundary: the 11th character resolves the pending wrap ...
   xterm reference, starting with `reference:`, `gap:` or `unverified:` (see
   "Declaring a divergence").
 - `## ghostty-divergence:` is optional: the same for the Ghostty reference,
-  starting with `gap:`, `harness:` or `unverified:` (see "Ghostty
+  starting with `gap:`, `harness:`, `extension:` or `defect:` (see "Ghostty
   reference").
 
 ## Dump formats
@@ -124,9 +124,9 @@ Exit status:
 stale divergence or a case that could not run, 2 = xterm or a display is
 unavailable (nothing was compared, which is never reported as a pass).
 
-xterm stands in for Ghostty, which follows xterm as its VT reference; a
-headless Ghostty is not available to the harness yet. Where the two are
-known to differ, the fixture says so (below).
+xterm checks what the Ghostty reference cannot report (replies, overline)
+and keeps the corpus honest against an independent terminal. Where xterm
+and Ghostty differ, noa follows Ghostty and the fixture says so (below).
 
 ### What is compared
 
@@ -169,91 +169,105 @@ A fixture whose outcome is known to differ from xterm carries a
 `## divergence:` section that starts with its kind:
 
 - `reference:` xterm itself differs from Ghostty here, and noa follows
-  Ghostty (say how that is known);
+  Ghostty (say how that is known; the Ghostty reference shows it);
 - `gap:` noa lacks a behavior Ghostty has: open parity work;
 - `unverified:` xterm differs and Ghostty's behavior is not confirmed, so
-  it is not known which side is right.
+  it is not known which side is right. With the Ghostty reference this
+  should not be needed: run the fixture there and declare `reference:`.
 
 The oracle lists declared divergences by kind. A declared fixture that
 starts matching is reported as `STALE` and fails, so notes cannot outlive
 the divergence they describe.
 
-## Ghostty reference: noa vs Ghostty's own VT core
+## Ghostty reference: noa vs Ghostty v1.3.1's own VT core
 
 ```bash
-scripts/parity-oracle.sh --reference ghostty                       # every fixture (<1 s)
+scripts/parity-oracle.sh --reference ghostty                       # every fixture (~1 s)
 scripts/parity-oracle.sh --reference ghostty -v tests/parity/fixtures/rep.txt
 scripts/parity-oracle.sh --reference ghostty --fuzz 1000 --seed 7  # random cases
 ```
 
-xterm is a stand-in. This reference runs Ghostty's terminal core itself:
-the `ghostty-web` npm package compiles Ghostty's `Terminal`/`Screen`/stream
-source to WebAssembly behind a small C API. The script fetches the pinned
-version with `npm pack` into `target/parity-ghostty/`, refuses it unless its
-sha512 matches the pinned npm integrity, and `ghostty/driver.mjs` runs it
-under Node, one fresh wasm instance per case (terminals created one after
-another in one instance were seen to share cells). It needs `node` and
-`npm`; without them, or when the fetch or the hash check fails, it exits 2
-and compares nothing. Nothing of Ghostty is vendored or linked into noa.
+xterm is a stand-in. This reference runs Ghostty's terminal core itself,
+from a released, pinned version: the `@wterm/ghostty` npm package (0.6.1)
+compiles the `ghostty-org/ghostty` v1.3.1 release (`Terminal`, `Screen`,
+`PageList`, the stream parser) to WebAssembly behind a small export layer.
+Its patches replace allocators for `wasm32` and change no VT behavior (its
+README lists them). The script fetches the package with `npm pack` into
+`target/parity-ghostty/`, refuses it unless its sha512 matches the pinned
+npm integrity, and `ghostty/driver.mjs` runs it under Node, one fresh wasm
+instance per case. It needs `node` and `npm`; without them, or when the
+fetch or the hash check fails, it exits 2 and compares nothing. Nothing of
+Ghostty is vendored or linked into noa.
+
+The parity target is that release: where Ghostty v1.3.1 and xterm differ,
+noa does what Ghostty v1.3.1 does, and the fixture declares the xterm
+difference as `reference:`. Moving to a newer Ghostty means bumping the
+pinned package and integrity in `scripts/parity-oracle.sh` together, then
+triaging what changed.
+
+Like the Ghostty app with its default `grapheme-width-method`, the
+reference runs with grapheme clustering (mode 2027) on, as noa does.
 
 ### What is compared
 
-The wasm API reports every cell of the active screen (codepoints, width,
-resolved foreground/background RGB, eight style flags) and the replies the
-core writes back, so `Snapshot::as_ghostty_reports` projects both sides to:
+The export layer reports every cell of the active screen, the cursor and
+each row's soft-wrap flag, so `Snapshot::as_ghostty_reports` projects both
+sides to:
 
-- every cell with its text and colours, including trailing erased cells
-  with a background: background colour erase is compared here, unlike
-  against xterm;
+- every cell with its text, width and colours, including trailing erased
+  cells with a background: background colour erase is compared here,
+  unlike against xterm;
 - colours as `default`, palette index or `#rrggbb`: the driver configures
-  sentinel default colours and base palette entries outside the 256-colour
-  table, and an RGB equal to a table entry (16-255) names that entry on both
-  sides;
-- the flags bold, faint, italic, underline (every style), blink, inverse,
-  invisible and strike;
-- the CPR probe and only CPR and `CSI 0 n` replies: the build answers no
-  other query (DA, DECRQM, DECRQSS, XTVERSION, OSC queries).
+  sentinel base palette entries outside the 256-colour table, and an RGB
+  equal to a table entry (16-255) names that entry on both sides;
+- the flags bold, faint, italic, blink, inverse, invisible and strike, the
+  underline style (single, double, curly, dotted, dashed) and the underline
+  colour;
+- the cursor (row and column, screen-absolute, read from the core) and each
+  row's soft-wrap flag, which decides what a copy joins and what a resize
+  reflows.
 
-It cannot see overline, the underline style or colour, any other reply, or
-the deferred-wrap latch (only its effects).
+It cannot see overline or the deferred-wrap latch (only its effects).
+Replies are not compared: the export layer, not Ghostty's VT core, writes
+them (Ghostty's own replies live in its app), and they differ from the app
+(its CPR ignores DECOM). Replies are compared against xterm.
 
 ### Declaring a Ghostty divergence
 
 `## ghostty-divergence:` starts with:
 
 - `gap:` noa lacks a behavior Ghostty has: open parity work;
-- `harness:` the reference build or its API differs from the shipping
-  Ghostty here (say how that is known), e.g. its stream ignores DECSTR and
-  its RIS leaves stale alternate-screen cells;
-- `unverified:` Ghostty's reference build differs from xterm here and noa
-  follows xterm. The build's Ghostty version is not pinned (`ghostty-web`
-  does not report it), so whether shipping Ghostty behaves the same is not
-  confirmed. Pinning that version would decide these.
+- `harness:` the reference build or its export layer differs from the
+  shipping Ghostty here (say how that is known);
+- `extension:` Ghostty v1.3.1 ignores a standard control that noa keeps
+  (say how the reference shows it is ignored), e.g. DECSTR;
+- `defect:` Ghostty v1.3.1 contradicts the control's definition and its own
+  handling of the related controls, and noa keeps the defined behavior
+  (say what the defect is), e.g. TBC 0 toggling the tab stop.
 
-As with xterm, a declared fixture that starts matching is `STALE`.
+There is no `unverified:` for Ghostty: what the pinned release does is
+known. As with xterm, a declared fixture that starts matching is `STALE`.
 
 ### Differential fuzzing
 
 `--fuzz N` generates `N` random cases (seeded, `--seed`, `--fuzz-len`
 tokens each) from everyday controls: text with wide and combining
 characters, C0 controls, cursor motion, erase/insert/delete, scroll regions,
-tabs, modes, SGR, save/restore and the alternate screens. Each case is run
-in noa and in Ghostty, and every divergence is shrunk to a minimal token
-sequence and printed once. RIS and the sequences behind a declared Ghostty
-divergence (DECSCA, DECSTR, DECSLRM) are not generated.
+left/right margins (DECLRMM, DECSLRM), tabs, modes (including autowrap,
+origin, insert and grapheme clustering), SGR with underline styles and
+colours, save/restore, RIS and the alternate screens. Each case is run in
+noa and in Ghostty, and every divergence is shrunk to a minimal token
+sequence and printed once. The controls behind a declared Ghostty
+divergence (DECSCA with DECSEL/DECSED, DECSTR, TBC 0) are not generated.
 
-A Ghostty divergence alone does not prove noa wrong (see `unverified:`
-above). Triage replays the shrunk cases in xterm too:
+A shrunk case (`--fuzz-out DIR` writes them as fixtures) is a difference
+from Ghostty v1.3.1: fix noa, then keep the case as a fixture and replay it
+in xterm to declare any xterm difference:
 
 ```bash
 scripts/parity-oracle.sh --reference ghostty --fuzz 1000 --seed 1 --fuzz-out /tmp/fz
 scripts/parity-oracle.sh /tmp/fz/*.txt      # which also differ from xterm
 ```
-
-A case that differs from both references, with xterm and Ghostty showing the
-same outcome, is a noa bug; fix it and keep the shrunk case as a fixture. A
-case only Ghostty differs on belongs to one of the classes declared
-`unverified:` above, or is a new one to declare.
 
 ## Future: esctest2, vttest
 

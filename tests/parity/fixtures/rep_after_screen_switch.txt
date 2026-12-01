@@ -4,13 +4,13 @@
 ## input:
 UF\e[?1049h\e[1b
 ## expect:
+  F
 
-
-# cursor: 0,2
+# cursor: 0,3
 ## why:
-REP after switching to a freshly cleared alternate screen repeats nothing:
-nothing has been printed on that screen, as in xterm.
-## ghostty-divergence:
-unverified: the Ghostty reference build repeats the "F" printed on the
-primary screen (its last-printed character survives the switch); xterm 390
-repeats nothing. Not confirmed for shipping Ghostty.
+The character REP repeats is per terminal, not per screen: after switching
+to the cleared alternate screen REP repeats the "F" printed on the primary
+one (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 repeats nothing after the switch; Ghostty v1.3.1 (the
+Ghostty reference) repeats the "F", as noa does.

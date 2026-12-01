@@ -10,8 +10,3 @@ abcdef́
 ## why:
 A combining mark printed while the deferred-wrap latch is set attaches to
 the character in the last column ("f"), as in xterm.
-## ghostty-divergence:
-unverified: the Ghostty reference build attaches the mark one column too far
-left ("é" in column 5) when the latch is set; after a wide character it is
-also off by one (seen in fuzzing). This looks like a defect of that build;
-not confirmed for shipping Ghostty.

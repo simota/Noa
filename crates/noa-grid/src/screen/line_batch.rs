@@ -231,11 +231,18 @@ impl Screen {
         // region at least two rows tall, default margins, and no kitty
         // placements whose scroll tracking would otherwise need per-scroll
         // replay. Anything else falls back to the per-line path.
+        // A scroll that records no scrollback, of the whole screen or of a
+        // region below the top row, recycles the retired row with its
+        // soft-wrap flag (Ghostty v1.3.1, see `scroll_up_region`), so its
+        // rows are not fresh either.
+        let recycles_rows = !self.records_scrollback_for_region(top, bottom)
+            && (top > 0 || bottom + 1 == usize::from(self.rows));
         if bottom <= top
             || usize::from(self.cursor.y) != bottom
             || usize::from(self.cursor.x) >= cols
             || self.horizontal_margins.is_some()
             || !self.kitty_placements.is_empty()
+            || recycles_rows
         {
             return 0;
         }

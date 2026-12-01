@@ -479,20 +479,27 @@ fn delete_chars_drops_the_shifted_wide_wrap_filler() {
     let mut t = run_size(4, 3, "abc界Z\x1b[1;1H\x1b[P".as_bytes());
 
     assert!(!cell(&t, 2, 0).attrs.contains(CellAttrs::WIDE_PAD));
+    // DCH also ends the row's soft wrap (Ghostty v1.3.1), so the copy
+    // breaks the line there.
+    assert!(!t.primary.grid[0].wrapped);
     t.select_all();
     assert_eq!(
         t.selected_text().as_deref().map(|text| text.trim_end()),
-        Some("bc  界Z")
+        Some("bc\n界Z")
     );
 }
 
 #[test]
 fn reflow_after_an_old_right_margin_wrap_is_path_independent() {
+    // The wide glyph wraps at the right margin (column 4 of 8), which is a
+    // hard line end (Ghostty records a soft wrap only from the screen's last
+    // column), so no width brings it back to the first row.
     let bytes = "\x1b[?69h\x1b[1;4sabc界Z\x1b[?69l".as_bytes();
     let wide_x = |t: &Terminal| {
+        assert!((0..12).all(|x| cell(t, x, 0).ch != '界'));
         (0..12)
-            .find(|&x| cell(t, x, 0).ch == '界')
-            .expect("the wide glyph stays on the first row")
+            .find(|&x| cell(t, x, 1).ch == '界')
+            .expect("the wide glyph stays on the second row")
     };
 
     let mut direct = run_size(8, 3, bytes);

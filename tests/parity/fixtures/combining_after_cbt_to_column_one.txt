@@ -1,0 +1,16 @@
+## cols: 6
+## rows: 2
+## mode: text
+## input:
+abcdef\e[2ŹE
+## expect:
+abcdef
+E
+# cursor: 1,1
+## why:
+A combining mark with the cursor in column 1 is dropped even though CBT
+kept the deferred-wrap latch (Ghostty v1.3.1); E then wraps.
+## divergence:
+reference: xterm 390 attaches the mark to the f the latch belongs to;
+Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

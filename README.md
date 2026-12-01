@@ -233,14 +233,16 @@ source-level equivalence.
 - Parity is protected by fixture-based regression tests
   ([tests/parity](tests/parity/README.md)). `scripts/parity-oracle.sh`
   replays the same fixtures in a real xterm, and with `--reference ghostty`
-  in Ghostty's own VT core (the `ghostty-web` npm package's WebAssembly
-  build, fetched at run time and checked against a pinned hash; nothing of
-  it is vendored or linked). `--fuzz` compares random control sequences
-  against Ghostty and shrinks each divergence. That build's Ghostty version
-  is not pinned, its API answers only DSR queries, and it does not report
-  overline, underline styles or underline colour, so some behavior is
-  still compared against xterm only; fixtures record every known difference
-  from either reference.
+  in the VT core of the released Ghostty v1.3.1 (the `@wterm/ghostty` npm
+  package's WebAssembly build, fetched at run time and checked against a
+  pinned hash; nothing of it is vendored or linked), comparing cells,
+  colours, underline styles, the cursor and soft-wrap flags. `--fuzz`
+  compares random control sequences against it and shrinks each
+  divergence. The parity target is that release: where it and xterm
+  differ, noa follows Ghostty. Replies and overline are compared against
+  xterm only. Known differences from Ghostty v1.3.1: noa has no protected
+  cells (DECSCA), keeps DECSTR (which v1.3.1 ignores) and clears a tab stop
+  on TBC 0 (which v1.3.1 toggles).
 - macOS is the primary platform.
 
 On Linux, as listed in

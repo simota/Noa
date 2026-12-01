@@ -139,6 +139,12 @@ pub struct Snapshot {
     pub cursor_report: Vec<u8>,
     /// Every reply the case input itself provoked, before the probe's.
     pub replies: Vec<u8>,
+    /// The cursor as `(row, column)`, 0-based and screen-absolute (not
+    /// margin-relative), when the side can report it directly.
+    pub cursor: Option<(u16, u16)>,
+    /// Each row's soft-wrap flag (it wrapped into the next row), when the
+    /// side can report it.
+    pub wraps: Option<Vec<bool>>,
 }
 
 impl Snapshot {
@@ -153,10 +159,13 @@ impl Snapshot {
         let (replies, cursor_report) = split_replies(&written)?;
         let screen = term.active();
         let rows = screen.grid.iter().map(|row| noa_row(&row.cells)).collect();
+        let wraps = screen.grid.iter().map(|row| row.wrapped).collect();
         Ok(Snapshot {
             rows,
             cursor_report,
             replies,
+            cursor: Some((screen.cursor.y, screen.cursor.x)),
+            wraps: Some(wraps),
         })
     }
 
@@ -205,19 +214,24 @@ impl Snapshot {
             rows,
             cursor_report: self.cursor_report.clone(),
             replies: self.replies.clone(),
+            cursor: None,
+            wraps: None,
         }
     }
 
-    /// The snapshot as Ghostty's VT core (through the `ghostty-web` wasm
-    /// API, see [`crate::ghostty`]) can report it. That API resolves every
-    /// colour to RGB, keeps only eight style flags, and answers only DSR 5
-    /// and 6, so the projection, applied to both sides, keeps exactly that:
+    /// The snapshot as Ghostty's VT core (through the `@wterm/ghostty` wasm
+    /// export layer, see [`crate::ghostty`]) can report it. That layer
+    /// resolves every colour to RGB and does not report overline, and its
+    /// replies come from the export layer's own handler rather than from
+    /// Ghostty (Ghostty's replies live in its app, not in the VT core: a CPR
+    /// there ignores DECOM, for one), so the projection, applied to both
+    /// sides, keeps:
     ///
     /// - an RGB colour equal to a 256-colour table entry (16–255) names that
     ///   entry, because the core reports the entry as its RGB value;
-    /// - every underline style is `underline`; overline and the underline
-    ///   colour are dropped;
-    /// - only CPR and `CSI 0 n` replies are kept;
+    /// - underline styles and the underline colour; overline is dropped;
+    /// - the screen-absolute cursor read from the core and each row's
+    ///   soft-wrap flag, instead of the CPR reply; no replies;
     /// - trailing blank cells are trimmed only when their style is fully
     ///   default: the core reports erased cells with their background, so
     ///   background colour erase *is* compared.
@@ -244,8 +258,10 @@ impl Snapshot {
             .collect();
         Snapshot {
             rows,
-            cursor_report: self.cursor_report.clone(),
-            replies: status_replies(&self.replies),
+            cursor_report: Vec::new(),
+            replies: Vec::new(),
+            cursor: self.cursor,
+            wraps: self.wraps.clone(),
         }
     }
 
@@ -272,8 +288,19 @@ impl Snapshot {
             }
             lines.push(line);
         }
-        lines.push(format!("# cursor-report: {}", escape(&self.cursor_report)));
-        lines.push(format!("# replies: {}", escape(&self.replies)));
+        if let Some((row, col)) = self.cursor {
+            lines.push(format!("# cursor: {row},{col}"));
+        }
+        if let Some(wraps) = &self.wraps {
+            let flags: String = wraps.iter().map(|&w| if w { '1' } else { '0' }).collect();
+            lines.push(format!("# wraps: {flags}"));
+        }
+        if !self.cursor_report.is_empty() {
+            lines.push(format!("# cursor-report: {}", escape(&self.cursor_report)));
+        }
+        if !self.replies.is_empty() || !self.cursor_report.is_empty() {
+            lines.push(format!("# replies: {}", escape(&self.replies)));
+        }
         lines.join("\n")
     }
 }
@@ -303,20 +330,15 @@ fn ghostty_style(style: &OStyle) -> OStyle {
     let mut flags: Vec<&'static str> = style
         .flags
         .iter()
-        .filter_map(|&flag| match flag {
-            "overline" => None,
-            "double-underline" | "curly-underline" | "dotted-underline" | "dashed-underline" => {
-                Some("underline")
-            }
-            other => Some(other),
-        })
+        .copied()
+        .filter(|&flag| flag != "overline")
         .collect();
     flags.sort_unstable();
     flags.dedup();
     OStyle {
         fg: indexed_if_table(style.fg),
         bg: indexed_if_table(style.bg),
-        underline_color: None,
+        underline_color: style.underline_color.map(indexed_if_table),
         flags,
     }
 }
@@ -352,49 +374,6 @@ pub fn xterm_256(n: u8) -> (u8, u8, u8) {
             (v, v, v)
         }
         _ => panic!("xterm_256 covers 16-255, got {n}"),
-    }
-}
-
-/// Keep only the replies the Ghostty wasm API produces: CPR
-/// (`CSI row ; col R`) and operating status (`CSI 0 n`).
-fn status_replies(replies: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut rest = replies;
-    while !rest.is_empty() {
-        let len = reply_len(rest);
-        let (reply, tail) = rest.split_at(len);
-        if is_cpr(reply) || reply == b"\x1b[0n" {
-            out.extend_from_slice(reply);
-        }
-        rest = tail;
-    }
-    out
-}
-
-/// Length of the reply at the start of `bytes`: a CSI sequence through its
-/// final byte, a string sequence (DCS/OSC/APC) through ST or BEL, or one
-/// byte when it starts with anything else.
-fn reply_len(bytes: &[u8]) -> usize {
-    match bytes {
-        [0x1b, b'[', rest @ ..] => rest
-            .iter()
-            .position(|b| (0x40..=0x7e).contains(b))
-            .map_or(bytes.len(), |at| at + 3),
-        [0x1b, b'P' | b']' | b'_' | b'^', rest @ ..] => {
-            let mut i = 0;
-            while i < rest.len() {
-                if rest[i] == 0x07 {
-                    return i + 3;
-                }
-                if rest[i] == 0x1b && rest.get(i + 1) == Some(&b'\\') {
-                    return i + 4;
-                }
-                i += 1;
-            }
-            bytes.len()
-        }
-        [0x1b, _, ..] => 2,
-        _ => 1,
     }
 }
 

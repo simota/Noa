@@ -9,9 +9,10 @@
 # through xvfb-run (Xvfb). On macOS that means XQuartz's xterm and Xvfb.
 #
 # Ghostty (`--reference ghostty`): needs node and npm. The script fetches the
-# pinned `ghostty-web` npm package (Ghostty's VT core compiled to wasm) into
-# target/parity-ghostty, checks it against the pinned sha512, and runs it
-# through tests/parity/ghostty/driver.mjs. Nothing of it is committed.
+# pinned `@wterm/ghostty` npm package (the released Ghostty v1.3.1 VT core
+# compiled to wasm) into target/parity-ghostty, checks it against the pinned
+# sha512, and runs it through tests/parity/ghostty/driver.mjs. Nothing of it
+# is committed.
 #
 # Other arguments are passed to the `parity-oracle` binary; see
 # tests/parity/README.md for what it compares and how a divergence is
@@ -25,10 +26,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# The Ghostty reference build. Bump both together; the integrity is npm's
-# `dist.integrity` for that version (`npm view ghostty-web@<v> dist.integrity`).
-GHOSTTY_WEB_VERSION="0.4.0"
-GHOSTTY_WEB_INTEGRITY="sha512-0puDBik2qapbD/QQBW9o5ZHfXnZBqZWx/ctBiVtKZ6ZLds4NYb+wZuw1cRLXZk9zYovIQ908z3rvFhexAvc5Hg=="
+# The Ghostty reference build: @wterm/ghostty 0.6.1 is built from the
+# ghostty-org/ghostty v1.3.1 release tag (its README: "The patches are pinned
+# to ghostty v1.3.1"; they replace allocators for wasm32 and do not change
+# VT behavior). Bump all three together; the integrity is npm's
+# `dist.integrity` (`npm view @wterm/ghostty@<v> dist.integrity`).
+GHOSTTY_PACKAGE="@wterm/ghostty"
+GHOSTTY_PACKAGE_VERSION="0.6.1"
+GHOSTTY_RELEASE="v1.3.1"
+GHOSTTY_INTEGRITY="sha512-cVettxrATTlL4yf/1d9dSoWYI1pLnCw8NjVW9jpDLEzCMFkOiOxNHvHTNr2jYVR8PkgibS0SPjRkh533cNvkKQ=="
 
 reference=xterm
 prev=""
@@ -51,27 +57,28 @@ if [[ "$reference" == "ghostty" ]]; then
   done
   cargo build --quiet -p noa-parity --bin parity-oracle
   TARGET="$(target_dir)"
-  CACHE="$TARGET/parity-ghostty/ghostty-web-$GHOSTTY_WEB_VERSION"
-  WASM="$CACHE/package/ghostty-vt.wasm"
+  CACHE="$TARGET/parity-ghostty/wterm-ghostty-$GHOSTTY_PACKAGE_VERSION"
+  WASM="$CACHE/package/wasm/ghostty-vt.wasm"
   if [[ ! -f "$WASM" ]]; then
     rm -rf "$CACHE"
     mkdir -p "$CACHE"
-    if ! (cd "$CACHE" && npm pack --silent "ghostty-web@$GHOSTTY_WEB_VERSION" >/dev/null); then
-      echo "parity-oracle: cannot fetch ghostty-web@$GHOSTTY_WEB_VERSION from npm; nothing was compared" >&2
+    spec="$GHOSTTY_PACKAGE@$GHOSTTY_PACKAGE_VERSION"
+    if ! (cd "$CACHE" && npm pack --silent "$spec" >/dev/null); then
+      echo "parity-oracle: cannot fetch $spec from npm; nothing was compared" >&2
       exit 2
     fi
-    TGZ="$CACHE/ghostty-web-$GHOSTTY_WEB_VERSION.tgz"
+    TGZ="$CACHE/wterm-ghostty-$GHOSTTY_PACKAGE_VERSION.tgz"
     actual="sha512-$(openssl dgst -sha512 -binary "$TGZ" | base64 | tr -d '\n')"
-    if [[ "$actual" != "$GHOSTTY_WEB_INTEGRITY" ]]; then
-      echo "parity-oracle: ghostty-web tarball integrity mismatch ($actual); nothing was compared" >&2
+    if [[ "$actual" != "$GHOSTTY_INTEGRITY" ]]; then
+      echo "parity-oracle: $spec tarball integrity mismatch ($actual); nothing was compared" >&2
       rm -rf "$CACHE"
       exit 2
     fi
-    tar -xzf "$TGZ" -C "$CACHE" package/ghostty-vt.wasm
+    tar -xzf "$TGZ" -C "$CACHE" package/wasm/ghostty-vt.wasm
   fi
   exec "$TARGET/debug/parity-oracle" \
     --ghostty-wasm "$WASM" \
-    --ghostty-label "ghostty-web $GHOSTTY_WEB_VERSION (Ghostty VT core, wasm)" \
+    --ghostty-label "Ghostty $GHOSTTY_RELEASE VT core ($GHOSTTY_PACKAGE $GHOSTTY_PACKAGE_VERSION, wasm)" \
     "$@"
 fi
 

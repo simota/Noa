@@ -1,0 +1,12 @@
+## cols: 5
+## rows: 2
+## mode: attrs
+## input:
+\e[7mABCD漢\e[0m\e[2;1H\e[X
+## expect:
+0: [0-3] "ABCD" attrs=inverse
+0: [4-4] " "
+# cursor: 1,0
+## why:
+ECH over a wide character that wrapped to column 1 resets the filler it
+left at the end of the row above to a plain blank (Ghostty v1.3.1).

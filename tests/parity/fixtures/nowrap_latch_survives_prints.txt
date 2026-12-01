@@ -1,0 +1,18 @@
+## cols: 8
+## rows: 3
+## mode: text
+## input:
+\e[?7labcdefgh\e[4ZFIM\e[?7hX\e[3;1H\e[6G\e[?7lZXL\e[1ZRJ́Q
+## expect:
+FIMdefgh
+X
+RJ́Q  ZXL
+# cursor: 2,3 (pending-wrap)
+## why:
+With autowrap off the latch the last column set survives CBT and later
+prints: once autowrap is back on, X wraps to the second row (Ghostty
+v1.3.1). A combining mark then attaches to the cell before the cursor (J),
+since autowrap is off and the cursor is not in the last column.
+## divergence:
+reference: xterm 390 clears the latch on CBT, so X overwrites d; Ghostty
+v1.3.1 (the Ghostty reference) does what noa does.

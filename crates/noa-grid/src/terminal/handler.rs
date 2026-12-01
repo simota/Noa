@@ -295,13 +295,17 @@ impl Handler for Terminal {
         self.active_mut()
             .cursor_position_with_origin(row, col, origin);
     }
+    /// `CHA`/`HPA` and `VPA` are a `CUP` that keeps the other coordinate,
+    /// passed as the cursor's screen-absolute position (Ghostty v1.3.1): in
+    /// origin mode that coordinate gains the margin offset again, as for
+    /// `HPR`/`VPR` below.
     fn cursor_col_abs(&mut self, col: u16) {
-        let origin = self.modes.origin_mode();
-        self.active_mut().cursor_col_abs_with_origin(col, origin);
+        let cursor = self.active().cursor;
+        self.cursor_position(cursor.y.saturating_add(1), col);
     }
     fn cursor_row_abs(&mut self, row: u16) {
-        let origin = self.modes.origin_mode();
-        self.active_mut().cursor_row_abs_with_origin(row, origin);
+        let cursor = self.active().cursor;
+        self.cursor_position(row, cursor.x.saturating_add(1));
     }
 
     fn erase_display(&mut self, mode: EraseDisplay) {
@@ -319,13 +323,31 @@ impl Handler for Terminal {
         self.active_mut().erase_line(mode);
     }
 
+    /// DECALN also turns origin mode off (Ghostty v1.3.1).
     fn screen_alignment_test(&mut self) {
+        self.modes.set(6, false, false);
         self.active_mut().screen_alignment_test();
     }
 
+    /// `VPR` and `HPR` move like a `CUP` to the cursor's row/column plus
+    /// `n`: Ghostty v1.3.1 passes the screen-absolute position through its
+    /// CUP path, so in origin mode both coordinates gain the margin offset
+    /// again (a cursor at the top margin row lands `top` rows lower) and
+    /// the result is clamped to the margins. Outside origin mode that is a
+    /// plain move stopped by the screen edge, ignoring all margins.
     fn vertical_position_relative(&mut self, n: u16) {
-        let origin = self.modes.origin_mode();
-        self.active_mut().vertical_position_relative(n, origin);
+        let cursor = self.active().cursor;
+        self.cursor_position(
+            cursor.y.saturating_add(1).saturating_add(n),
+            cursor.x.saturating_add(1),
+        );
+    }
+    fn horizontal_position_relative(&mut self, n: u16) {
+        let cursor = self.active().cursor;
+        self.cursor_position(
+            cursor.y.saturating_add(1),
+            cursor.x.saturating_add(1).saturating_add(n),
+        );
     }
 
     fn set_attributes(&mut self, attrs: &[SgrAttr]) {
@@ -343,6 +365,14 @@ impl Handler for Terminal {
             VtCursorStyle::BlinkingBar => crate::cursor::CursorStyle::BlinkingBar,
             VtCursorStyle::SteadyBar => crate::cursor::CursorStyle::SteadyBar,
         };
+    }
+
+    fn save_cursor_or_reset_margins(&mut self) {
+        if self.modes.left_right_margin() {
+            self.set_horizontal_margins(1, 0);
+        } else {
+            self.save_cursor();
+        }
     }
 
     fn set_horizontal_margins(&mut self, left: u16, right: u16) {
@@ -494,7 +524,8 @@ impl Handler for Terminal {
         self.active_mut().tab(n);
     }
     fn tab_back(&mut self, n: u16) {
-        self.active_mut().tab_back(n);
+        let origin = self.modes.origin_mode();
+        self.active_mut().tab_back(n, origin);
     }
     fn reverse_index(&mut self) {
         self.active_mut().reverse_index();
@@ -611,7 +642,7 @@ impl Handler for Terminal {
         self.active_mut().delete_chars(n);
     }
     fn scroll_up(&mut self, n: u16) {
-        self.active_mut().scroll_up_region(n);
+        self.active_mut().scroll_up(n);
     }
     fn scroll_down(&mut self, n: u16) {
         self.active_mut().scroll_down_region(n);

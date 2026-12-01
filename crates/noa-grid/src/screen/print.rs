@@ -90,15 +90,17 @@ impl Screen {
         insert_mode: bool,
         stored_width: Option<usize>,
     ) {
-        if grapheme_clustering && self.extend_cluster_at_cursor(c) {
+        if grapheme_clustering && self.extend_cluster_at_cursor(c, autowrap) {
             return;
         }
         let width = stored_width.unwrap_or_else(|| Self::print_width_fast(c));
         if width == 0 {
-            self.attach_combining_mark(c);
+            self.attach_printed_combining_mark(c, autowrap, grapheme_clustering);
             return;
         }
 
+        // The wrap boundary is fixed by where the cursor starts, even when a
+        // wrap below moves it into the margins (Ghostty v1.3.1).
         let (left, right) = self.print_margins(self.cursor.x);
         if width == 2 && right <= left {
             let blank = self.blank();
@@ -113,41 +115,45 @@ impl Screen {
             return;
         }
 
+        // A wrap lands on the DECSLRM left margin even from a cursor right
+        // of the margins (Ghostty v1.3.1).
         if self.cursor.pending_wrap && autowrap {
-            if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                row.wrapped = true;
-            }
+            self.mark_soft_wrap();
             self.index();
-            self.cursor.x = left;
+            self.cursor.x = self.left_margin();
             self.cursor.pending_wrap = false;
         }
 
-        if width == 2 && self.cursor.x.saturating_add(1) > right {
+        let wide_overflows = width == 2 && self.cursor.x.saturating_add(1) > right;
+        // IRM inserts before a wide character that does not fit wraps, so
+        // the blanks go into the row it leaves; one that is dropped (autowrap
+        // off) inserts nothing (Ghostty v1.3.1).
+        if insert_mode && (autowrap || !wide_overflows) {
+            self.insert_blank_chars(width as u16);
+        }
+
+        if wide_overflows {
             if autowrap {
                 let blank = self.blank();
                 let x = self.cursor.x as usize;
+                let pen = self.pen_blank();
                 if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                    Self::mark_wide_pad(row, x, &blank);
-                    row.wrapped = true;
+                    Self::mark_wide_pad_with_pen(row, x, &blank, &pen);
                     row.dirty = true;
                 }
+                self.mark_soft_wrap();
                 self.index();
-                self.cursor.x = left;
+                self.cursor.x = self.left_margin();
                 self.cursor.pending_wrap = false;
             } else {
                 // Without autowrap a wide character that does not fit before
                 // the right margin is dropped: the cell keeps what it had
-                // (xterm and Ghostty agree). The latch is cleared as xterm
-                // does; Ghostty keeps it, which only shows if autowrap is
+                // (xterm and Ghostty agree), and so does the latch (Ghostty
+                // v1.3.1; xterm clears it), which shows if autowrap is
                 // turned back on before the next character.
-                self.cursor.pending_wrap = false;
                 self.last_printed = Some(c);
                 return;
             }
-        }
-
-        if insert_mode {
-            self.insert_blank_chars(width as u16);
         }
 
         let (x, y) = (self.cursor.x as usize, self.cursor.y as usize);
@@ -215,6 +221,9 @@ impl Screen {
             self.cursor.x = right;
             self.cursor.pending_wrap = true; // latch; stay in the last column
         } else {
+            // A latch kept with autowrap off (or moved off the last column
+            // by CBT, which keeps it) survives the print: once autowrap is
+            // back on, the next character wraps (Ghostty v1.3.1).
             self.cursor.x += width as u16;
         }
         self.last_printed = Some(c);
@@ -243,7 +252,7 @@ impl Screen {
             // Only a run prefix can extend a pre-existing cluster; later
             // printable ASCII scalars always begin their own cluster.
             while let Some((&first, rest)) = bytes.split_first() {
-                if !self.extend_cluster_at_cursor(first as char) {
+                if !self.extend_cluster_at_cursor(first as char, autowrap) {
                     break;
                 }
                 bytes = rest;
@@ -267,9 +276,7 @@ impl Screen {
         let mut i = 0;
         while i < bytes.len() {
             if self.cursor.pending_wrap && autowrap {
-                if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                    row.wrapped = true;
-                }
+                self.mark_soft_wrap();
                 self.index();
                 self.cursor.x = left;
                 self.cursor.pending_wrap = false;
@@ -365,7 +372,7 @@ impl Screen {
         if grapheme_clustering {
             // Only a prefix can extend the cluster already at the cursor:
             // once `c` is printed, the cell a later `c` would join is `c`.
-            while remaining > 0 && self.extend_cluster_at_cursor(c) {
+            while remaining > 0 && self.extend_cluster_at_cursor(c, autowrap) {
                 remaining -= 1;
             }
         }
@@ -448,9 +455,7 @@ impl Screen {
             let scrolls = self.cursor.y == self.region.bottom;
             let mut wrapped = false;
             if self.cursor.pending_wrap {
-                if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                    row.wrapped = true;
-                }
+                self.mark_soft_wrap();
                 self.index();
                 self.cursor.x = left;
                 self.cursor.pending_wrap = false;
@@ -458,11 +463,12 @@ impl Screen {
             }
             if width == 2 && self.cursor.x.saturating_add(1) > right {
                 let x = self.cursor.x as usize;
+                let pen = self.pen_blank();
                 if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                    Self::mark_wide_pad(row, x, &blank);
-                    row.wrapped = true;
+                    Self::mark_wide_pad_with_pen(row, x, &blank, &pen);
                     row.dirty = true;
                 }
+                self.mark_soft_wrap();
                 self.index();
                 self.cursor.x = left;
                 self.cursor.pending_wrap = false;
@@ -592,7 +598,8 @@ impl Screen {
         let mut chars = text.chars();
         if grapheme_clustering {
             while let Some(c) = chars.as_str().chars().next() {
-                if !self.extend_cluster_at_cursor(c) {
+                // The terminal takes this path only with autowrap on.
+                if !self.extend_cluster_at_cursor(c, true) {
                     break;
                 }
                 chars.next();
@@ -625,20 +632,19 @@ impl Screen {
         loop {
             let mut width = Self::plain_width(next);
             if self.cursor.pending_wrap {
-                if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                    row.wrapped = true;
-                }
+                self.mark_soft_wrap();
                 self.index();
                 self.cursor.x = left;
                 self.cursor.pending_wrap = false;
             }
             if width == 2 && self.cursor.x >= right {
                 let x = self.cursor.x as usize;
+                let pen = self.pen_blank();
                 if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                    Self::mark_wide_pad(row, x, &blank);
-                    row.wrapped = true;
+                    Self::mark_wide_pad_with_pen(row, x, &blank, &pen);
                     row.dirty = true;
                 }
+                self.mark_soft_wrap();
                 self.index();
                 self.cursor.x = left;
             }
@@ -776,7 +782,7 @@ impl Screen {
             // Hangul LV after L, or an emoji after ZWJ). `is_plain_wide`
             // excludes scalars that could extend within the run itself.
             while let Some(&c) = chars.peek() {
-                if !self.extend_cluster_at_cursor(c) {
+                if !self.extend_cluster_at_cursor(c, autowrap) {
                     break;
                 }
                 chars.next();
@@ -818,9 +824,7 @@ impl Screen {
         let mut pending = chars.next();
         while let Some(first) = pending.take() {
             if self.cursor.pending_wrap && autowrap {
-                if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                    row.wrapped = true;
-                }
+                self.mark_soft_wrap();
                 self.index();
                 self.cursor.x = left;
                 self.cursor.pending_wrap = false;
@@ -828,19 +832,19 @@ impl Screen {
             if self.cursor.x.saturating_add(1) > right {
                 if autowrap {
                     let x = self.cursor.x as usize;
+                    let pen = self.pen_blank();
                     if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                        Self::mark_wide_pad(row, x, &blank);
-                        row.wrapped = true;
+                        Self::mark_wide_pad_with_pen(row, x, &blank, &pen);
                         row.dirty = true;
                     }
+                    self.mark_soft_wrap();
                     self.index();
                     self.cursor.x = left;
                     self.cursor.pending_wrap = false;
                 } else {
                     // No room before the margin and no autowrap: the scalar
-                    // drops and the cell keeps what it had (matches the
-                    // per-scalar path).
-                    self.cursor.pending_wrap = false;
+                    // drops and the cell and the latch keep what they had
+                    // (matches the per-scalar path).
                     self.last_printed = Some(first);
                     pending = chars.next();
                     continue;
@@ -929,7 +933,7 @@ impl Screen {
             // Only a prefix can extend a pre-existing cluster (for example a
             // pictograph after ZWJ); plain-narrow scalars never join each other.
             while chars
-                .next_if(|&c| self.extend_cluster_at_cursor(c))
+                .next_if(|&c| self.extend_cluster_at_cursor(c, autowrap))
                 .is_some()
             {}
         }
@@ -950,9 +954,7 @@ impl Screen {
         let right = self.right_margin();
         loop {
             if self.cursor.pending_wrap && autowrap {
-                if let Some(row) = self.grid.get_mut(self.cursor.y as usize) {
-                    row.wrapped = true;
-                }
+                self.mark_soft_wrap();
                 self.index();
                 self.cursor.x = left;
                 self.cursor.pending_wrap = false;
@@ -1017,6 +1019,63 @@ impl Screen {
         row.dirty = true;
     }
 
+    /// The column a zero-width scalar printed at the cursor attaches to, as
+    /// Ghostty v1.3.1 picks it (before a spacer resolves to its lead and a
+    /// blank target drops the scalar). In column 0 there is none, even with
+    /// the deferred-wrap latch set (CBT keeps the latch while moving the
+    /// cursor there). Otherwise, with mode 2027 off it is always the column
+    /// before the cursor. With mode 2027 on it is the cursor's own column
+    /// when autowrap is on and the latch is set (even after CBT moved the
+    /// cursor off the last column), or when autowrap is off, the cursor is
+    /// in the last column before its right limit and that cell holds a
+    /// character (where a wide character that did not fit left the
+    /// cursor), latch or not; otherwise it is the column before.
+    fn mark_target_x(&self, autowrap: bool, clustering: bool) -> Option<usize> {
+        let x = self.cursor.x;
+        if x == 0 {
+            return None;
+        }
+        if !clustering {
+            return Some(usize::from(x - 1));
+        }
+        if autowrap {
+            return Some(usize::from(if self.cursor.pending_wrap {
+                x
+            } else {
+                x - 1
+            }));
+        }
+        let right_limit = if x > self.right_margin() {
+            self.cols
+        } else {
+            self.right_margin().saturating_add(1)
+        };
+        let at_cursor = x.saturating_add(1) == right_limit
+            && self
+                .grid
+                .get(self.cursor.y as usize)
+                .and_then(|row| row.cells.get(usize::from(x)))
+                .is_some_and(|cell| !cell.is_blank());
+        Some(usize::from(if at_cursor { x } else { x - 1 }))
+    }
+
+    /// A zero-width scalar printed with mode 2027 off, or one mode 2027 did
+    /// not join to a cluster (see [`Self::mark_target_x`]).
+    fn attach_printed_combining_mark(&mut self, c: char, autowrap: bool, clustering: bool) {
+        let Some(target) = self.mark_target_x(autowrap, clustering) else {
+            return;
+        };
+        let y = self.cursor.y as usize;
+        let Some(row) = self.grid.get_mut(y) else {
+            return;
+        };
+        let Some(target) = Self::resolve_cluster_target(row, target) else {
+            return;
+        };
+        row.cells[target].push_combining(c);
+        row.dirty = true;
+    }
+
     pub(super) fn combining_target_x(cursor_x: u16, pending_wrap: bool) -> Option<usize> {
         if pending_wrap {
             Some(cursor_x as usize)
@@ -1051,13 +1110,12 @@ impl Screen {
     /// continues the previous cell's cluster, attach it there (cursor stays
     /// put) and report so, or return `false` to fall through to the normal
     /// width-based print path.
-    pub(super) fn extend_cluster_at_cursor(&mut self, c: char) -> bool {
-        let y = self.cursor.y as usize;
-        let Some(row) = self.grid.get_mut(y) else {
+    pub(super) fn extend_cluster_at_cursor(&mut self, c: char, autowrap: bool) -> bool {
+        let Some(candidate) = self.mark_target_x(autowrap, true) else {
             return false;
         };
-        let Some(candidate) = Self::combining_target_x(self.cursor.x, self.cursor.pending_wrap)
-        else {
+        let y = self.cursor.y as usize;
+        let Some(row) = self.grid.get_mut(y) else {
             return false;
         };
         let Some(x) = Self::resolve_cluster_target(row, candidate) else {

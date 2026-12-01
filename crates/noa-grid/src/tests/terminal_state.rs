@@ -190,8 +190,10 @@ fn horizontal_margins_clamp_cursor_motion_and_carriage_return() {
     let t = run_size(10, 5, b"\x1b[?69h\x1b[3;7s\x1b[99C");
     assert_eq!(t.primary.cursor.x, 6);
 
+    // CUB is not stopped by the left margin (Ghostty v1.3.1; xterm stops
+    // at it); CR is.
     let t = run_size(10, 5, b"\x1b[?69h\x1b[3;7s\x1b[99C\x1b[99D");
-    assert_eq!(t.primary.cursor.x, 2);
+    assert_eq!(t.primary.cursor.x, 0);
 
     let t = run_size(10, 5, b"\x1b[?69h\x1b[3;7s\x1b[99C\r");
     assert_eq!(t.primary.cursor.x, 2);
@@ -276,7 +278,11 @@ fn horizontal_margins_bound_forward_and_backward_tabs() {
     let t = run_size(10, 2, b"\x1b[?69h\x1b[3;6s\t");
     assert_eq!(t.primary.cursor.x, 5);
 
+    // CBT stops at the left margin only in origin mode (Ghostty v1.3.1).
     let t = run_size(10, 2, b"\x1b[?69h\x1b[3;6s\t\x1b[Z");
+    assert_eq!(t.primary.cursor.x, 0);
+
+    let t = run_size(10, 2, b"\x1b[?69h\x1b[?6h\x1b[3;6s\t\x1b[Z");
     assert_eq!(t.primary.cursor.x, 2);
 }
 
@@ -1560,12 +1566,14 @@ fn print_outside_horizontal_margins_uses_screen_edge() {
                 for c in text.chars() { t.print(c); }
             }
             assert_eq!(cell(&t, 8, 0).ch, text.chars().next().unwrap());
+            // The wrap at the screen edge lands on the left margin
+            // (Ghostty v1.3.1; xterm goes to column 1).
             if text == "ABC" {
                 assert_eq!(cell(&t, 9, 0).ch, 'B');
-                assert_eq!(cell(&t, 0, 1).ch, 'C');
+                assert_eq!(cell(&t, 2, 1).ch, 'C');
             } else {
                 assert!(cell(&t, 9, 0).attrs.contains(CellAttrs::WIDE_SPACER));
-                assert_eq!(cell(&t, 0, 1).ch, '本');
+                assert_eq!(cell(&t, 2, 1).ch, '本');
             }
             assert!(t.active().grid[0].wrapped);
         }
@@ -1582,7 +1590,10 @@ fn print_outside_horizontal_margins_without_wrap_stays_at_screen_edge() {
 
 #[test]
 fn wrap_outside_horizontal_margins_preserves_scroll_rectangle() {
-    for text in ["ABC", "日本", "A日"] {
+    // At the bottom row right of the margins the wrap's index neither
+    // scrolls nor moves, so the wrapped text lands on the left margin of the
+    // same row (Ghostty v1.3.1).
+    for (text, wrapped) in [("ABC", 'C'), ("日本", '本'), ("A日", '日')] {
         let t = run_size(
             10,
             3,
@@ -1593,11 +1604,8 @@ fn wrap_outside_horizontal_margins_preserves_scroll_rectangle() {
         );
         assert_eq!(row_text(&t, 0, 10), "ABCDEFGHIJ", "{text}");
         assert_eq!(row_text(&t, 1, 10), "KLMNOPQRST", "{text}");
-        assert_eq!(
-            row_text(&t, 2, 7).chars().skip(2).collect::<String>(),
-            "WXYZ1",
-            "{text}"
-        );
+        assert_eq!(cell(&t, 2, 2).ch, wrapped, "{text}");
+        assert_eq!(cell(&t, 0, 2).ch, 'U', "{text}");
         assert_eq!(t.primary.cursor.y, 2);
         assert_eq!(t.primary.scrollback_len(), 0);
     }
@@ -1610,8 +1618,10 @@ fn vertical_motion_outside_horizontal_margins_does_not_scroll() {
             ("1;3", 3, "\n", 2),
             ("1;3", 3, "\x1bD", 2),
             ("1;3", 1, "\x1bM", 0),
-            ("2;3", 2, "\x1bM", 0),
-            ("1;2", 2, "\n", 2),
+            // At its margin with the cursor outside the DECSLRM margins
+            // IND/RI neither scroll nor move (Ghostty v1.3.1).
+            ("2;3", 2, "\x1bM", 1),
+            ("1;2", 2, "\n", 1),
         ] {
             let t = run_size(
                 10,
@@ -1671,14 +1681,16 @@ fn horizontal_motion_outside_margins_respects_direction_and_screen_edges() {
         (9, "\x1b[C", 9),
         (10, "\x1b[C", 9),
         (9, "\x1b[65535C", 9),
-        (9, "\t", 9),
+        // A tab right of the margins does not move (Ghostty v1.3.1).
+        (9, "\t", 8),
         (10, "\x1b[2I", 9),
-        // Moving toward the margin interval still stops at its far edge.
+        // Moving right toward the margin interval still stops at its far
+        // edge; CUB is stopped only by the screen edge (Ghostty v1.3.1).
         (1, "\x1b[65535C", 6),
-        (10, "\x1b[65535D", 2),
+        (10, "\x1b[65535D", 0),
         (2, "\x1b[2C", 3),
         (8, "\x1b[2D", 5),
-        (4, "\x1b[65535D", 2),
+        (4, "\x1b[65535D", 0),
         (6, "\x1b[65535C", 6),
     ] {
         let t = run_size(
@@ -1717,4 +1729,54 @@ fn mode_1035_keeps_the_keypad_numeric_under_deckpam_by_default() {
     // RIS restores the default.
     let t = run(b"\x1b=\x1b[?1035l\x1bc\x1b=");
     assert!(!t.modes.keypad_application_keys());
+}
+
+/// Soft-wrap flags after IL, DL, SU, SD, IND, erases and wraps at margins,
+/// one digit per row, as Ghostty v1.3.1 sets them (each case was read from
+/// its VT core through the parity oracle's Ghostty reference).
+#[test]
+fn soft_wrap_flags_follow_ghostty() {
+    let wraps = |t: &Terminal| -> String {
+        t.active()
+            .grid
+            .iter()
+            .map(|row| if row.wrapped { '1' } else { '0' })
+            .collect()
+    };
+    for (cols, rows, input, expected) in [
+        // A wrap is soft only from the screen's last column.
+        (10, 3, "\x1b[?69h\x1b[1;6s\x1b[1;3Habcdefg", "000"),
+        (10, 3, "\x1b[?69h\x1b[3;10s\x1b[1;8Habcdefg", "100"),
+        (20, 2, "\x1b[2Ia\x1b[Ib\x1b[2Zc", "00"),
+        // IL/DL/SD clear the flag of every row they swap; a row they only
+        // erase keeps it.
+        (4, 4, "AAAABBBB\r\nCCCCDDD\x1b[1;3r\x1b[1;1H\x1b[M", "0000"),
+        (4, 4, "AAAABBBB\r\nCCCCDDD\x1b[1;3r\x1b[1;1H\x1b[3M", "1010"),
+        (4, 4, "AAAABBBB\r\nCCCCDDD\x1b[1;3r\x1b[1;1H\x1b[3L", "1010"),
+        (4, 4, "GKFOKLMNOP\x1b[T", "0000"),
+        // SU below the top row deletes lines; IND there rotates the rows,
+        // the recycled one keeping its flag, unless the blank is styled.
+        (4, 4, "GKFOKLMNOP\x1b[2;4r\x1b[S", "1000"),
+        (4, 4, "GKFOKLMNOP\x1b[2;4r\x1b[4;1H\n", "1001"),
+        (4, 4, "GKFOKLMNOP\x1b[2;4r\x1b[4;1H\n\n", "1010"),
+        (4, 4, "GKFOKLMNOP\x1b[45m\x1b[2;4r\x1b[4;1H\n", "1000"),
+        // From the top row: scrollback on the primary screen, fresh rows;
+        // the alternate screen recycles the whole screen's top row.
+        (4, 4, "GKFOKLMNOP\x1b[S", "1000"),
+        (4, 4, "\x1b[?1049hGKFOKLMNOP\x1b[S", "1001"),
+        (4, 4, "\x1b[?1049hGKFOKLMNOP\x1b[1;3r\x1b[3;1H\n", "1000"),
+        // EL 0, ECH, DCH and ED 0 end the cursor row's wrap; EL 1/2 and ICH
+        // keep it.
+        (4, 3, "ABCDEF\x1b[1;3H\x1b[K", "000"),
+        (4, 3, "ABCDEF\x1b[1;3H\x1b[2K", "100"),
+        (4, 3, "ABCDEF\x1b[1;3H\x1b[1K", "100"),
+        (4, 3, "ABCDEF\x1b[1;1H\x1b[X", "000"),
+        (4, 3, "ABCDEF\x1b[1;1H\x1b[P", "000"),
+        (4, 3, "ABCDEF\x1b[1;1H\x1b[@", "100"),
+        (4, 3, "ABCDEFGHIJK\x1b[2;2H\x1b[J", "100"),
+        (4, 3, "ABCDEFGHIJK\x1b[3;2H\x1b[1J", "000"),
+    ] {
+        let t = run_size(cols, rows, input.as_bytes());
+        assert_eq!(wraps(&t), expected, "{input:?}");
+    }
 }

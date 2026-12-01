@@ -1,0 +1,12 @@
+## cols: 8
+## rows: 2
+## mode: text
+## input:
+abcd\e[1;2H\e[0@\e[1;5H\e[0X\e[2;1HZ\e[0b
+## expect:
+a bc
+ZZ
+# cursor: 1,2
+## why:
+ICH, ECH and REP treat an explicit 0 as 1 (Ghostty v1.3.1): ICH inserts one
+blank before b, ECH erases one cell, REP repeats Z once.

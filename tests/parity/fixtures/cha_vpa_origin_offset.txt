@@ -1,0 +1,20 @@
+## cols: 10
+## rows: 5
+## mode: text
+## input:
+\e[2;4r\e[?6h\e[3GX\e[?6l\e[?69h\e[3;6s\e[?6h\e[1;2H\e[2dY
+## expect:
+
+
+  X  Y
+
+
+# cursor: 2,5 (pending-wrap)
+## why:
+CHA from the top margin row in origin mode lands one row lower (the row
+gains the top margin again), and VPA from column 2 of the margins lands in
+the right margin column (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 keeps the other coordinate as it is (X on row 2, Y in
+column 4); Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

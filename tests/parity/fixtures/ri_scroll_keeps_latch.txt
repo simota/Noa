@@ -1,0 +1,17 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+abcdefghij\eMX
+## expect:
+
+Xbcdefghij
+
+# cursor: 1,1
+## why:
+RI at the top margin scrolls down and keeps the deferred-wrap latch, so X
+wraps to the start of the next row; an RI that only moves up clears it
+(Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 clears the latch on RI, so X overwrites a; Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

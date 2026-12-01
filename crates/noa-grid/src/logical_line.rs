@@ -320,48 +320,62 @@ mod tests {
     }
 
     #[test]
-    fn joins_a_url_wrapped_at_the_right_margin() {
-        // DECLRMM with margins 1..=15 on a 20-column screen: the wrap leaves
-        // five never-written cells to the right of each margin-wrapped row.
+    fn a_wrap_at_the_right_margin_is_a_hard_line_end() {
+        // DECLRMM with margins 1..=15 on a 20-column screen. Ghostty (v1.3.1)
+        // records a soft wrap only when text wraps from the screen's last
+        // column, so a URL wrapped at a right margin inside the screen is two
+        // lines, as it is for copy and reflow.
         let terminal = feed(20, 4, b"\x1b[?69h\x1b[1;15shttps://example.com/abcdef");
-        assert!(terminal.primary.grid[0].wrapped);
-        for (y, x) in [(0, 0), (0, 14), (1, 0), (1, 10)] {
-            let line = terminal.primary.visible_logical_line(y).unwrap();
-            let url = line.url_at(x).expect("inside the margin-wrapped URL");
-            assert_eq!(url.uri, "https://example.com/abcdef");
-            assert_eq!((url.start_row, url.start_x), (0, 0));
-            assert_eq!((url.end_row, url.end_x), (1, 10));
-        }
+        assert!(!terminal.primary.grid[0].wrapped);
         let line = terminal.primary.visible_logical_line(0).unwrap();
-        assert_eq!(line.url_at(17), None, "right of the margin is not the URL");
+        assert_eq!(line.rows.len(), 1);
+        let url = line.url_at(4).expect("the first row's part is a URL");
+        assert_eq!(url.uri, "https://example");
+        assert_eq!((url.end_row, url.end_x), (0, 14));
+        let line = terminal.primary.visible_logical_line(1).unwrap();
+        assert_eq!(line.url_at(2), None, "the second row is not part of it");
     }
 
     #[test]
-    fn joins_a_url_wrapped_between_both_margins() {
+    fn a_wrap_between_both_margins_is_a_hard_line_end() {
         let terminal = feed(
             20,
             4,
             b"\x1b[?69h\x1b[3;15s\x1b[1;3Hhttps://example.com/abcdef",
         );
-        assert!(terminal.primary.grid[0].wrapped);
-        for (y, x) in [(0, 2), (0, 14), (1, 2), (1, 14)] {
-            let line = terminal.primary.visible_logical_line(y).unwrap();
-            let url = line.url_at(x).expect("inside the margin-wrapped URL");
-            assert_eq!(url.uri, "https://example.com/abcdef");
-            assert_eq!((url.start_row, url.start_x), (0, 2));
-            assert_eq!((url.end_row, url.end_x), (1, 14));
-        }
-        let line = terminal.primary.visible_logical_line(1).unwrap();
-        assert_eq!(line.url_at(0), None, "left of the margin is not the URL");
+        assert!(!terminal.primary.grid[0].wrapped);
+        let line = terminal.primary.visible_logical_line(0).unwrap();
+        assert_eq!(line.rows.len(), 1);
+        let url = line.url_at(4).expect("the first row's part is a URL");
+        assert_eq!((url.start_row, url.start_x), (0, 2));
+        assert_eq!((url.end_row, url.end_x), (0, 14));
     }
 
     #[test]
-    fn joins_a_path_wrapped_at_the_right_margin() {
+    fn a_wrap_at_the_screen_edge_inside_a_left_margin_joins() {
+        // Margins 3..=20: the right margin is the screen's last column, so
+        // the wrap is soft and the URL is one logical line.
+        let terminal = feed(
+            20,
+            4,
+            b"\x1b[?69h\x1b[3;20s\x1b[1;3Hhttps://example.com/abcdef",
+        );
+        assert!(terminal.primary.grid[0].wrapped);
+        let line = terminal.primary.visible_logical_line(1).unwrap();
+        let url = line.url_at(4).expect("inside the wrapped URL");
+        assert_eq!(url.uri, "https://example.com/abcdef");
+        assert_eq!((url.start_row, url.start_x), (0, 2));
+    }
+
+    #[test]
+    fn a_path_wrapped_at_the_right_margin_is_not_joined() {
         let terminal = feed(20, 4, b"\x1b[?69h\x1b[1;15ssrc/very/long/dir/file.rs:7");
         let line = terminal.primary.visible_logical_line(1).unwrap();
-        let path = line.path_at(0).expect("inside the margin-wrapped path");
-        assert_eq!(path.path, "src/very/long/dir/file.rs");
-        assert_eq!(path.line, Some(7));
+        assert_eq!(line.rows.len(), 1);
+        assert_ne!(
+            line.path_at(0).map(|path| path.path),
+            Some("src/very/long/dir/file.rs".to_string())
+        );
     }
 
     #[test]

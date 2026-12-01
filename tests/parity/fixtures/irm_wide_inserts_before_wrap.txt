@@ -1,0 +1,17 @@
+## cols: 7
+## rows: 3
+## mode: text
+## input:
+\e[4hALA\eM\e[7`한
+## expect:
+
+한A
+
+# cursor: 1,2
+## why:
+In insert mode a wide character that does not fit inserts its blanks in
+the row it leaves, then wraps and overwrites "AL" (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 inserts in the row the wide character wraps to, so
+"ALA" survives; Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

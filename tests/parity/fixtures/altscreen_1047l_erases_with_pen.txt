@@ -1,0 +1,12 @@
+## cols: 4
+## rows: 2
+## mode: attrs
+## input:
+AB\e[?47hCD\e[45m\e[?1047l\e[0m\e[?47h
+## expect:
+0: [0-3] "    " bg=5
+1: [0-3] "    " bg=5
+# cursor: 0,3
+## why:
+?1047l erases the alternate screen with the pen's background before
+switching back, so a later ?47h shows it magenta (Ghostty v1.3.1).

@@ -1,0 +1,16 @@
+## cols: 9
+## rows: 6
+## mode: text
+## input:
+DXSP漢\e[?69h\e7\e[3;5s\e8R字CFQC
+## expect:
+DXSP漢R字
+  CFQ
+  C
+
+
+
+# cursor: 2,3
+## why:
+Text printed right of the DECSLRM margins wraps at the screen edge to the
+left margin, and wraps at the right margin from then on (Ghostty v1.3.1).

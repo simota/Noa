@@ -354,11 +354,21 @@ pub trait Handler {
     // ── cursor movement ────────────────────────────────────────────
     fn cursor_up(&mut self, n: u16);
     fn cursor_down(&mut self, n: u16);
-    /// `VPR` — down `n` rows. Unlike CUD it is not stopped by the bottom
-    /// margin unless origin mode is on (xterm, Ghostty); handlers without
-    /// margins can keep the CUD default.
+    /// `VPR` — down `n` rows (`n` may be 0: an explicit 0 moves nothing).
+    /// Unlike CUD it is not stopped by the bottom margin unless origin mode
+    /// is on (xterm, Ghostty); handlers without margins can keep the CUD
+    /// default.
     fn vertical_position_relative(&mut self, n: u16) {
-        self.cursor_down(n);
+        if n > 0 {
+            self.cursor_down(n);
+        }
+    }
+    /// `HPR` — right `n` columns (`n` may be 0: an explicit 0 moves
+    /// nothing). Handlers without margins can keep the CUF default.
+    fn horizontal_position_relative(&mut self, n: u16) {
+        if n > 0 {
+            self.cursor_forward(n);
+        }
     }
     fn cursor_forward(&mut self, n: u16);
     fn cursor_backward(&mut self, n: u16);
@@ -390,6 +400,12 @@ pub trait Handler {
     fn set_cursor_style(&mut self, _style: CursorStyle) {}
     /// `DECSLRM` (`CSI Pl;Pr s`) — set horizontal margins.
     fn set_horizontal_margins(&mut self, _left: u16, _right: u16) {}
+    /// `CSI s` with no parameters: `DECSLRM` resetting the margins while
+    /// DECLRMM (`?69`) is set, `SCOSC` otherwise (xterm, Ghostty). Handlers
+    /// without margins keep the `SCOSC` default.
+    fn save_cursor_or_reset_margins(&mut self) {
+        self.save_cursor();
+    }
     /// `DECPAM`/`DECPNM` (`ESC =`/`ESC >`) — application/numeric keypad.
     fn set_application_keypad(&mut self, _on: bool) {}
     /// `DECRQM` — request mode state; replies with `DECRPM`.

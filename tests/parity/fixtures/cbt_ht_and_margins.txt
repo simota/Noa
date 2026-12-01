@@ -1,0 +1,18 @@
+## cols: 10
+## rows: 3
+## mode: text
+## input:
+\e[?69h\e[3;7s\e[1;9H\tA\e[2;6H\e[ZB\e[?6h\e[3;4H\e[ZC
+## expect:
+        A
+B
+  C
+# cursor: 2,3
+## why:
+A tab right of the margins does not move (A in column 9); CBT inside them
+is stopped only by column 1 (B), except in origin mode, where it stops at
+the left margin (C in column 3) (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 tabs from right of the margins to the screen edge and
+stops CBT at the left margin outside origin mode; Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

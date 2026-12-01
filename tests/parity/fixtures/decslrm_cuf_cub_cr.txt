@@ -4,18 +4,15 @@
 ## input:
 \e[?69h\e[3;6s\e[1;4H\e[9CR\e[9DL\r\nC\e[1;1HO\e[9CP
 ## expect:
-O L  P
-  C
+O    P
+C
 # cursor: 0,5 (pending-wrap)
 ## why:
-Inside left/right margins CUF/CUB stop at the margins and CR goes to the
-left margin; from outside the margins (column 1) CUF stops at the right
-margin.
-## ghostty-divergence:
-unverified: the Ghostty reference build (ghostty-web 0.4.0) moves CUB from
-inside the margins to column 1, ignoring the left margin (CR still stops at
-it), so L lands in column 1 and C in column 1. noa, like xterm, stops CUB at
-the left margin. Current Ghostty main clamps cursorLeft to the left margin
-(read from Terminal.zig via a summarising fetch, not verbatim), so the
-reference build likely predates that; which side shipping Ghostty is on is
-not confirmed.
+Inside left/right margins CUF stops at the right margin and CR goes to the
+left margin, but CUB is stopped only by column 1 (Ghostty v1.3.1), so L
+lands in column 1, where O later overwrites it, and C (after CR from column
+2, left of the margin) in column 1; from outside the margins (column 1) CUF
+stops at the right margin.
+## divergence:
+reference: xterm 390 stops CUB at the left margin (L in column 3); Ghostty
+v1.3.1 (the Ghostty reference) stops it only at column 1, as noa does.

@@ -1,0 +1,17 @@
+## cols: 8
+## rows: 4
+## mode: text
+## input:
+abc\r\ndef\r\nghi\e[1;1H\e[0M\e[0P\e[0S\e[0TX
+## expect:
+Xbc
+def
+ghi
+
+# cursor: 0,1
+## why:
+DL, DCH, SU and SD with an explicit 0 do nothing (Ghostty v1.3.1), so the
+three rows stay and X overwrites a.
+## divergence:
+reference: xterm 390 treats each explicit 0 as 1; Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

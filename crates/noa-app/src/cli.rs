@@ -751,6 +751,12 @@ fn show_config_output(config: &StartupConfig) -> String {
         &config.send_selection_send_enter.to_string(),
     );
     push_line(&mut out, "ember", &config.ember.to_string());
+    push_launch_lines(&mut out, &config.launch);
+    push_line(
+        &mut out,
+        "selection-word-chars",
+        config.selection_word_chars.as_deref().unwrap_or(""),
+    );
     push_repeatable_lines(
         &mut out,
         "keybind",
@@ -788,6 +794,43 @@ fn show_config_output(config: &StartupConfig) -> String {
             .unwrap_or(""),
     );
     out
+}
+
+/// The launch keys. `env` is printed resolved (one line per variable that
+/// panes get, in order), so earlier edits that a later one undid are gone.
+fn push_launch_lines(out: &mut String, launch: &noa_config::LaunchConfig) {
+    let command = |command: &Option<noa_config::LaunchCommand>| {
+        command
+            .as_ref()
+            .map(noa_config::LaunchCommand::config_value)
+            .unwrap_or_default()
+    };
+    push_line(out, "command", &command(&launch.command));
+    push_line(out, "initial-command", &command(&launch.initial_command));
+    push_line(
+        out,
+        "working-directory",
+        &launch.working_directory.config_value(),
+    );
+    push_line(
+        out,
+        "window-inherit-working-directory",
+        &launch.window_inherit_working_directory.to_string(),
+    );
+    push_repeatable_lines(
+        out,
+        "env",
+        launch
+            .resolved_env()
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
+    push_line(out, "term", &launch.term);
+    push_line(
+        out,
+        "shell-integration",
+        launch.shell_integration.config_value(),
+    );
 }
 
 fn push_line(out: &mut String, key: &str, value: &str) {
@@ -1081,6 +1124,40 @@ mod tests {
             output.lines().all(|line| line.contains(" = ")),
             "every line must be `key = value`"
         );
+    }
+
+    #[test]
+    fn show_config_output_renders_launch_settings() {
+        let defaults = show_config_output(&StartupConfig::default());
+        for line in [
+            "command = \n",
+            "initial-command = \n",
+            "working-directory = inherit\n",
+            "window-inherit-working-directory = true\n",
+            "term = xterm-256color\n",
+            "shell-integration = detect\n",
+        ] {
+            assert!(defaults.contains(line), "{line:?} in {defaults}");
+        }
+
+        let (overrides, diagnostics) = noa_config::parse_overrides(
+            std::path::Path::new("/tmp/noa-show-config"),
+            "command = fish\ninitial-command = tmux new -A\nworking-directory = home\n\
+             env = A=1\nenv = B=2\nenv = A=\nterm = xterm\nshell-integration = none\n",
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let output = show_config_output(&overrides.apply_to(StartupConfig::default()));
+        for line in [
+            "command = fish\n",
+            "initial-command = shell:tmux new -A\n",
+            "working-directory = home\n",
+            "env = B=2\n",
+            "term = xterm\n",
+            "shell-integration = none\n",
+        ] {
+            assert!(output.contains(line), "{line:?} in {output}");
+        }
+        assert!(!output.contains("env = A="), "{output}");
     }
 
     #[test]

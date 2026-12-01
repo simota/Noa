@@ -279,6 +279,16 @@ impl Screen {
     }
 
     pub fn select_word_at_viewport_point(&mut self, point: Point) {
+        self.select_word_at_viewport_point_with(point, &crate::WordBoundaries::default());
+    }
+
+    /// [`Self::select_word_at_viewport_point`] with words ending at
+    /// `boundaries` (`selection-word-chars`).
+    pub fn select_word_at_viewport_point_with(
+        &mut self,
+        point: Point,
+        boundaries: &crate::WordBoundaries,
+    ) {
         let point = self.clamped_viewport_point(point);
         let storage_y = self.visible_row_base() + point.y as usize;
         let Some(row) = self.storage_row(storage_y) else {
@@ -292,8 +302,8 @@ impl Screen {
         }
 
         let x = Self::word_cell_x(row, (point.x as usize).min(row.cells.len() - 1));
-        let (start, end) = if Self::is_word_cell(&row.cells[x]) {
-            Self::word_bounds(row, x)
+        let (start, end) = if Self::is_word_cell(&row.cells[x], boundaries) {
+            Self::word_bounds(row, x, boundaries)
         } else {
             (x, x)
         };
@@ -310,6 +320,15 @@ impl Screen {
     /// `self.selection` — not even temporarily. Returns the word text and its
     /// start point (viewport coords), or `None` over blank/boundary cells.
     pub fn word_at_viewport_point(&self, point: Point) -> Option<(String, Point)> {
+        self.word_at_viewport_point_with(point, &crate::WordBoundaries::default())
+    }
+
+    /// [`Self::word_at_viewport_point`] with words ending at `boundaries`.
+    pub fn word_at_viewport_point_with(
+        &self,
+        point: Point,
+        boundaries: &crate::WordBoundaries,
+    ) -> Option<(String, Point)> {
         let point = self.clamped_viewport_point(point);
         let storage_y = self.visible_row_base() + point.y as usize;
         let row = self.storage_row(storage_y)?;
@@ -319,10 +338,10 @@ impl Screen {
         }
 
         let x = Self::word_cell_x(row, (point.x as usize).min(row.cells.len() - 1));
-        if !Self::is_word_cell(&row.cells[x]) {
+        if !Self::is_word_cell(&row.cells[x], boundaries) {
             return None;
         }
-        let (start, end) = Self::word_bounds(row, x);
+        let (start, end) = Self::word_bounds(row, x, boundaries);
 
         let mut text = String::new();
         Self::push_selected_row_text(row, start, end, &mut text);
@@ -753,11 +772,15 @@ impl Screen {
         }
     }
 
-    pub(super) fn word_bounds(row: &Row, x: usize) -> (usize, usize) {
+    pub(super) fn word_bounds(
+        row: &Row,
+        x: usize,
+        boundaries: &crate::WordBoundaries,
+    ) -> (usize, usize) {
         let mut start = x;
         while start > 0 {
             let prev = Self::word_cell_x(row, start - 1);
-            if prev == start || !Self::is_word_cell(&row.cells[prev]) {
+            if prev == start || !Self::is_word_cell(&row.cells[prev], boundaries) {
                 break;
             }
             start = prev;
@@ -766,7 +789,7 @@ impl Screen {
         let mut end = Self::visual_cell_end(row, x);
         while end + 1 < row.cells.len() {
             let next = Self::word_cell_x(row, end + 1);
-            if next <= end || !Self::is_word_cell(&row.cells[next]) {
+            if next <= end || !Self::is_word_cell(&row.cells[next], boundaries) {
                 break;
             }
             end = Self::visual_cell_end(row, next);
@@ -786,20 +809,14 @@ impl Screen {
         }
     }
 
-    pub(super) fn is_word_cell(cell: &Cell) -> bool {
-        // Double-click word characters stop at whitespace and Ghostty's
-        // boundary punctuation set, not just whitespace.
-        const WORD_BOUNDARY: &[char] = &[
-            '\'', '"', '`', '│', '|', ':', ',', '(', ')', '[', ']', '{', '}', '<', '>',
-        ];
-
+    pub(super) fn is_word_cell(cell: &Cell, boundaries: &crate::WordBoundaries) -> bool {
         if cell.attrs.contains(CellAttrs::WIDE_SPACER) {
             return false;
         }
         let Some(first) = cell.text_chars().next() else {
             return false;
         };
-        !first.is_whitespace() && !WORD_BOUNDARY.contains(&first)
+        !first.is_whitespace() && !boundaries.contains(first)
     }
 
     pub fn visible_row_base(&self) -> usize {

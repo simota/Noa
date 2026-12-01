@@ -242,7 +242,7 @@ impl App {
             gpu.fonts.get(self.window_font_px(window_id)).metrics(),
             self.padding,
         );
-        let inherited_cwd = self.pane_cwd(window_id, focused_pane);
+        let inherited_cwd = self.inheritable_pane_cwd(window_id, focused_pane);
         let new_surface = match self.spawn_pane_surface(
             window_id,
             new_pane,

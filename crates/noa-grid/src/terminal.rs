@@ -117,6 +117,8 @@ pub struct Terminal {
     /// Off by default, matching Ghostty: the reply echoes program-settable
     /// text (OSC 0/2) back into the pty as input — an injection vector.
     pub title_report: bool,
+    /// Where a double-clicked word ends (`selection-word-chars`).
+    pub word_boundaries: crate::WordBoundaries,
     /// `scrollback-compression`: compress idle scrollback pages on
     /// [`Terminal::trim_memory`] (Ghostty 1.4.0 default on).
     pub scrollback_compression: bool,
@@ -261,6 +263,7 @@ impl Terminal {
             colors: TerminalColors::default(),
             osc52_policy: Osc52Policy::default(),
             title_report: false,
+            word_boundaries: crate::WordBoundaries::default(),
             xt_checksum_report: false,
             default_xt_checksum: crate::XtChecksumFlags::default(),
             xt_checksum: crate::XtChecksumFlags::default(),
@@ -471,14 +474,17 @@ impl Terminal {
     }
 
     pub fn select_word_at_viewport_point(&mut self, point: Point) {
-        self.active_mut().select_word_at_viewport_point(point);
+        let boundaries = self.word_boundaries.clone();
+        self.active_mut()
+            .select_word_at_viewport_point_with(point, &boundaries);
     }
 
     /// Read-only word lookup at `point` for Quick Look force-click
     /// (REQ-QLK-2): the word text and its start point, without mutating
     /// selection state.
     pub fn word_at_viewport_point(&self, point: Point) -> Option<(String, Point)> {
-        self.active().word_at_viewport_point(point)
+        self.active()
+            .word_at_viewport_point_with(point, &self.word_boundaries)
     }
 
     pub fn select_line_at_viewport_point(&mut self, point: Point) {

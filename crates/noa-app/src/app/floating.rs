@@ -903,7 +903,7 @@ impl App {
             id,
             grid_size,
             rect,
-            self.pane_cwd(window_id, anchor_pane),
+            self.inheritable_pane_cwd(window_id, anchor_pane),
             auto_approve_enabled,
             redraw_floor,
             ipc,

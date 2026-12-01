@@ -281,6 +281,14 @@ pub struct AppConfig {
     /// a config file, so [`Self::from_startup`] leaves it `None` and the
     /// binary fills it in; live config reload preserves it explicitly.
     pub launch_command: Option<Vec<String>>,
+    /// What a new local pane runs, where and with which environment
+    /// (`command`, `initial-command`, `working-directory`,
+    /// `window-inherit-working-directory`, `env`, `term`,
+    /// `shell-integration`). Read at every spawn, so a reload applies to
+    /// the panes opened after it; running panes keep what they started with.
+    pub launch: noa_config::LaunchConfig,
+    /// `selection-word-chars`, resolved: where a double-clicked word ends.
+    pub word_boundaries: noa_grid::WordBoundaries,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -415,6 +423,11 @@ impl AppConfig {
             client_token: config.client_token,
             client_token_file: config.client_token_file,
             launch_command: None,
+            launch: config.launch,
+            word_boundaries: config
+                .selection_word_chars
+                .map(|chars| noa_grid::WordBoundaries::new(chars.chars()))
+                .unwrap_or_default(),
         }
     }
 }

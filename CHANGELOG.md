@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Launch settings from Ghostty's config: `command` (another shell, still
+  started as a login shell with shell integration, or any program or
+  command line, with `direct:` and `shell:` prefixes), `initial-command`
+  (first pane only; `-e` wins), `working-directory` (`inherit`, `home` or a
+  path), `window-inherit-working-directory`, repeatable `env` (`KEY=VALUE`,
+  `KEY=` to remove, empty to clear), `term`, and `shell-integration`
+  (`detect`, `none`, `bash`, `zsh`, `fish`). They apply to every new local
+  pane, including after a live reload, are kept by
+  `--import-ghostty-config`, and are printed by `+show-config`. The CLI
+  gains `--working-directory=DIR`, which also opens a fresh window instead
+  of restoring the session.
+- `selection-word-chars` sets the characters that end a double-clicked word
+  (and a Quick Look lookup), replacing the built-in boundary set; it
+  applies to open panes on reload.
+
 - `scripts/parity-oracle.sh` replays the parity fixtures in a real xterm and
   diffs screen contents, renditions, cursor reports and replies against noa.
   The fixture corpus grows from 20 to 104 cases; fixtures that are known to

@@ -35,6 +35,7 @@ mod input;
 mod io_thread;
 mod ipc_bridge;
 mod latency_trace;
+mod launch;
 mod link_open;
 mod localtime;
 // macOS-native integration: off macOS these compile to no-op shims whose

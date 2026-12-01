@@ -28,6 +28,12 @@ struct Args {
         value_name = "BOOL"
     )]
     config_default_files: bool,
+    /// Start the first pane in this directory (`home`, `inherit`, or a
+    /// path; a relative path is taken from the current directory). Same as
+    /// the `working-directory` config key, which it overrides. Like `-e`, it
+    /// starts a fresh window instead of restoring the saved session.
+    #[arg(long, value_name = "DIR")]
+    working_directory: Option<String>,
     /// Run this command instead of the login shell (Ghostty parity). Greedy:
     /// everything after `-e` becomes the command's argv, so it must be the
     /// last flag on the line.
@@ -57,11 +63,20 @@ fn main() -> anyhow::Result<()> {
         return run_import();
     }
 
+    let working_directory = args
+        .working_directory
+        .as_deref()
+        .map(cli_working_directory)
+        .transpose()?;
     let cli_overrides = noa_config::ConfigOverrides {
         cols: args.cols,
         rows: args.rows,
         font_size: args.font_size,
         theme: None,
+        launch: noa_config::LaunchOverrides {
+            working_directory: working_directory.clone(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (config, diagnostics) = if args.config_default_files {
@@ -83,11 +98,35 @@ fn main() -> anyhow::Result<()> {
     // otherwise override them). `-e` suppresses it too: a saved topology
     // would respawn every restored pane running the one-shot command
     // (Ghostty likewise starts `-e` in a fresh single-surface window).
-    let cli_grid_override = args.cols.is_some() || args.rows.is_some() || args.command.is_some();
+    // `--working-directory` likewise asks for a pane in that directory, not
+    // the saved ones.
+    let cli_grid_override = args.cols.is_some()
+        || args.rows.is_some()
+        || args.command.is_some()
+        || working_directory.is_some();
     let mut app_config = noa_app::AppConfig::from_startup(config, cli_grid_override, cli_overrides);
     app_config.launch_command = args.command;
     app_config.config_default_files = args.config_default_files;
     noa_app::run(app_config)
+}
+
+/// `--working-directory`: the config key's values, plus a relative path
+/// resolved against the current directory (on the command line it is clear
+/// what a relative path is relative to; in a config file it is not).
+fn cli_working_directory(value: &str) -> anyhow::Result<noa_config::WorkingDirectory> {
+    if let Some(dir) = noa_config::WorkingDirectory::parse(value) {
+        return Ok(dir);
+    }
+    let value = value.trim();
+    if value.is_empty() || value.contains('\0') {
+        anyhow::bail!("--working-directory needs a directory, `home` or `inherit`");
+    }
+    let absolute = std::env::current_dir()?.join(value);
+    let absolute = absolute
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("--working-directory {value:?} is not UTF-8"))?;
+    Ok(noa_config::WorkingDirectory::Path(absolute))
 }
 
 fn run_import() -> anyhow::Result<()> {

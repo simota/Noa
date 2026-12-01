@@ -8,6 +8,7 @@ use noa_core::{PaddingBalance, Rgb};
 
 mod ghostty;
 mod import;
+mod launch;
 mod parser;
 mod writer;
 
@@ -15,6 +16,10 @@ pub use ghostty::{ghostty_config_candidates, ghostty_config_candidates_from};
 pub use import::{
     ImportOutcome, ImportStats, build_import_output, import_ghostty_config,
     import_ghostty_config_at,
+};
+pub use launch::{
+    DEFAULT_TERM, EnvEdit, LaunchCommand, LaunchConfig, LaunchOverrides, ShellIntegrationSetting,
+    WorkingDirectory, resolve_env,
 };
 pub use parser::{Diagnostic, Directive, parse_directives, parse_overrides};
 pub use writer::{
@@ -1247,6 +1252,15 @@ pub struct StartupConfig {
     /// `client-token-file`: path to a bearer token file. The file is read
     /// only when [`Self::client_token`] is not configured directly.
     pub client_token_file: Option<PathBuf>,
+    /// What a new pane runs, where and with which environment (`command`,
+    /// `initial-command`, `working-directory`,
+    /// `window-inherit-working-directory`, `env`, `term`,
+    /// `shell-integration`).
+    pub launch: LaunchConfig,
+    /// `selection-word-chars`: the characters that end a word selected by
+    /// a double click. `None`: Noa's built-in set. Whitespace always ends
+    /// a word.
+    pub selection_word_chars: Option<String>,
 }
 
 impl Default for StartupConfig {
@@ -1346,6 +1360,8 @@ impl Default for StartupConfig {
             client_remote: None,
             client_token: None,
             client_token_file: None,
+            launch: LaunchConfig::default(),
+            selection_word_chars: None,
         }
     }
 }
@@ -1482,6 +1498,8 @@ pub struct ConfigOverrides {
     pub client_remote: Option<String>,
     pub client_token: Option<String>,
     pub client_token_file: Option<PathBuf>,
+    pub launch: LaunchOverrides,
+    pub selection_word_chars: Option<String>,
 }
 
 macro_rules! impl_redacted_config_debug {
@@ -1613,6 +1631,8 @@ macro_rules! impl_redacted_config_debug {
                     .field("client_remote", &self.client_remote)
                     .field("client_token", &client_token)
                     .field("client_token_file", &self.client_token_file)
+                    .field("launch", &self.launch)
+                    .field("selection_word_chars", &self.selection_word_chars)
                     .finish()
             }
         }
@@ -1814,6 +1834,10 @@ impl ConfigOverrides {
             client_remote: higher_priority.client_remote.or(self.client_remote),
             client_token: higher_priority.client_token.or(self.client_token),
             client_token_file: higher_priority.client_token_file.or(self.client_token_file),
+            launch: self.launch.merge(higher_priority.launch),
+            selection_word_chars: higher_priority
+                .selection_word_chars
+                .or(self.selection_word_chars),
         }
     }
 
@@ -2000,6 +2024,8 @@ impl ConfigOverrides {
             client_remote: self.client_remote.or(base.client_remote),
             client_token: self.client_token.or(base.client_token),
             client_token_file: self.client_token_file.or(base.client_token_file),
+            launch: self.launch.apply_to(base.launch),
+            selection_word_chars: self.selection_word_chars.or(base.selection_word_chars),
         }
     }
 }
@@ -2522,6 +2548,8 @@ mod tests {
                 client_remote: None,
                 client_token: None,
                 client_token_file: None,
+                launch: LaunchConfig::default(),
+                selection_word_chars: None,
             }
         );
     }

@@ -266,7 +266,7 @@ impl App {
         let anchor_inner_size = anchor_window.inner_size();
         let scale_factor = anchor_window.scale_factor();
 
-        let cwd = scratch_terminal_spawn_cwd(self.focused_pane_cwd());
+        let cwd = scratch_terminal_spawn_cwd(self.inheritable_focused_cwd());
 
         let Some(gpu) = self.gpu.as_ref() else {
             return;

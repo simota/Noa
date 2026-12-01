@@ -29,6 +29,7 @@ pub mod snapshot;
 pub mod tabstops;
 pub mod terminal;
 pub mod url;
+mod word;
 mod xt_checksum;
 
 #[cfg(test)]
@@ -60,4 +61,5 @@ pub use terminal::{
     PromptJump, ShellIntegrationMark, ShellIntegrationMarkKind, Terminal, WindowResizeRequest,
 };
 pub use url::{UrlMatch, detect_url_at_column};
+pub use word::WordBoundaries;
 pub use xt_checksum::XtChecksumFlags;

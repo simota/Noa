@@ -159,6 +159,7 @@ fn is_repeatable_key(key: &str) -> bool {
             | "keybind"
             | "command-palette-entry"
             | "config-file"
+            | "env"
     )
 }
 

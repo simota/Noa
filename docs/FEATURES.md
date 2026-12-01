@@ -9,7 +9,7 @@ Noa is a terminal emulator that faithfully reproduces the observable behavior of
 - **Alt screen / DECSC・DECRC**: alternate screen switching, cursor save/restore
 - **Scroll region / left-right margins**: DECSTBM + DECLRMM
 - **Tab stops**: set / clear / clear all
-- **Selection**: cell-range selection (word / line selection via mouse operations)
+- **Selection**: cell-range selection (word / line selection via mouse operations; `selection-word-chars` sets where a double-clicked word ends)
 - **Interactive search**: full-text search across scrollback
 - **URL detection**: hit-testing for plain-text URLs (⌘-click to open)
 - **Character sets**: G0–G3 designation, locking shift (DEC Special Graphics, etc.)
@@ -81,6 +81,7 @@ For the type, allowed values, defaults, and clamp/fallback rules of every key, s
 | Category | Key keys |
 |---|---|
 | Window | `window-width/height`, `window-padding-x/-y`, `window-save-state` |
+| Launch | `command`, `initial-command`, `working-directory`, `window-inherit-working-directory`, `env`, `term`, `shell-integration` (and the CLI `--working-directory`) |
 | Font | `font-family[-bold/-italic/-bold-italic]`, `font-size`, `font-feature`, `font-variation*`, `font-synthetic-style`, `font-thicken[-strength]` |
 | Color/theme | `theme`, `background`, `foreground`, `cursor-color`, `selection-foreground/background`, `minimum-contrast`, `background-opacity`, `background-blur-radius`, `glassmorphism` |
 | Background image | `background-image`, `background-image-opacity/-position/-fit/-repeat/-interval` |
@@ -168,7 +169,8 @@ For the type, allowed values, defaults, and clamp/fallback rules of every key, s
 ## Session and shell integration
 
 - **Session restore**: saves/restores window / tab / split layout
-- **Shell integration**: OSC 133 (prompt/command boundaries) + OSC 7 (cwd). Bundles bash / zsh / fish scripts under `shell-integration/`
+- **Shell integration**: OSC 133 (prompt/command boundaries) + OSC 7 (cwd). Bundles bash / zsh / fish scripts under `shell-integration/`; `shell-integration` turns it off (`none`) or forces one shell's script (`bash` / `zsh` / `fish`)
+- **Launch settings**: `command` picks the program every new pane runs (another shell, still a login shell with integration, or any program or command line), `initial-command` the first pane's, `working-directory` where panes start (`--working-directory` for one launch), `window-inherit-working-directory = false` stops new tabs/splits from following the focused pane's directory, `env` adds or removes variables, and `term` sets `TERM`. Read at every spawn, so a reload applies to the next pane
 - **Jump between prompts**: ⌘↑ / ⌘↓ to scroll to the previous/next prompt
 - **Child exit notice**: a process that fails within `abnormal-command-exit-runtime` (250 ms) keeps its pane open with an error, like Ghostty 1.4.0: a red bar along the pane's bottom edge on macOS, a message in the terminal elsewhere. Any key closes the pane
 - **`NOA_SURFACE_ID`**: every pane's child gets a random nonzero 64-bit id as `0x` plus 16 hex digits, like Ghostty's `GHOSTTY_SURFACE_ID`

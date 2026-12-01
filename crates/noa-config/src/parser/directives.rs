@@ -3,6 +3,9 @@ pub struct Directive {
     pub line: usize,
     pub key: String,
     pub value: Option<String>,
+    /// The value was written in double quotes. Quoting makes a leading `?`
+    /// of a `config-file` path literal rather than the optional marker.
+    pub quoted: bool,
 }
 
 pub fn parse_directives(source: &str) -> Vec<Directive> {
@@ -23,12 +26,14 @@ fn parse_line(line_number: usize, line: &str) -> Option<Directive> {
 
     let (key, raw_value) = line.split_once('=')?;
     let key = key.trim();
+    let quoted = is_well_quoted(raw_value.trim());
     let value = parse_value(raw_value);
 
     Some(Directive {
         line: line_number,
         key: key.to_string(),
         value,
+        quoted,
     })
 }
 

@@ -14,7 +14,7 @@ Noa is a terminal emulator that faithfully reproduces the observable behavior of
 - **URL detection**: hit-testing for plain-text URLs (⌘-click to open)
 - **Character sets**: G0–G3 designation, locking shift (DEC Special Graphics, etc.)
 - **Wide cells**: 2-cell width handling for CJK / emoji
-- **Soft-wrap reflow**: reflows wrapped lines on column-count changes (coordinated with grid resize)
+- **Soft-wrap reflow**: reflows wrapped lines on column-count changes (coordinated with grid resize) on the primary screen with DECAWM on; the alternate screen, or the primary with DECAWM off, cuts or pads each row instead (Ghostty). Growing the rows with the cursor on the last row brings scrollback back into view, and the deferred-wrap latch survives a resize
 
 ## VT protocol support (noa-vt + noa-grid)
 

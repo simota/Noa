@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+abc\r\ndef\r\nghi\e[2;3H\e[22JX
+## expect:
+X
+
+
+
+# cursor: 0,1
+## why:
+ED 22 with the cursor on a row that scrolls off the screen: the cursor goes to the top left (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 has no ED 22 and ignores it; Ghostty v1.3.1 (the Ghostty reference) scrolls, as noa does.

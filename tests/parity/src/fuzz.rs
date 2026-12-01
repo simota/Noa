@@ -81,7 +81,7 @@ pub fn token(rng: &mut Rng, cols: u16, rows: u16) -> Vec<u8> {
     let c = u64::from(cols) + 3;
     let r = u64::from(rows) + 3;
     let csi = |body: String| format!("\x1b[{body}").into_bytes();
-    match rng.below(47) {
+    match rng.below(54) {
         0..=7 => {
             // Text run: ASCII, sometimes wide or with a combining mark.
             let len = rng.below(6) + 1;
@@ -154,6 +154,23 @@ pub fn token(rng: &mut Rng, cols: u16, rows: u16) -> Vec<u8> {
             rng.pick(&["6", "7"]),
             rng.pick(&['h', 'l'])
         )),
+        47 | 48 => malformed_csi(rng, c.max(r)),
+        49 => csi(format!("{}{}", odd_params(rng), rng.pick(&['J', 'K']))),
+        50 | 51 => csi(format!("{}m", odd_sgr(rng))),
+        // Character sets saved and restored with the cursor. Each unit
+        // ends with ASCII in GL and in the saved cursor, so later wide text
+        // does not run into the declared DEC-graphics defect.
+        52 | 53 => rng
+            .pick(&[
+                &b"\x1b7\x1b(0lqk\x1b8x"[..],
+                b"\x1b)0\x0eqx\x0fq",
+                b"\x1b(0\x1b7\x1b(Bq\x1b8x\x1b(B\x1b7",
+                b"\x1b[?1049h\x1b(0lqk\x1b[?1049lq",
+                b"\x1b(0\x1b[s\x1b(Bq\x1b[ux\x1b(B\x1b[s",
+                b"\x1b)0\x0e\x1b7\x0f\x1b8q\x0f\x1b7",
+                b"\x1b7\x1b(0\x1b[?1048h\x1b(B\x1b[?1048lq\x1b(B\x1b7",
+            ])
+            .to_vec(),
         _ => {
             // Underline styles and colours, which the reference reports.
             let style = *rng.pick(&["4", "4:0", "4:1", "4:2", "4:3", "4:4", "4:5", "21", "24"]);
@@ -169,6 +186,74 @@ pub fn token(rng: &mut Rng, cols: u16, rows: u16) -> Vec<u8> {
             }
         }
     }
+}
+
+/// A standard CSI final carrying a private marker, an intermediate, or more
+/// parameters than it takes: forms a terminal must ignore rather than read
+/// as the plain control (`CSI 2 SP A` is SR, not CUU; `CSI > 4 h` is not
+/// IRM). Finals whose
+/// odd forms are declared divergences (`?J`/`?K` DECSED/DECSEL, `"q`
+/// DECSCA, `!p` DECSTR, `g` TBC) are left out.
+fn malformed_csi(rng: &mut Rng, max: u64) -> Vec<u8> {
+    let finals = [
+        '@', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'L', 'M', 'P', 'S', 'T', 'X', 'Z', '`',
+        'a', 'b', 'd', 'e', 'f', 'h', 'l', 'm', 'r', 's', 'u',
+    ];
+    let f = *rng.pick(&finals);
+    let private = *rng.pick(&["", "", ">", "<", "="]);
+    let intermediate = *rng.pick(&["", " ", "!", "#", "$", "'", "*", "+"]);
+    let params = match f {
+        'h' | 'l' => rng.pick(&["4", "20", "2", "12"]).to_string(),
+        // Plain, a final that takes one parameter is given extra ones.
+        _ if private.is_empty() && intermediate.is_empty() => format!(
+            "{};{};{}",
+            param(rng, max),
+            param(rng, max),
+            param(rng, max)
+        ),
+        _ => format!("{};{}", param(rng, max), param(rng, max)),
+    };
+    // A trailing separator opens no parameter.
+    let trailing = if rng.below(4) == 0 { ";" } else { "" };
+    format!("\x1b[{private}{params}{trailing}{intermediate}{f}").into_bytes()
+}
+
+/// Out-of-range and extra parameters: ED/EL values past their defined
+/// modes, several parameters, and huge values.
+fn odd_params(rng: &mut Rng) -> String {
+    rng.pick(&["3", "4", "5", "9", "0;1", "1;2", "2;0", "65535", "99999"])
+        .to_string()
+}
+
+/// SGR with colon sub-parameters in places that take none, incomplete or
+/// separator-mixed direct colours, unknown underline styles, and trailing
+/// separators.
+fn odd_sgr(rng: &mut Rng) -> String {
+    rng.pick(&[
+        "1:2",
+        "3:1",
+        "7:0",
+        "4:6",
+        "4:9",
+        "4:3:1",
+        "4:1;1",
+        "38:2;1;2;3",
+        "38:2:1;2;3",
+        "48:2;10;20;30",
+        "38;2:1:2:3",
+        "38:5;9",
+        "38;5:9",
+        "38:2:0:1:2:3",
+        "58:5:3;4",
+        "38:2::300:1:2",
+        "1;38:2;2",
+        "1;",
+        "31;1;",
+        "1:",
+        ";",
+        "38;5;",
+    ])
+    .to_string()
 }
 
 fn sgr_part(rng: &mut Rng) -> String {

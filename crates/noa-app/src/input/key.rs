@@ -450,8 +450,10 @@ fn special_key_bytes(
         NamedKey::ArrowDown => Some(final_key_bytes(b'B', modifier, app_cursor_keys)),
         NamedKey::ArrowRight => Some(final_key_bytes(b'C', modifier, app_cursor_keys)),
         NamedKey::ArrowLeft => Some(final_key_bytes(b'D', modifier, app_cursor_keys)),
-        NamedKey::Home => Some(final_key_bytes(b'H', modifier, false)),
-        NamedKey::End => Some(final_key_bytes(b'F', modifier, false)),
+        // Home/End follow DECCKM like the arrows (xterm, Ghostty): SS3 H/F
+        // in application cursor mode, matching terminfo `khome`/`kend`.
+        NamedKey::Home => Some(final_key_bytes(b'H', modifier, app_cursor_keys)),
+        NamedKey::End => Some(final_key_bytes(b'F', modifier, app_cursor_keys)),
         NamedKey::Insert => Some(tilde_key_bytes(2, modifier)),
         NamedKey::Delete => Some(tilde_key_bytes(3, modifier)),
         NamedKey::PageUp => Some(tilde_key_bytes(5, modifier)),

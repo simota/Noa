@@ -116,27 +116,80 @@ fn sgr_colon_truecolor_without_colorspace_stops_at_semicolon() {
 }
 
 #[test]
-fn sgr_incomplete_colon_palette_does_not_claim_semicolon_parameter() {
+fn sgr_colon_palette_takes_the_index_after_a_semicolon() {
+    // Ghostty v1.3.1 (the parity target, checked with the parity oracle)
+    // reads `38:5` + any separator + index as an indexed colour.
     let csi = only_csi(b"\x1b[38:5;1m");
-    assert_eq!(parse_sgr(&csi), vec![SgrAttr::Bold]);
+    assert_eq!(parse_sgr(&csi), vec![SgrAttr::Fg(Color::Palette(1))]);
 }
 
 #[test]
 fn sgr_incomplete_colon_truecolor_does_not_claim_semicolon_parameters() {
+    // Too short for a colour (fewer than five parameters), only the `38`
+    // is consumed and the rest are attributes of their own; long enough but
+    // with the wrong colon count, the colon group is skipped (Ghostty
+    // v1.3.1, checked with the parity oracle).
     let actual = [
         b"\x1b[38:2:255;1m".as_slice(),
         b"\x1b[38:2;1m".as_slice(),
         b"\x1b[38:2:255:0;1m".as_slice(),
+        b"\x1b[38:2;1;2;3m".as_slice(),
+        b"\x1b[38:2:1;2;3m".as_slice(),
     ]
     .map(|bytes| parse_sgr(&only_csi(bytes)));
     assert_eq!(
         actual,
         [
             vec![SgrAttr::Bold],
+            vec![SgrAttr::Faint, SgrAttr::Bold],
             vec![SgrAttr::Bold],
-            vec![SgrAttr::Bold]
+            vec![SgrAttr::Bold, SgrAttr::Faint, SgrAttr::Italic],
+            vec![SgrAttr::Faint, SgrAttr::Italic],
         ]
     );
+}
+
+#[test]
+fn sgr_colon_on_a_code_without_subparameters_is_ignored() {
+    // Only 4, 38, 48 and 58 take colon sub-parameters; `1:2` is unknown as a
+    // whole, not bold + faint (Ghostty v1.3.1).
+    for bytes in [
+        b"\x1b[1:2m".as_slice(),
+        b"\x1b[3:1m",
+        b"\x1b[7:0m",
+        b"\x1b[4:3:1m",
+    ] {
+        assert_eq!(parse_sgr(&only_csi(bytes)), vec![], "{bytes:?}");
+    }
+    assert_eq!(parse_sgr(&only_csi(b"\x1b[1:2;3m")), vec![SgrAttr::Italic]);
+}
+
+#[test]
+fn sgr_unknown_underline_style_is_a_single_underline() {
+    for bytes in [b"\x1b[4:6m".as_slice(), b"\x1b[4:9m"] {
+        assert_eq!(
+            parse_sgr(&only_csi(bytes)),
+            vec![SgrAttr::Underline],
+            "{bytes:?}"
+        );
+    }
+}
+
+#[test]
+fn sgr_stream_dispatch_matches_the_decoder_for_colon_truecolor() {
+    // The stream's lone-truecolor fast path must not read a colon group as
+    // the semicolon form: `38:2;1;2;3` and `38:2:255:0;1` are not colours.
+    for bytes in [
+        b"\x1b[38:2;1;2;3m".as_slice(),
+        b"\x1b[38:2:255:0;1m",
+        b"\x1b[48:2;10;20;30m",
+    ] {
+        assert_eq!(
+            batch_ops(bytes),
+            vec![LineOp::Attrs(parse_sgr(&only_csi(bytes)))],
+            "{bytes:?}"
+        );
+    }
 }
 
 #[test]

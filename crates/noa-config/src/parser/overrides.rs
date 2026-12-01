@@ -124,6 +124,10 @@ pub(crate) fn build_overrides(
         let directive = &sourced.directive;
         match directive.key.as_str() {
             "selection-word-chars" => {
+                // An empty value resets the key (R-3).
+                if directive.value.is_none() {
+                    selection_word_chars = None;
+                }
                 if let Some(value) = parse_launch_value(
                     path,
                     directive,
@@ -134,6 +138,10 @@ pub(crate) fn build_overrides(
                 }
             }
             "command" => {
+                // An empty value resets the key (R-3).
+                if directive.value.is_none() {
+                    launch.command = None;
+                }
                 if let Some(command) =
                     parse_launch_value(path, directive, &mut diagnostics, LaunchCommand::parse)
                 {
@@ -141,6 +149,10 @@ pub(crate) fn build_overrides(
                 }
             }
             "initial-command" => {
+                // An empty value resets the key (R-3).
+                if directive.value.is_none() {
+                    launch.initial_command = None;
+                }
                 if let Some(command) =
                     parse_launch_value(path, directive, &mut diagnostics, LaunchCommand::parse)
                 {
@@ -148,6 +160,10 @@ pub(crate) fn build_overrides(
                 }
             }
             "working-directory" => {
+                // An empty value resets the key (R-3).
+                if directive.value.is_none() {
+                    launch.working_directory = None;
+                }
                 if let Some(dir) =
                     parse_launch_value(path, directive, &mut diagnostics, WorkingDirectory::parse)
                 {
@@ -155,6 +171,10 @@ pub(crate) fn build_overrides(
                 }
             }
             "window-inherit-working-directory" => {
+                // An empty value resets the key (R-3).
+                if directive.value.is_none() {
+                    launch.window_inherit_working_directory = None;
+                }
                 if let Some(inherit) = parse_bool_directive(path, directive, &mut diagnostics) {
                     launch.window_inherit_working_directory = Some(inherit);
                 }
@@ -177,6 +197,10 @@ pub(crate) fn build_overrides(
                 },
             },
             "term" => {
+                // An empty value resets the key (R-3).
+                if directive.value.is_none() {
+                    launch.term = None;
+                }
                 if let Some(term) =
                     parse_launch_value(path, directive, &mut diagnostics, crate::launch::parse_term)
                 {
@@ -184,6 +208,10 @@ pub(crate) fn build_overrides(
                 }
             }
             "shell-integration" => {
+                // An empty value resets the key (R-3).
+                if directive.value.is_none() {
+                    launch.shell_integration = None;
+                }
                 if let Some(setting) = parse_launch_value(
                     path,
                     directive,
@@ -208,6 +236,10 @@ pub(crate) fn build_overrides(
             // single name after a pair (or a pair after a single name)
             // replaces it rather than leaving both set (B04).
             "theme" => {
+                // An empty value resets the key (R-3).
+                if directive.value.is_none() {
+                    theme = None;
+                }
                 if let Some(setting) = parse_theme(path, directive, &mut diagnostics) {
                     theme = Some(setting);
                 }
@@ -593,7 +625,12 @@ pub(crate) fn build_overrides(
                 ember = parse_bool_directive(path, directive, &mut diagnostics);
             }
             "keybind" => {
-                if let Some(keybind) = parse_keybind_config(path, directive, &mut diagnostics) {
+                // An empty value restores the default bindings (R-3).
+                if directive.value.is_none() {
+                    keybinds.clear();
+                } else if let Some(keybind) =
+                    parse_keybind_config(path, directive, &mut diagnostics)
+                {
                     keybinds.push(keybind);
                 }
             }
@@ -802,95 +839,25 @@ fn parse_keybind_config(
     })
 }
 
+/// Whether `build_overrides` recognizes `key` (any key it does not report
+/// as unknown). Derived from the parser itself rather than a separate list,
+/// so `--import-ghostty-config` keeps every key noa reads, list keys
+/// included, and cannot drift from the parser as keys are added.
 pub(crate) fn is_supported_scalar_key(key: &str) -> bool {
-    matches!(
-        key,
-        "window-width"
-            | "window-height"
-            | "font-size"
-            | "theme"
-            | "clipboard-read"
-            | "clipboard-write"
-            | "clipboard-write-limit-bytes"
-            | "clipboard-paste-protection"
-            | "copy-on-select"
-            | "right-click-action"
-            | "middle-click-action"
-            | "file-link-editor"
-            | "confirm-quit"
-            | "title-report"
-            | "link-osc8"
-            | "scrollback-compression"
-            | "cursor-click-to-move"
-            | "vt-window-resize-allowed"
-            | "vt-xt-checksum-report"
-            | "vt-xt-checksum-extension"
-            | "window-padding-x"
-            | "window-padding-y"
-            | "window-padding-balance"
-            | "background"
-            | "foreground"
-            | "cursor-color"
-            | "selection-foreground"
-            | "selection-background"
-            | "minimum-contrast"
-            | "cursor-style"
-            | "cursor-style-blink"
-            | "cursor-stop-blinking-after"
-            | "ember-idle-after"
-            | "alpha-blending"
-            | "background-opacity"
-            | "background-blur-radius"
-            | "glassmorphism"
-            | "background-image"
-            | "background-image-opacity"
-            | "background-image-position"
-            | "background-image-fit"
-            | "background-image-repeat"
-            | "background-image-interval"
-            | "scrollback-limit-bytes"
-            | "scrollback-limit"
-            | "scrollback-limit-lines"
-            | "image-storage-limit"
-            | "abnormal-command-exit-runtime"
-            | "window-save-state"
-            | "scrollback-persist"
-            | "scrollback-persist-limit"
-            | "scrollback-persist-total-limit"
-            | "scrollback-persist-max-age-days"
-            | "scrollback-persist-encrypt"
-            | "macos-option-as-alt"
-            | "macos-titlebar-style"
-            | "macos-non-native-fullscreen"
-            | "macos-titlebar-proxy-icon"
-            | "macos-applescript"
-            | "quick-terminal-hotkey"
-            | "quick-terminal-size"
-            | "quick-terminal-autohide"
-            | "quick-terminal-screen"
-            | "quick-terminal-position"
-            | "quick-terminal-animation-duration"
-            | "scratch-terminal-key"
-            | "scratch-terminal-size"
-            | "sidebar-enabled"
-            | "sidebar-width"
-            | "sidebar-font-size"
-            | "sidebar-hotkey"
-            | "sidebar-preview-lines"
-            | "resize-overlay"
-            | "visual-bell"
-            | "audible-bell"
-            | "audible-bell-when-unfocused"
-            | "audible-bell-dock-bounce"
-            | "auto-approve"
-            | "send-selection-send-enter"
-            | "ember"
-            | "command"
-            | "initial-command"
-            | "working-directory"
-            | "window-inherit-working-directory"
-            | "term"
-            | "shell-integration"
-            | "selection-word-chars"
-    )
+    if key.is_empty() || key == "config-file" {
+        return false;
+    }
+    let probe = SourcedDirective {
+        path: std::path::PathBuf::new(),
+        directive: Directive {
+            line: 1,
+            key: key.to_string(),
+            value: None,
+            quoted: false,
+        },
+    };
+    let unknown = unknown_key_diagnostic(Path::new(""), key);
+    !build_overrides(std::slice::from_ref(&probe))
+        .1
+        .contains(&unknown)
 }

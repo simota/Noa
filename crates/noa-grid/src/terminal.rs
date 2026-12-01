@@ -73,6 +73,16 @@ pub struct Terminal {
     pub modes: ModeState,
     /// G0/G1 designation + active (GL) slot for `SCS`/`SO`/`SI`.
     charset: CharsetState,
+    /// The last printed character as shown and as received, when a
+    /// character set mapped it (`│` from `x`), for REP. `None` when the
+    /// last print was not mapped.
+    rep_source: Option<(char, char)>,
+    /// Whether the bytes being fed are a synthetic seed
+    /// ([`Self::synthetic_seed`]). The seed-only controls (cell writes,
+    /// default cursor style, REP character) act only then: from a program's
+    /// output they would bypass printing or override the user's configured
+    /// cursor style.
+    seed_input: bool,
     /// Window title from OSC 0/2 (stored; unused by the inc-1 renderer).
     pub title: String,
     /// The cwd a title set by OSC 0/2 is bound to — a staleness fingerprint.
@@ -253,6 +263,8 @@ impl Terminal {
             grid_coordinate_generation: 0,
             modes: ModeState::defaults(),
             charset: CharsetState::default(),
+            rep_source: None,
+            seed_input: false,
             title: String::new(),
             title_cwd: None,
             title_set_since_cwd_report: false,
@@ -333,6 +345,20 @@ impl Terminal {
     }
 
     /// The active screen.
+    /// Mark the bytes fed from now on as a synthetic seed (`true`) or as
+    /// program output (`false`, the default); see [`Self::synthetic_seed`].
+    pub fn set_seed_input(&mut self, seed: bool) {
+        self.seed_input = seed;
+    }
+
+    /// Map a printed character through the active character set and
+    /// remember the pair for REP when the mapping changed it.
+    fn translate_for_print(&mut self, c: char) -> char {
+        let shown = self.charset.translate(c);
+        self.rep_source = (shown != c).then_some((shown, c));
+        shown
+    }
+
     pub fn active(&self) -> &Screen {
         if self.active_is_alt {
             self.alt.as_ref().unwrap_or(&self.primary)
@@ -910,9 +936,13 @@ impl Terminal {
         if columns_changed {
             self.invalidate_grid_coordinate_space();
         }
-        self.primary.resize(size.cols, size.rows);
+        // The primary screen reflows only with DECAWM on; the alternate
+        // screen never does (Ghostty v1.3.1): full-screen programs lay it out
+        // themselves and repaint on SIGWINCH.
+        let autowrap = self.modes.autowrap();
+        self.primary.resize(size.cols, size.rows, autowrap);
         if let Some(alt) = &mut self.alt {
-            alt.resize(size.cols, size.rows);
+            alt.resize(size.cols, size.rows, false);
         }
         self.size = size;
         if !columns_changed && self.active_next_row() < active_next_before {
@@ -1350,8 +1380,9 @@ impl Terminal {
         }
         self.primary.cursor.visible = self.modes.cursor_visible();
         if restore_cursor {
-            let origin = self.primary.restore_cursor();
+            let (origin, charset) = self.primary.restore_cursor();
             self.modes.set(6, false, origin);
+            self.charset = charset;
         }
         if was_alt {
             self.primary.clear_selection();

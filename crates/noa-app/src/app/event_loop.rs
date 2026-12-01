@@ -1717,7 +1717,7 @@ impl App {
                 .windows
                 .get(&window_id)
                 .and_then(|state| state.surfaces.get(&pane_id))
-                .and_then(|surface| surface.pressed_mouse_button);
+                .and_then(|surface| surface.pressed_mouse_buttons.reported());
             let point = self.mouse_report_point(window_id, pane_id, format, cell);
             if let Some(bytes) = mouse::encode_mouse_motion(
                 format,
@@ -1953,7 +1953,7 @@ impl App {
                     self.windows.get(&window_id).and_then(|tab| {
                         tab.surfaces
                             .iter()
-                            .find(|(_, surface)| surface.pressed_mouse_button == Some(button))
+                            .find(|(_, surface)| surface.pressed_mouse_buttons.contains(button))
                             .map(|(pane, _)| *pane)
                     })
                 })
@@ -2166,11 +2166,9 @@ impl App {
                 && let Some(surface) = tab.surfaces.get_mut(&pane_id)
             {
                 match state {
-                    ElementState::Pressed => surface.pressed_mouse_button = Some(button),
+                    ElementState::Pressed => surface.pressed_mouse_buttons.press(button),
                     ElementState::Released => {
-                        if surface.pressed_mouse_button == Some(button) {
-                            surface.pressed_mouse_button = None;
-                        }
+                        surface.pressed_mouse_buttons.release(button);
                         // A selection drag whose press predates the program
                         // enabling mouse tracking still needs its mouse-up,
                         // or the drag state sticks and keeps extending the
@@ -2322,32 +2320,44 @@ impl App {
             .and_then(|state| state.surfaces.get(&pane_id))
             .and_then(|surface| surface.last_mouse_cell)
             .map(|cell| self.mouse_report_point(window_id, pane_id, format, cell));
-        let delta_y = match delta {
-            MouseScrollDelta::LineDelta(_, y) => y,
-            MouseScrollDelta::PixelDelta(position) => position.y as f32,
-        };
-        // A tracked mode that reports this wheel event consumes it; otherwise
-        // (X10, Shift override, no known cell) fall through to local scrolling.
-        if let Some(bytes) = mouse::route_mouse_wheel(
-            tracking,
-            format,
-            self.modifiers.shift_key() && !capture_shift,
-            delta_y,
-            cell,
-            self.modifiers,
-        ) {
-            self.mark_pane_user_input(window_id, pane_id);
-            self.write_pane_pty_bytes(window_id, pane_id, bytes);
-            return;
-        }
-
         let font_px = self.window_font_px(window_id);
         let cell_h = self
             .gpu
             .as_ref()
             .map(|gpu| gpu.fonts.get(font_px).metrics().cell_h)
             .unwrap_or(1.0);
-        if let Some(scroll) = mouse_wheel_viewport_scroll(delta, cell_h) {
+        let Some(scroll) = self
+            .windows
+            .get_mut(&window_id)
+            .and_then(|state| state.surfaces.get_mut(&pane_id))
+            .and_then(|surface| {
+                mouse_wheel_viewport_scroll(delta, cell_h, &mut surface.wheel_pending_rows)
+            })
+        else {
+            // Less than a row so far: nothing to report or scroll yet.
+            return;
+        };
+        let (up, rows) = match scroll {
+            MouseWheelViewportScroll::Up(rows) => (true, rows),
+            MouseWheelViewportScroll::Down(rows) => (false, rows),
+        };
+        // A tracked mode that reports this wheel event consumes it, one
+        // report per row (Ghostty); otherwise (X10, Shift override, no known
+        // cell) fall through to local scrolling.
+        if let Some(report) = mouse::route_mouse_wheel(
+            tracking,
+            format,
+            self.modifiers.shift_key() && !capture_shift,
+            if up { 1.0 } else { -1.0 },
+            cell,
+            self.modifiers,
+        ) {
+            self.mark_pane_user_input(window_id, pane_id);
+            self.write_pane_pty_bytes(window_id, pane_id, report.repeat(rows));
+            return;
+        }
+
+        {
             // DECSET 1007 alternate-scroll maps wheel turns to cursor keys
             // only on the alternate screen. Primary-screen apps such as Codex
             // should keep local terminal scrollback instead of receiving
@@ -2355,10 +2365,6 @@ impl App {
             let send_cursor_keys =
                 mouse_wheel_should_send_cursor_keys(tracking, active_is_alt, alternate_scroll_mode);
             if send_cursor_keys {
-                let (up, rows) = match scroll {
-                    MouseWheelViewportScroll::Up(rows) => (true, rows),
-                    MouseWheelViewportScroll::Down(rows) => (false, rows),
-                };
                 let bytes = mouse::alternate_scroll_bytes(up, rows, app_cursor_keys);
                 self.mark_pane_user_input(window_id, pane_id);
                 self.write_pane_pty_bytes(window_id, pane_id, bytes);

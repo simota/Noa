@@ -1865,7 +1865,9 @@ fn feed_remote_seed<N: ConnectionNotifier>(
     if latest_size != seed_size {
         terminal.resize(seed_size);
     }
+    terminal.set_seed_input(true);
     stream.feed(seed, &mut *terminal);
+    terminal.set_seed_input(false);
     if latest_size != seed_size {
         terminal.resize(latest_size);
     }

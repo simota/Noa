@@ -15,6 +15,11 @@ pub enum EraseDisplay {
     Complete,
     /// The scrollback buffer.
     Scrollback,
+    /// `ED 22` (Ghostty's `scroll_complete`, also in Kitty): scroll every
+    /// row up to the last one with content into the scrollback, leaving
+    /// the cursor on the row it was on (top left when that row left the
+    /// screen).
+    ScrollComplete,
 }
 
 /// `EL` (erase-in-line) mode.

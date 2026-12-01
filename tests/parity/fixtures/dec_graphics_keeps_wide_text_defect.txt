@@ -1,0 +1,18 @@
+## cols: 10
+## rows: 1
+## mode: text
+## input:
+\e(0q漢é
+## expect:
+─漢é
+# cursor: 0,4
+## why:
+DEC Special Graphics translates only its GL range (`` ` `` to `~`); every
+other character passes through unchanged, wide text included, so the line
+shows the line-drawing ─ followed by 漢 and é.
+## ghostty-divergence:
+defect: Ghostty v1.3.1 replaces every character above U+00FF with a space
+while a 94-character set such as DEC Special Graphics is selected (its print
+path marks this as a TODO), so 漢 is lost and a blank wide cell is left.
+xterm prints it, and the VT100 designation only remaps 0x5f-0x7e; noa keeps
+the text.

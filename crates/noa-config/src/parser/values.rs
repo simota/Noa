@@ -109,12 +109,13 @@ fn parse_theme_pair(value: &str) -> Option<ThemeAppearancePair> {
     let mut dark = None;
     for part in value.split(',') {
         let part = part.trim();
-        if let Some(name) = part.strip_prefix("light:") {
+        // Space after the colon is not part of the name: `light: A`.
+        if let Some(name) = part.strip_prefix("light:").map(str::trim) {
             if name.is_empty() {
                 return None;
             }
             light = Some(name.to_string());
-        } else if let Some(name) = part.strip_prefix("dark:") {
+        } else if let Some(name) = part.strip_prefix("dark:").map(str::trim) {
             if name.is_empty() {
                 return None;
             }
@@ -145,19 +146,48 @@ pub(super) fn parse_font_feature(
     diagnostics: &mut Vec<Diagnostic>,
     target: &mut Vec<FontFeature>,
 ) {
+    // An empty value resets the list (R-3).
     let Some(value) = directive.value.as_deref() else {
-        diagnostics.push(invalid_font_feature_diagnostic(path, ""));
+        target.clear();
         return;
     };
-    let (enabled, tag_str) = match value.strip_prefix('-') {
-        Some(rest) => (false, rest),
-        None => (true, value),
+    // Ghostty takes a comma-separated list in HarfBuzz feature syntax:
+    // `tag`, `+tag`, `-tag`, `tag=0`/`tag=1` (any other number enables it),
+    // and `tag on`/`tag off`. A malformed entry rejects the whole value.
+    let mut parsed = Vec::new();
+    for entry in value.split(',').map(str::trim) {
+        let Some(feature) = parse_one_font_feature(entry) else {
+            diagnostics.push(invalid_font_feature_diagnostic(path, value));
+            return;
+        };
+        parsed.push(feature);
+    }
+    target.extend(parsed);
+}
+
+fn parse_one_font_feature(entry: &str) -> Option<FontFeature> {
+    let (sign, rest) = match entry.as_bytes().first()? {
+        b'-' => (Some(false), &entry[1..]),
+        b'+' => (Some(true), &entry[1..]),
+        _ => (None, entry),
     };
-    let Some(tag) = ascii_tag4(tag_str) else {
-        diagnostics.push(invalid_font_feature_diagnostic(path, value));
-        return;
+    let (tag_str, setting) = match rest.find(['=', ' ']) {
+        Some(at) => (
+            &rest[..at],
+            Some(rest[at..].trim_start_matches([' ', '=']).trim()),
+        ),
+        None => (rest, None),
     };
-    target.push(FontFeature { tag, enabled });
+    let tag = ascii_tag4(tag_str)?;
+    let enabled = match (sign, setting) {
+        (Some(enabled), None) => enabled,
+        (None, None) => true,
+        (None, Some("on")) => true,
+        (None, Some("off")) => false,
+        (None, Some(number)) => number.parse::<u32>().ok()? != 0,
+        (Some(_), Some(_)) => return None,
+    };
+    Some(FontFeature { tag, enabled })
 }
 
 pub(super) fn parse_font_variation(
@@ -166,11 +196,15 @@ pub(super) fn parse_font_variation(
     diagnostics: &mut Vec<Diagnostic>,
     target: &mut Vec<FontVariation>,
 ) {
+    // An empty value resets the list (R-3).
     let Some(value) = directive.value.as_deref() else {
-        diagnostics.push(invalid_font_variation_diagnostic(path, &directive.key, ""));
+        target.clear();
         return;
     };
-    let Some((axis, value_str)) = value.split_once('=') else {
+    let Some((axis, value_str)) = value
+        .split_once('=')
+        .map(|(axis, value)| (axis.trim(), value.trim()))
+    else {
         diagnostics.push(invalid_font_variation_diagnostic(
             path,
             &directive.key,
@@ -698,14 +732,16 @@ pub(super) fn parse_sidebar_preview_lines(
     Some(parsed)
 }
 
-/// Parse a `#RRGGBB` or `RRGGBB` (case-insensitive) hex color.
+/// Parse a colour: `#RRGGBB`, `RRGGBB`, `#RGB` or `RGB` hex (a short form
+/// doubles each digit, `#fff` is `ffffff`), or an X11 colour name, as
+/// Ghostty's config colours take them.
 pub(super) fn parse_color(
     path: &Path,
     directive: &Directive,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Rgb> {
     let value = directive.value.as_deref()?;
-    match rgb_from_hex(value) {
+    match color_from_str(value) {
         Some(rgb) => Some(rgb),
         None => {
             diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
@@ -723,8 +759,9 @@ pub(super) fn parse_palette_entry(
     diagnostics: &mut Vec<Diagnostic>,
     target: &mut Vec<PaletteOverride>,
 ) {
+    // An empty value resets the list (R-3).
     let Some(value) = directive.value.as_deref() else {
-        diagnostics.push(invalid_value_diagnostic(path, &directive.key, ""));
+        target.clear();
         return;
     };
     let Some((index_str, color_str)) = value.split_once('=') else {
@@ -733,7 +770,7 @@ pub(super) fn parse_palette_entry(
     };
     let (Ok(index), Some(color)) = (
         index_str.trim().parse::<u8>(),
-        rgb_from_hex(color_str.trim()),
+        color_from_str(color_str.trim()),
     ) else {
         diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
         return;
@@ -741,8 +778,16 @@ pub(super) fn parse_palette_entry(
     target.push(PaletteOverride { index, color });
 }
 
+fn color_from_str(value: &str) -> Option<Rgb> {
+    rgb_from_hex(value).or_else(|| noa_core::x11_color(value))
+}
+
 fn rgb_from_hex(value: &str) -> Option<Rgb> {
     let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() == 3 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let digit = |i: usize| u8::from_str_radix(&hex[i..=i], 16).ok().map(|d| d * 0x11);
+        return Some(Rgb::new(digit(0)?, digit(1)?, digit(2)?));
+    }
     if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }

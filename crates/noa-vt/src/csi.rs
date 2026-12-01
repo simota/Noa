@@ -180,6 +180,10 @@ impl Params {
         }
     }
 
+    pub(crate) fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
+
     pub(crate) fn last_mut(&mut self) -> Option<&mut u16> {
         if self.is_empty() {
             None

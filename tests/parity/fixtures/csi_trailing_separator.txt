@@ -1,0 +1,16 @@
+## cols: 12
+## rows: 4
+## mode: attrs
+## input:
+\e[1;mA\e[m\r\n\e[31;1;mB\e[m\r\nabcdef\e[2;DC\e[2;3;HD
+## expect:
+0: [0-0] "A" attrs=bold
+1: [0-0] "B" fg=1 attrs=bold
+1: [2-2] "D"
+2: [0-5] "abcdCf"
+# cursor: 1,3
+## why:
+A trailing separator does not open a parameter: `CSI 1 ; m` is bold (not
+bold then SGR 0), `CSI 2 ; D` moves back two, and `CSI 2 ; 3 ; H` is a
+two-parameter CUP (Ghostty v1.3.1). noa used to read an empty last
+parameter as 0, resetting the pen on `CSI 1 ; m`.

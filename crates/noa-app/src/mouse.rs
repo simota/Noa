@@ -257,8 +257,12 @@ pub fn encode_mouse_input(
     mods: ModifiersState,
 ) -> Option<Vec<u8>> {
     let button_code = button_code(button)?;
-    // X10 compatibility mode (DECSET 9): presses only, no modifier bits.
+    // X10 compatibility mode (DECSET 9): presses only, no modifier bits, and
+    // only the three buttons it predates the others with.
     if tracking == MouseTracking::X10 {
+        if button_code > 2 {
+            return None;
+        }
         return match state {
             ElementState::Pressed => encode_mouse_report(format, button_code, false, pos.into()),
             ElementState::Released => None,
@@ -418,12 +422,62 @@ fn push_utf8(bytes: &mut Vec<u8>, value: u16) {
     bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
 }
 
+/// The report code of a button: 0-2 for left, middle and right, and xterm's
+/// extended buttons 8 and 9 (128, 129) for back and forward, as Ghostty
+/// reports them.
 fn button_code(button: MouseButton) -> Option<u16> {
     match button {
         MouseButton::Left => Some(0),
         MouseButton::Middle => Some(1),
         MouseButton::Right => Some(2),
-        _ => None,
+        MouseButton::Back => Some(128),
+        MouseButton::Forward => Some(129),
+        MouseButton::Other(_) => None,
+    }
+}
+
+/// The buttons held down over a pane, so a motion report names one that is
+/// still held after another is released.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PressedButtons(u8);
+
+impl PressedButtons {
+    /// In the order a motion report picks from: the first held one
+    /// (Ghostty's button order).
+    const ORDER: [MouseButton; 5] = [
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::Back,
+        MouseButton::Forward,
+    ];
+
+    fn bit(button: MouseButton) -> u8 {
+        Self::ORDER
+            .iter()
+            .position(|&b| b == button)
+            .map_or(0, |i| 1 << i)
+    }
+
+    pub fn press(&mut self, button: MouseButton) {
+        self.0 |= Self::bit(button);
+    }
+
+    pub fn release(&mut self, button: MouseButton) {
+        self.0 &= !Self::bit(button);
+    }
+
+    pub fn contains(self, button: MouseButton) -> bool {
+        Self::bit(button) != 0 && self.0 & Self::bit(button) != 0
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    /// The button a motion report carries: the first one held.
+    pub fn reported(self) -> Option<MouseButton> {
+        Self::ORDER.into_iter().find(|&b| self.contains(b))
     }
 }
 
@@ -688,6 +742,75 @@ mod tests {
             ),
             Some(b"\x1b[<20;3;4m".to_vec())
         );
+    }
+
+    /// Back and forward are xterm's buttons 8 and 9 (codes 128 and 129), as
+    /// Ghostty reports them; X10 mode reports only the first three.
+    #[test]
+    fn back_and_forward_buttons_are_reported_as_buttons_8_and_9() {
+        let press = |format, tracking, button| {
+            encode_mouse_input(
+                format,
+                tracking,
+                button,
+                ElementState::Pressed,
+                point(0, 0),
+                ModifiersState::empty(),
+            )
+        };
+        assert_eq!(
+            press(MouseFormat::Sgr, MouseTracking::Press, MouseButton::Back),
+            Some(b"\x1b[<128;1;1M".to_vec())
+        );
+        assert_eq!(
+            press(MouseFormat::Sgr, MouseTracking::Press, MouseButton::Forward),
+            Some(b"\x1b[<129;1;1M".to_vec())
+        );
+        assert_eq!(
+            press(MouseFormat::Legacy, MouseTracking::Press, MouseButton::Back),
+            Some(vec![0x1b, b'[', b'M', 128 + 32, 33, 33])
+        );
+        assert_eq!(
+            press(MouseFormat::Sgr, MouseTracking::X10, MouseButton::Back),
+            None
+        );
+        assert_eq!(
+            press(
+                MouseFormat::Sgr,
+                MouseTracking::Press,
+                MouseButton::Other(12)
+            ),
+            None
+        );
+    }
+
+    /// With two buttons held, releasing one leaves the other reported in
+    /// drags (Ghostty: the first held button in its order).
+    #[test]
+    fn pressed_buttons_report_the_one_still_held() {
+        let mut held = PressedButtons::default();
+        held.press(MouseButton::Left);
+        held.press(MouseButton::Right);
+        assert_eq!(held.reported(), Some(MouseButton::Left));
+        held.release(MouseButton::Right);
+        assert_eq!(held.reported(), Some(MouseButton::Left));
+        assert_eq!(
+            encode_mouse_motion(
+                MouseFormat::Sgr,
+                MouseTracking::ButtonMotion,
+                held.reported(),
+                point(0, 0),
+                ModifiersState::empty()
+            ),
+            Some(b"\x1b[<32;1;1M".to_vec())
+        );
+        held.press(MouseButton::Middle);
+        held.release(MouseButton::Left);
+        assert_eq!(held.reported(), Some(MouseButton::Middle));
+        assert!(held.contains(MouseButton::Middle));
+        held.clear();
+        assert_eq!(held.reported(), None);
+        assert!(!held.contains(MouseButton::Other(3)));
     }
 
     #[test]

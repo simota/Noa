@@ -977,6 +977,19 @@ impl TimelineCall {
         }
     }
 
+    /// [`Self::scope`] from the method name alone, so the server can refuse
+    /// an unauthorized caller before decoding (and reporting on) its params.
+    /// `None` for a method that is not one of the eight.
+    pub fn method_scope(method: &str) -> Option<Scope> {
+        match method {
+            METHOD_REGISTER_RUN | METHOD_SET_PUBLISH_POLICY | METHOD_POST => Some(Scope::Control),
+            METHOD_CONTEXT | METHOD_BOARDS | METHOD_LIST | METHOD_GET | METHOD_CHANGES => {
+                Some(Scope::Read)
+            }
+            _ => None,
+        }
+    }
+
     /// `registerRun`, `setPublishPolicy` and `post`.
     pub fn is_write(&self) -> bool {
         matches!(

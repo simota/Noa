@@ -913,31 +913,64 @@ fn viewport_scroll_snapshot_tracks_scrolled_row_base() {
 
 #[test]
 fn mouse_wheel_delta_maps_to_viewport_scroll_rows() {
+    let mut pending = 0.0;
     assert_eq!(
-        mouse_wheel_viewport_scroll(MouseScrollDelta::LineDelta(0.0, 2.0), 20.0),
+        mouse_wheel_viewport_scroll(MouseScrollDelta::LineDelta(0.0, 2.0), 20.0, &mut pending),
         Some(MouseWheelViewportScroll::Up(2))
     );
     assert_eq!(
-        mouse_wheel_viewport_scroll(MouseScrollDelta::LineDelta(0.0, -1.0), 20.0),
+        mouse_wheel_viewport_scroll(MouseScrollDelta::LineDelta(0.0, -1.0), 20.0, &mut pending),
         Some(MouseWheelViewportScroll::Down(1))
     );
     assert_eq!(
         mouse_wheel_viewport_scroll(
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 45.0)),
             15.0,
+            &mut pending,
         ),
         Some(MouseWheelViewportScroll::Up(3))
     );
     assert_eq!(
-        mouse_wheel_viewport_scroll(
-            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -20.0)),
-            15.0,
-        ),
-        Some(MouseWheelViewportScroll::Down(2))
+        mouse_wheel_viewport_scroll(MouseScrollDelta::LineDelta(0.0, 0.0), 20.0, &mut pending),
+        None
+    );
+}
+
+/// Trackpad deltas smaller than a row add up instead of each scrolling (or
+/// reporting) a whole row, and the remainder carries to the next event
+/// (Ghostty); turning the other way starts over.
+#[test]
+fn mouse_wheel_accumulates_fractions_of_a_row() {
+    let mut pending = 0.0;
+    let px = |y: f64| MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, y));
+    for _ in 0..4 {
+        assert_eq!(
+            mouse_wheel_viewport_scroll(px(3.0), 16.0, &mut pending),
+            None
+        );
+    }
+    assert_eq!(
+        mouse_wheel_viewport_scroll(px(5.0), 16.0, &mut pending),
+        Some(MouseWheelViewportScroll::Up(1))
     );
     assert_eq!(
-        mouse_wheel_viewport_scroll(MouseScrollDelta::LineDelta(0.0, 0.0), 20.0),
-        None
+        mouse_wheel_viewport_scroll(px(-20.0), 15.0, &mut pending),
+        Some(MouseWheelViewportScroll::Down(1))
+    );
+    assert_eq!(
+        mouse_wheel_viewport_scroll(px(-10.0), 15.0, &mut pending),
+        Some(MouseWheelViewportScroll::Down(1))
+    );
+    let mut pending = 0.0;
+    for _ in 0..9 {
+        assert_eq!(
+            mouse_wheel_viewport_scroll(MouseScrollDelta::LineDelta(0.0, 0.1), 16.0, &mut pending),
+            None
+        );
+    }
+    assert_eq!(
+        mouse_wheel_viewport_scroll(MouseScrollDelta::LineDelta(0.0, 0.15), 16.0, &mut pending),
+        Some(MouseWheelViewportScroll::Up(1))
     );
 }
 

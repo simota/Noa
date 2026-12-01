@@ -1262,7 +1262,9 @@ fn local_file_uri_path_accepts_only_this_host() {
 fn synthetic_seed_restores_the_pointer_shape() {
     let source = run(b"\x1b]22;pointer\x1b\\");
     let mut replica = run(b"");
+    replica.set_seed_input(true);
     Stream::new().feed(&source.synthetic_seed(), &mut replica);
+    replica.set_seed_input(false);
     assert_eq!(replica.mouse_shape(), Some("pointer"));
 }
 
@@ -1559,4 +1561,33 @@ fn the_shell_taking_back_the_terminal_ends_an_agent_wait() {
         let t = run(&input);
         assert!(!t.agent_awaits_answer(), "{mark:?}");
     }
+}
+
+#[test]
+fn osc_dynamic_colors_take_xparsecolor_specs_and_several_parameters() {
+    // `#` with 1-4 hex digits per component holds the high bits (`#fff` is
+    // f0f0f0), names come from the X11 table, and each further parameter
+    // applies to the next dynamic colour (xterm, checked with the parity
+    // oracle).
+    let mut t = run(b"\x1b]10;#fff;#123456\x1b\\\x1b]10;?;?\x1b\\");
+    assert_eq!(
+        t.take_pending_writes(),
+        b"\x1b]10;rgb:f0f0/f0f0/f0f0\x1b\\\x1b]11;rgb:1212/3434/5656\x1b\\".to_vec()
+    );
+    let mut t = run(b"\x1b]11;DarkSlateGray\x1b\\\x1b]12;#123456789abc\x1b\\\x1b]11;?;?\x1b\\");
+    assert_eq!(
+        t.take_pending_writes(),
+        b"\x1b]11;rgb:2f2f/4f4f/4f4f\x1b\\\x1b]12;rgb:1212/5656/9a9a\x1b\\".to_vec()
+    );
+    // Palette entries take the same specs.
+    let mut t = run(b"\x1b]4;1;#abc;2;navy\x1b\\\x1b]4;1;?;2;?\x1b\\");
+    assert_eq!(
+        t.take_pending_writes(),
+        b"\x1b]4;1;rgb:a0a0/b0b0/c0c0\x1b\\\x1b]4;2;rgb:0000/0000/8080\x1b\\".to_vec()
+    );
+    // Malformed specs change nothing.
+    let mut t = run(b"\x1b]10;#ffff\x1b\\\x1b]10;nosuchcolor\x1b\\\x1b]10;?\x1b\\");
+    let reply = t.take_pending_writes();
+    let fresh = run(b"\x1b]10;?\x1b\\").take_pending_writes();
+    assert_eq!(reply, fresh);
 }

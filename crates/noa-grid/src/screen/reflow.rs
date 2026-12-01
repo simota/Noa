@@ -18,18 +18,46 @@ pub(super) struct ReflowScratch {
     row_pool: Vec<Row>,
 }
 
+/// The width a reflow pass lays rows out at, and whether it re-wraps
+/// soft-wrapped lines (`reflow`) or keeps every row a line of its own.
+#[derive(Clone, Copy)]
+pub(super) struct ReflowWidth {
+    pub(super) cols: u16,
+    pub(super) reflow: bool,
+}
+
 impl Screen {
-    /// Resize the grid to `cols`×`rows`, reflowing soft-wrapped logical lines,
-    /// clamping the cursor, and resetting the scroll region to full-screen. On
-    /// row-shrink, blank trailing rows below the cursor are dropped first;
-    /// otherwise top rows move to scrollback and the cursor follows.
-    pub fn resize(&mut self, cols: u16, rows: u16) {
+    /// Resize the grid to `cols`×`rows`, clamping the cursor and resetting the
+    /// scroll region to full-screen. On row-shrink, blank trailing rows below
+    /// the cursor are dropped first; otherwise top rows move to scrollback and
+    /// the cursor follows.
+    ///
+    /// With `reflow`, a column change re-wraps soft-wrapped logical lines.
+    /// Without it (the alternate screen, or the primary with DECAWM off, as
+    /// in Ghostty v1.3.1) every row keeps its own line: a narrower width cuts
+    /// it, a wider one pads it.
+    ///
+    /// The deferred-wrap latch survives a resize, and the cursor stays on the
+    /// character it was on, so the next print still starts a new line rather
+    /// than overwriting that character (Ghostty v1.3.1).
+    pub fn resize(&mut self, cols: u16, rows: u16, reflow: bool) {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        let old_cols = self.cols;
 
         if cols != self.cols {
-            self.resize_with_reflow(cols, rows);
+            self.resize_with_reflow(cols, rows, reflow);
             self.tabstops = Tabstops::new(cols);
+        } else if rows > self.rows && self.cursor.y + 1 == self.rows && self.scrollback.len() > 0 {
+            // Growing with the cursor on the last row brings history back
+            // into view (Ghostty v1.3.1), the same as with a column change;
+            // the reflow pass re-splits history and screen at the new height.
+            // Every row stays its own row, so stored coordinates still hold:
+            // keep the selection and search the pass would drop.
+            let (selection, search) = (self.selection, self.search.clone());
+            self.resize_with_reflow(cols, rows, false);
+            self.selection = selection;
+            self.search = search;
         } else {
             self.resize_rows_without_reflow(cols, rows);
         }
@@ -43,8 +71,14 @@ impl Screen {
         self.horizontal_margins = None;
         self.cursor.x = self.cursor.x.min(cols - 1);
         self.cursor.y = self.cursor.y.min(rows - 1);
-        self.cursor.pending_wrap = false;
         if let Some(sc) = &mut self.saved_cursor {
+            // A wider screen settles a saved latch onto the cell after the
+            // character, where there is room now (Ghostty v1.3.1); the live
+            // cursor keeps its latch.
+            if sc.pending_wrap && cols > old_cols && sc.x + 1 < cols {
+                sc.x += 1;
+                sc.pending_wrap = false;
+            }
             sc.x = sc.x.min(cols - 1);
             sc.y = sc.y.min(rows - 1);
         }
@@ -102,8 +136,12 @@ impl Screen {
         }
     }
 
-    pub(super) fn resize_with_reflow(&mut self, cols: u16, rows: u16) {
-        let blank = self.blank();
+    pub(super) fn resize_with_reflow(&mut self, cols: u16, rows: u16, reflow: bool) {
+        // Cells a resize creates (row tails, new rows, wide-character pads)
+        // are default blanks, not the pen's background (Ghostty v1.3.1).
+        // Padding with the pen would paint history, and the painted tails,
+        // no longer blank, would wrap into extra rows on every later resize.
+        let blank = Cell::default();
         let old_scrollback_len = self.scrollback.len();
         let cursor_point = ReflowPoint {
             x: self.cursor.x,
@@ -135,7 +173,7 @@ impl Screen {
         let mut line_remaps: Vec<LineRemap> = Vec::new();
         let mut content_end = 0;
         let (reflowed_len, cursor_position, saved_position) = self.stream_reflow_lines(
-            cols,
+            ReflowWidth { cols, reflow },
             &blank,
             cursor_point,
             saved_point,
@@ -275,13 +313,14 @@ impl Screen {
     /// the cursor's reflowed row and the pool of output rows to recycle into.
     pub(super) fn stream_reflow_lines(
         &self,
-        cols: u16,
+        width: ReflowWidth,
         blank: &Cell,
         cursor_point: ReflowPoint,
         saved_point: Option<ReflowPoint>,
         mut on_row: impl FnMut(usize, usize, Row, &mut Vec<Row>),
         mut on_line: impl FnMut(LineRemap),
     ) -> (usize, ReflowPosition, Option<ReflowPosition>) {
+        let ReflowWidth { cols: _, reflow } = width;
         let scrollback_len = self.scrollback.len();
         let total = scrollback_len + self.grid.len();
         let mut reflowed_len = 0usize;
@@ -302,7 +341,7 @@ impl Screen {
                     line_rows,
                     line_start,
                     reflowed_len,
-                    cols,
+                    width,
                     blank,
                     cursor_point,
                     saved_point,
@@ -344,7 +383,8 @@ impl Screen {
                 let wrapped = row.wrapped;
                 buf.push(row);
                 // A logical line ends at the first non-wrapped row (inclusive).
-                if !wrapped {
+                // Without reflow every row is a line of its own.
+                if !wrapped || !reflow {
                     flush(&buf, line_start);
                     let room = REFLOW_SPARE_ROWS.saturating_sub(spare_rows.len());
                     spare_rows.extend(buf.drain(..).take(room));
@@ -367,14 +407,28 @@ impl Screen {
         line_rows: &[Row],
         line_start: usize,
         base_row: usize,
-        cols: u16,
+        width: ReflowWidth,
         blank: &Cell,
         cursor: ReflowPoint,
         saved: Option<ReflowPoint>,
         scratch: &mut ReflowScratch,
     ) -> (Option<ReflowPosition>, Option<ReflowPosition>) {
+        let ReflowWidth { cols, reflow } = width;
         let (cursor_anchor, saved_anchor) =
             Self::collect_reflow_cells(line_rows, line_start, cursor, saved, scratch);
+        if !reflow {
+            // A row of its own: cut it at the new width instead of wrapping
+            // the rest, blanking a wide character the cut splits.
+            let cols = usize::from(cols);
+            if scratch.cells.len() > cols {
+                scratch.cells.truncate(cols);
+                if let Some(last) = scratch.cells.last_mut()
+                    && last.attrs.contains(CellAttrs::WIDE)
+                {
+                    *last = *blank;
+                }
+            }
+        }
         // Only a line holding the cursor or the saved cursor reads positions.
         let track_positions = cursor_anchor.is_some() || saved_anchor.is_some();
         let line = Self::reflow_cells(
@@ -385,6 +439,12 @@ impl Screen {
             std::mem::take(&mut scratch.line_out),
             &mut scratch.row_pool,
         );
+        let mut line = line;
+        if !reflow && let ([row], [source]) = (line.rows.as_mut_slice(), line_rows) {
+            // A cut row keeps its soft-wrap flag; a widened one no longer
+            // ends at the edge, so it loses it (Ghostty v1.3.1).
+            row.wrapped = source.wrapped && usize::from(cols) < source.cells.len();
+        }
         let cursor_pos =
             cursor_anchor.map(|anchor| Self::resolve_reflow_anchor(&line, anchor, base_row));
         let saved_pos =
@@ -415,14 +475,16 @@ impl Screen {
             let mut len = row.cells.len();
             if idx + 1 == rows.len() {
                 let storage_y = start_y + idx;
+                // Keep the cells up to an anchor; with the latch set, the
+                // cell the cursor is on as well.
                 let mut min_len = 0;
                 if cursor.y == storage_y {
-                    min_len = min_len.max(cursor.x as usize);
+                    min_len = min_len.max(cursor.x as usize + usize::from(cursor.pending_wrap));
                 }
                 if let Some(saved) = saved
                     && saved.y == storage_y
                 {
-                    min_len = min_len.max(saved.x as usize);
+                    min_len = min_len.max(saved.x as usize + usize::from(saved.pending_wrap));
                 }
                 len = len.min(row.occupied().max(min_len));
                 while len > min_len && row.cells[..len].last().is_some_and(Self::is_default_blank) {
@@ -464,10 +526,11 @@ impl Screen {
         let row_len = *row_lens.get(local_y)?;
         let x = point.x as usize;
 
-        if point.pending_wrap {
+        if point.pending_wrap && row_len > 0 {
+            // The latch stays set, so the cursor stays on its character.
             return Some(ReflowAnchor {
-                offset: row_start + row_len,
-                prefer_cell: false,
+                offset: row_start + x.min(row_len - 1),
+                prefer_cell: true,
             });
         }
 

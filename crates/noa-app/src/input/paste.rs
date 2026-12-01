@@ -17,6 +17,15 @@ pub fn encode_paste(text: &str, bracketed_paste: bool) -> Option<Vec<u8>> {
         bytes.extend_from_slice(b"\x1b[201~");
         Some(bytes)
     } else {
+        // Unbracketed, the paste is indistinguishable from typing, so a
+        // newline must arrive as the Enter key (CR), not Ctrl+J (LF) — the
+        // conversion xterm and Ghostty both apply to an unbracketed paste.
+        let mut payload = payload;
+        for byte in &mut payload {
+            if *byte == b'\n' {
+                *byte = b'\r';
+            }
+        }
         Some(payload)
     }
 }

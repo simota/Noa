@@ -76,76 +76,137 @@ pub fn parse_sgr_into(csi: &Csi, out: &mut Vec<SgrAttr>) {
     }
     let mut i = 0;
     while i < p.len() {
-        match p[i] {
-            0 => out.push(SgrAttr::Reset),
-            1 => out.push(SgrAttr::Bold),
-            2 => out.push(SgrAttr::Faint),
-            3 => out.push(SgrAttr::Italic),
-            4 => {
-                if csi.separator_is_colon(i) {
-                    match p.get(i + 1).copied().unwrap_or(1) {
-                        0 => out.push(SgrAttr::ResetUnderline),
-                        1 => out.push(SgrAttr::Underline),
-                        2 => out.push(SgrAttr::DoubleUnderline),
-                        3 => out.push(SgrAttr::CurlyUnderline),
-                        4 => out.push(SgrAttr::DottedUnderline),
-                        5 => out.push(SgrAttr::DashedUnderline),
-                        _ => {}
-                    }
-                    i += 2;
-                    continue;
-                }
-                out.push(SgrAttr::Underline);
-            }
-            5 | 6 => out.push(SgrAttr::Blink),
-            7 => out.push(SgrAttr::Inverse),
-            8 => out.push(SgrAttr::Invisible),
-            9 => out.push(SgrAttr::Strike),
-            21 => out.push(SgrAttr::DoubleUnderline),
-            22 => out.push(SgrAttr::ResetBold),
-            23 => out.push(SgrAttr::ResetItalic),
-            24 => out.push(SgrAttr::ResetUnderline),
-            25 => out.push(SgrAttr::ResetBlink),
-            27 => out.push(SgrAttr::ResetInverse),
-            28 => out.push(SgrAttr::ResetInvisible),
-            29 => out.push(SgrAttr::ResetStrike),
-            30..=37 => out.push(SgrAttr::Fg(Color::Palette((p[i] - 30) as u8))),
-            38 => {
-                let (c, adv) = parse_ext_color(csi, i);
-                if let Some(col) = c {
-                    out.push(SgrAttr::Fg(col));
-                }
-                i += adv;
-                continue;
-            }
-            39 => out.push(SgrAttr::DefaultFg),
-            40..=47 => out.push(SgrAttr::Bg(Color::Palette((p[i] - 40) as u8))),
-            48 => {
-                let (c, adv) = parse_ext_color(csi, i);
-                if let Some(col) = c {
-                    out.push(SgrAttr::Bg(col));
-                }
-                i += adv;
-                continue;
-            }
-            49 => out.push(SgrAttr::DefaultBg),
-            53 => out.push(SgrAttr::Overline),
-            55 => out.push(SgrAttr::ResetOverline),
-            58 => {
-                let (c, adv) = parse_ext_color(csi, i);
-                if let Some(col) = c {
-                    out.push(SgrAttr::UnderlineColor(col));
-                }
-                i += adv;
-                continue;
-            }
-            59 => out.push(SgrAttr::DefaultUnderlineColor),
-            90..=97 => out.push(SgrAttr::Fg(Color::Palette((p[i] - 90 + 8) as u8))),
-            100..=107 => out.push(SgrAttr::Bg(Color::Palette((p[i] - 100 + 8) as u8))),
-            _ => {}
-        }
-        i += 1;
+        i = next_attr(csi, i, out);
     }
+}
+
+/// Decode the attribute that starts at parameter `i`, push it (unless it is
+/// unknown or malformed) and return the index of the next attribute.
+///
+/// The grouping rules follow Ghostty v1.3.1's SGR parser, the parity target:
+///
+/// - Only 4, 38, 48 and 58 take colon sub-parameters. Any other code followed
+///   by a colon is unknown, and its whole colon group is skipped (`1:2` sets
+///   nothing; it is not bold + faint).
+/// - `4:n` selects an underline style; an unknown style is a single
+///   underline, and a colon after the style (`4:3:1`) makes the group
+///   unknown.
+/// - Direct colour needs at least five parameters. The semicolon form takes
+///   exactly `38;2;r;g;b`. The colon form takes `38:2:r:g:b` or
+///   `38:2:cs:r:g:b` (three or four colons after the `2`); any other colon
+///   count makes the group unknown and skips it.
+/// - Indexed colour (`38;5;n`, `38:5:n`, also mixed separators) needs three
+///   parameters; with fewer, only the `38` is consumed.
+fn next_attr(csi: &Csi, i: usize, out: &mut Vec<SgrAttr>) -> usize {
+    let p = csi.params();
+    let slice = &p[i..];
+    let colon = csi.separator_is_colon(i);
+    let mut next = i + 1;
+    if colon && !matches!(slice[0], 4 | 38 | 48 | 58) {
+        return skip_colon_group(csi, next);
+    }
+    let attr = match slice[0] {
+        0 => SgrAttr::Reset,
+        1 => SgrAttr::Bold,
+        2 => SgrAttr::Faint,
+        3 => SgrAttr::Italic,
+        4 if colon => {
+            if csi.separator_is_colon(next) {
+                return skip_colon_group(csi, next);
+            }
+            next += 1;
+            match slice.get(1).copied().unwrap_or(0) {
+                0 => SgrAttr::ResetUnderline,
+                2 => SgrAttr::DoubleUnderline,
+                3 => SgrAttr::CurlyUnderline,
+                4 => SgrAttr::DottedUnderline,
+                5 => SgrAttr::DashedUnderline,
+                _ => SgrAttr::Underline,
+            }
+        }
+        4 => SgrAttr::Underline,
+        5 | 6 => SgrAttr::Blink,
+        7 => SgrAttr::Inverse,
+        8 => SgrAttr::Invisible,
+        9 => SgrAttr::Strike,
+        21 => SgrAttr::DoubleUnderline,
+        22 => SgrAttr::ResetBold,
+        23 => SgrAttr::ResetItalic,
+        24 => SgrAttr::ResetUnderline,
+        25 => SgrAttr::ResetBlink,
+        27 => SgrAttr::ResetInverse,
+        28 => SgrAttr::ResetInvisible,
+        29 => SgrAttr::ResetStrike,
+        30..=37 => SgrAttr::Fg(Color::Palette((slice[0] - 30) as u8)),
+        39 => SgrAttr::DefaultFg,
+        40..=47 => SgrAttr::Bg(Color::Palette((slice[0] - 40) as u8)),
+        49 => SgrAttr::DefaultBg,
+        53 => SgrAttr::Overline,
+        55 => SgrAttr::ResetOverline,
+        59 => SgrAttr::DefaultUnderlineColor,
+        90..=97 => SgrAttr::Fg(Color::Palette((slice[0] - 90 + 8) as u8)),
+        100..=107 => SgrAttr::Bg(Color::Palette((slice[0] - 100 + 8) as u8)),
+        code @ (38 | 48 | 58) => {
+            let (color, after) = match slice.get(1).copied() {
+                Some(2) => direct_color(csi, i, colon),
+                Some(5) if slice.len() >= 3 => (Some(Color::Palette(slice[2] as u8)), i + 3),
+                _ => (None, next),
+            };
+            if let Some(color) = color {
+                out.push(match code {
+                    38 => SgrAttr::Fg(color),
+                    48 => SgrAttr::Bg(color),
+                    _ => SgrAttr::UnderlineColor(color),
+                });
+            }
+            return after;
+        }
+        _ => return next,
+    };
+    out.push(attr);
+    next
+}
+
+/// `38;2;r;g;b` and its colon forms, for the code at `i`. Returns the colour
+/// (if well formed) and the index of the next attribute. A malformed group
+/// yields no colour; one too short to hold a colour consumes only the code.
+fn direct_color(csi: &Csi, i: usize, colon: bool) -> (Option<Color>, usize) {
+    let p = csi.params();
+    let slice = &p[i..];
+    if slice.len() < 5 {
+        return (None, i + 1);
+    }
+    let rgb = |at: usize| {
+        Color::Rgb(Rgb::new(
+            slice[at] as u8,
+            slice[at + 1] as u8,
+            slice[at + 2] as u8,
+        ))
+    };
+    if !colon {
+        return (Some(rgb(2)), i + 5);
+    }
+    match count_colons(csi, i + 1) {
+        3 => (Some(rgb(2)), i + 5),
+        4 => (Some(rgb(3)), i + 6),
+        _ => (None, skip_colon_group(csi, i + 1)),
+    }
+}
+
+/// How many colon separators follow one another from parameter `from` on.
+fn count_colons(csi: &Csi, from: usize) -> usize {
+    let len = csi.params().len();
+    let mut count = 0;
+    while from + count + 1 < len && csi.separator_is_colon(from + count) {
+        count += 1;
+    }
+    count
+}
+
+/// Skip the rest of a colon group whose current parameter is `from`: past
+/// every parameter joined to it by a colon, and the parameter itself.
+fn skip_colon_group(csi: &Csi, from: usize) -> usize {
+    from + count_colons(csi, from) + 1
 }
 
 /// Lex the *plain SGR* sequence at the head of `bytes` — `ESC [ params m`
@@ -189,7 +250,8 @@ pub fn scan_plain_sgr(bytes: &[u8]) -> Option<usize> {
 /// Decode one [`scan_plain_sgr`]-shaped unit (`ESC [ params m`) into
 /// attribute changes, clearing `out` first (same contract as
 /// [`parse_sgr_into`]). The parameter accumulation matches the per-byte
-/// DFA's exactly (saturating values, one param per separator, empty list
+/// DFA's exactly (saturating values, a trailing separator opening no
+/// parameter, empty list
 /// for `ESC [ m`), so the resulting attrs are bit-identical to what the
 /// regular dispatch path hands [`crate::Handler::set_attributes`].
 pub fn parse_plain_sgr_unit(unit: &[u8], out: &mut Vec<SgrAttr>) {
@@ -201,23 +263,25 @@ pub fn parse_plain_sgr_unit(unit: &[u8], out: &mut Vec<SgrAttr>) {
     let mut params = crate::csi::Params::default();
     let mut sep_colon = crate::csi::Separators::default();
     let mut cur: u16 = 0;
-    let mut any_params = false;
+    // Digits since the last separator: a trailing separator opens no
+    // parameter (same rule as the DFA's dispatch).
+    let mut digits = false;
     for &b in &unit[2..unit.len() - 1] {
         match b {
             0x30..=0x39 => {
                 cur = cur.saturating_mul(10).saturating_add(u16::from(b - 0x30));
-                any_params = true;
+                digits = true;
             }
             _ => {
                 // `scan_plain_sgr` admits only `:`/`;` here.
                 params.push(cur);
                 sep_colon.push(b == 0x3a);
                 cur = 0;
-                any_params = true;
+                digits = false;
             }
         }
     }
-    if any_params {
+    if digits {
         params.push(cur);
     }
     let csi = Csi::from_parts(
@@ -228,52 +292,4 @@ pub fn parse_plain_sgr_unit(unit: &[u8], out: &mut Vec<SgrAttr>) {
         b'm',
     );
     parse_sgr_into(&csi, out);
-}
-
-/// Parse an extended (38/48/58) color operand starting at index `i` (the
-/// `38`/`48`/`58` code). Returns the color and how many params to advance past.
-fn parse_ext_color(csi: &Csi, i: usize) -> (Option<Color>, usize) {
-    let p = csi.params();
-    let colon_group_len = if csi.separator_is_colon(i) {
-        let mut end = i;
-        while end + 1 < p.len() && csi.separator_is_colon(end) {
-            end += 1;
-        }
-        Some(end + 1 - i)
-    } else {
-        None
-    };
-    match p.get(i + 1).copied() {
-        Some(5) => {
-            let color = match colon_group_len {
-                Some(len) if len < 3 => None,
-                _ => Some(Color::Palette(p.get(i + 2).copied().unwrap_or(0) as u8)),
-            };
-            (color, colon_group_len.unwrap_or(3))
-        }
-        Some(2) => {
-            if let Some(len) = colon_group_len
-                && len < 5
-            {
-                return (None, len);
-            }
-            // Colon form with an (often empty) colorspace field is `38:2:cs:r:g:b`
-            // (6 params); the shorter `38:2:r:g:b` spelling has no colorspace.
-            // Stop at the next semicolon: later SGR attributes are not part of
-            // the colon subparameter group.
-            let rgb_start = if colon_group_len.is_some_and(|len| len >= 6) {
-                i + 3
-            } else {
-                i + 2
-            };
-            let r = p.get(rgb_start).copied().unwrap_or(0) as u8;
-            let g = p.get(rgb_start + 1).copied().unwrap_or(0) as u8;
-            let b = p.get(rgb_start + 2).copied().unwrap_or(0) as u8;
-            (
-                Some(Color::Rgb(Rgb::new(r, g, b))),
-                colon_group_len.unwrap_or((rgb_start + 3) - i),
-            )
-        }
-        _ => (None, 1),
-    }
 }

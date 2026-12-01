@@ -1,0 +1,15 @@
+## cols: 10
+## rows: 4
+## mode: text
+## input:
+abcdef\e[H\e[2;3X\e[2;3b\e[2;3I\e[1;2;3HX\e[1;2;3r\e[1;2A\e[5;1;0L
+## expect:
+Xbcdef
+
+
+
+# cursor: 0,1
+## why:
+A control that takes one parameter (ECH, REP, CHT, CUU, IL) or two (CUP, DECSTBM) is ignored when given more (Ghostty v1.3.1), rather than using the first ones.
+## divergence:
+reference: xterm 390 uses the leading parameters and ignores the rest (CUP 1;2;3 moves, ECH 2;3 erases two); Ghostty v1.3.1 (the Ghostty reference) ignores the whole control, as noa does.

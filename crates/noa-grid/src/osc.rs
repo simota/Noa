@@ -1,6 +1,5 @@
 //! OSC terminal state handled by the grid layer.
 
-use crate::cell::Hyperlink;
 use noa_core::{DEFAULT_BG, DEFAULT_CURSOR, DEFAULT_FG, Rgb, xterm_palette};
 
 const MAX_COLOR_OSC_BYTES: usize = 4096;
@@ -13,9 +12,11 @@ pub struct Osc52Policy {
     pub max_decoded_bytes: usize,
 }
 
+/// A parsed OSC 8, borrowing the sequence's bytes: the registry only copies
+/// a link it hasn't seen (see `Terminal::intern_hyperlink`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HyperlinkOsc {
-    Start(Hyperlink),
+pub(crate) enum HyperlinkOsc<'a> {
+    Start { uri: &'a str, id: Option<&'a str> },
     End,
     Malformed,
 }
@@ -332,7 +333,7 @@ pub(crate) fn handle_clipboard_osc(
 /// than keeping the previous link's target.
 pub(crate) const MAX_HYPERLINK_URI_BYTES: usize = 8192;
 
-pub(crate) fn parse_hyperlink_osc(data: &[u8]) -> Option<HyperlinkOsc> {
+pub(crate) fn parse_hyperlink_osc(data: &[u8]) -> Option<HyperlinkOsc<'_>> {
     let rest = data.strip_prefix(b"8;")?;
     let Some(separator) = rest.iter().position(|&b| b == b';') else {
         return Some(HyperlinkOsc::Malformed);
@@ -347,14 +348,14 @@ pub(crate) fn parse_hyperlink_osc(data: &[u8]) -> Option<HyperlinkOsc> {
     if uri.len() > MAX_HYPERLINK_URI_BYTES {
         return Some(HyperlinkOsc::End);
     }
-    let Some(uri) = utf8_no_controls(uri) else {
+    let Some(uri) = str_no_controls(uri) else {
         return Some(HyperlinkOsc::Malformed);
     };
     let Some(id) = hyperlink_id(params) else {
         return Some(HyperlinkOsc::Malformed);
     };
 
-    Some(HyperlinkOsc::Start(Hyperlink { uri, id }))
+    Some(HyperlinkOsc::Start { uri, id })
 }
 
 /// A desktop notification requested via OSC 9 or OSC 777. `title` is `None`
@@ -880,7 +881,7 @@ fn shell_integration_option<'a>(options: &'a [u8], key: &[u8]) -> Option<&'a [u8
     })
 }
 
-fn hyperlink_id(params: &[u8]) -> Option<Option<String>> {
+fn hyperlink_id(params: &[u8]) -> Option<Option<&str>> {
     if !params.iter().all(|b| (0x20..=0x7e).contains(b)) {
         return None;
     }
@@ -891,7 +892,7 @@ fn hyperlink_id(params: &[u8]) -> Option<Option<String>> {
         if id.is_empty() {
             return None;
         }
-        return utf8_no_controls(id).map(Some);
+        return str_no_controls(id).map(Some);
     }
     Some(None)
 }
@@ -963,17 +964,22 @@ fn parse_i32_ascii(bytes: &[u8]) -> Option<i32> {
 }
 
 fn utf8_no_controls(bytes: &[u8]) -> Option<String> {
-    // Validate and screen the borrowed bytes before allocating, so rejected
-    // payloads never copy. `char::is_control` is exactly the Cc category
-    // (U+0000-U+001F, U+007F-U+009F): an all-printable-ASCII payload (the
-    // common URI/title/path case) is decided bytewise, and anything else
+    str_no_controls(bytes).map(str::to_owned)
+}
+
+/// [`utf8_no_controls`] without the copy, for callers that may not keep it.
+fn str_no_controls(bytes: &[u8]) -> Option<&str> {
+    // Validate and screen the borrowed bytes before anything is copied, so
+    // rejected payloads never allocate. `char::is_control` is exactly the Cc
+    // category (U+0000-U+001F, U+007F-U+009F): an all-printable-ASCII payload
+    // (the common URI/title/path case) is decided bytewise, and anything else
     // falls back to the per-char check.
     let s = std::str::from_utf8(bytes).ok()?;
     let printable_ascii = s.bytes().all(|b| (0x20..0x7f).contains(&b));
     if !printable_ascii && s.chars().any(char::is_control) {
         None
     } else {
-        Some(s.to_owned())
+        Some(s)
     }
 }
 

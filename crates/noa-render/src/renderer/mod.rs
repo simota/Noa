@@ -277,18 +277,54 @@ fn frame_invalidation_key_matches(
     atlas_identity: u64,
     atlas_eviction_generation: u64,
 ) -> bool {
+    key.selection == snap.selection
+        && frame_invalidation_key_matches_except_selection(
+            key,
+            snap,
+            theme,
+            cell_size,
+            atlas_identity,
+            atlas_eviction_generation,
+        )
+}
+
+/// [`frame_invalidation_key_matches`] without the selection. A selection
+/// change alone dirties only the rows whose selected span changed (see
+/// `cell::update_pane_cache`), so it is not a pane-wide trigger by itself.
+fn frame_invalidation_key_matches_except_selection(
+    key: &FrameInvalidationKey,
+    snap: &FrameSnapshot,
+    theme: &Theme,
+    cell_size: (f32, f32),
+    atlas_identity: u64,
+    atlas_eviction_generation: u64,
+) -> bool {
     key.active_is_alt == snap.active_is_alt
         && key.cols == snap.cols
         && key.rows == snap.rows_n
         && key.cell_size == cell_size
         && key.atlas_identity == atlas_identity
         && key.atlas_eviction_generation == atlas_eviction_generation
-        && key.selection == snap.selection
         && key.hover_link == snap.hover_link
         && key.record_rows == snap.record_rows
         && key.colors == snap.colors
         && key.theme == *theme
         && key.search == snap.search
+}
+
+/// Whether a selection change from `key` (the cached frame, built at storage
+/// row base `prev_row_base`) to `snap` can be handled by rebuilding only the
+/// rows whose selected span changed: always when the selection is unchanged,
+/// otherwise only when the storage row base is the same, so both selections
+/// project onto the same visible rows. Shared by `cell::update_pane_cache`
+/// and [`Renderer::pane_rebuild_would_be_full`], like
+/// [`frame_invalidation_key_matches`].
+fn selection_change_is_row_local(
+    key: &FrameInvalidationKey,
+    prev_row_base: Option<usize>,
+    snap: &FrameSnapshot,
+) -> bool {
+    key.selection == snap.selection || prev_row_base == Some(snap.row_base)
 }
 
 /// Shell-cursor render state plus copy-mode presence and its projected cursor.
@@ -898,7 +934,7 @@ impl Renderer {
         }
         !cache.key.as_ref().is_some_and(|key| {
             key.abs_row_base == snap.abs_row_base
-                && frame_invalidation_key_matches(
+                && frame_invalidation_key_matches_except_selection(
                     key,
                     snap,
                     theme,
@@ -906,6 +942,7 @@ impl Renderer {
                     atlas_identity,
                     atlas_gen,
                 )
+                && selection_change_is_row_local(key, cache.prev_row_base, snap)
         })
     }
 

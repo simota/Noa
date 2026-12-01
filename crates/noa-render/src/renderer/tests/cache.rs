@@ -609,8 +609,8 @@ fn pane_wide_invalidation_triggers_are_covered_fm11() {
         ));
         let rebuilt = rebuild_twice(106, &snap_a, &theme, &snap_b, &theme);
         assert_eq!(
-            rebuilt, 3,
-            "a selection change must force a full pane rebuild"
+            rebuilt, 1,
+            "a selection change rebuilds only the rows whose selected span changed"
         );
     }
 
@@ -1413,7 +1413,7 @@ fn invalidate_pane_after_a_skipped_mixed_window_still_surfaces_the_in_place_edit
 
 #[test]
 fn full_rebuild_keeps_per_row_buffer_capacity() {
-    // A full rebuild (here: a selection change, one of the pane-wide
+    // A full rebuild (here: a theme swap, one of the pane-wide
     // invalidation triggers) must refill the existing per-row slots rather
     // than replace them with fresh zero-capacity `Vec`s — the row count is
     // unchanged, so last frame's capacity is exactly what this frame needs.
@@ -1441,25 +1441,17 @@ fn full_rebuild_keeps_per_row_buffer_capacity() {
     let reference = instances.clone();
     instances.clear();
 
-    // Row 1, not row 0: the block cursor already owns cell (0, 0)'s
-    // background, so selecting it would leave the output unchanged.
-    let mut snap_b = baseline_snapshot(['A', 'B', 'C']);
-    snap_b.selection = Some(Selection::new(
-        SelectionPoint::new(0, 1),
-        SelectionPoint::new(0, 1),
-    ));
+    let mut theme_b = Theme::new();
+    theme_b.default_fg = Rgb::new(5, 6, 7);
     let second = rebuild_pane_cached(
         &mut cache,
         &mut instances,
-        &snap_b,
+        &snap_a,
         &mut font,
-        &theme,
+        &theme_b,
         false,
     );
-    assert_eq!(
-        second.rows_rebuilt, 3,
-        "a selection change is a full rebuild"
-    );
+    assert_eq!(second.rows_rebuilt, 3, "a theme swap is a full rebuild");
     assert_eq!(
         cache.glyph.iter().map(Vec::capacity).collect::<Vec<_>>(),
         glyph_caps,
@@ -1472,10 +1464,10 @@ fn full_rebuild_keeps_per_row_buffer_capacity() {
     );
     assert_ne!(
         instances, reference,
-        "the selected cell's background must have changed the output"
+        "the new foreground must have changed the output"
     );
 
-    // Rebuilding the pre-selection snapshot again yields the original output
+    // Rebuilding with the original theme again yields the original output
     // through the reused buffers.
     instances.clear();
     rebuild_pane_cached(
@@ -1487,4 +1479,56 @@ fn full_rebuild_keeps_per_row_buffer_capacity() {
         false,
     );
     assert_eq!(instances, reference);
+}
+
+/// Moving the selection over unchanged content rebuilds only the rows whose
+/// selected span changed, and the patched output is identical to a full
+/// rebuild of the same state at every step: growing, shrinking, reversing,
+/// clearing, and a selection change that comes with a storage-base change
+/// (which must stay a full rebuild).
+#[test]
+fn selection_change_rebuilds_only_changed_rows_and_matches_a_full_rebuild() {
+    let Some(mut font) = skip_font() else { return };
+    let theme = Theme::new();
+    let mut cache = PaneRenderCache::empty();
+    let mut instances = Vec::new();
+    let mut terminal = Terminal::new(GridSize::new(6, 4));
+    let mut stream = noa_vt::Stream::new();
+    stream.feed(b"abcdef\r\nghijkl\r\nmnopqr\r\nstu", &mut terminal);
+    let base = FrameSnapshot::from_terminal(&mut terminal);
+    let sel = |ax: u16, ay: usize, fx: u16, fy: usize| {
+        Some(Selection::new(
+            SelectionPoint::new(ax, ay),
+            SelectionPoint::new(fx, fy),
+        ))
+    };
+
+    // (selection, row_base, rows expected to rebuild)
+    let steps = [
+        (None, 0, 4),
+        (sel(1, 0, 1, 0), 0, 1),
+        (sel(1, 0, 4, 0), 0, 1),
+        (sel(1, 0, 2, 1), 0, 2),
+        (sel(1, 0, 2, 2), 0, 2),
+        (sel(2, 2, 1, 0), 0, 0),
+        (sel(3, 1, 3, 1), 0, 3),
+        (sel(3, 1, 3, 1), 0, 0),
+        (None, 0, 1),
+        (sel(0, 0, 5, 3), 0, 4),
+        (sel(0, 1, 5, 4), 1, 4),
+    ];
+    for (step, (selection, row_base, expected_rows)) in steps.into_iter().enumerate() {
+        let mut snap = base.clone();
+        snap.row_dirty = vec![false; snap.rows.len()];
+        snap.selection = selection;
+        snap.row_base = row_base;
+        instances.clear();
+        let rebuilt =
+            rebuild_pane_cached(&mut cache, &mut instances, &snap, &mut font, &theme, false);
+        assert_eq!(rebuilt.rows_rebuilt, expected_rows, "step {step}");
+
+        let mut reference = Vec::new();
+        rebuild_cell_instances(&mut reference, &snap, &mut font, &theme, false);
+        assert_eq!(instances, reference, "step {step}");
+    }
 }

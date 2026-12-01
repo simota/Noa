@@ -79,6 +79,13 @@ impl Terminal {
             } else {
                 47
             };
+            // `?1049h` saves the cursor again, character sets included: have
+            // the primary's saved sets selected so that save keeps them.
+            if mode == 1049
+                && let Some(saved) = self.primary.saved_cursor
+            {
+                write_charset(&mut seed, saved.charset.designations());
+            }
             write_private_mode(&mut seed, mode, true);
             write_private_mode(&mut seed, 6, false);
             write_private_mode(&mut seed, 7, false);
@@ -1269,6 +1276,25 @@ mod tests {
         source_stream.feed(b"\x1b(B\x1b[3b", &mut source);
         replica_stream.feed(b"\x1b(B\x1b[3b", &mut replica);
         assert_eq!(source.active().grid[0].cells[1].ch, 'x');
+        assert_screen_state(source.active(), replica.active());
+    }
+
+    #[test]
+    fn seed_keeps_the_primary_saved_charset_under_1049() {
+        // Leaving `?1049` restores the character sets saved on entry; the
+        // seed's own `?1049h` must not replace them with the repaint's ASCII.
+        let size = GridSize::new(8, 2);
+        let mut source = Terminal::new(size);
+        let mut source_stream = Stream::new();
+        source_stream.feed(b"\x1b(0\x1b[?1049h\x1b(B", &mut source);
+        let mut replica = Terminal::new(size);
+        let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
+        replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
+        source_stream.feed(b"\x1b[?1049lq", &mut source);
+        replica_stream.feed(b"\x1b[?1049lq", &mut replica);
+        assert_eq!(source.active().grid[0].cells[0].ch, '\u{2500}');
         assert_screen_state(source.active(), replica.active());
     }
 

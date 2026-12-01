@@ -14,3 +14,5 @@ A trailing separator does not open a parameter: `CSI 1 ; m` is bold (not
 bold then SGR 0), `CSI 2 ; D` moves back two, and `CSI 2 ; 3 ; H` is a
 two-parameter CUP (Ghostty v1.3.1). noa used to read an empty last
 parameter as 0, resetting the pen on `CSI 1 ; m`.
+## divergence:
+reference: xterm 390 reads the empty parameter after a trailing separator as 0, so `CSI 1 ; m` ends in SGR 0 and A, B are plain; Ghostty v1.3.1 (the Ghostty reference) opens no parameter, as noa does.

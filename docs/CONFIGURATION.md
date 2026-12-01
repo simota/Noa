@@ -22,7 +22,7 @@ theme = "Catppuccin Mocha"
 ```
 
 If the same scalar key appears more than once, the last occurrence wins. `font-family*`,
-`font-feature`, `font-variation*`, and `keybind` are repeatable and accumulate in the order they appear.
+`font-feature`, `font-variation*`, `keybind`, and `env` are repeatable and accumulate in the order they appear.
 CLI options take precedence over the config file.
 
 | Key | Accepted values | Default | Description |
@@ -91,6 +91,33 @@ reloads on `reload_config` / its own file-watch cadence. No config value changes
 
 If only one of `window-width` or `window-height` is set in the config, both are ignored and a diagnostic
 is shown. The CLI flags `--cols` / `--rows` can each be specified independently.
+
+## Launch: command, directory, environment
+
+What a new local pane runs, where it starts, and which environment it gets. These keys are read
+each time a pane is spawned, so after a [live reload](#live-reload) they apply to the panes
+opened next; running panes keep what they started with. Remote (attached) panes are not affected.
+
+| Key | Accepted values | Default | Description |
+|---|---|---|---|
+| `command` | program name or path, `direct:ARGS`, `shell:LINE`, or a command line | unset (your login shell) | What every new pane runs. A single word naming a shell (`sh`, `bash`, `zsh`, `fish`, `ksh`, `mksh`, `dash`, `tcsh`, `csh`, `nu`), by name or path, replaces the default shell and is still started as a login shell (`-l`) with shell integration: `command = /opt/homebrew/bin/fish`. Any other single word runs as is, with no arguments added: `command = tmux`; with `shell-integration = bash`, `zsh` or `fish` it is instead taken for a wrapper or renamed shell of that kind and started like one. A value with spaces runs through `/bin/sh -c`, as does `shell:LINE`: `command = tmux new -A -s main`. `direct:ARGS` splits on whitespace and runs the words as an argv, with no shell in between. A leading `~/` in the program path is expanded. Ghostty, on macOS, starts every command through `login(1)` and `exec -l`; Noa cannot set a child's `argv[0]`, so only the shells listed get the login flag |
+| `initial-command` | as `command` | unset | What only the first pane Noa starts runs; every later pane runs `command`. The CLI `-e` wins over it. Like `-e`, it is not run again when the config is reloaded |
+| `working-directory` | `inherit`, `home`, absolute path, `~` or `~/path` | `inherit` | Where a pane starts when nothing more specific applies: a restored session's saved directory, the focused pane's directory (see below), and a scripted spawn's cwd all win. `inherit` is the directory Noa itself was started in. A relative path is refused, since that directory differs between a Finder and a shell launch. A directory that does not exist logs a warning and the pane starts as with `inherit`. The CLI `--working-directory=DIR` sets it for one launch (a relative path there is taken from the current directory) and, like `-e`, opens a fresh window instead of restoring the saved session |
+| `window-inherit-working-directory` | `true`, `false` | `true` | A new tab, window, split, floating pane, scratch terminal, or AppleScript/IPC spawn without its own cwd starts in the focused pane's directory (as reported by the shell's OSC 7). `false`: it starts in `working-directory` instead |
+| `env` | `KEY=VALUE`, `KEY=`, or empty | none | Repeatable. Sets an environment variable for every new pane's child, after Noa's own `TERM`, `COLORTERM` and `TERM_PROGRAM`, so it can override them. `KEY=` removes a variable an earlier `env` line set (not one Noa inherited); an empty `env =` removes every variable set so far, including by an earlier config file. Names are letters, digits and `_`, not starting with a digit. The value is everything after the first `=`, spaces included. A variable an AppleScript or IPC spawn asks for wins over one set here. `+show-config` prints the resolved list |
+| `term` | printable ASCII without spaces, up to 64 characters | `xterm-256color` | `TERM` for every new pane's child. Ghostty's own default, `xterm-ghostty`, needs Ghostty's terminfo entry installed; without it programs such as `vim` and `less` fall back to a dumb terminal, so keep the default unless that entry is present |
+| `shell-integration` | `detect`, `none`, `bash`, `zsh`, `fish` | `detect` | Noa's shell integration (OSC 133 prompt marks, OSC 7 cwd) for the default shell and for a `command` shell. `detect` chooses it from the shell's name; `none` starts the shell exactly as configured; `bash` / `zsh` / `fish` use that shell's integration whatever the program is called (a wrapper script, a shell installed under another name). Ghostty's `elvish` and `nushell` are refused: Noa ships no integration for them. With one of those three, an unprefixed single-word `command` is started as that shell (see `command`). A command that runs instead of a shell (`direct:`, `shell:`, a command line, `-e`) gets no integration |
+
+Examples:
+
+```
+command = /opt/homebrew/bin/fish
+initial-command = tmux new -A -s main
+working-directory = ~/code
+window-inherit-working-directory = false
+env = EDITOR=nvim
+env = HOMEBREW_NO_ANALYTICS=1
+```
 
 ## Fonts
 
@@ -171,6 +198,7 @@ or fails to decode, a diagnostic is shown and the background image is disabled.
 | `clipboard-write-limit-bytes` | integer `>= 0`, `unlimited` | `67108864` (64 MiB) | Largest OSC 5522 clipboard write; over it the write fails with `EFBIG`. `0` rejects every non-empty write |
 | `mouse-shift-capture` | `false`, `true`, `always`, `never` | `false` | Send Shift-modified mouse input to programs that enable mouse reporting. `false` reserves Shift for terminal selection by default; `true` sends it by default. Programs can override either using XTSHIFTESCAPE. `always` and `never` force the policy |
 | `copy-on-select` | `none`, `primary`, `clipboard`, `both` | `primary` on Linux, `none` elsewhere | Copy a finished mouse selection. `primary` is the selection clipboard (none on macOS), `clipboard` the system clipboard, `both` each. The pre-1.4 `true` means `primary` on Linux and `clipboard` elsewhere; `false` means `none` |
+| `selection-word-chars` | up to 256 characters, no control characters | unset: `'` `"` `` ` `` `│` `\|` `:` `,` `(` `)` `[` `]` `{` `}` `<` `>` | The characters that end a word when you double-click to select it (and that Quick Look's word lookup stops at). The value replaces the built-in set rather than adding to it, so list every boundary you want: to also stop at `/` and `=`, set the default characters above followed by `/=`. Whitespace and empty cells always end a word. Applies to open panes on reload |
 | `right-click-action` | `context-menu`, `paste`, `copy`, `copy-or-paste`, `ignore` | `context-menu` | What a right click does when the program isn't using the mouse. `context-menu` selects the word under the click (or the link, with Cmd/Ctrl held) unless the click is inside the selection, copies it per `copy-on-select`, and opens the menu. `copy` copies the selection to the clipboard and clears it; `copy-or-paste` does that or pastes when nothing is selected |
 | `middle-click-action` | `primary-paste`, `clipboard-paste`, `ignore` | `primary-paste` | What a middle click does when the program isn't using the mouse. `primary-paste` pastes the selection clipboard (nothing on macOS, which has none); `clipboard-paste` pastes the system clipboard |
 | `clipboard-paste-protection` | `true`, `false` | `true` | Confirmation for pastes that could trigger command execution |

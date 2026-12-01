@@ -706,6 +706,7 @@ impl App {
                 let mut terminal = surface.terminal.lock();
                 super::lifecycle::apply_clipboard_policy(&mut terminal, &self.config);
                 terminal.title_report = self.config.title_report;
+                terminal.word_boundaries = self.config.word_boundaries.clone();
                 super::lifecycle::apply_xt_checksum_policy(&mut terminal, &self.config);
                 terminal.scrollback_compression = self.config.scrollback_compression;
                 terminal.set_scrollback_limit_bytes(self.config.scrollback_limit);
@@ -840,6 +841,7 @@ fn terminal_policy_inputs_changed(previous: &AppConfig, next: &AppConfig) -> boo
         || previous.clipboard_write != next.clipboard_write
         || previous.clipboard_write_limit_bytes != next.clipboard_write_limit_bytes
         || previous.title_report != next.title_report
+        || previous.word_boundaries != next.word_boundaries
         || previous.vt_xt_checksum_report != next.vt_xt_checksum_report
         || previous.vt_xt_checksum_extension != next.vt_xt_checksum_extension
         || previous.scrollback_compression != next.scrollback_compression

@@ -932,7 +932,7 @@ impl App {
         }
         // Without a requested cwd the tab inherits the focused shell's, like
         // an interactive New Tab.
-        let cwd = spawn.cwd.clone().or_else(|| self.focused_pane_cwd());
+        let cwd = spawn.cwd.clone().or_else(|| self.inheritable_focused_cwd());
         self.script_spawn = Some(spawn);
         let result = self.spawn_tab(event_loop, SpawnTarget::CurrentWindow);
         self.script_spawn = None;

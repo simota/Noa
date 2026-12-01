@@ -2433,3 +2433,152 @@ fn command_palette_entry_config_value_reads_back() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(overrides.command_palette_entries, vec![entry]);
 }
+
+// Ghostty's launch keys: what a pane runs, where, and with which env.
+#[test]
+fn launch_keys_parse_into_launch_overrides() {
+    use crate::{EnvEdit, LaunchCommand, ShellIntegrationSetting, WorkingDirectory};
+
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "command = /opt/homebrew/bin/fish\n\
+         initial-command = tmux new -A -s main\n\
+         working-directory = ~/code\n\
+         window-inherit-working-directory = false\n\
+         env = EDITOR=nvim\n\
+         env = \"GREETING=hello world\"\n\
+         env = EDITOR=\n\
+         term = xterm-ghostty\n\
+         shell-integration = none\n",
+    );
+
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let launch = overrides.launch;
+    assert_eq!(
+        launch.command,
+        Some(LaunchCommand::Shell("/opt/homebrew/bin/fish".into()))
+    );
+    assert_eq!(
+        launch.initial_command,
+        Some(LaunchCommand::ShellLine("tmux new -A -s main".into()))
+    );
+    assert_eq!(
+        launch.working_directory,
+        Some(WorkingDirectory::Path("~/code".into()))
+    );
+    assert_eq!(launch.window_inherit_working_directory, Some(false));
+    assert_eq!(
+        launch.env,
+        vec![
+            EnvEdit::Set {
+                key: "EDITOR".into(),
+                value: "nvim".into()
+            },
+            EnvEdit::Set {
+                key: "GREETING".into(),
+                value: "hello world".into()
+            },
+            EnvEdit::Remove {
+                key: "EDITOR".into()
+            },
+        ]
+    );
+    assert_eq!(launch.term.as_deref(), Some("xterm-ghostty"));
+    assert_eq!(
+        launch.shell_integration,
+        Some(ShellIntegrationSetting::None)
+    );
+}
+
+#[test]
+fn launch_keys_diagnose_invalid_values_and_keep_the_previous_one() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "command = zsh\n\
+         command = direct:\n\
+         working-directory = relative/dir\n\
+         env = NOT A VAR\n\
+         term = xterm 256\n\
+         shell-integration = elvish\n\
+         window-inherit-working-directory = maybe\n",
+    );
+
+    assert_eq!(diagnostics.len(), 6, "{diagnostics:?}");
+    for key in [
+        "`command`",
+        "`working-directory`",
+        "`env`",
+        "`term`",
+        "`shell-integration`",
+        "`window-inherit-working-directory`",
+    ] {
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains(key)),
+            "{key}: {diagnostics:?}"
+        );
+    }
+    assert_eq!(
+        overrides.launch.command,
+        Some(crate::LaunchCommand::Shell("zsh".into()))
+    );
+    assert_eq!(overrides.launch.working_directory, None);
+    assert!(overrides.launch.env.is_empty());
+}
+
+#[test]
+fn empty_env_clears_earlier_layers_too() {
+    let (lower, _) = parse_overrides(path(), "env = A=1\nenv = B=2\n");
+    let (higher, diagnostics) = parse_overrides(path(), "env =\nenv = C=3\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let config = lower
+        .merge(higher)
+        .apply_to(crate::StartupConfig::default());
+    assert_eq!(
+        config.launch.resolved_env(),
+        vec![("C".to_string(), "3".to_string())]
+    );
+}
+
+#[test]
+fn launch_keys_are_kept_by_the_ghostty_import() {
+    for key in [
+        "command",
+        "initial-command",
+        "working-directory",
+        "window-inherit-working-directory",
+        "term",
+        "shell-integration",
+    ] {
+        assert!(is_supported_scalar_key(key), "{key}");
+    }
+    let (output, stats) = crate::build_import_output(&[
+        "command = fish\nenv = EDITOR=nvim\nworking-directory = home\n".to_string(),
+    ]);
+    assert_eq!(stats.commented_out, 0, "{output}");
+    assert!(output.contains("env = EDITOR=nvim"), "{output}");
+}
+
+#[test]
+fn selection_word_chars_keeps_the_value_as_written() {
+    let (overrides, diagnostics) = parse_overrides(path(), "selection-word-chars = \" \t/;:=\"\n");
+    // A literal tab is a control character: refused.
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(overrides.selection_word_chars, None);
+
+    let (overrides, diagnostics) = parse_overrides(path(), "selection-word-chars = \" /;:=\"\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(overrides.selection_word_chars.as_deref(), Some(" /;:="));
+    assert!(is_supported_scalar_key("selection-word-chars"));
+}
+
+// An `env` value may be a secret: a diagnostic names the variable only.
+#[test]
+fn invalid_env_diagnostics_never_print_the_value() {
+    let (_, diagnostics) = parse_overrides(path(), "env = API-TOKEN=hunter2\nenv = hunter3\n");
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(diagnostics[0].message.contains("API-TOKEN=<redacted>"));
+    for diagnostic in &diagnostics {
+        assert!(!diagnostic.message.contains("hunter"), "{diagnostic:?}");
+    }
+}

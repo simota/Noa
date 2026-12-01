@@ -25,7 +25,7 @@ impl App {
         // at the new tab below (unless restore forces a specific cwd).
         let inherited_cwd = match cwd_override {
             Some(cwd) => cwd,
-            None => self.focused_pane_cwd(),
+            None => self.inheritable_focused_cwd(),
         };
         self.spawn_tab_with_initial_pane(event_loop, target, InitialPane::Local { inherited_cwd })
     }
@@ -1082,6 +1082,29 @@ impl App {
         self.pane_cwd(window_id, pane_id)
     }
 
+    /// [`Self::pane_cwd`] for a new pane to start in, unless
+    /// `window-inherit-working-directory = false`: then `None`, and the
+    /// pane starts in `working-directory` instead.
+    pub(super) fn inheritable_pane_cwd(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+    ) -> Option<String> {
+        if !self.config.launch.window_inherit_working_directory {
+            return None;
+        }
+        self.pane_cwd(window_id, pane_id)
+    }
+
+    /// [`Self::focused_pane_cwd`], subject to
+    /// `window-inherit-working-directory` like [`Self::inheritable_pane_cwd`].
+    pub(super) fn inheritable_focused_cwd(&self) -> Option<String> {
+        if !self.config.launch.window_inherit_working_directory {
+            return None;
+        }
+        self.focused_pane_cwd()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_pane_surface(
         &mut self,
@@ -1124,21 +1147,26 @@ impl App {
         ipc: floating::IpcExposure,
     ) -> anyhow::Result<Surface> {
         let script = self.script_spawn.as_ref();
-        let mut pty_config = PtyConfig {
-            size: grid_size,
+        let request = crate::launch::PaneLaunchRequest {
             cwd: script.and_then(|spawn| spawn.cwd.clone()).or(cwd),
             // A scripted spawn's `command` runs instead of the shell
             // (agent-automation Amendment 1). Otherwise one-shot: only the
-            // first spawned surface runs the CLI `-e` command (see
-            // `App::initial_command`); later tabs/splits find the slot empty
-            // and get the normal shell.
+            // first spawned surface runs the CLI `-e` command or
+            // `initial-command` (see `App::initial_command`); later
+            // tabs/splits find the slot empty and get `command` or the
+            // normal shell.
             command: match script.and_then(|spawn| spawn.argv.clone()) {
-                Some(argv) => Some(argv),
+                Some(argv) => (!argv.is_empty()).then_some(noa_config::LaunchCommand::Direct(argv)),
                 None => self.initial_command.lock().take(),
             },
             env: script.map(|spawn| spawn.env.clone()).unwrap_or_default(),
-            ..Default::default()
         };
+        let mut pty_config = crate::launch::pane_pty_config(
+            &self.config.launch,
+            grid_size,
+            request,
+            dirs::home_dir().as_deref(),
+        );
         if quick_terminal {
             // Ahead of the requested env, which still wins, and making the
             // request differ from the prespawned default shell.
@@ -1292,6 +1320,7 @@ impl App {
         let mut terminal = Terminal::new(grid_size);
         self.config.apply_default_cursor_style(&mut terminal);
         terminal.title_report = self.config.title_report;
+        terminal.word_boundaries = self.config.word_boundaries.clone();
         apply_xt_checksum_policy(&mut terminal, &self.config);
         terminal.scrollback_compression = self.config.scrollback_compression;
         terminal.set_scrollback_limit_bytes(self.config.scrollback_limit);

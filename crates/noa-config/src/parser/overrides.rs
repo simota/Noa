@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use crate::{ConfigOverrides, FontConfig, KeybindConfig};
+use crate::{
+    ConfigOverrides, EnvEdit, FontConfig, KeybindConfig, LaunchCommand, LaunchOverrides,
+    ShellIntegrationSetting, WorkingDirectory,
+};
 
 use super::command_palette_entry::parse_command_palette_entry;
 use super::diagnostics::{
@@ -111,6 +114,8 @@ pub(crate) fn build_overrides(
     let mut client_remote = None;
     let mut client_token = None;
     let mut client_token_file = None;
+    let mut launch = LaunchOverrides::default();
+    let mut selection_word_chars = None;
     let mut diagnostics = Vec::new();
     let mut window_pair_path = std::path::PathBuf::new();
 
@@ -118,6 +123,76 @@ pub(crate) fn build_overrides(
         let path = sourced.path.as_path();
         let directive = &sourced.directive;
         match directive.key.as_str() {
+            "selection-word-chars" => {
+                if let Some(value) = parse_launch_value(
+                    path,
+                    directive,
+                    &mut diagnostics,
+                    parse_selection_word_chars,
+                ) {
+                    selection_word_chars = Some(value);
+                }
+            }
+            "command" => {
+                if let Some(command) =
+                    parse_launch_value(path, directive, &mut diagnostics, LaunchCommand::parse)
+                {
+                    launch.command = Some(command);
+                }
+            }
+            "initial-command" => {
+                if let Some(command) =
+                    parse_launch_value(path, directive, &mut diagnostics, LaunchCommand::parse)
+                {
+                    launch.initial_command = Some(command);
+                }
+            }
+            "working-directory" => {
+                if let Some(dir) =
+                    parse_launch_value(path, directive, &mut diagnostics, WorkingDirectory::parse)
+                {
+                    launch.working_directory = Some(dir);
+                }
+            }
+            "window-inherit-working-directory" => {
+                if let Some(inherit) = parse_bool_directive(path, directive, &mut diagnostics) {
+                    launch.window_inherit_working_directory = Some(inherit);
+                }
+            }
+            // Repeatable, applied in order: `env =` clears what earlier
+            // directives (and lower config layers) set.
+            "env" => match directive.value.as_deref() {
+                None => launch.env.push(EnvEdit::Clear),
+                Some(value) => match EnvEdit::parse(value) {
+                    Some(edit) => launch.env.push(edit),
+                    // The value may be a secret: name only the variable.
+                    None => diagnostics.push(invalid_value_diagnostic(
+                        path,
+                        "env",
+                        &match value.split_once('=') {
+                            Some((key, _)) => format!("{}=<redacted>", key.trim()),
+                            None => "<redacted>".to_string(),
+                        },
+                    )),
+                },
+            },
+            "term" => {
+                if let Some(term) =
+                    parse_launch_value(path, directive, &mut diagnostics, crate::launch::parse_term)
+                {
+                    launch.term = Some(term);
+                }
+            }
+            "shell-integration" => {
+                if let Some(setting) = parse_launch_value(
+                    path,
+                    directive,
+                    &mut diagnostics,
+                    ShellIntegrationSetting::parse,
+                ) {
+                    launch.shell_integration = Some(setting);
+                }
+            }
             "window-width" => {
                 window_pair_path = path.to_path_buf();
                 cols = parse_u16(path, directive, &mut diagnostics);
@@ -663,9 +738,34 @@ pub(crate) fn build_overrides(
             client_remote,
             client_token,
             client_token_file,
+            launch,
+            selection_word_chars,
         },
         diagnostics,
     )
+}
+
+/// `selection-word-chars`: the value's characters, as written (quote the
+/// value to include a space). Capped, and free of control characters.
+fn parse_selection_word_chars(value: &str) -> Option<String> {
+    (value.chars().count() <= 256 && !value.chars().any(char::is_control))
+        .then(|| value.to_string())
+}
+
+/// A launch key's value through `parse`; an empty value leaves the key
+/// unset (like the other scalar keys), an unparsable one diagnoses.
+fn parse_launch_value<T>(
+    path: &Path,
+    directive: &Directive,
+    diagnostics: &mut Vec<Diagnostic>,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Option<T> {
+    let value = directive.value.as_deref()?;
+    let parsed = parse(value);
+    if parsed.is_none() {
+        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
+    }
+    parsed
 }
 
 fn parse_keybind_config(
@@ -785,5 +885,12 @@ pub(crate) fn is_supported_scalar_key(key: &str) -> bool {
             | "auto-approve"
             | "send-selection-send-enter"
             | "ember"
+            | "command"
+            | "initial-command"
+            | "working-directory"
+            | "window-inherit-working-directory"
+            | "term"
+            | "shell-integration"
+            | "selection-word-chars"
     )
 }

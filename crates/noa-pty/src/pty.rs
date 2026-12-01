@@ -17,7 +17,7 @@ fn pty_event_channel() -> (Sender<PtyEvent>, Receiver<PtyEvent>) {
 }
 
 /// Configuration for spawning a [`Pty`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtyConfig {
     /// Initial terminal size in cells.
     pub size: GridSize,
@@ -39,6 +39,11 @@ pub struct PtyConfig {
     /// Automatically inject noa's OSC 133 / OSC 7 shell integration for
     /// supported shells (zsh/bash/fish).
     pub shell_integration: bool,
+    /// Choose the shell integration for this shell name (`bash`, `zsh`,
+    /// `fish`) instead of the spawned shell's own name — Ghostty's
+    /// `shell-integration = bash|zsh|fish`, for a wrapper or a shell
+    /// installed under another name. `None` detects it from the shell.
+    pub integration_shell: Option<String>,
     /// Extra environment for the child, applied after Noa's own `TERM`/
     /// `COLORTERM`/`TERM_PROGRAM` so an explicit request wins (AppleScript
     /// `environment variables`, agent-automation REQ-003).
@@ -55,6 +60,7 @@ impl Default for PtyConfig {
             term: "xterm-256color".to_string(),
             login: true,
             shell_integration: true,
+            integration_shell: None,
             env: Vec::new(),
         }
     }
@@ -121,7 +127,7 @@ impl Pty {
             let integration = if config.shell_integration {
                 shell_integration::resources_dir().and_then(|dir| {
                     shell_integration::integration_for(
-                        &shell,
+                        config.integration_shell.as_deref().unwrap_or(&shell),
                         dir,
                         config.login,
                         std::env::var("ZDOTDIR").ok().as_deref(),
@@ -813,6 +819,7 @@ mod tests {
             term: "xterm-256color".to_string(),
             login: false,
             shell_integration: false,
+            integration_shell: None,
             env: Vec::new(),
         };
         let pty = Pty::spawn(cfg).expect("spawn pty");
@@ -892,6 +899,7 @@ mod tests {
             term: "xterm-256color".to_string(),
             login: true,
             shell_integration: true,
+            integration_shell: None,
             env: Vec::new(),
         };
         let pty = Pty::spawn(cfg).expect("spawn pty");
@@ -932,6 +940,7 @@ mod tests {
             term: "xterm-256color".to_string(),
             login: false,
             shell_integration: false,
+            integration_shell: None,
             env: Vec::new(),
         };
         let pty = Pty::spawn(cfg).expect("spawn pty");
@@ -975,6 +984,7 @@ mod tests {
             term: "xterm-256color".to_string(),
             login: false,
             shell_integration: false,
+            integration_shell: None,
             env: vec![
                 ("FOO".to_string(), "bar".to_string()),
                 // An explicit request wins over Noa's own identity.
@@ -1016,6 +1026,7 @@ mod tests {
             term: "xterm-256color".to_string(),
             login: false,
             shell_integration: false,
+            integration_shell: None,
             env: Vec::new(),
         })
         .expect("spawn");
@@ -1222,6 +1233,7 @@ mod tests {
             shell: Some("/bin/zsh".to_string()),
             login: true,
             shell_integration: true,
+            integration_shell: None,
             ..Default::default()
         })
         .expect("spawn");
@@ -1279,6 +1291,7 @@ mod tests {
             shell: Some(bash.to_string()),
             login: true,
             shell_integration: true,
+            integration_shell: None,
             ..Default::default()
         })
         .expect("spawn");
@@ -1320,6 +1333,68 @@ mod tests {
     }
 
     #[test]
+    fn forced_integration_applies_to_a_shell_under_another_name() {
+        // `shell-integration = bash`: a bash reached through a name the
+        // detection does not know (a wrapper, a renamed install) still gets
+        // the bash integration, and so emits OSC 133 prompt marks.
+        let bash = ["/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+        let Some(bash) = bash else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("noa-forced-si-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let renamed = dir.join("my-shell");
+        let _ = std::fs::remove_file(&renamed);
+        std::os::unix::fs::symlink(bash, &renamed).expect("symlink");
+        let renamed = renamed.to_string_lossy().into_owned();
+
+        let detected = Pty::spawn(PtyConfig {
+            shell: Some(renamed.clone()),
+            login: false,
+            ..Default::default()
+        })
+        .expect("spawn");
+        assert!(!detected.command_line().contains("--rcfile"));
+        drop(detected);
+
+        let pty = Pty::spawn(PtyConfig {
+            shell: Some(renamed),
+            login: false,
+            integration_shell: Some("bash".to_string()),
+            ..Default::default()
+        })
+        .expect("spawn");
+        assert!(
+            pty.command_line().contains("--rcfile"),
+            "{}",
+            pty.command_line()
+        );
+
+        let mut collected = Vec::new();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(8) {
+            match pty.event_rx().recv_timeout(Duration::from_millis(300)) {
+                Ok(PtyEvent::Data(chunk)) => {
+                    collected.extend_from_slice(&chunk);
+                    if collected.windows(7).any(|w| w == b"\x1b]133;A") {
+                        break;
+                    }
+                }
+                Ok(PtyEvent::Exit(_)) | Ok(PtyEvent::Error(_)) => break,
+                Err(_) => {}
+            }
+        }
+        pty.writer().write(b"exit\n").ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            collected.windows(7).any(|w| w == b"\x1b]133;A"),
+            "expected an OSC 133;A prompt mark from the renamed bash"
+        );
+    }
+
+    #[test]
     fn write_never_blocks_on_a_raw_mode_child_that_stops_reading() {
         // Regression: pty writes used to run as a blocking `write_all` on the
         // caller's thread (the io read loop). macOS caps the raw-mode tty
@@ -1332,6 +1407,7 @@ mod tests {
             shell: Some("/bin/sh".to_string()),
             login: false,
             shell_integration: false,
+            integration_shell: None,
             ..Default::default()
         })
         .expect("spawn");

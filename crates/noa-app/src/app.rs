@@ -566,7 +566,8 @@ pub struct App {
     /// first surface runs the command; every later tab/split/quick-terminal
     /// spawn finds the slot empty and gets the normal shell. `Mutex` only
     /// because `spawn_pane_surface` takes `&self`.
-    initial_command: Mutex<Option<Vec<String>>>,
+    /// `initial-command` fills it when there is no `-e`.
+    initial_command: Mutex<Option<noa_config::LaunchCommand>>,
     /// Global throttle gate for the tab-switch-stall background pane-cache
     /// refresh (see `helpers::dispatch::background_refresh_selection`):
     /// when any occluded window last had its cache opportunistically
@@ -746,31 +747,32 @@ impl StartupTasks {
 
 /// See [`App::prespawned_pty`].
 struct PrespawnedPty {
-    size: GridSize,
-    /// The `-e` command the prespawn was started with (`None` = default
-    /// shell). A spawn request only consumes the prespawn when it asks for
-    /// exactly this command — a mismatch here is how `-e` used to be
-    /// silently discarded in favor of the prespawned shell.
-    command: Option<Vec<String>>,
+    /// Exactly what the prespawn was started with (before its surface id):
+    /// the first pane's command (`-e` / `initial-command`, else `command` or
+    /// the shell), the initial grid size, and the configured cwd, env,
+    /// `TERM` and shell integration. A spawn request only consumes the
+    /// prespawn when it asks for exactly this — a mismatch here is how `-e`
+    /// used to be silently discarded in favor of the prespawned shell.
+    config: PtyConfig,
     handle: std::thread::JoinHandle<noa_pty::Result<Pty>>,
 }
 
 /// Whether a pane's spawn request matches what the prespawned pty anticipated
-/// (see [`App::prespawned_pty`]): the same child command (the CLI `-e` argv,
-/// or `None` for the default shell), the initial grid size, inheriting the
-/// process cwd, with login + shell-integration defaults.
-fn prespawn_matches(
-    config: &PtyConfig,
-    prespawn_size: GridSize,
-    prespawn_command: Option<&[String]>,
-) -> bool {
-    config.command.as_deref() == prespawn_command
-        && config.cwd.is_none()
-        && config.env.is_empty()
-        && config.shell.is_none()
-        && config.size == prespawn_size
-        && config.login
-        && config.shell_integration
+/// (see [`App::prespawned_pty`]): every field equal — the same child command
+/// and shell, grid size, cwd, env, `TERM`, login and shell integration.
+fn prespawn_matches(config: &PtyConfig, anticipated: &PtyConfig) -> bool {
+    config == anticipated
+}
+
+/// Whether the first pane's child may be started before the first pane's
+/// request is known. A prespawn that turns out not to match (a restored
+/// session's saved cwd, say) is killed, and that is harmless for a shell
+/// but not for a command that has already done its work: a configured
+/// `command` / `initial-command` would run twice, once in the wrong
+/// directory. The CLI `-e` is safe because it suppresses session restore,
+/// so its first pane is always the anticipated one.
+fn prespawn_is_safe(anticipated: &PtyConfig, cli_command: bool) -> bool {
+    anticipated.command.is_none() || cli_command
 }
 
 /// Ghostty 1.4.0's `GHOSTTY_SURFACE_ID` (`Surface.zig`), named for Noa: a
@@ -840,7 +842,8 @@ impl App {
         // over it. The worker also shares the sidebar-visible gate so its
         // process poll only ticks while a sidebar is shown (AC-18).
         let proxy_for_branch_poll = proxy.clone();
-        let initial_command = config.launch_command.clone();
+        let initial_command =
+            crate::launch::initial_launch_command(config.launch_command.as_deref(), &config.launch);
         let sidebar_visible_gate = Arc::new(AtomicBool::new(false));
         let sidebar_preview_lines_gate = Arc::new(AtomicUsize::new(config.sidebar_preview_lines));
         // Boot the first tab's child now — the CLI `-e` command if one was
@@ -849,18 +852,23 @@ impl App {
         // creation, GPU init) — see the `prespawned_pty` field doc. Client
         // mode attaches to a remote pane and never spawns locally, so skip
         // it there.
-        let prespawned_pty = (config.client_remote.is_none()).then(|| {
-            let size = GridSize::new(config.cols, config.rows);
-            let command = initial_command.clone();
+        let anticipated = crate::launch::pane_pty_config(
+            &config.launch,
+            GridSize::new(config.cols, config.rows),
+            crate::launch::PaneLaunchRequest {
+                command: initial_command.clone(),
+                ..Default::default()
+            },
+            dirs::home_dir().as_deref(),
+        );
+        let prespawn = config.client_remote.is_none()
+            && prespawn_is_safe(&anticipated, config.launch_command.is_some());
+        let prespawned_pty = prespawn.then(|| {
+            let spawn_config = anticipated.clone();
             PrespawnedPty {
-                size,
-                command: command.clone(),
+                config: anticipated,
                 handle: std::thread::spawn(move || {
-                    let pty = Pty::spawn(with_surface_id(PtyConfig {
-                        size,
-                        command,
-                        ..Default::default()
-                    }));
+                    let pty = Pty::spawn(with_surface_id(spawn_config));
                     crate::startup_trace::mark("pty-prespawned");
                     pty
                 }),
@@ -1005,7 +1013,7 @@ impl App {
     /// the stale shell child is killed without blocking this spawn.
     fn take_prespawned_pty(&self, config: &PtyConfig) -> Option<Pty> {
         let prespawn = self.prespawned_pty.lock().take()?;
-        if !prespawn_matches(config, prespawn.size, prespawn.command.as_deref()) {
+        if !prespawn_matches(config, &prespawn.config) {
             std::thread::spawn(move || drop(prespawn.handle.join()));
             return None;
         }
@@ -1137,50 +1145,39 @@ mod tests {
         vec!["/bin/sh".into(), "-c".into(), "echo hi".into()]
     }
 
+    fn default_prespawn() -> PtyConfig {
+        PtyConfig {
+            size: initial_size(),
+            ..Default::default()
+        }
+    }
+
+    fn command_prespawn() -> PtyConfig {
+        PtyConfig {
+            command: Some(dash_e_argv()),
+            ..default_prespawn()
+        }
+    }
+
     // Regression: a `-e <command>` first spawn must NOT consume a prespawned
     // default shell — doing so silently discarded the requested command
     // (`noa -e /bin/sh -c '...'` ran a plain shell instead).
     #[test]
     fn command_spawn_rejects_a_default_shell_prespawn() {
-        let config = PtyConfig {
-            size: initial_size(),
-            command: Some(dash_e_argv()),
-            ..Default::default()
-        };
-
-        assert!(!prespawn_matches(&config, initial_size(), None));
+        assert!(!prespawn_matches(&command_prespawn(), &default_prespawn()));
     }
 
     // With `-e`, the prespawn is started with that command and the first
     // spawn must still consume it (warm startup stays on the fast path).
     #[test]
     fn command_spawn_consumes_a_prespawn_of_the_same_command() {
-        let config = PtyConfig {
-            size: initial_size(),
-            command: Some(dash_e_argv()),
-            ..Default::default()
-        };
-
-        assert!(prespawn_matches(
-            &config,
-            initial_size(),
-            Some(dash_e_argv()).as_deref()
-        ));
+        assert!(prespawn_matches(&command_prespawn(), &command_prespawn()));
     }
 
     // The inverse: a default-shell spawn must not steal a `-e` prespawn.
     #[test]
     fn shell_spawn_rejects_a_command_prespawn() {
-        let config = PtyConfig {
-            size: initial_size(),
-            ..Default::default()
-        };
-
-        assert!(!prespawn_matches(
-            &config,
-            initial_size(),
-            Some(dash_e_argv()).as_deref()
-        ));
+        assert!(!prespawn_matches(&default_prespawn(), &command_prespawn()));
     }
 
     #[test]
@@ -1210,40 +1207,76 @@ mod tests {
     // path.
     #[test]
     fn prespawn_matches_the_default_first_spawn() {
-        let config = PtyConfig {
-            size: initial_size(),
-            ..Default::default()
-        };
-
-        assert!(prespawn_matches(&config, initial_size(), None));
+        assert!(prespawn_matches(&default_prespawn(), &default_prespawn()));
     }
 
     // Non-default requests (restored cwd, custom shell, different grid size,
-    // no login/integration) must respawn rather than reuse the prespawn.
+    // no login/integration, another TERM) must respawn rather than reuse the
+    // prespawn.
     #[test]
     fn prespawn_is_rejected_for_non_default_requests() {
-        let base = || PtyConfig {
-            size: initial_size(),
-            ..Default::default()
-        };
+        let base = default_prespawn;
 
         let mut with_cwd = base();
         with_cwd.cwd = Some("/tmp".into());
-        assert!(!prespawn_matches(&with_cwd, initial_size(), None));
+        assert!(!prespawn_matches(&with_cwd, &base()));
 
         let mut with_shell = base();
         with_shell.shell = Some("/bin/bash".into());
-        assert!(!prespawn_matches(&with_shell, initial_size(), None));
+        assert!(!prespawn_matches(&with_shell, &base()));
 
-        let resized = base();
-        assert!(!prespawn_matches(&resized, GridSize::new(120, 40), None));
+        let mut resized = base();
+        resized.size = GridSize::new(120, 40);
+        assert!(!prespawn_matches(&resized, &base()));
 
         let mut no_login = base();
         no_login.login = false;
-        assert!(!prespawn_matches(&no_login, initial_size(), None));
+        assert!(!prespawn_matches(&no_login, &base()));
 
         let mut no_integration = base();
         no_integration.shell_integration = false;
-        assert!(!prespawn_matches(&no_integration, initial_size(), None));
+        assert!(!prespawn_matches(&no_integration, &base()));
+
+        let mut other_term = base();
+        other_term.term = "xterm".into();
+        assert!(!prespawn_matches(&other_term, &base()));
+    }
+
+    // A configured command is not started speculatively: session restore
+    // could reject the prespawn after it already ran. A configured shell
+    // and the CLI `-e` (which suppresses restore) still prespawn.
+    #[test]
+    fn only_shells_and_the_cli_command_are_prespawned() {
+        assert!(prespawn_is_safe(&default_prespawn(), false));
+        assert!(!prespawn_is_safe(&command_prespawn(), false));
+        assert!(prespawn_is_safe(&command_prespawn(), true));
+        let shell = PtyConfig {
+            shell: Some("/bin/fish".into()),
+            ..default_prespawn()
+        };
+        assert!(prespawn_is_safe(&shell, false));
+    }
+
+    // With launch settings configured, the first pane's request is built by
+    // the same function as the prespawn, so a configured shell, env and
+    // TERM keep the warm-startup fast path.
+    #[test]
+    fn a_configured_launch_still_matches_its_own_prespawn() {
+        let launch = noa_config::LaunchConfig {
+            command: noa_config::LaunchCommand::parse("fish"),
+            env: vec![noa_config::EnvEdit::parse("EDITOR=nvim").unwrap()],
+            term: "xterm-ghostty".into(),
+            ..Default::default()
+        };
+        let build = || {
+            crate::launch::pane_pty_config(
+                &launch,
+                initial_size(),
+                crate::launch::PaneLaunchRequest::default(),
+                None,
+            )
+        };
+        assert!(prespawn_matches(&build(), &build()));
+        assert!(!prespawn_matches(&default_prespawn(), &build()));
     }
 }

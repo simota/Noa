@@ -352,7 +352,7 @@ impl App {
         );
         // The next spawned surface runs this instead of the shell, the way
         // the CLI's `-e` command does.
-        *self.initial_command.lock() = Some(vec!["/bin/sh".to_string(), "-c".to_string(), command]);
+        *self.initial_command.lock() = Some(noa_config::LaunchCommand::ShellLine(command));
         let spawned = self.spawn_tab(event_loop, SpawnTarget::NewWindow);
         // A spawn that failed before the surface leaves it for the next tab.
         self.initial_command.lock().take();

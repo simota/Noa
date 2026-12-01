@@ -842,3 +842,42 @@ fn copy_past_the_occupied_cells_matches_a_full_cell_walk() {
         Some(expected.trim_end_matches('\n'))
     );
 }
+
+// `selection-word-chars`: the configured set replaces the built-in one.
+#[test]
+fn word_selection_uses_the_configured_boundaries() {
+    let line = b"cd /usr/local/bin;ls";
+    let mut t = run_size(24, 1, line);
+    // Built in: `/` and `;` are word characters, so the whole path and the
+    // command after it are one word.
+    t.select_word_at_viewport_point(Point { x: 9, y: 0 });
+    let (start, end) = t.active().selection.expect("selection").normalized();
+    assert_eq!((start.x, end.x), (3, 19));
+
+    t.word_boundaries = crate::WordBoundaries::new(['/', ';']);
+    t.select_word_at_viewport_point(Point { x: 9, y: 0 });
+    let (start, end) = t.active().selection.expect("selection").normalized();
+    assert_eq!((start.x, end.x), (8, 12), "`local` alone");
+
+    // Quick Look's lookup follows the same set.
+    assert_eq!(
+        t.word_at_viewport_point(Point { x: 15, y: 0 })
+            .map(|(word, _)| word),
+        Some("bin".to_string())
+    );
+
+    // Whitespace still ends a word even when the set leaves it out, and a
+    // character the built-in set treats as a boundary no longer is.
+    let mut t = run_size(24, 1, b"a:b c");
+    t.word_boundaries = crate::WordBoundaries::new(['/']);
+    t.select_word_at_viewport_point(Point { x: 0, y: 0 });
+    let (start, end) = t.active().selection.expect("selection").normalized();
+    assert_eq!((start.x, end.x), (0, 2), "`a:b`");
+}
+
+#[test]
+fn word_boundaries_drop_duplicates() {
+    let set = crate::WordBoundaries::new("//;;".chars());
+    assert_eq!(set.chars(), &['/', ';']);
+    assert!(crate::WordBoundaries::default().contains('|'));
+}

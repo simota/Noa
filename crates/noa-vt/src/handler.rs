@@ -481,6 +481,12 @@ pub trait Handler {
     /// `noa_grid::terminal::Terminal::synthetic_seed`; real programs never
     /// send this.
     fn seed_set_last_printed(&mut self, _ch: char) {}
+    /// Seed-only `CSI > Ph ; Pl ; Rh ; Rl $ s`: as
+    /// [`Handler::seed_set_last_printed`], plus the character as it was
+    /// received (`(Rh << 16) | Rl`) before a character set mapped it, which
+    /// REP maps again through the set in effect then. Emitted only by
+    /// `Terminal::synthetic_seed`.
+    fn seed_set_rep_source(&mut self, _shown: char, _raw: char) {}
     /// Seed-only `CSI > Ph ; Pl ; Pw $ v`: print a new cell with scalar
     /// `(Ph << 16) | Pl` and its stored width (1 or 2), without joining it
     /// to its predecessor. Live mode 2027 cannot describe mixed-mode cells.

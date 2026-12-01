@@ -717,6 +717,12 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
             let codepoint = (u32::from(csi.param(0, 0)) << 16) | u32::from(csi.param(1, 0));
             if let Some(ch) = char::from_u32(codepoint) {
                 h.seed_set_last_printed(ch);
+                let raw = (u32::from(csi.param(2, 0)) << 16) | u32::from(csi.param(3, 0));
+                if csi.params().len() == 4
+                    && let Some(raw) = char::from_u32(raw)
+                {
+                    h.seed_set_rep_source(ch, raw);
+                }
             }
         }
         // Plain `CSI u` is SCORC (restore cursor). The private markers select

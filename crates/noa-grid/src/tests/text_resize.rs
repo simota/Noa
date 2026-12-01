@@ -734,3 +734,14 @@ fn resize_rows_only_grow_pull_keeps_the_selection() {
     assert_eq!(t.scrollback_len(), 0);
     assert_eq!(t.selected_text(), before);
 }
+
+/// A rows-only grow that pulls history back keeps every soft wrap, so a
+/// later width change still joins the wrapped line (Ghostty v1.3.1).
+#[test]
+fn resize_rows_only_grow_pull_keeps_soft_wraps() {
+    let mut t = run_size(4, 3, b"abcdefgh\r\n1\r\n2\r\n3");
+    t.resize(GridSize::new(4, 5));
+    assert!(t.primary.grid[0].wrapped);
+    t.resize(GridSize::new(8, 5));
+    assert_eq!(row_text(&t, 0, 8), "abcdefgh");
+}

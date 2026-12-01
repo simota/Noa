@@ -11,7 +11,7 @@ Noa reads `$XDG_CONFIG_HOME/noa/config` at startup. If `XDG_CONFIG_HOME` is unse
 The format is Ghostty-compatible line-oriented `key = value`. Blank lines and lines starting with `#`
 (after leading whitespace is stripped) are ignored. The entire value can be wrapped in double quotes, but
 escape sequences and trailing comments are not interpreted. An empty value (`key =`) resets the key to its
-default; for a repeatable key it clears the entries so far (`config-file` needs a path).
+default; for a repeatable key it clears the entries so far (`config-file` needs a path). The reset applies within the config file: a command-line flag cannot clear what the file set.
 
 ```conf
 # Window size is measured in terminal cells.

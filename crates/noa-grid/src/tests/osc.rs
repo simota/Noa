@@ -1063,9 +1063,11 @@ fn full_reset_preserves_active_base_colors() {
 
 #[test]
 fn osc_color_rejects_malformed_without_mutation_or_reply() {
+    // `#bad` (three hex digits) and `OSC 10 ; a ; b` (foreground then
+    // background) are valid per XParseColor and xterm; these are not.
     let t = run(b"\x1b]4;256;#112233\x07\
-          \x1b]4;1;#bad\x07\
-          \x1b]10;#010203;#040506\x07\
+          \x1b]4;1;#ba\x07\
+          \x1b]10;#01020g;#0405\x07\
           \x1b]11;rgb:12//34\x07\
           \x1b]12;not-a-color\x07\
           \x1b]110;unexpected\x07");

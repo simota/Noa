@@ -441,9 +441,10 @@ impl Screen {
         );
         let mut line = line;
         if !reflow && let ([row], [source]) = (line.rows.as_mut_slice(), line_rows) {
-            // A cut row keeps its soft-wrap flag; a widened one no longer
-            // ends at the edge, so it loses it (Ghostty v1.3.1).
-            row.wrapped = source.wrapped && usize::from(cols) < source.cells.len();
+            // A cut row, or one kept at its width (a rows-only resize), keeps
+            // its soft-wrap flag; a widened one no longer ends at the edge,
+            // so it loses it (Ghostty v1.3.1).
+            row.wrapped = source.wrapped && usize::from(cols) <= source.cells.len();
         }
         let cursor_pos =
             cursor_anchor.map(|anchor| Self::resolve_reflow_anchor(&line, anchor, base_row));

@@ -135,6 +135,22 @@ impl Terminal {
         }
 
         write_charset(&mut seed, self.charset.designations());
+        // REP's mapped character, last: it names the active screen's last
+        // printed character, which the repaint above has settled.
+        if let Some((shown, raw)) = self.rep_source
+            && self.active().last_printed() == Some(shown)
+        {
+            let (s, r) = (shown as u32, raw as u32);
+            write!(
+                seed,
+                "\x1b[>{};{};{};{}$s",
+                s >> 16,
+                s & 0xffff,
+                r >> 16,
+                r & 0xffff
+            )
+            .expect("writing to String cannot fail");
+        }
         if self.modify_other_keys_2 {
             seed.push_str("\x1b[>4;2m");
         }
@@ -1235,6 +1251,25 @@ mod tests {
         assert_eq!(actual.attrs, expected.attrs);
         assert_eq!(actual.origin_mode, expected.origin_mode);
         assert_eq!(actual.charset, expected.charset);
+    }
+
+    #[test]
+    fn seed_carries_reps_mapped_character() {
+        // After `ESC ( 0 x` the source repeats `x` once ASCII is back; the
+        // replica must too.
+        let size = GridSize::new(8, 2);
+        let mut source = Terminal::new(size);
+        let mut source_stream = Stream::new();
+        source_stream.feed(b"\x1b(0x", &mut source);
+        let mut replica = Terminal::new(size);
+        let mut replica_stream = Stream::new();
+        replica.set_seed_input(true);
+        replica_stream.feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
+        source_stream.feed(b"\x1b(B\x1b[3b", &mut source);
+        replica_stream.feed(b"\x1b(B\x1b[3b", &mut replica);
+        assert_eq!(source.active().grid[0].cells[1].ch, 'x');
+        assert_screen_state(source.active(), replica.active());
     }
 
     #[test]

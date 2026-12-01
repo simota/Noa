@@ -558,6 +558,7 @@ impl Handler for Terminal {
 
     fn full_reset(&mut self) {
         self.set_progress(None);
+        self.rep_source = None;
         self.invalidate_grid_coordinate_space();
         let scrollback_limit = self.primary.scrollback_limit_bytes();
         let scrollback_limit_lines = self.primary.scrollback_limit_lines();
@@ -682,6 +683,13 @@ impl Handler for Terminal {
             return;
         }
         self.active_mut().set_last_printed(ch);
+    }
+
+    fn seed_set_rep_source(&mut self, shown: char, raw: char) {
+        if !self.seed_input {
+            return;
+        }
+        self.rep_source = Some((shown, raw));
     }
 
     fn seed_print_cell(&mut self, ch: char, width: u8) {

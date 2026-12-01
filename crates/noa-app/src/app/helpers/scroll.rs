@@ -80,7 +80,10 @@ pub(crate) fn mouse_wheel_viewport_scroll(
     let total = *pending + rows;
     let whole = total.trunc();
     *pending = total - whole;
-    let count = whole.abs() as usize;
+    // A runaway delta (a broken device or synthetic event) must not ask for
+    // billions of reports or rows; no screen needs more than this at once.
+    const MAX_ROWS_PER_EVENT: f32 = 10_000.0;
+    let count = whole.abs().min(MAX_ROWS_PER_EVENT) as usize;
     match count {
         0 => None,
         _ if whole > 0.0 => Some(MouseWheelViewportScroll::Up(count)),

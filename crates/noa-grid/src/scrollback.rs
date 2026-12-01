@@ -329,6 +329,11 @@ struct StyleTable {
     /// rows, even whole pages at a time, so nearly every intern short-circuits
     /// here instead of paying the hash lookup.
     last: (Style, StyleId),
+    /// The entry `last` displaced. Styled output commonly alternates between
+    /// two pens (a colored word and the default around it, a link and the
+    /// plain text after it), so checking it before the hash lookup turns
+    /// those alternations into a 20-byte compare instead of a SipHash probe.
+    prev: (Style, StyleId),
 }
 
 impl StyleTable {
@@ -339,6 +344,7 @@ impl StyleTable {
             styles: vec![Style::default()],
             lookup,
             last: (Style::default(), StyleId(0)),
+            prev: (Style::default(), StyleId(0)),
         }
     }
 
@@ -354,6 +360,7 @@ impl StyleTable {
             styles,
             lookup,
             last: (Style::default(), StyleId(0)),
+            prev: (Style::default(), StyleId(0)),
         }
     }
 
@@ -371,15 +378,22 @@ impl StyleTable {
 
     #[cold]
     fn intern_uncached(&mut self, style: Style) -> (StyleId, bool) {
-        if let Some(&id) = self.lookup.get(&style) {
-            self.last = (style, id);
-            return (id, false);
+        if self.prev.0 == style {
+            std::mem::swap(&mut self.last, &mut self.prev);
+            return (self.last.1, false);
         }
-        let id = StyleId(self.styles.len() as u16);
-        self.styles.push(style);
-        self.lookup.insert(style, id);
-        self.last = (style, id);
-        (id, true)
+        let id = match self.lookup.get(&style) {
+            Some(&id) => id,
+            None => {
+                let id = StyleId(self.styles.len() as u16);
+                self.styles.push(style);
+                self.lookup.insert(style, id);
+                self.prev = std::mem::replace(&mut self.last, (style, id));
+                return (id, true);
+            }
+        };
+        self.prev = std::mem::replace(&mut self.last, (style, id));
+        (id, false)
     }
 
     fn get(&self, id: StyleId) -> Style {
@@ -397,6 +411,7 @@ impl StyleTable {
         self.lookup.clear();
         self.lookup.insert(Style::default(), StyleId(0));
         self.last = (Style::default(), StyleId(0));
+        self.prev = (Style::default(), StyleId(0));
     }
 }
 
@@ -3728,6 +3743,48 @@ mod tests {
         // base, bg_diverges, underline_diverges, bold_diverges, + default:
         // each divergence must mint its own style, not fuse into `base`'s run.
         assert_eq!(sb.page(0).styles.len(), 5);
+    }
+
+    /// The two-entry memo (`last` + `prev`) is only a shortcut in front of the
+    /// lookup map: every intern must return the id the map alone would, and
+    /// report a style as new exactly once, whatever order styles recur in.
+    #[test]
+    fn style_intern_memo_agrees_with_plain_lookup() {
+        let style = |n: u32| Style {
+            fg: n,
+            bg: n.wrapping_mul(7),
+            underline: UNDERLINE_NONE,
+            link: 0,
+            meta: 0,
+        };
+        // Alternations (A B A B), returns to an older pen (A B C A), repeats
+        // of the memoized pair, and the default style interleaved throughout.
+        let sequence = [
+            1, 2, 1, 2, 3, 1, 3, 3, 0, 2, 0, 2, 4, 5, 4, 1, 5, 0, 0, 6, 2, 6,
+        ];
+        let mut table = StyleTable::new();
+        let mut reference: HashMap<Style, StyleId> = HashMap::new();
+        reference.insert(Style::default(), StyleId(0));
+        for n in sequence {
+            let s = if n == 0 { Style::default() } else { style(n) };
+            let expected_new = !reference.contains_key(&s);
+            let next = StyleId(reference.len() as u16);
+            let expected = *reference.entry(s).or_insert(next);
+            let (id, is_new) = table.intern(s);
+            assert_eq!((id.0, is_new), (expected.0, expected_new), "style {n}");
+            assert!(table.get(expected) == s, "style {n}");
+        }
+        assert_eq!(table.len(), reference.len());
+
+        // `reset` forgets both memo slots along with the map.
+        table.reset();
+        let mut intern = |s| {
+            let (id, is_new) = table.intern(s);
+            (id.0, is_new)
+        };
+        assert_eq!(intern(style(1)), (1, true));
+        assert_eq!(intern(style(2)), (2, true));
+        assert_eq!(intern(style(1)), (1, false));
     }
 
     #[test]

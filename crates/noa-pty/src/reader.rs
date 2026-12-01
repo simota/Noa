@@ -571,44 +571,74 @@ mod tests {
         }
     }
 
+    /// A [`ScriptedReader`] that reports each `read` call as it begins. The
+    /// reader thread takes that read's buffer from the pool *before* calling
+    /// `read`, so the report marks the point after which the pool's next
+    /// `take` cannot have happened yet.
+    struct SignalingReader {
+        inner: ScriptedReader,
+        entered: crossbeam_channel::Sender<()>,
+    }
+
+    impl Read for SignalingReader {
+        fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+            let _ = self.entered.send(());
+            self.inner.read(out)
+        }
+    }
+
     #[test]
     fn reader_reuses_returned_payload_buffers() {
+        // Each drop below waits for the reader to be inside its next `read`,
+        // so which buffer every `take` sees is fixed by the test rather than
+        // by thread scheduling (dropping right after `recv` raced the
+        // reader's next `take`: it could allocate a fresh buffer first).
         let (step_tx, step_rx) = crossbeam_channel::bounded(1);
         let (event_tx, event_rx) = crossbeam_channel::bounded(1);
+        let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
         let handle = spawn_reader(
-            Box::new(ScriptedReader { steps: step_rx }),
+            Box::new(SignalingReader {
+                inner: ScriptedReader { steps: step_rx },
+                entered: entered_tx,
+            }),
             None,
             false,
             event_tx,
         )
         .expect("spawn reader");
-
-        step_tx.send(ReadStep::Data(b"abc")).unwrap();
-        let first = match event_rx.recv().unwrap() {
-            PtyEvent::Data(bytes) => bytes,
-            other => panic!("expected data, got {other:?}"),
+        let next_data = |step: &'static [u8]| {
+            entered_rx.recv().unwrap();
+            step_tx.send(ReadStep::Data(step)).unwrap();
+            match event_rx.recv().unwrap() {
+                PtyEvent::Data(bytes) => bytes,
+                other => panic!("expected data, got {other:?}"),
+            }
         };
+
+        let first = next_data(b"abc");
         let first_ptr = first.as_ptr();
         assert_eq!(first.as_ref(), b"abc");
-        drop(first);
 
+        // `first` is still out, so the reader's next read gets a fresh
+        // buffer; wait until it holds it, then return `first` to the pool.
+        entered_rx.recv().unwrap();
+        drop(first);
         step_tx.send(ReadStep::Data(b"def")).unwrap();
         let second = match event_rx.recv().unwrap() {
             PtyEvent::Data(bytes) => bytes,
             other => panic!("expected data, got {other:?}"),
         };
         assert_eq!(second.as_ref(), b"def");
-        drop(second);
+        assert_ne!(second.as_ptr(), first_ptr);
 
-        step_tx.send(ReadStep::Data(b"ghi")).unwrap();
-        let third = match event_rx.recv().unwrap() {
-            PtyEvent::Data(bytes) => bytes,
-            other => panic!("expected data, got {other:?}"),
-        };
+        // The read after that takes the returned buffer instead of allocating.
+        let third = next_data(b"ghi");
         assert_eq!(third.as_ref(), b"ghi");
         assert_eq!(third.as_ptr(), first_ptr);
+        drop(second);
         drop(third);
 
+        entered_rx.recv().unwrap();
         step_tx.send(ReadStep::Eof).unwrap();
         handle.join().unwrap();
         assert!(event_rx.try_recv().is_err());

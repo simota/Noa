@@ -644,7 +644,6 @@ mod tests {
         assert!(event_rx.try_recv().is_err());
     }
 
-
     #[test]
     fn reader_emits_error_and_exits() {
         let (step_tx, step_rx) = crossbeam_channel::bounded(1);

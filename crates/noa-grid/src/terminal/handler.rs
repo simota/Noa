@@ -935,7 +935,7 @@ impl Handler for Terminal {
         }
         if let Some(action) = parse_hyperlink_osc(data) {
             match action {
-                HyperlinkOsc::Start(hyperlink) => self.set_current_hyperlink(hyperlink),
+                HyperlinkOsc::Start { uri, id } => self.set_current_hyperlink(uri, id),
                 HyperlinkOsc::End => self.clear_current_hyperlink(),
                 HyperlinkOsc::Malformed => {}
             }

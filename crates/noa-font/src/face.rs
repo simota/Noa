@@ -92,6 +92,9 @@ impl FontData {
 }
 
 pub struct FontStack {
+    /// Parsed `rustybuzz` faces borrowing [`Self::faces`]' bytes. Declared
+    /// first so it drops before the bytes it borrows. See [`Self::hb_face`].
+    hb_faces: HbFaceCache,
     faces: Vec<FontData>,
     regular_faces: Vec<usize>,
     bold_faces: Vec<usize>,
@@ -100,6 +103,22 @@ pub struct FontStack {
     native_bold_face: Option<usize>,
     native_italic_face: Option<usize>,
     native_bold_italic_face: Option<usize>,
+}
+
+/// How many variation-coords lists one face keeps parsed. Coords come from
+/// the per-style config (at most four distinct lists per grid); the cap only
+/// bounds a caller that would cycle through more.
+const HB_FACE_VARIANTS_CAP: usize = 8;
+
+/// One parsed face: the variation coords it was parsed with (`f32` values as
+/// bits, so equal configs always match) and the face, `None` when `rustybuzz`
+/// can't parse the font.
+type HbFaceVariant = (Vec<(u32, u32)>, Option<rustybuzz::Face<'static>>);
+
+/// Per face index, the parsed faces for each variation-coords list in use.
+#[derive(Default)]
+struct HbFaceCache {
+    by_face: Vec<Vec<HbFaceVariant>>,
 }
 
 impl FontStack {
@@ -134,6 +153,7 @@ impl FontStack {
             stack_for_style(primary_index, native_bold_italic_face, &fallback_faces);
 
         Self {
+            hb_faces: HbFaceCache::default(),
             faces,
             regular_faces,
             bold_faces,
@@ -151,6 +171,59 @@ impl FontStack {
 
     pub fn faces(&self) -> &[FontData] {
         &self.faces
+    }
+
+    /// The `rustybuzz` face for `faces()[index]` with `variation_coords`
+    /// applied (`None` when `rustybuzz` can't parse it), parsed on first use
+    /// and kept for the life of the stack. `Face::from_slice` builds the
+    /// GSUB/GPOS lookup tables on every call, which measured about half the
+    /// cost of shaping a run that misses the shape cache (`bench_shape`).
+    pub(crate) fn hb_face(
+        &mut self,
+        index: usize,
+        variation_coords: &[(u32, f32)],
+    ) -> Option<&rustybuzz::Face<'_>> {
+        let data = self.faces.get(index)?;
+        if self.hb_faces.by_face.len() <= index {
+            self.hb_faces.by_face.resize_with(index + 1, Vec::new);
+        }
+        let variants = &mut self.hb_faces.by_face[index];
+        let same_coords = |cached: &[(u32, u32)]| {
+            cached.len() == variation_coords.len()
+                && cached
+                    .iter()
+                    .zip(variation_coords)
+                    .all(|(&(tag, bits), &(want_tag, value))| {
+                        tag == want_tag && bits == value.to_bits()
+                    })
+        };
+        let slot = match variants.iter().position(|(coords, _)| same_coords(coords)) {
+            Some(slot) => slot,
+            None => {
+                if variants.len() >= HB_FACE_VARIANTS_CAP {
+                    variants.clear();
+                }
+                // SAFETY: the face borrows `data.bytes` for `'static` only
+                // nominally; it really lives as long as this stack. Every
+                // `FontBytes` variant keeps its bytes at a fixed address
+                // (a `Vec`'s heap buffer, a mapping, static data, an `Arc`)
+                // even when `faces` reallocates, `faces` is append-only and
+                // never hands out `&mut FontData`, and `hb_faces` is
+                // declared before `faces` so it drops first. The face is
+                // only lent out tied to `&self` (the signature shortens
+                // `'static` to that borrow), so it can't outlive the stack.
+                let bytes: &'static [u8] =
+                    unsafe { std::slice::from_raw_parts(data.bytes.as_ptr(), data.bytes.len()) };
+                let coords = variation_coords
+                    .iter()
+                    .map(|&(tag, value)| (tag, value.to_bits()))
+                    .collect();
+                let face = crate::shape::parse_hb_face(bytes, data.index, variation_coords);
+                variants.push((coords, face));
+                variants.len() - 1
+            }
+        };
+        variants[slot].1.as_ref()
     }
 
     pub fn face_indices_for_style(&self, style: FontStyle) -> &[usize] {
@@ -1468,6 +1541,24 @@ fn quantize_cell_dimension(value: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::FontConfig;
+
+    /// `hb_face` parses a face once per variation-coords list and returns
+    /// the kept one afterwards; an index past the stack has none.
+    #[test]
+    fn hb_faces_are_parsed_once_per_coords() {
+        let mut stack = crate::load_font_stack(&FontConfig::default()).expect("font stack");
+        let wght = [(u32::from_be_bytes(*b"wght"), 700.0)];
+        let parsed = |stack: &FontStack| stack.hb_faces.by_face.first().map_or(0, Vec::len);
+
+        assert!(stack.hb_face(0, &[]).is_some());
+        assert!(stack.hb_face(0, &[]).is_some());
+        assert_eq!(parsed(&stack), 1, "same coords reuse the parsed face");
+        assert!(stack.hb_face(0, &wght).is_some());
+        assert!(stack.hb_face(0, &[]).is_some());
+        assert!(stack.hb_face(0, &wght).is_some());
+        assert_eq!(parsed(&stack), 2, "one face per coords list");
+        assert!(stack.hb_face(stack.faces().len(), &[]).is_none());
+    }
 
     #[test]
     fn font_stack_tracks_native_style_faces_separately() {

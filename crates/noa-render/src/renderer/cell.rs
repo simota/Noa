@@ -445,15 +445,10 @@ impl<'a> RowHighlights<'a> {
         let cells = buf.as_mut_slice();
 
         let storage_y = snap.row_base + y as usize;
-        if let Some(selection) = snap.selection {
-            let (start, end) = selection.normalized();
-            if start.y <= storage_y && storage_y <= end.y {
-                let start_x = if storage_y == start.y { start.x } else { 0 };
-                let end_x = if storage_y == end.y { end.x } else { u16::MAX };
-                mark_highlight_span(cells, start_x, end_x, |cell| {
-                    cell.selected = true;
-                });
-            }
+        if let Some((start_x, end_x)) = selection_row_span(snap.selection, storage_y) {
+            mark_highlight_span(cells, start_x, end_x, |cell| {
+                cell.selected = true;
+            });
         }
 
         let active = snap.search.active_match();
@@ -483,6 +478,23 @@ impl<'a> RowHighlights<'a> {
             .copied()
             .unwrap_or_default()
     }
+}
+
+/// The columns `selection` covers on storage row `storage_y` (`end_x` is
+/// `u16::MAX` when it runs on to the next row). This span is the only way a
+/// selection reaches a row's instances, so a row whose span is unchanged
+/// needs no rebuild when the selection moves (see [`update_pane_cache`]).
+pub(super) fn selection_row_span(
+    selection: Option<Selection>,
+    storage_y: usize,
+) -> Option<(u16, u16)> {
+    let (start, end) = selection?.normalized();
+    if storage_y < start.y || end.y < storage_y {
+        return None;
+    }
+    let start_x = if storage_y == start.y { start.x } else { 0 };
+    let end_x = if storage_y == end.y { end.x } else { u16::MAX };
+    Some((start_x, end_x))
 }
 
 pub(super) fn mark_highlight_span(
@@ -683,10 +695,28 @@ pub(super) fn update_pane_cache(
         // recorded scroll whose translation fast path did not apply must also
         // rebuild: a pinned viewport can keep the same absolute base while a
         // dirty live row becomes an immutable, clean history row.
+        // A selection change alone is not pane-wide: the previous selection
+        // is kept here and only rows whose selected span changed are dirtied
+        // below (`selection_row_span`), so dragging a selection rebuilds the
+        // row or two it moved across instead of the whole pane.
+        let mut selection_moved_from = None;
         let full = cache.bg.len() != rows
             || (snap.scroll_shift > 0 && shifted_in == 0)
             || !cache.key.as_ref().is_some_and(|k| {
-                k.abs_row_base == snap.abs_row_base && key_fields_match(k, eviction_before)
+                let matches = k.abs_row_base == snap.abs_row_base
+                    && super::frame_invalidation_key_matches_except_selection(
+                        k,
+                        snap,
+                        theme,
+                        cell_size,
+                        atlas_identity,
+                        eviction_before,
+                    )
+                    && super::selection_change_is_row_local(k, cache.prev_row_base, snap);
+                if matches && k.selection != snap.selection {
+                    selection_moved_from = Some(k.selection);
+                }
+                matches
             });
 
         let mut dirty: Vec<bool> = if full {
@@ -694,6 +724,17 @@ pub(super) fn update_pane_cache(
         } else {
             snap.row_dirty.clone()
         };
+
+        if let Some(previous) = selection_moved_from {
+            for (y, slot) in dirty.iter_mut().enumerate() {
+                let storage_y = snap.row_base + y;
+                if selection_row_span(previous, storage_y)
+                    != selection_row_span(snap.selection, storage_y)
+                {
+                    *slot = true;
+                }
+            }
+        }
 
         // Narrower than the pane-wide triggers: a change to the cursor's
         // position or its rendered shape (movement, DECSCUSR style, focus, or
@@ -832,7 +873,23 @@ pub(super) fn update_pane_cache(
             .key
             .as_ref()
             .is_some_and(|k| k.abs_row_base == snap.abs_row_base && key_fields_match(k, final_gen));
-        if !key_current {
+        if !key_current
+            && let Some(key) = cache.key.as_mut().filter(|k| {
+                k.abs_row_base == snap.abs_row_base
+                    && super::frame_invalidation_key_matches_except_selection(
+                        k,
+                        snap,
+                        theme,
+                        cell_size,
+                        atlas_identity,
+                        final_gen,
+                    )
+            })
+        {
+            // Only the selection moved: update it in place rather than
+            // cloning the colors/theme/search into a fresh key.
+            key.selection = snap.selection;
+        } else if !key_current {
             cache.key = Some(FrameInvalidationKey {
                 abs_row_base: snap.abs_row_base,
                 active_is_alt: snap.active_is_alt,

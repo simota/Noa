@@ -9,6 +9,7 @@ mod seed;
 mod terminfo;
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -103,8 +104,14 @@ pub struct Terminal {
     /// OSC 8 hyperlink registry. Cells store indices into this table.
     pub hyperlinks: Vec<Hyperlink>,
     /// Reverse lookup for [`Self::hyperlinks`] so repeated OSC 8 sequences
-    /// with the same target dedupe in O(1) instead of a linear registry scan.
-    hyperlink_index: HashMap<Hyperlink, usize>,
+    /// with the same target dedupe in O(1) instead of a linear registry scan:
+    /// [`Self::hyperlink_hasher`]'s hash of a link's URI and id → its index.
+    /// Keyed by the hash rather than an owned `Hyperlink`, so a link already
+    /// registered is found from the sequence's bytes without copying them.
+    hyperlink_index: HashMap<u64, usize>,
+    /// Randomly keyed, like `HashMap`'s own, so output can't aim at
+    /// collisions (they stay correct either way, just slower).
+    hyperlink_hasher: RandomState,
     /// OSC 133 shell integration marks recorded at cursor positions, oldest
     /// first. A deque so evicting the oldest mark at [`SHELL_MARK_CAP`] is
     /// O(1) rather than a whole-buffer shift on every mark recorded once a
@@ -271,6 +278,7 @@ impl Terminal {
             cwd: None,
             hyperlinks: Vec::new(),
             hyperlink_index: HashMap::new(),
+            hyperlink_hasher: RandomState::new(),
             shell_marks: VecDeque::new(),
             colors: TerminalColors::default(),
             osc52_policy: Osc52Policy::default(),
@@ -666,7 +674,7 @@ impl Terminal {
         // where it names an unrelated URI.
         let remapped: Vec<Option<HyperlinkId>> = hyperlinks
             .into_iter()
-            .map(|link| self.intern_hyperlink(link))
+            .map(|link| self.intern_hyperlink(&link.uri, link.id.as_deref()))
             .collect();
         for row in &mut rows {
             for cell in &mut row.cells {
@@ -1170,25 +1178,38 @@ impl Terminal {
         }
     }
 
-    /// Register `hyperlink` in the OSC 8 registry, deduping against what is
-    /// already there. `None` once the registry is full — the caller drops the
-    /// link rather than mislabeling a cell with someone else's URI.
-    fn intern_hyperlink(&mut self, hyperlink: Hyperlink) -> Option<HyperlinkId> {
-        let id = match self.hyperlink_index.get(&hyperlink) {
-            Some(&id) => id,
-            None if self.hyperlinks.len() >= HYPERLINK_REGISTRY_CAP => return None,
-            None => {
-                let id = self.hyperlinks.len();
-                self.hyperlinks.push(hyperlink.clone());
-                self.hyperlink_index.insert(hyperlink, id);
-                id
+    /// Register the link to `uri` with `id` in the OSC 8 registry, deduping
+    /// against what is already there; the strings are copied only for a new
+    /// link. `None` once the registry is full — the caller drops the link
+    /// rather than mislabeling a cell with someone else's URI.
+    fn intern_hyperlink(&mut self, uri: &str, id: Option<&str>) -> Option<HyperlinkId> {
+        let hash = self.hyperlink_hasher.hash_one((uri, id));
+        let same = |link: &Hyperlink| link.uri == uri && link.id.as_deref() == id;
+        if let Some(&index) = self.hyperlink_index.get(&hash) {
+            if self.hyperlinks.get(index).is_some_and(same) {
+                return HyperlinkId::new(index);
             }
-        };
-        HyperlinkId::new(id)
+            // Another link has this hash: settle it by a registry scan.
+            if let Some(index) = self.hyperlinks.iter().position(same) {
+                return HyperlinkId::new(index);
+            }
+        }
+        if self.hyperlinks.len() >= HYPERLINK_REGISTRY_CAP {
+            return None;
+        }
+        let index = self.hyperlinks.len();
+        self.hyperlinks.push(Hyperlink {
+            uri: uri.to_owned(),
+            id: id.map(str::to_owned),
+        });
+        // On a collision the first link keeps the slot; later ones are found
+        // by the scan above.
+        self.hyperlink_index.entry(hash).or_insert(index);
+        HyperlinkId::new(index)
     }
 
-    fn set_current_hyperlink(&mut self, hyperlink: Hyperlink) {
-        self.active_mut().cursor.hyperlink = self.intern_hyperlink(hyperlink);
+    fn set_current_hyperlink(&mut self, uri: &str, id: Option<&str>) {
+        self.active_mut().cursor.hyperlink = self.intern_hyperlink(uri, id);
     }
 
     fn clear_current_hyperlink(&mut self) {

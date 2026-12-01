@@ -1,0 +1,14 @@
+## cols: 6
+## rows: 3
+## mode: text
+## input:
+\e[?1049habcdef\e[s\e[?1049l\e[?1049h\e8X
+## expect:
+
+X
+
+# cursor: 1,1
+## why:
+A cursor saved on the alternate screen survives leaving and re-entering it
+with ?1049, so DECRC there restores column 6 (with the latch, so X wraps)
+(Ghostty v1.3.1).

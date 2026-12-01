@@ -1,0 +1,14 @@
+## cols: 5
+## rows: 1
+## mode: text
+## input:
+\e[?2027lABCDÉ
+## expect:
+ABCD́E
+# cursor: 0,4 (pending-wrap)
+## why:
+With mode 2027 off a combining mark always attaches to the cell before the
+cursor, even with the latch set: D gets it, not E (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 attaches the mark to E, under the latch; Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

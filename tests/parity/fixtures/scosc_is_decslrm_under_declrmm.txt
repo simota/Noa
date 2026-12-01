@@ -1,0 +1,12 @@
+## cols: 6
+## rows: 2
+## mode: text
+## input:
+AB\e[?69h\e[sX
+## expect:
+XB
+
+# cursor: 0,1
+## why:
+CSI s with no parameters is DECSLRM while DECLRMM is set: it resets the
+margins and homes the cursor, so X overwrites A (Ghostty, xterm).

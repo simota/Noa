@@ -1,0 +1,12 @@
+## cols: 6
+## rows: 2
+## mode: attrs
+## input:
+A\e[31m漢\e[0m\e[?69h\e[1;2s\e[1;1H\e[S
+## expect:
+0: [2-2] " " fg=1
+# cursor: 0,0
+## why:
+A scroll inside DECSLRM margins that splits a wide character leaves the
+half outside the margins an empty cell that keeps its own style (red)
+(Ghostty v1.3.1).

@@ -19,6 +19,15 @@ pub enum DivergenceKind {
     /// build or its API differs from the shipping Ghostty app here, so the
     /// difference says nothing about noa (say how that is known).
     Harness,
+    /// `extension:` (`## ghostty-divergence:` only) Ghostty v1.3.1 ignores a
+    /// standard control that noa implements (as xterm does), and noa keeps
+    /// it deliberately (say how the reference shows it is ignored).
+    Extension,
+    /// `defect:` (`## ghostty-divergence:` only) Ghostty v1.3.1 contradicts
+    /// the control's definition and its own handling of the related
+    /// controls, and noa keeps the defined behavior (say what the defect
+    /// is).
+    Defect,
 }
 
 impl DivergenceKind {
@@ -30,13 +39,15 @@ impl DivergenceKind {
     ];
 
     /// Kinds a `## ghostty-divergence:` note may declare: open parity work,
-    /// a known limitation of the reference build, or (`unverified:`) a
-    /// difference where the reference build may lag the shipping Ghostty and
-    /// it is not confirmed which side the shipping app is on.
-    pub const GHOSTTY: [DivergenceKind; 3] = [
+    /// a known limitation of the reference build, a control Ghostty ignores
+    /// that noa keeps, or a Ghostty defect noa does not copy. There is no
+    /// `unverified:`: the reference is a released Ghostty (v1.3.1), so what
+    /// it does is what that release does.
+    pub const GHOSTTY: [DivergenceKind; 4] = [
         DivergenceKind::Gap,
         DivergenceKind::Harness,
-        DivergenceKind::Unverified,
+        DivergenceKind::Extension,
+        DivergenceKind::Defect,
     ];
 
     pub fn label(self) -> &'static str {
@@ -45,6 +56,8 @@ impl DivergenceKind {
             DivergenceKind::Gap => "gap",
             DivergenceKind::Unverified => "unverified",
             DivergenceKind::Harness => "harness",
+            DivergenceKind::Extension => "extension",
+            DivergenceKind::Defect => "defect",
         }
     }
 
@@ -54,7 +67,8 @@ impl DivergenceKind {
             .into_iter()
             .find(|kind| kind.declared_by(note))
             .ok_or_else(|| {
-                "`## ghostty-divergence:` must start with `gap:`, `harness:` or `unverified:`"
+                "`## ghostty-divergence:` must start with `gap:`, `harness:`, `extension:` or \
+                 `defect:`"
                     .into()
             })
     }

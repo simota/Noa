@@ -1293,9 +1293,22 @@ impl Terminal {
             // Ghostty, keeps the cursor, margins and tab stops it had.
             if !was_primary && let Some(old) = &self.alt {
                 carry_terminal_state(old, &mut alt);
-                // The clear erases the display, which clears the latch; the
-                // cursor ?1049 just saved there survives it.
-                alt.cursor.pending_wrap = false;
+                // The clear is an erase of the whole display, with the
+                // pen's background (Ghostty v1.3.1), and like every erase it
+                // clears the latch; the cursor ?1049 just saved there
+                // survives it.
+                alt.erase_display(EraseDisplay::Complete);
+                alt.saved_cursor = old.saved_cursor;
+            } else if let Some(old) = &self.alt {
+                // Entering from the primary screen erases the alternate one
+                // before the cursor comes over from the primary, so the
+                // erase takes the background of the pen the alternate
+                // screen last had, not the current one (Ghostty v1.3.1: a
+                // `?1047l` that left it red, then `?1049h`, shows red).
+                alt.cursor.bg = old.cursor.bg;
+                alt.erase_display(EraseDisplay::Complete);
+                // The cursor saved on the alternate screen (DECSC there)
+                // survives the switches and the clear (Ghostty v1.3.1).
                 alt.saved_cursor = old.saved_cursor;
             }
             self.alt = Some(alt);
@@ -1326,23 +1339,19 @@ impl Terminal {
             self.invalidate_grid_coordinate_space();
         }
         self.primary.scroll_viewport_to_bottom();
-        if was_alt && let Some(alt) = &self.alt {
-            carry_terminal_state(alt, &mut self.primary);
-            // ?1047l clears the alternate screen before switching, which
-            // clears the latch the cursor carries (xterm, Ghostty).
+        if was_alt && let Some(alt) = &mut self.alt {
+            // ?1047l erases the alternate screen before switching, with the
+            // pen's background (Ghostty v1.3.1: a later ?47h shows it so),
+            // which clears the latch the cursor carries.
             if clear_alt {
-                self.primary.cursor.pending_wrap = false;
+                alt.erase_display(EraseDisplay::Complete);
             }
+            carry_terminal_state(alt, &mut self.primary);
         }
         self.primary.cursor.visible = self.modes.cursor_visible();
         if restore_cursor {
             let origin = self.primary.restore_cursor();
             self.modes.set(6, false, origin);
-        }
-        if clear_alt && was_alt {
-            let mut alt = Screen::alternate(self.size.cols, self.size.rows);
-            alt.cursor.visible = self.modes.cursor_visible();
-            self.alt = Some(alt);
         }
         if was_alt {
             self.primary.clear_selection();
@@ -1363,10 +1372,13 @@ impl Terminal {
 /// `1047 l`) put the cursor back where the primary screen last had it, and a
 /// tab stop or margin set before entering the alternate screen did not apply
 /// there. Mode 1049's save/restore runs around this, so it still wins.
+/// The character REP repeats is per terminal too (Ghostty v1.3.1 repeats a
+/// character printed on the other screen).
 fn carry_terminal_state(from: &Screen, to: &mut Screen) {
     let visible = to.cursor.visible;
     to.cursor = from.cursor;
     to.cursor.visible = visible;
+    to.last_printed = from.last_printed;
     to.region = from.region;
     to.horizontal_margins = from.horizontal_margins;
     to.tabstops = from.tabstops.clone();

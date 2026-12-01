@@ -1,0 +1,14 @@
+## cols: 9
+## rows: 4
+## mode: text
+## input:
+\e[?6h\e#8\e[2;3rX
+## expect:
+XEEEEEEEE
+EEEEEEEEE
+EEEEEEEEE
+EEEEEEEEE
+# cursor: 0,1
+## why:
+DECALN turns origin mode off, so the DECSTBM after it homes to the screen's
+top-left (Ghostty v1.3.1).

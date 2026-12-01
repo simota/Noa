@@ -1,0 +1,16 @@
+## cols: 20
+## rows: 1
+## mode: text
+## input:
+abcd\e[0g\r\e[IX
+## expect:
+abcd    X
+# cursor: 0,9
+## why:
+TBC 0 clears the tab stop at the cursor column; with no stop there it does
+nothing, so the tab from column 1 goes to the default stop at column 9.
+## ghostty-divergence:
+defect: Ghostty v1.3.1 toggles the stop at the cursor column instead of
+clearing it, so TBC 0 where there is no stop sets one (X lands in column 5)
+and a second TBC 0 clears it again. ECMA-48 and xterm clear, and Ghostty's
+own HTS and TBC 3 treat stops as set/clear; noa clears.

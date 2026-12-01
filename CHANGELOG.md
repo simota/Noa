@@ -37,6 +37,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--fuzz N` generates random control sequences, compares noa with Ghostty,
   and shrinks each divergence to a minimal case (`--fuzz-out` writes them as
   fixtures for triage against xterm). The corpus grows to 123 fixtures.
+- The Ghostty reference is now the released Ghostty v1.3.1 (the
+  `@wterm/ghostty` npm package's WebAssembly build, pinned by its sha512)
+  instead of an unpinned `ghostty-web` build, and it also compares
+  underline styles and colours, the cursor and each row's soft-wrap flag.
+  Fixtures can declare a Ghostty difference as `extension:` or `defect:`;
+  `unverified:` is gone for Ghostty. The fuzzer also generates DECSLRM,
+  origin and insert modes, mode 2027, RIS and underline styles. The corpus
+  grows to 150 fixtures.
+
+### Changed
+
+- The VT core now matches the released Ghostty v1.3.1 under differential
+  fuzzing (no divergence in 220,000 random cases), where noa followed xterm
+  or got it wrong before:
+  - a row is soft-wrapped only when text wraps from the screen's last
+    column (not at a DECSLRM right margin); IL, DL, SU and SD clear the
+    wrap of the rows they move, EL 0, ECH, DCH and ED 0 end the cursor
+    row's wrap, and a scroll that keeps no scrollback recycles the retired
+    row with its flag, so copy and reflow join lines as Ghostty does;
+  - an explicit 0 makes CHT, CBT, IL, DL, DCH, SU and SD do nothing, and
+    HPR and VPR clear the wrap latch without moving;
+  - HPR, VPR, CHA, HPA and VPA move like a CUP to the cursor's position,
+    so in origin mode the other coordinate gains the margin offset;
+  - CUB is stopped only by column 1, CBT at the left margin only in origin
+    mode, a tab right of the margins does not move, a wrap lands on the left
+    margin, IND/RI outside the margins at the region edge do nothing, NEL
+    indexes before returning, `CSI s` is DECSLRM while DECLRMM is set, and
+    setting DECLRMM leaves the cursor alone;
+  - DECALN paints the pen colours and turns origin mode off;
+  - `?1049h` on the alternate screen and `?1047l` erase with the pen's
+    background, a cursor saved there survives, and REP repeats the last
+    character printed on either screen;
+  - RI that scrolls keeps the wrap latch, and with autowrap off it survives
+    CBT, later prints and a dropped wide character;
+  - the cell a wrapping wide character skips takes the whole pen, and ECH
+    and DCH reset such fillers; a DECSLRM scroll that splits a wide
+    character keeps the halves' style;
+  - in insert mode a wide character inserts before it wraps and not when
+    dropped; combining marks attach where Ghostty attaches them, with and
+    without mode 2027.
 
 ### Fixed
 

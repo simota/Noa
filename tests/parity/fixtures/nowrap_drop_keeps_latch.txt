@@ -1,0 +1,16 @@
+## cols: 4
+## rows: 2
+## mode: text
+## input:
+\e[?7lGFSG字\e[?7hR
+## expect:
+GFSG
+R
+# cursor: 1,1
+## why:
+A wide character dropped with autowrap off keeps the latch the G in the
+last column set, so once autowrap is back on R wraps (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 clears the latch when it drops the wide character, so
+R overwrites the G; Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

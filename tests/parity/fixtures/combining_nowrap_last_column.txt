@@ -1,0 +1,12 @@
+## cols: 5
+## rows: 1
+## mode: text
+## input:
+\e[?7lXYZWV\e[1;5H́
+## expect:
+XYZWV́
+# cursor: 0,4
+## why:
+With autowrap off and the cursor in the last column, a combining mark
+attaches to the character under the cursor (V), not the one before
+(Ghostty v1.3.1, mode 2027 on).

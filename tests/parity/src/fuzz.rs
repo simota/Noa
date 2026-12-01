@@ -8,15 +8,15 @@
 //! sequence that still diverges, ready to become a fixture.
 //!
 //! The generator is a seeded xorshift, so `--seed` reproduces a run. Tokens
-//! whose divergence is already declared in a fixture (DECSCA, DECSTR,
-//! DECSLRM) are left out of the vocabulary so they cannot mask new findings,
-//! and so is RIS, which the reference build mishandles (see `token`).
+//! whose divergence is declared in a fixture are left out of the vocabulary
+//! so they cannot mask new findings: DECSCA and DECSEL/DECSED (a `gap:`, noa
+//! has no protected cells), DECSTR (an `extension:`, Ghostty v1.3.1 ignores
+//! it) and TBC 0 (a `defect:`, Ghostty v1.3.1 toggles the stop instead of
+//! clearing it). TBC 3 and HTS stay in.
 //!
-//! A Ghostty divergence alone does not say noa is wrong: the reference
-//! build's Ghostty version is not pinned, and some of its behavior differs
-//! from xterm in ways not confirmed for shipping Ghostty. Triage replays the
-//! shrunk cases (`--fuzz-out DIR`) in xterm too; a case where both references
-//! agree against noa is a noa bug (see `tests/parity/README.md`).
+//! The reference is the released Ghostty v1.3.1 VT core, so a divergence is
+//! a difference from that release. The parity target is that release; a
+//! shrunk case (`--fuzz-out DIR`) becomes a fixture pinning what it does.
 
 use crate::fixture::escape_input;
 use crate::oracle::{Snapshot, compare};
@@ -81,7 +81,7 @@ pub fn token(rng: &mut Rng, cols: u16, rows: u16) -> Vec<u8> {
     let c = u64::from(cols) + 3;
     let r = u64::from(rows) + 3;
     let csi = |body: String| format!("\x1b[{body}").into_bytes();
-    match rng.below(40) {
+    match rng.below(47) {
         0..=7 => {
             // Text run: ASCII, sometimes wide or with a combining mark.
             let len = rng.below(6) + 1;
@@ -115,9 +115,7 @@ pub fn token(rng: &mut Rng, cols: u16, rows: u16) -> Vec<u8> {
             let f = *rng.pick(&['I', 'Z']);
             csi(format!("{}{f}", param(rng, 4)))
         }
-        17 => rng
-            .pick(&[&b"\x1bH"[..], b"\x1b[g", b"\x1b[0g", b"\x1b[3g"])
-            .to_vec(),
+        17 => rng.pick(&[&b"\x1bH"[..], b"\x1b[3g"]).to_vec(),
         18 | 19 => csi(format!("{};{}r", param(rng, r), param(rng, r))),
         20 => csi(String::from("r")),
         21 => {
@@ -139,9 +137,6 @@ pub fn token(rng: &mut Rng, cols: u16, rows: u16) -> Vec<u8> {
         }
         34 => b"\x1b[m".to_vec(),
         35 => csi(format!("{}n", rng.pick(&["5", "6"]))),
-        // RIS is left out: in the reference build a RIS followed by an
-        // alternate-screen switch shows stale cells or traps with an
-        // out-of-bounds memory access, so its cases say nothing about noa.
         36 => csi(format!("?1048{}", rng.pick(&['h', 'l']))),
         37 => {
             // A full-width line to exercise the pending-wrap latch.
@@ -149,7 +144,30 @@ pub fn token(rng: &mut Rng, cols: u16, rows: u16) -> Vec<u8> {
             fill.into_bytes()
         }
         38 => csi(format!("{}`", param(rng, c))),
-        _ => csi(format!("{}Z", param(rng, 3))),
+        39 => csi(format!("{}Z", param(rng, 3))),
+        40 => csi(format!("?69{}", rng.pick(&['h', 'l']))),
+        41 | 42 => csi(format!("{};{}s", param(rng, c), param(rng, c))),
+        43 => csi(format!("?2027{}", rng.pick(&['h', 'l']))),
+        44 => b"\x1bc".to_vec(),
+        45 => csi(format!(
+            "?{}{}",
+            rng.pick(&["6", "7"]),
+            rng.pick(&['h', 'l'])
+        )),
+        _ => {
+            // Underline styles and colours, which the reference reports.
+            let style = *rng.pick(&["4", "4:0", "4:1", "4:2", "4:3", "4:4", "4:5", "21", "24"]);
+            match rng.below(3) {
+                0 => csi(format!("{style}m")),
+                1 => csi(format!("{style};58;5;{}m", rng.below(256))),
+                _ => csi(format!(
+                    "{style};58:2::{}:{}:{}m",
+                    rng.below(256),
+                    rng.below(256),
+                    rng.below(256)
+                )),
+            }
+        }
     }
 }
 

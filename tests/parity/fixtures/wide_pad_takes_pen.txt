@@ -1,0 +1,16 @@
+## cols: 4
+## rows: 2
+## mode: attrs
+## input:
+XXXX\e[1;4H\e[4;31m漢
+## expect:
+0: [0-2] "XXX"
+0: [3-3] " " fg=1 attrs=underline
+1: [0-1] "漢" fg=1 attrs=underline
+# cursor: 1,2
+## why:
+The last-column cell a wrapping wide character skips takes the whole pen
+(red, underlined), not only its background (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 leaves the X in the last column; Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

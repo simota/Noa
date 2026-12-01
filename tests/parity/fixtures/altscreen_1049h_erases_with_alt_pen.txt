@@ -1,0 +1,14 @@
+## cols: 6
+## rows: 2
+## mode: attrs
+## input:
+\e[41m\e[?47h\e[?1047l\e[0m\e[?1049h
+## expect:
+0: [0-5] "      " bg=1
+1: [0-5] "      " bg=1
+# cursor: 0,0
+## why:
+?1049h from the primary screen erases the alternate screen before the
+cursor comes over from the primary, with the background of the pen the
+alternate screen last had (red here, from the ?1047l erase), not the
+current default pen (Ghostty v1.3.1).

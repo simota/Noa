@@ -116,6 +116,8 @@ pub fn run_case(
         rows: screen,
         cursor_report,
         replies,
+        cursor: None,
+        wraps: None,
     })
 }
 

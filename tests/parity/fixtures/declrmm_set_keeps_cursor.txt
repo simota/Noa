@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e[?69h\e[5;9s\e[1;2H\e[?69hX
+## expect:
+ X
+
+# cursor: 0,2
+## why:
+Setting DECLRMM again leaves the cursor outside the margins where it is
+(Ghostty v1.3.1).

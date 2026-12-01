@@ -1,0 +1,12 @@
+## cols: 4
+## rows: 2
+## mode: text
+## input:
+\e[4h\e[?7lCVDJK漢
+## expect:
+CVDK
+
+# cursor: 0,3 (pending-wrap)
+## why:
+In insert mode with autowrap off a wide character that is dropped inserts
+nothing, so K stays (Ghostty v1.3.1).

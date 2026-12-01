@@ -73,6 +73,12 @@ impl Csi {
     }
 
     /// Parameter at `idx`, resolving missing-or-`0` to `default`.
+    /// Parameter `idx` with an absent value read as 1 but an explicit 0
+    /// kept as 0, for controls that take a zero count literally.
+    pub fn literal_param(&self, idx: usize) -> u16 {
+        self.params().get(idx).copied().unwrap_or(1)
+    }
+
     pub fn param(&self, idx: usize, default: u16) -> u16 {
         match self.params().get(idx) {
             None | Some(0) => default,

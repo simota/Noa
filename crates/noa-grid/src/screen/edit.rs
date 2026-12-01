@@ -496,26 +496,36 @@ impl Screen {
     // ── vertical motion / scroll ────────────────────────────────────
 
     /// Index (IND / LF without CR): down one row, scrolling at the region bottom.
+    /// At the bottom margin with the cursor outside the DECSLRM margins it
+    /// neither scrolls nor moves (Ghostty v1.3.1).
     pub fn index(&mut self) {
         self.cursor.pending_wrap = false;
-        if self.cursor.y == self.region.bottom
-            && (self.left_margin()..=self.right_margin()).contains(&self.cursor.x)
-        {
-            self.scroll_up_region(1);
+        if self.cursor.y == self.region.bottom {
+            if (self.left_margin()..=self.right_margin()).contains(&self.cursor.x) {
+                self.scroll_up_region(1);
+            }
         } else if self.cursor.y + 1 < self.rows {
             self.cursor.y += 1;
         }
     }
 
     /// Reverse index (RI): up one row, scrolling down at the region top.
+    /// A move up clears the deferred-wrap latch; a scroll keeps it, so the
+    /// next print still wraps (Ghostty v1.3.1).
+    /// At the top margin with the cursor outside the DECSLRM margins it
+    /// neither scrolls nor moves.
     pub fn reverse_index(&mut self) {
-        self.cursor.pending_wrap = false;
-        if self.cursor.y == self.region.top
-            && (self.left_margin()..=self.right_margin()).contains(&self.cursor.x)
-        {
-            self.scroll_down_region(1);
-        } else if self.cursor.y > 0 {
-            self.cursor.y -= 1;
+        if self.cursor.y == self.region.top {
+            if (self.left_margin()..=self.right_margin()).contains(&self.cursor.x) {
+                self.scroll_down_region(1);
+            } else {
+                self.cursor.pending_wrap = false;
+            }
+        } else {
+            self.cursor.pending_wrap = false;
+            if self.cursor.y > 0 {
+                self.cursor.y -= 1;
+            }
         }
     }
 
@@ -541,6 +551,46 @@ impl Screen {
             evicted += self.scrollback.push_row_deferred(sealed);
         }
         evicted
+    }
+
+    /// `SU`: scroll the region up by `n` rows. A region that starts at the
+    /// top row scrolls like `IND` at its bottom (into scrollback on the
+    /// primary screen); one below it deletes `n` lines at its top, so, as
+    /// for DL, every row in it loses its soft-wrap flag (Ghostty v1.3.1).
+    pub fn scroll_up(&mut self, n: u16) {
+        let (top, bottom) = (self.region.top as usize, self.region.bottom as usize);
+        if top == 0 || top > bottom || self.has_narrow_horizontal_margins() {
+            self.scroll_up_region(n);
+            return;
+        }
+        let old_wraps = self.region_wraps(top, bottom);
+        self.scroll_up_region(n);
+        let n = usize::from(n).min(bottom - top + 1);
+        self.settle_shifted_wraps(top, bottom, n, &old_wraps);
+    }
+
+    /// The soft-wrap flags of rows `top..=bottom`.
+    fn region_wraps(&mut self, top: usize, bottom: usize) -> Vec<bool> {
+        self.grid.canonicalize()[top..=bottom]
+            .iter()
+            .map(|row| row.wrapped)
+            .collect()
+    }
+
+    /// Soft-wrap flags after IL, DL, SD, RI at the top margin, or SU below
+    /// the top row shifted rows `top..=bottom` by `n`, given the flags they
+    /// had before (`old`). Ghostty v1.3.1 shifts by swapping each row with
+    /// the one `n` away and clears the flag on both rows of every swap; a
+    /// row no swap reached (the middle of the region when `n` is more than
+    /// half of it, or all of it when `n` covers it) is only erased and
+    /// keeps the flag it had.
+    fn settle_shifted_wraps(&mut self, top: usize, bottom: usize, n: usize, old: &[bool]) {
+        let len = bottom + 1 - top;
+        let rows = self.grid.canonicalize();
+        for (i, row) in rows[top..=bottom].iter_mut().enumerate() {
+            let swapped = n < len && (i + n < len || i >= n);
+            row.wrapped = !swapped && old[i];
+        }
     }
 
     /// Scroll the scroll region up by `n` rows (top rows discarded; inc-1 has
@@ -609,8 +659,12 @@ impl Screen {
             } else {
                 // Scrollback disabled: the retiring rows' content is simply
                 // discarded, so blank them in place instead of sealing.
+                // Each keeps its soft-wrap flag: Ghostty v1.3.1 recycles a
+                // retired row as the new bottom row clearing only its cells.
                 for i in 0..n {
+                    let wrapped = self.grid[i].wrapped;
                     self.grid[i].clear(&blank);
+                    self.grid[i].wrapped = wrapped;
                 }
                 self.grid.advance_base(n);
                 // No scrollback to translate a cache against — every row's
@@ -638,11 +692,30 @@ impl Screen {
             self.note_scrollback_evictions(evicted);
             self.pin_viewport_for_scrollback_push(n, false);
         }
+        // Below the top row with a styled (BCE) blank, Ghostty v1.3.1
+        // scrolls by deleting lines at the region top, with DL's wrap rule.
+        let bce_delete = top > 0 && !Self::is_default_blank(&blank);
+        let old_wraps = if bce_delete {
+            self.region_wraps(top, bottom)
+        } else {
+            Vec::new()
+        };
         self.grid.canonicalize()[top..=bottom].rotate_left(n);
         if !recorded {
+            // Below the top row, as in the full-height branch, a retired row
+            // comes back at the bottom with its cells cleared but its
+            // soft-wrap flag kept; a region from the top row (on the
+            // alternate screen, which has no scrollback) gets fresh rows
+            // (Ghostty v1.3.1).
+            let keep = top > 0;
             for r in &mut self.grid.canonicalize()[(bottom + 1 - n)..=bottom] {
+                let wrapped = keep && r.wrapped;
                 r.clear(&blank);
+                r.wrapped = wrapped;
             }
+        }
+        if bce_delete {
+            self.settle_shifted_wraps(top, bottom, n, &old_wraps);
         }
         // `recorded && full_height` is impossible here (handled above), so
         // this is always the "rebuild the region" branch.
@@ -746,6 +819,7 @@ impl Screen {
             return;
         }
         let blank = self.blank();
+        let old_wraps = self.region_wraps(top, bottom);
         self.grid.canonicalize()[top..=bottom].rotate_right(n);
         for r in &mut self.grid.canonicalize()[top..(top + n)] {
             r.clear(&blank);
@@ -753,6 +827,8 @@ impl Screen {
         for r in &mut self.grid.canonicalize()[top..=bottom] {
             r.dirty = true;
         }
+        // SD and RI insert lines at the region top, with IL's wrap rule.
+        self.settle_shifted_wraps(top, bottom, n, &old_wraps);
         self.track_scroll_down(top, bottom, n);
     }
 
@@ -778,7 +854,7 @@ impl Screen {
             let row = &mut self.grid[y];
             row.mark_occupied(right + 1);
             Self::clear_moved_wide_pad(&mut row.cells[left..=right]);
-            Self::sanitize_wide_row(row, &blank);
+            Self::unpair_split_wide_cells(row);
             row.dirty = true;
         }
     }
@@ -799,7 +875,7 @@ impl Screen {
             let row = &mut self.grid[y];
             row.mark_occupied(right + 1);
             Self::clear_moved_wide_pad(&mut row.cells[left..=right]);
-            Self::sanitize_wide_row(row, &blank);
+            Self::unpair_split_wide_cells(row);
             row.dirty = true;
         }
     }
@@ -861,18 +937,6 @@ impl Screen {
         self.cursor.y = self.cursor.y.saturating_add(n).min(bottom);
     }
 
-    /// `VPR`: down `n` rows, stopped only by the last row, or by the bottom
-    /// margin in origin mode.
-    pub fn vertical_position_relative(&mut self, n: u16, origin: bool) {
-        self.cursor.pending_wrap = false;
-        let bottom = if origin {
-            self.region.bottom
-        } else {
-            self.rows.saturating_sub(1)
-        };
-        self.cursor.y = self.cursor.y.saturating_add(n.max(1)).min(bottom);
-    }
-
     pub fn cursor_forward(&mut self, n: u16) {
         self.cursor.pending_wrap = false;
         let n = n.max(1);
@@ -883,14 +947,12 @@ impl Screen {
             .min(self.cursor_right_bound());
     }
 
+    /// `CUB` (and `BS`): left `n` columns, stopped only by the screen's
+    /// first column. Ghostty v1.3.1 ignores the DECSLRM left margin here,
+    /// even in origin mode (xterm stops at it); CR does honour it.
     pub fn cursor_backward(&mut self, n: u16) {
         self.cursor.pending_wrap = false;
-        let n = n.max(1);
-        self.cursor.x = self
-            .cursor
-            .x
-            .saturating_sub(n)
-            .max(self.cursor_left_bound());
+        self.cursor.x = self.cursor.x.saturating_sub(n.max(1));
     }
 
     /// Absolute cursor placement (`CUP`/`HVP` with DECOM off). Ghostty's
@@ -927,34 +989,9 @@ impl Screen {
         self.cursor.x = col.saturating_sub(1).min(self.cols.saturating_sub(1));
     }
 
-    pub(crate) fn cursor_col_abs_with_origin(&mut self, col: u16, origin: bool) {
-        if !origin {
-            self.cursor_col_abs(col);
-            return;
-        }
-        self.cursor.pending_wrap = false;
-        self.cursor.x = self
-            .left_margin()
-            .saturating_add(col.saturating_sub(1))
-            .min(self.right_margin());
-    }
-
     pub fn cursor_row_abs(&mut self, row: u16) {
         self.cursor.pending_wrap = false;
         self.cursor.y = row.saturating_sub(1).min(self.rows.saturating_sub(1));
-    }
-
-    pub(crate) fn cursor_row_abs_with_origin(&mut self, row: u16, origin: bool) {
-        if !origin {
-            self.cursor_row_abs(row);
-            return;
-        }
-        self.cursor.pending_wrap = false;
-        self.cursor.y = self
-            .region
-            .top
-            .saturating_add(row.saturating_sub(1))
-            .min(self.region.bottom);
     }
 
     /// Home is the top-left of the scrolling region under DECOM and of the
@@ -976,21 +1013,29 @@ impl Screen {
 
     // HT/CHT/CBT leave the deferred-wrap latch alone (xterm, Ghostty): at
     // the right margin a tab does not move, and the next print still wraps.
+    /// `HT`/`CHT`: stopped by the right margin; a cursor already beyond it
+    /// does not move (Ghostty v1.3.1).
     pub fn tab(&mut self, n: u16) {
+        let right = self.right_margin();
+        if self.cursor.x >= right {
+            return;
+        }
         for _ in 0..n.max(1) {
-            self.cursor.x = self
-                .tabstops
-                .next(self.cursor.x, self.cols)
-                .min(self.cursor_right_bound());
+            self.cursor.x = self.tabstops.next(self.cursor.x, self.cols).min(right);
         }
     }
 
-    pub fn tab_back(&mut self, n: u16) {
+    /// `CBT`: stopped by the DECSLRM left margin only in origin mode with
+    /// the cursor at or right of it, else by the screen's first column
+    /// (Ghostty v1.3.1).
+    pub fn tab_back(&mut self, n: u16, origin: bool) {
+        let left = if origin && self.cursor.x >= self.left_margin() {
+            self.left_margin()
+        } else {
+            0
+        };
         for _ in 0..n.max(1) {
-            self.cursor.x = self
-                .tabstops
-                .prev(self.cursor.x)
-                .max(self.cursor_left_bound());
+            self.cursor.x = self.tabstops.prev(self.cursor.x).max(left);
         }
     }
 
@@ -1009,9 +1054,8 @@ impl Screen {
     /// DECLRMM on. Margins stay unset (`None` already means the full width,
     /// which is what enabling the mode leaves in effect) until DECSLRM sets
     /// them; so does any margin a previous DECSLRM left in place.
-    pub fn enable_horizontal_margins(&mut self) {
-        self.cursor.x = self.clamp_x_to_margins(self.cursor.x);
-    }
+    /// Setting DECLRMM leaves the cursor where it is (Ghostty v1.3.1).
+    pub fn enable_horizontal_margins(&mut self) {}
 
     pub fn disable_horizontal_margins(&mut self) {
         self.horizontal_margins = None;
@@ -1077,6 +1121,9 @@ impl Screen {
                 let cols = self.grid[y].cells.len();
                 self.grid[y].fill_range(x..cols, &blank);
                 Self::heal_erase_edges(&mut self.grid[y], x..cols, &blank);
+                // Like EL 0, erasing to the end of the cursor row ends its
+                // soft wrap (Ghostty v1.3.1); ED 1 keeps the cursor row's.
+                self.grid[y].wrapped = false;
                 self.grid[y].dirty = true;
                 for r in &mut self.grid.canonicalize()[y + 1..] {
                     r.clear(&blank);
@@ -1123,15 +1170,23 @@ impl Screen {
         };
         row.fill_range(range.clone(), &blank);
         Self::heal_erase_edges(row, range, &blank);
+        // Erasing to the end of the row ends its soft wrap; EL 1 and EL 2
+        // keep it (Ghostty v1.3.1).
+        if mode == EraseLine::Right {
+            row.wrapped = false;
+        }
         row.dirty = true;
     }
 
-    /// `DECALN` — fill every cell of the active screen with `'E'` (default
-    /// attributes), reset the scroll region and left/right margins, and
-    /// home the cursor. Modes are untouched; the pen loses its attribute
-    /// flags but keeps its colours. xterm and Ghostty agree on all of this.
+    /// `DECALN` — reset the scroll region and left/right margins, fill
+    /// every cell of the active screen with `'E'`, and home the cursor.
+    /// Modes are untouched. The pen loses its attribute flags and its
+    /// underline colour but keeps its foreground and background, and the
+    /// `E` cells take those two colours: Ghostty v1.3.1 does this (xterm
+    /// fills with default colours).
     pub fn screen_alignment_test(&mut self) {
         self.cursor.attrs = CellAttrs::empty();
+        self.cursor.underline_color = None;
         self.region = ScrollRegion {
             top: 0,
             bottom: self.rows.saturating_sub(1),
@@ -1139,6 +1194,8 @@ impl Screen {
         self.horizontal_margins = None;
         let template = Cell {
             ch: 'E',
+            fg: self.cursor.fg,
+            bg: self.cursor.bg,
             ..Cell::default()
         };
         for row in &mut self.grid {
@@ -1185,6 +1242,7 @@ impl Screen {
         if x < self.left_margin() as usize || x > right {
             return;
         }
+        self.reset_wide_pads_for_erase(x, &blank);
         let len = right + 1 - x;
         let n = (n.max(1) as usize).min(len);
         let row = &mut self.grid[y];
@@ -1192,7 +1250,13 @@ impl Screen {
         for c in &mut row.cells[right + 1 - n..=right] {
             c.set_from(&blank);
         }
-        Self::clear_moved_wide_pad(&mut row.cells[x..=right]);
+        // A wide-wrap filler DCH moves off the last column becomes a plain
+        // erased cell (Ghostty v1.3.1 resets the spacer head it shifts).
+        for cell in &mut row.cells[x..=right] {
+            if cell.attrs.contains(CellAttrs::WIDE_PAD) {
+                cell.set_from(&blank);
+            }
+        }
         // The left shift only moves content toward lower indices (the cells
         // it wraps to the end are overwritten by the fill), so the existing
         // watermark stays a valid bound — unless the fill is a styled (BCE)
@@ -1201,19 +1265,63 @@ impl Screen {
             row.mark_all();
         }
         Self::sanitize_wide_row(row, &blank);
+        // DCH ends the row's soft wrap (Ghostty v1.3.1); ICH keeps it.
+        row.wrapped = false;
         row.dirty = true;
+    }
+
+    /// ECH and DCH reset wide-wrap fillers the way Ghostty v1.3.1 resets
+    /// its spacer heads: the one at the end of the cursor row, if the row is
+    /// still soft-wrapped (they end the wrap), becomes a plain erased cell,
+    /// and when they reach the
+    /// wide character that wrapped to the start of the row (columns 0-1),
+    /// the filler it left in the row above becomes a blank (that row stays
+    /// wrapped). Printing over it, EL, ICH and ED leave the fillers alone.
+    fn reset_wide_pads_for_erase(&mut self, x: usize, blank: &Cell) {
+        let y = self.cursor.y as usize;
+        let row = &mut self.grid[y];
+        let wrapped = row.wrapped;
+        if wrapped
+            && let Some(last) = row.cells.last_mut()
+            && last.attrs.contains(CellAttrs::WIDE_PAD)
+        {
+            last.set_from(blank);
+            row.mark_all();
+            row.dirty = true;
+        }
+        if x > 1
+            || y == 0
+            || !self.grid[y]
+                .cells
+                .first()
+                .is_some_and(|cell| cell.attrs.contains(CellAttrs::WIDE))
+        {
+            return;
+        }
+        let above = &mut self.grid[y - 1];
+        if let Some(last) = above.cells.last_mut()
+            && last.attrs.contains(CellAttrs::WIDE_PAD)
+        {
+            last.set_from(blank);
+            last.attrs.insert(CellAttrs::WIDE_PAD);
+            above.mark_all();
+            above.dirty = true;
+        }
     }
 
     pub fn erase_chars(&mut self, n: u16) {
         self.cursor.pending_wrap = false;
         let blank = self.blank();
         let x = self.cursor.x as usize;
+        self.reset_wide_pads_for_erase(x, &blank);
         let y = self.cursor.y as usize;
         let len = self.cols as usize - x;
         let n = (n.max(1) as usize).min(len);
         let row = &mut self.grid[y];
         row.fill_range(x..x + n, &blank);
         Self::heal_erase_edges(row, x..x + n, &blank);
+        // ECH ends the row's soft wrap wherever it erases (Ghostty v1.3.1).
+        row.wrapped = false;
         row.dirty = true;
     }
 
@@ -1240,6 +1348,7 @@ impl Screen {
             return;
         }
         let blank = self.blank();
+        let old_wraps = self.region_wraps(start, bottom);
         self.grid.canonicalize()[start..=bottom].rotate_right(n);
         for r in &mut self.grid.canonicalize()[start..start + n] {
             r.clear(&blank);
@@ -1247,6 +1356,7 @@ impl Screen {
         for r in &mut self.grid.canonicalize()[start..=bottom] {
             r.dirty = true;
         }
+        self.settle_shifted_wraps(start, bottom, n, &old_wraps);
         // Placements stay put: Kitty (and Ghostty 1.4.0) scroll images only
         // for IND/RI/SU/SD, not IL/DL.
     }
@@ -1274,6 +1384,7 @@ impl Screen {
             return;
         }
         let blank = self.blank();
+        let old_wraps = self.region_wraps(start, bottom);
         self.grid.canonicalize()[start..=bottom].rotate_left(n);
         for r in &mut self.grid.canonicalize()[bottom + 1 - n..=bottom] {
             r.clear(&blank);
@@ -1281,6 +1392,7 @@ impl Screen {
         for r in &mut self.grid.canonicalize()[start..=bottom] {
             r.dirty = true;
         }
+        self.settle_shifted_wraps(start, bottom, n, &old_wraps);
         // Placements stay put: Kitty (and Ghostty 1.4.0) scroll images only
         // for IND/RI/SU/SD, not IL/DL.
     }

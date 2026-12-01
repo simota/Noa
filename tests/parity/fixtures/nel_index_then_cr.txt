@@ -1,0 +1,12 @@
+## cols: 10
+## rows: 2
+## mode: text
+## input:
+\e[?69h\e[1;2sAB\e[2;8H\eEC
+## expect:
+AB
+C
+# cursor: 1,1
+## why:
+NEL indexes, then returns: right of the DECSLRM margins its index at the
+bottom row does not scroll, and CR then goes to column 1 (Ghostty v1.3.1).

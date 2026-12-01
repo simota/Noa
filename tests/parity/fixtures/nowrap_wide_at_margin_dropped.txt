@@ -5,7 +5,7 @@
 HOSY\e[?7lCVTU字
 ## expect:
 HOSYCU
-# cursor: 0,5
+# cursor: 0,5 (pending-wrap)
 ## why:
 With autowrap off, a wide character that does not fit before the right
 margin is dropped and the last cell keeps "U" (xterm and Ghostty agree).

@@ -518,31 +518,41 @@ fn dispatch<H: Handler>(action: Action, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>)
     }
 }
 
+/// Run `f` with the first parameter (default 1) unless it is an explicit 0.
+fn nonzero(csi: &Csi, f: impl FnOnce(u16)) {
+    let n = csi.literal_param(0);
+    if n > 0 {
+        f(n);
+    }
+}
+
 fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) {
     let plain = csi.private == 0 && csi.intermediates().is_empty();
     match csi.final_byte {
         b'@' if plain => h.insert_blank_chars(csi.param(0, 1)),
         b'A' => h.cursor_up(csi.param(0, 1)),
         b'B' => h.cursor_down(csi.param(0, 1)),
-        b'e' => h.vertical_position_relative(csi.param(0, 1)),
-        b'C' | b'a' => h.cursor_forward(csi.param(0, 1)),
+        // HPR and VPR take an explicit 0 literally (Ghostty v1.3.1: the
+        // cursor stays, the deferred-wrap latch is cleared).
+        b'e' => h.vertical_position_relative(csi.literal_param(0)),
+        b'a' => h.horizontal_position_relative(csi.literal_param(0)),
+        b'C' => h.cursor_forward(csi.param(0, 1)),
         b'D' => h.cursor_backward(csi.param(0, 1)),
         b'E' => h.cursor_next_line(csi.param(0, 1)),
         b'F' => h.cursor_prev_line(csi.param(0, 1)),
         b'G' | b'`' => h.cursor_col_abs(csi.param(0, 1)),
-        b'I' if plain => h.tab(csi.param(0, 1)),
-        b'L' if plain => h.insert_lines(csi.param(0, 1)),
-        b'M' if plain => h.delete_lines(csi.param(0, 1)),
-        b'P' if plain => h.delete_chars(csi.param(0, 1)),
-        b'S' if plain => h.scroll_up(csi.param(0, 1)),
-        // SD: an explicit 0 scrolls nothing (xterm and Ghostty agree), unlike
-        // most controls, where 0 means the default of 1.
-        b'T' if plain => match csi.params().first() {
-            Some(0) => {}
-            _ => h.scroll_down(csi.param(0, 1)),
-        },
+        // CHT, CBT, IL, DL, DCH, SU and SD with an explicit 0 do nothing at
+        // all, not even clear the latch: Ghostty v1.3.1 takes the count
+        // literally (xterm treats 0 as 1). ICH, ECH and REP treat 0 as 1
+        // there, like the cursor motions above.
+        b'I' if plain => nonzero(csi, |n| h.tab(n)),
+        b'L' if plain => nonzero(csi, |n| h.insert_lines(n)),
+        b'M' if plain => nonzero(csi, |n| h.delete_lines(n)),
+        b'P' if plain => nonzero(csi, |n| h.delete_chars(n)),
+        b'S' if plain => nonzero(csi, |n| h.scroll_up(n)),
+        b'T' if plain => nonzero(csi, |n| h.scroll_down(n)),
         b'X' if plain => h.erase_chars(csi.param(0, 1)),
-        b'Z' if plain => h.tab_back(csi.param(0, 1)),
+        b'Z' if plain => nonzero(csi, |n| h.tab_back(n)),
         b'b' if plain => h.repeat_preceding_char(csi.param(0, 1)),
         b'd' => h.cursor_row_abs(csi.param(0, 1)),
         b'H' | b'f' => h.cursor_position(csi.param(0, 1), csi.param(1, 1)),
@@ -656,7 +666,7 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
             _ => {}
         },
         b'r' if csi.private == 0 => h.set_scroll_region(csi.param(0, 1), csi.param(1, 0)),
-        b's' if csi.private == 0 && csi.params().is_empty() => h.save_cursor(),
+        b's' if csi.private == 0 && csi.params().is_empty() => h.save_cursor_or_reset_margins(),
         b's' if csi.private == 0 => h.set_horizontal_margins(csi.param(0, 1), csi.param(1, 0)),
         b's' if csi.private == b'>' && csi.intermediates().is_empty() => {
             if csi.params().len() <= 1 {
@@ -723,9 +733,11 @@ fn dispatch_esc<H: Handler>(esc: &Esc, h: &mut H) {
             b'M' => h.reverse_index(),               // RI
             b'D' => h.linefeed(),                    // IND (index, no CR)
             b'E' => {
-                // NEL
-                h.carriage_return();
+                // NEL: index, then carriage return (Ghostty v1.3.1). The
+                // order shows outside DECSLRM margins, where the index of
+                // a cursor right of the margin does not scroll.
                 h.linefeed();
+                h.carriage_return();
             }
             b'H' => h.set_tab_stop(), // HTS
             _ => {}

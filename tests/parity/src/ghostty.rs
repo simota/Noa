@@ -1,19 +1,21 @@
 //! Ghostty's own VT core as a reference terminal for [`crate::oracle`].
 //!
 //! xterm is only a stand-in for Ghostty. This backend runs Ghostty's VT core
-//! itself: the `ghostty-web` npm package compiles Ghostty's terminal source
-//! (`Terminal`, `Screen`, the stream parser) to WebAssembly behind a small C
-//! API. `ghostty/driver.mjs` loads that wasm under Node and answers one case
-//! per request line; `scripts/parity-oracle.sh --reference ghostty` fetches
-//! the pinned package, checks its integrity and points this module at it.
-//! Nothing of Ghostty is vendored, copied or linked into noa.
+//! itself: the `@wterm/ghostty` npm package compiles the released Ghostty
+//! v1.3.1 terminal source (`Terminal`, `Screen`, the stream parser) to
+//! WebAssembly behind a small export layer. `ghostty/driver.mjs` loads that
+//! wasm under Node and answers one case per request line;
+//! `scripts/parity-oracle.sh --reference ghostty` fetches the pinned package,
+//! checks its integrity and points this module at it. Nothing of Ghostty is
+//! vendored, copied or linked into noa.
 //!
 //! What the API can report decides what is compared (see
 //! [`Snapshot::as_ghostty_reports`]): every cell of the active screen with
-//! its codepoints, width, resolved foreground/background RGB and eight style
-//! flags, plus the replies the core writes back, which in this build are
-//! only DSR 5 and DSR 6 (CPR). The deferred-wrap latch is not reported; the
-//! cursor comes from the same CPR probe the xterm backend uses.
+//! its codepoints, width, resolved foreground/background RGB, eight style
+//! flags, underline style and underline colour, plus the replies the core
+//! writes back. Overline is not reported. The deferred-wrap latch is not
+//! reported either; the cursor comes from the same CPR probe the xterm
+//! backend uses.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -29,16 +31,26 @@ const FG_DEFAULT: (u8, u8, u8) = (0x0c, 0x0d, 0x0e);
 const BG_DEFAULT: (u8, u8, u8) = (0x0e, 0x0d, 0x0c);
 const PALETTE_BASE: (u8, u8) = (0x0a, 0x0b); // entry n is 0a0b(n+1)
 
-/// Ghostty's cell style bits as the wasm API reports them.
+/// The cell style bits as the export layer packs them. The underline bit is
+/// left out: the underline style field says which underline a cell has.
 const FLAGS: &[(u8, &str)] = &[
     (1, "bold"),
-    (2, "italic"),
-    (4, "underline"),
-    (8, "strike"),
-    (16, "inverse"),
-    (32, "invisible"),
-    (64, "blink"),
-    (128, "faint"),
+    (2, "faint"),
+    (4, "italic"),
+    (16, "blink"),
+    (32, "inverse"),
+    (64, "invisible"),
+    (128, "strike"),
+];
+
+/// Ghostty's underline styles, by their enum value.
+const UNDERLINES: &[&str] = &[
+    "",
+    "underline",
+    "double-underline",
+    "curly-underline",
+    "dotted-underline",
+    "dashed-underline",
 ];
 
 /// A running driver process (one Node instance with the wasm loaded).
@@ -110,9 +122,24 @@ impl Drop for Ghostty {
 pub fn parse_case(lines: &[String], cols: u16, rows: u16) -> Result<Snapshot, String> {
     let mut screen = Vec::new();
     let mut written: Option<Vec<u8>> = None;
+    let mut cursor = None;
+    let mut wraps = None;
     for line in lines {
         if let Some(cells) = line.strip_prefix("R ") {
             screen.push(parse_row(cells, cols)?);
+        } else if let Some(pos) = line.strip_prefix("C ") {
+            let mut parts = pos.split(' ').map(str::parse::<u16>);
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(Ok(row)), Some(Ok(col)), None) => cursor = Some((row, col)),
+                _ => return Err(format!("bad cursor line `{line}`")),
+            }
+        } else if let Some(flags) = line.strip_prefix("W ") {
+            // Bit 0 of each digit: the row wrapped into the next one.
+            let parsed: Option<Vec<bool>> = flags
+                .chars()
+                .map(|c| c.to_digit(10).map(|d| d & 1 == 1))
+                .collect();
+            wraps = Some(parsed.ok_or_else(|| format!("bad wrap line `{line}`"))?);
         } else if let Some(hex) = line.strip_prefix("P") {
             written = Some(unhex(hex.trim())?);
         } else {
@@ -131,6 +158,8 @@ pub fn parse_case(lines: &[String], cols: u16, rows: u16) -> Result<Snapshot, St
         rows: screen,
         cursor_report,
         replies,
+        cursor: Some(cursor.ok_or("driver sent no cursor line")?),
+        wraps: Some(wraps.ok_or("driver sent no wrap line")?),
     })
 }
 
@@ -146,7 +175,7 @@ fn parse_row(cells: &str, cols: u16) -> Result<Vec<OCell>, String> {
     let mut after_wide = false;
     for field in fields {
         let parts: Vec<&str> = field.split('/').collect();
-        let [cps, fg, bg, flags, width] = parts[..] else {
+        let [cps, fg, bg, flags, width, underline, underline_color] = parts[..] else {
             return Err(format!("bad driver cell `{field}`"));
         };
         let width: u8 = width
@@ -189,13 +218,25 @@ fn parse_row(cells: &str, cols: u16) -> Result<Vec<OCell>, String> {
             .filter(|(bit, _)| bits & bit != 0)
             .map(|(_, name)| *name)
             .collect();
+        let underline: usize = underline
+            .parse()
+            .map_err(|_| format!("bad underline style in `{field}`"))?;
+        match UNDERLINES.get(underline) {
+            Some(&"") => {}
+            Some(name) => names.push(name),
+            None => return Err(format!("unknown underline style in `{field}`")),
+        }
         names.sort_unstable();
+        let underline_color = match underline_color {
+            "-" => None,
+            hex => Some(decode_color(hex, FG_DEFAULT)?),
+        };
         row.push(OCell {
             text,
             style: OStyle {
                 fg: decode_color(fg, FG_DEFAULT)?,
                 bg: decode_color(bg, BG_DEFAULT)?,
-                underline_color: None,
+                underline_color,
                 flags: names,
             },
         });
@@ -206,6 +247,9 @@ fn parse_row(cells: &str, cols: u16) -> Result<Vec<OCell>, String> {
 /// Map a resolved `rrggbb` back to what the stream asked for: the default
 /// sentinel, a base palette sentinel, a 256-colour table entry, or RGB.
 fn decode_color(hex: &str, default: (u8, u8, u8)) -> Result<OColor, String> {
+    if hex == "-" {
+        return Ok(OColor::Default);
+    }
     let bytes = unhex(hex)?;
     let [r, g, b] = bytes[..] else {
         return Err(format!("bad colour `{hex}`"));

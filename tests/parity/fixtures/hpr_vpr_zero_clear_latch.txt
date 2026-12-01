@@ -1,0 +1,18 @@
+## cols: 8
+## rows: 3
+## mode: text
+## input:
+abcdefgh\e[0aX\r\n12345678\e[0eY
+## expect:
+abcdefgX
+1234567Y
+
+# cursor: 1,7 (pending-wrap)
+## why:
+HPR and VPR with an explicit 0 do not move the cursor but clear the
+deferred-wrap latch, so X and Y overwrite the last column instead of
+wrapping (Ghostty v1.3.1).
+## divergence:
+reference: xterm 390 treats an explicit 0 as 1 (the move to the last column
+is a no-op that clears the latch, so X matches, but VPR moves down); Ghostty v1.3.1 (the Ghostty
+reference) does what noa does.

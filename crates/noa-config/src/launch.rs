@@ -30,9 +30,13 @@ pub enum LaunchCommand {
     /// shell integration chosen from its name, like the default shell.
     /// An unprefixed single word naming a known shell (`command = fish`).
     Shell(String),
-    /// An argv run as given: no login flag, no shell integration.
-    /// `direct:ARGS` (split on whitespace) or an unprefixed single word
-    /// that is not a known shell (`command = tmux`).
+    /// An unprefixed single word that is not a known shell
+    /// (`command = tmux`): run as is, with no arguments added — unless
+    /// `shell-integration` names a shell, which declares it a wrapper or
+    /// renamed shell, and it is then started like [`Self::Shell`].
+    Program(String),
+    /// An argv run as given: no login flag, no shell integration, whatever
+    /// `shell-integration` says. `direct:ARGS` (split on whitespace).
     Direct(Vec<String>),
     /// A command line run by `/bin/sh -c`. `shell:LINE`, or an unprefixed
     /// value with whitespace (`command = tmux new -A -s main`).
@@ -61,14 +65,14 @@ impl LaunchCommand {
         if is_login_shell(value) {
             Some(Self::Shell(value.to_string()))
         } else {
-            Some(Self::Direct(vec![value.to_string()]))
+            Some(Self::Program(value.to_string()))
         }
     }
 
     /// The value as written back to a config file; parses to `self`.
     pub fn config_value(&self) -> String {
         match self {
-            Self::Shell(program) => program.clone(),
+            Self::Shell(program) | Self::Program(program) => program.clone(),
             Self::Direct(argv) => format!("direct:{}", argv.join(" ")),
             Self::ShellLine(line) => format!("shell:{line}"),
         }
@@ -77,10 +81,20 @@ impl LaunchCommand {
     /// What to spawn, with `~/` in a program path expanded against `home`:
     /// `(shell, argv)`. A [`Self::Shell`] fills only `shell` (the child
     /// keeps its login flag and shell integration); the other forms fill
-    /// only `argv`, which runs instead of any shell.
-    pub fn spawn_parts(&self, home: Option<&Path>) -> (Option<String>, Option<Vec<String>>) {
+    /// only `argv`, which runs instead of any shell. A [`Self::Program`] is
+    /// a shell only when `forced_integration` (`shell-integration = bash`,
+    /// `zsh` or `fish`) says what kind of shell it is.
+    pub fn spawn_parts(
+        &self,
+        home: Option<&Path>,
+        forced_integration: bool,
+    ) -> (Option<String>, Option<Vec<String>>) {
         match self {
             Self::Shell(program) => (Some(expand_home(program, home)), None),
+            Self::Program(program) if forced_integration => {
+                (Some(expand_home(program, home)), None)
+            }
+            Self::Program(program) => (None, Some(vec![expand_home(program, home)])),
             Self::Direct(argv) => {
                 let mut argv = argv.clone();
                 if let Some(program) = argv.first_mut() {
@@ -423,7 +437,7 @@ mod tests {
     fn a_bare_non_shell_program_runs_directly_without_a_login_flag() {
         assert_eq!(
             LaunchCommand::parse("tmux"),
-            Some(LaunchCommand::Direct(vec!["tmux".into()]))
+            Some(LaunchCommand::Program("tmux".into()))
         );
     }
 
@@ -435,7 +449,7 @@ mod tests {
             LaunchCommand::ShellLine("tmux new -A -s main".into())
         );
         assert_eq!(
-            command.spawn_parts(None),
+            command.spawn_parts(None, false),
             (
                 None,
                 Some(vec![
@@ -480,16 +494,27 @@ mod tests {
     fn spawn_parts_expand_home_in_the_program_only() {
         let home = Path::new("/home/u");
         assert_eq!(
-            LaunchCommand::Shell("~/bin/fish".into()).spawn_parts(Some(home)),
+            LaunchCommand::Shell("~/bin/fish".into()).spawn_parts(Some(home), false),
             (Some("/home/u/bin/fish".into()), None)
         );
         assert_eq!(
-            LaunchCommand::Direct(vec!["~/bin/tool".into(), "~/x".into()]).spawn_parts(Some(home)),
+            LaunchCommand::Direct(vec!["~/bin/tool".into(), "~/x".into()])
+                .spawn_parts(Some(home), true),
             (None, Some(vec!["/home/u/bin/tool".into(), "~/x".into()]))
         );
         assert_eq!(
-            LaunchCommand::Shell("~/bin/fish".into()).spawn_parts(None),
+            LaunchCommand::Shell("~/bin/fish".into()).spawn_parts(None, false),
             (Some("~/bin/fish".into()), None)
+        );
+        // A wrapper is a shell only once `shell-integration` names its kind.
+        let wrapper = LaunchCommand::parse("~/bin/my-shell").unwrap();
+        assert_eq!(
+            wrapper.spawn_parts(Some(home), false),
+            (None, Some(vec!["/home/u/bin/my-shell".into()]))
+        );
+        assert_eq!(
+            wrapper.spawn_parts(Some(home), true),
+            (Some("/home/u/bin/my-shell".into()), None)
         );
     }
 

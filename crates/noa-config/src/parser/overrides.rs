@@ -165,7 +165,15 @@ pub(crate) fn build_overrides(
                 None => launch.env.push(EnvEdit::Clear),
                 Some(value) => match EnvEdit::parse(value) {
                     Some(edit) => launch.env.push(edit),
-                    None => diagnostics.push(invalid_value_diagnostic(path, "env", value)),
+                    // The value may be a secret: name only the variable.
+                    None => diagnostics.push(invalid_value_diagnostic(
+                        path,
+                        "env",
+                        &match value.split_once('=') {
+                            Some((key, _)) => format!("{}=<redacted>", key.trim()),
+                            None => "<redacted>".to_string(),
+                        },
+                    )),
                 },
             },
             "term" => {

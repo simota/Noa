@@ -42,7 +42,8 @@ pub(crate) fn pane_pty_config(
         ..PtyConfig::default()
     };
     if let Some(command) = request.command.as_ref().or(launch.command.as_ref()) {
-        let (shell, argv) = command.spawn_parts(home);
+        let forced = launch.shell_integration.forced_shell().is_some();
+        let (shell, argv) = command.spawn_parts(home, forced);
         config.shell = shell;
         config.command = argv;
     }
@@ -235,6 +236,35 @@ mod tests {
                 ("A".to_string(), "2".to_string()),
             ]
         );
+    }
+
+    // `shell-integration = bash` declares an unprefixed wrapper a shell, so
+    // it gets the integration; `direct:` still opts out.
+    #[test]
+    fn forced_integration_makes_a_wrapper_a_shell() {
+        let launch = LaunchConfig {
+            command: LaunchCommand::parse("/opt/bin/my-shell"),
+            shell_integration: ShellIntegrationSetting::Bash,
+            ..LaunchConfig::default()
+        };
+        let config = pane_pty_config(&launch, size(), PaneLaunchRequest::default(), None);
+        assert_eq!(config.shell.as_deref(), Some("/opt/bin/my-shell"));
+        assert_eq!(config.command, None);
+        assert_eq!(config.integration_shell.as_deref(), Some("bash"));
+
+        let launch = LaunchConfig {
+            command: LaunchCommand::parse("direct:/opt/bin/my-shell"),
+            ..launch
+        };
+        let config = pane_pty_config(&launch, size(), PaneLaunchRequest::default(), None);
+        assert_eq!(config.command, Some(vec!["/opt/bin/my-shell".to_string()]));
+
+        let launch = LaunchConfig {
+            command: LaunchCommand::parse("tmux"),
+            ..LaunchConfig::default()
+        };
+        let config = pane_pty_config(&launch, size(), PaneLaunchRequest::default(), None);
+        assert_eq!(config.command, Some(vec!["tmux".to_string()]));
     }
 
     #[test]

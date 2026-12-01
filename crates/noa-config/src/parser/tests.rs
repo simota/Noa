@@ -2571,3 +2571,14 @@ fn selection_word_chars_keeps_the_value_as_written() {
     assert_eq!(overrides.selection_word_chars.as_deref(), Some(" /;:="));
     assert!(is_supported_scalar_key("selection-word-chars"));
 }
+
+// An `env` value may be a secret: a diagnostic names the variable only.
+#[test]
+fn invalid_env_diagnostics_never_print_the_value() {
+    let (_, diagnostics) = parse_overrides(path(), "env = API-TOKEN=hunter2\nenv = hunter3\n");
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(diagnostics[0].message.contains("API-TOKEN=<redacted>"));
+    for diagnostic in &diagnostics {
+        assert!(!diagnostic.message.contains("hunter"), "{diagnostic:?}");
+    }
+}

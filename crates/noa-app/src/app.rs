@@ -764,6 +764,17 @@ fn prespawn_matches(config: &PtyConfig, anticipated: &PtyConfig) -> bool {
     config == anticipated
 }
 
+/// Whether the first pane's child may be started before the first pane's
+/// request is known. A prespawn that turns out not to match (a restored
+/// session's saved cwd, say) is killed, and that is harmless for a shell
+/// but not for a command that has already done its work: a configured
+/// `command` / `initial-command` would run twice, once in the wrong
+/// directory. The CLI `-e` is safe because it suppresses session restore,
+/// so its first pane is always the anticipated one.
+fn prespawn_is_safe(anticipated: &PtyConfig, cli_command: bool) -> bool {
+    anticipated.command.is_none() || cli_command
+}
+
 /// Ghostty 1.4.0's `GHOSTTY_SURFACE_ID` (`Surface.zig`), named for Noa: a
 /// random nonzero 64-bit id, as 16 hex digits, unique to each pane's child.
 const SURFACE_ID_ENV: &str = "NOA_SURFACE_ID";
@@ -841,16 +852,18 @@ impl App {
         // creation, GPU init) — see the `prespawned_pty` field doc. Client
         // mode attaches to a remote pane and never spawns locally, so skip
         // it there.
-        let prespawned_pty = (config.client_remote.is_none()).then(|| {
-            let anticipated = crate::launch::pane_pty_config(
-                &config.launch,
-                GridSize::new(config.cols, config.rows),
-                crate::launch::PaneLaunchRequest {
-                    command: initial_command.clone(),
-                    ..Default::default()
-                },
-                dirs::home_dir().as_deref(),
-            );
+        let anticipated = crate::launch::pane_pty_config(
+            &config.launch,
+            GridSize::new(config.cols, config.rows),
+            crate::launch::PaneLaunchRequest {
+                command: initial_command.clone(),
+                ..Default::default()
+            },
+            dirs::home_dir().as_deref(),
+        );
+        let prespawn = config.client_remote.is_none()
+            && prespawn_is_safe(&anticipated, config.launch_command.is_some());
+        let prespawned_pty = prespawn.then(|| {
             let spawn_config = anticipated.clone();
             PrespawnedPty {
                 config: anticipated,
@@ -1227,6 +1240,21 @@ mod tests {
         let mut other_term = base();
         other_term.term = "xterm".into();
         assert!(!prespawn_matches(&other_term, &base()));
+    }
+
+    // A configured command is not started speculatively: session restore
+    // could reject the prespawn after it already ran. A configured shell
+    // and the CLI `-e` (which suppresses restore) still prespawn.
+    #[test]
+    fn only_shells_and_the_cli_command_are_prespawned() {
+        assert!(prespawn_is_safe(&default_prespawn(), false));
+        assert!(!prespawn_is_safe(&command_prespawn(), false));
+        assert!(prespawn_is_safe(&command_prespawn(), true));
+        let shell = PtyConfig {
+            shell: Some("/bin/fish".into()),
+            ..default_prespawn()
+        };
+        assert!(prespawn_is_safe(&shell, false));
     }
 
     // With launch settings configured, the first pane's request is built by

@@ -1,0 +1,347 @@
+//! Exercise the shared controller through real Unix sockets and a local Git
+//! repository. The existing unknown-cost gate prevents agent dispatch, so the
+//! tests need neither a running Noa instance nor an authenticated agent CLI.
+
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+use workflow::adapters::git;
+use workflow::client::Client;
+use workflow::command::{
+    COMMAND_SCHEMA_VERSION, CommandErrorCode, CommandReceipt, CommandRequest, CommandStatus,
+};
+use workflow::model::WorkflowDefinition;
+use workflow::runner::{Channel, Intent, View};
+use workflow::service::{PROTOCOL_VERSION, Request, Server};
+use workflow::store::Store;
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    repository: PathBuf,
+    root: PathBuf,
+    socket: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let repository = base.join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git::command(&repository, &["init", "-q"]).unwrap();
+        git::command(
+            &repository,
+            &["config", "user.name", "Workflow Controller Test"],
+        )
+        .unwrap();
+        git::command(
+            &repository,
+            &[
+                "config",
+                "user.email",
+                "workflow-controller@example.invalid",
+            ],
+        )
+        .unwrap();
+        std::fs::write(repository.join("README.md"), "fixture\n").unwrap();
+        git::command(&repository, &["add", "README.md"]).unwrap();
+        git::command(&repository, &["commit", "-qm", "fixture"]).unwrap();
+        let root = base.join("state");
+        let mut definition = WorkflowDefinition::standard();
+        definition.limits.max_cost_microusd = Some(1);
+        definition.limits.allow_unknown_cost = false;
+        for node in &mut definition.nodes {
+            if node.kind.uses_agent() {
+                node.agent.provider = "codex".into();
+            }
+        }
+        assert!(definition.validate().is_empty());
+        Store::open(root.clone())
+            .unwrap()
+            .save(0, &definition, None)
+            .unwrap();
+        Self {
+            _directory: directory,
+            repository,
+            root,
+            socket: base.join("control.sock"),
+        }
+    }
+
+    fn channel(&self) -> Channel {
+        Channel::open_in(self.repository.clone(), self.root.clone(), || {}).unwrap()
+    }
+
+    fn start(&self, channel: &Channel) -> (Server, Client) {
+        let server = Server::start_at(channel.clone(), self.socket.clone()).unwrap();
+        (server, Client::at(self.socket.clone()))
+    }
+}
+
+fn request(view: &View, request_id: &str, intent: Intent) -> CommandRequest {
+    CommandRequest {
+        schema_version: COMMAND_SCHEMA_VERSION,
+        request_id: request_id.into(),
+        expected_version: view.version,
+        expected_run_id: view.run.as_ref().map(|run| run.id.clone()),
+        expected_planning_id: view.planning.as_ref().map(|planning| planning.id.clone()),
+        intent,
+    }
+}
+
+fn await_receipt(client: &Client, id: &str) -> CommandReceipt {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(receipt) = client.receipt(id).unwrap()
+            && receipt.status != CommandStatus::Dispatching
+        {
+            return receipt;
+        }
+        assert!(Instant::now() < deadline, "receipt {id} did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn concurrent_clients_share_one_controller_and_only_one_stale_edit_commits() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    let (server, client) = fixture.start(&channel);
+    let before = client.status().unwrap();
+    assert!(before.can_control);
+    let barrier = Arc::new(Barrier::new(3));
+    let outcomes = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for name in ["First client", "Second client"] {
+            let client = Client::at(fixture.socket.clone());
+            let mut definition = before.definition.clone();
+            definition.name = name.into();
+            let command = request(
+                &before,
+                if name == "First client" {
+                    "first-edit"
+                } else {
+                    "second-edit"
+                },
+                Intent::Save {
+                    definition,
+                    expected_version: before.version,
+                },
+            );
+            let barrier = Arc::clone(&barrier);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                (name, client.submit(command))
+            }));
+        }
+        barrier.wait();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let winners = outcomes
+        .iter()
+        .filter(|(_, result)| result.is_ok())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        winners.len(),
+        1,
+        "both edits must be checked inside the runner queue"
+    );
+    let refused = outcomes
+        .iter()
+        .find_map(|(_, result)| result.as_ref().err())
+        .unwrap();
+    assert_eq!(refused.code, CommandErrorCode::Conflict);
+    let after = client.status().unwrap();
+    assert!(after.can_control);
+    assert_eq!(after.definition.name, winners[0].0);
+    let other = Client::at(fixture.socket.clone());
+    assert_eq!(other.status().unwrap().definition, after.definition);
+    server.stop().unwrap();
+    channel.finish_autonomous().unwrap();
+}
+
+#[test]
+fn a_lost_socket_reply_is_recovered_without_starting_a_second_run() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    let (server, client) = fixture.start(&channel);
+    let command = request(
+        &client.status().unwrap(),
+        "lost-start-reply",
+        Intent::Start {
+            objective: "Keep the accepted job when its reply is lost".into(),
+            origin_task: None,
+        },
+    );
+    let wire = Request::Submit {
+        protocol_version: PROTOCOL_VERSION,
+        command: Box::new(command.clone()),
+    };
+    let mut socket = UnixStream::connect(&fixture.socket).unwrap();
+    socket
+        .write_all(&serde_json::to_vec(&wire).unwrap())
+        .unwrap();
+    socket.shutdown(Shutdown::Write).unwrap();
+    drop(socket); // The server can accept the command, but its reply is lost.
+
+    let receipt = await_receipt(&client, &command.request_id);
+    assert_eq!(receipt.status, CommandStatus::Completed);
+    let duplicate = client.submit(command).unwrap();
+    assert_eq!(duplicate, receipt);
+    let view = client.status().unwrap();
+    let run = view.run.unwrap();
+    assert_eq!(Some(run.id), receipt.run_id);
+    assert_eq!(
+        run.objective,
+        "Keep the accepted job when its reply is lost"
+    );
+    assert_eq!(
+        run.events
+            .iter()
+            .filter(|event| event.kind == "started")
+            .count(),
+        1
+    );
+    assert!(run.nodes.values().all(|node| node.attempt == 0));
+    server.stop().unwrap();
+    channel.finish_autonomous().unwrap();
+}
+
+#[test]
+fn a_receipt_survives_a_full_controller_restart_without_reapplying_the_edit() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    let (server, client) = fixture.start(&channel);
+    let before = client.status().unwrap();
+    let mut definition = before.definition.clone();
+    definition.name = "Durable client edit".into();
+    let command = request(
+        &before,
+        "durable-edit",
+        Intent::Save {
+            definition,
+            expected_version: before.version,
+        },
+    );
+    let receipt = client.submit(command.clone()).unwrap();
+    server.stop().unwrap();
+    channel.finish_autonomous().unwrap();
+
+    let channel = fixture.channel();
+    let (server, client) = fixture.start(&channel);
+    let version = client.status().unwrap().version;
+    assert_eq!(
+        client.receipt(&command.request_id).unwrap(),
+        Some(receipt.clone())
+    );
+    assert_eq!(client.submit(command.clone()).unwrap(), receipt);
+    assert_eq!(client.status().unwrap().version, version);
+    assert_eq!(
+        client.status().unwrap().definition.name,
+        "Durable client edit"
+    );
+    let mut conflicting = command;
+    conflicting.intent = Intent::Pause;
+    assert_eq!(
+        client.submit(conflicting).unwrap_err().code,
+        CommandErrorCode::Conflict
+    );
+    assert_eq!(client.status().unwrap().version, version);
+    server.stop().unwrap();
+    channel.finish_autonomous().unwrap();
+}
+
+#[test]
+fn an_old_run_identity_is_refused_even_with_the_current_store_revision() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    let (server, client) = fixture.start(&channel);
+    let start = request(
+        &client.status().unwrap(),
+        "identity-start",
+        Intent::Start {
+            objective: "Check a stale run guard".into(),
+            origin_task: None,
+        },
+    );
+    client.submit(start).unwrap();
+    let before = client.status().unwrap();
+    let mut stale = request(&before, "old-run-cancel", Intent::Cancel);
+    stale.expected_run_id = Some("another-run".into());
+    assert_eq!(
+        client.submit(stale).unwrap_err().code,
+        CommandErrorCode::Conflict
+    );
+    let after = client.status().unwrap();
+    assert_eq!(after.run, before.run);
+    server.stop().unwrap();
+    channel.finish_autonomous().unwrap();
+}
+
+#[test]
+fn an_existing_non_socket_endpoint_is_preserved() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    std::fs::write(&fixture.socket, b"existing user file").unwrap();
+    assert!(Server::start_at(channel.clone(), fixture.socket.clone()).is_err());
+    assert_eq!(
+        std::fs::read(&fixture.socket).unwrap(),
+        b"existing user file"
+    );
+    channel.finish_autonomous().unwrap();
+}
+
+#[test]
+fn an_observer_cannot_publish_a_second_controller_endpoint() {
+    let fixture = Fixture::new();
+    let owner = fixture.channel();
+    assert!(owner.snapshot().unwrap().can_control);
+    let observer = fixture.channel();
+    assert!(!observer.snapshot().unwrap().can_control);
+    assert!(Server::start_at(observer.clone(), fixture.socket.clone()).is_err());
+    assert!(!fixture.socket.exists());
+    assert!(owner.snapshot().unwrap().can_control);
+    observer.finish_autonomous().unwrap();
+    owner.finish_autonomous().unwrap();
+}
+
+#[test]
+fn malformed_and_wrong_version_requests_leave_the_controller_available() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    let (server, client) = fixture.start(&channel);
+    let before = client.status().unwrap();
+    for bytes in [
+        b"{malformed".to_vec(),
+        serde_json::to_vec(&Request::Status {
+            protocol_version: PROTOCOL_VERSION + 1,
+        })
+        .unwrap(),
+    ] {
+        let mut socket = UnixStream::connect(&fixture.socket).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket.write_all(&bytes).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert!(response.get("error").is_some_and(|error| !error.is_null()));
+        let after = client.status().unwrap();
+        assert!(after.can_control);
+        assert_eq!(after.definition, before.definition);
+        assert_eq!(after.run, before.run);
+    }
+    server.stop().unwrap();
+    channel.finish_autonomous().unwrap();
+}

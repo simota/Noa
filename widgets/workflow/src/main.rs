@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use noa_gpui_platform::{App, AppOptions, Headless, Screen};
 use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
-use workflow::runner::Channel;
+use workflow::client::Channel;
 
 const USAGE: &str = "Usage: workflow --repo=PATH [--task-origin=JSON | --ember-origin=JSON | --run=RUN_ID]\n       workflow --demo[=planning|editor|approval|failed|saved] [--snapshot=PNG] [--size=1280x860]\n\nA native visual development workflow editor for Noa.\nTask and Ember handoffs open the planning form; --run opens a saved run read-only.\nSnapshots and demos never start agents or publish changes.";
 
@@ -193,9 +193,8 @@ fn main() -> Result<(), String> {
     .run()
     .map_err(|e| e.to_string())?;
 
-    // Closing the window does not strand an already-running autonomous phase.
-    // Stop at the next human decision or terminal state; a later window reopens
-    // the durable run and reconciles agent identities before continuing.
+    // An owner finishes accepted autonomous work before releasing its service.
+    // A proxy window only disconnects; it never detaches another controller.
     let channel = retained
         .lock()
         .map_err(|_| "channel holder unavailable")?

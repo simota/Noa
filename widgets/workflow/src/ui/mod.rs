@@ -20,8 +20,9 @@ use noa_gpui_core::{
 use noa_gpui_platform::Screen;
 use noa_gpui_scene::{Point, Rect, Size};
 use noa_gpui_text::TextStore;
+use workflow::client::Channel;
 use workflow::model::{AgentChoice, AgentPreset, NodeKind, NodeState, WorkflowDefinition};
-use workflow::runner::{Channel, Connection, Intent, View};
+use workflow::runner::{Connection, Intent, View};
 
 use editor::Editor;
 
@@ -2078,7 +2079,7 @@ impl WorkflowScreen {
         } else {
             "実行サービスを開けませんでした。保存先や起動エラーを確認して開き直してください"
         })?;
-        channel.act(intent)?;
+        channel.act_at(&self.view, intent)?;
         self.notice = "操作を受け付けました。実行サービスからの確定を待っています。".into();
         Ok(())
     }
@@ -2588,7 +2589,7 @@ impl WorkflowScreen {
             .receive(&view.definition, view.version, self.form.dirty);
         if view.notice.as_ref().is_some_and(|notice| {
             [
-                "表示後に状態",
+                "表示後に",
                 "保存",
                 "状態を保存",
                 "ワークフローを保存",

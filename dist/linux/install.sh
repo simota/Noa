@@ -22,7 +22,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
-FILES="bin/Noa share/applications/$APP_ID.desktop share/metainfo/$APP_ID.metainfo.xml"
+FILES="bin/Noa bin/workflow-control share/applications/$APP_ID.desktop share/metainfo/$APP_ID.metainfo.xml"
 for icon in "$SRC"/share/icons/hicolor/*/apps/"$APP_ID.png"; do
   FILES="$FILES ${icon#"$SRC"/}"
 done

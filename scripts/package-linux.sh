@@ -83,6 +83,7 @@ ARCHIVE="$PROFILE_DIR/$NAME.tar.gz"
 
 rm -rf "$STAGE" "$ARCHIVE"
 install -Dm755 "$PROFILE_DIR/Noa" "$STAGE/bin/Noa"
+install -Dm755 "$PROFILE_DIR/workflow-control" "$STAGE/bin/workflow-control"
 for widget in "${WIDGETS[@]}"; do
   install -Dm755 "$PROFILE_DIR/${widget%%:*}" "$STAGE/libexec/noa/${widget#*:}"
 done
@@ -96,7 +97,7 @@ install -Dm644 LICENSE "$STAGE/LICENSE"
 install -Dm755 dist/linux/install.sh "$STAGE/install.sh"
 
 if [ "$MODE" = release ]; then
-  strip "$STAGE/bin/Noa" "$STAGE"/libexec/noa/* 2>/dev/null || true
+  strip "$STAGE/bin/Noa" "$STAGE/bin/workflow-control" "$STAGE"/libexec/noa/* 2>/dev/null || true
 fi
 
 # Reproducible-ish archive: fixed mtimes, sorted entries, numeric owner.

@@ -19,6 +19,10 @@ use crate::model::{AgentPreset, NodeKind, NodeState, Run, SCHEMA_VERSION, Workfl
 use crate::planning::Planning;
 use crate::store::{Store, StoredWorkflow};
 
+// A timed-out socket caller releases its connection slot, but its command
+// remains queued. Bound the runner queue independently of the transport.
+const MAX_PENDING_COMMANDS: usize = 16;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Connection {
@@ -94,7 +98,7 @@ pub enum Intent {
 }
 
 struct Shared {
-    commands: mpsc::Sender<WorkerCommand>,
+    commands: mpsc::SyncSender<WorkerCommand>,
     views: Arc<Mutex<Option<View>>>,
     snapshot: Arc<Mutex<Option<View>>>,
     receipts: Arc<Mutex<BTreeMap<String, CommandReceipt>>>,
@@ -108,6 +112,18 @@ enum WorkerCommand {
         mpsc::Sender<Result<CommandReceipt, CommandError>>,
     ),
     Detach,
+}
+
+fn command_queue_error(error: mpsc::TrySendError<WorkerCommand>) -> CommandError {
+    CommandError::new(
+        CommandErrorCode::Unavailable,
+        match error {
+            mpsc::TrySendError::Full(_) => {
+                "操作の待ち行列がいっぱいです。この要求は受け付けていません。先の操作の結果を確認してください"
+            }
+            mpsc::TrySendError::Disconnected(_) => "実行サービスとの接続が終了しました",
+        },
+    )
 }
 
 /// Clones keep the runner alive. After the last clone is dropped the
@@ -180,7 +196,7 @@ impl Channel {
         let adapters = Adapters::new(repository.clone(), root.join("runs"))?;
         let planning = read_planning(&root, &repository)?;
         let planning_adapters = Adapters::new(repository.clone(), root.join("planning"))?;
-        let (commands, receive) = mpsc::channel();
+        let (commands, receive) = mpsc::sync_channel(MAX_PENDING_COMMANDS);
         let views = Arc::new(Mutex::new(None));
         let snapshot = Arc::new(Mutex::new(None));
         let receipts = Arc::new(Mutex::new(BTreeMap::new()));
@@ -269,8 +285,8 @@ impl Channel {
     pub fn act(&self, intent: Intent) -> Result<(), String> {
         self.0
             .commands
-            .send(WorkerCommand::Act(intent))
-            .map_err(|_| "実行サービスとの接続が終了しました".into())
+            .try_send(WorkerCommand::Act(intent))
+            .map_err(|error| command_queue_error(error).to_string())
     }
 
     pub fn poll(&self) -> Option<View> {
@@ -293,12 +309,13 @@ impl Channel {
     pub fn submit(
         &self,
         request: CommandRequest,
-    ) -> Result<mpsc::Receiver<Result<CommandReceipt, CommandError>>, String> {
+    ) -> Result<mpsc::Receiver<Result<CommandReceipt, CommandError>>, CommandError> {
+        request.digest()?;
         let (reply, receive) = mpsc::channel();
         self.0
             .commands
-            .send(WorkerCommand::Submit(request, reply))
-            .map_err(|_| "実行サービスとの接続が終了しました".to_owned())?;
+            .try_send(WorkerCommand::Submit(request, reply))
+            .map_err(command_queue_error)?;
         Ok(receive)
     }
 
@@ -1681,6 +1698,144 @@ mod tests {
         assert_eq!(channel.receipt("first-client").unwrap(), first);
         assert!(channel.receipt("stale-client").is_none());
         assert_eq!(channel.snapshot().unwrap().definition.name, "First client");
+        channel.finish_autonomous().unwrap();
+    }
+
+    fn paused_channel() -> (tempfile::TempDir, Channel, mpsc::SyncSender<()>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (directory, repository, root) = repository();
+        let (entered, waiting) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(0);
+        let resume = Mutex::new(resume);
+        let published = AtomicUsize::new(0);
+        let channel = Channel::open_in(repository, root, move || {
+            // The first publication is synchronous in open_in. Pause the
+            // runner's recovery publication before it can consume commands.
+            if published.fetch_add(1, Ordering::Relaxed) == 1 {
+                entered.send(()).unwrap();
+                // Dropping release also unblocks the worker if a test fails.
+                let _ = resume.lock().unwrap().recv();
+            }
+        })
+        .unwrap();
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        (directory, channel, release)
+    }
+
+    #[test]
+    fn a_full_command_queue_refuses_new_work_and_drains_in_order_before_detach() {
+        let (_directory, channel, release) = paused_channel();
+        let initial = channel.snapshot().unwrap();
+        let request = |index: usize| {
+            let mut definition = initial.definition.clone();
+            definition.name = format!("Queued save {index}");
+            // Each Save commits its dispatch receipt, definition, then final
+            // receipt. Reordering any of these requests fails the version guard.
+            let expected_version = initial.version + index as u64 * 3;
+            CommandRequest {
+                schema_version: crate::command::COMMAND_SCHEMA_VERSION,
+                request_id: format!("queued-save-{index}"),
+                expected_version,
+                expected_run_id: None,
+                expected_planning_id: None,
+                intent: Intent::Save {
+                    definition,
+                    expected_version,
+                },
+            }
+        };
+        let queued = (0..MAX_PENDING_COMMANDS)
+            .map(|index| channel.submit(request(index)).unwrap())
+            .collect::<Vec<_>>();
+        let overflow = request(MAX_PENDING_COMMANDS);
+        let overflow_id = overflow.request_id.clone();
+        let error = channel.submit(overflow).unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::Unavailable);
+        assert!(error.receipt.is_none());
+        assert!(channel.receipt(&overflow_id).is_none());
+        assert!(channel.act(Intent::Pause).unwrap_err().contains("待ち行列"));
+        assert_eq!(channel.snapshot().unwrap().version, initial.version);
+
+        // Detach must wait for space and remain behind accepted commands.
+        let closing = channel.clone();
+        let finish = std::thread::spawn(move || closing.finish_autonomous());
+        release.send(()).unwrap();
+        for (index, reply) in queued.into_iter().enumerate() {
+            let receipt = reply
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.status, CommandStatus::Completed);
+            assert_eq!(receipt.request_id, format!("queued-save-{index}"));
+            assert_eq!(receipt.version, initial.version + (index as u64 + 1) * 3);
+        }
+        finish.join().unwrap().unwrap();
+        let final_view = channel.snapshot().unwrap();
+        assert_eq!(
+            final_view.definition.name,
+            format!("Queued save {}", MAX_PENDING_COMMANDS - 1)
+        );
+        assert!(channel.receipt(&overflow_id).is_none());
+        let error = channel.submit(request(MAX_PENDING_COMMANDS)).unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::Unavailable);
+        assert!(!error.message.contains("待ち行列"));
+    }
+
+    #[test]
+    fn invalid_or_oversized_commands_do_not_consume_queue_capacity() {
+        let (_directory, channel, release) = paused_channel();
+        let initial = channel.snapshot().unwrap();
+        let valid = CommandRequest {
+            schema_version: crate::command::COMMAND_SCHEMA_VERSION,
+            request_id: "valid-queued-save".into(),
+            expected_version: initial.version,
+            expected_run_id: None,
+            expected_planning_id: None,
+            intent: Intent::Save {
+                definition: initial.definition.clone(),
+                expected_version: initial.version,
+            },
+        };
+        for invalid in [
+            CommandRequest {
+                schema_version: crate::command::COMMAND_SCHEMA_VERSION + 1,
+                ..valid.clone()
+            },
+            CommandRequest {
+                request_id: "../invalid".into(),
+                ..valid.clone()
+            },
+            CommandRequest {
+                intent: Intent::Start {
+                    objective: "x".repeat(crate::command::MAX_COMMAND_BYTES),
+                    origin_task: None,
+                },
+                ..valid.clone()
+            },
+        ] {
+            let error = channel.submit(invalid).unwrap_err();
+            assert_eq!(error.code, CommandErrorCode::InvalidRequest);
+            assert!(error.receipt.is_none());
+        }
+        let replies = (0..MAX_PENDING_COMMANDS)
+            .map(|_| channel.submit(valid.clone()).unwrap())
+            .collect::<Vec<_>>();
+        assert!(channel.receipt(&valid.request_id).is_none());
+        release.send(()).unwrap();
+        let mut accepted = None;
+        for reply in replies {
+            let receipt = reply
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.status, CommandStatus::Completed);
+            if let Some(previous) = &accepted {
+                assert_eq!(&receipt, previous, "queued duplicate must replay once");
+            }
+            accepted = Some(receipt);
+        }
+        assert_eq!(channel.snapshot().unwrap().version, initial.version + 3);
         channel.finish_autonomous().unwrap();
     }
 

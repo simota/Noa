@@ -309,6 +309,36 @@ enum Mode {
     },
 }
 
+fn await_submission(
+    channel: &runner::Channel,
+    receiver: mpsc::Receiver<Result<CommandReceipt, CommandError>>,
+    request_id: &str,
+    request_digest: &str,
+    timeout: Duration,
+) -> Result<CommandReceipt, CommandError> {
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => {
+            // Start publishes its durable acceptance before adapter effects.
+            // A slow adapter must not make an owning window report a known
+            // completed command as uncertain while remote clients see success.
+            if let Some(receipt) = channel.receipt(request_id)
+                && receipt.validate().is_ok()
+                && receipt.request_id == request_id
+                && receipt.request_digest == request_digest
+            {
+                return receipt.replay();
+            }
+            Err(uncertain(
+                format!(
+                    "操作の結果を確認できません。要求ID {request_id} のreceiptを照会してください"
+                ),
+                true,
+            ))
+        }
+    }
+}
+
 impl Mode {
     fn refresh(
         &mut self,
@@ -355,14 +385,15 @@ impl Mode {
         match self {
             Self::Owner { channel, .. } | Self::Observer { channel, .. } => {
                 let request_id = command.request_id.clone();
-                let receiver = channel.submit(command).map_err(unavailable)?;
-                receiver.recv_timeout(service::COMMAND_TIMEOUT).unwrap_or_else(|_| {
-                    Err(CommandError {
-                        code: CommandErrorCode::OutcomeUnknown,
-                        message: format!("操作の結果を確認できません。要求ID {request_id} のreceiptを照会してください"),
-                            receipt: channel.receipt(&request_id).map(Box::new),
-                    })
-                })
+                let digest = command.digest()?;
+                let receiver = channel.submit(command)?;
+                await_submission(
+                    channel,
+                    receiver,
+                    &request_id,
+                    &digest,
+                    service::COMMAND_TIMEOUT,
+                )
             }
             Self::Remote(client) => client.submit(command),
         }
@@ -669,6 +700,100 @@ mod tests {
         result
     }
 
+    fn local_channel(receipt: CommandReceipt) -> (tempfile::TempDir, runner::Channel) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repository = root.join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git::command(&repository, &["init", "-q"]).unwrap();
+        let state = root.join("state");
+        crate::store::Store::open(state.clone())
+            .unwrap()
+            .save_command(0, &WorkflowDefinition::standard(), None, receipt)
+            .unwrap();
+        let channel = runner::Channel::open_in(repository, state, || {}).unwrap();
+        (temp, channel)
+    }
+
+    #[test]
+    fn local_submission_recovers_durable_outcomes_after_timeout_or_response_loss() {
+        for status in [
+            CommandStatus::Completed,
+            CommandStatus::Rejected,
+            CommandStatus::Dispatching,
+            CommandStatus::Uncertain,
+        ] {
+            let (_temp, channel) = local_channel(receipt(status));
+            let request = request();
+            let digest = request.digest().unwrap();
+            let saved = channel.receipt(&request.request_id).unwrap();
+            let version = channel.snapshot().unwrap().version;
+            for disconnected in [false, true] {
+                let (reply, receive) = mpsc::channel();
+                let reply = if disconnected {
+                    drop(reply);
+                    None
+                } else {
+                    Some(reply)
+                };
+                let result = await_submission(
+                    &channel,
+                    receive,
+                    &request.request_id,
+                    &digest,
+                    Duration::ZERO,
+                );
+                if status == CommandStatus::Completed {
+                    assert_eq!(result.unwrap(), saved);
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.code,
+                        if status == CommandStatus::Rejected {
+                            CommandErrorCode::InvalidRequest
+                        } else {
+                            CommandErrorCode::OutcomeUnknown
+                        }
+                    );
+                    assert_eq!(error.receipt.as_deref(), Some(&saved));
+                }
+                drop(reply);
+                assert_eq!(channel.snapshot().unwrap().version, version);
+                assert_eq!(channel.receipt(&request.request_id), Some(saved.clone()));
+            }
+            channel.finish_autonomous().unwrap();
+        }
+    }
+
+    #[test]
+    fn local_submission_does_not_recover_another_payload_or_replace_a_refusal() {
+        let (_temp, channel) = local_channel(receipt(CommandStatus::Completed));
+        let mut conflicting = request();
+        conflicting.intent = Intent::Cancel;
+        let digest = conflicting.digest().unwrap();
+        let version = channel.snapshot().unwrap().version;
+        for request_id in [conflicting.request_id.as_str(), "missing-request"] {
+            let (_reply, receive) = mpsc::channel();
+            let error = await_submission(&channel, receive, request_id, &digest, Duration::ZERO)
+                .unwrap_err();
+            assert_eq!(error.code, CommandErrorCode::OutcomeUnknown);
+            assert!(error.receipt.is_none());
+        }
+        let receive = channel.submit(conflicting.clone()).unwrap();
+        let error = await_submission(
+            &channel,
+            receive,
+            &conflicting.request_id,
+            &digest,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::Conflict);
+        assert!(error.receipt.is_none());
+        assert_eq!(channel.snapshot().unwrap().version, version);
+        channel.finish_autonomous().unwrap();
+    }
+
     #[test]
     fn submit_classifies_receipts_in_both_success_and_error_responses() {
         for status in [
@@ -716,7 +841,10 @@ mod tests {
                 })
                 .unwrap_err();
                 assert_eq!(error.code, CommandErrorCode::OutcomeUnknown, "{field}");
-                assert!(error.receipt.is_none(), "an invalid receipt must not escape");
+                assert!(
+                    error.receipt.is_none(),
+                    "an invalid receipt must not escape"
+                );
             }
         }
     }

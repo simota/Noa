@@ -92,6 +92,7 @@ VERIFY_BIN="$TARGET_DIR/verify"
 TASKS_BIN="$TARGET_DIR/tasks"
 SCAFFOLD_BIN="$TARGET_DIR/scaffold"
 WORKFLOW_BIN="$TARGET_DIR/workflow"
+WORKFLOW_CONTROL_BIN="$TARGET_DIR/workflow-control"
 EMBER_BIN="$TARGET_DIR/ember"
 USAGE_BIN="$TARGET_DIR/agent-usage"
 WIDGET_HOST_BIN="$TARGET_DIR/widget-host"
@@ -106,6 +107,7 @@ WIDGET_HOST_BIN="$TARGET_DIR/widget-host"
 [ -x "$TASKS_BIN" ] || { echo "error: binary not found at $TASKS_BIN" >&2; exit 1; }
 [ -x "$SCAFFOLD_BIN" ] || { echo "error: binary not found at $SCAFFOLD_BIN" >&2; exit 1; }
 [ -x "$WORKFLOW_BIN" ] || { echo "error: binary not found at $WORKFLOW_BIN" >&2; exit 1; }
+[ -x "$WORKFLOW_CONTROL_BIN" ] || { echo "error: binary not found at $WORKFLOW_CONTROL_BIN" >&2; exit 1; }
 [ -x "$EMBER_BIN" ] || { echo "error: binary not found at $EMBER_BIN" >&2; exit 1; }
 [ -x "$USAGE_BIN" ] || { echo "error: binary not found at $USAGE_BIN" >&2; exit 1; }
 [ -x "$WIDGET_HOST_BIN" ] || { echo "error: binary not found at $WIDGET_HOST_BIN" >&2; exit 1; }
@@ -131,6 +133,7 @@ cp "$VERIFY_BIN" "$CONTENTS/Helpers/Noa Verify"
 cp "$TASKS_BIN" "$CONTENTS/Helpers/Noa Tasks"
 cp "$SCAFFOLD_BIN" "$CONTENTS/Helpers/Noa Scaffold"
 cp "$WORKFLOW_BIN" "$CONTENTS/Helpers/Noa Workflow"
+cp "$WORKFLOW_CONTROL_BIN" "$CONTENTS/Helpers/workflow-control"
 cp "$EMBER_BIN" "$CONTENTS/Helpers/Noa Ember"
 cp "$USAGE_BIN" "$CONTENTS/Helpers/Noa Agent Usage"
 cp "$WIDGET_HOST_BIN" "$CONTENTS/Helpers/Noa Widget Host"
@@ -222,6 +225,9 @@ if [ -n "${NOA_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp \
     --entitlements "$ROOT/assets/macos.entitlements.plist" \
     --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/Noa Workflow"
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/assets/macos.entitlements.plist" \
+    --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/workflow-control"
   codesign --force --options runtime --timestamp \
     --entitlements "$ROOT/assets/macos.entitlements.plist" \
     --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/Noa Ember"

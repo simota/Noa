@@ -18,7 +18,7 @@ are follow-up work; this change does not expose a public network endpoint.
 | Workflow engine and store | Validate transitions, keep the immutable run definition, track the exact current target, persist state before dispatch, retain command receipts. |
 | Workflow controller | Hold the existing per-repository runner lease and serialize GUI and bot commands through one queue. |
 | Native Workflow window | Edit and inspect the graph, review evidence and send explicit decisions against the view the person actually saw. |
-| `workflow-control` / `workflow::client::Client` | Read status, submit an identified command and look up its receipt after a lost reply or restart. |
+| `workflow-control` / `workflow::client::Client` | Read status, submit an identified command and look up its receipt after a lost reply or restart. The CLI can also inspect a saved run by ID without a running controller. |
 | Existing Workflow adapters | Use Noa's guarded agent API, Git worktrees, structured reports and GitHub publication. Their existing checks still apply. |
 | Tasks | Continue receiving Workflow's existing derived run/result references. No new Tasks write API is introduced here. |
 | Ember and future bot frontends | Can build on this controller contract in a later change. They do not currently route requests to it automatically. |
@@ -35,7 +35,28 @@ that owns the runner retains the existing behavior: accepted actions are drained
 and autonomous work continues until a human wait, an unresolved result or a
 terminal state allows the helper to exit.
 
-For a headless owner, run the following from a Noa source checkout:
+The headless `workflow-control` CLI ships with Noa's macOS app bundle and Linux
+release tarball. It uses the same controller as the native window:
+
+| Installation | CLI location |
+| --- | --- |
+| macOS app in `/Applications` | `/Applications/Noa.app/Contents/Helpers/workflow-control` |
+| Linux after the tarball's `install.sh` | `~/.local/bin/workflow-control`, or `PREFIX/bin/workflow-control` when installed with `--prefix PREFIX` |
+| Unpacked Linux tarball | `bin/workflow-control` inside the extracted directory |
+
+For a headless owner on macOS:
+
+```sh
+/Applications/Noa.app/Contents/Helpers/workflow-control serve --repo /absolute/project
+```
+
+On Linux with the default install prefix:
+
+```sh
+~/.local/bin/workflow-control serve --repo /absolute/project
+```
+
+From a Noa source checkout:
 
 ```sh
 cargo run --manifest-path widgets/workflow/Cargo.toml --locked \
@@ -53,7 +74,7 @@ prerequisites for the stages that use them.
 the agents, delete their panes or prove that their work has stopped. A later
 owner uses the persisted run and adapter receipts to reconcile the outcome.
 There is no launch agent, system service installer or restart supervisor in this
-slice. The new CLI is available from source; release packaging is unchanged.
+slice. Installing the CLI does not start a controller automatically.
 
 An older Workflow helper that owns the runner lease but does not expose this
 service remains a read-only observer case. A new client must not steal its lease
@@ -65,20 +86,24 @@ unresponsive live endpoint is an error, not permission to start another owner.
 All commands accept `--repo PATH`; it defaults to the current directory. Both
 `--repo PATH` and `--repo=PATH` are accepted. Canonical Git repository discovery
 selects the owner. `status`, `submit` and `receipt` connect to an existing service
-and never start an execution as a side effect.
+and never start an execution as a side effect. The examples below assume
+`workflow-control` is on `PATH`; otherwise use its installation path above.
 
 ```sh
-cargo run --manifest-path widgets/workflow/Cargo.toml --locked \
-  --no-default-features --bin workflow-control -- status --repo /absolute/project
+workflow-control status --repo /absolute/project
 
-cargo run --manifest-path widgets/workflow/Cargo.toml --locked \
-  --no-default-features --bin workflow-control -- submit \
+workflow-control submit \
   --repo /absolute/project --file request.json
 
-cargo run --manifest-path widgets/workflow/Cargo.toml --locked \
-  --no-default-features --bin workflow-control -- receipt \
+workflow-control receipt \
   --repo /absolute/project --request-id bot-start-001
+
+workflow-control run \
+  --repo /absolute/project --run-id run-123-4
 ```
+
+Each subcommand accepts `--help`. A value beginning with `-` must use the
+`--option=value` form, except the `--file -` stdin sentinel.
 
 `--file -` reads one request from stdin. Request files are bounded to 8 MiB and
 are parsed as typed JSON; they are not shell commands. Successful queries and
@@ -86,6 +111,21 @@ command errors are JSON objects on stdout. Invalid CLI arguments use stderr and
 exit code 2. Other exit codes are 0 for success, 1 for refusal/unavailability and
 3 when a mutation's outcome cannot be confirmed. A successful receipt query can
 return `"receipt": null` when that ID is not known to the live controller.
+
+### Inspect a saved run
+
+`run --run-id ID` returns `{"protocol_version":1,"run":...}` from the saved
+run snapshot. Use the `run_id` from a command receipt to inspect an older
+execution after another run has become current. This command also works while
+the controller is stopped: it neither connects to the service nor acquires the
+runner lease, resumes work, reconciles results or creates workflow state.
+
+The repository and run ID must match the saved data. Invalid identifiers,
+missing or malformed snapshots, symlinks and files larger than 32 MiB are
+refused with a JSON error and exit code 1. An invalid identifier has error code
+`invalid_request`; an unavailable or unreadable snapshot has `unavailable`.
+This is the last saved run projection, so use `status` for the current live
+view. A missing snapshot is not evidence that a submitted command never ran.
 
 ### Submit a command against an observed view
 
@@ -110,7 +150,9 @@ if status reports version 1 with no current run or planning request**:
 
 Do not copy the illustrative revision into a live request without checking it.
 `null` means the client observed **no** current run or planning request; it is
-not a wildcard. The runner checks all three expectations immediately before
+not a wildcard. Both identity fields must be present, even when their value is
+`null`; omitting one is an invalid request. The runner checks all three
+expectations immediately before
 applying the command in its ordered queue. It does not refresh or retarget a
 stale decision on behalf of the client. Native windows freeze these expectations
 from the displayed view, not from a newer background snapshot.
@@ -183,7 +225,9 @@ After a lost mutation response:
 2. Query `receipt` and inspect `status`. Receipt lookup does not trigger an
    execution or reconciliation.
 3. A `completed` receipt establishes command acceptance. Inspect its run ID and
-   the current/saved run to find the actual execution outcome.
+   the current/saved run to find the actual execution outcome. Use
+   `workflow-control run --repo PATH --run-id ID` for a saved run, including one
+   that is no longer current.
 4. For `dispatching`, `uncertain`, a missing receipt or an unavailable service,
    resolve the current controller and saved state before deciding on another
    operation. A missing receipt while a request is still queued does not prove
@@ -230,7 +274,15 @@ one response and closes. Methods are `status`, `submit` and `receipt`:
 `submit` adds `command` containing the request shown above. `receipt` adds
 `request_id`. Responses contain `protocol_version` and a `view`, `receipt` or
 typed `error`. Clients refuse unsupported versions rather than reinterpret a
-mutation. Request/response sizes, read/write deadlines and simultaneous
+mutation. Clients validate receipt schemas, persisted revisions, identifiers and
+the submitted request digest, including receipts attached to errors. Only a
+valid matching `completed` receipt confirms submission; `dispatching` and
+`uncertain` remain `outcome_unknown`, and `rejected` remains a refusal. Receipt
+queries return the validated receipt in any of these states so callers can
+inspect it. A malformed or mismatched mutation reply cannot establish success
+and is reported as `outcome_unknown` without resending.
+
+Request/response sizes, read/write deadlines and simultaneous
 connections are bounded. A socket timeout after writing a mutation reports
 `outcome_unknown`; it never causes an automatic resend.
 
@@ -253,8 +305,11 @@ cargo test --manifest-path widgets/workflow/Cargo.toml --locked --no-default-fea
 
 The tests cover receipt/checksum compatibility, atomic Start acceptance,
 duplicate requests across restart, old run/planning/revision guards, uncertain
-input replay, concurrent clients, lost socket replies, protocol errors and
-endpoint file preservation. Socket integration tests require an environment
+input replay, concurrent clients, lost socket replies, protocol errors, receipt
+validation and endpoint file preservation. CLI subprocess tests cover help and
+argument errors; Linux tests also isolate the saved data directory to verify
+historical-run lookup, unchanged controller state and refusal of corrupt or
+linked snapshots. Socket integration tests require an environment
 that permits Unix socket binding; they are not skipped in restricted runners.
 
 Run `scripts/verify.sh` for affected checks and `scripts/verify.sh --full` before

@@ -136,6 +136,34 @@ impl Client {
             ));
         }
         let response: Response = serde_json::from_value(value).map_err(|_| unknown())?;
+        if (response.error.is_some() && (response.view.is_some() || response.receipt.is_some()))
+            || (!matches!(request, Request::Status { .. }) && response.view.is_some())
+        {
+            return Err(unknown());
+        }
+        for receipt in response.receipt.iter().chain(
+            response
+                .error
+                .iter()
+                .filter_map(|error| error.receipt.as_deref()),
+        ) {
+            let matches_request = match request {
+                Request::Submit { command, .. } => {
+                    receipt.request_id == command.request_id
+                        && command
+                            .digest()
+                            .is_ok_and(|digest| receipt.request_digest == digest)
+                }
+                Request::Receipt { request_id, .. } => receipt.request_id == *request_id,
+                Request::Status { .. } => false,
+            };
+            if receipt.validate().is_err() || !matches_request {
+                return Err(uncertain(
+                    "応答のreceiptの形式または要求との対応が不正です。元の要求IDで照会してください",
+                    request.mutates(),
+                ));
+            }
+        }
         if let Some(error) = response.error {
             return Err(error);
         }
@@ -189,22 +217,29 @@ impl Client {
     }
 
     pub fn submit(&self, command: CommandRequest) -> Result<CommandReceipt, CommandError> {
-        let digest = command.digest()?;
-        let request_id = command.request_id.clone();
-        let response = self.call(&Request::Submit {
+        command.digest()?;
+        let response = match self.call(&Request::Submit {
             protocol_version: PROTOCOL_VERSION,
             command: Box::new(command),
-        })?;
+        }) {
+            Ok(response) => response,
+            Err(error) => {
+                // Start can be durably completed while its adapter effects
+                // outlast the response deadline. A validated receipt is the
+                // acceptance authority even when attached to a timeout error.
+                return match error.receipt.as_deref() {
+                    Some(receipt) => receipt.replay(),
+                    None => Err(error),
+                };
+            }
+        };
         let receipt = response.receipt.ok_or_else(|| {
             uncertain(
                 "応答に操作receiptがありません。元の要求IDで照会してください",
                 true,
             )
         })?;
-        if receipt.request_id != request_id || receipt.request_digest != digest {
-            return Err(uncertain("応答のreceiptが送信した操作と一致しません", true));
-        }
-        Ok(receipt)
+        receipt.replay()
     }
 
     pub fn receipt(&self, request_id: &str) -> Result<Option<CommandReceipt>, CommandError> {
@@ -218,13 +253,6 @@ impl Client {
             protocol_version: PROTOCOL_VERSION,
             request_id: request_id.into(),
         })?;
-        if response
-            .receipt
-            .as_ref()
-            .is_some_and(|receipt| receipt.request_id != request_id)
-        {
-            return Err(unavailable("照会した要求IDとreceiptが一致しません"));
-        }
         Ok(response.receipt)
     }
 }
@@ -574,6 +602,225 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::CommandStatus;
+
+    fn request() -> CommandRequest {
+        CommandRequest {
+            schema_version: COMMAND_SCHEMA_VERSION,
+            request_id: "receipt-response".into(),
+            expected_version: 1,
+            expected_run_id: None,
+            expected_planning_id: None,
+            intent: Intent::Pause,
+        }
+    }
+
+    fn receipt(status: CommandStatus) -> CommandReceipt {
+        let request = request();
+        let mut receipt = CommandReceipt::new(&request, request.digest().unwrap(), 10);
+        receipt.status = status;
+        receipt.version = 2;
+        receipt
+    }
+
+    fn response(receipt: &CommandReceipt, as_error: bool) -> serde_json::Value {
+        if as_error {
+            serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "error": {
+                    "code": "outcome_unknown",
+                    "message": "The command response timed out",
+                    "receipt": receipt,
+                },
+            })
+        } else {
+            serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "receipt": receipt,
+            })
+        }
+    }
+
+    fn with_response<T>(response: serde_json::Value, call: impl FnOnce(Client) -> T) -> T {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().canonicalize().unwrap().join("reply.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let bytes = service::read_bounded(
+                &mut stream,
+                Duration::from_secs(2),
+                service::MAX_REQUEST_BYTES,
+            )
+            .unwrap();
+            serde_json::from_slice::<Request>(&bytes).unwrap();
+            service::write_bounded(
+                &mut stream,
+                &serde_json::to_vec(&response).unwrap(),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        });
+        let result = call(Client::at(socket));
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn submit_classifies_receipts_in_both_success_and_error_responses() {
+        for status in [
+            CommandStatus::Completed,
+            CommandStatus::Rejected,
+            CommandStatus::Dispatching,
+            CommandStatus::Uncertain,
+        ] {
+            for as_error in [false, true] {
+                let receipt = receipt(status);
+                let result = with_response(response(&receipt, as_error), |client| {
+                    client.submit(request())
+                });
+                if status == CommandStatus::Completed {
+                    assert_eq!(result.unwrap(), receipt);
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.code,
+                        if status == CommandStatus::Rejected {
+                            CommandErrorCode::InvalidRequest
+                        } else {
+                            CommandErrorCode::OutcomeUnknown
+                        }
+                    );
+                    assert_eq!(error.receipt.as_deref(), Some(&receipt));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn submit_does_not_trust_another_requests_receipt_or_unsupported_schema() {
+        for field in ["request_id", "request_digest", "schema_version"] {
+            for as_error in [false, true] {
+                let mut receipt = receipt(CommandStatus::Completed);
+                match field {
+                    "request_id" => receipt.request_id = "another-request".into(),
+                    "request_digest" => receipt.request_digest = "0".repeat(64),
+                    "schema_version" => receipt.schema_version += 1,
+                    _ => unreachable!(),
+                }
+                let error = with_response(response(&receipt, as_error), |client| {
+                    client.submit(request())
+                })
+                .unwrap_err();
+                assert_eq!(error.code, CommandErrorCode::OutcomeUnknown, "{field}");
+                assert!(error.receipt.is_none(), "an invalid receipt must not escape");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_receipts_leave_submission_outcomes_unknown() {
+        for (field, value) in [
+            ("version", serde_json::json!(0)),
+            ("updated_at", serde_json::json!(9)),
+            ("run_id", serde_json::json!("../other-run")),
+            ("status", serde_json::json!("future-status")),
+        ] {
+            for as_error in [false, true] {
+                let mut response = response(&receipt(CommandStatus::Completed), as_error);
+                let receipt = if as_error {
+                    &mut response["error"]["receipt"]
+                } else {
+                    &mut response["receipt"]
+                };
+                receipt[field] = value.clone();
+                let error = with_response(response, |client| client.submit(request())).unwrap_err();
+                assert_eq!(error.code, CommandErrorCode::OutcomeUnknown, "{field}");
+                assert!(error.receipt.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn contradictory_success_and_error_payloads_do_not_establish_acceptance() {
+        let receipt = receipt(CommandStatus::Completed);
+        let mut response = response(&receipt, true);
+        response["receipt"] = serde_json::to_value(receipt).unwrap();
+        let error = with_response(response, |client| client.submit(request())).unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::OutcomeUnknown);
+        assert!(error.receipt.is_none());
+    }
+
+    #[test]
+    fn receipt_lookup_returns_valid_statuses_without_reclassifying_them() {
+        for status in [
+            CommandStatus::Completed,
+            CommandStatus::Rejected,
+            CommandStatus::Dispatching,
+            CommandStatus::Uncertain,
+        ] {
+            let receipt = receipt(status);
+            let found = with_response(response(&receipt, false), |client| {
+                client.receipt(&receipt.request_id)
+            })
+            .unwrap();
+            assert_eq!(found, Some(receipt));
+        }
+        let missing = with_response(
+            serde_json::json!({ "protocol_version": PROTOCOL_VERSION }),
+            |client| client.receipt("not-found"),
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn receipt_lookup_refuses_invalid_receipts_including_error_details() {
+        for field in ["request_id", "request_digest", "schema_version", "version"] {
+            for as_error in [false, true] {
+                let mut receipt = receipt(CommandStatus::Completed);
+                match field {
+                    "request_id" => receipt.request_id = "another-request".into(),
+                    "request_digest" => receipt.request_digest = "not-a-digest".into(),
+                    "schema_version" => receipt.schema_version += 1,
+                    "version" => receipt.version = 0,
+                    _ => unreachable!(),
+                }
+                let error = with_response(response(&receipt, as_error), |client| {
+                    client.receipt("receipt-response")
+                })
+                .unwrap_err();
+                assert_eq!(error.code, CommandErrorCode::Unavailable, "{field}");
+                assert!(error.receipt.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_lookup_does_not_treat_a_status_response_as_a_missing_receipt() {
+        let view = View {
+            repository: PathBuf::from("/project"),
+            definition: WorkflowDefinition::standard(),
+            version: 7,
+            run: None,
+            connection: Connection::Connected,
+            notice: None,
+            can_control: true,
+            deferred: true,
+            presets: Vec::new(),
+            planning: None,
+        };
+        let error = with_response(
+            serde_json::json!({ "protocol_version": PROTOCOL_VERSION, "view": view }),
+            |client| client.receipt("receipt-response"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::Unavailable);
+        assert!(error.receipt.is_none());
+    }
 
     #[test]
     fn every_save_failure_clears_the_native_pending_save_without_losing_the_id() {

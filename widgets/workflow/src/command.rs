@@ -21,11 +21,23 @@ pub struct CommandRequest {
     pub request_id: String,
     pub expected_version: u64,
     /// None means the client observed no current run, not an unspecified run.
+    #[serde(deserialize_with = "deserialize_expected_id")]
     pub expected_run_id: Option<String>,
     /// Planning has a separate store, so the workflow revision alone is not
     /// sufficient to identify a planning request shown by a client.
+    #[serde(deserialize_with = "deserialize_expected_id")]
     pub expected_planning_id: Option<String>,
     pub intent: Intent,
+}
+
+// A missing expectation must not be interpreted as an observation of no run or
+// planning request. deserialize_with makes the field required while preserving
+// explicit JSON null as None.
+fn deserialize_expected_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer)
 }
 
 impl CommandRequest {
@@ -221,6 +233,38 @@ mod tests {
         changed = request();
         changed.expected_version += 1;
         assert_ne!(original.digest().unwrap(), changed.digest().unwrap());
+    }
+
+    #[test]
+    fn requests_reject_missing_observed_id_fields() {
+        for fields in [
+            vec!["expected_run_id"],
+            vec!["expected_planning_id"],
+            vec!["expected_run_id", "expected_planning_id"],
+        ] {
+            let mut value = serde_json::to_value(request()).unwrap();
+            for field in &fields {
+                value.as_object_mut().unwrap().remove(*field);
+            }
+            let error = serde_json::from_value::<CommandRequest>(value).unwrap_err();
+            assert!(error.to_string().contains("missing field"), "{error}");
+        }
+    }
+
+    #[test]
+    fn requests_accept_explicit_null_and_observed_ids_without_changing_wire_format() {
+        for run_id in [None, Some("run-1")] {
+            for planning_id in [None, Some("planning-1")] {
+                let mut value = serde_json::to_value(request()).unwrap();
+                value["expected_run_id"] = serde_json::json!(run_id);
+                value["expected_planning_id"] = serde_json::json!(planning_id);
+                let restored: CommandRequest = serde_json::from_value(value.clone()).unwrap();
+                assert_eq!(restored.expected_run_id.as_deref(), run_id);
+                assert_eq!(restored.expected_planning_id.as_deref(), planning_id);
+                assert!(restored.digest().is_ok());
+                assert_eq!(serde_json::to_value(restored).unwrap(), value);
+            }
+        }
     }
 
     #[test]

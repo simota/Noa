@@ -18,11 +18,14 @@ Usage:
   workflow-control submit [--repo PATH] --file REQUEST.json
   workflow-control submit [--repo PATH] --file -
   workflow-control receipt [--repo PATH] --request-id ID
+  workflow-control run [--repo PATH] --run-id ID
 
 The repository defaults to the current directory. Status, submit and receipt
 connect to an existing owner; they do not start a runner. Serve stays in the
 foreground and opens saved work deferred, without automatically resuming it.
 Ctrl-C or SIGTERM stops the controller, retaining its durable run and panes.
+Run reads a saved run by ID, including older runs, without starting or connecting
+to a controller. Use status for the current live view.
 
 Submit reads one versioned CommandRequest with an explicit request_id,
 expected_version, expected_run_id and expected_planning_id. Approval still
@@ -41,6 +44,7 @@ enum Operation {
     Status,
     Submit(PathBuf),
     Receipt(String),
+    Run(String),
     Help,
 }
 
@@ -59,22 +63,32 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             repository: PathBuf::new(),
         });
     }
-    if !matches!(name.as_str(), "serve" | "status" | "submit" | "receipt") {
+    if !matches!(name.as_str(), "serve" | "status" | "submit" | "receipt" | "run") {
         return Err(format!("不明な操作です: {name}"));
     }
     let mut repository = None;
     let mut file = None;
     let mut request_id = None;
+    let mut run_id = None;
     while let Some(argument) = args.next() {
+        if matches!(argument.as_str(), "--help" | "-h") {
+            return Ok(Args {
+                operation: Operation::Help,
+                repository: PathBuf::new(),
+            });
+        }
         let (key, value) = match argument.split_once('=') {
             Some((key, value)) => (key.to_owned(), value.to_owned()),
             None => {
-                if !matches!(argument.as_str(), "--repo" | "--file" | "--request-id") {
+                if !matches!(argument.as_str(), "--repo" | "--file" | "--request-id" | "--run-id") {
                     return Err(format!("不明な引数です: {argument}"));
                 }
                 let value = args
                     .next()
                     .ok_or_else(|| format!("{argument}の値が必要です"))?;
+                if value.starts_with('-') && !(argument == "--file" && value == "-") {
+                    return Err(format!("{argument}の値が必要です。-で始まる値は=で指定してください"));
+                }
                 (argument, value)
             }
         };
@@ -85,21 +99,22 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--repo" => &mut repository,
             "--file" => &mut file,
             "--request-id" => &mut request_id,
+            "--run-id" => &mut run_id,
             _ => return Err(format!("不明な引数です: {key}")),
         };
         if slot.replace(value).is_some() {
             return Err(format!("{key}は一度だけ指定してください"));
         }
     }
-    let operation = match name.as_str() {
-        "serve" if file.is_none() && request_id.is_none() => Operation::Serve,
-        "status" if file.is_none() && request_id.is_none() => Operation::Status,
-        "submit" if request_id.is_none() => {
-            Operation::Submit(PathBuf::from(file.ok_or("submitには--fileが必要です")?))
-        }
-        "receipt" if file.is_none() => {
-            Operation::Receipt(request_id.ok_or("receiptには--request-idが必要です")?)
-        }
+    let operation = match (name.as_str(), file, request_id, run_id) {
+        ("serve", None, None, None) => Operation::Serve,
+        ("status", None, None, None) => Operation::Status,
+        ("submit", Some(file), None, None) => Operation::Submit(PathBuf::from(file)),
+        ("submit", None, None, None) => return Err("submitには--fileが必要です".into()),
+        ("receipt", None, Some(id), None) => Operation::Receipt(id),
+        ("receipt", None, None, None) => return Err("receiptには--request-idが必要です".into()),
+        ("run", None, None, Some(id)) => Operation::Run(id),
+        ("run", None, None, None) => return Err("runには--run-idが必要です".into()),
         _ => return Err("操作に対応しない引数が含まれています".into()),
     };
     Ok(Args {
@@ -197,6 +212,21 @@ fn execute(args: Args) -> Result<(), CommandError> {
     if args.operation == Operation::Serve {
         return serve(args.repository);
     }
+    if let Operation::Run(run_id) = &args.operation {
+        if !workflow::model::valid_id(run_id) {
+            return Err(CommandError::new(
+                CommandErrorCode::InvalidRequest,
+                "実行IDが不正です",
+            ));
+        }
+        let run = workflow::runner::read_run(&args.repository, run_id)
+            .map_err(|message| CommandError::new(CommandErrorCode::Unavailable, message))?;
+        println!(
+            "{}",
+            serde_json::json!({ "protocol_version": PROTOCOL_VERSION, "run": run })
+        );
+        return Ok(());
+    }
     let client = Client::new(args.repository)
         .map_err(|message| CommandError::new(CommandErrorCode::Unavailable, message))?;
     let output = match args.operation {
@@ -212,7 +242,7 @@ fn execute(args: Args) -> Result<(), CommandError> {
             "request_id": request_id,
             "receipt": client.receipt(&request_id)?,
         }),
-        Operation::Help | Operation::Serve => unreachable!(),
+        Operation::Help | Operation::Serve | Operation::Run(_) => unreachable!(),
     };
     println!("{output}");
     Ok(())
@@ -256,6 +286,31 @@ mod tests {
     }
 
     #[test]
+    fn parser_accepts_saved_run_lookup_and_subcommand_help() {
+        let parsed = args(&["run", "--run-id=run-123", "--repo", "/a repo"]).unwrap();
+        assert_eq!(parsed.repository, PathBuf::from("/a repo"));
+        assert_eq!(parsed.operation, Operation::Run("run-123".into()));
+        for operation in ["serve", "status", "submit", "receipt", "run"] {
+            assert_eq!(args(&[operation, "--help"]).unwrap().operation, Operation::Help);
+        }
+    }
+
+    #[test]
+    fn option_values_cannot_consume_another_flag() {
+        for values in [
+            vec!["status", "--repo", "--file=-"],
+            vec!["submit", "--file", "--repo", "/repo"],
+            vec!["receipt", "--request-id", "--help"],
+            vec!["run", "--run-id", "--repo=/repo"],
+            vec!["status", "--repo", "-"],
+        ] {
+            assert!(args(&values).is_err(), "{values:?}");
+        }
+        let parsed = args(&["submit", "--file=-request.json"]).unwrap();
+        assert_eq!(parsed.operation, Operation::Submit(PathBuf::from("-request.json")));
+    }
+
+    #[test]
     fn parser_rejects_duplicate_unknown_and_irrelevant_arguments() {
         for values in [
             vec!["status", "--repo", "/a", "--repo", "/b"],
@@ -264,6 +319,12 @@ mod tests {
             vec!["receipt", "--request-id="],
             vec!["status", "--auto-approve"],
             vec!["start", "--repo", "/a"],
+            vec!["run"],
+            vec!["run", "--run-id="],
+            vec!["run", "--run-id", "a", "--run-id", "b"],
+            vec!["run", "--request-id", "a"],
+            vec!["run", "--run-id", "a", "--file", "request.json"],
+            vec!["status", "--run-id", "a"],
         ] {
             assert!(args(&values).is_err(), "{values:?}");
         }

@@ -173,6 +173,16 @@ fn concurrent_clients_share_one_controller_and_only_one_stale_edit_commits() {
 #[test]
 fn a_full_command_queue_preserves_status_receipts_and_admission_errors() {
     let fixture = Fixture::new();
+    let save = |view: &View, id: &str| {
+        request(
+            view,
+            id,
+            Intent::Save {
+                definition: view.definition.clone(),
+                expected_version: view.version,
+            },
+        )
+    };
     let stalled = Arc::new(AtomicBool::new(false));
     let stall_worker = Arc::clone(&stalled);
     let (entered, paused) = mpsc::channel();
@@ -192,17 +202,23 @@ fn a_full_command_queue_preserves_status_receipts_and_admission_errors() {
     .unwrap();
     let (server, client) = fixture.start(&channel);
     let before = client.status().unwrap();
-    let accepted = request(&before, "accepted-before-overload", Intent::Refresh);
+    let accepted = save(&before, "accepted-before-overload");
     let receipt = client.submit(accepted.clone()).unwrap();
     let before = client.status().unwrap();
     stalled.store(true, Ordering::Release);
-    channel.act(Intent::Refresh).unwrap();
+    channel
+        .act(Intent::Save {
+            definition: before.definition.clone(),
+            expected_version: before.version,
+        })
+        .unwrap();
     paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    let before = channel.snapshot().unwrap();
 
     let mut pending = Vec::new();
     let mut full = None;
     for index in 0..64 {
-        let command = request(&before, &format!("queued-{index}"), Intent::Refresh);
+        let command = save(&before, &format!("queued-{index}"));
         match channel.submit(command) {
             Ok(receiver) => pending.push(receiver),
             Err(error) => {
@@ -211,14 +227,14 @@ fn a_full_command_queue_preserves_status_receipts_and_admission_errors() {
             }
         }
     }
-    let refused = client.submit(request(&before, "overloaded", Intent::Refresh));
+    let refused = client.submit(save(&before, "overloaded"));
     let status = client.status();
     let saved_receipt = client.receipt(&accepted.request_id);
     let refused_receipt = client.receipt("overloaded");
 
     // Use the wire directly: a typed client rejects this schema locally.
     // Invalid input must remain invalid_request even when admission is full.
-    let mut invalid = request(&before, "invalid-while-overloaded", Intent::Refresh);
+    let mut invalid = save(&before, "invalid-while-overloaded");
     invalid.schema_version += 1;
     let mut socket = UnixStream::connect(&fixture.socket).unwrap();
     socket

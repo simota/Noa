@@ -202,7 +202,7 @@ The principal files are:
 | --- | --- |
 | `workflow.json` | A checksummed envelope containing the current definition, store version, and current run with its events and attempt history. |
 | `workflow.lock` | File lock used while reading or atomically replacing the snapshot. |
-| `runner.lock` | Lifetime lease allowing one controlling runner for this repository's state directory. Other open windows observe the saved state. |
+| `runner.lock` | Lifetime lease allowing one controlling runner for this repository's state directory. Compatible windows connect as clients of that runner; a legacy owner without an endpoint permits only read-only observation. |
 | `runs/<run-id>/run.json` | Read-only projection of each committed run state, retained after later runs start. |
 | `agent-presets.json` | Up to 32 named stage-assignment presets, separate from the graph. |
 | `planning.json` | The current planning request, its source draft and objective, status, and validated candidate definition. |
@@ -223,26 +223,28 @@ On reopening, active attempts are reconciled against their receipts and existing
 
 ### Closing and reopening the window
 
-Closing the window sends a detach request through the same ordered queue as its actions. A Start, approval, or other action submitted before the close is processed before the runner decides whether it can exit. The helper continues autonomous work and scheduled retries, retains its controller lease, and waits for its runner thread to finish. It can exit when no autonomous work remains, such as an approval/input wait or an unresolved result. It does not drop a just-submitted action based on an older displayed state.
+Closing the window that owns the runner sends a detach request through the same ordered queue as its actions. A Start, approval, or other action submitted before the close is processed before the runner decides whether it can exit. The helper continues autonomous work and scheduled retries, retains its controller lease, and waits for its runner thread to finish. It can exit when no autonomous work remains, such as an approval/input wait or an unresolved result. It does not drop a just-submitted action based on an older displayed state.
 
-Reopening while that helper still owns the lease opens a **read-only observer** of the same saved run. The window identifies this monitoring state and keeps controller actions, including Save, Start, approval, and cancellation, disabled. It does not collect those actions into a queue to execute later. Local inspection and draft editing do not take over the other runner's work.
+Reopening while that helper still owns the lease connects to its private local controller endpoint. The new window can inspect and control the same run without starting another scheduler. Every action includes the displayed store revision, run ID and planning ID; a stale decision is refused rather than applied to a newer run. Closing this proxy window does not detach the owner. If the owner exits, the client can reconnect or acquire the released runner lease; it does not resend an earlier command while doing so.
 
-The observer checks persisted updates approximately once a second. It reads the atomically replaced snapshot without taking the writer's state lock, while retaining checksum and saved-run validation. When the previous controller releases its lease, the observer acquires it, reloads the current saved state, reconciles active attempts, and becomes the controller. Actions become available only after that handoff; an approval or other decision still requires an explicit action. If the original controlling window remains open, it retains its lease even after the run stops, so another window continues observing until that controller closes. Only an actual lease conflict enters observer mode; invalid paths, permission failures, and corrupt state remain errors.
+An older helper that holds the lease without exposing an endpoint still opens a **read-only observer**. That observer reads persisted updates approximately once a second without taking the writer's state lock, retaining checksum and saved-run validation. It refuses mutations instead of saving them for later. After acquiring the released runner lease, it publishes an endpoint and enables controls. Deferred Tasks/Ember handoffs retain their explicit-resume gate during ownership changes. An incompatible or unresponsive live endpoint, invalid paths, permission failures and corrupt state remain errors; they do not authorize a competing controller.
 
-The scheduler remains part of the Workflow helper process, not an independent system service. Killing that process stops scheduling; existing Noa agent panes may continue and need reconciliation on reopening. A persistence failure stops new adapter effects. Restore access to the state directory and reopen before continuing.
+The scheduler remains part of its owning process. A native helper can own it, or a developer can explicitly run the foreground `workflow-control serve` command, which opens saved work deferred. Killing that process stops its scheduling; existing Noa agent panes may continue and need reconciliation by a later owner. A persistence failure stops new adapter effects. Restore access to the state directory and reopen before continuing. See [Bot integration](BOT.md) for the headless CLI, local trust boundary and receipt recovery.
 
 ## Backend contracts
 
-The implementation separates four concerns:
+The implementation separates the following concerns:
 
 - `model.rs` defines typed graphs, artifact identities, run states, and limits.
 - `engine.rs` is a deterministic transition engine. Inputs produce a candidate state and explicit effects. Invalid transitions leave the previous state unchanged.
-- `store.rs` saves the definition and run with an optimistic version check and atomic replacement.
-- `runner.rs` persists transitions, dispatches effects through `adapters`, and publishes views to the GUI from a background thread.
+- `store.rs` saves the definition, run and command receipts with an optimistic version check and atomic replacement.
+- `runner.rs` checks commands in queue order, persists transitions, dispatches effects through `adapters`, and publishes views from a background thread.
+- `command.rs` defines versioned requests, target guards and durable receipts. A Start receipt and its initial run transition commit together before adapter effects.
+- `service.rs` exposes the leased runner through a private, same-user Unix socket. `client.rs` connects native windows and trusted local clients without doing socket work on the UI thread.
 
 `planning.rs` uses the same Plan adapter and structured-report validation for a separate pre-execution request. The planner writes `workflow.json` beside its report and lists it among the report's evidence files. Its accepted hash and graph contents are checked before the definition becomes a candidate. This request is persisted separately from the saved editor definition and execution run, so generating a new plan does not replace either one.
 
-The GUI sends intents such as Save, Start, Pause, Resume, Cancel, Approve, Retry, Reconcile, and an explicit agent answer. Save includes the view's expected store version; Approve includes the digest the person reviewed. A view's `can_control` flag distinguishes a controller from a read-only observer; mutation intents are refused while observing rather than saved for later dispatch. Rendering and agent execution do not share the UI event loop.
+The GUI sends intents such as Save, Start, Pause, Resume, Cancel, Approve, Retry, Reconcile, and an explicit agent answer inside a command with a unique request ID and the displayed store revision, run ID and planning ID. Save also includes the same expected store version; Approve includes the digest the person reviewed. A view's `can_control` flag identifies an available control path, including a proxy to the owner. Mutations are refused while observing rather than saved for later dispatch. Repeated IDs return their recorded outcome without repeating an effect; a lost response or interrupted dispatch requires receipt inspection and never an automatic resend. Rendering and agent execution do not share the UI event loop.
 
 ### Structured agent reports
 
@@ -291,7 +293,7 @@ server-scopes = read,control,input
 
 The existing defaults use loopback port `61771`. Workflow reads the normal Noa configuration and either its explicitly configured server token or the existing auto-provisioned token file. It does not require `attach`. See [Configuration](CONFIGURATION.md) and the [server runbook](runbooks/noa-server.md) for the server's configuration and token behavior.
 
-Install and authenticate a supported agent and make it available in the login shell used by Noa. For stages set to `auto`, the runner probes `codex`, `claude`, and `agy` in that order once at run creation and freezes the first available provider. Explicit per-stage choices override automatic detection. Install and authenticate GitHub CLI before using publication and configure a supported `origin` remote. These setup tools are not part of the daily GUI workflow. There is no separate Workflow service, database, or account to configure.
+Install and authenticate a supported agent and make it available in the login shell used by Noa. For stages set to `auto`, the runner probes `codex`, `claude`, and `agy` in that order once at run creation and freezes the first available provider. Explicit per-stage choices override automatic detection. Install and authenticate GitHub CLI before using publication and configure a supported `origin` remote. These setup tools are not part of the daily GUI workflow. Native windows start or connect to the local controller automatically; no database, account or system service installation is required. The optional headless CLI is described in [Bot integration](BOT.md).
 
 The launcher supplies `--repo=DIR` to the native helper. Developers may invoke the helper with that argument for diagnosis; users can open it from Noa. Run limits and node instructions belong to the saved definition, rather than a separate global Workflow configuration file.
 
@@ -315,7 +317,8 @@ Treat agent output, repository instructions, and test commands according to the 
 | Captured diff or publication preparation remains uncertain | Inspect the explanation and reconcile after resolving the cause. The implementation has been retained and its writer is not restarted. A starting commit that is not contained in the destination's default branch is outside the publishing scope of this MVP; use an appropriate starting commit or a local-only flow. |
 | PR result is uncertain | Reconcile the saved operation. Check the intended repository, branch, commit, and marker if manual inspection is necessary. An absent match does not authorize automatic recreation. |
 | The editor reports a version conflict | Keep the intended edit, refresh the current saved definition, and reapply the edit against that version. Execution progress may have advanced the store version even when the graph itself is unchanged. |
-| Another runner holds the lease | The new window observes the persisted run without sending control actions. Wait for the background controller to reach a stopping point, or close the original controlling window if it is still open. The observer acquires control after the lease is released. A lock file's presence alone is not a stale lock: the active file lock is what matters. |
+| Another runner holds the lease | A compatible controller accepts the new window as a client of the same run. If an older helper has no endpoint, the new window remains read-only until the lease is released. Do not delete a lock file to take over: the active file lock is what matters. |
+| A control command's response was lost | Keep its request ID and inspect its receipt and run. The native notice includes the request ID when the outcome is unknown. Do not repeat the operation under a new ID to compensate for a missing response. |
 | Persistence failed | Stop initiating operations, restore disk space or access, and reopen. Existing workers may still be running; reopening reconciles them before further scheduling. |
 | State is corrupt or its schema is unsupported | Preserve the original state directory for diagnosis. Do not overwrite it or delete receipts to make a run appear new. Recovery from a backup or an explicit new run requires resolving any surviving workers and publications first. |
 | A run was paused or its window closed | Reopen and inspect the existing run. The window may initially observe a helper that is still working. Ordinary pause does not stop workers, and closing a window or losing a helper process does not establish their outcome. |
@@ -323,7 +326,7 @@ Treat agent output, repository instructions, and test commands according to the 
 
 ## Implemented scope and remaining work
 
-This release includes orchestrator-assisted generation of editable workflow definitions, the native visual definition editor, typed DAG validation, immutable run definitions, separate worktrees, structured agent reports, a hash-checked read-only evidence viewer, runner-captured committed diffs, bounded retry and repair, exact-target change/evidence approval, draft PR publication and reconciliation, and local versioned persistence. The Board remains a separate view of existing delegation relationships.
+This release includes orchestrator-assisted generation of editable workflow definitions, the native visual definition editor, typed DAG validation, immutable run definitions, separate worktrees, structured agent reports, a hash-checked read-only evidence viewer, runner-captured committed diffs, bounded retry and repair, exact-target change/evidence approval, draft PR publication and reconciliation, and local versioned persistence. Native windows and trusted local bot clients share one controller with guarded commands and durable receipts. The Board remains a separate view of existing delegation relationships.
 
 The following are not implemented contracts: an always-running scheduler service; arbitrary commands or third-party stage plugins; conditional or looping graph syntax; independent execution of verification commands by the runner; cost collection or a hard spending guarantee; automatic deletion or retention policies; remote/multi-user workflow storage; GitHub Enterprise or non-GitHub publication; arbitrary publication of pre-existing, unmerged feature-branch commits; separate editing of the prepared PR title and body; and automatic recovery by resending every interrupted operation.
 

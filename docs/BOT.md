@@ -1,0 +1,268 @@
+# Bot integration: shared Workflow controller
+
+This is the first implementation slice of bot support. A trusted local client can
+inspect and control the **same Workflow runner** as Noa's native Workflow window.
+The runner remains the authority for saved runs, agent attempts, worktrees,
+evidence, approval and draft PR publication. Bot clients do not implement a
+second execution engine or infer success from terminal text.
+
+The implementation adds a private Unix socket service, a typed Rust client, a
+headless `workflow-control` binary and durable command receipts. Ember routing,
+Tasks automation, recurring schedules, notifications and external chat adapters
+are follow-up work; this change does not expose a public network endpoint.
+
+## How this fits Noa
+
+| Component | Responsibility |
+| --- | --- |
+| Workflow engine and store | Validate transitions, keep the immutable run definition, track the exact current target, persist state before dispatch, retain command receipts. |
+| Workflow controller | Hold the existing per-repository runner lease and serialize GUI and bot commands through one queue. |
+| Native Workflow window | Edit and inspect the graph, review evidence and send explicit decisions against the view the person actually saw. |
+| `workflow-control` / `workflow::client::Client` | Read status, submit an identified command and look up its receipt after a lost reply or restart. |
+| Existing Workflow adapters | Use Noa's guarded agent API, Git worktrees, structured reports and GitHub publication. Their existing checks still apply. |
+| Tasks | Continue receiving Workflow's existing derived run/result references. No new Tasks write API is introduced here. |
+| Ember and future bot frontends | Can build on this controller contract in a later change. They do not currently route requests to it automatically. |
+
+The service owns neither a new database nor a new agent session model. See
+[Workflow](WORKFLOW.md) for execution, evidence and publication contracts.
+
+## Start a controller
+
+Opening Workflow in Noa starts a controller if one is not already available.
+Additional native windows connect to the existing controller and can operate on
+its run. Closing a proxy window only disconnects that window. Closing the window
+that owns the runner retains the existing behavior: accepted actions are drained
+and autonomous work continues until a human wait, an unresolved result or a
+terminal state allows the helper to exit.
+
+For a headless owner, run the following from a Noa source checkout:
+
+```sh
+cargo run --manifest-path widgets/workflow/Cargo.toml --locked \
+  --no-default-features --bin workflow-control -- serve --repo /absolute/project
+```
+
+`serve` stays in the foreground. It opens saved work **deferred**: starting the
+service alone does not resume, retry, reconcile or advance an old run. Send an
+explicit `resume` command when the existing run should be recovered and
+scheduled. A new `start` command still has to pass the existing run and planning
+guards. Noa's server, a supported authenticated agent and GitHub CLI remain
+prerequisites for the stages that use them.
+
+`SIGINT` or `SIGTERM` stops the headless controller. It does not issue Cancel to
+the agents, delete their panes or prove that their work has stopped. A later
+owner uses the persisted run and adapter receipts to reconcile the outcome.
+There is no launch agent, system service installer or restart supervisor in this
+slice. The new CLI is available from source; release packaging is unchanged.
+
+An older Workflow helper that owns the runner lease but does not expose this
+service remains a read-only observer case. A new client must not steal its lease
+or pretend that its control commands were accepted. An incompatible or
+unresponsive live endpoint is an error, not permission to start another owner.
+
+## CLI commands
+
+All commands accept `--repo PATH`; it defaults to the current directory. Both
+`--repo PATH` and `--repo=PATH` are accepted. Canonical Git repository discovery
+selects the owner. `status`, `submit` and `receipt` connect to an existing service
+and never start an execution as a side effect.
+
+```sh
+cargo run --manifest-path widgets/workflow/Cargo.toml --locked \
+  --no-default-features --bin workflow-control -- status --repo /absolute/project
+
+cargo run --manifest-path widgets/workflow/Cargo.toml --locked \
+  --no-default-features --bin workflow-control -- submit \
+  --repo /absolute/project --file request.json
+
+cargo run --manifest-path widgets/workflow/Cargo.toml --locked \
+  --no-default-features --bin workflow-control -- receipt \
+  --repo /absolute/project --request-id bot-start-001
+```
+
+`--file -` reads one request from stdin. Request files are bounded to 8 MiB and
+are parsed as typed JSON; they are not shell commands. Successful queries and
+command errors are JSON objects on stdout. Invalid CLI arguments use stderr and
+exit code 2. Other exit codes are 0 for success, 1 for refusal/unavailability and
+3 when a mutation's outcome cannot be confirmed. A successful receipt query can
+return `"receipt": null` when that ID is not known to the live controller.
+
+### Submit a command against an observed view
+
+Read `status` first. Copy its `view.version`, current `view.run.id` (or `null`)
+and current `view.planning.id` (or `null`) into the request. For example, **only
+if status reports version 1 with no current run or planning request**:
+
+```json
+{
+  "schema_version": 1,
+  "request_id": "bot-start-001",
+  "expected_version": 1,
+  "expected_run_id": null,
+  "expected_planning_id": null,
+  "intent": {
+    "kind": "start",
+    "objective": "Implement the reviewed change and produce a draft pull request.",
+    "origin_task": null
+  }
+}
+```
+
+Do not copy the illustrative revision into a live request without checking it.
+`null` means the client observed **no** current run or planning request; it is
+not a wildcard. The runner checks all three expectations immediately before
+applying the command in its ordered queue. It does not refresh or retarget a
+stale decision on behalf of the client. Native windows freeze these expectations
+from the displayed view, not from a newer background snapshot.
+
+`request_id` is a stable, caller-generated ID for one logical operation. Keep it
+and the exact typed request until its outcome is resolved. A different operation
+needs a different ID. Unknown fields, unsupported schema versions and invalid
+identifiers are rejected.
+
+The `intent.kind` values mirror the runner's existing operations:
+
+| Intent | Additional fields / existing guard |
+| --- | --- |
+| `start` | `objective`, optional `origin_task`; cannot replace active or unresolved work. |
+| `save` | `definition`, `expected_version`; the inner revision must equal the outer expected revision. |
+| `generate` | `objective`, `definition`, `expected_version`; the same revision rule applies. |
+| `pause`, `resume`, `cancel`, `repair` | The existing engine and deferred-run rules apply. |
+| `approve` | `node_id`, exact approval `digest`; changed targets or evidence invalidate it. |
+| `retry`, `reconcile`, `focus` | `node_id`; operate only on the expected run and valid stage state. |
+| `answer` | `run_id`, `node_id`, `attempt`, agent `request_id`, `input_sequence`, `answer`; all existing input-target guards still apply. |
+| `cancel_planning`, `focus_planning`, `reconcile_planning` | Operate against the expected planning request. |
+| `save_preset` | Fields of the existing `AgentPreset` alongside `kind`. |
+| `refresh` | Explicit runner refresh; use `status` for routine read-only polling. |
+
+The outer command `request_id` and an `answer` intent's agent `request_id` have
+different purposes. The first identifies this client operation; the second
+identifies the particular agent attempt that is waiting for input.
+
+Approval through this endpoint is an explicit operation by the trusted OS user.
+The endpoint does not authenticate a human separately from that user's local
+programs. A later external bot gateway must implement its own capability and
+human-approval policy before it exposes these methods. Agent reports do not
+automatically generate approval commands.
+
+## Receipts and failure recovery
+
+The workflow snapshot retains a digest and receipt for each accepted command.
+Repeating an ID with the same typed payload returns the saved outcome without
+dispatching the intent again, even when a newer run is current. Reusing the ID
+with a different payload is a conflict. Replay checks precede live revision
+checks because the originally observed revision will normally be stale after a
+successful operation.
+
+| Receipt status | Meaning |
+| --- | --- |
+| `dispatching` | Acceptance was persisted; final command outcome is not yet recorded. It may also remain after interruption. |
+| `completed` | The command transition/operation was durably accepted or applied. This does **not** mean its Workflow run succeeded. |
+| `rejected` | A recorded refusal that can be returned without another dispatch. |
+| `uncertain` | The controller cannot establish the final outcome. Inspect and reconcile; do not automatically repeat the external effect. |
+
+A receipt includes the original request ID and digest, associated run/planning
+IDs, timestamps and the store revision that committed it. Its revision is a
+historical acknowledgement, not a substitute for a new status query.
+
+For `start`, the initial run transition and its completed command receipt are
+committed in one atomic workflow snapshot **before** adapter effects. A lost
+reply therefore does not authorize a second run. Failures launching or observing
+an agent belong to the saved run state, even if Start itself was accepted.
+
+Other commands can involve the separate planning or preset store, or guarded
+agent input. The controller persists a dispatch receipt before invoking them,
+then persists their result. Interruption between these steps is deliberately
+uncertain; the client does not silently retry it. This is not an exactly-once
+guarantee for arbitrary external effects.
+
+After a lost mutation response:
+
+1. Keep the original request ID and payload. Do not submit the operation with a
+   new ID.
+2. Query `receipt` and inspect `status`. Receipt lookup does not trigger an
+   execution or reconciliation.
+3. A `completed` receipt establishes command acceptance. Inspect its run ID and
+   the current/saved run to find the actual execution outcome.
+4. For `dispatching`, `uncertain`, a missing receipt or an unavailable service,
+   resolve the current controller and saved state before deciding on another
+   operation. A missing receipt while a request is still queued does not prove
+   that it was never received.
+5. A deliberate later operation uses a fresh status view and a new request ID.
+   Any retry of the original logical request must preserve its original payload
+   so that deduplication remains meaningful.
+
+Status reads use a non-consuming snapshot cache, so polling cannot steal the
+GUI's next update. Commands remain ordered with runner polling and window
+detach. A continuous stream of commands must not starve scheduling or run-limit
+checks. Network work runs outside the native UI event loop.
+
+### Persistence and compatibility
+
+Receipts live in the existing atomic, checksummed `workflow.json` snapshot, not
+in a second independently committed ledger. Loading an existing snapshot with
+no receipt field preserves its checksum. Once nonempty command receipts have
+been written, older binaries reject that new field; downgrading requires an
+explicit migration or backup decision. Do not delete receipts to force an older
+binary to accept the state.
+
+The initial implementation retains at most 4,096 command receipts per
+repository. At that limit it refuses new commands while preserving lookups and
+replays. It does not silently evict the IDs that prevent duplicate execution.
+The existing 32 MiB workflow snapshot limit also applies. Archival/retention
+with safe deduplication is follow-up work required for long-running deployments.
+
+## Transport and trust boundary
+
+The discovery key is the canonical repository path. The socket uses a short
+hash-based name in a private directory for the current OS user, with a private
+socket mode and a same-user peer check on both ends. The transport is local to
+Linux/macOS and does not add a TCP listener or a Noa server scope.
+
+The wire protocol uses version 1. One connection carries one JSON request;
+the sender shuts down its write side to delimit the request. The server writes
+one response and closes. Methods are `status`, `submit` and `receipt`:
+
+```json
+{"method":"status","protocol_version":1}
+```
+
+`submit` adds `command` containing the request shown above. `receipt` adds
+`request_id`. Responses contain `protocol_version` and a `view`, `receipt` or
+typed `error`. Clients refuse unsupported versions rather than reinterpret a
+mutation. Request/response sizes, read/write deadlines and simultaneous
+connections are bounded. A socket timeout after writing a mutation reports
+`outcome_unknown`; it never causes an automatic resend.
+
+The existing runner lease still decides who can execute. The endpoint has its
+own lease, refuses to replace a live service or a non-socket file, and removes
+only its own socket on orderly shutdown. A stale socket can be removed only
+after the endpoint lease and type/owner/liveness checks succeed.
+
+Every program running as the same OS user is inside this trust boundary. The
+socket does not sandbox agents, isolate secrets from that user or provide
+authorization for a remote chat participant.
+
+## Verification and next slices
+
+Run the headless contracts without building the native GUI:
+
+```sh
+cargo test --manifest-path widgets/workflow/Cargo.toml --locked --no-default-features
+```
+
+The tests cover receipt/checksum compatibility, atomic Start acceptance,
+duplicate requests across restart, old run/planning/revision guards, uncertain
+input replay, concurrent clients, lost socket replies, protocol errors and
+endpoint file preservation. Socket integration tests require an environment
+that permits Unix socket binding; they are not skipped in restricted runners.
+
+Run `scripts/verify.sh` for affected checks and `scripts/verify.sh --full` before
+a PR. Native rendering, macOS lifecycle and live Noa/agent/GitHub execution also
+need the corresponding runtime environments.
+
+The next slices can add typed Tasks operations, explicit Ember-to-Workflow
+routing, read-only Review/Verify navigation, and scheduled work with timezone,
+deduplication and budget policies. External adapters and approvals need a
+separate capability boundary. Each should call this controller and preserve
+the existing evidence and publication semantics.

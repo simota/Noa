@@ -1,6 +1,7 @@
 //! One atomic, checksummed snapshot per repository. The lock covers reading the
 //! current version and replacement, so stale windows cannot overwrite changes.
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
@@ -11,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::{CommandReceipt, CommandStatus, MAX_COMMAND_RECEIPTS};
 use crate::engine::validate_run;
 use crate::model::{Run, SCHEMA_VERSION, WorkflowDefinition, digest_bytes};
 
@@ -25,6 +27,9 @@ pub struct StoredWorkflow {
     pub version: u64,
     pub definition: WorkflowDefinition,
     pub run: Option<Run>,
+    // Omitting an empty collection preserves the checksum of old snapshots.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub command_receipts: BTreeMap<String, CommandReceipt>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -275,6 +280,29 @@ impl Store {
         definition: &WorkflowDefinition,
         run: Option<&Run>,
     ) -> Result<StoredWorkflow, StoreError> {
+        self.save_inner(expected_version, definition, run, None)
+    }
+
+    /// Commit a command receipt with its run transition in the same snapshot.
+    /// Ordinary execution saves retain the receipts; they are never a separate
+    /// acknowledgement file that can be lost after dispatching a new run.
+    pub fn save_command(
+        &self,
+        expected_version: u64,
+        definition: &WorkflowDefinition,
+        run: Option<&Run>,
+        receipt: CommandReceipt,
+    ) -> Result<StoredWorkflow, StoreError> {
+        self.save_inner(expected_version, definition, run, Some(receipt))
+    }
+
+    fn save_inner(
+        &self,
+        expected_version: u64,
+        definition: &WorkflowDefinition,
+        run: Option<&Run>,
+        receipt: Option<CommandReceipt>,
+    ) -> Result<StoredWorkflow, StoreError> {
         let _lock = self.lock(true)?;
         let existing = self.read_locked()?;
         let actual = existing.as_ref().map_or(0, |s| s.version);
@@ -312,13 +340,39 @@ impl Store {
                 "実行中の定義や実行履歴を巻き戻せません".into(),
             ));
         }
+        let version = actual
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Invalid("保存版の上限です".into()))?;
+        let mut command_receipts = existing
+            .as_ref()
+            .map(|state| state.command_receipts.clone())
+            .unwrap_or_default();
+        if let Some(mut receipt) = receipt {
+            if let Some(previous) = command_receipts.get(&receipt.request_id) {
+                if previous.request_digest != receipt.request_digest
+                    || previous.received_at != receipt.received_at
+                    || previous.run_id != receipt.run_id
+                    || previous.updated_at > receipt.updated_at
+                    || previous.status != CommandStatus::Dispatching
+                {
+                    return Err(StoreError::Invalid(
+                        "保存済み操作receiptの識別子や確定結果を変更できません".into(),
+                    ));
+                }
+            } else if command_receipts.len() >= MAX_COMMAND_RECEIPTS {
+                return Err(StoreError::Invalid(
+                    "操作receiptの上限です。過去の要求を自動削除せず保持しました".into(),
+                ));
+            }
+            receipt.version = version;
+            command_receipts.insert(receipt.request_id.clone(), receipt);
+        }
         let payload = StoredWorkflow {
             schema_version: SCHEMA_VERSION,
-            version: actual
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Invalid("保存版の上限です".into()))?,
+            version,
             definition,
             run: run.cloned(),
+            command_receipts,
         };
         check_payload(&payload).map_err(StoreError::Invalid)?;
         let encoded =
@@ -404,6 +458,15 @@ fn check_payload(payload: &StoredWorkflow) -> Result<(), String> {
     }
     if let Some(run) = &payload.run {
         validate_run(run).map_err(|e| e.to_string())?;
+    }
+    if payload.command_receipts.len() > MAX_COMMAND_RECEIPTS {
+        return Err("保存済み操作receiptの数が上限を超えています".into());
+    }
+    for (request_id, receipt) in &payload.command_receipts {
+        receipt.validate()?;
+        if request_id != &receipt.request_id || receipt.version > payload.version {
+            return Err("操作receiptの要求IDまたは保存版が一致しません".into());
+        }
     }
     Ok(())
 }
@@ -508,5 +571,121 @@ mod tests {
         let _lock = store.lock(true).unwrap();
         assert_eq!(other.observe().unwrap(), Some(saved));
         assert!(matches!(other.load(), Err(StoreError::Busy)));
+    }
+
+    fn receipt(id: &str) -> CommandReceipt {
+        CommandReceipt {
+            schema_version: crate::command::COMMAND_SCHEMA_VERSION,
+            request_id: id.into(),
+            request_digest: digest_bytes(id.as_bytes()),
+            status: CommandStatus::Dispatching,
+            run_id: None,
+            planning_id: None,
+            version: 0,
+            received_at: 10,
+            updated_at: 10,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn snapshots_without_receipts_keep_their_original_checksum() {
+        #[derive(Serialize)]
+        struct LegacySnapshot {
+            schema_version: u32,
+            version: u64,
+            definition: WorkflowDefinition,
+            run: Option<Run>,
+        }
+        #[derive(Serialize)]
+        struct LegacyEnvelope {
+            payload: LegacySnapshot,
+            checksum: String,
+        }
+        let (_temp, store) = fixture();
+        let mut definition = WorkflowDefinition::standard();
+        definition.revision = 1;
+        let payload = LegacySnapshot {
+            schema_version: SCHEMA_VERSION,
+            version: 7,
+            definition,
+            run: None,
+        };
+        let original = serde_json::to_vec(&payload).unwrap();
+        let checksum = digest_bytes(&original);
+        let envelope = LegacyEnvelope { payload, checksum };
+        std::fs::write(
+            store.root().join(STATE_FILE),
+            serde_json::to_vec_pretty(&envelope).unwrap(),
+        )
+        .unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert!(loaded.command_receipts.is_empty());
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(), original);
+        let saved = store
+            .save(loaded.version, &loaded.definition, None)
+            .unwrap();
+        assert!(saved.command_receipts.is_empty());
+        assert!(
+            !std::fs::read_to_string(store.root().join(STATE_FILE))
+                .unwrap()
+                .contains("command_receipts")
+        );
+    }
+
+    #[test]
+    fn receipt_updates_are_atomic_and_survive_regular_execution_saves() {
+        let (_temp, store) = fixture();
+        let first = store
+            .save(0, &WorkflowDefinition::standard(), None)
+            .unwrap();
+        let accepted = store
+            .save_command(first.version, &first.definition, None, receipt("request-1"))
+            .unwrap();
+        let recorded = &accepted.command_receipts["request-1"];
+        assert_eq!(recorded.version, accepted.version);
+        let next = store
+            .save(accepted.version, &accepted.definition, None)
+            .unwrap();
+        assert_eq!(next.command_receipts, accepted.command_receipts);
+        let mut completed = recorded.clone();
+        completed.status = CommandStatus::Completed;
+        completed.updated_at = 12;
+        let completed = store
+            .save_command(next.version, &next.definition, None, completed)
+            .unwrap();
+        assert_eq!(
+            completed.command_receipts["request-1"].status,
+            CommandStatus::Completed
+        );
+        let before = std::fs::read(store.root().join(STATE_FILE)).unwrap();
+        let mut conflicting = completed.command_receipts["request-1"].clone();
+        conflicting.request_digest = digest_bytes(b"another operation");
+        assert!(
+            store
+                .save_command(completed.version, &completed.definition, None, conflicting)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(store.root().join(STATE_FILE)).unwrap(),
+            before
+        );
+        assert_eq!(store.load().unwrap().unwrap(), completed);
+    }
+
+    #[test]
+    fn malformed_receipts_are_rejected_without_replacing_the_state() {
+        let (_temp, store) = fixture();
+        let first = store
+            .save(0, &WorkflowDefinition::standard(), None)
+            .unwrap();
+        let mut invalid = receipt("request-1");
+        invalid.request_digest = "unbound".into();
+        assert!(
+            store
+                .save_command(first.version, &first.definition, None, invalid)
+                .is_err()
+        );
+        assert_eq!(store.load().unwrap().unwrap(), first);
     }
 }

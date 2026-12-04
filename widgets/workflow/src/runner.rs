@@ -2,25 +2,33 @@
 //! adapter effects are dispatched; reopening observes receipts instead of
 //! replaying a previous spawn or publication.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::adapters::{Adapters, Observation, fs, git};
+use crate::command::{
+    CommandError, CommandErrorCode, CommandReceipt, CommandRequest, CommandStatus,
+    MAX_COMMAND_RECEIPTS,
+};
 use crate::engine::{Effect, Engine, Input};
 use crate::model::{AgentPreset, NodeKind, NodeState, Run, SCHEMA_VERSION, WorkflowDefinition};
 use crate::planning::Planning;
 use crate::store::{Store, StoredWorkflow};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Connection {
     Connecting,
     Connected,
     Disconnected(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct View {
     pub repository: PathBuf,
     pub definition: WorkflowDefinition,
@@ -37,7 +45,8 @@ pub struct View {
     pub planning: Option<Planning>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Intent {
     Save {
         definition: WorkflowDefinition,
@@ -87,11 +96,17 @@ pub enum Intent {
 struct Shared {
     commands: mpsc::Sender<WorkerCommand>,
     views: Arc<Mutex<Option<View>>>,
+    snapshot: Arc<Mutex<Option<View>>>,
+    receipts: Arc<Mutex<BTreeMap<String, CommandReceipt>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 enum WorkerCommand {
     Act(Intent),
+    Submit(
+        CommandRequest,
+        mpsc::Sender<Result<CommandReceipt, CommandError>>,
+    ),
     Detach,
 }
 
@@ -157,6 +172,7 @@ impl Channel {
                 version: 0,
                 definition: WorkflowDefinition::standard(),
                 run: None,
+                command_receipts: BTreeMap::new(),
             },
         };
         let engine = restore_stored(&stored, &repository)?;
@@ -166,9 +182,13 @@ impl Channel {
         let planning_adapters = Adapters::new(repository.clone(), root.join("planning"))?;
         let (commands, receive) = mpsc::channel();
         let views = Arc::new(Mutex::new(None));
+        let snapshot = Arc::new(Mutex::new(None));
+        let receipts = Arc::new(Mutex::new(BTreeMap::new()));
         let channel = Self(Arc::new(Shared {
             commands,
             views: Arc::clone(&views),
+            snapshot: Arc::clone(&snapshot),
+            receipts: Arc::clone(&receipts),
             thread: Mutex::new(None),
         }));
         let mut worker = Worker {
@@ -182,6 +202,8 @@ impl Channel {
             planning_adapters,
             planning_suspended: deferred,
             views,
+            snapshot,
+            receipts,
             wake: Arc::new(wake),
             notice: lease.is_none().then(|| OBSERVER_NOTICE.to_owned()),
             persistence_failed: false,
@@ -197,6 +219,7 @@ impl Channel {
                     worker.recover();
                 }
                 let mut detached = false;
+                let mut last_poll = Instant::now();
                 loop {
                     match receive.recv_timeout(Duration::from_secs(1)) {
                         Ok(WorkerCommand::Act(intent)) => {
@@ -205,9 +228,29 @@ impl Channel {
                             }
                             worker.publish();
                         }
+                        Ok(WorkerCommand::Submit(request, reply)) => {
+                            let result = worker.submit(request);
+                            if let Err(error) = &result {
+                                worker.notice = Some(error.message.clone());
+                            }
+                            worker.publish();
+                            // Losing the caller or its socket does not cancel a
+                            // committed command. Its receipt remains queryable.
+                            let _ = reply.send(result);
+                        }
                         Ok(WorkerCommand::Detach) => detached = true,
-                        Err(mpsc::RecvTimeoutError::Timeout) => worker.poll_active(),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            worker.poll_active();
+                            last_poll = Instant::now();
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    // Several controller clients can keep the command queue
+                    // nonempty. Their traffic must not starve worker polling,
+                    // timeout reconciliation, or scheduled retry deadlines.
+                    if last_poll.elapsed() >= Duration::from_secs(1) {
+                        worker.poll_active();
+                        last_poll = Instant::now();
                     }
                     if detached && !worker.has_autonomous_work() {
                         break;
@@ -232,6 +275,31 @@ impl Channel {
 
     pub fn poll(&self) -> Option<View> {
         self.0.views.lock().ok()?.take()
+    }
+
+    /// The shared controller has several readers. Unlike the native window's
+    /// poll, a status request must not consume another client's update.
+    pub fn snapshot(&self) -> Option<View> {
+        self.0.snapshot.lock().ok()?.clone()
+    }
+
+    pub fn receipt(&self, request_id: &str) -> Option<CommandReceipt> {
+        self.0.receipts.lock().ok()?.get(request_id).cloned()
+    }
+
+    /// Only the ordered runner validates the observed revision and identities.
+    /// A timeout while waiting on the returned receiver is an unknown outcome,
+    /// not evidence that the request was canceled or never accepted.
+    pub fn submit(
+        &self,
+        request: CommandRequest,
+    ) -> Result<mpsc::Receiver<Result<CommandReceipt, CommandError>>, String> {
+        let (reply, receive) = mpsc::channel();
+        self.0
+            .commands
+            .send(WorkerCommand::Submit(request, reply))
+            .map_err(|_| "実行サービスとの接続が終了しました".to_owned())?;
+        Ok(receive)
     }
 
     /// Called only after the native window closes. The marker is queued
@@ -268,6 +336,8 @@ struct Worker {
     /// Handoffs observe an earlier planning job until an explicit action.
     planning_suspended: bool,
     views: Arc<Mutex<Option<View>>>,
+    snapshot: Arc<Mutex<Option<View>>>,
+    receipts: Arc<Mutex<BTreeMap<String, CommandReceipt>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     notice: Option<String>,
     persistence_failed: bool,
@@ -276,7 +346,7 @@ struct Worker {
     deferred: bool,
 }
 
-fn data_root(repository: &std::path::Path) -> Result<PathBuf, String> {
+pub(crate) fn data_root(repository: &std::path::Path) -> Result<PathBuf, String> {
     let state = noa_config::session_state_path().ok_or("Noaの保存先が見つかりません")?;
     let data = state
         .parent()
@@ -411,6 +481,12 @@ impl Worker {
             presets: self.presets.clone(),
             planning: self.planning.clone(),
         };
+        if let Ok(mut snapshot) = self.snapshot.lock() {
+            *snapshot = Some(view.clone());
+        }
+        if let Ok(mut receipts) = self.receipts.lock() {
+            *receipts = self.stored.command_receipts.clone();
+        }
         if let Ok(mut latest) = self.views.lock() {
             *latest = Some(view);
         }
@@ -458,20 +534,7 @@ impl Worker {
             Some(engine.run()),
         ) {
             Ok(stored) => {
-                self.stored = stored;
-                self.engine = Some(engine);
-                // Derived references follow the committed state. Their failure
-                // does not turn a persisted dispatch into an ambiguous retry.
-                if let Some(run) = self.engine.as_ref().map(Engine::run) {
-                    let projection =
-                        fs::write_json(&self.root.join("runs").join(&run.id).join("run.json"), run)
-                            .and_then(|()| crate::tasks::publish(run));
-                    if let Err(error) = projection {
-                        self.notice = Some(format!(
-                            "実行は保存済みですが関連成果を更新できません: {error}"
-                        ));
-                    }
-                }
+                self.accept_saved_engine(engine, stored);
                 Ok(())
             }
             Err(error) => {
@@ -481,6 +544,224 @@ impl Worker {
                 ))
             }
         }
+    }
+
+    fn accept_saved_engine(&mut self, engine: Engine, stored: StoredWorkflow) {
+        self.stored = stored;
+        self.engine = Some(engine);
+        // Derived references follow the committed state. Their failure does
+        // not turn a persisted dispatch into an ambiguous retry.
+        if let Some(run) = self.engine.as_ref().map(Engine::run) {
+            let projection =
+                fs::write_json(&self.root.join("runs").join(&run.id).join("run.json"), run)
+                    .and_then(|()| crate::tasks::publish(run));
+            if let Err(error) = projection {
+                self.notice = Some(format!(
+                    "実行は保存済みですが関連成果を更新できません: {error}"
+                ));
+            }
+        }
+    }
+
+    fn save_receipt(&mut self, receipt: CommandReceipt) -> Result<CommandReceipt, CommandError> {
+        let id = receipt.request_id.clone();
+        let stored = self
+            .store
+            .save_command(
+                self.stored.version,
+                &self.stored.definition,
+                self.engine.as_ref().map(Engine::run),
+                receipt,
+            )
+            .map_err(|error| {
+                self.persistence_failed = true;
+                // A directory sync may fail after atomic replacement. Do not
+                // promise that a failed save means no receipt was committed.
+                CommandError::new(
+                    CommandErrorCode::OutcomeUnknown,
+                    format!("操作の保存結果を確認できないため停止しました: {error}"),
+                )
+            })?;
+        let receipt = stored.command_receipts[&id].clone();
+        self.stored = stored;
+        Ok(receipt)
+    }
+
+    fn command_guard(&self, request: &CommandRequest) -> Result<(), CommandError> {
+        if self.lease.is_none() {
+            return Err(CommandError::new(
+                CommandErrorCode::NotController,
+                OBSERVER_NOTICE,
+            ));
+        }
+        if self.persistence_failed {
+            return Err(CommandError::new(
+                CommandErrorCode::Storage,
+                "保存先を復旧して実行サービスを開き直してください",
+            ));
+        }
+        let run_id = self.engine.as_ref().map(|engine| engine.run().id.as_str());
+        let planning_id = self.planning.as_ref().map(|planning| planning.id.as_str());
+        if request.expected_version != self.stored.version
+            || request.expected_run_id.as_deref() != run_id
+            || request.expected_planning_id.as_deref() != planning_id
+        {
+            return Err(CommandError::new(
+                CommandErrorCode::Conflict,
+                "表示後に保存版・実行・計画が変わりました。最新の内容を確認してください",
+            ));
+        }
+        if let Intent::Save {
+            expected_version, ..
+        }
+        | Intent::Generate {
+            expected_version, ..
+        } = &request.intent
+            && *expected_version != request.expected_version
+        {
+            return Err(CommandError::new(
+                CommandErrorCode::InvalidRequest,
+                "操作本体と要求の表示版が一致しません",
+            ));
+        }
+        self.check_intent_allowed(&request.intent)
+            .map_err(|error| CommandError::new(CommandErrorCode::InvalidRequest, error))?;
+        if self.stored.command_receipts.len() >= MAX_COMMAND_RECEIPTS {
+            return Err(CommandError::new(
+                CommandErrorCode::Unavailable,
+                "操作receiptの保存上限です。過去の要求を削除せず、新しい操作の受付を停止しています",
+            ));
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, request: CommandRequest) -> Result<CommandReceipt, CommandError> {
+        let digest = request.digest()?;
+        if let Some(receipt) = self.stored.command_receipts.get(&request.request_id) {
+            if receipt.request_digest != digest {
+                return Err(CommandError::new(
+                    CommandErrorCode::Conflict,
+                    "同じ要求IDに異なる内容が送られました。新しい操作には新しいIDを使用してください",
+                ));
+            }
+            // Replays precede live guards: the original view is expected to
+            // be stale after an acknowledged command or a controller restart.
+            return receipt.replay();
+        }
+        self.command_guard(&request)?;
+        self.notice = None;
+        let receipt = CommandReceipt::new(&request, digest, now());
+        if let Intent::Start {
+            objective,
+            origin_task,
+        } = &request.intent
+        {
+            let mut engine = self
+                .prepare_start(objective.clone(), origin_task.clone(), now())
+                .map_err(|error| CommandError::new(CommandErrorCode::InvalidRequest, error))?;
+            let effects = engine
+                .handle(Input::Start { now: now() })
+                .map_err(|error| {
+                    CommandError::new(CommandErrorCode::InvalidRequest, error.to_string())
+                })?;
+            let receipt = self.commit_start(engine, receipt)?;
+            self.deferred = false;
+            self.publish();
+            // Completed means the Start transition was durably accepted, not
+            // that its workflow succeeded. Adapter failures belong to the run.
+            if let Err(error) = self.effects(effects) {
+                self.notice = Some(error);
+            }
+            return Ok(receipt);
+        }
+
+        // Other intents can touch a separate planning/preset store or send
+        // guarded terminal input. Persist dispatch intent before invoking them;
+        // a crash between those stores is uncertain and is never replayed.
+        let mut receipt = self.save_receipt(receipt)?;
+        self.publish();
+        let dispatch_version = self.stored.version;
+        let mut intent = request.intent;
+        if let Intent::Save {
+            expected_version, ..
+        }
+        | Intent::Generate {
+            expected_version, ..
+        } = &mut intent
+        {
+            // Only this receipt advanced the revision after the ordered guard.
+            // This is not a refresh/rebase of a stale client request.
+            *expected_version = dispatch_version;
+        }
+        let engine_intent = matches!(
+            intent,
+            Intent::Pause
+                | Intent::Resume
+                | Intent::Cancel
+                | Intent::Approve { .. }
+                | Intent::Retry { .. }
+                | Intent::Repair
+                | Intent::Reconcile { .. }
+        );
+        let result = self.intent(intent);
+        receipt.updated_at = now().max(receipt.received_at);
+        receipt.planning_id = self.planning.as_ref().map(|planning| planning.id.clone());
+        match result {
+            Ok(()) => receipt.status = CommandStatus::Completed,
+            Err(error) => {
+                // An engine refusal before a state save cannot have dispatched
+                // its returned effects. Direct adapter calls cannot say this.
+                receipt.status = if engine_intent
+                    && !self.persistence_failed
+                    && self.stored.version == dispatch_version
+                {
+                    CommandStatus::Rejected
+                } else {
+                    CommandStatus::Uncertain
+                };
+                receipt.set_message(error);
+            }
+        }
+        if self.persistence_failed {
+            receipt.status = CommandStatus::Uncertain;
+            return Err(CommandError {
+                code: CommandErrorCode::OutcomeUnknown,
+                message: "操作後の保存結果が未確認です。元の要求IDで記録を確認してください".into(),
+                receipt: Some(Box::new(receipt)),
+            });
+        }
+        let receipt = self.save_receipt(receipt)?;
+        self.publish();
+        receipt.replay()
+    }
+
+    fn commit_start(
+        &mut self,
+        engine: Engine,
+        mut receipt: CommandReceipt,
+    ) -> Result<CommandReceipt, CommandError> {
+        receipt.status = CommandStatus::Completed;
+        receipt.run_id = Some(engine.run().id.clone());
+        receipt.updated_at = now().max(receipt.received_at);
+        let id = receipt.request_id.clone();
+        let stored = self
+            .store
+            .save_command(
+                self.stored.version,
+                &self.stored.definition,
+                Some(engine.run()),
+                receipt,
+            )
+            .map_err(|error| {
+                self.persistence_failed = true;
+                CommandError::new(
+                    CommandErrorCode::OutcomeUnknown,
+                    format!("開始要求の保存結果を確認できません。再実行せず記録を確認してください: {error}"),
+                )
+            })?;
+        let receipt = stored.command_receipts[&id].clone();
+        self.accept_saved_engine(engine, stored);
+        Ok(receipt)
     }
 
     fn apply(&mut self, input: Input) -> Result<Vec<Effect>, String> {
@@ -744,14 +1025,7 @@ impl Worker {
         self.publish();
     }
 
-    fn intent(&mut self, intent: Intent) -> Result<(), String> {
-        if self.lease.is_none() {
-            return match intent {
-                Intent::Refresh => self.poll_observer(),
-                _ => Err(OBSERVER_NOTICE.to_owned()),
-            };
-        }
-        self.notice = None;
+    fn check_intent_allowed(&self, intent: &Intent) -> Result<(), String> {
         if self.persistence_failed {
             return Err("保存先を復旧してウィンドウを開き直してください".into());
         }
@@ -771,6 +1045,68 @@ impl Worker {
         {
             return Err("保存済み実行への操作は「以前の実行を再開」後に行ってください".into());
         }
+        Ok(())
+    }
+
+    fn prepare_start(
+        &mut self,
+        objective: String,
+        origin_task: Option<crate::tasks::TaskOrigin>,
+        now: u64,
+    ) -> Result<Engine, String> {
+        if self.planning.as_ref().is_some_and(Planning::active) {
+            return Err("計画作成の完了を確認するか中断してから実行してください".into());
+        }
+        if let Some(origin) = &origin_task {
+            origin.validate(&self.repository, &objective)?;
+        }
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.run().nodes.values().any(|n| n.state.active()))
+        {
+            return Err("前の実行に実行中・判断待ち・結果不明の工程があります".into());
+        }
+        if let Some(previous) = &self.engine {
+            fs::write_json(
+                &self
+                    .root
+                    .join("runs")
+                    .join(&previous.run().id)
+                    .join("run.json"),
+                previous.run(),
+            )?;
+        }
+        let base = git::head(&self.repository)?;
+        let target = git::snapshot(&self.repository, &base)?;
+        let id = format!("run-{now}-{}", self.stored.version);
+        let definition = crate::adapters::ipc::freeze_assignments(
+            self.stored.definition.clone(),
+            crate::adapters::ipc::detect_agent,
+        )?;
+        let engine = Engine::new(
+            id,
+            definition,
+            self.repository.clone(),
+            objective,
+            target,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut run = engine.into_run();
+        run.origin_task = origin_task;
+        Engine::restore(run).map_err(|e| e.to_string())
+    }
+
+    fn intent(&mut self, intent: Intent) -> Result<(), String> {
+        if self.lease.is_none() {
+            return match intent {
+                Intent::Refresh => self.poll_observer(),
+                _ => Err(OBSERVER_NOTICE.to_owned()),
+            };
+        }
+        self.notice = None;
+        self.check_intent_allowed(&intent)?;
         let start_deferred = self.deferred && matches!(intent, Intent::Start { .. });
         let resume_deferred = self.deferred && matches!(intent, Intent::Resume);
         let now = now();
@@ -873,48 +1209,7 @@ impl Worker {
                 objective,
                 origin_task,
             } => {
-                if self.planning.as_ref().is_some_and(Planning::active) {
-                    return Err("計画作成の完了を確認するか中断してから実行してください".into());
-                }
-                if let Some(origin) = &origin_task {
-                    origin.validate(&self.repository, &objective)?;
-                }
-                if self
-                    .engine
-                    .as_ref()
-                    .is_some_and(|e| e.run().nodes.values().any(|n| n.state.active()))
-                {
-                    return Err("前の実行に実行中・判断待ち・結果不明の工程があります".into());
-                }
-                if let Some(previous) = &self.engine {
-                    fs::write_json(
-                        &self
-                            .root
-                            .join("runs")
-                            .join(&previous.run().id)
-                            .join("run.json"),
-                        previous.run(),
-                    )?;
-                }
-                let base = git::head(&self.repository)?;
-                let target = git::snapshot(&self.repository, &base)?;
-                let id = format!("run-{now}-{}", self.stored.version);
-                let definition = crate::adapters::ipc::freeze_assignments(
-                    self.stored.definition.clone(),
-                    crate::adapters::ipc::detect_agent,
-                )?;
-                let engine = Engine::new(
-                    id,
-                    definition,
-                    self.repository.clone(),
-                    objective,
-                    target,
-                    now,
-                )
-                .map_err(|e| e.to_string())?;
-                let mut run = engine.into_run();
-                run.origin_task = origin_task;
-                let engine = Engine::restore(run).map_err(|e| e.to_string())?;
+                let engine = self.prepare_start(objective, origin_task, now)?;
                 self.save_engine(engine)?;
                 Input::Start { now }
             }
@@ -1106,6 +1401,8 @@ mod tests {
             planning_adapters,
             planning_suspended: false,
             views: Arc::new(Mutex::new(None)),
+            snapshot: Arc::new(Mutex::new(None)),
+            receipts: Arc::new(Mutex::new(BTreeMap::new())),
             wake: Arc::new(|| {}),
             notice: None,
             persistence_failed: false,
@@ -1128,6 +1425,263 @@ mod tests {
         )
         .unwrap();
         (directory, worker(repository, root, engine))
+    }
+
+    fn command(worker: &Worker, id: &str, intent: Intent) -> CommandRequest {
+        CommandRequest {
+            schema_version: crate::command::COMMAND_SCHEMA_VERSION,
+            request_id: id.into(),
+            expected_version: worker.stored.version,
+            expected_run_id: worker.engine.as_ref().map(|engine| engine.run().id.clone()),
+            expected_planning_id: worker.planning.as_ref().map(|plan| plan.id.clone()),
+            intent,
+        }
+    }
+
+    #[test]
+    fn command_guards_reject_a_replaced_run_or_planning_request_before_writes() {
+        let (_directory, mut worker) = idle_worker();
+        let before = worker.stored.clone();
+        let mut request = command(&worker, "stale-run", Intent::Cancel);
+        request.expected_run_id = Some("another-run".into());
+        assert_eq!(
+            worker.submit(request).unwrap_err().code,
+            CommandErrorCode::Conflict
+        );
+        let mut request = command(&worker, "stale-plan", Intent::CancelPlanning);
+        request.expected_planning_id = Some("another-planning".into());
+        assert_eq!(
+            worker.submit(request).unwrap_err().code,
+            CommandErrorCode::Conflict
+        );
+        assert_eq!(worker.stored, before);
+        assert!(!worker.adapters.connected());
+    }
+
+    #[test]
+    fn a_save_uses_its_checked_revision_after_the_dispatch_receipt_and_replays_once() {
+        let (_directory, mut worker) = idle_worker();
+        let mut definition = worker.stored.definition.clone();
+        definition.name = "Saved through the controller".into();
+        let request = command(
+            &worker,
+            "save-request",
+            Intent::Save {
+                definition: definition.clone(),
+                expected_version: worker.stored.version,
+            },
+        );
+        let receipt = worker.submit(request.clone()).unwrap();
+        assert_eq!(receipt.status, CommandStatus::Completed);
+        assert_eq!(worker.stored.definition.name, definition.name);
+        let after = worker.stored.clone();
+        assert_eq!(worker.submit(request.clone()).unwrap(), receipt);
+        assert_eq!(worker.stored, after);
+        let mut different = request;
+        different.intent = Intent::Cancel;
+        assert_eq!(
+            worker.submit(different).unwrap_err().code,
+            CommandErrorCode::Conflict
+        );
+        assert_eq!(worker.stored, after);
+    }
+
+    #[test]
+    fn nested_revision_mismatch_cannot_be_rebased_by_a_command_receipt() {
+        let (_directory, mut worker) = idle_worker();
+        let before = worker.stored.clone();
+        let request = command(
+            &worker,
+            "mismatched-save",
+            Intent::Save {
+                definition: worker.stored.definition.clone(),
+                expected_version: worker.stored.version + 1,
+            },
+        );
+        assert_eq!(
+            worker.submit(request).unwrap_err().code,
+            CommandErrorCode::InvalidRequest
+        );
+        assert_eq!(worker.stored, before);
+    }
+
+    #[test]
+    fn start_receipt_and_new_run_are_committed_together_and_survive_a_new_current_run() {
+        let (_directory, mut worker) = idle_worker();
+        let mut definition = worker.stored.definition.clone();
+        for node in &mut definition.nodes {
+            if node.kind.uses_agent() {
+                node.agent.provider = "codex".into();
+            }
+        }
+        // The cost gate prevents every adapter dispatch, without depending on
+        // an installed agent, a live Noa server, or a fake executable on PATH.
+        definition.limits.max_cost_microusd = Some(1);
+        definition.limits.allow_unknown_cost = false;
+        worker
+            .intent(Intent::Save {
+                definition,
+                expected_version: worker.stored.version,
+            })
+            .unwrap();
+        let request = command(
+            &worker,
+            "start-request",
+            Intent::Start {
+                objective: "Persist this request once".into(),
+                origin_task: None,
+            },
+        );
+        let before_version = worker.stored.version;
+        let receipt = worker.submit(request.clone()).unwrap();
+        assert_eq!(receipt.status, CommandStatus::Completed);
+        assert_eq!(receipt.version, before_version + 1);
+        assert_eq!(
+            receipt.run_id.as_deref(),
+            worker.engine.as_ref().map(|e| e.run().id.as_str())
+        );
+        assert!(!worker.adapters.connected());
+        let saved = Store::open(worker.root.clone())
+            .unwrap()
+            .load()
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.command_receipts["start-request"], receipt);
+        assert_eq!(saved.run.as_ref().map(|r| &r.id), receipt.run_id.as_ref());
+        let second = command(
+            &worker,
+            "second-start",
+            Intent::Start {
+                objective: "A later intentional run".into(),
+                origin_task: None,
+            },
+        );
+        let second_receipt = worker.submit(second).unwrap();
+        assert_ne!(receipt.run_id, second_receipt.run_id);
+        // Reloading the snapshot models a restarted controller's dedup index.
+        worker.stored = Store::open(worker.root.clone())
+            .unwrap()
+            .load()
+            .unwrap()
+            .unwrap();
+        let after = worker.stored.clone();
+        assert_eq!(worker.submit(request).unwrap(), receipt);
+        assert_eq!(worker.stored, after);
+    }
+
+    #[test]
+    fn a_start_that_cannot_commit_never_installs_the_new_run_or_its_receipt() {
+        use std::os::unix::fs::symlink;
+
+        let (_directory, mut worker) = idle_worker();
+        let before = worker.stored.clone();
+        let request = command(
+            &worker,
+            "uncommitted-start",
+            Intent::Start {
+                objective: "Do not dispatch".into(),
+                origin_task: None,
+            },
+        );
+        let receipt = CommandReceipt::new(&request, request.digest().unwrap(), now());
+        let mut candidate = worker.engine.as_ref().unwrap().run().clone();
+        candidate.id = "new-run-not-committed".into();
+        let mut engine = Engine::restore(candidate).unwrap();
+        let effects = engine.handle(Input::Start { now: now() }).unwrap();
+        assert!(!effects.is_empty());
+        let state = worker.root.join("workflow.json");
+        let retained = worker.root.join("retained-state.json");
+        std::fs::rename(&state, &retained).unwrap();
+        let retained_bytes = std::fs::read(&retained).unwrap();
+        symlink(&retained, &state).unwrap();
+        assert_eq!(
+            worker.commit_start(engine, receipt).unwrap_err().code,
+            CommandErrorCode::OutcomeUnknown
+        );
+        assert_eq!(worker.stored, before);
+        assert_eq!(
+            worker.engine.as_ref().unwrap().run().id,
+            before.run.as_ref().unwrap().id
+        );
+        assert!(worker.persistence_failed);
+        assert!(!worker.adapters.connected());
+        assert_eq!(std::fs::read(&retained).unwrap(), retained_bytes);
+    }
+
+    #[test]
+    fn an_interrupted_answer_is_reported_unknown_without_sending_again() {
+        let (_directory, mut worker) = idle_worker();
+        let request = command(
+            &worker,
+            "answer-before-crash",
+            Intent::Answer {
+                run_id: worker.engine.as_ref().unwrap().run().id.clone(),
+                node_id: "implement".into(),
+                attempt: 1,
+                request_id: "run-before-planning-implement-1".into(),
+                input_sequence: 17,
+                answer: "yes".into(),
+            },
+        );
+        let receipt = CommandReceipt::new(&request, request.digest().unwrap(), now());
+        worker.save_receipt(receipt).unwrap();
+        worker.stored = Store::open(worker.root.clone())
+            .unwrap()
+            .load()
+            .unwrap()
+            .unwrap();
+        let before = worker.stored.clone();
+        let error = worker.submit(request).unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::OutcomeUnknown);
+        assert_eq!(error.receipt.unwrap().status, CommandStatus::Dispatching);
+        assert_eq!(worker.stored, before);
+        assert!(!worker.adapters.connected());
+    }
+
+    #[test]
+    fn ordered_clients_cannot_overwrite_each_other_and_snapshots_are_not_consumed() {
+        let (_directory, repository, root) = repository();
+        let channel = Channel::open_in(repository, root, || {}).unwrap();
+        let initial = channel.snapshot().unwrap();
+        let request = |id: &str, name: &str| {
+            let mut definition = initial.definition.clone();
+            definition.name = name.into();
+            CommandRequest {
+                schema_version: crate::command::COMMAND_SCHEMA_VERSION,
+                request_id: id.into(),
+                expected_version: initial.version,
+                expected_run_id: None,
+                expected_planning_id: None,
+                intent: Intent::Save {
+                    definition,
+                    expected_version: initial.version,
+                },
+            }
+        };
+        channel.poll();
+        assert_eq!(channel.snapshot().unwrap().version, initial.version);
+        let first = channel
+            .submit(request("first-client", "First client"))
+            .unwrap();
+        let second = channel
+            .submit(request("stale-client", "Second client"))
+            .unwrap();
+        let first = first
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap_err()
+                .code,
+            CommandErrorCode::Conflict
+        );
+        assert_eq!(channel.receipt("first-client").unwrap(), first);
+        assert!(channel.receipt("stale-client").is_none());
+        assert_eq!(channel.snapshot().unwrap().definition.name, "First client");
+        channel.finish_autonomous().unwrap();
     }
 
     fn planning(worker: &Worker) -> Planning {

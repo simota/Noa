@@ -429,14 +429,9 @@ fn connection(channel: Channel, mut stream: UnixStream) {
     if !same_user(&stream) {
         return;
     }
-    // An accepted socket inherits nonblocking mode on macOS.
-    if stream.set_nonblocking(false).is_err()
-        || stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .is_err()
-    {
-        return;
-    }
+    // A complete request remains readable after its peer closes. Do not
+    // change socket options before draining it: macOS may reject those
+    // changes for a closed peer. Both bounded helpers handle nonblocking I/O.
     let bytes = match read_bounded(&mut stream, REQUEST_TIMEOUT, MAX_REQUEST_BYTES) {
         Ok(bytes) => bytes,
         Err(_) => return,
@@ -638,6 +633,72 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_complete_request_is_committed_after_its_peer_has_closed() {
+        use crate::adapters::git;
+        use crate::command::{COMMAND_SCHEMA_VERSION, CommandStatus};
+        use crate::runner::Intent;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repository = root.join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        git::command(&repository, &["init", "-q"]).unwrap();
+        git::command(
+            &repository,
+            &[
+                "-c",
+                "user.name=Workflow Service Test",
+                "-c",
+                "user.email=workflow-service@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+        )
+        .unwrap();
+        let channel = Channel::open_in(repository, root.join("state"), || {}).unwrap();
+        let before = channel.snapshot().unwrap();
+        let mut definition = before.definition;
+        definition.name = "Accepted before reply delivery".into();
+        let request = Request::Submit {
+            protocol_version: PROTOCOL_VERSION,
+            command: Box::new(CommandRequest {
+                schema_version: COMMAND_SCHEMA_VERSION,
+                request_id: "closed-peer-save".into(),
+                expected_version: before.version,
+                expected_run_id: None,
+                expected_planning_id: None,
+                intent: Intent::Save {
+                    definition,
+                    expected_version: before.version,
+                },
+            }),
+        };
+        let (mut client, server) = UnixStream::pair().unwrap();
+        // macOS accepted sockets may inherit the nonblocking listener mode.
+        server.set_nonblocking(true).unwrap();
+        client
+            .write_all(&serde_json::to_vec(&request).unwrap())
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        drop(client);
+
+        // Force the full-close case before handling starts, rather than rely
+        // on a race between the listener and a client's lost acknowledgement.
+        connection(channel.clone(), server);
+        let receipt = channel.receipt("closed-peer-save").unwrap();
+        assert_eq!(receipt.status, CommandStatus::Completed);
+        assert_eq!(
+            channel.snapshot().unwrap().definition.name,
+            "Accepted before reply delivery"
+        );
+        channel.finish_autonomous().unwrap();
+    }
 
     #[test]
     fn split_and_closed_requests_are_read_until_eof() {

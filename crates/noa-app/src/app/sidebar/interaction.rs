@@ -71,8 +71,7 @@ impl App {
                 state.sidebar_scroll,
             )
         };
-        let windows = self.session_windows_for_window(window_id);
-        let ids = self.session_store.ordered_ids_for_windows(&windows);
+        let ids = self.sidebar_card_ids(window_id);
         match metrics.hit_test(bounds, &ids, scroll, point) {
             Some(crate::sidebar::SidebarHit::Card(card)) => {
                 // Begin a *pending* drag-reorder rather than focusing now: a
@@ -261,8 +260,7 @@ impl App {
         }
         let state = self.windows.get(&window_id)?;
         let bounds = self.sidebar_layout_bounds(window_id, inset);
-        let windows = self.session_windows_for_window(window_id);
-        let ids = self.session_store.ordered_ids_for_windows(&windows);
+        let ids = self.sidebar_card_ids(window_id);
         let layout = self
             .sidebar_metrics(window_id)
             .layout(bounds, &ids, state.sidebar_scroll);
@@ -288,9 +286,7 @@ impl App {
         let bounds = self.sidebar_layout_bounds(window_id, inset);
         let metrics = self.sidebar_metrics(window_id);
         let viewport_h = metrics.bands(bounds).viewport.h;
-        let windows = self.session_windows_for_window(window_id);
-        let content_h =
-            metrics.content_height(self.session_store.ordered_ids_for_windows(&windows).len());
+        let content_h = metrics.content_height(self.sidebar_card_ids(window_id).len());
         let step = metrics.card_stride as f32;
         let delta = (-lines * step).round() as i64;
         let Some(state) = self.windows.get_mut(&window_id) else {
@@ -396,8 +392,7 @@ impl App {
         let bounds = self.sidebar_layout_bounds(window_id, inset);
         let metrics = self.sidebar_metrics(window_id);
         let vp = metrics.bands(bounds).viewport;
-        let windows = self.session_windows_for_window(window_id);
-        let ids = self.session_store.ordered_ids_for_windows(&windows);
+        let ids = self.sidebar_card_ids(window_id);
         let py = pointer_y.clamp(0, u32::MAX as i64) as u32;
         let idx = metrics.drop_index(vp, ids.len(), state.sidebar_scroll, py);
         ids.get(idx).copied()

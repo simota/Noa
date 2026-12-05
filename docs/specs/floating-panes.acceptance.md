@@ -88,7 +88,7 @@ Machine-mode cases are implemented as automated tests, and the test name include
 | TC-040 | AC-040 | Anchor switch while maximized | F-1, window anchor, normal-state (0,100) 800×500 px, maximized | `float.cycle-anchor`, `float.toggle-maximize` | (0,0) 500×600 px maximized, after unmaximizing (0,100) 500×500 px | machine | OQ-2 | yes | HIGH | NOT_RUN |
 | TC-041 | AC-041 | New creation from a float | F-1, A's float has focus | `float.new` | The new float's anchor is A | machine | OQ-2 | yes | MEDIUM | NOT_RUN |
 | TC-042 | AC-042 | Title band click | F1 (back), F2 (front, collapsed), focus is on a split pane | Click F1's band, then F2's band in turn | F1 front-most + focus, then F2 front-most with focus staying on F1 | machine | OQ-2 | yes | HIGH | NOT_RUN |
-| TC-043 | AC-043 | Jump from the sidebar (special states) | (a) A's float while B is zoomed (b) a float in another window (c) a pane anchor with anchor 150×60 px | Select each card | (a) zoom released + float gets focus (b) window to front + float gets focus (c) the anchor's split pane gets focus | machine | OQ-2 | yes | HIGH | NOT_RUN |
+| TC-043 | AC-043 | Jump by notification (special states) | Each float in attention: (a) A's float while B is zoomed (b) a float in another tab (c) a pane anchor with anchor 150×60 px | Run `NextNotification` for each | (a) zoom released + float gets focus (b) tab to front + float gets focus (c) the anchor's split pane gets focus | machine | OQ-2 | yes | HIGH | NOT_RUN |
 | TC-044 | AC-044 | Font size change | F-1, (200,100) 400×300 px, 40×14 | Make the cell 20×40 px | Rectangle unchanged, title band 40 px, 20×6, the last notification is 20×6 | machine | OQ-2 | yes | HIGH | NOT_RUN |
 
 ### TC-004: Composition of the title band
@@ -113,14 +113,14 @@ Machine-mode cases are implemented as automated tests, and the test name include
 - Expected result: The implementer can confirm the following 3 points each time: the float stays collapsed, the title band's background colour is the same as the noted attention colour, and the state label is `approval needed` for F-2a, `reply needed` for F-2b and `error` for F-2c. FAIL if even one point is missing.
 - Teardown: Close the float.
 
-### TC-019: Jump from the sidebar and notifications
+### TC-019: No sidebar card, jump by notification
 - Verifies: `AC-019` (`REQ-016`)
 - Mode: human · Must-have: yes · Automation ref: N/A (visual) · Result: `NOT_RUN`
 - Precondition: Start with F-0. In tab 1, create a float, run `sleep 8; ` followed by the F-2a command, and collapse it. Create and show tab 2. Open the sidebar and wait 8 seconds.
 - Steps:
-  1. Check that float's card in the sidebar, and select it.
-  2. Redo the Precondition and run `NextNotification` (macOS `cmd+shift+j`, Linux `ctrl+shift+j`).
-- Expected result: The implementer can confirm the following: the card carries the float mark. With both operations, tab 1 is shown, the float is expanded, and keystrokes go into the float. FAIL if even one is missing.
+  1. Check that the sidebar has no card for the float.
+  2. Run `NextNotification` (macOS `cmd+shift+j`, Linux `ctrl+shift+j`).
+- Expected result: The implementer can confirm the following: the sidebar has no card for the float, tab 1 is shown, the float is expanded, and keystrokes go into the float. FAIL if even one is missing.
 - Teardown: Close the tabs.
 
 ### TC-030: The background does not show through

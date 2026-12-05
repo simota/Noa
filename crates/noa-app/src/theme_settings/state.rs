@@ -1,3 +1,4 @@
+use noa_config::ConfigKeyword as _;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -16,8 +17,7 @@ use crate::debounce::Debouncer;
 use super::{
     Attribute, Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section, SettingsRow,
     SettingsRowKind, ThemePairContext, ThemeSettingsCarryover, ThemeSettingsInit,
-    ThemeSettingsMode, TokenCopyStatus, attribute_of, background_image_fit_value,
-    background_image_position_value,
+    ThemeSettingsMode, TokenCopyStatus, attribute_of,
 };
 
 /// The injectable config-writer seam [`ThemeSettings::commit`] takes
@@ -2208,13 +2208,13 @@ impl ThemeSettings {
                 RowDraft::BackgroundImagePosition(position) => {
                     updates.push((
                         "background-image-position".to_string(),
-                        background_image_position_value(*position).to_string(),
+                        position.keyword().to_string(),
                     ));
                 }
                 RowDraft::BackgroundImageFit(fit) => {
                     updates.push((
                         "background-image-fit".to_string(),
-                        background_image_fit_value(*fit).to_string(),
+                        fit.keyword().to_string(),
                     ));
                 }
                 RowDraft::BackgroundImageRepeat(repeat) => {
@@ -2224,10 +2224,7 @@ impl ThemeSettings {
                     updates.push(("background-image-interval".to_string(), secs.to_string()));
                 }
                 RowDraft::CursorStyle(shape) => {
-                    updates.push((
-                        "cursor-style".to_string(),
-                        cursor_shape_config_value(*shape).to_string(),
-                    ));
+                    updates.push(("cursor-style".to_string(), shape.keyword().to_string()));
                 }
                 // An empty name is `RowDraft::default_for`'s reset value
                 // ("no override configured"). The writer places an empty
@@ -2252,7 +2249,7 @@ impl ThemeSettings {
                 RowDraft::MacosTitlebarStyle(style) => {
                     updates.push((
                         "macos-titlebar-style".to_string(),
-                        macos_titlebar_style_config_value(*style).to_string(),
+                        style.keyword().to_string(),
                     ));
                 }
                 RowDraft::SidebarPreviewLines(lines) => {
@@ -2285,7 +2282,7 @@ impl ThemeSettings {
                 RowDraft::ScrollbackLimit(bytes) => {
                     updates.push((
                         "scrollback-limit-bytes".to_string(),
-                        crate::cli::scrollback_limit_value(*bytes),
+                        noa_config::scrollback_limit_config_value(*bytes),
                     ));
                 }
                 RowDraft::CursorStyleBlink(blink) => {
@@ -2297,7 +2294,7 @@ impl ThemeSettings {
                 RowDraft::MacosOptionAsAlt(mode) => {
                     updates.push((
                         "macos-option-as-alt".to_string(),
-                        macos_option_as_alt_config_value(*mode).to_string(),
+                        mode.keyword().to_string(),
                     ));
                 }
                 RowDraft::ServerEnable(enabled) => {
@@ -2320,7 +2317,7 @@ impl ThemeSettings {
                 RowDraft::ServerTokenCopy(_) => {}
                 RowDraft::AgentWorkflowGuide => {}
                 RowDraft::FileLinkEditor(editor) => {
-                    updates.push(("file-link-editor".to_string(), editor.as_str().to_string()));
+                    updates.push(("file-link-editor".to_string(), editor.keyword().to_string()));
                 }
                 // Same "never touched" contract as `ServerTokenCopy` above.
                 RowDraft::ServerStatus(_) => {}
@@ -2350,10 +2347,7 @@ impl ThemeSettings {
                     ));
                 }
                 RowDraft::ScrollbackPersist(mode) => {
-                    updates.push((
-                        "scrollback-persist".to_string(),
-                        scrollback_persist_config_value(*mode).to_string(),
-                    ));
+                    updates.push(("scrollback-persist".to_string(), mode.keyword().to_string()));
                 }
             }
         }
@@ -2527,50 +2521,6 @@ fn is_reload_exempt(row: SettingsRowKind) -> bool {
     )
 }
 
-/// `cursor-style` config value for `shape` (mirrors
-/// `noa_config::parser::values::parse_cursor_style`'s inverse — that parser
-/// has no matching serializer, so the write side owns this mapping).
-fn cursor_shape_config_value(shape: CursorShape) -> &'static str {
-    match shape {
-        CursorShape::Block => "block",
-        CursorShape::Bar => "bar",
-        CursorShape::Underline => "underline",
-        CursorShape::BlockHollow => "block_hollow",
-    }
-}
-
-/// `macos-titlebar-style` config value for `style` (inverse of
-/// `parse_macos_titlebar_style`; `"tabs"` is a parse-only alias for
-/// `Native`, so the write side always emits the canonical `"native"`).
-fn macos_titlebar_style_config_value(style: MacosTitlebarStyle) -> &'static str {
-    match style {
-        MacosTitlebarStyle::Native => "native",
-        MacosTitlebarStyle::Transparent => "transparent",
-    }
-}
-
-/// `macos-option-as-alt` config value for `mode` (inverse of
-/// `parse_macos_option_as_alt`; `"false"`/`"true"`/`"only-left"`/
-/// `"only-right"` are parse-only aliases — the write side always emits the
-/// canonical `"none"`/`"both"`/`"left"`/`"right"`).
-fn macos_option_as_alt_config_value(mode: MacosOptionAsAlt) -> &'static str {
-    match mode {
-        MacosOptionAsAlt::None => "none",
-        MacosOptionAsAlt::Left => "left",
-        MacosOptionAsAlt::Right => "right",
-        MacosOptionAsAlt::Both => "both",
-    }
-}
-
-/// `scrollback-persist` config value for `mode` (inverse of
-/// `parse_scrollback_persist`).
-fn scrollback_persist_config_value(mode: ScrollbackPersist) -> &'static str {
-    match mode {
-        ScrollbackPersist::Never => "never",
-        ScrollbackPersist::Tail => "tail",
-    }
-}
-
 /// [`ThemeSettings::view_fingerprint`]'s per-`RowDraft` half — the
 /// discriminant itself is hashed by the caller (once, per row), so this
 /// only needs each variant's inner value. `f32` fields go through
@@ -2588,9 +2538,9 @@ fn hash_row_draft_value(draft: &RowDraft, hasher: &mut impl Hasher) {
         RowDraft::BackgroundBlurRadius(v) => v.hash(hasher),
         RowDraft::BackgroundImage(s) | RowDraft::FontFamily(s) => s.hash(hasher),
         RowDraft::BackgroundImagePosition(position) => {
-            background_image_position_value(*position).hash(hasher);
+            position.keyword().hash(hasher);
         }
-        RowDraft::BackgroundImageFit(fit) => background_image_fit_value(*fit).hash(hasher),
+        RowDraft::BackgroundImageFit(fit) => fit.keyword().hash(hasher),
         RowDraft::BackgroundImageRepeat(v)
         | RowDraft::ConfirmQuit(v)
         | RowDraft::SendSelectionSendEnter(v) => v.hash(hasher),
@@ -2599,19 +2549,19 @@ fn hash_row_draft_value(draft: &RowDraft, hasher: &mut impl Hasher) {
         // `Display` string the same way the other config enums below do.
         RowDraft::Glassmorphism(level) => level.to_string().hash(hasher),
         RowDraft::BackgroundImageInterval(v) | RowDraft::EmberIdleAfter(v) => v.hash(hasher),
-        RowDraft::CursorStyle(shape) => cursor_shape_config_value(*shape).hash(hasher),
+        RowDraft::CursorStyle(shape) => shape.keyword().hash(hasher),
         RowDraft::WindowPadding(x, y) => {
             x.to_bits().hash(hasher);
             y.to_bits().hash(hasher);
         }
         RowDraft::MacosTitlebarStyle(style) => {
-            macos_titlebar_style_config_value(*style).hash(hasher);
+            style.keyword().hash(hasher);
         }
         RowDraft::SidebarPreviewLines(v) => v.hash(hasher),
         RowDraft::ScrollbackLimit(v) => v.hash(hasher),
         RowDraft::CursorStyleBlink(v) => v.hash(hasher),
         RowDraft::MinimumContrast(v) => v.to_bits().hash(hasher),
-        RowDraft::MacosOptionAsAlt(mode) => macos_option_as_alt_config_value(*mode).hash(hasher),
+        RowDraft::MacosOptionAsAlt(mode) => mode.keyword().hash(hasher),
         RowDraft::ServerEnable(v) => v.hash(hasher),
         RowDraft::ServerStatus(s) | RowDraft::ServerScopes(s) | RowDraft::ServerBind(s) => {
             s.hash(hasher)
@@ -2623,8 +2573,8 @@ fn hash_row_draft_value(draft: &RowDraft, hasher: &mut impl Hasher) {
             cols.hash(hasher);
             rows.hash(hasher);
         }
-        RowDraft::ScrollbackPersist(mode) => scrollback_persist_config_value(*mode).hash(hasher),
-        RowDraft::FileLinkEditor(editor) => editor.as_str().hash(hasher),
+        RowDraft::ScrollbackPersist(mode) => mode.keyword().hash(hasher),
+        RowDraft::FileLinkEditor(editor) => editor.keyword().hash(hasher),
         RowDraft::AgentWorkflowGuide => {}
     }
 }

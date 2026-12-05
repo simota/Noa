@@ -1100,7 +1100,7 @@ fn cursor_stop_blinking_after_parses_seconds_including_zero() {
 
 #[test]
 fn ember_idle_after_range_default_and_precedence() {
-    assert!(is_supported_scalar_key("ember-idle-after"));
+    assert!(is_known_key("ember-idle-after"));
     assert_eq!(crate::StartupConfig::default().ember_idle_after_secs, 0);
     for value in [0, 1, 60, 86_400] {
         let (overrides, diagnostics) =
@@ -1207,7 +1207,7 @@ fn background_image_keys_are_supported_scalar_keys_for_import() {
         "background-image-repeat",
         "background-image-interval",
     ] {
-        assert!(is_supported_scalar_key(key), "{key}");
+        assert!(is_known_key(key), "{key}");
     }
 }
 
@@ -1236,7 +1236,7 @@ fn scrollback_limit_rejects_negative_and_non_numeric() {
 
 #[test]
 fn scrollback_limit_is_a_supported_scalar_key_for_import() {
-    assert!(is_supported_scalar_key("scrollback-limit"));
+    assert!(is_known_key("scrollback-limit"));
 }
 
 #[test]
@@ -1260,12 +1260,12 @@ fn image_storage_limit_rejects_non_numeric() {
 
 #[test]
 fn image_storage_limit_is_a_supported_scalar_key_for_import() {
-    assert!(is_supported_scalar_key("image-storage-limit"));
+    assert!(is_known_key("image-storage-limit"));
 }
 
 #[test]
 fn alpha_blending_is_a_supported_scalar_key_for_import() {
-    assert!(is_supported_scalar_key("alpha-blending"));
+    assert!(is_known_key("alpha-blending"));
 }
 
 #[test]
@@ -1294,7 +1294,7 @@ fn window_save_state_rejects_unknown_value() {
 
 #[test]
 fn window_save_state_is_a_supported_scalar_key_for_import() {
-    assert!(is_supported_scalar_key("window-save-state"));
+    assert!(is_known_key("window-save-state"));
 }
 
 #[test]
@@ -1339,7 +1339,7 @@ fn scrollback_persist_keys_are_supported_scalar_keys_for_import() {
         "scrollback-persist-total-limit",
         "scrollback-persist-max-age-days",
     ] {
-        assert!(is_supported_scalar_key(key), "{key}");
+        assert!(is_known_key(key), "{key}");
     }
 }
 
@@ -1427,9 +1427,9 @@ fn macos_non_native_fullscreen_rejects_unknown_value() {
 
 #[test]
 fn macos_native_keys_are_supported_scalar_keys_for_import() {
-    assert!(is_supported_scalar_key("macos-option-as-alt"));
-    assert!(is_supported_scalar_key("macos-titlebar-style"));
-    assert!(is_supported_scalar_key("macos-non-native-fullscreen"));
+    assert!(is_known_key("macos-option-as-alt"));
+    assert!(is_known_key("macos-titlebar-style"));
+    assert!(is_known_key("macos-non-native-fullscreen"));
 }
 
 #[test]
@@ -1569,8 +1569,8 @@ fn scratch_terminal_key_normalizes_disable_sentinels() {
 
 #[test]
 fn scratch_terminal_keys_are_supported_scalar_keys_for_import() {
-    assert!(is_supported_scalar_key("scratch-terminal-key"));
-    assert!(is_supported_scalar_key("scratch-terminal-size"));
+    assert!(is_known_key("scratch-terminal-key"));
+    assert!(is_known_key("scratch-terminal-size"));
 }
 
 #[test]
@@ -1649,12 +1649,12 @@ fn quick_terminal_position_defaults_to_top_via_apply_to() {
 
 #[test]
 fn quick_terminal_keys_are_supported_scalar_keys_for_import() {
-    assert!(is_supported_scalar_key("quick-terminal-hotkey"));
-    assert!(is_supported_scalar_key("quick-terminal-size"));
-    assert!(is_supported_scalar_key("quick-terminal-autohide"));
-    assert!(is_supported_scalar_key("quick-terminal-screen"));
-    assert!(is_supported_scalar_key("quick-terminal-position"));
-    assert!(is_supported_scalar_key("quick-terminal-animation-duration"));
+    assert!(is_known_key("quick-terminal-hotkey"));
+    assert!(is_known_key("quick-terminal-size"));
+    assert!(is_known_key("quick-terminal-autohide"));
+    assert!(is_known_key("quick-terminal-screen"));
+    assert!(is_known_key("quick-terminal-position"));
+    assert!(is_known_key("quick-terminal-animation-duration"));
 }
 
 #[test]
@@ -1830,13 +1830,13 @@ fn sidebar_hotkey_none_disables_via_empty_sentinel() {
 
 #[test]
 fn sidebar_keys_are_supported_scalar_keys_for_import() {
-    assert!(is_supported_scalar_key("sidebar-enabled"));
-    assert!(is_supported_scalar_key("sidebar-width"));
-    assert!(is_supported_scalar_key("sidebar-font-size"));
-    assert!(is_supported_scalar_key("sidebar-hotkey"));
-    assert!(is_supported_scalar_key("sidebar-preview-lines"));
-    assert!(is_supported_scalar_key("auto-approve"));
-    assert!(is_supported_scalar_key("confirm-quit"));
+    assert!(is_known_key("sidebar-enabled"));
+    assert!(is_known_key("sidebar-width"));
+    assert!(is_known_key("sidebar-font-size"));
+    assert!(is_known_key("sidebar-hotkey"));
+    assert!(is_known_key("sidebar-preview-lines"));
+    assert!(is_known_key("auto-approve"));
+    assert!(is_known_key("confirm-quit"));
 }
 
 #[test]
@@ -1860,7 +1860,7 @@ fn bell_keys_parse_and_are_supported_scalar_keys_for_import() {
         "audible-bell-when-unfocused",
         "audible-bell-dock-bounce",
     ] {
-        assert!(is_supported_scalar_key(key), "{key}");
+        assert!(is_known_key(key), "{key}");
     }
 }
 
@@ -1870,7 +1870,7 @@ fn send_selection_send_enter_parses_and_is_supported_scalar_key_for_import() {
 
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(overrides.send_selection_send_enter, Some(true));
-    assert!(is_supported_scalar_key("send-selection-send-enter"));
+    assert!(is_known_key("send-selection-send-enter"));
 }
 
 #[test]
@@ -1879,7 +1879,7 @@ fn ember_parses_and_is_supported_scalar_key_for_import() {
 
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(overrides.ember, Some(true));
-    assert!(is_supported_scalar_key("ember"));
+    assert!(is_known_key("ember"));
 }
 
 #[test]
@@ -2553,7 +2553,7 @@ fn launch_keys_are_kept_by_the_ghostty_import() {
         "term",
         "shell-integration",
     ] {
-        assert!(is_supported_scalar_key(key), "{key}");
+        assert!(is_known_key(key), "{key}");
     }
     let (output, stats) = crate::build_import_output(&[
         "command = fish\nenv = EDITOR=nvim\nworking-directory = home\n".to_string(),
@@ -2572,7 +2572,7 @@ fn selection_word_chars_keeps_the_value_as_written() {
     let (overrides, diagnostics) = parse_overrides(path(), "selection-word-chars = \" /;:=\"\n");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(overrides.selection_word_chars.as_deref(), Some(" /;:="));
-    assert!(is_supported_scalar_key("selection-word-chars"));
+    assert!(is_known_key("selection-word-chars"));
 }
 
 // An `env` value may be a secret: a diagnostic names the variable only.
@@ -2711,4 +2711,43 @@ fn quoted_question_mark_path_is_a_required_literal_include() {
     let (_, diagnostics) = crate::load_overrides_from_path(&main_path).unwrap();
     assert_eq!(diagnostics, vec![]);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Whether `--import-ghostty-config` keeps `key` (every key in
+/// `crate::keys::KEYS` but `config-file`).
+fn is_known_key(key: &str) -> bool {
+    key != "config-file" && crate::keys::lookup(key).is_some()
+}
+
+/// R-3: an empty value resets a key without a diagnostic. These four keys
+/// used to read the empty value as the literal `""` and report it invalid.
+#[test]
+fn empty_value_resets_keyword_keys_without_a_diagnostic() {
+    let (overrides, diagnostics) = parse_overrides(
+        Path::new("/tmp/noa-empty-keyword"),
+        "copy-on-select = both\ncopy-on-select =\n\
+         right-click-action = paste\nright-click-action =\n\
+         middle-click-action = ignore\nmiddle-click-action =\n\
+         mouse-shift-capture = always\nmouse-shift-capture =\n",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(overrides.copy_on_select, None);
+    assert_eq!(overrides.right_click_action, None);
+    assert_eq!(overrides.middle_click_action, None);
+    assert_eq!(overrides.mouse_shift_capture, None);
+}
+
+/// `file-link-editor` resets like every other key: an empty value (R-3) or
+/// an invalid one (⚠B, "using default") after a valid one resolves to the
+/// default. It used to keep the earlier value in both cases.
+#[test]
+fn file_link_editor_resets_on_an_empty_or_invalid_later_line() {
+    for (later, diagnostics_expected) in [("", 0), ("sh -c bad", 1)] {
+        let (overrides, diagnostics) = parse_overrides(
+            Path::new("/tmp/noa-file-link-editor"),
+            &format!("file-link-editor = code\nfile-link-editor = {later}\n"),
+        );
+        assert_eq!(diagnostics.len(), diagnostics_expected, "{later:?}");
+        assert_eq!(overrides.file_link_editor, None, "{later:?}");
+    }
 }

@@ -1,3 +1,4 @@
+use noa_config::ConfigKeyword as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -556,10 +557,8 @@ impl RowDraft {
                 }
             }
             RowDraft::BackgroundImageOpacity(v) => format!("{v:.2}"),
-            RowDraft::BackgroundImagePosition(position) => {
-                background_image_position_value(*position).to_string()
-            }
-            RowDraft::BackgroundImageFit(fit) => background_image_fit_value(*fit).to_string(),
+            RowDraft::BackgroundImagePosition(position) => position.keyword().to_string(),
+            RowDraft::BackgroundImageFit(fit) => fit.keyword().to_string(),
             RowDraft::BackgroundImageRepeat(repeat) => {
                 if *repeat {
                     "On".to_string()
@@ -1024,28 +1023,5 @@ fn scrollback_limit_display_value(bytes: usize) -> String {
         "Unlimited".to_string()
     } else {
         format!("{:.1} MB", bytes as f64 / 1_000_000.0)
-    }
-}
-
-pub(crate) fn background_image_position_value(position: BackgroundImagePosition) -> &'static str {
-    match position {
-        BackgroundImagePosition::TopLeft => "top-left",
-        BackgroundImagePosition::TopCenter => "top-center",
-        BackgroundImagePosition::TopRight => "top-right",
-        BackgroundImagePosition::CenterLeft => "center-left",
-        BackgroundImagePosition::Center => "center",
-        BackgroundImagePosition::CenterRight => "center-right",
-        BackgroundImagePosition::BottomLeft => "bottom-left",
-        BackgroundImagePosition::BottomCenter => "bottom-center",
-        BackgroundImagePosition::BottomRight => "bottom-right",
-    }
-}
-
-pub(crate) fn background_image_fit_value(fit: BackgroundImageFit) -> &'static str {
-    match fit {
-        BackgroundImageFit::None => "none",
-        BackgroundImageFit::Contain => "contain",
-        BackgroundImageFit::Cover => "cover",
-        BackgroundImageFit::Stretch => "stretch",
     }
 }

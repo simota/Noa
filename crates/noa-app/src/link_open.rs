@@ -208,18 +208,20 @@ fn open_path_blocking(
     editor: noa_config::FileLinkEditor,
 ) {
     if editor != noa_config::FileLinkEditor::Default && path.is_file() {
-        let result = std::process::Command::new(editor.as_str())
+        // Each editor's config keyword is also its command name.
+        let program = noa_config::ConfigKeyword::keyword(editor);
+        let result = std::process::Command::new(program)
             .args(editor_arguments(path, line, column, editor))
             .status();
         match result {
             Ok(status) if status.success() => return,
             Ok(status) => log::warn!(
                 "file-link editor {} exited with {status}; using default application",
-                editor.as_str()
+                program
             ),
             Err(err) => log::warn!(
                 "could not launch file-link editor {}: {err}; using default application",
-                editor.as_str()
+                program
             ),
         }
     }

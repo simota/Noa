@@ -23,7 +23,7 @@ related packages for a change on its own; these are for a tighter loop.
 | IO thread (pty → parser → grid) | `crates/noa-app/src/io_thread.rs`, `crates/noa-app/src/io_thread/` | inline | `cargo test -p noa-app io_thread` |
 | GPU rendering | `crates/noa-render/src/renderer/`, `crates/noa-render/src/pipeline.rs`, `crates/noa-render/src/shaders/` | `crates/noa-render/tests/pipeline.rs` | `cargo test -p noa-render --test pipeline` (skips without a GPU) |
 | Fonts, shaping, glyph atlas | `crates/noa-font/src/` | inline | `cargo test -p noa-font` |
-| Configuration | `crates/noa-config/src/lib.rs`, `crates/noa-config/src/parser.rs` | inline | `cargo test -p noa-config` |
+| Configuration (keys: `crates/noa-config/src/keys.rs`; adding one: `docs/runbooks/add-config-key.md`) | `crates/noa-config/src/lib.rs`, `crates/noa-config/src/parser.rs`, `crates/noa-config/src/keyword.rs`, `crates/noa-config/src/show.rs` (`+show-config`) | inline | `cargo test -p noa-config` |
 | Launch settings (`command`, `working-directory`, `env`, `term`, `shell-integration`) | `crates/noa-config/src/launch.rs`, `crates/noa-app/src/launch.rs`, `crates/noa-app/src/app/lifecycle.rs` (`spawn_pane_surface_in`) | inline | `cargo test -p noa-config launch`, `cargo test -p noa-app --lib launch` |
 | Themes | `crates/noa-theme/src/`, `scripts/gen-themes` | inline | `cargo test -p noa-theme` |
 | Splits | `crates/noa-app/src/split_tree.rs`, `crates/noa-app/src/app/split_ops.rs` | inline | `cargo test -p noa-app split_tree` |

@@ -36,8 +36,13 @@ You can inspect the currently resolved configuration with:
 noa +show-config
 ```
 
-At present, `+show-config` does not print `background-image*` or `resize-overlay`, so check those
-values directly in the config file.
+It prints every key, one `key = value` line each (an unset optional key prints an empty value,
+and a repeatable key prints one line per entry), and the output is itself a valid config: read
+back, it resolves to the same configuration. Two exceptions: `server-token` and `client-token`
+print as `<redacted>`, and `config-file` is not printed, since includes are already merged in.
+With `glassmorphism` on, `background-opacity` and `background-blur-radius` show the values the
+level sets. Keyword values print in their first spelling in the tables below (for example
+`macos-option-as-alt = false`, not `none`); the Settings panel writes the same spellings.
 
 `noa +explain-config <name>` prints one option's row from the tables below (values, default,
 description), or the command a keybind action runs. `--option=<name>` and `--keybind=<name>`

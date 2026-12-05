@@ -51,6 +51,10 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          # The diff guard compares against the parent: on a pull request the
+          # merge commit's first parent is the base, on main the previous commit.
+          fetch-depth: 2
 
       - name: Install Rust 1.92.0
         shell: bash
@@ -86,6 +90,8 @@ jobs:
 
       # The checks live in scripts/verify.sh; CI lists none of its own.
       - name: Verify
+        env:
+          VERIFY_BASE: HEAD^1
         run: scripts/verify.sh --full --part ${{ matrix.part }}
 
       # Only main saves, so pull requests restore main's cache and never
@@ -123,6 +129,10 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          # The diff guard compares against the parent: on a pull request the
+          # merge commit's first parent is the base, on main the previous commit.
+          fetch-depth: 2
 
       - name: Install system dependencies
         run: |
@@ -161,6 +171,8 @@ jobs:
           restore-keys: cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-
 
       - name: Verify
+        env:
+          VERIFY_BASE: HEAD^1
         run: scripts/verify.sh --full
 
       # Only main saves, so pull requests restore main's cache and never

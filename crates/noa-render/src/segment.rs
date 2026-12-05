@@ -4,7 +4,7 @@
 //! context, breaking at font-face / style / selection / search / cursor
 //! boundaries (row boundaries are implicit: [`segment_row`] only ever sees
 //! one row at a time). Segmentation lives here — in `noa-render` — rather
-//! than in `noa-grid`, per CLAUDE.md's GUI-agnostic dependency rule: the
+//! than in `noa-grid`, per the GUI-agnostic layering scripts/check-boundaries.py enforces: the
 //! only per-cell context this needs (`ch`/`combining`/bold/italic) is
 //! already exposed by `noa-grid`'s `Cell`/`CellAttrs` via `FrameSnapshot`;
 //! no new grid-layer accessor was needed (WP2 failure condition 4,

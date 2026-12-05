@@ -5,10 +5,7 @@ use noa_render::{OverviewThumbnailResources, Renderer};
 
 #[test]
 fn overview_blit_pipeline_draws_tile_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping overview blit GPU draw test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let scratch_size = PixelSize { w: 128, h: 64 };
     let tile_size = PixelSize { w: 64, h: 32 };
@@ -49,10 +46,7 @@ fn overview_blit_pipeline_draws_tile_without_validation_error() {
 
 #[test]
 fn overview_blit_scratch_resizes_to_source_frame_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping overview blit scratch resize test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let initial_scratch_size = PixelSize { w: 64, h: 32 };
     let source_size = PixelSize { w: 160, h: 96 };
@@ -312,10 +306,7 @@ fn overview_pane_subrect_composition_places_panes_in_distinct_regions() {
 
 #[test]
 fn overview_blit_resources_drop_before_renderer_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping overview blit teardown test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let scratch_size = PixelSize { w: 96, h: 48 };
     let tile_size = PixelSize { w: 48, h: 24 };

@@ -10,7 +10,7 @@
 // state — see the doc on `fs_glow` for why the split exists.
 
 struct CardUniforms {
-    // Vec4-first std140 order (see CLAUDE.md GPU gotcha): x, y, w, h in px.
+    // Vec4-first std140 order (checked by noa-render's tests/pipeline.rs): x, y, w, h in px.
     rect: vec4<f32>,
     border_color: vec4<f32>,
     glow_color: vec4<f32>,

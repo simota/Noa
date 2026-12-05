@@ -22,10 +22,7 @@ fn glyph_atlas_cache_is_keyed_by_target_format() {
 
 #[test]
 fn two_renderers_sharing_glyph_atlas_draw_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available - skipping GPU shared-atlas draw test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let mut pipeline_cache = PipelineCache::default();
     let pipelines = pipeline_cache.get(&device, format);

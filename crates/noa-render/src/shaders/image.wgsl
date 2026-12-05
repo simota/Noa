@@ -5,7 +5,7 @@
 // the cells beneath.
 
 struct ImageUniforms {
-    // Vec4-first std140 order (see CLAUDE.md GPU gotcha): window px x, y, w, h.
+    // Vec4-first std140 order (checked by noa-render's tests/pipeline.rs): window px x, y, w, h.
     dest_rect: vec4<f32>,
     // Normalized source uv: x, y, w, h in [0,1].
     src_uv: vec4<f32>,

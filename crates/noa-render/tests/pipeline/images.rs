@@ -11,10 +11,7 @@ use std::sync::Arc;
 
 #[test]
 fn image_layer_draws_image_and_text_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping image-layer draw test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(14.0, noa_font::FontConfig::default()).expect("load a system monospace font");
     let mut renderer = Renderer::new(
@@ -378,10 +375,7 @@ fn background_image_draws_below_cells_with_independent_opacity() {
 
 #[test]
 fn background_image_transition_draws_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping background-image transition GPU test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(14.0, noa_font::FontConfig::default()).expect("load a system monospace font");
     let mut renderer = Renderer::new(

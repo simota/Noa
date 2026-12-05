@@ -126,10 +126,7 @@ fn agent_emoji_output_renders_color_with_correct_cell_footprints() {
 
 #[test]
 fn cell_pipeline_builds_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping GPU pipeline-build test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(14.0, noa_font::FontConfig::default()).expect("load a system monospace font");
 
@@ -161,10 +158,7 @@ fn cell_pipeline_builds_without_validation_error() {
 /// a layout the shared pipeline doesn't own).
 #[test]
 fn two_renderers_sharing_pipelines_draw_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping GPU shared-pipeline test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let mut cache = noa_render::PipelineCache::default();
     let pipelines = cache.get(&device, format);
@@ -198,10 +192,7 @@ fn two_renderers_sharing_pipelines_draw_without_validation_error() {
 
 #[test]
 fn cell_pipeline_draws_one_frame_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping GPU draw test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(14.0, noa_font::FontConfig::default()).expect("load a system monospace font");
     let mut renderer = Renderer::new(
@@ -308,10 +299,7 @@ fn command_palette_overlay_draws_one_frame_without_validation_error() {
     // (query row + multiple entry rows, one selected) draws on a real
     // adapter with no wgpu validation error — the multi-row overlay reuses
     // the existing cell pipeline, adding no new bind-group/std140 surface.
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping command-palette GPU draw test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(14.0, noa_font::FontConfig::default()).expect("load a system monospace font");
     let mut renderer = Renderer::new(
@@ -602,10 +590,7 @@ const SELECTED_ROW_WASH_ALPHA_FOR_TEST: f32 = 0.20;
 /// now specifically for the row-indexed segment cache introduced by WP4.
 #[test]
 fn cell_pipeline_draws_full_then_dirty_patched_frame_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping WP4 full-then-patched draw test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(14.0, noa_font::FontConfig::default()).expect("load a system monospace font");
     let mut renderer = Renderer::new(
@@ -714,10 +699,7 @@ fn cell_pipeline_draws_full_then_dirty_patched_frame_without_validation_error() 
 
 #[test]
 fn cell_pipeline_draws_color_glyph_without_validation_error_and_samples_passthrough() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping color-glyph GPU draw test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(32.0, noa_font::FontConfig::default()).expect("load a system monospace font");
 
@@ -802,6 +784,9 @@ fn cell_pipeline_draws_color_glyph_without_validation_error_and_samples_passthro
         "wgpu validation error drawing a FLAG_COLOR_GLYPH instance: {err:?}"
     );
 
+    if !has_real_adapter() {
+        return; // noop backend: validation checked above, no pixels to read
+    }
     let pixels = read_rgba_pixels(&device, &queue, &target, 64, 64);
     let has_non_tinted_opaque_pixel = pixels.chunks_exact(4).any(|p| {
         let (r, g, b, a) = (p[0], p[1], p[2], p[3]);

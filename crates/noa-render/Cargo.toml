@@ -16,5 +16,7 @@ unicode-width.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
+# `noop` lets the headless validation tests run wgpu-core validation without a GPU.
+wgpu = { workspace = true, features = ["noop"] }
 pollster.workspace = true
 noa-vt.workspace = true

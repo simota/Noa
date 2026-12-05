@@ -60,7 +60,7 @@ var mask_atlas_sampler: sampler;
 // `atlas_tex`, the vertex stage must NOT call `textureDimensions` on this
 // texture (see the vs_main glyph branch below: color UV is emitted in texel
 // space and normalized only in fs_main). Mixing that up reintroduces the
-// CLAUDE.md "bind group visibility" GPU gotcha as a non-unwinding wgpu
+// "bind group visibility" rule (checked by tests/pipeline.rs) as a non-unwinding wgpu
 // validation abort.
 @group(0) @binding(3)
 var color_atlas_tex: texture_2d<f32>;

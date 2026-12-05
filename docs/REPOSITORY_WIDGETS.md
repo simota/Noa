@@ -579,4 +579,3 @@ automatic watchers, data migrations, hot reload, multiple event consumers,
 or automatic agent resumption. New components belong in the shared
 validator and host; new repository-specific views belong in manifests.
 
-Tests and source locations are listed in [the feature map](feature-map.md).

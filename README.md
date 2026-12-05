@@ -278,9 +278,8 @@ platform integration, and `bin/noa` is a thin entry point. Only `noa-app` and
 `noa-render` may use `wgpu`, and only `noa-app` may use `winit`;
 `scripts/verify.sh` checks this.
 
-[AGENTS.md](AGENTS.md) covers repository layout, verification, safety rules,
-and commit conventions. [docs/feature-map.md](docs/feature-map.md) maps each
-feature to its code and tests.
+`scripts/verify.sh` runs the checks a change reaches (`--full`: what CI runs).
+[AGENTS.md](AGENTS.md) holds the changes that need the maintainer's agreement.
 
 ## Releasing
 

@@ -9,7 +9,7 @@
 ## Verification
 
 <!-- `scripts/verify.sh --full`: its last line, and the test count if it changed.
-     Any extra command run (a feature-map test, a smoke script) with its result. -->
+     Any extra command run (a smoke script) with its result. -->
 
 ## Not verified
 

@@ -33,7 +33,7 @@ File:line are today's examples, taken from the Tasks widget at HEAD b91a776d. Th
 | 14 | verify gate | `scripts/verify.sh:77`, `:116`, `:135`, `:186-191`, `:205` | `verify` |
 | 15 | macOS bundle | `scripts/bundle-macos.sh:73`, `:92`, `:102`, `:123`, `:205-206` | `macos_bundle` |
 | 16 | Linux package | `scripts/package-linux.sh:48-55` (`WIDGETS=(`) | `linux_package` |
-| 17 | docs | `AGENTS.md` (Verification), `docs/FEATURES.md`, `docs/feature-map.md` | no |
+| 17 | docs | `docs/FEATURES.md` | no |
 
 "Compiler" points are exhaustive `match`es: rustc refuses a missing arm, so the checker does not read them. Add the `AppCommand` variant (point 5) and let the compiler list the rest.
 
@@ -49,7 +49,7 @@ There is no Linux menu: on Linux a widget opens from the command palette. `menu`
 6. `scripts/bundle-macos.sh`: the name in the `for widget in` list, the `<NAME>_BIN` variable, the `-x` check, the `cp` into `Contents/Helpers/<bundled>`, the `codesign` line.
 7. `scripts/package-linux.sh`: a `"<name>:<bundled>"` line in `WIDGETS=(`, **if** the widget ships on Linux.
 8. Register the decision in `dev/scaffold/registry.json` (below).
-9. Docs: `docs/FEATURES.md`, `docs/feature-map.md`, and the widget list in the Verification section of `AGENTS.md`.
+9. Docs: `docs/FEATURES.md`.
 10. Run the checker, then `scripts/verify.sh`.
 
 ## 3. The registry entry

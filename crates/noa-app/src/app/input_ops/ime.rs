@@ -324,8 +324,7 @@ impl App {
                 let session = self.sidebar_rename.as_ref()?;
                 let inset = self.window_sidebar_inset_px(window_id);
                 let bounds = self.sidebar_layout_bounds(window_id, inset);
-                let windows = self.session_windows_for_window(window_id);
-                let ids = self.session_store.ordered_ids_for_windows(&windows);
+                let ids = self.sidebar_card_ids(window_id);
                 let layout =
                     self.sidebar_metrics(window_id)
                         .layout(bounds, &ids, state.sidebar_scroll);

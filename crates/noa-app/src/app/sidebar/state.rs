@@ -107,6 +107,15 @@ impl App {
         windows_in_group(pairs, target_group)
     }
 
+    /// The cards `window_id`'s sidebar lists, in display order: every pane of
+    /// its logical window except floating panes.
+    pub(in crate::app) fn sidebar_card_ids(&self, window_id: WindowId) -> Vec<SessionCardId> {
+        let windows = self.session_windows_for_window(window_id);
+        let mut ids = self.session_store.ordered_ids_for_windows(&windows);
+        ids.retain(|id| !self.session_card_is_float(id));
+        ids
+    }
+
     /// Apply one io-thread [`SessionDelta`] to the store (FR-1) and repaint any
     /// window whose sidebar is showing, so a card's cwd/preview/bell refresh is
     /// visible. The main thread owns the store, so this is the only apply site.
@@ -327,8 +336,7 @@ impl App {
                 }
                 let metrics = self.sidebar_metrics(window_id);
                 let bounds = self.sidebar_layout_bounds(window_id, inset);
-                let windows = self.session_windows_for_window(window_id);
-                let ids = self.session_store.ordered_ids_for_windows(&windows);
+                let ids = self.sidebar_card_ids(window_id);
                 metrics.hit_test(bounds, &ids, state.sidebar_scroll, point)
             });
         let hovered = matches!(hit, Some(crate::sidebar::SidebarHit::NewSession));

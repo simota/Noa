@@ -472,6 +472,7 @@ pub(crate) fn command_palette_snapshot(
         rows,
         selected: palette.selected(),
         total_entries: palette.entry_count(),
+        query_caret: Some(palette.caret()),
     }
 }
 

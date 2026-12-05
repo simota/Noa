@@ -253,6 +253,16 @@ impl SettingsRowKind {
     /// is English (see `command_palette.rs`'s title registry) — these labels
     /// follow that established convention instead of the spec's literal JP
     /// text.
+    /// Rows whose setting only does something on macOS (Linux has no
+    /// window blur, titlebar style or Option key). They stay editable — the
+    /// config file may be shared with a Mac — but the off-macOS card says so.
+    pub(crate) fn macos_only(self) -> bool {
+        matches!(
+            self,
+            Self::BackgroundBlurRadius | Self::MacosTitlebarStyle | Self::MacosOptionAsAlt
+        )
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::FontSize => "Font Size",

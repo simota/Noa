@@ -98,11 +98,19 @@ pub fn title_bar_row_ansi(
 
     let badge_text = badge.map(|n| format!("{n} ")).unwrap_or_default();
     let badge_len = badge_text.chars().count();
-    // Clip the label to the space left of the badge so the glyph never moves.
-    let label: String = label
-        .chars()
-        .take(field.saturating_sub(badge_len))
-        .collect();
+    // Clip the label to the space left of the badge so the glyph never moves,
+    // a column short of the close glyph, ending in `…` when cut so a long
+    // title neither runs into the ✕ nor reads as complete.
+    let room = field.saturating_sub(badge_len);
+    let label: String = if label.chars().count() > room.saturating_sub(1) {
+        let mut cut: String = label.chars().take(room.saturating_sub(2)).collect();
+        if room >= 2 {
+            cut.push('\u{2026}');
+        }
+        cut
+    } else {
+        label.to_string()
+    };
     let vis_len = badge_len + label.chars().count();
     let pad = (field.saturating_sub(vis_len)) / 2;
 
@@ -212,6 +220,16 @@ fn overview_page_segment(page: usize, page_count: usize) -> Option<String> {
     (page_count > 1).then(|| format!("Page {}/{page_count}", page + 1))
 }
 
+/// The chord prefix that switches to tile N, as the platform spells it:
+/// `⌘` on macOS, `Alt+` elsewhere (the tab-select chord there).
+fn switch_chord_label(n: usize) -> String {
+    if cfg!(target_os = "macos") {
+        format!("\u{2318}1-{n}")
+    } else {
+        format!("Alt+1-{n}")
+    }
+}
+
 /// Build the bottom hint-bar text (REQ-OV-17). `live_tile_count` is the number
 /// of live thumbnail tiles on the current page (`min(remaining_tabs, cap)`);
 /// the `⌘1-N` range tracks it dynamically rather than hard-coding the
@@ -225,8 +243,10 @@ fn overview_page_segment(page: usize, page_count: usize) -> Option<String> {
 /// and record the deviation.
 pub fn overview_hint_bar_text(live_tile_count: usize, page: usize, page_count: usize) -> String {
     let n = live_tile_count.max(1);
-    let mut text =
-        format!("⌘1-{n} to switch・↑↓←→ to navigate・Return to open・Tab to zoom・esc to close");
+    let mut text = format!(
+        "{} to switch・↑↓←→ to navigate・Return to open・Tab to zoom・Esc to close",
+        switch_chord_label(n)
+    );
     if let Some(segment) = overview_page_segment(page, page_count) {
         text.push('・');
         text.push_str(&segment);
@@ -241,14 +261,37 @@ pub fn overview_hint_bar_text_ascii(
     page_count: usize,
 ) -> String {
     let n = live_tile_count.max(1);
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "alt"
+    };
     let mut text = format!(
-        "cmd+1-{n} to switch / arrows to navigate / return to open / tab to zoom / esc to close"
+        "{modifier}+1-{n} to switch / arrows to navigate / return to open / tab to zoom / esc to close"
     );
     if let Some(segment) = overview_page_segment(page, page_count) {
         text.push_str(" / ");
         text.push_str(&segment);
     }
     text
+}
+
+/// The compact hint's segments, in display order, each with its drop
+/// priority (lower drops first when even the compact text is too wide).
+/// `Esc close` and the page position never drop: how to leave and where you
+/// are matter most.
+fn compact_hint_segments(n: usize, page: usize, page_count: usize) -> Vec<(String, u8)> {
+    let mut segments = vec![
+        (format!("{} switch", switch_chord_label(n)), 1),
+        ("↑↓←→ navigate".to_string(), 3),
+        ("Return open".to_string(), 4),
+        ("Tab zoom".to_string(), 2),
+        ("Esc close".to_string(), u8::MAX),
+    ];
+    if let Some(segment) = overview_page_segment(page, page_count) {
+        segments.push((segment, u8::MAX));
+    }
+    segments
 }
 
 /// Compact fallback for [`overview_hint_bar_text`] when the hint bar is too
@@ -258,13 +301,11 @@ pub fn overview_hint_bar_text_compact(
     page: usize,
     page_count: usize,
 ) -> String {
-    let n = live_tile_count.max(1);
-    let mut text = format!("⌘1-{n} switch・↑↓←→ navigate・Return open・Tab zoom・esc close");
-    if let Some(segment) = overview_page_segment(page, page_count) {
-        text.push('・');
-        text.push_str(&segment);
-    }
-    text
+    compact_hint_segments(live_tile_count.max(1), page, page_count)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join("・")
 }
 
 /// Grid-cell width of `text` (the same `unicode-width` semantics `noa-grid`
@@ -308,7 +349,29 @@ pub fn overview_hint_bar_row(
     let text = if text_cell_width(&full) <= cols {
         full
     } else {
-        overview_hint_bar_text_compact(live_tile_count, page, page_count)
+        // Drop whole segments, least useful first, rather than cutting a
+        // hint mid-word ("Tab zoo").
+        let mut segments = compact_hint_segments(live_tile_count.max(1), page, page_count);
+        let join = |segments: &[(String, u8)]| {
+            segments
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("・")
+        };
+        while text_cell_width(&join(&segments)) > cols {
+            let Some(drop) = segments
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, priority))| *priority < u8::MAX)
+                .min_by_key(|(_, (_, priority))| *priority)
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            segments.remove(drop);
+        }
+        join(&segments)
     };
     clip_to_cols(&center_label(&text, cols as u16), cols)
 }
@@ -318,7 +381,9 @@ pub fn overview_hint_bar_row(
 /// single-row `Terminal`). Longer-than-`cols` text is returned unpadded; the
 /// renderer clips it to the tile.
 pub fn center_label(text: &str, cols: u16) -> String {
-    let width = text.chars().count();
+    // Display width, not chars: `・` and CJK titles take two cells each, and
+    // counting them as one pads past the row and clips the tail off.
+    let width = text_cell_width(text);
     let cols = cols as usize;
     if width >= cols {
         return text.to_string();

@@ -21,4 +21,5 @@ pub(in crate::app) use copy_mode::{
 };
 pub(in crate::app) use ime::SentImeCursorAreas;
 pub(in crate::app) use overlays::ActiveOverlay;
+pub(in crate::app) use search::chord_is_not_text;
 pub(crate) use terminal::ime_trace_enabled;

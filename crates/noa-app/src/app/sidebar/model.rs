@@ -402,6 +402,8 @@ fn window_run(
         return None;
     }
     let (col, row) = to_cell(rect.x, rect.y);
+    let (right_col, _) = to_cell(rect.x + rect.w, rect.y);
+    let text = clip_run_text(&text, right_col.saturating_sub(col) as usize);
     Some(SidebarTextRun {
         col,
         row,
@@ -410,6 +412,81 @@ fn window_run(
         bg: None,
         bold,
     })
+}
+
+/// `text` cut to `max_cols` display columns, ending in `…` when anything was
+/// cut. Inline SGR escapes (`ESC [ … m`) pass through without counting, so a
+/// recolored meta or preview row clips by what is visible. Without this a
+/// run spills past its rect: into the updated-time, or off the card where
+/// the grid wraps the rest onto the next row.
+fn clip_run_text(text: &str, max_cols: usize) -> String {
+    let visible: usize = {
+        let mut cols = 0;
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            cols += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+        cols
+    };
+    if visible <= max_cols {
+        return text.to_string();
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::new();
+    let mut cols = 0;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            out.push(ch);
+            for c in chars.by_ref() {
+                out.push(c);
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cols + width > budget {
+            break;
+        }
+        out.push(ch);
+        cols += width;
+    }
+    if max_cols > 0 {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// `text` (plain, no escapes) keeping its last `max_cols` columns, led by
+/// `…` when anything was cut — for a field whose caret is at the end.
+fn clip_run_text_left(text: &str, max_cols: usize) -> String {
+    if unicode_width::UnicodeWidthStr::width(text) <= max_cols {
+        return text.to_string();
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut kept: Vec<char> = Vec::new();
+    let mut cols = 0;
+    for ch in text.chars().rev() {
+        let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cols + width > budget {
+            break;
+        }
+        kept.push(ch);
+        cols += width;
+    }
+    let mut out = String::from(if max_cols > 0 { "\u{2026}" } else { "" });
+    out.extend(kept.into_iter().rev());
+    out
 }
 
 /// A truecolor SGR foreground prefix, embeddable inside a run's text (the run
@@ -500,22 +577,38 @@ fn emit_card_text(
         Some(buffer) => (format!("{buffer}▏"), chrome().accent),
         None => (lines.name.clone(), chrome().fg),
     };
-    out.extend(window_run(
-        to_cell,
-        rects.name_line,
-        name_text,
-        name_fg,
-        true,
-    ));
-    // Updated-time, right-aligned on the name row. Emitted after the name so
-    // an overlong name's overflow cells are overwritten by the time, not the
-    // other way around.
-    out.extend(right_aligned_run(
+    // Updated-time, right-aligned on the name row; the name stops a column
+    // short of it (and of the `…` menu glyph), ellipsized, so the two never
+    // run together.
+    let updated = right_aligned_run(
         to_cell,
         rects.updated,
         lines.updated.clone(),
         chrome().dim_fg,
-    ));
+    );
+    let mut name_run = window_run(to_cell, rects.name_line, name_text, name_fg, true);
+    if let Some(name) = name_run.as_mut() {
+        let mut end = to_cell(rects.name_line.x + rects.name_line.w, rects.name_line.y).0;
+        if let Some(time) = updated.as_ref() {
+            end = end.min(time.col.saturating_sub(1));
+        }
+        if menu_hint && rects.menu_button.w > 0 {
+            end = end.min(
+                to_cell(rects.menu_button.x, rects.menu_button.y)
+                    .0
+                    .saturating_sub(1),
+            );
+        }
+        // A rename keeps its caret in view: clip the buffer from the left.
+        let room = end.saturating_sub(name.col) as usize;
+        name.text = if renaming.is_some() {
+            clip_run_text_left(&name.text, room)
+        } else {
+            clip_run_text(&name.text, room)
+        };
+    }
+    out.extend(name_run);
+    out.extend(updated);
     // The `…` menu affordance (its hit region is always live; the glyph shows
     // on hover / while its menu is open). Emitted after the name/time for the
     // same overflow-overwrite reason.
@@ -961,18 +1054,64 @@ mod tests {
     }
 
     /// Non-zero sub-rects so every run region emits; one preview row.
+    /// A card as wide as the default 360-point sidebar's (36 cells here).
     fn card_rects() -> CardRects {
         CardRects {
             id: SessionCardId::new(SessionWindowId(1), PaneId::new(0)),
-            bounds: SidebarRect::new(0, 0, 200, 120),
+            bounds: SidebarRect::new(0, 0, 360, 120),
             icon: SidebarRect::new(10, 0, 20, 20),
-            name_line: SidebarRect::new(30, 0, 120, 20),
-            meta: SidebarRect::new(10, 40, 180, 20),
-            preview: vec![SidebarRect::new(10, 60, 180, 20)],
-            updated: SidebarRect::new(120, 0, 60, 20),
+            name_line: SidebarRect::new(30, 0, 290, 20),
+            meta: SidebarRect::new(10, 40, 340, 20),
+            preview: vec![SidebarRect::new(10, 60, 340, 20)],
+            updated: SidebarRect::new(260, 0, 80, 20),
             dot: SidebarRect::new(0, 0, 10, 20),
-            menu_button: SidebarRect::new(180, 0, 20, 20),
+            menu_button: SidebarRect::new(340, 0, 20, 20),
         }
+    }
+
+    #[test]
+    fn a_long_name_stops_before_the_updated_time_with_an_ellipsis() {
+        let card = store_card(false, "cargo");
+        let mut lines = card_lines(&card, wall(10, 3), None, None);
+        lines.name = "A really long manual title for the third session".to_string();
+        let palette = [Rgb::new(0, 0, 0); 256];
+        let to_cell = cell_at();
+        let mut out = Vec::new();
+        emit_card_text(
+            &mut out,
+            &card_rects(),
+            &card,
+            &lines,
+            &to_cell,
+            &palette,
+            None,
+            false,
+        );
+        let name = out.iter().find(|run| run.bold).expect("name run");
+        let time = out
+            .iter()
+            .find(|run| run.text == lines.updated)
+            .expect("updated-time run");
+        assert!(name.text.ends_with('\u{2026}'), "{:?}", name.text);
+        let name_end =
+            name.col as usize + unicode_width::UnicodeWidthStr::width(name.text.as_str());
+        assert!(
+            name_end < time.col as usize,
+            "name {name_end} runs into time {}",
+            time.col
+        );
+    }
+
+    #[test]
+    fn clipping_counts_only_visible_text_and_keeps_escapes() {
+        let red = sgr_fg(Rgb::new(255, 0, 0));
+        let text = format!("abc{red}defgh");
+        assert_eq!(clip_run_text(&text, 8), text);
+        assert_eq!(clip_run_text(&text, 5), format!("abc{red}d\u{2026}"));
+        assert_eq!(
+            clip_run_text_left("rename buffer\u{258f}", 6),
+            "\u{2026}ffer\u{258f}"
+        );
     }
 
     #[test]

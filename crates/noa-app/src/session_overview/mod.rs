@@ -748,6 +748,22 @@ mod tests {
     }
 
     #[test]
+    fn overview_key_action_switches_with_the_platform_tab_select_chord() {
+        // Off macOS tabs are selected with Alt+<digit>, and so are tiles.
+        let alt = ModifiersState::ALT;
+        let expected = (!cfg!(target_os = "macos")).then_some(OverviewAction::SwitchToLive(2));
+        assert_eq!(
+            overview_key_action(&Key::Character("2".into()), alt),
+            expected
+        );
+        // Alt with another modifier is not the chord anywhere.
+        assert_eq!(
+            overview_key_action(&Key::Character("2".into()), alt | ModifiersState::CONTROL),
+            None
+        );
+    }
+
+    #[test]
     fn overview_key_action_ignores_unbound_keys() {
         assert_eq!(
             overview_key_action(&Key::Character("a".into()), ModifiersState::empty()),
@@ -956,7 +972,7 @@ mod tests {
         );
         assert_eq!(
             overview_hint_bar_rect(chrome.hint_band, OverviewMetrics::new(1.0)),
-            TileRect::new(208, 557, 384, 32)
+            TileRect::new(112, 557, 576, 32)
         );
     }
 
@@ -999,20 +1015,46 @@ mod tests {
         assert_eq!(chrome.hint_band.h, 0);
     }
 
+    /// The tile-switch chord's prefix as the hint bar spells it here.
+    fn key() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "\u{2318}"
+        } else {
+            "Alt+"
+        }
+    }
+
+    fn ascii_key() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "alt"
+        }
+    }
+
     #[test]
     fn hint_bar_text_substitutes_the_live_tile_count() {
         assert_eq!(
             overview_hint_bar_text(6, 0, 1),
-            "⌘1-6 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・esc to close"
+            format!(
+                "{}1-6 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・Esc to close",
+                key()
+            )
         );
         assert_eq!(
             overview_hint_bar_text(9, 0, 1),
-            "⌘1-9 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・esc to close"
+            format!(
+                "{}1-9 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・Esc to close",
+                key()
+            )
         );
         // Never renders "1-0": a zero-tile overview still shows "1-1".
         assert_eq!(
             overview_hint_bar_text(0, 0, 1),
-            "⌘1-1 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・esc to close"
+            format!(
+                "{}1-1 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・Esc to close",
+                key()
+            )
         );
     }
 
@@ -1023,16 +1065,25 @@ mod tests {
     fn hint_bar_text_appends_page_segment_only_when_there_is_more_than_one_page() {
         assert_eq!(
             overview_hint_bar_text(6, 0, 1),
-            "⌘1-6 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・esc to close",
+            format!(
+                "{}1-6 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・Esc to close",
+                key()
+            ),
             "a single page must render identically to pre-paging text"
         );
         assert_eq!(
             overview_hint_bar_text(9, 0, 3),
-            "⌘1-9 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・esc to close・Page 1/3"
+            format!(
+                "{}1-9 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・Esc to close・Page 1/3",
+                key()
+            )
         );
         assert_eq!(
             overview_hint_bar_text(9, 2, 3),
-            "⌘1-9 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・esc to close・Page 3/3"
+            format!(
+                "{}1-9 to switch・↑↓←→ to navigate・Return to open・Tab to zoom・Esc to close・Page 3/3",
+                key()
+            )
         );
     }
 
@@ -1040,11 +1091,17 @@ mod tests {
     fn hint_bar_ascii_fallback_mirrors_the_unicode_range() {
         assert_eq!(
             overview_hint_bar_text_ascii(6, 0, 1),
-            "cmd+1-6 to switch / arrows to navigate / return to open / tab to zoom / esc to close"
+            format!(
+                "{}+1-6 to switch / arrows to navigate / return to open / tab to zoom / esc to close",
+                ascii_key()
+            )
         );
         assert_eq!(
             overview_hint_bar_text_ascii(6, 1, 2),
-            "cmd+1-6 to switch / arrows to navigate / return to open / tab to zoom / esc to close / Page 2/2"
+            format!(
+                "{}+1-6 to switch / arrows to navigate / return to open / tab to zoom / esc to close / Page 2/2",
+                ascii_key()
+            )
         );
     }
 
@@ -1087,16 +1144,22 @@ mod tests {
 
         // Too narrow for the full sentence (75 cells): the compact variant.
         let compact = overview_hint_bar_row(6, 0, 1, 65);
-        assert!(compact.contains("⌘1-6 switch"));
+        assert!(compact.contains(&format!("{}1-6 switch", key())));
         assert!(!compact.contains("to switch"));
         assert!(text_cell_width(&compact) <= 65);
 
-        // Narrower than even the compact variant: hard head-anchored clip —
-        // the row feeds a single-row `Terminal`, where overflow wraps and
-        // scrolls, leaving only the sentence's tail visible.
-        let clipped = overview_hint_bar_row(6, 0, 1, 10);
-        assert!(clipped.starts_with("⌘1-6"));
-        assert!(text_cell_width(&clipped) <= 10);
+        // Narrower than the compact variant: whole hints drop, least useful
+        // first, so none is cut mid-word, and how to leave always stays.
+        let narrow = overview_hint_bar_row(6, 0, 1, 40);
+        assert!(narrow.contains("Esc close"));
+        assert!(narrow.contains("Return open"));
+        assert!(!narrow.contains("Tab zoom"));
+        assert!(text_cell_width(&narrow) <= 40);
+
+        // Narrower than even that: a hard head-anchored clip — the row feeds
+        // a single-row `Terminal`, where overflow wraps and scrolls.
+        let clipped = overview_hint_bar_row(6, 0, 1, 5);
+        assert!(text_cell_width(&clipped) <= 5);
     }
 
     // v3 paging: the row-composing seam also carries the "Page p/N" segment

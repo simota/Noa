@@ -17,6 +17,7 @@ use crate::commands::{
     AppCommand, CopyModeAction, FloatAction, FontSizeAction, KeybindEngine, SearchAction,
     TerminalAction, ViewportScroll,
 };
+use crate::search_prompt::{CaretMotion, Deletion, SearchPrompt};
 use crate::split_tree::Direction;
 
 /// Human-readable title for **every** `AppCommand` variant.
@@ -599,18 +600,39 @@ pub(crate) fn fuzzy_match(query: &str, title: &str) -> Option<(i32, Vec<usize>)>
         // Empty query: every entry matches with no highlight, no ranking.
         return Some((0, positions));
     }
-    let greedy = (score_positions(&title_chars, &positions), positions);
-    Some(match initials_match(query, &title_chars) {
-        Some(initials) => {
-            let initials = (score_positions(&title_chars, &initials), initials);
-            if initials.0 > greedy.0 {
-                initials
-            } else {
-                greedy
-            }
+    let mut best = (score_positions(&title_chars, &positions), positions);
+    // Alternatives to the greedy leftmost walk, which can scatter a query
+    // that the title also holds as one run ("split" → "Re[s]ize S[plit]"):
+    // the initials of the title's words, and every contiguous occurrence.
+    // The highest score wins; on a tie the earlier candidate stays.
+    let candidates = initials_match(query, &title_chars)
+        .into_iter()
+        .chain(substring_matches(query, &title_chars));
+    for candidate in candidates {
+        let score = score_positions(&title_chars, &candidate);
+        if score > best.0 {
+            best = (score, candidate);
         }
-        None => greedy,
-    })
+    }
+    Some(best)
+}
+
+/// The positions of every case-insensitive contiguous occurrence of `query`
+/// in `title`.
+fn substring_matches(query: &str, title: &[char]) -> Vec<Vec<usize>> {
+    let query: Vec<char> = query.chars().collect();
+    if query.is_empty() || query.len() > title.len() {
+        return Vec::new();
+    }
+    (0..=title.len() - query.len())
+        .filter(|&start| {
+            query
+                .iter()
+                .zip(&title[start..])
+                .all(|(q, t)| q.eq_ignore_ascii_case(t))
+        })
+        .map(|start| (start..start + query.len()).collect())
+        .collect()
 }
 
 /// The rank of a match at `positions` in `title_chars`.
@@ -873,7 +895,10 @@ impl PaletteItem {
 /// without a display — mirroring [`crate::search_prompt::SearchPrompt`].
 pub(crate) struct CommandPalette {
     entries: Vec<PaletteEntry>,
-    query: String,
+    /// The query field: the same single-line editor as the search prompt,
+    /// so caret movement and the Emacs-style chords behave identically in
+    /// both overlays.
+    query: SearchPrompt,
     items: Vec<PaletteItem>,
     /// Index into `items`, always pointing at an [`PaletteItem::Entry`] (never
     /// a header) while any entry exists.
@@ -886,7 +911,7 @@ impl CommandPalette {
     pub(crate) fn open(entries: Vec<PaletteEntry>) -> Self {
         let mut palette = CommandPalette {
             entries,
-            query: String::new(),
+            query: SearchPrompt::open(String::new()),
             items: Vec::new(),
             selected: 0,
         };
@@ -895,7 +920,27 @@ impl CommandPalette {
     }
 
     pub(crate) fn query(&self) -> &str {
-        &self.query
+        self.query.buffer()
+    }
+
+    /// The caret's position in [`Self::query`], in chars.
+    pub(crate) fn caret(&self) -> usize {
+        self.query.split_at_caret().0.chars().count()
+    }
+
+    /// Move the query's caret. Leaves the results and highlight alone.
+    pub(crate) fn move_caret(&mut self, motion: CaretMotion) -> bool {
+        self.query.move_caret(motion)
+    }
+
+    /// Apply a deletion around the caret; re-filters only when text was
+    /// removed, so a no-op chord keeps the highlighted row.
+    pub(crate) fn delete(&mut self, deletion: Deletion) -> bool {
+        let changed = self.query.delete(deletion).is_some();
+        if changed {
+            self.refilter();
+        }
+        changed
     }
 
     /// The display list (headers + entries) for the current query.
@@ -923,22 +968,19 @@ impl CommandPalette {
         }
     }
 
-    /// Append a keypress's resolved text (control characters dropped, as in
-    /// the search prompt), then re-filter and reset the highlight to the top
-    /// (R-7).
+    /// Insert a keypress's resolved text at the caret (control characters
+    /// dropped, as in the search prompt), then re-filter and reset the
+    /// highlight to the top (R-7).
     pub(crate) fn push_text(&mut self, text: &str) {
-        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-        if filtered.is_empty() {
-            return;
+        if self.query.push_text(text).is_some() {
+            self.refilter();
         }
-        self.query.push_str(&filtered);
-        self.refilter();
     }
 
-    /// Pop one character (Backspace), re-filter, reset the highlight (R-7).
+    /// Delete the character before the caret (Backspace), re-filter, reset
+    /// the highlight (R-7).
     pub(crate) fn backspace(&mut self) {
-        self.query.pop();
-        self.refilter();
+        self.delete(Deletion::Backward);
     }
 
     /// Move the highlight to the previous entry, skipping headers, clamped at
@@ -969,10 +1011,11 @@ impl CommandPalette {
     /// An empty query groups every entry under category headings (F); a
     /// non-empty query renders a flat, ranked, header-less list (B).
     fn refilter(&mut self) {
-        self.items = if self.query.is_empty() {
+        let query = self.query.buffer();
+        self.items = if query.is_empty() {
             build_grouped_items(&self.entries)
         } else {
-            command_palette_matches(&self.entries, &self.query)
+            command_palette_matches(&self.entries, query)
                 .into_iter()
                 .map(|m| PaletteItem::Entry {
                     command: m.command,
@@ -1291,7 +1334,7 @@ mod tests {
     fn navigation_clamps_without_wrapping() {
         // AC-10: drive a small, known three-entry list.
         let mut palette = CommandPalette::open(default_palette_entries());
-        palette.query = "x".to_string();
+        palette.query = SearchPrompt::open("x".to_string());
         palette.items = vec![
             PaletteItem::Entry {
                 command: AppCommand::NewTab,
@@ -1375,6 +1418,38 @@ mod tests {
         assert!(fuzzy_match("zzz", "Add Pane Right").is_none());
         // Empty query: matches with no highlight.
         assert_eq!(fuzzy_match("", "anything"), Some((0, vec![])));
+    }
+
+    #[test]
+    fn a_query_the_title_holds_as_one_run_highlights_that_run() {
+        // "split" is contiguous in "Resize Split Left": the highlight is the
+        // word, not "Re[s]ize S[plit]" from a greedy leftmost walk.
+        let (_, positions) = fuzzy_match("split", "Resize Split Left").unwrap();
+        assert_eq!(positions, vec![7, 8, 9, 10, 11]);
+        // Initials still win where they are the better reading.
+        let (_, positions) = fuzzy_match("nt", "New Tab").unwrap();
+        assert_eq!(positions, vec![0, 4]);
+    }
+
+    #[test]
+    fn the_query_is_edited_at_its_caret() {
+        let mut palette = CommandPalette::open(default_palette_entries());
+        palette.push_text("tab");
+        palette.move_caret(CaretMotion::Start);
+        palette.push_text("new ");
+        assert_eq!(palette.query(), "new tab");
+        assert_eq!(palette.caret(), 4);
+        assert_eq!(palette.selected_command(), Some(AppCommand::NewTab));
+        // A deletion that removes nothing keeps the highlighted row.
+        palette.move_down();
+        let highlighted = palette.selected();
+        palette.move_caret(CaretMotion::End);
+        assert!(!palette.delete(Deletion::ToEnd));
+        assert_eq!(palette.selected(), highlighted);
+        assert!(palette.delete(Deletion::WordBackward));
+        assert_eq!(palette.query(), "new ");
+        assert!(palette.delete(Deletion::ToStart));
+        assert_eq!(palette.query(), "");
     }
 
     #[test]

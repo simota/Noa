@@ -574,6 +574,7 @@ fn command_palette_card_composites_without_validation_error() {
         ],
         selected: 1,
         total_entries: 2,
+        query_caret: None,
     };
 
     // Size the scratch to the block, exactly as the app does.

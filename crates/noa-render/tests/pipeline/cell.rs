@@ -373,6 +373,7 @@ fn command_palette_overlay_draws_one_frame_without_validation_error() {
             ],
             selected: 1,
             total_entries: 3,
+            query_caret: None,
         }),
         confirm_dialog: None,
         preedit: None,
@@ -463,6 +464,7 @@ fn command_palette_surface_alpha_is_uniform_across_plain_and_selected_rows() {
         ],
         selected: 1,
         total_entries: 3,
+        query_caret: None,
     };
     // Row 0 (query) and entry index 0 are plain; entry index 1 ("Split
     // Down") is selected. Computed the same way the app computes it, so this

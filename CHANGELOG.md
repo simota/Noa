@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.29] - 2026-12-05
+
+Local bot clients can drive the Workflow runner through `workflow-control`,
+parity fuzzing with malformed sequences fixed VT, resize, config, input and
+IPC bugs, and shaping, selection drags and OSC 8 links got faster.
+
+### Added
+
+- Workflow: trusted local bot clients share the runner with Noa's windows
+  through a private, same-user Unix socket. Commands carry request IDs and
+  the expected store, run and planning identities; a duplicate request
+  returns the saved outcome and an uncertain one is reported, never
+  replayed. `docs/BOT.md` describes the API. (#327)
+- `workflow-control serve|status|submit|receipt|run` ships in the macOS app's
+  Helpers directory and the Linux tarball. `run --repo PATH --run-id ID`
+  reads a saved run without a live controller. (#327, #328)
+
+### Changed
+
+- Terminal: standard CSI controls with intermediates, private markers or
+  extra parameters are ignored, and ED/EL take only their defined modes (ED
+  22 added), as in Ghostty v1.3.1. A CUP with three parameters, for example,
+  now does nothing. (#325)
+- An unbracketed multi-line paste sends newlines as CR, as in Ghostty. (#325)
+
+### Fixed
+
+- Terminal: SGR colon sub-parameters are grouped as Ghostty groups them; a
+  trailing `;` no longer adds an empty parameter; DECSCUSR with no parameter
+  selects the configured default; DECSC/DECRC save and restore the character
+  sets; REP maps through the current character set; OSC 10/11/12 accept
+  several parameters, `#RGB` through `#RRRRGGGGBBBB` and X11 names. (#325)
+- Resize: the pending-wrap state survives a resize; growing rows with the
+  cursor on the bottom row pulls history back; the alternate screen and the
+  primary screen with DECAWM off are not reflowed; new cells are default
+  blanks, which stops scrollback from growing on every resize. (#325)
+- Config: a quoted `"?path"` include is a literal path; an empty value resets
+  `theme`, the launch keys and the list keys; colours accept X11 names and
+  `#RGB`; `font-feature` accepts list syntax; the import keeps every key the
+  parser reads. (#325)
+- Input: Home/End follow DECCKM; Kitty keypad keys with Num Lock off report
+  navigation codes; mouse buttons 8 and 9 are reported and drags track every
+  held button; wheel deltas accumulate fractions of a row. (#325)
+- IPC: scope is checked before params; responses over 1 MiB answer -32005
+  instead of dropping the connection. (#325)
+- Workflow: the bot runner queue holds at most 16 waiting commands and
+  refuses more with `unavailable`; a timed-out or disconnected owner window
+  recovers the outcome from the command's saved receipt instead of reporting
+  an accepted Start as unknown. Receipts are validated in replies and errors,
+  and `expected_run_id`/`expected_planning_id` are required. (#328, #329)
+
+### Performance
+
+- Shaping keeps each parsed `rustybuzz` face: a shape-cache miss is about 55%
+  faster and a warm hit about 92%. (#326)
+- A selection change rebuilds only the rows it touches; a drag frame drops
+  from about 2.7 ms to 50 µs. (#326)
+- OSC 8 links are interned from the sequence bytes and stored once. (#326)
+
 ## [0.9.28] - 2026-12-01
 
 The VT core now matches the released Ghostty v1.3.1 under differential

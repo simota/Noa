@@ -17,7 +17,7 @@
 //!
 //! Structured after [`crate::image_layer::ImageLayer`]: a 6-vertex quad and a
 //! `texture + sampler + uniform` bind group whose uniform is read in **both**
-//! shader stages (visibility `VERTEX_FRAGMENT` — CLAUDE.md GPU gotcha).
+//! shader stages (visibility `VERTEX_FRAGMENT` — GPU validation test in tests/pipeline.rs).
 
 use std::sync::Arc;
 
@@ -184,7 +184,7 @@ pub fn background_image_placement(
 /// (vec4, 16) + `surface_size` (vec2, 8) + `uv_scale` (vec2, 8) + `opacity` (4)
 /// = 36; std140 rounds the whole struct up to the vec4 alignment (16), i.e. 48
 /// bytes, so the trailing padding is 12 bytes (`[f32; 3]`, three scalars rather
-/// than a `vec3` — CLAUDE.md gotcha). The Rust size must equal that 48 or the
+/// than a `vec3` — checked by tests/pipeline.rs). The Rust size must equal that 48 or the
 /// draw-time buffer-binding-size check fails.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -286,7 +286,7 @@ impl BackgroundImagePipeline {
                     count: None,
                 },
                 // `dest_rect`/`surface_size` are read in the vertex stage, so the
-                // uniform's visibility must be VERTEX_FRAGMENT (CLAUDE.md gotcha).
+                // uniform's visibility must be VERTEX_FRAGMENT (checked by tests/pipeline.rs).
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,

@@ -9,8 +9,8 @@
 //!
 //! Structured after [`crate::blit::CardPipeline`]: a 6-vertex quad, a
 //! `texture + sampler + uniform` bind group whose uniform is read in **both**
-//! shader stages (so its layout visibility must be `VERTEX_FRAGMENT` — CLAUDE.md
-//! GPU gotcha), and `ALPHA_BLENDING` with straight (non-premultiplied) alpha.
+//! shader stages (so its layout visibility must be `VERTEX_FRAGMENT` — checked by
+//! tests/pipeline.rs), and `ALPHA_BLENDING` with straight (non-premultiplied) alpha.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -210,7 +210,7 @@ impl ImagePipeline {
                 },
                 // The uniform's `dest_rect`/`surface_size`/`src_uv` are read in
                 // the vertex stage, so its visibility must be VERTEX_FRAGMENT
-                // (CLAUDE.md GPU gotcha).
+                // (checked by tests/pipeline.rs, noop backend without a GPU).
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,

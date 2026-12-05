@@ -39,7 +39,7 @@ impl FaceId {
 }
 
 /// Render-seam style key derived from `CellAttrs` by `noa-render` (NOT
-/// `noa-grid` — see CLAUDE.md's GUI-agnostic dependency rule). Only
+/// `noa-grid` — see the GUI-agnostic layering scripts/check-boundaries.py enforces). Only
 /// bold/italic affect face + variation selection and therefore run
 /// boundaries; inverse/underline/strikethrough/etc. do not break a shaped
 /// run.

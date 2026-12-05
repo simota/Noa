@@ -101,76 +101,7 @@ impl Pty {
             })
             .map_err(|e| PtyError::OpenPty(e.to_string()))?;
 
-        // Build the child command: an explicit `-e` argv verbatim, or the
-        // (login) shell with optional integration.
-        let mut cmd = if let Some(argv) = config.command.as_deref().filter(|argv| !argv.is_empty())
-        {
-            // Explicit command (`-e`): no login flag, no shell integration —
-            // the argv is the child, exactly as given (Ghostty parity).
-            let mut cmd = CommandBuilder::new(&argv[0]);
-            for arg in &argv[1..] {
-                cmd.arg(arg);
-            }
-            cmd
-        } else {
-            let shell = config
-                .shell
-                .clone()
-                .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
-                .or_else(passwd_login_shell)
-                .unwrap_or_else(|| DEFAULT_SHELL.to_string());
-
-            let mut cmd = CommandBuilder::new(&shell);
-
-            // Resolve shell integration first: it can add flags/env and, for
-            // bash, take over login-shell startup (so we skip our own `-l`).
-            let integration = if config.shell_integration {
-                shell_integration::resources_dir().and_then(|dir| {
-                    shell_integration::integration_for(
-                        config.integration_shell.as_deref().unwrap_or(&shell),
-                        dir,
-                        config.login,
-                        std::env::var("ZDOTDIR").ok().as_deref(),
-                        std::env::var("XDG_DATA_DIRS").ok().as_deref(),
-                    )
-                })
-            } else {
-                None
-            };
-            let suppress_login = integration.as_ref().is_some_and(|i| i.suppress_login_flag);
-
-            if config.login && !suppress_login {
-                // Login shell. NOTE: portable-pty's CommandBuilder does not let us
-                // override argv[0], so the classic "-<shell>" argv[0] convention
-                // isn't available — passing "-zsh" as an argument makes zsh treat
-                // it as options ("bad option: -z") and exit. Use the `-l` flag,
-                // which zsh/bash/sh all accept. Interactivity comes from stdin
-                // being a tty (the pty slave), so no explicit `-i` is needed.
-                cmd.arg("-l");
-            }
-            if let Some(integration) = &integration {
-                for arg in &integration.args {
-                    cmd.arg(arg);
-                }
-                for (key, value) in &integration.env {
-                    cmd.env(key, value);
-                }
-            }
-            cmd
-        };
-
-        cmd.env("TERM", &config.term);
-        cmd.env("COLORTERM", "truecolor");
-        // Replace any inherited terminal identity with Noa's so child
-        // programs can identify the terminal without seeing the parent.
-        cmd.env("TERM_PROGRAM", "Noa");
-        cmd.env_remove("TERM_PROGRAM_VERSION");
-        for (key, value) in &config.env {
-            cmd.env(key, value);
-        }
-        if let Some(cwd) = &config.cwd {
-            cmd.cwd(cwd);
-        }
+        let cmd = child_command(&config);
 
         let command_line = cmd
             .get_argv()
@@ -503,6 +434,83 @@ const DEFAULT_SHELL: &str = "/bin/zsh";
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_SHELL: &str = "/bin/sh";
 
+/// The child's command line and environment for `config`: an explicit `-e`
+/// argv verbatim, or the (login) shell with optional integration. Pure (no pty),
+/// so its argv is testable without `openpty`.
+fn child_command(config: &PtyConfig) -> CommandBuilder {
+    // Build the child command: an explicit `-e` argv verbatim, or the
+    // (login) shell with optional integration.
+    let mut cmd = if let Some(argv) = config.command.as_deref().filter(|argv| !argv.is_empty()) {
+        // Explicit command (`-e`): no login flag, no shell integration —
+        // the argv is the child, exactly as given (Ghostty parity).
+        let mut cmd = CommandBuilder::new(&argv[0]);
+        for arg in &argv[1..] {
+            cmd.arg(arg);
+        }
+        cmd
+    } else {
+        let shell = config
+            .shell
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+            .or_else(passwd_login_shell)
+            .unwrap_or_else(|| DEFAULT_SHELL.to_string());
+
+        let mut cmd = CommandBuilder::new(&shell);
+
+        // Resolve shell integration first: it can add flags/env and, for
+        // bash, take over login-shell startup (so we skip our own `-l`).
+        let integration = if config.shell_integration {
+            shell_integration::resources_dir().and_then(|dir| {
+                shell_integration::integration_for(
+                    config.integration_shell.as_deref().unwrap_or(&shell),
+                    dir,
+                    config.login,
+                    std::env::var("ZDOTDIR").ok().as_deref(),
+                    std::env::var("XDG_DATA_DIRS").ok().as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        let suppress_login = integration.as_ref().is_some_and(|i| i.suppress_login_flag);
+
+        if config.login && !suppress_login {
+            // Login shell. NOTE: portable-pty's CommandBuilder does not let us
+            // override argv[0], so the classic "-<shell>" argv[0] convention
+            // isn't available — passing "-zsh" as an argument makes zsh treat
+            // it as options ("bad option: -z") and exit. Use the `-l` flag,
+            // which zsh/bash/sh all accept. Interactivity comes from stdin
+            // being a tty (the pty slave), so no explicit `-i` is needed.
+            cmd.arg("-l");
+        }
+        if let Some(integration) = &integration {
+            for arg in &integration.args {
+                cmd.arg(arg);
+            }
+            for (key, value) in &integration.env {
+                cmd.env(key, value);
+            }
+        }
+        cmd
+    };
+
+    cmd.env("TERM", &config.term);
+    cmd.env("COLORTERM", "truecolor");
+    // Replace any inherited terminal identity with Noa's so child
+    // programs can identify the terminal without seeing the parent.
+    cmd.env("TERM_PROGRAM", "Noa");
+    cmd.env_remove("TERM_PROGRAM_VERSION");
+    for (key, value) in &config.env {
+        cmd.env(key, value);
+    }
+    if let Some(cwd) = &config.cwd {
+        cmd.cwd(cwd);
+    }
+
+    cmd
+}
+
 /// The current user's login shell from the passwd database (`pw_shell`) — a
 /// desktop-launched session (a `.desktop` file, a GNOME launcher) does not
 /// always export `$SHELL`.
@@ -787,6 +795,38 @@ impl std::fmt::Debug for Pty {
 
 #[cfg(test)]
 mod tests {
+
+    fn login_shell_config(shell: &str) -> PtyConfig {
+        PtyConfig {
+            size: GridSize::new(80, 24),
+            shell: Some(shell.to_string()),
+            command: None,
+            cwd: None,
+            term: "xterm-256color".to_string(),
+            login: true,
+            shell_integration: false,
+            integration_shell: None,
+            env: Vec::new(),
+        }
+    }
+
+    // portable-pty cannot replace argv[0], so the `-zsh` login convention would
+    // reach the shell as an option ("bad option") and exit at launch. A login
+    // shell is the shell plus `-l`, and no argument is a `-<shell>` name.
+    #[test]
+    fn login_shell_uses_the_l_flag_not_a_dash_argv0() {
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            let cmd = child_command(&login_shell_config(shell));
+            let argv: Vec<String> = cmd
+                .get_argv()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(argv, [shell, "-l"], "argv for {shell}");
+            let name = shell.rsplit('/').next().unwrap();
+            assert!(!argv.iter().any(|a| *a == format!("-{name}")), "{argv:?}");
+        }
+    }
     use super::*;
     use std::time::Duration;
 

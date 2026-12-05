@@ -7,7 +7,7 @@
 // `background-opacity` (spec NFR-3 / AC-9).
 
 struct BgImageUniforms {
-    // Vec4-first std140 order (see CLAUDE.md GPU gotcha): window px x, y, w, h.
+    // Vec4-first std140 order (checked by noa-render's tests/pipeline.rs): window px x, y, w, h.
     dest_rect: vec4<f32>,
     surface_size: vec2<f32>,
     // UV extent across the quad. `[1, 1]` for a single (non-repeat) placement;
@@ -16,7 +16,7 @@ struct BgImageUniforms {
     uv_scale: vec2<f32>,
     opacity: f32,
     // Three scalars, not a vec3, to keep the std140 tail padding explicit
-    // (CLAUDE.md gotcha). The struct rounds up to 48 bytes total.
+    // (checked by tests/pipeline.rs). The struct rounds up to 48 bytes total.
     _pad0: f32,
     _pad1: f32,
     _pad2: f32,

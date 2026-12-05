@@ -12,13 +12,10 @@ use noa_render::{
 /// **vertex+fragment** stage) and draws two cards — one selected — onto a
 /// surface-format target with no wgpu validation error. This guards the CardUniforms
 /// `#[repr(C)]` <-> WGSL std140 layout and the VERTEX_FRAGMENT visibility of the
-/// card uniform (CLAUDE.md GPU gotcha).
+/// card uniform (checked by tests/pipeline.rs, noop backend without a GPU).
 #[test]
 fn overview_card_pipeline_composites_tiles_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping overview card composite test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let scratch_size = PixelSize { w: 160, h: 120 };
     let tile_size = PixelSize { w: 80, h: 60 };
@@ -105,6 +102,9 @@ fn overview_card_pipeline_composites_tiles_without_validation_error() {
     // The composite must actually paint: the backdrop clear + at least one
     // card make the target non-uniform, so a coarse content check is that not
     // every pixel is identical.
+    if !has_real_adapter() {
+        return; // noop backend: validation checked above, no pixels to read
+    }
     let pixels = read_rgba_pixels(&device, &queue, &target_tex, surface_size.w, surface_size.h);
     let first = &pixels[0..4];
     assert!(
@@ -318,10 +318,7 @@ fn card_pipeline_draws_repeated_view_placements_beyond_pool_cap() {
 /// validation error and a non-uniform result (something was actually drawn).
 #[test]
 fn sidebar_band_overlay_composites_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping sidebar band overlay test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
 
     // Rasterize a "band" texture (RENDER_ATTACHMENT + TEXTURE_BINDING) the way
@@ -390,6 +387,9 @@ fn sidebar_band_overlay_composites_without_validation_error() {
         "wgpu validation error during sidebar band overlay: {err:?}"
     );
 
+    if !has_real_adapter() {
+        return; // noop backend: validation checked above, no pixels to read
+    }
     let pixels = read_rgba_pixels(&device, &queue, &target_tex, surface_size.w, surface_size.h);
     let first = &pixels[0..4];
     assert!(
@@ -415,10 +415,7 @@ fn sidebar_band_overlay_composites_without_validation_error() {
 ///    before this test — pane-dnd is its second caller.
 #[test]
 fn pane_drag_visuals_composite_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping pane-drag visuals composite test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let card = CardPipeline::new(&device, format, wgpu::BlendState::ALPHA_BLENDING);
     let surface_size = PixelSize { w: 400, h: 300 };
@@ -532,6 +529,9 @@ fn pane_drag_visuals_composite_without_validation_error() {
         "wgpu validation error during pane-drag visuals composite: {err:?}"
     );
 
+    if !has_real_adapter() {
+        return; // noop backend: validation checked above, no pixels to read
+    }
     let pixels = read_rgba_pixels(&device, &queue, &target_tex, surface_size.w, surface_size.h);
     let first = &pixels[0..4];
     assert!(
@@ -547,10 +547,7 @@ fn pane_drag_visuals_composite_without_validation_error() {
 /// error and that something was drawn.
 #[test]
 fn command_palette_card_composites_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping command-palette card test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
 
     let palette = CommandPaletteSnapshot {
@@ -701,6 +698,9 @@ fn command_palette_card_composites_without_validation_error() {
         "wgpu validation error during command-palette card composite: {err:?}"
     );
 
+    if !has_real_adapter() {
+        return; // noop backend: validation checked above, no pixels to read
+    }
     let pixels = read_rgba_pixels(&device, &queue, &target_tex, surface_size.w, surface_size.h);
     let first = &pixels[0..4];
     assert!(

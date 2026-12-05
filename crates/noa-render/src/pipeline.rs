@@ -58,7 +58,7 @@ impl CellPipeline {
                     // uv for color glyphs and `fs_main` normalizes it itself
                     // (see cell.wgsl). FRAGMENT-only visibility is
                     // deliberate: widening this to VERTEX_FRAGMENT without a
-                    // matching vertex-stage sample is the CLAUDE.md GPU
+                    // matching vertex-stage sample is the GPU
                     // gotcha in reverse (unused-but-declared visibility is
                     // harmless to wgpu, but the frozen design keeps this
                     // FRAGMENT-only to keep intent unambiguous).

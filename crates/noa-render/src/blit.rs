@@ -336,7 +336,7 @@ struct CardUniformsRaw {
     /// shrunk destination quad still maps to the same source texels — see
     /// `card.wgsl`. std140: keeps the vec4-first group (rect/border/glow/src_uv
     /// at offsets 0/16/32/48), then the vec2 + scalars, so the struct rounds to
-    /// 96 bytes (CLAUDE.md GPU gotcha).
+    /// 96 bytes (checked by tests/pipeline.rs, noop backend without a GPU).
     src_uv: [f32; 4],
     surface_size: [f32; 2],
     corner_radius: f32,
@@ -470,7 +470,7 @@ impl CardPipeline {
                 },
                 // The uniform is read in the vertex stage (`rect`,
                 // `surface_size`) as well as the fragment stage, so its
-                // visibility must be VERTEX_FRAGMENT (CLAUDE.md GPU gotcha).
+                // visibility must be VERTEX_FRAGMENT (checked by tests/pipeline.rs, noop backend without a GPU).
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,

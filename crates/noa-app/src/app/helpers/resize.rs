@@ -104,7 +104,7 @@ pub(crate) fn apply_pane_layout_live(
 /// then send the new pty winsize. Runs on the leading edge and every trailing
 /// edge of `WindowState::resize_throttle`, never once per drag frame.
 ///
-/// Grid-first (CLAUDE.md): every changed pane's grid is reflowed *before* any
+/// Grid-first: every changed pane's grid is reflowed *before* any
 /// pty winsize goes out, on every coalesced apply — so the shell's SIGWINCH
 /// repaint never lands in a stale grid. Grid resize and pty winsize are driven
 /// from the *same* `targets`, so they can never diverge, and intermediate

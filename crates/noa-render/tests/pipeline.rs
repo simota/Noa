@@ -9,8 +9,9 @@
 //!      std140) — caught at draw time ("Buffer is bound with size N where the
 //!      shader expects M").
 //!
-//! Both skip gracefully where no GPU adapter is available (headless CI without
-//! a Metal/Vulkan device).
+//! Where no GPU adapter exists (headless Linux CI), the `*_without_validation_error`
+//! tests run on wgpu's noop backend, which performs the same wgpu-core
+//! validation, and skip only their pixel checks; the pixel tests skip.
 
 #[path = "pipeline/shared.rs"]
 mod shared;

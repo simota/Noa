@@ -68,10 +68,7 @@ fn split_pipeline_syncs_same_frame_new_glyphs_for_two_panes() {
 
 #[test]
 fn split_pipeline_draws_three_pane_plan_with_overlays_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping split draw-plan GPU test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(14.0, noa_font::FontConfig::default()).expect("load a system monospace font");
     let mut renderer = Renderer::new(
@@ -145,10 +142,7 @@ fn split_pipeline_draws_three_pane_plan_with_overlays_without_validation_error()
 /// bind-group mismatch. Focus the image pane so BOTH overlays draw after it.
 #[test]
 fn split_overlays_draw_after_final_pane_image_band_without_validation_error() {
-    let Some((device, queue)) = device_queue() else {
-        eprintln!("no wgpu adapter available — skipping overlay-after-image-band test");
-        return;
-    };
+    let (device, queue) = super::shared::validation_device_queue();
     let mut font =
         FontGrid::new(14.0, noa_font::FontConfig::default()).expect("load a system monospace font");
     let mut renderer = Renderer::new(

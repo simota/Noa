@@ -29,6 +29,15 @@ run() {                       # run <name> <command> [args...]
   else
     printf '   FAILED: see %s\n' "$log"
     tail -n 40 "$log"
+    # Name the cause of the failures an environment produces, not the change.
+    if grep -q 'PermissionDenied' "$log"; then
+      echo "   hint: noa-pty tests need openpty and noa-ipc/noa-app ctl tests bind loopback;"
+      echo "         a sandbox denies both (PermissionDenied): rerun with the sandbox disabled"
+    fi
+    if grep -qE 'failed to (download|get|load)|Could not resolve host|no matching package named' "$log"; then
+      echo "   hint: a dependency could not be fetched; with dependencies already fetched,"
+      echo "         export CARGO_NET_OFFLINE=true (a widget's own dependencies may still need the network)"
+    fi
     failed+=("$name")
   fi
   printf '%s\t%ss\n' "$name" "$((SECONDS - start))" >>.verify/timings
@@ -51,18 +60,10 @@ package_of() {
   esac
 }
 
-# Only noa-app and noa-render may depend on wgpu; only noa-app on winit.
-# Read from the manifests as declared, so no lockfile resolution is involved.
-boundaries() {
-  cargo metadata --no-deps --format-version 1 | python3 -I -c '
-import json, sys
-allowed = {"wgpu": {"noa-app", "noa-render"}, "winit": {"noa-app"}}
-bad = [(d["name"], p["name"]) for p in json.load(sys.stdin)["packages"]
-       for d in p["dependencies"] if d["name"] in allowed and p["name"] not in allowed[d["name"]]]
-for dep, pkg in bad:
-    print(f"{pkg} depends on {dep}: only {sorted(allowed[dep])} may")
-sys.exit(1 if bad else 0)'
-}
+# The crate layering (noa-core at the bottom, noa-app at the top), the GUI
+# crates (wgpu, winit) kept out of noa-grid and below, and no vte or
+# alacritty_terminal: scripts/check-boundaries.py.
+boundaries() { python3 -I -B scripts/check-boundaries.py --cargo; }
 
 # widgets/agent-dashboard, widgets/repo-browser, widgets/discussion,
 # widgets/competition, widgets/review, widgets/verify, widgets/tasks,
@@ -120,6 +121,8 @@ done < <({ git diff --name-only "${VERIFY_BASE:-$(git merge-base HEAD main)}" --
 
 in_part core && run format cargo fmt --all -- --check
 in_part core && run boundaries boundaries
+# No #[allow]/#[expect]/#[ignore] added without a stated reason.
+run diff-guards python3 -I -B scripts/check-diff-guards.py
 # Every widget is registered wherever dev/scaffold/registry.json says it should be.
 run registration python3 -I -B scripts/check-widget-registration.py
 
@@ -145,12 +148,14 @@ if [ "$full" = 1 ]; then
   in_part core && run hook-test python3 -I -B scripts/test_noa_agent_hook.py
   in_part core && run skill-install-test python3 -I -B scripts/test_install_agent_skill.py
   in_part core && run registration-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_widget_registration.py'
+  in_part core && run boundaries-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_boundaries.py'
+  in_part core && run diff-guards-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_diff_guards.py'
   if [ "$os" = Linux ]; then
     in_part core && run desktop-files sh -c 'desktop-file-validate dist/linux/com.simota.noa.desktop &&
       appstreamcli validate --no-net dist/linux/com.simota.noa.metainfo.xml'
   fi
 elif [ "${#changed[@]}" -gt 0 ]; then
-  pkgs=() hook=0 skill=0 reg=0 dash=0 rb=0 disc=0 comp=0 rev=0 ver=0 tsk=0 scf=0 wf=0 emb=0 use=0 wgh=0
+  pkgs=() hook=0 skill=0 reg=0 bnd=0 dgd=0 dash=0 rb=0 disc=0 comp=0 rev=0 ver=0 tsk=0 scf=0 wf=0 emb=0 use=0 wgh=0
   for path in "${changed[@]}"; do
     p=$(package_of "$path"); [ -n "$p" ] && pkgs+=("$p")
     case $path in widgets/agent-dashboard/*) dash=1 ;; esac
@@ -171,6 +176,8 @@ elif [ "${#changed[@]}" -gt 0 ]; then
     case $path in scripts/noa-agent-hook.py | scripts/test_noa_agent_hook.py) hook=1 ;; esac
     case $path in scripts/install-agent-skill.sh | scripts/test_install_agent_skill.py | skills/*) skill=1 ;; esac
     case $path in scripts/check-widget-registration.py | scripts/tests/* | dev/scaffold/*) reg=1 ;; esac
+    case $path in scripts/check-boundaries.py | scripts/tests/test_check_boundaries.py) bnd=1 ;; esac
+    case $path in scripts/check-diff-guards.py | scripts/tests/test_check_diff_guards.py) dgd=1 ;; esac
   done
   if [ "${#pkgs[@]}" -gt 0 ]; then
     # The changed packages plus every workspace package that depends on them.
@@ -270,11 +277,13 @@ elif [ "${#changed[@]}" -gt 0 ]; then
   [ "$hook" = 1 ] && run hook-test python3 -I -B scripts/test_noa_agent_hook.py
   [ "$skill" = 1 ] && run skill-install-test python3 -I -B scripts/test_install_agent_skill.py
   [ "$reg" = 1 ] && run registration-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_widget_registration.py'
+  [ "$bnd" = 1 ] && run boundaries-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_boundaries.py'
+  [ "$dgd" = 1 ] && run diff-guards-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_diff_guards.py'
 fi
 
 summary="verify: ok"; [ "${#failed[@]}" -gt 0 ] && summary="verify: FAILED: ${failed[*]}"
 [ "$full" = 1 ] && [ -z "$part" ] && [ -z "$(git status --porcelain)" ] && echo "$summary" >".verify/baseline-$(git rev-parse HEAD)"
-not_covered="GUI behaviour and visual parity (by hand), GPU tests when no adapter is present (they skip)"
+not_covered="GUI behaviour and visual parity (by hand), GPU pixel checks when no adapter is present (their validation runs on wgpu's noop backend)"
 [ "$os" = Linux ] || not_covered="clippy and desktop-file validation (Linux only, as in CI), $not_covered"
 [ "$os" = Darwin ] || not_covered="the dashboard's tests (macOS only; it is built), $not_covered"
 [ -n "$part" ] && not_covered="the checks outside --part $part, $not_covered"

@@ -5,7 +5,7 @@
 //! check the list against the parser (each key has an arm), `+show-config`
 //! (each key is printed and reads back) and `docs/CONFIGURATION.md` (each key
 //! is documented, checked in `noa-app`, which embeds that file). Adding a key
-//! starts here; `docs/runbooks/add-config-key.md` lists the rest.
+//! starts here; those tests name each other place it must reach.
 
 /// How repeated lines of a key combine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -16,7 +16,37 @@ pub(crate) fn device_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    request_device(&adapter)
+}
+
+/// A real device when there is one, else wgpu's noop backend. wgpu-core runs
+/// the same validation on both (shader <-> layout visibility, uniform binding
+/// sizes), so a validation-only test never skips; it cannot read pixels back.
+pub(crate) fn validation_device_queue() -> (wgpu::Device, wgpu::Queue) {
+    if has_real_adapter()
+        && let Some(pair) = device_queue()
+    {
+        return pair;
+    }
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let instance = wgpu::Instance::new(desc);
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("wgpu noop adapter");
+    request_device(&adapter).expect("wgpu noop device")
+}
+
+/// Whether a real adapter exists; on the noop backend pixel read-backs are
+/// meaningless, so a validation test checks pixels only when this is true.
+pub(crate) fn has_real_adapter() -> bool {
+    static REAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REAL.get_or_init(|| device_queue().is_some())
+}
+
+fn request_device(adapter: &wgpu::Adapter) -> Option<(wgpu::Device, wgpu::Queue)> {
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("noa-test-device"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
@@ -24,8 +54,7 @@ pub(crate) fn device_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         memory_hints: wgpu::MemoryHints::default(),
         trace: wgpu::Trace::Off,
     }))
-    .ok()?;
-    Some((device, queue))
+    .ok()
 }
 
 pub(crate) fn snapshot_for_text(text: &str) -> FrameSnapshot {

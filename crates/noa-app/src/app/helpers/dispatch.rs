@@ -476,6 +476,26 @@ pub(crate) fn command_palette_snapshot(
     }
 }
 
+/// Show live IME composition in the palette's displayed query: `preedit` is
+/// inserted at the field's caret (where committing it will land) and the
+/// display caret moves past it, so the query, the drawn caret and the IME
+/// candidate anchor agree. Display only: the entries are filtered once the
+/// text is committed.
+pub(crate) fn insert_palette_preedit(snapshot: &mut CommandPaletteSnapshot, preedit: &str) {
+    if preedit.is_empty() {
+        return;
+    }
+    let len = snapshot.query.chars().count();
+    let caret = snapshot.query_caret.map_or(len, |caret| caret.min(len));
+    let byte = snapshot
+        .query
+        .char_indices()
+        .nth(caret)
+        .map_or(snapshot.query.len(), |(index, _)| index);
+    snapshot.query.insert_str(byte, preedit);
+    snapshot.query_caret = Some(caret + preedit.chars().count());
+}
+
 pub(crate) fn overview_command_scope(command: AppCommand) -> CommandScope {
     match command {
         AppCommand::ToggleTabOverview | AppCommand::NextNotification => {

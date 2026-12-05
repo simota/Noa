@@ -586,27 +586,29 @@ fn emit_card_text(
         lines.updated.clone(),
         chrome().dim_fg,
     );
-    let mut name_run = window_run(to_cell, rects.name_line, name_text, name_fg, true);
-    if let Some(name) = name_run.as_mut() {
-        let mut end = to_cell(rects.name_line.x + rects.name_line.w, rects.name_line.y).0;
-        if let Some(time) = updated.as_ref() {
-            end = end.min(time.col.saturating_sub(1));
-        }
-        if menu_hint && rects.menu_button.w > 0 {
-            end = end.min(
-                to_cell(rects.menu_button.x, rects.menu_button.y)
-                    .0
-                    .saturating_sub(1),
-            );
-        }
-        // A rename keeps its caret in view: clip the buffer from the left.
-        let room = end.saturating_sub(name.col) as usize;
-        name.text = if renaming.is_some() {
-            clip_run_text_left(&name.text, room)
-        } else {
-            clip_run_text(&name.text, room)
-        };
+    // Fit the name before it becomes a run, so the generic right-clip in
+    // `window_run` never sees an over-long rename buffer (it would drop the
+    // buffer's tail and caret, which a later left-clip cannot recover).
+    let (name_col, _) = to_cell(rects.name_line.x, rects.name_line.y);
+    let mut end = to_cell(rects.name_line.x + rects.name_line.w, rects.name_line.y).0;
+    if let Some(time) = updated.as_ref() {
+        end = end.min(time.col.saturating_sub(1));
     }
+    if menu_hint && rects.menu_button.w > 0 {
+        end = end.min(
+            to_cell(rects.menu_button.x, rects.menu_button.y)
+                .0
+                .saturating_sub(1),
+        );
+    }
+    let room = end.saturating_sub(name_col) as usize;
+    // A rename keeps its caret in view: clip the buffer from the left.
+    let name_text = if renaming.is_some() {
+        clip_run_text_left(&name_text, room)
+    } else {
+        clip_run_text(&name_text, room)
+    };
+    let name_run = window_run(to_cell, rects.name_line, name_text, name_fg, true);
     out.extend(name_run);
     out.extend(updated);
     // The `…` menu affordance (its hit region is always live; the glyph shows
@@ -1100,6 +1102,30 @@ mod tests {
             "name {name_end} runs into time {}",
             time.col
         );
+    }
+
+    #[test]
+    fn an_overlong_rename_keeps_its_tail_and_caret_in_view() {
+        let card = store_card(false, "cargo");
+        let lines = card_lines(&card, wall(10, 3), None, None);
+        let palette = [Rgb::new(0, 0, 0); 256];
+        let to_cell = cell_at();
+        let buffer = "a rename buffer far wider than the card's name line END";
+        let mut out = Vec::new();
+        emit_card_text(
+            &mut out,
+            &card_rects(),
+            &card,
+            &lines,
+            &to_cell,
+            &palette,
+            Some(buffer),
+            false,
+        );
+        let name = out.iter().find(|run| run.bold).expect("name run");
+        assert!(name.text.starts_with('\u{2026}'), "{:?}", name.text);
+        assert!(name.text.ends_with("END\u{258f}"), "{:?}", name.text);
+        assert_eq!(name.text.matches('\u{2026}').count(), 1, "{:?}", name.text);
     }
 
     #[test]

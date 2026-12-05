@@ -68,6 +68,9 @@ pub struct CommandPaletteSnapshot {
     /// Total selectable entries (excludes headers) — the denominator of the
     /// `shown/total` counter when the list is windowed (A).
     pub total_entries: usize,
+    /// The caret's position in `query`, in chars; `None` puts it after the
+    /// last char (fields that only append, such as the remote picker's).
+    pub query_caret: Option<usize>,
 }
 
 /// The open confirmation dialog's render payload (paste protection / OSC 52

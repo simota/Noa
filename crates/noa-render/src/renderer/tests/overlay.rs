@@ -476,6 +476,7 @@ fn command_palette_overlay_emits_bg_and_glyph_instances_and_clears_on_close() {
         ],
         selected: 1,
         total_entries: 3,
+        query_caret: None,
     });
     let mut with_palette = Vec::new();
     rebuild_cell_instances(&mut with_palette, &snap, &mut font, &theme, false);
@@ -536,6 +537,7 @@ fn command_palette_overlay_shows_empty_state_for_zero_results() {
         rows: Vec::new(),
         selected: 0,
         total_entries: 0,
+        query_caret: None,
     });
 
     let mut with_empty_palette = Vec::new();

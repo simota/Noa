@@ -308,6 +308,7 @@ impl App {
                 rows,
                 selected: session.selected,
                 total_entries: session.targets.len(),
+                query_caret: None,
             },
             session.opened_at,
         ))
@@ -366,7 +367,29 @@ impl App {
             _ => {}
         }
 
-        if let Some(command) = self.keybinds.resolve(&event.logical_key, self.modifiers) {
+        // The query is the same field as the search prompt's: arrows,
+        // Home/End, Delete and the Emacs-style Ctrl chords edit it unless the
+        // chord is the palette's own toggle.
+        let command = self.keybinds.resolve(&event.logical_key, self.modifiers);
+        if command != Some(AppCommand::ToggleCommandPalette)
+            && let Some(edit) =
+                super::search::search_prompt_edit(&event.logical_key, self.modifiers)
+        {
+            if let Some(session) = self.command_palette.as_mut() {
+                match edit {
+                    super::search::SearchPromptEdit::Move(motion) => {
+                        session.palette.move_caret(motion);
+                    }
+                    super::search::SearchPromptEdit::Delete(deletion) => {
+                        session.palette.delete(deletion);
+                    }
+                }
+            }
+            self.request_window_redraw(window_id);
+            return;
+        }
+
+        if let Some(command) = command {
             // Re-pressing cmd+shift+p toggles the palette closed; every other
             // resolved command is swallowed while the modal owns the keyboard.
             if command == AppCommand::ToggleCommandPalette {
@@ -375,9 +398,9 @@ impl App {
             return;
         }
 
-        // Cmd-held combos with no binding must not leak their character into
-        // the query (mirrors the search prompt's Cmd-swallow).
-        if self.modifiers.super_key() {
+        // Cmd/Ctrl-held combos with no binding must not leak their character
+        // into the query (the search prompt's rule).
+        if super::search::chord_is_not_text(self.modifiers) {
             return;
         }
         let Some(text) = event.text.as_deref() else {

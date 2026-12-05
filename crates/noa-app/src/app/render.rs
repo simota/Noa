@@ -450,11 +450,12 @@ impl App {
                     command_palette_snapshot(&self.keybinds, &session.palette, |command| {
                         self.command_is_enabled(window_id, command)
                     });
-                // Live IME composition appends to the displayed query
-                // (display only — it filters entries once committed).
-                snapshot
-                    .query
-                    .push_str(self.modal_preedit_for(window_id, ModalImeTarget::CommandPalette));
+                // Live IME composition shows at the field caret (display
+                // only — it filters entries once committed).
+                insert_palette_preedit(
+                    &mut snapshot,
+                    self.modal_preedit_for(window_id, ModalImeTarget::CommandPalette),
+                );
                 (snapshot, session.opened_at)
             });
         let send_selection_picker_card = self.send_selection_picker_snapshot(window_id);

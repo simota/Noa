@@ -101,6 +101,7 @@ The existing resize toast (`state.resize_overlay: Option<(String, Instant)>`, `R
 ### Text (right after a successful Enter Save)
 - When committed in Theme mode: `Theme set to "{name}" · ⌘Z to undo`
 - When committed in Settings mode: `Settings saved · ⌘Z to undo` (since multiple fields can change at once, don't enumerate individual names as with Theme)
+- Off macOS the chord reads `Super+Z` instead of `⌘Z` (the undo key is Super+Z everywhere; the ⌘ glyph means nothing on a PC keyboard).
 - Matched to the same concise English tone as the existing `Chrome/tabs update on Save` and `Failed to save settings: {err}` (no punctuation, abbreviated verbs).
 
 ### Key assignment

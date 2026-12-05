@@ -116,11 +116,20 @@ fn entry_index_at(y: f32, pad_y: f32, cell_h: f32) -> Option<usize> {
     (row >= 0.0).then_some(row as usize)
 }
 
-/// Clamp a card of `size` anchored at `(x, y)` so it stays inside `surface`.
+/// Gap (physical px) a clamped menu keeps from the window edge, so its
+/// border and shadow stay visible instead of touching the frame.
+const EDGE_MARGIN: u32 = 6;
+
+/// Clamp a card of `size` anchored at `(x, y)` so it stays inside `surface`,
+/// [`EDGE_MARGIN`] clear of its right and bottom edges where it fits.
 fn clamp_origin(point: MousePoint, size: PixelSize, surface: PixelSize) -> (u32, u32) {
+    let limit = |pointer: u32, extent: u32, surface: u32| {
+        let flush = surface.saturating_sub(extent);
+        pointer.min(flush.saturating_sub(EDGE_MARGIN.min(flush)))
+    };
     (
-        point.x.min(surface.w.saturating_sub(size.w)),
-        point.y.min(surface.h.saturating_sub(size.h)),
+        limit(point.x, size.w, surface.w),
+        limit(point.y, size.h, surface.h),
     )
 }
 
@@ -129,7 +138,10 @@ impl App {
         let item = |command, label| ContextMenuEntry::Item {
             command,
             label,
-            hint: self.keybinds.chord_for(command),
+            hint: self
+                .keybinds
+                .chord_for(command)
+                .map(|chord| crate::command_palette::keybind_symbols(&chord)),
             enabled: self.command_is_enabled(window_id, command),
         };
         let auto_approve = self
@@ -176,7 +188,10 @@ impl App {
             ContextMenuEntry::Item {
                 command: AppCommand::SendSelectionToPane,
                 label: "Send Selection to Pane",
-                hint: self.keybinds.chord_for(AppCommand::SendSelectionToPane),
+                hint: self
+                    .keybinds
+                    .chord_for(AppCommand::SendSelectionToPane)
+                    .map(|chord| crate::command_palette::keybind_symbols(&chord)),
                 enabled: send_selection,
             },
             item(AppCommand::SetTabTitle, "Set Tab Title\u{2026}"),
@@ -439,7 +454,17 @@ mod tests {
         let surface = PixelSize { w: 800, h: 600 };
         let at = |x, y| clamp_origin(MousePoint { x, y }, size, surface);
         assert_eq!(at(10, 20), (10, 20));
-        assert_eq!(at(750, 580), (600, 500));
+        // Pulled back inside, keeping the edge margin.
+        assert_eq!(at(750, 580), (600 - EDGE_MARGIN, 500 - EDGE_MARGIN));
+        // A menu that only just fits gets what margin there is.
+        assert_eq!(
+            clamp_origin(
+                MousePoint { x: 50, y: 0 },
+                size,
+                PixelSize { w: 203, h: 600 }
+            ),
+            (0, 0)
+        );
         assert_eq!(
             clamp_origin(MousePoint { x: 5, y: 5 }, size, PixelSize { w: 100, h: 50 }),
             (0, 0)

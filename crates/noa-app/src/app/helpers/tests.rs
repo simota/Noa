@@ -2479,3 +2479,32 @@ fn title_push_needed_fires_on_a_raw_title_or_a_mark_change() {
     // An emptied mirror (`linux_tabs` forced re-resolve) pushes regardless.
     assert!(title_push_needed("", "zsh", false, false));
 }
+
+#[test]
+fn palette_preedit_is_shown_at_the_field_caret_and_advances_it() {
+    let snapshot = |query: &str, caret: Option<usize>| CommandPaletteSnapshot {
+        query: query.to_string(),
+        rows: Vec::new(),
+        selected: 0,
+        total_entries: 0,
+        query_caret: caret,
+    };
+
+    // Mid-query: the composition lands where committing inserts it.
+    let mut mid = snapshot("spit", Some(2));
+    insert_palette_preedit(&mut mid, "lあ");
+    assert_eq!(mid.query, "splあit");
+    assert_eq!(mid.query_caret, Some(4));
+
+    // At the end (and with no caret recorded): appended, caret after it.
+    let mut end = snapshot("新規", None);
+    insert_palette_preedit(&mut end, "タブ");
+    assert_eq!(end.query, "新規タブ");
+    assert_eq!(end.query_caret, Some(4));
+
+    // No composition leaves the snapshot alone.
+    let mut idle = snapshot("abc", Some(1));
+    insert_palette_preedit(&mut idle, "");
+    assert_eq!(idle.query, "abc");
+    assert_eq!(idle.query_caret, Some(1));
+}

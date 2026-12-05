@@ -954,7 +954,7 @@ impl App {
                 }
                 self.request_window_redraw(window_id);
             }
-            _ if !self.modifiers.super_key() => {
+            _ if !crate::app::input_ops::chord_is_not_text(self.modifiers) => {
                 if let Some(text) = event.text.as_deref() {
                     self.push_remote_ui_text(text);
                     self.request_window_redraw(window_id);
@@ -1081,6 +1081,7 @@ impl App {
                     rows,
                     selected: 0,
                     total_entries: 0,
+                    query_caret: None,
                 }
             }
             RemoteUiPhase::Loading { message, .. } => status_snapshot(message, "Please wait"),
@@ -1102,6 +1103,7 @@ impl App {
                     }],
                     selected: 0,
                     total_entries: 1,
+                    query_caret: None,
                 }
             }
             RemoteUiPhase::Picker { picker, .. } => CommandPaletteSnapshot {
@@ -1122,6 +1124,7 @@ impl App {
                     .collect(),
                 selected: picker.selected,
                 total_entries: picker.items.len(),
+                query_caret: None,
             },
         };
         Some((snapshot, session.opened_at))
@@ -1362,6 +1365,7 @@ fn status_snapshot(message: &str, hint: &str) -> CommandPaletteSnapshot {
         }],
         selected: 0,
         total_entries: 0,
+        query_caret: None,
     }
 }
 

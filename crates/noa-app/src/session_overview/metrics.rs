@@ -96,7 +96,7 @@ pub const OVERVIEW_SEARCH_FIELD_MAX_W: u32 = 320;
 /// Rounded bottom hint-bar size within [`OverviewChrome::hint_band`].
 pub const OVERVIEW_HINT_BAR_H: u32 = 32;
 pub const OVERVIEW_HINT_BAR_MIN_W: u32 = 320;
-pub const OVERVIEW_HINT_BAR_MAX_W: u32 = 460;
+pub const OVERVIEW_HINT_BAR_MAX_W: u32 = 720;
 
 /// Width of the close (✕) button's clickable region at the title bar's right
 /// edge (REQ-OV-13). Square with the title bar.

@@ -624,6 +624,12 @@ impl ThemeSettings {
             .map(|m| (noa_theme::THEMES[m.index].0, m.positions.as_slice()))
     }
 
+    /// The theme the overlay opened with — what Esc restores and what the
+    /// picker marks as current.
+    pub(crate) fn current_theme_name(&self) -> &str {
+        &self.snapshot.theme_name
+    }
+
     /// The currently highlighted theme's name, or `None` on an empty result
     /// set (AC-16).
     pub(crate) fn highlighted_theme_name(&self) -> Option<&'static str> {

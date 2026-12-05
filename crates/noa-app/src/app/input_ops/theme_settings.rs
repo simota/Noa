@@ -5,6 +5,15 @@ use std::path::PathBuf;
 
 use super::super::*;
 use super::ActiveOverlay;
+
+/// The Undo toast's chord. The undo key is Super+Z on every platform (see
+/// `event_loop.rs`), so off macOS the label names Super rather than the ⌘
+/// glyph, which has no meaning on a PC keyboard.
+const UNDO_CHORD_LABEL: &str = if cfg!(target_os = "macos") {
+    "\u{2318}Z"
+} else {
+    "Super+Z"
+};
 use crate::theme_settings::{
     RowDraft, RowEffect, SettingsRowKind, ThemePairContext, ThemeSettings, ThemeSettingsCarryover,
     ThemeSettingsInit, ThemeSettingsMode, TokenCopyStatus,
@@ -413,7 +422,7 @@ impl App {
             // the palette).
             return;
         }
-        if self.modifiers.super_key() {
+        if super::search::chord_is_not_text(self.modifiers) {
             return;
         }
         let Some(text) = event.text.as_deref() else {
@@ -783,9 +792,11 @@ impl App {
         let mut undo_toast_text = match session.state.mode() {
             ThemeSettingsMode::Theme => {
                 let name = session.state.highlighted_theme_name().unwrap_or("");
-                format!("Theme set to \"{name}\" \u{b7} \u{2318}Z to undo")
+                format!("Theme set to \"{name}\" \u{b7} {UNDO_CHORD_LABEL} to undo")
             }
-            ThemeSettingsMode::Settings => "Settings saved \u{b7} \u{2318}Z to undo".to_string(),
+            ThemeSettingsMode::Settings => {
+                format!("Settings saved \u{b7} {UNDO_CHORD_LABEL} to undo")
+            }
         };
 
         if let Some(gpu) = self.gpu.as_mut() {
@@ -796,7 +807,8 @@ impl App {
             // Discard the live preview while keeping the file edit undoable.
             self.theme_settings = Some(session);
             self.close_theme_settings(true);
-            undo_toast_text = "Settings saved; reload failed · ⌘Z to undo".to_string();
+            undo_toast_text =
+                format!("Settings saved; reload failed \u{b7} {UNDO_CHORD_LABEL} to undo");
         }
 
         // R-31: the Undo toast — always shown on a successful commit

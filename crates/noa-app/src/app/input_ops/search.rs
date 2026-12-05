@@ -4,7 +4,7 @@ use crate::search_prompt::{CaretMotion, Deletion};
 
 /// A field-editing key of the open search prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchPromptEdit {
+pub(in crate::app) enum SearchPromptEdit {
     Move(CaretMotion),
     Delete(Deletion),
 }
@@ -12,7 +12,10 @@ enum SearchPromptEdit {
 /// The macOS text-field keys the prompt handles: arrows, Home/End and Delete
 /// unmodified, and the Emacs-style Ctrl chords. Anything with other modifiers
 /// stays with the keybind path.
-fn search_prompt_edit(key: &Key, modifiers: ModifiersState) -> Option<SearchPromptEdit> {
+pub(in crate::app) fn search_prompt_edit(
+    key: &Key,
+    modifiers: ModifiersState,
+) -> Option<SearchPromptEdit> {
     use SearchPromptEdit::{Delete, Move};
     if modifiers.is_empty() {
         return match key {
@@ -42,6 +45,16 @@ fn search_prompt_edit(key: &Key, modifiers: ModifiersState) -> Option<SearchProm
         "w" => Some(Delete(Deletion::WordBackward)),
         _ => None,
     }
+}
+
+/// Whether a keypress with `modifiers` held is a command chord rather than
+/// typed text, so a single-line field must not insert its text. Super (Cmd)
+/// always is. Ctrl is too: X11 and Wayland report a Ctrl chord's letter as
+/// its text (Ctrl+A arrives as "a"), unlike macOS, which sends a control
+/// character the field already drops. Ctrl together with Alt stays text,
+/// since that pair is how AltGr reaches some layouts.
+pub(in crate::app) fn chord_is_not_text(modifiers: ModifiersState) -> bool {
+    modifiers.super_key() || (modifiers.control_key() && !modifiers.alt_key())
 }
 
 /// The keybound commands that do something while the prompt is open.
@@ -241,10 +254,9 @@ impl App {
             return;
         }
 
-        // Cmd-held combos with no keybind (e.g. an unbound cmd+<letter>)
-        // must not leak their character into the query, matching the
-        // normal Cmd-swallow convention below the prompt-open branch.
-        if self.modifiers.super_key() {
+        // Cmd/Ctrl-held combos with no keybind (e.g. an unbound cmd+<letter>
+        // or ctrl+z) must not leak their character into the query.
+        if chord_is_not_text(self.modifiers) {
             return;
         }
         let Some(text) = event.text.as_deref() else {
@@ -524,6 +536,23 @@ mod tests {
         ] {
             assert!(!search_prompt_acts_on_command(command), "{command:?}");
         }
+    }
+
+    #[test]
+    fn ctrl_and_cmd_chords_are_not_field_text() {
+        // X11/Wayland deliver Ctrl+Z's text as "z"; a field must not insert it.
+        assert!(chord_is_not_text(ModifiersState::CONTROL));
+        assert!(chord_is_not_text(ModifiersState::SUPER));
+        assert!(chord_is_not_text(
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        ));
+        // Plain, shifted and Option/AltGr text stays text.
+        assert!(!chord_is_not_text(ModifiersState::empty()));
+        assert!(!chord_is_not_text(ModifiersState::SHIFT));
+        assert!(!chord_is_not_text(ModifiersState::ALT));
+        assert!(!chord_is_not_text(
+            ModifiersState::CONTROL | ModifiersState::ALT
+        ));
     }
 
     #[test]

@@ -65,21 +65,38 @@ pub fn overview_key_action(logical_key: &Key, modifiers: ModifiersState) -> Opti
         }
         // Plain Cmd+<digit> only (mirrors `cmd+1`..`cmd+9`'s keybind chords,
         // which likewise require no other modifier) — a shifted/alt'd combo
-        // falls through to `None` rather than misfiring a tile switch.
-        Key::Character(text)
-            if modifiers.super_key()
-                && !modifiers.shift_key()
-                && !modifiers.control_key()
-                && !modifiers.alt_key() =>
-        {
-            text.chars()
-                .next()
-                .and_then(|c| c.to_digit(10))
-                .filter(|&n| (1..=9).contains(&n))
-                .map(|n| OverviewAction::SwitchToLive(n as usize))
-        }
+        // falls through to `None` rather than misfiring a tile switch. Off
+        // macOS the tab-select chord is Alt+<digit>, so that switches too.
+        Key::Character(text) if tile_switch_modifier(modifiers) => text
+            .chars()
+            .next()
+            .and_then(|c| c.to_digit(10))
+            .filter(|&n| (1..=9).contains(&n))
+            .map(|n| OverviewAction::SwitchToLive(n as usize)),
         _ => None,
     }
+}
+
+/// Whether `modifiers` is the platform's tile-switch chord: Cmd alone, and
+/// off macOS also Alt alone (Linux's `alt+1`..`alt+9` select tabs).
+fn tile_switch_modifier(modifiers: ModifiersState) -> bool {
+    let only = |held: bool, others: [bool; 3]| held && others.iter().all(|other| !other);
+    only(
+        modifiers.super_key(),
+        [
+            modifiers.shift_key(),
+            modifiers.control_key(),
+            modifiers.alt_key(),
+        ],
+    ) || (!cfg!(target_os = "macos")
+        && only(
+            modifiers.alt_key(),
+            [
+                modifiers.shift_key(),
+                modifiers.control_key(),
+                modifiers.super_key(),
+            ],
+        ))
 }
 
 /// Move `selected` one step within a row-major grid `cols` wide and

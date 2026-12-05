@@ -190,7 +190,9 @@ pub fn overview_search_field_rect(search_band: TileRect, metrics: OverviewMetric
 pub fn overview_hint_bar_rect(hint_band: TileRect, metrics: OverviewMetrics) -> TileRect {
     centered_pill_rect(
         hint_band,
-        0.48,
+        // Wide enough that the full key-hint sentence fits a normal window;
+        // narrower windows fall back to the compact hints.
+        0.72,
         metrics.hint_bar_min_w,
         metrics.hint_bar_max_w,
         metrics.hint_bar_h,

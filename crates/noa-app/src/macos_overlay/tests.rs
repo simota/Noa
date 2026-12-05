@@ -24,6 +24,7 @@ fn palette_snapshot(entries: usize) -> CommandPaletteSnapshot {
             .collect(),
         selected: 0,
         total_entries: entries,
+        query_caret: None,
     }
 }
 
@@ -580,6 +581,7 @@ fn palette_ax_focuses_on_open_and_announces_title_and_hint_on_selection_change()
         ],
         selected: 1,
         total_entries: 2,
+        query_caret: None,
     };
 
     let open = palette_sync_decision(&mut cache, Some((&snap, rect)), &colors)

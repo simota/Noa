@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use super::render::ensure_scratch;
 use super::*;
 use crate::theme_settings::{
-    ATTRIBUTE_CHIP_HINT, Liveness, RowDraft, SettingsRowKind, Swatch, ThemeSettings,
-    ThemeSettingsMode, attribute_chip_segments, contrast_label, favorites_chip_label, footer_text,
-    match_count_label, sample_lines, sample_swatches, settings_row_display_value,
+    Liveness, RowDraft, SettingsRowKind, Swatch, ThemeSettings, ThemeSettingsMode,
+    attribute_chip_segments, contrast_label, match_count_label, sample_lines, sample_swatches,
+    settings_row_display_value,
 };
 
 /// Corner radius (logical px) of a modal overlay card (H) — the shared
@@ -413,16 +413,12 @@ pub(in crate::app) fn draw_command_palette_card(
         return;
     }
 
-    // Rasterize the windowed block (rows sliced to the visible window, selection
-    // rebased) into the scratch texture. The block fills the mini grid exactly,
-    // so the overlay draws at the mini grid's origin.
-    let visible = &palette.rows[layout.offset..layout.offset + layout.shown];
-    let mini = CommandPaletteSnapshot {
-        query: palette.query.clone(),
-        rows: visible.to_vec(),
-        selected: palette.selected.saturating_sub(layout.offset),
-        total_entries: palette.total_entries,
-    };
+    // Rasterize the block into the scratch texture on a mini grid exactly the
+    // block's size. The whole list goes along (the layout re-run on that grid
+    // windows it to the same rows, and the position counter needs the
+    // highlight's place in the full list); the block fills the mini grid, so
+    // the overlay draws at its origin.
+    let mini = palette.clone();
     let style = OverlayStyle::from_theme(active_theme(&gpu.theme, &gpu.preview_theme));
     {
         let mut term = Terminal::new(GridSize::new(layout.block_cols, layout.block_rows));
@@ -968,29 +964,12 @@ pub(in crate::app) fn draw_context_menu(
     );
 }
 
-/// Fixed logical size (cols x rows) of the theme-settings overlay's content
-/// grid, clamped down for a small pane. Unlike the command palette (whose
-/// [`command_palette_layout`] sizes to the query/entry count), this overlay's
-/// two-section layout is simplest as a fixed canvas — GUI-visual polish is a
-/// deferred follow-up per the spec's own [GUI目視] acceptance markers on the
-/// rendering-heavy ACs.
-const THEME_SETTINGS_COLS: u16 = 56;
-const THEME_SETTINGS_ROWS: u16 = 25;
-/// Row/column of the left theme-list column and its width, and the sample
-/// pane's starting column, all in the overlay's own logical grid.
-const LIST_COL: u16 = 0;
-const LIST_WIDTH: u16 = 28;
-const SAMPLE_COL: u16 = LIST_WIDTH + 3;
-const SAMPLE_LABEL_ROW: u16 = 2;
-const FILTER_ROW: u16 = 3;
-/// R-29/R-30 (ux.md §5 Open Question, resolved): the new favorites/attribute
-/// chip row sits directly above the list, absorbing one row from
-/// `LIST_ROWS` (8 → 7) rather than growing the fixed card height — keeps
-/// `THEME_SETTINGS_ROWS`/card-size stable (wgpu's fixed-grid degrade
-/// strategy; the native card grows its height instead, FM-06).
-const CHIP_ROW: u16 = 4;
-const LIST_TOP_ROW: u16 = 5;
-const LIST_ROWS: u16 = 7;
+/// Largest logical size (cols x rows) of the theme-settings overlay's content
+/// grid. The card takes what the pane offers up to these (less a margin), so
+/// a long theme list or settings table shows as many rows as fit instead of
+/// a fixed handful, and names/values have room before they are cut.
+const THEME_SETTINGS_MAX_COLS: u16 = 84;
+const THEME_SETTINGS_MAX_ROWS: u16 = 32;
 
 /// Composite the open theme-settings overlay as a rounded modal card
 /// (theme-settings-ui R-2/R-5/R-7), mirroring
@@ -1018,8 +997,12 @@ pub(in crate::app) fn draw_theme_settings_card(
     scale: f32,
     opacity: f32,
 ) {
-    let cols = THEME_SETTINGS_COLS.min(pane_cols.saturating_sub(4)).max(20);
-    let rows = THEME_SETTINGS_ROWS.min(pane_rows.saturating_sub(4)).max(10);
+    let cols = THEME_SETTINGS_MAX_COLS
+        .min(pane_cols.saturating_sub(8))
+        .max(30);
+    let rows = THEME_SETTINGS_MAX_ROWS
+        .min(pane_rows.saturating_sub(4))
+        .max(12);
     let metrics = gpu.fonts.get(font_px).metrics();
     let (interior, block_px) = modal_block_geometry(metrics, cols, rows);
     ensure_overlay_card_gpu(gpu, surface_format, interior, font_px);
@@ -1045,14 +1028,14 @@ pub(in crate::app) fn draw_theme_settings_card(
     let theme = active_theme(&gpu.theme, &gpu.preview_theme);
     let style = OverlayStyle::from_theme(theme);
     {
-        let text = theme_settings_overlay_text(
-            state,
-            cols,
-            rows,
-            rgb_from_rgba(style.muted_fg()),
-            rgb_from_rgba(style.accent()),
-            crate::chrome::palette().dot_red,
-        );
+        let colors = CardColors {
+            muted: rgb_from_rgba(style.muted_fg()),
+            accent: rgb_from_rgba(style.accent()),
+            danger: crate::chrome::palette().dot_red,
+            selected_bg: rgb_from_rgba(style.selected_bg()),
+            rule: rgb_from_rgba(style.border()),
+        };
+        let text = theme_settings_overlay_text(state, cols, rows, colors);
         let fg = rgb_from_rgba(style.surface_fg());
         let bg = rgb_from_rgba(style.surface_bg());
         let mut term = Terminal::new(GridSize::new(cols, rows));
@@ -1311,6 +1294,20 @@ fn format_row_value(kind: SettingsRowKind, draft: &RowDraft, editing: bool) -> S
     settings_row_display_value(kind, draft, editing)
 }
 
+/// The colors the theme/settings card text is drawn with, resolved once
+/// from the overlay style.
+#[derive(Clone, Copy)]
+struct CardColors {
+    muted: Rgb,
+    accent: Rgb,
+    danger: Rgb,
+    /// The selected row's band — the palette's selected-row tone, so the
+    /// highlight reads the same in every overlay.
+    selected_bg: Rgb,
+    /// Hairline rules between the card's header, body and footer.
+    rule: Rgb,
+}
+
 /// Build the overlay's whole content as one ANSI-escaped string, fed through
 /// [`Stream::feed`] into a fresh synthetic [`Terminal`] by the caller.
 /// Dispatches on [`ThemeSettings::mode`] (theme-settings-ui split): a
@@ -1320,454 +1317,774 @@ fn theme_settings_overlay_text(
     state: &ThemeSettings,
     cols: u16,
     rows: u16,
-    muted: Rgb,
-    accent: Rgb,
-    danger: Rgb,
+    colors: CardColors,
 ) -> String {
     match state.mode() {
-        ThemeSettingsMode::Theme => {
-            theme_picker_overlay_text(state, cols, rows, muted, accent, danger)
-        }
-        ThemeSettingsMode::Settings => {
-            settings_rows_overlay_text(state, cols, rows, muted, accent, danger)
-        }
+        ThemeSettingsMode::Theme => theme_picker_overlay_text(state, cols, rows, colors),
+        ThemeSettingsMode::Settings => settings_rows_overlay_text(state, cols, rows, colors),
     }
 }
 
-/// The "Theme" overlay: theme list + sample pane, full card height (no
-/// settings section to share it with in this mode). `\x1b[?7l` disables
-/// autowrap first (matches [`draw_toast_card`]) so a too-long value never
-/// bleeds onto the next logical row.
+/// The display width of `text` in terminal columns.
+fn text_cols(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// `text` cut to at most `width` columns, ending in `…` when anything was
+/// cut, so a clipped value or name never reads as complete.
+fn fit_cols(text: &str, width: usize) -> String {
+    if text_cols(text) <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > width - 1 {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('\u{2026}');
+    out
+}
+
+/// Word-wrap `text` into at most `lines` lines of `width` columns; the last
+/// line is ellipsized when the text runs longer.
+fn wrap_cols(text: &str, width: usize, lines: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if text_cols(&candidate) <= width || current.is_empty() {
+            current = candidate;
+            continue;
+        }
+        out.push(std::mem::take(&mut current));
+        current = word.to_string();
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    if out.len() > lines {
+        let rest = out[lines - 1..].join(" ");
+        out.truncate(lines - 1);
+        out.push(rest);
+    }
+    out.into_iter().map(|line| fit_cols(&line, width)).collect()
+}
+
+/// Key hints for a footer of `width` columns, as `key action` pairs. Pairs
+/// marked optional are dropped, first to last, until the rest fit; the
+/// required ones (how to commit and how to leave) always stay.
+fn footer_hints(hints: &[(&str, &str, bool)], width: usize) -> String {
+    let join = |keep: &[bool]| {
+        hints
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| **keep)
+            .map(|((key, action, _), _)| format!("{key} {action}"))
+            .collect::<Vec<_>>()
+            .join("   ")
+    };
+    let mut keep = vec![true; hints.len()];
+    let mut line = join(&keep);
+    for (i, (_, _, optional)) in hints.iter().enumerate() {
+        if text_cols(&line) <= width {
+            break;
+        }
+        if *optional {
+            keep[i] = false;
+            line = join(&keep);
+        }
+    }
+    fit_cols(&line, width)
+}
+
+/// A hairline rule across the card's full width at `row`.
+fn write_rule(out: &mut String, row: u16, cols: u16, color: Rgb) {
+    cup(out, row, 0);
+    sgr_fg(out, color);
+    out.push_str(&"\u{2500}".repeat(cols as usize));
+    sgr_reset(out);
+}
+
+/// The card's title row: the title on the left and, while the change waits
+/// for Save to reach the chrome, that note on the right.
+fn write_card_title(
+    out: &mut String,
+    state: &ThemeSettings,
+    title: &str,
+    cols: u16,
+    colors: CardColors,
+) {
+    cup(out, 0, 0);
+    out.push_str("\x1b[1m");
+    out.push_str(title);
+    sgr_reset(out);
+    if state.badge_visible() {
+        let room = (cols as usize).saturating_sub(text_cols(title) + 2);
+        let badge = fit_cols("Chrome/tabs update on Save", room);
+        let col = cols.saturating_sub(text_cols(&badge) as u16);
+        cup(out, 0, col);
+        sgr_fg(out, colors.accent);
+        out.push_str(&badge);
+        sgr_reset(out);
+    }
+}
+
+/// The footer row: a commit error (which keeps the overlay open so it can be
+/// read) or the key hints.
+fn write_card_footer(
+    out: &mut String,
+    row: u16,
+    cols: u16,
+    error: Option<&str>,
+    hints: &str,
+    colors: CardColors,
+) {
+    cup(out, row, 0);
+    if let Some(error) = error {
+        // The way forward rides along when it fits: the edits are kept, so
+        // Enter retries the write and Esc discards them.
+        const RECOVERY: &str = "Enter retry \u{b7} Esc discard";
+        let room = (cols as usize).saturating_sub(text_cols(RECOVERY) + 3);
+        let message = fit_cols(error, room.max(cols as usize / 2));
+        sgr_fg(out, colors.danger);
+        out.push_str(&message);
+        if text_cols(&message) + 3 + text_cols(RECOVERY) <= cols as usize {
+            sgr_fg(out, colors.muted);
+            out.push_str("   ");
+            out.push_str(RECOVERY);
+        }
+    } else {
+        sgr_fg(out, colors.muted);
+        out.push_str(hints);
+    }
+    sgr_reset(out);
+}
+
+/// Width of the sample pane on the Theme card's right, and the gap before it.
+const SAMPLE_COLS: u16 = 26;
+const SAMPLE_GAP: u16 = 3;
+
+/// The "Theme" overlay: a filterable theme list on the left and a sample of
+/// the highlighted theme on the right, the list taking every row the card
+/// has. `\x1b[?7l` disables autowrap first (matches [`draw_toast_card`]) so
+/// a too-long value never bleeds onto the next logical row.
 fn theme_picker_overlay_text(
     state: &ThemeSettings,
     cols: u16,
     rows: u16,
-    muted: Rgb,
-    accent: Rgb,
-    danger: Rgb,
+    colors: CardColors,
 ) -> String {
     let mut out = String::new();
     out.push_str("\x1b[?7l");
+    write_card_title(&mut out, state, "Theme", cols, colors);
 
-    cup(&mut out, 0, 0);
-    out.push_str("Theme");
-    if state.badge_visible() {
-        let badge = "Chrome/tabs update on Save";
-        let col = cols.saturating_sub(badge.len() as u16 + 1);
-        cup(&mut out, 0, col);
-        sgr_fg(&mut out, accent);
-        out.push_str(badge);
-        sgr_reset(&mut out);
-    }
-
-    cup(&mut out, SAMPLE_LABEL_ROW, SAMPLE_COL);
-    sgr_fg(&mut out, muted);
-    out.push_str("Sample");
-    sgr_reset(&mut out);
+    // The sample needs its own column band; a card too narrow for both gives
+    // the list the whole width (the terminal itself still previews).
+    let show_sample = cols >= SAMPLE_COLS + SAMPLE_GAP + 24;
+    let list_width = if show_sample {
+        cols - SAMPLE_COLS - SAMPLE_GAP
+    } else {
+        cols
+    };
+    let sample_col = list_width + SAMPLE_GAP;
 
     let total = state.filtered_len();
     let highlighted = state.highlighted_index();
 
-    // R-26: filter text (left) + live match count (right, within
-    // `LIST_WIDTH` — the same column budget the list itself uses).
+    // Row 1: the filter field (what typing does) with the match position.
     let count_label = match_count_label(highlighted, total);
-    let filter_budget = (LIST_WIDTH as usize).saturating_sub(count_label.chars().count() + 2);
-    let filter_text: String = format!("/{}", state.filter())
-        .chars()
-        .take(filter_budget)
-        .collect();
-    cup(&mut out, FILTER_ROW, LIST_COL);
-    sgr_fg(&mut out, muted);
-    out.push_str(&filter_text);
+    let field_room = (list_width as usize).saturating_sub(text_cols(&count_label) + 2);
+    cup(&mut out, 1, 0);
+    sgr_fg(&mut out, colors.accent);
+    out.push('/');
     sgr_reset(&mut out);
-    let count_col = LIST_COL + LIST_WIDTH.saturating_sub(count_label.chars().count() as u16);
-    cup(&mut out, FILTER_ROW, count_col);
-    sgr_fg(&mut out, muted);
+    out.push(' ');
+    // The caret sits where typing lands: before the placeholder, after text.
+    if state.filter().is_empty() {
+        sgr_fg(&mut out, colors.accent);
+        out.push('\u{258f}');
+        sgr_fg(&mut out, colors.muted);
+        out.push_str(&fit_cols(
+            "Type to filter themes",
+            field_room.saturating_sub(2),
+        ));
+    } else {
+        out.push_str(&fit_cols(state.filter(), field_room.saturating_sub(2)));
+        sgr_fg(&mut out, colors.accent);
+        out.push('\u{258f}');
+    }
+    sgr_reset(&mut out);
+    cup(
+        &mut out,
+        1,
+        list_width.saturating_sub(text_cols(&count_label) as u16),
+    );
+    sgr_fg(&mut out, colors.muted);
     out.push_str(&count_label);
     sgr_reset(&mut out);
 
-    // R-29/R-30 (ux.md §5): the attribute segments + their local `⌃D cycle`
-    // hint on the left; the favorites chip right-aligned to the card's full
-    // width (not `LIST_WIDTH` — the two chips together don't fit in the
-    // list column's 28 columns, so this row spans the whole card, the same
-    // way the row-0 save badge already does).
-    let mut chip_col = LIST_COL;
+    // Row 2: the All/Dark/Light filter (Tab cycles it) and, on the right,
+    // the favorites toggle.
+    let mut chip_col = 0u16;
     for segment in attribute_chip_segments(state.attribute_filter()) {
-        cup(&mut out, CHIP_ROW, chip_col);
-        if segment.active {
-            sgr_fg(&mut out, accent);
-            let text = format!("[{}]", segment.label);
-            out.push_str(&text);
-            chip_col += text.chars().count() as u16 + 1;
+        cup(&mut out, 2, chip_col);
+        let text = if segment.active {
+            sgr_fg(&mut out, colors.accent);
+            format!("[{}]", segment.label)
         } else {
-            sgr_fg(&mut out, muted);
-            out.push_str(segment.label);
-            chip_col += segment.label.chars().count() as u16 + 1;
-        }
+            sgr_fg(&mut out, colors.muted);
+            format!(" {} ", segment.label)
+        };
+        out.push_str(&text);
+        chip_col += text_cols(&text) as u16;
         sgr_reset(&mut out);
     }
-    cup(&mut out, CHIP_ROW, chip_col);
-    sgr_fg(&mut out, muted);
-    out.push_str(ATTRIBUTE_CHIP_HINT);
+    cup(&mut out, 2, chip_col + 1);
+    sgr_fg(&mut out, colors.muted);
+    out.push_str("Tab");
     sgr_reset(&mut out);
+    let favorites = if state.favorites_only() {
+        "\u{2605} Favorites only"
+    } else {
+        "\u{2606} All themes"
+    };
+    let favorites = format!("{favorites}  Ctrl+Shift+F");
+    if text_cols(&favorites) + chip_col as usize + 6 <= cols as usize {
+        cup(&mut out, 2, cols - text_cols(&favorites) as u16);
+        sgr_fg(
+            &mut out,
+            if state.favorites_only() {
+                colors.accent
+            } else {
+                colors.muted
+            },
+        );
+        out.push_str(&favorites);
+        sgr_reset(&mut out);
+    }
+    write_rule(&mut out, 3, cols, colors.rule);
 
-    let favorites_label = favorites_chip_label(state.favorites_only());
-    let favorites_col = cols.saturating_sub(favorites_label.chars().count() as u16 + 1);
-    cup(&mut out, CHIP_ROW, favorites_col);
-    sgr_fg(
-        &mut out,
-        if state.favorites_only() {
-            accent
-        } else {
-            muted
-        },
-    );
-    out.push_str(favorites_label);
-    sgr_reset(&mut out);
-
-    // The whole card (minus the footer hint line) is available to the
-    // list now that there's no settings section to share it with.
-    let hint_row = rows.saturating_sub(1);
-    let list_rows = LIST_ROWS.min(hint_row.saturating_sub(LIST_TOP_ROW)).max(1);
+    // Rows 4..: the list, as tall as the card allows.
+    let footer_row = rows.saturating_sub(1);
+    let list_top = 4u16;
+    let list_rows = footer_row.saturating_sub(1).saturating_sub(list_top).max(1);
     let offset = highlighted
         .saturating_sub(list_rows as usize / 2)
         .min(total.saturating_sub(list_rows as usize));
+    let current = state.current_theme_name();
+    if total == 0 {
+        cup(&mut out, list_top, 2);
+        sgr_fg(&mut out, colors.muted);
+        let message = if state.filter().is_empty() {
+            "No favorite themes yet. Ctrl+F stars one.".to_string()
+        } else {
+            format!("No themes match \u{201c}{}\u{201d}.", state.filter())
+        };
+        for (i, line) in wrap_cols(&message, list_width as usize - 2, 2)
+            .iter()
+            .enumerate()
+        {
+            cup(&mut out, list_top + i as u16, 2);
+            out.push_str(line);
+        }
+        cup(&mut out, list_top + 2, 2);
+        out.push_str(&fit_cols(
+            "Backspace to edit the filter.",
+            list_width as usize - 2,
+        ));
+        sgr_reset(&mut out);
+    }
     for i in 0..list_rows {
         let idx = offset + i as usize;
-        let Some((name, _positions)) = state.filtered_entry(idx) else {
+        let Some((name, positions)) = state.filtered_entry(idx) else {
             break;
         };
-        cup(&mut out, LIST_TOP_ROW + i, LIST_COL);
-        if idx == highlighted {
-            sgr_fg(&mut out, accent);
-            out.push('>');
+        let row = list_top + i;
+        let selected = idx == highlighted;
+        let is_current = name == current;
+        let is_favorite = state.is_favorite(name);
+        cup(&mut out, row, 0);
+        if selected {
+            sgr_bg(&mut out, colors.selected_bg);
+            out.push_str(&" ".repeat(list_width as usize));
+            cup(&mut out, row, 0);
+            sgr_fg(&mut out, colors.accent);
+            out.push('\u{258c}');
+            sgr_reset_fg(&mut out);
         } else {
             out.push(' ');
         }
         out.push(' ');
-        // R-29 (§4): a star only on favorited rows, right end of the row —
-        // the name budget shrinks by 2 to leave it room, never overlapping
-        // the fuzzy-highlighted name text at the row's left.
-        let is_favorite = state.is_favorite(name);
-        let name_budget = (LIST_WIDTH as usize)
+        // Right side: "current" for the theme Esc returns to, and a star on
+        // favorites, both kept clear of the name.
+        let tag = match (is_current, is_favorite) {
+            (true, true) => "current \u{2605}",
+            (true, false) => "current",
+            (false, true) => "\u{2605}",
+            (false, false) => "",
+        };
+        let name_room = (list_width as usize)
             .saturating_sub(2)
-            .saturating_sub(if is_favorite { 2 } else { 0 });
-        let truncated: String = name.chars().take(name_budget).collect();
-        out.push_str(&truncated);
+            .saturating_sub(if tag.is_empty() {
+                0
+            } else {
+                text_cols(tag) + 2
+            });
+        let shown = fit_cols(name, name_room);
+        // Matched characters in the accent, like the palette's highlight.
+        for (ci, ch) in shown.chars().enumerate() {
+            let matched = positions.contains(&ci) && !state.filter().is_empty();
+            if matched {
+                // Bold as well as the accent: a previewed theme's accent can
+                // sit close to the text color.
+                out.push_str("\x1b[1m");
+                sgr_fg(&mut out, colors.accent);
+                out.push(ch);
+                out.push_str("\x1b[22m");
+                sgr_reset_fg(&mut out);
+            } else {
+                out.push(ch);
+            }
+        }
+        if !tag.is_empty() {
+            cup(&mut out, row, list_width - text_cols(tag) as u16 - 1);
+            sgr_fg(
+                &mut out,
+                if is_favorite && !is_current {
+                    colors.accent
+                } else {
+                    colors.muted
+                },
+            );
+            out.push_str(tag);
+        }
         sgr_reset(&mut out);
-        if is_favorite {
-            let star_col = LIST_COL + LIST_WIDTH - 1;
-            cup(&mut out, LIST_TOP_ROW + i, star_col);
-            sgr_fg(&mut out, accent);
-            out.push('\u{2605}');
-            sgr_reset(&mut out);
-        }
     }
 
-    if let Some(theme_def) = state.highlighted_theme_name().and_then(noa_theme::resolve) {
-        // `sample_swatches` always pushes in the same fixed order (16 ANSI,
-        // then fg/bg/cursor/selection, then one truecolor sample) — a
-        // semantic swatch's position among just the non-ANSI entries (0..4)
-        // gives its column slot directly, no separate counter needed.
-        let mut semantic_slot = 0u16;
-        let swatch_row_limit = hint_row.saturating_sub(1);
-        for swatch in sample_swatches(theme_def) {
-            match swatch {
-                Swatch::Ansi(index, color) => {
-                    let row = LIST_TOP_ROW + u16::from(index) / 8;
-                    if row >= swatch_row_limit {
-                        continue;
-                    }
-                    let col = SAMPLE_COL + (u16::from(index) % 8) * 2;
-                    cup(&mut out, row, col);
-                    sgr_bg(&mut out, color);
-                    out.push_str("  ");
-                    sgr_reset(&mut out);
-                }
-                Swatch::Foreground(color)
-                | Swatch::Background(color)
-                | Swatch::Cursor(color)
-                | Swatch::Selection(color) => {
-                    let col = SAMPLE_COL + semantic_slot * 4;
-                    semantic_slot += 1;
-                    if LIST_TOP_ROW + 2 >= swatch_row_limit {
-                        continue;
-                    }
-                    cup(&mut out, LIST_TOP_ROW + 2, col);
-                    sgr_bg(&mut out, color);
-                    out.push_str("   ");
-                    sgr_reset(&mut out);
-                }
-                Swatch::Truecolor(_) => {
-                    if LIST_TOP_ROW + 3 >= swatch_row_limit {
-                        continue;
-                    }
-                    cup(&mut out, LIST_TOP_ROW + 3, SAMPLE_COL);
-                    for step in 0..16u16 {
-                        let t = f32::from(step) / 15.0;
-                        let span = f32::from(0xe0_u8 - 0x20_u8);
-                        let r = (0x20_u8 as f32 + t * span) as u8;
-                        let b = (0xe0_u8 as f32 - t * span) as u8;
-                        sgr_bg(&mut out, Rgb::new(r, 0x60, b));
-                        out.push(' ');
-                    }
-                    sgr_reset(&mut out);
-                }
-            }
-        }
-
-        // R-33: representative sample text lines, below the truecolor ramp
-        // (ux.md §7's "color chip → text-in-context" ordering).
-        let sample_row_start = LIST_TOP_ROW + 4;
-        for (i, line) in sample_lines(theme_def).into_iter().enumerate() {
-            let row = sample_row_start + i as u16;
-            if row >= swatch_row_limit {
-                break;
-            }
-            cup(&mut out, row, SAMPLE_COL);
-            sgr_bg(&mut out, line.bg);
-            for span in &line.spans {
-                sgr_fg(&mut out, span.fg);
-                out.push_str(span.text);
-            }
-            sgr_reset(&mut out);
-        }
-
-        // R-27: contrast ratio, below the sample lines (ux.md §3's
-        // "abstract → concrete → summary number" ordering ends here).
-        let contrast_row = sample_row_start + 3;
-        if contrast_row < swatch_row_limit {
-            let (label, warn) = contrast_label(theme_def.default_fg, theme_def.default_bg);
-            cup(&mut out, contrast_row, SAMPLE_COL);
-            sgr_fg(&mut out, if warn { danger } else { muted });
-            out.push_str(&label);
-            sgr_reset(&mut out);
-        }
+    if show_sample
+        && let Some(theme_def) = state.highlighted_theme_name().and_then(noa_theme::resolve)
+    {
+        write_theme_sample(
+            &mut out,
+            theme_def,
+            sample_col,
+            list_top,
+            footer_row.saturating_sub(1),
+            colors,
+        );
     }
 
-    cup(&mut out, hint_row, LIST_COL);
-    // A commit error (AC-23) takes over the hint line until the user
-    // either retries (Enter) or backs out (Esc) — the overlay stays open
-    // specifically so this is visible. `footer_text` is the single shared
-    // formatter both draw paths call (保全制約5/§0-2's grounding
-    // correction).
-    let (footer, is_error) = footer_text(state.mode(), state.commit_error());
-    sgr_fg(&mut out, if is_error { danger } else { muted });
-    let truncated: String = footer
-        .chars()
-        .take(cols.saturating_sub(LIST_COL) as usize)
-        .collect();
-    out.push_str(&truncated);
-    sgr_reset(&mut out);
-
+    write_rule(
+        &mut out,
+        footer_row.saturating_sub(1).max(list_top),
+        cols,
+        colors.rule,
+    );
+    let hints = footer_hints(
+        &[
+            ("\u{2191}\u{2193}", "Navigate", true),
+            ("Ctrl+F", "Favorite", true),
+            ("Shift+Tab", "Settings", true),
+            ("Enter", "Save", false),
+            ("Esc", "Cancel", false),
+        ],
+        cols as usize,
+    );
+    write_card_footer(
+        &mut out,
+        footer_row,
+        cols,
+        state.commit_error(),
+        &hints,
+        colors,
+    );
     out
 }
 
-/// The "Settings" overlay: rows only, full card width (no theme list/sample
-/// pane to share it with in this mode).
+/// The highlighted theme's sample: its 16 ANSI colors, the fg/bg/cursor/
+/// selection swatches, a truecolor ramp, sample text and the contrast ratio,
+/// in rows `top..bottom` from column `col`.
+fn write_theme_sample(
+    out: &mut String,
+    theme_def: &noa_theme::ThemeDef,
+    col: u16,
+    top: u16,
+    bottom: u16,
+    colors: CardColors,
+) {
+    cup(out, top, col);
+    sgr_fg(out, colors.muted);
+    out.push_str(&fit_cols(theme_def.name, SAMPLE_COLS as usize));
+    sgr_reset(out);
+    let swatch_top = top + 1;
+    // `sample_swatches` always pushes in the same fixed order (16 ANSI,
+    // then fg/bg/cursor/selection, then one truecolor sample) — a semantic
+    // swatch's position among just the non-ANSI entries (0..4) gives its
+    // column slot directly, no separate counter needed.
+    let mut semantic_slot = 0u16;
+    for swatch in sample_swatches(theme_def) {
+        match swatch {
+            Swatch::Ansi(index, color) => {
+                let row = swatch_top + u16::from(index) / 8;
+                if row >= bottom {
+                    continue;
+                }
+                cup(out, row, col + (u16::from(index) % 8) * 2);
+                sgr_bg(out, color);
+                out.push_str("  ");
+                sgr_reset(out);
+            }
+            Swatch::Foreground(color)
+            | Swatch::Background(color)
+            | Swatch::Cursor(color)
+            | Swatch::Selection(color) => {
+                let slot = semantic_slot;
+                semantic_slot += 1;
+                if swatch_top + 2 >= bottom {
+                    continue;
+                }
+                cup(out, swatch_top + 2, col + slot * 4);
+                sgr_bg(out, color);
+                out.push_str("   ");
+                sgr_reset(out);
+            }
+            Swatch::Truecolor(_) => {
+                if swatch_top + 3 >= bottom {
+                    continue;
+                }
+                cup(out, swatch_top + 3, col);
+                for step in 0..16u16 {
+                    let t = f32::from(step) / 15.0;
+                    let span = f32::from(0xe0_u8 - 0x20_u8);
+                    let r = (0x20_u8 as f32 + t * span) as u8;
+                    let b = (0xe0_u8 as f32 - t * span) as u8;
+                    sgr_bg(out, Rgb::new(r, 0x60, b));
+                    out.push(' ');
+                }
+                sgr_reset(out);
+            }
+        }
+    }
+    // R-33: representative sample text lines, below the truecolor ramp
+    // (ux.md §7's "color chip → text-in-context" ordering).
+    let text_top = swatch_top + 5;
+    for (i, line) in sample_lines(theme_def).into_iter().enumerate() {
+        let row = text_top + i as u16;
+        if row >= bottom {
+            break;
+        }
+        cup(out, row, col);
+        sgr_bg(out, line.bg);
+        let mut used = 0usize;
+        for span in &line.spans {
+            let room = (SAMPLE_COLS as usize).saturating_sub(used);
+            let text = fit_cols(span.text, room);
+            used += text_cols(&text);
+            sgr_fg(out, span.fg);
+            out.push_str(&text);
+        }
+        sgr_reset(out);
+    }
+    // R-27: contrast ratio, below the sample lines (ux.md §3's
+    // "abstract → concrete → summary number" ordering ends here).
+    let contrast_row = text_top + 4;
+    if contrast_row < bottom {
+        let (label, warn) = contrast_label(theme_def.default_fg, theme_def.default_bg);
+        cup(out, contrast_row, col);
+        sgr_fg(out, if warn { colors.danger } else { colors.muted });
+        out.push_str(&fit_cols(&label, SAMPLE_COLS as usize));
+        sgr_reset(out);
+    }
+}
+
+/// Restore the default foreground, keeping any background (the selected
+/// row's band) in place.
+fn sgr_reset_fg(out: &mut String) {
+    out.push_str("\x1b[39m");
+}
+
+/// Columns of the Settings card's setting-name column: the longest label
+/// plus a two-column gap, so a value never touches its name.
+fn settings_label_cols() -> usize {
+    SettingsRowKind::ALL
+        .iter()
+        .map(|kind| text_cols(kind.label()))
+        .max()
+        .unwrap_or(0)
+        + 2
+}
+
+/// The apply-timing tag's column count: the widest badge word.
+const BADGE_COLS: usize = 9;
+
+/// The "Settings" overlay: a search field, the rows (name, value, when the
+/// change applies), the selected row's description and the key hints.
 fn settings_rows_overlay_text(
     state: &ThemeSettings,
     cols: u16,
     rows: u16,
-    muted: Rgb,
-    accent: Rgb,
-    danger: Rgb,
+    colors: CardColors,
 ) -> String {
     let mut out = String::new();
     out.push_str("\x1b[?7l");
+    write_card_title(&mut out, state, "Settings", cols, colors);
 
-    cup(&mut out, 0, 0);
-    out.push_str("Settings");
-    if state.badge_visible() {
-        let badge = "Chrome/tabs update on Save";
-        let col = cols.saturating_sub(badge.len() as u16 + 1);
-        cup(&mut out, 0, col);
-        sgr_fg(&mut out, accent);
-        out.push_str(badge);
-        sgr_reset(&mut out);
-    }
-
-    // R-5: the search line, mirroring the Theme picker's own filter row
-    // position (row `LIST_TOP_ROW - 1`) — hidden entirely while inactive.
+    // Row 1: the search field — always shown, so how to find a setting is
+    // visible before anyone presses Tab.
     let search_active = state.settings_search_active();
     // Fix F3/C-5 (mandatory): the same brief post-Reset highlight AppKit
     // shows, propagated to the wgpu fallback so both surfaces carry the
     // misfire-detection cue.
     let reset_flash = state.reset_flash_active(std::time::Instant::now());
+    cup(&mut out, 1, 0);
+    sgr_fg(&mut out, colors.accent);
+    out.push('/');
+    sgr_reset(&mut out);
+    out.push(' ');
     if search_active {
-        cup(&mut out, LIST_TOP_ROW - 1, LIST_COL);
-        sgr_fg(&mut out, muted);
-        let _ = write!(out, "/{}", state.settings_filter());
-        sgr_reset(&mut out);
+        out.push_str(&fit_cols(state.settings_filter(), cols as usize - 4));
+        sgr_fg(&mut out, colors.accent);
+        out.push('\u{258f}');
+    } else {
+        sgr_fg(&mut out, colors.muted);
+        out.push_str(&fit_cols("Press Tab to search settings", cols as usize - 2));
     }
+    sgr_reset(&mut out);
+    write_rule(&mut out, 2, cols, colors.rule);
 
-    let settings_top = LIST_TOP_ROW;
-    let hint_row = rows.saturating_sub(1);
-    // R-6: the description line sits directly above the footer, so it must
-    // be reserved out of the row budget too (Addendum D-3/FM-04).
-    let description_row = hint_row.saturating_sub(1);
-    let visible_cap = description_row.saturating_sub(settings_top);
+    // Bottom: a rule, two description lines, the footer.
+    let footer_row = rows.saturating_sub(1);
+    let description_rows = 2u16;
+    let description_top = footer_row.saturating_sub(description_rows);
+    let bottom_rule = description_top.saturating_sub(1);
+    let settings_top = 3u16;
+    let visible_cap = bottom_rule.saturating_sub(settings_top).max(1);
 
-    if search_active {
-        let total = state.settings_filtered_len();
-        if total == 0 {
-            let msg = format!(
-                "No settings match \u{201c}{}\u{201d}",
+    if search_active && state.settings_filtered_len() == 0 {
+        cup(&mut out, settings_top + 1, 2);
+        sgr_fg(&mut out, colors.muted);
+        out.push_str(&fit_cols(
+            &format!(
+                "No settings match \u{201c}{}\u{201d}. Backspace to edit, Tab to show all.",
                 state.settings_filter()
+            ),
+            cols as usize - 2,
+        ));
+        sgr_reset(&mut out);
+    } else if search_active {
+        let total = state.settings_filtered_len();
+        let highlight = state.settings_highlighted_index();
+        let shown = (visible_cap as usize).min(total).max(1);
+        let offset = highlight
+            .saturating_sub(shown / 2)
+            .min(total.saturating_sub(shown));
+        for i in 0..shown {
+            let Some(row_idx) = state.settings_filtered_row_index(offset + i) else {
+                break;
+            };
+            let selected = offset + i == highlight;
+            write_settings_row(
+                &mut out,
+                state,
+                row_idx,
+                selected,
+                settings_top + i as u16,
+                cols,
+                colors,
+                reset_flash,
             );
-            cup(&mut out, settings_top + visible_cap / 2, LIST_COL);
-            sgr_fg(&mut out, muted);
-            out.push_str(&msg);
-            sgr_reset(&mut out);
-        } else {
-            let highlight = state.settings_highlighted_index();
-            let shown = visible_cap.min(total as u16).max(1) as usize;
-            let offset = highlight
-                .saturating_sub(shown / 2)
-                .min(total.saturating_sub(shown));
-            for i in 0..shown {
-                let Some(row_idx) = state.settings_filtered_row_index(offset + i) else {
-                    break;
-                };
-                let kind = SettingsRowKind::ALL[row_idx];
-                let selected = offset + i == highlight;
-                write_settings_row(
-                    &mut out,
-                    state,
-                    kind,
-                    row_idx,
-                    selected,
-                    settings_top,
-                    i as u16,
-                    muted,
-                    accent,
-                    reset_flash,
-                );
-            }
         }
     } else {
-        let settings_len = SettingsRowKind::ALL.len() as u16;
-        let visible = settings_len.min(visible_cap);
+        let settings_len = SettingsRowKind::ALL.len();
+        let visible = settings_len.min(visible_cap as usize);
         let settings_offset = state
             .selected_row()
-            .saturating_sub(visible as usize / 2)
-            .min((settings_len - visible) as usize);
+            .saturating_sub(visible / 2)
+            .min(settings_len - visible);
         for i in 0..visible {
-            let idx = settings_offset + i as usize;
-            let kind = SettingsRowKind::ALL[idx];
+            let idx = settings_offset + i;
             let selected = idx == state.selected_row();
             write_settings_row(
                 &mut out,
                 state,
-                kind,
                 idx,
                 selected,
-                settings_top,
-                i,
-                muted,
-                accent,
+                settings_top + i as u16,
+                cols,
+                colors,
                 reset_flash,
             );
         }
-    }
-
-    // R-6: fixed one-line description slot for the currently selected row.
-    cup(&mut out, description_row, LIST_COL);
-    sgr_fg(&mut out, muted);
-    out.push_str(SettingsRowKind::ALL[state.selected_row()].description());
-    sgr_reset(&mut out);
-
-    cup(&mut out, hint_row, LIST_COL);
-    // Settings-mode footer: this path owns R-5 search + R-7 reset, so it keeps
-    // the search-aware settings hint (Tab = search under the reconciled
-    // routing). The Theme picker path (`theme_picker_overlay_text`) uses the
-    // shared mode-aware `footer_text` instead.
-    if let Some(error) = state.commit_error() {
-        sgr_fg(&mut out, danger);
-        let truncated: String = error
-            .chars()
-            .take(cols.saturating_sub(LIST_COL) as usize)
-            .collect();
-        out.push_str(&truncated);
-    } else {
-        sgr_fg(&mut out, muted);
-        if search_active {
-            out.push_str("Enter confirm row   Tab exit search   Esc cancel");
-        } else {
-            out.push_str(
-                "\u{2191}\u{2193} navigate   \u{2190}\u{2192} adjust   Tab search   Delete reset   Esc cancel   Enter save",
-            );
+        // Scroll cues when rows are off screen above or below.
+        if settings_offset > 0 {
+            cup(&mut out, settings_top, cols - 1);
+            sgr_fg(&mut out, colors.muted);
+            out.push('\u{2191}');
+            sgr_reset(&mut out);
+        }
+        if settings_offset + visible < settings_len {
+            cup(&mut out, settings_top + visible as u16 - 1, cols - 1);
+            sgr_fg(&mut out, colors.muted);
+            out.push('\u{2193}');
+            sgr_reset(&mut out);
         }
     }
+
+    write_rule(&mut out, bottom_rule, cols, colors.rule);
+    // R-6: the highlighted row's description, wrapped rather than cut —
+    // while searching, the search highlight's (none when nothing matches).
+    let described = if search_active {
+        state.settings_filtered_row_index(state.settings_highlighted_index())
+    } else {
+        Some(state.selected_row())
+    };
+    let description = described.map_or("", |idx| SettingsRowKind::ALL[idx].description());
+    sgr_fg(&mut out, colors.muted);
+    for (i, line) in wrap_cols(description, cols as usize, description_rows as usize)
+        .iter()
+        .enumerate()
+    {
+        cup(&mut out, description_top + i as u16, 0);
+        out.push_str(line);
+    }
     sgr_reset(&mut out);
 
+    let hints = if search_active {
+        footer_hints(
+            &[
+                ("\u{2191}\u{2193}", "Navigate", true),
+                ("Enter", "Go to setting", false),
+                ("Tab", "Show all", false),
+                ("Esc", "Cancel", false),
+            ],
+            cols as usize,
+        )
+    } else {
+        footer_hints(
+            &[
+                ("\u{2191}\u{2193}", "Navigate", true),
+                ("\u{2190}\u{2192}", "Change", false),
+                ("Tab", "Search", true),
+                ("Delete", "Reset", true),
+                ("Enter", "Save", false),
+                ("Esc", "Cancel", false),
+            ],
+            cols as usize,
+        )
+    };
+    write_card_footer(
+        &mut out,
+        footer_row,
+        cols,
+        state.commit_error(),
+        &hints,
+        colors,
+    );
     out
 }
 
-/// One settings row (R-1/R-3/R-6): `{badge:<10}{label:<22}{value}{reason}`
-/// (Addendum B's wgpu fallback format — badge words identical to AppKit).
+/// One settings row (R-1/R-3/R-6): the setting's name, its value (with any
+/// restart note, muted) and, right-aligned, when a change applies — the same
+/// badge words as AppKit. The selected row sits on the selected-row band
+/// behind an accent bar, like the command palette's.
 #[allow(clippy::too_many_arguments)]
 fn write_settings_row(
     out: &mut String,
     state: &ThemeSettings,
-    kind: SettingsRowKind,
     row_idx: usize,
     selected: bool,
-    top_row: u16,
-    i: u16,
-    muted: Rgb,
-    accent: Rgb,
+    row: u16,
+    cols: u16,
+    colors: CardColors,
     reset_flash: bool,
 ) {
-    // Fix F3/C-5 (mandatory): mirrors AppKit's flash — while flashing, skip
-    // every `sgr_fg` call below (leaving the terminal's default foreground)
-    // rather than the row's normal accent/muted colors, and paint the whole
-    // row's background `accent` instead. Neither the badge's normal accent
-    // color nor the value's muted color is guaranteed to contrast against
-    // an accent background, so the flash forgoes its usual coloring rather
-    // than risk invisible text; the background alone is enough of a cue.
+    let kind = SettingsRowKind::ALL[row_idx];
+    // Fix F3/C-5 (mandatory): mirrors AppKit's flash — while flashing, the
+    // whole row's background is the accent and the text keeps the default
+    // foreground, since neither the accent nor the muted tone is guaranteed
+    // to contrast against an accent background.
     let flashing = selected && reset_flash;
-    cup(out, top_row + i, LIST_COL);
-    if flashing {
-        sgr_bg(out, accent);
+    let band = if flashing {
+        Some(colors.accent)
+    } else {
+        selected.then_some(colors.selected_bg)
+    };
+    let tint = |out: &mut String, color: Rgb| {
+        if !flashing {
+            sgr_fg(out, color);
+        }
+    };
+    cup(out, row, 0);
+    if let Some(band) = band {
+        sgr_bg(out, band);
+        out.push_str(&" ".repeat(cols as usize));
+        cup(out, row, 0);
     }
-    if selected && !flashing {
-        sgr_fg(out, accent);
-    }
-    out.push(if selected { '>' } else { ' ' });
-    if selected && !flashing {
-        sgr_reset(out);
+    if selected {
+        tint(out, colors.accent);
+        out.push('\u{258c}');
+        sgr_reset_fg(out);
+    } else {
+        out.push(' ');
     }
     out.push(' ');
+
+    let label_cols = settings_label_cols();
+    out.push_str(kind.label());
+    out.push_str(&" ".repeat(label_cols.saturating_sub(text_cols(kind.label()))));
+
     let editing = selected && !state.settings_search_active();
     let value = format_row_value(kind, &state.rows()[row_idx].draft, editing);
-    let liveness = state.liveness(kind);
-    let reason = state.restart_reason(kind).note().unwrap_or("");
-    if !flashing {
-        sgr_fg(
-            out,
-            if liveness == Liveness::Live {
-                accent
-            } else {
-                muted
-            },
-        );
-    }
-    let _ = write!(out, "{:<10}", liveness.badge_text());
-    if !flashing {
-        sgr_reset(out);
-    }
-    let _ = write!(out, "{:<22}", kind.label());
-    if reason.is_empty() {
-        let _ = write!(out, "{value}");
+    // This card is the off-macOS renderer, where a macOS-only setting has no
+    // effect; that outranks any restart note.
+    let reason = if kind.macos_only() {
+        "(macOS only)"
     } else {
-        let _ = write!(out, "{value} ");
-        if !flashing {
-            sgr_fg(out, muted);
+        state.restart_reason(kind).note().unwrap_or("")
+    };
+    let value_room = (cols as usize).saturating_sub(2 + label_cols + BADGE_COLS + 3);
+    if value.trim().is_empty() {
+        tint(out, colors.muted);
+        out.push_str(&fit_cols("Default", value_room));
+        sgr_reset_fg(out);
+    } else {
+        let value = fit_cols(&value, value_room);
+        let used = text_cols(&value);
+        out.push_str(&value);
+        if !reason.is_empty() && used + 2 < value_room {
+            out.push(' ');
+            tint(out, colors.muted);
+            out.push_str(&fit_cols(reason, value_room - used - 1));
+            sgr_reset_fg(out);
         }
-        let _ = write!(out, "{reason}");
     }
-    sgr_reset(out); // unconditional: also terminates a flashing row's `sgr_bg` so it never bleeds into the next `cup()`
+
+    let liveness = state.liveness(kind);
+    let badge = liveness.badge_text();
+    // Two columns stay free at the right: a gap and the scroll cue's column.
+    cup(out, row, cols.saturating_sub(text_cols(badge) as u16 + 2));
+    tint(
+        out,
+        if liveness == Liveness::Live {
+            colors.accent
+        } else {
+            colors.muted
+        },
+    );
+    out.push_str(badge);
+    sgr_reset(out); // also ends a band's `sgr_bg` so it never bleeds into the next `cup()`
 }
 
 /// One scrolled pane's scrollbar-thumb input: its screen rect and scroll

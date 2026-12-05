@@ -701,11 +701,14 @@ pub fn card_lines(
 /// - A shell-default prompt title (`user@host:~/path`, zsh/bash `%n@%m:%~`)
 ///   carries no identity beyond the cwd already on the card, and truncates
 ///   ugly; it falls back to the cwd's tail segment (usually the repo name).
+///   So does no title at all.
 /// - A ` | <branch>` suffix that duplicates the card's own branch (some
 ///   prompts title `repo | branch`) is stripped — the branch already shows on
 ///   the meta row.
 fn normalize_shell_name(name: &str, cwd: &str, branch: Option<&str>) -> String {
-    if is_prompt_like_name(name)
+    // A shell that never sets a title (bash's default on many distributions)
+    // leaves the name empty; the cwd's tail names the card as it would.
+    if (name.trim().is_empty() || is_prompt_like_name(name))
         && let Some(tail) = cwd_tail(cwd)
     {
         return tail.to_string();
@@ -971,6 +974,10 @@ mod tests {
             "/Users/dev/repos/github.com/noa",
             Some("main"),
         );
+        assert_eq!(card_lines(&card, wall(10, 0), None, None).name, "noa");
+
+        // No title at all (bash sets none by default) → the cwd tail too.
+        let card = sample_card("", "/home/user/noa", None);
         assert_eq!(card_lines(&card, wall(10, 0), None, None).name, "noa");
 
         // `repo | branch` title → the branch suffix is stripped (the branch

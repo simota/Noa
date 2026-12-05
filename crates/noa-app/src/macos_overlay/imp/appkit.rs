@@ -935,9 +935,15 @@ pub(in crate::macos_overlay) fn rebuild_palette(
                 query_frame,
             )
         } else {
-            // Trailing accent caret rides in the attributed string.
-            let text = format!("{}\u{258f}", snap.query);
-            let caret_pos = text.chars().count() - 1;
+            // The accent caret rides in the attributed string, at the
+            // field's caret (the query is edited in place, not only appended).
+            let caret_pos = snap
+                .query_caret
+                .unwrap_or(usize::MAX)
+                .min(snap.query.chars().count());
+            let mut text: String = snap.query.chars().take(caret_pos).collect();
+            text.push('\u{258f}');
+            text.extend(snap.query.chars().skip(caret_pos));
             make_match_label(&text, &[caret_pos], 15.0, fg, accent, query_frame)
         };
         if !query_label.is_null() {
@@ -980,7 +986,7 @@ pub(in crate::macos_overlay) fn rebuild_palette(
 
         if empty {
             let label = make_label(
-                "No matching commands",
+                "No matching commands. Backspace to edit, Esc to close.",
                 system_font(13.0, WEIGHT_REGULAR),
                 muted,
                 NSRect::new(

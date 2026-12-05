@@ -239,23 +239,20 @@ pub(super) fn append_command_palette_instances(
     let accent = color(style.accent());
     let selected_wash = selected_row_wash_color(&style, target_format_is_srgb);
 
-    // `shown/total` counter (A): how many entries are on screen vs the total
-    // matched, shown only when the list is windowed short.
-    let shown_entries = visible
-        .iter()
-        .filter(|row| matches!(row, PaletteRow::Entry { .. }))
-        .count();
-    let counter = (shown_entries < palette.total_entries)
-        .then(|| format!("{shown_entries}/{}", palette.total_entries));
+    let counter = palette_counter(palette, visible);
 
     // Query row content: `> query▏`, or `> ▏placeholder` when empty (G). The
-    // thin left-eighth-block caret marks the insertion point (input is
-    // append/pop only, so it always sits at the end of the query).
+    // thin left-eighth-block caret marks the insertion point.
     let query_is_empty = palette.query.is_empty();
+    let caret_at = palette_caret_chars(palette);
     let query_left = if query_is_empty {
         format!("> {PALETTE_CARET}{PALETTE_PLACEHOLDER}")
     } else {
-        format!("> {}{PALETTE_CARET}", palette.query)
+        let mut left = String::from("> ");
+        left.extend(palette.query.chars().take(caret_at));
+        left.push(PALETTE_CARET);
+        left.extend(palette.query.chars().skip(caret_at));
+        left
     };
 
     let has_list = shown > 0 || show_empty;
@@ -270,13 +267,7 @@ pub(super) fn append_command_palette_instances(
     if let Some(slot) = query_fg.get_mut(1) {
         *slot = accent;
     }
-    let caret_col = 1
-        + 2
-        + if query_is_empty {
-            0
-        } else {
-            palette.query.chars().count()
-        };
+    let caret_col = 1 + 2 + if query_is_empty { 0 } else { caret_at };
     if let Some(slot) = query_fg.get_mut(caret_col) {
         *slot = accent;
     }
@@ -411,11 +402,32 @@ pub(super) fn append_command_palette_instances(
     // bar above are interior cues that ride along inside the card.
 }
 
+/// The query row's position counter, `"{n} / {total}"` (the theme picker's
+/// format): which entry is highlighted among all matches. Shown only while
+/// the list is windowed, when the highlight alone can't tell how much of the
+/// list is off screen.
+fn palette_counter(palette: &CommandPaletteSnapshot, visible: &[PaletteRow]) -> Option<String> {
+    let is_entry = |row: &&PaletteRow| matches!(row, PaletteRow::Entry { .. });
+    let shown_entries = visible.iter().filter(is_entry).count();
+    if shown_entries >= palette.total_entries {
+        return None;
+    }
+    let end = (palette.selected + 1).min(palette.rows.len());
+    let position = palette.rows[..end].iter().filter(is_entry).count().max(1);
+    Some(format!("{position} / {}", palette.total_entries))
+}
+
+/// Chars of the query before the caret.
+fn palette_caret_chars(palette: &CommandPaletteSnapshot) -> usize {
+    let len = palette.query.chars().count();
+    palette.query_caret.map_or(len, |caret| caret.min(len))
+}
+
 /// The palette's placeholder query text (G) and empty-result label. Module
 /// constants so [`command_palette_layout`] and the draw path measure and render
 /// exactly the same strings.
 const PALETTE_PLACEHOLDER: &str = "Type a command\u{2026}";
-const PALETTE_EMPTY_LABEL: &str = "No matching commands";
+const PALETTE_EMPTY_LABEL: &str = "No matching commands. Backspace to edit, Esc to close.";
 /// "▏" left one-eighth block: the query row's thin caret (same glyph as the
 /// search prompt's).
 const PALETTE_CARET: char = '\u{258F}';
@@ -474,17 +486,7 @@ pub fn command_palette_layout(
     let visible = &palette.rows[offset..offset + shown];
     let show_empty = palette.rows.is_empty() && capacity > 0;
 
-    let shown_entries = visible
-        .iter()
-        .filter(|row| matches!(row, PaletteRow::Entry { .. }))
-        .count();
-    let counter_cols = if shown_entries < palette.total_entries {
-        format!("{shown_entries}/{}", palette.total_entries)
-            .chars()
-            .count()
-    } else {
-        0
-    };
+    let counter_cols = palette_counter(palette, visible).map_or(0, |c| c.chars().count());
     // "> " + caret + query/placeholder.
     let query_left_cols = 3 + if palette.query.is_empty() {
         PALETTE_PLACEHOLDER.chars().count()

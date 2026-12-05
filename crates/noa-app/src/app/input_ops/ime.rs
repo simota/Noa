@@ -287,7 +287,10 @@ impl App {
                 Some(caret_px(crate::macos_overlay::palette_query_caret(
                     pane,
                     &snapshot,
-                    snapshot.query.chars().count() + preedit_chars,
+                    snapshot
+                        .query_caret
+                        .unwrap_or_else(|| snapshot.query.chars().count())
+                        + preedit_chars,
                 )))
             }
             ModalImeTarget::RemoteUi => {

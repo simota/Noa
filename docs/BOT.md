@@ -211,6 +211,10 @@ For `start`, the initial run transition and its completed command receipt are
 committed in one atomic workflow snapshot **before** adapter effects. A lost
 reply therefore does not authorize a second run. Failures launching or observing
 an agent belong to the saved run state, even if Start itself was accepted.
+Native owner windows and socket clients both use a valid receipt matching the
+original request ID and digest to resolve a delayed command response. A saved
+`completed` receipt confirms acceptance even if the runner is still waiting for
+an adapter; an unrelated receipt cannot confirm the operation.
 
 Other commands can involve the separate planning or preset store, or guarded
 agent input. The controller persists a dispatch receipt before invoking them,
@@ -240,6 +244,15 @@ Status reads use a non-consuming snapshot cache, so polling cannot steal the
 GUI's next update. Commands remain ordered with runner polling and window
 detach. A continuous stream of commands must not starve scheduling or run-limit
 checks. Network work runs outside the native UI event loop.
+
+The runner admits at most 16 waiting commands. It validates the command schema,
+identifiers and 8 MiB payload limit before queueing. When the queue is full, new
+commands receive `unavailable` before acceptance and have no new receipt; they
+are not retained for later execution. Previously queued commands keep their
+order, including when the owning window closes. Status and receipt queries do
+not enter this execution queue and remain subject to the transport's connection
+and message limits. A timeout after successful queueing still means an unknown
+outcome, not cancellation.
 
 ### Persistence and compatibility
 
@@ -306,7 +319,8 @@ cargo test --manifest-path widgets/workflow/Cargo.toml --locked --no-default-fea
 The tests cover receipt/checksum compatibility, atomic Start acceptance,
 duplicate requests across restart, old run/planning/revision guards, uncertain
 input replay, concurrent clients, lost socket replies, protocol errors, receipt
-validation and endpoint file preservation. CLI subprocess tests cover help and
+validation, bounded queue admission and draining, local receipt recovery, and
+endpoint file preservation. CLI subprocess tests cover help and
 argument errors; Linux tests also isolate the saved data directory to verify
 historical-run lookup, unchanged controller state and refusal of corrupt or
 linked snapshots. Socket integration tests require an environment

@@ -400,12 +400,7 @@ fn dispatch(channel: &Channel, request: Request) -> Response {
             let request_id = command.request_id.clone();
             let receiver = match channel.submit(*command) {
                 Ok(receiver) => receiver,
-                Err(message) => {
-                    return Response::error(CommandError::new(
-                        CommandErrorCode::Unavailable,
-                        message,
-                    ));
-                }
+                Err(error) => return Response::error(error),
             };
             match receiver.recv_timeout(COMMAND_TIMEOUT) {
                 Ok(Ok(receipt)) => Response {

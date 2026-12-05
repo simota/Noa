@@ -7,7 +7,8 @@ use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use workflow::adapters::git;
@@ -17,7 +18,7 @@ use workflow::command::{
 };
 use workflow::model::WorkflowDefinition;
 use workflow::runner::{Channel, Intent, View};
-use workflow::service::{PROTOCOL_VERSION, Request, Server};
+use workflow::service::{PROTOCOL_VERSION, Request, Response, Server};
 use workflow::store::Store;
 
 struct Fixture {
@@ -165,6 +166,114 @@ fn concurrent_clients_share_one_controller_and_only_one_stale_edit_commits() {
     assert_eq!(after.definition.name, winners[0].0);
     let other = Client::at(fixture.socket.clone());
     assert_eq!(other.status().unwrap().definition, after.definition);
+    server.stop().unwrap();
+    channel.finish_autonomous().unwrap();
+}
+
+#[test]
+fn a_full_command_queue_preserves_status_receipts_and_admission_errors() {
+    let fixture = Fixture::new();
+    let save = |view: &View, id: &str| {
+        request(
+            view,
+            id,
+            Intent::Save {
+                definition: view.definition.clone(),
+                expected_version: view.version,
+            },
+        )
+    };
+    let stalled = Arc::new(AtomicBool::new(false));
+    let stall_worker = Arc::clone(&stalled);
+    let (entered, paused) = mpsc::channel();
+    let (release, resume) = mpsc::channel::<()>();
+    let resume = Mutex::new(resume);
+    let channel = Channel::open_in(
+        fixture.repository.clone(),
+        fixture.root.clone(),
+        move || {
+            if stall_worker.swap(false, Ordering::AcqRel) {
+                let _ = entered.send(());
+                // Dropping release also unblocks the worker if the test fails.
+                let _ = resume.lock().unwrap().recv();
+            }
+        },
+    )
+    .unwrap();
+    let (server, client) = fixture.start(&channel);
+    let before = client.status().unwrap();
+    let accepted = save(&before, "accepted-before-overload");
+    let receipt = client.submit(accepted.clone()).unwrap();
+    let before = client.status().unwrap();
+    stalled.store(true, Ordering::Release);
+    channel
+        .act(Intent::Save {
+            definition: before.definition.clone(),
+            expected_version: before.version,
+        })
+        .unwrap();
+    paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    let before = channel.snapshot().unwrap();
+
+    let mut pending = Vec::new();
+    let mut full = None;
+    for index in 0..64 {
+        let command = save(&before, &format!("queued-{index}"));
+        match channel.submit(command) {
+            Ok(receiver) => pending.push(receiver),
+            Err(error) => {
+                full = Some(error);
+                break;
+            }
+        }
+    }
+    let refused = client.submit(save(&before, "overloaded"));
+    let status = client.status();
+    let saved_receipt = client.receipt(&accepted.request_id);
+    let refused_receipt = client.receipt("overloaded");
+
+    // Use the wire directly: a typed client rejects this schema locally.
+    // Invalid input must remain invalid_request even when admission is full.
+    let mut invalid = save(&before, "invalid-while-overloaded");
+    invalid.schema_version += 1;
+    let mut socket = UnixStream::connect(&fixture.socket).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .write_all(
+            &serde_json::to_vec(&Request::Submit {
+                protocol_version: PROTOCOL_VERSION,
+                command: Box::new(invalid),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    socket.shutdown(Shutdown::Write).unwrap();
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).unwrap();
+    let response: Response = serde_json::from_slice(&response).unwrap();
+
+    drop(release);
+    assert!(!pending.is_empty());
+    assert_eq!(full.unwrap().code, CommandErrorCode::Unavailable);
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code, CommandErrorCode::Unavailable);
+    assert!(refused.receipt.is_none());
+    assert_eq!(status.unwrap().version, before.version);
+    assert_eq!(saved_receipt.unwrap(), Some(receipt));
+    assert_eq!(refused_receipt.unwrap(), None);
+    assert_eq!(
+        response.error.unwrap().code,
+        CommandErrorCode::InvalidRequest
+    );
+    assert!(response.receipt.is_none());
+    for receiver in pending {
+        // The first command can advance the version; later stale decisions
+        // must still receive a definitive reply once the runner resumes.
+        let _ = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(client.receipt("overloaded").unwrap().is_none());
     server.stop().unwrap();
     channel.finish_autonomous().unwrap();
 }

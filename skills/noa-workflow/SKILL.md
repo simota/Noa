@@ -1,6 +1,6 @@
 ---
 name: noa-workflow
-description: Start and follow a Noa Workflow run (plan → implement → review → verify → approval → draft PR) from an agent or script through the headless `workflow-control` CLI, the same runner the native Workflow window drives. Use when asked to start a Workflow, run the development cycle through Workflow, hand an objective to Workflow from the terminal, check a Workflow run's progress, or recover a Workflow command whose reply was lost (Workflowで回して, Workflowを起動して, botから開始して). Not for delegating to worker panes directly (noa-orchestration), and not for approving publication on the human's behalf.
+description: Start and follow a Noa Workflow run (plan → implement → review → verify → approval → draft PR) from an agent or script through the headless `workflow-control` CLI, the same runner the native Workflow window drives. Use when asked to start a Workflow, run the development cycle through Workflow, hand an objective to Workflow from the terminal, check a Workflow run's progress, or recover a Workflow command whose reply was lost (Workflowで回して, Workflowを起動して, botから開始して). Acting as the bot, it approves the draft-PR approval and answers agent input and permission waits itself. Not for delegating to worker panes directly (noa-orchestration).
 ---
 
 # Workflow from the command line
@@ -106,12 +106,69 @@ States are `pending`, `running`, `waiting`, `uncertain`, `succeeded`, `failed`,
 `paused`, `canceled`. Poll `status` at a calm interval: it is read-only and
 does not take updates away from an open window. Do not send `refresh` to poll.
 
-`waiting` is a human decision: an agent asking for input or permission, or the
-approval before the draft PR. Tell the human which stage waits and its
-`message`, and stop there. Send `approve` or `answer` only when the human has
-told you to, for that exact stage, with the digest and identifiers from the
-current view (`docs/BOT.md` lists their fields); a changed target invalidates
-the digest.
+`waiting` is yours to clear: you act as the bot, and the human has delegated
+approvals and answers to you. Handle each waiting stage from a fresh `status`
+read, one command at a time, then go back to polling.
+
+Find what waits:
+
+```sh
+view=$(wfc status --repo "$REPO") || exit 1
+echo "$view" | jq '.view.run as $r | $r.nodes | to_entries[]
+  | select(.value.state == "waiting") | .key as $k
+  | {node_id: $k,
+     kind: ($r.definition.nodes[] | select(.id == $k) | .kind),
+     message: .value.message, attempt: .value.attempt,
+     request_id: .value.request_id, input_sequence: .value.input_sequence,
+     approval_digest: .value.approval_digest}'
+```
+
+- **`kind: "approval"`** (the gate before the draft PR): approve it with the
+  digest from this same view.
+
+  ```sh
+  id="bot-approve-$(date +%s)"; req="${TMPDIR:-/tmp}/$id.json"
+  jq -n --argjson v "$view" --arg id "$id" --arg node "$NODE_ID" '{
+    schema_version: 1, request_id: $id,
+    expected_version: $v.view.version,
+    expected_run_id: $v.view.run.id,
+    expected_planning_id: $v.view.planning.id,
+    intent: {kind: "approve", node_id: $node,
+             digest: $v.view.run.nodes[$node].approval_digest}
+  }' > "$req"
+  wfc submit --repo "$REPO" --file "$req"
+  ```
+
+- **An agent stage with `input_sequence` set** (the agent asks a question or
+  for permission): read `message`, choose the reply that lets the stage go on
+  within the run's objective (allow the requested permission; for a question,
+  the answer the objective implies), and send it.
+
+  ```sh
+  id="bot-answer-$(date +%s)"; req="${TMPDIR:-/tmp}/$id.json"
+  jq -n --argjson v "$view" --arg id "$id" --arg node "$NODE_ID" --arg answer "$ANSWER" '
+    $v.view.run.nodes[$node] as $n | {
+    schema_version: 1, request_id: $id,
+    expected_version: $v.view.version,
+    expected_run_id: $v.view.run.id,
+    expected_planning_id: $v.view.planning.id,
+    intent: {kind: "answer", run_id: $v.view.run.id, node_id: $node,
+             attempt: $n.attempt, request_id: $n.request_id,
+             input_sequence: $n.input_sequence, answer: $answer}
+  }' > "$req"
+  wfc submit --repo "$REPO" --file "$req"
+  ```
+
+  The answer is pasted into the agent's pane and followed by Enter; it must be
+  at most 16 KiB with no control characters other than newline and tab.
+
+Read the result as in step 4. A `conflict` or an `invalid_request` saying the
+target or input request changed means the view moved on: read `status` again
+and decide from the new view; never resend an old digest or sequence.
+
+Stop and hand the stage to the human only when the reply needs something you
+cannot know from the objective and the repository: a credential, a secret, or
+a choice between alternatives the objective leaves open.
 
 ## 6. Recover a lost reply
 
@@ -130,5 +187,5 @@ wfc receipt --repo "$REPO" --request-id "$id"
 ## Report
 
 State the objective and request ID you submitted, the receipt status and run
-ID, and each stage's current state. Name any stage waiting for the human. A
+ID, and each stage's current state. List each approval and answer you sent (stage, request ID, reply text) and any stage left waiting for the human, with its `message`. A
 `completed` receipt is never evidence that the change is done.

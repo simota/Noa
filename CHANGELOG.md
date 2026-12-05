@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.30] - 2026-12-06
+
+The in-window overlays became legible and editable, config keys and their
+spellings are defined once so `+show-config` prints every key, and the
+sidebar leaves floating panes out.
+
+### Added
+
+- Command palette: a caret-aware query editor, a contiguous-substring match
+  highlight, an "N / total" position counter and an actionable empty state.
+  (#331)
+- Theme card: the theme list fills the card, with a filter field, chips,
+  accent selection and empty states. (#331)
+- Skills: `noa-workflow` teaches an agent to start and follow a Workflow run
+  through `workflow-control`, approve the draft-PR gate and answer an agent's
+  question or permission request.
+
+### Changed
+
+- Settings rows have separate label, value and badge columns, scroll cues
+  and a wrapped description; a save error offers retry or discard. (#331)
+- Overlay footers, the Session Overview hint bar, context-menu shortcuts and
+  the undo toast show the platform's key labels; Alt+1-N switches tabs off
+  macOS. (#331)
+- `+show-config` prints every key the parser reads, secrets redacted, and its
+  output reads back as the same config. (#332)
+- The Settings panel writes `macos-option-as-alt` as `false`/`true`, as
+  Ghostty spells it; `none`/`both` still load. (#332)
+- Sidebar: floating panes no longer get a card of their own;
+  NextNotification still reveals a float in attention. (#334)
+
+### Fixed
+
+- Ctrl/Cmd chords no longer type letters into overlay fields. (#331)
+- A long sidebar rename keeps its tail and caret visible, and palette IME
+  composition is drawn at the caret. (#331)
+- Sidebar names are ellipsized before the updated time. (#331)
+- An empty `copy-on-select`, `right-click-action`, `middle-click-action` or
+  `mouse-shift-capture` resets the key instead of reporting it invalid; an
+  empty or invalid `file-link-editor` resets to the default. (#332)
+
 ### Fixed
 
 - Config: `+show-config` prints every key. It left out `background-image*`,

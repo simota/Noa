@@ -122,6 +122,12 @@ pub(crate) fn build_overrides(
     for sourced in directives {
         let path = sourced.path.as_path();
         let directive = &sourced.directive;
+        // `crate::keys::KEYS` decides which keys exist; the match below
+        // only reads values.
+        if crate::keys::lookup(&directive.key).is_none() {
+            diagnostics.push(unknown_key_diagnostic(path, &directive.key));
+            continue;
+        }
         match directive.key.as_str() {
             "selection-word-chars" => {
                 // An empty value resets the key (R-3).
@@ -282,10 +288,10 @@ pub(crate) fn build_overrides(
                 );
             }
             "font-synthetic-style" => {
-                font.synthetic_style = parse_synthetic_style(path, directive, &mut diagnostics);
+                font.synthetic_style = parse_keyword(path, directive, &mut diagnostics);
             }
             "alpha-blending" => {
-                font.alpha_blending = parse_alpha_blending(path, directive, &mut diagnostics);
+                font.alpha_blending = parse_keyword(path, directive, &mut diagnostics);
             }
             "font-thicken" => {
                 font.thicken = parse_font_thicken(path, directive, &mut diagnostics);
@@ -295,76 +301,36 @@ pub(crate) fn build_overrides(
                     parse_font_thicken_strength(path, directive, &mut diagnostics);
             }
             "clipboard-read" => {
-                clipboard_read = parse_clipboard_access(path, directive, &mut diagnostics);
+                clipboard_read = parse_keyword(path, directive, &mut diagnostics);
             }
             "clipboard-write" => {
-                clipboard_write = parse_clipboard_access(path, directive, &mut diagnostics);
+                clipboard_write = parse_keyword(path, directive, &mut diagnostics);
             }
             "clipboard-write-limit-bytes" => {
                 clipboard_write_limit_bytes = parse_byte_limit(path, directive, &mut diagnostics);
             }
             "copy-on-select" => {
-                use crate::CopyOnSelect;
-                let value = directive.value.as_deref().unwrap_or("");
-                copy_on_select = match value {
-                    "none" => Some(CopyOnSelect::None),
-                    "primary" => Some(CopyOnSelect::Primary),
-                    "clipboard" => Some(CopyOnSelect::Clipboard),
-                    "both" => Some(CopyOnSelect::Both),
-                    // Ghostty's pre-1.4 booleans: `true` is the selection
-                    // clipboard where one exists, else the system clipboard.
-                    "true" if cfg!(any(target_os = "linux", target_os = "freebsd")) => {
-                        Some(CopyOnSelect::Primary)
-                    }
-                    "true" => Some(CopyOnSelect::Clipboard),
-                    "false" => Some(CopyOnSelect::None),
-                    _ => {
-                        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
-                        None
-                    }
+                // Ghostty's pre-1.4 `true` is the selection clipboard where
+                // one exists, else the system clipboard; the other spellings
+                // are the keyword table's.
+                copy_on_select = if directive.value.as_deref() == Some("true") {
+                    Some(if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+                        crate::CopyOnSelect::Primary
+                    } else {
+                        crate::CopyOnSelect::Clipboard
+                    })
+                } else {
+                    parse_keyword(path, directive, &mut diagnostics)
                 };
             }
             "right-click-action" => {
-                use crate::RightClickAction;
-                let value = directive.value.as_deref().unwrap_or("");
-                right_click_action = match value {
-                    "context-menu" => Some(RightClickAction::ContextMenu),
-                    "paste" => Some(RightClickAction::Paste),
-                    "copy" => Some(RightClickAction::Copy),
-                    "copy-or-paste" => Some(RightClickAction::CopyOrPaste),
-                    "ignore" => Some(RightClickAction::Ignore),
-                    _ => {
-                        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
-                        None
-                    }
-                };
+                right_click_action = parse_keyword(path, directive, &mut diagnostics);
             }
             "middle-click-action" => {
-                use crate::MiddleClickAction;
-                let value = directive.value.as_deref().unwrap_or("");
-                middle_click_action = match value {
-                    "primary-paste" => Some(MiddleClickAction::PrimaryPaste),
-                    "clipboard-paste" => Some(MiddleClickAction::ClipboardPaste),
-                    "ignore" => Some(MiddleClickAction::Ignore),
-                    _ => {
-                        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
-                        None
-                    }
-                };
+                middle_click_action = parse_keyword(path, directive, &mut diagnostics);
             }
             "mouse-shift-capture" => {
-                use crate::MouseShiftCapture;
-                let value = directive.value.as_deref().unwrap_or("");
-                mouse_shift_capture = match value {
-                    "false" => Some(MouseShiftCapture::False),
-                    "true" => Some(MouseShiftCapture::True),
-                    "always" => Some(MouseShiftCapture::Always),
-                    "never" => Some(MouseShiftCapture::Never),
-                    _ => {
-                        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
-                        None
-                    }
-                };
+                mouse_shift_capture = parse_keyword(path, directive, &mut diagnostics);
             }
             "clipboard-paste-protection" => {
                 clipboard_paste_protection =
@@ -402,8 +368,7 @@ pub(crate) fn build_overrides(
                 window_padding_y = parse_non_negative_f32(path, directive, &mut diagnostics);
             }
             "window-padding-balance" => {
-                window_padding_balance =
-                    parse_window_padding_balance(path, directive, &mut diagnostics);
+                window_padding_balance = parse_keyword(path, directive, &mut diagnostics);
             }
             "background" => {
                 background = parse_color(path, directive, &mut diagnostics);
@@ -424,7 +389,7 @@ pub(crate) fn build_overrides(
                 minimum_contrast = parse_minimum_contrast(path, directive, &mut diagnostics);
             }
             "cursor-style" => {
-                cursor_style = parse_cursor_style(path, directive, &mut diagnostics);
+                cursor_style = parse_keyword(path, directive, &mut diagnostics);
             }
             "cursor-style-blink" => {
                 cursor_style_blink = parse_bool_directive(path, directive, &mut diagnostics);
@@ -452,12 +417,10 @@ pub(crate) fn build_overrides(
                 background_image_opacity = parse_opacity(path, directive, &mut diagnostics);
             }
             "background-image-position" => {
-                background_image_position =
-                    parse_background_image_position(path, directive, &mut diagnostics);
+                background_image_position = parse_keyword(path, directive, &mut diagnostics);
             }
             "background-image-fit" => {
-                background_image_fit =
-                    parse_background_image_fit(path, directive, &mut diagnostics);
+                background_image_fit = parse_keyword(path, directive, &mut diagnostics);
             }
             "background-image-repeat" => {
                 background_image_repeat = parse_bool_directive(path, directive, &mut diagnostics);
@@ -482,10 +445,10 @@ pub(crate) fn build_overrides(
                 abnormal_command_exit_runtime_ms = parse_u32(path, directive, &mut diagnostics);
             }
             "window-save-state" => {
-                window_save_state = parse_window_save_state(path, directive, &mut diagnostics);
+                window_save_state = parse_keyword(path, directive, &mut diagnostics);
             }
             "scrollback-persist" => {
-                scrollback_persist = parse_scrollback_persist(path, directive, &mut diagnostics);
+                scrollback_persist = parse_keyword(path, directive, &mut diagnostics);
             }
             "scrollback-persist-limit" => {
                 scrollback_persist_limit = parse_usize(path, directive, &mut diagnostics);
@@ -501,19 +464,17 @@ pub(crate) fn build_overrides(
                     parse_bool_directive(path, directive, &mut diagnostics);
             }
             "macos-option-as-alt" => {
-                macos_option_as_alt = parse_macos_option_as_alt(path, directive, &mut diagnostics);
+                macos_option_as_alt = parse_keyword(path, directive, &mut diagnostics);
             }
             "macos-titlebar-style" => {
-                macos_titlebar_style =
-                    parse_macos_titlebar_style(path, directive, &mut diagnostics);
+                macos_titlebar_style = parse_keyword(path, directive, &mut diagnostics);
             }
             "macos-non-native-fullscreen" => {
                 macos_non_native_fullscreen =
                     parse_bool_directive(path, directive, &mut diagnostics);
             }
             "macos-titlebar-proxy-icon" => {
-                macos_titlebar_proxy_icon =
-                    parse_macos_titlebar_proxy_icon(path, directive, &mut diagnostics);
+                macos_titlebar_proxy_icon = parse_keyword(path, directive, &mut diagnostics);
             }
             "macos-applescript" => {
                 macos_applescript = parse_bool_directive(path, directive, &mut diagnostics);
@@ -537,12 +498,10 @@ pub(crate) fn build_overrides(
                 quick_terminal_autohide = parse_bool_directive(path, directive, &mut diagnostics);
             }
             "quick-terminal-screen" => {
-                quick_terminal_screen =
-                    parse_quick_terminal_screen(path, directive, &mut diagnostics);
+                quick_terminal_screen = parse_keyword(path, directive, &mut diagnostics);
             }
             "quick-terminal-position" => {
-                quick_terminal_position =
-                    parse_quick_terminal_position(path, directive, &mut diagnostics);
+                quick_terminal_position = parse_keyword(path, directive, &mut diagnostics);
             }
             "quick-terminal-animation-duration" => {
                 quick_terminal_animation_duration =
@@ -591,7 +550,7 @@ pub(crate) fn build_overrides(
                     parse_sidebar_preview_lines(path, directive, &mut diagnostics);
             }
             "resize-overlay" => {
-                resize_overlay = parse_resize_overlay(path, directive, &mut diagnostics);
+                resize_overlay = parse_keyword(path, directive, &mut diagnostics);
             }
             "visual-bell" => {
                 visual_bell = parse_bool_directive(path, directive, &mut diagnostics);
@@ -607,13 +566,7 @@ pub(crate) fn build_overrides(
                 audible_bell_dock_bounce = parse_bool_directive(path, directive, &mut diagnostics);
             }
             "file-link-editor" => {
-                if let Some(value) = directive.value.as_deref() {
-                    if let Some(editor) = crate::FileLinkEditor::parse(value) {
-                        file_link_editor = Some(editor);
-                    } else {
-                        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
-                    }
-                }
+                file_link_editor = parse_keyword(path, directive, &mut diagnostics);
             }
             "auto-approve" => {
                 auto_approve = parse_bool_directive(path, directive, &mut diagnostics);
@@ -667,8 +620,11 @@ pub(crate) fn build_overrides(
             "client-token-file" => {
                 client_token_file = directive.value.as_deref().map(std::path::PathBuf::from);
             }
-            unknown => {
-                diagnostics.push(unknown_key_diagnostic(path, unknown));
+            // A key in `KEYS` without an arm here. `keys::tests` fails on
+            // it; a release build reports it like an unknown key.
+            unhandled => {
+                debug_assert!(false, "config key `{unhandled}` has no parser arm");
+                diagnostics.push(unknown_key_diagnostic(path, unhandled));
             }
         }
     }
@@ -837,27 +793,4 @@ fn parse_keybind_config(
         trigger: trigger.to_string(),
         action: action.to_string(),
     })
-}
-
-/// Whether `build_overrides` recognizes `key` (any key it does not report
-/// as unknown). Derived from the parser itself rather than a separate list,
-/// so `--import-ghostty-config` keeps every key noa reads, list keys
-/// included, and cannot drift from the parser as keys are added.
-pub(crate) fn is_supported_scalar_key(key: &str) -> bool {
-    if key.is_empty() || key == "config-file" {
-        return false;
-    }
-    let probe = SourcedDirective {
-        path: std::path::PathBuf::new(),
-        directive: Directive {
-            line: 1,
-            key: key.to_string(),
-            value: None,
-            quoted: false,
-        },
-    };
-    let unknown = unknown_key_diagnostic(Path::new(""), key);
-    !build_overrides(std::slice::from_ref(&probe))
-        .1
-        .contains(&unknown)
 }

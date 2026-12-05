@@ -144,23 +144,7 @@ fn is_empty_value(directive: &Directive) -> bool {
 }
 
 fn is_repeatable_key(key: &str) -> bool {
-    matches!(
-        key,
-        "font-family"
-            | "font-family-bold"
-            | "font-family-italic"
-            | "font-family-bold-italic"
-            | "font-feature"
-            | "font-variation"
-            | "font-variation-bold"
-            | "font-variation-italic"
-            | "font-variation-bold-italic"
-            | "palette"
-            | "keybind"
-            | "command-palette-entry"
-            | "config-file"
-            | "env"
-    )
+    crate::keys::is_repeatable(key)
 }
 
 /// Splits `text` into `(content, terminator)` pairs, where `terminator` is

@@ -4690,3 +4690,30 @@ fn ac57_pair_carryover_favorites_toggle_and_commit_integration() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// Every value the panel writes is spelled the way `noa-config` parses it:
+// the keyword rows use `noa_config::ConfigKeyword`, the same table the
+// parser reads, so adjusting each row and committing must produce config
+// lines that parse back with no diagnostic.
+#[test]
+fn every_committed_row_parses_back_without_a_diagnostic() {
+    let mut settings = ThemeSettings::open(settings_init());
+    for kind in SettingsRowKind::ALL {
+        move_to_row(&mut settings, kind);
+        let _ = settings.adjust(1, Instant::now());
+    }
+    let updates = settings.commit_updates();
+    assert!(!updates.is_empty());
+    let text: String = updates
+        .iter()
+        .map(|(key, value)| format!("{key} = {value}\n"))
+        .collect();
+    let (_, diagnostics) = noa_config::parse_overrides(Path::new("/tmp/noa-settings"), &text);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}\n{text}");
+    for (key, _) in &updates {
+        assert!(
+            noa_config::KEYS.iter().any(|spec| spec.name == key),
+            "{key} is not a config key"
+        );
+    }
+}

@@ -1,19 +1,33 @@
 use std::path::{Path, PathBuf};
 
-use noa_core::{PaddingBalance, Rgb};
+use noa_core::Rgb;
 
 use crate::{
-    AlphaBlendingMode, BackgroundImageFit, BackgroundImagePosition, ClipboardAccess, CursorShape,
     FontFeature, FontVariation, GlassLevel, MAX_SIDEBAR_FONT_SIZE, MAX_SIDEBAR_PREVIEW_LINES,
     MAX_SIDEBAR_WIDTH, MIN_BACKGROUND_IMAGE_INTERVAL_SECS, MIN_SIDEBAR_FONT_SIZE,
-    MIN_SIDEBAR_WIDTH, MacosOptionAsAlt, MacosTitlebarProxyIcon, MacosTitlebarStyle,
-    PaletteOverride, QuickTerminalPosition, QuickTerminalScreen, QuickTerminalSize,
-    QuickTerminalSizeDim, ResizeOverlay, ScratchTerminalSize, ScrollbackPersist,
-    SyntheticStyleMode, ThemeAppearancePair, ThemeSetting, WindowSaveState, XtChecksumExtension,
+    MIN_SIDEBAR_WIDTH, PaletteOverride, QuickTerminalSize, QuickTerminalSizeDim,
+    ScratchTerminalSize, ThemeAppearancePair, ThemeSetting, XtChecksumExtension,
 };
+
+use crate::keyword::ConfigKeyword;
 
 use super::diagnostics::*;
 use super::{Diagnostic, Directive};
+
+/// A [`ConfigKeyword`] value: one of the type's spellings, else a
+/// diagnostic. An empty value is `None` (the R-3 reset).
+pub(super) fn parse_keyword<T: ConfigKeyword>(
+    path: &Path,
+    directive: &Directive,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<T> {
+    let value = directive.value.as_deref()?;
+    let parsed = T::from_keyword(value);
+    if parsed.is_none() {
+        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
+    }
+    parsed
+}
 
 pub(super) fn parse_u16(
     path: &Path,
@@ -240,58 +254,6 @@ fn ascii_tag4(tag_str: &str) -> Option<[u8; 4]> {
     Some([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-pub(super) fn parse_synthetic_style(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<SyntheticStyleMode> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "true" => Some(SyntheticStyleMode::Both),
-        "false" => Some(SyntheticStyleMode::Neither),
-        "no-bold" => Some(SyntheticStyleMode::NoBold),
-        "no-italic" => Some(SyntheticStyleMode::NoItalic),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_alpha_blending(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<AlphaBlendingMode> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "native" => Some(AlphaBlendingMode::Native),
-        "linear" => Some(AlphaBlendingMode::Linear),
-        "linear-corrected" => Some(AlphaBlendingMode::LinearCorrected),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_window_padding_balance(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<PaddingBalance> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "false" => Some(PaddingBalance::Off),
-        "true" => Some(PaddingBalance::Capped),
-        "equal" => Some(PaddingBalance::Equal),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
 pub(super) fn parse_font_thicken(
     path: &Path,
     directive: &Directive,
@@ -320,23 +282,6 @@ pub(super) fn parse_font_thicken_strength(
         return None;
     };
     Some(parsed)
-}
-
-pub(super) fn parse_clipboard_access(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<ClipboardAccess> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "deny" | "false" => Some(ClipboardAccess::Deny),
-        "ask" => Some(ClipboardAccess::Ask),
-        "allow" | "true" => Some(ClipboardAccess::Allow),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
 }
 
 pub(super) fn parse_bool_directive(
@@ -515,47 +460,6 @@ pub(super) fn parse_blur_radius(
 pub(super) fn parse_background_image(directive: &Directive) -> Option<PathBuf> {
     let value = directive.value.as_deref()?;
     Some(PathBuf::from(value))
-}
-
-pub(super) fn parse_background_image_position(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<BackgroundImagePosition> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "top-left" => Some(BackgroundImagePosition::TopLeft),
-        "top-center" => Some(BackgroundImagePosition::TopCenter),
-        "top-right" => Some(BackgroundImagePosition::TopRight),
-        "center-left" => Some(BackgroundImagePosition::CenterLeft),
-        "center" => Some(BackgroundImagePosition::Center),
-        "center-right" => Some(BackgroundImagePosition::CenterRight),
-        "bottom-left" => Some(BackgroundImagePosition::BottomLeft),
-        "bottom-center" => Some(BackgroundImagePosition::BottomCenter),
-        "bottom-right" => Some(BackgroundImagePosition::BottomRight),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_background_image_fit(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<BackgroundImageFit> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "none" => Some(BackgroundImageFit::None),
-        "contain" => Some(BackgroundImageFit::Contain),
-        "cover" => Some(BackgroundImageFit::Cover),
-        "stretch" => Some(BackgroundImageFit::Stretch),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
 }
 
 /// Parse `background-image-interval`: positive integer seconds for Noa's
@@ -797,57 +701,6 @@ fn rgb_from_hex(value: &str) -> Option<Rgb> {
     Some(Rgb::new(r, g, b))
 }
 
-pub(super) fn parse_cursor_style(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<CursorShape> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "block" => Some(CursorShape::Block),
-        "bar" => Some(CursorShape::Bar),
-        "underline" => Some(CursorShape::Underline),
-        "block_hollow" => Some(CursorShape::BlockHollow),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_window_save_state(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<WindowSaveState> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "default" => Some(WindowSaveState::Default),
-        "never" => Some(WindowSaveState::Never),
-        "always" => Some(WindowSaveState::Always),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_scrollback_persist(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<ScrollbackPersist> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "never" => Some(ScrollbackPersist::Never),
-        "tail" => Some(ScrollbackPersist::Tail),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
 /// Parse a non-negative day count (`scrollback-persist-max-age-days`). `0` is
 /// valid and disables expiry. Matches the crate's plain-integer convention for
 /// time-valued keys (`cursor-stop-blinking-after`, `background-image-interval`)
@@ -901,23 +754,6 @@ pub(super) fn parse_u32(
     }
 }
 
-pub(super) fn parse_resize_overlay(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<ResizeOverlay> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "after-first" => Some(ResizeOverlay::AfterFirst),
-        "always" => Some(ResizeOverlay::Always),
-        "never" => Some(ResizeOverlay::Never),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
 pub(super) fn parse_xt_checksum_extension(
     path: &Path,
     directive: &Directive,
@@ -929,90 +765,4 @@ pub(super) fn parse_xt_checksum_extension(
         diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
     }
     parsed
-}
-
-pub(super) fn parse_macos_option_as_alt(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<MacosOptionAsAlt> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "false" | "none" => Some(MacosOptionAsAlt::None),
-        "true" | "both" => Some(MacosOptionAsAlt::Both),
-        "left" | "only-left" => Some(MacosOptionAsAlt::Left),
-        "right" | "only-right" => Some(MacosOptionAsAlt::Right),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_macos_titlebar_style(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<MacosTitlebarStyle> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "native" | "tabs" => Some(MacosTitlebarStyle::Native),
-        "transparent" => Some(MacosTitlebarStyle::Transparent),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_macos_titlebar_proxy_icon(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<MacosTitlebarProxyIcon> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "visible" | "true" => Some(MacosTitlebarProxyIcon::Visible),
-        "hidden" | "false" => Some(MacosTitlebarProxyIcon::Hidden),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_quick_terminal_screen(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<QuickTerminalScreen> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "main" => Some(QuickTerminalScreen::Main),
-        "mouse" => Some(QuickTerminalScreen::Mouse),
-        "macos-menu-bar" => Some(QuickTerminalScreen::MacosMenuBar),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
-}
-
-pub(super) fn parse_quick_terminal_position(
-    path: &Path,
-    directive: &Directive,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<QuickTerminalPosition> {
-    let value = directive.value.as_deref()?;
-    match value {
-        "top" => Some(QuickTerminalPosition::Top),
-        "bottom" => Some(QuickTerminalPosition::Bottom),
-        "left" => Some(QuickTerminalPosition::Left),
-        "right" => Some(QuickTerminalPosition::Right),
-        "center" => Some(QuickTerminalPosition::Center),
-        other => {
-            diagnostics.push(invalid_value_diagnostic(path, &directive.key, other));
-            None
-        }
-    }
 }

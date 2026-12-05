@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 
 use crate::default_config_path;
 use crate::ghostty::ghostty_config_candidates;
-use crate::parser::{is_supported_scalar_key, parse_directives};
+use crate::parser::parse_directives;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportStats {
@@ -133,8 +133,10 @@ fn import_line(line: &str) -> (String, ImportLineKind) {
     }
 }
 
+/// Every key Noa reads is kept, except `config-file`: the import does not
+/// follow includes, so the line is commented out like an unsupported one.
 fn is_supported_import_key(key: &str) -> bool {
-    is_supported_scalar_key(key)
+    key != "config-file" && crate::keys::lookup(key).is_some()
 }
 
 #[cfg(test)]

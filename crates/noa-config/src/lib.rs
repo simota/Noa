@@ -8,8 +8,11 @@ use noa_core::{PaddingBalance, Rgb};
 
 mod ghostty;
 mod import;
+mod keys;
+mod keyword;
 mod launch;
 mod parser;
+mod show;
 mod writer;
 
 pub use ghostty::{ghostty_config_candidates, ghostty_config_candidates_from};
@@ -17,11 +20,14 @@ pub use import::{
     ImportOutcome, ImportStats, build_import_output, import_ghostty_config,
     import_ghostty_config_at,
 };
+pub use keys::{ALIASES, KEYS, KeyKind, KeySpec};
+pub use keyword::ConfigKeyword;
 pub use launch::{
     DEFAULT_TERM, EnvEdit, LaunchCommand, LaunchConfig, LaunchOverrides, ShellIntegrationSetting,
     WorkingDirectory, resolve_env,
 };
 pub use parser::{Diagnostic, Directive, parse_directives, parse_overrides};
+pub use show::{scrollback_limit_config_value, show_config};
 pub use writer::{
     ConfigUndo, apply_updates, resolve_symlinks as resolve_config_symlinks, write_config_updates,
     write_config_updates_with_undo,
@@ -283,15 +289,6 @@ impl MouseShiftCapture {
             Self::True => requested.unwrap_or(true),
         }
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::False => "false",
-            Self::True => "true",
-            Self::Always => "always",
-            Self::Never => "never",
-        }
-    }
 }
 
 /// Ghostty 1.4.0's `copy-on-select`: where a finished mouse selection is
@@ -318,15 +315,6 @@ impl Default for CopyOnSelect {
 }
 
 impl CopyOnSelect {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Primary => "primary",
-            Self::Clipboard => "clipboard",
-            Self::Both => "both",
-        }
-    }
-
     /// Whether the selection goes to the PRIMARY selection.
     pub fn writes_primary(self) -> bool {
         matches!(self, Self::Primary | Self::Both)
@@ -352,18 +340,6 @@ pub enum RightClickAction {
     Ignore,
 }
 
-impl RightClickAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ContextMenu => "context-menu",
-            Self::Paste => "paste",
-            Self::Copy => "copy",
-            Self::CopyOrPaste => "copy-or-paste",
-            Self::Ignore => "ignore",
-        }
-    }
-}
-
 /// Ghostty's `middle-click-action`: what a middle click (with mouse
 /// reporting off) does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -373,16 +349,6 @@ pub enum MiddleClickAction {
     PrimaryPaste,
     ClipboardPaste,
     Ignore,
-}
-
-impl MiddleClickAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PrimaryPaste => "primary-paste",
-            Self::ClipboardPaste => "clipboard-paste",
-            Self::Ignore => "ignore",
-        }
-    }
 }
 
 /// A single OpenType feature toggle, e.g. `calt` (enabled) or `-liga`
@@ -1375,29 +1341,6 @@ pub enum FileLinkEditor {
     Cursor,
     Zed,
     Subl,
-}
-
-impl FileLinkEditor {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "default" => Some(Self::Default),
-            "code" => Some(Self::Code),
-            "cursor" => Some(Self::Cursor),
-            "zed" => Some(Self::Zed),
-            "subl" => Some(Self::Subl),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Code => "code",
-            Self::Cursor => "cursor",
-            Self::Zed => "zed",
-            Self::Subl => "subl",
-        }
-    }
 }
 
 /// Optional values from a config file or explicit CLI flags.

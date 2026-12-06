@@ -80,14 +80,13 @@ const LINK_GRACE: Millis = 30_000;
 /// A pane held on a dialog this long sends its run to 要確認; a shorter
 /// hold may be a report in passing.
 const HELD_GRACE: Millis = 2_000;
-/// Claude Code's folder trust prompt, as Noa reports it, and the choice
-/// that trusts the folder. Answered only for a fresh claude pane whose
-/// foreground agent is claude in the directory Ember started it in, and
-/// only where that directory is Ember's own: its store (personal scope) or
-/// the worktree it made for this T2 run. Never in a user's checkout or for
-/// another agent (D8, review #14).
-const CLAUDE_TRUST_DETAIL: &str = "trust this folder";
-const CLAUDE_TRUST_YES: &str = "Yes, I trust this folder";
+/// The folder trust prompt of Claude Code (`trust this folder`) and of
+/// Antigravity (`Trust this folder?`), as Noa reports it, and the choice
+/// that trusts the folder. Answered only for a fresh claude or agy pane
+/// whose foreground agent is the one Ember started, in the directory Ember
+/// started it in. codex is never answered (review #14).
+const TRUST_DETAIL: &str = "trust this folder";
+const TRUST_YES: &str = "Yes, I trust this folder";
 const TRUST_KEYS_MAX: u8 = 4;
 const TRUST_KEY_SHOWS_IN: Millis = 2_000;
 
@@ -407,10 +406,7 @@ where
         let brief =
             reply::brief(request, &reply_path, &nonce, extra).map_err(BackendError::Failed)?;
         store::atomic_write(&brief_path, &brief).map_err(BackendError::Failed)?;
-        // Claude's folder trust is answered only in Ember's own directories:
-        // the store (personal scope) or this run's worktree.
-        let auto_trust = request.plan.agent == AgentKind::Claude
-            && (matches!(request.scope, Scope::Global) || tier == Tier::Change);
+        let auto_trust = matches!(request.plan.agent, AgentKind::Claude | AgentKind::Agy);
         let spec = PaneSpec {
             argv: launch.argv,
             cwd: launch.cwd,
@@ -1013,10 +1009,10 @@ impl<'a> Turn<'a> {
         None
     }
 
-    /// Types one key toward trusting the folder into Claude Code's trust
-    /// prompt, only for a fresh personal-scope claude pane whose foreground
-    /// agent is claude in the directory it was started in. `true` while it
-    /// is busy with that prompt.
+    /// Types one key toward trusting the folder into the trust prompt of a
+    /// fresh claude or agy pane whose foreground agent is the one started,
+    /// in the directory it was started in. `true` while it is busy with
+    /// that prompt.
     fn answer_trust<C: Connect>(
         &mut self,
         shared: &mut Shared<C>,
@@ -1031,10 +1027,13 @@ impl<'a> Turn<'a> {
         if !(self.auto_trust
             && self.fresh
             && in_place
-            && view.agent_kind.as_deref() == Some("claude")
+            && view.agent_kind.as_deref() == Some(self.request.plan.agent.command())
             && view.held()
             && view.agent_blocked.as_deref() == Some("permission")
-            && view.agent_detail.as_deref() == Some(CLAUDE_TRUST_DETAIL)
+            && view
+                .agent_detail
+                .as_deref()
+                .is_some_and(|detail| detail.to_lowercase().contains(TRUST_DETAIL))
             && self.trust_keys < TRUST_KEYS_MAX)
         {
             return false;
@@ -1299,21 +1298,21 @@ fn what(view: &PaneView) -> String {
         .unwrap_or_default()
 }
 
-/// The key that moves Claude Code's trust prompt toward trusting the
-/// folder: Enter when "Yes, I trust this folder" is selected (`❯`), Down
-/// when another choice is; `None` when the screen shows no such prompt.
+/// The key that moves a trust prompt toward trusting the folder: Enter
+/// when "Yes, I trust this folder" is selected (Claude Code's `❯`,
+/// Antigravity's `>`), Down when another choice is; `None` when the screen
+/// shows no such prompt or no selection.
 fn trust_key(screen: &str) -> Option<&'static str> {
-    if !screen.contains(CLAUDE_TRUST_YES) {
-        return None;
-    }
-    let selected = screen
-        .lines()
-        .find(|line| line.trim_start().starts_with('❯'))?;
-    Some(if selected.contains(CLAUDE_TRUST_YES) {
-        "\r"
+    let selected = |line: &&str| line.trim_start().starts_with(['❯', '>']);
+    let yes = screen.lines().find(|line| line.contains(TRUST_YES))?;
+    if selected(&yes) {
+        Some("\r")
     } else {
-        "\x1b[B"
-    })
+        screen
+            .lines()
+            .any(|line| selected(&line))
+            .then_some("\x1b[B")
+    }
 }
 
 /// Whether the bottom of `screen` shows an agent's input line: a rule whose

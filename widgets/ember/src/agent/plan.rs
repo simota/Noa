@@ -228,16 +228,20 @@ pub fn permission_flags(agent: AgentKind, tier: Tier) -> &'static [&'static str]
     }
 }
 
-/// agy's permissions for a read-only turn: write only the reply directory;
-/// no commands, no writes to the project.
+/// agy's permissions for a read-only turn: read the project, write only the
+/// reply directory; no commands, no writes to the project. agy 1.5.25 asks
+/// before reading some files inside its own workspace (`.git/HEAD`) unless
+/// the project is allowed explicitly.
 pub fn agy_settings(writable: &Path, project: Option<&Path>) -> String {
+    let mut allow = vec![format!("write_file({})", writable.display())];
     let mut deny = vec!["command(*)".to_owned()];
     if let Some(project) = project {
+        allow.push(format!("read_file({})", project.display()));
         deny.push(format!("write_file({})", project.display()));
     }
     serde_json::json!({
         "permissions": {
-            "allow": [format!("write_file({})", writable.display())],
+            "allow": allow,
             "deny": deny,
         }
     })
@@ -467,7 +471,7 @@ mod tests {
         assert_eq!(
             settings,
             serde_json::json!({"permissions": {
-                "allow": ["write_file(/data/runs/run-1)"],
+                "allow": ["write_file(/data/runs/run-1)", "read_file(/work/p)"],
                 "deny": ["command(*)", "write_file(/work/p)"],
             }})
         );
@@ -475,6 +479,10 @@ mod tests {
         assert_eq!(
             settings["permissions"]["deny"],
             serde_json::json!(["command(*)"])
+        );
+        assert_eq!(
+            settings["permissions"]["allow"],
+            serde_json::json!(["write_file(/data/runs/run-1)"])
         );
     }
 

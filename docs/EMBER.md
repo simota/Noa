@@ -195,7 +195,7 @@ A run is listed under **要確認** (failed or uncertain) when:
 |---|---|
 | The guard found a change, or could not compare in full | Fails the run, names the paths or what was incomplete |
 | The pane is held on a prompt (`blocked`, `permission`, or `error` on a fresh pane such as an agy sign-in), for more than 2 s | Names the pane and leaves it open. Nothing is typed |
-| A first-run screen that does not report its state (claude `--restricted` onboarding, agy's per-directory trust prompt) keeps the pane from becoming ready within 60 s | Fails the run, names the pane, leaves it open |
+| A first-run screen that does not report its state (claude `--restricted` onboarding) keeps the pane from becoming ready within 60 s | Fails the run, names the pane, leaves it open |
 | No reply within the tier's limit (T0 10 min, T1 30 min, T2 60 min) | Uncertain; the pane is left open |
 | The end confirmation did not arrive within 120 s | Uncertain |
 | A change's `HEAD` moved from the commit its worktree was made from (the agent committed or switched), or the summary could not be taken | Uncertain, never completed. The agent's report is kept and the card shows the commit count |
@@ -205,12 +205,12 @@ A run is listed under **要確認** (failed or uncertain) when:
 | A stop was not confirmed within 30 s | Uncertain, not "stopped" |
 | Ember or Noa restarted while the run was active | Uncertain; never replayed |
 
-Ember answers one dialog on its own: Claude's folder-trust question, and only for
-a fresh claude pane in Ember's own directory (personal scope) or for the
-worktree Ember made for that change run. Every other dialog goes to 要確認 so you
-decide. Because a change run uses a new worktree path each time, claude records
-one trust entry per change run in its own config, and agy's and codex's directory
-prompts in a new worktree will show up as 要確認.
+Ember answers one dialog on its own: the folder-trust question of claude and agy,
+for a fresh pane in the directory Ember started it in (Ember's own directory, your
+project, or the worktree Ember made for that change run). Every other dialog goes
+to 要確認 so you decide. Because a change run uses a new worktree path each time,
+claude and agy record one trust entry per change run in their own config, and
+codex's directory prompt in a new worktree will show up as 要確認.
 
 ## Conversation, activity and memory
 

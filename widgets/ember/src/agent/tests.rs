@@ -17,7 +17,16 @@ use crate::model::{AgentKind, AgentSetup, NoaStatus, Readiness, RunKind, Scope};
 
 /// An agent at its input box, as Claude Code draws it.
 const FAKE_IDLE: &str = "welcome\n────────────────────────────────────────\n> \n────────────────────────────────────────\n  status line";
-const FAKE_TRUST: &str = "Accessing workspace:\n❯ 1. Yes, I trust this folder\n  2. No, exit";
+/// Claude Code's folder trust prompt: its screen and Noa's detail.
+const CLAUDE_TRUST: (&str, &str) = (
+    "Accessing workspace:\n❯ 1. Yes, I trust this folder\n  2. No, exit",
+    "trust this folder",
+);
+/// Antigravity 1.5.25's, as `Noa +ctl spawn` showed it.
+const AGY_TRUST: (&str, &str) = (
+    "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm",
+    "Trust this folder?",
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Agent {
@@ -93,8 +102,8 @@ struct World {
     /// The number the restarted Noa gives to another worker's pane.
     restart_reuses: Option<u64>,
     ctrl_c_idles: bool,
-    /// New panes start on Claude Code's folder trust prompt.
-    trust_prompt: bool,
+    /// New panes start on a folder trust prompt: (screen, detail).
+    trust_prompt: Option<(&'static str, &'static str)>,
     /// New panes start held on another dialog: (blocked, detail).
     dialog: Option<(&'static str, &'static str)>,
     /// A file the agent writes on submit (a project change).
@@ -147,7 +156,7 @@ impl Fake {
             restart_on_relink: false,
             restart_reuses: None,
             ctrl_c_idles: false,
-            trust_prompt: false,
+            trust_prompt: None,
             dialog: None,
             touch_on_submit: None,
             dialog_on_submit: false,
@@ -468,19 +477,14 @@ impl Noa for Fake {
             p.shell = shell;
             p.kind = kind.map(Into::into);
             p.cwd = Some(cwd);
-            if trust {
-                p.screen = FAKE_TRUST.into();
+            if let Some((screen, _)) = trust {
+                p.screen = screen.into();
             }
         }
         w.spawned.push((id, spec.clone()));
         w.floats.push((id, board));
-        if trust {
-            w.report(
-                id,
-                "permission",
-                Some("permission"),
-                Some("trust this folder"),
-            );
+        if let Some((_, detail)) = trust {
+            w.report(id, "permission", Some("permission"), Some(detail));
         } else if let Some((blocked, detail)) = w.dialog {
             w.report(id, "input", Some(blocked), Some(detail));
         } else {
@@ -979,29 +983,33 @@ fn a_reply_that_breaks_the_contract_fails_and_closes_the_float() {
     assert_eq!(fake.w().closed.len(), 1);
 }
 
+/// The folder trust prompt of claude and agy is answered in Ember's own
+/// directory and in the user's project alike.
 #[test]
-fn claudes_trust_prompt_is_answered_only_in_embers_own_directory() {
-    let (_temp, root) = root();
-    let (_project_dir, project) = project();
-    let fake = Fake::new();
-    fake.w().trust_prompt = true;
-    let backend = backend(&fake, &root);
-    let go = AtomicBool::new(false);
-    assert!(
-        backend
-            .turn(&request("run-1", RunKind::Document, Scope::Global, 0), &go)
-            .is_ok()
-    );
-    // In the user's repository the prompt is the user's: nothing is typed,
-    // the run needs attention and its pane stays open.
-    let result = backend.turn(&request("run-2", RunKind::Document, project, 0), &go);
-    let pane = fake.w().spawned[1].0;
-    assert!(
-        matches!(&result, Err(BackendError::Failed(m)) if m.starts_with("要確認") && m.contains(&format!("ペイン {pane}"))),
-        "{result:?}"
-    );
-    assert!(fake.typed(pane).is_empty());
-    assert!(!fake.w().closed.contains(&pane));
+fn trust_prompts_are_answered_in_the_project_too() {
+    for (agent, prompt) in [
+        (AgentKind::Claude, CLAUDE_TRUST),
+        (AgentKind::Agy, AGY_TRUST),
+    ] {
+        let (_temp, root) = root();
+        let (_project_dir, project) = project();
+        let fake = Fake::new();
+        fake.w().trust_prompt = Some(prompt);
+        let backend = backend(&fake, &root);
+        let go = AtomicBool::new(false);
+        for (n, scope) in [Scope::Global, project].into_iter().enumerate() {
+            let mut request = request(&format!("run-{n}"), RunKind::Document, scope, 0);
+            request.plan = Plan::resolve(agent, RunKind::Document);
+            let done = backend.turn(&request, &go);
+            assert!(done.is_ok(), "{agent:?} run-{n}: {done:?}");
+            let pane = fake.w().spawned[n].0;
+            assert_eq!(
+                fake.typed(pane)[0],
+                "\r",
+                "{agent:?} run-{n}: the trust prompt was answered"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1644,7 +1652,7 @@ fn the_recorded_board_is_taken_back_and_no_other_tab_is() {
 fn another_agent_showing_the_trust_text_gets_no_answer() {
     let (_temp, root) = root();
     let fake = Fake::new();
-    fake.w().trust_prompt = true;
+    fake.w().trust_prompt = Some(CLAUDE_TRUST);
     let backend = backend(&fake, &root);
     let mut request = request("run-1", RunKind::Document, Scope::Global, 0);
     request.plan = Plan::resolve(AgentKind::Codex, RunKind::Document);
@@ -1906,11 +1914,11 @@ fn a_change_to_the_main_checkout_during_a_t2_turn_trips_the_guard() {
 /// The folder-trust answer covers the directory Ember made for this run,
 /// and nothing else: a pane whose cwd is not that directory gets no key.
 #[test]
-fn claudes_trust_prompt_is_answered_only_for_embers_worktree() {
+fn claudes_trust_prompt_is_answered_only_in_the_directory_ember_started() {
     let (_temp, root) = root();
     let (_repo, scope, repo) = git_project();
     let fake = Fake::new();
-    fake.w().trust_prompt = true;
+    fake.w().trust_prompt = Some(CLAUDE_TRUST);
     let backend = backend(&fake, &root);
     let go = AtomicBool::new(false);
     let done = backend.turn(&change("run-1", &scope, &root), &go).unwrap();
@@ -1926,15 +1934,6 @@ fn claudes_trust_prompt_is_answered_only_for_embers_worktree() {
         "{result:?}"
     );
     assert!(fake.typed(pane).is_empty());
-    // Nor in the user's checkout for a read-only run.
-    fake.w().cwd_override = None;
-    let result = backend.turn(&request("run-3", RunKind::Document, scope, 0), &go);
-    assert!(
-        matches!(&result, Err(BackendError::Failed(_))),
-        "{result:?}"
-    );
-    let third = fake.w().spawned[2].0;
-    assert!(fake.typed(third).is_empty());
 }
 
 /// Review 2 #7: a turn whose end is not confirmed says its agent may still

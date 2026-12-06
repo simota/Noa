@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.31] - 2026-12-06
+
+Ember conversations with agy reply again, and Ember gets past the folder
+trust prompt of claude and agy on its own.
+
+### Changed
+
+- Ember answers the folder trust prompt of claude and agy in any scope,
+  including your project; codex's is still left to you. (#336)
+
+### Fixed
+
+- Ember: an agy conversation in a project no longer stops at 要確認 on a
+  read of `.git/HEAD`; read-only agy turns may read the project, and
+  commands and writes to it stay denied. (#336)
+
 ## [0.9.30] - 2026-12-06
 
 The in-window overlays became legible and editable, config keys and their

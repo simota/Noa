@@ -161,12 +161,14 @@ cmd_close() {
   fi
 
   tmp="$dir/.close-${task_id}.$$.tmp"
-  trap 'rm -f "$tmp"' EXIT INT TERM
-  if ! awk '
+  hdr_meta="$dir/.close-${task_id}.$$.bytes"
+  trap 'rm -f "$tmp" "$hdr_meta"' EXIT INT TERM
+  if ! LC_ALL=C awk -v meta="$hdr_meta" '
     function strip_cr(s) { sub(/\r$/, "", s); return s }
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
-    BEGIN { in_hdr = 0; closed_hdr = 0; state_written = 0; has_title = 0; eol = "\n" }
+    BEGIN { in_hdr = 0; closed_hdr = 0; state_written = 0; has_title = 0; eol = "\n"; hdr_bytes = 0 }
     NR == 1 {
+      hdr_bytes += length($0) + 1
       if ($0 ~ /\r$/) eol = "\r\n"
       if (strip_cr($0) != "---") {
         print "error: line 1 is not ---" > "/dev/stderr"
@@ -177,6 +179,7 @@ cmd_close() {
       next
     }
     in_hdr {
+      hdr_bytes += length($0) + 1
       line = strip_cr($0)
       if (line == "---") {
         if (!has_title) {
@@ -190,7 +193,9 @@ cmd_close() {
         in_hdr = 0
         closed_hdr = 1
         print $0
-        next
+        printf "%d\n", hdr_bytes > meta
+        close(meta)
+        exit 0
       }
       if (trim(line) == "") {
         print $0
@@ -222,13 +227,18 @@ cmd_close() {
       print $0
       next
     }
-    { print $0 }
     END {
       if (NR == 0) { print "error: empty file" > "/dev/stderr"; exit 10 }
       if (!closed_hdr) { print "error: missing closing ---" > "/dev/stderr"; exit 14 }
     }
   ' "$target" > "$tmp"; then
     exit 1
+  fi
+
+  orig_hdr_bytes=$(cat "$hdr_meta")
+  rm -f "$hdr_meta"
+  if [ "$orig_hdr_bytes" -lt "$orig_size" ]; then
+    tail -c +"$((orig_hdr_bytes + 1))" "$target" >> "$tmp"
   fi
 
   new_size=$(wc -c < "$tmp" | tr -d ' ')

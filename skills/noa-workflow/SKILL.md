@@ -23,12 +23,13 @@ only newline/tab control chars), and writes exact `CommandRequest` JSON files
 wfc_sh="<skill-dir>/scripts/wfc-helper.sh"
 wfc=$("$wfc_sh" find-bin)             # or build widgets/workflow --bin workflow-control
 REPO=$(git rev-parse --show-toplevel)
+d=$(mktemp -d)
 ```
 
 ## 1. Ensure a live controller
 
 ```sh
-"$wfc_sh" ensure-serve --repo "$REPO" > "$TMPDIR/wfc-status.json"
+"$wfc_sh" ensure-serve --repo "$REPO" > "$d/wfc-status.json"
 ```
 
 - If `status` returns `{"protocol_version":1,"view":{...}}`, a controller is live.
@@ -46,13 +47,13 @@ Start is refused while the current run has an active stage (`running`, `waiting`
 instead of cancelling their run. Include clear acceptance criteria in `OBJECTIVE`.
 
 ```sh
-"$wfc" status --repo "$REPO" > "$TMPDIR/status.json"
-rid=$("$wfc_sh" make-start --status-file "$TMPDIR/status.json" \
-  --objective "$OBJECTIVE" --out "$TMPDIR/req-start.json" | cut -f1)
-"$wfc_sh" submit --repo "$REPO" --file "$TMPDIR/req-start.json"
+"$wfc" status --repo "$REPO" > "$d/status.json"
+rid=$("$wfc_sh" make-start --status-file "$d/status.json" \
+  --objective "$OBJECTIVE" --out "$d/req-start.json" | cut -f1)
+"$wfc_sh" submit --repo "$REPO" --file "$d/req-start.json"
 ```
 
-Keep `$TMPDIR/req-start.json` until the outcome is established so any retry
+Keep `$d/req-start.json` until the outcome is established so any retry
 resends the exact same payload and `request_id`.
 
 ## 3. Interpret results
@@ -76,23 +77,23 @@ States: `pending`, `running`, `waiting`, `uncertain`, `succeeded`, `failed`,
 time from a fresh `status` snapshot:
 
 ```sh
-"$wfc" status --repo "$REPO" > "$TMPDIR/status.json"
-"$wfc_sh" waiting --status-file "$TMPDIR/status.json"
+"$wfc" status --repo "$REPO" > "$d/status.json"
+"$wfc_sh" waiting --status-file "$d/status.json"
 ```
 
 - **`kind: "approval"`** (draft-PR gate): approve with the current view's digest:
   ```sh
-  "$wfc_sh" make-approve --status-file "$TMPDIR/status.json" \
-    --node "$NODE_ID" --out "$TMPDIR/req-approve-$NODE_ID.json"
-  "$wfc_sh" submit --repo "$REPO" --file "$TMPDIR/req-approve-$NODE_ID.json"
+  "$wfc_sh" make-approve --status-file "$d/status.json" \
+    --node "$NODE_ID" --out "$d/req-approve-$NODE_ID.json"
+  "$wfc_sh" submit --repo "$REPO" --file "$d/req-approve-$NODE_ID.json"
   ```
 - **Agent stage with `input_sequence` set** (permission or question): read
   `message`, pick the reply implied by the objective (allow safe in-worktree
   commands/tests), and submit:
   ```sh
-  "$wfc_sh" make-answer --status-file "$TMPDIR/status.json" \
-    --node "$NODE_ID" --answer "$ANSWER" --out "$TMPDIR/req-answer-$NODE_ID.json"
-  "$wfc_sh" submit --repo "$REPO" --file "$TMPDIR/req-answer-$NODE_ID.json"
+  "$wfc_sh" make-answer --status-file "$d/status.json" \
+    --node "$NODE_ID" --answer "$ANSWER" --out "$d/req-answer-$NODE_ID.json"
+  "$wfc_sh" submit --repo "$REPO" --file "$d/req-answer-$NODE_ID.json"
   ```
 - If multiple nodes wait at once, re-read `status` after each submit (or give
   each request its own distinct `request_id`; `wfc-helper.sh` generates unique

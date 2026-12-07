@@ -236,6 +236,25 @@ mod tests {
     }
 
     #[test]
+    fn start_request_without_definition_keeps_its_digest() {
+        let fixtures: [(&str, &str); 2] = [
+            (
+                r#"{"schema_version":1,"request_id":"start-fixture","expected_version":3,"expected_run_id":null,"expected_planning_id":null,"intent":{"kind":"start","objective":"Keep this digest","origin_task":null}}"#,
+                "5d3ec5ed3ee1dfb0c8347340be5d452ade6c928de04279710eecbad0f76aaca9",
+            ),
+            (
+                r#"{"schema_version":1,"request_id":"start-task-fixture","expected_version":4,"expected_run_id":"run-1","expected_planning_id":null,"intent":{"kind":"start","objective":"From a task","origin_task":{"repo":"/repo","task":"t-1","task_key":"{\"local\":\"t-1\"}","title":"Task one","objective_digest":"00"}}}"#,
+                "3bfb98f0425dfe1ae725adfd5420a1b88d16ee3557b07b6bff5d13d97eaac3b5",
+            ),
+        ];
+        for (bytes, digest) in fixtures {
+            let request: CommandRequest = serde_json::from_str(bytes).unwrap();
+            assert_eq!(serde_json::to_string(&request).unwrap(), bytes);
+            assert_eq!(request.digest().unwrap(), digest);
+        }
+    }
+
+    #[test]
     fn requests_reject_missing_observed_id_fields() {
         for fields in [
             vec!["expected_run_id"],

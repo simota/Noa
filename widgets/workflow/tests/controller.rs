@@ -289,6 +289,7 @@ fn a_lost_socket_reply_is_recovered_without_starting_a_second_run() {
         Intent::Start {
             objective: "Keep the accepted job when its reply is lost".into(),
             origin_task: None,
+            definition: None,
         },
     );
     let wire = Request::Submit {
@@ -380,6 +381,7 @@ fn an_old_run_identity_is_refused_even_with_the_current_store_revision() {
         Intent::Start {
             objective: "Check a stale run guard".into(),
             origin_task: None,
+            definition: None,
         },
     );
     client.submit(start).unwrap();

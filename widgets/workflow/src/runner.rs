@@ -59,6 +59,8 @@ pub enum Intent {
     Start {
         objective: String,
         origin_task: Option<crate::tasks::TaskOrigin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<WorkflowDefinition>,
     },
     Generate {
         objective: String,
@@ -671,10 +673,16 @@ impl Worker {
         if let Intent::Start {
             objective,
             origin_task,
+            definition,
         } = &request.intent
         {
             let mut engine = self
-                .prepare_start(objective.clone(), origin_task.clone(), now())
+                .prepare_start(
+                    objective.clone(),
+                    origin_task.clone(),
+                    definition.clone(),
+                    now(),
+                )
                 .map_err(|error| CommandError::new(CommandErrorCode::InvalidRequest, error))?;
             let effects = engine
                 .handle(Input::Start { now: now() })
@@ -1069,6 +1077,7 @@ impl Worker {
         &mut self,
         objective: String,
         origin_task: Option<crate::tasks::TaskOrigin>,
+        definition: Option<WorkflowDefinition>,
         now: u64,
     ) -> Result<Engine, String> {
         if self.planning.as_ref().is_some_and(Planning::active) {
@@ -1076,6 +1085,12 @@ impl Worker {
         }
         if let Some(origin) = &origin_task {
             origin.validate(&self.repository, &objective)?;
+        }
+        if let Some(issue) = definition
+            .as_ref()
+            .and_then(|definition| definition.validate().into_iter().next())
+        {
+            return Err(format!("開始する定義が不正です: {}", issue.message));
         }
         if self
             .engine
@@ -1098,7 +1113,7 @@ impl Worker {
         let target = git::snapshot(&self.repository, &base)?;
         let id = format!("run-{now}-{}", self.stored.version);
         let definition = crate::adapters::ipc::freeze_assignments(
-            self.stored.definition.clone(),
+            definition.unwrap_or_else(|| self.stored.definition.clone()),
             crate::adapters::ipc::detect_agent,
         )?;
         let engine = Engine::new(
@@ -1225,8 +1240,9 @@ impl Worker {
             Intent::Start {
                 objective,
                 origin_task,
+                definition,
             } => {
-                let engine = self.prepare_start(objective, origin_task, now)?;
+                let engine = self.prepare_start(objective, origin_task, definition, now)?;
                 self.save_engine(engine)?;
                 Input::Start { now }
             }
@@ -1547,6 +1563,7 @@ mod tests {
             Intent::Start {
                 objective: "Persist this request once".into(),
                 origin_task: None,
+                definition: None,
             },
         );
         let before_version = worker.stored.version;
@@ -1571,6 +1588,7 @@ mod tests {
             Intent::Start {
                 objective: "A later intentional run".into(),
                 origin_task: None,
+                definition: None,
             },
         );
         let second_receipt = worker.submit(second).unwrap();
@@ -1586,6 +1604,102 @@ mod tests {
         assert_eq!(worker.stored, after);
     }
 
+    fn definition_without_pull_request() -> WorkflowDefinition {
+        let mut definition = WorkflowDefinition::standard();
+        definition.name = "Factory unit".into();
+        definition
+            .nodes
+            .retain(|node| node.kind != NodeKind::PullRequest);
+        definition.edges.retain(|edge| edge.to != "pr");
+        for node in &mut definition.nodes {
+            if node.kind.uses_agent() {
+                node.agent.provider = "claude".into();
+                node.agent.effort = Some("medium".into());
+            }
+        }
+        definition.limits.max_cost_microusd = Some(1);
+        definition.limits.allow_unknown_cost = false;
+        assert!(definition.validate().is_empty());
+        definition
+    }
+
+    #[test]
+    fn start_with_definition_keeps_the_saved_draft() {
+        let (_directory, mut worker) = idle_worker();
+        let saved = worker.stored.definition.clone();
+        let definition = definition_without_pull_request();
+        let request = command(
+            &worker,
+            "start-with-definition",
+            Intent::Start {
+                objective: "Run the factory graph".into(),
+                origin_task: None,
+                definition: Some(definition.clone()),
+            },
+        );
+        let receipt = worker.submit(request).unwrap();
+        assert_eq!(receipt.status, CommandStatus::Completed);
+        let run = worker.engine.as_ref().unwrap().run();
+        assert_eq!(receipt.run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(run.definition.name, definition.name);
+        assert_eq!(run.definition.nodes, definition.nodes);
+        assert_eq!(run.definition.edges, definition.edges);
+        assert!(run.definition.node("pr").is_none());
+        let persisted = Store::open(worker.root.clone())
+            .unwrap()
+            .load()
+            .unwrap()
+            .unwrap();
+        for stored in [&worker.stored, &persisted] {
+            assert_eq!(stored.definition, saved);
+            assert_eq!(stored.definition.revision, saved.revision);
+            assert_eq!(
+                stored.run.as_ref().map(|run| run.definition.name.as_str()),
+                Some("Factory unit")
+            );
+        }
+    }
+
+    #[test]
+    fn start_with_invalid_definition_is_refused_before_a_run_exists() {
+        let (_directory, mut worker) = idle_worker();
+        let before = worker.stored.clone();
+        let previous_run = worker.engine.as_ref().unwrap().run().id.clone();
+        let mut definition = definition_without_pull_request();
+        definition.edges.push(crate::model::Edge {
+            from: "approval".into(),
+            to: "missing".into(),
+            artifact: crate::model::ArtifactKind::Approval,
+        });
+        assert!(!definition.validate().is_empty());
+        let request = command(
+            &worker,
+            "start-with-invalid-definition",
+            Intent::Start {
+                objective: "Must not start".into(),
+                origin_task: None,
+                definition: Some(definition),
+            },
+        );
+        let error = worker.submit(request).unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::InvalidRequest);
+        assert!(error.receipt.is_none());
+        assert_eq!(worker.stored, before);
+        assert_eq!(worker.engine.as_ref().unwrap().run().id, previous_run);
+        let persisted = Store::open(worker.root.clone())
+            .unwrap()
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(
+            !persisted
+                .command_receipts
+                .contains_key("start-with-invalid-definition")
+        );
+        assert_eq!(persisted.run, before.run);
+        assert!(!worker.adapters.connected());
+    }
+
     #[test]
     fn a_start_that_cannot_commit_never_installs_the_new_run_or_its_receipt() {
         use std::os::unix::fs::symlink;
@@ -1598,6 +1712,7 @@ mod tests {
             Intent::Start {
                 objective: "Do not dispatch".into(),
                 origin_task: None,
+                definition: None,
             },
         );
         let receipt = CommandReceipt::new(&request, request.digest().unwrap(), now());
@@ -1810,6 +1925,7 @@ mod tests {
                 intent: Intent::Start {
                     objective: "x".repeat(crate::command::MAX_COMMAND_BYTES),
                     origin_task: None,
+                    definition: None,
                 },
                 ..valid.clone()
             },
@@ -1867,6 +1983,7 @@ mod tests {
             Intent::Start {
                 objective: "Do not execute a draft still being planned".into(),
                 origin_task: None,
+                definition: None,
             },
         ] {
             assert!(worker.intent(intent).unwrap_err().contains("計画作成"));
@@ -2202,6 +2319,7 @@ mod tests {
                 .act(Intent::Start {
                     objective: String::new(),
                     origin_task: None,
+                    definition: None,
                 })
                 .unwrap();
             channel.act(Intent::Resume).unwrap(); // The saved duration limit has expired.
@@ -2279,6 +2397,7 @@ mod tests {
             .act(Intent::Start {
                 objective: "The explicitly started task".into(),
                 origin_task: None,
+                definition: None,
             })
             .unwrap();
         channel.clone().finish_autonomous().unwrap();
@@ -2320,6 +2439,7 @@ mod tests {
             .act(Intent::Start {
                 objective: "queued immediately before closing".into(),
                 origin_task: None,
+                definition: None,
             })
             .unwrap();
         channel.finish_autonomous().unwrap();

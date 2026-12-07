@@ -2469,6 +2469,7 @@ impl WorkflowScreen {
                             workflow::model::digest_bytes(self.objective.as_bytes());
                         origin
                     }),
+                    definition: None,
                 })?;
                 self.start_pending = true;
             }

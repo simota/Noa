@@ -105,6 +105,8 @@ workflow-control paths --repo /absolute/project --run-id run-123-4
 
 workflow-control evidence \
   --repo /absolute/project --run-id run-123-4
+
+workflow-control metrics --repo /absolute/project --json
 ```
 
 Each subcommand accepts `--help`. A value beginning with `-` must use the
@@ -147,6 +149,33 @@ SHA-256. Like `run`, it neither connects to a controller nor creates state.
 The run must have a saved snapshot. A symlinked file, a path leaving its bundle
 (other than an implementation's `changes.patch` under the run's `jobs/`), a
 file over 8 MiB or a changed file is refused with `unavailable` and exit code 1.
+
+### Measure saved runs
+
+`metrics [--json]` reads every saved `runs/<run-id>/run.json` with the same
+bounds and checks as `run`, and measures each run from its events. Without
+`--json` it prints an aligned table, one row per run, then the summary. With
+`--json` it returns
+`{"protocol_version":1,"runs":[...],"tasks":[...],"summary":{...},"skipped":[...]}`.
+Like `run`, it neither connects to a controller nor creates state. A
+snapshot that is missing, malformed, symlinked, over 32 MiB or for another
+repository is listed in `skipped` as `{"path","reason"}` and does not hide
+the others.
+
+| Run field | Meaning |
+| --- | --- |
+| `lead_time_ms` | Last event's time minus `started_at` when the run is `succeeded`, `failed` or `canceled`; otherwise `null`. A failed run can still be retried; its `state` says which snapshot was measured. |
+| `rework_count` | `repair`, `retry` and `retry_scheduled` events, plus each `retry_target` not immediately followed by a `retry` of the same stage. |
+| `first_pass_yield` | `null` without a Review or Verify stage. With every Review and Verify stage succeeded, `true` when `rework_count` is 0. Otherwise `false` for a finished run, `null` for one still open. |
+| `approval_waits` | `approval_waiting` paired with the stage's next `approved` or `approval_invalidated`: `node_id`, `waiting_at`, `decided_at`, `decision`, `wait_ms`. |
+| `approval_pending` | A wait ended by `invalidated` or `canceled`, or not ended yet: `node_id`, `since`. |
+
+`tasks` groups runs by `origin_task.task_key` (`null` for runs without an
+origin): `run_ids`, `lead_time_ms` from the first run's start to the last run's
+final event when the last run is finished, summed `rework_count`, the first
+run's `first_pass_yield` and summed decided `approval_wait_ms`. `summary` has
+`run_count`, `first_pass_yield_rate` (`true / (true + false)`),
+`median_lead_time_ms`, total `rework_count` and `median_approval_wait_ms`.
 
 ### Submit a command against an observed view
 

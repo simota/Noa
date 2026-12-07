@@ -21,6 +21,7 @@ Usage:
   workflow-control run [--repo PATH] --run-id ID
   workflow-control paths [--repo PATH] [--run-id ID]
   workflow-control evidence [--repo PATH] --run-id ID
+  workflow-control metrics [--repo PATH] [--json]
 
 The repository defaults to the current directory. Status, submit and receipt
 connect to an existing owner; they do not start a runner. Serve stays in the
@@ -30,8 +31,11 @@ Run reads a saved run by ID, including older runs, without starting or connectin
 to a controller. Use status for the current live view.
 Paths prints the repository's Workflow state root and, with --run-id, that
 run's directory; it creates nothing. Evidence lists a saved run's evidence
-bundles with absolute paths after checking every file's hash. Neither
-starts or connects to a controller.
+bundles with absolute paths after checking every file's hash. Metrics
+measures every saved run's lead time, rework, first-pass yield and approval
+waits from its events, as an aligned table or, with --json, one JSON object;
+unreadable runs are listed as skipped. None of these starts or connects to a
+controller.
 
 Submit reads one versioned CommandRequest with an explicit request_id,
 expected_version, expected_run_id and expected_planning_id. Approval still
@@ -53,6 +57,7 @@ enum Operation {
     Run(String),
     Paths(Option<String>),
     Evidence(String),
+    Metrics { json: bool },
     Help,
 }
 
@@ -73,7 +78,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if !matches!(
         name.as_str(),
-        "serve" | "status" | "submit" | "receipt" | "run" | "paths" | "evidence"
+        "serve" | "status" | "submit" | "receipt" | "run" | "paths" | "evidence" | "metrics"
     ) {
         return Err(format!("不明な操作です: {name}"));
     }
@@ -81,12 +86,22 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut file = None;
     let mut request_id = None;
     let mut run_id = None;
+    let mut json = false;
     while let Some(argument) = args.next() {
         if matches!(argument.as_str(), "--help" | "-h") {
             return Ok(Args {
                 operation: Operation::Help,
                 repository: PathBuf::new(),
             });
+        }
+        if argument == "--json" {
+            if name != "metrics" {
+                return Err("--jsonはmetricsだけで指定できます".into());
+            }
+            if std::mem::replace(&mut json, true) {
+                return Err("--jsonは一度だけ指定してください".into());
+            }
+            continue;
         }
         let (key, value) = match argument.split_once('=') {
             Some((key, value)) => (key.to_owned(), value.to_owned()),
@@ -129,6 +144,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         ("paths", None, None, id) => Operation::Paths(id),
         ("evidence", None, None, Some(id)) => Operation::Evidence(id),
         ("evidence", None, None, None) => return Err("evidenceには--run-idが必要です".into()),
+        ("metrics", None, None, None) => Operation::Metrics { json },
         _ => return Err("操作に対応しない引数が含まれています".into()),
     };
     Ok(Args {
@@ -292,6 +308,28 @@ fn execute(args: Args) -> Result<(), CommandError> {
         );
         return Ok(());
     }
+    if let Operation::Metrics { json } = args.operation {
+        let repository =
+            workflow::adapters::git::repository(&args.repository).map_err(unavailable)?;
+        let state_root = workflow::bundle::state_root(&repository).map_err(unavailable)?;
+        let (runs, skipped) = workflow::metrics::load(&state_root, &repository);
+        let report = workflow::metrics::compute(&runs);
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "runs": report.runs,
+                    "tasks": report.tasks,
+                    "summary": report.summary,
+                    "skipped": skipped,
+                })
+            );
+        } else {
+            print!("{}", workflow::metrics::table(&report, &skipped));
+        }
+        return Ok(());
+    }
     let client = Client::new(args.repository)
         .map_err(|message| CommandError::new(CommandErrorCode::Unavailable, message))?;
     let output = match args.operation {
@@ -311,7 +349,8 @@ fn execute(args: Args) -> Result<(), CommandError> {
         | Operation::Serve
         | Operation::Run(_)
         | Operation::Paths(_)
-        | Operation::Evidence(_) => unreachable!(),
+        | Operation::Evidence(_)
+        | Operation::Metrics { .. } => unreachable!(),
     };
     println!("{output}");
     Ok(())
@@ -359,7 +398,9 @@ mod tests {
         let parsed = args(&["run", "--run-id=run-123", "--repo", "/a repo"]).unwrap();
         assert_eq!(parsed.repository, PathBuf::from("/a repo"));
         assert_eq!(parsed.operation, Operation::Run("run-123".into()));
-        for operation in ["serve", "status", "submit", "receipt", "run", "paths", "evidence"] {
+        for operation in [
+            "serve", "status", "submit", "receipt", "run", "paths", "evidence", "metrics",
+        ] {
             assert_eq!(args(&[operation, "--help"]).unwrap().operation, Operation::Help);
         }
     }
@@ -387,6 +428,31 @@ mod tests {
             vec!["evidence", "--run-id", "a", "--request-id", "r"],
             vec!["paths", "--file", "request.json"],
             vec!["paths", "--run-id", "--repo=/r"],
+        ] {
+            assert!(args(&values).is_err(), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn parser_accepts_metrics() {
+        let parsed = args(&["metrics", "--repo", "/a repo"]).unwrap();
+        assert_eq!(parsed.repository, PathBuf::from("/a repo"));
+        assert_eq!(parsed.operation, Operation::Metrics { json: false });
+        assert_eq!(
+            args(&["metrics", "--json", "--repo=/r"]).unwrap().operation,
+            Operation::Metrics { json: true }
+        );
+        for values in [
+            vec!["metrics", "--run-id", "run-1"],
+            vec!["metrics", "--json", "--run-id=run-1"],
+            vec!["metrics", "--file", "request.json"],
+            vec!["metrics", "--json", "--file=-"],
+            vec!["metrics", "--request-id", "r"],
+            vec!["metrics", "--json", "--json"],
+            vec!["metrics", "--json=true"],
+            vec!["metrics", "--repo", "--json"],
+            vec!["status", "--json"],
+            vec!["run", "--run-id", "run-1", "--json"],
         ] {
             assert!(args(&values).is_err(), "{values:?}");
         }

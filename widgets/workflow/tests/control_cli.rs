@@ -10,7 +10,9 @@ fn cli() -> Command {
 #[test]
 fn subcommand_help_does_not_need_a_repository_or_controller() {
     let directory = tempfile::tempdir().unwrap();
-    for operation in ["serve", "status", "submit", "receipt", "run", "paths", "evidence"] {
+    for operation in [
+        "serve", "status", "submit", "receipt", "run", "paths", "evidence", "metrics",
+    ] {
         let output = cli()
             .current_dir(directory.path())
             .args([operation, "--help"])
@@ -31,6 +33,8 @@ fn invalid_arguments_use_stderr_and_exit_two() {
         vec!["receipt", "--run-id", "run-1"],
         vec!["evidence"],
         vec!["paths", "--request-id", "r"],
+        vec!["metrics", "--run-id", "run-1"],
+        vec!["metrics", "--json", "--json"],
     ] {
         let output = cli().args(&arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
@@ -345,6 +349,99 @@ mod saved_runs {
                 file["sha256"].as_str().unwrap()
             );
         }
+        assert_eq!(snapshot(&fixture.data), before);
+        assert!(!fixture.root.join("runner.lock").exists());
+        assert!(!fixture.root.join("workflow.json").exists());
+    }
+
+    #[test]
+    fn metrics_reads_saved_runs_without_a_controller() {
+        let fixture = Fixture::new();
+        let empty = success(
+            fixture
+                .command()
+                .args(["metrics", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(empty["runs"], serde_json::json!([]));
+        assert_eq!(empty["skipped"], serde_json::json!([]));
+        assert!(!fixture.data.exists());
+
+        for id in ["run-first", "run-second"] {
+            let run = fixture.run(id);
+            fs::write_json(&fixture.path(id), &run).unwrap();
+        }
+        fs::atomic_write(&fixture.path("run-broken"), b"{truncated").unwrap();
+        let before = snapshot(&fixture.data);
+
+        let metrics = success(
+            fixture
+                .command()
+                .args(["metrics", "--json"])
+                .output()
+                .unwrap(),
+        );
+        let mut keys: Vec<_> = metrics.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["protocol_version", "runs", "skipped", "summary", "tasks"]
+        );
+        let ids: Vec<_> = metrics["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["run_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["run-first", "run-second"]);
+        let first = &metrics["runs"][0];
+        assert_eq!(first["state"], "pending");
+        assert!(first["task_key"].is_null());
+        assert!(first["lead_time_ms"].is_null());
+        assert!(first["first_pass_yield"].is_null());
+        assert_eq!(first["rework_count"], 0);
+        assert_eq!(first["approval_waits"], serde_json::json!([]));
+        assert_eq!(first["approval_pending"], serde_json::json!([]));
+        assert_eq!(
+            metrics["tasks"],
+            serde_json::json!([{
+                "task_key": null,
+                "run_ids": ["run-first", "run-second"],
+                "lead_time_ms": null,
+                "rework_count": 0,
+                "first_pass_yield": null,
+                "approval_wait_ms": 0,
+            }])
+        );
+        assert_eq!(
+            metrics["summary"],
+            serde_json::json!({
+                "run_count": 2,
+                "first_pass_yield_rate": null,
+                "median_lead_time_ms": null,
+                "rework_count": 0,
+                "median_approval_wait_ms": null,
+            })
+        );
+        let skipped = metrics["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(
+            skipped[0]["path"],
+            serde_json::json!(fixture.path("run-broken"))
+        );
+
+        let table = fixture.command().arg("metrics").output().unwrap();
+        assert!(table.status.success(), "{table:?}");
+        assert!(table.stderr.is_empty(), "{table:?}");
+        let text = String::from_utf8(table.stdout).unwrap();
+        assert!(text.starts_with("RUN"), "{text}");
+        assert!(
+            text.contains("run-first") && text.contains("run-second"),
+            "{text}"
+        );
+        assert!(text.contains("skipped: "), "{text}");
+
         assert_eq!(snapshot(&fixture.data), before);
         assert!(!fixture.root.join("runner.lock").exists());
         assert!(!fixture.root.join("workflow.json").exists());

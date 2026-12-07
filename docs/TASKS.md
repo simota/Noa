@@ -80,6 +80,49 @@ a link back to the selected task. These entries are explicitly labeled as
 Workflow agent reports. They do not register a Review or Verify session and
 do not stand in for those widgets' decisions.
 
+## Start factory tasks without the window
+
+`tasks-intake` hands ready local tasks to Workflow from a script or the
+software factory. It is built from source with the widget
+(`cargo build --manifest-path widgets/tasks/Cargo.toml --bin tasks-intake`)
+and is not part of the app bundle.
+
+```text
+tasks-intake run  --repo PATH --workflow-control PATH --max-per-day N [--max-effort E]
+tasks-intake list --repo PATH
+```
+
+A local task is taken in when it carries the label `factory` (exact,
+case-sensitive) and is ready: Backlog or To do, no unfinished prerequisite,
+and no Tasks agent run left open. GitHub issues and code markers are never
+taken in. A prerequisite on a code marker, or on an issue missing from the
+saved GitHub listing, stays unfinished, so the task waits. A task that
+already has a Workflow result in **関連成果** is never taken in, including
+one started from the Workflow window.
+
+Each `run` starts at most one Workflow run. It writes the same handoff as
+**Workflow で進める** and calls `workflow-control start --request FILE
+--task-origin HANDOFF`, recording `FILE` before the call. A start whose
+outcome is unknown is settled at the next `run`: when `workflow-control
+receipt` knows the file's request ID, the same file is sent again; until then
+nothing else starts. A refused start, or a file whose request Workflow never
+received, keeps its file as `<n>.refused.json`, and the task goes back to the
+queue for the next start with a new file.
+No start is made while Workflow's current run has a running, waiting or
+uncertain stage, or once `N` starts are recorded for the local day.
+`--max-effort` is passed to `workflow-control start` unchanged.
+
+The ledger is under the Tasks data folder,
+`<repo-key>/factory-intake/ledger.json`, with the request files in
+`requests/`. `run` prints one JSON object: `queue` (submitted and queued
+entries, head first), `recovered` and `started` (an entry or null),
+`budget` (`day`, `used`, `max`), and `reason` and `detail` when nothing
+started. `list` prints every entry. A task that stopped being ready while
+queued is marked `withdrawn` and is not taken in again; one whose file
+cannot be read stays queued, and an unreadable tasks folder fails `run`
+before the ledger changes. Nothing calls
+`run` on a schedule; the factory, a person or an external timer does.
+
 ## Plan with the calendar
 
 The calendar has three modes: **予定** (personal due dates), **実績** (actual

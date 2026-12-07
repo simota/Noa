@@ -4,6 +4,7 @@ description = "Tasks widget for Noa: local tasks and the repository's GitHub iss
 version = "0.0.0"
 edition = "2024"
 publish = false
+default-run = "tasks"
 
 [workspace]
 

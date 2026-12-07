@@ -8,6 +8,7 @@ pub mod auto_assign;
 pub mod code;
 pub mod fsx;
 pub mod github;
+pub mod intake;
 pub mod local;
 pub mod model;
 pub mod readiness;

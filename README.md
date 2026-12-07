@@ -1,16 +1,20 @@
 ![Noa](assets/noa-header.jpg)
 
-# Noa
+# Noa — the terminal for running coding agents in parallel
 
-Noa is a terminal emulator that reproduces the observable behavior of
-[Ghostty](https://ghostty.org), written independently in Rust with `winit` and
-`wgpu`. It is macOS-first (Apple Silicon, macOS 13 or later) and also runs on
-Linux (X11 and Wayland).
+Noa is a GPU terminal for macOS and Linux, written in Rust, for developers
+who run several coding agents at once. From any pane, an agent or script
+can start Claude Code, Codex, agy or any command in its own git worktree, send it
+prompts, wait on its reported state and read its output. The board keeps the
+workers that need you on top. [Workflow](docs/WORKFLOW.md) takes a change from
+plan through implementation, review and verification by separate agents to
+your approval and a draft pull request.
 
-It exists to keep Ghostty's behavior and configuration format while adding two
-things: high sustained output throughput (`cat huge.log`, build logs, CI
-streams), and worker panes that a coding agent (Claude Code, Codex, agy) in
-another pane can spawn, prompt, and read through `Noa +ctl`.
+The agents run on your own CLIs and accounts; Noa sends no prompts to a model
+provider itself. Underneath is a full terminal: tabs, splits, the Kitty
+keyboard and graphics protocols, CJK and emoji, and 220–233 MB/s output
+throughput. It is macOS-first (Apple Silicon, macOS 13 or later) and also runs
+on Linux (X11 and Wayland).
 
 ```bash
 # Apple Silicon Mac, from the Homebrew tap in this repository
@@ -79,6 +83,44 @@ tar -xzf "$pkg.tar.gz" -C "$stage"
 
 See [docs/LINUX.md](docs/LINUX.md#installing) for fonts, desktop integration,
 and troubleshooting.
+
+## Agent orchestration
+
+An agent or script in one pane can drive worker panes with `Noa +ctl`: spawn
+Claude Code, Codex, agy, or any command, send prompts, wait on each worker's
+reported state, read its output, and close it. Every command prints one JSON
+object per line. The first spawn opens `Noa +ctl board` beside the
+orchestrator: workers that need a person are queued above the tree of work in
+progress, with a preview of the selected worker's screen. Workers live in
+floating panes stowed on the board.
+
+`+ctl` needs the control server, which is off by default:
+
+```conf
+server-enable = true
+server-scopes = read,control,input
+```
+
+See [docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md#orchestrating-worker-panes)
+for the commands and a full round, and for attention tracking and pane-scoped
+notifications.
+
+## Workflow
+
+Workflow is a visual editor and runner for one development cycle. Describe
+the objective and its completion criteria, and Noa's orchestrator drafts the
+stages as an editable graph; nothing runs until you start it. The standard
+graph plans and implements the change, then has separate agents review and
+verify it in their own worktrees. The run waits for your approval of the exact
+target and evidence, and only then pushes the approved commit and opens a
+draft pull request. Every result is saved with the graph and repository
+version it belongs to.
+
+Open **Workflow** from the command palette, or from the View menu on macOS.
+`workflow-control` starts and follows the same runs from a script or an agent.
+It uses your installed agent CLIs, Git and the GitHub CLI. See
+[docs/WORKFLOW.md](docs/WORKFLOW.md) for stages, evidence and publication, and
+[docs/BOT.md](docs/BOT.md) for `workflow-control`.
 
 ## Usage
 
@@ -178,27 +220,6 @@ commented out and the files they name are not followed.
 
 The import writes the Noa configuration path above and refuses to overwrite an
 existing file; move it aside first if you want to replace it.
-
-## Agent orchestration
-
-An agent or script in one pane can drive worker panes with `Noa +ctl`: spawn
-Claude Code, Codex, agy, or any command, send prompts, wait on each worker's
-reported state, read its output, and close it. Every command prints one JSON
-object per line. The first spawn opens `Noa +ctl board` beside the
-orchestrator: workers that need a person are queued above the tree of work in
-progress, with a preview of the selected worker's screen. Workers live in
-floating panes stowed on the board.
-
-`+ctl` needs the control server, which is off by default:
-
-```conf
-server-enable = true
-server-scopes = read,control,input
-```
-
-See [docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md#orchestrating-worker-panes)
-for the commands and a full round, and for attention tracking and pane-scoped
-notifications.
 
 ## Performance
 

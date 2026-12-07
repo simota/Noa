@@ -5,24 +5,58 @@ description: Read, create, take and report on a repository's tasks for coding ag
 
 # Tasks: local tasks and GitHub issues
 
-A repository's tasks come from two sources, shown together by the Noa Tasks
+A repository's tasks come from three sources shown together by the Noa Tasks
 widget (`docs/specs/task-widget.md`) and readable without it:
 
 | Source | Where | You may |
 |---|---|---|
 | Local task | `<repo>/.noa/tasks/t-<millis>.md`, one file per task | read, create, edit, close |
-| GitHub issue | the `origin` repository on GitHub, through `gh` | read only |
-| Code marker | a `TODO:` / `FIXME:` / `#TODO(agent):` comment in a tracked file | read only; remove it when its work is done |
+| GitHub issue | `origin` on GitHub via `gh` | read only |
+| Code marker | `TODO:` / `FIXME:` / `#TODO(agent):` in tracked files | read only; remove when done |
 
-`<repo>` is `git rev-parse --show-toplevel` of the checkout you work in. In a
-linked worktree that is the worktree, so a task created there stays in that
-worktree; create it in the main worktree
-(`git worktree list | head -1`) when it should outlive the branch.
+`<repo>` is `git rev-parse --show-toplevel` of your checkout. In a linked
+worktree, pass `--main` to store tasks in the main worktree so they outlive
+the branch (`git worktree list --porcelain | awk '/^worktree /{print substr($0,10); exit}'`).
+`<repo>/.noa/` is gitignored; never commit local tasks or move them into tracked files.
 
-`<repo>/.noa/` is gitignored: local tasks are this machine's checkout only and
-are never committed. Do not move them into tracked files.
+## Helper script (preferred for local tasks)
 
-## The local task file
+Run `scripts/noa-tasks.sh` directly (resolved relative to this `SKILL.md`, even
+via symlink; do not read its source — run `--help` if needed). It enforces the
+exact header parser, 1 MiB limit, atomic creation/close, CRLF handling, implicit
+`state: open` insertion, body preservation, and error reporting for malformed
+files:
+
+```sh
+tasks_sh="<skill-dir>/scripts/noa-tasks.sh"
+
+# Create atomically (add --main from a linked worktree to write to the main checkout)
+"$tasks_sh" create --main --title "Reflow loses cursor row" --labels "bug, grid" \
+  --body "Details and done condition."
+
+# Close atomically (inserts or updates state: closed in header only; keeps extra keys and body)
+"$tasks_sh" close --main t-1700000000100
+
+# List local tasks (TSV: id, state|error, labels, title|reason; reports malformed files)
+"$tasks_sh" list --main
+```
+
+Also list open GitHub issues (read-only) and tracked code markers when asked for all tasks:
+
+```sh
+gh issue list --state open --limit 200 --json number,title,labels,url
+git grep -n -I -E '(^|[^A-Za-z0-9_`])#?(TODO|FIXME)(\([^)]*\))?:' -- . \
+  ':(exclude,glob)**/vendor/**' ':(exclude,glob)**/third_party/**' \
+  ':(exclude,glob)**/third-party/**' ':(exclude,glob)**/node_modules/**'
+```
+
+If `gh` is unauthenticated or there is no GitHub remote, say so and continue
+with local tasks; never run `gh auth login`. Read one issue with
+`gh issue view N --json title,body,comments`. Present local tasks (`local t-…`),
+issues (`#N`), and any malformed local task errors together; do not guess which
+tasks the widget currently has an agent running on.
+
+## Local task file format (manual fallback)
 
 ```text
 ---
@@ -33,17 +67,15 @@ labels: bug, grid
 Free Markdown body: what is wrong, where to look, what done means.
 ```
 
-- The header is `key: value` lines between two `---` lines, not YAML: no
-  quotes, no lists, no nesting. `title` is required. `state` is `open` or
-  `closed` (absent means `open`). `labels` is comma-separated. Keep any other
-  key you find as it is.
-- Name a new file `t-<milliseconds since the epoch>.md`; if that name exists,
-  add `-2`, `-3`, ….
-- Write it whole in one step (to a temporary name in the same directory, then
-  `ln` it to its name, which fails rather than replace a task already there),
-  so the widget never reads half a file and two tasks made in the same second
-  both survive. Create the directory and its `.gitignore` holding `*` if they
-  are missing:
+- Header is `key: value` lines between two `---` lines (not YAML: no quotes,
+  lists, or nesting). `title` is required; `state` is `open` (default when
+  absent) or `closed`; `labels` is comma-separated. Keep unknown header keys.
+- File size limit is 1 MiB. Close only a task the human asked to close or one
+  your task file names as done by you. When closing manually, update or insert
+  `state: closed` inside the `---` header only (never touch the body, and do not
+  assume `state: open` already exists) via temp file + `mv`.
+- Manual atomic creation (temp file + `ln` to avoid clobbering same-second tasks
+  or symlinks):
 
 ```sh
 repo=$(git rev-parse --show-toplevel)
@@ -55,6 +87,7 @@ tmp="$dir/.$base.$$.tmp"
 cat > "$tmp" <<'EOF'
 ---
 title: …
+state: open
 labels: …
 ---
 …
@@ -67,63 +100,18 @@ done
 rm -f "$tmp"
 ```
 
-- To close a local task, change `state: open` to `state: closed` (same
-  write-whole-then-`mv`). Close only a task the human asked you to close or one
-  your own task file names as done by you; reporting a task finished is not
-  closing it (below).
-
-## Listing every task
-
-```sh
-repo=$(git rev-parse --show-toplevel)
-# Local: id, state, title
-for f in "$repo"/.noa/tasks/t-*.md; do
-  [ -f "$f" ] || continue
-  awk -v id="$(basename "$f" .md)" '
-    NR==1 && $0!="---" {exit}
-    NR>1 && $0=="---" {printf "%s\t%s\t%s\n", id, (s?s:"open"), t; exit}
-    /^title: / {t=substr($0,8)} /^state: / {s=substr($0,8)}' "$f"
-done
-# GitHub: open issues (read only)
-gh issue list --state open --limit 200 --json number,title,labels,url
-# Code: markers in tracked files, vendored code left out
-git grep -n -I -E '(^|[^A-Za-z0-9_`])#?(TODO|FIXME)(\([^)]*\))?:' -- . \
-  ':(exclude,glob)**/vendor/**' ':(exclude,glob)**/third_party/**' \
-  ':(exclude,glob)**/third-party/**' ':(exclude,glob)**/node_modules/**'
-```
-
-If `gh` says it is not authenticated or the repository is not on GitHub, say
-so and go on with the local tasks; do not run `gh auth login` yourself. Read
-one issue in full with `gh issue view N --json title,body,comments`.
-
-Present them as one list, local and GitHub mixed, marked `local t-…` or
-`#N`. A task the widget has an agent on is visible only in the widget (its
-run log is not in the repository), so do not guess which are taken.
-
 ## Started on a task by the widget
 
-The widget starts you with a prompt that names
-`<workdir>/.noa/tasks/runs/<run-id>/task.md` and with `NOA_RESULT` set.
+When launched with `<workdir>/.noa/tasks/runs/<run-id>/task.md` and `NOA_RESULT`:
 
-1. Read the task file. It names the task (a local id or an issue URL), its
-   text, and the directory you work in (often a fresh worktree on its own
-   branch).
-2. Do the task there. Commit on that branch when the task file says so;
-   never push, never switch branches, never merge.
-3. Write your report to `$NOA_RESULT` before you finish: what you changed (files, commits),
-   how you checked it (commands and their outcome), and what is left. For an
-   issue, put `Fixes #N` in the commit message only when the work fully fixes
-   it. The widget shows the task as 確認待ち once you end with the report
-   written, and shows the report beside it.
-4. Do not close the task, local or GitHub. Moving it to 完了 is the human's
-   decision after reading your report.
-5. Something you found that is outside the task: record it as a new local
-   task (above) and name it in the report, instead of doing it.
+1. Read the task file for the target (local ID or issue URL), instructions, and workdir.
+2. Complete the work there; commit on that branch if instructed; never push, switch branches, or merge.
+3. Write your report to `$NOA_RESULT` before finishing (changes, commits, checks run and outcomes, what remains). Use `Fixes #N` only when the issue is fully fixed.
+4. Do not close the task (local or GitHub): moving it to 完了 is the human's decision after reading the report.
+5. Record out-of-scope findings as new local tasks and cite their IDs in the report.
 
 ## Never
 
-- Write to GitHub: no `gh issue create/edit/close/comment`, no labels, no
-  Projects. The tasks model is read-only on GitHub.
-- Edit a local task file another agent may be working from, beyond `state`;
-  add a new task instead.
-- Delete a task file. A task that should not exist is closed.
+- Write to GitHub (`gh issue create/edit/close/comment`, labels, Projects).
+- Edit a local task file another agent may be working from beyond `state`; add a new task instead.
+- Delete a task file; close it instead.

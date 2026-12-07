@@ -21,5 +21,5 @@ env_logger.workspace = true
 name = "Noa"
 identifier = "com.simota.noa"
 category = "public.app-category.developer-tools"
-short_description = "A faithful Rust clone of the Ghostty terminal emulator."
+short_description = "The terminal for running coding agents in parallel."
 icon = ["../../assets/noa.icns"]

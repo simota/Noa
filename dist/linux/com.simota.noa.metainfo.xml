@@ -4,12 +4,15 @@
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <name>Noa</name>
-  <summary>GPU-accelerated terminal emulator written in Rust</summary>
+  <summary>The terminal for running coding agents in parallel</summary>
   <description>
     <p>
-      Noa is a Ghostty-compatible terminal emulator written in Rust. It reads
-      Ghostty-style configuration files, ships the Ghostty theme catalog, and
-      renders with a GPU-accelerated cell renderer.
+      Noa is the terminal for developers who run several coding agents at
+      once. Run Claude Code, Codex and agy in parallel from one terminal, watch
+      a board that puts workers waiting on a person at the top, and merge only
+      what separate agents have reviewed and verified. Underneath it is a full
+      GPU-rendered terminal that reads Ghostty-style configuration and ships
+      the Ghostty theme catalog.
     </p>
   </description>
   <launchable type="desktop-id">com.simota.noa.desktop</launchable>

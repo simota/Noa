@@ -1,0 +1,80 @@
+# Agent skills
+
+`skills/` holds agent skills that teach Claude Code, Codex and agy how to use
+Noa: orchestrate worker panes, run a goal unattended, drive Workflow, work with
+repository tasks, and open or build repository widgets. Each skill is a
+directory with a `SKILL.md`, whose `description` tells the agent when to load
+it, and the reference files it reads on demand.
+
+## Installing
+
+The skills are installed from a clone of this repository, so they follow it as
+it updates. A Homebrew or release install of Noa does not include them; clone
+the repository first if you have no checkout:
+
+```sh
+git clone https://github.com/simota/Noa.git
+cd Noa
+scripts/install-agent-skill.sh
+```
+
+`scripts/install-agent-skill.sh` links every `skills/*/` directory into each
+agent's skills directory:
+
+| Agent | Skills directory |
+|---|---|
+| Claude Code | `~/.claude/skills` |
+| Codex | `~/.codex/skills` |
+| agy | `~/.gemini/antigravity-cli/skills` |
+
+With no options it installs for every agent whose home directory (`~/.claude`,
+`~/.codex`, `~/.gemini/antigravity-cli`) exists and skips the others.
+
+```sh
+scripts/install-agent-skill.sh                 # every agent found on this machine
+scripts/install-agent-skill.sh --agent codex   # only that agent (repeatable)
+scripts/install-agent-skill.sh --dir DIR       # another skills directory, e.g. a project's .claude/skills
+scripts/install-agent-skill.sh --uninstall     # remove the links (combine with --agent or --dir)
+```
+
+- Each skill is a symbolic link to the checkout: `git pull` updates it, and
+  moving or deleting the checkout breaks it. Run the script again from the new
+  location after a move.
+- Anything already at a destination that is not this link is left alone and
+  reported; the script then exits with status 1.
+- Running it again is safe: installed links are reported as already installed.
+- If an agent session that was already running does not list a new skill,
+  start a new session.
+
+### Setting up Noa for the skills
+
+Most skills drive Noa through `Noa +ctl`, which needs the control server. It
+is off by default; add this to `~/.config/noa/config`:
+
+```conf
+server-enable = true
+server-scopes = read,control,input
+```
+
+Run the agent inside a Noa pane: Noa sets `NOA_BIN` there, and the skills that
+need a live Noa stop when it is unset. If your agent runs its shell in a
+sandbox, it may have to run `+ctl` outside it; the skill says so when the
+connection is refused.
+
+## The skills
+
+In Claude Code, type `/<name>` to load a skill directly; every agent also
+loads one on its own when a request matches its description (Japanese phrasings
+are listed there too, e.g. 並列で or タスクに積んで).
+
+| Skill | What it does | Needs |
+|---|---|---|
+| `noa-orchestration` | Delegates work to worker panes running Claude Code, Codex, agy or a plain command, each on a model tier sized to its task, optionally in its own git worktree, and checks their reports. The workers appear on the board, most urgent first | A Noa pane with the control server |
+| `noa-factory` | Runs a goal to completion as a design → implement → review → verify loop, delegating every step through `noa-orchestration` and merging only what passes. Can run unattended | A Noa pane with the control server, and `noa-orchestration` installed |
+| `noa-workflow` | Starts and follows a [Workflow](WORKFLOW.md) run (plan → implement → review → verify → approval → draft PR) through the headless `workflow-control` CLI. Acting as the bot, it approves the draft-PR gate and answers agent waits itself | `workflow-control` ([BOT.md](BOT.md)), Noa's server, a signed-in agent CLI and an authenticated `gh` |
+| `noa-tasks` | Lists, creates, takes and reports on a repository's tasks: local tasks in `.noa/tasks/*.md` together with its open GitHub issues, as the Tasks widget shows them ([TASKS.md](TASKS.md)). GitHub is read only | `gh` for issues; local tasks work without it |
+| `noa-widgets` | Opens, updates and closes [repository widgets](REPOSITORY_WIDGETS.md) and handles their button events through `Noa +ctl widget` | The control server for live widgets; schema, validate and preview work offline |
+| `noa-widget-creator` | Creates or edits a repository widget's `widget.json`, data schema, fixtures and action docs, then validates and previews it offline | A `Noa` executable; no server |
+
+`noa-orchestration` and `noa-factory` are described further in
+[AGENT_WORKFLOW.md](AGENT_WORKFLOW.md#orchestrating-worker-panes).

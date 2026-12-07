@@ -477,6 +477,7 @@ If the timeline is empty, distinguish registration from publication:
 
 ### A skill for the orchestrating agent
 
+[SKILLS.md](SKILLS.md) lists every skill and what each needs.
 `skills/noa-orchestration/` is an agent skill: `SKILL.md` tells an agent when and
 how to orchestrate workers, and `reference.md` is the full `+ctl` reference it
 reads on demand. `skills/noa-factory/` builds on it to run a goal unattended.

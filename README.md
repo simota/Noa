@@ -103,7 +103,8 @@ server-scopes = read,control,input
 
 See [docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md#orchestrating-worker-panes)
 for the commands and a full round, and for attention tracking and pane-scoped
-notifications.
+notifications. [docs/SKILLS.md](docs/SKILLS.md) covers installing the agent
+skills that teach Claude Code, Codex and agy to drive Noa.
 
 ## Workflow
 

@@ -12,5 +12,6 @@ pub mod model;
 pub mod planning;
 pub mod runner;
 pub mod service;
+pub mod start;
 pub mod store;
 pub mod tasks;

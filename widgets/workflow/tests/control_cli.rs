@@ -11,7 +11,7 @@ fn cli() -> Command {
 fn subcommand_help_does_not_need_a_repository_or_controller() {
     let directory = tempfile::tempdir().unwrap();
     for operation in [
-        "serve", "status", "submit", "receipt", "run", "paths", "evidence", "metrics",
+        "serve", "status", "submit", "start", "receipt", "run", "paths", "evidence", "metrics",
     ] {
         let output = cli()
             .current_dir(directory.path())
@@ -33,6 +33,18 @@ fn invalid_arguments_use_stderr_and_exit_two() {
         vec!["receipt", "--run-id", "run-1"],
         vec!["evidence"],
         vec!["paths", "--request-id", "r"],
+        vec!["start", "--objective-file", "objective.md"],
+        vec!["start", "--request", "r.json"],
+        vec![
+            "start",
+            "--request",
+            "r.json",
+            "--objective-file",
+            "objective.md",
+            "--task-origin",
+            "handoff.json",
+        ],
+        vec!["submit", "--file", "x.json", "--max-effort", "low"],
         vec!["metrics", "--run-id", "run-1"],
         vec!["metrics", "--json", "--json"],
     ] {
@@ -58,6 +70,33 @@ fn invalid_run_ids_are_refused_before_the_repository_is_resolved() {
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(response["error"]["code"], "invalid_request", "{operation}");
     }
+}
+
+#[test]
+fn start_without_a_controller_writes_no_request_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let repository = base.join("repo");
+    std::fs::create_dir(&repository).unwrap();
+    workflow::adapters::git::command(&repository, &["init", "-q"]).unwrap();
+    std::fs::write(base.join("objective.md"), "Build the unit\n").unwrap();
+    let request = base.join("unit.start.1.json");
+    let output = cli()
+        .arg("start")
+        .arg("--repo")
+        .arg(&repository)
+        .arg("--request")
+        .arg(&request)
+        .arg("--objective-file")
+        .arg(base.join("objective.md"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"]["code"], "unavailable");
+    assert_eq!(response["request_file"], serde_json::json!(request));
+    assert!(!request.exists());
 }
 
 // Linux's data-directory override isolates saved state per subprocess without

@@ -95,6 +95,12 @@ workflow-control status --repo /absolute/project
 workflow-control submit \
   --repo /absolute/project --file request.json
 
+workflow-control start --repo /absolute/project \
+  --request /absolute/factory/unit.start.1.json \
+  --objective-file objective.md [--definition definition.json] [--max-effort high]
+workflow-control start --repo /absolute/project \
+  --request /absolute/factory/task.start.1.json --task-origin handoff.json
+
 workflow-control receipt \
   --repo /absolute/project --request-id bot-start-001
 
@@ -118,6 +124,35 @@ command errors are JSON objects on stdout. Invalid CLI arguments use stderr and
 exit code 2. Other exit codes are 0 for success, 1 for refusal/unavailability and
 3 when a mutation's outcome cannot be confirmed. A successful receipt query can
 return `"receipt": null` when that ID is not known to the live controller.
+
+### Start once with a durable request file
+
+`start --request FILE` sends one logical Start that survives a lost reply or a
+restart. Exactly one of `--objective-file FILE` or `--task-origin HANDOFF.json`
+is required.
+
+- If `FILE` exists it must hold a `start` CommandRequest (8 MiB bound, read like
+  `submit --file`). It is submitted unchanged: `status` and the other options
+  are not read again and the request ID is the saved one.
+- Otherwise `start` reads `status` and composes the request: `request_id`
+  `start-<unix-ms>-<pid>`, the observed version, run and planning IDs, the
+  objective, `origin_task` and `definition`. It writes the request to a new
+  hidden temporary file beside `FILE` (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600),
+  syncs it, publishes it whole by hard-linking it to `FILE`, removes the
+  temporary name, syncs the directory, and only then submits it. A failed
+  write leaves no `FILE`, and a reader never sees a partial one. If `FILE`
+  appeared meanwhile, the link fails and that file is replayed.
+- `--task-origin` reads a Tasks handoff and uses its objective and task origin;
+  a handoff for another repository is refused.
+- `--definition FILE` runs that graph instead of the saved editor draft, which
+  keeps its content and revision.
+- `--max-effort EFFORT` refuses the start with `invalid_request` before `FILE` is
+  written when any agent stage of the graph to run has provider `auto`, no
+  effort, or an effort ranked above `EFFORT` in that provider's ladder.
+
+Output and exit codes are those of `submit`, plus `"request_file"` (also on
+errors) and `"replayed"` (`true` when an existing file was submitted). After exit
+3, rerun the same command: the replay returns the original receipt.
 
 ### Inspect a saved run
 
@@ -216,7 +251,7 @@ The `intent.kind` values mirror the runner's existing operations:
 
 | Intent | Additional fields / existing guard |
 | --- | --- |
-| `start` | `objective`, optional `origin_task`; cannot replace active or unresolved work. |
+| `start` | `objective`, optional `origin_task`, optional `definition` (run this graph instead of the saved draft; omitted when absent, so older request digests are unchanged); cannot replace active or unresolved work. |
 | `save` | `definition`, `expected_version`; the inner revision must equal the outer expected revision. |
 | `generate` | `objective`, `definition`, `expected_version`; the same revision rule applies. |
 | `pause`, `resume`, `cancel`, `repair` | The existing engine and deferred-run rules apply. |

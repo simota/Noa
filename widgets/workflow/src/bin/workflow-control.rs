@@ -1,7 +1,7 @@
 //! Trusted local control of the same Workflow runner used by native windows.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use workflow::client::Client;
 use workflow::command::{CommandError, CommandErrorCode, CommandRequest, MAX_COMMAND_BYTES};
 use workflow::runner::Channel;
 use workflow::service::{PROTOCOL_VERSION, Server};
+use workflow::start::{ObjectiveSource, StartInputs};
 
 const HELP: &str = "workflow-control — trusted local Workflow controller
 
@@ -17,6 +18,9 @@ Usage:
   workflow-control status [--repo PATH]
   workflow-control submit [--repo PATH] --file REQUEST.json
   workflow-control submit [--repo PATH] --file -
+  workflow-control start [--repo PATH] --request FILE
+      (--objective-file FILE | --task-origin HANDOFF.json)
+      [--definition FILE] [--max-effort EFFORT]
   workflow-control receipt [--repo PATH] --request-id ID
   workflow-control run [--repo PATH] --run-id ID
   workflow-control paths [--repo PATH] [--run-id ID]
@@ -42,6 +46,17 @@ expected_version, expected_run_id and expected_planning_id. Approval still
 requires the runner's exact approval digest. This endpoint is for the same
 trusted OS user; it is not an external or multi-user gateway.
 
+Start makes one Start durable before sending it. An existing --request FILE
+must hold a start request and is submitted unchanged; the other options are
+not read again and the output adds \"replayed\": true. Otherwise start reads
+status, writes the new request to a temporary file beside FILE (mode 0600,
+synced), publishes it whole by hard-linking it to FILE, and then submits it;
+if FILE appeared meanwhile, that file is replayed. Rerun the same command after a lost reply or a
+restart: it replays the same request ID. --definition runs that graph instead
+of the saved draft, which stays unchanged. --task-origin reads a Tasks handoff
+for this repository. --max-effort refuses, writing nothing, when an agent
+stage of the graph to run is auto, has no effort, or exceeds EFFORT.
+
 Output is one JSON object. A lost acknowledgement is outcome_unknown: query
 the original request ID, never automatically resend under a new ID. Receipt
 status completed describes the command, not completion of its workflow run.
@@ -53,6 +68,7 @@ enum Operation {
     Serve,
     Status,
     Submit(PathBuf),
+    Start(PathBuf, StartInputs),
     Receipt(String),
     Run(String),
     Paths(Option<String>),
@@ -78,7 +94,15 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if !matches!(
         name.as_str(),
-        "serve" | "status" | "submit" | "receipt" | "run" | "paths" | "evidence" | "metrics"
+        "serve"
+            | "status"
+            | "submit"
+            | "start"
+            | "receipt"
+            | "run"
+            | "paths"
+            | "evidence"
+            | "metrics"
     ) {
         return Err(format!("不明な操作です: {name}"));
     }
@@ -86,6 +110,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut file = None;
     let mut request_id = None;
     let mut run_id = None;
+    let mut request = None;
+    let mut objective_file = None;
+    let mut task_origin = None;
+    let mut definition = None;
+    let mut max_effort = None;
     let mut json = false;
     while let Some(argument) = args.next() {
         if matches!(argument.as_str(), "--help" | "-h") {
@@ -106,7 +135,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         let (key, value) = match argument.split_once('=') {
             Some((key, value)) => (key.to_owned(), value.to_owned()),
             None => {
-                if !matches!(argument.as_str(), "--repo" | "--file" | "--request-id" | "--run-id") {
+                if !matches!(
+                    argument.as_str(),
+                    "--repo"
+                        | "--file"
+                        | "--request-id"
+                        | "--run-id"
+                        | "--request"
+                        | "--objective-file"
+                        | "--task-origin"
+                        | "--definition"
+                        | "--max-effort"
+                ) {
                     return Err(format!("不明な引数です: {argument}"));
                 }
                 let value = args
@@ -126,11 +166,51 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--file" => &mut file,
             "--request-id" => &mut request_id,
             "--run-id" => &mut run_id,
+            "--request" => &mut request,
+            "--objective-file" => &mut objective_file,
+            "--task-origin" => &mut task_origin,
+            "--definition" => &mut definition,
+            "--max-effort" => &mut max_effort,
             _ => return Err(format!("不明な引数です: {key}")),
         };
         if slot.replace(value).is_some() {
             return Err(format!("{key}は一度だけ指定してください"));
         }
+    }
+    let start_options = request.is_some()
+        || objective_file.is_some()
+        || task_origin.is_some()
+        || definition.is_some()
+        || max_effort.is_some();
+    if name == "start" {
+        if file.is_some() || request_id.is_some() || run_id.is_some() {
+            return Err("操作に対応しない引数が含まれています".into());
+        }
+        let request = request.ok_or("startには--requestが必要です")?;
+        let objective = match (objective_file, task_origin) {
+            (Some(path), None) => ObjectiveSource::File(PathBuf::from(path)),
+            (None, Some(path)) => ObjectiveSource::TaskHandoff(PathBuf::from(path)),
+            _ => {
+                return Err(
+                    "startには--objective-fileか--task-originのどちらか一方が必要です".into(),
+                );
+            }
+        };
+        let operation = Operation::Start(
+            PathBuf::from(request),
+            StartInputs {
+                objective,
+                definition: definition.map(PathBuf::from),
+                max_effort,
+            },
+        );
+        return Ok(Args {
+            operation,
+            repository: repository_or_current(repository)?,
+        });
+    }
+    if start_options {
+        return Err("操作に対応しない引数が含まれています".into());
     }
     let operation = match (name.as_str(), file, request_id, run_id) {
         ("serve", None, None, None) => Operation::Serve,
@@ -149,11 +229,15 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     };
     Ok(Args {
         operation,
-        repository: match repository {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_dir().map_err(|error| error.to_string())?,
-        },
+        repository: repository_or_current(repository)?,
     })
+}
+
+fn repository_or_current(repository: Option<String>) -> Result<PathBuf, String> {
+    match repository {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => std::env::current_dir().map_err(|error| error.to_string()),
+    }
 }
 
 fn read_request(path: PathBuf) -> Result<CommandRequest, CommandError> {
@@ -177,13 +261,7 @@ fn read_request(path: PathBuf) -> Result<CommandRequest, CommandError> {
             .map_err(invalid)?
             .ok_or_else(|| invalid("要求ファイルが見つかりません".into()))?
     };
-    if bytes.len() > MAX_COMMAND_BYTES {
-        return Err(invalid("要求ファイルが8MiBを超えています".into()));
-    }
-    let request: CommandRequest =
-        serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
-    request.digest()?;
-    Ok(request)
+    workflow::start::parse_request(&bytes)
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -248,6 +326,53 @@ fn valid_run_id(run_id: &str) -> Result<(), CommandError> {
     } else {
         Err(invalid_request("実行IDが不正です".into()))
     }
+}
+
+struct Failure {
+    error: CommandError,
+    request_file: Option<PathBuf>,
+}
+
+impl From<CommandError> for Failure {
+    fn from(error: CommandError) -> Self {
+        Self {
+            error,
+            request_file: None,
+        }
+    }
+}
+
+fn start(repository: PathBuf, request_file: &Path, inputs: &StartInputs) -> Result<(), Failure> {
+    let request_file = if request_file.is_absolute() {
+        request_file.to_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| invalid_request(error.to_string()))?
+            .join(request_file)
+    };
+    let failure = |error| Failure {
+        error,
+        request_file: Some(request_file.clone()),
+    };
+    let client = Client::new(&repository).map_err(|message| failure(unavailable(message)))?;
+    let started = workflow::start::start(
+        &repository,
+        &request_file,
+        inputs,
+        || client.status(),
+        |request| client.submit(request),
+    )
+    .map_err(failure)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "receipt": started.receipt,
+            "request_file": request_file,
+            "replayed": started.replayed,
+        })
+    );
+    Ok(())
 }
 
 fn execute(args: Args) -> Result<(), CommandError> {
@@ -347,6 +472,7 @@ fn execute(args: Args) -> Result<(), CommandError> {
         }),
         Operation::Help
         | Operation::Serve
+        | Operation::Start(..)
         | Operation::Run(_)
         | Operation::Paths(_)
         | Operation::Evidence(_)
@@ -364,16 +490,30 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(error) = execute(args) {
+    let result = match args.operation {
+        Operation::Start(request_file, inputs) => start(args.repository, &request_file, &inputs),
+        operation => execute(Args {
+            operation,
+            repository: args.repository,
+        })
+        .map_err(Failure::from),
+    };
+    if let Err(Failure {
+        error,
+        request_file,
+    }) = result
+    {
         let exit = if error.code == CommandErrorCode::OutcomeUnknown {
             3
         } else {
             1
         };
-        println!(
-            "{}",
-            serde_json::json!({ "protocol_version": PROTOCOL_VERSION, "error": error })
-        );
+        let mut output =
+            serde_json::json!({ "protocol_version": PROTOCOL_VERSION, "error": error });
+        if let Some(request_file) = request_file {
+            output["request_file"] = serde_json::json!(request_file);
+        }
+        println!("{output}");
         std::process::exit(exit);
     }
 }
@@ -399,9 +539,100 @@ mod tests {
         assert_eq!(parsed.repository, PathBuf::from("/a repo"));
         assert_eq!(parsed.operation, Operation::Run("run-123".into()));
         for operation in [
-            "serve", "status", "submit", "receipt", "run", "paths", "evidence", "metrics",
+            "serve", "status", "submit", "start", "receipt", "run", "paths", "evidence", "metrics",
         ] {
             assert_eq!(args(&[operation, "--help"]).unwrap().operation, Operation::Help);
+        }
+    }
+
+    #[test]
+    fn parser_requires_request_and_one_objective_source() {
+        let parsed = args(&[
+            "start",
+            "--repo=/a repo",
+            "--request",
+            "unit.start.1.json",
+            "--objective-file",
+            "objective.md",
+            "--definition=definition.json",
+            "--max-effort",
+            "medium",
+        ])
+        .unwrap();
+        assert_eq!(parsed.repository, PathBuf::from("/a repo"));
+        assert_eq!(
+            parsed.operation,
+            Operation::Start(
+                PathBuf::from("unit.start.1.json"),
+                StartInputs {
+                    objective: ObjectiveSource::File(PathBuf::from("objective.md")),
+                    definition: Some(PathBuf::from("definition.json")),
+                    max_effort: Some("medium".into()),
+                }
+            )
+        );
+        assert_eq!(
+            args(&["start", "--task-origin", "handoff.json", "--request=r.json"])
+                .unwrap()
+                .operation,
+            Operation::Start(
+                PathBuf::from("r.json"),
+                StartInputs {
+                    objective: ObjectiveSource::TaskHandoff(PathBuf::from("handoff.json")),
+                    definition: None,
+                    max_effort: None,
+                }
+            )
+        );
+        for values in [
+            vec!["start"],
+            vec!["start", "--objective-file", "o.md"],
+            vec!["start", "--task-origin", "h.json", "--definition", "d.json"],
+            vec!["start", "--request", "r.json"],
+            vec!["start", "--request", "r.json", "--max-effort", "low"],
+            vec![
+                "start",
+                "--request",
+                "r.json",
+                "--objective-file",
+                "o.md",
+                "--task-origin",
+                "h.json",
+            ],
+            vec![
+                "start",
+                "--request",
+                "r.json",
+                "--request",
+                "s.json",
+                "--objective-file",
+                "o.md",
+            ],
+            vec!["start", "--request=", "--objective-file", "o.md"],
+            vec!["start", "--request", "--objective-file", "o.md"],
+            vec![
+                "start",
+                "--request",
+                "r.json",
+                "--objective-file",
+                "o.md",
+                "--file",
+                "x.json",
+            ],
+            vec![
+                "start",
+                "--request",
+                "r.json",
+                "--objective-file",
+                "o.md",
+                "--run-id",
+                "run-1",
+            ],
+            vec!["submit", "--file", "x.json", "--request", "r.json"],
+            vec!["status", "--objective-file", "o.md"],
+            vec!["run", "--run-id", "run-1", "--max-effort", "low"],
+        ] {
+            assert!(args(&values).is_err(), "{values:?}");
         }
     }
 

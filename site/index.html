@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Noa — the terminal that swallows output floods</title>
-  <meta name="description" content="Noa is a GPU-accelerated terminal for macOS and Linux, built independently in Rust and aiming for Ghostty compatibility. 220–233 MB/s render throughput with no CJK penalty, and a board for running up to 20 coding agents.">
+  <title>Noa — the terminal for running coding agents in parallel</title>
+  <meta name="description" content="Run Claude Code, Codex and agy in parallel git worktrees. Noa queues the agents that need you and can review and verify each change. macOS and Linux, MIT.">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#111214">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Noa — the terminal that swallows output floods">
-  <meta property="og:description" content="A GPU-accelerated terminal in Rust for macOS and Linux. Fast under output floods, built to run coding agents, and it reads your Ghostty config.">
+  <meta property="og:title" content="Noa — the terminal for running coding agents in parallel">
+  <meta property="og:description" content="Run a dozen coding agents from one terminal and merge only what's verified. Claude Code, Codex and agy in their own git worktrees, on macOS and Linux.">
   <meta property="og:url" content="https://simota.github.io/Noa/">
   <meta property="og:image" content="https://simota.github.io/Noa/assets/og.jpg">
   <meta name="twitter:card" content="summary_large_image">
@@ -44,6 +44,7 @@
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS 13+, Linux",
     "softwareVersion": "0.9.31",
+    "description": "Run Claude Code, Codex and agy in parallel git worktrees. Noa queues the agents that need you and can review and verify each change. macOS and Linux, MIT.",
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://github.com/simota/Noa"
   }
@@ -61,8 +62,9 @@
       </a>
       <nav aria-label="Primary">
         <ul class="nav__links">
-          <li><a href="#speed">Speed</a></li>
           <li><a href="#agents">Agents</a></li>
+          <li><a href="#workflow">Workflow</a></li>
+          <li><a href="#speed">Speed</a></li>
           <li><a href="#ghostty">Ghostty</a></li>
           <li><a href="#platforms">Platforms</a></li>
         </ul>
@@ -82,8 +84,8 @@
       <div class="wrap hero__grid">
         <div class="hero__copy">
           <p class="kicker"><span class="tag">v0.9.31</span> <span class="wide-only">GPU terminal · </span>Rust · macOS &amp; Linux<span class="wide-only"> · MIT</span></p>
-          <h1 id="hero-title">The terminal that swallows output floods<span class="caret" aria-hidden="true"></span></h1>
-          <p class="lead"><code>cat huge.log</code>, build logs, CI streams, a board of coding agents.<span class="wide-only"> Noa is built independently in Rust, aims for Ghostty compatibility, and keeps the output moving.</span></p>
+          <h1 id="hero-title">Run a dozen coding agents. Merge only what's verified.<span class="caret" aria-hidden="true"></span></h1>
+          <p class="lead">Claude Code, Codex and agy side by side, each in its own git worktree, with the ones waiting on you on top.<span class="wide-only"> Separate agents review and verify a change before it becomes a draft PR, all in a fast GPU terminal for macOS and Linux. The agents run on your own CLIs and accounts; Noa sends no prompts to a model provider itself.</span></p>
           <div class="cta">
             <a class="btn btn--primary" href="#install">Install Noa</a>
             <a class="btn btn--ghost" href="https://github.com/simota/Noa">
@@ -96,28 +98,28 @@
         <!-- The ten-second strip: one proof per differentiator, each linked to its source file. -->
         <ul class="proof" aria-label="What sets Noa apart">
           <li>
-            <a class="proof__link" href="#speed">
-              <span class="proof__k">Output floods</span>
-              <span class="proof__v">220–233<small> MB/s</small></span>
-              <span class="proof__d">render throughput, plain / ANSI / CJK. CJK is fastest.</span>
-            </a>
-            <a class="src" href="https://github.com/simota/Noa/blob/main/docs/positioning.md">source: docs/positioning.md</a>
-          </li>
-          <li>
             <a class="proof__link" href="#agents">
-              <span class="proof__k">Coding agents</span>
+              <span class="proof__k">Agents</span>
               <span class="proof__v"><small class="pre">up to </small>20<small> workers</small></span>
               <span class="proof__d">per orchestrator. The ones that need you go on top.</span>
             </a>
             <a class="src" href="https://github.com/simota/Noa/blob/main/docs/AGENT_WORKFLOW.md">source: docs/AGENT_WORKFLOW.md</a>
           </li>
           <li>
-            <a class="proof__link" href="#ghostty">
-              <span class="proof__k">Ghostty compatible</span>
-              <span class="proof__v">574<small> themes</small></span>
-              <span class="proof__d">from Ghostty, plus your config imported in one step.</span>
+            <a class="proof__link" href="#workflow">
+              <span class="proof__k">Before merge</span>
+              <span class="proof__v"><small class="pre">plan → </small>verify<small> → PR</small></span>
+              <span class="proof__d">review and verification in separate worktrees, then your approval, then a draft PR.</span>
             </a>
-            <a class="src" href="https://github.com/simota/Noa/blob/main/docs/FEATURES.md">source: docs/FEATURES.md</a>
+            <a class="src" href="https://github.com/simota/Noa/blob/main/docs/WORKFLOW.md">source: docs/WORKFLOW.md</a>
+          </li>
+          <li>
+            <a class="proof__link" href="#speed">
+              <span class="proof__k">Throughput</span>
+              <span class="proof__v">220–233<small> MB/s</small></span>
+              <span class="proof__d">render throughput, plain / ANSI / CJK. Input round-trip 25 µs median.</span>
+            </a>
+            <a class="src" href="https://github.com/simota/Noa/blob/main/docs/positioning.md">source: docs/positioning.md</a>
           </li>
         </ul>
 
@@ -151,7 +153,7 @@ test screen::reflow::wraps_cjk ... ok
         </div>
 
         <div class="quick">
-          <p class="quick__label" id="quick-label">From Ghostty in two steps · Apple Silicon · or <a href="#install-linux">Linux tarball</a> · <a href="#install-source">from source</a></p>
+          <p class="quick__label" id="quick-label">Two commands · Apple Silicon · or <a href="#install-linux">Linux tarball</a> · <a href="#install-source">from source</a></p>
           <div class="codebox">
 <pre class="code code--quick"><code id="cmd-hero"><span id="cmd-hero-install">brew tap simota/noa https://github.com/simota/Noa.git
 brew install --cask simota/noa/noa</span>
@@ -164,76 +166,11 @@ brew install --cask simota/noa/noa</span>
 
     </section>
 
-    <!-- ============ SPEED ============ -->
-    <section class="sec" id="speed" aria-labelledby="speed-title">
-      <div class="wrap">
-        <header class="head">
-          <p class="kicker"><span class="num">01</span> Throughput</p>
-          <h2 id="speed-title">"Fastest" means one thing here.</h2>
-          <p class="lead">Sustained output throughput and bulk scrolling. When the output floods in, parsing and rendering spread across cores, so Noa spends the hardware to stay ahead of it. That's a desktop-first trade, made on purpose.</p>
-        </header>
-
-        <div class="speed">
-          <div class="figure">
-            <p class="figure__label">render.throughput · plain / ANSI / CJK</p>
-            <p class="figure__value">220–233<span>MB/s</span></p>
-            <p class="figure__note">CJK is the top of the band at 233 MB/s. Wide characters aren't the slow path.</p>
-          </div>
-
-          <table class="axes">
-            <caption>Measured 2026-07-17, 5-run median. <a class="src" href="https://github.com/simota/Noa/blob/main/docs/positioning.md">source: docs/positioning.md</a></caption>
-            <thead><tr><th scope="col">Axis</th><th scope="col">Result</th><th scope="col">Role</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">render.throughput</th><td>220–233 MB/s</td><td><span class="role role--head">headline</span></td></tr>
-              <tr><th scope="row">scroll proxy</th><td>54 ms</td><td><span class="role role--head">headline</span></td></tr>
-              <tr><th scope="row">idle input latency</th><td>1.2–1.3 ms</td><td><span class="role">supporting</span></td></tr>
-              <tr><th scope="row">idle RSS, settled</th><td>52 MB</td><td><span class="role">supporting</span></td></tr>
-              <tr><th scope="row">cmd.overhead (zsh)</th><td>1336 µs</td><td><span class="role">supporting</span></td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="honest">
-          <img src="assets/noa-deploy.webp" alt="" width="294" height="560" loading="lazy">
-          <div>
-            <h3>Check it on your own machine.</h3>
-            <p>Every number comes from the bundled harness, <code>bench/run_all.sh</code>, and performance changes are gated on it: a headline number can't be bought with a regression in input latency under load, CPU under load or idle memory. Results are machine-scoped, so rerun it on your hardware.</p>
-            <div class="codebox">
-<pre class="code"><code id="cmd-bench">cargo build --release -p noa
-bench/run_all.sh</code></pre>
-              <button class="copy" type="button" data-copy="cmd-bench">Copy</button>
-            </div>
-            <a class="more" href="https://github.com/simota/Noa/blob/main/bench/METHODOLOGY.md">How it's measured: bench/METHODOLOGY.md <span aria-hidden="true">↗</span></a>
-          </div>
-        </div>
-
-        <div class="cjk">
-          <figure class="term" aria-labelledby="cjk-cap">
-            <div class="bar" aria-hidden="true"><span class="dots"><i></i><i></i><i></i></span><span class="bar__t">wide cells</span></div>
-<pre class="term__body" role="region" tabindex="0" aria-label="Sample terminal output with CJK text and emoji"><span class="t-dim">$</span> cat 進捗.md
-<span class="t-acc">## 今日の作業</span>
-- 宽字符渲染: <span class="t-grn">完成</span>
-- 한글 입력 테스트: <span class="t-grn">통과</span>
-- 絵文字 👩‍💻 🇯🇵 👍🏽 1️⃣
-<span class="t-dim">$</span> <span class="ime">へんかん</span><span class="t-cur"> </span></pre>
-            <figcaption id="cjk-cap" class="term__cap">Illustration: CJK, emoji sequences and an underlined IME composition.</figcaption>
-          </figure>
-          <dl class="spec">
-            <div><dt>Wide cells</dt><dd>Two-cell width for CJK and emoji, with CJK font fallback.</dd></div>
-            <div><dt>Emoji</dt><dd>Skin tones, ZWJ sequences, flags and keycaps compose, even across pty reads. Grapheme mode 2027 is on by default.</dd></div>
-            <div><dt>Ligatures</dt><dd><code>=&gt; != &amp;&amp; -&gt;</code> via <code>liga</code> / <code>calt</code>.</dd></div>
-            <div><dt>IME</dt><dd>Composition is drawn underlined in place.</dd></div>
-            <div><dt>Reflow</dt><dd>Soft-wrapped lines reflow when the column count changes.</dd></div>
-          </dl>
-        </div>
-      </div>
-    </section>
-
     <!-- ============ AGENTS ============ -->
-    <section class="sec sec--alt" id="agents" aria-labelledby="agents-title">
+    <section class="sec" id="agents" aria-labelledby="agents-title">
       <div class="wrap">
         <header class="head">
-          <p class="kicker"><span class="num">02</span> Agent orchestration · <code>Noa +ctl</code></p>
+          <p class="kicker"><span class="num">01</span> Agent orchestration · <code>Noa +ctl</code></p>
           <h2 id="agents-title">One human. Up to twenty agents.<br>One board that sorts them.</h2>
           <p class="lead">An orchestrator, an agent or a script, spawns worker panes running Claude Code, Codex, agy or any command. It types prompts into them, waits on their reported state, reads their output and closes them. The board keeps the ones that need you on top.</p>
         </header>
@@ -368,11 +305,115 @@ pane=$(<span class="f">noa</span> spawn --label tests -- claude | jq -r .paneId)
       </div>
     </section>
 
-    <!-- ============ GHOSTTY ============ -->
-    <section class="sec" id="ghostty" aria-labelledby="ghostty-title">
+    <!-- ============ WORKFLOW ============ -->
+    <section class="sec sec--alt" id="workflow" aria-labelledby="workflow-title">
       <div class="wrap">
         <header class="head">
-          <p class="kicker"><span class="num">03</span> Compatibility</p>
+          <p class="kicker"><span class="num">02</span> Workflow</p>
+          <h2 id="workflow-title">Agents write the change.<br>Other agents check it. You decide.</h2>
+          <p class="lead">Workflow takes one objective through a development cycle you can see and edit as a graph. Noa's orchestrator drafts the stages from your request; nothing runs until you start it, and every result is saved with the graph and repository version it belongs to.</p>
+        </header>
+
+        <ol class="steps">
+          <li>
+            <h3>Plan and implement</h3>
+            <p>Describe what you want and how you'll know it's done. A Plan stage writes the plan and acceptance criteria; an Implement stage makes the change.</p>
+          </li>
+          <li>
+            <h3>Review in a separate worktree</h3>
+            <p>A separate agent reviews the exact change in its own detached worktree, so the author doesn't grade its own work. It has to report that no blocking findings remain.</p>
+          </li>
+          <li>
+            <h3>Verify against the criteria</h3>
+            <p>Another agent runs checks against the same target in its own worktree. Each check keeps its command, exit code and log as evidence.</p>
+          </li>
+          <li>
+            <h3>Approve what you saw</h3>
+            <p>The run stops for you; agents can't complete this stage. Your approval binds the exact target and evidence you saw, and a later change voids it.</p>
+          </li>
+          <li>
+            <h3>Open a draft PR</h3>
+            <p>Only after approval does Noa push the approved commit and open a draft pull request through the GitHub CLI. It never force-pushes or merges.</p>
+          </li>
+          <li>
+            <h3>Drive it from a script</h3>
+            <p><code>workflow-control</code> starts and follows the same runs headlessly, so an agent can hand an objective to Workflow and wait on it.</p>
+          </li>
+        </ol>
+
+        <p class="note note--honest">Workflow runs on macOS and Linux. It uses your installed agent CLIs, Git and the GitHub CLI, whose setup and sign-in are up to you. <a href="https://github.com/simota/Noa/blob/main/docs/WORKFLOW.md">Read the Workflow guide <span aria-hidden="true">↗</span></a></p>
+      </div>
+    </section>
+
+    <!-- ============ SPEED ============ -->
+    <section class="sec" id="speed" aria-labelledby="speed-title">
+      <div class="wrap">
+        <header class="head">
+          <p class="kicker"><span class="num">03</span> Throughput</p>
+          <h2 id="speed-title">"Fastest" means one thing here.</h2>
+          <p class="lead">Sustained output throughput and bulk scrolling. When the output floods in, parsing and rendering spread across cores, so Noa spends the hardware to stay ahead of it. That's a desktop-first trade, made on purpose.</p>
+        </header>
+
+        <div class="speed">
+          <div class="figure">
+            <p class="figure__label">render.throughput · plain / ANSI / CJK</p>
+            <p class="figure__value">220–233<span>MB/s</span></p>
+            <p class="figure__note">CJK is the top of the band at 233 MB/s. Wide characters aren't the slow path.</p>
+          </div>
+
+          <table class="axes">
+            <caption>Throughput, scroll and command overhead: 2026-07-17, 5-run median, <a class="src" href="https://github.com/simota/Noa/blob/main/docs/positioning.md">source: docs/positioning.md</a>. Input latency: 2026-07-29, Apple M1 Pro, 10 launches × 1000 samples, <a class="src" href="https://github.com/simota/Noa/blob/main/README.md#performance">source: README</a>.</caption>
+            <thead><tr><th scope="col">Axis</th><th scope="col">Result</th><th scope="col">Role</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">render.throughput</th><td>220–233 MB/s</td><td><span class="role role--head">headline</span></td></tr>
+              <tr><th scope="row">scroll proxy</th><td>54 ms</td><td><span class="role role--head">headline</span></td></tr>
+              <tr><th scope="row">input latency, DSR round-trip (median)</th><td>25 µs</td><td><span class="role">supporting</span></td></tr>
+              <tr><th scope="row">cmd.overhead (zsh)</th><td>1336 µs</td><td><span class="role">supporting</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="honest">
+          <img src="assets/noa-deploy.webp" alt="" width="294" height="560" loading="lazy">
+          <div>
+            <h3>Check it on your own machine.</h3>
+            <p>Every number comes from the bundled harness, <code>bench/run_all.sh</code>, and performance changes are gated on it: a headline number can't be bought with a regression in input latency under load, CPU under load or idle memory. Results are machine-scoped, so rerun it on your hardware.</p>
+            <div class="codebox">
+<pre class="code"><code id="cmd-bench">cargo build --release -p noa
+bench/run_all.sh</code></pre>
+              <button class="copy" type="button" data-copy="cmd-bench">Copy</button>
+            </div>
+            <a class="more" href="https://github.com/simota/Noa/blob/main/bench/METHODOLOGY.md">How it's measured: bench/METHODOLOGY.md <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+
+        <div class="cjk">
+          <figure class="term" aria-labelledby="cjk-cap">
+            <div class="bar" aria-hidden="true"><span class="dots"><i></i><i></i><i></i></span><span class="bar__t">wide cells</span></div>
+<pre class="term__body" role="region" tabindex="0" aria-label="Sample terminal output with CJK text and emoji"><span class="t-dim">$</span> cat 進捗.md
+<span class="t-acc">## 今日の作業</span>
+- 宽字符渲染: <span class="t-grn">完成</span>
+- 한글 입력 테스트: <span class="t-grn">통과</span>
+- 絵文字 👩‍💻 🇯🇵 👍🏽 1️⃣
+<span class="t-dim">$</span> <span class="ime">へんかん</span><span class="t-cur"> </span></pre>
+            <figcaption id="cjk-cap" class="term__cap">Illustration: CJK, emoji sequences and an underlined IME composition.</figcaption>
+          </figure>
+          <dl class="spec">
+            <div><dt>Wide cells</dt><dd>Two-cell width for CJK and emoji, with CJK font fallback.</dd></div>
+            <div><dt>Emoji</dt><dd>Skin tones, ZWJ sequences, flags and keycaps compose, even across pty reads. Grapheme mode 2027 is on by default.</dd></div>
+            <div><dt>Ligatures</dt><dd><code>=&gt; != &amp;&amp; -&gt;</code> via <code>liga</code> / <code>calt</code>.</dd></div>
+            <div><dt>IME</dt><dd>Composition is drawn underlined in place.</dd></div>
+            <div><dt>Reflow</dt><dd>Soft-wrapped lines reflow when the column count changes.</dd></div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ GHOSTTY ============ -->
+    <section class="sec sec--alt" id="ghostty" aria-labelledby="ghostty-title">
+      <div class="wrap">
+        <header class="head">
+          <p class="kicker"><span class="num">04</span> Compatibility</p>
           <h2 id="ghostty-title">Speaks Ghostty. Bring your config.</h2>
           <p class="lead">Noa aims for the observable behavior of <a href="https://ghostty.org">Ghostty</a>: the same <code>key = value</code> config and <code>keybind</code> syntax, the same theme catalog, and Ghostty's GTK keybindings on Linux. It's an independent reimplementation and contains no Ghostty source code.</p>
         </header>
@@ -436,10 +477,10 @@ test kitty::push_pop_flags .... <span class="p1">FAILED</span>
     </section>
 
     <!-- ============ PLATFORMS ============ -->
-    <section class="sec sec--alt" id="platforms" aria-labelledby="platforms-title">
+    <section class="sec" id="platforms" aria-labelledby="platforms-title">
       <div class="wrap">
         <header class="head">
-          <p class="kicker"><span class="num">04</span> Platforms &amp; automation</p>
+          <p class="kicker"><span class="num">05</span> Platforms &amp; automation</p>
           <h2 id="platforms-title">Bring your terminal habits.</h2>
         </header>
         <div class="trio">
@@ -486,10 +527,10 @@ test kitty::push_pop_flags .... <span class="p1">FAILED</span>
     </section>
 
     <!-- ============ INSTALL ============ -->
-    <section class="sec" id="install" aria-labelledby="install-title">
+    <section class="sec sec--alt" id="install" aria-labelledby="install-title">
       <div class="wrap install">
         <div class="install__intro">
-          <p class="kicker"><span class="num">05</span> Get started</p>
+          <p class="kicker"><span class="num">06</span> Get started</p>
           <h2 id="install-title">Install Noa<span class="caret" aria-hidden="true"></span></h2>
           <p>Homebrew on an Apple Silicon Mac, a tarball on Linux, or build it from source.</p>
           <figure class="install__noa">

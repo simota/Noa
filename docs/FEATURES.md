@@ -1,6 +1,6 @@
 # Noa Feature List
 
-Noa is a terminal emulator that faithfully reproduces the observable behavior of [Ghostty](https://ghostty.org) in Rust (macOS-first, winit + wgpu). This document is an inventory of implemented features. See [KEYBINDINGS.md](KEYBINDINGS.md) for keyboard shortcuts.
+Noa is the terminal for running coding agents in parallel (see [positioning.md](positioning.md)); the agent layer is described in [AGENT_WORKFLOW.md](AGENT_WORKFLOW.md) and [WORKFLOW.md](WORKFLOW.md), and its entries below are Agent orchestration, the Ember widgets, Discussion and the Workflow editor. Underneath is a full terminal written in Rust (macOS and Linux, winit + wgpu) that matches the observable behavior of [Ghostty](https://ghostty.org). This document is an inventory of implemented features. See [KEYBINDINGS.md](KEYBINDINGS.md) for keyboard shortcuts.
 
 ## Terminal core (noa-grid)
 

@@ -1,6 +1,6 @@
 use clap::Parser;
 
-/// Noa — a faithful Rust clone of the Ghostty terminal emulator.
+/// Noa — the terminal for running coding agents in parallel.
 #[derive(Parser, Debug)]
 #[command(name = "Noa", version, about)]
 struct Args {

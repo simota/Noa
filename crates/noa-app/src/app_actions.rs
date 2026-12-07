@@ -55,7 +55,7 @@ pub(crate) fn show_about() {
     crate::notification::post_notification(
         Some("About Noa"),
         &format!(
-            "Noa {}\nA Ghostty-compatible terminal emulator",
+            "Noa {}\nThe terminal for running coding agents in parallel",
             version_string()
         ),
     );

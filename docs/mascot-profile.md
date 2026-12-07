@@ -13,7 +13,7 @@ expansion* (Ember deep-dive, outfits, cast, roadmap); the prompt sheets
 
 | Field | Canon |
 |-------|-------|
-| Name | **Noa**: the anthropomorphized mascot of the Noa terminal; shares the product's name. Thematically a *rebuilder* (cf. Noah, who rebuilds), echoing her essence. No surname. |
+| Name | **Noa**: the anthropomorphized mascot of the Noa terminal; shares the product's name. Thematically a *rebuilder* (cf. Noah, who built the ark and carried a crew through the flood), echoing her essence. No surname. |
 | Pronoun | she / her |
 | Build | Petite; **height 148 cm**; youthful. **Age: undisclosed (a secret)**. Default proportion **~5.5 heads tall** (balanced, petite; a slightly smaller head than chibi). |
 | Hair | Jet-black bob (chin-to-shoulder, curves inward), full blunt bangs to the eyebrows; subtle cool-grey gloss highlights |
@@ -22,7 +22,7 @@ expansion* (Ember deep-dive, outfits, cast, roadmap); the prompt sheets
 | Signature color | A single warm terminal-orange **`#E8A33D`**: chest `>▮` emblem + sneaker accents (never a second accent) |
 | Register | Introverted, deadpan, few words; sharp dry wit when she does speak |
 | Companion | **Ember**, her pure-white ghost sprite (name locked 2026-07-10); almost always with her |
-| Origin | Personifies the Noa terminal: rebuilds an existing product (Ghostty) through her own interpretation, her own path |
+| Origin | Personifies the Noa terminal: runs a crew of agent workers from her own terminal, keeps an eye on who is waiting on her, and lets through only work that was checked; she reworks things her own way until they hold |
 | Presentation | White die-cut sticker outline, flat cel-shaded, thick clean linework, dark background |
 
 ## Palette (locked)

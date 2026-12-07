@@ -1,6 +1,6 @@
 # Noa Mascot Image-Generation Prompts
 
-Anthropomorphized mascot for Noa (a Rust clone of the Ghostty terminal). Prompts for AI image generation.
+Anthropomorphized mascot for Noa (the terminal for running several coding agents at once and merging only what's verified). Prompts for AI image generation.
 
 ## Character Core
 
@@ -10,8 +10,8 @@ Anthropomorphized mascot for Noa (a Rust clone of the Ghostty terminal). Prompts
 - Large, dark deadpan eyes with small catchlights and a quiet, strong-willed, unfawning gaze; a small flat mouth
 - Introverted, few words, **cool and self-possessed at her own pace** (strong-willed underneath, never fawning); **very oversized black hoodie worn dress-like** (hem at mid-thigh)
 - Chest emblem = **orange shell-prompt `>▮`**; **black crew socks** + bare legs; chunky **black sneakers with orange accents** (same `>▮` on the side)
-- Strong-willed with her own values: rebuilds an existing product (Ghostty) through her own interpretation, her own path
-- Terminal motif: dark base + a single terminal-orange accent, block cursor, a subtle nod to Ghostty's "ghost"; presented with a white die-cut sticker outline
+- Strong-willed with her own values: runs a crew of agent workers from her terminal, keeps an eye on who is waiting on her, and lets through only work that was checked, all in her own way, at her own pace
+- Terminal motif: dark base + a single terminal-orange accent, block cursor, a subtle ghost nod via Ember; presented with a white die-cut sticker outline
 
 ## Common Block (prepend to every prompt)
 
@@ -193,16 +193,17 @@ Like the expression variants, concatenate each prompt after `[Common Block]`.
 
 ### Product-tied (key visual / OGP / README header)
 
-**Boot splash: homage to Ghostty**
+**Boot splash: the crew at her command**
 
 ```
 [Common Block] + standing proud in front of a giant glowing terminal window,
 looking up at flowing orange monospace code raining down like Matrix, one hand
-reaching toward it, the ghost sprite trailing a light streak, hero composition,
-dramatic backlight
+reaching toward it, a row of small worker panes lined up inside the window with one
+pane at the top blinking a waiting marker, her other hand raised in a calm approving
+gesture, the ghost sprite trailing a light streak, hero composition, dramatic backlight
 ```
 
-> The "rebuilding Ghostty with her own hands" narrative. Great for the README top.
+> The "she runs the crew, and only checked work gets through" narrative. Great for the README top.
 
 **Multi-pane / tab avatar**
 
@@ -212,7 +213,7 @@ panes arranged around her like screens, calmly orchestrating them, small ghost
 sprites each sitting on a pane, focused confident look, dark UI glassmorphism
 ```
 
-> Visualizes tabs / sidebar / split panes as a character. For a feature diagram.
+> Visualizes the board of workers (those waiting on her on top) and split panes as a character. For a feature diagram.
 
 **Rust crates as companions (group shot)**
 

@@ -305,7 +305,7 @@ fn version_output() -> String {
         "release"
     };
     format!(
-        "Noa {}\nA faithful Rust clone of the Ghostty terminal emulator.\nbuild: {}-{} ({profile})\n",
+        "Noa {}\nThe terminal for running coding agents in parallel\nbuild: {}-{} ({profile})\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH,
         std::env::consts::OS,

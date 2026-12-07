@@ -4,7 +4,7 @@ cask "noa" do
 
   url "https://github.com/simota/Noa/releases/download/v#{version}/Noa-#{version}-macos-arm64.zip"
   name "Noa"
-  desc "GPU-accelerated terminal emulator written in Rust"
+  desc "Terminal for running coding agents in parallel"
   homepage "https://github.com/simota/Noa"
 
   depends_on arch: :arm64

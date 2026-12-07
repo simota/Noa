@@ -2,7 +2,7 @@
 Type=Application
 Name=Noa
 GenericName=Terminal
-Comment=GPU-accelerated terminal emulator written in Rust
+Comment=The terminal for running coding agents in parallel
 Exec=Noa
 Icon=com.simota.noa
 Terminal=false

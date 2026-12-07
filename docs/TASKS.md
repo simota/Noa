@@ -103,11 +103,13 @@ one started from the Workflow window.
 Each `run` starts at most one Workflow run. It writes the same handoff as
 **Workflow で進める** and calls `workflow-control start --request FILE
 --task-origin HANDOFF`, recording `FILE` before the call. A start whose
-outcome is unknown is settled at the next `run`: when `workflow-control
-receipt` knows the file's request ID, the same file is sent again; until then
-nothing else starts. A refused start, or a file whose request Workflow never
-received, keeps its file as `<n>.refused.json`, and the task goes back to the
-queue for the next start with a new file.
+outcome is unknown is settled at the next `run` by sending the same file
+again; until then nothing else starts. When `workflow-control receipt` does
+not know the file's request ID, the file is sent again only while the day's
+starts are under `N` and the task is still ready; otherwise it stays
+submitted, because a request Workflow has queued but not yet answered has no
+receipt. A refused start keeps its file as `<n>.refused.json`, and the task
+goes back to the queue for the next start with a new file.
 No start is made while Workflow's current run has a running, waiting or
 uncertain stage, or once `N` starts are recorded for the local day.
 `--max-effort` is passed to `workflow-control start` unchanged.

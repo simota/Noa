@@ -402,6 +402,7 @@ pub fn run(config: &Config<'_>, controller: &mut dyn Controller) -> Result<Outco
 
     let submitted: Vec<String> = ordered(&ledger, EntryState::Submitted);
     for key in submitted {
+        let within_budget = used(&ledger, &day) < max_per_day;
         let entry = ledger
             .entries
             .get_mut(&key)
@@ -419,9 +420,13 @@ pub fn run(config: &Config<'_>, controller: &mut dyn Controller) -> Result<Outco
         }
         match controller.received(&request) {
             Ok(true) => {}
+            Ok(false) if within_budget && candidates.contains_key(&key) => {}
             Ok(false) => {
-                keep_refused(&request)?;
-                requeue(entry);
+                outcome.reason = Some(Reason::SubmittedUnresolved);
+                outcome.detail = Some(format!(
+                    "{} は Workflow の受付が確認できず、上限か準備完了の条件を満たさないため送り直しません",
+                    request.display()
+                ));
                 continue;
             }
             Err(message) => {
@@ -1051,18 +1056,39 @@ mod tests {
         let over_budget = rig.intake(NOW + 1, 0, &mut fake);
         assert_eq!(over_budget.recovered, None);
         assert_eq!(over_budget.started, None);
-        assert_eq!(over_budget.reason, Some(Reason::BudgetReached));
+        assert_eq!(over_budget.reason, Some(Reason::SubmittedUnresolved));
         assert!(fake.state().runs.is_empty());
 
         rig.task("t-1", "Interrupted after publishing", "closed", "factory");
         let closed = rig.intake(NOW + 2, 5, &mut fake);
         assert_eq!(closed.recovered, None);
         assert_eq!(closed.started, None);
+        assert_eq!(closed.reason, Some(Reason::SubmittedUnresolved));
         assert!(fake.state().runs.is_empty());
-        assert_eq!(
-            rig.ledger().entries[&local_key("t-1")].state,
-            EntryState::Withdrawn
-        );
+        let entry = &rig.ledger().entries[&local_key("t-1")];
+        assert_eq!(entry.state, EntryState::Submitted);
+        assert_eq!(entry.request, Some(rig.requests().join("1.json")));
+        assert!(rig.requests().join("1.json").is_file());
+        assert_eq!(fake.state().calls, 1);
+    }
+
+    #[test]
+    fn a_request_still_queued_in_workflow_is_sent_again_not_replaced() {
+        let rig = Rig::new("intake-queued-in-workflow");
+        rig.task("t-1", "Accepted after the timeout", "open", "factory");
+        let mut fake = Fake::with(&[Mode::PublishOnly]);
+
+        let first = rig.intake(NOW, 5, &mut fake);
+        assert_eq!(first.reason, Some(Reason::StartUnresolved));
+
+        let second = rig.intake(NOW + 1, 5, &mut fake);
+        let recovered = second.recovered.unwrap();
+        assert_eq!(recovered.entry.state, EntryState::Started);
+        assert_eq!(recovered.entry.request, Some(rig.requests().join("1.json")));
+        assert_eq!(second.started, None);
+        assert!(!rig.requests().join("1.refused.json").exists());
+        assert!(!rig.requests().join("2.json").exists());
+        assert_eq!(fake.state().runs.len(), 1);
     }
 
     #[test]

@@ -209,6 +209,8 @@ The principal files are:
 | `planning/<planning-id>/` | Separate worktrees, request files, and durable adapter receipts for the planning agent. |
 | `runs/<run-id>/jobs/<node-id>-<attempt>/receipt.json` | Adapter identity, dispatch phase, worktree, pane reference, and accepted outcome for that attempt. |
 | `runs/<run-id>/jobs/<implement-id>-<attempt>/changes.patch` | Runner-captured committed diff from the starting base SHA to the implementation target HEAD SHA. |
+| `runs/<run-id>/evidence/<node-id>-<attempt>/` | The attempt's evidence bundle, written when its accepted or failed report finishes and kept after its worktree is removed: `result.json` (the accepted report bytes), `request.md`, `files/<relative path>` for each report file and check log, and `bundle.json`, the index written last with each file's SHA-256, size and source. An implementation bundle references its `changes.patch` as `../../jobs/<node-id>-<attempt>/changes.patch` instead of copying it. A bundle that cannot be written leaves the attempt Uncertain until reconciled. |
+| `workflow-control.log` | Output of a controller started by the `noa-workflow` skill's `wfc-helper.sh ensure-serve`. |
 | `runs/<run-id>/implementation/` | The implementation worktree, reused for bounded repairs. |
 | `runs/<run-id>/<node-id>-<attempt>/` | Detached worktrees for other agent stages. |
 | `<stage worktree>/.noa/workflow/<node-id>-<attempt>/` | Request, structured result, local copies of input artifacts, and evidence files. |

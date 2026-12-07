@@ -100,6 +100,11 @@ workflow-control receipt \
 
 workflow-control run \
   --repo /absolute/project --run-id run-123-4
+
+workflow-control paths --repo /absolute/project --run-id run-123-4
+
+workflow-control evidence \
+  --repo /absolute/project --run-id run-123-4
 ```
 
 Each subcommand accepts `--help`. A value beginning with `-` must use the
@@ -126,6 +131,22 @@ refused with a JSON error and exit code 1. An invalid identifier has error code
 `invalid_request`; an unavailable or unreadable snapshot has `unavailable`.
 This is the last saved run projection, so use `status` for the current live
 view. A missing snapshot is not evidence that a submitted command never ran.
+
+### Locate state and evidence
+
+`paths [--run-id ID]` returns
+`{"protocol_version":1,"state_root":...,"run_dir":...}`: the repository's
+Workflow state root and, only with `--run-id`, that run's directory under
+`runs/`. It creates nothing and needs no controller.
+
+`evidence --run-id ID` returns
+`{"protocol_version":1,"run_dir":...,"bundles":[...]}`, one entry per finished
+attempt's `bundle.json` under `runs/<run-id>/evidence/`, with every file path
+made absolute. Each listed file has been re-read and matches its recorded
+SHA-256. Like `run`, it neither connects to a controller nor creates state.
+The run must have a saved snapshot. A symlinked file, a path leaving its bundle
+(other than an implementation's `changes.patch` under the run's `jobs/`), a
+file over 8 MiB or a changed file is refused with `unavailable` and exit code 1.
 
 ### Submit a command against an observed view
 

@@ -19,6 +19,8 @@ Usage:
   workflow-control submit [--repo PATH] --file -
   workflow-control receipt [--repo PATH] --request-id ID
   workflow-control run [--repo PATH] --run-id ID
+  workflow-control paths [--repo PATH] [--run-id ID]
+  workflow-control evidence [--repo PATH] --run-id ID
 
 The repository defaults to the current directory. Status, submit and receipt
 connect to an existing owner; they do not start a runner. Serve stays in the
@@ -26,6 +28,10 @@ foreground and opens saved work deferred, without automatically resuming it.
 Ctrl-C or SIGTERM stops the controller, retaining its durable run and panes.
 Run reads a saved run by ID, including older runs, without starting or connecting
 to a controller. Use status for the current live view.
+Paths prints the repository's Workflow state root and, with --run-id, that
+run's directory; it creates nothing. Evidence lists a saved run's evidence
+bundles with absolute paths after checking every file's hash. Neither
+starts or connects to a controller.
 
 Submit reads one versioned CommandRequest with an explicit request_id,
 expected_version, expected_run_id and expected_planning_id. Approval still
@@ -45,6 +51,8 @@ enum Operation {
     Submit(PathBuf),
     Receipt(String),
     Run(String),
+    Paths(Option<String>),
+    Evidence(String),
     Help,
 }
 
@@ -63,7 +71,10 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             repository: PathBuf::new(),
         });
     }
-    if !matches!(name.as_str(), "serve" | "status" | "submit" | "receipt" | "run") {
+    if !matches!(
+        name.as_str(),
+        "serve" | "status" | "submit" | "receipt" | "run" | "paths" | "evidence"
+    ) {
         return Err(format!("不明な操作です: {name}"));
     }
     let mut repository = None;
@@ -115,6 +126,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         ("receipt", None, None, None) => return Err("receiptには--request-idが必要です".into()),
         ("run", None, None, Some(id)) => Operation::Run(id),
         ("run", None, None, None) => return Err("runには--run-idが必要です".into()),
+        ("paths", None, None, id) => Operation::Paths(id),
+        ("evidence", None, None, Some(id)) => Operation::Evidence(id),
+        ("evidence", None, None, None) => return Err("evidenceには--run-idが必要です".into()),
         _ => return Err("操作に対応しない引数が含まれています".into()),
     };
     Ok(Args {
@@ -204,6 +218,22 @@ fn serve(repository: PathBuf) -> Result<(), CommandError> {
     Ok(())
 }
 
+fn unavailable(message: String) -> CommandError {
+    CommandError::new(CommandErrorCode::Unavailable, message)
+}
+
+fn invalid_request(message: String) -> CommandError {
+    CommandError::new(CommandErrorCode::InvalidRequest, message)
+}
+
+fn valid_run_id(run_id: &str) -> Result<(), CommandError> {
+    if workflow::model::valid_id(run_id) {
+        Ok(())
+    } else {
+        Err(invalid_request("実行IDが不正です".into()))
+    }
+}
+
 fn execute(args: Args) -> Result<(), CommandError> {
     if args.operation == Operation::Help {
         print!("{HELP}");
@@ -227,6 +257,41 @@ fn execute(args: Args) -> Result<(), CommandError> {
         );
         return Ok(());
     }
+    if let Operation::Paths(run_id) = &args.operation {
+        if let Some(run_id) = run_id {
+            valid_run_id(run_id)?;
+        }
+        let state_root = workflow::bundle::state_root(&args.repository).map_err(unavailable)?;
+        let mut output = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "state_root": state_root,
+        });
+        if let Some(run_id) = run_id {
+            output["run_dir"] = serde_json::json!(
+                workflow::bundle::run_dir(&state_root.join("runs"), run_id)
+                    .map_err(invalid_request)?
+            );
+        }
+        println!("{output}");
+        return Ok(());
+    }
+    if let Operation::Evidence(run_id) = &args.operation {
+        valid_run_id(run_id)?;
+        workflow::runner::read_run(&args.repository, run_id).map_err(unavailable)?;
+        let runs = workflow::bundle::state_root(&args.repository)
+            .map_err(unavailable)?
+            .join("runs");
+        let bundles = workflow::bundle::read_bundles(&runs, run_id).map_err(unavailable)?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "run_dir": workflow::bundle::run_dir(&runs, run_id).map_err(invalid_request)?,
+                "bundles": bundles,
+            })
+        );
+        return Ok(());
+    }
     let client = Client::new(args.repository)
         .map_err(|message| CommandError::new(CommandErrorCode::Unavailable, message))?;
     let output = match args.operation {
@@ -242,7 +307,11 @@ fn execute(args: Args) -> Result<(), CommandError> {
             "request_id": request_id,
             "receipt": client.receipt(&request_id)?,
         }),
-        Operation::Help | Operation::Serve | Operation::Run(_) => unreachable!(),
+        Operation::Help
+        | Operation::Serve
+        | Operation::Run(_)
+        | Operation::Paths(_)
+        | Operation::Evidence(_) => unreachable!(),
     };
     println!("{output}");
     Ok(())
@@ -290,8 +359,36 @@ mod tests {
         let parsed = args(&["run", "--run-id=run-123", "--repo", "/a repo"]).unwrap();
         assert_eq!(parsed.repository, PathBuf::from("/a repo"));
         assert_eq!(parsed.operation, Operation::Run("run-123".into()));
-        for operation in ["serve", "status", "submit", "receipt", "run"] {
+        for operation in ["serve", "status", "submit", "receipt", "run", "paths", "evidence"] {
             assert_eq!(args(&[operation, "--help"]).unwrap().operation, Operation::Help);
+        }
+    }
+
+    #[test]
+    fn parser_accepts_paths_and_evidence() {
+        let parsed = args(&["paths", "--repo", "/a repo"]).unwrap();
+        assert_eq!(parsed.repository, PathBuf::from("/a repo"));
+        assert_eq!(parsed.operation, Operation::Paths(None));
+        assert_eq!(
+            args(&["paths", "--run-id=run-1"]).unwrap().operation,
+            Operation::Paths(Some("run-1".into()))
+        );
+        assert_eq!(
+            args(&["evidence", "--run-id", "run-1", "--repo=/r"])
+                .unwrap()
+                .operation,
+            Operation::Evidence("run-1".into())
+        );
+        for values in [
+            vec!["evidence"],
+            vec!["evidence", "--repo", "/r"],
+            vec!["evidence", "--run-id="],
+            vec!["evidence", "--run-id", "a", "--run-id", "b"],
+            vec!["evidence", "--run-id", "a", "--request-id", "r"],
+            vec!["paths", "--file", "request.json"],
+            vec!["paths", "--run-id", "--repo=/r"],
+        ] {
+            assert!(args(&values).is_err(), "{values:?}");
         }
     }
 

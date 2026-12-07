@@ -2,6 +2,7 @@
 //! local storage. The native window and live Noa adapters are separate callers.
 
 pub mod adapters;
+pub mod bundle;
 pub mod client;
 pub mod command;
 pub mod ember;

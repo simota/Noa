@@ -33,7 +33,8 @@ d=$(mktemp -d)
 ```
 
 - If `status` returns `{"protocol_version":1,"view":{...}}`, a controller is live.
-- If `unavailable`, `ensure-serve` launches `nohup "$wfc" serve --repo "$REPO" > "$REPO/.noa/workflow-control.log" 2>&1 &`
+- If `unavailable`, `ensure-serve` reads `state_root` from `"$wfc" paths --repo "$REPO"`,
+  launches `nohup "$wfc" serve --repo "$REPO" > "<state_root>/workflow-control.log" 2>&1 &`
   and polls until ready. `serve` opens saved runs deferred (does not auto-resume);
   stopping it (SIGINT/SIGTERM) leaves agent panes and durable state intact.
 - `view.can_control == false`: another process holds the runner lease; read-only,

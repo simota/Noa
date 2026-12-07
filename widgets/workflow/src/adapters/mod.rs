@@ -407,17 +407,7 @@ impl Adapters {
         if node.kind == NodeKind::Approval {
             return Err("承認工程は実行エンジンが管理します".into());
         }
-        let run_root = self.root.join(&run.id);
-        let worktree = if matches!(node.kind, NodeKind::Implement | NodeKind::PullRequest) {
-            run_root.join("implementation")
-        } else {
-            run_root.join(format!("{}-{attempt}", node.id))
-        };
-        let report = worktree
-            .join(".noa")
-            .join("workflow")
-            .join(format!("{}-{attempt}", node.id))
-            .join("result.json");
+        let (worktree, report) = stage_paths(&self.root.join(&run.id), &node, attempt);
         let label = format!("wf:{}:{}:{attempt}", run.id, node.id);
         if label.len() > 128 {
             return Err("実行のラベルが長すぎます".into());
@@ -852,6 +842,10 @@ impl Adapters {
             )?;
         }
         if let Some(message) = job.failure.clone() {
+            if let Err(why) = self.write_bundle(&job) {
+                return self.block_finish(job, bundle_blocked(&why));
+            }
+            job.finish_blocked = None;
             job.phase = Phase::Failed;
             self.save(&job)?;
             Ok(Observation::Failed {
@@ -866,16 +860,14 @@ impl Adapters {
                     let message = format!(
                         "実装成果は保存済みですが、変更差分を表示できません。成功として進めず、結果の照合を待っています: {message}"
                     );
-                    job.finish_blocked = Some(message.clone());
-                    self.save(&job)?;
-                    return Ok(Observation::Uncertain {
-                        external_ref: None,
-                        message,
-                    });
+                    return self.block_finish(job, message);
                 }
-                job.finish_blocked = None;
                 self.save(&job)?;
             }
+            if let Err(why) = self.write_bundle(&job) {
+                return self.block_finish(job, bundle_blocked(&why));
+            }
+            job.finish_blocked = None;
             if job.node.kind == NodeKind::Implement
                 && job.prepare_publication
                 && job
@@ -913,6 +905,33 @@ impl Adapters {
                 target: job.result_target,
             })
         }
+    }
+
+    fn block_finish(&mut self, mut job: Job, message: String) -> Result<Observation, String> {
+        job.finish_blocked = Some(message.clone());
+        self.save(&job)?;
+        Ok(Observation::Uncertain {
+            external_ref: None,
+            message,
+        })
+    }
+
+    fn write_bundle(&self, job: &Job) -> Result<(), String> {
+        let Some(report) = job.outputs.first().filter(|report| report.path.is_some()) else {
+            return Ok(());
+        };
+        let request = job
+            .report
+            .parent()
+            .ok_or("結果ディレクトリがありません")?
+            .join(crate::bundle::REQUEST);
+        let attempt = crate::bundle::Attempt {
+            run_id: &job.run_id,
+            node_id: &job.node.id,
+            attempt: job.attempt,
+            kind: job.node.kind,
+        };
+        crate::bundle::write_bundle(&self.root, &attempt, &request, report).map(|_| ())
     }
 
     pub fn validate_evidence(&self, run: &Run) -> Result<(), String> {
@@ -1059,6 +1078,26 @@ impl Adapters {
             .answer(pane, input_sequence, answer)
             .map_err(|e| e.to_string())
     }
+}
+
+fn stage_paths(run_root: &Path, node: &Node, attempt: u32) -> (PathBuf, PathBuf) {
+    let worktree = if matches!(node.kind, NodeKind::Implement | NodeKind::PullRequest) {
+        run_root.join("implementation")
+    } else {
+        run_root.join(format!("{}-{attempt}", node.id))
+    };
+    let report = worktree
+        .join(".noa")
+        .join("workflow")
+        .join(format!("{}-{attempt}", node.id))
+        .join("result.json");
+    (worktree, report)
+}
+
+fn bundle_blocked(why: &str) -> String {
+    format!(
+        "成果物は受領しましたが、実行の証跡束を保存できません。結果の照合を待っています: {why}"
+    )
 }
 
 fn validate_identity(job: &Job, report: &AgentReport) -> Result<(), String> {
@@ -1741,7 +1780,7 @@ mod tests {
         assert!(copy_inputs(&root.join("next-report"), &[artifact]).is_err());
     }
 
-    fn stopped_implementation(root: &Path) -> (Adapters, Job) {
+    fn repository_fixture(root: &Path) -> (PathBuf, TargetSnapshot) {
         let repository = root.join("repository");
         std::fs::create_dir(&repository).unwrap();
         git::command(&repository, &["init", "-q"]).unwrap();
@@ -1755,6 +1794,11 @@ mod tests {
         git::command(&repository, &["add", "README.md"]).unwrap();
         git::command(&repository, &["commit", "-qm", "fixture"]).unwrap();
         let target = git::snapshot(&repository, &git::head(&repository).unwrap()).unwrap();
+        (repository, target)
+    }
+
+    fn stopped_implementation(root: &Path) -> (Adapters, Job) {
+        let (repository, target) = repository_fixture(root);
         let mut adapters = Adapters::new(repository.clone(), root.join("runs")).unwrap();
         let mut job = job(&adapters.root);
         job.node = Node::new("implement", NodeKind::Implement, 0.0, 0.0);
@@ -1778,6 +1822,7 @@ mod tests {
         let result_target = git::snapshot(&job.worktree, &target.base_sha).unwrap();
         private_results(&job.worktree).unwrap();
         fs::atomic_write(&job.report, b"{\"accepted\":true}").unwrap();
+        fs::atomic_write(&request_file(&job), b"# implement\n").unwrap();
         let mut artifact =
             Artifact::new(ArtifactKind::Change, result_target.digest(), "implemented");
         artifact.path = Some(job.report.clone());
@@ -1970,5 +2015,288 @@ mod tests {
         assert!(validate_saved_evidence(&saved.outputs).is_ok());
         assert_eq!(saved.request_id, job.request_id);
         assert!(!reopened.connected());
+    }
+
+    fn request_file(job: &Job) -> PathBuf {
+        job.report.with_file_name("request.md")
+    }
+
+    fn stopped_verify(root: &Path, passed: bool) -> (Adapters, Job) {
+        let (repository, target) = repository_fixture(root);
+        let mut adapters = Adapters::new(repository.clone(), root.join("runs")).unwrap();
+        let mut job = job(&adapters.root);
+        job.target = target.clone();
+        job.source = repository.clone();
+        job.repository_common = git::common_dir(&repository).unwrap();
+        git::prepare(&repository, &job.worktree, None, &target).unwrap();
+        private_results(&job.worktree).unwrap();
+        let results = job.report.parent().unwrap().to_owned();
+        fs::atomic_write(&request_file(&job), b"# verify the target\n").unwrap();
+        fs::atomic_write(&results.join("report.md"), b"checked every criterion\n").unwrap();
+        let log = if passed {
+            b"test result: ok\n".as_slice()
+        } else {
+            b"test result: FAILED\n".as_slice()
+        };
+        fs::atomic_write(&results.join("logs/test.txt"), log).unwrap();
+        let report = AgentReport {
+            schema_version: 1,
+            run_id: job.run_id.clone(),
+            node_id: job.node.id.clone(),
+            attempt: job.attempt,
+            request_id: job.request_id.clone(),
+            target_digest: target.digest(),
+            passed,
+            summary: if passed { "Verified" } else { "Tests fail" }.into(),
+            files: vec![ReportFile {
+                path: "report.md".into(),
+            }],
+            checks: vec![ReportCheck {
+                criterion: "tests pass".into(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: if passed { 0 } else { 101 },
+                log: "logs/test.txt".into(),
+            }],
+        };
+        validate_identity(&job, &report).unwrap();
+        let bytes = serde_json::to_vec(&report).unwrap();
+        fs::atomic_write(&job.report, &bytes).unwrap();
+        job.report_digest = Some(fs::hash(&bytes));
+        job.outputs = collect_artifacts(&job, &report, &target).unwrap();
+        if !passed {
+            job.failure = Some(report.summary.clone());
+        }
+        job.phase = Phase::Finishing;
+        job.worker_stopped = true;
+        adapters.save(&job).unwrap();
+        (adapters, job)
+    }
+
+    fn evidence_dir(adapters: &Adapters, node: &str) -> PathBuf {
+        adapters.root.join("run/evidence").join(format!("{node}-1"))
+    }
+
+    fn saved_bundle(adapters: &Adapters, node: &str) -> crate::bundle::Bundle {
+        fs::read_json(&evidence_dir(adapters, node).join("bundle.json"))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn assert_bundled(adapters: &Adapters, job: &Job, outputs: &[Artifact], passed: bool) {
+        let bundle = saved_bundle(adapters, &job.node.id);
+        let artifact = &outputs[0];
+        assert_eq!(bundle.run_id, job.run_id);
+        assert_eq!(bundle.node_id, job.node.id);
+        assert_eq!(bundle.attempt, job.attempt);
+        assert_eq!(bundle.kind, job.node.kind);
+        assert_eq!(bundle.passed, passed);
+        assert_eq!(
+            bundle.report_sha256,
+            artifact.data["report_sha256"].as_str().unwrap()
+        );
+        let directory = evidence_dir(adapters, &job.node.id);
+        let paths: Vec<&str> = bundle.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "result.json",
+                "request.md",
+                "files/report.md",
+                "files/logs/test.txt"
+            ]
+        );
+        assert_eq!(bundle.files[0].sha256, bundle.report_sha256);
+        assert_eq!(bundle.files[0].source, "structured_agent_report");
+        assert_eq!(
+            bundle.files[1].sha256,
+            fs::hash(&std::fs::read(request_file(job)).unwrap())
+        );
+        let evidence = artifact.data["evidence"].as_array().unwrap();
+        for (file, recorded) in bundle.files[2..].iter().zip(evidence) {
+            assert_eq!(file.sha256, recorded["sha256"].as_str().unwrap());
+        }
+        assert_eq!(bundle.files[3].criterion.as_deref(), Some("tests pass"));
+        assert_eq!(
+            bundle.files[3].argv,
+            Some(vec!["cargo".to_owned(), "test".to_owned()])
+        );
+        assert_eq!(
+            bundle.files[3].exit_code,
+            Some(if passed { 0 } else { 101 })
+        );
+        for file in &bundle.files {
+            let bytes = std::fs::read(directory.join(&file.path)).unwrap();
+            assert_eq!(fs::hash(&bytes), file.sha256, "{}", file.path);
+            assert_eq!(bytes.len() as u64, file.bytes);
+        }
+    }
+
+    fn block_bundles(adapters: &Adapters) -> PathBuf {
+        let blocker = adapters.root.join("run/evidence");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        blocker
+    }
+
+    #[test]
+    fn report_paths_stay_under_the_run_directory() {
+        let run_root = Path::new("/state/runs/run-1");
+        for kind in [
+            NodeKind::Trigger,
+            NodeKind::Plan,
+            NodeKind::Implement,
+            NodeKind::Review,
+            NodeKind::Verify,
+            NodeKind::Approval,
+            NodeKind::PullRequest,
+        ] {
+            for attempt in [1, 7] {
+                let node = Node::new("stage", kind, 0.0, 0.0);
+                let (worktree, report) = stage_paths(run_root, &node, attempt);
+                assert!(worktree.starts_with(run_root), "{kind:?}");
+                assert!(report.starts_with(&worktree), "{kind:?}");
+                assert!(
+                    report.ends_with(format!(".noa/workflow/stage-{attempt}/result.json")),
+                    "{kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_report_is_bundled_under_the_run_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (mut adapters, job) = stopped_verify(&root, true);
+        let Observation::Complete { outputs, .. } = adapters.observe("run", "verify", 1, true)
+        else {
+            panic!("a passing verify report should complete");
+        };
+        assert_bundled(&adapters, &job, &outputs, true);
+        assert!(evidence_dir(&adapters, "verify").starts_with(adapters.root.join("run")));
+    }
+
+    #[test]
+    fn failed_report_is_bundled_before_the_failure_is_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (mut adapters, job) = stopped_verify(&root, false);
+        let blocker = block_bundles(&adapters);
+        assert!(matches!(
+            adapters.observe("run", "verify", 1, true),
+            Observation::Uncertain { .. }
+        ));
+        let saved = adapters.load("run", "verify", 1).unwrap().unwrap();
+        assert_eq!(saved.phase, Phase::Finishing);
+        assert!(saved.finish_blocked.is_some());
+
+        std::fs::remove_file(blocker).unwrap();
+        let Observation::Failed { outputs, .. } = adapters.observe("run", "verify", 1, true) else {
+            panic!("a failed verify report should fail once bundled");
+        };
+        assert_bundled(&adapters, &job, &outputs, false);
+        let saved = adapters.load("run", "verify", 1).unwrap().unwrap();
+        assert_eq!(saved.phase, Phase::Failed);
+        assert_eq!(saved.finish_blocked, None);
+    }
+
+    #[test]
+    fn implementation_bundle_indexes_the_captured_patch() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (mut adapters, job) = stopped_implementation(&root);
+        let Observation::Complete { outputs, .. } = adapters.observe("run", "implement", 1, true)
+        else {
+            panic!("the implementation should complete");
+        };
+        let recorded = &outputs[0].data["evidence"][0];
+        assert_eq!(recorded["source"], "captured_git_diff");
+        let bundle = saved_bundle(&adapters, "implement");
+        assert_eq!(bundle.kind, NodeKind::Implement);
+        assert_eq!(bundle.files.len(), 3);
+        let patch = &bundle.files[2];
+        assert_eq!(patch.path, "../../jobs/implement-1/changes.patch");
+        assert_eq!(patch.source, "captured_git_diff");
+        assert_eq!(patch.sha256, recorded["sha256"].as_str().unwrap());
+        assert_eq!(Some(patch.bytes), recorded["bytes"].as_u64());
+        let listed = crate::bundle::read_bundles(&adapters.root, "run").unwrap();
+        assert_eq!(
+            PathBuf::from(&listed[0].files[2].path),
+            PathBuf::from(recorded["path"].as_str().unwrap())
+        );
+        assert_eq!(
+            listed[0].files[1].sha256,
+            fs::hash(&std::fs::read(request_file(&job)).unwrap())
+        );
+    }
+
+    #[test]
+    fn bundling_is_idempotent_across_restart() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (mut adapters, _) = stopped_verify(&root, true);
+        assert!(matches!(
+            adapters.observe("run", "verify", 1, true),
+            Observation::Complete { .. }
+        ));
+        let index = evidence_dir(&adapters, "verify").join("bundle.json");
+        let before = std::fs::read(&index).unwrap();
+        let inode = std::fs::metadata(&index).unwrap().ino();
+
+        let mut reopened_job = adapters.load("run", "verify", 1).unwrap().unwrap();
+        reopened_job.phase = Phase::Finishing;
+        adapters.save(&reopened_job).unwrap();
+        drop(adapters);
+        let mut reopened = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        assert!(matches!(
+            reopened.observe("run", "verify", 1, true),
+            Observation::Complete { .. }
+        ));
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        assert_eq!(std::fs::metadata(&index).unwrap().ino(), inode);
+        let bundles: Vec<_> = std::fs::read_dir(reopened.root.join("run/evidence"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(bundles, ["verify-1"]);
+        assert_eq!(
+            crate::bundle::read_bundles(&reopened.root, "run")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_unwritable_bundle_blocks_completion() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (mut adapters, job) = stopped_verify(&root, true);
+        let blocker = block_bundles(&adapters);
+        for reconcile in [true, false, true] {
+            assert!(matches!(
+                adapters.observe("run", "verify", 1, reconcile),
+                Observation::Uncertain { .. }
+            ));
+            let saved = adapters.load("run", "verify", 1).unwrap().unwrap();
+            assert_eq!(saved.phase, Phase::Finishing);
+            assert!(saved.finish_blocked.as_deref().is_some_and(|m| m.contains("証跡束")));
+        }
+        drop(adapters);
+        let mut reopened = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        assert!(matches!(
+            reopened.observe("run", "verify", 1, false),
+            Observation::Uncertain { .. }
+        ));
+
+        std::fs::remove_file(blocker).unwrap();
+        let Observation::Complete { outputs, .. } = reopened.observe("run", "verify", 1, true)
+        else {
+            panic!("a reconciled attempt should complete once its bundle is written");
+        };
+        assert_bundled(&reopened, &job, &outputs, true);
+        let saved = reopened.load("run", "verify", 1).unwrap().unwrap();
+        assert_eq!(saved.phase, Phase::Complete);
+        assert_eq!(saved.finish_blocked, None);
     }
 }

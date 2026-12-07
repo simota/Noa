@@ -480,7 +480,8 @@ If the timeline is empty, distinguish registration from publication:
 [SKILLS.md](SKILLS.md) lists every skill and what each needs.
 `skills/noa-orchestration/` is an agent skill: `SKILL.md` tells an agent when and
 how to orchestrate workers, and `reference.md` is the full `+ctl` reference it
-reads on demand. `skills/noa-factory/` builds on it to run a goal unattended.
+reads on demand. `skills/noa-factory/` runs a goal unattended through Workflow
+runs driven by `workflow-control` ([BOT.md](BOT.md)).
 To make every skill under `skills/` available to Claude Code, Codex and agy,
 link them into their skills directories from a checkout of this repository:
 

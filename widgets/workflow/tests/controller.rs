@@ -289,6 +289,7 @@ fn a_lost_socket_reply_is_recovered_without_starting_a_second_run() {
         Intent::Start {
             objective: "Keep the accepted job when its reply is lost".into(),
             origin_task: None,
+            definition: None,
         },
     );
     let wire = Request::Submit {
@@ -380,6 +381,7 @@ fn an_old_run_identity_is_refused_even_with_the_current_store_revision() {
         Intent::Start {
             objective: "Check a stale run guard".into(),
             origin_task: None,
+            definition: None,
         },
     );
     client.submit(start).unwrap();
@@ -453,4 +455,106 @@ fn malformed_and_wrong_version_requests_leave_the_controller_available() {
     }
     server.stop().unwrap();
     channel.finish_autonomous().unwrap();
+}
+
+#[test]
+fn start_replay_after_lost_reply_starts_one_run() {
+    use workflow::start::{ObjectiveSource, StartInputs, start};
+
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    let (server, client) = fixture.start(&channel);
+    let saved = client.status().unwrap().definition;
+    let mut definition = saved.clone();
+    definition.name = "Factory unit".into();
+    definition.nodes.retain(|node| node.id != "pr");
+    definition.edges.retain(|edge| edge.to != "pr");
+    assert!(definition.validate().is_empty());
+    let base = fixture.root.parent().unwrap().to_owned();
+    std::fs::write(
+        base.join("objective.md"),
+        "Start once across a lost reply\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("definition.json"),
+        serde_json::to_vec(&definition).unwrap(),
+    )
+    .unwrap();
+    let inputs = StartInputs {
+        objective: ObjectiveSource::File(base.join("objective.md")),
+        definition: Some(base.join("definition.json")),
+        max_effort: None,
+    };
+    let request_file = base.join("unit.start.1.json");
+
+    let lost = start(
+        &fixture.repository,
+        &request_file,
+        &inputs,
+        || client.status(),
+        |command| {
+            let wire = Request::Submit {
+                protocol_version: PROTOCOL_VERSION,
+                command: Box::new(command),
+            };
+            let mut socket = UnixStream::connect(&fixture.socket).unwrap();
+            socket
+                .write_all(&serde_json::to_vec(&wire).unwrap())
+                .unwrap();
+            socket.shutdown(Shutdown::Write).unwrap();
+            drop(socket);
+            Err(workflow::command::CommandError::new(
+                CommandErrorCode::OutcomeUnknown,
+                "reply lost",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(lost.code, CommandErrorCode::OutcomeUnknown);
+    let saved_request: CommandRequest =
+        serde_json::from_slice(&std::fs::read(&request_file).unwrap()).unwrap();
+    let accepted = await_receipt(&client, &saved_request.request_id);
+    assert_eq!(accepted.status, CommandStatus::Completed);
+
+    let replayed = start(
+        &fixture.repository,
+        &request_file,
+        &inputs,
+        || panic!("a replay must not read status"),
+        |command| client.submit(command),
+    )
+    .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.receipt, accepted);
+
+    let view = client.status().unwrap();
+    let run = view.run.unwrap();
+    assert_eq!(Some(&run.id), accepted.run_id.as_ref());
+    assert_eq!(run.objective, "Start once across a lost reply\n");
+    assert!(run.definition.node("pr").is_none());
+    assert_eq!(view.definition, saved);
+    assert_eq!(
+        run.events
+            .iter()
+            .filter(|event| event.kind == "started")
+            .count(),
+        1
+    );
+    server.stop().unwrap();
+    channel.finish_autonomous().unwrap();
+    let stored = Store::open(fixture.root.clone())
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.command_receipts.keys().collect::<Vec<_>>(),
+        [&saved_request.request_id]
+    );
+    let runs = std::fs::read_dir(fixture.root.join("runs"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().join("run.json").exists())
+        .count();
+    assert_eq!(runs, 1);
 }

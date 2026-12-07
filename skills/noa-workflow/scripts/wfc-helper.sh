@@ -74,8 +74,11 @@ cmd_ensure_serve() {
     "$wfc" status --repo "$repo"
     return 0
   fi
-  mkdir -p "$repo/.noa"
-  nohup "$wfc" serve --repo "$repo" > "$repo/.noa/workflow-control.log" 2>&1 </dev/null &
+  state_root=$("$wfc" paths --repo "$repo" | jq -r '.state_root // empty')
+  [ -n "$state_root" ] || { echo "error: workflow-control paths reported no state_root for $repo" >&2; exit 1; }
+  log="$state_root/workflow-control.log"
+  (umask 077 && mkdir -p "$state_root")
+  nohup "$wfc" serve --repo "$repo" > "$log" 2>&1 </dev/null &
   i=0
   while [ "$i" -lt $((wait_secs * 5)) ]; do
     if out=$("$wfc" status --repo "$repo" 2>/dev/null); then
@@ -85,7 +88,7 @@ cmd_ensure_serve() {
     sleep 0.2
     i=$((i + 1))
   done
-  echo "error: workflow-control serve did not become ready within ${wait_secs}s (see $repo/.noa/workflow-control.log)" >&2
+  echo "error: workflow-control serve did not become ready within ${wait_secs}s (see $log)" >&2
   exit 1
 }
 

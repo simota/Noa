@@ -95,11 +95,24 @@ workflow-control status --repo /absolute/project
 workflow-control submit \
   --repo /absolute/project --file request.json
 
+workflow-control start --repo /absolute/project \
+  --request /absolute/factory/unit.start.1.json \
+  --objective-file objective.md [--definition definition.json] [--max-effort high]
+workflow-control start --repo /absolute/project \
+  --request /absolute/factory/task.start.1.json --task-origin handoff.json
+
 workflow-control receipt \
   --repo /absolute/project --request-id bot-start-001
 
 workflow-control run \
   --repo /absolute/project --run-id run-123-4
+
+workflow-control paths --repo /absolute/project --run-id run-123-4
+
+workflow-control evidence \
+  --repo /absolute/project --run-id run-123-4
+
+workflow-control metrics --repo /absolute/project --json
 ```
 
 Each subcommand accepts `--help`. A value beginning with `-` must use the
@@ -111,6 +124,35 @@ command errors are JSON objects on stdout. Invalid CLI arguments use stderr and
 exit code 2. Other exit codes are 0 for success, 1 for refusal/unavailability and
 3 when a mutation's outcome cannot be confirmed. A successful receipt query can
 return `"receipt": null` when that ID is not known to the live controller.
+
+### Start once with a durable request file
+
+`start --request FILE` sends one logical Start that survives a lost reply or a
+restart. Exactly one of `--objective-file FILE` or `--task-origin HANDOFF.json`
+is required.
+
+- If `FILE` exists it must hold a `start` CommandRequest (8 MiB bound, read like
+  `submit --file`). It is submitted unchanged: `status` and the other options
+  are not read again and the request ID is the saved one.
+- Otherwise `start` reads `status` and composes the request: `request_id`
+  `start-<unix-ms>-<pid>`, the observed version, run and planning IDs, the
+  objective, `origin_task` and `definition`. It writes the request to a new
+  hidden temporary file beside `FILE` (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600),
+  syncs it, publishes it whole by hard-linking it to `FILE`, removes the
+  temporary name, syncs the directory, and only then submits it. A failed
+  write leaves no `FILE`, and a reader never sees a partial one. If `FILE`
+  appeared meanwhile, the link fails and that file is replayed.
+- `--task-origin` reads a Tasks handoff and uses its objective and task origin;
+  a handoff for another repository is refused.
+- `--definition FILE` runs that graph instead of the saved editor draft, which
+  keeps its content and revision.
+- `--max-effort EFFORT` refuses the start with `invalid_request` before `FILE` is
+  written when any agent stage of the graph to run has provider `auto`, no
+  effort, or an effort ranked above `EFFORT` in that provider's ladder.
+
+Output and exit codes are those of `submit`, plus `"request_file"` (also on
+errors) and `"replayed"` (`true` when an existing file was submitted). After exit
+3, rerun the same command: the replay returns the original receipt.
 
 ### Inspect a saved run
 
@@ -126,6 +168,49 @@ refused with a JSON error and exit code 1. An invalid identifier has error code
 `invalid_request`; an unavailable or unreadable snapshot has `unavailable`.
 This is the last saved run projection, so use `status` for the current live
 view. A missing snapshot is not evidence that a submitted command never ran.
+
+### Locate state and evidence
+
+`paths [--run-id ID]` returns
+`{"protocol_version":1,"state_root":...,"run_dir":...}`: the repository's
+Workflow state root and, only with `--run-id`, that run's directory under
+`runs/`. It creates nothing and needs no controller.
+
+`evidence --run-id ID` returns
+`{"protocol_version":1,"run_dir":...,"bundles":[...]}`, one entry per finished
+attempt's `bundle.json` under `runs/<run-id>/evidence/`, with every file path
+made absolute. Each listed file has been re-read and matches its recorded
+SHA-256. Like `run`, it neither connects to a controller nor creates state.
+The run must have a saved snapshot. A symlinked file, a path leaving its bundle
+(other than an implementation's `changes.patch` under the run's `jobs/`), a
+file over 8 MiB or a changed file is refused with `unavailable` and exit code 1.
+
+### Measure saved runs
+
+`metrics [--json]` reads every saved `runs/<run-id>/run.json` with the same
+bounds and checks as `run`, and measures each run from its events. Without
+`--json` it prints an aligned table, one row per run, then the summary. With
+`--json` it returns
+`{"protocol_version":1,"runs":[...],"tasks":[...],"summary":{...},"skipped":[...]}`.
+Like `run`, it neither connects to a controller nor creates state. A
+snapshot that is missing, malformed, symlinked, over 32 MiB or for another
+repository is listed in `skipped` as `{"path","reason"}` and does not hide
+the others.
+
+| Run field | Meaning |
+| --- | --- |
+| `lead_time_ms` | Last event's time minus `started_at` when the run is `succeeded`, `failed` or `canceled`; otherwise `null`. A failed run can still be retried; its `state` says which snapshot was measured. |
+| `rework_count` | `repair`, `retry` and `retry_scheduled` events, plus each `retry_target` not immediately followed by a `retry` of the same stage. |
+| `first_pass_yield` | `null` without a Review or Verify stage. With every Review and Verify stage succeeded, `true` when `rework_count` is 0. Otherwise `false` for a finished run, `null` for one still open. |
+| `approval_waits` | `approval_waiting` paired with the stage's next `approved` or `approval_invalidated`: `node_id`, `waiting_at`, `decided_at`, `decision`, `wait_ms`. |
+| `approval_pending` | A wait ended by `invalidated` or `canceled`, or not ended yet: `node_id`, `since`. |
+
+`tasks` groups runs by `origin_task.task_key` (`null` for runs without an
+origin): `run_ids`, `lead_time_ms` from the first run's start to the last run's
+final event when the last run is finished, summed `rework_count`, the first
+run's `first_pass_yield` and summed decided `approval_wait_ms`. `summary` has
+`run_count`, `first_pass_yield_rate` (`true / (true + false)`),
+`median_lead_time_ms`, total `rework_count` and `median_approval_wait_ms`.
 
 ### Submit a command against an observed view
 
@@ -166,7 +251,7 @@ The `intent.kind` values mirror the runner's existing operations:
 
 | Intent | Additional fields / existing guard |
 | --- | --- |
-| `start` | `objective`, optional `origin_task`; cannot replace active or unresolved work. |
+| `start` | `objective`, optional `origin_task`, optional `definition` (run this graph instead of the saved draft; omitted when absent, so older request digests are unchanged); cannot replace active or unresolved work. |
 | `save` | `definition`, `expected_version`; the inner revision must equal the outer expected revision. |
 | `generate` | `objective`, `definition`, `expected_version`; the same revision rule applies. |
 | `pause`, `resume`, `cancel`, `repair` | The existing engine and deferred-run rules apply. |

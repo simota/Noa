@@ -12,42 +12,35 @@ description: >-
 
 # Create a repository widget
 
-Turn the requested view into one `noa.widget/v1` manifest and example data.
-Keep collection and side effects in the agent's existing tools. The manifest
-contains presentation, schemas and `agent-event` declarations only.
+Turn the requested view into a `noa.widget/v1` manifest, README, and synthetic
+fixtures. Data collection and side effects stay in the agent's normal tools; the
+manifest declares presentation, schemas, and `agent-event` actions only.
 
-Read [manifest.md](references/manifest.md) before changing the schema or view.
-Use [the status template](assets/status/widget.json) and its
-[fixtures](assets/status/fixtures/normal.json) as a small valid starting point.
-Resolve bundled resources relative to this SKILL.md, including when this
-skill was installed as a symlink outside the target repository.
+Read [manifest.md](references/manifest.md) before authoring the schema or view.
+Do not read `assets/status/` unless you specifically want to copy that starter.
+Resolve bundled paths relative to this `SKILL.md` (even when installed as a
+symlink).
 
-## 1. Choose the contract
+## 1. Define the contract
 
-1. Read the target repository's instructions and existing `.noa-widgets`
-   packages. Resolve its current Git worktree root.
-2. Identify the view's purpose, complete input data shape, update moment and
-   permitted actions. Use the user's task to make ordinary choices; ask only
-   when a missing answer materially changes the result.
-3. Prefer the smallest existing component set that explains the data. Use
-   stable IDs for table/list records. Bound strings and arrays in dataSchema.
-   Group related content in cards, use `text.variant` for hierarchy and keep
-   one primary action. Use semantic tones with labels, metric descriptions
-   and contextual empty text. Choose `row.minItemWidth` for wrapping and
-   `align: "stretch"` for comparable cards. For changing states, supply
-   enum-constrained tones and boolean `visible`/`disabled` bindings; see the
-   reference for their validation and input-preservation rules.
-4. Define each button as a named intent the agent can handle. Document its
-   payload and meaning. Do not place a shell command, script, URL fetch or
-   executable entry point in the manifest. When the person must write the
-   request, add a `text-input` and send it through the button's `inputs`
-   (see the reference); its text arrives only as a payload string.
-5. Choose a unique lowercase-hyphen package ID and stable `major.minor.patch`
-   version. Match the directory name to the manifest ID.
+1. Inspect the target worktree's existing `.noa-widgets/` packages and repo rules.
+2. Pick a unique lowercase-hyphen ID (`major.minor.patch` version) matching the
+   package directory name `.noa-widgets/<id>/`.
+3. Use the smallest component set that communicates the data clearly:
+   - Strict `dataSchema`: root `object`, `additionalProperties: false`, bounded
+     strings/arrays, stable `/id` keys for table/list rows, enum-constrained
+     `tone` and boolean `visible`/`disabled` bindings where state changes.
+   - Layout clarity: `card` grouping, `text.variant` hierarchy, one `primary`
+     button, semantic tones with metric descriptions, contextual `emptyText`,
+     `row.minItemWidth` + `align: "stretch"` for comparable cards.
+   - Actions: named `agent-event` intents only (never shell commands, URLs, or
+     scripts). For user-typed input, add `text-input` nodes wired through button
+     `inputs` + `submit` + string `payloadSchema` (see `manifest.md`).
 
-## 2. Create the package or draft
+## 2. Write the package (or local draft)
 
-For a shared widget, create these tracked files under the target worktree:
+Shared package files under `<worktree>/.noa-widgets/<id>/` (never under ignored
+`.noa/`):
 
 ```text
 .noa-widgets/<id>/widget.json
@@ -56,111 +49,61 @@ For a shared widget, create these tracked files under the target worktree:
 .noa-widgets/<id>/fixtures/empty.json
 .noa-widgets/<id>/fixtures/error.json
 .noa-widgets/<id>/fixtures/long.json
-.noa-widgets/<id>/fixtures/running.json # when controls depend on in-progress work
-.noa-widgets/<id>/assets/<image>      # only if the view shows images
+.noa-widgets/<id>/fixtures/running.json   # when controls toggle during work
+.noa-widgets/<id>/assets/<image>          # only if using image components
 ```
 
-Images come only from the package: declare each under `assets` and show it
-with an `image` component (see [manifest.md](references/manifest.md#images)).
-Use small PNG, JPEG or WebP files you created or are allowed to commit; never
-a URL, `data:` URI, symlink or a path outside `assets/`. Give every image a
-meaningful `alt`. A one-off inline draft cannot carry images.
+- Every fixture must satisfy `dataSchema` (`error.json` expresses collection
+  failure inside the contract, never malformed JSON; `long.json` tests long
+  text, CJK wrapping, and multi-row layout; hidden nodes still need valid data).
+- Images must be small committed PNG/JPEG/WebP files under `assets/` declared
+  in `assets` (no URLs, `data:` URIs, symlinks, or inline drafts).
+- Keep `README.md` concrete: field meanings, producer data source, action
+  handling contract (marking free-text inputs as data, never commands), and
+  what the widget alone cannot prove.
+- For one-off views, place files outside `.noa-widgets/` and open via
+  `noa-widgets` (`open --definition-file`).
 
-Use `.noa-widgets/` for shared definitions. `.noa/` holds ignored local task
-and run state; do not put a shareable definition there. Do not edit another
-package's files or ignore rules to make a new package appear shared.
+## 3. Validate & render previews offline (helper script)
 
-For a one-off view, keep the same definition and fixtures in a local draft
-directory outside the tracked package registry. Later, `open
---definition-file=-` can consume the definition on stdin without writing a
-repository package. Promotion means explicitly creating the package files;
-opening an inline instance does not promote it.
-
-Copy the template if useful, then replace its ID, title, description, data
-schema, initial data, view and action names to match the task. Keep README
-specific: explain field meanings, the producer's data source, how actions are
-handled, and which observations the widget cannot establish by itself.
-
-## 3. Validate before opening
-
-Resolve the Noa executable: `$NOA_BIN` in a Noa pane, the user's installed
-`Noa`, or their selected build. These commands do not need a control server:
+Run `scripts/verify-widget.sh` directly (resolved relative to this `SKILL.md`; do
+not read its source — run `--help` if needed). In one command it locates Noa
+automatically (`$NOA_BIN` → `Noa` on `PATH` → `/Applications/Noa.app/Contents/MacOS/Noa`
+→ `~/.local/bin/Noa`), checks package hygiene (ID match, no stray PNGs in the
+package), runs authoritative `widget validate` on `widget.json` and every
+`fixtures/*.json`, and renders `960x720` previews + `480x640` `narrow.png` into
+a non-tracked output directory:
 
 ```sh
-widget_noa=${NOA_BIN:-Noa}
-"$widget_noa" +ctl widget schema
+verify_sh="<skill-dir>/scripts/verify-widget.sh"
+"$verify_sh" check "$package" --preview-dir "$preview_dir"
+```
+
+Manual equivalent if running commands directly:
+```sh
+widget_noa=${NOA_BIN:-$(command -v Noa || echo /Applications/Noa.app/Contents/MacOS/Noa)}
 "$widget_noa" +ctl widget validate "$package/widget.json"
-for fixture in "$package"/fixtures/*.json; do
-  "$widget_noa" +ctl widget validate "$package/widget.json" \
-    --data-file "$fixture" || exit 1
-done
-```
-
-Set `package` to the actual package or draft directory. Validate the
-package's own `widget.json` path (not stdin) when it declares `assets`: images
-are read from that directory. Use `widget validate`
-as the authoritative check: editor JSON Schema alone cannot establish pointer
-types, unique node/row IDs, action references or rendered-content limits.
-
-Keep every fixture valid. `error.json` represents a failed operation or
-unavailable result within the declared data contract; it is not malformed
-JSON. `empty.json` exercises zero results, `normal.json` a useful populated
-view, and `long.json` long text, CJK and multiple rows within the bounds.
-Check initialData separately as the initial/loading or empty state.
-Add fixtures for each visible/disabled/tone transition, including running
-work when present. Keep data for hidden nodes complete; hiding a component
-does not bypass its schema, payload checks or content budget.
-
-If the binary lacks widget commands, identify that limitation and provide
-the files plus checks still needed. Do not describe unrun commands as passed.
-
-## 4. Inspect previews
-
-Create a local output directory for PNGs. Keep rendered PNGs and live data out
-of the shared package unless the task explicitly needs them committed.
-
-```sh
-preview_dir=$(mktemp -d)
-for fixture in "$package"/fixtures/*.json; do
-  fixture_name=${fixture##*/}
-  fixture_name=${fixture_name%.json}
-  "$widget_noa" +ctl widget preview "$package/widget.json" \
-    --data-file "$fixture" \
-    --snapshot "$preview_dir/$fixture_name.png" --size 960x720 || exit 1
+for f in "$package"/fixtures/*.json; do
+  "$widget_noa" +ctl widget validate "$package/widget.json" --data-file "$f" || exit 1
 done
 "$widget_noa" +ctl widget preview "$package/widget.json" \
-  --data-file "$package/fixtures/long.json" \
-  --snapshot "$preview_dir/narrow.png" --size 480x640
+  --data-file "$package/fixtures/long.json" --snapshot "$preview_dir/narrow.png" --size 480x640
 ```
 
-Inspect the images for clipping, overlap, misleading counts, absent labels,
-and unreadable long data. Check an interactive preview when keyboard,
-scrolling or click behavior matters. Preview buttons display the action
-locally and do not perform a live side effect. A successful PNG command is
-not proof that the view was visually reviewed.
-Check light and dark appearances. When controls are conditional, verify that
-disabled buttons cannot submit by click or Enter, hidden inputs keep their
-drafts when shown again, and forms stay unavailable while a referenced input
-is hidden. A primary button changes emphasis; it adds no global Enter action.
+- Always validate `widget.json` by path (not stdin) when `assets` are present.
+- Inspect the rendered PNGs for clipping, overlap, misleading zero counts,
+  missing labels, and narrow-width wrapping. A passing PNG command is not visual
+  review. If the binary lacks widget commands or previews cannot be inspected,
+  state that limitation explicitly.
 
-Revise the contract and all affected fixtures together, then repeat only the
-validation or preview needed to verify the change. If fonts or the helper are
-unavailable, record the specific unverified part.
+## 4. Handoff & hygiene
 
-## 5. Make it usable and shareable
-
-For a live demonstration, use `noa-widgets` to list, open, publish data and
-handle events. Reuse the exact validated definition. Existing instances keep
-their pinned definition, so close and open anew to demonstrate a manifest edit.
-
-Inspect `git status` and the package diff. Confirm it includes only the
-definition, documentation and synthetic fixtures, with no credentials,
-absolute personal paths, runtime state or preview files. Commit the package
-when the task or repository workflow calls for a commit; publishing or pushing
-follows that task's authorization. Do not install this skill into a person's
-agent configuration as part of creating their widget.
-
-Report the package ID and files, the data/action contract, validation results,
-the previews actually inspected, and any remaining limits. V1 does not add
-custom components, command collectors, network access, embedded HTML/JS,
-automatic watchers, hot reload or automatic agent resumption.
+- For live open/update/event demonstration, load `noa-widgets` (existing live
+  instances pin their old digest; close and reopen after manifest edits).
+- Check `git status`: commit only the manifest, README, synthetic fixtures, and
+  packaged `assets/` — no rendered PNGs, credentials, personal paths, or
+  runtime state. Never install this skill into user agent configs as part of
+  widget creation.
+- Report: package ID and files, data/action contract, exact validation results,
+  previews rendered/inspected, and any remaining v1 limits (no custom
+  components, collectors, network, HTML/JS, hot reload, or auto-resumption).

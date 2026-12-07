@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.32] - 2026-12-08
+
+The software factory runs through Workflow: every step is a durable,
+replayable Workflow run with a per-run evidence bundle and run metrics,
+and ready factory tasks are started from Tasks under a daily budget. The
+README, site and docs now lead with running coding agents in parallel.
+
+### Added
+
+- `workflow-control start --request FILE` submits one Start that survives
+  a lost reply or a restart by replaying the same file; `--max-effort`
+  refuses a graph whose agent stages exceed the cap. (#342)
+- Workflow keeps an evidence bundle for every finished attempt under
+  `runs/<run-id>/evidence/`, re-hashed against the accepted report;
+  `workflow-control paths` and `evidence` list it. (#342)
+- `workflow-control metrics` reports lead time, rework, first-pass yield
+  and approval waits from saved runs, as a table or JSON. (#342)
+- `tasks-intake run` starts ready local tasks labelled `factory` through
+  Workflow, one per invocation and capped per day. (#342)
+- Skills: helper scripts for `noa-tasks`, `noa-workflow` and the widget
+  skills, and a guide to installing and choosing Noa's agent skills.
+  (#339, #340)
+
+### Changed
+
+- `noa-factory` starts each spec and unit step as a Workflow run instead
+  of spawning worker panes. (#342)
+- README, site, FEATURES, About text and `--version` describe Noa as the
+  terminal for running coding agents in parallel; the site's latency
+  figure is the measured 25 µs median and the stale idle-RSS figure is
+  removed. (#338, #339)
+
+### Fixed
+
+- `noa-tasks` close keeps a task body's bytes as they were, and
+  `noa-workflow` uses a `mktemp -d` scratch directory instead of an unset
+  `$TMPDIR`. (#341)
+
 ## [0.9.31] - 2026-12-06
 
 Ember conversations with agy reply again, and Ember gets past the folder

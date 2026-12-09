@@ -8,6 +8,7 @@
 //! unit-testable without a server; [`run`] is the thin I/O shell around them.
 
 mod board;
+mod events;
 mod journal;
 mod prompt;
 mod ready;
@@ -64,6 +65,14 @@ Usage: Noa +ctl <command> [options]
 Commands:
   self                          Print this pane's panel.
   ls [--children]               Print every panel (or only this pane's workers).
+  events [PANE...|--children]   Print a line each time a pane's agent state
+                                changes, or a new report repeats it, until
+                                interrupted: {\"paneId\",\"state\",\"previous\",
+                                \"seq\"} plus \"kind\", \"blocked\", \"detail\" and
+                                \"label\" when known; {\"paneId\",\"removed\":true}
+                                when a pane closes. No PANE follows every
+                                pane; --children follows this pane's workers,
+                                including later ones. ls gives the states now.
   spawn [options] [-- COMMAND...]
                                 Start a worker in a floating pane stowed on
                                 this pane's board (opened by the first one),
@@ -287,6 +296,9 @@ pub(crate) enum Command {
         children: bool,
     },
     Spawn(SpawnArgs),
+    /// `events [PANE...|--children]`: agent state changes as JSON lines;
+    /// `None` follows every pane.
+    Events(Option<PaneSet>),
     /// `retry PANE`: close a worker and start it again with its task.
     Retry(RetryArgs),
     Send(SendArgs),
@@ -571,6 +583,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
             children: rest.flag("--children"),
         },
         "spawn" => Command::Spawn(parse_spawn(&mut rest)?),
+        "events" => Command::Events(if rest.is_empty() {
+            None
+        } else {
+            Some(pane_set(&mut rest)?)
+        }),
         "retry" => Command::Retry(parse_retry(&mut rest)?),
         "send" => Command::Send(parse_send(&mut rest)?),
         "wait" => {
@@ -1074,6 +1091,10 @@ struct Args {
 }
 
 impl Args {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     fn new(items: &[String]) -> Self {
         Self {
             items: items.to_vec(),
@@ -2115,6 +2136,25 @@ impl Session {
             }
             Command::Spawn(args) => {
                 return self.spawn(args, serde_json::Map::new(), run_attr::NewRun::SpawnTask);
+            }
+            Command::Events(target) => {
+                let panes = match target {
+                    None => events::EventPanes::All,
+                    Some(PaneSet::Ids(ids)) => events::EventPanes::Ids(ids),
+                    Some(PaneSet::Children) => events::EventPanes::ChildrenOf(self.require_own()?),
+                };
+                let filter = match &panes {
+                    events::EventPanes::Ids(ids) => Some(ids.clone()),
+                    _ => None,
+                };
+                self.client
+                    .subscribe(&[EventKind::StateChanged], filter.as_deref())?;
+                let client = &mut self.client;
+                return with_signals_caught(|| {
+                    events::events_loop(client, &panes, &mut |line| {
+                        events::write_line(&mut std::io::stdout().lock(), line)
+                    })
+                });
             }
             Command::Retry(args) => return self.retry(args),
             Command::Send(args) => return self.send(args),
@@ -5178,6 +5218,21 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn events_follows_every_pane_named_panes_or_children() {
+        assert_eq!(parse_args(&args(&["events"])), Ok(Command::Events(None)));
+        assert_eq!(
+            parse_args(&args(&["events", "4", "9"])),
+            Ok(Command::Events(Some(PaneSet::Ids(vec![4, 9]))))
+        );
+        assert_eq!(
+            parse_args(&args(&["events", "--children"])),
+            Ok(Command::Events(Some(PaneSet::Children)))
+        );
+        assert!(parse_args(&args(&["events", "--children", "4"])).is_err());
+        assert!(parse_args(&args(&["events", "--for", "permission"])).is_err());
     }
 
     #[test]

@@ -39,6 +39,24 @@ impl App {
         self.sync_ember();
     }
 
+    /// Focus `id`'s pane and bring its window forward; `false` when the pane
+    /// is gone.
+    pub(super) fn jump_to_pane(&mut self, id: SessionCardId) -> bool {
+        let window_id = WindowId::from(id.window_id.0);
+        let Some(window) = self
+            .windows
+            .get(&window_id)
+            .filter(|state| state.contains_pane(id.pane_id))
+            .map(|state| state.window.clone())
+        else {
+            return false;
+        };
+        self.focused = Some(window_id);
+        self.focus_pane(window_id, id.pane_id);
+        window.focus_window();
+        true
+    }
+
     /// Hand Ember fresh rows when a pane's shown state changed (a no-op while
     /// Ember is hidden).
     pub(super) fn sync_ember(&mut self) {
@@ -61,7 +79,13 @@ impl App {
         for (id, card) in &cards {
             id.hash(&mut hasher);
             (card.display_name(), &card.cwd, &card.branch, &card.process).hash(&mut hasher);
-            (card.busy, card.attention, card.agent_needs_attention()).hash(&mut hasher);
+            (
+                card.busy,
+                card.attention,
+                card.agent_needs_attention(),
+                card.awaits_permission(),
+            )
+                .hash(&mut hasher);
         }
         let signature = hasher.finish();
         if ember.signature == Some(signature) {
@@ -80,18 +104,9 @@ impl App {
 
     /// A row was picked: focus that pane and bring its window forward.
     pub(super) fn ember_jump(&mut self, id: SessionCardId) {
-        let window_id = WindowId::from(id.window_id.0);
-        let Some(window) = self
-            .windows
-            .get(&window_id)
-            .filter(|state| state.contains_pane(id.pane_id))
-            .map(|state| state.window.clone())
-        else {
+        if !self.jump_to_pane(id) {
             return;
-        };
-        self.focused = Some(window_id);
-        self.focus_pane(window_id, id.pane_id);
-        window.focus_window();
+        }
         if let Some(ember) = self.ember.as_mut() {
             ember.tracker.acknowledge(id);
             ember.signature = None;

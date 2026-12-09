@@ -121,6 +121,7 @@ pub fn show_config(config: &StartupConfig) -> String {
         auto_approve,
         send_selection_send_enter,
         ember,
+        permission_panel,
         keybinds,
         command_palette_entries,
         server_enable,
@@ -278,6 +279,7 @@ pub fn show_config(config: &StartupConfig) -> String {
     out.line("auto-approve", auto_approve);
     out.line("send-selection-send-enter", send_selection_send_enter);
     out.line("ember", ember);
+    out.line("permission-panel", permission_panel);
     push_launch(&mut out, launch);
     out.line(
         "selection-word-chars",
@@ -560,6 +562,7 @@ mod tests {
         ("minimum-contrast", "4.5"),
         ("mouse-shift-capture", "always"),
         ("palette", "3=#010203"),
+        ("permission-panel", "true"),
         ("quick-terminal-animation-duration", "0.5"),
         ("quick-terminal-autohide", "false"),
         ("quick-terminal-hotkey", "cmd+shift+grave"),

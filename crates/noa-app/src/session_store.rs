@@ -305,6 +305,12 @@ impl SessionCard {
             report.state == noa_grid::AgentState::Running
         })
     }
+    /// The agent reported that it waits for an approval.
+    pub fn awaits_permission(&self) -> bool {
+        self.agent_status
+            .as_ref()
+            .is_some_and(|report| report.state == noa_grid::AgentState::Permission)
+    }
     pub fn agent_needs_attention(&self) -> bool {
         self.agent_status
             .as_ref()

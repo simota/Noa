@@ -229,6 +229,7 @@ or fails to decode, a diagnostic is shown and the background image is disabled.
 | `auto-approve` | `true`, `false` | `false` | Initial value for agent CLI auto approval in new tabs |
 | `send-selection-send-enter` | `true`, `false` | `false` | Send Enter after the send-selection picker pastes into the target pane |
 | `ember` | `true`, `false` | `false` | Show Ember, the pane list in the macOS menu bar, at launch. View → Ember in Menu Bar toggles it for the session. macOS only |
+| `permission-panel` | `true`, `false` | `false` | While an agent waits for an approval, float a panel over every app, on every Space, with one card per waiting pane: its name, cwd and the dialog read from its screen, 許可する (answers the dialog with its first choice, Claude Code's Bash dialog and commands auto approval withholds included) and ペインへ移動. The panel never takes keyboard focus. Closing it hides it until another approval is asked for. Hot reloads. macOS only |
 
 ## Server and remote client
 

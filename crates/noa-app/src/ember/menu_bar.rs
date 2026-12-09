@@ -26,6 +26,8 @@ const ACCENT: (f64, f64, f64) = (
 );
 /// macOS `NSTextAlignmentRight` (1 on macOS, unlike iOS).
 const TEXT_ALIGN_RIGHT: isize = 1;
+/// Under a row whose agent waits for an approval: answers its dialog.
+const APPROVE_TITLE: &str = "許可する";
 const VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
 const IMAGE_LEFT: isize = 2;
 
@@ -71,12 +73,15 @@ define_class!(
 
         #[unsafe(method(jump:))]
         fn jump(&self, sender: &AnyObject) {
-            let tag: isize = unsafe { msg_send![sender, tag] };
-            let pane = usize::try_from(tag)
-                .ok()
-                .and_then(|index| self.ivars().menu_panes.borrow().get(index).copied());
-            if let Some(pane) = pane {
+            if let Some(pane) = self.tagged_pane(sender) {
                 (self.ivars().send)(UserEvent::EmberJump(pane));
+            }
+        }
+
+        #[unsafe(method(approve:))]
+        fn approve(&self, sender: &AnyObject) {
+            if let Some(pane) = self.tagged_pane(sender) {
+                (self.ivars().send)(UserEvent::EmberApprove(pane));
             }
         }
 
@@ -121,6 +126,14 @@ impl Delegate {
         unsafe { msg_send![super(allocated), init] }
     }
 
+    /// The pane behind a menu item's tag.
+    fn tagged_pane(&self, item: &AnyObject) -> Option<SessionCardId> {
+        let tag: isize = unsafe { msg_send![item, tag] };
+        usize::try_from(tag)
+            .ok()
+            .and_then(|index| self.ivars().menu_panes.borrow().get(index).copied())
+    }
+
     /// The waiting count beside the ghost; nothing when nobody is waiting.
     fn refresh_badge(&self) {
         let waiting = self
@@ -159,6 +172,13 @@ impl Delegate {
             unsafe {
                 let _: () = msg_send![&*item, setAttributedTitle: &*row_title(row)];
                 let _: () = msg_send![&*item, setTag: index as isize];
+            }
+            if row.permission {
+                let approve = self.add_action(menu, APPROVE_TITLE, sel!(approve:), "");
+                unsafe {
+                    let _: () = msg_send![&*approve, setIndentationLevel: 1isize];
+                    let _: () = msg_send![&*approve, setTag: index as isize];
+                }
             }
         }
         add_separator(menu);
@@ -348,6 +368,7 @@ mod tests {
             title: "api-server · claude".to_string(),
             detail: "feat/rate-limit · ~/src/api".to_string(),
             state,
+            permission: false,
         }
     }
 
@@ -400,6 +421,42 @@ mod tests {
                 .map(|id| id.pane_id.get())
                 .collect();
             assert_eq!(panes, vec![7, 3]);
+        }
+    }
+
+    #[test]
+    fn a_row_waiting_for_an_approval_is_followed_by_approve_for_its_pane() {
+        unsafe {
+            let sent = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let received = sent.clone();
+            let menu: Retained<AnyObject> =
+                msg_send![alloc(c"NSMenu"), initWithTitle: &*ns("Ember")];
+            let _: () = msg_send![&*menu, setAutoenablesItems: false];
+            let placeholder: Retained<AnyObject> = msg_send![class(c"NSObject"), new];
+            let delegate = Delegate::new(
+                Box::new(move |event| match event {
+                    UserEvent::EmberApprove(id) => received.borrow_mut().push(id.pane_id.get()),
+                    _ => panic!("approve sends only EmberApprove"),
+                }),
+                placeholder,
+            );
+            let mut waiting = row(7, PaneState::Waiting);
+            waiting.permission = true;
+            delegate
+                .ivars()
+                .rows
+                .replace(vec![row(3, PaneState::Waiting), waiting]);
+            delegate.rebuild(&menu);
+            let items = titles(&menu);
+
+            assert_eq!(items[3], (APPROVE_TITLE.to_string(), true, 1));
+            assert_eq!(
+                items.iter().filter(|item| item.0 == APPROVE_TITLE).count(),
+                1
+            );
+            let approve: *mut AnyObject = msg_send![&*menu, itemAtIndex: 3isize];
+            let _: () = msg_send![&*delegate, approve: approve];
+            assert_eq!(*sent.borrow(), vec![7]);
         }
     }
 

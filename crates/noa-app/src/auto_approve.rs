@@ -1,6 +1,6 @@
 //! Pure auto-approve prompt detection and state transitions.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use noa_core::Point;
 use noa_grid::{Cell, Terminal};
 
-use crate::session_store::AgentKind;
+use crate::session_store::{AgentKind, SessionCardId};
 
 mod denylist;
 
@@ -53,6 +53,9 @@ pub enum AutoApproveSignature {
     AgyAskUserQuestion,
     AgyCommand,
     AgySubagentApproval,
+    /// A Claude Code permission dialog of any title offering `1. Yes`: only
+    /// a person approves it ([`find_person_prompt`]).
+    ClaudePermission,
 }
 
 impl AutoApproveSignature {
@@ -196,9 +199,73 @@ const SIGNATURES: &[Signature] = &[
     },
 ];
 
+/// The dialogs only a person approves: auto approval never scans for them.
+const PERSON_SIGNATURES: &[Signature] = &[Signature {
+    id: AutoApproveSignature::ClaudePermission,
+    agent: AgentKind::ClaudeCode,
+    kind: PromptKind::Command,
+    anchors: &[],
+    yes_label: Some("1. Yes"),
+    bytes: b"\r",
+    settle: Duration::ZERO,
+}];
+
+/// How long a press of Approve on a dialog just approved is taken for the
+/// same press again (a double click), before the agent redraws its screen.
+pub(crate) const PERSON_REPRESS_WINDOW: Duration = Duration::from_secs(2);
+
+/// The dialog a person last approved on each pane.
+#[derive(Debug, Default)]
+pub(crate) struct PersonApprovals(HashMap<SessionCardId, (u64, Instant)>);
+
+impl PersonApprovals {
+    /// Whether to answer the dialog `region_hash` on `id`'s screen now.
+    /// Answers the dialog `region_hash` on `id`'s screen with `send`,
+    /// unless the same dialog was approved there within
+    /// [`PERSON_REPRESS_WINDOW`].
+    pub(crate) fn approve(
+        &mut self,
+        id: SessionCardId,
+        region_hash: u64,
+        now: Instant,
+        send: impl FnOnce() -> bool,
+    ) -> Approval {
+        let again = self.0.get(&id).is_some_and(|&(hash, at)| {
+            hash == region_hash && now.saturating_duration_since(at) < PERSON_REPRESS_WINDOW
+        });
+        if again {
+            return Approval::Repeated;
+        }
+        if !send() {
+            return Approval::NotSent;
+        }
+        self.0.insert(id, (region_hash, now));
+        Approval::Sent
+    }
+}
+
+/// What a press of Approve did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Approval {
+    Sent,
+    /// The pty refused the answer.
+    NotSent,
+    /// The same dialog was just approved: nothing sent again.
+    Repeated,
+}
+
+/// Who answers a prompt. Auto approval leaves a denylisted command to the
+/// user; a person pressing Approve has read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Approver {
+    Auto,
+    Person,
+}
+
 fn signature(id: AutoApproveSignature) -> &'static Signature {
     SIGNATURES
         .iter()
+        .chain(PERSON_SIGNATURES)
         .find(|candidate| candidate.id == id)
         .expect("signature id must exist in signature table")
 }
@@ -648,7 +715,47 @@ fn find_prompt(
         .iter()
         .filter(|sig| agent.is_none_or(|agent| sig.agent == agent))
         .find_map(|sig| {
-            find_signature_with_lowercase(rows, &lowercase_rows, cursor, sig, awaits_answer)
+            find_signature_with_lowercase(
+                rows,
+                &lowercase_rows,
+                cursor,
+                sig,
+                awaits_answer,
+                Approver::Auto,
+            )
+        })
+}
+
+/// The permission dialog of `agent` on `rows` that one press of Approve
+/// answers, for the permission panel and Ember: every dialog auto approval
+/// knows, denylisted commands included, and any Claude Code dialog offering
+/// `1. Yes`. Questions and Enter-to-continue screens are not permissions.
+pub(crate) fn find_person_prompt(
+    rows: &[RowText],
+    cursor: Point,
+    agent: AgentKind,
+    awaits_answer: bool,
+) -> Option<MatchedPrompt> {
+    let lowercase_rows = lowercase_rows(rows);
+    SIGNATURES
+        .iter()
+        .chain(PERSON_SIGNATURES)
+        .filter(|sig| {
+            sig.agent == agent
+                && !matches!(
+                    sig.kind,
+                    PromptKind::AskUserQuestion | PromptKind::EnterConfirm
+                )
+        })
+        .find_map(|sig| {
+            find_signature_with_lowercase(
+                rows,
+                &lowercase_rows,
+                cursor,
+                sig,
+                awaits_answer,
+                Approver::Person,
+            )
         })
 }
 
@@ -659,7 +766,14 @@ fn find_signature(
     awaits_answer: bool,
 ) -> Option<MatchedPrompt> {
     let lowercase_rows = lowercase_rows(rows);
-    find_signature_with_lowercase(rows, &lowercase_rows, cursor, sig, awaits_answer)
+    find_signature_with_lowercase(
+        rows,
+        &lowercase_rows,
+        cursor,
+        sig,
+        awaits_answer,
+        Approver::Auto,
+    )
 }
 
 fn find_signature_with_lowercase(
@@ -668,6 +782,7 @@ fn find_signature_with_lowercase(
     cursor: Point,
     sig: &Signature,
     awaits_answer: bool,
+    approver: Approver,
 ) -> Option<MatchedPrompt> {
     if rows.is_empty() || cursor.y as usize >= rows.len() {
         return None;
@@ -687,7 +802,7 @@ fn find_signature_with_lowercase(
                     .to_ascii_lowercase()
             })
             .collect();
-        if denied(sig, &call) {
+        if approver == Approver::Auto && denied(sig, &call) {
             return None;
         }
         return Some(MatchedPrompt {
@@ -713,7 +828,9 @@ fn find_signature_with_lowercase(
             .clone()
             .find(|&idx| selected_option(&rows[idx]).is_some())
             .expect("a matched menu has a selected choice");
-        if sig.kind == PromptKind::Command && denied(sig, &lowercase_rows[*region.start()..choices])
+        if approver == Approver::Auto
+            && sig.kind == PromptKind::Command
+            && denied(sig, &lowercase_rows[*region.start()..choices])
         {
             return None;
         }
@@ -841,6 +958,8 @@ fn claude_dialog_region(
     let label = selected_option(&rows[option]).expect("found as a selected choice");
     let valid = if ask {
         claude_question_menu(rows, title, label, option, footer)
+    } else if sig.id == AutoApproveSignature::ClaudePermission {
+        Some(label) == sig.yes_label
     } else {
         label
             == sig
@@ -4121,5 +4240,104 @@ mod tests {
                 digest.finish()
             );
         }
+    }
+
+    fn person_prompt(prompt: &[RowText], agent: AgentKind) -> Option<AutoApproveSignature> {
+        let cursor = cursor((prompt.len() - 1) as u16);
+        find_person_prompt(prompt, cursor, agent, false).map(|matched| matched.signature)
+    }
+
+    #[test]
+    fn a_person_approves_claudes_bash_dialog_that_auto_approval_leaves() {
+        let prompt = claude_bash_prompt("ls /tmp");
+        let cursor = cursor((prompt.len() - 1) as u16);
+        assert!(find_prompt(&prompt, cursor, None, false).is_none());
+        assert_eq!(
+            person_prompt(&prompt, AgentKind::ClaudeCode),
+            Some(AutoApproveSignature::ClaudePermission)
+        );
+    }
+
+    #[test]
+    fn a_person_approves_a_denylisted_command() {
+        let prompt: Vec<RowText> = codex_command_prompt()
+            .into_iter()
+            .map(|row| row.replace("git add sample.rs", "rm -rf ~/src"))
+            .collect();
+        assert_eq!(
+            person_prompt(&prompt, AgentKind::Codex),
+            Some(AutoApproveSignature::CodexCommand)
+        );
+    }
+
+    #[test]
+    fn a_person_approving_a_known_dialog_gets_its_own_signature() {
+        assert_eq!(
+            person_prompt(&claude_edit_prompt(), AgentKind::ClaudeCode),
+            Some(AutoApproveSignature::ClaudeEdit)
+        );
+    }
+
+    #[test]
+    fn approve_does_not_answer_a_question_or_another_agents_dialog() {
+        assert_eq!(
+            person_prompt(&claude_question_prompt(), AgentKind::ClaudeCode),
+            None
+        );
+        assert_eq!(person_prompt(&agy_question_prompt(), AgentKind::Agy), None);
+        assert_eq!(
+            person_prompt(&claude_bash_prompt("ls"), AgentKind::Codex),
+            None
+        );
+    }
+
+    #[test]
+    fn approve_does_not_answer_a_claude_dialog_that_offers_no_first() {
+        let prompt: Vec<RowText> = claude_bash_prompt("ls")
+            .into_iter()
+            .map(|row| row.replace(" ❯ 1. Yes", " ❯ 1. No"))
+            .collect();
+        assert_eq!(person_prompt(&prompt, AgentKind::ClaudeCode), None);
+    }
+
+    // Review finding: a double click on Approve, or two quick picks in
+    // Ember, scanned the dialog twice before the agent redrew it and sent a
+    // second Enter, which lands on the next dialog or the prompt.
+    #[test]
+    fn a_second_press_on_the_same_dialog_sends_nothing() {
+        let id = SessionCardId::new(
+            crate::session_store::SessionWindowId(1),
+            crate::split_tree::PaneId::new(4),
+        );
+        let now = fixed_now();
+        let mut approvals = PersonApprovals::default();
+        let mut press = |hash, at| approvals.approve(id, hash, at, || true);
+        assert_eq!(press(7, now), Approval::Sent);
+        assert_eq!(
+            press(7, now + Duration::from_millis(200)),
+            Approval::Repeated
+        );
+        assert_eq!(press(8, now + Duration::from_millis(300)), Approval::Sent);
+        assert_eq!(
+            press(8, now + Duration::from_millis(300) + PERSON_REPRESS_WINDOW),
+            Approval::Sent
+        );
+    }
+
+    // Review finding: an answer the pty refused was still recorded, so a
+    // press again within the window sent nothing and did nothing.
+    #[test]
+    fn a_press_whose_answer_was_not_sent_can_be_pressed_again() {
+        let id = SessionCardId::new(
+            crate::session_store::SessionWindowId(1),
+            crate::split_tree::PaneId::new(4),
+        );
+        let now = fixed_now();
+        let mut approvals = PersonApprovals::default();
+        assert_eq!(approvals.approve(id, 7, now, || false), Approval::NotSent);
+        assert_eq!(
+            approvals.approve(id, 7, now + Duration::from_millis(200), || true),
+            Approval::Sent
+        );
     }
 }

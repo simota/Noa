@@ -6,4 +6,4 @@ mod menu_bar;
 mod model;
 
 pub(crate) use menu_bar::EmberStatusItem;
-pub(crate) use model::{Pane, Tracker};
+pub(crate) use model::{Pane, Tracker, detail, title};

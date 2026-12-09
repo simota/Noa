@@ -487,6 +487,30 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
             UserEvent::HelperProgramFailed(message) => self.show_notice_toast(message),
+            UserEvent::EmberApprove(id) => {
+                // No dialog left on the screen to answer: show the pane.
+                if !self.approve_pane(id) {
+                    #[cfg(target_os = "macos")]
+                    self.ember_jump(id);
+                }
+            }
+            UserEvent::PermissionPanelApprove(id) => {
+                #[cfg(target_os = "macos")]
+                self.permission_panel_approve(id);
+                #[cfg(not(target_os = "macos"))]
+                let _ = id;
+            }
+            UserEvent::PermissionPanelJump(id) => {
+                #[cfg(target_os = "macos")]
+                self.jump_to_pane(id);
+                #[cfg(not(target_os = "macos"))]
+                let _ = id;
+            }
+            UserEvent::PermissionPanelClosed =>
+            {
+                #[cfg(target_os = "macos")]
+                self.permission_panel_closed()
+            }
             UserEvent::EmberJump(id) => {
                 #[cfg(target_os = "macos")]
                 self.ember_jump(id);
@@ -639,6 +663,10 @@ impl ApplicationHandler<UserEvent> for App {
         let bg_refresh_wake_deadline = self.tick_bg_refresh_wake();
         let scrollback_checkpoint_deadline = self.tick_scrollback_checkpoint();
         let split_zoom_deadline = self.tick_split_zoom_anims();
+        #[cfg(target_os = "macos")]
+        let permission_panel_deadline = self.tick_permission_panel();
+        #[cfg(not(target_os = "macos"))]
+        let permission_panel_deadline: Option<Instant> = None;
         let deadline = [
             blink_deadline,
             resize_throttle_deadline,
@@ -657,6 +685,7 @@ impl ApplicationHandler<UserEvent> for App {
             bg_refresh_wake_deadline,
             scrollback_checkpoint_deadline,
             split_zoom_deadline,
+            permission_panel_deadline,
         ]
         .into_iter()
         .flatten()

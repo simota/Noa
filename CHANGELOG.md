@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.33] - 2026-12-09
+
+Session restore brings back the agent that was running in a pane, and a
+waiting permission prompt can be approved from Ember, from a floating
+panel, or watched by a script with `+ctl events`.
+
+### Added
+
+- Session restore types the command a pane's program last reported
+  through the Program Resume Protocol (OSC 7577, or `OSC 777;noa-resume;`)
+  into the restored shell once. Reports count only when signed with the
+  pane's `OSC7577_TOKEN`, recent, and from a process under the pane; the
+  Claude Code hook reports `claude --resume <session_id>` on SessionStart
+  and clears it on SessionEnd. (#344)
+- `+ctl events` prints one JSON line per change of a pane's agent state
+  until interrupted; `--children` follows workers spawned after the
+  start. (#345)
+- Ember shows 許可する under a pane waiting for an approval and answers
+  the dialog on screen with its first choice. (#345)
+- `permission-panel = true` floats a non-activating panel over every app
+  with one card per waiting pane, its dialog, 許可する and ペインへ移動.
+  Defaults to off and hot-reloads. (#345)
+
+### Changed
+
+- The session file is written with mode 0600, since a resume command can
+  carry a secret. (#344)
+
 ### Added
 
 - Session restore brings back the program a pane was running when the

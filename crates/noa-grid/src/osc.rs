@@ -562,6 +562,128 @@ fn program_app(value: &str) -> Option<String> {
     .then(|| value.to_string())
 }
 
+/// One Program Resume Protocol (rev 0.6) report, parsed but not yet
+/// authenticated: the app checks `mac` and `time` against its token.
+/// Arrives as `OSC 7577;<body> ST`, or as `OSC 777;noa-resume;<body> ST`
+/// from a sender that may only emit OSC 777 (a Claude Code hook's
+/// `terminalSequence` allowlist admits OSC 0/1/2/9/99/777 and BEL).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramResumeReport {
+    /// The body before `:mac=`, the text the MAC covers.
+    pub signed: String,
+    /// 64 lowercase hex digits.
+    pub mac: String,
+    pub pid: u32,
+    pub time: u64,
+    pub action: ProgramResumeAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgramResumeAction {
+    Set {
+        argv: Vec<String>,
+        cwd: Option<String>,
+    },
+    Clear,
+}
+
+const PROGRAM_RESUME_PREFIXES: [&[u8]; 2] = [b"7577;", b"777;noa-resume;"];
+const PROGRAM_RESUME_KEYS: [&str; 7] = ["pid", "time", "mac", "argv", "cwd", "clear", "need"];
+const PROGRAM_RESUME_MAX_ARGS: usize = 64;
+const PROGRAM_RESUME_MAX_DECODED: usize = 2048;
+
+/// Whether `data` is an OSC this terminal reads as a Program Resume report,
+/// valid or not, so it is never handled as anything else.
+pub(crate) fn is_program_resume_osc(data: &[u8]) -> bool {
+    PROGRAM_RESUME_PREFIXES
+        .iter()
+        .any(|prefix| data.starts_with(prefix))
+}
+
+pub(crate) fn parse_program_resume_osc(data: &[u8]) -> Option<ProgramResumeReport> {
+    let body = PROGRAM_RESUME_PREFIXES
+        .iter()
+        .find_map(|prefix| data.strip_prefix(*prefix))?;
+    let body = std::str::from_utf8(body).ok()?;
+    let (signed, mac) = body.rsplit_once(":mac=")?;
+    if mac.len() != 64 || !mac.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    for pair in signed.split(':') {
+        let (key, value) = pair.split_once('=')?;
+        let key_ok = !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase());
+        let value_ok = value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
+        });
+        if !key_ok || !value_ok || key == "mac" || fields.iter().any(|(seen, _)| *seen == key) {
+            return None;
+        }
+        fields.push((key, value));
+    }
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| *value)
+    };
+    if let Some(need) = field("need")
+        && !need
+            .split(',')
+            .all(|key| PROGRAM_RESUME_KEYS.contains(&key))
+    {
+        return None;
+    }
+    let decimal = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let pid = field("pid")
+        .filter(|pid| decimal(pid) && !pid.starts_with('0'))
+        .and_then(|pid| pid.parse::<u32>().ok())?;
+    let time = field("time")
+        .filter(|time| decimal(time))
+        .and_then(|time| time.parse::<u64>().ok())?;
+    let cwd = match field("cwd") {
+        Some(cwd) => Some(decode_resume_text(cwd).filter(|cwd| cwd.starts_with('/'))?),
+        None => None,
+    };
+    let action = match (field("argv"), field("clear")) {
+        (Some(argv), None) => ProgramResumeAction::Set {
+            argv: parse_resume_argv(argv)?,
+            cwd,
+        },
+        (None, Some("1")) => ProgramResumeAction::Clear,
+        _ => return None,
+    };
+    Some(ProgramResumeReport {
+        signed: signed.to_string(),
+        mac: mac.to_string(),
+        pid,
+        time,
+        action,
+    })
+}
+
+/// The program is a bare command name (looked up on `PATH` at resume) or an
+/// absolute path; a relative path is refused.
+fn parse_resume_argv(value: &str) -> Option<Vec<String>> {
+    let argv = value
+        .split(',')
+        .map(decode_resume_text)
+        .collect::<Option<Vec<_>>>()?;
+    let program = argv.first()?;
+    let program_ok = if program.starts_with('/') {
+        true
+    } else {
+        !program.is_empty() && !program.starts_with('-') && !program.contains('/')
+    };
+    (program_ok && argv.len() <= PROGRAM_RESUME_MAX_ARGS).then_some(argv)
+}
+
+fn decode_resume_text(value: &str) -> Option<String> {
+    let raw = decode_base64_limited(value.as_bytes(), PROGRAM_RESUME_MAX_DECODED)?;
+    let text = String::from_utf8(raw).ok()?;
+    (!text.chars().any(char::is_control)).then_some(text)
+}
+
 /// A validated determinate progress percentage reported by `OSC 9;4`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgressValue(u8);

@@ -1285,7 +1285,8 @@ fn a_title_over_ghosttys_osc_limit_is_ignored() {
 
 #[test]
 fn a_hyperlink_over_ghosttys_osc_limit_leaves_the_open_link() {
-    let mut input = b"\x1b]8;;https://example.test/first\x1b\\A\x1b]8;;https://example.test/".to_vec();
+    let mut input =
+        b"\x1b]8;;https://example.test/first\x1b\\A\x1b]8;;https://example.test/".to_vec();
     input.extend(std::iter::repeat_n(b'a', 2048));
     input.extend(b"\x1b\\B");
     let t = run(&input);
@@ -1296,7 +1297,10 @@ fn a_hyperlink_over_ghosttys_osc_limit_leaves_the_open_link() {
 #[test]
 fn oversized_hyperlink_uri_prints_as_plain_text() {
     let mut input = b"\x1b]8;;https://example.test/".to_vec();
-    input.extend(std::iter::repeat_n(b'a', crate::osc::MAX_HYPERLINK_URI_BYTES));
+    input.extend(std::iter::repeat_n(
+        b'a',
+        crate::osc::MAX_HYPERLINK_URI_BYTES,
+    ));
     input.extend(b"\x1b\\A\x1b]8;;\x1b\\");
     let t = run(&input);
     assert_eq!(cell(&t, 0, 0).hyperlink, None);
@@ -1307,8 +1311,10 @@ fn oversized_hyperlink_uri_prints_as_plain_text() {
 
 #[test]
 fn osc133_marks_accept_options() {
-    let t = run(b"\x1b]133;A;aid=1;click_events=1\x07$ \x1b]133;B;x=y\x07cmd\
-          \x1b]133;C;cmdline=ls\x07\x1b]133;D;3;aid=1\x07");
+    let t = run(
+        b"\x1b]133;A;aid=1;click_events=1\x07$ \x1b]133;B;x=y\x07cmd\
+          \x1b]133;C;cmdline=ls\x07\x1b]133;D;3;aid=1\x07",
+    );
     let kinds: Vec<_> = t.shell_marks.iter().map(|mark| mark.kind).collect();
     assert_eq!(
         kinds,
@@ -1326,7 +1332,9 @@ fn osc133_marks_accept_options() {
 fn osc133_d_with_a_non_numeric_status_still_ends_the_command() {
     let t = run(b"\x1b]133;C\x07\x1b]133;D;err\x07");
     assert_eq!(
-        t.shell_marks.back().map(|mark| (mark.kind, mark.exit_status)),
+        t.shell_marks
+            .back()
+            .map(|mark| (mark.kind, mark.exit_status)),
         Some((ShellIntegrationMarkKind::CommandEnd, None))
     );
 }
@@ -1368,7 +1376,11 @@ fn prompt_click_reports_rows_relative_to_the_prompt_for_click_events_2() {
 fn prompt_click_ignores_rows_above_the_prompt() {
     // Like Ghostty, the prompt starts at column 0 of its first row.
     let t = run(b"out\r\nab\x1b]133;A;click_events=2\x07$ \x1b]133;B\x07");
-    assert_eq!(t.prompt_click_report(Point { x: 0, y: 0 }), None, "earlier row");
+    assert_eq!(
+        t.prompt_click_report(Point { x: 0, y: 0 }),
+        None,
+        "earlier row"
+    );
     assert_eq!(
         t.prompt_click_report(Point { x: 1, y: 1 }).as_deref(),
         Some("\x1b[<0;2;1M")
@@ -1392,19 +1404,37 @@ fn prompt_click_measures_from_the_primary_prompt_above_continuations() {
 #[test]
 fn prompt_click_needs_click_events_and_a_prompt_cursor() {
     let plain = run(b"\x1b]133;A\x07$ \x1b]133;B\x07");
-    assert_eq!(plain.prompt_click_report(Point { x: 3, y: 0 }), None, "no click_events");
+    assert_eq!(
+        plain.prompt_click_report(Point { x: 3, y: 0 }),
+        None,
+        "no click_events"
+    );
     let off = run(b"\x1b]133;A;click_events=0\x07$ \x1b]133;B\x07");
-    assert_eq!(off.prompt_click_report(Point { x: 3, y: 0 }), None, "click_events=0");
+    assert_eq!(
+        off.prompt_click_report(Point { x: 3, y: 0 }),
+        None,
+        "click_events=0"
+    );
     let running = run(b"\x1b]133;A;click_events=1\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\n");
-    assert_eq!(running.prompt_click_report(Point { x: 0, y: 0 }), None, "command running");
+    assert_eq!(
+        running.prompt_click_report(Point { x: 0, y: 0 }),
+        None,
+        "command running"
+    );
     let alt = run(b"\x1b]133;A;click_events=1\x07$ \x1b]133;B\x07\x1b[?1049h");
-    assert_eq!(alt.prompt_click_report(Point { x: 3, y: 0 }), None, "alternate screen");
+    assert_eq!(
+        alt.prompt_click_report(Point { x: 3, y: 0 }),
+        None,
+        "alternate screen"
+    );
 }
 
 #[test]
 fn prompt_click_mode_persists_across_prompts_and_ris_clears_it() {
-    let mut t = run(b"\x1b]133;A;click_events=2\x07$ \x1b]133;B\x07\x1b]133;C\x07\r\n\
-          \x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    let mut t = run(
+        b"\x1b]133;A;click_events=2\x07$ \x1b]133;B\x07\x1b]133;C\x07\r\n\
+          \x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+    );
     assert_eq!(
         t.prompt_click_report(Point { x: 2, y: 1 }).as_deref(),
         Some("\x1b[<0;3;1M"),
@@ -1592,4 +1622,205 @@ fn osc_dynamic_colors_take_xparsecolor_specs_and_several_parameters() {
     let reply = t.take_pending_writes();
     let fresh = run(b"\x1b]10;?\x1b\\").take_pending_writes();
     assert_eq!(reply, fresh);
+}
+
+const RESUME_MAC: &str = "9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b";
+
+fn resume_report(osc: &str) -> Option<crate::ProgramResumeReport> {
+    run(format!("\x1b]{osc}\x1b\\").as_bytes())
+        .take_pending_program_resumes()
+        .pop()
+}
+
+// Program Resume Protocol rev 0.6, "Syntax": the specification's Neovim example.
+#[test]
+fn program_resume_report_parses_the_specification_example() {
+    let body = "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt";
+    let report = resume_report(&format!("7577;{body}:mac={RESUME_MAC}")).unwrap();
+    assert_eq!(report.signed, body);
+    assert_eq!(report.mac, RESUME_MAC);
+    assert_eq!(report.pid, 74877);
+    assert_eq!(report.time, 1_795_543_200);
+    assert_eq!(
+        report.action,
+        crate::ProgramResumeAction::Set {
+            argv: vec![
+                "nvim".to_string(),
+                "-S".to_string(),
+                "/home/user/.local/state/nvim/sessions/8f2c1d.vim".to_string(),
+            ],
+            cwd: None,
+        }
+    );
+}
+
+#[test]
+fn program_resume_report_in_the_osc_777_envelope_is_not_a_notification() {
+    let mut t = run(format!(
+        "\x1b]777;noa-resume;pid=7:time=1:argv=Y2xhdWRl:cwd=L3RtcA==:mac={RESUME_MAC}\x1b\\"
+    )
+    .as_bytes());
+    let report = t.take_pending_program_resumes().pop().unwrap();
+    assert_eq!(
+        report.action,
+        crate::ProgramResumeAction::Set {
+            argv: vec!["claude".to_string()],
+            cwd: Some("/tmp".to_string()),
+        }
+    );
+    assert!(t.take_pending_notifications().is_empty());
+    assert!(t.take_pending_agent_status().is_none());
+}
+
+#[test]
+fn program_resume_clear_report_parses() {
+    let report = resume_report(&format!("7577;pid=74877:time=1:clear=1:mac={RESUME_MAC}")).unwrap();
+    assert_eq!(report.action, crate::ProgramResumeAction::Clear);
+}
+
+#[test]
+fn program_resume_reports_breaking_the_grammar_are_dropped() {
+    let mac = RESUME_MAC;
+    for (case, body) in [
+        ("no mac", "pid=1:time=1:argv=Y2xhdWRl".to_string()),
+        (
+            "short mac",
+            "pid=1:time=1:argv=Y2xhdWRl:mac=abc".to_string(),
+        ),
+        (
+            "uppercase mac",
+            format!("pid=1:time=1:argv=Y2xhdWRl:mac={}", mac.to_uppercase()),
+        ),
+        (
+            "argv and clear",
+            format!("pid=1:time=1:argv=Y2xhdWRl:clear=1:mac={mac}"),
+        ),
+        ("neither argv nor clear", format!("pid=1:time=1:mac={mac}")),
+        ("no pid", format!("time=1:argv=Y2xhdWRl:mac={mac}")),
+        ("pid 0", format!("pid=0:time=1:argv=Y2xhdWRl:mac={mac}")),
+        (
+            "pid with a leading 0",
+            format!("pid=01:time=1:argv=Y2xhdWRl:mac={mac}"),
+        ),
+        ("no time", format!("pid=1:argv=Y2xhdWRl:mac={mac}")),
+        (
+            "duplicated key",
+            format!("pid=1:pid=2:time=1:argv=Y2xhdWRl:mac={mac}"),
+        ),
+        (
+            "key outside [a-z]",
+            format!("pid=1:time=1:Argv=Y2xhdWRl:mac={mac}"),
+        ),
+        (
+            "value outside its set",
+            format!("pid=1:time=1:argv=Y2xh;dWRl:mac={mac}"),
+        ),
+        (
+            "needs an unimplemented key",
+            format!("pid=1:time=1:argv=Y2xhdWRl:need=env:mac={mac}"),
+        ),
+        (
+            "relative program bin/claude",
+            format!("pid=1:time=1:argv=YmluL2NsYXVkZQ==:mac={mac}"),
+        ),
+        (
+            "option as program -x",
+            format!("pid=1:time=1:argv=LXg=:mac={mac}"),
+        ),
+        (
+            "relative cwd tmp",
+            format!("pid=1:time=1:argv=Y2xhdWRl:cwd=dG1w:mac={mac}"),
+        ),
+        (
+            "control character in an argument",
+            format!("pid=1:time=1:argv=Y2xhdWRl,YQo=:mac={mac}"),
+        ),
+    ] {
+        assert!(
+            resume_report(&format!("7577;{body}")).is_none(),
+            "{case}: {body}"
+        );
+    }
+}
+
+#[test]
+fn program_resume_report_ignores_unknown_keys_and_takes_need_it_implements() {
+    let report = resume_report(&format!(
+        "7577;pid=1:time=1:argv=Y2xhdWRl:future=x:need=cwd,argv:mac={RESUME_MAC}"
+    ))
+    .unwrap();
+    assert_eq!(
+        report.signed,
+        "pid=1:time=1:argv=Y2xhdWRl:future=x:need=cwd,argv"
+    );
+}
+
+#[test]
+fn program_resume_report_holds_at_most_64_arguments() {
+    let args = |n: usize| vec!["Y2xhdWRl"; n].join(",");
+    assert!(
+        resume_report(&format!(
+            "7577;pid=1:time=1:argv={}:mac={RESUME_MAC}",
+            args(64)
+        ))
+        .is_some()
+    );
+    assert!(
+        resume_report(&format!(
+            "7577;pid=1:time=1:argv={}:mac={RESUME_MAC}",
+            args(65)
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn program_resume_reports_in_one_batch_are_each_kept_in_order() {
+    let mut t = run(format!(
+        "\x1b]7577;pid=1:time=1:argv=Y2xhdWRl:mac={RESUME_MAC}\x1b\\\x1b]7577;pid=2:time=1:clear=1:mac={RESUME_MAC}\x1b\\"
+    )
+    .as_bytes());
+    let reports = t.take_pending_program_resumes();
+    assert_eq!(
+        reports.iter().map(|report| report.pid).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(t.take_pending_program_resumes().is_empty());
+}
+
+#[test]
+fn a_program_resume_report_over_2_kib_reaches_the_parser() {
+    let argument = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh";
+    let argv = std::iter::once("Y2xhdWRl")
+        .chain(std::iter::repeat_n(argument, 39))
+        .collect::<Vec<_>>()
+        .join(",");
+    let osc = format!("7577;pid=1:time=1:argv={argv}:mac={RESUME_MAC}");
+    assert!(osc.len() > 2048, "{}", osc.len());
+    let report = resume_report(&osc).expect("the report is parsed");
+    assert!(
+        matches!(report.action, crate::ProgramResumeAction::Set { ref argv, .. } if argv.len() == 40)
+    );
+}
+
+#[test]
+fn program_resume_numbers_are_plain_decimal_digits() {
+    let mac = RESUME_MAC;
+    for body in [
+        format!("pid=+5:time=1:argv=Y2xhdWRl:mac={mac}"),
+        format!("pid=+05:time=1:argv=Y2xhdWRl:mac={mac}"),
+        format!("pid=5:time=+1795543200:argv=Y2xhdWRl:mac={mac}"),
+    ] {
+        assert!(resume_report(&format!("7577;{body}")).is_none(), "{body}");
+    }
+}
+
+#[test]
+fn a_program_resume_clear_with_a_relative_cwd_is_dropped() {
+    assert!(
+        resume_report(&format!(
+            "7577;pid=1:time=1:clear=1:cwd=dG1w:mac={RESUME_MAC}"
+        ))
+        .is_none()
+    );
 }

@@ -14,6 +14,12 @@ spec.loader.exec_module(hook)
 
 
 class AgentHookTests(unittest.TestCase):
+    def setUp(self):
+        environment = mock.patch.dict(hook.os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        hook.os.environ.pop("OSC7577_TOKEN", None)
+
     def test_lifecycle_does_not_claim_task_completion(self):
         self.assertEqual(hook.report({"hook_event_name": "Stop"}), b"\x1b]777;noa-agent;finished;\x1b\\")
         self.assertEqual(hook.report({"hook_event_name": "SessionEnd"}), b"\x1b]777;noa-agent;clear;\x1b\\")
@@ -29,6 +35,36 @@ class AgentHookTests(unittest.TestCase):
     def test_tool_names_cannot_inject_terminal_commands(self):
         payload = hook.report({"hook_event_name": "PreToolUse", "tool_name": "X\x1b\x07\nY"})
         self.assertEqual(payload, b"\x1b]777;noa-agent;running;XY\x1b\\")
+
+    def test_session_start_reports_the_resume_command_signed_with_the_token(self):
+        event = {"hook_event_name": "SessionStart", "session_id": "bfda9389-8b18-4867-89cf-48b0109d2b82", "cwd": "/Users/me/project"}
+        payload = hook.resume_report(event, "abcdefghijklmnopqrstuv", 4411, 1795543200)
+        self.assertEqual(
+            payload,
+            b"\x1b]777;noa-resume;pid=4411:time=1795543200:argv=Y2xhdWRl,LS1yZXN1bWU=,"
+            b"YmZkYTkzODktOGIxOC00ODY3LTg5Y2YtNDhiMDEwOWQyYjgy:cwd=L1VzZXJzL21lL3Byb2plY3Q=:"
+            b"mac=282cad482cba29d9c5e72d36f096a4990c84eba92fb48641ad0c2d541149a2e4\x1b\\",
+        )
+        with mock.patch.dict(hook.os.environ, {"OSC7577_TOKEN": "abcdefghijklmnopqrstuv"}):
+            self.assertTrue(hook.report(event).startswith(b"\x1b]777;noa-resume;pid="))
+
+    def test_session_start_without_a_usable_token_or_session_only_clears(self):
+        event = {"hook_event_name": "SessionStart", "session_id": "bfda9389", "cwd": "/a"}
+        for token in [None, "short", "x" * 22 + ";"]:
+            with self.subTest(token=token):
+                self.assertIsNone(hook.resume_report(event, token, 1, 1))
+        for bad in [{"session_id": "a;b"}, {"session_id": ""}, {"cwd": "relative"}, {"cwd": "/a\nb"}, {"cwd": None}]:
+            with self.subTest(bad=bad):
+                self.assertIsNone(hook.resume_report({**event, **bad}, "abcdefghijklmnopqrstuv", 1, 1))
+        with mock.patch.dict(hook.os.environ, {}, clear=True):
+            self.assertEqual(hook.report(event), b"\x1b]777;noa-agent;clear;\x1b\\")
+
+    def test_session_end_clears_the_resume_command(self):
+        event = {"hook_event_name": "SessionEnd", "session_id": "bfda9389", "cwd": "/a"}
+        with mock.patch.dict(hook.os.environ, {"OSC7577_TOKEN": "abcdefghijklmnopqrstuv"}):
+            payload = hook.report(event)
+        self.assertTrue(payload.startswith(b"\x1b]777;noa-resume;pid="), payload)
+        self.assertIn(b":clear=1:mac=", payload)
 
     def test_url_elicitation_waits_for_input(self):
         payload = hook.report({"hook_event_name": "Notification", "notification_type": "elicitation_url_dialog"})

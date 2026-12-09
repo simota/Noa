@@ -48,6 +48,9 @@ pub struct PtyConfig {
     /// `COLORTERM`/`TERM_PROGRAM` so an explicit request wins (AppleScript
     /// `environment variables`, agent-automation REQ-003).
     pub env: Vec<(String, String)>,
+    /// The Program Resume Protocol token, set as `OSC7577_TOKEN` beside
+    /// Noa's terminal identity so the child's programs can sign reports.
+    pub program_resume_token: Option<String>,
 }
 
 impl Default for PtyConfig {
@@ -62,6 +65,7 @@ impl Default for PtyConfig {
             shell_integration: true,
             integration_shell: None,
             env: Vec::new(),
+            program_resume_token: None,
         }
     }
 }
@@ -501,6 +505,9 @@ fn child_command(config: &PtyConfig) -> CommandBuilder {
     // programs can identify the terminal without seeing the parent.
     cmd.env("TERM_PROGRAM", "Noa");
     cmd.env_remove("TERM_PROGRAM_VERSION");
+    if let Some(token) = &config.program_resume_token {
+        cmd.env("OSC7577_TOKEN", token);
+    }
     for (key, value) in &config.env {
         cmd.env(key, value);
     }
@@ -798,6 +805,7 @@ mod tests {
 
     fn login_shell_config(shell: &str) -> PtyConfig {
         PtyConfig {
+            program_resume_token: None,
             size: GridSize::new(80, 24),
             shell: Some(shell.to_string()),
             command: None,
@@ -852,6 +860,7 @@ mod tests {
         // Run a shell that echoes "hello" and exits, so we exercise the same
         // spawn path the real terminal uses.
         let cfg = PtyConfig {
+            program_resume_token: None,
             size: GridSize::new(80, 24),
             shell: Some("/bin/sh".to_string()),
             command: None,
@@ -928,6 +937,7 @@ mod tests {
     #[test]
     fn explicit_command_argv_runs_instead_of_the_shell() {
         let cfg = PtyConfig {
+            program_resume_token: None,
             size: GridSize::new(80, 24),
             // A shell that would loop forever proves `command` wins over it.
             shell: Some("/bin/zsh".to_string()),
@@ -973,6 +983,7 @@ mod tests {
         // COLORTERM=truecolor alongside TERM (needed by tools that gate
         // truecolor support on COLORTERM rather than the terminfo entry).
         let cfg = PtyConfig {
+            program_resume_token: None,
             size: GridSize::new(80, 24),
             shell: Some("/bin/sh".to_string()),
             command: None,
@@ -1013,6 +1024,7 @@ mod tests {
         // AppleScript `environment variables` (agent-automation REQ-003) and
         // the `pid`/`tty` properties (REQ-001).
         let pty = Pty::spawn(PtyConfig {
+            program_resume_token: None,
             size: GridSize::new(80, 24),
             shell: None,
             command: Some(vec![
@@ -1054,11 +1066,39 @@ mod tests {
     }
 
     #[test]
+    fn the_program_resume_token_reaches_the_child() {
+        let pty = Pty::spawn(PtyConfig {
+            command: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf 'TOKEN-%s\\n' \"$OSC7577_TOKEN\"".to_string(),
+            ]),
+            program_resume_token: Some("abcdefghijklmnopqrstuv".to_string()),
+            ..PtyConfig::default()
+        })
+        .expect("spawn");
+        let mut collected = Vec::new();
+        loop {
+            match pty.event_rx().recv_timeout(Duration::from_secs(5)) {
+                Ok(PtyEvent::Data(chunk)) => collected.extend_from_slice(&chunk),
+                Ok(PtyEvent::Exit(_)) | Err(_) => break,
+                Ok(PtyEvent::Error(e)) => panic!("pty error: {e}"),
+            }
+        }
+        let text = String::from_utf8_lossy(&collected);
+        assert!(
+            text.contains("TOKEN-abcdefghijklmnopqrstuv"),
+            "child output: {text:?}"
+        );
+    }
+
+    #[test]
     fn foreground_probe_reports_the_shell_process() {
         // The probe reads the tty's foreground process group leader, which for a
         // freshly spawned interactive shell is the shell itself. macOS-only; on
         // other platforms `poll` degrades to `None` (NFR-5).
         let pty = Pty::spawn(PtyConfig {
+            program_resume_token: None,
             size: GridSize::new(80, 24),
             shell: Some("/bin/sh".to_string()),
             command: None,

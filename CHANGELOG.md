@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Session restore brings back the program a pane was running when the
+  program reported how (Program Resume Protocol, OSC 7577): every pane
+  gets `OSC7577_TOKEN`, and a restored pane types the reported command
+  into its shell once. `scripts/noa-agent-hook.py` reports
+  `claude --resume <session>` for Claude Code on `SessionStart` and clears
+  it on `SessionEnd`.
+
+### Changed
+
+- The saved session file is readable by its owner only (`0600`).
+
 ## [0.9.32] - 2026-12-08
 
 The software factory runs through Workflow: every step is a durable,

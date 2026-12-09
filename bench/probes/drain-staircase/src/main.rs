@@ -440,6 +440,7 @@ fn run_real(stage: Stage, tmpfile: &str, total: usize, grid: GridSize, contend: 
     use noa_pty::{Pty, PtyConfig, PtyEvent};
 
     let cfg = PtyConfig {
+        program_resume_token: None,
         size: grid,
         shell: None,
         command: Some(vec![
@@ -558,6 +559,7 @@ fn run_tbench_faithful(
         ""
     };
     let cfg = PtyConfig {
+        program_resume_token: None,
         size: grid,
         shell: None,
         command: Some(vec![
@@ -680,6 +682,7 @@ fn run_mem_suite(fixtures: &[String], grid: GridSize, suites: usize, runs: usize
     }
     script.push_str("i=$((i+1)); done");
     let cfg = PtyConfig {
+        program_resume_token: None,
         size: grid,
         shell: None,
         command: Some(vec!["/bin/sh".to_string(), "-c".to_string(), script]),
@@ -785,6 +788,7 @@ with open(resfile, "w") as f:
     std::fs::write(&script, py).expect("write app script");
 
     let cfg = PtyConfig {
+        program_resume_token: None,
         size: grid,
         shell: None,
         command: Some(vec![

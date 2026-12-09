@@ -80,6 +80,13 @@ pub enum UserEvent {
     },
     /// The pane's `OSC 22` pointer shape changed; re-pick the mouse cursor.
     MouseShapeChanged(WindowId, PaneId),
+    /// Programs in the pane sent Program Resume reports (OSC 7577), oldest
+    /// first; the main thread authenticates and applies each in turn.
+    ProgramResume {
+        window_id: WindowId,
+        pane_id: PaneId,
+        reports: Vec<noa_grid::ProgramResumeReport>,
+    },
     /// A program asked to resize its window to a grid size (`CSI 8 t`).
     WindowResizeRequest {
         window_id: WindowId,

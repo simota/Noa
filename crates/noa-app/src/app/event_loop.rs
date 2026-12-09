@@ -349,6 +349,11 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle_window_resize_request(window_id, request);
                 }
             }
+            UserEvent::ProgramResume {
+                window_id,
+                pane_id,
+                reports,
+            } => self.record_program_resumes(window_id, pane_id, reports),
             UserEvent::MouseShapeChanged(window_id, pane_id) => {
                 if let Some(window_id) = self.resolve_pane_window(window_id, pane_id) {
                     self.update_cursor_icon(window_id);

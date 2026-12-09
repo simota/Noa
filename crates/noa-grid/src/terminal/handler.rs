@@ -885,6 +885,12 @@ impl Handler for Terminal {
     }
 
     fn osc_dispatch(&mut self, data: &[u8], terminator: noa_vt::OscTerminator) {
+        if crate::osc::is_program_resume_osc(data) {
+            if let Some(report) = crate::osc::parse_program_resume_osc(data) {
+                self.pending_program_resumes.push(report);
+            }
+            return;
+        }
         if data.starts_with(b"777;noa-agent;") {
             if let Some(status) = crate::osc::parse_agent_status_osc(data) {
                 self.set_pending_agent_status(status);

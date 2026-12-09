@@ -1216,6 +1216,9 @@ pub(super) struct Surface {
     /// still has a record to come back to, and rather than at the next launch's
     /// orphan sweep, so a plaintext copy does not outlive its usefulness.
     pub(super) superseded_scrollback_key: Option<String>,
+    /// The command a program in this pane reported (Program Resume
+    /// Protocol) to bring it back, which session restore runs.
+    pub(super) program_resume: Option<crate::program_resume::ResumeCommand>,
     /// The terminal's coordinate generation when `record_rows`/`annotation_row`
     /// were computed.
     ///
@@ -1301,6 +1304,9 @@ pub(super) struct Surface {
     /// The pty child's argv, for the child-exited notice. `None` for remote
     /// panes.
     pub(super) child_command: Option<String>,
+    /// The pty child is a shell (no `command` argv replaced it), so a line
+    /// typed into it runs as a command.
+    pub(super) runs_shell: bool,
     /// The bar along the pane's bottom edge after its child exited (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) child_exited: Option<super::child_exited::ChildExitedMessage>,
@@ -1510,6 +1516,7 @@ impl Surface {
             record_rows: None,
             annotation_row: None,
             superseded_scrollback_key: None,
+            program_resume: None,
             record_generation: 0,
             scrollback_dirty: false,
             snapshot_recycle: noa_render::FrameSnapshotRecycle::default(),
@@ -1529,6 +1536,7 @@ impl Surface {
             orchestration_chrome: None,
             ipc_spawn: None,
             child_command: None,
+            runs_shell: false,
             child_exited: None,
             script_pointer: None,
             script_pointer_live: false,

@@ -21,8 +21,9 @@ const MAX_OSC_BYTES: usize = 2048;
 pub(crate) const MAX_ALLOCATING_OSC_BYTES: usize = 8 * (1 << 20);
 /// The OSCs Ghostty gives the larger limit: clipboard (52), Kitty text
 /// sizing (66), drag and drop (72), notifications (99), Kitty clipboard
-/// (5522) and program status (7501).
-const ALLOCATING_OSCS: [&[u8]; 6] = [b"52", b"66", b"72", b"99", b"5522", b"7501"];
+/// (5522) and program status (7501); and program resume (7577), whose
+/// 64-argument reports outgrow 2 KiB.
+const ALLOCATING_OSCS: [&[u8]; 7] = [b"52", b"66", b"72", b"99", b"5522", b"7501", b"7577"];
 /// DCS now carries SIXEL image data in addition to small query protocols.
 /// Overflow still drops the unterminated payload, but the cap must be large
 /// enough for ordinary CLI-generated images.

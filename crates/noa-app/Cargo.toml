@@ -35,6 +35,7 @@ unicode-width.workspace = true
 unicode-segmentation.workspace = true
 libc.workspace = true
 rand.workspace = true
+sha2.workspace = true
 aes-gcm.workspace = true
 security-framework.workspace = true
 

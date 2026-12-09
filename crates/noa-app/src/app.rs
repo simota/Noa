@@ -786,7 +786,7 @@ const NOA_BIN_ENV: &str = "NOA_BIN";
 
 /// `config` with a fresh [`SURFACE_ID_ENV`] (and [`NOA_BIN_ENV`]) in front of
 /// its own env, so an env the spawn asked for still wins (Ghostty applies
-/// `env` after it too).
+/// `env` after it too), and with this run's Program Resume token.
 fn with_surface_id(mut config: PtyConfig) -> PtyConfig {
     let id = loop {
         let candidate: u64 = rand::random();
@@ -800,6 +800,7 @@ fn with_surface_id(mut config: PtyConfig) -> PtyConfig {
     if let Some(exe) = noa_bin_path() {
         config.env.insert(1, (NOA_BIN_ENV.to_string(), exe));
     }
+    config.program_resume_token = Some(crate::program_resume::token().to_string());
     config
 }
 

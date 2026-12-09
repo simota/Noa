@@ -183,6 +183,9 @@ pub struct Terminal {
     /// Whether the last `OSC 7501` report was working/blocked, so a following
     /// `idle` reads as "response ended" rather than a fresh program's idle.
     program_status_active: bool,
+    /// Program Resume reports since the last drain, oldest first: each is
+    /// authenticated on its own, so a later one must not displace an earlier.
+    pending_program_resumes: Vec<crate::ProgramResumeReport>,
     /// `OSC 22` pointer shape name (a CSS `cursor` / X11 cursor name, as
     /// Ghostty accepts); `None` is the terminal's default pointer.
     mouse_shape: Option<String>,
@@ -304,6 +307,7 @@ impl Terminal {
             agent_awaits_answer: false,
             pending_agent_reports: 0,
             program_status_active: false,
+            pending_program_resumes: Vec::new(),
             mouse_shape: None,
             mouse_shape_changed: false,
             mouse_shift_capture: None,
@@ -1029,6 +1033,10 @@ impl Terminal {
     /// oldest first. Empty when nothing was requested since the last drain.
     pub fn take_pending_notifications(&mut self) -> Vec<Notification> {
         self.pending_notifications.drain(..).collect()
+    }
+
+    pub fn take_pending_program_resumes(&mut self) -> Vec<crate::ProgramResumeReport> {
+        std::mem::take(&mut self.pending_program_resumes)
     }
 
     pub fn take_pending_agent_status(&mut self) -> Option<Option<crate::AgentStatus>> {

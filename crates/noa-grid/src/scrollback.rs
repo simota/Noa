@@ -1483,6 +1483,106 @@ impl PagedScrollback {
         self.total_rows
     }
 
+    /// Move the newest `count` rows out in reading order, leaving the older
+    /// rows and their coordinates unchanged. Height-only growth uses this to
+    /// bring history back onto the screen without reflowing the entire history.
+    ///
+    /// Do not flush here: settling a deferred batch can evict old pages before
+    /// the tail is removed. Pending rows move directly; an in-flight batch is
+    /// recovered only if the requested tail reaches it. Packed history needs
+    /// only the removed pages and one partial boundary page, whose surviving
+    /// rows are repacked to release unused styles and graphemes. Older page
+    /// slots, including compressed and snapshot-shared ones, stay untouched.
+    pub(crate) fn take_tail(&mut self, count: usize) -> Vec<Row> {
+        let count = count.min(self.total_rows);
+        let mut tail = Vec::with_capacity(count);
+        while tail.len() < count {
+            if let Some(row) = self.pending.pop_back() {
+                self.pending_est_bytes -= row.cols() * PACKED_CELL_SIZE + PACKED_ROW_EST_OVERHEAD;
+                let row = match row {
+                    DeferredRow::Cells(row) => {
+                        self.pending_cell_rows -= 1;
+                        row
+                    }
+                    DeferredRow::Span(span) => {
+                        let mut row = empty_row();
+                        span.materialize_into(&self.pending_span_bytes, &mut row);
+                        self.pending_span_bytes.truncate(span.bytes.start as usize);
+                        row
+                    }
+                };
+                self.total_rows -= 1;
+                tail.push(row);
+                continue;
+            }
+            if self.sealing.is_some() {
+                self.recover_sealing_as_pending();
+                continue;
+            }
+
+            let page = match self.open.take() {
+                Some(page) => page,
+                None => {
+                    let slot = self.pages.pop_back().expect("retained rows have a page");
+                    self.page_row_ends.pop_back();
+                    slot.resident()
+                }
+            };
+            let removed = (count - tail.len()).min(page.rows.len());
+            let kept = page.rows.len() - removed;
+            for local in (kept..page.rows.len()).rev() {
+                let mut row = empty_row();
+                page.materialize_row_into(local, &mut row);
+                tail.push(row);
+            }
+            self.total_rows -= removed;
+            self.total_bytes -= page.bytes;
+            if kept > 0 {
+                let mut prefix = Page::new(page.cols);
+                let mut row = empty_row();
+                for local in 0..kept {
+                    page.materialize_row_into(local, &mut row);
+                    prefix.pack_row(&row);
+                }
+                self.total_bytes += prefix.bytes;
+                self.open = Some(Arc::new(prefix));
+            }
+        }
+        tail.reverse();
+        tail
+    }
+
+    /// Cancel the storage effect of an in-flight pack, keeping its input as
+    /// the pending suffix. The worker must finish before another publish, but
+    /// none of its pages are installed or evicted. A snapshot may still own
+    /// the batch, in which case only this bounded deferred tier is copied.
+    fn recover_sealing_as_pending(&mut self) {
+        debug_assert!(self.pending.is_empty());
+        let batch = self.sealing.take().expect("a sealing batch exists");
+        let results = self
+            .packer
+            .as_ref()
+            .expect("sealing batch implies a spawned packer")
+            .wait_results();
+        for result in results {
+            let spare = self.pool_cap().saturating_sub(self.pool.len());
+            self.pool.extend(result.cleared.into_iter().take(spare));
+        }
+        let batch = Arc::try_unwrap(batch).unwrap_or_else(|shared| SealBatch {
+            rows: shared.rows.clone(),
+            span_bytes: shared.span_bytes.clone(),
+            page_row_cap: shared.page_row_cap,
+        });
+        self.pending = batch.rows.into();
+        self.pending_span_bytes = batch.span_bytes;
+        self.pending_cell_rows = self
+            .pending
+            .iter()
+            .filter(|row| matches!(row, DeferredRow::Cells(_)))
+            .count();
+        self.pending_est_bytes = std::mem::take(&mut self.sealing_est_bytes);
+    }
+
     /// Deterministic accounting size of all retained pages. Introspection for
     /// tests and the retention benchmark.
     #[cfg(test)]
@@ -2900,6 +3000,198 @@ mod tests {
             rows.push((row.cells.clone(), row.wrapped))
         });
         rows
+    }
+
+    fn tail_rows(rows: Vec<Row>) -> Vec<(Vec<Cell>, bool)> {
+        rows.into_iter()
+            .map(|row| (row.cells, row.wrapped))
+            .collect()
+    }
+
+    fn assert_tail_accounting(sb: &PagedScrollback) {
+        assert_eq!(
+            sb.total_rows,
+            sb.pages.iter().map(|page| page.rows).sum::<usize>()
+                + sb.open.as_ref().map_or(0, |page| page.rows.len())
+                + sb.sealing_rows()
+                + sb.pending.len()
+        );
+        assert_eq!(
+            sb.total_bytes,
+            sb.pages.iter().map(|page| page.bytes).sum::<usize>()
+                + sb.open.as_ref().map_or(0, |page| page.bytes)
+        );
+        let estimate = |row: &DeferredRow| row.cols() * PACKED_CELL_SIZE + PACKED_ROW_EST_OVERHEAD;
+        assert_eq!(sb.pending_est_bytes, sb.pending.iter().map(estimate).sum());
+        assert_eq!(
+            sb.sealing_est_bytes,
+            sb.sealing
+                .as_ref()
+                .map_or(0, |batch| batch.rows.iter().map(estimate).sum())
+        );
+        assert_eq!(
+            sb.pending_cell_rows,
+            sb.pending
+                .iter()
+                .filter(|row| matches!(row, DeferredRow::Cells(_)))
+                .count()
+        );
+        assert_eq!(sb.page_row_ends.len(), sb.pages.len());
+        let mut end = sb.first_page_start;
+        for (page, recorded_end) in sb.pages.iter().zip(&sb.page_row_ends) {
+            end += page.rows;
+            assert_eq!(end, *recorded_end);
+        }
+    }
+
+    #[test]
+    fn take_tail_rebuilds_only_the_boundary_page_and_preserves_snapshots() {
+        let mut sb = PagedScrollback::new(64 * 1024 * 1024);
+        for row in varied_rows(5000, 120) {
+            sb.push_row(&row);
+        }
+        let before = all_rows(&mut sb);
+        let snapshot = sb.search_snapshot();
+        let prefix = sb.pages.iter().cloned().collect::<Vec<_>>();
+        let boundary_rows = sb.open.as_ref().unwrap().rows.len();
+        let bytes = sb.bytes();
+        ROW_READS.set(0);
+        let tail = sb.take_tail(1);
+        assert_eq!(ROW_READS.get(), boundary_rows);
+        assert_eq!(tail_rows(tail), before[before.len() - 1..]);
+        assert_eq!(all_rows(&mut sb), before[..before.len() - 1]);
+        assert!(sb.bytes() < bytes);
+        assert!(
+            prefix.iter().zip(&sb.pages).all(|(a, b)| Arc::ptr_eq(a, b)),
+            "untouched prefix pages must stay shared"
+        );
+        let mut old = Vec::new();
+        assert!(snapshot.for_each_row(|_, row| {
+            old.push((row.cells.clone(), row.wrapped));
+            true
+        }));
+        assert_eq!(old, before);
+        assert_tail_accounting(&sb);
+        assert!(sb.take_tail(0).is_empty());
+        let remaining = sb.take_tail(usize::MAX);
+        assert_eq!(tail_rows(remaining), before[..before.len() - 1]);
+        assert_eq!(sb.len(), 0);
+        assert_eq!(sb.bytes(), 0);
+        assert_tail_accounting(&sb);
+        sb.push_row(&varied_row(6000, 120));
+        assert_eq!(sb.row(0).unwrap().cells, varied_row(6000, 120).cells);
+        assert_tail_accounting(&sb);
+    }
+
+    #[test]
+    fn take_tail_moves_pending_cells_and_spans_without_packing() {
+        let mut sb = PagedScrollback::new(64 * 1024 * 1024);
+        sb.push_row(&varied_row(0, 120));
+        let blank = Cell::default();
+        let pen = Cell {
+            fg: Color::Palette(3),
+            attrs: CellAttrs::BOLD,
+            ..blank
+        };
+        for i in 1..=4 {
+            sb.push_row_deferred(varied_row(i, 120));
+            sb.push_span_deferred(b"span text", 5, 120, &pen, &blank, i % 2 == 0);
+        }
+        assert_eq!(sb.pending.len(), 8);
+        let mut model = all_rows(&mut sb);
+        let packed_bytes = sb.bytes();
+        for _ in 0..8 {
+            let expected = model.pop().unwrap();
+            assert_eq!(tail_rows(sb.take_tail(1)), vec![expected]);
+            assert_eq!(sb.bytes(), packed_bytes);
+            assert_eq!(all_rows(&mut sb), model);
+            assert_tail_accounting(&sb);
+        }
+        assert!(sb.pending_span_bytes.is_empty());
+        assert_eq!(sb.pending_est_bytes, 0);
+    }
+
+    #[test]
+    fn take_tail_reaches_shared_sealing_without_eviction_and_can_publish_again() {
+        for shared in [false, true] {
+            let limit = 128 * 1024;
+            let mut sb = PagedScrollback::new(limit);
+            let full = text_row(&"x".repeat(120), 120);
+            while sb.bytes() < limit - 4096 {
+                sb.push_row(&full);
+            }
+            let blank = Cell::default();
+            for _ in 0..4 {
+                sb.push_row_deferred(full.clone());
+                sb.push_span_deferred(&[b'y'; 120], 0, 120, &blank, &blank, true);
+            }
+            assert_eq!(sb.pending.len(), 8);
+            sb.publish_sealing();
+            sb.push_row_deferred(varied_row(100, 120));
+            let before = all_rows(&mut sb);
+            let snapshot = shared.then(|| sb.search_snapshot());
+            let packed_bytes = sb.bytes();
+            assert_eq!(tail_rows(sb.take_tail(3)), before[before.len() - 3..]);
+            assert_eq!(all_rows(&mut sb), before[..before.len() - 3]);
+            assert_eq!(sb.bytes(), packed_bytes);
+            assert!(sb.sealing.is_none());
+            assert_eq!(sb.pending.len(), 6);
+            assert_tail_accounting(&sb);
+            if let Some(snapshot) = snapshot {
+                let mut old = Vec::new();
+                snapshot.for_each_row(|_, row| {
+                    old.push((row.cells.clone(), row.wrapped));
+                    true
+                });
+                assert_eq!(old, before);
+            }
+
+            // The worker's result was drained, so a new batch can publish.
+            // Its later eviction still reports exactly the discarded prefix.
+            let mut model = before[..before.len() - 3].to_vec();
+            sb.publish_sealing();
+            let new = varied_row(101, 120);
+            model.push((new.cells.clone(), new.wrapped));
+            let evicted = sb.push_row(&new);
+            model.drain(..evicted);
+            assert_eq!(all_rows(&mut sb), model);
+            assert_tail_accounting(&sb);
+            assert!(sb.bytes() <= limit + PAGE_TARGET_BYTES + PAGE_HEADER_COST);
+        }
+    }
+
+    #[test]
+    fn take_tail_crosses_compressed_pages_after_front_eviction() {
+        let mut sb = PagedScrollback::new(3 * PAGE_TARGET_BYTES);
+        let mut evicted = 0;
+        for row in varied_rows(5000, 120) {
+            evicted += sb.push_row(&row);
+        }
+        assert!(evicted > 0);
+        assert!(sb.first_page_start > 0);
+        let before = all_rows(&mut sb);
+        sb.compress_idle(0..0);
+        wait_for_compression(&sb);
+        assert!(sb.pages.iter().all(|page| page.is_compressed()));
+        let prefix = sb.pages.front().unwrap().clone();
+        let removed = sb.open.as_ref().unwrap().rows.len() + sb.pages.back().unwrap().rows / 2;
+        assert_eq!(
+            tail_rows(sb.take_tail(removed)),
+            before[before.len() - removed..]
+        );
+        assert!(Arc::ptr_eq(&prefix, sb.pages.front().unwrap()));
+        assert!(prefix.is_compressed(), "the untouched prefix stayed cold");
+        assert_tail_accounting(&sb);
+        let expected = &before[..before.len() - removed];
+        assert_eq!(all_rows(&mut sb), expected);
+        for (i, (cells, wrapped)) in expected.iter().enumerate() {
+            let row = sb.row(i).unwrap();
+            assert_eq!(&row.cells, cells);
+            assert_eq!(&row.wrapped, wrapped);
+        }
+        sb.push_row(&varied_row(6000, 120));
+        assert_tail_accounting(&sb);
+        assert!(sb.row(sb.len()).is_none());
     }
 
     fn wait_for_compression(sb: &PagedScrollback) {

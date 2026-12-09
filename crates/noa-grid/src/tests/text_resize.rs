@@ -745,3 +745,47 @@ fn resize_rows_only_grow_pull_keeps_soft_wraps() {
     t.resize(GridSize::new(8, 5));
     assert_eq!(row_text(&t, 0, 8), "abcdefgh");
 }
+
+#[test]
+fn height_growth_keeps_image_anchors_and_copy_mode_on_the_same_content() {
+    let mut t = run_size(8, 3, b"line0\r\nline1\r\nline2\r\nline3\r\nline4");
+    t.set_pixel_metrics(8, 16, 64, 48);
+    feed(
+        &mut t,
+        &kitty_apc("a=T,f=32,s=1,v=1,i=1,C=1", &[1, 2, 3, 255]),
+    );
+    let placements = t.primary.kitty_placements.clone();
+    assert_eq!(placements.len(), 1);
+    let mut copy = crate::CopyModeState::enter(&mut t).unwrap();
+    copy.move_cursor(&mut t, crate::CopyDirection::Left, true);
+    let point = copy.cursor();
+    let anchor = copy.anchor();
+    let text = t.selected_text();
+    let generation = t.grid_coordinate_generation();
+    let image = t.kitty_images.get(1).unwrap().rgba.clone();
+
+    t.resize(GridSize::new(8, 5));
+    copy.repair_eviction(&mut t);
+
+    assert_eq!(t.primary.kitty_placements, placements);
+    assert_eq!(t.kitty_images.get(1).unwrap().rgba, image);
+    assert_eq!(copy.cursor(), point);
+    assert_eq!(copy.anchor(), anchor);
+    assert_eq!(t.selected_text(), text);
+    assert_eq!(t.grid_coordinate_generation(), generation);
+}
+
+#[test]
+fn height_growth_keeps_pinned_search_but_rejects_its_old_layout() {
+    let mut t = run_size(8, 2, b"needle\r\nmore\r\nneedle\r\ntail");
+    t.primary.trim_memory();
+    t.set_search_query("needle");
+    let matches = t.primary.search.matches().to_vec();
+    let snapshot = t.primary.search_snapshot();
+    let before = snapshot.find_matches("needle", || false).unwrap();
+    t.resize(GridSize::new(8, 4));
+    assert_eq!(t.primary.search.matches(), matches);
+    assert_eq!(snapshot.find_matches("needle", || false).unwrap(), before);
+    assert!(!t.apply_search_snapshot(&snapshot, "needle".into(), before.into()));
+    assert_eq!(t.primary.search.matches(), matches);
+}

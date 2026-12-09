@@ -1,0 +1,30 @@
+{
+  "baseline_commit": "99fe59ceff82b660033278c53b0cacee70f35bf3",
+  "initial_worktree_status": "clean (observed before adding benchmark and evidence)",
+  "reachable_commits": 955,
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.16",
+  "cpu_count": 9,
+  "cpu_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "cargo_lock_sha256": "88be87eb35fa0f61412abca4318021b5d5415e64d894ed5485a405376e44d693",
+  "benchmark_sha256": "99ea201656f1067c9adbdc6032a2c9a4e83d8dc3ff2d3b0e2ae81a99ac735695",
+  "contract_sha256": "6cce1b43857c956b649037fcc7d1f8bf3301eefb2a629a2215f582a0f83a5364",
+  "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "memory": [
+    "MemTotal:       10206444 kB",
+    "MemFree:         4757608 kB",
+    "MemAvailable:    8811788 kB"
+  ],
+  "cpu_quota": "unavailable",
+  "memory_limit": "unavailable"
+}

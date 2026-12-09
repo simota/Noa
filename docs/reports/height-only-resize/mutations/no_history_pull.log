@@ -1,0 +1,19 @@
+   Compiling noa-grid v0.9.33 (/workspace/scratch/feabed5ad238/tmp/noa-height-mutations-5o885_12/checkout/crates/noa-grid)
+    Finished `test` profile [unoptimized] target(s) in 1.75s
+     Running tests/resize_height_properties.rs (/workspace/scratch/feabed5ad238/Noa/target/height-resize-mutation-build/debug/deps/resize_height_properties-e789d138005679ed)
+
+running 1 test
+
+thread 'generated_height_growth' (1009) panicked at crates/noa-grid/tests/resize_height_properties.rs:751:13:
+seed=1, steps=128, package=0.9.33, property=history_boundary, detail=expected 18, actual 24, minimal=3 operations; replay with NOA_HEIGHT_REPLAY=/workspace/scratch/feabed5ad238/Noa/docs/reports/height-only-resize/mutations/no_history_pull/1-minimal.txt
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test generated_height_growth ... FAILED
+
+failures:
+
+failures:
+    generated_height_growth
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p noa-grid --test resize_height_properties`

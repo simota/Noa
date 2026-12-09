@@ -1,0 +1,15 @@
+
+running 1 test
+test ui::feed::tests::a_slow_diff_does_not_queue_ahead_of_cancel_reconnect_or_send ... FAILED
+
+failures:
+
+failures:
+    ui::feed::tests::a_slow_diff_does_not_queue_ahead_of_cancel_reconnect_or_send
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 93 filtered out; finished in 0.00s
+
+
+thread 'ui::feed::tests::a_slow_diff_does_not_queue_ahead_of_cancel_reconnect_or_send' (50) panicked at src/ui/feed.rs:496:52:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

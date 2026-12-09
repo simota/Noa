@@ -1,0 +1,14 @@
+   Compiling noa-grid v0.9.33 (/workspace/scratch/feabed5ad238/Noa/crates/noa-grid)
+    Finished `release` profile [optimized] target(s) in 30.67s
+     Running tests/resize_height_properties.rs (target/release/deps/resize_height_properties-2792e3ecdb36c6ea)
+
+running 5 tests
+test bounded_height_growth_matches_vector_model ... bounded_cases=3456; Coverage { operations: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], growths: 3456, with_history: 1920, exhaust_history: 600, above_bottom: 1296, soft_wrapped: 0, wide_pad: 0, saved_cursor: 3456, selected: 3456, searched: 3456, pinned: 0, after_feed: 0, after_trim: 0 }
+ok
+test generated_height_growth ... seeds=20000, steps=400, first=1; Coverage { operations: [333171, 333998, 333348, 334487, 333703, 332861, 333646, 333490, 332934, 333356, 333948, 333121, 333566, 333635, 334040, 333629, 332887, 334374, 332348, 332351, 332836, 331806, 332635, 333830], growths: 317353, with_history: 58250, exhaust_history: 45019, above_bottom: 183925, soft_wrapped: 111707, wide_pad: 15705, saved_cursor: 301885, selected: 52793, searched: 65685, pinned: 295250, after_feed: 254629, after_trim: 62724 }
+ok
+test growth_copies_a_selection_that_previously_extended_beyond_storage ... ok
+test growth_keeps_cursor_on_wide_spacer ... ok
+test growth_keeps_wide_wrap_filler ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.37s

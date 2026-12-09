@@ -1,0 +1,82 @@
+{
+  "head": "99fe59ceff82b660033278c53b0cacee70f35bf3",
+  "source_hashes": {
+    "crates/noa-grid/src/screen/reflow.rs": "30e4c735e8cfa9bfc3a25075f2f0670cbfb6ac8c50c25eef46f62e76d8fd913f",
+    "crates/noa-grid/src/scrollback.rs": "0eb10436c8ddae24ef4708e82cb825ab69babc6c3d325a19944833daee4131ef",
+    "crates/noa-grid/tests/resize_height_properties.rs": "89e6e97d70a75fe8e7a4fa462304c308db2ef446e0a47c723e6c8bcdda9d979d"
+  },
+  "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+  "command": [
+    "cargo",
+    "test",
+    "--locked",
+    "-p",
+    "noa-grid",
+    "--test",
+    "resize_height_properties",
+    "generated_height_growth",
+    "--",
+    "--nocapture"
+  ],
+  "seeds": 128,
+  "steps": 128,
+  "results": [
+    {
+      "name": "control",
+      "expected_property": null,
+      "exit_code": 0,
+      "passed": true,
+      "source_sha256": "30e4c735e8cfa9bfc3a25075f2f0670cbfb6ac8c50c25eef46f62e76d8fd913f"
+    },
+    {
+      "name": "no_history_pull",
+      "expected_property": "history_boundary",
+      "exit_code": 101,
+      "passed": true,
+      "source_sha256": "4f89e2ceb9bf631b2afce114329a983086034482ecf74d02936bf7d85d48d7bf"
+    },
+    {
+      "name": "reversed_tail",
+      "expected_property": "row_cells",
+      "exit_code": 101,
+      "passed": true,
+      "source_sha256": "82e7ec2b2392f6730c4ac5cc0580a6bfa4a7bd23e9c4bcf6fa0b5ea67db0fb5e"
+    },
+    {
+      "name": "lost_soft_wrap",
+      "expected_property": "soft_wrap",
+      "exit_code": 101,
+      "passed": true,
+      "source_sha256": "4b0b9c6d290a1b3da91e8f185fbce399c8c4c9433691fe040147ce2624dc4eb2"
+    },
+    {
+      "name": "unmoved_saved_cursor",
+      "expected_property": "saved_cursor",
+      "exit_code": 101,
+      "passed": true,
+      "source_sha256": "babec638102b8defae73d36c944e37a9dc84287fe02abd9e7ba3c2314079a17e"
+    },
+    {
+      "name": "lost_pending_wrap",
+      "expected_property": "cursor",
+      "exit_code": 101,
+      "passed": true,
+      "source_sha256": "d643bbfe13606e2685e83b26771cdde079426f49af6ade16897d02b7b326e7a6"
+    },
+    {
+      "name": "pen_colored_padding",
+      "expected_property": "row_cells",
+      "exit_code": 101,
+      "passed": true,
+      "source_sha256": "480fa8f8576a42057e075a9041bb99acb0e8e3e40e5db282c059b9eee7ddbf10"
+    },
+    {
+      "name": "pull_above_bottom",
+      "expected_property": "history_boundary",
+      "exit_code": 101,
+      "passed": true,
+      "source_sha256": "4d4f5eef8f0c2c34abeede8e4026901e34d3b083805db26ab906baa75557052f"
+    }
+  ],
+  "passed": true
+}

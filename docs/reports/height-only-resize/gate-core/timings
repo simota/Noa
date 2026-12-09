@@ -1,0 +1,14 @@
+format	7s
+boundaries	1s
+diff-guards	0s
+registration	0s
+clippy	53s
+build	45s
+test	137s
+dashboard	98s
+hook-test	0s
+skill-install-test	1s
+registration-test	3s
+boundaries-test	0s
+diff-guards-test	0s
+desktop-files	0s

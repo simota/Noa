@@ -1,0 +1,244 @@
+   Compiling sha2 v0.10.9
+   Compiling workflow v0.0.0 (/workspace/scratch/feabed5ad238/Noa/widgets/workflow)
+    Finished `dev` profile [unoptimized] target(s) in 13.89s
+    Finished `test` profile [unoptimized] target(s) in 0.38s
+     Running unittests src/lib.rs (target/debug/deps/workflow-ccfadc565b3a9b51)
+
+running 173 tests
+test adapters::fs::tests::path_identifiers_cannot_escape_their_directory ... ok
+test adapters::git::tests::untracked_paths_cannot_escape_the_snapshot ... ok
+test adapters::fs::tests::reports_refuse_a_symlink_and_a_second_runner ... ok
+test adapters::github::tests::publication_base_must_contain_the_exact_starting_commit ... ok
+test adapters::github::tests::pull_request_urls_match_the_repository_regardless_of_name_case ... ok
+test adapters::github::tests::remote_routing_rejects_credentials_and_other_hosts ... ok
+test adapters::ipc::tests::auto_is_detected_once_and_explicit_assignments_are_not_overridden ... ok
+test adapters::ipc::tests::definite_rpc_and_local_refusals_remain_retryable_failures ... ok
+test adapters::ipc::tests::missing_responses_remain_uncertain ... ok
+test adapters::ipc::tests::old_servers_do_not_get_an_unguarded_fallback ... ok
+test adapters::ipc::tests::only_fixed_agent_commands_can_be_spawned ... ok
+test adapters::ipc::tests::selected_models_and_efforts_are_validated_before_shell_construction ... ok
+test adapters::ipc::tests::unknown_rpc_outcomes_require_reconciliation_before_retrying ... ok
+test adapters::process::tests::a_timed_out_child_does_not_keep_the_result_pipe_open ... ok
+test adapters::tests::a_definitely_refused_spawn_can_be_canceled_without_reconnecting ... ok
+test adapters::git::tests::repository_paths_keep_trailing_whitespace_instead_of_selecting_a_sibling ... ok
+test adapters::tests::a_publication_stopped_before_the_push_becomes_a_retryable_failure_across_restarts ... ok
+test adapters::tests::a_pull_request_that_may_exist_stays_uncertain_and_uncancelable ... ok
+test adapters::git::tests::a_refused_untracked_symlink_is_named_in_the_error ... ok
+test adapters::tests::a_worker_that_exited_with_an_unknown_status_is_not_reported_as_working ... ok
+test adapters::tests::an_interrupted_preparation_is_observed_without_starting_an_agent ... ok
+test adapters::github::tests::a_publication_that_fails_its_local_checks_has_not_started ... ok
+test adapters::tests::answers_recheck_the_live_question_sequence_before_sending_any_text ... ok
+test adapters::git::tests::submodule_preferences_cannot_hide_target_changes_or_rewrite_evidence ... ok
+test adapters::tests::cancellation_records_a_late_worker_before_an_uncertain_close ... ok
+test adapters::tests::cancellation_waits_for_an_unconfirmed_spawn_across_restarts ... ok
+test adapters::tests::evidence_changes_after_receipt_are_detected_before_approval ... ok
+test adapters::tests::evidence_paths_do_not_reach_outside_the_attempt ... ok
+test adapters::git::tests::isolated_snapshot_keeps_a_staged_deletion_with_an_untracked_replacement ... ok
+test adapters::tests::a_failed_report_is_rechecked_after_its_writer_stops ... ok
+test adapters::git::tests::display_preferences_cannot_change_snapshot_patches_or_committed_evidence ... ok
+test adapters::git::tests::isolated_snapshot_keeps_staged_additions_renames_and_mixed_edits ... ok
+test adapters::tests::accepted_report_is_bundled_under_the_run_directory ... ok
+test adapters::git::tests::isolated_snapshot_keeps_dirty_and_untracked_bytes_without_touching_source ... ok
+test adapters::tests::report_paths_stay_under_the_run_directory ... ok
+test adapters::tests::stale_reports_and_unchecked_success_are_refused ... ok
+test adapters::tests::unknown_report_fields_do_not_silently_change_the_contract ... ok
+test adapters::tests::repair_inputs_copy_reports_and_evidence_with_their_accepted_hashes ... ok
+test bundle::tests::a_bundle_survives_removal_of_the_stage_worktree ... ok
+test bundle::tests::a_kept_bundle_is_not_rewritten_and_a_changed_source_is_refused ... ok
+test bundle::tests::bundle_listing_refuses_linked_run_and_evidence_directories ... ok
+test bundle::tests::bundle_listing_refuses_links_traversal_and_changed_files ... ok
+test client::tests::absent_remote_endpoint_reconnects_without_replaying_a_command ... ok
+test client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance ... FAILED
+test client::tests::every_save_failure_clears_the_native_pending_save_without_losing_the_id ... ok
+test adapters::tests::an_unwritable_bundle_blocks_completion ... ok
+test client::tests::invalid_remote_endpoint_never_elects_a_replacement_owner ... ok
+test client::tests::local_submission_does_not_recover_another_payload_or_replace_a_refusal ... ok
+test client::tests::malformed_receipts_leave_submission_outcomes_unknown ... FAILED
+test client::tests::native_commands_bind_to_the_displayed_revision ... ok
+test client::tests::receipt_lookup_does_not_treat_a_status_response_as_a_missing_receipt ... FAILED
+test client::tests::receipt_lookup_refuses_invalid_receipts_including_error_details ... FAILED
+test client::tests::receipt_lookup_returns_valid_statuses_without_reclassifying_them ... FAILED
+test client::tests::response_loss_reports_uncertainty_without_resending ... FAILED
+test client::tests::submit_classifies_receipts_in_both_success_and_error_responses ... FAILED
+test client::tests::submit_does_not_trust_another_requests_receipt_or_unsupported_schema ... FAILED
+test command::tests::interrupted_receipts_are_not_success_or_replay_instructions ... ok
+test command::tests::request_digest_binds_the_operation_and_observed_identity ... ok
+test command::tests::requests_accept_explicit_null_and_observed_ids_without_changing_wire_format ... ok
+test command::tests::requests_reject_missing_observed_id_fields ... ok
+test command::tests::start_request_without_definition_keeps_its_digest ... ok
+test adapters::tests::bundling_is_idempotent_across_restart ... ok
+test ember::tests::ember_drafts_require_the_matching_repository_and_exact_content ... ok
+test engine::tests::a_failed_writers_report_does_not_adopt_its_partial_target ... ok
+test engine::tests::a_new_attempt_gets_its_own_timeout_after_an_earlier_attempt_expired ... ok
+test engine::tests::a_publication_that_never_began_can_be_retried_without_reapproval ... ok
+test client::tests::local_submission_recovers_durable_outcomes_after_timeout_or_response_loss ... ok
+test adapters::tests::failed_report_is_bundled_before_the_failure_is_saved ... ok
+test engine::tests::a_pull_request_refused_for_a_changed_target_is_reverified_from_the_writer ... ok
+test engine::tests::a_repair_round_gets_its_own_transient_retry_budget ... ok
+test engine::tests::a_running_timeout_reply_does_not_reconcile_the_same_deadline_again ... ok
+test engine::tests::a_target_changed_before_approval_is_reverified_from_the_writer ... ok
+test engine::tests::an_unknown_result_is_reconciled_not_replayed ... ok
+test engine::tests::canceling_before_start_ends_the_run ... ok
+test engine::tests::cancellation_waits_for_the_actual_worker_to_stop ... ok
+test engine::tests::approval_waits_for_a_check_that_does_not_feed_it ... ok
+test engine::tests::both_reports_and_matching_human_approval_are_required ... ok
+test engine::tests::exhausted_run_limits_cannot_be_bypassed_with_resume ... ok
+test engine::tests::changing_dirty_bytes_invalidates_the_gate_without_publishing ... ok
+test engine::tests::duplicate_completion_is_idempotent_and_stale_attempt_is_rejected ... ok
+test engine::tests::failed_writer_can_carry_partial_changes_into_a_new_attempt ... ok
+test engine::tests::failed_evidence_must_be_nonpassing_and_for_the_current_target ... ok
+test engine::tests::failed_reports_keep_their_evidence_in_history_and_repair_inputs ... ok
+test engine::tests::fixtures_follow_the_real_state_machine ... ok
+test engine::tests::pause_keeps_finished_work_and_resume_schedules_the_next_node ... ok
+test engine::tests::local_only_approval_does_not_require_a_github_publication ... ok
+test engine::tests::implementation_waits_for_all_plans_before_changing_the_target ... ok
+test engine::tests::publication_details_are_part_of_the_approval_identity ... ok
+test engine::tests::repair_clears_a_pending_checks_old_retry_delay_and_budget ... ok
+test engine::tests::repeated_observation_preserves_known_external_identity_without_new_events ... ok
+test engine::tests::reports_require_explicit_pass_and_the_exact_target ... ok
+test engine::tests::repair_is_bounded_and_carries_the_failure_to_the_writer ... ok
+test engine::tests::unknown_cost_is_not_assumed_to_be_zero ... ok
+test engine::tests::restored_run_rejects_changed_definition_and_preserves_identity ... ok
+test metrics::tests::an_unfinished_run_has_no_lead_time ... ok
+test engine::tests::restoring_never_accepts_old_or_nonpassing_evidence ... ok
+test metrics::tests::a_linked_or_non_directory_runs_directory_is_refused ... ok
+test metrics::tests::clean_run_has_lead_time_and_first_pass_yield ... ok
+test metrics::tests::repair_counts_as_rework_and_breaks_first_pass_yield ... ok
+test metrics::tests::approval_wait_pairs_waiting_with_the_decision ... ok
+test metrics::tests::retry_target_pairs_count_once ... ok
+test metrics::tests::runs_group_by_origin_task ... ok
+test model::tests::a_preset_preserves_distinct_assignments_for_repeated_stage_kinds ... ok
+test metrics::tests::scheduled_retry_counts_as_rework ... ok
+test model::tests::definitions_round_trip_with_editable_positions ... ok
+test model::tests::mismatched_ports_and_cycle_are_rejected ... ok
+test model::tests::orphan_and_duplicate_writer_cannot_start ... ok
+test model::tests::standard_graph_requires_both_independent_verdicts ... ok
+test model::tests::target_identity_includes_dirty_bytes ... ok
+test model::tests::default_assignments_preserve_old_serialization_and_run_digests ... ok
+test planning::tests::complete_plan_populates_the_draft_without_starting_a_run_or_changing_limits ... ok
+test bundle::tests::an_index_over_a_mebibyte_round_trips_and_one_over_the_bound_is_refused ... ok
+test metrics::tests::unreadable_runs_are_skipped_not_fatal ... ok
+test planning::tests::a_completed_adapter_receipt_is_recovered_after_the_planning_deadline ... ok
+test planning::tests::expired_planning_stops_through_the_adapter_without_restarting ... ok
+test planning::tests::interrupted_planning_is_observed_without_launching_an_agent ... ok
+test command::tests::unsupported_and_oversized_requests_are_refused_before_dispatch ... ok
+test planning::tests::unfinished_graphs_are_planning_input_but_oversized_or_nonfinite_data_is_not ... ok
+test planning::tests::restored_cancellation_finishes_when_no_adapter_receipt_was_written ... ok
+test planning::tests::planning_preserves_the_selected_planner_and_restores_only_its_own_repository ... ok
+test planning::tests::waiting_and_cancellation_never_turn_into_an_unreviewed_candidate ... ok
+test adapters::tests::failed_reports_keep_their_evidence_across_restarts ... ok
+test planning::tests::incomplete_invalid_and_changed_proposals_preserve_the_source_draft ... ok
+test adapters::tests::implementation_bundle_indexes_the_captured_patch ... ok
+test runner::tests::a_save_uses_its_checked_revision_after_the_dispatch_receipt_and_replays_once ... ok
+test runner::tests::a_persisted_planning_request_blocks_duplicate_dispatch_and_observes_on_recovery ... ok
+test runner::tests::a_deferred_observer_stays_suspended_after_taking_the_lease ... ok
+test runner::tests::a_start_that_cannot_commit_never_installs_the_new_run_or_its_receipt ... ok
+test runner::tests::an_interrupted_answer_is_reported_unknown_without_sending_again ... ok
+test adapters::tests::interrupted_publication_preparation_keeps_the_accepted_change_without_respawning ... ok
+test adapters::tests::local_completion_needs_no_github_and_rechecks_the_stopped_writers_target ... ok
+test runner::tests::a_full_command_queue_refuses_new_work_and_drains_in_order_before_detach ... ok
+test runner::tests::command_guards_reject_a_replaced_run_or_planning_request_before_writes ... ok
+test runner::tests::answers_are_bound_to_the_displayed_run_attempt_and_waiting_state ... ok
+test runner::tests::detaching_drains_a_just_queued_start_before_deciding_to_exit ... ok
+test runner::tests::handoffs_suspend_older_planning_but_an_explicit_planning_action_does_not_resume_the_run ... ok
+test runner::tests::ordered_clients_cannot_overwrite_each_other_and_snapshots_are_not_consumed ... ok
+test runner::tests::observers_and_stale_requests_cannot_start_or_control_planning ... ok
+test runner::tests::nested_revision_mismatch_cannot_be_rebased_by_a_command_receipt ... ok
+test runner::tests::invalid_or_oversized_commands_do_not_consume_queue_capacity ... ok
+test runner::tests::queued_executions_do_not_start_after_a_limit_requests_cancellation ... ok
+test service::tests::oversized_request_is_refused_without_waiting_for_eof ... ok
+test service::tests::private_endpoint_directory_never_follows_a_symlink_or_chmods_shared_paths ... ok
+test service::tests::a_complete_request_is_committed_after_its_peer_has_closed ... ok
+test service::tests::socket_guard_does_not_remove_a_replacement_file ... FAILED
+test service::tests::split_and_closed_requests_are_read_until_eof ... ok
+test service::tests::slow_drip_does_not_extend_a_request_deadline ... ok
+test runner::tests::start_with_invalid_definition_is_refused_before_a_run_exists ... ok
+test start::tests::a_partial_request_is_never_visible_and_a_failed_write_leaves_nothing ... ok
+test start::tests::a_request_published_by_a_concurrent_caller_is_replayed ... ok
+test start::tests::existing_request_file_is_replayed_unchanged ... ok
+test start::tests::request_file_is_written_before_submission ... ok
+test runner::tests::planning_must_be_durable_before_an_agent_can_be_dispatched ... ok
+test start::tests::max_effort_caps_every_agent_stage ... ok
+test store::tests::exclusive_lock_is_observed_by_other_windows ... ok
+test store::tests::display_observers_do_not_block_a_writer_or_require_its_lock ... ok
+test store::tests::incomplete_drafts_are_saved_without_becoming_executable ... ok
+test store::tests::malformed_receipts_are_rejected_without_replacing_the_state ... ok
+test store::tests::snapshots_without_receipts_keep_their_original_checksum ... ok
+test store::tests::symlinked_state_does_not_touch_the_target ... ok
+test store::tests::stale_window_cannot_overwrite_a_newer_definition ... ok
+test store::tests::truncated_and_checksum_changed_state_are_never_overwritten ... ok
+test store::tests::receipt_updates_are_atomic_and_survive_regular_execution_saves ... ok
+test tasks::tests::result_reference_keeps_its_provenance_and_target ... ok
+test tasks::tests::task_key_matches_the_existing_tasks_storage_contract ... ok
+test tasks::tests::handoff_is_bounded_repo_scoped_and_does_not_follow_links ... ok
+test runner::tests::only_a_successful_explicit_start_or_resume_releases_a_handoff ... ok
+test runner::tests::start_with_definition_keeps_the_saved_draft ... ok
+test start::tests::task_origin_handoff_fills_origin_and_objective ... ok
+test runner::tests::another_window_observes_then_takes_control_without_replaying_its_actions ... ok
+test runner::tests::start_receipt_and_new_run_are_committed_together_and_survive_a_new_current_run ... ok
+test tasks::tests::handoff_task_identity_must_match_its_return_selector ... ok
+test runner::tests::deferred_handoffs_do_not_recover_tick_or_resume_after_a_rejected_start ... ok
+
+failures:
+
+---- client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance stdout ----
+
+thread 'client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance' (6985) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- client::tests::malformed_receipts_leave_submission_outcomes_unknown stdout ----
+
+thread 'client::tests::malformed_receipts_leave_submission_outcomes_unknown' (7048) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::receipt_lookup_does_not_treat_a_status_response_as_a_missing_receipt stdout ----
+
+thread 'client::tests::receipt_lookup_does_not_treat_a_status_response_as_a_missing_receipt' (7054) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::receipt_lookup_refuses_invalid_receipts_including_error_details stdout ----
+
+thread 'client::tests::receipt_lookup_refuses_invalid_receipts_including_error_details' (7058) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::receipt_lookup_returns_valid_statuses_without_reclassifying_them stdout ----
+
+thread 'client::tests::receipt_lookup_returns_valid_statuses_without_reclassifying_them' (7063) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::response_loss_reports_uncertainty_without_resending stdout ----
+
+thread 'client::tests::response_loss_reports_uncertainty_without_resending' (7068) panicked at src/client.rs:1034:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::submit_classifies_receipts_in_both_success_and_error_responses stdout ----
+
+thread 'client::tests::submit_classifies_receipts_in_both_success_and_error_responses' (7070) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::submit_does_not_trust_another_requests_receipt_or_unsupported_schema stdout ----
+
+thread 'client::tests::submit_does_not_trust_another_requests_receipt_or_unsupported_schema' (7072) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- service::tests::socket_guard_does_not_remove_a_replacement_file stdout ----
+
+thread 'service::tests::socket_guard_does_not_remove_a_replacement_file' (8316) panicked at src/service.rs:761:52:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+
+failures:
+    client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance
+    client::tests::malformed_receipts_leave_submission_outcomes_unknown
+    client::tests::receipt_lookup_does_not_treat_a_status_response_as_a_missing_receipt
+    client::tests::receipt_lookup_refuses_invalid_receipts_including_error_details
+    client::tests::receipt_lookup_returns_valid_statuses_without_reclassifying_them
+    client::tests::response_loss_reports_uncertainty_without_resending
+    client::tests::submit_classifies_receipts_in_both_success_and_error_responses
+    client::tests::submit_does_not_trust_another_requests_receipt_or_unsupported_schema
+    service::tests::socket_guard_does_not_remove_a_replacement_file
+
+test result: FAILED. 164 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.38s
+
+error: test failed, to rerun pass `--lib`

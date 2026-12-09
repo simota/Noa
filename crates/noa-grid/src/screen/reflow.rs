@@ -50,14 +50,21 @@ impl Screen {
             self.tabstops = Tabstops::new(cols);
         } else if rows > self.rows && self.cursor.y + 1 == self.rows && self.scrollback.len() > 0 {
             // Growing with the cursor on the last row brings history back
-            // into view (Ghostty v1.3.1), the same as with a column change;
-            // the reflow pass re-splits history and screen at the new height.
-            // Every row stays its own row, so stored coordinates still hold:
-            // keep the selection and search the pass would drop.
-            let (selection, search) = (self.selection, self.search.clone());
-            self.resize_with_reflow(cols, rows, false);
-            self.selection = selection;
-            self.search = search;
+            // into view (Ghostty v1.3.1). Only the history/live boundary moves:
+            // rebuilding every logical line here would scan and repack the
+            // entire history for a one-row growth, and could discard a
+            // wide-wrap filler even though the columns have not changed.
+            let mut grid = self.scrollback.take_tail(usize::from(rows - self.rows));
+            let pulled = grid.len() as u16;
+            grid.append(self.grid.canonicalize());
+            grid.resize_with(usize::from(rows), || Row::new(cols));
+            self.grid = grid.into();
+            self.cursor.y += pulled;
+            if let Some(saved) = &mut self.saved_cursor {
+                saved.y = saved.y.saturating_add(pulled);
+            }
+            // No rows were evicted or renumbered. Selection, search, copy-mode
+            // points and image anchors still refer to exactly the same cells.
         } else {
             self.resize_rows_without_reflow(cols, rows);
         }

@@ -1,0 +1,11 @@
+   Compiling noa-core v0.9.33 (/workspace/scratch/feabed5ad238/tmp/noa-height-mutations-5o885_12/checkout/crates/noa-core)
+   Compiling noa-vt v0.9.33 (/workspace/scratch/feabed5ad238/tmp/noa-height-mutations-5o885_12/checkout/crates/noa-vt)
+   Compiling noa-grid v0.9.33 (/workspace/scratch/feabed5ad238/tmp/noa-height-mutations-5o885_12/checkout/crates/noa-grid)
+    Finished `test` profile [unoptimized] target(s) in 6.94s
+     Running tests/resize_height_properties.rs (/workspace/scratch/feabed5ad238/Noa/target/height-resize-mutation-build/debug/deps/resize_height_properties-e789d138005679ed)
+
+running 1 test
+seeds=128, steps=128, first=1; Coverage { operations: [623, 722, 676, 711, 723, 686, 724, 710, 653, 664, 642, 712, 664, 663, 700, 626, 668, 672, 672, 680, 713, 696, 689, 695], growths: 693, with_history: 148, exhaust_history: 118, above_bottom: 382, soft_wrapped: 271, wide_pad: 42, saved_cursor: 585, selected: 115, searched: 142, pinned: 531, after_feed: 538, after_trim: 155 }
+test generated_height_growth ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.18s

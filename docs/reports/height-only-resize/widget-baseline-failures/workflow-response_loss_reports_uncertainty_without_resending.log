@@ -1,0 +1,15 @@
+
+running 1 test
+test client::tests::response_loss_reports_uncertainty_without_resending ... FAILED
+
+failures:
+
+failures:
+    client::tests::response_loss_reports_uncertainty_without_resending
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 172 filtered out; finished in 0.00s
+
+
+thread 'client::tests::response_loss_reports_uncertainty_without_resending' (152) panicked at src/client.rs:1034:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

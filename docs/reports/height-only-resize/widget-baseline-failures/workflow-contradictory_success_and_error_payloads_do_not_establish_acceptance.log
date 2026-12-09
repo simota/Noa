@@ -1,0 +1,15 @@
+
+running 1 test
+test client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance ... FAILED
+
+failures:
+
+failures:
+    client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 172 filtered out; finished in 0.01s
+
+
+thread 'client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance' (142) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

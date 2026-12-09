@@ -1,0 +1,10 @@
+Checked: registration consistency only. Not checked: the contents of built artifacts.
+sources: 34 ok, 0 unknown
+widgets: 12 (agent-dashboard, agent-usage, competition, discussion, ember, repo-browser, review, scaffold, tasks, verify, widget-host, workflow)
+explained differences: 4
+  ember linux: os-difference — 初期版は macOS の native UI とライフサイクルを対象にする。Linux では headless logic の検証のみ行い、UI・常駐終了・連携 helper の確認後に配布を判断する。 (dev/scaffold/registry.json:28)
+  scaffold linux: os-difference — Linux では未確認（AC11 の手動確認は macOS のみ）。Linux 配布は確認後に判断する。 (dev/scaffold/registry.json:46)
+  tasks linux: os-difference — Linux 配布は未判断（追加時に scripts/package-linux.sh に入らず、理由の記録がない）。docs/specs/scaffold-widget.md Q1 で判断する。 (dev/scaffold/registry.json:52)
+  verify linux: os-difference — Linux 配布は未判断（追加時に scripts/package-linux.sh に入らず、理由の記録がない）。docs/specs/scaffold-widget.md Q1 で判断する。 (dev/scaffold/registry.json:58)
+unexplained differences: 0
+result: consistent

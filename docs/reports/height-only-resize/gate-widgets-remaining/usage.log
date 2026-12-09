@@ -1,0 +1,236 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling agent-usage v0.0.0 (/workspace/scratch/feabed5ad238/Noa/widgets/agent-usage)
+    Finished `dev` profile [unoptimized] target(s) in 19.42s
+    Finished `test` profile [unoptimized] target(s) in 0.24s
+     Running unittests src/lib.rs (target/debug/deps/agent_usage-4b07c8550755cf4d)
+
+running 139 tests
+test export::tests::invalid_numeric_values_fail_explicitly ... ok
+test export::tests::stale_analysis_is_rejected_when_the_selection_changed ... ok
+test history::tests::failed_save_is_not_marked_saved ... ok
+test history::tests::fresh_samples_are_throttled_to_five_minutes_or_one_point ... ok
+test history::tests::failed_write_is_not_marked_saved ... ok
+test history::tests::old_samples_are_pruned_by_rename ... ok
+test history::tests::series_break_at_gaps ... ok
+test history::tests::stale_and_log_values_are_not_recorded ... ok
+test export::tests::scoped_exports_exclude_the_picker_catalog_and_unattributable_totals ... ok
+test export::tests::output_is_private_complete_and_never_overwrites_or_creates_directories ... ok
+test export::tests::csv_preserves_names_and_neutralises_formula_text_without_changing_numbers ... ok
+test export::tests::unknown_values_are_null_partial_measurements_are_labelled_and_all_rows_export ... ok
+test export::tests::csv_dimensions_support_filtering_without_joining_json_paths ... ok
+test history::tests::concurrent_appends_do_not_interleave ... ok
+test limits::claude::tests::credentials_file_is_never_written ... ok
+test limits::claude::tests::flat_fallback_when_no_limits ... ok
+test limits::claude::tests::limits_array_normalises_to_5h_7d_buckets_and_spend ... ok
+test limits::agy::tests::invalid_envelope_is_unexpected ... ok
+test limits::claude::tests::expired_token_is_stale_not_error_after_a_good_sample ... ok
+test limits::agy::tests::remaining_fraction_is_inverted ... ok
+test limits::claude::tests::plan_comes_from_subscription_type ... ok
+test limits::claude::tests::missing_curl_and_missing_login_are_named ... ok
+test export::tests::comparison_ranges_and_incomplete_coverage_survive_export ... ok
+test limits::claude::tests::signing_out_drops_the_old_plan ... ok
+test limits::agy::tests::old_version_is_refused_before_usage_runs ... ok
+test limits::claude::tests::unauthorized_marks_token_expired ... ok
+test limits::cli::tests::a_path_hit_does_not_wait_for_another_tools_shell_probe ... ok
+test limits::claude::tests::version_comes_from_the_newest_log_record ... ok
+test history::tests::pruning_waits_for_an_append_in_progress ... ok
+test limits::cli::tests::login_shell_path_is_parsed_from_marker ... ok
+test limits::claude::tests::refresh_pressed_during_a_request_is_deferred_then_run ... ok
+test limits::cli::tests::exit_codes_stdin_and_output_cap ... ok
+test limits::cli::tests::reads_a_non_utf8_environment ... ignored, run by non_utf8_environment_does_not_panic in a child process
+test limits::cli::tests::non_utf8_environment_does_not_panic ... ok
+test limits::cli::tests::resolution_debug_hides_environment_values ... ok
+test limits::codex::tests::app_server_handshake_then_rate_limits ... ok
+test limits::codex::tests::extra_limit_ids_become_labelled_windows ... ok
+test limits::codex::tests::log_fallback_picks_the_newest_sample_not_the_newest_file ... ok
+test limits::codex::tests::log_fallback_reads_the_newest_token_count ... ok
+test limits::claude::tests::a_cut_off_request_still_holds_the_180s_gap ... ok
+test limits::agy::tests::timeout_is_reported ... ok
+test limits::claude::tests::manual_refresh_inside_180s_is_deferred ... ok
+test limits::codex::tests::usage_stopped_and_free_resets_are_noted_without_codes_or_counts ... ok
+test limits::claude::tests::the_gap_runs_on_the_monotonic_clock ... ok
+test limits::curl::tests::args_hold_no_secret ... ok
+test limits::curl::tests::config_escapes_quotes ... ok
+test limits::curl::tests::response_splits_headers_body_and_status ... ok
+test limits::cli::tests::cancellation_kills_a_running_child ... ok
+test limits::curl::tests::token_is_only_in_the_config_text ... ok
+test limits::codex::tests::server_exit_keeps_last_value_stale ... ok
+test limits::curl::tests::a_failure_after_connecting_counts_as_sent ... ok
+test limits::tests::helpers_format_plans_and_delays ... ok
+test limits::tests::dead_source_thread_reports_internal_error ... ok
+test model::tests::binding_window_ignores_windows_that_will_not_run_out ... ok
+test model::tests::binding_window_skips_stale_sources ... ok
+test model::tests::earlier_exhaustion_wins_across_window_lengths ... ok
+test model::tests::elapsed_fraction_and_pace_delta ... ok
+test model::tests::exactly_on_pace_projects_no_exhaustion ... ok
+test model::tests::exhaustion_text_follows_the_projection ... ok
+test model::tests::over_pace_escalates_to_critical ... ok
+test model::tests::pace_threshold_is_exact_at_the_boundary ... ok
+test model::tests::reset_labels_follow_the_notation ... ok
+test model::tests::rolled_over_window_is_stale ... ok
+test model::tests::window_past_its_reset_is_not_projected_or_binding ... ok
+test paths::tests::roots_under_home_follow_env_overrides ... ok
+test stats::aggregate::tests::active_time_caps_gaps_at_five_minutes ... ok
+test stats::aggregate::tests::active_time_spans_the_files_of_a_session_once ... ok
+test limits::tests::one_source_failing_leaves_the_others ... ok
+test stats::aggregate::tests::agy_tokens_are_unavailable_not_zero ... ok
+test stats::aggregate::tests::cost_is_priced_by_ttl_and_unpriced_counted ... ok
+test stats::aggregate::tests::long_all_period_uses_weeks ... ok
+test stats::aggregate::tests::heatmap_cells_by_local_weekday_and_hour ... ok
+test stats::aggregate::tests::per_model_and_project_totals_match_fixture ... ok
+test stats::aggregate::tests::periods_are_local_calendar_days ... ok
+test stats::aggregate::tests::report_reads_no_event_times ... ok
+test stats::aggregate::tests::skills_follow_period_filter_sessions_and_projects ... ok
+test stats::aggregate::tests::tokens_of_an_unknown_model_have_a_row ... ok
+test stats::agy::tests::prompt_text_is_not_kept ... ok
+test stats::agy::tests::sessions_from_conversation_ids_and_db_files ... ok
+test stats::agy::tests::slash_commands_are_not_turns ... ok
+test stats::agy::tests::turns_without_a_conversation_add_no_active_time ... ok
+test stats::analysis_tests::agy_session_without_events_is_still_scoped_to_its_recorded_project ... ok
+test limits::codex::tests::push_during_a_read_reads_again_after_it ... ok
+test stats::analysis_tests::clean_project_comparisons_distinguish_new_activity_and_a_measured_decline_to_zero ... ok
+test stats::analysis_tests::analysis_keeps_every_project_and_legacy_report_keeps_top_fifteen ... ok
+test stats::analysis_tests::comparison_resolves_calendar_days_across_dst_and_repeated_hours ... ok
+test stats::analysis_tests::comparisons_shift_the_same_local_calendar_span_and_skip_empty_spans ... ok
+test stats::analysis_tests::comparison_omits_the_live_hour_on_both_sides ... ok
+test stats::analysis_tests::half_hour_timezone_keeps_documented_hour_overlap_and_complete_cutoff ... ok
+test stats::analysis_tests::one_shot_scan_reads_sources_without_mutating_them_and_reuses_its_cache ... ok
+test stats::analysis_tests::project_selection_applies_to_every_attributable_measure ... ok
+test limits::claude::tests::rate_limit_backs_off_and_honours_retry_after ... ok
+test stats::analysis_tests::project_availability_preserves_agy_unknown_and_mixed_measurements ... ok
+test stats::analysis_tests::scoped_codex_children_count_one_root_and_keep_unknown_model_tokens ... ok
+test limits::codex::tests::push_update_triggers_a_read ... ok
+test stats::analysis_tests::sessions_follow_project_activity_across_files_dates_and_cwd_changes ... ok
+test stats::analysis_tests::zero_baseline_never_makes_agy_tokens_known_or_fills_a_damaged_index ... ok
+test stats::analysis_tests::unknown_project_stays_empty_instead_of_showing_the_overview ... ok
+test stats::claude::tests::subagent_file_joins_its_session ... ok
+test stats::claude::tests::skill_uses_are_skill_calls_and_skill_commands_not_built_ins ... ok
+test stats::claude::tests::synthetic_model_is_skipped ... ok
+test stats::claude::tests::tool_uses_count_once_per_id ... ok
+test stats::claude::tests::usage_counts_once_per_message_id ... ok
+test stats::claude::tests::turns_skip_tool_results ... ok
+test stats::codex::tests::fresh_input_excludes_cached ... ok
+test stats::codex::tests::model_follows_turn_context ... ok
+test stats::codex::tests::sub_thread_is_flagged ... ok
+test stats::codex::tests::sub_thread_of_a_sub_thread_counts_toward_the_root ... ok
+test stats::codex::tests::skill_reads_count_once_per_turn_from_codex_skill_dirs_only ... ok
+test stats::codex::tests::token_count_used_when_no_records_and_repeats_skipped ... ok
+test stats::codex::tests::token_count_repeat_compares_every_total_field_and_empty_records_keep_it ... ok
+test stats::codex::tests::tool_call_kinds_counted ... ok
+test limits::tests::a_slow_tool_lookup_blocks_no_other_source ... ok
+test stats::codex::tests::usage_records_preferred_over_token_count ... ok
+test stats::index::tests::cut_last_line_is_read_next_pass ... ok
+test stats::index::tests::grown_file_resumes_at_offset ... ok
+test stats::index::tests::line_reader_keeps_cut_lines_and_caps_long_ones ... ok
+test limits::cli::tests::login_shell_probe_stops_on_cancel ... ok
+test stats::index::tests::archived_rollout_takes_over_its_entry_and_deleted_logs_stay_counted ... ok
+test stats::index::tests::nothing_is_written_outside_own_dir ... ok
+test stats::index::tests::only_transcripts_and_subagent_logs_are_claude_logs ... ok
+test stats::journal::tests::only_agent_spawns_count_as_workers ... ok
+test stats::index::tests::index_round_trips_and_bad_version_rebuilds ... ok
+test stats::prices::tests::dated_model_ids_match ... ok
+test stats::index::tests::shrunk_or_rewritten_file_is_reparsed ... ok
+test stats::journal::tests::only_argv0_is_decoded ... ok
+test stats::types::tests::tokens_total_and_add ... ok
+test stats::types::tests::period_and_filter_parse ... ok
+test time::tests::local_dates_cross_midnight_in_fixed_tz ... ok
+test time::tests::day_start_when_midnight_does_not_exist ... ok
+test time::tests::rfc3339_with_and_without_fraction_and_offsets ... ok
+test time::tests::weekday_is_monday_zero ... ok
+test stats::index::tests::sessions_kept_by_passes_match_a_rebuild ... ok
+test limits::tests::dropping_the_handle_stops_a_login_shell_probe ... ok
+test stats::index::tests::file_left_part_way_by_a_stop_resumes_next_pass ... ok
+test stats::claude::tests::malformed_and_oversized_lines_are_counted_and_skipped ... ok
+test stats::aggregate::tests::report_on_a_million_past_event_times_is_fast ... ok
+test limits::cli::tests::timeout_kills_the_child ... ok
+test stats::tests::large_tree_is_indexed_off_the_calling_thread ... ok
+
+test result: ok. 138 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.26s
+
+     Running unittests src/main.rs (target/debug/deps/agent_usage-fa855356fbbba849)
+
+running 56 tests
+test demo::tests::demo_sources_cover_the_states_the_view_draws ... ok
+test appearance::tests::display_settings_roundtrip_and_reject_unbounded_values ... ok
+test tests::export_options_are_explicit_and_do_not_mix_with_gui_state ... ok
+test tests::title_follows_the_locale ... ok
+test tests::snapshot_without_demo_is_refused ... ok
+test tests::flags_override_prefs ... ok
+test demo::tests::demo_report_follows_period_and_filter ... ok
+test ui::charts::tests::heatmap_scales_to_max_cell ... ok
+test ui::charts::tests::share_bar_folds_small_models ... ok
+test ui::charts::tests::history_bins_break_where_samples_are_missing ... ok
+test demo::tests::demo_comparison_uses_completed_hours_from_one_history ... ok
+test demo::tests::demo_analysis_exposes_all_projects_and_scopes_every_measure ... ok
+test demo::tests::demo_analysis_keeps_missing_and_unmeasured_projects_explicit ... ok
+test ui::charts::tests::gauge_tick_position_matches_elapsed ... ok
+test ui::charts::tests::low_gauge_fill_keeps_its_width ... ok
+test appearance::tests::settings_remain_scrollable_at_the_minimum_window_size ... ok
+test ui::exploration_tests::all_eighteen_projects_are_reachable_in_five_row_pages_and_search ... ok
+test ui::exploration_tests::keyboard_navigation_can_open_find_select_and_dismiss_a_project ... ok
+test appearance::tests::large_text_controls_grow_without_clipping_or_overlapping ... ok
+test ui::exploration_tests::comparison_shows_exact_elapsed_ranges_and_handles_a_zero_baseline ... ok
+test ui::exploration_tests::clipboard_exports_contain_only_the_selected_project_and_filter ... ok
+test ui::exploration_tests::focused_result_keeps_its_project_identity_through_a_report_rebuild ... ok
+test ui::prefs::tests::cycle_wraps ... ok
+test ui::prefs::tests::failed_preference_save_is_reported_and_can_recover ... ok
+test ui::prefs::tests::prefs_round_trip_and_damage_falls_back ... ok
+test ui::prefs::tests::project_selection_is_backward_compatible_and_an_empty_override_clears_it ... ok
+test ui::style::tests::numbers_format_for_reading ... ok
+test ui::exploration_tests::minute_refresh_preserves_search_focus_selection_and_composition ... ok
+test ui::exploration_tests::text_and_ime_input_do_not_trigger_global_shortcuts_or_submit_preedit ... ok
+test ui::exploration_tests::selecting_the_eighteenth_project_changes_kpis_and_survives_filter_changes ... ok
+test ui::exploration_tests::sorting_covers_every_page_and_retains_the_search_condition ... ok
+test ui::exploration_tests::minimum_width_and_large_text_keep_exploration_controls_accessible ... ok
+test ui::tests::a_source_not_heard_from_yet_is_fetching_not_unconfigured ... ok
+test ui::exploration_tests::token_charts_omit_missing_sources_but_keep_recorded_zero_series ... ok
+test ui::exploration_tests::project_selection_roundtrips_and_clear_keeps_period_and_agent ... ok
+test ui::tests::missing_logs_show_dashes_but_journal_workers_still_count ... ok
+test ui::tests::a_wholly_unpriced_row_says_how_many_tokens_it_leaves_out ... ok
+test ui::tests::an_empty_skill_table_still_says_agy_records_none ... ok
+test ui::exploration_tests::unknown_or_unrecorded_project_never_falls_back_to_overview ... ok
+test ui::tests::project_cost_says_what_it_leaves_out ... ok
+test ui::tests::project_tokens_are_unknown_for_agy_only_and_partial_when_mixed ... ok
+test ui::tests::limits_view_shows_every_window_with_reset_and_percent ... ok
+test ui::tests::skill_table_lists_uses_by_agent_and_agy_has_none ... ok
+test ui::tests::a_first_failure_shows_its_reason_once ... ok
+test ui::tests::long_names_are_cut_in_their_column_and_whole_on_hover ... ok
+test ui::tests::failed_source_does_not_hide_others ... ok
+test ui::tests::refresh_key_calls_every_source ... ok
+test ui::tests::stale_rows_and_gauges_are_drawn_at_half_opacity ... ok
+test ui::tests::every_part_of_both_tabs_is_reachable_at_minimum_width ... ok
+test ui::tests::stats_view_shows_dash_for_unavailable_values ... ok
+test ui::tests::notes_and_buckets_show_without_windows ... ok
+test ui::tests::pace_tick_and_over_pace_line_appear_when_ahead ... ok
+test ui::tests::summary_names_the_binding_window ... ok
+test ui::tests::period_and_agent_keys_cycle_and_persist ... ok
+test ui::tests::stale_card_is_dimmed_with_age_and_reason ... ok
+test ui::tests::values_going_stale_say_why_and_redraw_without_new_data ... ok
+
+test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.56s
+
+     Running tests/export.rs (target/debug/deps/export-bc7260e8bd6a28f1)
+
+running 3 tests
+test live_export_scopes_synthetic_logs_without_credentials_clis_or_prompt_text ... ok
+test cli_rejects_conflicting_flags_and_existing_file ... ok
+test demo_cli_exports_pure_json_and_csv_without_gui_state ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/snapshot.rs (target/debug/deps/snapshot-1570d3ccb54f6451)
+
+running 3 tests
+test snapshot_without_demo_is_refused ... ok
+test demo_stats_snapshot_renders ... ok
+test demo_limits_snapshot_renders ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.32s
+
+   Doc-tests agent_usage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

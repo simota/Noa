@@ -1,0 +1,15 @@
+
+running 1 test
+test service::tests::socket_guard_does_not_remove_a_replacement_file ... FAILED
+
+failures:
+
+failures:
+    service::tests::socket_guard_does_not_remove_a_replacement_file
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 172 filtered out; finished in 0.00s
+
+
+thread 'service::tests::socket_guard_does_not_remove_a_replacement_file' (158) panicked at src/service.rs:761:52:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

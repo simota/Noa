@@ -1,0 +1,12 @@
+seed=1
+steps=128
+package=0.9.33
+failure=Failure { property: "row_cells", detail: "row 18: expected [Cell { ch: 'Z', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: ' ', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }], actual [Cell { ch: 'c', fg: Default, bg: Palette(4), underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: ' ', fg: Default, bg: Palette(4), underline_color: None, hyperlink: None, attrs: CellAttrs(WIDE_PAD), grapheme: None }]", step: 20 }
+rustc=rustc 1.92.0 (ded5c06cf 2025-12-08)
+
+commit=99fe59ceff82b660033278c53b0cacee70f35bf3
+
+source files=["crates/noa-grid/src/screen/reflow.rs", "crates/noa-grid/src/scrollback.rs", "crates/noa-grid/tests/resize_height_properties.rs"]
+blob hashes=a6a81d123e520f2ad4a0f0af3722309e9846f304
+f854fc78b24052598ec51ab7064b1fea4dbb6d1c
+fcaf8144ed6882dd4536eceb9c90d83915459b82

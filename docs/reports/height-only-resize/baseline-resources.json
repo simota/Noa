@@ -1,0 +1,11 @@
+{
+  "command": "target/release/examples/bench_height_resize 31",
+  "exit_code": 0,
+  "wall_seconds": 26.534282405999875,
+  "cpu_user_seconds": 22.289793,
+  "cpu_system_seconds": 4.103136,
+  "max_rss_kib": 61224,
+  "input_blocks": 0,
+  "output_blocks": 48,
+  "stderr": ""
+}

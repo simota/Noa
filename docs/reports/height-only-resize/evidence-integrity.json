@@ -1,0 +1,9 @@
+{
+  "final_source_files_match": 9,
+  "core_executed_source_files_match": 1252,
+  "original_acceptance_contract_matches": true,
+  "original_test_outputs_preserved": 91,
+  "raw_comparison_recalculated_and_matched": true,
+  "first_formatted_benchmark_sha256": "1c1162133979ba5845443ed7da479773c8f0564fee23094e3350de6e3fa0232c",
+  "protected_paths_changed": false
+}

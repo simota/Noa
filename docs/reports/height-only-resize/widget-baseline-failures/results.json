@@ -1,0 +1,101 @@
+[
+  {
+    "widget": "scaffold",
+    "test": "gitread::tests::the_root_is_the_nearest_ancestor_with_git",
+    "binary": "target/debug/deps/scaffold-7be81a090d61b269",
+    "binary_sha256": "320a008e0f38fc5b817f4da2164b8899acec1e08e2d369c10e8153b80e4a1441",
+    "cwd": "Noa-baseline/widgets/scaffold",
+    "exit_status": 101,
+    "log": "scaffold-the_root_is_the_nearest_ancestor_with_git.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-contradictory_success_and_error_payloads_do_not_establish_acceptance.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "client::tests::malformed_receipts_leave_submission_outcomes_unknown",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-malformed_receipts_leave_submission_outcomes_unknown.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "client::tests::receipt_lookup_does_not_treat_a_status_response_as_a_missing_receipt",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-receipt_lookup_does_not_treat_a_status_response_as_a_missing_receipt.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "client::tests::receipt_lookup_refuses_invalid_receipts_including_error_details",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-receipt_lookup_refuses_invalid_receipts_including_error_details.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "client::tests::receipt_lookup_returns_valid_statuses_without_reclassifying_them",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-receipt_lookup_returns_valid_statuses_without_reclassifying_them.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "client::tests::response_loss_reports_uncertainty_without_resending",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-response_loss_reports_uncertainty_without_resending.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "client::tests::submit_classifies_receipts_in_both_success_and_error_responses",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-submit_classifies_receipts_in_both_success_and_error_responses.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "client::tests::submit_does_not_trust_another_requests_receipt_or_unsupported_schema",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-submit_does_not_trust_another_requests_receipt_or_unsupported_schema.log"
+  },
+  {
+    "widget": "workflow",
+    "test": "service::tests::socket_guard_does_not_remove_a_replacement_file",
+    "binary": "target/debug/deps/workflow-ccfadc565b3a9b51",
+    "binary_sha256": "436820ae06bf65b870f537ecb878a09c93a049077cbce366cf2c6b46ab73331a",
+    "cwd": "Noa-baseline/widgets/workflow",
+    "exit_status": 101,
+    "log": "workflow-socket_guard_does_not_remove_a_replacement_file.log"
+  },
+  {
+    "widget": "ember",
+    "test": "ui::feed::tests::a_slow_diff_does_not_queue_ahead_of_cancel_reconnect_or_send",
+    "binary": "target/debug/deps/ember-8f7679f1e7194dac",
+    "binary_sha256": "88d01baedfdac9ce8749416d811c07e91ccf12f104f6cb59f96053707fc41bcd",
+    "cwd": "Noa-baseline/widgets/ember",
+    "exit_status": 101,
+    "log": "ember-a_slow_diff_does_not_queue_ahead_of_cancel_reconnect_or_send.log"
+  }
+]

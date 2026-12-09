@@ -1,0 +1,794 @@
+{
+  "base": "99fe59ceff82b660033278c53b0cacee70f35bf3",
+  "local_packages": [
+    "crates/noa-config",
+    "crates/noa-core",
+    "crates/noa-ipc",
+    "widgets/ember",
+    "widgets/scaffold",
+    "widgets/workflow"
+  ],
+  "method": "Existing test binaries have unchanged widget sources, local path dependencies, root manifest and lockfiles. Re-executed from the pristine baseline worktree; no baseline recompilation is claimed.",
+  "files": {
+    "Cargo.lock": {
+      "baseline_sha256": "88be87eb35fa0f61412abca4318021b5d5415e64d894ed5485a405376e44d693",
+      "current_sha256": "88be87eb35fa0f61412abca4318021b5d5415e64d894ed5485a405376e44d693",
+      "equal": true
+    },
+    "Cargo.toml": {
+      "baseline_sha256": "dae529f4f4e65b09fb81b16fe9eeeee607a83f369a4c42b6ace6dbb8484afe53",
+      "current_sha256": "dae529f4f4e65b09fb81b16fe9eeeee607a83f369a4c42b6ace6dbb8484afe53",
+      "equal": true
+    },
+    "crates/noa-config/Cargo.toml": {
+      "baseline_sha256": "8363d1171929c79258b767de121dc33243562ff3fc956e583dfa7a2d88b63159",
+      "current_sha256": "8363d1171929c79258b767de121dc33243562ff3fc956e583dfa7a2d88b63159",
+      "equal": true
+    },
+    "crates/noa-config/examples/bench_config_load.rs": {
+      "baseline_sha256": "5215f30ce8280af9e9fac538ac6baaf3ce69198fc69fe9135b44df2e42a59a58",
+      "current_sha256": "5215f30ce8280af9e9fac538ac6baaf3ce69198fc69fe9135b44df2e42a59a58",
+      "equal": true
+    },
+    "crates/noa-config/src/ghostty.rs": {
+      "baseline_sha256": "ea02c861b9708dae00009ddd3703f8a36218448df24855cadaa4bf788af10ec0",
+      "current_sha256": "ea02c861b9708dae00009ddd3703f8a36218448df24855cadaa4bf788af10ec0",
+      "equal": true
+    },
+    "crates/noa-config/src/import.rs": {
+      "baseline_sha256": "edd1a0d36e7d184a1a011c514404b45fbb9dc0d6fe73c83cbd7896195810cb79",
+      "current_sha256": "edd1a0d36e7d184a1a011c514404b45fbb9dc0d6fe73c83cbd7896195810cb79",
+      "equal": true
+    },
+    "crates/noa-config/src/keys.rs": {
+      "baseline_sha256": "fc923a79bfc2566ed6be0bb8e297d7eeabe24e0de599b0f1c0880f0c335c8d6d",
+      "current_sha256": "fc923a79bfc2566ed6be0bb8e297d7eeabe24e0de599b0f1c0880f0c335c8d6d",
+      "equal": true
+    },
+    "crates/noa-config/src/keyword.rs": {
+      "baseline_sha256": "66a2958de347c287211c85f54c72a6784966c5293d7f975755547ce3297f1e91",
+      "current_sha256": "66a2958de347c287211c85f54c72a6784966c5293d7f975755547ce3297f1e91",
+      "equal": true
+    },
+    "crates/noa-config/src/launch.rs": {
+      "baseline_sha256": "efcd1f8bd930bd5f28b7bd54422322c47a37ae8e8e200ef258a714c1e1bcdf2a",
+      "current_sha256": "efcd1f8bd930bd5f28b7bd54422322c47a37ae8e8e200ef258a714c1e1bcdf2a",
+      "equal": true
+    },
+    "crates/noa-config/src/lib.rs": {
+      "baseline_sha256": "b0eabd063790c09d270d430e1ab7de89bd5470d0501d2644042eb5f69bf248a3",
+      "current_sha256": "b0eabd063790c09d270d430e1ab7de89bd5470d0501d2644042eb5f69bf248a3",
+      "equal": true
+    },
+    "crates/noa-config/src/parser.rs": {
+      "baseline_sha256": "92a174530c76630a2c918fa3498395a20affe8f57828b15b576a69250050adb0",
+      "current_sha256": "92a174530c76630a2c918fa3498395a20affe8f57828b15b576a69250050adb0",
+      "equal": true
+    },
+    "crates/noa-config/src/parser/command_palette_entry.rs": {
+      "baseline_sha256": "6ddf2c7424a6fac60511375505009c7d21379abc168a84799347fb4b0055d984",
+      "current_sha256": "6ddf2c7424a6fac60511375505009c7d21379abc168a84799347fb4b0055d984",
+      "equal": true
+    },
+    "crates/noa-config/src/parser/diagnostics.rs": {
+      "baseline_sha256": "0af42c3f26a2b2bd580bd16e65891cbd7ed02c26d34f4389422db00e08f6a0b8",
+      "current_sha256": "0af42c3f26a2b2bd580bd16e65891cbd7ed02c26d34f4389422db00e08f6a0b8",
+      "equal": true
+    },
+    "crates/noa-config/src/parser/directives.rs": {
+      "baseline_sha256": "451beb55520c1713482283131dde31a053887b9d4a297cdd8d6067702c2ea74d",
+      "current_sha256": "451beb55520c1713482283131dde31a053887b9d4a297cdd8d6067702c2ea74d",
+      "equal": true
+    },
+    "crates/noa-config/src/parser/includes.rs": {
+      "baseline_sha256": "8ff1012cb2ae1821baa9f0930f89139424c166f85699df334407053e989afe41",
+      "current_sha256": "8ff1012cb2ae1821baa9f0930f89139424c166f85699df334407053e989afe41",
+      "equal": true
+    },
+    "crates/noa-config/src/parser/overrides.rs": {
+      "baseline_sha256": "925fc8e76c07bb53d123b1f0361288a373e88bc79fdd9868f084ff84ec1ff86e",
+      "current_sha256": "925fc8e76c07bb53d123b1f0361288a373e88bc79fdd9868f084ff84ec1ff86e",
+      "equal": true
+    },
+    "crates/noa-config/src/parser/tests.rs": {
+      "baseline_sha256": "585e2094275532fc50cce02287b6db670b4e93df55d598337a214d01fcdddb29",
+      "current_sha256": "585e2094275532fc50cce02287b6db670b4e93df55d598337a214d01fcdddb29",
+      "equal": true
+    },
+    "crates/noa-config/src/parser/values.rs": {
+      "baseline_sha256": "0994a4306203ababfa71744039a5e8b2a3561547073412c2aa489de7b012ca7b",
+      "current_sha256": "0994a4306203ababfa71744039a5e8b2a3561547073412c2aa489de7b012ca7b",
+      "equal": true
+    },
+    "crates/noa-config/src/show.rs": {
+      "baseline_sha256": "ab3017730ad3edf34ce916ec5b13a062be9d4aa4c9351ee48d97ec60e06d2b85",
+      "current_sha256": "ab3017730ad3edf34ce916ec5b13a062be9d4aa4c9351ee48d97ec60e06d2b85",
+      "equal": true
+    },
+    "crates/noa-config/src/writer.rs": {
+      "baseline_sha256": "6f0c77ab0b3a939a62017ea24a705c2ee0094d363661803ed721f6345d155b9f",
+      "current_sha256": "6f0c77ab0b3a939a62017ea24a705c2ee0094d363661803ed721f6345d155b9f",
+      "equal": true
+    },
+    "crates/noa-core/Cargo.toml": {
+      "baseline_sha256": "389442ae082e2d0f59396b4a66e9f398c10a4e706238fec445875c300aee9d8f",
+      "current_sha256": "389442ae082e2d0f59396b4a66e9f398c10a4e706238fec445875c300aee9d8f",
+      "equal": true
+    },
+    "crates/noa-core/src/attrs.rs": {
+      "baseline_sha256": "8644a9974a668d1dda991c0e1d4fa1c9c23a8246691b6fbcf96e16262191649a",
+      "current_sha256": "8644a9974a668d1dda991c0e1d4fa1c9c23a8246691b6fbcf96e16262191649a",
+      "equal": true
+    },
+    "crates/noa-core/src/color.rs": {
+      "baseline_sha256": "2f5f7d12ee783bea51f183a328744557fa9d70cd3e2fac81fa3c38c98415fa20",
+      "current_sha256": "2f5f7d12ee783bea51f183a328744557fa9d70cd3e2fac81fa3c38c98415fa20",
+      "equal": true
+    },
+    "crates/noa-core/src/geometry.rs": {
+      "baseline_sha256": "9e41db19bc6a86bc44dae06b00488911be8b9eafbba0182a13bbd76d548720ac",
+      "current_sha256": "9e41db19bc6a86bc44dae06b00488911be8b9eafbba0182a13bbd76d548720ac",
+      "equal": true
+    },
+    "crates/noa-core/src/lib.rs": {
+      "baseline_sha256": "22381231757125e11245c1bb831c1d0e9d5afc2948f09dc0426cfd81ec2ed05f",
+      "current_sha256": "22381231757125e11245c1bb831c1d0e9d5afc2948f09dc0426cfd81ec2ed05f",
+      "equal": true
+    },
+    "crates/noa-core/src/palette.rs": {
+      "baseline_sha256": "ceee4638d44eac0c85cdfcefca5516750812a43a2c85b72a8f2e5d91bd27883c",
+      "current_sha256": "ceee4638d44eac0c85cdfcefca5516750812a43a2c85b72a8f2e5d91bd27883c",
+      "equal": true
+    },
+    "crates/noa-core/src/x11_colors.rs": {
+      "baseline_sha256": "6f98f0b3008b837e79eeafe9de636831a59866662511fd6aa9c593e7398b389a",
+      "current_sha256": "6f98f0b3008b837e79eeafe9de636831a59866662511fd6aa9c593e7398b389a",
+      "equal": true
+    },
+    "crates/noa-ipc/Cargo.toml": {
+      "baseline_sha256": "bd527b24debba6156a9e9ddc13b465c75cc6a478bea1d2cf7734c63d0270bc0c",
+      "current_sha256": "bd527b24debba6156a9e9ddc13b465c75cc6a478bea1d2cf7734c63d0270bc0c",
+      "equal": true
+    },
+    "crates/noa-ipc/examples/bench_rpc.rs": {
+      "baseline_sha256": "617d7a015d40e8be77304f9a082ef674a5aed8861ceab4c5e540272b7066beb6",
+      "current_sha256": "617d7a015d40e8be77304f9a082ef674a5aed8861ceab4c5e540272b7066beb6",
+      "equal": true
+    },
+    "crates/noa-ipc/src/attach.rs": {
+      "baseline_sha256": "0522ab29e3587b54f5d8b001fad8cce2e294768651bf21ca9db891670fb0e0f2",
+      "current_sha256": "0522ab29e3587b54f5d8b001fad8cce2e294768651bf21ca9db891670fb0e0f2",
+      "equal": true
+    },
+    "crates/noa-ipc/src/auth.rs": {
+      "baseline_sha256": "13955547ca28b9f02cc22eec13160d446ec777da5873a58e53bf488aeb1673e1",
+      "current_sha256": "13955547ca28b9f02cc22eec13160d446ec777da5873a58e53bf488aeb1673e1",
+      "equal": true
+    },
+    "crates/noa-ipc/src/backend.rs": {
+      "baseline_sha256": "bece93a47e2b52cf2530c4366f4eba46d1f2deffcc0bdb6a90a8d324e8c38980",
+      "current_sha256": "bece93a47e2b52cf2530c4366f4eba46d1f2deffcc0bdb6a90a8d324e8c38980",
+      "equal": true
+    },
+    "crates/noa-ipc/src/client.rs": {
+      "baseline_sha256": "38b2fe73c514220263baf445221213eec7c2439b31fd0721e90820a0ba44b73b",
+      "current_sha256": "38b2fe73c514220263baf445221213eec7c2439b31fd0721e90820a0ba44b73b",
+      "equal": true
+    },
+    "crates/noa-ipc/src/error.rs": {
+      "baseline_sha256": "ccc2609dcac33b78c9676411a42035d2cff748da27fddb173d798e239db1e776",
+      "current_sha256": "ccc2609dcac33b78c9676411a42035d2cff748da27fddb173d798e239db1e776",
+      "equal": true
+    },
+    "crates/noa-ipc/src/lib.rs": {
+      "baseline_sha256": "99b6f426b9c2af7205fcee4483789ae6c9c56ca88919eb0d740cf02d1966945a",
+      "current_sha256": "99b6f426b9c2af7205fcee4483789ae6c9c56ca88919eb0d740cf02d1966945a",
+      "equal": true
+    },
+    "crates/noa-ipc/src/protocol.rs": {
+      "baseline_sha256": "9b15a6b28e0189215a2b919f300a35cb7e46036dcfbb4f8c3c857024a738e77a",
+      "current_sha256": "9b15a6b28e0189215a2b919f300a35cb7e46036dcfbb4f8c3c857024a738e77a",
+      "equal": true
+    },
+    "crates/noa-ipc/src/push.rs": {
+      "baseline_sha256": "1864c4b3049213f8054d32847131ea5dcabf015df17f7772880cb76fd7c8341b",
+      "current_sha256": "1864c4b3049213f8054d32847131ea5dcabf015df17f7772880cb76fd7c8341b",
+      "equal": true
+    },
+    "crates/noa-ipc/src/server.rs": {
+      "baseline_sha256": "a856a568fdb4260f497a750beb7c3d41038361a13f740dc080da72a0f0e209ee",
+      "current_sha256": "a856a568fdb4260f497a750beb7c3d41038361a13f740dc080da72a0f0e209ee",
+      "equal": true
+    },
+    "crates/noa-ipc/src/timeline.rs": {
+      "baseline_sha256": "b45e37ed05b291f7f1726afaddce73fbe866f39599b2affb7c1ce591ac2c80b0",
+      "current_sha256": "b45e37ed05b291f7f1726afaddce73fbe866f39599b2affb7c1ce591ac2c80b0",
+      "equal": true
+    },
+    "crates/noa-ipc/src/timeline_outbox.rs": {
+      "baseline_sha256": "c92b695554657c805b2949dce5ca8f5b395b781e53ace6a01e164d6617d02c21",
+      "current_sha256": "c92b695554657c805b2949dce5ca8f5b395b781e53ace6a01e164d6617d02c21",
+      "equal": true
+    },
+    "crates/noa-ipc/src/widget.rs": {
+      "baseline_sha256": "dce3cfaed1fb9cbaca6824c4aaaee2d16f60dc0925a759eabc4fba34ac4c7b91",
+      "current_sha256": "dce3cfaed1fb9cbaca6824c4aaaee2d16f60dc0925a759eabc4fba34ac4c7b91",
+      "equal": true
+    },
+    "crates/noa-ipc/tests/attach_tests.rs": {
+      "baseline_sha256": "6dc38f4e45b890fd41035d65e8a71bc8290a452e33706b46ec271a56e63f812f",
+      "current_sha256": "6dc38f4e45b890fd41035d65e8a71bc8290a452e33706b46ec271a56e63f812f",
+      "equal": true
+    },
+    "crates/noa-ipc/tests/orchestration_tests.rs": {
+      "baseline_sha256": "75f5489095624077c3d0106a4ee497a161909c5e6a464bc7df345169330c3169",
+      "current_sha256": "75f5489095624077c3d0106a4ee497a161909c5e6a464bc7df345169330c3169",
+      "equal": true
+    },
+    "crates/noa-ipc/tests/server_tests.rs": {
+      "baseline_sha256": "ffa099a2b3bf46abfd7df7b1d690e50ff9074486cff62a7a404d97b8c9a298f6",
+      "current_sha256": "ffa099a2b3bf46abfd7df7b1d690e50ff9074486cff62a7a404d97b8c9a298f6",
+      "equal": true
+    },
+    "crates/noa-ipc/tests/token_staging_collision.rs": {
+      "baseline_sha256": "c3a1f838883593326e20fd68c3931c750a8108592d5422aadb1b3b63c654fbe4",
+      "current_sha256": "c3a1f838883593326e20fd68c3931c750a8108592d5422aadb1b3b63c654fbe4",
+      "equal": true
+    },
+    "crates/noa-ipc/tests/token_tests.rs": {
+      "baseline_sha256": "322c982846fc480d234162f7787f64d3a4f53da350a81529feb3b3ea4bedc101",
+      "current_sha256": "322c982846fc480d234162f7787f64d3a4f53da350a81529feb3b3ea4bedc101",
+      "equal": true
+    },
+    "crates/noa-ipc/tests/widget_tests.rs": {
+      "baseline_sha256": "15f2fb964ef0c4a0ee5e573ee6d158003432c067e647967b72bd97247d85f2e5",
+      "current_sha256": "15f2fb964ef0c4a0ee5e573ee6d158003432c067e647967b72bd97247d85f2e5",
+      "equal": true
+    },
+    "widgets/scaffold/.gitignore": {
+      "baseline_sha256": "410d1a5f87bca14495ae2ce4e1cf6331ab60aaeb31a635ed8cdd663bad64a27e",
+      "current_sha256": "410d1a5f87bca14495ae2ce4e1cf6331ab60aaeb31a635ed8cdd663bad64a27e",
+      "equal": true
+    },
+    "widgets/scaffold/Cargo.lock": {
+      "baseline_sha256": "e3c01c0bfd1d7d9579a49d5eb22a7366e0bbe8704418fa91f58e03729a800dae",
+      "current_sha256": "e3c01c0bfd1d7d9579a49d5eb22a7366e0bbe8704418fa91f58e03729a800dae",
+      "equal": true
+    },
+    "widgets/scaffold/Cargo.toml": {
+      "baseline_sha256": "867e2c5d0dda60faefb1b967ef8d6f8e68570dc52439fab8fedeb34d6a00ff90",
+      "current_sha256": "867e2c5d0dda60faefb1b967ef8d6f8e68570dc52439fab8fedeb34d6a00ff90",
+      "equal": true
+    },
+    "widgets/scaffold/check-lock.sh": {
+      "baseline_sha256": "63480846f140f3650af7cbc3bf9efd9797dcd8a83185d64263c64126cc27faf3",
+      "current_sha256": "63480846f140f3650af7cbc3bf9efd9797dcd8a83185d64263c64126cc27faf3",
+      "equal": true
+    },
+    "widgets/scaffold/src/demo.rs": {
+      "baseline_sha256": "c2bd57900ccdcdd1d9680683f440f9ae7a9282dd215a6d85168f363b063e78bb",
+      "current_sha256": "c2bd57900ccdcdd1d9680683f440f9ae7a9282dd215a6d85168f363b063e78bb",
+      "equal": true
+    },
+    "widgets/scaffold/src/gitread.rs": {
+      "baseline_sha256": "71a111b8d97789e41001ddf6cde98e186549622525960902674c372500053bfc",
+      "current_sha256": "71a111b8d97789e41001ddf6cde98e186549622525960902674c372500053bfc",
+      "equal": true
+    },
+    "widgets/scaffold/src/handoff.rs": {
+      "baseline_sha256": "ae8e28a2bbcdad34f51859bb0bdbf03fb24d6488fe5b11c92323c662abdce6f5",
+      "current_sha256": "ae8e28a2bbcdad34f51859bb0bdbf03fb24d6488fe5b11c92323c662abdce6f5",
+      "equal": true
+    },
+    "widgets/scaffold/src/handoff/setup.rs": {
+      "baseline_sha256": "d203a7e7ba1de6081287dbbb82455e55954012e0bb003106b89f4655c463351b",
+      "current_sha256": "d203a7e7ba1de6081287dbbb82455e55954012e0bb003106b89f4655c463351b",
+      "equal": true
+    },
+    "widgets/scaffold/src/hash.rs": {
+      "baseline_sha256": "79af8ba895d9edb6be89581623d1f9faa0faeefbfd99703f8cdd083004d86091",
+      "current_sha256": "79af8ba895d9edb6be89581623d1f9faa0faeefbfd99703f8cdd083004d86091",
+      "equal": true
+    },
+    "widgets/scaffold/src/lib.rs": {
+      "baseline_sha256": "2d21374d555a710e090146de7e7dac50e1a501931f699587a4cbc85ab302e729",
+      "current_sha256": "2d21374d555a710e090146de7e7dac50e1a501931f699587a4cbc85ab302e729",
+      "equal": true
+    },
+    "widgets/scaffold/src/main.rs": {
+      "baseline_sha256": "80e1478dbdfedca9921b91989d0eae3e8452503a3f12eb68b2077e2c70e0311c",
+      "current_sha256": "80e1478dbdfedca9921b91989d0eae3e8452503a3f12eb68b2077e2c70e0311c",
+      "equal": true
+    },
+    "widgets/scaffold/src/model.rs": {
+      "baseline_sha256": "a0e244ebce1010be76aff6031d9fca27304609024b5f84de9fdbabce8aab2611",
+      "current_sha256": "a0e244ebce1010be76aff6031d9fca27304609024b5f84de9fdbabce8aab2611",
+      "equal": true
+    },
+    "widgets/scaffold/src/registry.rs": {
+      "baseline_sha256": "df18838b77e47abf7c38914f141f86b41e8e24039178ee93e876923d6f2dd3a9",
+      "current_sha256": "df18838b77e47abf7c38914f141f86b41e8e24039178ee93e876923d6f2dd3a9",
+      "equal": true
+    },
+    "widgets/scaffold/src/scan/mod.rs": {
+      "baseline_sha256": "c55d99a6be83d95913473908c1605a57173b48ac6f3a0657534f79eeb0442d33",
+      "current_sha256": "c55d99a6be83d95913473908c1605a57173b48ac6f3a0657534f79eeb0442d33",
+      "equal": true
+    },
+    "widgets/scaffold/src/scan/points.rs": {
+      "baseline_sha256": "f95c7dbac231a8bf960812dbd1b94bde5f2f66a65528e9313c69b39333db5797",
+      "current_sha256": "f95c7dbac231a8bf960812dbd1b94bde5f2f66a65528e9313c69b39333db5797",
+      "equal": true
+    },
+    "widgets/scaffold/src/scan/rules.rs": {
+      "baseline_sha256": "0b6b4199eeb84a2833291ee13973fe7ff354b56d6324a4f287c59ee21b2028c1",
+      "current_sha256": "0b6b4199eeb84a2833291ee13973fe7ff354b56d6324a4f287c59ee21b2028c1",
+      "equal": true
+    },
+    "widgets/scaffold/src/scan/source.rs": {
+      "baseline_sha256": "1bf32819e626a076002c40d613a01c69776ac37ddb867b006b9c955633ddd998",
+      "current_sha256": "1bf32819e626a076002c40d613a01c69776ac37ddb867b006b9c955633ddd998",
+      "equal": true
+    },
+    "widgets/scaffold/src/scan/tests.rs": {
+      "baseline_sha256": "19ed123b9b142dd9d1ef3649e9a97791d9202b90cf439ffd98dde0d955d45ab0",
+      "current_sha256": "19ed123b9b142dd9d1ef3649e9a97791d9202b90cf439ffd98dde0d955d45ab0",
+      "equal": true
+    },
+    "widgets/scaffold/src/setup.rs": {
+      "baseline_sha256": "bec7cc52d508fe209c12a9d2f55e37d684d1a4ac642cacaf77e7768d425c0393",
+      "current_sha256": "bec7cc52d508fe209c12a9d2f55e37d684d1a4ac642cacaf77e7768d425c0393",
+      "equal": true
+    },
+    "widgets/scaffold/src/store.rs": {
+      "baseline_sha256": "ac1784251c11149251afb56a38ef623495b8727f0da98f0acfc40574f05ef0c7",
+      "current_sha256": "ac1784251c11149251afb56a38ef623495b8727f0da98f0acfc40574f05ef0c7",
+      "equal": true
+    },
+    "widgets/scaffold/src/testdata/handoff-task.md": {
+      "baseline_sha256": "88af7522cb0404500f60bda85b84356aaca3b3dff32f9a7ce91127a02fa84174",
+      "current_sha256": "88af7522cb0404500f60bda85b84356aaca3b3dff32f9a7ce91127a02fa84174",
+      "equal": true
+    },
+    "widgets/scaffold/src/testdata/verify-demo.events.jsonl": {
+      "baseline_sha256": "5bc3124716a91ea2f6964d0d9914503eed85eab77321bff71b4c460305a79909",
+      "current_sha256": "5bc3124716a91ea2f6964d0d9914503eed85eab77321bff71b4c460305a79909",
+      "equal": true
+    },
+    "widgets/scaffold/src/time.rs": {
+      "baseline_sha256": "7d83d6503f52878ef1c6d5a092dd2dbc9378f69af1070d536eb596beade06cb0",
+      "current_sha256": "7d83d6503f52878ef1c6d5a092dd2dbc9378f69af1070d536eb596beade06cb0",
+      "equal": true
+    },
+    "widgets/scaffold/src/ui/backend.rs": {
+      "baseline_sha256": "5102b4c50fb9d43fab9544fb38db7ff812f667f2e4991847376726b9035fbf78",
+      "current_sha256": "5102b4c50fb9d43fab9544fb38db7ff812f667f2e4991847376726b9035fbf78",
+      "equal": true
+    },
+    "widgets/scaffold/src/ui/form.rs": {
+      "baseline_sha256": "c9ab70454aff021f205a470311ae80816a0fec2a19f704b204dc11342a3b6ab2",
+      "current_sha256": "c9ab70454aff021f205a470311ae80816a0fec2a19f704b204dc11342a3b6ab2",
+      "equal": true
+    },
+    "widgets/scaffold/src/ui/mod.rs": {
+      "baseline_sha256": "be6c9c3a1518a77caa3c75f866c813c3e42b4d3f2dd11decf5e2974817726e2a",
+      "current_sha256": "be6c9c3a1518a77caa3c75f866c813c3e42b4d3f2dd11decf5e2974817726e2a",
+      "equal": true
+    },
+    "widgets/scaffold/src/ui/setup.rs": {
+      "baseline_sha256": "e9164be079d5ed2fd64f06e224481bd8ac7e32b6cec1c49022868a56dac4737f",
+      "current_sha256": "e9164be079d5ed2fd64f06e224481bd8ac7e32b6cec1c49022868a56dac4737f",
+      "equal": true
+    },
+    "widgets/scaffold/src/ui/style.rs": {
+      "baseline_sha256": "0440722db9de3925f657ea8b13b20aa33ab9e57edbcceba91867f0e6a2c347a8",
+      "current_sha256": "0440722db9de3925f657ea8b13b20aa33ab9e57edbcceba91867f0e6a2c347a8",
+      "equal": true
+    },
+    "widgets/scaffold/src/ui/tests.rs": {
+      "baseline_sha256": "5a63839250cf1b024f031861fc530f3eec28324960c1b1b416aa9dad54b76e59",
+      "current_sha256": "5a63839250cf1b024f031861fc530f3eec28324960c1b1b416aa9dad54b76e59",
+      "equal": true
+    },
+    "widgets/scaffold/src/verify_log.rs": {
+      "baseline_sha256": "f91339cd8232a392915a58c63221f47ff1dc2cc1bfa42d27c51c18ae51f89009",
+      "current_sha256": "f91339cd8232a392915a58c63221f47ff1dc2cc1bfa42d27c51c18ae51f89009",
+      "equal": true
+    },
+    "widgets/scaffold/tests/no_exec.rs": {
+      "baseline_sha256": "df5042d415e4e523ae46c37a01f9181f07be55a70a71ee12b94492e06dc52c69",
+      "current_sha256": "df5042d415e4e523ae46c37a01f9181f07be55a70a71ee12b94492e06dc52c69",
+      "equal": true
+    },
+    "widgets/scaffold/tests/registration_parity.rs": {
+      "baseline_sha256": "fcc9b614f28000a6a116707f9013485425b4a7e96a86f0306ee4c0fb8dd56ad0",
+      "current_sha256": "fcc9b614f28000a6a116707f9013485425b4a7e96a86f0306ee4c0fb8dd56ad0",
+      "equal": true
+    },
+    "widgets/scaffold/tests/snapshot.rs": {
+      "baseline_sha256": "a898c7e019496ae01e3c24d391ed533ddfac21b68148bb6513c0e64f6ad26823",
+      "current_sha256": "a898c7e019496ae01e3c24d391ed533ddfac21b68148bb6513c0e64f6ad26823",
+      "equal": true
+    },
+    "widgets/workflow/.gitignore": {
+      "baseline_sha256": "44c92e3a70ad3307b7056871c2bdb096d8bfa9373f5bf06a79bb6324a20ff2fb",
+      "current_sha256": "44c92e3a70ad3307b7056871c2bdb096d8bfa9373f5bf06a79bb6324a20ff2fb",
+      "equal": true
+    },
+    "widgets/workflow/Cargo.lock": {
+      "baseline_sha256": "ec45ab6fdcda39e69e8db4f18f18ee832b75f849a6c0fe641b546dec0e7458c1",
+      "current_sha256": "ec45ab6fdcda39e69e8db4f18f18ee832b75f849a6c0fe641b546dec0e7458c1",
+      "equal": true
+    },
+    "widgets/workflow/Cargo.toml": {
+      "baseline_sha256": "776b5f0da75e5c66218a1a755c714ca689748f156aa76c7b0fb6694050416b7f",
+      "current_sha256": "776b5f0da75e5c66218a1a755c714ca689748f156aa76c7b0fb6694050416b7f",
+      "equal": true
+    },
+    "widgets/workflow/src/adapters/fs.rs": {
+      "baseline_sha256": "91a84adb5ab1c59d5ae564b1da9f756aaa15d1ba16c5acf2b00f74be2af7fb4e",
+      "current_sha256": "91a84adb5ab1c59d5ae564b1da9f756aaa15d1ba16c5acf2b00f74be2af7fb4e",
+      "equal": true
+    },
+    "widgets/workflow/src/adapters/git.rs": {
+      "baseline_sha256": "700099194f893bc985a67a76c50e5e56020352b226b2ac29ae2b9f0e75acefa0",
+      "current_sha256": "700099194f893bc985a67a76c50e5e56020352b226b2ac29ae2b9f0e75acefa0",
+      "equal": true
+    },
+    "widgets/workflow/src/adapters/github.rs": {
+      "baseline_sha256": "99ed2a193a3c4e73f21a082467ad2af183b0b90e617024b0781469b9605b6ce0",
+      "current_sha256": "99ed2a193a3c4e73f21a082467ad2af183b0b90e617024b0781469b9605b6ce0",
+      "equal": true
+    },
+    "widgets/workflow/src/adapters/ipc.rs": {
+      "baseline_sha256": "a6169c376b22f0db8135367cdb798844001f048c1e3733a95f3872a8ff31f910",
+      "current_sha256": "a6169c376b22f0db8135367cdb798844001f048c1e3733a95f3872a8ff31f910",
+      "equal": true
+    },
+    "widgets/workflow/src/adapters/mod.rs": {
+      "baseline_sha256": "9fcaeef72b74333c826e1c1790d2ef2e5403354b051cee3ebabe69aa930706d9",
+      "current_sha256": "9fcaeef72b74333c826e1c1790d2ef2e5403354b051cee3ebabe69aa930706d9",
+      "equal": true
+    },
+    "widgets/workflow/src/adapters/process.rs": {
+      "baseline_sha256": "47a3ebb303db19c89d1bc7a624845fdac78a9e2228bb138ce68f2a0173ac01ed",
+      "current_sha256": "47a3ebb303db19c89d1bc7a624845fdac78a9e2228bb138ce68f2a0173ac01ed",
+      "equal": true
+    },
+    "widgets/workflow/src/bin/workflow-control.rs": {
+      "baseline_sha256": "ca0bc7d480f5fa54476f7d5fa6300a386c26586a135f86a93ec503b805e9d9a5",
+      "current_sha256": "ca0bc7d480f5fa54476f7d5fa6300a386c26586a135f86a93ec503b805e9d9a5",
+      "equal": true
+    },
+    "widgets/workflow/src/bundle.rs": {
+      "baseline_sha256": "4af41d8f861eb48d1083da5a0f8280e3c95d715e56cbbf99a5414a22b481a262",
+      "current_sha256": "4af41d8f861eb48d1083da5a0f8280e3c95d715e56cbbf99a5414a22b481a262",
+      "equal": true
+    },
+    "widgets/workflow/src/client.rs": {
+      "baseline_sha256": "ac302d536f4c4c7637f5dc82af17695b20964c7769b7be90080472aa275b9e59",
+      "current_sha256": "ac302d536f4c4c7637f5dc82af17695b20964c7769b7be90080472aa275b9e59",
+      "equal": true
+    },
+    "widgets/workflow/src/command.rs": {
+      "baseline_sha256": "befb45b69750288178e8f016068964ce15a0a59acaa50519945e4300c4b7deb4",
+      "current_sha256": "befb45b69750288178e8f016068964ce15a0a59acaa50519945e4300c4b7deb4",
+      "equal": true
+    },
+    "widgets/workflow/src/ember.rs": {
+      "baseline_sha256": "c0d3fbd4fedd4859b593ca62ad0edf4bc0f3ae6bee2d5a0d1c4b44cb11ff2191",
+      "current_sha256": "c0d3fbd4fedd4859b593ca62ad0edf4bc0f3ae6bee2d5a0d1c4b44cb11ff2191",
+      "equal": true
+    },
+    "widgets/workflow/src/engine.rs": {
+      "baseline_sha256": "88341fe20f8bbfc6846511e23e2db348b9071c308659e66bb0a87be139bd4cf1",
+      "current_sha256": "88341fe20f8bbfc6846511e23e2db348b9071c308659e66bb0a87be139bd4cf1",
+      "equal": true
+    },
+    "widgets/workflow/src/lib.rs": {
+      "baseline_sha256": "5e92f62638f623860cf225b9deba7673d382090f538fe554db408423a7bff485",
+      "current_sha256": "5e92f62638f623860cf225b9deba7673d382090f538fe554db408423a7bff485",
+      "equal": true
+    },
+    "widgets/workflow/src/main.rs": {
+      "baseline_sha256": "b4879e941c79d3c1c2274954399bd0105f2a43ee8642ef69def797537f7defcd",
+      "current_sha256": "b4879e941c79d3c1c2274954399bd0105f2a43ee8642ef69def797537f7defcd",
+      "equal": true
+    },
+    "widgets/workflow/src/metrics.rs": {
+      "baseline_sha256": "6f9c4b3c8c26a95b36d9be523f3912d8117ee8835878156f884adf73934fb4b6",
+      "current_sha256": "6f9c4b3c8c26a95b36d9be523f3912d8117ee8835878156f884adf73934fb4b6",
+      "equal": true
+    },
+    "widgets/workflow/src/model.rs": {
+      "baseline_sha256": "a9ac1803ebc5e88cecf5f53a85ee933d886759701489b65d7b55706f8d62b17b",
+      "current_sha256": "a9ac1803ebc5e88cecf5f53a85ee933d886759701489b65d7b55706f8d62b17b",
+      "equal": true
+    },
+    "widgets/workflow/src/planning.rs": {
+      "baseline_sha256": "43e86e039857ce5c4bd5bb7801a86b6fe75f91119379c64c584944d88deb038d",
+      "current_sha256": "43e86e039857ce5c4bd5bb7801a86b6fe75f91119379c64c584944d88deb038d",
+      "equal": true
+    },
+    "widgets/workflow/src/runner.rs": {
+      "baseline_sha256": "dd0dd26832be0428ec22f1bb7a9d90409588aa7523d892b35125977cadbf5857",
+      "current_sha256": "dd0dd26832be0428ec22f1bb7a9d90409588aa7523d892b35125977cadbf5857",
+      "equal": true
+    },
+    "widgets/workflow/src/service.rs": {
+      "baseline_sha256": "180cb7caddfbcc6cbef748eff44bab2939999233c14bf66ab1bccb2d52ff206a",
+      "current_sha256": "180cb7caddfbcc6cbef748eff44bab2939999233c14bf66ab1bccb2d52ff206a",
+      "equal": true
+    },
+    "widgets/workflow/src/start.rs": {
+      "baseline_sha256": "7659014069ace007716a3b19ff5707015457170382c4dbf75e6bf4ade6e966c2",
+      "current_sha256": "7659014069ace007716a3b19ff5707015457170382c4dbf75e6bf4ade6e966c2",
+      "equal": true
+    },
+    "widgets/workflow/src/store.rs": {
+      "baseline_sha256": "39954e4d4e27fb4e124ac1b30a7d1a99f4e6fe2d780b28c7fea8adc796c4d6fa",
+      "current_sha256": "39954e4d4e27fb4e124ac1b30a7d1a99f4e6fe2d780b28c7fea8adc796c4d6fa",
+      "equal": true
+    },
+    "widgets/workflow/src/tasks.rs": {
+      "baseline_sha256": "d0c0d1600d372da5cb53d6a4ca59124aa49dc46c5f480957d2066f1153ad222a",
+      "current_sha256": "d0c0d1600d372da5cb53d6a4ca59124aa49dc46c5f480957d2066f1153ad222a",
+      "equal": true
+    },
+    "widgets/workflow/src/ui/canvas.rs": {
+      "baseline_sha256": "50d8ef826ca1deb796c409c6b20698728dfb9a5e187a9c477eedba4bef4b7f77",
+      "current_sha256": "50d8ef826ca1deb796c409c6b20698728dfb9a5e187a9c477eedba4bef4b7f77",
+      "equal": true
+    },
+    "widgets/workflow/src/ui/editor.rs": {
+      "baseline_sha256": "fb7d3a06da21dcbdb5ead70ea29da37fc116adddf331ec57ed0b75d37749762b",
+      "current_sha256": "fb7d3a06da21dcbdb5ead70ea29da37fc116adddf331ec57ed0b75d37749762b",
+      "equal": true
+    },
+    "widgets/workflow/src/ui/evidence.rs": {
+      "baseline_sha256": "a377d9773f8f1ec178b42cd68c4dddc33ed257d6ad7833e90e5fcd9263b6f284",
+      "current_sha256": "a377d9773f8f1ec178b42cd68c4dddc33ed257d6ad7833e90e5fcd9263b6f284",
+      "equal": true
+    },
+    "widgets/workflow/src/ui/mod.rs": {
+      "baseline_sha256": "1d178fabee16cfedd14e4187ab1815197f87f92511b2b7128d293c82af89e1dd",
+      "current_sha256": "1d178fabee16cfedd14e4187ab1815197f87f92511b2b7128d293c82af89e1dd",
+      "equal": true
+    },
+    "widgets/workflow/src/ui/style.rs": {
+      "baseline_sha256": "c6c0d914bef5ac6c71d15eebdd439dadace38b8fa09ce6e05165b6aded2f96b5",
+      "current_sha256": "c6c0d914bef5ac6c71d15eebdd439dadace38b8fa09ce6e05165b6aded2f96b5",
+      "equal": true
+    },
+    "widgets/workflow/src/ui/tests.rs": {
+      "baseline_sha256": "206c11dcd1d28b58ee469c7a498b975f2bb0ffec53280064690d0ab4942060ea",
+      "current_sha256": "206c11dcd1d28b58ee469c7a498b975f2bb0ffec53280064690d0ab4942060ea",
+      "equal": true
+    },
+    "widgets/workflow/tests/control_cli.rs": {
+      "baseline_sha256": "0d757a9f11b4d06fcfe7d4fe4a671a244840a29d446484e18aaee37cb7bef152",
+      "current_sha256": "0d757a9f11b4d06fcfe7d4fe4a671a244840a29d446484e18aaee37cb7bef152",
+      "equal": true
+    },
+    "widgets/workflow/tests/controller.rs": {
+      "baseline_sha256": "33a92c658cd71f4676607f646f77479b3c855088f149b6fe0fb8e217051c2271",
+      "current_sha256": "33a92c658cd71f4676607f646f77479b3c855088f149b6fe0fb8e217051c2271",
+      "equal": true
+    },
+    "widgets/workflow/tests/start_relative.rs": {
+      "baseline_sha256": "7490cfc113a0062f2b6c53219434f5e03d632f1213fed2a95323215f5625b574",
+      "current_sha256": "7490cfc113a0062f2b6c53219434f5e03d632f1213fed2a95323215f5625b574",
+      "equal": true
+    },
+    "widgets/ember/.gitignore": {
+      "baseline_sha256": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+      "current_sha256": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+      "equal": true
+    },
+    "widgets/ember/Cargo.lock": {
+      "baseline_sha256": "f5981aa81406b14f21d6ef7395ea914bf8423ef5923ed7170028f1c44a6cd6e7",
+      "current_sha256": "f5981aa81406b14f21d6ef7395ea914bf8423ef5923ed7170028f1c44a6cd6e7",
+      "equal": true
+    },
+    "widgets/ember/Cargo.toml": {
+      "baseline_sha256": "e41138d574879f0f6750ba6de85003ab9be03466132bcf0123471f6972eec8a7",
+      "current_sha256": "e41138d574879f0f6750ba6de85003ab9be03466132bcf0123471f6972eec8a7",
+      "equal": true
+    },
+    "widgets/ember/assets/ember.webp": {
+      "baseline_sha256": "3a626a2f69e8047840a5866457df1c3eda6fc298e82a8739ac8bda297e7cb8eb",
+      "current_sha256": "3a626a2f69e8047840a5866457df1c3eda6fc298e82a8739ac8bda297e7cb8eb",
+      "equal": true
+    },
+    "widgets/ember/src/agent/change_preview.rs": {
+      "baseline_sha256": "8cb1ffccfa5df54808809a6b155ca67371c1dc5233ad9bb7c5c005eb28b23353",
+      "current_sha256": "8cb1ffccfa5df54808809a6b155ca67371c1dc5233ad9bb7c5c005eb28b23353",
+      "equal": true
+    },
+    "widgets/ember/src/agent/guard.rs": {
+      "baseline_sha256": "029ef389ddcef2035d4a56b74c89f7abc0e32ba14343cf9ed96e20fedfb33185",
+      "current_sha256": "029ef389ddcef2035d4a56b74c89f7abc0e32ba14343cf9ed96e20fedfb33185",
+      "equal": true
+    },
+    "widgets/ember/src/agent/installed.rs": {
+      "baseline_sha256": "2971899882078910100682787b79a0292695dec37f58d5a282b85bc2297d56c1",
+      "current_sha256": "2971899882078910100682787b79a0292695dec37f58d5a282b85bc2297d56c1",
+      "equal": true
+    },
+    "widgets/ember/src/agent/ipc.rs": {
+      "baseline_sha256": "f090f2f0ed06a2667e61e081e147cbf5d7bf693f6c12c2a13b40ab195d0b114a",
+      "current_sha256": "f090f2f0ed06a2667e61e081e147cbf5d7bf693f6c12c2a13b40ab195d0b114a",
+      "equal": true
+    },
+    "widgets/ember/src/agent/kind.rs": {
+      "baseline_sha256": "29c76e12d261c50c24f83b09aaacc31849f8d382dc8773dc3c9539bae310fce2",
+      "current_sha256": "29c76e12d261c50c24f83b09aaacc31849f8d382dc8773dc3c9539bae310fce2",
+      "equal": true
+    },
+    "widgets/ember/src/agent/mod.rs": {
+      "baseline_sha256": "3d65739b34d34ec0333d8fdae2d7ef00ff09b913d504b74d923ad493a20af399",
+      "current_sha256": "3d65739b34d34ec0333d8fdae2d7ef00ff09b913d504b74d923ad493a20af399",
+      "equal": true
+    },
+    "widgets/ember/src/agent/pane.rs": {
+      "baseline_sha256": "d0987618d61b3f86504f80fe2ce0d2351220c6f9c70cd49906f79c3e524c1dbf",
+      "current_sha256": "d0987618d61b3f86504f80fe2ce0d2351220c6f9c70cd49906f79c3e524c1dbf",
+      "equal": true
+    },
+    "widgets/ember/src/agent/plan.rs": {
+      "baseline_sha256": "e65aba75299a12ea4d9f4768e0b15603a8f6807fdca5ed77b48ff78dccd33e10",
+      "current_sha256": "e65aba75299a12ea4d9f4768e0b15603a8f6807fdca5ed77b48ff78dccd33e10",
+      "equal": true
+    },
+    "widgets/ember/src/agent/reply.rs": {
+      "baseline_sha256": "d438152a419384eb70f560f96c90ca22ca2143f2946c2223bca35cc91627be12",
+      "current_sha256": "d438152a419384eb70f560f96c90ca22ca2143f2946c2223bca35cc91627be12",
+      "equal": true
+    },
+    "widgets/ember/src/agent/tests.rs": {
+      "baseline_sha256": "d21ff6df227b82d21dfe769d1bbd913bbfe153175abf20a6e00c74c350fd6b08",
+      "current_sha256": "d21ff6df227b82d21dfe769d1bbd913bbfe153175abf20a6e00c74c350fd6b08",
+      "equal": true
+    },
+    "widgets/ember/src/agent/worktree.rs": {
+      "baseline_sha256": "0818d90fa695e89ff1740489114a4a98bdb25aed86f87ddc3b91931661c81b91",
+      "current_sha256": "0818d90fa695e89ff1740489114a4a98bdb25aed86f87ddc3b91931661c81b91",
+      "equal": true
+    },
+    "widgets/ember/src/backend.rs": {
+      "baseline_sha256": "f35654ea8ac5d8f7fad4f3cd7fd4ab805f1434dbc906dcc55ff51b13364f4bd9",
+      "current_sha256": "f35654ea8ac5d8f7fad4f3cd7fd4ab805f1434dbc906dcc55ff51b13364f4bd9",
+      "equal": true
+    },
+    "widgets/ember/src/client.rs": {
+      "baseline_sha256": "79399879f292c845729de8c1921fc71786d233f5254b07a38d9a2ac28bc4079d",
+      "current_sha256": "79399879f292c845729de8c1921fc71786d233f5254b07a38d9a2ac28bc4079d",
+      "equal": true
+    },
+    "widgets/ember/src/context.rs": {
+      "baseline_sha256": "8a1e26a4b80fb8e80a2f012e821e70f354dea779ca2a8adcf95fdc0deff4f61e",
+      "current_sha256": "8a1e26a4b80fb8e80a2f012e821e70f354dea779ca2a8adcf95fdc0deff4f61e",
+      "equal": true
+    },
+    "widgets/ember/src/demo.rs": {
+      "baseline_sha256": "bf45a3234349aba5a3ee9068968475eb9c640be4768d3651307c28b00d800be4",
+      "current_sha256": "bf45a3234349aba5a3ee9068968475eb9c640be4768d3651307c28b00d800be4",
+      "equal": true
+    },
+    "widgets/ember/src/handoff.rs": {
+      "baseline_sha256": "100dc67b177f0fb71c04cf746f81212e9950050d93ee7801a8a6083c16ce567e",
+      "current_sha256": "100dc67b177f0fb71c04cf746f81212e9950050d93ee7801a8a6083c16ce567e",
+      "equal": true
+    },
+    "widgets/ember/src/lib.rs": {
+      "baseline_sha256": "219976962a84ae1a75b7047450e4e8a52180d62be6e6422d6b4311d69963e1b4",
+      "current_sha256": "219976962a84ae1a75b7047450e4e8a52180d62be6e6422d6b4311d69963e1b4",
+      "equal": true
+    },
+    "widgets/ember/src/main.rs": {
+      "baseline_sha256": "fb1db14fcad6e7a3654674c5ee750096b35f4cf0274bac6b060a672edf1ce074",
+      "current_sha256": "fb1db14fcad6e7a3654674c5ee750096b35f4cf0274bac6b060a672edf1ce074",
+      "equal": true
+    },
+    "widgets/ember/src/memory.rs": {
+      "baseline_sha256": "86ba25ca13d609c4b8964b77881ce3ae0e18d37a776f50bb81ad3aef8f5faa88",
+      "current_sha256": "86ba25ca13d609c4b8964b77881ce3ae0e18d37a776f50bb81ad3aef8f5faa88",
+      "equal": true
+    },
+    "widgets/ember/src/model.rs": {
+      "baseline_sha256": "d52ff1f9c496f95bf8839e8e8b93e426cac263436342c33c17d41b7f090d5eb0",
+      "current_sha256": "d52ff1f9c496f95bf8839e8e8b93e426cac263436342c33c17d41b7f090d5eb0",
+      "equal": true
+    },
+    "widgets/ember/src/notifications.rs": {
+      "baseline_sha256": "b7fcd63e8b6c3f79fded0f6d61b6a36ef3de9c3b237c6fa1c80f9c0cec751def",
+      "current_sha256": "b7fcd63e8b6c3f79fded0f6d61b6a36ef3de9c3b237c6fa1c80f9c0cec751def",
+      "equal": true
+    },
+    "widgets/ember/src/preview_job.rs": {
+      "baseline_sha256": "6a67824cc4fd5765ff93fb9802b3ce2c2f6b45fef4e7508dad631cb72878c1d3",
+      "current_sha256": "6a67824cc4fd5765ff93fb9802b3ce2c2f6b45fef4e7508dad631cb72878c1d3",
+      "equal": true
+    },
+    "widgets/ember/src/reuse.rs": {
+      "baseline_sha256": "3584057fd3a49f98f512a526d661d969120c6ef9705f9c20e499bbe9d2feb00f",
+      "current_sha256": "3584057fd3a49f98f512a526d661d969120c6ef9705f9c20e499bbe9d2feb00f",
+      "equal": true
+    },
+    "widgets/ember/src/service.rs": {
+      "baseline_sha256": "3ee72b318731532f092fd685c86dd6b67af2eeff37e5573b39b761d28efa876c",
+      "current_sha256": "3ee72b318731532f092fd685c86dd6b67af2eeff37e5573b39b761d28efa876c",
+      "equal": true
+    },
+    "widgets/ember/src/store.rs": {
+      "baseline_sha256": "92061786a06564488f100d08c4751a8f9a4c35d3effb4661d16414f6717e3d47",
+      "current_sha256": "92061786a06564488f100d08c4751a8f9a4c35d3effb4661d16414f6717e3d47",
+      "equal": true
+    },
+    "widgets/ember/src/ui/avatar.rs": {
+      "baseline_sha256": "3d0072cd413edc7b77028d431feafe654e33fd10a58e37d271d34b606b498ea6",
+      "current_sha256": "3d0072cd413edc7b77028d431feafe654e33fd10a58e37d271d34b606b498ea6",
+      "equal": true
+    },
+    "widgets/ember/src/ui/discovery.rs": {
+      "baseline_sha256": "bd762152f16ef22493c545287b69f93ec2d03aca9b476f4b26ad0bdb5dbb498f",
+      "current_sha256": "bd762152f16ef22493c545287b69f93ec2d03aca9b476f4b26ad0bdb5dbb498f",
+      "equal": true
+    },
+    "widgets/ember/src/ui/feed.rs": {
+      "baseline_sha256": "5d6d4f924d05feb8564051d208e5c1e783513f5255f82c76de4107a75319a321",
+      "current_sha256": "5d6d4f924d05feb8564051d208e5c1e783513f5255f82c76de4107a75319a321",
+      "equal": true
+    },
+    "widgets/ember/src/ui/mod.rs": {
+      "baseline_sha256": "13965c0322981a58a00eba0310d1ed2d5238fdbbffb2b001f59b2bf774ab149d",
+      "current_sha256": "13965c0322981a58a00eba0310d1ed2d5238fdbbffb2b001f59b2bf774ab149d",
+      "equal": true
+    },
+    "widgets/ember/src/ui/reuse.rs": {
+      "baseline_sha256": "e751ed07b9b77b1620e701bb101f364f02680abd24265f67c1c4b9a3462092af",
+      "current_sha256": "e751ed07b9b77b1620e701bb101f364f02680abd24265f67c1c4b9a3462092af",
+      "equal": true
+    },
+    "widgets/ember/src/ui/runcard.rs": {
+      "baseline_sha256": "59a9fae9b47760d1c33dd531e7ff2d38bfe85a5c53a54c9b564054a31ca52154",
+      "current_sha256": "59a9fae9b47760d1c33dd531e7ff2d38bfe85a5c53a54c9b564054a31ca52154",
+      "equal": true
+    },
+    "widgets/ember/src/ui/style.rs": {
+      "baseline_sha256": "036075e79e12dda119fe5c209222135ebb5374537e30a816fe68e1c84ce64145",
+      "current_sha256": "036075e79e12dda119fe5c209222135ebb5374537e30a816fe68e1c84ce64145",
+      "equal": true
+    },
+    "widgets/ember/src/ui/tests.rs": {
+      "baseline_sha256": "0a4c141ac65076ecfcaa328594dddfaf0d2d1d221a153cc384a0489d483eb37b",
+      "current_sha256": "0a4c141ac65076ecfcaa328594dddfaf0d2d1d221a153cc384a0489d483eb37b",
+      "equal": true
+    },
+    "widgets/ember/src/ui/thread.rs": {
+      "baseline_sha256": "3b878ec2dc61c47335f0c02f230e77ea12628d17d87899673e69bc8b2fa0d7dd",
+      "current_sha256": "3b878ec2dc61c47335f0c02f230e77ea12628d17d87899673e69bc8b2fa0d7dd",
+      "equal": true
+    },
+    "widgets/ember/src/ui/views.rs": {
+      "baseline_sha256": "7b261f673ee98a0a3a6625cd2f978cb6336174137ed8b66a8efc4696cf628503",
+      "current_sha256": "7b261f673ee98a0a3a6625cd2f978cb6336174137ed8b66a8efc4696cf628503",
+      "equal": true
+    },
+    "widgets/ember/tests/fixtures/state-v1.json": {
+      "baseline_sha256": "dd2fb83a03ac2e8a131f2a268b83bba76782ea40a0dda1af75f658abe80656a1",
+      "current_sha256": "dd2fb83a03ac2e8a131f2a268b83bba76782ea40a0dda1af75f658abe80656a1",
+      "equal": true
+    },
+    "widgets/ember/tests/native_snapshots.rs": {
+      "baseline_sha256": "8ab07155ba7eab601af6997f5c0789aa429602da71b98c39f038da309913992b",
+      "current_sha256": "8ab07155ba7eab601af6997f5c0789aa429602da71b98c39f038da309913992b",
+      "equal": true
+    },
+    "widgets/ember/tests/reuse_flows.rs": {
+      "baseline_sha256": "9115852b3c27c76c1e92e3512729d2b8c29e510a284b3ea24f49c17cb9ce1a6c",
+      "current_sha256": "9115852b3c27c76c1e92e3512729d2b8c29e510a284b3ea24f49c17cb9ce1a6c",
+      "equal": true
+    }
+  }
+}

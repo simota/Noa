@@ -1,0 +1,18 @@
+ Downloading crates ...
+  Downloaded zune-core v0.5.3
+  Downloaded simd-adler32 v0.3.10
+  Downloaded miniz_oxide v0.9.1
+  Downloaded crc32fast v1.5.5
+  Downloaded flate2 v1.1.11
+  Downloaded zlib-rs v0.6.8
+   Compiling simd-adler32 v0.3.10
+   Compiling crc32fast v1.5.5
+   Compiling zune-core v0.5.3
+   Compiling miniz_oxide v0.9.1
+   Compiling fdeflate v0.3.7
+   Compiling miniz_oxide v0.8.9
+   Compiling flate2 v1.1.11
+   Compiling zune-jpeg v0.5.15
+   Compiling png v0.18.1
+   Compiling verify v0.0.0 (/workspace/scratch/feabed5ad238/Noa/widgets/verify)
+    Finished `dev` profile [unoptimized] target(s) in 43.13s

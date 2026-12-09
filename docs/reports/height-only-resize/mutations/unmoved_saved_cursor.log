@@ -1,0 +1,19 @@
+   Compiling noa-grid v0.9.33 (/workspace/scratch/feabed5ad238/tmp/noa-height-mutations-5o885_12/checkout/crates/noa-grid)
+    Finished `test` profile [unoptimized] target(s) in 1.57s
+     Running tests/resize_height_properties.rs (/workspace/scratch/feabed5ad238/Noa/target/height-resize-mutation-build/debug/deps/resize_height_properties-e789d138005679ed)
+
+running 1 test
+
+thread 'generated_height_growth' (2266) panicked at crates/noa-grid/tests/resize_height_properties.rs:751:13:
+seed=1, steps=128, package=0.9.33, property=saved_cursor, detail=expected Some(SavedCursor { x: 1, y: 1, pending_wrap: true, fg: Default, bg: Palette(0), underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), origin_mode: false, charset: CharsetState { g0: Ascii, g1: Ascii, active: G0 } }), actual Some(SavedCursor { x: 1, y: 0, pending_wrap: true, fg: Default, bg: Palette(0), underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), origin_mode: false, charset: CharsetState { g0: Ascii, g1: Ascii, active: G0 } }), minimal=5 operations; replay with NOA_HEIGHT_REPLAY=/workspace/scratch/feabed5ad238/Noa/docs/reports/height-only-resize/mutations/unmoved_saved_cursor/1-minimal.txt
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test generated_height_growth ... FAILED
+
+failures:
+
+failures:
+    generated_height_growth
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `-p noa-grid --test resize_height_properties`

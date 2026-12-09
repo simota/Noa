@@ -1,0 +1,15 @@
+
+running 1 test
+test client::tests::submit_classifies_receipts_in_both_success_and_error_responses ... FAILED
+
+failures:
+
+failures:
+    client::tests::submit_classifies_receipts_in_both_success_and_error_responses
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 172 filtered out; finished in 0.00s
+
+
+thread 'client::tests::submit_classifies_receipts_in_both_success_and_error_responses' (154) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

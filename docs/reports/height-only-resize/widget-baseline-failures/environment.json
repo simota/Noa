@@ -1,0 +1,10 @@
+{
+  "TMPDIR": "/workspace/scratch/feabed5ad238/tmp",
+  "scaffold_ancestor_git": "/workspace/scratch/feabed5ad238/.git",
+  "repo_root_implementation": "Direct Path::ancestors filesystem walk; does not invoke git or read GIT_CEILING_DIRECTORIES.",
+  "unix_socket": {
+    "bind": "failed",
+    "errno": 1,
+    "error": "[Errno 1] Operation not permitted"
+  }
+}

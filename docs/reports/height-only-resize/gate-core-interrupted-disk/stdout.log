@@ -1,0 +1,15 @@
+== format
+   ok
+== boundaries
+   ok
+== diff-guards
+   ok
+== registration
+   ok
+== clippy
+   ok
+== build
+   ok
+== test
+   ok
+== dashboard

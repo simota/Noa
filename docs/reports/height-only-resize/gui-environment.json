@@ -1,0 +1,30 @@
+{
+  "environment": {
+    "DISPLAY": null,
+    "WAYLAND_DISPLAY": null,
+    "XDG_RUNTIME_DIR": "/home/agent/.local/run",
+    "XDG_SESSION_TYPE": null
+  },
+  "display_tools": {
+    "Xvfb": null,
+    "Xorg": "/usr/bin/Xorg",
+    "Xwayland": null,
+    "weston": null,
+    "sway": null,
+    "wayland-info": null,
+    "vulkaninfo": null,
+    "eglinfo": null,
+    "glxinfo": null
+  },
+  "display_socket_directories": {
+    "/home/agent/.local/run": {
+      "exists": false
+    },
+    "/run/user/1000": {
+      "exists": false
+    },
+    "/tmp/.X11-unix": {
+      "exists": false
+    }
+  }
+}

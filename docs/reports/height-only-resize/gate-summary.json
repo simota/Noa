@@ -1,0 +1,223 @@
+{
+  "core": {
+    "command": "scripts/verify.sh --full --part core",
+    "exit_status": 0,
+    "checks_passed": 14,
+    "rust": {
+      "completed_suites": 47,
+      "passed": 4458,
+      "failed": 0,
+      "ignored": 25
+    },
+    "python_tests": {
+      "hook-test": 13,
+      "skill-install-test": 15,
+      "registration-test": 18,
+      "boundaries-test": 8,
+      "diff-guards-test": 7
+    },
+    "python_passed": 61,
+    "logs": "gate-core/"
+  },
+  "widgets": {
+    "original_command": "scripts/verify.sh --full --part widgets",
+    "original_exit_status": 130,
+    "original_logs": "gate-widgets-interrupted-disk/",
+    "continuation_exit_status": 1,
+    "continuation_commands": [
+      {
+        "check": "ember",
+        "commands": [
+          {
+            "command": [
+              "cargo",
+              "build",
+              "--manifest-path",
+              "widgets/ember/Cargo.toml",
+              "--locked",
+              "--all-targets"
+            ],
+            "exit_status": 0
+          },
+          {
+            "command": [
+              "cargo",
+              "test",
+              "--manifest-path",
+              "widgets/ember/Cargo.toml",
+              "--locked"
+            ],
+            "exit_status": 101
+          }
+        ],
+        "exit_status": 101,
+        "elapsed_seconds": 44.05985936599973
+      },
+      {
+        "check": "usage",
+        "commands": [
+          {
+            "command": [
+              "cargo",
+              "build",
+              "--manifest-path",
+              "widgets/agent-usage/Cargo.toml",
+              "--locked",
+              "--all-targets"
+            ],
+            "exit_status": 0
+          },
+          {
+            "command": [
+              "cargo",
+              "test",
+              "--manifest-path",
+              "widgets/agent-usage/Cargo.toml",
+              "--locked"
+            ],
+            "exit_status": 0
+          }
+        ],
+        "exit_status": 0,
+        "elapsed_seconds": 38.563570772001185
+      },
+      {
+        "check": "widget-host",
+        "commands": [
+          {
+            "command": [
+              "cargo",
+              "build",
+              "--manifest-path",
+              "widgets/widget-host/Cargo.toml",
+              "--locked",
+              "--all-targets"
+            ],
+            "exit_status": 0
+          },
+          {
+            "command": [
+              "cargo",
+              "test",
+              "--manifest-path",
+              "widgets/widget-host/Cargo.toml",
+              "--locked"
+            ],
+            "exit_status": 0
+          }
+        ],
+        "exit_status": 0,
+        "elapsed_seconds": 51.06829399200069
+      }
+    ],
+    "continuation_logs": "gate-widgets-remaining/",
+    "combined_gate_success": false,
+    "all_widget_builds_passed": 12,
+    "executed_tests": {
+      "tasks": {
+        "completed_suites": 9,
+        "passed": 474,
+        "failed": 0,
+        "ignored": 2
+      },
+      "scaffold": {
+        "completed_suites": 1,
+        "passed": 83,
+        "failed": 1,
+        "ignored": 0
+      },
+      "workflow": {
+        "completed_suites": 1,
+        "passed": 164,
+        "failed": 9,
+        "ignored": 0
+      },
+      "ember": {
+        "completed_suites": 2,
+        "passed": 310,
+        "failed": 1,
+        "ignored": 0
+      },
+      "usage": {
+        "completed_suites": 5,
+        "passed": 200,
+        "failed": 0,
+        "ignored": 1
+      },
+      "widget-host": {
+        "completed_suites": 5,
+        "passed": 62,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    "totals": {
+      "completed_suites": 23,
+      "passed": 1293,
+      "failed": 11,
+      "ignored": 3
+    },
+    "build_only_on_linux": [
+      "agent-dashboard",
+      "repo-browser",
+      "discussion",
+      "competition",
+      "review",
+      "verify"
+    ],
+    "note": "The full widget gate was interrupted for disk pressure after scaffold/workflow failed. Every remaining gate command was then executed unchanged; the combined result is failed, never a successful full gate. Cargo can stop later harnesses after a failing harness."
+  },
+  "baseline_failure_comparison": {
+    "base": "99fe59ceff82b660033278c53b0cacee70f35bf3",
+    "unchanged_files": 156,
+    "local_packages": [
+      "crates/noa-config",
+      "crates/noa-core",
+      "crates/noa-ipc",
+      "widgets/ember",
+      "widgets/scaffold",
+      "widgets/workflow"
+    ],
+    "reproduced_failures": 11,
+    "exit_statuses": [
+      101,
+      101,
+      101,
+      101,
+      101,
+      101,
+      101,
+      101,
+      101,
+      101,
+      101
+    ],
+    "method": "Existing test binaries have unchanged widget sources, local path dependencies, root manifest and lockfiles. Re-executed from the pristine baseline worktree; no baseline recompilation is claimed.",
+    "logs": "widget-baseline-failures/"
+  },
+  "source_changes_during_checks": {
+    "gate-core": [],
+    "gate-widgets-interrupted-disk": []
+  },
+  "environment": {
+    "os": "Debian GNU/Linux 13 (trixie), x86_64",
+    "kernel": "6.18.64",
+    "rustc": "1.92.0 (ded5c06cf 2025-12-08)",
+    "cargo": "1.92.0 (344c4567c 2025-10-21)",
+    "glibc": "2.41",
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "0",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_BUILD_JOBS": "3",
+    "TMPDIR": "/workspace/scratch/feabed5ad238/tmp",
+    "development_packages": "linux-development-packages.json"
+  },
+  "limits": [
+    "25 pre-existing ignored workspace tests were not enabled; no ignored tests were added.",
+    "Six widgets are built but their font-dependent tests are not run on Linux by the existing gate.",
+    "GUI interaction and visual parity were not exercised: no configured X11/Wayland display; see gui-environment.json.",
+    "Hardware GPU pixel coverage is not established by captured test output; the existing gate permits noop validation without an adapter.",
+    "Scaffold expects a temporary directory outside every .git ancestor; the writable scratch directory has a fixed .git ancestor.",
+    "Unix-domain socket binding fails with EPERM in this sandbox; changing to TCP or abstract sockets would not execute the unchanged filesystem/socket-permission tests."
+  ]
+}

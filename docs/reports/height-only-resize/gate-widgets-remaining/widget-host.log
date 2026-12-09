@@ -1,0 +1,126 @@
+ Downloading crates ...
+  Downloaded crc32fast v1.5.6
+  Downloaded cc v1.11.3
+  Downloaded zlib-rs v0.6.9
+  Downloaded ahash v0.8.14
+   Compiling cc v1.11.3
+   Compiling naga v30.0.2
+   Compiling ahash v0.8.14
+   Compiling crc32fast v1.5.6
+   Compiling flate2 v1.1.11
+   Compiling png v0.18.1
+   Compiling wayland-backend v0.3.17
+   Compiling noa-widget v0.9.33 (/workspace/scratch/feabed5ad238/Noa/crates/noa-widget)
+   Compiling wayland-client v0.31.15
+   Compiling wayland-csd-frame v0.3.0
+   Compiling wayland-protocols v0.32.13
+   Compiling calloop-wayland-source v0.3.0
+   Compiling wayland-cursor v0.31.14
+   Compiling wgpu-naga-bridge v30.0.2
+   Compiling wgpu-hal v30.0.2
+   Compiling wayland-protocols-wlr v0.3.12
+   Compiling smithay-client-toolkit v0.19.2
+   Compiling wgpu-core-deps-windows-linux-android v30.0.2
+   Compiling wgpu-core v30.0.2
+   Compiling sctk-adwaita v0.10.1
+   Compiling wayland-protocols-plasma v0.3.12
+   Compiling winit v0.30.13
+   Compiling wgpu v30.0.2
+   Compiling glyphon v0.12.0
+   Compiling noa-gpui-render-wgpu v0.2.1
+   Compiling accesskit_winit v0.34.2
+   Compiling noa-gpui-platform v0.2.1
+   Compiling widget-host v0.0.0 (/workspace/scratch/feabed5ad238/Noa/widgets/widget-host)
+    Finished `dev` profile [unoptimized] target(s) in 41.58s
+    Finished `test` profile [unoptimized] target(s) in 0.59s
+     Running unittests src/lib.rs (target/debug/deps/widget_host-853b11c8230c2b2e)
+
+running 54 tests
+test args::tests::catalogue_preview_is_scoped_to_a_repository_and_a_valid_id ... ok
+test args::tests::bridge_rejects_all_local_file_inputs ... ok
+test bridge::tests::requests_have_no_authority_to_select_another_instance ... ok
+test images::tests::a_corrupt_body_with_a_valid_header_is_a_decode_failure_not_a_panic ... ok
+test bridge::tests::bridge_frames_are_bounded_and_incomplete_frames_are_refused ... ok
+test args::tests::snapshot_requires_a_definition_and_has_a_bounded_size ... ok
+test render::tests::action_payload_is_resolved_without_mutating_data ... ok
+test render::tests::data_bindings_are_values_and_never_evaluated ... ok
+test render::tests::table_pointers_and_keys_are_checked_before_rendering ... ok
+test images::tests::images_inside_cards_and_hidden_subtrees_keep_their_decoded_picture ... ok
+test bridge::tests::asset_frames_are_reassembled_and_checked_against_their_digest ... ok
+test images::tests::png_jpeg_and_webp_decode_to_their_declared_size ... ok
+test appearance::tests::display_settings_roundtrip_and_reject_unbounded_values ... ok
+test images::tests::circles_crop_the_center_square_and_clear_the_corners ... ok
+test screen::expressiveness_tests::a_visible_form_cannot_submit_a_hidden_input_draft ... ok
+test screen::expressiveness_tests::a_hidden_plain_button_rejects_a_queued_activation ... ok
+test catalog::tests::reload_recovers_a_repaired_definition_and_keeps_valid_entries_visible ... ok
+test screen::expressiveness_tests::disabled_preview_buttons_follow_fixture_changes_and_reject_queued_clicks ... ok
+test screen::expressiveness_tests::hiding_a_card_preserves_multiline_selection_and_blocks_submission ... ok
+test appearance::tests::settings_remain_scrollable_at_the_minimum_window_size ... ok
+test screen::expressiveness_tests::hidden_row_children_leave_neither_an_empty_slot_nor_an_extra_gap ... ok
+test screen::expressiveness_tests::disabled_or_hidden_form_buttons_reject_enter_command_enter_and_queued_clicks ... ok
+test screen::expressiveness_tests::hiding_and_reshowing_a_card_preserves_ime_composition_without_submitting_it ... ok
+test screen::tests::a_live_definition_with_assets_is_pinned_to_the_received_bytes ... ok
+test screen::expressiveness_tests::primary_is_visual_emphasis_without_an_unfocused_return_shortcut ... ok
+test screen::expressiveness_tests::snapshots_and_receipts_cannot_override_pending_or_producer_disabled_state ... ok
+test screen::tests::images_without_their_bytes_show_alt_text ... ok
+test screen::expressiveness_tests::preferred_row_width_controls_wrapping_and_still_shrinks_to_the_viewport ... ok
+test screen::expressiveness_tests::row_alignment_reaches_card_surfaces_and_stretch_is_local_to_each_wrapped_line ... ok
+test screen::tests::a_parent_close_closes_the_window ... ok
+test screen::tests::a_data_update_can_point_an_image_at_another_declared_asset ... ok
+test screen::tests::an_unknown_receipt_retries_the_exact_request_after_the_data_changes ... ok
+test screen::tests::preview_button_records_an_event_and_does_not_change_data ... ok
+test screen::tests::invalid_or_replaced_live_snapshots_preserve_the_complete_old_view ... ok
+test screen::text_input_tests::inputs_render_as_a_text_field_and_a_text_area ... ok
+test screen::text_input_tests::a_live_data_snapshot_during_an_ime_composition_keeps_it_and_enter_does_not_submit ... ok
+test screen::text_input_tests::a_live_data_snapshot_keeps_the_caret_where_the_person_is_editing ... ok
+test screen::expressiveness_tests::hiding_an_input_or_its_card_preserves_the_draft_and_selection_without_focus ... ok
+test screen::tests::an_asset_frame_after_the_snapshot_invalidates_the_instance ... ok
+test appearance::tests::large_text_controls_grow_without_clipping_or_overlapping ... ok
+test screen::text_input_tests::enter_in_a_single_line_input_sends_the_typed_text_as_a_payload_string ... ok
+test screen::text_input_tests::enter_during_an_ime_composition_does_not_submit ... ok
+test screen::text_input_tests::live_inputs_are_sent_and_cleared_only_after_the_service_accepts ... ok
+test screen::text_input_tests::an_input_longer_than_its_max_length_is_not_sent ... ok
+test screen::text_input_tests::multiline_enter_inserts_a_line_break_and_cmd_enter_submits ... ok
+test screen::text_input_tests::schema_limits_and_the_payload_size_are_checked_before_sending ... ok
+test screen::text_input_tests::typed_text_and_focus_survive_a_live_data_snapshot ... ok
+test screen::text_input_tests::the_button_sends_inputs_and_inputs_without_clear_keep_their_text ... ok
+test screen::usability_tests::an_uncertain_receipt_is_confirmed_only_by_its_original_ui_request_id ... ok
+test screen::usability_tests::a_button_keeps_keyboard_focus_when_data_rebuilds_the_body ... ok
+test screen::usability_tests::receipt_and_data_updates_never_imply_processing_completion ... ok
+test screen::usability_tests::fixture_switching_uses_the_same_renderer_and_never_sends_a_live_action ... ok
+test screen::usability_tests::narrow_rows_wrap_inputs_and_resize_without_resetting_the_caret ... ok
+test screen::usability_tests::thousand_row_updates_preserve_focus_and_skip_an_identical_resolved_view ... ok
+
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.16s
+
+     Running unittests src/main.rs (target/debug/deps/widget_host-c5bd7b1fa65f9f24)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/images.rs (target/debug/deps/images-e6540666cef46868)
+
+running 5 tests
+test a_symlinked_asset_is_refused_before_drawing ... ok
+test an_undecodable_image_keeps_its_box_and_shows_alt_text ... ok
+test a_packaged_png_fills_its_image_box_in_the_snapshot ... ok
+test a_circle_paints_about_a_disc_of_the_box ... ok
+test catalog_previews_upload_the_current_package_images_each_time ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.21s
+
+     Running tests/snapshot.rs (target/debug/deps/snapshot-c79bdbe8777f67c0)
+
+running 3 tests
+test schema_invalid_data_never_creates_a_preview ... ok
+test special_file_inputs_are_rejected_without_waiting_for_a_writer ... ok
+test offline_snapshot_is_deterministic_and_bounded_to_the_requested_file ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.17s
+
+   Doc-tests widget_host
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

@@ -1,0 +1,86 @@
+[
+  {
+    "check": "ember",
+    "commands": [
+      {
+        "command": [
+          "cargo",
+          "build",
+          "--manifest-path",
+          "widgets/ember/Cargo.toml",
+          "--locked",
+          "--all-targets"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "widgets/ember/Cargo.toml",
+          "--locked"
+        ],
+        "exit_status": 101
+      }
+    ],
+    "exit_status": 101,
+    "elapsed_seconds": 44.05985936599973
+  },
+  {
+    "check": "usage",
+    "commands": [
+      {
+        "command": [
+          "cargo",
+          "build",
+          "--manifest-path",
+          "widgets/agent-usage/Cargo.toml",
+          "--locked",
+          "--all-targets"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "widgets/agent-usage/Cargo.toml",
+          "--locked"
+        ],
+        "exit_status": 0
+      }
+    ],
+    "exit_status": 0,
+    "elapsed_seconds": 38.563570772001185
+  },
+  {
+    "check": "widget-host",
+    "commands": [
+      {
+        "command": [
+          "cargo",
+          "build",
+          "--manifest-path",
+          "widgets/widget-host/Cargo.toml",
+          "--locked",
+          "--all-targets"
+        ],
+        "exit_status": 0
+      },
+      {
+        "command": [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "widgets/widget-host/Cargo.toml",
+          "--locked"
+        ],
+        "exit_status": 0
+      }
+    ],
+    "exit_status": 0,
+    "elapsed_seconds": 51.06829399200069
+  }
+]

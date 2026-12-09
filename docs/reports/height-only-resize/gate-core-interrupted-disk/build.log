@@ -1,0 +1,10 @@
+    Blocking waiting for file lock on build directory
+   Compiling noa-grid v0.9.33 (/workspace/scratch/feabed5ad238/Noa/crates/noa-grid)
+   Compiling wgpu-core v30.0.2
+   Compiling wgpu v30.0.2
+   Compiling noa-parity v0.9.33 (/workspace/scratch/feabed5ad238/Noa/tests/parity)
+   Compiling drain-staircase v0.9.33 (/workspace/scratch/feabed5ad238/Noa/bench/probes/drain-staircase)
+   Compiling noa-render v0.9.33 (/workspace/scratch/feabed5ad238/Noa/crates/noa-render)
+   Compiling noa-app v0.9.33 (/workspace/scratch/feabed5ad238/Noa/crates/noa-app)
+   Compiling noa v0.9.33 (/workspace/scratch/feabed5ad238/Noa/bin/noa)
+    Finished `dev` profile [unoptimized] target(s) in 51.21s

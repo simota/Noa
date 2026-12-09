@@ -1,0 +1,11 @@
+{
+  "Cargo.lock": "88be87eb35fa0f61412abca4318021b5d5415e64d894ed5485a405376e44d693",
+  "Cargo.toml": "dae529f4f4e65b09fb81b16fe9eeeee607a83f369a4c42b6ace6dbb8484afe53",
+  "crates/noa-grid/src/screen/reflow.rs": "30e4c735e8cfa9bfc3a25075f2f0670cbfb6ac8c50c25eef46f62e76d8fd913f",
+  "crates/noa-grid/src/scrollback.rs": "0eb10436c8ddae24ef4708e82cb825ab69babc6c3d325a19944833daee4131ef",
+  "crates/noa-grid/src/tests/text_resize.rs": "fb645279ee99477d6d8ab3a52eef491e5ead9c6b4548aff86d42af54feaea49a",
+  "crates/noa-grid/tests/resize_height_properties.rs": "89e6e97d70a75fe8e7a4fa462304c308db2ef446e0a47c723e6c8bcdda9d979d",
+  "crates/noa-grid/examples/bench_height_resize.rs": "ff2cfd9440c6db315988fb7991d64cfc8de0ddbf07794fccf230bbbe8052abb4",
+  "bench/compare_height_resize.py": "676f9067a5c8bf4f32792753c5242b5d314262b382ae67c8e0705b9928da0e20",
+  "bench/mutate_height_resize.py": "7a779e1c4cae16f5b0bdfb7a4607dda7075a9b9d712ba7fa4b97139d5b8bef6b"
+}

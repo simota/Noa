@@ -1,0 +1,62 @@
+{
+  "source": "https://deb.debian.org/debian/pool/main/",
+  "environment": "Debian 13 trixie x86_64",
+  "runtime_strategy": "System shared libraries for Noa; isolated AppStream dependencies loaded only by its wrapper",
+  "packages": [
+    {
+      "filename": "appstream_1.0.5-1_amd64.deb",
+      "bytes": 537944,
+      "sha256": "133df975822a97d51ffa0d29d228bf55d3100ab44e753a06aef492680449c9d1"
+    },
+    {
+      "filename": "libappstream5_1.0.5-1_amd64.deb",
+      "bytes": 225908,
+      "sha256": "532cdb01d8b8bc522719bba46fa61d16f91a3efbad32394466b97d4a69340a7d"
+    },
+    {
+      "filename": "libbz2-dev_1.0.8-6_amd64.deb",
+      "bytes": 31368,
+      "sha256": "b395471bf69087a18a6baa04d68a9d50497b20f8a2602d9729c7069f820bbe6b"
+    },
+    {
+      "filename": "libffi-dev_3.4.8-2_amd64.deb",
+      "bytes": 61136,
+      "sha256": "76b2b80193a656733e1408ebec5371334be5fd48eb5f50ab99d6baf6081d0f1b"
+    },
+    {
+      "filename": "libfontconfig-dev_2.15.0-2.3_amd64.deb",
+      "bytes": 414252,
+      "sha256": "e7c533d87da316da3b127d136c0d1f0238a936c4b0797cb5ab67ebac3cf7151e"
+    },
+    {
+      "filename": "libfreetype-dev_2.13.3+dfsg-1+deb13u2_amd64.deb",
+      "bytes": 622940,
+      "sha256": "7cf36283c8920451fe39435e24675bf4a354340c3fd107155af2bdf449f820df"
+    },
+    {
+      "filename": "libpng-dev_1.6.48-1+deb13u6_amd64.deb",
+      "bytes": 367276,
+      "sha256": "c340b3a68d3e494290db3952293cbb64f01a8ea1ac75ae0ac6980a3418782415"
+    },
+    {
+      "filename": "libstemmer0d_2.2.0-4+b2_amd64.deb",
+      "bytes": 118780,
+      "sha256": "ee9510a4f48b6efad845cad80b8773d72219291d325e4e3c3d07b3930a7bf2ee"
+    },
+    {
+      "filename": "libwayland-dev_1.23.1-3_amd64.deb",
+      "bytes": 73892,
+      "sha256": "66055b7df9a6c4b15fe0b52a42a76680bb4d0f4d1083800e7cd7ba26e59e68ed"
+    },
+    {
+      "filename": "libxkbcommon-dev_1.7.0-2_amd64.deb",
+      "bytes": 53644,
+      "sha256": "b62327152ae59bec442c0d7ae893520a3a3a2381100c83332e4a3497157ce5ec"
+    },
+    {
+      "filename": "libxmlb2_0.3.22-1_amd64.deb",
+      "bytes": 63096,
+      "sha256": "21288db65dd4b5b4e7f054674d383a5af328663d0cd81e6871e8bcde221b2f0e"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+ Downloading crates ...
+  Downloaded rfd v0.16.1
+   Compiling naga-types v30.0.2
+   Compiling wgpu v30.0.2
+   Compiling rfd v0.16.1
+   Compiling wgpu-types v30.0.2
+   Compiling naga v30.0.2
+   Compiling wgpu-naga-bridge v30.0.2
+   Compiling wgpu-hal v30.0.2
+   Compiling wgpu-core-deps-windows-linux-android v30.0.2
+   Compiling wgpu-core v30.0.2
+   Compiling glyphon v0.12.0
+   Compiling noa-gpui-render-wgpu v0.2.1
+   Compiling noa-gpui-platform v0.2.1
+   Compiling repo-browser v0.0.0 (/workspace/scratch/feabed5ad238/Noa/widgets/repo-browser)
+    Finished `dev` profile [unoptimized] target(s) in 52.30s

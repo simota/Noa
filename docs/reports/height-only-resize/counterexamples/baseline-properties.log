@@ -1,0 +1,28 @@
+   Compiling noa-grid v0.9.33 (/workspace/scratch/feabed5ad238/Noa-baseline/crates/noa-grid)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.10s
+     Running tests/resize_height_properties.rs (/workspace/scratch/feabed5ad238/Noa-baseline/target/debug/deps/resize_height_properties-46692b0f59f3a6cf)
+
+running 5 tests
+test bounded_height_growth_matches_vector_model ... bounded_cases=3456; Coverage { operations: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], growths: 3456, with_history: 1920, exhaust_history: 600, above_bottom: 1296, soft_wrapped: 0, wide_pad: 0, saved_cursor: 3456, selected: 3456, searched: 3456, pinned: 0, after_feed: 0, after_trim: 0 }
+ok
+test generated_height_growth ...
+thread 'generated_height_growth' (159) panicked at crates/noa-grid/tests/resize_height_properties.rs:751:13:
+seed=1, steps=400, package=0.9.33, property=row_cells, detail=row 10: expected [Cell { ch: 'c', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: ' ', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(WIDE_PAD), grapheme: None }], actual [Cell { ch: 'c', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: ' ', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }], minimal=3 operations; replay with NOA_HEIGHT_REPLAY=/workspace/scratch/feabed5ad238/Noa-baseline/crates/noa-grid/../../target/height-resize-failures/1-minimal.txt
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test growth_copies_a_selection_that_previously_extended_beyond_storage ... ok
+test growth_keeps_cursor_on_wide_spacer ... ok
+test growth_keeps_wide_wrap_filler ...
+thread 'growth_keeps_wide_wrap_filler' (174) panicked at crates/noa-grid/tests/resize_height_properties.rs:304:54:
+called `Result::unwrap()` on an `Err` value: Failure { property: "row_cells", detail: "row 0: expected [Cell { ch: 'a', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: 'b', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: 'c', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: ' ', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(WIDE_PAD), grapheme: None }], actual [Cell { ch: 'a', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: 'b', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: 'c', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }, Cell { ch: ' ', fg: Default, bg: Default, underline_color: None, hyperlink: None, attrs: CellAttrs(0x0), grapheme: None }]", step: 0 }
+FAILED
+
+failures:
+
+failures:
+    generated_height_growth
+    growth_keeps_wide_wrap_filler
+
+test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+error: test failed, to rerun pass `-p noa-grid --test resize_height_properties`

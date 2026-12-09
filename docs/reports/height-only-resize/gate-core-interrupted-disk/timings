@@ -1,0 +1,7 @@
+format	5s
+boundaries	10s
+diff-guards	0s
+registration	0s
+clippy	113s
+build	52s
+test	85s

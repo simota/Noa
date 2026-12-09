@@ -1,0 +1,12 @@
+seed=1
+steps=128
+package=0.9.33
+failure=Failure { property: "history_boundary", detail: "expected 9, actual 1", step: 7 }
+rustc=rustc 1.92.0 (ded5c06cf 2025-12-08)
+
+commit=99fe59ceff82b660033278c53b0cacee70f35bf3
+
+source files=["crates/noa-grid/src/screen/reflow.rs", "crates/noa-grid/src/scrollback.rs", "crates/noa-grid/tests/resize_height_properties.rs"]
+blob hashes=8a91154b97ad8e7fbb00009c6bb14affb5c0154e
+f854fc78b24052598ec51ab7064b1fea4dbb6d1c
+fcaf8144ed6882dd4536eceb9c90d83915459b82

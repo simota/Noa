@@ -1,0 +1,103 @@
+== diff-guards
+   ok
+== registration
+   ok
+== browser
+   ok
+== discussion
+   ok
+== competition
+   ok
+== review
+   ok
+== verify
+   ok
+== tasks
+   ok
+== scaffold
+   FAILED: see .verify/scaffold.log
+test setup::tests::tasks_have_stable_keys_and_a_closed_header_even_with_hostile_values ... ok
+test store::tests::a_line_torn_inside_utf8_hides_no_later_observation ... ok
+test store::tests::rescanning_merges_without_duplicates ... ok
+test setup::tests::validation_targets_and_python_configuration_are_real_evidence ... ok
+test store::tests::the_repo_key_is_the_name_and_a_hash_of_the_canonical_path ... ok
+test time::tests::civil_dates ... ok
+test time::tests::dates_are_checked ... ok
+test verify_log::tests::a_new_round_clears_the_decision ... ok
+test verify_log::tests::a_torn_last_line_is_skipped ... ok
+test verify_log::tests::a_line_holding_several_events_is_read_in_order ... ok
+test verify_log::tests::blank_lines_are_skipped ... ok
+test verify_log::tests::a_whole_line_that_is_not_a_batch_is_corruption ... ok
+test setup::tests::workflows_are_sorted_bounded_and_do_not_follow_file_links ... ok
+test verify_log::tests::extending_rounds_reopens_a_closed_session ... ok
+test verify_log::tests::missing_and_unreadable ... ok
+test verify_log::tests::uncommitted_changes_have_no_commit ... ok
+test verify_log::tests::registered_running_finished ... ok
+test verify_log::tests::a_log_written_by_verify_is_read ... ok
+test store::tests::a_scan_a_link_and_a_skip_leave_the_repo_byte_identical ... ok
+test store::tests::files_round_trip_and_the_log_folds ... ok
+test store::tests::an_unreadable_history_is_never_overwritten ... ok
+test scan::tests::this_repository_scans_without_an_unknown_source ... ok
+
+failures:
+
+---- gitread::tests::the_root_is_the_nearest_ancestor_with_git stdout ----
+
+thread 'gitread::tests::the_root_is_the_nearest_ancestor_with_git' (4841) panicked at src/gitread.rs:208:9:
+assertion `left == right` failed: no repo: the directory itself
+  left: "/workspace/scratch/feabed5ad238"
+ right: "/workspace/scratch/feabed5ad238/tmp/.tmpp9f5vE/plain"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    gitread::tests::the_root_is_the_nearest_ancestor_with_git
+
+test result: FAILED. 83 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+error: test failed, to rerun pass `--lib`
+== workflow
+   FAILED: see .verify/workflow.log
+---- client::tests::receipt_lookup_returns_valid_statuses_without_reclassifying_them stdout ----
+
+thread 'client::tests::receipt_lookup_returns_valid_statuses_without_reclassifying_them' (7063) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::response_loss_reports_uncertainty_without_resending stdout ----
+
+thread 'client::tests::response_loss_reports_uncertainty_without_resending' (7068) panicked at src/client.rs:1034:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::submit_classifies_receipts_in_both_success_and_error_responses stdout ----
+
+thread 'client::tests::submit_classifies_receipts_in_both_success_and_error_responses' (7070) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- client::tests::submit_does_not_trust_another_requests_receipt_or_unsupported_schema stdout ----
+
+thread 'client::tests::submit_does_not_trust_another_requests_receipt_or_unsupported_schema' (7072) panicked at src/client.rs:680:72:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- service::tests::socket_guard_does_not_remove_a_replacement_file stdout ----
+
+thread 'service::tests::socket_guard_does_not_remove_a_replacement_file' (8316) panicked at src/service.rs:761:52:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+
+failures:
+    client::tests::contradictory_success_and_error_payloads_do_not_establish_acceptance
+    client::tests::malformed_receipts_leave_submission_outcomes_unknown
+    client::tests::receipt_lookup_does_not_treat_a_status_response_as_a_missing_receipt
+    client::tests::receipt_lookup_refuses_invalid_receipts_including_error_details
+    client::tests::receipt_lookup_returns_valid_statuses_without_reclassifying_them
+    client::tests::response_loss_reports_uncertainty_without_resending
+    client::tests::submit_classifies_receipts_in_both_success_and_error_responses
+    client::tests::submit_does_not_trust_another_requests_receipt_or_unsupported_schema
+    service::tests::socket_guard_does_not_remove_a_replacement_file
+
+test result: FAILED. 164 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.38s
+
+error: test failed, to rerun pass `--lib`
+   hint: noa-pty tests need openpty and noa-ipc/noa-app ctl tests bind loopback;
+         a sandbox denies both (PermissionDenied): rerun with the sandbox disabled
+== ember

@@ -1,0 +1,125 @@
+ Downloading crates ...
+  Downloaded tempfile v3.27.0
+   Compiling thiserror v2.0.21
+   Compiling getrandom v0.4.3
+   Compiling tempfile v3.27.0
+   Compiling naga-types v30.0.2
+   Compiling gpu-allocator v0.28.0
+   Compiling naga v30.0.2
+   Compiling wgpu-types v30.0.2
+   Compiling wgpu-naga-bridge v30.0.2
+   Compiling wgpu-hal v30.0.2
+   Compiling wgpu-core-deps-windows-linux-android v30.0.2
+   Compiling wgpu-core v30.0.2
+   Compiling wgpu v30.0.2
+   Compiling glyphon v0.12.0
+   Compiling noa-gpui-render-wgpu v0.2.1
+   Compiling noa-gpui-platform v0.2.1
+   Compiling scaffold v0.0.0 (/workspace/scratch/feabed5ad238/Noa/widgets/scaffold)
+    Finished `dev` profile [unoptimized] target(s) in 44.87s
+    Finished `test` profile [unoptimized] target(s) in 0.72s
+     Running unittests src/lib.rs (target/debug/deps/scaffold-7be81a090d61b269)
+
+running 84 tests
+test gitread::tests::a_detached_head ... ok
+test gitread::tests::packed_refs ... ok
+test gitread::tests::a_plain_repo_on_a_branch ... ok
+test gitread::tests::a_linked_worktree_reads_the_common_dir ... ok
+test gitread::tests::the_root_is_the_nearest_ancestor_with_git ... FAILED
+test handoff::tests::header_values_stay_on_one_line ... ok
+test gitread::tests::an_invalid_git_file_does_not_change_the_project_root ... ok
+test gitread::tests::failures_give_none ... ok
+test handoff::tests::a_linked_noa_folder_is_refused ... ok
+test handoff::tests::the_task_matches_the_golden_file ... ok
+test hash::tests::known_vectors ... ok
+test model::tests::a_finished_pass_counts_only_on_the_current_commit ... ok
+test model::tests::a_contradictory_history_names_its_first_bad_entry ... ok
+test model::tests::a_registered_or_running_verify_is_not_run_never_verified ... ok
+test model::tests::adopting_without_evidence_is_refused ... ok
+test model::tests::candidate_ids_are_stable_and_distinct ... ok
+test model::tests::improvement_status_is_derived ... ok
+test model::tests::lifecycle_is_the_last_decision ... ok
+test handoff::setup::tests::headers_are_bounded_and_body_markers_do_not_match ... ok
+test handoff::setup::tests::a_second_window_cannot_pass_the_first_windows_lock ... ok
+test handoff::tests::linking_a_session_stores_only_its_reference ... ok
+test model::tests::the_newest_finished_or_skip_decides ... ok
+test registry::tests::a_linked_folder_is_not_written_through ... ok
+test model::tests::transitions_follow_the_table ... ok
+test scan::source::tests::dispatch_matches_one_line_and_braced_arms ... ok
+test registry::tests::registry_round_trip ... ok
+test scan::source::tests::function_bodies_end_at_their_indented_brace ... ok
+test registry::tests::the_canonical_format_round_trips ... ok
+test scan::source::tests::lines_drop_cr_and_the_final_empty_piece ... ok
+test scan::source::tests::line_patterns ... ok
+test scan::source::tests::helper_consts_and_fields ... ok
+test registry::tests::invalid_registries_are_refused ... ok
+test handoff::setup::tests::a_task_is_reused_after_restart_and_recreated_after_deletion ... ok
+test handoff::tests::create_task_writes_a_skill_conformant_file_and_links_it ... ok
+test scan::source::tests::reading_errors_are_the_spec_strings ... ok
+test scan::tests::no_widgets_folder_is_an_unknown_source ... ok
+test scan::tests::a_clean_repo_is_consistent ... ok
+test scan::tests::a_widget_with_no_launch_const_is_missing_once ... ok
+test scan::tests::registry_checks_name_the_first_failure ... ok
+test scan::tests::every_remaining_rule_fires ... ok
+test registry::tests::first_registration_refuses_links_at_each_write_boundary ... ok
+test scan::tests::missing_verify_and_packaging ... ok
+test setup::tests::alias_cache_does_not_bypass_a_replaced_paths_symlink_check ... ok
+test scan::tests::the_json_has_exactly_the_i2_keys ... ok
+test setup::tests::a_node_project_exposes_real_entry_points_without_running_them ... ok
+test setup::tests::an_unreadable_root_is_unknown_and_produces_one_source ... ok
+test setup::tests::an_empty_directory_has_a_useful_plan_without_phantom_sources ... ok
+test setup::tests::a_generic_crates_symlink_does_not_enable_noa_or_change_the_setup_task ... ok
+test setup::tests::distinct_case_files_and_hardlinked_roles_are_preserved ... ok
+test registry::tests::first_registration_is_atomic_and_never_replaces_a_registry ... ok
+test registry::tests::saving_writes_canonically_and_refuses_an_outside_change ... ok
+test setup::tests::leaf_and_intermediate_links_are_not_followed ... ok
+test setup::tests::case_aliases_do_not_spend_the_read_budget_twice ... ok
+test setup::tests::one_document_can_satisfy_two_checks_without_duplicate_assets ... ok
+test scan::tests::unreadable_sources_make_the_report_unknown ... ok
+test scan::tests::os_differences_are_explained_by_a_reason_or_reported ... ok
+test setup::tests::the_default_npm_placeholder_is_not_a_verification_entry ... ok
+test setup::tests::only_noa_registration_signals_enable_its_checker ... ok
+test setup::tests::language_signals_and_standard_commands_are_kept_distinct ... ok
+test setup::tests::case_aliases_share_sources_evidence_assets_and_unknown_results ... ok
+test setup::tests::unreadable_and_invalid_files_never_count_as_found ... ok
+test store::tests::a_scan_with_an_unknown_source_resolves_nothing ... ok
+test setup::tests::tasks_have_stable_keys_and_a_closed_header_even_with_hostile_values ... ok
+test store::tests::a_line_torn_inside_utf8_hides_no_later_observation ... ok
+test store::tests::rescanning_merges_without_duplicates ... ok
+test setup::tests::validation_targets_and_python_configuration_are_real_evidence ... ok
+test store::tests::the_repo_key_is_the_name_and_a_hash_of_the_canonical_path ... ok
+test time::tests::civil_dates ... ok
+test time::tests::dates_are_checked ... ok
+test verify_log::tests::a_new_round_clears_the_decision ... ok
+test verify_log::tests::a_torn_last_line_is_skipped ... ok
+test verify_log::tests::a_line_holding_several_events_is_read_in_order ... ok
+test verify_log::tests::blank_lines_are_skipped ... ok
+test verify_log::tests::a_whole_line_that_is_not_a_batch_is_corruption ... ok
+test setup::tests::workflows_are_sorted_bounded_and_do_not_follow_file_links ... ok
+test verify_log::tests::extending_rounds_reopens_a_closed_session ... ok
+test verify_log::tests::missing_and_unreadable ... ok
+test verify_log::tests::uncommitted_changes_have_no_commit ... ok
+test verify_log::tests::registered_running_finished ... ok
+test verify_log::tests::a_log_written_by_verify_is_read ... ok
+test store::tests::a_scan_a_link_and_a_skip_leave_the_repo_byte_identical ... ok
+test store::tests::files_round_trip_and_the_log_folds ... ok
+test store::tests::an_unreadable_history_is_never_overwritten ... ok
+test scan::tests::this_repository_scans_without_an_unknown_source ... ok
+
+failures:
+
+---- gitread::tests::the_root_is_the_nearest_ancestor_with_git stdout ----
+
+thread 'gitread::tests::the_root_is_the_nearest_ancestor_with_git' (4841) panicked at src/gitread.rs:208:9:
+assertion `left == right` failed: no repo: the directory itself
+  left: "/workspace/scratch/feabed5ad238"
+ right: "/workspace/scratch/feabed5ad238/tmp/.tmpp9f5vE/plain"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    gitread::tests::the_root_is_the_nearest_ancestor_with_git
+
+test result: FAILED. 83 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+error: test failed, to rerun pass `--lib`

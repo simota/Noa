@@ -1,0 +1,17 @@
+
+running 1 test
+test gitread::tests::the_root_is_the_nearest_ancestor_with_git ... FAILED
+
+failures:
+
+failures:
+    gitread::tests::the_root_is_the_nearest_ancestor_with_git
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 83 filtered out; finished in 0.00s
+
+
+thread 'gitread::tests::the_root_is_the_nearest_ancestor_with_git' (140) panicked at src/gitread.rs:208:9:
+assertion `left == right` failed: no repo: the directory itself
+  left: "/workspace/scratch/feabed5ad238"
+ right: "/workspace/scratch/feabed5ad238/tmp/.tmp9Mzbx5/plain"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

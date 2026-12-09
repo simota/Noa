@@ -15,6 +15,8 @@ pub(crate) struct Pane {
     pub process: Option<String>,
     pub busy: bool,
     pub attention: bool,
+    /// The agent waits for an approval, which Ember offers to give.
+    pub permission: bool,
 }
 
 impl Pane {
@@ -28,6 +30,7 @@ impl Pane {
             busy: card.busy,
             // An agent's own approval-pending report counts as waiting too.
             attention: card.attention || card.agent_needs_attention(),
+            permission: card.awaits_permission(),
         }
     }
 }
@@ -73,6 +76,7 @@ pub(crate) struct PaneRow {
     /// Line 2: `branch · ~/cwd`.
     pub detail: String,
     pub state: PaneState,
+    pub permission: bool,
 }
 
 /// Remembers the previous `busy` of each pane so a running → quiet
@@ -126,6 +130,7 @@ impl Tracker {
                 title: title(panel),
                 detail: detail(panel, home),
                 state: self.state(panel),
+                permission: panel.permission,
             })
             .collect();
         rows.sort_by_key(|row| row.state.rank());
@@ -209,6 +214,7 @@ mod tests {
             process: None,
             busy,
             attention,
+            permission: false,
         }
     }
 
@@ -290,7 +296,13 @@ mod tests {
         });
         let pane = Pane::from_card(id, &card);
         assert!(pane.attention);
+        assert!(pane.permission);
         assert_eq!(Tracker::default().state(&pane), PaneState::Waiting);
+
+        card.agent_status.as_mut().unwrap().state = noa_grid::AgentState::Input;
+        let pane = Pane::from_card(id, &card);
+        assert!(pane.attention);
+        assert!(!pane.permission);
     }
 
     #[test]

@@ -61,7 +61,13 @@ impl App {
         for (id, card) in &cards {
             id.hash(&mut hasher);
             (card.display_name(), &card.cwd, &card.branch, &card.process).hash(&mut hasher);
-            (card.busy, card.attention, card.agent_needs_attention()).hash(&mut hasher);
+            (
+                card.busy,
+                card.attention,
+                card.agent_needs_attention(),
+                card.awaits_permission(),
+            )
+                .hash(&mut hasher);
         }
         let signature = hasher.finish();
         if ember.signature == Some(signature) {

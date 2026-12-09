@@ -487,6 +487,13 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
             UserEvent::HelperProgramFailed(message) => self.show_notice_toast(message),
+            UserEvent::EmberApprove(id) => {
+                // No dialog left on the screen to answer: show the pane.
+                if !self.approve_pane(id) {
+                    #[cfg(target_os = "macos")]
+                    self.ember_jump(id);
+                }
+            }
             UserEvent::EmberJump(id) => {
                 #[cfg(target_os = "macos")]
                 self.ember_jump(id);

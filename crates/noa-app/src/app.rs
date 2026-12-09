@@ -290,6 +290,9 @@ pub struct App {
     progress_flashes: HashMap<SessionCardId, ProgressFlash>,
     /// Short-lived card flash after an automatic approval is injected.
     auto_approve_flash_until: HashMap<SessionCardId, Instant>,
+    /// The dialog each pane's Approve (Ember, the permission panel) last
+    /// answered, so a double click sends one answer.
+    person_approvals: crate::auto_approve::PersonApprovals,
     /// The `(window, pane)` currently carrying a non-`None` `Surface::hover_link`,
     /// if any — tracked so [`App::sync_hover_link`] can clear it when the
     /// mouse moves to a different pane/window (or off any pane) without
@@ -926,6 +929,7 @@ impl App {
             attention_flash_until: HashMap::new(),
             progress_flashes: HashMap::new(),
             auto_approve_flash_until: HashMap::new(),
+            person_approvals: Default::default(),
             hovered_link: None,
             path_probe_cache: HashMap::new(),
             next_path_probe_generation: 0,

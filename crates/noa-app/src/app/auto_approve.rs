@@ -1,5 +1,5 @@
 use super::*;
-use crate::auto_approve::{self, AutoApproveSignature, DetectContext};
+use crate::auto_approve::{self, Approval, AutoApproveSignature, DetectContext, MatchedPrompt};
 use crate::io_thread::{AutoApproveFeedback, QueueInputResult, set_tab_auto_approve_enabled};
 use crate::session_store::{AutoApproveAuditEntry, SessionDelta};
 use crate::sidebar::agent_display_name;
@@ -151,6 +151,62 @@ impl App {
         self.mark_overview_tile_dirty(OverviewTileId::new(window_id, pane_id));
         self.request_sidebar_redraw();
         self.request_window_redraw(window_id);
+    }
+
+    /// The permission dialog `id`'s pane shows that one press of Approve
+    /// answers, with the screen's live rows it was found in. `None` for a
+    /// remote pane, or one whose foreground program is not the agent the
+    /// dialog belongs to.
+    pub(super) fn person_prompt(&self, id: SessionCardId) -> Option<(MatchedPrompt, Vec<String>)> {
+        let agent = self.session_store.get(&id)?.agent;
+        if !agent.can_auto_approve(agent.kind) {
+            return None;
+        }
+        let surface = self
+            .windows
+            .get(&WindowId::from(id.window_id.0))?
+            .surfaces
+            .get(&id.pane_id)?;
+        let SurfaceTransport::Local(_) = &surface.transport else {
+            return None;
+        };
+        let terminal = surface.terminal.lock();
+        let rows = auto_approve::live_rows_from_terminal(&terminal);
+        let cursor = terminal.active().cursor;
+        let matched = auto_approve::find_person_prompt(
+            &rows,
+            Point {
+                x: cursor.x,
+                y: cursor.y,
+            },
+            agent.kind,
+            terminal.agent_awaits_answer(),
+        )?;
+        Some((matched, rows))
+    }
+
+    /// Approve pressed in Ember or the permission panel: answer the dialog
+    /// on `id`'s screen now with its first choice. Nothing is sent when no
+    /// dialog is there any more (already answered, or scrolled away).
+    pub(super) fn approve_pane(&mut self, id: SessionCardId) -> bool {
+        let Some((matched, _)) = self.person_prompt(id) else {
+            return false;
+        };
+        let window_id = WindowId::from(id.window_id.0);
+        let mut approvals = std::mem::take(&mut self.person_approvals);
+        let approval = approvals.approve(id, matched.region_hash, Instant::now(), || {
+            matches!(
+                self.queue_pane_pty_bytes(window_id, id.pane_id, matched.signature.bytes()),
+                QueueInputResult::Queued | QueueInputResult::Deferred
+            )
+        });
+        self.person_approvals = approvals;
+        if approval == Approval::Sent {
+            self.mark_overview_tile_dirty(OverviewTileId::new(window_id, id.pane_id));
+            self.request_sidebar_redraw();
+            self.request_window_redraw(window_id);
+        }
+        approval != Approval::NotSent
     }
 
     pub(super) fn toggle_auto_approve(&mut self) {

@@ -128,7 +128,12 @@ state. Generic BEL/OSC notifications retain the neutral `notification` label.
 ### Claude Code hooks
 
 Claude Code reports its state on its own through OSC 7501, so these hooks are
-optional; they add tool names and the `PermissionRequest` moment.
+optional; they add tool names and the `PermissionRequest` moment. On
+`SessionStart` the script reports `claude --resume <session_id>` as the pane's
+resume command (Program Resume Protocol, signed with the pane's
+`OSC7577_TOKEN`) in place of the `clear` report, so session restore brings the
+conversation back; on `SessionEnd` it clears that resume command in place of
+the `clear` report.
 
 The included `scripts/noa-agent-hook.py` reports only event kinds and tool
 names, and reads no transcripts. Claude Code runs hooks without a controlling

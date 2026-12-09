@@ -306,6 +306,7 @@ impl SessionCard {
         })
     }
     /// The agent reported that it waits for an approval.
+    #[cfg(target_os = "macos")]
     pub fn awaits_permission(&self) -> bool {
         self.agent_status
             .as_ref()

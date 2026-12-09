@@ -184,6 +184,7 @@ impl App {
     fn split_tree_to_node(&self, window_id: WindowId, tree: &SplitTree) -> session::PaneNode {
         match tree {
             SplitTree::Leaf { pane } => session::PaneNode::Leaf {
+                resume: self.pane_resume_command(window_id, *pane),
                 cwd: self.pane_cwd(window_id, *pane),
                 // Only claim a snapshot while persistence is on: with the key
                 // absent, the launch collector treats the file as an orphan
@@ -263,11 +264,19 @@ impl App {
         if !self.config.window_save_state.restores() || self.config.cli_grid_override {
             return;
         }
-        let Some(state) = saved else {
+        let Some(mut state) = saved else {
             return;
         };
         if state.windows.is_empty() {
             return;
+        }
+        if let Some(path) = noa_config::session_state_path()
+            && let Err(err) = session::forget_resume_commands(&path, &state)
+        {
+            log::warn!(
+                "session restore: not resuming programs, as the session file kept them: {err}"
+            );
+            state.forget_resume_commands();
         }
         self.restoring = true;
         self.restore_session(event_loop, &state);
@@ -323,6 +332,12 @@ impl App {
                         window_id,
                         root_pane,
                         tab.split.first_leaf_scrollback(),
+                    );
+                    self.resume_program(
+                        window_id,
+                        root_pane,
+                        tab.split.first_leaf_resume(),
+                        tab.split.first_leaf_cwd().as_deref(),
                     );
                 }
                 self.materialize_tab(window_id, tab);
@@ -498,8 +513,99 @@ impl App {
                 continue;
             }
             self.restore_pane_record(window_id, leaf.pane, leaf.scrollback.clone());
+            self.resume_program(
+                window_id,
+                leaf.pane,
+                leaf.resume.clone(),
+                leaf.cwd.as_deref(),
+            );
         }
         self.relayout_and_resize_window(window_id);
+    }
+
+    /// Record the authenticated Program Resume reports, in the order they
+    /// were sent, on the pane that sent them, and save the session when the
+    /// record changed, so a crash afterwards still finds it.
+    pub(super) fn record_program_resumes(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        reports: Vec<noa_grid::ProgramResumeReport>,
+    ) {
+        let Some(window_id) = self.resolve_pane_window(window_id, pane_id) else {
+            return;
+        };
+        let Some(surface) = self
+            .windows
+            .get_mut(&window_id)
+            .and_then(|state| state.surfaces.get_mut(&pane_id))
+        else {
+            return;
+        };
+        let pane_child = surface.child_pid;
+        let procs = noa_pty::ProcSnapshot::capture().procs;
+        let before = surface.program_resume.clone();
+        surface.program_resume = crate::program_resume::apply_reports(
+            surface.program_resume.take(),
+            reports,
+            crate::program_resume::token(),
+            crate::program_resume::now_secs(),
+            |pid| crate::program_resume::owner_start_in_pane(&procs, pid, pane_child?),
+        );
+        if surface.program_resume != before {
+            self.persist_session();
+        }
+    }
+
+    /// The pane's resume command for the saved session, while the program
+    /// that reported it still runs.
+    fn pane_resume_command(
+        &self,
+        window_id: WindowId,
+        pane: PaneId,
+    ) -> Option<session::ResumeCommand> {
+        let command = self
+            .windows
+            .get(&window_id)?
+            .surfaces
+            .get(&pane)?
+            .program_resume
+            .as_ref()?;
+        let procs = noa_pty::ProcSnapshot::capture().procs;
+        crate::program_resume::owner_still_runs(&procs, command).then(|| session::ResumeCommand {
+            argv: command.argv.clone(),
+            cwd: command.cwd.clone(),
+        })
+    }
+
+    /// Type a restored pane's resume command into its shell, once: the
+    /// pane's own record starts empty, so the program must report again to
+    /// be resumed after the next restart. A pane whose `command` is not a
+    /// shell gets nothing typed into it.
+    fn resume_program(
+        &mut self,
+        window_id: WindowId,
+        pane: PaneId,
+        resume: Option<session::ResumeCommand>,
+        pane_cwd: Option<&str>,
+    ) {
+        let Some(resume) = resume else {
+            return;
+        };
+        let runs_shell = self
+            .windows
+            .get(&window_id)
+            .and_then(|state| state.surfaces.get(&pane))
+            .is_some_and(|surface| surface.runs_shell);
+        if !runs_shell {
+            return;
+        }
+        let Some(line) =
+            crate::program_resume::command_line(&resume.argv, resume.cwd.as_deref(), pane_cwd)
+        else {
+            return;
+        };
+        self.write_pane_pty_bytes(window_id, pane, format!("{line}\r").into_bytes());
     }
 
     fn apply_window_frame(&self, window_id: WindowId, frame: Option<&session::WindowFrame>) {
@@ -547,6 +653,7 @@ struct LeafSpec {
     /// The leaf's persisted scrollback key, restored into the pane once its
     /// surface exists.
     scrollback: Option<String>,
+    resume: Option<session::ResumeCommand>,
     is_root: bool,
 }
 
@@ -563,6 +670,7 @@ fn build_split_tree(
             cwd,
             remote,
             scrollback,
+            resume,
             ..
         } => {
             let (pane, is_root) = minter.mint();
@@ -571,6 +679,7 @@ fn build_split_tree(
                 cwd: cwd.clone(),
                 remote: remote.clone(),
                 scrollback: scrollback.clone(),
+                resume: resume.clone(),
                 is_root,
             });
             SplitTree::leaf(pane)
@@ -758,12 +867,14 @@ mod tests {
             orientation: session::Orientation::Horizontal,
             ratio: 0.5,
             first: Box::new(session::PaneNode::Leaf {
+                resume: None,
                 cwd: None,
                 remote: Some(remote.clone()),
                 scrollback: None,
                 floats: Vec::new(),
             }),
             second: Box::new(session::PaneNode::Leaf {
+                resume: None,
                 cwd: Some("/local".to_string()),
                 remote: None,
                 scrollback: None,

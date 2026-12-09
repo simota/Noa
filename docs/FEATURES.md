@@ -168,7 +168,7 @@ For the type, allowed values, defaults, and clamp/fallback rules of every key, s
 
 ## Session and shell integration
 
-- **Session restore**: saves/restores window / tab / split layout
+- **Session restore**: saves/restores window / tab / split layout; a program that reported its resume command (Program Resume Protocol, OSC 7577, or Noa's `OSC 777;noa-resume;` envelope for senders limited to OSC 777) is started again in its restored pane, once
 - **Shell integration**: OSC 133 (prompt/command boundaries) + OSC 7 (cwd). Bundles bash / zsh / fish scripts under `shell-integration/`; `shell-integration` turns it off (`none`) or forces one shell's script (`bash` / `zsh` / `fish`)
 - **Launch settings**: `command` picks the program every new pane runs (another shell, still a login shell with integration, or any program or command line), `initial-command` the first pane's, `working-directory` where panes start (`--working-directory` for one launch), `window-inherit-working-directory = false` stops new tabs/splits from following the focused pane's directory, `env` adds or removes variables, and `term` sets `TERM`. Read at every spawn, so a reload applies to the next pane
 - **Jump between prompts**: ⌘↑ / ⌘↓ to scroll to the previous/next prompt

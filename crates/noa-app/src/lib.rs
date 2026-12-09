@@ -80,6 +80,7 @@ mod memory;
 mod mouse;
 mod notification;
 mod process_monitor;
+mod program_resume;
 mod record_view;
 mod remote_attach;
 mod scrollback_crypt;

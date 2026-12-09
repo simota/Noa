@@ -1922,6 +1922,7 @@ fn feed_remote_bytes<N: ConnectionNotifier>(
     let _ = terminal.take_pending_clipboard_writes();
     let _ = terminal.take_pending_kitty_clipboard();
     let _ = terminal.take_pending_window_resize();
+    let _ = terminal.take_pending_program_resumes();
     notifier.publish_overview(&terminal);
     drop(terminal);
     if bell {
@@ -2018,6 +2019,19 @@ fn next_nonzero_generation(current: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_remote_pane_keeps_no_program_resume_reports() {
+        let terminal = Arc::new(Mutex::new(Terminal::new(noa_core::GridSize::new(80, 24))));
+        let notifier = FakeNotifier::default();
+        let mut stream = noa_vt::Stream::new();
+        let report = format!(
+            "\x1b]7577;pid=1:time=1:argv=Y2xhdWRl:mac={}\x1b\\",
+            "0".repeat(64)
+        );
+        feed_remote_bytes(&mut stream, &terminal, report.as_bytes(), &notifier);
+        assert!(terminal.lock().take_pending_program_resumes().is_empty());
+    }
+
     use super::*;
     use std::collections::VecDeque;
 

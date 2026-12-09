@@ -663,6 +663,13 @@ pub fn spawn(
                             request,
                         });
                     }
+                    if !output.program_resumes.is_empty() {
+                        let _ = proxy.send_event(UserEvent::ProgramResume {
+                            window_id: current_card_target(&window_id, pane_id).0,
+                            pane_id,
+                            reports: std::mem::take(&mut output.program_resumes),
+                        });
+                    }
                     if output.mouse_shape_changed {
                         let _ = proxy.send_event(UserEvent::MouseShapeChanged(
                             current_card_target(&window_id, pane_id).0,

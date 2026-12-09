@@ -88,6 +88,10 @@ pub enum PaneNode {
         scrollback: Option<String>,
         /// The floating panes anchored to this pane.
         floats: Vec<FloatRecord>,
+        /// The command that brings back the program this pane ran, as the
+        /// program reported it (Program Resume Protocol). Written only when
+        /// present, so an older reader restores the pane as a plain shell.
+        resume: Option<ResumeCommand>,
     },
     Split {
         orientation: Orientation,
@@ -95,6 +99,12 @@ pub enum PaneNode {
         first: Box<PaneNode>,
         second: Box<PaneNode>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeCommand {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
 }
 
 /// Stable, non-secret identity needed to restore a remote leaf in a detached
@@ -138,6 +148,30 @@ impl PaneNode {
         match self {
             PaneNode::Leaf { scrollback, .. } => scrollback.clone(),
             PaneNode::Split { first, .. } => first.first_leaf_scrollback(),
+        }
+    }
+
+    fn has_resume(&self) -> bool {
+        match self {
+            PaneNode::Leaf { resume, .. } => resume.is_some(),
+            PaneNode::Split { first, second, .. } => first.has_resume() || second.has_resume(),
+        }
+    }
+
+    fn forget_resume(&mut self) {
+        match self {
+            PaneNode::Leaf { resume, .. } => *resume = None,
+            PaneNode::Split { first, second, .. } => {
+                first.forget_resume();
+                second.forget_resume();
+            }
+        }
+    }
+
+    pub fn first_leaf_resume(&self) -> Option<ResumeCommand> {
+        match self {
+            PaneNode::Leaf { resume, .. } => resume.clone(),
+            PaneNode::Split { first, .. } => first.first_leaf_resume(),
         }
     }
 
@@ -255,6 +289,19 @@ fn serialize_float(out: &mut String, float: &FloatRecord) {
     out.push('}');
 }
 
+fn serialize_resume(out: &mut String, resume: &ResumeCommand) {
+    out.push('{');
+    push_key(out, "argv");
+    push_array(out, &resume.argv, |out, word| push_string(out, word));
+    out.push(',');
+    push_key(out, "cwd");
+    match &resume.cwd {
+        Some(path) => push_string(out, path),
+        None => out.push_str("null"),
+    }
+    out.push('}');
+}
+
 fn serialize_node(out: &mut String, node: &PaneNode) {
     out.push('{');
     match node {
@@ -263,6 +310,7 @@ fn serialize_node(out: &mut String, node: &PaneNode) {
             remote,
             scrollback,
             floats,
+            resume,
         } => {
             push_key(out, "floats");
             push_array(out, floats, serialize_float);
@@ -286,6 +334,11 @@ fn serialize_node(out: &mut String, node: &PaneNode) {
             match scrollback {
                 Some(key) => push_string(out, key),
                 None => out.push_str("null"),
+            }
+            if let Some(resume) = resume {
+                out.push(',');
+                push_key(out, "resume");
+                serialize_resume(out, resume);
             }
         }
         PaneNode::Split {
@@ -517,6 +570,7 @@ fn parse_node(value: &json::Value, version: u32) -> Option<PaneNode> {
                 remote,
                 scrollback,
                 floats: parse_floats(object.field("floats")),
+                resume: object.field("resume").and_then(parse_resume),
             })
         }
         "split" => {
@@ -539,6 +593,25 @@ fn parse_node(value: &json::Value, version: u32) -> Option<PaneNode> {
     }
 }
 
+/// A malformed record is dropped alone: the pane still restores, as a shell.
+fn parse_resume(value: &json::Value) -> Option<ResumeCommand> {
+    let object = value.as_object()?;
+    let argv = object
+        .field("argv")?
+        .as_array()?
+        .iter()
+        .map(|word| word.as_str().map(str::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    if argv.is_empty() {
+        return None;
+    }
+    let cwd = match object.field("cwd") {
+        None | Some(json::Value::Null) => None,
+        Some(cwd) => Some(cwd.as_str()?.to_string()),
+    };
+    Some(ResumeCommand { argv, cwd })
+}
+
 fn parse_remote(value: &json::Value) -> Option<RemotePane> {
     let object = value.as_object()?;
     let endpoint = object.field("endpoint")?.as_str()?.trim();
@@ -557,13 +630,37 @@ fn parse_remote(value: &json::Value) -> Option<RemotePane> {
     })
 }
 
-/// Atomically write the session to `path`, creating the parent directory
+/// Rewrite the session at `path` without its resume commands, once they are
+/// being restored: a command runs once, and a later launch that finds the
+/// file unchanged (the last window closed, a crash) must not run it again.
+pub fn forget_resume_commands(path: &Path, state: &SessionState) -> std::io::Result<()> {
+    let mut forgotten = state.clone();
+    if forgotten.forget_resume_commands() {
+        save(path, &forgotten)?;
+    }
+    Ok(())
+}
+
+impl SessionState {
+    /// Drop every leaf's resume command; whether there was any.
+    pub fn forget_resume_commands(&mut self) -> bool {
+        let mut had_any = false;
+        for tab in self.windows.iter_mut().flat_map(|window| &mut window.tabs) {
+            had_any |= tab.split.has_resume();
+            tab.split.forget_resume();
+        }
+        had_any
+    }
+}
+
+/// Atomically write the session to `path`, readable by its owner only (a
+/// resume command can carry a secret), creating the parent directory
 /// (staging file + rename, unique per process and call — see
 /// [`crate::atomic_write`], B03 2026-09 audit #2). Which of two concurrent
 /// whole-file saves lands last is still unordered; only corruption is ruled
 /// out here.
 pub fn save(path: &Path, state: &SessionState) -> std::io::Result<()> {
-    crate::atomic_write::write_atomic(path, serialize(state).as_bytes())
+    crate::atomic_write::write_atomic_private(path, serialize(state).as_bytes())
 }
 
 /// Load and parse the session at `path`, or `None` if it is absent, unreadable,
@@ -963,6 +1060,7 @@ mod tests {
                         floats: Vec::new(),
                         title: Some("api server \u{65e5}\u{672c}\u{8a9e} \u{1f680}".to_string()),
                         split: PaneNode::Leaf {
+                            resume: None,
                             cwd: Some("/home/user".to_string()),
                             remote: None,
                             scrollback: None,
@@ -983,6 +1081,7 @@ mod tests {
                                 orientation: Orientation::Horizontal,
                                 ratio: 0.4,
                                 first: Box::new(PaneNode::Leaf {
+                                    resume: None,
                                     cwd: Some("/a".to_string()),
                                     remote: None,
                                     scrollback: None,
@@ -992,12 +1091,14 @@ mod tests {
                                     orientation: Orientation::Vertical,
                                     ratio: 0.25,
                                     first: Box::new(PaneNode::Leaf {
+                                        resume: None,
                                         cwd: None,
                                         remote: None,
                                         scrollback: None,
                                         floats: Vec::new(),
                                     }),
                                     second: Box::new(PaneNode::Leaf {
+                                        resume: None,
                                         cwd: Some("/b/c".to_string()),
                                         remote: None,
                                         scrollback: None,
@@ -1011,6 +1112,7 @@ mod tests {
                             floats: Vec::new(),
                             title: Some("logs \"quoted\"\\slash".to_string()),
                             split: PaneNode::Leaf {
+                                resume: None,
                                 cwd: None,
                                 remote: None,
                                 scrollback: None,
@@ -1041,12 +1143,14 @@ mod tests {
                 orientation: Orientation::Horizontal,
                 ratio: 0.33,
                 first: Box::new(PaneNode::Leaf {
+                    resume: None,
                     cwd: Some("/one".to_string()),
                     remote: None,
                     scrollback: None,
                     floats: Vec::new(),
                 }),
                 second: Box::new(PaneNode::Leaf {
+                    resume: None,
                     cwd: Some("/two".to_string()),
                     remote: None,
                     scrollback: None,
@@ -1054,6 +1158,7 @@ mod tests {
                 }),
             }),
             second: Box::new(PaneNode::Leaf {
+                resume: None,
                 cwd: None,
                 remote: None,
                 scrollback: None,
@@ -1093,6 +1198,7 @@ mod tests {
                     floats: Vec::new(),
                     title: None,
                     split: PaneNode::Leaf {
+                        resume: None,
                         cwd: Some("/path/with \"quote\"\tand\\slash".to_string()),
                         remote: None,
                         scrollback: None,
@@ -1135,6 +1241,7 @@ mod tests {
                     floats: Vec::new(),
                     title: None,
                     split: PaneNode::Leaf {
+                        resume: None,
                         cwd: None,
                         remote: Some(RemotePane {
                             endpoint: "server.local:61771".to_string(),
@@ -1170,12 +1277,14 @@ mod tests {
                         orientation: Orientation::Horizontal,
                         ratio: 0.5,
                         first: Box::new(PaneNode::Leaf {
+                            resume: None,
                             cwd: Some("/a".to_string()),
                             remote: None,
                             scrollback: Some("3f1c8a02b7d94e56".to_string()),
                             floats: Vec::new(),
                         }),
                         second: Box::new(PaneNode::Leaf {
+                            resume: None,
                             cwd: None,
                             remote: None,
                             scrollback: None,
@@ -1260,6 +1369,7 @@ mod tests {
 
     fn leaf(floats: Vec<FloatRecord>) -> PaneNode {
         PaneNode::Leaf {
+            resume: None,
             cwd: None,
             remote: None,
             scrollback: None,
@@ -1415,6 +1525,7 @@ mod tests {
     /// float on every fourth.
     fn large_sample(windows: usize, tabs: usize) -> SessionState {
         let leaf = |w: usize, t: usize, p: usize| PaneNode::Leaf {
+            resume: None,
             cwd: Some(format!(
                 "/Users/someone/src/github.com/org/project-{w}-{t}/crates/part-{p}"
             )),
@@ -1512,6 +1623,98 @@ mod tests {
             "bench_session_json[parse]: {:.1} ns/op bytes={} digest={digest:016x}",
             elapsed.as_nanos() as f64 / f64::from(ITERS),
             text.len()
+        );
+    }
+
+    fn resumed_session(resume: Option<ResumeCommand>) -> SessionState {
+        let mut state = sample();
+        if let PaneNode::Leaf { resume: slot, .. } = &mut state.windows[0].tabs[0].split {
+            *slot = resume;
+        }
+        state
+    }
+
+    #[test]
+    fn a_leafs_resume_command_round_trips() {
+        let state = resumed_session(Some(ResumeCommand {
+            argv: vec![
+                "claude".to_string(),
+                "--resume".to_string(),
+                "id \"quoted\" \u{65e5}".to_string(),
+            ],
+            cwd: Some("/home/user/project".to_string()),
+        }));
+        assert_eq!(parse(&serialize(&state)), Some(state.clone()));
+        assert_eq!(
+            state.windows[0].tabs[0]
+                .split
+                .first_leaf_resume()
+                .map(|resume| resume.argv[0].clone()),
+            Some("claude".to_string())
+        );
+    }
+
+    #[test]
+    fn a_leaf_without_a_resume_command_writes_no_resume_key() {
+        let text = serialize(&resumed_session(None));
+        assert!(!text.contains("\"resume\""), "{text}");
+    }
+
+    #[test]
+    fn a_malformed_resume_command_is_dropped_alone() {
+        let leaf = |resume: &str| {
+            format!(
+                r#"{{"version":4,"focused_window":0,"windows":[{{"frame":null,"focused_tab":0,
+                "tabs":[{{"focused_leaf":0,"title":null,
+                "split":{{"type":"leaf","cwd":"/a","remote":null,"scrollback":null,"resume":{resume}}}}}]}}]}}"#
+            )
+        };
+        for bad in [
+            r#"{"argv":[],"cwd":null}"#,
+            r#"{"argv":["claude",1],"cwd":null}"#,
+            r#"{"argv":"claude","cwd":null}"#,
+            r#"{"cwd":"/a"}"#,
+            r#"{"argv":["claude"],"cwd":7}"#,
+        ] {
+            let parsed = parse(&leaf(bad)).expect("the session still parses");
+            assert!(
+                matches!(
+                    &parsed.windows[0].tabs[0].split,
+                    PaneNode::Leaf { resume: None, cwd: Some(cwd), .. } if cwd == "/a"
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_saved_session_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("noa-session-mode-{}", std::process::id()));
+        let path = dir.join("noa").join("session.json");
+        save(&path, &sample()).expect("save must succeed");
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_session_read_for_restore_keeps_no_resume_command_on_disk() {
+        let dir = std::env::temp_dir().join(format!("noa-session-resume-{}", std::process::id()));
+        let path = dir.join("noa").join("session.json");
+        let state = resumed_session(Some(ResumeCommand {
+            argv: vec!["claude".to_string()],
+            cwd: None,
+        }));
+        save(&path, &state).expect("save must succeed");
+        let restored = load(&path);
+        forget_resume_commands(&path, restored.as_ref().unwrap()).expect("rewrite must succeed");
+        let on_disk = load(&path);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(restored, Some(state));
+        assert_eq!(
+            on_disk.map(|state| state.windows[0].tabs[0].split.first_leaf_resume()),
+            Some(None)
         );
     }
 }

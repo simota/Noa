@@ -1174,6 +1174,7 @@ impl App {
                 .env
                 .insert(0, ("NOA_QUICK_TERMINAL".to_string(), "1".to_string()));
         }
+        let runs_shell = pty_config.command.is_none();
         let spawn_kind = pty_config
             .command
             .as_ref()
@@ -1310,6 +1311,7 @@ impl App {
         surface.foreground_probe = foreground_probe;
         surface.surface_id = surface_id;
         surface.child_command = Some(child_command);
+        surface.runs_shell = runs_shell;
         surface.wait_after_command = script.is_some_and(|spawn| spawn.wait_after_command);
         self.session_store
             .register_spawn(Self::session_card_id(window_id, pane_id), spawn_kind);

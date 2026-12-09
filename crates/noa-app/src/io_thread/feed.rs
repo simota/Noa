@@ -70,6 +70,9 @@ pub(super) struct TerminalOutput {
     pub(super) progress_cue: Option<noa_grid::ProgressCue>,
     /// Last `CSI 8 t` window-resize request in this batch.
     pub(super) window_resize: Option<noa_grid::WindowResizeRequest>,
+    /// Program Resume reports in this batch, oldest first, not yet
+    /// authenticated.
+    pub(super) program_resumes: Vec<noa_grid::ProgramResumeReport>,
     pub(super) synchronized_output: bool,
     /// Trailing-flush deadline owed by this feed's throttled overview
     /// publish (Fix B defect 1: a burst's final feed can land inside the
@@ -338,6 +341,7 @@ pub(super) fn feed_terminal_batch<T: AsRef<[u8]>>(
         progress_update: term.take_pending_progress_update(),
         progress_cue: term.take_pending_progress_cue(),
         window_resize: term.take_pending_window_resize(),
+        program_resumes: term.take_pending_program_resumes(),
         synchronized_output: term.modes.synchronized_output(),
         overview_publish_pending,
         sidebar_upsert: None,

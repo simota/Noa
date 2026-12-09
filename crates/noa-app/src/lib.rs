@@ -79,6 +79,8 @@ mod macos_window;
 mod memory;
 mod mouse;
 mod notification;
+#[cfg(target_os = "macos")]
+mod permission_panel;
 mod process_monitor;
 mod program_resume;
 mod record_view;

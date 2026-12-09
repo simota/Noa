@@ -104,6 +104,7 @@ pub(crate) fn build_overrides(
     let mut auto_approve = None;
     let mut send_selection_send_enter = None;
     let mut ember = None;
+    let mut permission_panel = None;
     let mut keybinds = Vec::new();
     let mut command_palette_entries = Vec::new();
     let mut server_enable = None;
@@ -577,6 +578,9 @@ pub(crate) fn build_overrides(
             "ember" => {
                 ember = parse_bool_directive(path, directive, &mut diagnostics);
             }
+            "permission-panel" => {
+                permission_panel = parse_bool_directive(path, directive, &mut diagnostics);
+            }
             "keybind" => {
                 // An empty value restores the default bindings (R-3).
                 if directive.value.is_none() {
@@ -721,6 +725,7 @@ pub(crate) fn build_overrides(
             auto_approve,
             send_selection_send_enter,
             ember,
+            permission_panel,
             keybinds,
             command_palette_entries,
             server_enable,

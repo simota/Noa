@@ -247,6 +247,8 @@ pub struct AppConfig {
     pub send_selection_send_enter: bool,
     /// `ember`: show Ember in the macOS menu bar at launch.
     pub ember: bool,
+    /// `permission-panel`: float the waiting panes' approvals over every app.
+    pub permission_panel: bool,
     /// Raw `keybind = ...` entries from config. Parsed into the runtime
     /// [`crate::commands::KeybindEngine`] by `App::new` and live reload.
     pub keybinds: Vec<noa_config::KeybindConfig>,
@@ -412,6 +414,7 @@ impl AppConfig {
             auto_approve: config.auto_approve,
             send_selection_send_enter: config.send_selection_send_enter,
             ember: config.ember,
+            permission_panel: config.permission_panel,
             keybinds: config.keybinds,
             command_palette_entries: config.command_palette_entries,
             server_enable: config.server_enable,

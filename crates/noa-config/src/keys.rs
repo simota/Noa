@@ -95,6 +95,7 @@ pub const KEYS: &[KeySpec] = &[
     KeySpec::new("minimum-contrast", KeyKind::Scalar),
     KeySpec::new("mouse-shift-capture", KeyKind::Scalar),
     KeySpec::new("palette", KeyKind::Repeatable),
+    KeySpec::new("permission-panel", KeyKind::Scalar),
     KeySpec::new("quick-terminal-animation-duration", KeyKind::Scalar),
     KeySpec::new("quick-terminal-autohide", KeyKind::Scalar),
     KeySpec::new("quick-terminal-hotkey", KeyKind::Scalar),

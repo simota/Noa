@@ -1182,6 +1182,10 @@ pub struct StartupConfig {
     /// The View menu toggles it for the session. Default off. noa-specific
     /// key (no Ghostty analog).
     pub ember: bool,
+    /// `permission-panel`: while an agent waits for an approval, float a
+    /// panel over every app with its dialog and Approve. Default off.
+    /// noa-specific key (no Ghostty analog).
+    pub permission_panel: bool,
     /// `keybind`: repeatable in-app keybinding edits applied to the default
     /// [`noa-app`] keybinding engine in config order.
     pub keybinds: Vec<KeybindConfig>,
@@ -1316,6 +1320,7 @@ impl Default for StartupConfig {
             auto_approve: false,
             send_selection_send_enter: false,
             ember: false,
+            permission_panel: false,
             keybinds: Vec::new(),
             command_palette_entries: Vec::new(),
             server_enable: false,
@@ -1431,6 +1436,7 @@ pub struct ConfigOverrides {
     pub auto_approve: Option<bool>,
     pub send_selection_send_enter: Option<bool>,
     pub ember: Option<bool>,
+    pub permission_panel: Option<bool>,
     pub keybinds: Vec<KeybindConfig>,
     pub command_palette_entries: Vec<CommandPaletteEntryConfig>,
     pub server_enable: Option<bool>,
@@ -1564,6 +1570,7 @@ macro_rules! impl_redacted_config_debug {
                     .field("auto_approve", &self.auto_approve)
                     .field("send_selection_send_enter", &self.send_selection_send_enter)
                     .field("ember", &self.ember)
+                    .field("permission_panel", &self.permission_panel)
                     .field("keybinds", &self.keybinds)
                     .field("command_palette_entries", &self.command_palette_entries)
                     .field("server_enable", &self.server_enable)
@@ -1767,6 +1774,7 @@ impl ConfigOverrides {
                 .send_selection_send_enter
                 .or(self.send_selection_send_enter),
             ember: higher_priority.ember.or(self.ember),
+            permission_panel: higher_priority.permission_panel.or(self.permission_panel),
             keybinds,
             command_palette_entries,
             server_enable: higher_priority.server_enable.or(self.server_enable),
@@ -1957,6 +1965,7 @@ impl ConfigOverrides {
                 .send_selection_send_enter
                 .unwrap_or(base.send_selection_send_enter),
             ember: self.ember.unwrap_or(base.ember),
+            permission_panel: self.permission_panel.unwrap_or(base.permission_panel),
             keybinds,
             command_palette_entries,
             server_enable: self.server_enable.unwrap_or(base.server_enable),
@@ -2481,6 +2490,7 @@ mod tests {
                 auto_approve: false,
                 send_selection_send_enter: false,
                 ember: false,
+                permission_panel: false,
                 keybinds: Vec::new(),
                 command_palette_entries: Vec::new(),
                 server_enable: false,

@@ -140,7 +140,7 @@ impl Tracker {
 
 const MAX_LINE_CHARS: usize = 44;
 
-fn title(panel: &Pane) -> String {
+pub(crate) fn title(panel: &Pane) -> String {
     let name = panel.name.trim();
     let line = match panel.process.as_deref().map(str::trim).map(process_label) {
         Some(process) if !process.is_empty() && process != name => {
@@ -165,7 +165,7 @@ fn process_label(process: &str) -> &str {
     if bare_version { "claude" } else { process }
 }
 
-fn detail(panel: &Pane, home: Option<&str>) -> String {
+pub(crate) fn detail(panel: &Pane, home: Option<&str>) -> String {
     let cwd = tilde(&panel.cwd, home);
     let line = match panel.branch.as_deref().filter(|b| !b.is_empty()) {
         Some(branch) if !cwd.is_empty() => format!("{branch} · {cwd}"),

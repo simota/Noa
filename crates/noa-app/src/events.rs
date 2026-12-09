@@ -145,6 +145,12 @@ pub enum UserEvent {
     EmberJump(SessionCardId),
     /// Approve was picked under a pane in Ember's menu bar list.
     EmberApprove(SessionCardId),
+    /// Approve was pressed on a pane's card in the permission panel.
+    PermissionPanelApprove(SessionCardId),
+    /// Go to pane was pressed on a card in the permission panel.
+    PermissionPanelJump(SessionCardId),
+    /// The permission panel's close button was pressed.
+    PermissionPanelClosed,
     /// A widget program (`agent-dashboard.open`, `repo-browser.open`,
     /// `discussion.open`) exited unsuccessfully; the text says why, for a
     /// toast.

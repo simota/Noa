@@ -154,10 +154,10 @@ impl CommitInfo {
         format!("{} {}", self.short, self.subject)
     }
 
-    /// "作者 · 3時間前 · 4 files" — the line under the title.
+    /// "作者 · 3時間前 · 4 ファイル" — the line under the title.
     pub fn detail(&self, now: i64) -> String {
         format!(
-            "{} · {} · {} files",
+            "{} · {} · {} ファイル",
             self.author,
             relative_age(self.time, now),
             self.files

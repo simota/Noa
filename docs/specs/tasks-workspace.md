@@ -21,8 +21,8 @@ agent execution, source-derived columns and run files.
 
 ## Planning a request with Noa
 
-**Noaに計画を依頼** opens a request form from the header, navigation,
-empty list or command palette. Describe the desired result once and choose
+**Noaに計画を依頼** opens a request form from the header, the
+empty list or the command palette. Describe the desired result once and choose
 an installed Claude or Codex CLI as Noa's planning orchestrator. The
 planner returns the complete sequence of work, including relevant
 investigation, implementation and verification, instead of asking the
@@ -110,7 +110,7 @@ A new workspace opens as **List**. The sidebar offers:
 | Due today (今日が期限) | An unfinished task due on the local calendar day |
 | Overdue (期限超過) | An unfinished task due before the local calendar day |
 | Needs attention | The latest run is waiting for permission or input, reports an agent error, or its pane is gone without a result |
-| Triage | An open GitHub issue or code marker with no run and no manual work state |
+| Triage (未仕分け) | An open GitHub issue or code marker with no run and no manual work state |
 | Active | Effective work state Todo, In progress or In review |
 | Backlog | Effective work state Backlog |
 | Review | Effective work state In review |

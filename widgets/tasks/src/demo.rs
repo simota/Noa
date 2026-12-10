@@ -273,7 +273,7 @@ pub fn view() -> View {
             details,
         },
         agents: Some(vec![AgentKind::Claude, AgentKind::Codex, AgentKind::Agy]),
-        notice: Some("デモ表示（何も起動・保存しません）".into()),
+        notice: None,
         now: NOW,
     }
 }
@@ -438,6 +438,10 @@ impl Feed for DemoFeed {
 
     fn related(&self) -> Option<&BTreeMap<TaskRef, Related>> {
         Some(&self.related)
+    }
+
+    fn mode(&self) -> crate::ui::chrome::Mode {
+        crate::ui::chrome::Mode::Demo
     }
 
     fn planner(&self) -> Option<Box<PlanFn>> {

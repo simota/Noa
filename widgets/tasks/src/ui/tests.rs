@@ -1770,3 +1770,121 @@ fn auto_in_the_demo_the_canned_answer_shows_without_a_wake() {
         form_texts(&screen)
     );
 }
+
+fn shown_text(tree: &UiTree, id: WidgetId) -> Vec<String> {
+    if tree.is_hidden(id) {
+        return Vec::new();
+    }
+    let own = tree
+        .get::<Label>(id)
+        .map(|l| l.text().to_owned())
+        .or_else(|| tree.get::<Tag>(id).map(|t| t.text().to_owned()));
+    own.into_iter()
+        .chain(tree.children(id).iter().flat_map(|c| shown_text(tree, *c)))
+        .collect()
+}
+
+fn on_screen(screen: &Tasks) -> Vec<String> {
+    shown_text(&screen.tree, screen.tree.root().unwrap())
+}
+
+fn primary_buttons(tree: &UiTree, id: WidgetId) -> Vec<String> {
+    use noa_gpui_core::Widget;
+    if tree.is_hidden(id) {
+        return Vec::new();
+    }
+    let own = tree
+        .get::<Button>(id)
+        .filter(|b| b.key_equivalent().is_some_and(|s| s.key == Key::Enter))
+        .map(|b| b.label().to_owned());
+    own.into_iter()
+        .chain(
+            tree.children(id)
+                .iter()
+                .flat_map(|c| primary_buttons(tree, *c)),
+        )
+        .collect()
+}
+
+#[test]
+fn the_demo_is_said_once_in_the_status_bar_and_never_by_a_live_feed() {
+    let demo = demo_screen();
+    let shown = on_screen(&demo);
+    for word in [chrome::DEMO_BADGE, chrome::DEMO_SENTENCE] {
+        assert_eq!(shown.iter().filter(|s| *s == word).count(), 1, "{word}");
+    }
+    assert!(demo.tree.is_hidden(demo.alerts), "the demo is not a notice");
+
+    let (live, _, _) = screen_on(demo::view());
+    let shown = on_screen(&live);
+    assert!(!shown.iter().any(|s| s == chrome::DEMO_BADGE), "{shown:?}");
+    assert!(!shown.iter().any(|s| s == chrome::DEMO_SENTENCE));
+}
+
+#[test]
+fn the_alert_strip_shows_while_a_notice_or_a_github_failure_stands() {
+    let view = demo::view();
+    let views = Rc::new(RefCell::new(vec![view.clone()]));
+    let mut screen = Tasks::new(Box::new(QueueFeed {
+        views: views.clone(),
+        sent: Rc::new(RefCell::new(Vec::new())),
+    }));
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(window(), &mut text);
+    assert!(screen.tree.is_hidden(screen.alerts));
+
+    screen.select_ref(&local("t-5"));
+    key(&mut screen, &mut text, 'x');
+    assert!(!screen.tree.is_hidden(screen.alerts));
+    assert!(on_screen(&screen).contains(&notice(&screen)));
+    key(&mut screen, &mut text, 'j');
+    assert!(screen.tree.is_hidden(screen.alerts), "the notice gave way");
+
+    let mut failed = view.clone();
+    failed.github.failure = Some(GhFailure::Timeout);
+    views.borrow_mut().push(failed);
+    screen.woken(&mut text);
+    let shown = on_screen(&screen);
+    assert!(shown.contains(&GhFailure::Timeout.reason()), "{shown:?}");
+    assert!(shown.contains(&"GitHub の取得に失敗".to_owned()));
+
+    views.borrow_mut().push(view);
+    screen.woken(&mut text);
+    assert!(
+        screen.tree.is_hidden(screen.alerts),
+        "a good listing clears it"
+    );
+}
+
+#[test]
+fn the_detail_offers_one_primary_action_the_next_step() {
+    let mut text = TextStore::new(Default::default());
+    let mut screen = Tasks::new(Box::<DemoFeed>::default());
+    screen.prepare(window(), &mut text);
+    assert!(screen.select("t-3", &mut text));
+    screen.prepare(window(), &mut text);
+    assert_eq!(
+        primary_buttons(&screen.tree, screen.detail_host),
+        ["実行 (X)"]
+    );
+
+    assert!(screen.select("#15", &mut text));
+    screen.prepare(window(), &mut text);
+    assert_eq!(
+        primary_buttons(&screen.tree, screen.detail_host),
+        ["ペインを開く"],
+        "a live run's pane is the next step"
+    );
+}
+
+#[test]
+fn enter_away_from_the_tasks_takes_the_details_primary_action() {
+    let mut text = TextStore::new(Default::default());
+    let mut screen = Tasks::new(Box::<DemoFeed>::default());
+    screen.prepare(window(), &mut text);
+    assert!(screen.select("t-3", &mut text));
+    screen.prepare(window(), &mut text);
+    screen.tree.set_focus(Some(screen.layout_control));
+    special(&mut screen, &mut text, Key::Enter);
+    assert!(screen.form.is_some(), "the 実行 form opened");
+}

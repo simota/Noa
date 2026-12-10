@@ -7,14 +7,9 @@
 use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
 use noa_gpui_core::widgets::{Container, Label, Pressable, ScrollView, Tag};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
-use noa_gpui_scene::Color;
-
 use tasks::model::types::{Column, Millis, RunView, Task, TaskRef};
 
 use super::style::{self, COLUMN_BASIS, gap};
-
-/// A problem's colour: a local file that does not parse.
-const PROBLEM: Color = Color::hex(0xff9f0a);
 
 /// One card to show: the task and its last run.
 pub(super) struct Card<'a> {
@@ -174,8 +169,8 @@ fn insert_card(
             Some(pressed),
             Label::new(problem.clone())
                 .font_size(crate::appearance::font(11.0))
-                .wrap(true)
-                .color(PROBLEM),
+                .weight(600)
+                .wrap(true),
         );
     }
     pressed

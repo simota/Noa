@@ -28,6 +28,7 @@ use noa_ipc::timeline::Outcome;
 use std::collections::BTreeMap;
 
 use super::Intent;
+use super::chrome;
 use super::columns::age;
 use super::organizer::Controls;
 use super::relations::{self, Summary};
@@ -107,20 +108,13 @@ pub(super) fn insert(
 
     // What can be done with the task.
     let buttons = tree.insert(Some(pane), Container::wrapping_row(6.0, 6.0));
-    let mut button = |tree: &mut UiTree, parent, label: &str, intent: Intent| {
-        let id = tree.insert(
-            Some(parent),
-            Button::new(label).control_size(ControlSize::Small),
-        );
-        actions.push((id, intent));
-    };
     // While a run is live (also on a closed task): the run's ペインを開く,
     // below, instead. Never on a file that does not parse.
-    if runs::may_start(task, runs.first().copied()).is_ok() {
-        button(
-            tree,
-            buttons,
-            "実行 (X)",
+    let runnable = runs::may_start(task, runs.first().copied()).is_ok();
+    if runnable {
+        let id = chrome::action(tree, buttons, "実行 (X)", chrome::Weight::Primary);
+        actions.push((
+            id,
             Intent::Run {
                 task: task.r#ref.clone(),
                 // The form chooses both.
@@ -128,8 +122,15 @@ pub(super) fn insert(
                 isolation: Isolation::Worktree,
                 auto: None,
             },
-        );
+        ));
     }
+    let mut button = |tree: &mut UiTree, parent, label: &str, intent: Intent| {
+        let id = tree.insert(
+            Some(parent),
+            Button::new(label).control_size(ControlSize::Small),
+        );
+        actions.push((id, intent));
+    };
     if task.problem.is_none() {
         button(
             tree,
@@ -239,9 +240,10 @@ pub(super) fn insert(
     if runs.is_empty() {
         muted(tree, pane, "まだ実行していません");
     }
-    for run in runs {
+    for (at, run) in runs.iter().enumerate() {
         let share = shares.map(|all| all.get(&run.run.run));
-        insert_run(tree, pane, run, share, now, &mut actions);
+        let lead = !runnable && at == 0;
+        insert_run(tree, pane, (run, lead), share, now, &mut actions);
     }
     DetailBuilt { actions, relations }
 }
@@ -520,7 +522,7 @@ pub(super) type Shares<'a> = Option<&'a BTreeMap<RunId, Status>>;
 fn insert_run(
     tree: &mut UiTree,
     parent: WidgetId,
-    view: &RunView,
+    (view, lead): (&RunView, bool),
     share: Option<Option<&Status>>,
     now: Millis,
     actions: &mut Vec<(WidgetId, Intent)>,
@@ -568,6 +570,15 @@ fn insert_run(
             .color(Role::Muted),
     );
     let buttons = tree.insert(Some(frame), Container::wrapping_row(6.0, 6.0));
+    if matches!(view.liveness, Liveness::Alive { .. }) {
+        let weight = if lead {
+            chrome::Weight::Primary
+        } else {
+            chrome::Weight::Normal
+        };
+        let id = chrome::action(tree, buttons, "ペインを開く", weight);
+        actions.push((id, Intent::OpenPane(run.run.clone())));
+    }
     let mut button = |tree: &mut UiTree, label: &str, intent: Intent| {
         let id = tree.insert(
             Some(buttons),
@@ -575,9 +586,6 @@ fn insert_run(
         );
         actions.push((id, intent));
     };
-    if matches!(view.liveness, Liveness::Alive { .. }) {
-        button(tree, "ペインを開く", Intent::OpenPane(run.run.clone()));
-    }
     // Until the run is closed: an ended agent's float stays open on the
     // board until it is.
     if run.closed.is_none() {

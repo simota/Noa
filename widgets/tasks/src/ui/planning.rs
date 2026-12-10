@@ -338,7 +338,7 @@ impl Tasks {
             ("due_today", "今日が期限"),
             ("overdue", "期限超過"),
             ("inbox", "要対応"),
-            ("triage", "Triage"),
+            ("triage", "未仕分け"),
             ("active", "アクティブ"),
             ("backlog", "バックログ"),
             ("review", "レビュー待ち"),

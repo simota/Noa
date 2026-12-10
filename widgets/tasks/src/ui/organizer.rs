@@ -7,11 +7,12 @@
 use std::collections::BTreeSet;
 
 use noa_gpui_core::style::{
-    FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
+    AlignItems, FlexDirection, FlexWrap, Rect as LayoutRect, Size as LayoutSize, auto, length,
+    percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, CheckState, Checkbox, Container, ControlSize, Label, PopUpButton,
-    Pressable, ScrollView, SelectionChanged, Tag, TextArea, TextField, Tone,
+    Button, ButtonClicked, ButtonStyle, CheckState, Checkbox, Container, ControlSize, Label,
+    PopUpButton, Pressable, ScrollView, SelectionChanged, Tag, TextArea, TextField, Tone,
 };
 use noa_gpui_core::{Message, Role, Style, UiTree, WidgetId};
 
@@ -176,18 +177,8 @@ pub(super) fn sidebar(
             .max_lines(2)
             .wrap(true),
     );
-    muted(tree, scroll, "WORKSPACE");
+    muted(tree, scroll, "作業管理");
     let mut controls = Controls::default();
-    let plan = tree.insert(
-        Some(scroll),
-        Button::new("Noaに計画を依頼").control_size(ControlSize::Small),
-    );
-    controls.buttons.push((plan, Action::Plan));
-    let create = tree.insert(
-        Some(scroll),
-        Button::new("＋ 新規タスク  C").control_size(ControlSize::Small),
-    );
-    controls.buttons.push((create, Action::NewTask));
     let mut group = String::new();
     for entry in entries {
         if entry.group != group {
@@ -264,7 +255,7 @@ pub(super) struct ListBuilt {
 fn workflow_tone(workflow: Workflow) -> Tone {
     match workflow {
         Workflow::Backlog | Workflow::Todo | Workflow::Canceled => Tone::Neutral,
-        Workflow::InProgress => Tone::Accent,
+        Workflow::InProgress => Tone::Neutral,
         Workflow::InReview => Tone::Warning,
         Workflow::Done => Tone::Success,
     }
@@ -283,7 +274,7 @@ fn task_id(task: &Task) -> String {
 pub(super) fn run_status(run: Option<&RunView>) -> Option<(&'static str, Tone)> {
     let run = run?;
     Some(match &run.liveness {
-        Liveness::Starting => ("起動中", Tone::Accent),
+        Liveness::Starting => ("起動中", Tone::Neutral),
         Liveness::Alive {
             agent: Some(AgentState::Permission),
         } => ("許可待ち", Tone::Warning),
@@ -292,11 +283,11 @@ pub(super) fn run_status(run: Option<&RunView>) -> Option<(&'static str, Tone)> 
         } => ("入力待ち", Tone::Warning),
         Liveness::Alive {
             agent: Some(AgentState::Error),
-        } => ("実行エラー", Tone::Warning),
+        } => ("実行エラー", Tone::Critical),
         Liveness::Alive {
             agent: Some(AgentState::Finished),
         } => ("実行終了", Tone::Neutral),
-        Liveness::Alive { .. } => ("実行中", Tone::Accent),
+        Liveness::Alive { .. } => ("実行中", Tone::Neutral),
         Liveness::Gone if matches!(run.result, ResultFact::Missing) => {
             ("報告なしで終了", Tone::Warning)
         }
@@ -404,20 +395,24 @@ pub(super) fn list(
                     width: percent(1.0),
                     height: auto(),
                 },
-                padding: LayoutRect {
-                    left: length(8.0),
-                    right: length(8.0),
-                    top: length(5.0),
-                    bottom: length(5.0),
-                },
-                gap: gap(4.0),
+                padding: LayoutRect::length(crate::appearance::space(4.0)),
                 ..Default::default()
             })
             .background(Role::Surface)
-            .border(if is_selected { 1.0 } else { 0.0 }, Role::Accent)
-            .radius(4.0),
+            .radius(6.0),
         );
-        let row = tree.insert(Some(frame), Container::new(style::row(6.0)));
+        let row = tree.insert(
+            Some(frame),
+            Container::new(Style {
+                align_items: AlignItems::START,
+                flex_wrap: FlexWrap::Wrap,
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..style::row(6.0)
+            }),
+        );
         let toggle = tree.insert(
             Some(row),
             Button::new(if checked.contains(&task.r#ref) {
@@ -426,6 +421,7 @@ pub(super) fn list(
                 "□"
             })
             .control_size(ControlSize::Small)
+            .style(ButtonStyle::Recessed)
             .selected(checked.contains(&task.r#ref))
             .tooltip(format!("{} の複数選択を切り替え", task.title)),
         );
@@ -436,33 +432,42 @@ pub(super) fn list(
         let open = tree.insert(
             Some(row),
             Pressable::new(Style {
+                flex_direction: FlexDirection::Column,
                 flex_grow: 1.0,
                 flex_shrink: 1.0,
                 flex_basis: length(0.0),
                 min_size: LayoutSize {
-                    width: length(0.0),
+                    width: length(crate::appearance::font(260.0)),
                     height: auto(),
                 },
                 padding: LayoutRect {
-                    left: length(2.0),
-                    right: length(2.0),
-                    top: length(5.0),
-                    bottom: length(5.0),
+                    left: length(crate::appearance::space(6.0)),
+                    right: length(crate::appearance::space(6.0)),
+                    top: length(crate::appearance::space(3.0)),
+                    bottom: length(crate::appearance::space(4.0)),
                 },
-                ..style::row(8.0)
+                gap: gap(3.0),
+                ..Default::default()
             })
             .label(task.title.clone())
-            .selected(is_selected),
+            .tooltip(task.title.clone())
+            .selected(is_selected)
+            .radius(5.0),
         );
+        controls
+            .buttons
+            .push((open, Action::Open(task.r#ref.clone())));
+        rows.push((open, task.r#ref.clone()));
+        let heading = tree.insert(Some(open), Container::new(style::row(6.0)));
         tree.insert(
-            Some(open),
+            Some(heading),
             Label::new(task_id(task))
-                .font_size(crate::appearance::font(10.0))
+                .font_size(crate::appearance::font(11.0))
                 .color(Role::Muted)
                 .max_lines(1),
         );
         let title_host = tree.insert(
-            Some(open),
+            Some(heading),
             Container::new(Style {
                 flex_grow: 1.0,
                 flex_shrink: 1.0,
@@ -477,18 +482,45 @@ pub(super) fn list(
         tree.insert(
             Some(title_host),
             Label::new(&task.title)
-                .font_size(crate::appearance::font(13.0))
-                .weight(if is_selected { 600 } else { 400 })
+                .font_size(crate::appearance::font(14.0))
+                .weight(if is_selected { 700 } else { 500 })
                 .max_lines(1),
         );
+        let facts = tree.insert(
+            Some(open),
+            Container::new(Style {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::CENTER,
+                gap: LayoutSize {
+                    width: length(crate::appearance::space(6.0)),
+                    height: length(crate::appearance::space(4.0)),
+                },
+                ..Default::default()
+            }),
+        );
+        insert_facts(tree, facts, card, now);
+        let tools = tree.insert(Some(row), Container::new(style::row(6.0)));
+        let row = tools;
+        let workflow = workflow_menu(tree, row, task, card.last, &card.meta);
+        controls.workflows.push((workflow, task.r#ref.clone()));
+        let priority = priority_menu(tree, row, &card.meta);
+        controls.priorities.push((priority, task.r#ref.clone()));
+        let edit = tree.insert(
+            Some(row),
+            Button::new("詳細設定")
+                .control_size(ControlSize::Small)
+                .style(ButtonStyle::Recessed),
+        );
+        tree.set_accessible_label(edit, format!("{} の詳細設定", task.title));
         controls
             .buttons
-            .push((open, Action::Open(task.r#ref.clone())));
-        rows.push((open, task.r#ref.clone()));
+            .push((edit, Action::Edit(task.r#ref.clone())));
         let pin = tree.insert(
             Some(row),
             Button::new(if card.meta.pinned { "★" } else { "☆" })
                 .control_size(ControlSize::Small)
+                .style(ButtonStyle::Recessed)
                 .selected(card.meta.pinned)
                 .tooltip(if card.meta.pinned {
                     "ピン留めを外す"
@@ -515,81 +547,70 @@ pub(super) fn list(
                 changes: vec![Change::Pinned(!card.meta.pinned)],
             },
         ));
-
-        // This second line wraps, keeping actions reachable in a narrow
-        // pane without turning every task into a tall fixed-width card.
-        let props = tree.insert(Some(frame), Container::wrapping_row(6.0, 4.0));
-        let workflow = workflow_menu(tree, props, task, card.last, &card.meta);
-        controls.workflows.push((workflow, task.r#ref.clone()));
-        let priority = priority_menu(tree, props, &card.meta);
-        controls.priorities.push((priority, task.r#ref.clone()));
-        if let TaskRef::GitHub { .. } = &task.r#ref {
-            tree.insert(
-                Some(props),
-                Tag::new(if task.state == State::Closed {
-                    "GitHub: closed"
-                } else {
-                    "GitHub: open"
-                })
-                .tone(Tone::Neutral),
-            );
-        }
-        for label in task.labels.iter().take(2) {
-            tree.insert(Some(props), Tag::new(label.clone()).tone(Tone::Neutral));
-        }
-        if !card.meta.project.is_empty() {
-            tree.insert(
-                Some(props),
-                Tag::new(card.meta.project.clone()).tone(Tone::Neutral),
-            );
-        }
-        if !card.meta.assignee.is_empty() {
-            muted(tree, props, &card.meta.assignee);
-        }
-        if let Some((status, tone)) = run_status(card.last) {
-            let agent = card.last.map(|r| r.run.agent.command()).unwrap_or("");
-            tree.insert(
-                Some(props),
-                Tag::new(format!("{agent} · {status}")).tone(tone),
-            );
-        }
-        if card.ready {
-            tree.insert(Some(props), Tag::new("着手可能").tone(Tone::Success));
-        }
-        if card.unresolved > 0 {
-            tree.insert(
-                Some(props),
-                Tag::new(format!("未解決の依存 {}", card.unresolved)).tone(Tone::Warning),
-            );
-        } else if !card.meta.blocked_by.is_empty() {
-            tree.insert(Some(props), Tag::new("依存解決済み").tone(Tone::Success));
-        }
-        if !card.meta.due.is_empty() {
-            muted(tree, props, format!("期限 {}", card.meta.due));
-        }
-        if let Some(problem) = &task.problem {
-            tree.insert(Some(props), Tag::new(problem.clone()).tone(Tone::Warning));
-        }
-        let updated = tree.insert(
-            Some(props),
-            Label::new(age(now, task.updated))
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted),
-        );
-        style::remember_age(tree, updated, task.updated, "", "");
-        let edit = tree.insert(
-            Some(props),
-            Button::new("詳細設定").control_size(ControlSize::Small),
-        );
-        controls
-            .buttons
-            .push((edit, Action::Edit(task.r#ref.clone())));
     }
     ListBuilt {
         scroll,
         rows,
         controls,
     }
+}
+
+fn insert_facts(tree: &mut UiTree, host: WidgetId, card: &Row<'_>, now: Millis) {
+    let task = card.task;
+    if let Some(problem) = &task.problem {
+        tree.insert(Some(host), Tag::new(problem.clone()).tone(Tone::Warning));
+    }
+    if let Some((status, tone)) = run_status(card.last) {
+        let agent = card.last.map(|r| r.run.agent.command()).unwrap_or("");
+        tree.insert(
+            Some(host),
+            Tag::new(format!("{agent} · {status}")).tone(tone),
+        );
+    }
+    if card.unresolved > 0 {
+        tree.insert(
+            Some(host),
+            Tag::new(format!("未解決の依存 {}", card.unresolved)).tone(Tone::Warning),
+        );
+    } else if !card.meta.blocked_by.is_empty() {
+        tree.insert(Some(host), Tag::new("依存解決済み").tone(Tone::Neutral));
+    }
+    if card.ready {
+        tree.insert(Some(host), Tag::new("着手可能").tone(Tone::Neutral));
+    }
+    if !card.meta.due.is_empty() {
+        muted(tree, host, format!("期限 {}", card.meta.due));
+    }
+    if let TaskRef::GitHub { .. } = &task.r#ref {
+        tree.insert(
+            Some(host),
+            Tag::new(if task.state == State::Closed {
+                "GitHub: closed"
+            } else {
+                "GitHub: open"
+            })
+            .tone(Tone::Neutral),
+        );
+    }
+    for label in task.labels.iter().take(2) {
+        tree.insert(Some(host), Tag::new(label.clone()).tone(Tone::Neutral));
+    }
+    if !card.meta.project.is_empty() {
+        tree.insert(
+            Some(host),
+            Tag::new(card.meta.project.clone()).tone(Tone::Neutral),
+        );
+    }
+    if !card.meta.assignee.is_empty() {
+        muted(tree, host, &card.meta.assignee);
+    }
+    let updated = tree.insert(
+        Some(host),
+        Label::new(age(now, task.updated))
+            .font_size(crate::appearance::font(11.0))
+            .color(Role::Muted),
+    );
+    style::remember_age(tree, updated, task.updated, "", "");
 }
 
 /// Compact properties above the existing task detail. It does not own a

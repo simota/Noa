@@ -271,7 +271,10 @@ impl Form {
             }
         };
         let buttons = tree.insert(Some(column), Container::new(style::row(8.0)));
-        let submit = tree.insert(Some(buttons), Button::new(submit_label));
+        let submit = tree.insert(
+            Some(buttons),
+            Button::new(submit_label).default_button(true),
+        );
         let cancel = tree.insert(Some(buttons), Button::new("キャンセル (Esc)"));
         self.ids.set(Some(Ids {
             fields,

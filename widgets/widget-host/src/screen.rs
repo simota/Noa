@@ -2,7 +2,7 @@
 //! Button clicks are requests, not optimistic data mutations.
 
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, Label, ScrollView, Tag, TextSubmitted,
+    Button, ButtonClicked, Container, Label, ScrollView, TextSubmitted, Tone,
 };
 use noa_gpui_core::{Appearance, Event, Key, Message, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::appearance::{font, space};
 use crate::bridge::{Bridge, Update};
+use crate::chrome;
 use crate::images::Images;
 use crate::render::{self, Action};
 use crate::style;
@@ -155,43 +156,19 @@ impl WidgetScreen {
             })
             .background(Role::Background),
         );
-        let header = tree.insert(
-            Some(root),
-            Container::new(style::wide(style::column(6.0)))
-                .background(Role::Surface)
-                .padding(space(20.0)),
+        let header = chrome::header(
+            &mut tree,
+            root,
+            &manifest.title,
+            &version_label(&manifest, instance.as_ref()),
         );
-        let title = tree.insert(
-            Some(header),
-            Container::new(style::wide(style::row(12.0))).wrap(true),
-        );
+        let version = header.context;
         tree.insert(
-            Some(title),
-            Label::new(&manifest.title)
-                .font_size(font(20.0))
-                .weight(700)
-                .max_lines(3),
-        );
-        tree.insert(
-            Some(title),
-            Tag::new(if instance.is_some() {
-                "ライブ"
-            } else {
-                "プレビュー"
-            }),
-        );
-        tree.insert(
-            Some(header),
+            Some(header.band),
             Label::new(&manifest.description)
                 .font_size(font(12.0))
                 .color(Role::Muted)
                 .max_lines(3),
-        );
-        let version = tree.insert(
-            Some(header),
-            Label::new(version_label(&manifest, instance.as_ref()))
-                .font_size(font(11.0))
-                .color(Role::Muted),
         );
         let scroll = tree.insert(Some(root), ScrollView::new(style::fill()));
         let body = tree.insert(
@@ -201,22 +178,25 @@ impl WidgetScreen {
         let mut actions = Vec::new();
         let mut inputs = render::Inputs::default();
         render::insert(&mut tree, body, &view, &mut actions, &mut inputs);
-        let footer = tree.insert(
-            Some(root),
-            Container::new(style::wide(style::column(8.0)))
-                .padding(space(14.0))
-                .background(Role::Surface),
-        );
-        let status = tree.insert(
-            Some(footer),
-            Label::new(match images.failures().first() {
+        let chrome::Status {
+            footer,
+            message: status,
+        } = chrome::status(
+            &mut tree,
+            root,
+            Some((
+                if instance.is_some() {
+                    "ライブ"
+                } else {
+                    "プレビュー"
+                },
+                Tone::Neutral,
+            )),
+            match images.failures().first() {
                 Some(error) => format!("画像を表示できません: {error}"),
                 None if instance.is_some() => "操作は担当エージェントへ送信されます。".into(),
                 None => "プレビューでは操作のイベントを表示します。処理は実行されません。".into(),
-            })
-            .font_size(font(12.0))
-            .color(Role::Muted)
-            .max_lines(4),
+            },
         );
         let operation_ui = instance.as_ref().map(|_| {
             let context = tree.insert(
@@ -1082,6 +1062,7 @@ mod expressiveness_tests;
 mod tests {
     use super::*;
     use noa_gpui_core::widgets::Button;
+    use noa_gpui_core::widgets::Tag;
     use noa_gpui_core::{Event, Key, Modifiers};
     use serde_json::json;
     use std::path::Path;

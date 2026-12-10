@@ -4,12 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use noa_gpui_core::widgets::{Button, ButtonClicked, Container, Label, ScrollView, Tag};
+use noa_gpui_core::widgets::{Button, ButtonClicked, Container, Label, ScrollView, Tag, Tone};
 use noa_gpui_core::{Appearance, Event, Key, Message, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
 use noa_gpui_text::TextStore;
 
 use crate::appearance::{font, space};
+use crate::chrome;
 use crate::style;
 
 pub struct Catalog {
@@ -35,43 +36,22 @@ impl Catalog {
             })
             .background(Role::Background),
         );
-        let header = tree.insert(
-            Some(root),
-            Container::new(style::wide(style::column(8.0)))
-                .padding(space(20.0))
-                .background(Role::Surface),
-        );
-        tree.insert(
-            Some(header),
-            Label::new("Repository Widgets")
-                .font_size(font(22.0))
-                .weight(700),
-        );
-        tree.insert(
-            Some(header),
-            Label::new(context.worktree_root.display().to_string())
-                .font_size(font(12.0))
-                .color(Role::Muted)
-                .max_lines(3),
-        );
-        tree.insert(Some(header), Label::new("共有定義とフィクスチャをプレビューできます。ライブ表示は担当エージェントから開きます。").font_size(font(13.0)).max_lines(3));
-        let reload = tree.insert(Some(header), Button::new("再読み込み · ⌘R / Ctrl+R"));
+        let header = chrome::header(
+            &mut tree,
+            root,
+            "Repository Widgets",
+            &context.worktree_root.display().to_string(),
+        )
+        .band;
+        let line = chrome::start_row(&mut tree, header);
+        tree.insert(Some(line), Label::new("共有定義とフィクスチャをプレビューできます。ライブ表示は担当エージェントから開きます。").font_size(font(13.0)).max_lines(3));
+        let reload = tree.insert(Some(line), Button::new("再読み込み · ⌘R / Ctrl+R"));
         let scroll = tree.insert(Some(root), ScrollView::new(style::fill()));
         let list = tree.insert(
             Some(scroll),
             Container::new(style::wide(style::column(12.0))).padding(space(20.0)),
         );
-        let footer = tree.insert(
-            Some(root),
-            Container::new(style::wide(style::column(0.0))).padding(space(14.0)),
-        );
-        let status = tree.insert(
-            Some(footer),
-            Label::new("")
-                .font_size(font(12.0))
-                .color(Role::Muted)
-                .max_lines(4),
-        );
+        let status = chrome::status(&mut tree, root, None, "").message;
         let mut catalog = Self {
             tree,
             repo: context.worktree_root,
@@ -112,38 +92,6 @@ impl Catalog {
                 return;
             }
         };
-        for definition in found.definitions {
-            let manifest = definition.manifest;
-            let card = self.tree.insert(
-                Some(self.list),
-                Container::new(style::wide(style::column(8.0)))
-                    .padding(space(16.0))
-                    .background(Role::Surface)
-                    .border(1.0, Role::Separator)
-                    .radius(8.0),
-            );
-            self.tree.insert(
-                Some(card),
-                Label::new(&manifest.title)
-                    .font_size(font(17.0))
-                    .weight(700)
-                    .max_lines(3),
-            );
-            self.tree.insert(
-                Some(card),
-                Tag::new(format!("{} · v{}", manifest.id, manifest.version)),
-            );
-            self.tree.insert(
-                Some(card),
-                Label::new(&manifest.description)
-                    .font_size(font(13.0))
-                    .max_lines(5),
-            );
-            let button = self
-                .tree
-                .insert(Some(card), Button::new("プレビューとフィクスチャ"));
-            self.entries.push((button, manifest.id));
-        }
         for diagnostic in &found.diagnostics {
             let card = self.tree.insert(
                 Some(self.list),
@@ -153,8 +101,11 @@ impl Catalog {
                     .border(1.0, Role::Separator)
                     .radius(8.0),
             );
+            let title = chrome::start_row(&mut self.tree, card);
+            self.tree
+                .insert(Some(title), Tag::new("要修正").tone(Tone::Critical));
             self.tree.insert(
-                Some(card),
+                Some(title),
                 Label::new("定義を読み込めません")
                     .font_size(font(15.0))
                     .weight(700),
@@ -171,6 +122,42 @@ impl Catalog {
                     .font_size(font(12.0))
                     .max_lines(8),
             );
+        }
+        for definition in found.definitions {
+            let manifest = definition.manifest;
+            let card = self.tree.insert(
+                Some(self.list),
+                Container::new(style::wide(style::column(8.0)))
+                    .padding(space(16.0))
+                    .background(Role::Surface)
+                    .border(1.0, Role::Separator)
+                    .radius(8.0),
+            );
+            let title = chrome::start_row(&mut self.tree, card);
+            self.tree.insert(
+                Some(title),
+                Label::new(&manifest.title)
+                    .font_size(font(17.0))
+                    .weight(700)
+                    .max_lines(3),
+            );
+            self.tree.insert(
+                Some(title),
+                Label::new(format!("{} · v{}", manifest.id, manifest.version))
+                    .font_size(font(12.0))
+                    .color(Role::Muted),
+            );
+            self.tree.insert(
+                Some(card),
+                Label::new(&manifest.description)
+                    .font_size(font(13.0))
+                    .max_lines(5),
+            );
+            let actions = chrome::start_row(&mut self.tree, card);
+            let button = self
+                .tree
+                .insert(Some(actions), Button::new("プレビューとフィクスチャ"));
+            self.entries.push((button, manifest.id));
         }
         if self.entries.is_empty() && found.diagnostics.is_empty() {
             self.tree.insert(
@@ -330,5 +317,44 @@ mod tests {
                 .text()
                 .contains("0 件の要修正")
         );
+    }
+
+    #[test]
+    fn a_definition_that_needs_fixing_comes_first_with_a_tag() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let package = repo.path().join(".noa-widgets/test-summary");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("widget.json"),
+            include_bytes!("../../../.noa-widgets/test-summary/widget.json"),
+        )
+        .unwrap();
+        let broken = repo.path().join(".noa-widgets/agent-request");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("widget.json"), b"bad json").unwrap();
+        let catalog = Catalog::open(repo.path()).unwrap();
+        fn tags(tree: &UiTree, id: WidgetId, out: &mut Vec<String>) {
+            if let Some(tag) = tree.get::<Tag>(id) {
+                out.push(tag.text().to_owned());
+            }
+            for child in tree.children(id) {
+                tags(tree, *child, out);
+            }
+        }
+        let cards = catalog.tree.children(catalog.list).to_vec();
+        let mut first = Vec::new();
+        tags(&catalog.tree, cards[0], &mut first);
+        assert_eq!(first, ["要修正"]);
+        let mut second = Vec::new();
+        tags(&catalog.tree, cards[1], &mut second);
+        assert!(second.is_empty(), "{second:?}");
     }
 }

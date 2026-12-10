@@ -236,6 +236,8 @@ pub struct RepoBrowser {
     outer_split: WidgetId,
     browser_host: WidgetId,
     browser: WidgetId,
+    /// "フィルタを解除" in the browser while the filter hides every worktree.
+    clear_filter_btn: Option<WidgetId>,
     /// The selected worktree's state in words, under the browser whose rows
     /// can only hold the most urgent of them.
     selection_summary: WidgetId,
@@ -865,6 +867,7 @@ impl RepoBrowser {
             browser_host,
             browser,
             selection_summary,
+            clear_filter_btn: None,
             find_bar,
             diff_header,
             diff_log,
@@ -1556,12 +1559,22 @@ impl RepoBrowser {
             return;
         }
 
+        self.clear_filter_btn = None;
         if self.filtered.repos.is_empty() {
+            if !self.tokens.is_empty() && !self.raw_data.repos.is_empty() {
+                let parts = EmptyState::new("フィルタに一致する worktree がありません")
+                    .message(format!("フィルタ: {}", self.tokens.join(" ")))
+                    .action(CLEAR_FILTER_LABEL)
+                    .insert(&mut self.tree, self.browser_host);
+                self.clear_filter_btn = parts.action;
+                self.browser = self.browser_host;
+                return;
+            }
             let msg = match &self.link {
                 Link::Connecting => "Noa サーバーに接続しています…",
                 Link::Down(why) => why.as_str(),
-                Link::Local(_) => "条件に一致するローカルのリポジトリ／worktree がありません",
-                Link::Live => "条件に一致するリポジトリ／worktree がありません",
+                Link::Local(_) => "ローカルのリポジトリ／worktree が見つかりません",
+                Link::Live => "Noa にリポジトリ／worktree の一覧がありません",
             };
             EmptyState::new("表示できるリポジトリがありません")
                 .message(msg)
@@ -3507,6 +3520,13 @@ impl RepoBrowser {
                 self.focus_selected_pane();
             } else if message.source == self.toggle_side_btn {
                 self.toggle_inspector();
+            } else if Some(message.source) == self.clear_filter_btn {
+                self.tokens.clear();
+                self.tree
+                    .update::<TokenField, _>(self.token_field, |field, cx| {
+                        field.set_tokens(cx, Vec::<String>::new());
+                    });
+                self.sync_views(text);
             } else if message.source == self.quote_btn {
                 self.quote_selected_diff();
             } else if message.source == self.clear_btn {
@@ -3905,6 +3925,7 @@ const PROMPT_MIN_HEIGHT: f32 = 220.0;
 const SHOW_MERGE_LABEL: &str = "マージ衝突を表示";
 const BACK_TO_DIFF_LABEL: &str = "差分に戻る";
 const CLEAR_LABEL: &str = "クリア";
+const CLEAR_FILTER_LABEL: &str = "フィルタを解除";
 const RESTORE_LABEL: &str = "元に戻す";
 
 const TERMINAL_MIN_ROWS: usize = 6;
@@ -5231,6 +5252,27 @@ mod tests {
             !summary.contains('↑') && !summary.contains('⛔'),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn a_filter_that_hides_every_worktree_offers_to_clear_it() {
+        let mut h = LiveHarness::new();
+        h.deliver(snapshot(DiffMode::Unstaged, None));
+        h.screen.tokens = vec!["branch:nothing-matches".into()];
+        h.screen.sync_views(&mut h.text);
+        assert!(h.screen.filtered.repos.is_empty());
+        let clear = h.screen.clear_filter_btn.expect("a way back");
+        h.screen.tree.set_focus(Some(clear));
+        dispatch(&mut h, vec![key(noa_gpui_core::Key::Space)]);
+        assert!(h.screen.tokens.is_empty());
+        assert!(!h.screen.filtered.repos.is_empty());
+        assert!(h.screen.clear_filter_btn.is_none());
+        let field = h
+            .screen
+            .tree()
+            .get::<TokenField>(h.screen.token_field)
+            .unwrap();
+        assert!(field.tokens().is_empty());
     }
 
     #[test]

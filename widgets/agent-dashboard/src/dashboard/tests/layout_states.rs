@@ -1,7 +1,7 @@
 use noa_gpui_core::Appearance;
 use noa_gpui_core::widgets::Tone;
 
-use crate::chrome;
+use crate::chrome::look::tone_ink;
 use crate::fleet::Status;
 
 use super::*;
@@ -134,16 +134,13 @@ fn a_changed_appearance_draws_the_status_in_its_own_ink() {
     let title = Status::Approval.title();
     let status = |d: &Dashboard| label_under(&d.tree, row_of(d, pane), title).unwrap();
     let dark = drawn_text_color(&dashboard, status(&dashboard));
-    assert_eq!(
-        dark,
-        chrome::tone_ink(dashboard.tree.theme(), Tone::Warning)
-    );
+    assert_eq!(dark, tone_ink(dashboard.tree.theme(), Tone::Warning));
 
     dashboard.set_system_appearance(Appearance::Light);
     dashboard.prepare(window(), &mut text);
     let theme = dashboard.tree.theme().clone();
     assert_eq!(theme.appearance, Appearance::Light);
     let light = drawn_text_color(&dashboard, status(&dashboard));
-    assert_eq!(light, chrome::tone_ink(&theme, Tone::Warning));
+    assert_eq!(light, tone_ink(&theme, Tone::Warning));
     assert_ne!(light, dark);
 }

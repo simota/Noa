@@ -1,7 +1,14 @@
 #[path = "../../shared/appearance.rs"]
 mod appearance;
-#[path = "../../shared/chrome.rs"]
-mod chrome;
+#[path = "../../shared/chrome"]
+mod chrome {
+    pub mod controls;
+    pub mod emphasis;
+    pub mod header;
+    pub mod look;
+    pub mod status;
+    pub mod text;
+}
 
 mod dashboard;
 mod fleet;

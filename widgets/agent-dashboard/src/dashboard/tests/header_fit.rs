@@ -111,7 +111,7 @@ fn status_natural(dashboard: &Dashboard, text: &mut TextStore) -> f32 {
 /// The header bar's own children that are shown, with their rectangles.
 fn shown_children(dashboard: &Dashboard) -> Vec<(WidgetId, [f32; 4])> {
     let tree = &dashboard.tree;
-    tree.children(dashboard.header.bar)
+    tree.children(dashboard.header.band.bar)
         .iter()
         .filter(|id| !tree.is_hidden(**id))
         .map(|id| (*id, rect(tree, *id)))
@@ -121,7 +121,7 @@ fn shown_children(dashboard: &Dashboard) -> Vec<(WidgetId, [f32; 4])> {
 /// The header's `?` keycap.
 fn keycap(dashboard: &Dashboard) -> WidgetId {
     let tree = &dashboard.tree;
-    descendants(tree, dashboard.header.bar)
+    descendants(tree, dashboard.header.band.bar)
         .into_iter()
         .find(|id| tree.get::<Kbd>(*id).is_some())
         .expect("the ? keycap")
@@ -177,7 +177,7 @@ fn nothing_is_dropped_at_1440() {
     let tree = &dashboard.tree;
     // The match count is the one child hidden by design: with no filter
     // there is nothing to count.
-    let hidden: Vec<WidgetId> = descendants(tree, dashboard.header.bar)
+    let hidden: Vec<WidgetId> = descendants(tree, dashboard.header.band.bar)
         .into_iter()
         .filter(|id| tree.is_hidden(*id) && *id != dashboard.header.match_count)
         .collect();
@@ -193,7 +193,7 @@ fn descendants(tree: &UiTree, id: WidgetId) -> Vec<WidgetId> {
 
 /// Whether the header's one droppable item, the title, is hidden.
 fn dropped(dashboard: &Dashboard) -> bool {
-    !shown(dashboard, dashboard.header.title)
+    !shown(dashboard, dashboard.header.band.title)
 }
 
 /// The narrowest width the filtering header fits at with nothing dropped,
@@ -262,7 +262,7 @@ fn dropped_items_come_back_when_the_window_widens() {
     assert!(dropped(&dashboard));
     dashboard.prepare(size(1920.0), &mut text);
     dashboard.prepare(size(1920.0), &mut text);
-    assert!(shown(&dashboard, dashboard.header.title));
+    assert!(shown(&dashboard, dashboard.header.band.title));
     // And it settles: laying out again changes nothing.
     assert!(!dashboard.prepare(size(1920.0), &mut text));
 
@@ -283,7 +283,7 @@ fn dropped_items_come_back_when_the_window_widens() {
 #[test]
 fn the_tally_tags_and_the_hint_strip_are_gone() {
     let (dashboard, _text) = laid_out(Grouping::Orchestrator);
-    let tags = tags_under(&dashboard.tree, dashboard.header.bar);
+    let tags = tags_under(&dashboard.tree, dashboard.header.band.bar);
     // No tag at all: the 最長 tag went with the urgency counts.
     assert!(tags.is_empty(), "{tags:?}");
 }

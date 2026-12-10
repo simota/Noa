@@ -13,7 +13,7 @@ use noa_gpui_core::widgets::{
 use noa_gpui_core::{Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
-use crate::chrome::{self, Look};
+use crate::chrome::look::{Look, tone_ink};
 use crate::fleet::{Phase, State, Worker, minutes_text, one_line};
 
 use super::graph::mark;
@@ -302,7 +302,7 @@ fn kpi_card(
         Label::new(value)
             .font_size(crate::appearance::font(24.0))
             .weight(700)
-            .color(chrome::tone_ink(&theme, tone)),
+            .color(tone_ink(&theme, tone)),
     );
     tree.insert(
         Some(card),

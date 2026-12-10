@@ -22,7 +22,9 @@ use noa_gpui_core::{Key, MeasureInput, Modifiers, Role, Style, UiTree, WidgetId,
 use noa_gpui_scene::{Point, Size};
 use noa_gpui_text::TextStore;
 
-use crate::chrome::{self, Emphasis, Text};
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::state_mark;
+use crate::chrome::text::Text;
 use crate::fleet::{Phase, State, Worker, minutes_text};
 
 use super::graph::mark;
@@ -593,7 +595,7 @@ fn muted_line(tree: &mut UiTree, parent: WidgetId, text: &str, lines: u32) -> Wi
 fn small_button(tree: &mut UiTree, parent: WidgetId, label: &str, emphasis: Emphasis) -> WidgetId {
     tree.insert(
         Some(parent),
-        chrome::button(label, emphasis).control_size(ControlSize::Small),
+        emphasis::button(label, emphasis).control_size(ControlSize::Small),
     )
 }
 
@@ -716,11 +718,7 @@ pub(super) fn build(
         Container::wrapping_row(8.0, 2.0).align_items(AlignItems::CENTER),
     );
     let status = worker.status();
-    let theme = tree.theme().clone();
-    tree.insert(
-        Some(status_row),
-        status_look(status).text(&theme, Text::Body),
-    );
+    state_mark(tree, status_row, status_look(status));
     let qualifiers = qualifiers(worker);
     let qualifier = tree.insert(
         Some(status_row),

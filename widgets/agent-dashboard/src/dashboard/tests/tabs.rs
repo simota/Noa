@@ -141,9 +141,7 @@ fn analysis_opens_the_statistics_and_back_returns_to_the_list() {
 #[test]
 fn the_analysis_switch_reaches_every_analysis_tab() {
     let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
-    let notice_bar = dashboard
-        .tree
-        .parent(dashboard.tree.parent(dashboard.foot.message).unwrap());
+    let notice_bar = Some(foot_bar(&dashboard));
     let in_footer = |dashboard: &Dashboard| {
         segmented_controls(dashboard)
             .into_iter()

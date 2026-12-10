@@ -504,9 +504,7 @@ fn history_row(
     );
     let line = tree.insert(
         Some(row),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(6.0)),
+        Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
     let (state, tone) = if outline.closed {
         ("終了", Tone::Neutral)

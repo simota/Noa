@@ -192,11 +192,7 @@ pub(super) fn insert(
     });
     if let (true, Some(state)) = (waits, state) {
         tag(tree, state, "一時停止中", Tone::Warning);
-        caption(
-            tree,
-            state,
-            "次のラウンドを待っています。「次のラウンドへ」で再開します",
-        );
+        super::note(tree, state, "「次のラウンドへ」で再開します");
     }
     if let Some(round) = current {
         if let (true, Some(state)) = (verdict_due, state) {

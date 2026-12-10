@@ -2303,7 +2303,7 @@ const BLUE: Rgb = Rgb(106, 168, 255);
 const GREEN: Rgb = Rgb(95, 196, 160);
 const GREY: Rgb = Rgb(139, 144, 160);
 const DIM: Rgb = Rgb(158, 162, 177);
-const BORDER: Rgb = Rgb(70, 74, 90);
+const BORDER: Rgb = Rgb(104, 110, 128);
 
 /// A line built from styled pieces, tracking its display width.
 #[derive(Default)]

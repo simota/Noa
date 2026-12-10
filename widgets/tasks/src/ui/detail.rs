@@ -300,7 +300,7 @@ fn insert_related(
             None => Line::plain(id.to_string()),
         })
         .collect();
-    groups.push(("実行", Tone::Accent, lines));
+    groups.push(("実行", Tone::Neutral, lines));
 
     let current = related.current().map(|v| v.no);
     // The current version first, then the others newest first.

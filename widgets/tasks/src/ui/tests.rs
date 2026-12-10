@@ -292,7 +292,7 @@ fn ac05_hjkl_move_the_selection() {
     assert!(
         screen
             .tree
-            .get::<noa_gpui_core::widgets::Pressable>(card)
+            .get::<surface::RowSurface>(card)
             .unwrap()
             .is_selected()
     );
@@ -1887,4 +1887,50 @@ fn enter_away_from_the_tasks_takes_the_details_primary_action() {
     screen.tree.set_focus(Some(screen.layout_control));
     special(&mut screen, &mut text, Key::Enter);
     assert!(screen.form.is_some(), "the 実行 form opened");
+}
+
+#[test]
+fn a_press_on_a_rows_title_selects_the_whole_row() {
+    let (mut screen, _, mut text) = screen_on(demo::view());
+    screen.set_layout(Layout::List, &mut text);
+    screen.prepare(window(), &mut text);
+    let r = local("t-2");
+    let title = demo::view()
+        .tasks
+        .into_iter()
+        .find(|t| t.r#ref == r)
+        .unwrap()
+        .title;
+    let row = card_of(&screen, &r);
+    let label = labelled_under(&screen.tree, row, &title).expect("the row shows its title");
+    click(&mut screen, &mut text, label);
+    assert_eq!(screen.detail, Some(r.clone()));
+    let row = card_of(&screen, &r);
+    let surface = screen.tree.get::<surface::RowSurface>(row).unwrap();
+    assert!(surface.is_selected(), "the row as a whole is selected");
+    let row_rect = screen.tree.window_rect(row).unwrap();
+    let pin = screen
+        .planning
+        .row_controls
+        .buttons
+        .iter()
+        .find(|(_, action)| {
+            matches!(action, organizer::Action::Apply { tasks, .. } if tasks == &[r.clone()])
+        })
+        .map(|(id, _)| *id)
+        .unwrap();
+    let pin_rect = screen.tree.window_rect(pin).unwrap();
+    assert!(
+        row_rect.contains(noa_gpui_scene::Point::new(pin_rect.x, pin_rect.y)),
+        "the row's controls sit inside its selected surface"
+    );
+}
+
+fn labelled_under(tree: &UiTree, id: WidgetId, text: &str) -> Option<WidgetId> {
+    if tree.get::<Label>(id).is_some_and(|l| l.text() == text) {
+        return Some(id);
+    }
+    tree.children(id)
+        .iter()
+        .find_map(|c| labelled_under(tree, *c, text))
 }

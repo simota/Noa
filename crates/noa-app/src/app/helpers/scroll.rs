@@ -56,6 +56,23 @@ pub(crate) fn apply_viewport_scroll_and_snapshot(
     Arc::new(FrameSnapshot::peek(terminal))
 }
 
+/// `delta` scaled by `mouse-scroll-multiplier`: a pixel delta comes from a
+/// precision device (trackpad), a line delta from a discrete one (wheel), as
+/// in Ghostty's `scrollCallback`.
+pub(crate) fn scale_wheel_delta(
+    delta: MouseScrollDelta,
+    multiplier: noa_config::MouseScrollMultiplier,
+) -> MouseScrollDelta {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => {
+            MouseScrollDelta::LineDelta(x, (f64::from(y) * multiplier.discrete) as f32)
+        }
+        MouseScrollDelta::PixelDelta(position) => MouseScrollDelta::PixelDelta(
+            PhysicalPosition::new(position.x, position.y * multiplier.precision),
+        ),
+    }
+}
+
 /// Turn a wheel event into whole rows, carrying the fraction of a row in
 /// `pending` (per pane) to the next event, as Ghostty does: a trackpad's
 /// small pixel deltas add up to a row instead of each scrolling (or

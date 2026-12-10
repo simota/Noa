@@ -93,6 +93,7 @@ pub const KEYS: &[KeySpec] = &[
     KeySpec::new("macos-titlebar-style", KeyKind::Scalar),
     KeySpec::new("middle-click-action", KeyKind::Scalar),
     KeySpec::new("minimum-contrast", KeyKind::Scalar),
+    KeySpec::new("mouse-scroll-multiplier", KeyKind::Scalar),
     KeySpec::new("mouse-shift-capture", KeyKind::Scalar),
     KeySpec::new("palette", KeyKind::Repeatable),
     KeySpec::new("permission-panel", KeyKind::Scalar),

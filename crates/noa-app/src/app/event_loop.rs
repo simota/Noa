@@ -2365,7 +2365,11 @@ impl App {
             .get_mut(&window_id)
             .and_then(|state| state.surfaces.get_mut(&pane_id))
             .and_then(|surface| {
-                mouse_wheel_viewport_scroll(delta, cell_h, &mut surface.wheel_pending_rows)
+                mouse_wheel_viewport_scroll(
+                    scale_wheel_delta(delta, self.config.mouse_scroll_multiplier),
+                    cell_h,
+                    &mut surface.wheel_pending_rows,
+                )
             })
         else {
             // Less than a row so far: nothing to report or scroll yet.

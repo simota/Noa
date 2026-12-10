@@ -5,8 +5,9 @@ use noa_core::Rgb;
 use crate::{
     FontFeature, FontVariation, GlassLevel, MAX_SIDEBAR_FONT_SIZE, MAX_SIDEBAR_PREVIEW_LINES,
     MAX_SIDEBAR_WIDTH, MIN_BACKGROUND_IMAGE_INTERVAL_SECS, MIN_SIDEBAR_FONT_SIZE,
-    MIN_SIDEBAR_WIDTH, PaletteOverride, QuickTerminalSize, QuickTerminalSizeDim,
-    ScratchTerminalSize, ThemeAppearancePair, ThemeSetting, XtChecksumExtension,
+    MIN_SIDEBAR_WIDTH, MouseScrollMultiplier, PaletteOverride, QuickTerminalSize,
+    QuickTerminalSizeDim, ScratchTerminalSize, ThemeAppearancePair, ThemeSetting,
+    XtChecksumExtension,
 };
 
 use crate::keyword::ConfigKeyword;
@@ -400,6 +401,54 @@ pub(super) fn parse_opacity(
         return None;
     }
     Some(parsed.clamp(0.0, 1.0))
+}
+
+/// Parse `mouse-scroll-multiplier` as Ghostty 1.2.1 does: a bare number sets
+/// both multipliers; `precision:N` and `discrete:N`, comma-separated, set one
+/// each and leave the other at `current`. Values clamp to
+/// `MouseScrollMultiplier::MIN..=MAX` without complaint.
+pub(super) fn parse_mouse_scroll_multiplier(
+    path: &Path,
+    directive: &Directive,
+    current: MouseScrollMultiplier,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<MouseScrollMultiplier> {
+    let value = directive.value.as_deref()?;
+    let parsed = mouse_scroll_multiplier_from(value, current);
+    if parsed.is_none() {
+        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
+    }
+    parsed
+}
+
+fn mouse_scroll_multiplier_from(
+    value: &str,
+    current: MouseScrollMultiplier,
+) -> Option<MouseScrollMultiplier> {
+    let factor = |text: &str| {
+        text.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|parsed| parsed.is_finite())
+            .map(|parsed| parsed.clamp(MouseScrollMultiplier::MIN, MouseScrollMultiplier::MAX))
+    };
+    if let Some(both) = factor(value) {
+        return Some(MouseScrollMultiplier {
+            precision: both,
+            discrete: both,
+        });
+    }
+    let mut multiplier = current;
+    for field in value.split(',') {
+        let (name, number) = field.split_once(':')?;
+        let number = factor(number)?;
+        match name.trim() {
+            "precision" => multiplier.precision = number,
+            "discrete" => multiplier.discrete = number,
+            _ => return None,
+        }
+    }
+    Some(multiplier)
 }
 
 /// Parse `minimum-contrast`: a WCAG contrast ratio from 1.0 through 21.0.

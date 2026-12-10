@@ -291,6 +291,34 @@ impl MouseShiftCapture {
     }
 }
 
+/// Ghostty 1.2.1's `mouse-scroll-multiplier`: rows scrolled per unit of
+/// wheel input, kept apart for precision devices (trackpads, which report
+/// pixels) and discrete ones (wheel notches, which report lines).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseScrollMultiplier {
+    pub precision: f64,
+    pub discrete: f64,
+}
+
+impl MouseScrollMultiplier {
+    pub const MIN: f64 = 0.01;
+    pub const MAX: f64 = 10_000.0;
+
+    /// The canonical spelling, as `+show-config` prints it.
+    pub fn config_value(self) -> String {
+        format!("precision:{},discrete:{}", self.precision, self.discrete)
+    }
+}
+
+impl Default for MouseScrollMultiplier {
+    fn default() -> Self {
+        Self {
+            precision: 1.0,
+            discrete: 3.0,
+        }
+    }
+}
+
 /// Ghostty 1.4.0's `copy-on-select`: where a finished mouse selection is
 /// copied. `primary` is the selection clipboard (X11/Wayland PRIMARY, pasted
 /// with a middle click), which macOS lacks; `clipboard` is the system
@@ -910,6 +938,8 @@ pub struct StartupConfig {
     /// What a middle click does (`middle-click-action`).
     pub middle_click_action: MiddleClickAction,
     pub mouse_shift_capture: MouseShiftCapture,
+    /// Rows one unit of wheel input scrolls (`mouse-scroll-multiplier`).
+    pub mouse_scroll_multiplier: MouseScrollMultiplier,
     /// Editor command for Cmd-clicking local paths, including line/column.
     pub file_link_editor: FileLinkEditor,
     /// `confirm-quit`: whether app quit (`cmd+q`, menu, command palette)
@@ -1251,6 +1281,7 @@ impl Default for StartupConfig {
             right_click_action: RightClickAction::default(),
             middle_click_action: MiddleClickAction::default(),
             mouse_shift_capture: MouseShiftCapture::default(),
+            mouse_scroll_multiplier: MouseScrollMultiplier::default(),
             file_link_editor: FileLinkEditor::Default,
             confirm_quit: true,
             title_report: false,
@@ -1368,6 +1399,7 @@ pub struct ConfigOverrides {
     pub right_click_action: Option<RightClickAction>,
     pub middle_click_action: Option<MiddleClickAction>,
     pub mouse_shift_capture: Option<MouseShiftCapture>,
+    pub mouse_scroll_multiplier: Option<MouseScrollMultiplier>,
     pub file_link_editor: Option<FileLinkEditor>,
     pub confirm_quit: Option<bool>,
     pub title_report: Option<bool>,
@@ -1472,6 +1504,7 @@ macro_rules! impl_redacted_config_debug {
                     .field("right_click_action", &self.right_click_action)
                     .field("middle_click_action", &self.middle_click_action)
                     .field("mouse_shift_capture", &self.mouse_shift_capture)
+                    .field("mouse_scroll_multiplier", &self.mouse_scroll_multiplier)
                     .field(
                         "clipboard_paste_protection",
                         &self.clipboard_paste_protection,
@@ -1620,6 +1653,9 @@ impl ConfigOverrides {
             mouse_shift_capture: higher_priority
                 .mouse_shift_capture
                 .or(self.mouse_shift_capture),
+            mouse_scroll_multiplier: higher_priority
+                .mouse_scroll_multiplier
+                .or(self.mouse_scroll_multiplier),
             clipboard_paste_protection: higher_priority
                 .clipboard_paste_protection
                 .or(self.clipboard_paste_protection),
@@ -1823,6 +1859,9 @@ impl ConfigOverrides {
                 .clipboard_write_limit_bytes
                 .unwrap_or(base.clipboard_write_limit_bytes),
             mouse_shift_capture: self.mouse_shift_capture.unwrap_or(base.mouse_shift_capture),
+            mouse_scroll_multiplier: self
+                .mouse_scroll_multiplier
+                .unwrap_or(base.mouse_scroll_multiplier),
             copy_on_select: self.copy_on_select.unwrap_or(base.copy_on_select),
             right_click_action: self.right_click_action.unwrap_or(base.right_click_action),
             middle_click_action: self.middle_click_action.unwrap_or(base.middle_click_action),
@@ -2421,6 +2460,7 @@ mod tests {
                 right_click_action: RightClickAction::default(),
                 middle_click_action: MiddleClickAction::default(),
                 mouse_shift_capture: MouseShiftCapture::default(),
+                mouse_scroll_multiplier: MouseScrollMultiplier::default(),
                 file_link_editor: FileLinkEditor::Default,
                 confirm_quit: true,
                 title_report: false,

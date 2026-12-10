@@ -14,7 +14,7 @@ use super::{Clock, Ctl, Link, POLL_SECS, Slot, Spawner, unavailable};
 use crate::model::{Agent, Origin, SourceState, UsageSource, UsageWindow};
 use crate::time::parse_rfc3339;
 
-const SHARED_NOTE: &str = "Shared with the desktop app and SDK";
+const SHARED_NOTE: &str = "デスクトップアプリ・SDK と共有の枠です";
 
 #[derive(Deserialize)]
 struct Bucket {
@@ -60,11 +60,15 @@ pub enum Failure {
 impl Failure {
     pub fn reason(self) -> &'static str {
         match self {
-            Failure::Missing => "agy not found (install Antigravity CLI)",
-            Failure::Outdated => "Update Antigravity CLI (agy 1.1.11+ required)",
-            Failure::Failed => "Antigravity unavailable (check agy /usage and login)",
-            Failure::TimedOut => "Antigravity usage request timed out",
-            Failure::Unexpected => "Unexpected Antigravity response (update agy)",
+            Failure::Missing => {
+                "agy が見つかりません（Antigravity CLI をインストールしてください）"
+            }
+            Failure::Outdated => "Antigravity CLI を更新してください（agy 1.1.11 以降が必要です）",
+            Failure::Failed => {
+                "Antigravity の使用量を取得できません（agy の /usage とログインを確認してください）"
+            }
+            Failure::TimedOut => "Antigravity の使用量の取得がタイムアウトしました",
+            Failure::Unexpected => "Antigravity の応答を解釈できません（agy を更新してください）",
         }
     }
 }

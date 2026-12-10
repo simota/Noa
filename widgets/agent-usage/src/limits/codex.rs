@@ -224,19 +224,19 @@ pub fn amount(value: &str) -> String {
 fn notes(snap: &Snapshot, status: Status) -> Vec<String> {
     let mut notes = Vec::new();
     match snap.rate_limit_reached_type.as_deref() {
-        None if status.usage_allowed == Some(false) => notes.push("Usage blocked".into()),
+        None if status.usage_allowed == Some(false) => notes.push("利用が止められています".into()),
         None => {}
-        Some("rate_limit_reached") => notes.push("Limit reached".into()),
+        Some("rate_limit_reached") => notes.push("上限に到達しました".into()),
         Some(k) if k.contains("credits_depleted") => {
-            notes.push("Workspace credits depleted".into())
+            notes.push("ワークスペースのクレジットを使い切りました".into())
         }
         Some(k) if k.contains("usage_limit_reached") => {
-            notes.push("Workspace usage limit reached".into())
+            notes.push("ワークスペースの利用上限に到達しました".into())
         }
-        Some(_) => notes.push("Usage blocked".into()),
+        Some(_) => notes.push("利用が止められています".into()),
     }
     if let Some(n) = status.reset_count.filter(|n| *n > 0) {
-        notes.push(format!("{n} free reset{}", if n == 1 { "" } else { "s" }));
+        notes.push(format!("無料リセット {n}回"));
     }
     if let Some(c) = &snap.credits
         && c.unlimited != Some(true)
@@ -244,7 +244,7 @@ fn notes(snap: &Snapshot, status: Status) -> Vec<String> {
         && let Some(balance) = &c.balance
         && balance.trim().parse::<f64>().is_ok_and(|b| b != 0.0)
     {
-        notes.push(format!("Credit balance {}", amount(balance)));
+        notes.push(format!("クレジット残高 {}", amount(balance)));
     }
     notes
 }
@@ -283,7 +283,7 @@ fn source_from(
     let spend = snap.individual_limit.as_ref().and_then(|l| {
         let remaining = l.remaining_percent.filter(|r| r.is_finite())?;
         Some(UsageSpend {
-            label: "Spend".into(),
+            label: "利用額".into(),
             used_percent: 100.0 - remaining,
             detail: [l.used.as_deref(), l.limit.as_deref()]
                 .into_iter()
@@ -517,7 +517,7 @@ impl Worker {
                 .find(|(_, deadline)| *deadline <= late)
                 .map(|(m, _)| *m)
             {
-                self.fail(format!("Codex {method} timed out"));
+                self.fail(format!("Codex {method} がタイムアウトしました"));
             }
             match self.link.wait_tick() {
                 None => {}
@@ -557,7 +557,7 @@ impl Worker {
             .stderr(Stdio::null());
         let mut guard = match Guarded::spawn(command) {
             Ok(g) => g,
-            Err(_) => return self.fail("Could not start codex app-server".into()),
+            Err(_) => return self.fail("codex app-server を起動できません".into()),
         };
         let stdout = guard.child().stdout.take().expect("stdout is piped");
         self.stdin = guard.child().stdin.take();
@@ -600,7 +600,7 @@ impl Worker {
                 }
             });
         if spawned.is_err() {
-            return self.fail("Could not start codex app-server".into());
+            return self.fail("codex app-server を起動できません".into());
         }
         self.send(
             "initialize",
@@ -641,7 +641,7 @@ impl Worker {
             }
         }
         let code = code.map_or("unknown".into(), |c| c.to_string());
-        self.fail(format!("codex app-server exited (status {code})"));
+        self.fail(format!("codex app-server が終了しました（status {code}）"));
     }
 
     /// The newer of the last live value (stale) and the log's, with `reason`.
@@ -680,7 +680,7 @@ impl Worker {
             .as_mut()
             .is_some_and(|s| s.write_all(&line).and_then(|()| s.flush()).is_ok());
         if !ok {
-            self.fail("codex app-server closed its input".into());
+            self.fail("codex app-server が入力を閉じました".into());
         }
     }
 
@@ -705,15 +705,15 @@ impl Worker {
         };
         if let Some(e) = env.error {
             let code = e.code.map_or(String::new(), |c| format!(" ({c})"));
-            return self.fail(format!("Codex {method} failed{code}"));
+            return self.fail(format!("Codex {method} が失敗しました{code}"));
         }
         let Some(result) = env.result else {
-            return self.fail(format!("Codex {method}: invalid response"));
+            return self.fail(format!("Codex {method} の応答を解釈できません"));
         };
         match method {
             "initialize" => {
                 if !result.is_object() {
-                    return self.fail("Codex initialize: invalid response".into());
+                    return self.fail("Codex initialize の応答を解釈できません".into());
                 }
                 self.write(json!({"jsonrpc": "2.0", "method": "initialized"}));
                 if self.state == State::Starting {
@@ -723,7 +723,7 @@ impl Worker {
             }
             "account/read" => {
                 let Ok(r) = serde_json::from_value::<AccountResult>(result) else {
-                    return self.fail("Codex account/read: invalid response".into());
+                    return self.fail("Codex account/read の応答を解釈できません".into());
                 };
                 let email = r.account.as_ref().and_then(|a| a.email.clone());
                 if email != self.account {
@@ -742,7 +742,8 @@ impl Worker {
             }
             "account/rateLimits/read" => {
                 let Ok(r) = serde_json::from_value::<RateLimitsResult>(result) else {
-                    return self.fail("Codex account/rateLimits/read: invalid response".into());
+                    return self
+                        .fail("Codex account/rateLimits/read の応答を解釈できません".into());
                 };
                 let now = self.now();
                 let mut s = source_from(
@@ -950,10 +951,14 @@ done
         assert_eq!(s.windows[3].used_percent, 99.0);
         assert_eq!(
             s.notes,
-            ["Limit reached", "2 free resets", "Credit balance 1,234.5"]
+            [
+                "上限に到達しました",
+                "無料リセット 2回",
+                "クレジット残高 1,234.5"
+            ]
         );
         let spend = s.spend.unwrap();
-        assert_eq!(spend.label, "Spend");
+        assert_eq!(spend.label, "利用額");
         assert_eq!(spend.used_percent, 75.0);
         assert_eq!(spend.detail, "58,716.39 / 78,288.52");
         assert_eq!(amount("-0.001"), "0");
@@ -978,7 +983,7 @@ done
         at.store(T0 + 5, Ordering::SeqCst);
         let stale = next(&h);
         assert_eq!(stale.state, SourceState::Stale { since: T0 });
-        assert_eq!(stale.notes, ["codex app-server exited (status 0)"]);
+        assert_eq!(stale.notes, ["codex app-server が終了しました（status 0）"]);
         assert_eq!(stale.windows, good.windows);
         // It reconnects after the back-off (30 s) and is fresh again.
         at.store(T0 + 35, Ordering::SeqCst);
@@ -1122,21 +1127,21 @@ done
             notes_of(&format!(
                 r#"{{{low},"ordinaryUsageAllowed":false,"rateLimitResetCredits":{{{credits}}}}}"#
             )),
-            ["Usage blocked", "1 free reset"]
+            ["利用が止められています", "無料リセット 1回"]
         );
         // availableCount, when given, is the count.
         assert_eq!(
             notes_of(&format!(
                 r#"{{{low},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{{"availableCount":3,{credits}}}}}"#
             )),
-            ["3 free resets"]
+            ["無料リセット 3回"]
         );
         // Unknown or allowed: no stop note; a reason code names the stop.
         assert!(notes_of(&format!(r#"{{{low},"ordinaryUsageAllowed":null}}"#)).is_empty());
         let reached = r#""rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300},"rateLimitReachedType":"workspace_member_credits_depleted"}"#;
         assert_eq!(
             notes_of(&format!(r#"{{{reached},"ordinaryUsageAllowed":false}}"#)),
-            ["Workspace credits depleted"]
+            ["ワークスペースのクレジットを使い切りました"]
         );
     }
 

@@ -97,7 +97,7 @@ Each use is kept per (UTC hour, skill, session key, project) with its count and 
 | source | one agent's limits feed | `UsageSource` (`agent: Agent`) |
 | window | one rate-limit window (5h, 7d, a model-scoped bucket's window) | `UsageWindow` |
 | pace tick | the window's elapsed fraction drawn on its gauge | `UsageWindow::elapsed_fraction` |
-| over pace | used % ahead of elapsed %; shown as "+N% over pace" | `UsageWindow::pace_delta` |
+| over pace | used % ahead of elapsed %; shown as "ペース超過 +N%" | `UsageWindow::pace_delta` |
 | stale | a value older than `stale_after`, or one whose window reset after it was read | `SourceState::Stale { since }` |
 | index | the per-hour aggregate of every parsed log file, kept on disk | `stats::Index`, `index-v1.json` |
 | skill use | one invocation of an agent skill, by the rules under Statistics | `Counters::skills`, `SkillRow` |
@@ -113,14 +113,14 @@ Each use is kept per (UTC hour, skill, session key, project) with its count and 
 1. `widgets/agent-usage` is a crate of its own (`[workspace]` in its manifest, its own `Cargo.lock`), binary `agent-usage`, library `agent_usage` (everything but the UI). Dependencies: `noa-gpui-platform 0.2.1` (`native`), `noa-gpui-core`, `noa-gpui-scene`, `noa-gpui-text` (0.2.1), `serde` (derive), `serde_json`, `libc`, `dirs = "6"`; macOS `objc2-foundation` (title locale, as the others); dev `tempfile = "3"`. No `noa-ipc`: the widget needs neither the control server nor `server-enable`.
 2. Noa: `AppCommand::OpenAgentUsage`, menu id `noa.view.open-agent-usage`, action `agent-usage.open`, palette title "Open Agent Usage", description "Show Claude Code, Codex and Antigravity usage limits and statistics in a window of its own.", category View; macOS View menu item "Agent Usage" after "Review"; `helper_program::AGENT_USAGE = { title: "Agent Usage", bundled: "Noa Agent Usage", crate_name: "agent-usage" }`, no launch arguments. Not found / not started / exited with an error → the existing toast path (`open_helper_program`).
 3. `scripts/bundle-macos.sh` builds it and copies `$TARGET_DIR/agent-usage` to `Contents/Helpers/Noa Agent Usage`, with the same `[ -x ]` check. `scripts/package-linux.sh` is unchanged (it ships no widget).
-4. Window: title "Noa · エージェント使用量" for a Japanese locale, else "Noa · Agent Usage" (the dashboard's `title` rule); `AppOptions::new("Noa Agent Usage")`, 1280 × 860. Two tabs: 制限 (limits) and 統計 (statistics). UI labels are Japanese like the other widgets; reset/over-pace notation is llm-usage's English (`in 3h08m`, `11/28(Fri)`, `+27% over pace`).
+4. Window: title "Noa · エージェント使用量" for a Japanese locale, else "Noa · Agent Usage" (the dashboard's `title` rule); `AppOptions::new("Noa Agent Usage")`, 1280 × 860. Two tabs: 制限 (limits) and 統計 (statistics). UI labels are Japanese like the other widgets, the reset and over-pace notation included (`残り3時間08分`, `11/28(金)まで`, `ペース超過 +27%`).
 
 ### L1-2. Limits view (AC2)
 
 1. One card per agent in the fixed order Claude Code, Codex, Antigravity. Header: name, plan (`Max`, `Pro`, … capitalised from `subscriptionType` / `planType`; none for agy), state mark, and "N分前に取得" / "updated 2m ago". The account e-mail is not shown (screenshots get shared).
-2. One row per window: label (`5h`, `7d`, `Spark 5h`, `Gemini 5h`, `Claude/GPT 7d`), a gauge filled to used % in the severity colour with the pace tick (▽ at `elapsed_fraction`, omitted when the window length or reset is unknown), `NN%`, the reset (`in 48m` / `in 3h08m` / `11/28(Fri)` / `now` / `—`), and under it "+N% over pace · maxes out 11/27(Thu) at this pace" when over pace. Claude `weekly_scoped` limits are rows under the 7d row (indented, no pace: they carry no window length). A spend allowance (Claude credits, Codex spend) is a last row with `$79.71`-style detail and no pace tick. Codex notes (limit reached, free resets, credit balance) and agy's "Shared with the desktop app and SDK" go under the rows.
-3. Above the cards, a summary line: the window that runs out first among current (non-stale) sources by `projected_exhaustion`, e.g. "Codex 7d 56% · maxes out 11/28(Fri) at this pace", else "No limit is on course to run out"; nothing current → "現在値なし".
-4. Stale: the card's rows and gauges are drawn at 50 % opacity colours (`Role::TextSecondary` instead of severity), the state mark is an outline, and the header says "古い値 · 12分前" with the reason (note) on the next line. An error with no earlier value: the card shows only the reason ("agy not found (install Antigravity CLI)", "Token expired (launch Claude Code to renew)", "codex not found in PATH", …). Unconfigured (CLI absent and no log fallback): "未設定" and how to set it up.
+2. One row per window: label (`5h`, `7d`, `Spark 5h`, `Gemini 5h`, `Claude/GPT 7d`), a gauge filled to used % in the severity colour with the pace tick (▽ at `elapsed_fraction`, omitted when the window length or reset is unknown), `NN%`, the reset (`残り48分` / `残り3時間08分` / `11/28(金)まで` / `リセット済み` / `—`), and under it "ペース超過 +N% · このペースだと11/27(木)に上限" when over pace. Claude `weekly_scoped` limits are rows under the 7d row (indented, no pace: they carry no window length). A spend allowance (Claude credits, Codex spend) is a last row with `$79.71`-style detail and no pace tick. Codex notes (limit reached, free resets, credit balance) and agy's "デスクトップアプリ・SDK と共有の枠です" go under the rows.
+3. Above the cards, a summary line: the window that runs out first among current (non-stale) sources by `projected_exhaustion`, e.g. "Codex 7d 56% · このペースだと11/28(金)に上限", else "このペースで上限に達する枠はありません"; nothing current → "現在値なし".
+4. Stale: the card's rows and gauges are drawn at 50 % opacity colours (`Role::TextSecondary` instead of severity), the state mark is an outline, and the header says "古い値 · 12分前" with the reason (note) on the next line. An error with no earlier value: the card shows only the reason ("agy が見つかりません（Antigravity CLI をインストールしてください）", "トークンの期限が切れています（Claude Code を起動すると更新されます）", "codex app-server を起動できません", …). Unconfigured (CLI absent and no log fallback): "未設定" and how to set it up.
 5. Codex falls back to the newest rollout's `token_count.rate_limits` when `codex` is missing or the app-server fails: the card shows those windows with "ログから · 3時間前" and stale styling once past `stale_after`.
 6. Each source runs on its own thread; a failure, a hang (timeouts above) or a dead thread affects only its card (a disconnected channel turns it into `Error("internal error")`). Refresh: automatic per L1-2 rules, plus 更新 (button, `R`) which asks every source at once.
 7. Every successful, fresh sample of every window is offered to the history store (L1-4.5).
@@ -229,10 +229,10 @@ pub struct LimitSample { pub ts: Unix, pub agent: Agent, pub window_id: String, 
     pub used_percent: f64, pub resets_at: Option<Unix>, pub window_minutes: Option<i64> }
 
 pub mod format {   // all take a Tz for local dates
-    pub fn resets_in(at: Option<Unix>, now: Unix, tz: &dyn Tz) -> String;   // "in 48m" …
-    pub fn over_pace(w: &UsageWindow, now: Unix) -> Option<String>;          // "+27% over pace"
+    pub fn resets_in(at: Option<Unix>, now: Unix, tz: &dyn Tz) -> String;   // "残り48分" …
+    pub fn over_pace(w: &UsageWindow, now: Unix) -> Option<String>;          // "ペース超過 +27%"
     pub fn exhaustion(w: &UsageWindow, now: Unix, tz: &dyn Tz) -> Option<String>;
-    pub fn relative(at: Option<Unix>, now: Unix) -> String;                  // "12s ago"
+    pub fn relative(at: Option<Unix>, now: Unix) -> String;                  // "12秒前"
     pub fn percent(v: f64) -> String;                                        // half away from zero
 }
 ```

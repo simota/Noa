@@ -9,7 +9,7 @@ use std::sync::mpsc::Receiver;
 use noa_gpui_core::accesskit::Action as Access;
 use noa_gpui_core::widgets::{Button, Chart, LevelIndicator};
 
-use crate::dashboard::list::{NO_TASK, ROW_HEIGHT, outside_text};
+use crate::dashboard::list::{NO_TASK, outside_text, row_height};
 use crate::fleet::State;
 
 use super::*;
@@ -176,7 +176,7 @@ fn every_row_is_row_height() {
         for pane in rows_of(&dashboard) {
             let height = rect(&dashboard.tree, row_of(&dashboard, pane))[3];
             assert!(
-                (height - ROW_HEIGHT).abs() <= 0.5,
+                (height - row_height()).abs() <= 0.5,
                 "{scope:?} {pane}: {height}"
             );
         }

@@ -138,7 +138,7 @@ fn with_no_workers_the_body_says_why() {
         "{texts:?}"
     );
     let status = tree.get::<Label>(dashboard.status).unwrap();
-    assert_eq!(status.text(), "切断: no token");
+    assert_eq!(status.text(), "no token");
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn a_live_screen_follows_its_feed() {
     dashboard.prepare(window(), &mut text);
     assert_eq!(commands.try_recv(), Ok(Command::Watch(vec![])));
     let status = dashboard.tree.get::<Label>(dashboard.status).unwrap();
-    assert_eq!(status.text(), "接続中…");
+    assert_eq!(status.text(), "Noa に接続しています…");
 
     snapshots.send(live(fleet::canned(), 0)).unwrap();
     snapshots.send(live(fleet::canned(), 2)).unwrap();

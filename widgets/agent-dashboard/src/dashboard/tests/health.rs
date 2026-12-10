@@ -1,11 +1,23 @@
-//! AC6: the header's dot and status say how far the link can be trusted.
+//! AC6: the status bar's badge and status say how far the link can be
+//! trusted.
 //! Every time here is injected (`apply_received`, `tick`): nothing reads
 //! the clock or waits.
 
 use std::time::{Duration, Instant};
 
+use crate::dashboard::health::DEMO_TEXT;
 use crate::dashboard::health::{self, Health, STALE_AFTER};
-use crate::dashboard::style::{GRAY, GREEN, ORANGE, RED, YELLOW};
+
+const DEMO: &str = "デモ";
+const CONNECTING: &str = "接続待ち";
+const LIVE: &str = "接続済み";
+const STALE: &str = "遅延";
+const DOWN: &str = "切断";
+
+/// The colour a status that needs reading (stale, down) is drawn in.
+fn strong() -> Color {
+    Theme::for_appearance(Appearance::Dark).color(Role::Text)
+}
 
 use super::*;
 
@@ -34,12 +46,10 @@ fn status_text(dashboard: &Dashboard) -> String {
         .to_owned()
 }
 
-/// The colour the dot is drawn in, after laying the frame out again.
-fn dot_color(dashboard: &mut Dashboard, text: &mut TextStore) -> Color {
-    dashboard.prepare(window(), text);
-    let dot = dashboard.header.health.dot;
-    let (color, _) = quad_at(dashboard, rect(&dashboard.tree, dot)).expect("the dot is drawn");
-    color
+/// The word the status bar's badge shows.
+fn badge(dashboard: &Dashboard) -> String {
+    let tag = dashboard.tree.get::<Tag>(dashboard.foot.badge).unwrap();
+    tag.text().to_owned()
 }
 
 /// A dashboard on its canned fleet that has just taken a live snapshot with
@@ -82,18 +92,17 @@ fn health_follows_link_and_age() {
         );
         assert_eq!(at(Some(&down), age, true), Health::Down { had_data: true });
     }
-    // The dot's colour, and the label's (`None` is the muted text colour).
-    let colors = [
-        (Health::Demo, GRAY, None),
-        (Health::Connecting, YELLOW, None),
-        (Health::Live, GREEN, None),
-        (Health::Stale, ORANGE, Some(ORANGE)),
-        (Health::Down { had_data: false }, RED, Some(RED)),
-        (Health::Down { had_data: true }, RED, Some(RED)),
+    // The badge each health shows.
+    let badges = [
+        (Health::Demo, DEMO),
+        (Health::Connecting, CONNECTING),
+        (Health::Live, LIVE),
+        (Health::Stale, STALE),
+        (Health::Down { had_data: false }, DOWN),
+        (Health::Down { had_data: true }, DOWN),
     ];
-    for (health, dot, text) in colors {
-        assert_eq!(health.dot(), dot, "{health:?}");
-        assert_eq!(health.text(), text, "{health:?}");
+    for (health, word) in badges {
+        assert_eq!(health.connection().look().label, word, "{health:?}");
     }
 }
 
@@ -102,7 +111,7 @@ fn the_status_texts_follow_the_table() {
     let base = Instant::now();
     // Demo and connecting: unchanged.
     let (demo, _) = laid_out(Grouping::Orchestrator);
-    assert_eq!(status_text(&demo), "ダミーデータ");
+    assert_eq!(status_text(&demo), DEMO_TEXT);
     // Live, just under and at the limit.
     let (mut dashboard, _) = live_at(base, 0);
     dashboard.tick(base + Duration::from_secs_f64(9.9));
@@ -122,7 +131,7 @@ fn the_status_texts_follow_the_table() {
     empty.apply_received(live(Fleet::default(), 0), base, &mut text);
     empty.apply_received(down("接続できません"), base, &mut text);
     empty.tick(base + secs(30));
-    assert_eq!(status_text(&empty), "切断: 接続できません");
+    assert_eq!(status_text(&empty), "接続できません");
 }
 
 #[test]
@@ -145,7 +154,7 @@ fn a_lost_link_with_data_keeps_the_fleet_and_reads_its_age() {
     assert_eq!(dashboard.feed.fleet.workers.len(), 9);
     assert_eq!(
         status_text(&dashboard),
-        "切断: 最後の受信から 5 秒 · 接続できません"
+        "最後の受信から 5 秒 · 接続できません"
     );
 }
 
@@ -153,24 +162,24 @@ fn a_lost_link_with_data_keeps_the_fleet_and_reads_its_age() {
 fn the_status_ticks_without_a_snapshot() {
     let base = Instant::now();
     let (mut dashboard, mut text) = live_at(base, 1);
-    assert_eq!(dot_color(&mut dashboard, &mut text), GREEN);
+    assert_eq!(badge(&dashboard), LIVE);
 
     dashboard.tick(base + secs(3));
     assert_eq!(status_text(&dashboard), "同期済み");
-    assert_eq!(dot_color(&mut dashboard, &mut text), GREEN);
+    assert_eq!(badge(&dashboard), LIVE);
 
     dashboard.tick(base + secs(12));
     let stale = status_text(&dashboard);
     assert!(stale.starts_with("最後の受信から"), "{stale}");
     assert_eq!(stale, "最後の受信から 13 秒（古いデータ）");
-    assert_eq!(dot_color(&mut dashboard, &mut text), ORANGE);
+    assert_eq!(badge(&dashboard), STALE);
 
     // A fresh snapshot makes it live again.
     let later = base + secs(20);
     dashboard.apply_received(live(fleet::canned(), 0), later, &mut text);
     dashboard.tick(later);
     assert_eq!(status_text(&dashboard), "同期済み");
-    assert_eq!(dot_color(&mut dashboard, &mut text), GREEN);
+    assert_eq!(badge(&dashboard), LIVE);
 }
 
 #[test]
@@ -193,16 +202,16 @@ fn a_lost_link_keeps_the_last_data_marked_stale() {
     assert_eq!(attention(&dashboard), Some(4), "the last data stays");
     assert_eq!(dashboard.feed.fleet.workers.len(), 9);
     let status = status_text(&dashboard);
-    assert!(status.starts_with("切断: "), "{status}");
+    assert_eq!(badge(&dashboard), DOWN);
     assert!(status.contains("最後の受信から"), "{status}");
-    assert_eq!(status, "切断: 最後の受信から 30 秒 · 接続が切れました");
-    assert_eq!(dot_color(&mut dashboard, &mut text), RED);
+    assert_eq!(status, "最後の受信から 30 秒 · 接続が切れました");
+    assert_eq!(badge(&dashboard), DOWN);
 
     // The age keeps counting while the link stays down.
     dashboard.tick(base + secs(200));
     assert_eq!(
         status_text(&dashboard),
-        "切断: 最後の受信から 3 分 · 接続が切れました"
+        "最後の受信から 3 分 · 接続が切れました"
     );
 
     // The server comes back: live data replaces it.
@@ -210,7 +219,7 @@ fn a_lost_link_keeps_the_last_data_marked_stale() {
     dashboard.apply_received(live(fleet::canned(), 0), back, &mut text);
     dashboard.tick(back);
     assert_eq!(status_text(&dashboard), "同期済み");
-    assert_eq!(dot_color(&mut dashboard, &mut text), GREEN);
+    assert_eq!(badge(&dashboard), LIVE);
 }
 
 #[test]
@@ -223,8 +232,8 @@ fn a_lost_link_with_nothing_shown_says_only_why() {
     dashboard.apply_received(down("接続できません"), base + secs(1), &mut text);
     dashboard.tick(base + secs(40));
     assert!(dashboard.feed.fleet.workers.is_empty());
-    assert_eq!(status_text(&dashboard), "切断: 接続できません");
-    assert_eq!(dot_color(&mut dashboard, &mut text), RED);
+    assert_eq!(status_text(&dashboard), "接続できません");
+    assert_eq!(badge(&dashboard), DOWN);
 }
 
 #[test]
@@ -259,13 +268,13 @@ fn a_notice_leaves_the_link_state_readable() {
     assert_eq!(notice_of(&dashboard), "通知です");
     assert_eq!(
         status_text(&dashboard),
-        "切断: 最後の受信から 30 秒 · 接続が切れました"
+        "最後の受信から 30 秒 · 接続が切れました"
     );
-    assert_eq!(dot_color(&mut dashboard, &mut text), RED);
+    assert_eq!(badge(&dashboard), DOWN);
     // After `NOTICE_FOR` the notice line is empty again.
     dashboard.tick(lost + NOTICE_FOR);
     assert_eq!(notice_of(&dashboard), "");
-    assert!(status_text(&dashboard).starts_with("切断: "));
+    assert_eq!(badge(&dashboard), DOWN);
 }
 
 #[test]
@@ -294,7 +303,7 @@ fn a_rebuilt_header_starts_on_the_text_tick_will_set() {
     dashboard.show_notice_at("通知".to_owned(), lost);
     dashboard.rebuilt(dashboard.view, &mut text);
     assert_eq!(notice_of(&dashboard), "通知", "a fresh notice stays");
-    assert!(status_text(&dashboard).starts_with("切断: "));
+    assert_eq!(badge(&dashboard), DOWN);
 }
 
 /// The colour the status label's text is drawn in.
@@ -317,10 +326,10 @@ fn text_color(dashboard: &mut Dashboard, text: &mut TextStore) -> Color {
         .expect("the status is drawn")
 }
 
-/// The status as drawn: its text, its colour and the dot's.
-fn drawn(dashboard: &mut Dashboard, text: &mut TextStore) -> (String, Color, Color) {
+/// The status as drawn: its text, its colour and the badge's word.
+fn drawn(dashboard: &mut Dashboard, text: &mut TextStore) -> (String, Color, String) {
     let color = text_color(dashboard, text);
-    (status_text(dashboard), color, dot_color(dashboard, text))
+    (status_text(dashboard), color, badge(dashboard))
 }
 
 #[test]
@@ -333,8 +342,8 @@ fn a_rebuilt_header_draws_the_health_it_had() {
         before,
         (
             "最後の受信から 14 秒（古いデータ）".to_owned(),
-            ORANGE,
-            ORANGE
+            strong(),
+            STALE.to_owned()
         )
     );
     // A rebuild between frames (a click, an accessibility action) draws
@@ -342,17 +351,17 @@ fn a_rebuilt_header_draws_the_health_it_had() {
     stale.rebuilt(stale.view, &mut text);
     assert_eq!(drawn(&mut stale, &mut text), before, "stale");
 
-    // A lost link with its data: red text and dot after the rebuild too.
+    // A lost link with its data: strong text and 切断 after the rebuild too.
     let (mut lost, mut text) = live_at(base, 0);
     let at = base + secs(30);
     lost.apply_received(down("接続が切れました"), at, &mut text);
     lost.tick(at);
     let (_, color, dot) = drawn(&mut lost, &mut text);
-    assert_eq!((color, dot), (RED, RED));
+    assert_eq!((color, dot), (strong(), DOWN.to_owned()));
     lost.rebuilt(lost.view, &mut text);
     let (status, color, dot) = drawn(&mut lost, &mut text);
-    assert_eq!((color, dot), (RED, RED), "down");
-    assert!(status.starts_with("切断: 最後の受信から"), "{status}");
+    assert_eq!((color, dot), (strong(), DOWN.to_owned()), "down");
+    assert!(status.starts_with("最後の受信から"), "{status}");
 }
 
 #[test]
@@ -370,11 +379,11 @@ fn a_fleet_that_emptied_still_had_data() {
         dashboard.feed.fleet.workers.is_empty(),
         "the list stays empty"
     );
-    assert_eq!(status_text(&dashboard), "切断: 最後の受信から 30 秒 · 終了");
+    assert_eq!(status_text(&dashboard), "最後の受信から 30 秒 · 終了");
     // A rebuild does not forget it.
     dashboard.rebuilt(dashboard.view, &mut text);
-    assert_eq!(status_text(&dashboard), "切断: 最後の受信から 30 秒 · 終了");
-    assert_eq!(dot_color(&mut dashboard, &mut text), RED);
+    assert_eq!(status_text(&dashboard), "最後の受信から 30 秒 · 終了");
+    assert_eq!(badge(&dashboard), DOWN);
 }
 
 #[test]
@@ -388,8 +397,8 @@ fn a_rebuild_between_frames_keeps_the_age() {
         before,
         (
             "最後の受信から 30 秒（古いデータ）".to_owned(),
-            ORANGE,
-            ORANGE
+            strong(),
+            STALE.to_owned()
         )
     );
     dashboard.rebuilt(dashboard.view, &mut text);
@@ -400,7 +409,7 @@ fn a_rebuild_between_frames_keeps_the_age() {
     dashboard.apply_received(down("接続が切れました"), lost, &mut text);
     dashboard.tick(lost + secs(60));
     let before = drawn(&mut dashboard, &mut text);
-    assert_eq!(before.0, "切断: 最後の受信から 2 分 · 接続が切れました");
+    assert_eq!(before.0, "最後の受信から 2 分 · 接続が切れました");
     dashboard.rebuilt(dashboard.view, &mut text);
     assert_eq!(drawn(&mut dashboard, &mut text), before, "down");
 }
@@ -414,12 +423,12 @@ fn a_reason_with_line_breaks_shows_on_one_line() {
     dashboard.tick(lost);
     assert_eq!(
         status_text(&dashboard),
-        "切断: 最後の受信から 30 秒 · A B  C D E F"
+        "最後の受信から 30 秒 · A B  C D E F"
     );
-    // Drawn as one 12 px line, inside the 48 px header.
+    // Drawn as one 12 px line, inside the status bar.
     dashboard.prepare(window(), &mut text);
     let [_, y, _, h] = rect(&dashboard.tree, dashboard.status);
-    let [_, bar_y, _, bar_h] = rect(&dashboard.tree, dashboard.header.bar);
+    let [_, bar_y, _, bar_h] = rect(&dashboard.tree, dashboard.foot.bar);
     assert!(h < 24.0, "{h} px tall");
     assert!(
         y >= bar_y && y + h <= bar_y + bar_h,
@@ -432,7 +441,7 @@ fn a_reason_with_line_breaks_shows_on_one_line() {
     empty.apply_received(live(Fleet::default(), 0), base, &mut text);
     empty.apply_received(down("接続\nできません"), base, &mut text);
     empty.tick(base);
-    assert_eq!(status_text(&empty), "切断: 接続 できません");
+    assert_eq!(status_text(&empty), "接続 できません");
 }
 
 #[test]
@@ -478,17 +487,17 @@ fn a_lost_link_shows_while_a_composition_holds_the_snapshot() {
     assert_eq!(dashboard.feed.link, Some(Link::Live));
     assert_eq!(dashboard.header.filter_field, field);
     assert!(dashboard.composing(), "the composition goes on");
-    // ... the header does not: down, red, with the age of the last data.
-    let down_text = "切断: 最後の受信から 30 秒 · 接続が切れました";
+    // ... the status bar does not: down, with the age of the last data.
+    let down_text = "最後の受信から 30 秒 · 接続が切れました";
     assert_eq!(
         drawn(&mut dashboard, &mut text),
-        (down_text.into(), RED, RED)
+        (down_text.into(), strong(), DOWN.to_owned())
     );
-    // It stays down as time passes: not "stale" orange.
+    // It stays down as time passes: not 遅延.
     dashboard.tick(base + secs(40));
     let (status, color, dot) = drawn(&mut dashboard, &mut text);
-    assert_eq!(status, "切断: 最後の受信から 40 秒 · 接続が切れました");
-    assert_eq!((color, dot), (RED, RED));
+    assert_eq!(status, "最後の受信から 40 秒 · 接続が切れました");
+    assert_eq!((color, dot), (strong(), DOWN.to_owned()));
 
     // The composition ends: the snapshot is taken in, the header unchanged.
     typed(&mut dashboard, &mut text, "検");
@@ -497,8 +506,8 @@ fn a_lost_link_shows_while_a_composition_holds_the_snapshot() {
     assert!(matches!(dashboard.feed.link, Some(Link::Down(_))));
     assert_eq!(dashboard.feed.fleet.workers.len(), 9, "the last data stays");
     let (status, color, dot) = drawn(&mut dashboard, &mut text);
-    assert_eq!(status, "切断: 最後の受信から 41 秒 · 接続が切れました");
-    assert_eq!((color, dot), (RED, RED));
+    assert_eq!(status, "最後の受信から 41 秒 · 接続が切れました");
+    assert_eq!((color, dot), (strong(), DOWN.to_owned()));
 }
 
 #[test]
@@ -525,7 +534,10 @@ fn a_held_snapshot_from_a_link_back_up_shows_it_live() {
     // it came.
     let live_text = "同期済み".to_owned();
     let muted = dashboard.tree.theme().color(Role::Muted);
-    assert_eq!(drawn(&mut dashboard, &mut text), (live_text, muted, GREEN));
+    assert_eq!(
+        drawn(&mut dashboard, &mut text),
+        (live_text, muted, LIVE.to_owned())
+    );
 }
 
 #[test]
@@ -555,7 +567,7 @@ fn a_notice_asks_for_the_frame_that_ends_it() {
     // The frame the timer brings ends the notice.
     dashboard.frame(at + NOTICE_FOR, &mut text);
     assert_eq!(notice_of(&dashboard), "");
-    assert_eq!(status_text(&dashboard), "ダミーデータ");
+    assert_eq!(status_text(&dashboard), DEMO_TEXT);
 }
 
 #[test]
@@ -573,7 +585,7 @@ fn the_empty_body_gives_the_reason_on_one_line() {
         texts.iter().all(|t| !t.contains(['\n', '\t', '\u{2029}'])),
         "{texts:?}"
     );
-    assert_eq!(status_text(&dashboard), "切断: A B \u{5D0} C");
+    assert_eq!(status_text(&dashboard), "A B \u{5D0} C");
 }
 
 #[test]
@@ -599,27 +611,37 @@ fn a_header_built_before_any_tick_draws_the_feeds_health() {
         .color(Role::Muted);
 
     let fresh = accepted(vec![(live(fleet::canned(), 2), base)]);
-    assert_eq!(built(fresh), ("同期済み".into(), muted, GREEN));
+    assert_eq!(built(fresh), ("同期済み".into(), muted, LIVE.to_owned()));
     let stale = accepted(vec![(live(fleet::canned(), 14), base)]);
     assert_eq!(
         built(stale),
-        ("最後の受信から 14 秒（古いデータ）".into(), ORANGE, ORANGE)
+        (
+            "最後の受信から 14 秒（古いデータ）".into(),
+            strong(),
+            STALE.to_owned()
+        )
     );
     let lost = accepted(vec![
         (live(fleet::canned(), 0), base),
         (down("切れた"), base + secs(30)),
     ]);
     let (status, color, dot) = built(lost);
-    assert!(status.starts_with("切断: 最後の受信から"), "{status}");
+    assert!(status.starts_with("最後の受信から"), "{status}");
     assert!(status.ends_with("· 切れた"), "{status}");
-    assert_eq!((color, dot), (RED, RED));
+    assert_eq!((color, dot), (strong(), DOWN.to_owned()));
     let never = accepted(vec![(down("接続できません"), base)]);
-    assert_eq!(built(never), ("切断: 接続できません".into(), RED, RED));
+    assert_eq!(
+        built(never),
+        ("接続できません".into(), strong(), DOWN.to_owned())
+    );
     let connecting = Feed {
         link: Some(Link::Connecting),
         ..Feed::default()
     };
-    assert_eq!(built(connecting), ("接続中…".into(), muted, YELLOW));
+    assert_eq!(
+        built(connecting),
+        ("Noa に接続しています…".into(), muted, CONNECTING.to_owned())
+    );
     let demo = Feed::demo();
-    assert_eq!(built(demo), ("ダミーデータ".into(), muted, GRAY));
+    assert_eq!(built(demo), (DEMO_TEXT.into(), muted, DEMO.to_owned()));
 }

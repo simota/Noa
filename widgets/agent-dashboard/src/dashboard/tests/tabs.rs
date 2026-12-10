@@ -143,7 +143,7 @@ fn the_analysis_switch_reaches_every_analysis_tab() {
     let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
     let notice_bar = dashboard
         .tree
-        .parent(dashboard.tree.parent(dashboard.notice).unwrap());
+        .parent(dashboard.tree.parent(dashboard.foot.message).unwrap());
     let in_footer = |dashboard: &Dashboard| {
         segmented_controls(dashboard)
             .into_iter()

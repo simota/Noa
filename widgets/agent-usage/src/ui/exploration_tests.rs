@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use agent_usage::model::Agent;
 use agent_usage::stats::types::{Availability, Counts};
-use noa_gpui_core::widgets::{Chart, Tag};
+use noa_gpui_core::widgets::{Chart, Label, Tag};
 use noa_gpui_core::{Modifiers, PointerButton, StyleSheet};
 use noa_gpui_scene::{Point, Rect, Size};
 
@@ -752,4 +752,16 @@ fn token_charts_omit_missing_sources_but_keep_recorded_zero_series() {
                 name == Agent::Codex.display() && values.iter().all(|value| *value == 0.0)
             })
     }));
+}
+
+#[test]
+fn the_notice_line_takes_no_room_until_it_has_something_to_say() {
+    let mut h = Harness::new(Prefs::default(), None);
+    let notice = h.screen.explorer.notice;
+    assert!(h.screen.tree.is_hidden(notice));
+    h.click(h.screen.explorer.json);
+    assert!(!h.screen.tree.is_hidden(notice));
+    // A new selection clears the notice and its line goes away again.
+    h.screen.press('p', &mut h.text);
+    assert!(h.screen.tree.is_hidden(notice));
 }

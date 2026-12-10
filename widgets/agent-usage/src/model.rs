@@ -292,59 +292,70 @@ pub mod format {
     use super::*;
     use crate::time::{LocalDate, local};
 
-    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const WEEKDAYS: [&str; 7] = ["月", "火", "水", "木", "金", "土", "日"];
 
-    /// "11/28(Fri)" in the given zone (English weekday on purpose).
+    /// "11/28(金)" in the given zone.
     pub fn day(at: Unix, tz: &dyn Tz) -> String {
         let t = local(at, tz);
         let LocalDate { month, day, .. } = t.date;
         format!("{month}/{day}({})", WEEKDAYS[usize::from(t.weekday)])
     }
 
-    /// "in 48m" / "in 3h08m" / "11/28(Fri)" / "now" / "—".
+    /// "48分" / "3時間08分", for spans shorter than a day.
+    fn span(secs: Unix) -> String {
+        if secs < 3600 {
+            format!("{}分", secs / 60)
+        } else {
+            format!("{}時間{:02}分", secs / 3600, (secs % 3600) / 60)
+        }
+    }
+
+    /// When the window resets: "残り48分" / "残り3時間08分" / "11/28(金)まで" /
+    /// "リセット済み" / "—".
     pub fn resets_in(at: Option<Unix>, now: Unix, tz: &dyn Tz) -> String {
         let Some(at) = at else { return "—".into() };
         let s = at - now;
         if s <= 0 {
-            "now".into()
-        } else if s < 3600 {
-            format!("in {}m", s / 60)
+            "リセット済み".into()
         } else if s < 86_400 {
-            format!("in {}h{:02}m", s / 3600, (s % 3600) / 60)
+            format!("残り{}", span(s))
         } else {
-            day(at, tz)
+            format!("{}まで", day(at, tz))
         }
     }
 
-    /// "+27% over pace" from +1 % rounded; `None` when keeping up.
+    /// "ペース超過 +27%" from +1 % rounded; `None` when keeping up.
     pub fn over_pace(w: &UsageWindow, now: Unix) -> Option<String> {
         let pct = ((w.pace_delta(now)? + PACE_EPS) * 100.0).round() as i64;
-        (pct >= 1).then(|| format!("+{pct}% over pace"))
+        (pct >= 1).then(|| format!("ペース超過 +{pct}%"))
     }
 
-    /// "maxes out 11/27(Thu) at this pace" — whenever an exhaustion is projected.
+    /// "このペースだと11/27(木)に上限" / "このペースだと1時間04分後に上限" /
+    /// "上限に到達" — whenever an exhaustion is projected.
     pub fn exhaustion(w: &UsageWindow, now: Unix, tz: &dyn Tz) -> Option<String> {
         let at = w.projected_exhaustion(now)?;
-        let when = if at - now < 86_400 {
-            resets_in(Some(at), now, tz)
+        let s = at - now;
+        Some(if s <= 0 {
+            "上限に到達".to_owned()
+        } else if s < 86_400 {
+            format!("このペースだと{}後に上限", span(s))
         } else {
-            day(at, tz)
-        };
-        Some(format!("maxes out {when} at this pace"))
+            format!("このペースだと{}に上限", day(at, tz))
+        })
     }
 
-    /// "12s ago" / "3m ago" / "2h ago" / "4d ago" / "—".
+    /// "12秒前" / "3分前" / "2時間前" / "4日前" / "—".
     pub fn relative(at: Option<Unix>, now: Unix) -> String {
         let Some(at) = at else { return "—".into() };
         let s = (now - at).max(0);
         if s < 60 {
-            format!("{s}s ago")
+            format!("{s}秒前")
         } else if s < 3600 {
-            format!("{}m ago", s / 60)
+            format!("{}分前", s / 60)
         } else if s < 86_400 {
-            format!("{}h ago", s / 3600)
+            format!("{}時間前", s / 3600)
         } else {
-            format!("{}d ago", s / 86_400)
+            format!("{}日前", s / 86_400)
         }
     }
 
@@ -462,7 +473,7 @@ mod tests {
         assert_eq!(w.severity(NOW), Severity::Critical);
         assert_eq!(
             format::over_pace(&w, NOW).as_deref(),
-            Some("+20% over pace")
+            Some("ペース超過 +20%")
         );
         // Exactly on the threshold does not escalate; +5 % shows text only.
         let t = window("t", 60.0, Some(9000), Some(300));
@@ -471,7 +482,7 @@ mod tests {
         assert_eq!(mild.severity(NOW), Severity::Normal);
         assert_eq!(
             format::over_pace(&mild, NOW).as_deref(),
-            Some("+5% over pace")
+            Some("ペース超過 +5%")
         );
         assert_eq!(
             format::over_pace(&window("k", 40.0, Some(9000), Some(300)), NOW),
@@ -485,25 +496,25 @@ mod tests {
     #[test]
     fn reset_labels_follow_the_notation() {
         assert_eq!(format::resets_in(None, NOW, &TZ), "—");
-        assert_eq!(format::resets_in(Some(NOW - 5), NOW, &TZ), "now");
+        assert_eq!(format::resets_in(Some(NOW - 5), NOW, &TZ), "リセット済み");
         assert_eq!(
             format::resets_in(Some(NOW + 48 * 60 + 30), NOW, &TZ),
-            "in 48m"
+            "残り48分"
         );
         assert_eq!(
             format::resets_in(Some(NOW + 3 * 3600 + 8 * 60), NOW, &TZ),
-            "in 3h08m"
+            "残り3時間08分"
         );
         // 2027-01-15 09:00 UTC = 18:00 JST, a Friday.
         let at = crate::time::parse_rfc3339("2027-01-15T09:00:00Z").unwrap();
         assert_eq!(
             format::resets_in(Some(at), at - 3 * 86_400, &TZ),
-            "1/15(Fri)"
+            "1/15(金)まで"
         );
-        assert_eq!(format::relative(Some(NOW - 12), NOW), "12s ago");
-        assert_eq!(format::relative(Some(NOW - 300), NOW), "5m ago");
-        assert_eq!(format::relative(Some(NOW - 7200), NOW), "2h ago");
-        assert_eq!(format::relative(Some(NOW - 3 * 86_400), NOW), "3d ago");
+        assert_eq!(format::relative(Some(NOW - 12), NOW), "12秒前");
+        assert_eq!(format::relative(Some(NOW - 300), NOW), "5分前");
+        assert_eq!(format::relative(Some(NOW - 7200), NOW), "2時間前");
+        assert_eq!(format::relative(Some(NOW - 3 * 86_400), NOW), "3日前");
         assert_eq!(format::relative(None, NOW), "—");
         assert_eq!(format::percent(42.5), "43%");
         assert_eq!(format::percent(0.4), "0%");
@@ -512,7 +523,7 @@ mod tests {
         let hot = window("5h", 70.0, Some(9000), Some(300));
         assert_eq!(
             format::exhaustion(&hot, NOW, &TZ).as_deref(),
-            Some("maxes out in 1h04m at this pace")
+            Some("このペースだと1時間04分後に上限")
         );
         assert_eq!(Agent::parse("codex"), Some(Agent::Codex));
         assert_eq!(Agent::parse("x"), None);
@@ -553,7 +564,10 @@ mod tests {
         assert_eq!(w.severity(NOW), Severity::Normal);
         // 7290 s elapsed, 41 % used: exactly 0.5 points ahead.
         let w = window("5h", 41.0, Some(10_710), Some(300));
-        assert_eq!(format::over_pace(&w, NOW).as_deref(), Some("+1% over pace"));
+        assert_eq!(
+            format::over_pace(&w, NOW).as_deref(),
+            Some("ペース超過 +1%")
+        );
     }
 
     #[test]
@@ -592,13 +606,13 @@ mod tests {
         assert_eq!(format::over_pace(&w, NOW), None);
         assert_eq!(
             format::exhaustion(&w, NOW, &TZ).as_deref(),
-            Some("maxes out in 4h27m at this pace")
+            Some("このペースだと4時間27分後に上限")
         );
         // Already full with an unknown span.
         let full = window("full", 100.0, None, None);
         assert_eq!(
             format::exhaustion(&full, NOW, &TZ).as_deref(),
-            Some("maxes out now at this pace")
+            Some("上限に到達")
         );
     }
 }

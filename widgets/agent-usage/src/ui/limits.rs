@@ -22,7 +22,7 @@ use super::style::{
 
 const LABEL_W: f32 = 96.0;
 const PERCENT_W: f32 = 42.0;
-const RESET_W: f32 = 84.0;
+const RESET_W: f32 = 96.0;
 const ROW_FONT: f32 = 12.0;
 /// A card's width before the row shares out what is left; under three of
 /// these side by side, the cards wrap.
@@ -30,6 +30,9 @@ const CARD_BASIS: f32 = 340.0;
 
 /// The header of a card whose source has not answered yet.
 pub const FETCHING: &str = "取得中…";
+
+/// The summary when current windows exist but none is on course to run out.
+pub const NONE_RUNS_OUT: &str = "このペースで上限に達する枠はありません";
 
 pub struct Input<'a> {
     /// By [`Agent::index`]; `None` until the source's first answer.
@@ -42,8 +45,8 @@ pub struct Input<'a> {
     pub tz: &'a dyn Tz,
 }
 
-/// "Codex 7d 56% · maxes out 11/28(Fri) at this pace", else "No limit is on
-/// course to run out"; nothing current: "現在値なし".
+/// "Codex 7d 56% · このペースだと11/28(金)に上限", else
+/// [`NONE_RUNS_OUT`]; nothing current: "現在値なし".
 pub fn summary_text(sources: &[UsageSource], now: Unix, tz: &dyn Tz) -> String {
     if !sources.iter().any(|s| s.is_current(now)) {
         return "現在値なし".to_owned();
@@ -62,11 +65,11 @@ pub fn summary_text(sources: &[UsageSource], now: Unix, tz: &dyn Tz) -> String {
             }
             text
         }
-        None => "No limit is on course to run out".to_owned(),
+        None => NONE_RUNS_OUT.to_owned(),
     }
 }
 
-/// "+27% over pace · maxes out 11/27(Thu) at this pace" when over pace.
+/// "ペース超過 +27% · このペースだと11/27(木)に上限" when over pace.
 pub fn pace_line(w: &UsageWindow, now: Unix, tz: &dyn Tz) -> Option<String> {
     let mut text = format::over_pace(w, now)?;
     if let Some(ex) = format::exhaustion(w, now, tz) {
@@ -84,9 +87,18 @@ fn setup_hint(agent: Agent) -> &'static str {
     }
 }
 
+/// The history chart's height when the window leaves it no more room.
+pub const HISTORY_MIN_HEIGHT: f32 = 250.0;
+
+/// A column width that grows with the user's text size.
+fn width(points: f32) -> f32 {
+    crate::appearance::font(points)
+}
+
 /// Children of `parent`, in order: the summary row (its label second), the
 /// row of cards (one per agent, in `Agent::ALL` order) and the history card.
-pub fn build(tree: &mut UiTree, parent: WidgetId, input: &Input) {
+/// Returns the history chart, which the screen stretches to the window.
+pub fn build(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Option<WidgetId> {
     let now = input.now;
     let answered: Vec<UsageSource> = input.sources.iter().flatten().cloned().collect();
     let summary_row = tree.insert(Some(parent), Container::new(style::row(10.0)));
@@ -117,7 +129,7 @@ pub fn build(tree: &mut UiTree, parent: WidgetId, input: &Input) {
             None => fetching_card(tree, row, agent),
         };
     }
-    history_card(tree, parent, input);
+    history_card(tree, parent, input)
 }
 
 /// Why a stale card's values are old, from the source's own data: a window
@@ -157,7 +169,7 @@ fn card_head(
         parent,
         Style {
             gap: gap(8.0),
-            ..style::wrap_item(CARD_BASIS, 1.0)
+            ..style::wrap_item(width(CARD_BASIS), 1.0)
         },
     );
     let header = tree.insert(Some(card), Container::new(style::row(8.0)));
@@ -410,16 +422,16 @@ fn gauge_row(
                 ..Default::default()
             }),
         );
-        cell(tree, host, LABEL_W - indent, false, name);
+        cell(tree, host, width(LABEL_W) - indent, false, name);
     } else {
-        cell(tree, row, LABEL_W, false, name);
+        cell(tree, row, width(LABEL_W), false, name);
     }
     let used = gauge.used;
     tree.insert(Some(row), gauge);
     cell(
         tree,
         row,
-        PERCENT_W,
+        width(PERCENT_W),
         true,
         Label::new(format::percent(used))
             .font_size(crate::appearance::font(ROW_FONT))
@@ -428,7 +440,7 @@ fn gauge_row(
     cell(
         tree,
         row,
-        RESET_W,
+        width(RESET_W),
         true,
         Label::new(reset.to_owned())
             .font_size(crate::appearance::font(11.5))
@@ -449,7 +461,7 @@ fn sub_line(
         Faded {
             style: Style {
                 padding: LayoutRect {
-                    left: length(LABEL_W + 8.0),
+                    left: length(width(LABEL_W) + crate::appearance::space(8.0)),
                     right: length(0.0),
                     top: length(0.0),
                     bottom: length(0.0),
@@ -567,7 +579,7 @@ pub fn bin_labels(bins: &[Unix], tz: &dyn Tz) -> Vec<String> {
         .collect()
 }
 
-fn history_card(tree: &mut UiTree, parent: WidgetId, input: &Input) {
+fn history_card(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Option<WidgetId> {
     let card = style::card(tree, parent, Style::default());
     let head = tree.insert(Some(card), Container::new(style::row(10.0)));
     heading(tree, head, "制限の推移");
@@ -599,14 +611,14 @@ fn history_card(tree: &mut UiTree, parent: WidgetId, input: &Input) {
             card,
             "記録された値はまだありません（取得できた値を limits.jsonl に記録します）",
         );
-        return;
+        return None;
     }
     let mut chart = Chart::line(bin_labels(&bins, input.tz))
         .range(0.0, 100.0)
         .format(|v| format!("{v:.0}%"))
-        .height(250.0);
+        .height(HISTORY_MIN_HEIGHT);
     for s in series {
         chart = chart.series(s);
     }
-    tree.insert(Some(card), chart);
+    Some(tree.insert(Some(card), chart))
 }

@@ -1,7 +1,9 @@
-//! The Tasks screen: a header (title, repository, notice, 新規, 再取得), the
-//! filter line (layout, source, label, text), the GitHub source's header,
-//! the tasks in the chosen layout (the four columns, a list, a timeline or
-//! a calendar: [`views`]), and the side pane (a task's detail, or a form).
+//! The Tasks screen: a header (title, repository, 新規, 再取得), the
+//! alert strip (notice, GitHub failure), the filter line (layout, source,
+//! label, text, count, order), the tasks in the chosen layout (the four
+//! columns, a list, a timeline or a calendar: [`views`]), the side pane (a
+//! task's detail, or a form), and the status bar (the demo, the GitHub
+//! listing's age).
 //!
 //! The screen is source-agnostic: it renders a [`View`] and sends
 //! [`Intent`]s to a [`Feed`] (`LiveFeed`, or `DemoFeed` for `--demo`), and
@@ -16,6 +18,7 @@
 //! (or another overlay) has focus, every key is the menu's.
 
 pub mod auto;
+pub mod chrome;
 pub mod columns;
 pub mod dates;
 pub mod detail;
@@ -34,7 +37,7 @@ use std::sync::Arc;
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, length};
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, TextSubmitted,
+    SegmentedControl, SelectionChanged, Tag, TextArea, TextChanged, TextField, TextSubmitted, Tone,
 };
 use noa_gpui_core::{
     Appearance, Event, Key, Message, Modifiers, Role, Style, Theme, UiTree, WidgetId,
@@ -185,6 +188,9 @@ pub trait Feed {
     fn task_planner(&self) -> Option<Box<task_plan::PlanFn>> {
         None
     }
+    fn mode(&self) -> chrome::Mode {
+        chrome::Mode::Live
+    }
     /// The reply confirms a complete plan, keeping its preview available on
     /// failure. Reusing the same batch makes a failed save safe to retry.
     fn create_plan(
@@ -245,8 +251,10 @@ pub struct Tasks {
     /// The label filter's choices after [`ALL_LABELS`].
     label_choices: Vec<String>,
     text: WidgetId,
+    alerts: WidgetId,
     gh_status: WidgetId,
     gh_failure: WidgetId,
+    gh_failure_tag: WidgetId,
     columns_host: WidgetId,
     side: WidgetId,
     detail_host: WidgetId,
@@ -309,45 +317,33 @@ impl Tasks {
             .background(Role::Background),
         );
 
-        let header = style::bar(&mut tree, root, 14.0);
-        let sidebar_button = tree.insert(
-            Some(header),
-            Button::new("ビュー").control_size(ControlSize::Small),
+        let header = chrome::header(
+            &mut tree,
+            root,
+            "Tasks",
+            [
+                ("Noaに計画を依頼", chrome::Weight::Normal),
+                ("新規 (C)", chrome::Weight::Normal),
+                ("コマンド ⌘K", chrome::Weight::Quiet),
+                ("再取得 (R)", chrome::Weight::Quiet),
+            ],
         );
-        tree.insert(
-            Some(header),
-            Label::new("タスク")
-                .font_size(crate::appearance::font(15.0))
-                .weight(700),
-        );
-        let repo_host = tree.insert(
-            Some(header),
-            Container::new(Style {
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                flex_basis: length(160.0),
-                min_size: noa_gpui_core::style::Size {
-                    width: length(0.0),
-                    height: noa_gpui_core::style::auto(),
-                },
-                ..Default::default()
-            }),
-        );
-        let repo_label = tree.insert(
-            Some(repo_host),
+        let sidebar_button = header.sidebar;
+        let repo_label = header.context;
+        let [plan_button, new_button, palette_button, refresh_button] = header.actions;
+        let alerts = chrome::alert_strip(&mut tree, root);
+        let notice = tree.insert(
+            Some(alerts),
             Label::new("")
                 .font_size(crate::appearance::font(12.0))
-                .color(Role::Muted)
-                .max_lines(1),
+                .wrap(true),
         );
-        style::spacer(&mut tree, header);
-        let plan_button = tree.insert(Some(header), Button::new("Noaに計画を依頼"));
-        let new_button = tree.insert(Some(header), Button::new("新規 (C)"));
-        let palette_button = tree.insert(Some(header), Button::new("コマンド ⌘K"));
-        let refresh_button = tree.insert(Some(header), Button::new("再取得 (R)"));
-        let notice_host = style::bar(&mut tree, root, 8.0);
-        let notice = tree.insert(
-            Some(notice_host),
+        let gh_failure_tag = tree.insert(
+            Some(alerts),
+            Tag::new("GitHub の取得に失敗").tone(Tone::Critical),
+        );
+        let gh_failure = tree.insert(
+            Some(alerts),
             Label::new("")
                 .font_size(crate::appearance::font(12.0))
                 .wrap(true),
@@ -380,29 +376,17 @@ impl Tasks {
         );
         let text = tree.insert(
             Some(filters),
-            TextField::new("タイトル・本文・属性を検索（/）", 260.0),
+            TextField::new(
+                "タイトル・本文・属性を検索（/）",
+                crate::appearance::font(240.0),
+            ),
         );
-        style::hairline(&mut tree, root);
-
-        let toolbar_host = style::bar(&mut tree, root, 8.0);
-        let github = style::bar(&mut tree, root, 10.0);
-        tree.insert(
-            Some(github),
-            Label::new("GitHub")
-                .font_size(crate::appearance::font(12.0))
-                .weight(700),
-        );
-        let gh_status = tree.insert(
-            Some(github),
-            Label::new("")
-                .font_size(crate::appearance::font(12.0))
-                .color(Role::Muted),
-        );
-        let gh_failure = tree.insert(
-            Some(github),
-            Label::new("")
-                .font_size(crate::appearance::font(12.0))
-                .color(FAILURE),
+        let toolbar_host = tree.insert(
+            Some(filters),
+            Container::new(Style {
+                flex_grow: 1.0,
+                ..style::row(8.0)
+            }),
         );
         style::hairline(&mut tree, root);
 
@@ -419,7 +403,7 @@ impl Tasks {
             Some(body),
             Container::new(Style {
                 size: noa_gpui_core::style::Size {
-                    width: length(180.0),
+                    width: length(crate::appearance::font(180.0)),
                     height: noa_gpui_core::style::percent(1.0),
                 },
                 flex_shrink: 0.0,
@@ -469,6 +453,20 @@ impl Tasks {
         let detail_host = tree.insert(Some(side), Container::new(style::fill()));
         let form_host = tree.insert(Some(side), Container::new(style::fill()));
 
+        let status = chrome::status_bar(&mut tree, root, feed.mode());
+        tree.insert(
+            Some(status),
+            Label::new("GitHub")
+                .font_size(crate::appearance::font(11.0))
+                .weight(700),
+        );
+        let gh_status = tree.insert(
+            Some(status),
+            Label::new("")
+                .font_size(crate::appearance::font(11.0))
+                .color(Role::Muted),
+        );
+
         let planning = planning::Planning::new(
             feed.as_ref(),
             nav_host,
@@ -506,8 +504,10 @@ impl Tasks {
             label_popup,
             label_choices: Vec::new(),
             text,
+            alerts,
             gh_status,
             gh_failure,
+            gh_failure_tag,
             columns_host,
             side,
             detail_host,
@@ -627,6 +627,8 @@ impl Tasks {
         self.tree
             .update::<Label, _>(self.gh_failure, |l, cx| l.set_text(cx, failure));
         self.tree.set_hidden(self.gh_failure, failed);
+        self.tree.set_hidden(self.gh_failure_tag, failed);
+        self.sync_alerts();
         self.rebuild_labels(text);
 
         if self.layout != Layout::Board {
@@ -802,8 +804,21 @@ impl Tasks {
             .or_else(|| self.view.notice.clone())
             .or_else(|| self.planning.notice.clone())
             .unwrap_or_default();
+        let silent = notice.is_empty();
         self.tree
             .update::<Label, _>(self.notice, |l, cx| l.set_text(cx, notice));
+        self.tree.set_hidden(self.notice, silent);
+        self.sync_alerts();
+    }
+
+    fn sync_alerts(&mut self) {
+        let says = |id| {
+            self.tree
+                .get::<Label>(id)
+                .is_some_and(|label| !label.text().is_empty())
+        };
+        let quiet = !says(self.notice) && !says(self.gh_failure);
+        self.tree.set_hidden(self.alerts, quiet);
     }
 
     /// The label filter's choices, from the tasks' labels; rebuilt only
@@ -1725,7 +1740,7 @@ impl Tasks {
                             width: if narrow {
                                 noa_gpui_core::style::percent(1.0)
                             } else {
-                                length(180.0)
+                                length(crate::appearance::font(180.0))
                             },
                             height: noa_gpui_core::style::percent(1.0),
                         },

@@ -1,7 +1,7 @@
 use super::*;
 
-use std::cell::RefCell;
 use noa_gpui_core::widgets::TextArea;
+use std::cell::RefCell;
 
 thread_local! {
     /// Run once right after a stored view read its log, before it goes on
@@ -31,6 +31,51 @@ fn widget_for(screen: &Review, action: &Action) -> Option<WidgetId> {
         .iter()
         .find(|(_, a)| a == action)
         .map(|(id, _)| *id)
+}
+
+fn segment_of(screen: &Review, action: &Action) -> Option<(WidgetId, usize)> {
+    let id = widget_for(screen, action)?;
+    screen
+        .tree
+        .get::<noa_gpui_core::widgets::SegmentedControl>(id)?;
+    let nth = screen
+        .actions
+        .iter()
+        .filter(|(carrier, _)| *carrier == id)
+        .position(|(_, a)| a == action)?;
+    Some((id, nth))
+}
+
+fn focused_action(screen: &Review) -> Option<Action> {
+    let focused = screen.tree.focused()?;
+    let mut carried = screen
+        .actions
+        .iter()
+        .filter(|(id, _)| *id == focused)
+        .map(|(_, a)| a.clone());
+    match screen
+        .tree
+        .get::<noa_gpui_core::widgets::SegmentedControl>(focused)
+    {
+        Some(switch) => carried.nth(switch.selected().iter().position(|on| *on)?),
+        None => carried.next(),
+    }
+}
+
+fn arrow_to(screen: &mut Review, switch: WidgetId, nth: usize) {
+    let (from, n) = {
+        let control = screen
+            .tree
+            .get::<noa_gpui_core::widgets::SegmentedControl>(switch)
+            .unwrap();
+        (
+            control.selected().iter().position(|on| *on).unwrap(),
+            control.selected().len(),
+        )
+    };
+    for _ in 0..(nth + n - from) % n {
+        press(screen, noa_gpui_core::Key::ArrowRight);
+    }
 }
 
 fn act(screen: &mut Review, action: Action) {
@@ -1069,6 +1114,13 @@ fn press(screen: &mut Review, key: noa_gpui_core::Key) {
 }
 
 fn is_selected(screen: &Review, action: &Action) -> bool {
+    if let Some((switch, nth)) = segment_of(screen, action) {
+        return screen
+            .tree
+            .get::<noa_gpui_core::widgets::SegmentedControl>(switch)
+            .unwrap()
+            .selected()[nth];
+    }
     let id = widget_for(screen, action).unwrap();
     screen
         .tree
@@ -1127,13 +1179,11 @@ fn the_shown_tab_and_the_filters_on_are_selected_buttons() {
 fn press_focused(screen: &mut Review, action: &Action) -> Option<Action> {
     let id = widget_for(screen, action).unwrap();
     screen.tree.set_focus(Some(id));
+    if let Some((switch, nth)) = segment_of(screen, action) {
+        arrow_to(screen, switch, nth);
+    }
     press(screen, noa_gpui_core::Key::Space);
-    let focused = screen.tree.focused()?;
-    screen
-        .actions
-        .iter()
-        .find(|(id, _)| *id == focused)
-        .map(|(_, a)| a.clone())
+    focused_action(screen)
 }
 
 #[test]
@@ -1354,8 +1404,16 @@ fn comparison_and_its_filters_fit_wide_and_compact_windows() {
         for filter in std::iter::once(None).chain(Outcome::ALL.into_iter().map(Some)) {
             screen.handle_action(Action::FilterComparison(filter), &mut text);
             screen.prepare(noa_gpui_scene::Size::new(size.0, size.1), &mut text);
-            assert_eq!(cut_off(&screen, screen.center_host), vec![], "{size:?} {filter:?}");
-            assert_eq!(cut_off(&screen, screen.tabs_host), vec![], "{size:?} {filter:?}");
+            assert_eq!(
+                cut_off(&screen, screen.center_host),
+                vec![],
+                "{size:?} {filter:?}"
+            );
+            assert_eq!(
+                cut_off(&screen, screen.tabs_host),
+                vec![],
+                "{size:?} {filter:?}"
+            );
         }
     }
 }
@@ -2184,7 +2242,9 @@ fn an_in_flight_start_keeps_the_baseline_that_was_sent() {
     act(&mut screen, Action::ClearRecheck);
     assert_eq!(screen.start_recheck, baseline);
     let sent = commands(&link);
-    assert!(sent.iter().any(|c| matches!(c, Command::Start { recheck, .. } if recheck.as_deref() == baseline.as_ref())));
+    assert!(sent.iter().any(
+        |c| matches!(c, Command::Start { recheck, .. } if recheck.as_deref() == baseline.as_ref())
+    ));
     let Source::Live(channel) = &screen.source else {
         unreachable!()
     };
@@ -2208,16 +2268,32 @@ fn deletion_evidence_opens_the_saved_diff_instead_of_a_missing_post_image() {
     let previous = &current.recheck.as_ref().unwrap().findings[0];
     let previous_id = previous.id.clone();
     let path = previous.location.as_ref().unwrap().path.clone();
-    let file = current.manifest.files.iter_mut().find(|f| f.path == path).unwrap();
+    let file = current
+        .manifest
+        .files
+        .iter_mut()
+        .find(|f| f.path == path)
+        .unwrap();
     file.status = FileStatus::Deleted;
     file.lines = 0;
     current.manifest.diff_digest = Some(42);
-    current.rounds.last_mut().unwrap().outcome.as_mut().unwrap().rechecks = vec![Assessment {
+    current
+        .rounds
+        .last_mut()
+        .unwrap()
+        .outcome
+        .as_mut()
+        .unwrap()
+        .rechecks = vec![Assessment {
         previous_id,
         outcome: Outcome::Resolved,
         rationale: "The obsolete path was removed.".into(),
         evidence: vec![Evidence {
-            location: Location { path: path.clone(), line: None, end_line: None },
+            location: Location {
+                path: path.clone(),
+                line: None,
+                end_line: None,
+            },
             note: "The captured diff removes the unsafe implementation.".into(),
         }],
         current_findings: Vec::new(),
@@ -2726,6 +2802,9 @@ fn press_button(screen: &mut Review, action: &Action) {
         Some(id),
         "{action:?} cannot take focus"
     );
+    if let Some((switch, nth)) = segment_of(screen, action) {
+        arrow_to(screen, switch, nth);
+    }
     press(screen, noa_gpui_core::Key::Space);
 }
 
@@ -2734,7 +2813,10 @@ fn comparison_filters_and_finding_links_work_from_the_keyboard() {
     use review::model::recheck::Outcome;
     let mut screen = Review::demo_comparison();
     press_button(&mut screen, &Action::ShowTab(CenterTab::Comparison));
-    press_button(&mut screen, &Action::FilterComparison(Some(Outcome::Persists)));
+    press_button(
+        &mut screen,
+        &Action::FilterComparison(Some(Outcome::Persists)),
+    );
     assert_eq!(screen.comparison_filter, Some(Outcome::Persists));
     let labels = labels_under(&screen.tree, screen.center_host);
     assert!(labels.iter().any(|s| s == "rev-demo/F2"));
@@ -3029,13 +3111,13 @@ fn reviewing_again_from_far_down_the_list_shows_the_form_with_focus() {
     let mut screen = Review::demo_start();
     screen
         .tree
-        .update::<noa_gpui_core::widgets::ScrollView, _>(screen.start.root, |s, cx| {
+        .update::<noa_gpui_core::widgets::ScrollView, _>(screen.start.scroll, |s, cx| {
             s.set_offset(cx, 2000.0)
         });
     let scrolled = |screen: &Review| {
         screen
             .tree
-            .get::<noa_gpui_core::widgets::ScrollView>(screen.start.root)
+            .get::<noa_gpui_core::widgets::ScrollView>(screen.start.scroll)
             .unwrap()
             .offset()
     };
@@ -3047,7 +3129,7 @@ fn reviewing_again_from_far_down_the_list_shows_the_form_with_focus() {
     press_button(&mut screen, &again);
     let offset = screen
         .tree
-        .get::<noa_gpui_core::widgets::ScrollView>(screen.start.root)
+        .get::<noa_gpui_core::widgets::ScrollView>(screen.start.scroll)
         .unwrap()
         .offset();
     assert_eq!(offset, 0.0);
@@ -4084,4 +4166,60 @@ fn refilling_a_past_session_clears_an_unrelated_task_handoff() {
     });
     act(&mut screen, Action::ReviewAgain(None));
     assert!(screen.start_origin.is_none());
+}
+
+#[test]
+fn a_demo_says_so_where_a_live_screen_shows_its_noa_link() {
+    let screen = Review::demo();
+    let leading = tag_texts(&screen, screen.status_leading);
+    assert_eq!(leading, vec!["デモ".to_owned()]);
+    let notes = labels_under(&screen.tree, screen.status_leading).join("\n");
+    assert!(notes.contains("実エージェントは起動しません"), "{notes}");
+    let (screen, _link) = live_with(crate::demo::held());
+    assert_eq!(
+        tag_texts(&screen, screen.status_leading),
+        vec!["Noa 接続中".to_owned()]
+    );
+}
+
+#[test]
+fn return_on_a_finished_review_that_needs_fixes_asks_the_first_agent_for_the_must_fix() {
+    let session = crate::demo::session();
+    let must_fix = session.verdict().unwrap().must_fix.clone();
+    let (mut screen, link) = live_with_dirs(session);
+    let (first, _) = fix_actions(&screen)[0].clone();
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    let sent = commands(&link);
+    let [Command::RequestFix(req)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(req.agent, first);
+    assert_eq!(req.ids, must_fix);
+}
+
+#[test]
+fn the_center_views_switch_from_the_keyboard_and_keep_the_filters() {
+    let mut screen = Review::demo();
+    act(&mut screen, Action::ToggleSeverity(Severity::Critical));
+    press_button(&mut screen, &Action::ShowTab(CenterTab::Report));
+    assert_eq!(screen.tab, CenterTab::Report);
+    assert!(is_selected(&screen, &Action::ShowTab(CenterTab::Report)));
+    press_button(&mut screen, &Action::ShowTab(CenterTab::Findings));
+    assert_eq!(screen.tab, CenterTab::Findings);
+    assert_eq!(rows(&screen), 1, "the severity filter is still on");
+}
+
+#[test]
+fn a_past_review_that_cannot_be_read_says_why_and_opens_its_folder() {
+    let screen = Review::demo_start();
+    let broken = screen
+        .past
+        .iter()
+        .find(|listed| listed.summary.is_err())
+        .unwrap()
+        .dir
+        .clone();
+    assert!(acts(&screen).contains(&Action::RevealPast(broken)));
+    let texts = tag_texts(&screen, screen.start.past);
+    assert!(texts.contains(&"記録を読めません".to_owned()), "{texts:?}");
 }

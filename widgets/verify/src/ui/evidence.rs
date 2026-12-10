@@ -522,22 +522,22 @@ pub(super) fn insert(
         Container::wrapping_row(crate::appearance::space(6.0), crate::appearance::space(4.0))
             .align_items(AlignItems::CENTER),
     );
-    for (label, to_gallery) in [("一覧", false), ("ギャラリー", true)] {
-        let id = tree.insert(
-            Some(top),
-            Button::new(label)
-                .control_size(ControlSize::Small)
-                .selected(gallery == to_gallery),
-        );
-        actions.push((
-            id,
-            Action::ShowTab(if to_gallery {
-                super::CenterTab::Gallery
-            } else {
-                super::CenterTab::Evidence
-            }),
-        ));
-    }
+    super::switch(
+        tree,
+        top,
+        vec![
+            (
+                "一覧".to_owned(),
+                Action::ShowTab(super::CenterTab::Evidence),
+            ),
+            (
+                "ギャラリー".to_owned(),
+                Action::ShowTab(super::CenterTab::Gallery),
+            ),
+        ],
+        usize::from(gallery),
+        actions,
+    );
     spacer(tree, top);
     let items = match focus {
         Some(focus) => focus
@@ -650,7 +650,7 @@ fn row(tree: &mut UiTree, list: WidgetId, item: &Evidence, actions: &mut Vec<(Wi
         Tone::Neutral,
     );
     if item.key.is_user() {
-        tag(tree, top, "あなた", Tone::Accent);
+        tag(tree, top, "あなた", Tone::Neutral);
     }
     caption(tree, top, format!("R{}", round_of(item)));
     match &item.body {
@@ -922,7 +922,7 @@ pub(super) fn media_card(
             .align_items(AlignItems::CENTER),
     );
     if item.key.is_user() {
-        tag(tree, who, "あなた", Tone::Accent);
+        tag(tree, who, "あなた", Tone::Neutral);
     } else {
         caption(tree, who, owner_label(item));
     }

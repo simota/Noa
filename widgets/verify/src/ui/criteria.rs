@@ -436,7 +436,7 @@ pub(super) fn insert(
             top,
             format!("出典: {}", source_label(c.source)),
             match c.source {
-                CriterionSource::User => Tone::Accent,
+                CriterionSource::User => Tone::Neutral,
                 _ => Tone::Neutral,
             },
         );

@@ -12,6 +12,7 @@
 mod auto;
 mod board;
 mod cards;
+mod chrome;
 mod composer;
 mod criteria;
 mod defects;
@@ -40,8 +41,9 @@ use noa_gpui_core::style::{
     Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Alert, AlertResponse, AlertStyle, Button, Container, ControlSize, Label, MenuChosen,
-    ScrollView, SelectionChanged, SplitPane, SplitView, StatusBar, Tag, TextChanged, Toast, Tone,
+    Alert, AlertResponse, AlertStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
+    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, StatusBar, Tag,
+    TextChanged, Toast, Tone,
 };
 use noa_gpui_core::{
     DragData, Event as UiEvent, Message as UiMessage, Role, Style, Theme, UiTree, WidgetId,
@@ -68,6 +70,8 @@ pub(crate) use start::Form as StartForm;
 const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
+/// The panes a narrow window switches between, in order.
+const COMPACT_PANES: [&str; 3] = ["対象・パネル", "基準・結果", "選択の詳細"];
 pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
 /// The shortest time between two looks at a stored verification on screen
@@ -350,7 +354,7 @@ pub struct Verify {
     board: WidgetId,
     split: WidgetId,
     navigation: WidgetId,
-    navigation_buttons: [WidgetId; 3],
+    navigation_switch: WidgetId,
     pane_roots: [WidgetId; 3],
     compact: bool,
     compact_pane: usize,
@@ -539,6 +543,7 @@ impl Verify {
             })
             .background(Role::Background),
         );
+        let header_host = tree.insert(Some(root), strip_host());
         let body = tree.insert(Some(root), Container::new(fill()));
         let start = start::insert(&mut tree, body);
         let board = tree.insert(
@@ -552,12 +557,12 @@ impl Verify {
             Some(board),
             Container::wrapping_row(6.0, 4.0).padding(crate::appearance::space(8.0)),
         );
-        let navigation_buttons = ["対象・パネル", "基準・結果", "選択の詳細"].map(|label| {
-            tree.insert(
-                Some(navigation),
-                Button::new(label).control_size(ControlSize::Small),
-            )
-        });
+        let navigation_switch = tree.insert(
+            Some(navigation),
+            SegmentedControl::new(COMPACT_PANES, SegmentMode::SelectOne)
+                .control_size(switch_size())
+                .with_selected(&[1]),
+        );
         tree.set_hidden(navigation, true);
         let split = tree.insert(
             Some(board),
@@ -568,7 +573,6 @@ impl Verify {
         );
         let left_host = tree.insert(Some(split), pane_column(Role::Surface));
         let center_col = tree.insert(Some(split), pane_column(Role::Background));
-        let header_host = tree.insert(Some(center_col), strip_host());
         let progress_host = tree.insert(Some(center_col), strip_host());
         let tabs_host = tree.insert(Some(center_col), strip_host());
         let center_host = tree.insert(Some(center_col), Container::new(fill()));
@@ -647,7 +651,7 @@ impl Verify {
             board,
             split,
             navigation,
-            navigation_buttons,
+            navigation_switch,
             pane_roots: [left_host, center_col, right_col],
             compact: false,
             compact_pane: 1,
@@ -778,11 +782,11 @@ impl Verify {
         self.tree.set_hidden(self.start.root, started);
         self.tree.set_hidden(self.board, !started);
         if started {
-            for (index, button) in self.navigation_buttons.into_iter().enumerate() {
-                self.actions.push((button, Action::CompactPane(index)));
+            for index in 0..COMPACT_PANES.len() {
+                self.actions
+                    .push((self.navigation_switch, Action::CompactPane(index)));
             }
             self.rebuild_left(text);
-            self.rebuild_header(text);
             self.rebuild_progress(text);
             self.rebuild_center(text);
             self.rebuild_right(text);
@@ -820,6 +824,7 @@ impl Verify {
                 text,
             );
         }
+        self.rebuild_header(text);
         self.rebuild_status(text);
         self.adapt_layout(self.viewport_width);
     }
@@ -1033,7 +1038,7 @@ impl Verify {
         } else {
             CenterTab::Evidence
         };
-        for (label, tab) in [
+        let segments = [
             (
                 format!("基準 {}", session.criteria.len()),
                 CenterTab::Criteria,
@@ -1048,18 +1053,23 @@ impl Verify {
                 },
                 CenterTab::Report,
             ),
-        ] {
-            let on = self.tab == tab
-                || (tab == evidence_tab
-                    && matches!(self.tab, CenterTab::Evidence | CenterTab::Gallery));
-            let btn = self.tree.insert(
-                Some(tabs),
-                noa_gpui_core::widgets::Button::new(label)
-                    .control_size(noa_gpui_core::widgets::ControlSize::Small)
-                    .selected(on),
-            );
-            self.actions.push((btn, Action::ShowTab(tab)));
-        }
+        ];
+        let shown = match self.tab {
+            CenterTab::Criteria => 0,
+            CenterTab::Evidence | CenterTab::Gallery => 1,
+            CenterTab::Defects => 2,
+            CenterTab::Report => 3,
+        };
+        switch(
+            &mut self.tree,
+            tabs,
+            segments
+                .into_iter()
+                .map(|(label, tab)| (label, Action::ShowTab(tab)))
+                .collect(),
+            shown,
+            &mut self.actions,
+        );
         spacer(&mut self.tree, tabs);
         if self.tab == CenterTab::Defects {
             defects::summary(
@@ -2580,6 +2590,18 @@ impl Screen for Verify {
             }
             return;
         }
+        if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>()
+            && self.tree.get::<SegmentedControl>(message.source).is_some()
+            && let Some(action) = self
+                .actions
+                .iter()
+                .filter(|(id, _)| *id == message.source)
+                .nth(*index)
+                .map(|(_, action)| action.clone())
+        {
+            self.handle_action(action, text);
+            return;
+        }
         if message.downcast_ref::<SelectionChanged>().is_some() {
             if message.source == self.start.judge {
                 start::judge_kind_changed(&mut self.tree, &mut self.start, text);
@@ -2713,7 +2735,7 @@ pub(super) fn severity_tone(severity: Severity) -> Tone {
     match severity {
         Severity::Critical | Severity::High => Tone::Critical,
         Severity::Medium => Tone::Warning,
-        Severity::Low => Tone::Accent,
+        Severity::Low => Tone::Neutral,
         Severity::Info => Tone::Neutral,
     }
 }
@@ -2722,7 +2744,7 @@ pub(super) fn status_tone(status: DefectStatus) -> Tone {
     match status {
         DefectStatus::Agreed => Tone::Success,
         DefectStatus::Disputed => Tone::Warning,
-        DefectStatus::Open => Tone::Accent,
+        DefectStatus::Open => Tone::Warning,
         DefectStatus::Rejected | DefectStatus::Withdrawn | DefectStatus::Merged => Tone::Neutral,
     }
 }
@@ -2730,7 +2752,7 @@ pub(super) fn status_tone(status: DefectStatus) -> Tone {
 pub(super) fn decision_tone(decision: Decision) -> Tone {
     match decision {
         Decision::Pass => Tone::Success,
-        Decision::PassWithIssues => Tone::Accent,
+        Decision::PassWithIssues => Tone::Warning,
         Decision::Fail => Tone::Critical,
         Decision::Inconclusive => Tone::Warning,
     }
@@ -2852,6 +2874,40 @@ pub(super) fn body(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>)
             .wrap(true)
             .selectable(true),
     );
+}
+
+/// A segmented switch between views of the same thing; segment `i`
+/// carries `segments[i]`'s action.
+pub(super) fn switch(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    segments: Vec<(String, Action)>,
+    selected: usize,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> WidgetId {
+    let (labels, carried): (Vec<String>, Vec<Action>) = segments.into_iter().unzip();
+    let id = tree.insert(
+        Some(parent),
+        SegmentedControl::new(labels, SegmentMode::SelectOne)
+            .control_size(switch_size())
+            .with_selected(&[selected]),
+    );
+    actions.extend(carried.into_iter().map(|action| (id, action)));
+    id
+}
+
+/// The segment size nearest to a small control at the person's text
+/// scale: segments take no font size from the stylesheet
+/// (`appearance::apply_control_fonts`).
+fn switch_size() -> ControlSize {
+    let wanted = crate::appearance::font(ControlSize::Small.scale());
+    if wanted >= ControlSize::Large.scale() {
+        ControlSize::Large
+    } else if wanted >= ControlSize::Regular.scale() {
+        ControlSize::Regular
+    } else {
+        ControlSize::Small
+    }
 }
 
 pub(super) fn tag(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {

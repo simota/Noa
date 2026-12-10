@@ -13,9 +13,8 @@ use verify::model::types::{Phase, Session, WorktreeState};
 use verify::task_links;
 
 use super::{
-    Action, EXTEND_BY, Source, Verify, caption, cards, clear_children, decision_tone, tag,
+    Action, EXTEND_BY, Source, Verify, caption, cards, chrome, clear_children, decision_tone, tag,
 };
-use crate::live::Link;
 
 /// Whether 再試行 has something to take up: exactly what the engine's
 /// `UserRetry` takes (`Engine::user_retry`). The judge's criteria brief
@@ -104,39 +103,11 @@ impl Verify {
     pub(super) fn rebuild_header(&mut self, text: &mut TextStore) {
         clear_children(&mut self.tree, self.header_host, text);
         let Some(session) = self.session.clone() else {
+            chrome::header_band(&mut self.tree, self.header_host, "新しい検証");
             return;
         };
-        let column = self.tree.insert(
-            Some(self.header_host),
-            Container::column()
-                .gap(crate::appearance::space(6.0))
-                .padding(crate::appearance::space(10.0)),
-        );
-        let row = self.tree.insert(
-            Some(column),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(8.0)),
-        );
-        let title = self.tree.insert(
-            Some(row),
-            Container::new(Style {
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                min_size: LayoutSize {
-                    width: length(0.0),
-                    height: auto(),
-                },
-                ..Default::default()
-            }),
-        );
-        self.tree.insert(
-            Some(title),
-            Label::new(session.manifest.label.clone())
-                .font_size(crate::appearance::font(14.0))
-                .weight(600)
-                .truncation(Truncation::Tail),
-        );
+        let band = chrome::header_band(&mut self.tree, self.header_host, &session.manifest.label);
+        let row = band.tags;
         tag(
             &mut self.tree,
             row,
@@ -150,7 +121,7 @@ impl Verify {
         } else if session.phase() == Phase::Confirming {
             ("基準確認待ち", Tone::Warning)
         } else {
-            ("進行中", Tone::Accent)
+            ("進行中", Tone::Neutral)
         };
         tag(&mut self.tree, row, status, tone);
         if let Some(verdict) = session.verdict() {
@@ -163,27 +134,6 @@ impl Verify {
         } else if session.ended_by_user() {
             tag(&mut self.tree, row, "判定なし", Tone::Neutral);
         }
-        if let Some(label) = self.timeline.label() {
-            let tone = if self.timeline.failed() {
-                Tone::Warning
-            } else {
-                Tone::Neutral
-            };
-            tag(&mut self.tree, row, label, tone);
-            if let Some(detail) = self.timeline.detail() {
-                self.tree.insert(
-                    Some(row),
-                    Label::new(detail)
-                        .font_size(crate::appearance::font(11.0))
-                        .color(Role::Muted)
-                        .truncation(Truncation::Tail),
-                );
-            }
-        }
-        let buttons = self.tree.insert(
-            Some(column),
-            Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
-        );
         // A running verification's runner sends what is pending; a stored
         // one has none, so 再試行 is what sends it (not from a `--session`
         // viewer, which posts nothing to Noa).
@@ -192,32 +142,71 @@ impl Verify {
         } else {
             self.timeline.failed()
         };
-        if retry {
-            let retry = button(
-                &mut self.tree,
-                buttons,
-                small("タイムラインに再投稿").tooltip("タイムラインへの投稿をもう一度送ります"),
-                Action::RetryTimeline,
-                &mut self.actions,
+        if let Some(label) = self.timeline.label() {
+            let line = self.tree.insert(
+                Some(band.column),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(8.0)),
             );
-            self.tree
-                .set_accessible_label(retry, "タイムラインへの投稿を再試行");
+            let tone = if self.timeline.failed() {
+                Tone::Warning
+            } else {
+                Tone::Neutral
+            };
+            tag(&mut self.tree, line, label, tone);
+            if let Some(detail) = self.timeline.detail() {
+                let detail_box = self.tree.insert(
+                    Some(line),
+                    Container::new(Style {
+                        flex_shrink: 1.0,
+                        min_size: LayoutSize {
+                            width: length(0.0),
+                            height: auto(),
+                        },
+                        ..Default::default()
+                    }),
+                );
+                self.tree.insert(
+                    Some(detail_box),
+                    Label::new(detail)
+                        .font_size(crate::appearance::font(11.0))
+                        .color(Role::Muted)
+                        .truncation(Truncation::Tail),
+                );
+            }
+            if retry {
+                let retry = button(
+                    &mut self.tree,
+                    line,
+                    small("タイムラインに再投稿").tooltip("タイムラインへの投稿をもう一度送ります"),
+                    Action::RetryTimeline,
+                    &mut self.actions,
+                );
+                self.tree
+                    .set_accessible_label(retry, "タイムラインへの投稿を再試行");
+            }
         }
         button(
             &mut self.tree,
-            buttons,
+            band.trailing,
             small(if self.actions_expanded {
                 "操作を閉じる"
             } else {
                 "操作"
             })
-            .selected(self.actions_expanded),
+            .selected(self.actions_expanded)
+            .tooltip("コピー・保存・書き出し・ラウンド追加・再検証"),
             Action::ToggleActions,
             &mut self.actions,
         );
         if !self.actions_expanded {
             return;
         }
+        let buttons = self.tree.insert(
+            Some(band.column),
+            Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+        );
         button(
             &mut self.tree,
             buttons,
@@ -250,18 +239,71 @@ impl Verify {
             Action::NewVerification,
             &mut self.actions,
         );
+        if !session.closed {
+            button(
+                &mut self.tree,
+                buttons,
+                small("同じ設定で再検証").tooltip(
+                    "同じ対象・基準・パネルで開始ビューを埋めます（前回の総合判定と要対応を依頼に添えます）",
+                ),
+                Action::VerifyAgain(None),
+                &mut self.actions,
+            );
+        }
+        self.round_controls(buttons, &session);
+    }
+
+    /// The round cap and the "+N" that raise it, as the engine takes +N:
+    /// not while an ended verification's worktree is still there (its
+    /// removal failed), and from a stored view only when nothing holds it.
+    fn round_controls(&mut self, parent: WidgetId, session: &Session) {
+        let stored_free = self.read_only
+            && self.stored_dir.is_some()
+            && self.stored_free
+            && !self.extending
+            && matches!(self.source, Source::Live(_));
+        if session.extendable_now().is_err()
+            || (self.read_only && !(session.closed && stored_free && !self.noa_viewer()))
+        {
+            return;
+        }
+        let group = self.tree.insert(
+            Some(parent),
+            Container::row()
+                .align_items(AlignItems::CENTER)
+                .gap(crate::appearance::space(6.0)),
+        );
+        caption(
+            &mut self.tree,
+            group,
+            format!("ラウンド上限 {}・追加:", session.max_rounds),
+        );
+        for by in EXTEND_BY {
+            let more = button(
+                &mut self.tree,
+                group,
+                small(&format!("+{by}")).tooltip(if self.read_only {
+                    "再開してラウンドを追加します（エージェントが起動します）"
+                } else {
+                    "ラウンド上限を増やします。上限で終了していれば検証を続けます"
+                }),
+                Action::Extend(by),
+                &mut self.actions,
+            );
+            self.tree
+                .set_accessible_label(more, format!("ラウンドを {by} 追加"));
+        }
     }
 
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
         clear_children(&mut self.tree, self.status_leading, text);
         clear_children(&mut self.tree, self.status_trailing, text);
-        let (link_label, link_tone) = match &self.link {
-            Link::Live => ("Noa 接続中", Tone::Success),
-            Link::Connecting => ("Noa 接続待ち…", Tone::Warning),
-            Link::Down(_) => ("Noa 未接続", Tone::Critical),
-        };
         if !self.read_only {
-            tag(&mut self.tree, self.status_leading, link_label, link_tone);
+            let reach = match self.source {
+                Source::Demo => chrome::Reach::Demo,
+                _ => chrome::Reach::Noa(&self.link),
+            };
+            chrome::status_badge(&mut self.tree, self.status_leading, reach);
         }
         let Some(session) = self.session.clone() else {
             return;
@@ -333,31 +375,6 @@ impl Verify {
                 );
             }
         }
-        // As the engine takes +N: not while an ended verification's
-        // worktree is still there (its removal failed).
-        if session.extendable_now().is_ok()
-            && (!self.read_only || (session.closed && stored_free && noa))
-        {
-            caption(
-                tree,
-                trailing,
-                format!("上限 {} ラウンド", session.max_rounds),
-            );
-            for by in EXTEND_BY {
-                let more = button(
-                    tree,
-                    trailing,
-                    small(&format!("+{by}")).tooltip(if self.read_only {
-                        "再開してラウンドを追加します（エージェントが起動します）"
-                    } else {
-                        "ラウンド上限を増やします。上限で終了していれば検証を続けます"
-                    }),
-                    Action::Extend(by),
-                    actions,
-                );
-                tree.set_accessible_label(more, format!("ラウンドを {by} 追加"));
-            }
-        }
         if stored_free && noa && !session.closed {
             button(
                 tree,
@@ -399,15 +416,17 @@ impl Verify {
         if !self.read_only && retryable(&session) {
             button(tree, trailing, small("再試行"), Action::Retry, actions);
         }
-        button(
-            tree,
-            trailing,
-            small("同じ設定で再検証").tooltip(
-                "同じ対象・基準・パネルで開始ビューを埋めます（前回の総合判定と要対応を依頼に添えます）",
-            ),
-            Action::VerifyAgain(None),
-            actions,
-        );
+        if session.closed {
+            button(
+                tree,
+                trailing,
+                small("同じ設定で再検証").tooltip(
+                    "同じ対象・基準・パネルで開始ビューを埋めます（前回の総合判定と要対応を依頼に添えます）",
+                ),
+                Action::VerifyAgain(None),
+                actions,
+            );
+        }
         if !self.read_only && !session.closed {
             button(tree, trailing, small("終了"), Action::Close, actions);
         }

@@ -34,7 +34,7 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     } else if receipt.replied.is_some() {
         ("提出済", Tone::Success)
     } else if receipt.started.is_some() {
-        ("作業中", Tone::Accent)
+        ("作業中", Tone::Neutral)
     } else if receipt.sent.is_some() {
         ("送信済", Tone::Warning)
     } else {
@@ -235,11 +235,7 @@ pub(super) fn insert(
                     tree,
                     mid,
                     format!("再実行 {reran} / {asked}"),
-                    if reran == asked {
-                        Tone::Neutral
-                    } else {
-                        Tone::Accent
-                    },
+                    Tone::Neutral,
                 );
             }
             let mut warnings = [0; 3];
@@ -352,7 +348,7 @@ fn steps(tree: &mut UiTree, parent: WidgetId, session: &Session) {
         } else if i == at && session.phase() == Phase::Confirming {
             (format!("● {name}（確認待ち）"), Tone::Warning)
         } else if i == at {
-            (format!("● {name}"), Tone::Accent)
+            (format!("● {name}"), Tone::Neutral)
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };

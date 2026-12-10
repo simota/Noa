@@ -13,9 +13,9 @@ impl DiffMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            DiffMode::Unstaged => "Unstaged",
-            DiffMode::Staged => "Staged",
-            DiffMode::VsMain => "vs main",
+            DiffMode::Unstaged => "未ステージ",
+            DiffMode::Staged => "ステージ済み",
+            DiffMode::VsMain => "比較元との差分",
         }
     }
 

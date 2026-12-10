@@ -12,7 +12,10 @@ const FLOW_GAP: usize = 3;
 const FAN_CARD_ROWS: usize = 6;
 const FAN_MIN_CARD_COLS: usize = 26;
 const FAN_CONNECTOR_ROWS: usize = 2;
-const FAN_ROWS: usize = (FAN_CARD_ROWS + 2) * 2 + FAN_CONNECTOR_ROWS + 1;
+const FAN_LEAD_ROWS: usize = 4;
+const FAN_MIN_LEAD_COLS: usize = 40;
+const TRUNK_COLS: usize = 2;
+const FAN_ROWS: usize = (FAN_LEAD_ROWS + 2) + FAN_CONNECTOR_ROWS + (FAN_CARD_ROWS + 2) + 2;
 
 struct Card {
     pane: Option<u64>,
@@ -199,7 +202,7 @@ impl Board {
             };
             let mut line = Line::default();
             line.plain(" ")
-                .fg(DIM, &ago(Some(*at), now, self.lang))
+                .fg(DIM, &self.report_time(*at, now))
                 .plain(" ")
                 .plain(&self.name(*pane))
                 .plain(" ")
@@ -209,6 +212,20 @@ impl Board {
             lines.push(line.finish(cols));
         }
         lines
+    }
+
+    fn report_time(&self, at: Instant, now: Instant) -> String {
+        let ago = ago(Some(at), now, self.lang);
+        let Some((unix, seen)) = self.wall else {
+            return ago;
+        };
+        let unix = if at >= seen {
+            unix as i64 + at.duration_since(seen).as_secs() as i64
+        } else {
+            unix as i64 - seen.duration_since(at).as_secs() as i64
+        };
+        let clock = super::timeline::clock(unix + super::timeline::local_offset_at(unix));
+        format!("{clock} {ago}")
     }
 
     fn path_body(&self, nodes: &[Node<'_>], cols: usize, now: Instant) -> Laid {
@@ -281,49 +298,86 @@ impl Board {
             shows_top_while_selection_fits: true,
             ..Laid::default()
         };
+        let (active, settled): (Vec<&Node<'_>>, Vec<&Node<'_>>) =
+            nodes.iter().partition(|node| !settled_worker(node));
+        let fit = |width: usize| ((width + FLOW_GAP) / (FAN_MIN_CARD_COLS + FLOW_GAP)).max(1);
+        let trunk = active.len() > fit(cols);
+        let left = if trunk { TRUNK_COLS } else { 0 };
+        let grid = cols - left;
+        let per_row = fit(grid).min(active.len()).max(1);
+        let card_cols = (grid - FLOW_GAP * (per_row - 1)) / per_row;
+        let centers = |count: usize| -> Vec<usize> {
+            (0..count)
+                .map(|index| left + index * (card_cols + FLOW_GAP) + card_cols / 2)
+                .collect()
+        };
+        let first_row = active.len().min(per_row);
+        let hub = if first_row % 2 == 1 {
+            centers(first_row)[first_row / 2]
+        } else {
+            left + grid / 2
+        };
+
         let mut lead = self.flow_lead(self.of, now);
         lead.context = group_tally(nodes);
-        laid.body.extend(self.fan_card(&lead, cols));
-        if lead.pane.is_some() && lead.pane == self.selected {
-            laid.mark_selected(0, 2);
-        }
-
-        let per_row = ((cols + FLOW_GAP) / (FAN_MIN_CARD_COLS + FLOW_GAP)).clamp(1, nodes.len());
-        let card_cols = (cols - FLOW_GAP * (per_row - 1)) / per_row;
-        let centers: Vec<usize> = (0..per_row)
-            .map(|index| index * (card_cols + FLOW_GAP) + card_cols / 2)
-            .collect();
-        let hub = if per_row % 2 == 1 {
-            centers[per_row / 2]
+        let lead_cols = if active.is_empty() {
+            FAN_MIN_LEAD_COLS
         } else {
-            cols / 2
-        };
-        for row in fan_connector(cols, hub, &centers) {
-            let mut line = Line::default();
-            line.fg(DIM, &row);
-            laid.body.push(line.finish(cols));
+            card_cols.max(FAN_MIN_LEAD_COLS)
+        }
+        .min(cols);
+        let lead_left = hub.saturating_sub(lead_cols / 2).min(cols - lead_cols);
+        let right = cols - lead_left - lead_cols;
+        for line in self.lead_box(&lead, lead_cols) {
+            laid.body.push(format!(
+                "{}{line}{}",
+                " ".repeat(lead_left),
+                " ".repeat(right)
+            ));
+        }
+        if lead.pane.is_some() && lead.pane == self.selected {
+            laid.mark_selected(0, 1);
         }
 
-        let cards: Vec<Card> = nodes
+        let cards: Vec<Card> = active
             .iter()
             .map(|node| self.fan_worker(node, now))
             .collect();
-        for chunk in cards.chunks(per_row) {
+        let chunks: Vec<&[Card]> = cards.chunks(per_row).collect();
+        let last = chunks.len().saturating_sub(1);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let row_centers = centers(chunk.len());
+            let continues = trunk && index < last;
+            let mut downs = row_centers.clone();
+            if continues {
+                downs.push(0);
+            }
+            let from = if index == 0 { hub } else { 0 };
+            self.push_dim(&mut laid, &bus(cols, &[from], &downs), cols);
+            self.push_dim(&mut laid, &arrows(cols, &row_centers, continues), cols);
+
             let start = laid.body.len();
             let drawn: Vec<Vec<String>> = chunk
                 .iter()
                 .map(|card| self.fan_card(card, card_cols))
                 .collect();
             for row in 0..FAN_CARD_ROWS + 2 {
-                let mut line = drawn
-                    .iter()
-                    .map(|card| card[row].as_str())
-                    .collect::<Vec<_>>()
-                    .join(&" ".repeat(FLOW_GAP));
-                line.push_str(
-                    &" ".repeat(cols - card_cols * chunk.len() - FLOW_GAP * (chunk.len() - 1)),
+                let mut line = Line::default();
+                if trunk {
+                    line.fg(DIM, if continues { "│ " } else { "  " });
+                }
+                let mut text = line.finish(left);
+                text.push_str(
+                    &drawn
+                        .iter()
+                        .map(|card| card[row].as_str())
+                        .collect::<Vec<_>>()
+                        .join(&" ".repeat(FLOW_GAP)),
                 );
-                laid.body.push(line);
+                text.push_str(
+                    &" ".repeat(grid - card_cols * chunk.len() - FLOW_GAP * (chunk.len() - 1)),
+                );
+                laid.body.push(text);
             }
             if chunk
                 .iter()
@@ -331,51 +385,132 @@ impl Board {
             {
                 laid.mark_selected(start, start + 2);
             }
+            if index == last {
+                self.push_dim(&mut laid, &bus(cols, &row_centers, &[hub]), cols);
+            }
         }
 
-        laid.body.push(self.return_bar(nodes, &lead.name, cols));
+        laid.body.push(self.done_line(nodes, &lead.name, hub, cols));
+        for node in settled {
+            let start = laid.body.len();
+            laid.body.push(self.settled_line(node, cols, now));
+            if Some(node.panel.pane_id.0) == self.selected {
+                laid.mark_selected(start, start);
+            }
+        }
         laid
     }
 
+    fn push_dim(&self, laid: &mut Laid, text: &str, cols: usize) {
+        let mut line = Line::default();
+        line.fg(DIM, text);
+        laid.body.push(line.finish(cols));
+    }
+
+    fn lead_box(&self, lead: &Card, cols: usize) -> Vec<String> {
+        let selected = lead.pane.is_some() && lead.pane == self.selected;
+        let (color, state_color) = if self.offline.is_some() {
+            (DIM, DIM)
+        } else {
+            (lead.color, lead.state_color)
+        };
+        let body = [
+            (
+                Some(color),
+                format!(
+                    "{} · {}{}",
+                    lead.role,
+                    if selected { "▶ " } else { "" },
+                    lead.name
+                ),
+            ),
+            (Some(DIM), lead.facts.clone()),
+            (
+                Some(state_color),
+                format!("{}  {}", lead.state, lead.context),
+            ),
+            (Some(DIM), lead.detail.clone()),
+        ];
+        boxed(
+            &body,
+            cols,
+            FAN_LEAD_ROWS,
+            if selected { color } else { BORDER },
+        )
+    }
+
     fn fan_worker(&self, node: &Node<'_>, now: Instant) -> Card {
+        let pane = node.panel.pane_id.0;
         let mut card = self.flow_worker(node.panel, matches!(node.branch, Branch::Kid { .. }), now);
+        let status = Status::of(node.panel);
+        card.state = format!(
+            "{} {}",
+            status.mark(),
+            self.state_text(pane, status, StateForm::Full, now)
+        );
         if let Branch::Kid { parent, .. } = node.branch {
-            card.role = format!(
-                "{} ↳ {}",
-                self.number(node.panel.pane_id.0),
-                self.name(parent)
-            );
+            card.role = format!("{} ↳ {}", self.number(pane), self.name(parent));
         }
         card
     }
 
-    fn return_bar(&self, nodes: &[Node<'_>], lead: &str, cols: usize) -> String {
-        let done = nodes
-            .iter()
-            .filter(|node| matches!(Status::of(node.panel).group(), Group::Done | Group::Exited))
-            .count();
-        let (color, text) = if done == nodes.len() {
+    fn done_line(&self, nodes: &[Node<'_>], lead: &str, hub: usize, cols: usize) -> String {
+        let done = nodes.iter().filter(|node| settled_worker(node)).count();
+        let total = nodes.len();
+        let (color, text) = if done == total {
             (
                 GREEN,
                 self.lang.pick(
-                    format!("└─ 全員完了 → {lead} へ戻る ─┘"),
-                    format!("└─ all done → back to {lead} ─┘"),
+                    format!("全員完了 → {lead} へ戻る"),
+                    format!("all done → back to {lead}"),
                 ),
             )
         } else {
-            let total = nodes.len();
             (
                 DIM,
                 self.lang.pick(
-                    format!("└─ 完了 {done}/{total} → {lead} ─┘"),
-                    format!("└─ done {done}/{total} → {lead} ─┘"),
+                    format!("完了 {done}/{total} → {lead}"),
+                    format!("done {done}/{total} → {lead}"),
                 ),
             )
         };
         let color = if self.offline.is_some() { DIM } else { color };
+        let text = fit(&text, cols);
+        let start = hub
+            .saturating_sub(text.width() / 2)
+            .min(cols - text.width());
+        let mut line = Line::default();
+        line.plain(&" ".repeat(start)).fg(color, &text);
+        line.finish(cols)
+    }
+
+    fn settled_line(&self, node: &Node<'_>, cols: usize, now: Instant) -> String {
+        let pane = node.panel.pane_id.0;
+        let status = Status::of(node.panel);
+        let color = if self.offline.is_some() {
+            DIM
+        } else {
+            status.color()
+        };
+        let selected = Some(pane) == self.selected;
+        let name = match node.branch {
+            Branch::Kid { parent, .. } => format!("{} ↳ {}", self.name(parent), self.name(pane)),
+            Branch::Top { .. } => self.name(pane),
+        };
         let mut line = Line::default();
         line.plain(" ")
-            .fg(color, &fit(&text, cols.saturating_sub(1)));
+            .fg(color, if selected { "▶ " } else { "  " })
+            .plain(&format!("{} ", self.number(pane)))
+            .fg(color, status.mark())
+            .plain(&format!(" {name}"))
+            .fg(
+                DIM,
+                &format!(" · {}", self.state_text(pane, status, StateForm::Full, now)),
+            );
+        let detail = clean(&self.last_word(node.panel));
+        if !detail.is_empty() {
+            line.fg(DIM, &format!(" · {detail}"));
+        }
         line.finish(cols)
     }
 
@@ -579,17 +714,19 @@ fn group_tally(nodes: &[Node<'_>]) -> String {
         .join(" ")
 }
 
-fn fan_connector(cols: usize, hub: usize, centers: &[usize]) -> [String; 2] {
-    let low = centers[0].min(hub);
-    let high = centers[centers.len() - 1].max(hub);
-    let bus: String = (0..cols)
+fn settled_worker(node: &Node<'_>) -> bool {
+    matches!(Status::of(node.panel).group(), Group::Done | Group::Exited)
+}
+
+fn bus(cols: usize, ups: &[usize], downs: &[usize]) -> String {
+    let low = ups.iter().chain(downs).copied().min().unwrap_or(0);
+    let high = ups.iter().chain(downs).copied().max().unwrap_or(0);
+    (0..cols)
         .map(|x| {
             if x < low || x > high {
                 return ' ';
             }
-            let up = x == hub;
-            let down = centers.contains(&x);
-            match (up, down, x > low, x < high) {
+            match (ups.contains(&x), downs.contains(&x), x > low, x < high) {
                 (true, true, true, true) => '┼',
                 (true, true, true, false) => '┤',
                 (true, true, false, true) => '├',
@@ -603,11 +740,21 @@ fn fan_connector(cols: usize, hub: usize, centers: &[usize]) -> [String; 2] {
                 (false, false, _, _) => '─',
             }
         })
-        .collect();
-    let arrows: String = (0..cols)
-        .map(|x| if centers.contains(&x) { '▼' } else { ' ' })
-        .collect();
-    [bus, arrows]
+        .collect()
+}
+
+fn arrows(cols: usize, centers: &[usize], trunk: bool) -> String {
+    (0..cols)
+        .map(|x| {
+            if centers.contains(&x) {
+                '▼'
+            } else if trunk && x == 0 {
+                '│'
+            } else {
+                ' '
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -854,13 +1001,20 @@ mod tests {
         board.select(3);
         let text = screen_text(&board, 140, 40);
         assert_eq!(text.matches("◆ Orchestrator").count(), 1, "{text}");
-        assert_eq!(text.matches('▼').count(), 3, "{text}");
-        assert!(text.contains('┼'), "{text}");
-        assert!(!text.contains("┬┴") && !text.contains("┴┬"), "{text}");
+        assert_eq!(text.matches('▼').count(), 2, "{text}");
+        assert_eq!(text.matches('┴').count(), 1, "{text}");
+        assert_eq!(text.matches('┬').count(), 1, "{text}");
+        assert!(text.contains("approval"), "{text}");
         assert!(text.contains("▶ api-tests"), "{text}");
         assert!(text.contains("↳ api"), "{text}");
         assert!(text.contains("!1 ●1 ✓1"), "{text}");
-        assert!(text.contains("└─ done 1/3 → lead ─┘"), "{text}");
+        assert!(text.contains("done 1/3 → lead"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.trim_end() == "   3 ✓ docs · done"),
+            "{text}"
+        );
+        assert!(!text.contains("│ docs"), "{text}");
         assert!(!text.contains("other-board"));
         assert!(!text.contains(" → api"), "path arrows drawn: {text}");
         let Rgb(r, g, b) = DIM;
@@ -916,11 +1070,11 @@ mod tests {
             }))
             .unwrap(),
         );
-        let docs = panels
+        let tests = panels
             .iter_mut()
-            .find(|panel| panel.pane_id.0 == 4)
+            .find(|panel| panel.pane_id.0 == 3)
             .unwrap();
-        docs.branch = Some("docs-pass".to_string());
+        tests.branch = Some("docs-pass".to_string());
         board.update(panels, Instant::now());
         let text = screen_text(&board, 140, 40);
         assert!(text.contains("claude · opus · effort high"), "{text}");
@@ -963,21 +1117,23 @@ mod tests {
         );
         board.open_workflow();
         let text = screen_text(&board, 140, 40);
-        assert!(text.contains("└─ all done → back to lead ─┘"), "{text}");
+        assert!(text.contains("all done → back to lead"), "{text}");
+        assert!(!text.contains('▼'), "{text}");
+        assert!(text.contains("✓ api · done"), "{text}");
+        assert!(text.contains("✓ docs · done"), "{text}");
     }
 
     #[test]
     fn connector_joins_the_hub_to_every_card_centre() {
-        let [bus, arrows] = fan_connector(20, 10, &[2, 10, 17]);
-        assert_eq!(bus, "  ┌───────┼──────┐  ");
-        assert_eq!(arrows, "  ▼       ▼      ▼  ");
-        let [bus, _] = fan_connector(20, 10, &[3, 14]);
-        assert_eq!(bus, "   ┌──────┴───┐     ");
-        let [bus, _] = fan_connector(20, 1, &[3, 14]);
-        assert_eq!(bus, " └─┬──────────┐     ");
-        let [bus, arrows] = fan_connector(20, 10, &[10]);
-        assert_eq!(bus, "          │         ");
-        assert_eq!(arrows, "          ▼         ");
+        assert_eq!(bus(20, &[10], &[2, 10, 17]), "  ┌───────┼──────┐  ");
+        assert_eq!(arrows(20, &[2, 10, 17], false), "  ▼       ▼      ▼  ");
+        assert_eq!(bus(20, &[10], &[3, 14]), "   ┌──────┴───┐     ");
+        assert_eq!(bus(20, &[1], &[3, 14]), " └─┬──────────┐     ");
+        assert_eq!(bus(20, &[10], &[10]), "          │         ");
+        assert_eq!(arrows(20, &[10], false), "          ▼         ");
+        assert_eq!(bus(20, &[2, 17], &[10]), "  └───────┬──────┘  ");
+        assert_eq!(bus(20, &[0], &[0, 5]), "├────┐              ");
+        assert_eq!(arrows(20, &[5], true), "│    ▼              ");
     }
 
     fn report(board: &mut Board, pane: u64, seq: u64, detail: &str, at: Instant) {
@@ -1028,9 +1184,9 @@ mod tests {
             start + Duration::from_secs(10),
         );
         let screen = rendered_at(&board, 140, 40, start + Duration::from_secs(20));
-        let bar = screen
+        let settled = screen
             .iter()
-            .position(|line| line.contains("└─ done"))
+            .position(|line| line.contains("✓ docs · done"))
             .unwrap();
         let rule = screen
             .iter()
@@ -1046,13 +1202,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             (rule, older, newer),
-            (bar + 1, bar + 2, bar + 3),
+            (settled + 1, settled + 2, settled + 3),
             "{screen:#?}"
         );
         assert!(screen[older].contains("15s ago"), "{}", screen[older]);
 
         let threshold = fan_rows_threshold(&board, 140);
-        let tight = rendered_at(&board, 140, threshold + 3, start + Duration::from_secs(20));
+        let tight = rendered_at(&board, 140, threshold + 4, start + Duration::from_secs(20));
         assert!(tight.iter().any(|line| line.contains("Latest reports")));
         assert!(
             tight
@@ -1064,7 +1220,7 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("api ● mapped the routes"))
         );
-        let full = rendered_at(&board, 140, threshold + 2, start + Duration::from_secs(20));
+        let full = rendered_at(&board, 140, threshold + 3, start + Duration::from_secs(20));
         assert!(!full.iter().any(|line| line.contains("Latest reports")));
         let path = rendered_at(&board, 89, 40, start + Duration::from_secs(20));
         assert!(!path.iter().any(|line| line.contains("Latest reports")));
@@ -1097,5 +1253,94 @@ mod tests {
         let path = rendered_at(&board, 89, 40, Instant::now()).join("\n");
         assert!(path.contains("orchestrator → worker → child"), "{path}");
         assert!(!path.contains("×2"), "{path}");
+    }
+
+    #[test]
+    fn rows_past_the_first_hang_off_a_trunk_and_the_last_merges_back() {
+        let mut board = Board::new(Some(1), Some(9));
+        board.lang = Lang::En;
+        let mut panels = vec![panel(1, None, "lead", "running")];
+        panels.extend((10..=14).map(|id| panel(id, Some(1), &format!("w{id}"), "running")));
+        board.update(panels, Instant::now());
+        board.open_workflow();
+        let screen = rendered_at(&board, 90, 60, Instant::now());
+        let arrow_rows: Vec<&String> = screen.iter().filter(|line| line.contains('▼')).collect();
+        assert_eq!(arrow_rows.len(), 2, "{screen:#?}");
+        assert!(arrow_rows[0].starts_with('│'), "{screen:#?}");
+        assert!(!arrow_rows[1].starts_with('│'), "{screen:#?}");
+        let branch = screen
+            .iter()
+            .position(|line| line.starts_with('└') && line.contains('┬'))
+            .unwrap();
+        assert!(screen[branch - 1].starts_with('│'), "{screen:#?}");
+        let done = screen
+            .iter()
+            .position(|line| line.contains("done 0/5 → lead"))
+            .unwrap();
+        let hub = screen
+            .iter()
+            .find(|line| line.contains('┼'))
+            .unwrap()
+            .chars()
+            .position(|ch| ch == '┼')
+            .unwrap();
+        let merge: Vec<char> = screen[done - 1].chars().collect();
+        assert_eq!(merge[hub], '┤', "{}", screen[done - 1]);
+        assert!(
+            screen[done - 1].trim_start().starts_with('└'),
+            "{}",
+            screen[done - 1]
+        );
+        for line in board.render(90, 60, Instant::now()) {
+            assert_eq!(plain(&line).width(), 90);
+        }
+    }
+
+    #[test]
+    fn the_lead_box_is_compact_and_centred_over_the_hub() {
+        let mut board = board();
+        board.lang = Lang::En;
+        board.open_workflow();
+        let screen = rendered_at(&board, 140, 40, Instant::now());
+        let top = screen
+            .iter()
+            .position(|line| line.contains('┌') && line.contains('┐'))
+            .unwrap();
+        let bottom = top + FAN_LEAD_ROWS + 1;
+        assert!(
+            screen[top + 1].contains("◆ Orchestrator · lead"),
+            "{screen:#?}"
+        );
+        assert!(screen[top + 3].contains("!1 ●1 ✓1"), "{screen:#?}");
+        let column = |line: &str, mark: char| line.chars().position(|ch| ch == mark).unwrap();
+        let left = column(&screen[bottom], '└');
+        let right = column(&screen[bottom], '┘');
+        let hub = column(&screen[bottom + 1], '┴');
+        assert!((left + right).abs_diff(2 * hub) <= 2, "{screen:#?}");
+        assert!(right - left + 1 < 140 - 2, "{screen:#?}");
+    }
+
+    #[test]
+    fn dated_reports_show_the_wall_clock_when_the_board_knows_it() {
+        let start = Instant::now();
+        let mut board = board();
+        board.lang = Lang::En;
+        board.open_workflow();
+        report(
+            &mut board,
+            2,
+            2,
+            "mapped the routes",
+            start + Duration::from_secs(5),
+        );
+        board.wall = Some((1_700_000_000, start));
+        let unix = 1_700_000_005;
+        let clock =
+            super::super::timeline::clock(unix + super::super::timeline::local_offset_at(unix));
+        let text = rendered_at(&board, 140, 40, start + Duration::from_secs(20)).join("\n");
+        assert!(
+            text.contains(&format!("{clock} 15s ago api ● mapped the routes")),
+            "{text}"
+        );
     }
 }

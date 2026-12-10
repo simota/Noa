@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.35] - 2026-12-10
+
+Panes get a scrollbar you can drag, and wheel scrolling speed is now a
+setting.
+
+### Added
+
+- Pointing at a pane's right edge shows its scrollbar, widened over a
+  faint track. Dragging the thumb scrolls the pane, and a press on the
+  track jumps there and keeps dragging; neither starts a selection or
+  reaches a program that uses the mouse. `scrollbar = never` turns it
+  off. (#353)
+- `mouse-scroll-multiplier` sets how many rows one unit of scrolling
+  moves, for trackpads (`precision:N`) and mouse wheels (`discrete:N`)
+  apart or both at once (a bare number), as in Ghostty. (#353)
+
+### Changed
+
+- A mouse wheel now scrolls three rows per notch instead of one,
+  Ghostty's default; `mouse-scroll-multiplier = discrete:1` restores the
+  old speed. Trackpad scrolling is unchanged. (#353)
+- The scrollbar thumb shown while a pane is scrolled back is fainter and
+  keeps clear of the pane's top and bottom edges. (#353)
+
 ## [0.9.34] - 2026-12-10
 
 The board draws an orchestrator's workers as one fan-out diagram, and

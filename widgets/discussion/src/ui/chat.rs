@@ -13,7 +13,7 @@ use discussion::model::types::{Author, IssueId, Message, MsgKind, PartId, RoundK
 
 use super::{
     Action, Delivery, author_color, author_name, caption, debate_in_play, gap, is_about,
-    keep_scroll, kind_label, outlined, part_name, phase_label, spacer, subtree, tag, tail_column,
+    keep_scroll, kind_label, part_name, phase_label, spacer, subtree, tag, tail_column,
 };
 
 /// The messages the chat shows: all of them, or those about `filter` and
@@ -113,7 +113,7 @@ fn brief_bar(
             .weight(600),
     );
     if let RoundKind::Debate(id) = &round.kind {
-        tag(tree, row, &format!("⚔ 討論 {id}"), Tone::Warning);
+        tag(tree, row, &format!("討論 {id}"), Tone::Warning);
     }
     caption(tree, row, phase_label(round.phase));
     if session.waits_to_continue() {
@@ -172,7 +172,7 @@ fn debate_banner(
             "討論を表示",
         ),
     };
-    tag(tree, row, "⚔", Tone::Warning);
+    tag(tree, row, "討論", Tone::Warning);
     tree.insert(
         Some(row),
         Label::new(text)
@@ -250,8 +250,8 @@ pub(super) fn message_card(
     card = match message.kind {
         MsgKind::Brief => card,
         MsgKind::Intervention => card
-            .background(noa_gpui_scene::Color::rgba(1.0, 0.8, 0.0, 0.08))
-            .border(1.0, noa_gpui_scene::Color::rgba(1.0, 0.8, 0.0, 0.35)),
+            .background(Role::SurfaceAlt)
+            .border(1.0, Role::Separator),
         _ if emphasis => card
             .background(Role::Surface)
             .border(1.0, noa_gpui_scene::Color::rgba(0.39, 0.82, 1.0, 0.45)),
@@ -290,7 +290,10 @@ pub(super) fn message_card(
             ),
         );
     }
-    outlined(tree, head, kind_label(message.kind));
+    caption(tree, head, kind_label(message.kind));
+    if !message.issues.is_empty() {
+        caption(tree, head, "論点");
+    }
     for issue in &message.issues {
         issue_link(tree, head, issue, actions);
     }
@@ -331,7 +334,7 @@ pub(super) fn pane_link(
     Some(link)
 }
 
-/// `[B]`: a tag that filters the chat to the issue.
+/// The issue's id as a pill that filters the chat to the issue.
 pub(super) fn issue_link(
     tree: &mut UiTree,
     parent: WidgetId,
@@ -342,12 +345,10 @@ pub(super) fn issue_link(
         Some(parent),
         Pressable::new(Style::default())
             .label(format!("{issue} で絞り込む"))
-            .radius(9.0),
+            .tooltip(format!("論点 {issue} の発言だけを表示"))
+            .radius(10.0),
     );
-    tree.insert(
-        Some(link),
-        Tag::new(format!("[{issue}]")).style(noa_gpui_core::widgets::TagStyle::Outlined),
-    );
+    tree.insert(Some(link), Tag::new(issue.as_str()).tone(Tone::Neutral));
     actions.push((link, Action::Filter(issue.clone())));
     link
 }

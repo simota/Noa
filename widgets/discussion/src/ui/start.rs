@@ -486,6 +486,11 @@ fn history_row(
                     .weight(600)
                     .truncation(Truncation::Tail),
             );
+            let state = tree.insert(
+                Some(row),
+                Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+            );
+            super::tag(tree, state, "読み込み失敗", Tone::Critical);
             super::note(tree, row, format!("読めません: {why}"));
             return;
         }
@@ -506,7 +511,7 @@ fn history_row(
     let (state, tone) = if outline.closed {
         ("終了", Tone::Neutral)
     } else {
-        ("進行中", Tone::Accent)
+        ("進行中", Tone::Neutral)
     };
     super::tag(tree, line, state, tone);
     caption(tree, line, rounds_label(outline.rounds, outline.max_rounds));

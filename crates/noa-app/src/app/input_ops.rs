@@ -1,6 +1,6 @@
 //! Input-driven `App` operations — terminal/font/search actions,
 //! search prompt & command palette keys, clipboard, confirm dialog,
-//! PTY writes, split-drag, and hover-link handling.
+//! PTY writes, split-drag, scrollbar, and hover-link handling.
 
 mod clipboard_confirm;
 mod copy_mode;
@@ -10,6 +10,7 @@ mod layout;
 mod overlays;
 mod pointer;
 mod process_monitor;
+mod scrollbar;
 mod search;
 mod tab_title;
 mod terminal;

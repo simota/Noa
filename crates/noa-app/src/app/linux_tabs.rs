@@ -102,6 +102,7 @@ impl App {
             self.end_copy_mode_for_window(prev);
             self.cancel_mouse_capture(prev);
             self.finish_active_split_drag(prev);
+            self.finish_scrollbar_drag(prev);
             self.interrupt_float_pointer(prev, floating::DragInterrupt::TabHidden);
             self.unfocus_float_on_tab_hide(prev);
             if was_os_focused {

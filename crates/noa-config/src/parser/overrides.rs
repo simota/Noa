@@ -34,6 +34,8 @@ pub(crate) fn build_overrides(
     let mut clipboard_write_limit_bytes = None;
     let mut clipboard_paste_protection = None;
     let mut mouse_shift_capture = None;
+    let mut mouse_scroll_multiplier = None;
+    let mut scrollbar = None;
     let mut copy_on_select = None;
     let mut right_click_action = None;
     let mut middle_click_action = None;
@@ -332,6 +334,17 @@ pub(crate) fn build_overrides(
             }
             "mouse-shift-capture" => {
                 mouse_shift_capture = parse_keyword(path, directive, &mut diagnostics);
+            }
+            "mouse-scroll-multiplier" => {
+                mouse_scroll_multiplier = parse_mouse_scroll_multiplier(
+                    path,
+                    directive,
+                    mouse_scroll_multiplier.unwrap_or_default(),
+                    &mut diagnostics,
+                );
+            }
+            "scrollbar" => {
+                scrollbar = parse_keyword(path, directive, &mut diagnostics);
             }
             "clipboard-paste-protection" => {
                 clipboard_paste_protection =
@@ -655,6 +668,8 @@ pub(crate) fn build_overrides(
             clipboard_write_limit_bytes,
             clipboard_paste_protection,
             mouse_shift_capture,
+            mouse_scroll_multiplier,
+            scrollbar,
             copy_on_select,
             right_click_action,
             middle_click_action,

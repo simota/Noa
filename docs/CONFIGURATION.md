@@ -77,6 +77,9 @@ listed here. Each key in the table has a config value that restores Ghostty pari
 Behavioral (non-key) deviation: the config-file [live reload](#live-reload) cadence. Ghostty
 reloads on `reload_config` / its own file-watch cadence. No config value changes noa's cadence.
 
+Behavioral (non-key) deviation: small mouse-wheel steps. On macOS Ghostty counts a wheel event of
+less than one line as a whole line; noa adds the fractions up until they make a row.
+
 Behavioral (non-key) deviation: where `config-file` takes effect. Ghostty loads included files
 after the whole file that includes them, so a key after `config-file` cannot override an included
 one; noa applies an included file's keys at the line of the include, so a later key does override
@@ -209,6 +212,8 @@ or fails to decode, a diagnostic is shown and the background image is disabled.
 | `clipboard-write` | `deny` / `false`, `ask`, `allow` / `true` | `allow` | Policy for programs writing the clipboard (OSC 52, OSC 5522) |
 | `clipboard-write-limit-bytes` | integer `>= 0`, `unlimited` | `67108864` (64 MiB) | Largest OSC 5522 clipboard write; over it the write fails with `EFBIG`. `0` rejects every non-empty write |
 | `mouse-shift-capture` | `false`, `true`, `always`, `never` | `false` | Send Shift-modified mouse input to programs that enable mouse reporting. `false` reserves Shift for terminal selection by default; `true` sends it by default. Programs can override either using XTSHIFTESCAPE. `always` and `never` force the policy |
+| `mouse-scroll-multiplier` | a number, or `precision:N` and/or `discrete:N` comma-separated; each clamped to `0.01..=10000` | `precision:1,discrete:3` | Rows scrolled per unit of wheel input: `precision` for trackpads (pixel deltas), `discrete` for mouse wheels (one notch = one line). A bare number sets both; a prefixed value sets only that one and keeps the other. Applies to scrollback scrolling, mouse-wheel reports and alternate-scroll arrow keys alike. |
+| `scrollbar` | `system`, `never` | `system` | `system` shows a thin scrollbar along a pane's right edge while the pane is scrolled back or the pointer is over that edge; dragging its thumb scrolls the pane, and a press on the track jumps there. `never` shows none (the wheel and scroll keybinds still scroll) |
 | `copy-on-select` | `none`, `primary`, `clipboard`, `both` | `primary` on Linux, `none` elsewhere | Copy a finished mouse selection. `primary` is the selection clipboard (none on macOS), `clipboard` the system clipboard, `both` each. The pre-1.4 `true` means `primary` on Linux and `clipboard` elsewhere; `false` means `none` |
 | `selection-word-chars` | up to 256 characters, no control characters | unset: `'` `"` `` ` `` `│` `\|` `:` `,` `(` `)` `[` `]` `{` `}` `<` `>` | The characters that end a word when you double-click to select it (and that Quick Look's word lookup stops at). The value replaces the built-in set rather than adding to it, so list every boundary you want: to also stop at `/` and `=`, set the default characters above followed by `/=`. Whitespace and empty cells always end a word. Applies to open panes on reload |
 | `right-click-action` | `context-menu`, `paste`, `copy`, `copy-or-paste`, `ignore` | `context-menu` | What a right click does when the program isn't using the mouse. `context-menu` selects the word under the click (or the link, with Cmd/Ctrl held) unless the click is inside the selection, copies it per `copy-on-select`, and opens the menu. `copy` copies the selection to the clipboard and clears it; `copy-or-paste` does that or pastes when nothing is selected |

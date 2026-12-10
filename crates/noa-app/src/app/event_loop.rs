@@ -914,6 +914,7 @@ impl App {
                 // arrive): drop it now so the pane isn't left "pressed".
                 self.cancel_mouse_capture(window_id);
                 self.finish_active_split_drag(window_id);
+                self.finish_scrollbar_drag(window_id);
                 self.interrupt_float_pointer(window_id, floating::DragInterrupt::FocusLost);
                 // Cancel an in-flight overview pane drag when its host window
                 // loses focus (Cmd-Tab / native tab switch mid-drag): the
@@ -1662,11 +1663,15 @@ impl App {
         if point.is_some_and(|point| self.context_menu_cursor_moved(window_id, point)) {
             return;
         }
+        if self.script_mouse_pane.is_none() && self.drag_active_scrollbar(window_id, position) {
+            return;
+        }
         let Some(point) = point else {
             self.context_menu_pointer_left(window_id);
             if let Some(state) = self.windows.get_mut(&window_id) {
                 state.last_mouse_pane = None;
             }
+            self.sync_scrollbar_hover(window_id, None, None);
             self.sync_hover_link(window_id);
             return;
         };
@@ -1707,6 +1712,7 @@ impl App {
             if let Some(state) = self.windows.get_mut(&window_id) {
                 state.last_mouse_pane = None;
             }
+            self.sync_scrollbar_hover(window_id, None, None);
             self.sync_hover_link(window_id);
             return;
         };
@@ -1730,6 +1736,10 @@ impl App {
             }
         }
         self.sync_hover_link(window_id);
+        // A drag captured by the pane keeps the strip it was not pressed in
+        // from lighting up under the pointer.
+        let hover_pane = (captured.is_none()).then_some(pane_id);
+        self.sync_scrollbar_hover(window_id, hover_pane, Some(point));
 
         let (tracking, format, capture_shift) = self.mouse_report_modes(window_id, pane_id);
         if tracking != MouseTracking::Off && (!self.modifiers.shift_key() || capture_shift) {
@@ -1796,6 +1806,7 @@ impl App {
         }
         self.update_sidebar_button_hover(window_id, None);
         self.context_menu_pointer_left(window_id);
+        self.sync_scrollbar_hover(window_id, None, None);
         self.sync_hover_link(window_id);
         #[cfg(target_os = "macos")]
         self.sync_child_exited_hover(window_id);
@@ -2080,6 +2091,9 @@ impl App {
                     {
                         return;
                     }
+                    if scripted.is_none() && self.start_scrollbar_drag(window_id) {
+                        return;
+                    }
                     // Cmd+click on a hovered link opens it and is fully
                     // consumed: no selection start, no SGR mouse report.
                     // Without a hovered link this falls through to the
@@ -2130,6 +2144,16 @@ impl App {
                         }
                     }
                     if scripted.is_none() && self.finish_active_split_drag(window_id) {
+                        return;
+                    }
+                    if scripted.is_none() && self.finish_scrollbar_drag(window_id) {
+                        if let Some(position) = self
+                            .windows
+                            .get(&window_id)
+                            .and_then(|tab| tab.last_mouse_physical_position)
+                        {
+                            self.on_cursor_moved(window_id, position);
+                        }
                         return;
                     }
                     // The matching half of the Cmd+click-to-open consume
@@ -2365,7 +2389,11 @@ impl App {
             .get_mut(&window_id)
             .and_then(|state| state.surfaces.get_mut(&pane_id))
             .and_then(|surface| {
-                mouse_wheel_viewport_scroll(delta, cell_h, &mut surface.wheel_pending_rows)
+                mouse_wheel_viewport_scroll(
+                    scale_wheel_delta(delta, self.config.mouse_scroll_multiplier),
+                    cell_h,
+                    &mut surface.wheel_pending_rows,
+                )
             })
         else {
             // Less than a row so far: nothing to report or scroll yet.
@@ -2554,6 +2582,20 @@ impl App {
         pane_id: PaneId,
         scroll: MouseWheelViewportScroll,
     ) {
+        self.scroll_pane_viewport(window_id, pane_id, |terminal| {
+            apply_mouse_wheel_viewport_scroll_and_snapshot(terminal, scroll)
+        });
+    }
+
+    /// Move `pane_id`'s viewport with `scroll`, which returns the snapshot
+    /// it leaves, under one terminal lock, and bring the copy-mode, overview
+    /// and window frames along.
+    pub(super) fn scroll_pane_viewport(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        scroll: impl FnOnce(&mut Terminal) -> Arc<FrameSnapshot>,
+    ) {
         let Some((terminal, overview_snapshot)) = self
             .windows
             .get(&window_id)
@@ -2566,7 +2608,7 @@ impl App {
         let (snapshot, viewport_changed) = {
             let mut terminal = terminal.lock();
             let viewport_before = terminal.viewport_offset();
-            let snapshot = apply_mouse_wheel_viewport_scroll_and_snapshot(&mut terminal, scroll);
+            let snapshot = scroll(&mut terminal);
             (snapshot, terminal.viewport_offset() != viewport_before)
         };
         if viewport_changed {

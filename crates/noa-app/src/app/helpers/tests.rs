@@ -936,6 +936,48 @@ fn mouse_wheel_delta_maps_to_viewport_scroll_rows() {
     );
 }
 
+#[test]
+fn mouse_scroll_multiplier_scales_each_device_kind_apart() {
+    let multiplier = noa_config::MouseScrollMultiplier {
+        precision: 0.5,
+        discrete: 3.0,
+    };
+    let mut pending = 0.0;
+    assert_eq!(
+        mouse_wheel_viewport_scroll(
+            scale_wheel_delta(MouseScrollDelta::LineDelta(0.0, 1.0), multiplier),
+            20.0,
+            &mut pending,
+        ),
+        Some(MouseWheelViewportScroll::Up(3))
+    );
+    assert_eq!(
+        mouse_wheel_viewport_scroll(
+            scale_wheel_delta(
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -80.0)),
+                multiplier,
+            ),
+            20.0,
+            &mut pending,
+        ),
+        Some(MouseWheelViewportScroll::Down(2))
+    );
+    assert_eq!(
+        scale_wheel_delta(
+            MouseScrollDelta::LineDelta(0.0, -2.0),
+            noa_config::MouseScrollMultiplier::default(),
+        ),
+        MouseScrollDelta::LineDelta(0.0, -6.0)
+    );
+    assert_eq!(
+        scale_wheel_delta(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 7.0)),
+            noa_config::MouseScrollMultiplier::default(),
+        ),
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 7.0))
+    );
+}
+
 /// Trackpad deltas smaller than a row add up instead of each scrolling (or
 /// reporting) a whole row, and the remainder carries to the next event
 /// (Ghostty); turning the other way starts over.

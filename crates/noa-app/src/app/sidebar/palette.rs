@@ -2087,22 +2087,18 @@ fn write_settings_row(
     sgr_reset(out); // also ends a band's `sgr_bg` so it never bleeds into the next `cup()`
 }
 
-/// One scrolled pane's scrollbar-thumb input: its screen rect and scroll
-/// state, captured while the pane's `Terminal` lock was already held.
+/// One pane's scrollbar input: its rect and scroll state, captured while the
+/// pane's `Terminal` lock was already held, and how prominently to draw it.
 pub(in crate::app) struct ScrollThumb {
-    pub(in crate::app) rect: PaneRect,
-    /// Rows scrolled back from the bottom (> 0, or the thumb wouldn't draw).
-    pub(in crate::app) offset: usize,
-    /// Total scrollback rows available above the viewport.
-    pub(in crate::app) scrollback: usize,
-    /// Viewport height in rows.
-    pub(in crate::app) viewport_rows: u16,
+    pub(in crate::app) pane: PaneRectApp,
+    pub(in crate::app) scroll: scrollbar::ScrollState,
+    pub(in crate::app) emphasis: scrollbar::Emphasis,
 }
 
-/// Composite a thin rounded scrollback thumb along each scrolled pane's right
-/// edge. State-driven: a pane appears here only while scrolled back
-/// (`viewport_offset > 0`), so the thumb vanishes the moment the view returns
-/// to the bottom — no timers.
+/// Composite each pane's scrollbar along its right edge: a thin rounded
+/// thumb, widened and laid over a faint track while the pointer is at that
+/// edge or holds the thumb. State-driven, no timers: a pane is listed only
+/// while scrolled back, hovered or dragged.
 pub(in crate::app) fn draw_scrollbar_thumbs(
     gpu: &mut GpuState,
     surface_format: wgpu::TextureFormat,
@@ -2129,59 +2125,55 @@ pub(in crate::app) fn draw_scrollbar_thumbs(
             queue,
             &mut chrome_textures.scrollbar_tex,
             "noa-scrollbar-thumb",
-            [tint.r, tint.g, tint.b, 153], // ~60% opacity
+            [tint.r, tint.g, tint.b, 255],
         ) {
             #[cfg(debug_assertions)]
             chrome_textures.record_rebuild();
         }
     }
-    let (Some(card), Some((_, thumb_view))) = (
+    let (Some(card), Some((_, tint_view))) = (
         gpu.palette_card.as_ref(),
         gpu.chrome_textures.scrollbar_tex.as_ref(),
     ) else {
         return;
     };
 
-    let width = (6.0 * scale).round().max(2.0) as u32;
-    let inset = (3.0 * scale).round() as u32;
-    let min_h = (24.0 * scale).round() as u32;
-    let thumb_style = CardStyle {
-        background: [0.0; 4],
-        border_color: [0.0; 4],
-        focus_color: [0.0; 4],
-        corner_radius: width as f32 / 2.0,
-        border_width: 0.0,
-        focus_width: 0.0,
-        focus_glow_width: 0.0,
-    };
-    for thumb in thumbs {
-        if thumb.offset == 0 || thumb.scrollback == 0 || thumb.rect.h == 0 {
-            continue;
-        }
-        let total = (thumb.scrollback + thumb.viewport_rows as usize).max(1) as f32;
-        let track_h = thumb.rect.h;
-        let h = ((track_h as f32 * thumb.viewport_rows as f32 / total) as u32)
-            .clamp(min_h.min(track_h), track_h);
-        // 0 = scrolled to the very top, 1 = at the bottom.
-        let pos = (thumb.scrollback - thumb.offset.min(thumb.scrollback)) as f32
-            / thumb.scrollback as f32;
-        let y = thumb.rect.y + ((track_h.saturating_sub(h)) as f32 * pos).round() as u32;
-        let x = (thumb.rect.x + thumb.rect.w).saturating_sub(width + inset);
-        card.pipeline.overlay_texture_cards(
+    let draw_pill = |rect: PaneRectApp, opacity: f32| {
+        let pill_style = CardStyle {
+            background: [0.0; 4],
+            border_color: [0.0; 4],
+            focus_color: [0.0; 4],
+            corner_radius: rect.w as f32 / 2.0,
+            border_width: 0.0,
+            focus_width: 0.0,
+            focus_glow_width: 0.0,
+        };
+        card.pipeline.overlay_texture_cards_with_opacity(
             &gpu.device,
             &gpu.queue,
             view,
             surface_size,
-            &thumb_style,
+            &pill_style,
             &[CardTexturePlacement {
-                texture_view: thumb_view,
-                x,
-                y,
-                w: width,
-                h,
+                texture_view: tint_view,
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
                 selected: false,
             }],
+            opacity,
         );
+    };
+    for thumb in thumbs {
+        if let Some(opacity) = thumb.emphasis.track_opacity()
+            && let Some(track) = scrollbar::track(thumb.pane, scale)
+        {
+            draw_pill(track, opacity);
+        }
+        if let Some(rect) = scrollbar::thumb(thumb.pane, thumb.scroll, scale, thumb.emphasis) {
+            draw_pill(rect, thumb.emphasis.thumb_opacity());
+        }
     }
 }
 

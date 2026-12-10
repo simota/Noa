@@ -173,8 +173,8 @@ pub(super) struct ChromeTextures {
     pub(super) tab_bar_scratch: Option<(PixelSize, wgpu::Texture, wgpu::TextureView)>,
     /// The non-macOS right-click menu card, cached like `palette_scratch`.
     pub(super) context_menu_scratch: Option<(PixelSize, wgpu::Texture, wgpu::TextureView)>,
-    /// 1x1 theme-tinted texture for the scrollback thumb drawn along a
-    /// scrolled pane's right edge (its alpha carries the thumb opacity).
+    /// 1x1 opaque theme-tinted texture for pane scrollbars; each thumb and
+    /// track takes its opacity when drawn.
     pub(super) scrollbar_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// 1x1 translucent-white texture for the `visual-bell` full-window flash.
     pub(super) bell_flash_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -331,6 +331,8 @@ pub(super) struct WindowState {
     /// no position of its own.
     pub(super) last_mouse_physical_position: Option<PhysicalPosition<f64>>,
     pub(super) active_split_drag: Option<SplitResizeDrag>,
+    /// The scrollbar the pointer is over, and the thumb it holds.
+    pub(super) scrollbar: scrollbar::Pointer,
     /// Modifier state tracked by winit for this native window's view.
     pub(super) modifiers: ModifiersState,
     pub(super) key_modifiers: input::KeyModifierState,

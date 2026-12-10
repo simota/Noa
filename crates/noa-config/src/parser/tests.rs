@@ -739,6 +739,76 @@ fn minimum_contrast_accepts_wcag_ratio_range() {
 }
 
 #[test]
+fn mouse_scroll_multiplier_parses_ghostty_forms() {
+    let both = |precision, discrete| crate::MouseScrollMultiplier {
+        precision,
+        discrete,
+    };
+    for (source, expected) in [
+        ("mouse-scroll-multiplier = 3", both(3.0, 3.0)),
+        ("mouse-scroll-multiplier = precision:0.5", both(0.5, 3.0)),
+        ("mouse-scroll-multiplier = discrete:5", both(1.0, 5.0)),
+        (
+            "mouse-scroll-multiplier = precision:0.1, discrete:3",
+            both(0.1, 3.0),
+        ),
+        (
+            "mouse-scroll-multiplier = discrete:4\nmouse-scroll-multiplier = precision:2",
+            both(2.0, 4.0),
+        ),
+        ("mouse-scroll-multiplier = 0", both(0.01, 0.01)),
+        (
+            "mouse-scroll-multiplier = discrete:99999",
+            both(1.0, 10_000.0),
+        ),
+    ] {
+        let (overrides, diagnostics) = parse_overrides(path(), source);
+
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        assert_eq!(
+            overrides.mouse_scroll_multiplier,
+            Some(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn mouse_scroll_multiplier_rejects_malformed_values() {
+    for value in [
+        "fast",
+        "nan",
+        "precision",
+        "precision:x",
+        "lines:3",
+        "discrete:2,",
+    ] {
+        let (overrides, diagnostics) =
+            parse_overrides(path(), &format!("mouse-scroll-multiplier = {value}"));
+
+        assert_eq!(overrides.mouse_scroll_multiplier, None, "{value}");
+        assert_eq!(diagnostics.len(), 1, "{value}");
+        assert!(diagnostics[0].message.contains("mouse-scroll-multiplier"));
+    }
+}
+
+#[test]
+fn scrollbar_accepts_system_and_never() {
+    for (value, expected) in [
+        ("system", crate::Scrollbar::System),
+        ("never", crate::Scrollbar::Never),
+    ] {
+        let (overrides, diagnostics) = parse_overrides(path(), &format!("scrollbar = {value}"));
+
+        assert!(diagnostics.is_empty(), "{value}: {diagnostics:?}");
+        assert_eq!(overrides.scrollbar, Some(expected));
+    }
+    let (overrides, diagnostics) = parse_overrides(path(), "scrollbar = always");
+    assert_eq!(overrides.scrollbar, None);
+    assert_eq!(diagnostics.len(), 1);
+}
+
+#[test]
 fn minimum_contrast_rejects_out_of_range_values() {
     for value in ["0.9", "22", "nan", "hard"] {
         let (overrides, diagnostics) =

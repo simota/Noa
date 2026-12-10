@@ -43,7 +43,8 @@ impl ThemeSettingsMode {
     }
 }
 
-/// The fixed settings rows (SHAPE table), in display/array order.
+/// The fixed settings rows (SHAPE table). [`SettingsRowKind::ALL`] is the
+/// display/array order, grouped by [`SettingsRowKind::section`].
 /// `SettingsRow` storage in [`super::ThemeSettings::rows`] uses this same order, so
 /// `ALL[i]` always names the kind stored at `rows[i]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,30 +188,35 @@ impl SettingsRowKind {
     pub(crate) const COUNT: usize = 37;
     pub(crate) const ALL: [SettingsRowKind; Self::COUNT] = [
         Self::FontSize,
+        Self::FontFamily,
+        Self::MinimumContrast,
+        Self::CursorStyle,
+        Self::CursorStyleBlink,
         Self::BackgroundOpacity,
         Self::BackgroundBlurRadius,
+        Self::Glassmorphism,
+        Self::WindowPadding,
+        Self::MacosTitlebarStyle,
         Self::BackgroundImage,
         Self::BackgroundImageOpacity,
         Self::BackgroundImagePosition,
         Self::BackgroundImageFit,
         Self::BackgroundImageRepeat,
         Self::BackgroundImageInterval,
-        Self::CursorStyle,
-        Self::FontFamily,
-        Self::WindowPadding,
-        Self::MacosTitlebarStyle,
         Self::SidebarPreviewLines,
         Self::SidebarWidth,
         Self::SidebarFontSize,
         Self::QuickTerminalHeight,
-        Self::Glassmorphism,
+        Self::ScratchTerminalKey,
+        Self::ScratchTerminalSize,
+        Self::ScrollbackLimit,
+        Self::ScrollbackPersist,
         Self::ConfirmQuit,
+        Self::MacosOptionAsAlt,
+        Self::FileLinkEditor,
         Self::SendSelectionSendEnter,
         Self::EmberIdleAfter,
-        Self::ScrollbackLimit,
-        Self::CursorStyleBlink,
-        Self::MinimumContrast,
-        Self::MacosOptionAsAlt,
+        Self::AgentWorkflowGuide,
         Self::ServerEnable,
         Self::ServerStatus,
         Self::ServerPort,
@@ -218,12 +224,45 @@ impl SettingsRowKind {
         Self::ServerScopes,
         Self::ServerRemoteAppQr,
         Self::ServerTokenCopy,
-        Self::ScratchTerminalKey,
-        Self::ScratchTerminalSize,
-        Self::ScrollbackPersist,
-        Self::FileLinkEditor,
-        Self::AgentWorkflowGuide,
     ];
+
+    pub(crate) fn section(self) -> SettingsSection {
+        match self {
+            Self::FontSize | Self::FontFamily | Self::MinimumContrast => SettingsSection::Text,
+            Self::CursorStyle | Self::CursorStyleBlink => SettingsSection::Cursor,
+            Self::BackgroundOpacity
+            | Self::BackgroundBlurRadius
+            | Self::Glassmorphism
+            | Self::WindowPadding
+            | Self::MacosTitlebarStyle => SettingsSection::Window,
+            Self::BackgroundImage
+            | Self::BackgroundImageOpacity
+            | Self::BackgroundImagePosition
+            | Self::BackgroundImageFit
+            | Self::BackgroundImageRepeat
+            | Self::BackgroundImageInterval => SettingsSection::BackgroundImage,
+            Self::SidebarPreviewLines | Self::SidebarWidth | Self::SidebarFontSize => {
+                SettingsSection::Sidebar
+            }
+            Self::QuickTerminalHeight | Self::ScratchTerminalKey | Self::ScratchTerminalSize => {
+                SettingsSection::PopupTerminals
+            }
+            Self::ScrollbackLimit | Self::ScrollbackPersist => SettingsSection::Scrollback,
+            Self::ConfirmQuit | Self::MacosOptionAsAlt | Self::FileLinkEditor => {
+                SettingsSection::Behavior
+            }
+            Self::SendSelectionSendEnter | Self::EmberIdleAfter | Self::AgentWorkflowGuide => {
+                SettingsSection::Agents
+            }
+            Self::ServerEnable
+            | Self::ServerStatus
+            | Self::ServerPort
+            | Self::ServerBind
+            | Self::ServerScopes
+            | Self::ServerRemoteAppQr
+            | Self::ServerTokenCopy => SettingsSection::ControlServer,
+        }
+    }
 
     /// R-8: the fixed live/commit-only classification, one row's kind at a
     /// time — never toggled at runtime. `ServerTokenCopy` counts as live
@@ -393,6 +432,95 @@ impl SettingsRowKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SettingsSection {
+    Text,
+    Cursor,
+    Window,
+    BackgroundImage,
+    Sidebar,
+    PopupTerminals,
+    Scrollback,
+    Behavior,
+    Agents,
+    ControlServer,
+}
+
+impl SettingsSection {
+    pub(crate) const ORDER: [SettingsSection; 10] = [
+        Self::Text,
+        Self::Cursor,
+        Self::Window,
+        Self::BackgroundImage,
+        Self::Sidebar,
+        Self::PopupTerminals,
+        Self::Scrollback,
+        Self::Behavior,
+        Self::Agents,
+        Self::ControlServer,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Cursor => "Cursor",
+            Self::Window => "Window",
+            Self::BackgroundImage => "Background Image",
+            Self::Sidebar => "Sidebar",
+            Self::PopupTerminals => "Quick & Scratch Terminals",
+            Self::Scrollback => "Scrollback",
+            Self::Behavior => "Behavior",
+            Self::Agents => "Agents",
+            Self::ControlServer => "Control Server",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SettingsListItem {
+    Heading(SettingsSection),
+    Row(usize),
+}
+
+pub(crate) fn settings_list_items(rows: &[usize], grouped: bool) -> Vec<SettingsListItem> {
+    let mut items = Vec::with_capacity(rows.len() + SettingsSection::ORDER.len());
+    let mut current = None;
+    for &row in rows {
+        let section = SettingsRowKind::ALL[row].section();
+        if grouped && current != Some(section) {
+            items.push(SettingsListItem::Heading(section));
+            current = Some(section);
+        }
+        items.push(SettingsListItem::Row(row));
+    }
+    items
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingsListWindow {
+    pub(crate) offset: usize,
+    pub(crate) shown: usize,
+    pub(crate) more_above: bool,
+    pub(crate) more_below: bool,
+}
+
+pub(crate) fn settings_list_window(
+    len: usize,
+    highlight: usize,
+    capacity: usize,
+) -> SettingsListWindow {
+    let shown = len.min(capacity);
+    let offset = highlight
+        .saturating_sub(shown / 2)
+        .min(len.saturating_sub(shown));
+    SettingsListWindow {
+        offset,
+        shown,
+        more_above: offset > 0,
+        more_below: offset + shown < len,
+    }
+}
+
 /// R-1: why a row shows the "applies after restart" note instead of a live
 /// preview right now — `None` for a row that either applies live or has
 /// nothing touched, `OpaqueStartup` for a live opacity/blur row whose
@@ -453,6 +581,11 @@ impl Liveness {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) const FONT_FAMILY_UNSET_LABEL: &str = "Default (Menlo)";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const FONT_FAMILY_UNSET_LABEL: &str = "Default (system monospace)";
 
 /// One settings row's current draft value, keyed by [`SettingsRowKind`] (the
 /// variant always matches `SettingsRowKind::ALL[i]` for `rows[i]`).
@@ -570,7 +703,13 @@ impl RowDraft {
             RowDraft::EmberIdleAfter(0) => "Off".to_string(),
             RowDraft::EmberIdleAfter(secs) => format!("{secs}s"),
             RowDraft::CursorStyle(shape) => format!("{shape:?}"),
-            RowDraft::FontFamily(name) => name.clone(),
+            RowDraft::FontFamily(name) => {
+                if name.is_empty() {
+                    FONT_FAMILY_UNSET_LABEL.to_string()
+                } else {
+                    name.clone()
+                }
+            }
             RowDraft::WindowPadding(x, y) => format!("{x:.1} x {y:.1}"),
             RowDraft::MacosTitlebarStyle(style) => format!("{style:?}"),
             RowDraft::SidebarPreviewLines(lines) => lines.to_string(),

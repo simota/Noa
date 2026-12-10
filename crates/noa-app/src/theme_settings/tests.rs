@@ -494,12 +494,12 @@ fn opaque_startup_disables_live_opacity_and_blur_but_keeps_draft() {
     assert!(settings.restart_note(SettingsRowKind::BackgroundBlurRadius));
     assert!(!settings.restart_note(SettingsRowKind::CursorStyle));
 
-    settings.move_down(); // row 1: BackgroundOpacity
+    move_to_row(&mut settings, SettingsRowKind::BackgroundOpacity);
 
     let effect = settings.adjust(1, Instant::now());
     assert_eq!(effect, RowEffect::None, "no live apply while opaque");
     assert_eq!(
-        settings.rows()[1].draft,
+        settings.rows()[row_index(SettingsRowKind::BackgroundOpacity)].draft,
         RowDraft::BackgroundOpacity(1.0),
         "already at the 1.0 ceiling, so the draft itself doesn't move"
     );
@@ -507,7 +507,7 @@ fn opaque_startup_disables_live_opacity_and_blur_but_keeps_draft() {
     // A transparent start does apply live.
     let mut transparent = ThemeSettings::open(transparent_init());
     assert!(!transparent.opaque_at_startup());
-    transparent.move_down();
+    move_to_row(&mut transparent, SettingsRowKind::BackgroundOpacity);
     let effect = transparent.adjust(1, Instant::now());
     assert_eq!(effect, RowEffect::Opacity(0.95));
 }
@@ -710,7 +710,7 @@ fn badge_tracks_preview_and_live_row_edits() {
 #[test]
 fn badge_visible_from_a_live_row_edit_alone() {
     let mut settings = ThemeSettings::open(transparent_init());
-    settings.move_down(); // BackgroundOpacity row
+    move_to_row(&mut settings, SettingsRowKind::BackgroundOpacity);
     assert!(!settings.badge_visible());
     settings.adjust(1, Instant::now());
     assert!(settings.badge_visible());
@@ -4716,4 +4716,254 @@ fn every_committed_row_parses_back_without_a_diagnostic() {
             "{key} is not a config key"
         );
     }
+}
+
+#[test]
+fn every_section_is_one_contiguous_run_of_all_in_section_order() {
+    let mut runs: Vec<super::rows::SettingsSection> = Vec::new();
+    for kind in SettingsRowKind::ALL {
+        if runs.last() != Some(&kind.section()) {
+            runs.push(kind.section());
+        }
+    }
+    assert_eq!(runs, super::rows::SettingsSection::ORDER);
+}
+
+#[test]
+fn related_rows_sit_next_to_each_other() {
+    for (first, second) in [
+        (SettingsRowKind::FontSize, SettingsRowKind::FontFamily),
+        (
+            SettingsRowKind::CursorStyle,
+            SettingsRowKind::CursorStyleBlink,
+        ),
+        (
+            SettingsRowKind::BackgroundImage,
+            SettingsRowKind::BackgroundImageOpacity,
+        ),
+        (
+            SettingsRowKind::SidebarPreviewLines,
+            SettingsRowKind::SidebarWidth,
+        ),
+        (
+            SettingsRowKind::SidebarWidth,
+            SettingsRowKind::SidebarFontSize,
+        ),
+        (
+            SettingsRowKind::QuickTerminalHeight,
+            SettingsRowKind::ScratchTerminalKey,
+        ),
+        (
+            SettingsRowKind::ScrollbackLimit,
+            SettingsRowKind::ScrollbackPersist,
+        ),
+    ] {
+        assert_eq!(
+            row_index(second),
+            row_index(first) + 1,
+            "{first:?} then {second:?}"
+        );
+    }
+}
+
+#[test]
+fn each_row_is_stored_with_its_own_kinds_draft() {
+    let settings = ThemeSettings::open(settings_init());
+    for (index, kind) in SettingsRowKind::ALL.into_iter().enumerate() {
+        let expected = match kind {
+            SettingsRowKind::ServerRemoteAppQr => RowDraft::ServerTokenCopy(TokenCopyStatus::Idle),
+            _ => RowDraft::default_for(kind),
+        };
+        assert_eq!(
+            std::mem::discriminant(&settings.rows()[index].draft),
+            std::mem::discriminant(&expected),
+            "{kind:?} at {index}"
+        );
+    }
+}
+
+#[test]
+fn settings_list_puts_a_heading_before_each_section() {
+    let settings = ThemeSettings::open(settings_init());
+    let list = settings.settings_list();
+    let headings: Vec<_> = list
+        .iter()
+        .filter_map(|item| match item {
+            SettingsListItem::Heading(section) => Some(*section),
+            SettingsListItem::Row(_) => None,
+        })
+        .collect();
+    assert_eq!(headings, super::rows::SettingsSection::ORDER);
+    assert_eq!(list.len(), SettingsRowKind::COUNT + headings.len());
+    let mut row = 0;
+    for (position, item) in list.iter().enumerate() {
+        if let SettingsListItem::Row(index) = item {
+            assert_eq!(*index, row);
+            row += 1;
+            let SettingsListItem::Heading(section) = list[..position]
+                .iter()
+                .rev()
+                .find(|item| matches!(item, SettingsListItem::Heading(_)))
+                .copied()
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(section, SettingsRowKind::ALL[*index].section());
+        }
+    }
+    assert_eq!(
+        list[0],
+        SettingsListItem::Heading(super::rows::SettingsSection::Text)
+    );
+    assert_eq!(settings.settings_list_highlight(&list), Some(1));
+}
+
+#[test]
+fn moving_down_across_a_section_boundary_highlights_the_next_row_not_its_heading() {
+    let mut settings = ThemeSettings::open(settings_init());
+    move_to_row(&mut settings, SettingsRowKind::MinimumContrast);
+    settings.move_down();
+    assert_eq!(
+        SettingsRowKind::ALL[settings.selected_row()],
+        SettingsRowKind::CursorStyle
+    );
+    let list = settings.settings_list();
+    let highlight = settings.settings_list_highlight(&list).unwrap();
+    assert_eq!(
+        list[highlight],
+        SettingsListItem::Row(settings.selected_row())
+    );
+    assert_eq!(
+        list[highlight - 1],
+        SettingsListItem::Heading(super::rows::SettingsSection::Cursor)
+    );
+    settings.move_up();
+    assert_eq!(
+        SettingsRowKind::ALL[settings.selected_row()],
+        SettingsRowKind::MinimumContrast
+    );
+}
+
+#[test]
+fn a_typed_search_lists_ranked_rows_without_headings() {
+    let mut settings = ThemeSettings::open(settings_init());
+    settings.toggle_settings_search();
+    let unfiltered = settings.settings_list();
+    assert_eq!(
+        unfiltered,
+        ThemeSettings::open(settings_init()).settings_list()
+    );
+
+    settings.push_text("opacity", Instant::now());
+    let list = settings.settings_list();
+    assert!(!list.is_empty());
+    assert!(
+        list.iter()
+            .all(|item| matches!(item, SettingsListItem::Row(_)))
+    );
+    let rows: Vec<usize> = (0..settings.settings_filtered_len())
+        .filter_map(|i| settings.settings_filtered_row_index(i))
+        .collect();
+    assert_eq!(
+        list,
+        rows.iter()
+            .map(|&row| SettingsListItem::Row(row))
+            .collect::<Vec<_>>()
+    );
+    settings.move_down();
+    let highlight = settings.settings_list_highlight(&list).unwrap();
+    assert_eq!(highlight, settings.settings_highlighted_index());
+
+    settings.push_text("zzzzzz", Instant::now());
+    assert!(settings.settings_list().is_empty());
+    assert_eq!(
+        settings.settings_list_highlight(&settings.settings_list()),
+        None
+    );
+}
+
+#[test]
+fn settings_list_window_reports_lines_cut_off_on_either_side() {
+    let fits = settings_list_window(12, 5, 20);
+    assert_eq!(
+        fits,
+        super::rows::SettingsListWindow {
+            offset: 0,
+            shown: 12,
+            more_above: false,
+            more_below: false
+        }
+    );
+    let top = settings_list_window(47, 1, 10);
+    assert_eq!(
+        (top.offset, top.shown, top.more_above, top.more_below),
+        (0, 10, false, true)
+    );
+    let middle = settings_list_window(47, 20, 10);
+    assert_eq!(
+        (middle.offset, middle.more_above, middle.more_below),
+        (15, true, true)
+    );
+    let bottom = settings_list_window(47, 46, 10);
+    assert_eq!(
+        (bottom.offset, bottom.more_above, bottom.more_below),
+        (37, true, false)
+    );
+    for highlight in 0..47 {
+        let window = settings_list_window(47, highlight, 10);
+        assert!((window.offset..window.offset + window.shown).contains(&highlight));
+    }
+}
+
+#[test]
+fn an_unset_font_family_reads_as_the_default_font() {
+    let settings = ThemeSettings::open(ThemeSettingsInit {
+        font_family: String::new(),
+        ..settings_init()
+    });
+    let draft = &settings.rows()[row_index(SettingsRowKind::FontFamily)].draft;
+    assert_eq!(
+        settings_row_display_value(SettingsRowKind::FontFamily, draft, false),
+        super::rows::FONT_FAMILY_UNSET_LABEL
+    );
+    assert!(
+        !settings
+            .commit_updates()
+            .iter()
+            .any(|(key, _)| key == "font-family")
+    );
+    assert_eq!(
+        RowDraft::FontFamily("Menlo".to_string()).display_value(),
+        "Menlo"
+    );
+}
+
+#[test]
+fn settings_footer_names_every_key_the_rows_and_search_handle() {
+    let (rows, error) = footer_text(ThemeSettingsMode::Settings, false, None);
+    assert!(!error);
+    for hint in [
+        "\u{2191}\u{2193} Navigate",
+        "\u{2190}\u{2192} Change",
+        "\u{21e5} Search",
+        "\u{2318}\u{232b} Reset",
+        "\u{23ce} Save",
+        "Esc Cancel",
+    ] {
+        assert!(rows.contains(hint), "{hint} in {rows}");
+    }
+    let (search, _) = footer_text(ThemeSettingsMode::Settings, true, None);
+    for hint in [
+        "\u{2191}\u{2193} Navigate",
+        "\u{23ce} Go to setting",
+        "\u{21e5} Show all",
+        "Esc Cancel",
+    ] {
+        assert!(search.contains(hint), "{hint} in {search}");
+    }
+    assert_eq!(
+        footer_text(ThemeSettingsMode::Settings, true, Some("disk full")),
+        ("disk full".to_string(), true)
+    );
 }

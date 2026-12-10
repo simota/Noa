@@ -177,6 +177,7 @@ pub(crate) fn attribute_chip_segments(active: Option<Attribute>) -> [AttributeCh
 /// pre-existing behavior both draw paths already had independently.
 pub(crate) fn footer_text(
     mode: super::ThemeSettingsMode,
+    search_active: bool,
     commit_error: Option<&str>,
 ) -> (String, bool) {
     if let Some(error) = commit_error {
@@ -186,8 +187,11 @@ pub(crate) fn footer_text(
         super::ThemeSettingsMode::Theme => {
             "\u{2191}\u{2193} Navigate   \u{21e5} Filter   \u{21e7}\u{21e5} Settings   \u{2303}F Favorite   \u{23ce} Save   Esc Cancel"
         }
+        super::ThemeSettingsMode::Settings if search_active => {
+            "\u{2191}\u{2193} Navigate   \u{23ce} Go to setting   \u{21e5} Show all   Esc Cancel"
+        }
         super::ThemeSettingsMode::Settings => {
-            "\u{2191}\u{2193} Navigate   \u{21e5} Search   \u{2190}\u{2192} Adjust   \u{23ce} Save   Esc Cancel"
+            "\u{2191}\u{2193} Navigate   \u{2190}\u{2192} Change   \u{21e5} Search   \u{2318}\u{232b} Reset   \u{23ce} Save   Esc Cancel"
         }
     };
     (hint.to_string(), false)

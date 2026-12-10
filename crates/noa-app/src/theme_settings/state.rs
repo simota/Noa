@@ -15,9 +15,9 @@ use crate::command_palette::fuzzy_match;
 use crate::debounce::Debouncer;
 
 use super::{
-    Attribute, Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section, SettingsRow,
-    SettingsRowKind, ThemePairContext, ThemeSettingsCarryover, ThemeSettingsInit,
-    ThemeSettingsMode, TokenCopyStatus, attribute_of,
+    Attribute, Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section,
+    SettingsListItem, SettingsRow, SettingsRowKind, ThemePairContext, ThemeSettingsCarryover,
+    ThemeSettingsInit, ThemeSettingsMode, TokenCopyStatus, attribute_of, rows::settings_list_items,
 };
 
 /// The injectable config-writer seam [`ThemeSettings::commit`] takes
@@ -311,164 +311,10 @@ impl ThemeSettings {
                     sidebar_font_size: init.sidebar_font_size,
                     font_family: init.font_family.clone(),
                 },
-                [
-                    SettingsRow {
-                        draft: RowDraft::FontSize(init.font_size),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::BackgroundOpacity(init.background_opacity),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::BackgroundBlurRadius(init.background_blur_radius),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::BackgroundImage(init.background_image.clone()),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::BackgroundImageOpacity(init.background_image_opacity),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::BackgroundImagePosition(init.background_image_position),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::BackgroundImageFit(init.background_image_fit),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::BackgroundImageRepeat(init.background_image_repeat),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::BackgroundImageInterval(
-                            init.background_image_interval_secs,
-                        ),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::CursorStyle(init.cursor_style),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::FontFamily(init.font_family.clone()),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::WindowPadding(
-                            init.window_padding_x,
-                            init.window_padding_y,
-                        ),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::MacosTitlebarStyle(init.macos_titlebar_style),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::SidebarPreviewLines(init.sidebar_preview_lines),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::SidebarWidth(init.sidebar_width),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::SidebarFontSize(init.sidebar_font_size),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::QuickTerminalHeight(init.quick_terminal_size),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::Glassmorphism(init.glassmorphism),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ConfirmQuit(init.confirm_quit),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::SendSelectionSendEnter(init.send_selection_send_enter),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::EmberIdleAfter(init.ember_idle_after_secs),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ScrollbackLimit(init.scrollback_limit),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::CursorStyleBlink(init.cursor_style_blink.unwrap_or(true)),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::MinimumContrast(init.minimum_contrast),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::MacosOptionAsAlt(init.macos_option_as_alt),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ServerEnable(init.server_enable),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ServerStatus(init.server_status.clone()),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ServerPort(init.server_port),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ServerBind(init.server_bind.clone()),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ServerScopes(init.server_scopes.clone()),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ServerTokenCopy(TokenCopyStatus::Idle),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ServerTokenCopy(TokenCopyStatus::Idle),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ScratchTerminalKey(init.scratch_terminal_key.clone()),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ScratchTerminalSize(
-                            init.scratch_terminal_size.0,
-                            init.scratch_terminal_size.1,
-                        ),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::ScrollbackPersist(init.scrollback_persist),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::FileLinkEditor(init.file_link_editor),
-                        touched: false,
-                    },
-                    SettingsRow {
-                        draft: RowDraft::AgentWorkflowGuide,
-                        touched: false,
-                    },
-                ],
+                std::array::from_fn(|i| SettingsRow {
+                    draft: initial_row_draft(SettingsRowKind::ALL[i], &init),
+                    touched: false,
+                }),
                 !init.window_created_transparent,
                 // A fresh session has nothing to restore: `glassmorphism`
                 // has not been switched on *within* it yet.
@@ -1753,6 +1599,25 @@ impl ThemeSettings {
         self.settings_filtered.get(i).copied()
     }
 
+    pub(crate) fn settings_list(&self) -> Vec<SettingsListItem> {
+        if self.settings_search_active {
+            settings_list_items(&self.settings_filtered, self.settings_filter.is_empty())
+        } else {
+            let all: Vec<usize> = (0..SettingsRowKind::COUNT).collect();
+            settings_list_items(&all, true)
+        }
+    }
+
+    pub(crate) fn settings_list_highlight(&self, list: &[SettingsListItem]) -> Option<usize> {
+        let row = if self.settings_search_active {
+            *self.settings_filtered.get(self.settings_highlight)?
+        } else {
+            self.selected_row
+        };
+        list.iter()
+            .position(|item| *item == SettingsListItem::Row(row))
+    }
+
     /// Tab (R-5): enter search (seed the full row list, remember the
     /// pre-search selection) if inactive, or exit *without* confirming if
     /// already active — Addendum B: Tab-exit restores the pre-search
@@ -2457,6 +2322,79 @@ fn normalize_scratch_terminal_key(chord: &str) -> String {
     match chord.trim().to_ascii_lowercase().as_str() {
         "" | "none" | "off" | "false" => String::new(),
         _ => chord.to_string(),
+    }
+}
+
+fn initial_row_draft(kind: SettingsRowKind, init: &ThemeSettingsInit) -> RowDraft {
+    match kind {
+        SettingsRowKind::FontSize => RowDraft::FontSize(init.font_size),
+        SettingsRowKind::BackgroundOpacity => RowDraft::BackgroundOpacity(init.background_opacity),
+        SettingsRowKind::BackgroundBlurRadius => {
+            RowDraft::BackgroundBlurRadius(init.background_blur_radius)
+        }
+        SettingsRowKind::BackgroundImage => {
+            RowDraft::BackgroundImage(init.background_image.clone())
+        }
+        SettingsRowKind::BackgroundImageOpacity => {
+            RowDraft::BackgroundImageOpacity(init.background_image_opacity)
+        }
+        SettingsRowKind::BackgroundImagePosition => {
+            RowDraft::BackgroundImagePosition(init.background_image_position)
+        }
+        SettingsRowKind::BackgroundImageFit => {
+            RowDraft::BackgroundImageFit(init.background_image_fit)
+        }
+        SettingsRowKind::BackgroundImageRepeat => {
+            RowDraft::BackgroundImageRepeat(init.background_image_repeat)
+        }
+        SettingsRowKind::BackgroundImageInterval => {
+            RowDraft::BackgroundImageInterval(init.background_image_interval_secs)
+        }
+        SettingsRowKind::CursorStyle => RowDraft::CursorStyle(init.cursor_style),
+        SettingsRowKind::FontFamily => RowDraft::FontFamily(init.font_family.clone()),
+        SettingsRowKind::WindowPadding => {
+            RowDraft::WindowPadding(init.window_padding_x, init.window_padding_y)
+        }
+        SettingsRowKind::MacosTitlebarStyle => {
+            RowDraft::MacosTitlebarStyle(init.macos_titlebar_style)
+        }
+        SettingsRowKind::SidebarPreviewLines => {
+            RowDraft::SidebarPreviewLines(init.sidebar_preview_lines)
+        }
+        SettingsRowKind::SidebarWidth => RowDraft::SidebarWidth(init.sidebar_width),
+        SettingsRowKind::SidebarFontSize => RowDraft::SidebarFontSize(init.sidebar_font_size),
+        SettingsRowKind::QuickTerminalHeight => {
+            RowDraft::QuickTerminalHeight(init.quick_terminal_size)
+        }
+        SettingsRowKind::Glassmorphism => RowDraft::Glassmorphism(init.glassmorphism),
+        SettingsRowKind::ConfirmQuit => RowDraft::ConfirmQuit(init.confirm_quit),
+        SettingsRowKind::SendSelectionSendEnter => {
+            RowDraft::SendSelectionSendEnter(init.send_selection_send_enter)
+        }
+        SettingsRowKind::EmberIdleAfter => RowDraft::EmberIdleAfter(init.ember_idle_after_secs),
+        SettingsRowKind::ScrollbackLimit => RowDraft::ScrollbackLimit(init.scrollback_limit),
+        SettingsRowKind::CursorStyleBlink => {
+            RowDraft::CursorStyleBlink(init.cursor_style_blink.unwrap_or(true))
+        }
+        SettingsRowKind::MinimumContrast => RowDraft::MinimumContrast(init.minimum_contrast),
+        SettingsRowKind::MacosOptionAsAlt => RowDraft::MacosOptionAsAlt(init.macos_option_as_alt),
+        SettingsRowKind::ServerEnable => RowDraft::ServerEnable(init.server_enable),
+        SettingsRowKind::ServerStatus => RowDraft::ServerStatus(init.server_status.clone()),
+        SettingsRowKind::ServerPort => RowDraft::ServerPort(init.server_port),
+        SettingsRowKind::ServerBind => RowDraft::ServerBind(init.server_bind.clone()),
+        SettingsRowKind::ServerScopes => RowDraft::ServerScopes(init.server_scopes.clone()),
+        SettingsRowKind::ServerRemoteAppQr => RowDraft::ServerTokenCopy(TokenCopyStatus::Idle),
+        SettingsRowKind::ServerTokenCopy => RowDraft::ServerTokenCopy(TokenCopyStatus::Idle),
+        SettingsRowKind::ScratchTerminalKey => {
+            RowDraft::ScratchTerminalKey(init.scratch_terminal_key.clone())
+        }
+        SettingsRowKind::ScratchTerminalSize => RowDraft::ScratchTerminalSize(
+            init.scratch_terminal_size.0,
+            init.scratch_terminal_size.1,
+        ),
+        SettingsRowKind::ScrollbackPersist => RowDraft::ScrollbackPersist(init.scrollback_persist),
+        SettingsRowKind::FileLinkEditor => RowDraft::FileLinkEditor(init.file_link_editor),
+        SettingsRowKind::AgentWorkflowGuide => RowDraft::AgentWorkflowGuide,
     }
 }
 

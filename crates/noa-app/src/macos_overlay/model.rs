@@ -296,13 +296,9 @@ pub(crate) fn theme_settings_caret(
     pane: PaneRectPt,
     state: &crate::theme_settings::ThemeSettings,
 ) -> CaretPt {
-    use crate::theme_settings::{SettingsRowKind, ThemeSettingsMode};
+    use crate::theme_settings::ThemeSettingsMode;
     let card_w = THEME_SETTINGS_WIDTH.min(pane.w - 32.0).max(320.0);
-    let settings_total = if state.settings_search_active() {
-        state.settings_filtered_len()
-    } else {
-        SettingsRowKind::COUNT
-    };
+    let settings_total = state.settings_list().len();
     let layout = ThemeSettingsLayout::new(
         pane.h,
         state.mode(),
@@ -603,6 +599,7 @@ pub(crate) struct ThemeSettingsViewModel {
     /// while search is inactive, or the R-5 fuzzy-filtered subset (best
     /// match first) while it is.
     pub(crate) settings_visible: Vec<usize>,
+    pub(crate) settings_items: Vec<crate::theme_settings::SettingsListItem>,
     /// R-5: whether the row-search modal sub-state is active.
     pub(crate) search_active: bool,
     pub(crate) search_query: String,
@@ -772,29 +769,12 @@ pub(crate) fn theme_settings_view_model(
         (0..SettingsRowKind::COUNT).collect()
     };
 
+    let settings_items = state.settings_list();
     let selected_description = SettingsRowKind::ALL[state.selected_row()].description();
 
-    // Reconciled footer hints. Settings mode owns R-5 search + R-7 reset, so
-    // it keeps the search-aware settings hint (Tab = search under the merged
-    // routing); Theme mode uses the branch's mode-aware `footer_text` (Tab =
-    // Settings, ⌃F favorite). `search_active` is only ever true in Settings
-    // mode.
-    let footer = match state.commit_error() {
-        Some(error) => (error.to_string(), Tone::Danger),
-        None if search_active => (
-            "Enter confirm row   Tab exit search   Esc cancel".to_string(),
-            Tone::Muted,
-        ),
-        None => match state.mode() {
-            crate::theme_settings::ThemeSettingsMode::Settings => (
-                "\u{2191}\u{2193} navigate   \u{2190}\u{2192} adjust   Tab search   Delete reset   Esc cancel   Enter save"
-                    .to_string(),
-                Tone::Muted,
-            ),
-            crate::theme_settings::ThemeSettingsMode::Theme => {
-                (footer_text(state.mode(), None).0, Tone::Muted)
-            }
-        },
+    let footer = match footer_text(state.mode(), search_active, state.commit_error()) {
+        (text, true) => (text, Tone::Danger),
+        (text, false) => (text, Tone::Muted),
     };
 
     ThemeSettingsViewModel {
@@ -818,6 +798,7 @@ pub(crate) fn theme_settings_view_model(
         settings_focused: state.section() == Section::SettingsRows,
         rows,
         settings_visible,
+        settings_items,
         search_active,
         search_query: state.settings_filter().to_string(),
         selected_description,

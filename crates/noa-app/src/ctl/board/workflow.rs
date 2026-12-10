@@ -8,6 +8,7 @@ use super::*;
 /// delegation path above it instead of squeezing three cards side by side.
 const FLOW_COLUMNS: usize = 90;
 const CARD_ROWS: usize = 4;
+const FLOW_GAP: usize = 3;
 
 struct Card {
     pane: Option<u64>,
@@ -17,6 +18,22 @@ struct Card {
     detail: String,
     color: Rgb,
     state_color: Rgb,
+}
+
+#[derive(Default)]
+struct Laid {
+    body: Vec<String>,
+    selected_line: Option<usize>,
+    selected_start: usize,
+    selected_end: usize,
+}
+
+impl Laid {
+    fn mark_selected(&mut self, start: usize, line: usize) {
+        self.selected_start = start;
+        self.selected_end = self.body.len();
+        self.selected_line = Some(line);
+    }
 }
 
 impl Board {
@@ -75,76 +92,7 @@ impl Board {
             return lines;
         }
 
-        let mut body = Vec::new();
-        let mut selected_line = None;
-        let mut selected_start = 0;
-        let mut selected_end = 0;
-        // The lead can itself hold up every worker. Give it its own card
-        // while it needs an answer, including in the narrow layout.
-        if let Some(lead) = self.lead() {
-            let card = self.flow_lead(Some(lead.pane_id.0), now);
-            body.extend(self.flow_card(&card, cols));
-            if self.selected == Some(lead.pane_id.0) {
-                selected_line = Some(2);
-                selected_end = body.len();
-            }
-        }
-        for node in &nodes {
-            let cards = self.flow_path(node, now);
-            let selected = Some(node.panel.pane_id.0) == self.selected;
-            let start = body.len();
-            if cols >= FLOW_COLUMNS {
-                let gap = 3;
-                let card_cols = (cols - gap * (cards.len() - 1)) / cards.len();
-                let drawn: Vec<Vec<String>> = cards
-                    .iter()
-                    .map(|card| self.flow_card(card, card_cols))
-                    .collect();
-                for row in 0..CARD_ROWS + 2 {
-                    let mut line = String::new();
-                    for (index, card) in drawn.iter().enumerate() {
-                        if index > 0 {
-                            let mut arrow = Line::default();
-                            arrow.fg(BORDER, if row == 2 { " → " } else { "   " });
-                            line.push_str(&arrow.finish(gap));
-                        }
-                        line.push_str(&card[row]);
-                    }
-                    line.push_str(
-                        &" ".repeat(cols - card_cols * cards.len() - gap * (cards.len() - 1)),
-                    );
-                    body.push(line);
-                }
-                if selected {
-                    selected_line = Some(start + 2);
-                }
-            } else {
-                // Keep the target's name/state readable in a narrow pane.
-                // Ancestors stay in the breadcrumb in actual parent order.
-                let ancestors = cards[..cards.len() - 1]
-                    .iter()
-                    .map(|card| card.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" → ");
-                let mut path = Line::default();
-                path.plain(" ").fg(
-                    DIM,
-                    &fit(
-                        &format!("{}: {ancestors} ↓", self.lang.pick("委譲元", "from")),
-                        cols.saturating_sub(1),
-                    ),
-                );
-                body.push(path.finish(cols));
-                body.extend(self.flow_card(cards.last().unwrap(), cols));
-                if selected {
-                    selected_line = Some(start + 3);
-                }
-            }
-            if selected {
-                selected_start = start;
-                selected_end = body.len();
-            }
-        }
+        let laid = self.path_body(&nodes, cols, now);
 
         // A minimum-height pane still shows the selected worker, not only
         // the top border of a card. Taller panes keep its entire path visible.
@@ -170,6 +118,12 @@ impl Board {
             lines.push(heading.finish(cols));
             available -= 1;
         }
+        let Laid {
+            body,
+            selected_line,
+            selected_start,
+            selected_end,
+        } = laid;
         let anchor = selected_line.unwrap_or(0);
         let offset = if body.len() <= available {
             0
@@ -180,6 +134,71 @@ impl Board {
         };
         lines.extend(body.into_iter().skip(offset).take(available));
         lines
+    }
+
+    fn path_body(&self, nodes: &[Node<'_>], cols: usize, now: Instant) -> Laid {
+        let mut laid = Laid::default();
+        // The lead can itself hold up every worker. Give it its own card
+        // while it needs an answer, including in the narrow layout.
+        if let Some(lead) = self.lead() {
+            let card = self.flow_lead(Some(lead.pane_id.0), now);
+            laid.body.extend(self.flow_card(&card, cols));
+            if self.selected == Some(lead.pane_id.0) {
+                laid.mark_selected(0, 2);
+            }
+        }
+        for node in nodes {
+            let cards = self.flow_path(node, now);
+            let selected = Some(node.panel.pane_id.0) == self.selected;
+            let start = laid.body.len();
+            let line = if cols >= FLOW_COLUMNS {
+                let card_cols = (cols - FLOW_GAP * (cards.len() - 1)) / cards.len();
+                let drawn: Vec<Vec<String>> = cards
+                    .iter()
+                    .map(|card| self.flow_card(card, card_cols))
+                    .collect();
+                for row in 0..CARD_ROWS + 2 {
+                    let mut line = String::new();
+                    for (index, card) in drawn.iter().enumerate() {
+                        if index > 0 {
+                            let mut arrow = Line::default();
+                            arrow.fg(BORDER, if row == 2 { " → " } else { "   " });
+                            line.push_str(&arrow.finish(FLOW_GAP));
+                        }
+                        line.push_str(&card[row]);
+                    }
+                    line.push_str(
+                        &" ".repeat(cols - card_cols * cards.len() - FLOW_GAP * (cards.len() - 1)),
+                    );
+                    laid.body.push(line);
+                }
+                start + 2
+            } else {
+                // Keep the target's name/state readable in a narrow pane.
+                // Ancestors stay in the breadcrumb in actual parent order.
+                let ancestors = cards[..cards.len() - 1]
+                    .iter()
+                    .map(|card| card.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                let mut path = Line::default();
+                path.plain(" ").fg(
+                    DIM,
+                    &fit(
+                        &format!("{}: {ancestors} ↓", self.lang.pick("委譲元", "from")),
+                        cols.saturating_sub(1),
+                    ),
+                );
+                laid.body.push(path.finish(cols));
+                laid.body
+                    .extend(self.flow_card(cards.last().unwrap(), cols));
+                start + 3
+            };
+            if selected {
+                laid.mark_selected(start, line);
+            }
+        }
+        laid
     }
 
     fn flow_path(&self, node: &Node<'_>, now: Instant) -> Vec<Card> {

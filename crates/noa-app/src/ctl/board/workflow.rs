@@ -9,6 +9,10 @@ use super::*;
 const FLOW_COLUMNS: usize = 90;
 const CARD_ROWS: usize = 4;
 const FLOW_GAP: usize = 3;
+const FAN_CARD_ROWS: usize = 6;
+const FAN_MIN_CARD_COLS: usize = 26;
+const FAN_CONNECTOR_ROWS: usize = 2;
+const FAN_ROWS: usize = (FAN_CARD_ROWS + 2) * 2 + FAN_CONNECTOR_ROWS + 1;
 
 struct Card {
     pane: Option<u64>,
@@ -16,6 +20,8 @@ struct Card {
     name: String,
     state: String,
     detail: String,
+    facts: String,
+    context: String,
     color: Rgb,
     state_color: Rgb,
 }
@@ -26,6 +32,7 @@ struct Laid {
     selected_line: Option<usize>,
     selected_start: usize,
     selected_end: usize,
+    shows_top_while_selection_fits: bool,
 }
 
 impl Laid {
@@ -92,7 +99,13 @@ impl Board {
             return lines;
         }
 
-        let laid = self.path_body(&nodes, cols, now);
+        let fans_out =
+            self.of.is_some() && !nodes.is_empty() && cols >= FLOW_COLUMNS && room > FAN_ROWS;
+        let laid = if fans_out {
+            self.fan_body(&nodes, cols, now)
+        } else {
+            self.path_body(&nodes, cols, now)
+        };
 
         // A minimum-height pane still shows the selected worker, not only
         // the top border of a card. Taller panes keep its entire path visible.
@@ -103,16 +116,29 @@ impl Board {
                 .selected
                 .and_then(|selected| picks.iter().position(|pane| *pane == selected))
                 .map_or(0, |index| index + 1);
-            let title = self.lang.pick(
-                format!(
-                    " 委譲フロー {position}/{} · 指揮 → ワーカー → 子ワーカー",
-                    picks.len()
-                ),
-                format!(
-                    " Delegation flow {position}/{} · orchestrator → worker → child",
-                    picks.len()
-                ),
-            );
+            let title = if fans_out {
+                let prefix = self.lang.pick(
+                    format!(" 委譲フロー {position}/{}", picks.len()),
+                    format!(" Delegation flow {position}/{}", picks.len()),
+                );
+                let legend = legend(&nodes);
+                if legend.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} · {legend}")
+                }
+            } else {
+                self.lang.pick(
+                    format!(
+                        " 委譲フロー {position}/{} · 指揮 → ワーカー → 子ワーカー",
+                        picks.len()
+                    ),
+                    format!(
+                        " Delegation flow {position}/{} · orchestrator → worker → child",
+                        picks.len()
+                    ),
+                )
+            };
             let mut heading = Line::default();
             heading.fg(BLUE, &fit(&title, cols));
             lines.push(heading.finish(cols));
@@ -123,16 +149,65 @@ impl Board {
             selected_line,
             selected_start,
             selected_end,
+            shows_top_while_selection_fits,
         } = laid;
         let anchor = selected_line.unwrap_or(0);
-        let offset = if body.len() <= available {
+        let offset = if body.len() <= available
+            || (shows_top_while_selection_fits && selected_end <= available)
+        {
             0
         } else if selected_end.saturating_sub(selected_start) <= available {
             selected_start.min(body.len().saturating_sub(available))
         } else {
             anchor.min(body.len().saturating_sub(available))
         };
+        let drawn = body.len().saturating_sub(offset).min(available);
         lines.extend(body.into_iter().skip(offset).take(available));
+        if fans_out && offset == 0 {
+            lines.extend(self.log_strip(&nodes, cols, available - drawn, now));
+        }
+        lines
+    }
+
+    fn log_strip(&self, nodes: &[Node<'_>], cols: usize, rows: usize, now: Instant) -> Vec<String> {
+        if rows < 2 {
+            return Vec::new();
+        }
+        let mut reports: Vec<(Instant, u64, &Report)> = nodes
+            .iter()
+            .flat_map(|node| {
+                let pane = node.panel.pane_id.0;
+                self.history
+                    .get(&pane)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |report| report.at.map(|at| (at, pane, report)))
+            })
+            .collect();
+        if reports.is_empty() {
+            return Vec::new();
+        }
+        reports.sort_by_key(|(at, pane, report)| (*at, *pane, report.seq));
+        let shown = &reports[reports.len().saturating_sub(rows - 1)..];
+        let title = self.lang.pick("最近の報告", "Latest reports").to_string();
+        let mut lines = vec![rule(cols, &[(Some(DIM), title)], None)];
+        for (at, pane, report) in shown {
+            let mark_color = if self.offline.is_some() {
+                DIM
+            } else {
+                report.status.color()
+            };
+            let mut line = Line::default();
+            line.plain(" ")
+                .fg(DIM, &ago(Some(*at), now, self.lang))
+                .plain(" ")
+                .plain(&self.name(*pane))
+                .plain(" ")
+                .fg(mark_color, report.status.mark())
+                .plain(" ")
+                .fg(DIM, &clean(&report.detail));
+            lines.push(line.finish(cols));
+        }
         lines
     }
 
@@ -201,6 +276,109 @@ impl Board {
         laid
     }
 
+    fn fan_body(&self, nodes: &[Node<'_>], cols: usize, now: Instant) -> Laid {
+        let mut laid = Laid {
+            shows_top_while_selection_fits: true,
+            ..Laid::default()
+        };
+        let mut lead = self.flow_lead(self.of, now);
+        lead.context = group_tally(nodes);
+        laid.body.extend(self.fan_card(&lead, cols));
+        if lead.pane.is_some() && lead.pane == self.selected {
+            laid.mark_selected(0, 2);
+        }
+
+        let per_row = ((cols + FLOW_GAP) / (FAN_MIN_CARD_COLS + FLOW_GAP)).clamp(1, nodes.len());
+        let card_cols = (cols - FLOW_GAP * (per_row - 1)) / per_row;
+        let centers: Vec<usize> = (0..per_row)
+            .map(|index| index * (card_cols + FLOW_GAP) + card_cols / 2)
+            .collect();
+        let hub = if per_row % 2 == 1 {
+            centers[per_row / 2]
+        } else {
+            cols / 2
+        };
+        for row in fan_connector(cols, hub, &centers) {
+            let mut line = Line::default();
+            line.fg(DIM, &row);
+            laid.body.push(line.finish(cols));
+        }
+
+        let cards: Vec<Card> = nodes
+            .iter()
+            .map(|node| self.fan_worker(node, now))
+            .collect();
+        for chunk in cards.chunks(per_row) {
+            let start = laid.body.len();
+            let drawn: Vec<Vec<String>> = chunk
+                .iter()
+                .map(|card| self.fan_card(card, card_cols))
+                .collect();
+            for row in 0..FAN_CARD_ROWS + 2 {
+                let mut line = drawn
+                    .iter()
+                    .map(|card| card[row].as_str())
+                    .collect::<Vec<_>>()
+                    .join(&" ".repeat(FLOW_GAP));
+                line.push_str(
+                    &" ".repeat(cols - card_cols * chunk.len() - FLOW_GAP * (chunk.len() - 1)),
+                );
+                laid.body.push(line);
+            }
+            if chunk
+                .iter()
+                .any(|card| card.pane.is_some() && card.pane == self.selected)
+            {
+                laid.mark_selected(start, start + 2);
+            }
+        }
+
+        laid.body.push(self.return_bar(nodes, &lead.name, cols));
+        laid
+    }
+
+    fn fan_worker(&self, node: &Node<'_>, now: Instant) -> Card {
+        let mut card = self.flow_worker(node.panel, matches!(node.branch, Branch::Kid { .. }), now);
+        if let Branch::Kid { parent, .. } = node.branch {
+            card.role = format!(
+                "{} ↳ {}",
+                self.number(node.panel.pane_id.0),
+                self.name(parent)
+            );
+        }
+        card
+    }
+
+    fn return_bar(&self, nodes: &[Node<'_>], lead: &str, cols: usize) -> String {
+        let done = nodes
+            .iter()
+            .filter(|node| matches!(Status::of(node.panel).group(), Group::Done | Group::Exited))
+            .count();
+        let (color, text) = if done == nodes.len() {
+            (
+                GREEN,
+                self.lang.pick(
+                    format!("└─ 全員完了 → {lead} へ戻る ─┘"),
+                    format!("└─ all done → back to {lead} ─┘"),
+                ),
+            )
+        } else {
+            let total = nodes.len();
+            (
+                DIM,
+                self.lang.pick(
+                    format!("└─ 完了 {done}/{total} → {lead} ─┘"),
+                    format!("└─ done {done}/{total} → {lead} ─┘"),
+                ),
+            )
+        };
+        let color = if self.offline.is_some() { DIM } else { color };
+        let mut line = Line::default();
+        line.plain(" ")
+            .fg(color, &fit(&text, cols.saturating_sub(1)));
+        line.finish(cols)
+    }
+
     fn flow_path(&self, node: &Node<'_>, now: Instant) -> Vec<Card> {
         let mut cards = Vec::new();
         match node.branch {
@@ -237,6 +415,8 @@ impl Board {
                     self.state_text(panel.pane_id.0, status, StateForm::Short, now)
                 ),
                 detail: clean(&self.last_word(panel)),
+                facts: card_facts(self, panel, now),
+                context: String::new(),
                 color: BLUE,
                 state_color: status.color(),
             };
@@ -259,6 +439,8 @@ impl Board {
             }
             .to_string(),
             detail: String::new(),
+            facts: String::new(),
+            context: String::new(),
             color: BLUE,
             state_color: DIM,
         }
@@ -291,12 +473,22 @@ impl Board {
                 self.state_text(pane, status, StateForm::Short, now)
             ),
             detail,
+            facts: card_facts(self, panel, now),
+            context: worker_place(panel),
             color: status.color(),
             state_color: status.color(),
         }
     }
 
     fn flow_card(&self, card: &Card, cols: usize) -> Vec<String> {
+        self.card_box(card, cols, false)
+    }
+
+    fn fan_card(&self, card: &Card, cols: usize) -> Vec<String> {
+        self.card_box(card, cols, true)
+    }
+
+    fn card_box(&self, card: &Card, cols: usize, fanned: bool) -> Vec<String> {
         let selected = card.pane.is_some() && card.pane == self.selected;
         let color = if self.offline.is_some() {
             DIM
@@ -308,22 +500,114 @@ impl Board {
         } else {
             card.state_color
         };
-        let body = [
-            (Some(color), card.role.clone()),
+        let role = (Some(color), card.role.clone());
+        let name = (
+            None,
+            format!("{}{}", if selected { "▶ " } else { "" }, card.name),
+        );
+        let state = (Some(state_color), card.state.clone());
+        let detail = (Some(DIM), card.detail.clone());
+        let (body, rows) = if fanned {
+            let facts = (Some(DIM), card.facts.clone());
+            let context = (Some(DIM), card.context.clone());
             (
-                None,
-                format!("{}{}", if selected { "▶ " } else { "" }, card.name),
-            ),
-            (Some(state_color), card.state.clone()),
-            (Some(DIM), card.detail.clone()),
-        ];
-        boxed(
-            &body,
-            cols,
-            CARD_ROWS,
-            if selected { color } else { BORDER },
-        )
+                vec![role, name, facts, state, context, detail],
+                FAN_CARD_ROWS,
+            )
+        } else {
+            (vec![role, name, state, detail], CARD_ROWS)
+        };
+        boxed(&body, cols, rows, if selected { color } else { BORDER })
     }
+}
+
+fn card_facts(board: &Board, panel: &Panel, now: Instant) -> String {
+    let kind = worker_kind(panel);
+    (!kind.is_empty())
+        .then_some(kind)
+        .into_iter()
+        .chain(board.spawn_facts(panel, now))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn worker_place(panel: &Panel) -> String {
+    panel
+        .label
+        .as_deref()
+        .filter(|label| in_label_worktree(&panel.cwd, label))
+        .map(|label| format!("orch/{}", clean(label)))
+        .or_else(|| branch_of(panel))
+        .unwrap_or_default()
+}
+
+fn legend(nodes: &[Node<'_>]) -> String {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for node in nodes {
+        let kind = Some(worker_kind(node.panel)).filter(|kind| !kind.is_empty());
+        let model = node
+            .panel
+            .spawn
+            .as_ref()
+            .and_then(|spawn| model_and_effort(&spawn.argv).0);
+        let key = kind.into_iter().chain(model).collect::<Vec<_>>().join(" ");
+        if key.is_empty() {
+            continue;
+        }
+        match seen.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, count)) => *count += 1,
+            None => seen.push((key, 1)),
+        }
+    }
+    seen.iter()
+        .map(|(key, count)| format!("{key} ×{count}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn group_tally(nodes: &[Node<'_>]) -> String {
+    Group::ALL
+        .iter()
+        .filter_map(|group| {
+            let count = nodes
+                .iter()
+                .filter(|node| Status::of(node.panel).group() == *group)
+                .count();
+            (count > 0).then(|| format!("{}{count}", group.mark()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fan_connector(cols: usize, hub: usize, centers: &[usize]) -> [String; 2] {
+    let low = centers[0].min(hub);
+    let high = centers[centers.len() - 1].max(hub);
+    let bus: String = (0..cols)
+        .map(|x| {
+            if x < low || x > high {
+                return ' ';
+            }
+            let up = x == hub;
+            let down = centers.contains(&x);
+            match (up, down, x > low, x < high) {
+                (true, true, true, true) => '┼',
+                (true, true, true, false) => '┤',
+                (true, true, false, true) => '├',
+                (true, false, true, true) => '┴',
+                (true, false, true, false) => '┘',
+                (true, false, false, true) => '└',
+                (false, true, true, true) => '┬',
+                (false, true, true, false) => '┐',
+                (false, true, false, true) => '┌',
+                (_, _, false, false) => '│',
+                (false, false, _, _) => '─',
+            }
+        })
+        .collect();
+    let arrows: String = (0..cols)
+        .map(|x| if centers.contains(&x) { '▼' } else { ' ' })
+        .collect();
+    [bus, arrows]
 }
 
 #[cfg(test)]
@@ -543,5 +827,275 @@ mod tests {
         // A malformed cyclic parent list cannot bring a foreign worker back.
         board.panels[0].parent_pane_id = Some(WireId(2));
         assert!(board.picks().is_empty());
+    }
+
+    fn screen_text(board: &Board, cols: usize, rows: usize) -> String {
+        let screen = board.render(cols, rows, Instant::now());
+        assert_eq!(screen.len(), rows);
+        for line in &screen {
+            assert_eq!(plain(line).width(), cols, "{cols}x{rows}: {line:?}");
+        }
+        screen
+            .iter()
+            .map(|line| plain(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn fan_rows_threshold(board: &Board, cols: usize) -> usize {
+        board.header(cols, Instant::now()).len() + 1 + FAN_ROWS
+    }
+
+    #[test]
+    fn wide_tall_panes_fan_out_from_one_lead_box() {
+        let mut board = board();
+        board.lang = Lang::En;
+        board.open_workflow();
+        board.select(3);
+        let text = screen_text(&board, 140, 40);
+        assert_eq!(text.matches("◆ Orchestrator").count(), 1, "{text}");
+        assert_eq!(text.matches('▼').count(), 3, "{text}");
+        assert!(text.contains('┼'), "{text}");
+        assert!(!text.contains("┬┴") && !text.contains("┴┬"), "{text}");
+        assert!(text.contains("▶ api-tests"), "{text}");
+        assert!(text.contains("↳ api"), "{text}");
+        assert!(text.contains("!1 ●1 ✓1"), "{text}");
+        assert!(text.contains("└─ done 1/3 → lead ─┘"), "{text}");
+        assert!(!text.contains("other-board"));
+        assert!(!text.contains(" → api"), "path arrows drawn: {text}");
+        let Rgb(r, g, b) = DIM;
+        let connector = board
+            .render(140, 40, Instant::now())
+            .into_iter()
+            .find(|line| line.contains('▼'))
+            .unwrap();
+        assert!(
+            connector.contains(&format!("\x1b[38;2;{r};{g};{b}m")),
+            "{connector:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_short_or_unscoped_panes_keep_the_path_layout() {
+        let mut board = board();
+        board.lang = Lang::En;
+        board.open_workflow();
+        board.select(3);
+        assert!(!screen_text(&board, 89, 40).contains('▼'));
+        let threshold = fan_rows_threshold(&board, 120);
+        let short = screen_text(&board, 120, threshold);
+        assert!(!short.contains('▼'), "{short}");
+        assert!(short.contains(" → "), "{short}");
+        assert!(screen_text(&board, 120, threshold + 1).contains('▼'));
+        assert!(screen_text(&board, 90, 24).contains('▼'));
+        board.of = None;
+        assert!(!screen_text(&board, 140, 40).contains('▼'));
+    }
+
+    #[test]
+    fn fan_cards_show_only_what_the_panels_report() {
+        let mut board = board();
+        board.lang = Lang::En;
+        board.open_workflow();
+        let bare = screen_text(&board, 140, 40);
+        assert!(!bare.contains("effort"), "{bare}");
+        assert!(!bare.contains("started"), "{bare}");
+        assert!(!bare.contains("orch/"), "{bare}");
+        assert!(bare.contains("claude"), "{bare}");
+
+        let mut panels = board.panels.clone();
+        let api = panels
+            .iter_mut()
+            .find(|panel| panel.pane_id.0 == 2)
+            .unwrap();
+        api.cwd = "/src/noa-wt/api".to_string();
+        api.spawn = Some(
+            serde_json::from_value(serde_json::json!({
+                "argv": ["claude", "--model", "opus", "--effort", "high"],
+                "startedAt": 100
+            }))
+            .unwrap(),
+        );
+        let docs = panels
+            .iter_mut()
+            .find(|panel| panel.pane_id.0 == 4)
+            .unwrap();
+        docs.branch = Some("docs-pass".to_string());
+        board.update(panels, Instant::now());
+        let text = screen_text(&board, 140, 40);
+        assert!(text.contains("claude · opus · effort high"), "{text}");
+        assert!(text.contains("│ orch/api "), "{text}");
+        assert!(text.contains("│ docs-pass "), "{text}");
+    }
+
+    #[test]
+    fn fan_scrolls_to_the_selected_card_row() {
+        let mut board = Board::new(Some(1), Some(9));
+        board.lang = Lang::En;
+        let mut panels = vec![panel(1, None, "lead", "running")];
+        panels.extend((10..=17).map(|id| {
+            let name = format!("w{id}");
+            panel(id, Some(1), &name, "running")
+        }));
+        board.update(panels, Instant::now());
+        board.open_workflow();
+        board.select(17);
+        let text = screen_text(&board, 90, 24);
+        assert!(text.contains("▶ w17"), "{text}");
+        assert!(!text.contains("◆ Orchestrator"), "{text}");
+        board.select(10);
+        let text = screen_text(&board, 90, 24);
+        assert!(text.contains("▶ w10"), "{text}");
+        assert!(text.contains("◆ Orchestrator"), "{text}");
+    }
+
+    #[test]
+    fn the_return_bar_says_when_every_worker_is_done() {
+        let mut board = Board::new(Some(1), Some(9));
+        board.lang = Lang::En;
+        board.update(
+            vec![
+                panel(1, None, "lead", "running"),
+                panel(2, Some(1), "api", "finished"),
+                panel(3, Some(1), "docs", "finished"),
+            ],
+            Instant::now(),
+        );
+        board.open_workflow();
+        let text = screen_text(&board, 140, 40);
+        assert!(text.contains("└─ all done → back to lead ─┘"), "{text}");
+    }
+
+    #[test]
+    fn connector_joins_the_hub_to_every_card_centre() {
+        let [bus, arrows] = fan_connector(20, 10, &[2, 10, 17]);
+        assert_eq!(bus, "  ┌───────┼──────┐  ");
+        assert_eq!(arrows, "  ▼       ▼      ▼  ");
+        let [bus, _] = fan_connector(20, 10, &[3, 14]);
+        assert_eq!(bus, "   ┌──────┴───┐     ");
+        let [bus, _] = fan_connector(20, 1, &[3, 14]);
+        assert_eq!(bus, " └─┬──────────┐     ");
+        let [bus, arrows] = fan_connector(20, 10, &[10]);
+        assert_eq!(bus, "          │         ");
+        assert_eq!(arrows, "          ▼         ");
+    }
+
+    fn report(board: &mut Board, pane: u64, seq: u64, detail: &str, at: Instant) {
+        let mut panels = board.panels.clone();
+        let agent = panels
+            .iter_mut()
+            .find(|panel| panel.pane_id.0 == pane)
+            .unwrap()
+            .agent
+            .as_mut()
+            .unwrap();
+        agent.seq = seq;
+        agent.detail = Some(detail.to_string());
+        board.update(panels, at);
+    }
+
+    fn rendered_at(board: &Board, cols: usize, rows: usize, now: Instant) -> Vec<String> {
+        board
+            .render(cols, rows, now)
+            .iter()
+            .map(|line| plain(line))
+            .collect()
+    }
+
+    #[test]
+    fn the_log_strip_lists_dated_reports_oldest_first_below_the_diagram() {
+        let start = Instant::now();
+        let mut board = board();
+        board.lang = Lang::En;
+        board.open_workflow();
+        assert!(
+            !rendered_at(&board, 140, 40, start)
+                .join("\n")
+                .contains("Latest reports")
+        );
+        report(
+            &mut board,
+            2,
+            2,
+            "mapped the routes",
+            start + Duration::from_secs(5),
+        );
+        report(
+            &mut board,
+            4,
+            2,
+            "wrote the guide",
+            start + Duration::from_secs(10),
+        );
+        let screen = rendered_at(&board, 140, 40, start + Duration::from_secs(20));
+        let bar = screen
+            .iter()
+            .position(|line| line.contains("└─ done"))
+            .unwrap();
+        let rule = screen
+            .iter()
+            .position(|line| line.contains("Latest reports"))
+            .unwrap();
+        let older = screen
+            .iter()
+            .position(|line| line.contains("api ● mapped the routes"))
+            .unwrap();
+        let newer = screen
+            .iter()
+            .position(|line| line.contains("docs ✓ wrote the guide"))
+            .unwrap();
+        assert_eq!(
+            (rule, older, newer),
+            (bar + 1, bar + 2, bar + 3),
+            "{screen:#?}"
+        );
+        assert!(screen[older].contains("15s ago"), "{}", screen[older]);
+
+        let threshold = fan_rows_threshold(&board, 140);
+        let tight = rendered_at(&board, 140, threshold + 3, start + Duration::from_secs(20));
+        assert!(tight.iter().any(|line| line.contains("Latest reports")));
+        assert!(
+            tight
+                .iter()
+                .any(|line| line.contains("docs ✓ wrote the guide"))
+        );
+        assert!(
+            !tight
+                .iter()
+                .any(|line| line.contains("api ● mapped the routes"))
+        );
+        let full = rendered_at(&board, 140, threshold + 2, start + Duration::from_secs(20));
+        assert!(!full.iter().any(|line| line.contains("Latest reports")));
+        let path = rendered_at(&board, 89, 40, start + Duration::from_secs(20));
+        assert!(!path.iter().any(|line| line.contains("Latest reports")));
+    }
+
+    #[test]
+    fn the_diagram_heading_counts_workers_by_kind_and_model() {
+        let mut board = board();
+        board.lang = Lang::En;
+        board.open_workflow();
+        let mut panels = board.panels.clone();
+        for pane in [2, 4] {
+            panels
+                .iter_mut()
+                .find(|panel| panel.pane_id.0 == pane)
+                .unwrap()
+                .spawn = Some(
+                serde_json::from_value(serde_json::json!({
+                    "argv": ["claude", "--model", "opus"], "startedAt": 100
+                }))
+                .unwrap(),
+            );
+        }
+        board.update(panels, Instant::now());
+        let diagram = rendered_at(&board, 140, 40, Instant::now()).join("\n");
+        assert!(
+            diagram.contains("/3 · claude opus ×2 · claude ×1"),
+            "{diagram}"
+        );
+        let path = rendered_at(&board, 89, 40, Instant::now()).join("\n");
+        assert!(path.contains("orchestrator → worker → child"), "{path}");
+        assert!(!path.contains("×2"), "{path}");
     }
 }

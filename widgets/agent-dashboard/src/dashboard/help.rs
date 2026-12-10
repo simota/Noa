@@ -71,7 +71,7 @@ pub(super) fn build(tree: &mut UiTree, root: WidgetId) -> WidgetId {
                     align_items: AlignItems::CENTER,
                     gap: gap(4.0),
                     size: LayoutSize {
-                        width: length(KEYS_WIDTH),
+                        width: length(crate::appearance::font(KEYS_WIDTH)),
                         height: auto(),
                     },
                     flex_shrink: 0.0,

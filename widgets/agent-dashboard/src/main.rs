@@ -1,5 +1,7 @@
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/chrome.rs"]
+mod chrome;
 
 mod dashboard;
 mod fleet;

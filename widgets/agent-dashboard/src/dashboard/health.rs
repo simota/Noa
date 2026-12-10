@@ -1,30 +1,24 @@
-//! Connection health in the header (AC6): a dot and a status text that say
-//! whether the link is up, how long ago the server last answered, and when
-//! what is shown is old. What the last action said (a notice) has its own
-//! line at the foot of the window, so it never hides the link state.
+//! Connection health at the left of the status bar (AC6): a badge and a
+//! status text that say whether the link is up, how long ago the server last
+//! answered, and when what is shown is old. What the last action said (a
+//! notice) has its own slot after it, so it never hides the link state.
 
 use std::time::{Duration, Instant};
 
-use noa_gpui_core::widgets::{Container, Label};
-use noa_gpui_core::{Role, UiTree, WidgetId};
-use noa_gpui_scene::Color;
+use noa_gpui_core::UiTree;
+use noa_gpui_core::widgets::Tag;
 
+use crate::chrome::{self, Connection, StatusBarParts};
 use crate::fleet::{Fleet, minutes_text, one_line};
 use crate::live::{Link, Snapshot};
 
-use super::header::HeaderParts;
-use super::style::{GRAY, GREEN, ORANGE, RED, YELLOW, set_label};
+use super::style::set_label;
 use super::{Feed, NOTICE_FOR};
+
+pub(super) const DEMO_TEXT: &str = "実際のペインには接続していません";
 
 /// A live link whose last answer is this old marks the data stale.
 pub(super) const STALE_AFTER: Duration = Duration::from_secs(10);
-
-/// The dot before the status label, and the label.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct HealthParts {
-    pub(super) dot: WidgetId,
-    pub(super) status: WidgetId,
-}
 
 /// How far the header can trust what it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,22 +48,13 @@ pub(super) fn of(link: Option<&Link>, age: Duration, had_data: bool) -> Health {
 }
 
 impl Health {
-    pub(super) fn dot(self) -> Color {
+    pub(super) fn connection(self) -> Connection {
         match self {
-            Health::Demo => GRAY,
-            Health::Connecting => YELLOW,
-            Health::Live => GREEN,
-            Health::Stale => ORANGE,
-            Health::Down { .. } => RED,
-        }
-    }
-
-    /// The status label's colour; `None` is the muted text colour.
-    pub(super) fn text(self) -> Option<Color> {
-        match self {
-            Health::Stale => Some(ORANGE),
-            Health::Down { .. } => Some(RED),
-            Health::Demo | Health::Connecting | Health::Live => None,
+            Health::Demo => Connection::Demo,
+            Health::Connecting => Connection::Connecting,
+            Health::Live => Connection::Connected,
+            Health::Stale => Connection::Stale,
+            Health::Down { .. } => Connection::Disconnected,
         }
     }
 }
@@ -143,6 +128,7 @@ fn notice_left(seen: Seen, now: Instant) -> Option<Duration> {
 
 /// The status text for a screen that is just being built: what `status`
 /// says at `built_at`.
+#[cfg(test)]
 pub(super) fn initial_status(feed: &Feed) -> String {
     let seen = Seen::of(feed);
     link_text(seen, built_at(seen))
@@ -172,17 +158,14 @@ fn link_text(seen: Seen, now: Option<Instant>) -> String {
         _ => String::new(),
     };
     match health(seen, now) {
-        Health::Demo => "ダミーデータ".to_owned(),
-        Health::Connecting => "接続中…".to_owned(),
+        Health::Demo => DEMO_TEXT.to_owned(),
+        Health::Connecting => "Noa に接続しています…".to_owned(),
         Health::Live => "同期済み".to_owned(),
-        // The label cuts its tail (the slot is at most 200 px wide), so
-        // the age comes first: a cut keeps it.
+        // The label cuts its tail, so the age comes first: a cut keeps it.
         Health::Stale => format!("最後の受信から {ago}（古いデータ）"),
-        Health::Down { had_data: false } => format!("切断: {reason}"),
+        Health::Down { had_data: false } => reason,
         // The reason can be any length: the age comes before it.
-        Health::Down { had_data: true } => {
-            format!("切断: 最後の受信から {ago} · {reason}")
-        }
+        Health::Down { had_data: true } => format!("最後の受信から {ago} · {reason}"),
     }
 }
 
@@ -200,7 +183,7 @@ fn age(seen: Seen, now: Option<Instant>) -> Duration {
     }
 }
 
-/// Brings the dot and the status label up to `now`. The setters change
+/// Brings the badge and the status label up to `now`. The setters change
 /// nothing when the value is the same, so this runs on every frame.
 /// A rebuild ticks again at the last tick's `now`, so a header rebuilt
 /// between frames shows what the last frame drew.
@@ -208,7 +191,7 @@ fn age(seen: Seen, now: Option<Instant>) -> Duration {
 /// `held` is a snapshot the body waits with while an IME composes, and
 /// when it came: the header already shows the link state it brings.
 ///
-/// While a notice is shown, the dot asks for a timer at the moment the
+/// While a notice is shown, the badge asks for a timer at the moment the
 /// notice ends: the app draws a frame when a widget's timer is due, and
 /// that frame's `tick` puts the link state back. Without it nothing would
 /// redraw a screen no feed wakes (the demo, or a feed that has stopped),
@@ -216,8 +199,7 @@ fn age(seen: Seen, now: Option<Instant>) -> Duration {
 /// for what is left.
 pub(super) fn tick(
     tree: &mut UiTree,
-    parts: &HeaderParts,
-    notice: WidgetId,
+    parts: &StatusBarParts,
     feed: &Feed,
     held: Option<(&Snapshot, Instant)>,
     now: Instant,
@@ -226,41 +208,28 @@ pub(super) fn tick(
         Some((snapshot, received)) => Seen::held(feed, snapshot, received),
         None => Seen::of(feed),
     };
-    show(tree, parts.health, seen, Some(now));
-    set_label(tree, notice, notice_text(seen, Some(now)));
+    show(tree, parts, seen, Some(now));
+    set_label(tree, parts.message, notice_text(seen, Some(now)));
     if let Some(left) = notice_left(seen, now) {
-        tree.update::<Container, _>(parts.health.dot, |_, cx| {
+        tree.update::<Tag, _>(parts.badge, |_, cx| {
             cx.request_timer(left.as_secs_f64());
         });
     }
 }
 
-/// Gives a header that is just being built the text, colour and dot of
-/// `built_at`, all three from that one moment.
-pub(super) fn show_built(tree: &mut UiTree, parts: HealthParts, feed: &Feed) {
+/// Gives a status bar that is just being built the badge, text and notice
+/// of `built_at`, all from that one moment.
+pub(super) fn show_built(tree: &mut UiTree, parts: &StatusBarParts, feed: &Feed) {
     let seen = Seen::of(feed);
-    show(tree, parts, seen, built_at(seen));
+    let at = built_at(seen);
+    show(tree, parts, seen, at);
+    set_label(tree, parts.message, notice_text(seen, at));
 }
 
-/// The notice line of a screen that is just being built, as of `built_at`.
-pub(super) fn initial_notice(feed: &Feed) -> String {
-    let seen = Seen::of(feed);
-    notice_text(seen, built_at(seen))
-}
-
-/// Sets the dot's colour, the status text and its colour as of `now`.
-fn show(tree: &mut UiTree, parts: HealthParts, seen: Seen, now: Option<Instant>) {
-    let HealthParts { dot, status: label } = parts;
+/// Sets the badge, the status text and its colour as of `now`.
+fn show(tree: &mut UiTree, parts: &StatusBarParts, seen: Seen, now: Option<Instant>) {
     let health = health(seen, now);
-    tree.update::<Container, _>(dot, |c, cx| c.set_background(cx, Some(health.dot().into())));
-    let text = link_text(seen, now);
-    tree.update::<Label, _>(label, |l, cx| {
-        l.set_text(cx, text);
-        match health.text() {
-            Some(color) => l.set_color(cx, color),
-            None => l.set_color(cx, Role::Muted),
-        }
-    });
+    chrome::show_connection(tree, parts, health.connection(), link_text(seen, now));
 }
 
 /// The fleet to show after a snapshot: a `Down` link brings an empty fleet,

@@ -446,7 +446,7 @@ fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg
     );
     tree.insert(
         Some(head),
-        Tag::new(one_line(&worker.kind)).tone(Tone::Accent),
+        Tag::new(one_line(&worker.kind)).tone(Tone::Neutral),
     );
 
     let meta = tree.insert(

@@ -10,15 +10,14 @@ use noa_gpui_core::style::{
 use noa_gpui_core::widgets::{
     Chart, ChartSeries, Container, Label, ScrollView, Tag, TagStyle, Tone, Truncation,
 };
-use noa_gpui_core::{Role, Style, UiTree, WidgetId};
+use noa_gpui_core::{Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
+use crate::chrome::{self, Look};
 use crate::fleet::{Phase, State, Worker, minutes_text, one_line};
 
 use super::graph::mark;
-use super::style::{
-    BLUE, GRAY, GREEN, ORANGE, RED, YELLOW, caption, fill_remaining, gap, phase_color, spacer,
-};
+use super::style::{GREEN, ORANGE, caption, fill_remaining, gap, phase_color, spacer};
 use super::{Mark, Registry};
 
 /// Summary metrics computed over the currently filtered workers.
@@ -164,14 +163,18 @@ pub(super) fn build(
             "作業中 {} · 要対応 {} · 完了 {} · 失敗 {}",
             metrics.running, metrics.waiting, metrics.finished, metrics.error
         ),
-        if metrics.error > 0 { RED } else { GREEN },
+        if metrics.error > 0 {
+            Tone::Critical
+        } else {
+            Tone::Success
+        },
     );
-    let wait_color = if metrics.wait_ratio_pct >= 35.0 {
-        RED
+    let wait_tone = if metrics.wait_ratio_pct >= 35.0 {
+        Tone::Critical
     } else if metrics.wait_ratio_pct >= 15.0 {
-        ORANGE
+        Tone::Warning
     } else {
-        GREEN
+        Tone::Success
     };
     kpi_card(
         tree,
@@ -183,7 +186,7 @@ pub(super) fn build(
             minutes_text(metrics.waited_minutes),
             minutes_text(metrics.total_minutes)
         ),
-        wait_color,
+        wait_tone,
     );
     let avg_text = metrics
         .avg_took_minutes
@@ -198,7 +201,7 @@ pub(super) fn build(
             "完了 {} 件中 結果あり {} 件",
             metrics.finished, metrics.results_count
         ),
-        BLUE,
+        Tone::Neutral,
     );
     let recent_out: f64 = metrics.throughput.iter().copied().sum();
     kpi_card(
@@ -207,7 +210,11 @@ pub(super) fn build(
         "直近出力アクティビティ",
         format!("{recent_out:.0}"),
         format!("稼働中 {} 体 · 静止 {} 体", metrics.running, metrics.quiet),
-        if metrics.quiet > 0 { YELLOW } else { BLUE },
+        if metrics.quiet > 0 {
+            Tone::Warning
+        } else {
+            Tone::Neutral
+        },
     );
 
     // Row 2: Phase time stacked bar + Aggregate throughput chart.
@@ -254,14 +261,26 @@ fn surface_card(tree: &mut UiTree, parent: WidgetId, extra: Style) -> WidgetId {
     )
 }
 
+/// A tone's own colour, for a mark beside text in its ink.
+fn tone_fill(theme: &Theme, tone: Tone) -> Color {
+    match tone {
+        Tone::Neutral => theme.muted,
+        Tone::Accent => theme.accent,
+        Tone::Success => theme.success,
+        Tone::Warning => theme.warning,
+        Tone::Critical => theme.critical,
+    }
+}
+
 fn kpi_card(
     tree: &mut UiTree,
     parent: WidgetId,
     title: &str,
     value: String,
     subtitle: String,
-    accent: Color,
+    tone: Tone,
 ) {
+    let theme = tree.theme().clone();
     let card = surface_card(tree, parent, fill_remaining());
     let head = tree.insert(
         Some(card),
@@ -274,7 +293,7 @@ fn kpi_card(
         Container::row()
             .width(8.0)
             .height(8.0)
-            .background(accent)
+            .background(tone_fill(&theme, tone))
             .radius(4.0),
     );
     caption(tree, head, title);
@@ -283,7 +302,7 @@ fn kpi_card(
         Label::new(value)
             .font_size(crate::appearance::font(24.0))
             .weight(700)
-            .color(accent),
+            .color(chrome::tone_ink(&theme, tone)),
     );
     tree.insert(
         Some(card),
@@ -596,14 +615,12 @@ fn bottleneck_card(tree: &mut UiTree, parent: WidgetId, workers: &[&Worker], reg
         );
         tree.insert(
             Some(row),
-            Tag::new(one_line(&worker.kind)).tone(Tone::Accent),
+            Tag::new(one_line(&worker.kind)).tone(Tone::Neutral),
         );
-        let wait_color = if waited >= 5.0 {
-            ORANGE
-        } else if waited > 0.0 {
-            YELLOW
+        let wait_color = if waited > 0.0 {
+            Look::new(Tone::Warning, "").ink(tree.theme())
         } else {
-            GRAY
+            Role::Muted.into()
         };
         tree.insert(
             Some(row),

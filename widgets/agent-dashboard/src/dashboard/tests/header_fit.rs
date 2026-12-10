@@ -1,13 +1,14 @@
 //! AC4 (header): the header fits from 1100 to 1920 px, and drops only its
 //! title when it must (dashboard-worker-list U5: the grouping control and
 //! its caption moved to the analysis tabs; no counts, 最長 or chips are
-//! left to drop).
+//! left to drop). The link state lives in the status bar at the foot, where
+//! the notice can never squeeze it.
 
 use std::time::Instant;
 
 use noa_gpui_text::TextStyle;
 
-use crate::dashboard::header::STATUS_MAX_WIDTH;
+use noa_gpui_core::widgets::Kbd;
 
 use super::*;
 
@@ -101,7 +102,7 @@ fn text_width(text: &mut TextStore, s: &str, style: TextStyle) -> f32 {
 }
 
 /// The status label's whole text at its natural width (12 px, as the
-/// header writes it).
+/// status bar writes it).
 fn status_natural(dashboard: &Dashboard, text: &mut TextStore) -> f32 {
     let label = dashboard.tree.get::<Label>(dashboard.status).unwrap();
     text_width(text, label.text(), TextStyle::new(12.0))
@@ -115,6 +116,15 @@ fn shown_children(dashboard: &Dashboard) -> Vec<(WidgetId, [f32; 4])> {
         .filter(|id| !tree.is_hidden(**id))
         .map(|id| (*id, rect(tree, *id)))
         .collect()
+}
+
+/// The header's `?` keycap.
+fn keycap(dashboard: &Dashboard) -> WidgetId {
+    let tree = &dashboard.tree;
+    descendants(tree, dashboard.header.bar)
+        .into_iter()
+        .find(|id| tree.get::<Kbd>(*id).is_some())
+        .expect("the ? keycap")
 }
 
 fn width_of(dashboard: &Dashboard, id: WidgetId) -> f32 {
@@ -135,12 +145,12 @@ fn the_header_fits_from_1100_to_1920() {
 
             // What is never dropped is there, with a width.
             let header = &dashboard.header;
-            let slot = dashboard.tree.parent(header.health.status).unwrap();
+            let slot = dashboard.tree.parent(dashboard.status).unwrap();
             let never = [
-                ("dot", header.health.dot),
+                ("badge", dashboard.foot.badge),
                 ("status slot", slot),
                 ("filter field", header.filter_field),
-                ("? keycap", header.help_key),
+                ("? keycap", keycap(&dashboard)),
             ];
             for (name, id) in never {
                 assert!(shown(&dashboard, id), "{what}: {name} is hidden");
@@ -150,7 +160,7 @@ fn the_header_fits_from_1100_to_1920() {
                 );
             }
             // The spec's floor (AC4), written out rather than read from
-            // the header: 140 px, or the whole text when it is shorter.
+            // the status bar: 140 px, or the whole text when it is shorter.
             let floor = 140.0_f32.min(status_natural(&dashboard, &mut text));
             assert!(
                 width_of(&dashboard, slot) >= floor - 0.5,
@@ -286,7 +296,7 @@ const LAYOUTS: [State; 2] = [State::Default, State::Filtering];
 fn a_lost_link_keeps_its_age_readable_at_every_width() {
     // What must show however long the reason is: the link state and the
     // data's age, then the reason's start.
-    let fixed = "切断: 最後の受信から 0 秒 · ";
+    let fixed = "最後の受信から 0 秒 · ";
     for state in LAYOUTS {
         for width in (1100..=1920).step_by(20) {
             let (mut dashboard, mut text) = at(width as f32, state);
@@ -339,7 +349,7 @@ fn a_stale_link_keeps_its_age_readable_at_every_width() {
 }
 
 #[test]
-fn the_status_keeps_its_width_until_everything_else_is_dropped() {
+fn the_status_keeps_its_width_at_every_window_width() {
     let now = Instant::now();
     for state in LAYOUTS {
         let (mut dashboard, mut text) = at(1920.0, state);
@@ -353,20 +363,13 @@ fn the_status_keeps_its_width_until_everything_else_is_dropped() {
         for width in widths {
             dashboard.prepare(size(width as f32), &mut text);
             let what = format!("{width} px, {state:?}");
-            let slot = dashboard
-                .tree
-                .parent(dashboard.header.health.status)
-                .unwrap();
-            let wanted = status_natural(&dashboard, &mut text).min(STATUS_MAX_WIDTH);
-            if width_of(&dashboard, slot) < wanted - 0.5 {
-                // The title has gone.
-                assert!(
-                    dropped(&dashboard),
-                    "{what}: the status shrank to {} before the rest went: {:?}",
-                    width_of(&dashboard, slot),
-                    dropped(&dashboard)
-                );
-            }
+            let slot = dashboard.tree.parent(dashboard.status).unwrap();
+            let wanted = status_natural(&dashboard, &mut text).min(STATUS_WIDTH.1);
+            assert!(
+                width_of(&dashboard, slot) >= wanted - 0.5,
+                "{what}: the status shrank to {}",
+                width_of(&dashboard, slot)
+            );
         }
     }
 }
@@ -375,7 +378,7 @@ fn the_status_keeps_its_width_until_everything_else_is_dropped() {
 fn the_status_is_measured_as_the_header_lays_it_out() {
     // `status_natural` above is what the label takes when nothing cuts it.
     let (dashboard, mut text) = at(1920.0, State::Default);
-    let label = dashboard.header.health.status;
+    let label = dashboard.status;
     let natural = status_natural(&dashboard, &mut text);
     assert!(natural > 0.0);
     assert!((width_of(&dashboard, label) - natural).abs() <= 0.5);

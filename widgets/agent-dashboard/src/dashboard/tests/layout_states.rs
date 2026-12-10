@@ -1,0 +1,149 @@
+use noa_gpui_core::Appearance;
+use noa_gpui_core::widgets::Tone;
+
+use crate::chrome;
+use crate::fleet::Status;
+
+use super::*;
+
+fn shown_rows(dashboard: &Dashboard) -> Vec<(WidgetId, u64)> {
+    dashboard
+        .registry
+        .rows
+        .iter()
+        .copied()
+        .filter(|(row, _)| !dashboard.tree.is_hidden(*row))
+        .collect()
+}
+
+fn label_under(tree: &UiTree, id: WidgetId, wanted: &str) -> Option<WidgetId> {
+    if tree.get::<Label>(id).is_some_and(|l| l.text() == wanted) {
+        return Some(id);
+    }
+    tree.children(id)
+        .iter()
+        .find_map(|child| label_under(tree, *child, wanted))
+}
+
+fn drawn_text_color(dashboard: &Dashboard, id: WidgetId) -> Color {
+    let [x, y, _, h] = rect(&dashboard.tree, id);
+    dashboard
+        .display_list()
+        .commands()
+        .iter()
+        .rev()
+        .find_map(|command| match command {
+            DrawCommand::Text { rect, color, .. }
+                if (rect.x - x).abs() <= 0.5 && rect.y >= y - 0.5 && rect.y <= y + h =>
+            {
+                Some(*color)
+            }
+            _ => None,
+        })
+        .expect("the label is drawn")
+}
+
+#[test]
+fn a_narrow_window_with_the_drawer_keeps_each_rows_status_and_button_in_the_row() {
+    let small = Size::new(720.0, 640.0);
+    let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
+    assert!(
+        !dashboard.view.folded,
+        "1440 px lays the rows out in columns"
+    );
+    dashboard.prepare(small, &mut text);
+    assert!(dashboard.view.folded, "720 px folds the rows");
+    let first = rows_of(&dashboard)[0];
+    dashboard.select(Some(first), &mut text);
+    let space = Event::KeyDown {
+        key: Key::Space,
+        modifiers: Modifiers::default(),
+    };
+    dashboard.dispatch(space, &mut text);
+    dashboard.prepare(small, &mut text);
+    assert!(dashboard.registry.drawer.is_some(), "the drawer is open");
+
+    let shown = shown_rows(&dashboard);
+    assert!(!shown.is_empty());
+    for (row, pane) in shown {
+        let [rx, _, rw, _] = rect(&dashboard.tree, row);
+        let [bx, _, bw, bh] = rect(&dashboard.tree, row_button(&dashboard, pane));
+        assert!(bh > 0.0 && bw > 0.0, "pane {pane}: no button");
+        assert!(
+            bx >= rx && bx + bw <= rx + rw + 0.5,
+            "pane {pane}: button {bx}+{bw} leaves the row {rx}+{rw}"
+        );
+        let worker = dashboard.feed.fleet.worker(pane).unwrap();
+        let status = label_under(&dashboard.tree, row, worker.status().title())
+            .unwrap_or_else(|| panic!("pane {pane}: no status"));
+        let [sx, _, sw, _] = rect(&dashboard.tree, status);
+        assert!(
+            sw > 0.0 && sx + sw <= bx,
+            "pane {pane}: status under the button"
+        );
+    }
+}
+
+#[test]
+fn only_the_first_waiting_rows_button_is_filled() {
+    let (dashboard, _text) = laid_out(Grouping::Orchestrator);
+    let accent = dashboard.tree.theme().color(Role::Accent);
+    let fleet = &dashboard.feed.fleet;
+    let rows = rows_of(&dashboard);
+    let head = rows
+        .iter()
+        .position(|pane| fleet.worker(*pane).unwrap().needs_attention())
+        .unwrap();
+    for (at, pane) in rows.iter().enumerate() {
+        let button = rect(&dashboard.tree, row_button(&dashboard, *pane));
+        let fill = quad_at(&dashboard, button).map(|(color, _)| color);
+        assert_eq!(fill == Some(accent), at == head, "row {at} (pane {pane})");
+    }
+}
+
+#[test]
+fn a_filter_that_matches_nobody_offers_its_own_way_back() {
+    let mut fleet = fleet::canned();
+    fleet.workers.retain(|w| !w.needs_attention());
+    let mut dashboard = Dashboard::of_snapshot(Grouping::Orchestrator, live(fleet, 0));
+    let mut text = TextStore::new(Default::default());
+    dashboard.prepare(window(), &mut text);
+    let shown = rows_of(&dashboard).len();
+    assert!(shown > 0);
+    typed(&mut dashboard, &mut text, "/");
+    typed(&mut dashboard, &mut text, "zzzz");
+    key(&mut dashboard, &mut text, Key::Enter);
+    assert!(rows_of(&dashboard).is_empty());
+    assert!(dashboard.registry.outside_note.is_none());
+    let texts = texts_under(&dashboard.tree, dashboard.body);
+    assert!(
+        texts.contains(&"「zzzz」に一致するワーカーはいません".to_owned()),
+        "{texts:?}"
+    );
+    let clear = dashboard.registry.clear_filter.expect("絞り込みを解除");
+    let pos = center(&dashboard.tree, clear);
+    click(&mut dashboard, &mut text, pos);
+    assert_eq!(dashboard.filter.query, "");
+    assert_eq!(rows_of(&dashboard).len(), shown);
+}
+
+#[test]
+fn a_changed_appearance_draws_the_status_in_its_own_ink() {
+    let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
+    let pane = rows_of(&dashboard)[0];
+    let title = Status::Approval.title();
+    let status = |d: &Dashboard| label_under(&d.tree, row_of(d, pane), title).unwrap();
+    let dark = drawn_text_color(&dashboard, status(&dashboard));
+    assert_eq!(
+        dark,
+        chrome::tone_ink(dashboard.tree.theme(), Tone::Warning)
+    );
+
+    dashboard.set_system_appearance(Appearance::Light);
+    dashboard.prepare(window(), &mut text);
+    let theme = dashboard.tree.theme().clone();
+    assert_eq!(theme.appearance, Appearance::Light);
+    let light = drawn_text_color(&dashboard, status(&dashboard));
+    assert_eq!(light, chrome::tone_ink(&theme, Tone::Warning));
+    assert_ne!(light, dark);
+}

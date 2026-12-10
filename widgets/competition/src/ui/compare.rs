@@ -12,7 +12,7 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use competition::model::types::{PartId, RoundKind, RoundNo, Session};
 
-use super::{Action, caption, gap, keep_scroll, note, scroll_column, spacer, tag};
+use super::{Action, caption, disclosure, gap, keep_scroll, note, scroll_column, spacer, tag};
 
 pub(super) fn insert(
     tree: &mut UiTree,
@@ -65,12 +65,12 @@ pub(super) fn insert(
         Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
     );
     let (kind_label, kind_tone) = match round.kind {
-        RoundKind::Blind => ("🔒 ブラインドラウンド（他パネル非公開）", Tone::Neutral),
-        RoundKind::Reveal => ("👁 相互閲覧ラウンド（前ラウンド成果を公開）", Tone::Accent),
+        RoundKind::Blind => ("ブラインド（他パネル非公開）", Tone::Neutral),
+        RoundKind::Reveal => ("相互閲覧（前ラウンド成果を公開）", Tone::Neutral),
     };
     tree.insert(
         Some(rhead),
-        Label::new(format!("Round {}", round.no))
+        Label::new(format!("ラウンド {}", round.no))
             .font_size(crate::appearance::font(15.0))
             .weight(600),
     );
@@ -157,9 +157,7 @@ pub(super) fn insert(
             Some(col),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        let title = if is_winner {
-            format!("🏆 {part}")
-        } else if round.outcome.is_some() {
+        let title = if round.outcome.is_some() {
             format!("#{} {part}", rank_idx + 1)
         } else {
             part.to_string()
@@ -170,6 +168,9 @@ pub(super) fn insert(
                 .font_size(crate::appearance::font(14.0))
                 .weight(600),
         );
+        if is_winner {
+            tag(tree, head, "優勝", Tone::Success);
+        }
         spacer(tree, head);
         if let Some(score) = session.score_label(round.no, part) {
             tag(tree, head, format!("{score}/100"), Tone::Neutral);
@@ -236,15 +237,17 @@ pub(super) fn insert(
                 }
             }
 
+            let details = tree.insert(Some(col), Container::row().align_items(AlignItems::CENTER));
             let details = tree.insert(
-                Some(col),
-                Button::new(if expanded {
-                    "詳細を閉じる"
-                } else {
-                    "根拠・提出レポート"
-                })
-                .control_size(ControlSize::Small)
-                .selected(expanded),
+                Some(details),
+                disclosure(
+                    if expanded {
+                        "詳細を閉じる"
+                    } else {
+                        "根拠・提出レポート"
+                    },
+                    expanded,
+                ),
             );
             actions.push((details, Action::ToggleEntryDetails(part.clone())));
             if expanded {

@@ -8,6 +8,7 @@
 
 mod auto;
 mod chat;
+mod chrome;
 mod composer;
 mod controls;
 mod debate;
@@ -30,8 +31,8 @@ use noa_gpui_core::style::{
     Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SelectionChanged, SplitPane,
-    SplitView, StatusBar, Tag, TagStyle, Toast, Tone,
+    Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, StatusBar, Tag, Toast, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -131,6 +132,10 @@ pub enum Action {
     ShowTimelineDetails,
 }
 
+/// The center pane's views, in the order its segmented control shows them.
+const CENTER_VIEWS: [(&str, Action); 2] =
+    [("チャット", Action::ShowChat), ("マップ", Action::ShowMap)];
+
 /// The round counts the "+N ラウンド" buttons offer.
 pub(crate) const EXTEND_BY: [RoundNo; 2] = [1, 3];
 
@@ -229,6 +234,8 @@ pub struct Discussion {
     composer: composer::Parts,
     tools_host: WidgetId,
     tools_open: bool,
+    context: WidgetId,
+    center_tabs: Option<WidgetId>,
     status_leading: WidgetId,
     status_trailing: WidgetId,
 
@@ -310,6 +317,7 @@ impl Discussion {
             })
             .background(Role::Background),
         );
+        let context = chrome::header(&mut tree, root);
         let body = tree.insert(
             Some(root),
             Container::new(Style {
@@ -384,6 +392,8 @@ impl Discussion {
             composer,
             tools_host,
             tools_open: false,
+            context,
+            center_tabs: None,
             status_leading: status.leading,
             status_trailing: status.trailing,
             actions: Vec::new(),
@@ -425,6 +435,7 @@ impl Discussion {
     /// Rebuilds every pane from the session and the view state.
     fn rebuild(&mut self, text: &mut TextStore) {
         let focused = self.focused_action();
+        let tabs_focused = self.center_tabs.is_some() && self.tree.focused() == self.center_tabs;
         self.built = Some((self.session_key(), self.link.clone()));
         self.actions.clear();
         // A filter or a debate whose issue is gone falls back.
@@ -470,11 +481,30 @@ impl Discussion {
         if self.read_only() {
             self.strip_controls();
         }
-        if self.tree.focused().is_none()
+        let context = self.context_text();
+        chrome::set_context(&mut self.tree, self.context, &context);
+        if tabs_focused && self.center_tabs.is_some() {
+            self.tree.set_focus(self.center_tabs);
+        } else if self.tree.focused().is_none()
             && let Some((area, action, nth)) = focused
         {
             self.restore_focus(area, &action, nth);
         }
+    }
+
+    fn context_text(&self) -> String {
+        let Some(session) = &self.session else {
+            return String::new();
+        };
+        let repo = session
+            .workdir
+            .as_ref()
+            .and_then(|dir| dir.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        repo.into_iter()
+            .chain(std::iter::once(session.topic.clone()))
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 
     fn focus_area(&self, id: WidgetId) -> Option<FocusArea> {
@@ -594,12 +624,14 @@ impl Discussion {
         let Some(session) = &self.session else {
             return;
         };
+        self.center_tabs = None;
         match &self.center {
             Center::Chat | Center::Map => {
                 let tabs = self.tree.insert(
                     Some(self.center_host),
                     Container::new(Style {
                         flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
                         flex_shrink: 0.0,
                         gap: gap(6.0),
                         padding: LayoutRect {
@@ -612,18 +644,17 @@ impl Discussion {
                     }),
                 );
                 let on_map = self.center == Center::Map;
-                for (label, action, current) in [
-                    ("チャット", Action::ShowChat, !on_map),
-                    ("マップ", Action::ShowMap, on_map),
-                ] {
-                    let button = self.tree.insert(
-                        Some(tabs),
-                        Button::new(label)
-                            .control_size(ControlSize::Small)
-                            .selected(current),
-                    );
-                    self.actions.push((button, action));
-                }
+                let views = self.tree.insert(
+                    Some(tabs),
+                    SegmentedControl::new(
+                        CENTER_VIEWS.map(|(label, _)| label),
+                        SegmentMode::SelectOne,
+                    )
+                    .control_size(ControlSize::Small)
+                    .with_selected(&[usize::from(on_map)]),
+                );
+                self.tree.set_accessible_label(views, "表示の切り替え");
+                self.center_tabs = Some(views);
                 if on_map {
                     spacer(&mut self.tree, tabs);
                     let save = self.tree.insert(
@@ -711,7 +742,7 @@ impl Discussion {
             Source::Live(ch) => ch.send(cmd),
             Source::Demo | Source::Snapshot => {
                 let note = demo_note.into();
-                self.toast(format!("[DEMO] {note}"));
+                self.toast(chrome::demo_note(&note));
             }
         }
     }
@@ -1036,7 +1067,7 @@ impl Discussion {
                 self.send(Command::Intervene { to, body }, "");
             }
             Source::Demo | Source::Snapshot => {
-                self.toast(format!("[DEMO] {label} へ介入を送りました"));
+                self.toast(chrome::demo_note(&format!("{label} へ介入を送りました")));
                 composer::clear(&mut self.tree, &self.composer);
             }
         }
@@ -1118,7 +1149,18 @@ impl Discussion {
                 self.render_auto(text);
             }
         }
-        if message.downcast_ref::<ButtonClicked>().is_none() {
+        if let (Some(SelectionChanged(index)), Some(tabs)) =
+            (message.downcast_ref::<SelectionChanged>(), self.center_tabs)
+            && message.source == tabs
+        {
+            if let Some((_, action)) = CENTER_VIEWS.get(*index) {
+                self.run(action.clone(), text);
+            }
+            return;
+        }
+        if message.downcast_ref::<ButtonClicked>().is_none()
+            && message.downcast_ref::<Toggled>().is_none()
+        {
             return;
         }
         let action = self
@@ -1197,7 +1239,7 @@ pub(crate) fn state_tag(state: IssueState) -> (&'static str, Tone) {
         IssueState::Open => ("未決", Tone::Neutral),
         IssueState::Contested => ("対立", Tone::Warning),
         IssueState::Agreed => ("合意", Tone::Success),
-        IssueState::Conditional => ("条件付き", Tone::Accent),
+        IssueState::Conditional => ("条件付き", Tone::Neutral),
         IssueState::Deferred => ("保留", Tone::Neutral),
     }
 }
@@ -1252,7 +1294,7 @@ impl Delivery {
         match self {
             Delivery::Queued => ("未送信", Tone::Neutral),
             Delivery::Sent => ("送信済", Tone::Neutral),
-            Delivery::Started => ("着手", Tone::Accent),
+            Delivery::Started => ("着手", Tone::Neutral),
             Delivery::Replied => ("✓ 返信", Tone::Success),
             Delivery::Failed => ("✗ 失敗", Tone::Critical),
         }
@@ -1274,9 +1316,9 @@ pub(crate) fn author_name(author: &Author) -> String {
     }
 }
 
-pub(crate) fn author_color(session: &Session, author: &Author) -> Color {
-    match author {
-        Author::User => Color::hex(0xffcc00),
+pub(crate) fn author_color(session: &Session, author: &Author) -> noa_gpui_core::Paint {
+    let color = match author {
+        Author::User => return Role::Text.into(),
         Author::Part(part) if part.as_str() == MODERATOR_ID => Color::hex(0x64d2ff),
         Author::Part(part) => match session.participant(part).map(|p| p.kind) {
             Some(AgentKind::Claude) => Color::hex(0xe8936b),
@@ -1284,7 +1326,8 @@ pub(crate) fn author_color(session: &Session, author: &Author) -> Color {
             Some(AgentKind::Agy) => Color::hex(0x8ab4f8),
             None => Color::hex(0x8e8e93),
         },
-    }
+    };
+    color.into()
 }
 
 /// Every issue at or below `root`.
@@ -1478,10 +1521,6 @@ pub(crate) fn note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>)
 
 pub(crate) fn tag(tree: &mut UiTree, parent: WidgetId, text: &str, tone: Tone) -> WidgetId {
     tree.insert(Some(parent), Tag::new(text).tone(tone))
-}
-
-pub(crate) fn outlined(tree: &mut UiTree, parent: WidgetId, text: &str) -> WidgetId {
-    tree.insert(Some(parent), Tag::new(text).style(TagStyle::Outlined))
 }
 
 pub(crate) fn spacer(tree: &mut UiTree, parent: WidgetId) {

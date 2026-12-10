@@ -174,8 +174,8 @@ fn status_label(status: Option<DebateStatus>) -> (&'static str, Tone) {
     match status {
         None => ("下書き", Tone::Neutral),
         Some(DebateStatus::Proposed) => ("提案中", Tone::Warning),
-        Some(DebateStatus::Approved) => ("承認済み", Tone::Accent),
-        Some(DebateStatus::Active) => ("進行中", Tone::Accent),
+        Some(DebateStatus::Approved) => ("承認済み", Tone::Neutral),
+        Some(DebateStatus::Active) => ("進行中", Tone::Neutral),
         Some(DebateStatus::Closed) => ("終了", Tone::Success),
         Some(DebateStatus::Declined) => ("却下", Tone::Neutral),
     }
@@ -223,14 +223,14 @@ pub(super) fn insert(
     tree.insert(
         Some(head),
         Label::new(match debate {
-            Some(d) => format!("⚔ 討論 {}", d.id),
-            None => "⚔ 討論の準備".to_owned(),
+            Some(d) => format!("討論 {}", d.id),
+            None => "討論の準備".to_owned(),
         })
         .font_size(crate::appearance::font(13.0))
         .weight(600),
     );
     if let Some(issue) = issue {
-        tag(tree, head, issue.id.as_str(), Tone::Accent);
+        tag(tree, head, issue.id.as_str(), Tone::Neutral);
         tree.insert(
             Some(head),
             Label::new(issue.title.clone())

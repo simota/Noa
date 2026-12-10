@@ -1,4 +1,6 @@
-use noa_gpui_core::widgets::{Badge, ComboBox, Label, PopUpButton, Pressable, TextArea};
+use noa_gpui_core::widgets::{
+    Badge, ComboBox, Label, PopUpButton, Pressable, SegmentedControl, TextArea,
+};
 use noa_gpui_core::{Event, PointerButton};
 use noa_gpui_scene::Point;
 
@@ -54,6 +56,38 @@ fn click(screen: &mut Discussion, text: &mut TextStore, id: WidgetId) {
     screen.prepare(window(), text);
 }
 
+fn selected_view(screen: &Discussion) -> usize {
+    let tabs = screen
+        .center_tabs
+        .expect("the chat and map show their views");
+    screen
+        .tree
+        .get::<SegmentedControl>(tabs)
+        .unwrap()
+        .selected()
+        .iter()
+        .position(|on| *on)
+        .unwrap()
+}
+
+/// Picks a view of the center pane from the keyboard, as a user would.
+fn choose_view(screen: &mut Discussion, text: &mut TextStore, target: usize) {
+    let current = selected_view(screen);
+    screen.tree.set_focus(screen.center_tabs);
+    for _ in 0..current.abs_diff(target) {
+        press(
+            screen,
+            text,
+            if target > current {
+                noa_gpui_core::Key::ArrowRight
+            } else {
+                noa_gpui_core::Key::ArrowLeft
+            },
+        );
+    }
+    press(screen, text, noa_gpui_core::Key::Space);
+}
+
 fn open_tools(screen: &mut Discussion, text: &mut TextStore) {
     if !screen.tools_open {
         let toggle = widget_for(screen, &Action::ToggleTools);
@@ -87,7 +121,10 @@ fn the_three_panes_sit_side_by_side() {
     let [tx, ty, tw, th] = rect(tree, screen.tree_host);
     let [cx, _, cw, _] = rect(tree, screen.center_host);
     let [mx, _, mw, _] = rect(tree, screen.minutes_host);
-    assert_eq!((tx, ty), (0.0, 0.0));
+    let band = screen.tree.parent(screen.context).unwrap();
+    let [bx, by, _, bh] = rect(tree, band);
+    assert_eq!((bx, by), (0.0, 0.0));
+    assert_eq!((tx, ty), (0.0, by + bh));
     assert!((tw - TREE_WIDTH).abs() < 1.0, "tree {tw}");
     assert!((mw - MINUTES_WIDTH).abs() < 1.0, "minutes {mw}");
     assert!(tx + tw <= cx && cx + cw <= mx, "{tx} {tw} {cx} {cw} {mx}");
@@ -1063,7 +1100,7 @@ fn a_stored_discussion_shows_read_only_without_controls() {
     h.deliver_with(Link::Stored(demo_dir("disc-demo-1")), Some(session));
     open_tools(&mut h.screen, &mut h.text);
     assert!(!h.screen.tree.is_hidden(h.screen.meeting));
-    assert_eq!(status_badges(&h.screen)[0], "記録");
+    assert_eq!(status_badges(&h.screen)[0], "閲覧専用");
     for action in h.screen.actions.iter().map(|(_, a)| a) {
         assert!(!action.acts_on_session(), "{action:?} offered read-only");
     }
@@ -1228,7 +1265,7 @@ fn a_stored_discussion_has_no_panes_to_jump_to() {
 fn the_demo_only_says_which_pane_it_would_show() {
     let (mut screen, mut text) = laid_out();
     screen.run(Action::Focus(p(MODERATOR_ID)), &mut text);
-    assert_eq!(screen.toasts, ["[DEMO] Noa のペインを表示します"]);
+    assert_eq!(screen.toasts, ["デモ: Noa のペインを表示します"]);
 }
 
 // ── Holding and extending ───────────────────────────────────────────────────
@@ -1497,13 +1534,26 @@ fn the_expanded_tools_fit_the_smallest_window() {
 }
 
 #[test]
+fn the_view_switch_keeps_focus_and_choice_across_live_updates() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    let mut session = crate::demo::session();
+    h.deliver(Some(session.clone()));
+    choose_view(&mut h.screen, &mut h.text, 1);
+    assert_eq!(h.screen.center, Center::Map);
+    session.rev += 1;
+    h.deliver(Some(session));
+    assert_eq!(selected_view(&h.screen), 1);
+    assert_eq!(h.screen.tree.focused(), h.screen.center_tabs);
+}
+
+#[test]
 fn return_uses_the_next_step_while_tabs_only_indicate_the_selected_view() {
     let (channel, feed) = test_channel();
     let mut h = Harness::new(channel, feed);
     let mut session = crate::demo::held();
     h.deliver(Some(session.clone()));
-    let chat = widget_for(&h.screen, &Action::ShowChat);
-    assert!(h.screen.tree.get::<Button>(chat).unwrap().is_selected());
+    assert_eq!(selected_view(&h.screen), 0);
     h.screen.tree.set_focus(None);
     press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Enter);
     assert_eq!(h.drain(), vec![Command::Continue]);
@@ -1512,10 +1562,7 @@ fn return_uses_the_next_step_while_tabs_only_indicate_the_selected_view() {
     session.rev += 1;
     h.deliver(Some(session));
     h.screen.run(Action::ShowMap, &mut h.text);
-    let map = widget_for(&h.screen, &Action::ShowMap);
-    let chat = widget_for(&h.screen, &Action::ShowChat);
-    assert!(h.screen.tree.get::<Button>(map).unwrap().is_selected());
-    assert!(!h.screen.tree.get::<Button>(chat).unwrap().is_selected());
+    assert_eq!(selected_view(&h.screen), 1);
     h.set_text(h.screen.composer.area, "運用コストも見てください");
     h.screen.tree.set_focus(None);
     press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Enter);
@@ -1771,7 +1818,7 @@ fn a_one_off_stored_render_offers_nothing_it_cannot_do() {
             Action::Resume(_) | Action::Extend(_) | Action::NewDiscussion
         )));
     }
-    assert_eq!(status_badges(&ended)[0], "記録");
+    assert_eq!(status_badges(&ended)[0], "閲覧専用");
 }
 
 // ── Link state ──────────────────────────────────────────────────────────────
@@ -1788,17 +1835,17 @@ fn status_badges(screen: &Discussion) -> Vec<String> {
 #[test]
 fn the_status_bar_shows_the_link() {
     let (screen, _text) = laid_out();
-    assert_eq!(status_badges(&screen)[0], "DEMO");
+    assert_eq!(status_badges(&screen)[0], "デモ");
     let down = Discussion::of_snapshot(Snapshot {
         link: Link::Down("refused".into()),
         session: Some(std::sync::Arc::new(crate::demo::session())),
     });
-    assert_eq!(status_badges(&down)[0], "オフライン");
+    assert_eq!(status_badges(&down)[0], "Noa 未接続");
     let live = Discussion::of_snapshot(Snapshot {
         link: Link::Live,
         session: Some(std::sync::Arc::new(crate::demo::session())),
     });
-    assert_eq!(status_badges(&live)[0], "LIVE");
+    assert_eq!(status_badges(&live)[0], "Noa 接続中");
 }
 
 #[test]
@@ -2021,8 +2068,7 @@ fn an_ended_discussion_offers_no_retry_and_no_debate_controls() {
 #[test]
 fn the_map_tab_shows_every_issue_and_a_click_filters_the_chat() {
     let (mut screen, mut text) = laid_out();
-    let map = widget_for(&screen, &Action::ShowMap);
-    click(&mut screen, &mut text, map);
+    choose_view(&mut screen, &mut text, 1);
     assert_eq!(screen.center, Center::Map);
     // Every issue has a node on the map that opens it.
     let node_for = |s: &Discussion, issue: &IssueId| {
@@ -2075,8 +2121,7 @@ fn the_map_lays_its_nodes_out_without_overlap() {
             assert!(apart, "{a:?} overlaps {b:?}");
         }
     }
-    let chat = widget_for(&screen, &Action::ShowChat);
-    click(&mut screen, &mut text, chat);
+    choose_view(&mut screen, &mut text, 0);
     assert_eq!(screen.center, Center::Chat);
 }
 

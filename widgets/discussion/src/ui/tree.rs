@@ -5,14 +5,14 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Separator};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Separator, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use discussion::model::types::{Issue, IssueId, IssueState, Position, Session};
 
 use super::{
-    Action, caption, debate_in_play, gap, heading, keep_scroll, note, outlined, part_name,
-    position_tag, scroll_column, state_tag, tag,
+    Action, caption, debate_in_play, gap, heading, keep_scroll, note, part_name, position_tag,
+    scroll_column, state_tag, tag,
 };
 
 const INDENT: f32 = 16.0;
@@ -98,7 +98,7 @@ pub(super) fn insert(
         if can_debate && issue.state == IssueState::Contested {
             let sword = tree.insert(
                 Some(row),
-                Button::new("⚔ 討論")
+                Button::new("討論にかける")
                     .tooltip(format!("{} を討論にかける", issue.id))
                     .control_size(ControlSize::Small),
             );
@@ -172,7 +172,7 @@ fn issue_node(
         let pos = issue.stances.get(&part.id).map(|s| s.pos);
         let (text, _) = position_tag(pos);
         let chip = format!("{} {text}", part_name(&part.id));
-        outlined(tree, stances, &chip);
+        tag(tree, stances, &chip, Tone::Neutral);
     }
     node
 }

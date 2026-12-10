@@ -1,11 +1,11 @@
 //! The footer keeps the current state and next step in view. Result tools
 //! and less frequent controls share an expandable panel above it.
 
-use noa_gpui_core::Role;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Badge, Button, Container, ControlSize, Label, Tone};
+use noa_gpui_core::widgets::{Badge, Button, Container, ControlSize, Switch, Tone};
 use noa_gpui_text::TextStore;
 
+use super::chrome::{self, Presence};
 use super::{
     Action, Discussion, EXTEND_BY, Link, Source, caption, clear_children, note, phase_label,
 };
@@ -160,30 +160,15 @@ impl Discussion {
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
         clear_children(&mut self.tree, self.status_leading, text);
         clear_children(&mut self.tree, self.status_trailing, text);
-        let (badge, tone) = match (&self.source, &self.link) {
-            (Source::Demo, _) => ("DEMO", Tone::Neutral),
-            (_, Link::Live) => ("LIVE", Tone::Neutral),
-            (_, Link::Connecting) => ("接続中", Tone::Warning),
-            (_, Link::Down(_)) => ("オフライン", Tone::Critical),
-            (_, Link::Stored(_)) => ("記録", Tone::Neutral),
+        let presence = match (&self.source, &self.link) {
+            (Source::Demo, _) => Presence::Demo,
+            (_, Link::Live) => Presence::Connected,
+            (_, Link::Connecting) => Presence::Connecting,
+            (_, Link::Down(why)) => Presence::Offline(why),
+            (_, Link::Stored(_)) => Presence::ReadOnly,
         };
-        let badge = self
-            .tree
-            .insert(Some(self.status_leading), Badge::text(badge).tone(tone));
-        if let Link::Down(why) = &self.link {
-            self.tree
-                .set_accessible_label(badge, format!("オフライン: {why}"));
-        }
+        chrome::presence(&mut self.tree, self.status_leading, presence);
         let Some(session) = self.session.clone() else {
-            if let Link::Down(why) = &self.link {
-                self.tree.insert(
-                    Some(self.status_leading),
-                    Label::new(why.clone())
-                        .font_size(crate::appearance::font(12.0))
-                        .color(Role::Muted)
-                        .truncation(noa_gpui_core::widgets::Truncation::Tail),
-                );
-            }
             return;
         };
         if let Some(round) = session.current_round() {
@@ -203,11 +188,6 @@ impl Discussion {
                 Some(self.status_leading),
                 Badge::text("一時停止中").tone(Tone::Warning),
             );
-        }
-        if self.read_only() {
-            let label = caption(&mut self.tree, self.status_leading, "読み取りのみ");
-            self.tree
-                .set_accessible_label(label, "読み取りのみ（エージェントは動いていません）");
         }
         if let Some(status) = &self.timeline_state {
             use crate::live::timeline::Status;
@@ -253,16 +233,24 @@ impl Discussion {
         if !session.closed && !self.read_only() {
             let hold = self.tree.insert(
                 Some(self.status_trailing),
-                Button::new("ラウンドごとに停止")
-                    .selected(session.hold)
-                    .control_size(ControlSize::Small)
-                    .tooltip(if session.hold {
-                        "オン: 司会の要約のあと、次のラウンドを始める前に止まります"
-                    } else {
-                        "オフ: ラウンドを続けて進めます"
-                    }),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(6.0)),
             );
-            self.actions.push((hold, Action::SetHold(!session.hold)));
+            caption(&mut self.tree, hold, "ラウンドごとに停止");
+            let switch = self.tree.insert(
+                Some(hold),
+                Switch::new(session.hold).control_size(ControlSize::Small),
+            );
+            self.tree.set_accessible_label(
+                switch,
+                if session.hold {
+                    "ラウンドごとに停止: オン。司会の要約のあと、次のラウンドを始める前に止まります"
+                } else {
+                    "ラウンドごとに停止: オフ。ラウンドを続けて進めます"
+                },
+            );
+            self.actions.push((switch, Action::SetHold(!session.hold)));
             if session.waits_to_continue() {
                 let go = self.tree.insert(
                     Some(self.status_trailing),

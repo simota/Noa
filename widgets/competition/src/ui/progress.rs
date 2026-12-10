@@ -4,7 +4,7 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, ProgressBar, Tone};
+use noa_gpui_core::widgets::{Container, ControlSize, Label, ProgressBar, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use competition::model::types::{Brief, JUDGE_ID, Millis, Phase, Receipt, Round, Session};
@@ -149,7 +149,7 @@ pub(super) fn insert(
             Phase::Judging => judging_label(session, round),
             Phase::Closed => "ラウンド完了".to_owned(),
         };
-        tag(tree, top, phase, Tone::Accent);
+        tag(tree, top, phase, Tone::Neutral);
         let submitted = round
             .briefs
             .iter()
@@ -164,13 +164,14 @@ pub(super) fn insert(
     spacer(tree, top);
     let toggle = tree.insert(
         Some(top),
-        Button::new(if expanded {
-            "進捗を閉じる"
-        } else {
-            "進捗の詳細"
-        })
-        .control_size(ControlSize::Small)
-        .selected(expanded),
+        super::disclosure(
+            if expanded {
+                "進捗を閉じる"
+            } else {
+                "進捗の詳細"
+            },
+            expanded,
+        ),
     );
     tree.set_accessible_label(
         toggle,
@@ -181,17 +182,22 @@ pub(super) fn insert(
         },
     );
 
-    if session.waits_to_continue() {
-        tag(
-            tree,
-            strip,
-            "一時停止中 · 次のラウンドを待っています",
-            Tone::Warning,
-        );
+    let waits = session.waits_to_continue();
+    let verdict_due = current.is_some_and(|round| super::judge::awaits_verdict(session, round));
+    let state = (waits || verdict_due).then(|| {
+        tree.insert(
+            Some(strip),
+            Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
+        )
+    });
+    if let (true, Some(state)) = (waits, state) {
+        tag(tree, state, "一時停止中", Tone::Warning);
+        super::note(tree, state, "「次のラウンドへ」で再開します");
     }
     if let Some(round) = current {
-        if super::judge::awaits_verdict(session, round) {
-            tag(tree, strip, "採点完了 · 最終講評待ち", Tone::Warning);
+        if let (true, Some(state)) = (verdict_due, state) {
+            tag(tree, state, "採点完了", Tone::Neutral);
+            caption(tree, state, "最終講評を待っています");
         }
         // Problems remain visible even while the delivery trace is collapsed.
         for brief in all_briefs(round) {

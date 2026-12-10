@@ -195,7 +195,7 @@ pub(super) fn insert(
                 let body = card(tree, canvas, node, winner);
                 let rank = ranking.iter().position(|p| p == part).map_or(0, |i| i + 1);
                 let name = if winner {
-                    format!("🏆 #{rank} {part}")
+                    format!("#{rank} {part} · 優勝")
                 } else {
                     format!("#{rank} {part}")
                 };
@@ -243,7 +243,7 @@ pub(super) fn insert(
                 );
                 let (label, tone) = match r.kind {
                     RoundKind::Blind => (format!("R{round}"), Tone::Neutral),
-                    RoundKind::Reveal => (format!("R{round} 👁"), Tone::Accent),
+                    RoundKind::Reveal => (format!("R{round} 相互閲覧"), Tone::Neutral),
                 };
                 tag(tree, head, label, tone);
                 if let Some(history) = histories.get(part)

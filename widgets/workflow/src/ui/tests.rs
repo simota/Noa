@@ -1512,3 +1512,140 @@ fn history_names_engine_events_in_japanese() {
         );
     }
 }
+
+fn canvas_position(screen: &WorkflowScreen) -> Point {
+    screen
+        .tree
+        .get::<ScrollView>(screen.canvas_host.unwrap())
+        .unwrap()
+        .scroll_position()
+}
+
+fn card_is_visible(screen: &WorkflowScreen, node: &str) -> bool {
+    let host = screen.bounds(screen.canvas_host.unwrap()).unwrap();
+    let card = screen
+        .canvas
+        .as_ref()
+        .unwrap()
+        .cards
+        .iter()
+        .find(|card| card.id == node)
+        .unwrap()
+        .widget;
+    let card = screen.bounds(card).unwrap();
+    card.y >= host.y - 1.0
+        && card.y + card.height <= host.y + host.height + 1.0
+        && card.x >= host.x - 1.0
+        && card.x + card.width <= host.x + host.width + 1.0
+}
+
+#[test]
+fn the_decision_stays_visible_below_scrolling_evidence() {
+    for size in [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)] {
+        let mut screen = WorkflowScreen::demo("approval");
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(size, &mut text);
+        if screen.narrow {
+            screen.act(Action::Details, &mut text).unwrap();
+            screen.prepare(size, &mut text);
+        }
+        let approve = screen
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Approve(..)))
+            .unwrap()
+            .0;
+        let (dock, decision) = screen.decision_dock.unwrap();
+        assert!(!screen.tree.is_hidden(dock));
+        assert!(screen.tree.children(decision).contains(&approve));
+        let bounds = screen.bounds(approve).unwrap();
+        assert!(
+            bounds.y >= 0.0 && bounds.y + bounds.height <= size.height,
+            "{size:?}: {bounds:?}"
+        );
+        let publication = screen
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::PreviewText(..)))
+            .unwrap()
+            .0;
+        assert!(screen.bounds(publication).unwrap().y < bounds.y);
+    }
+    let (screen, _) = prepared("editor");
+    assert!(screen.tree.is_hidden(screen.decision_dock.unwrap().0));
+}
+
+#[test]
+fn a_narrow_run_view_scrolls_to_the_stage_that_needs_a_person() {
+    let size = Size::new(720.0, 640.0);
+    let mut screen = WorkflowScreen::demo("approval");
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    assert!(card_is_visible(&screen, "approval"));
+    assert!(canvas_position(&screen).y > 0.0);
+
+    screen.act(Action::Tab(Tab::History), &mut text).unwrap();
+    screen.prepare(size, &mut text);
+    screen.act(Action::Tab(Tab::Run), &mut text).unwrap();
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    assert!(card_is_visible(&screen, "approval"));
+}
+
+#[test]
+fn a_state_change_follows_the_new_wait_until_a_wheel_or_scrollbar_moves_the_canvas() {
+    let size = Size::new(720.0, 640.0);
+    let mut screen = WorkflowScreen::demo("failed");
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    let before = canvas_position(&screen);
+
+    let mut waiting = screen.view.clone();
+    let run = waiting.run.as_mut().unwrap();
+    run.nodes.get_mut("verify").unwrap().state = NodeState::Succeeded;
+    run.nodes.get_mut("approval").unwrap().state = NodeState::Waiting;
+    screen.selected_run = None;
+    screen.receive(waiting.clone(), &mut text);
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    assert!(card_is_visible(&screen, "approval"));
+    assert!(canvas_position(&screen).y > before.y);
+
+    let host = screen.bounds(screen.canvas_host.unwrap()).unwrap();
+    screen.dispatch(
+        Event::Wheel {
+            pos: Point::new(host.x + 40.0, host.y + 40.0),
+            delta: Point::new(0.0, -40.0),
+        },
+        &mut text,
+    );
+    assert!(!screen.canvas_follow);
+
+    let mut screen = WorkflowScreen::demo("failed");
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    let mut approval_waits = screen.view.clone();
+    let run = approval_waits.run.as_mut().unwrap();
+    run.nodes.get_mut("verify").unwrap().state = NodeState::Succeeded;
+    run.nodes.get_mut("approval").unwrap().state = NodeState::Waiting;
+    screen.selected_run = None;
+    screen.receive(approval_waits.clone(), &mut text);
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    let moved = Point::new(0.0, 12.0);
+    screen
+        .tree
+        .update::<ScrollView, _>(screen.canvas_host.unwrap(), |scroll, cx| {
+            scroll.set_scroll_position(cx, moved)
+        });
+    screen.prepare(size, &mut text);
+    let run = approval_waits.run.as_mut().unwrap();
+    run.nodes.get_mut("approval").unwrap().message = "別の判断を待っています".into();
+    screen.receive(approval_waits, &mut text);
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    assert_eq!(canvas_position(&screen), moved);
+    assert!(!screen.canvas_follow);
+}

@@ -157,6 +157,11 @@ pub(crate) struct WorkflowScreen {
     canvas_host: Option<WidgetId>,
     canvas: Option<canvas::Canvas>,
     inspector: Option<WidgetId>,
+    decision_dock: Option<(WidgetId, WidgetId)>,
+    canvas_follow: bool,
+    canvas_auto: Option<Point>,
+    follow_pending: bool,
+    showing_run: bool,
     actions: Vec<(WidgetId, Action)>,
     fields: Vec<(WidgetId, Field)>,
     origin_task: Option<workflow::tasks::TaskOrigin>,
@@ -442,6 +447,11 @@ impl WorkflowScreen {
             canvas_host: None,
             canvas: None,
             inspector: None,
+            decision_dock: None,
+            canvas_follow: true,
+            canvas_auto: None,
+            follow_pending: false,
+            showing_run: false,
             actions,
             fields: Vec::new(),
             origin_task: None,
@@ -975,6 +985,7 @@ impl WorkflowScreen {
         self.canvas_host = None;
         self.canvas = None;
         self.inspector = None;
+        self.decision_dock = None;
         if let Some((title, body)) = self.evidence_preview.clone() {
             let bar = self.tree.insert(
                 Some(self.body),
@@ -1174,9 +1185,23 @@ impl WorkflowScreen {
                     .padding(crate::appearance::space(18.0))
                     .gap(crate::appearance::space(10.0)),
             );
+            let dock = self.tree.insert(Some(pane), Container::column());
+            self.divider_line(dock);
+            let decision = self.tree.insert(
+                Some(dock),
+                Container::column()
+                    .padding(crate::appearance::space(18.0))
+                    .gap(crate::appearance::space(8.0)),
+            );
             self.inspector = Some(content);
+            self.decision_dock = Some((dock, decision));
             self.build_inspector(text);
         }
+        let showing_run = self.tab == Tab::Run && !self.preparing_run && self.view.run.is_some();
+        if showing_run && !self.showing_run {
+            self.follow_attention(true);
+        }
+        self.showing_run = showing_run;
         self.status();
     }
 
@@ -1279,12 +1304,124 @@ impl WorkflowScreen {
             return;
         };
         self.clear(host, text);
+        if let Some((_, decision)) = self.decision_dock {
+            self.clear(decision, text);
+        }
         self.deferred_inspector = false;
         if self.tab == Tab::Build {
             self.build_edit_inspector(host);
         } else {
             self.build_run_inspector(host);
         }
+        if let Some((dock, decision)) = self.decision_dock {
+            let empty = self.tree.children(decision).is_empty();
+            self.tree.set_hidden(dock, empty);
+        }
+    }
+
+    fn follow_attention(&mut self, entering: bool) {
+        if entering {
+            self.canvas_follow = true;
+            self.canvas_auto = None;
+        }
+        if self.canvas_follow {
+            self.follow_pending = true;
+        }
+    }
+
+    fn attention_node(&self) -> Option<String> {
+        let run = self.view.run.as_ref()?;
+        let needs_person = |id: &str| {
+            run.nodes.get(id).is_some_and(|node| {
+                matches!(
+                    node.state,
+                    NodeState::Waiting | NodeState::Failed | NodeState::Uncertain
+                )
+            })
+        };
+        self.selected_run
+            .clone()
+            .filter(|id| needs_person(id))
+            .or_else(|| {
+                run.definition
+                    .nodes
+                    .iter()
+                    .find(|node| needs_person(&node.id))
+                    .map(|node| node.id.clone())
+            })
+    }
+
+    fn scroll_to_attention(&mut self) -> bool {
+        self.follow_pending = false;
+        if self.tab != Tab::Run || self.preparing_run {
+            return false;
+        }
+        let (Some(host), Some(id)) = (self.canvas_host, self.attention_node()) else {
+            return false;
+        };
+        let (Some(view), Some(current)) = (
+            self.bounds(host),
+            self.tree
+                .get::<ScrollView>(host)
+                .map(ScrollView::scroll_position),
+        ) else {
+            return false;
+        };
+        if self.canvas_auto.is_some_and(|auto| {
+            (auto.x - current.x).abs() > 1.0 || (auto.y - current.y).abs() > 1.0
+        }) {
+            self.canvas_follow = false;
+            return false;
+        }
+        let Some(run) = self.view.run.as_ref() else {
+            return false;
+        };
+        let Some(node) = run.definition.node(&id) else {
+            return false;
+        };
+        let (w, h) = canvas::extent(&run.definition);
+        let card = Rect::new(
+            node.position.x * self.zoom,
+            node.position.y * self.zoom,
+            canvas::CARD_W * self.zoom,
+            canvas::CARD_H * self.zoom,
+        );
+        let max_x = (w * self.zoom - view.width).max(0.0);
+        let max_y = (h * self.zoom - view.height).max(0.0);
+        let mut target = current;
+        if card.x < current.x || card.x + card.width > current.x + view.width {
+            target.x = (card.x - 24.0).clamp(0.0, max_x);
+        }
+        if card.y < current.y || card.y + card.height > current.y + view.height {
+            target.y = (card.y - (view.height - card.height) / 2.0).clamp(0.0, max_y);
+        }
+        self.canvas_auto = Some(target);
+        if target == current {
+            return false;
+        }
+        self.tree
+            .update::<ScrollView, _>(host, |scroll, cx| scroll.set_scroll_position(cx, target));
+        true
+    }
+
+    fn decision_host(&self, fallback: WidgetId) -> WidgetId {
+        self.decision_dock
+            .map_or(fallback, |(_, decision)| decision)
+    }
+
+    fn divider_line(&mut self, parent: WidgetId) {
+        self.tree.insert(
+            Some(parent),
+            Container::new(Style {
+                size: LayoutSize {
+                    width: noa_gpui_core::style::percent(1.0),
+                    height: length(1.0),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .background(Role::Separator),
+        );
     }
 
     fn build_edit_inspector(&mut self, host: WidgetId) {
@@ -1987,9 +2124,10 @@ impl WorkflowScreen {
                     }
                 }
             }
-            self.section(host, "承認");
+            let dock = self.decision_host(host);
+            self.section(dock, "承認");
             self.label(
-                host,
+                dock,
                 format!("承認対象: {}", run.target.digest()),
                 10.0,
                 true,
@@ -1999,12 +2137,12 @@ impl WorkflowScreen {
                 .nodes
                 .iter()
                 .any(|n| n.kind == NodeKind::PullRequest);
-            self.label(host,if publishes {"承認後、この対象版からブランチを公開してPRを作成します。変更が加わった場合、この承認は利用できません。"}else{"この対象版と検証結果を承認します。変更が加わった場合、この承認は利用できません。"},12.0,true);
+            self.label(dock,if publishes {"承認後、この対象版からブランチを公開してPRを作成します。変更が加わった場合、この承認は利用できません。"}else{"この対象版と検証結果を承認します。変更が加わった場合、この承認は利用できません。"},12.0,true);
             if let Some(digest) = &state.approval_digest
                 && !self.is_saved_run()
             {
                 let approve = self.primary_button(
-                    host,
+                    dock,
                     if publishes {
                         "この変更を承認してPR作成"
                     } else {
@@ -2015,20 +2153,27 @@ impl WorkflowScreen {
                 self.tree
                     .set_enabled(approve, !self.demo && self.channel.is_some());
                 if self.demo {
-                    self.label(host, "デモでは承認・PR作成を行いません。", 11.0, true);
+                    self.label(dock, "デモでは承認・PR作成を行いません。", 11.0, true);
                 }
             }
         } else if state.state == NodeState::Waiting && !self.is_saved_run() {
             if let Some(input_sequence) = state.input_sequence {
+                let dock = self.decision_host(host);
+                self.label(
+                    dock,
+                    format!("回答先: {} · 試行 {}", node.title, state.attempt),
+                    11.0,
+                    true,
+                );
                 self.area(
-                    host,
+                    dock,
                     "エージェントへの回答",
                     self.answers.get(&id).cloned().unwrap_or_default(),
                     Field::Answer(id.clone()),
                     4,
                 );
                 self.primary_button(
-                    host,
+                    dock,
                     "回答を送る",
                     Action::Answer(AnswerTarget {
                         run_id: run.id.clone(),
@@ -2048,12 +2193,19 @@ impl WorkflowScreen {
             }
         }
         if state.state == NodeState::Failed && !self.is_saved_run() {
-            self.primary_button(host, "この工程を再試行", Action::Retry(id.clone()));
+            let dock = self.decision_host(host);
+            self.label(
+                dock,
+                format!("対象: {} · 試行 {}", node.title, state.attempt),
+                11.0,
+                true,
+            );
+            self.primary_button(dock, "この工程を再試行", Action::Retry(id.clone()));
             if matches!(node.kind, NodeKind::Review | NodeKind::Verify) {
-                self.button(host, "根拠を渡して修正", Action::Repair);
+                self.button(dock, "根拠を渡して修正", Action::Repair);
             }
             if self.demo {
-                self.label(host, "デモでは再試行・修正を行いません。", 11.0, true);
+                self.label(dock, "デモでは再試行・修正を行いません。", 11.0, true);
             }
         }
         if !self.is_saved_run()
@@ -2939,6 +3091,9 @@ impl WorkflowScreen {
                 } else {
                     self.build_body(text);
                 }
+                if changed && self.tab == Tab::Run {
+                    self.follow_attention(false);
+                }
             }
         }
         self.status();
@@ -3125,7 +3280,11 @@ impl Screen for WorkflowScreen {
         if self.deferred_inspector && !self.text_focused() {
             self.build_inspector(text);
         }
-        self.tree.prepare(viewport, text).is_some()
+        let changed = self.tree.prepare(viewport, text).is_some();
+        if self.follow_pending && self.scroll_to_attention() {
+            return self.tree.prepare(viewport, text).is_some() || changed;
+        }
+        changed
     }
     fn woken(&mut self, text: &mut TextStore) {
         if let Some(view) = self.channel.as_ref().and_then(Channel::poll) {
@@ -3133,6 +3292,11 @@ impl Screen for WorkflowScreen {
         }
     }
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        if let Event::Wheel { pos, .. } = &event
+            && self.on_canvas(*pos)
+        {
+            self.canvas_follow = false;
+        }
         if self.pointer(&event, text) {
             return;
         }

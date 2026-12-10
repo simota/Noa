@@ -1295,7 +1295,7 @@ impl Delivery {
             Delivery::Queued => ("未送信", Tone::Neutral),
             Delivery::Sent => ("送信済", Tone::Neutral),
             Delivery::Started => ("着手", Tone::Neutral),
-            Delivery::Replied => ("✓ 返信", Tone::Success),
+            Delivery::Replied => ("返信済", Tone::Success),
             Delivery::Failed => ("✗ 失敗", Tone::Critical),
         }
     }

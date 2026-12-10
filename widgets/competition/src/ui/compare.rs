@@ -179,9 +179,10 @@ pub(super) fn insert(
         // list must not push the choice out of reach.
         if can_act && round.submissions.contains_key(part) && !is_winner {
             let win_btn = tree.insert(
-                Some(col),
+                Some(head),
                 Button::new("この案を優勝に選ぶ").control_size(ControlSize::Small),
             );
+            tree.set_accessible_label(win_btn, format!("{part} の案を優勝に選ぶ"));
             actions.push((win_btn, Action::SelectWinner(part.clone())));
         }
 

@@ -42,7 +42,8 @@ pub fn state_mark(tree: &mut UiTree, parent: WidgetId, look: Look) -> WidgetId {
     if look.needs_attention() {
         tree.insert(Some(parent), Tag::new(look.label).tone(look.tone))
     } else {
-        tree.insert(Some(parent), Text::Note.label(look.label))
+        let word = look.text(tree.theme(), Text::Note);
+        tree.insert(Some(parent), word)
     }
 }
 

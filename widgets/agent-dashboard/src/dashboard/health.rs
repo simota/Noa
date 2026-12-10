@@ -219,7 +219,6 @@ pub(super) fn tick(
         None => Seen::of(feed),
     };
     show(tree, parts, seen, Some(now));
-    status::set_notice(tree, parts, notice_text(seen, Some(now)));
     if let Some(left) = notice_left(seen, now) {
         tree.update::<Tag, _>(parts.badge, |_, cx| {
             cx.request_timer(left.as_secs_f64());
@@ -233,13 +232,13 @@ pub(super) fn show_built(tree: &mut UiTree, parts: &StatusBar, feed: &Feed) {
     let seen = Seen::of(feed);
     let at = built_at(seen);
     show(tree, parts, seen, at);
-    status::set_notice(tree, parts, notice_text(seen, at));
 }
 
-/// Sets the badge, the status text and its colour as of `now`.
+/// Sets the badge, the status text and its colour, and the notice, as of
+/// `now`.
 fn show(tree: &mut UiTree, parts: &StatusBar, seen: Seen, now: Option<Instant>) {
     let presence = health(seen, now).presence(link_text(seen, now));
-    status::show_presence(tree, parts, &presence);
+    status::show_status(tree, parts, &presence, &notice_text(seen, now));
 }
 
 /// The fleet to show after a snapshot: a `Down` link brings an empty fleet,

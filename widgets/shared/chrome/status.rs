@@ -146,7 +146,7 @@ pub fn status_bar(
     )
 }
 
-pub fn show_presence(tree: &mut UiTree, bar: &StatusBar, presence: &Presence) {
+pub fn show_status(tree: &mut UiTree, bar: &StatusBar, presence: &Presence, notice: &str) {
     let (word, tone) = (presence.word, presence.tone);
     tree.update::<Tag, _>(bar.badge, |tag, cx| {
         tag.set_text(cx, word);
@@ -162,10 +162,7 @@ pub fn show_presence(tree: &mut UiTree, bar: &StatusBar, presence: &Presence) {
         label.set_text(cx, sentence);
         label.set_color(cx, color);
     });
-}
-
-pub fn set_notice(tree: &mut UiTree, bar: &StatusBar, notice: impl Into<String>) {
-    let notice = notice.into();
+    let notice = notice.to_owned();
     tree.update::<Label, _>(bar.notice, |label, cx| label.set_text(cx, notice));
 }
 
@@ -205,8 +202,7 @@ mod tests {
         );
         let (bar, trailing) = status_bar(&mut tree, root, (140.0, 360.0));
         let presence = Presence::new("未接続", Tone::Critical, "理由".repeat(60));
-        show_presence(&mut tree, &bar, &presence);
-        set_notice(&mut tree, &bar, "通知".repeat(80));
+        show_status(&mut tree, &bar, &presence, &"通知".repeat(80));
         let action = tree.insert(Some(trailing), Button::new("再接続"));
         let mut text = TextStore::new(Default::default());
         let width = 360.0;
@@ -216,6 +212,8 @@ mod tests {
         assert!(origin.x >= 0.0 && origin.x + rect.width <= width + 0.5);
         let tag = tree.get::<Tag>(bar.badge).unwrap();
         assert_eq!(tag.text(), "未接続");
+        let notice = tree.get::<Label>(bar.notice).unwrap();
+        assert!(notice.text().starts_with("通知"));
         let sentence = tree.get::<Label>(bar.sentence).unwrap();
         assert!(sentence.shown_text().starts_with("理由"));
     }

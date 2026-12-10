@@ -30,7 +30,7 @@ impl Scaffold {
             Some(card),
             Label::new("開発を始める準備を確認")
                 .font_size(crate::appearance::font(20.0))
-                .weight(700)
+                .weight(style::HEADING_WEIGHT)
                 .wrap(true),
         );
         self.note(
@@ -53,7 +53,7 @@ impl Scaffold {
         );
         self.tree.insert(
             Some(totals),
-            Tag::new(format!("検出 {} 件", self.state.setup.found_count())).tone(Tone::Success),
+            Tag::new(format!("検出 {} 件", self.state.setup.found_count())),
         );
         self.tree.insert(
             Some(totals),
@@ -105,20 +105,24 @@ impl Scaffold {
             );
         }
         let actions = self.tree.insert(Some(card), Container::new(row(8.0)));
+        let mut steps = Vec::new();
         if let Some((id, _)) = self.state.setup_task() {
-            self.button(actions, "作成したタスクを開く", Press::OpenTask(id));
-        }
-        if invalid_registry {
-            self.button(actions, "情報源を確認", Press::GoTab(Tab::Sources));
-        } else if !pending.is_empty() {
-            self.button(actions, "登録内容を確認", Press::RegisterPreview);
+            steps.push(("作成したタスクを開く", Press::OpenTask(id)));
         }
         if self.state.setup.attention_count() > 0 && self.state.setup_task().is_none() {
-            self.button(
-                actions,
-                "不足を整える作業指示を確認",
-                Press::SetupTaskPreview,
-            );
+            steps.push(("不足を整える作業指示を確認", Press::SetupTaskPreview));
+        }
+        if invalid_registry {
+            steps.push(("情報源を確認", Press::GoTab(Tab::Sources)));
+        } else if !pending.is_empty() {
+            steps.push(("登録内容を確認", Press::RegisterPreview));
+        }
+        for (i, (label, press)) in steps.into_iter().enumerate() {
+            if i == 0 {
+                self.primary_button(actions, label, press);
+            } else {
+                self.button(actions, label, press);
+            }
         }
         self.note(card, "この一覧は構成ファイルの検出結果です。ツールのインストール状況やコマンドの実行結果は含みません。");
         let items = self.items(Tab::Setup);
@@ -160,10 +164,21 @@ impl Scaffold {
                     .weight(600)
                     .max_lines(1),
             );
-            self.tree.insert(
-                Some(top),
-                Tag::new(check.state.label()).tone(check_tone(&check.state)),
-            );
+            match check_tone(&check.state) {
+                Some(tone) => {
+                    self.tree
+                        .insert(Some(top), Tag::new(check.state.label()).tone(tone));
+                }
+                None => {
+                    self.tree.insert(
+                        Some(top),
+                        Label::new(check.state.label())
+                            .font_size(crate::appearance::font(12.0))
+                            .color(Role::Muted)
+                            .max_lines(1),
+                    );
+                }
+            }
             self.tree.insert(
                 Some(r),
                 Label::new(check.description)
@@ -179,9 +194,12 @@ impl Scaffold {
             return;
         };
         self.heading(check.title);
+        let state = self
+            .tree
+            .insert(Some(self.ids.info), Container::new(row(0.0)));
         self.tree.insert(
-            Some(self.ids.info),
-            Tag::new(check.state.label()).tone(check_tone(&check.state)),
+            Some(state),
+            Tag::new(check.state.label()).tone(check_tone(&check.state).unwrap_or(Tone::Success)),
         );
         self.line(check.description);
         self.section("確認の根拠");
@@ -194,7 +212,7 @@ impl Scaffold {
         self.section("次の手順");
         self.line(check.next_step);
         if check.state != CheckState::Found && self.state.setup_task().is_none() {
-            self.button(
+            self.primary_button(
                 self.ids.info,
                 "不足を整える作業指示を確認",
                 Press::SetupTaskPreview,
@@ -218,7 +236,7 @@ impl Scaffold {
                     Some(card),
                     Label::new("登録する内容を確認")
                         .font_size(crate::appearance::font(18.0))
-                        .weight(700),
+                        .weight(style::HEADING_WEIGHT),
                 );
                 self.note(card, format!("書込先: {REGISTRY}"));
                 self.note(card, format!("次の {} 件を「候補」として資産台帳へ追加します。各資産の検証状態は「未実施」から始まります。", assets.len()));
@@ -260,7 +278,7 @@ impl Scaffold {
                     Some(card),
                     Label::new("セットアップの作業指示")
                         .font_size(crate::appearance::font(18.0))
-                        .weight(700),
+                        .weight(style::HEADING_WEIGHT),
                 );
                 self.note(
                     card,
@@ -359,10 +377,11 @@ impl Scaffold {
     }
 }
 
-fn check_tone(state: &CheckState) -> Tone {
+/// The tag a check's state stands out with; a found check is told quietly.
+fn check_tone(state: &CheckState) -> Option<Tone> {
     match state {
-        CheckState::Found => Tone::Success,
-        CheckState::Missing => Tone::Warning,
-        CheckState::Unknown => Tone::Critical,
+        CheckState::Found => None,
+        CheckState::Missing => Some(Tone::Warning),
+        CheckState::Unknown => Some(Tone::Critical),
     }
 }

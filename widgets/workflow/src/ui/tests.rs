@@ -1353,3 +1353,162 @@ fn run_controls_the_engine_would_refuse_are_not_offered() {
     run.cancel_requested = true;
     assert!(!screen.run_accepts(&retry));
 }
+
+fn click(screen: &mut WorkflowScreen, text: &mut TextStore, at: Point) {
+    for event in [
+        Event::PointerDown {
+            pos: at,
+            button: PointerButton::Primary,
+        },
+        Event::PointerUp {
+            pos: at,
+            button: PointerButton::Primary,
+        },
+    ] {
+        screen.dispatch(event, text);
+    }
+}
+
+fn label_texts(screen: &WorkflowScreen, root: WidgetId) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(label) = screen.tree.get::<Label>(id) {
+            texts.push(label.text().to_string());
+        }
+        stack.extend(screen.tree.children(id).iter().copied());
+    }
+    texts
+}
+
+#[test]
+fn the_view_switch_changes_views_and_a_saved_run_offers_only_its_own_views() {
+    let (mut screen, mut text) = prepared("editor");
+    assert_eq!(
+        screen.view_tabs,
+        [Tab::Plan, Tab::Build, Tab::Run, Tab::History]
+    );
+    let views = screen.views.unwrap();
+    let bounds = screen.bounds(views).unwrap();
+    click(
+        &mut screen,
+        &mut text,
+        Point::new(
+            bounds.x + bounds.width - 4.0,
+            bounds.y + bounds.height / 2.0,
+        ),
+    );
+    assert!(screen.tab == Tab::History);
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    let bounds = screen.bounds(screen.views.unwrap()).unwrap();
+    click(
+        &mut screen,
+        &mut text,
+        Point::new(bounds.x + 4.0, bounds.y + bounds.height / 2.0),
+    );
+    assert!(screen.tab == Tab::Plan && screen.preparing_run);
+
+    let (saved, _) = prepared("saved");
+    assert_eq!(saved.view_tabs, [Tab::Run, Tab::History]);
+}
+
+#[test]
+fn the_window_names_itself_after_its_menu_entry_and_shows_the_flow_as_context() {
+    let (mut screen, mut text) = prepared("editor");
+    screen.editor.definition.name = "検索の改善".into();
+    screen.status();
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    let texts = label_texts(&screen, screen.tree.root().unwrap());
+    assert!(texts.iter().any(|t| t == "Workflow"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("検索の改善") && t.contains("未保存"))
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("N O A") || t.contains("NODE"))
+    );
+}
+
+#[test]
+fn demo_and_connection_states_are_named_once_in_the_status_bar() {
+    let presence = |screen: &WorkflowScreen| {
+        screen
+            .tree
+            .get::<Tag>(screen.status_bar.presence)
+            .unwrap()
+            .text()
+            .to_string()
+    };
+    for kind in ["planning", "editor", "approval", "failed", "saved"] {
+        let (screen, _) = prepared(kind);
+        assert_eq!(presence(&screen), "デモ", "{kind}");
+        let texts = label_texts(&screen, screen.tree.root().unwrap());
+        assert!(!texts.iter().any(|t| t.contains("接続済み")), "{kind}");
+    }
+    let mut screen = WorkflowScreen::saved(workflow::model::Run::demo());
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    assert_eq!(presence(&screen), "読み取り専用");
+    let mut screen = WorkflowScreen::unavailable(
+        PathBuf::from("/example/Noa"),
+        "保存先を読み取れません".into(),
+    );
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    assert_eq!(presence(&screen), "Noa 未接続");
+    assert!(screen.tree.is_hidden(screen.header.nav));
+    assert!(screen.tree.is_hidden(screen.header.save));
+}
+
+#[test]
+fn a_blocked_new_run_explains_the_previous_run_before_the_request_form() {
+    let mut screen = WorkflowScreen::demo("approval");
+    screen.view.deferred = true;
+    let mut screen = screen.with_ember("次の依頼".into());
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    let position = |screen: &WorkflowScreen, wanted: &dyn Fn(WidgetId) -> bool| {
+        let host = screen.inspector.unwrap();
+        screen.tree.children(host).iter().position(|id| wanted(*id))
+    };
+    let previous = position(&screen, &|id| {
+        screen
+            .actions
+            .iter()
+            .any(|(widget, action)| *widget == id && matches!(action, Action::SavedRun))
+    })
+    .unwrap();
+    let objective = position(&screen, &|id| {
+        screen
+            .fields
+            .iter()
+            .any(|(widget, field)| *widget == id && matches!(field, Field::Objective))
+    })
+    .unwrap();
+    assert!(previous < objective);
+}
+
+#[test]
+fn history_names_engine_events_in_japanese() {
+    let (mut screen, mut text) = prepared("approval");
+    screen.act(Action::Tab(Tab::History), &mut text).unwrap();
+    let kinds: Vec<_> = screen
+        .view
+        .run
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .map(|event| event.kind.clone())
+        .collect();
+    assert!(!kinds.is_empty());
+    let texts = label_texts(&screen, screen.body);
+    for kind in kinds {
+        assert!(
+            !texts.iter().any(|t| t.contains(&kind)),
+            "{kind} is shown untranslated"
+        );
+    }
+}

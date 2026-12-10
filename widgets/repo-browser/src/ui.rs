@@ -3,8 +3,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use noa_gpui_core::style::{
-    AlignItems, FlexDirection, FlexWrap, Overflow, Rect as LayoutRect, Size as LayoutSize, auto,
-    length, percent,
+    AlignItems, FlexDirection, FlexWrap, JustifyContent, Overflow, Rect as LayoutRect,
+    Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
     Badge, BrowserPathChanged, BrowserView, Button, ButtonClicked, COMMAND_PALETTE_SHORTCUTS,
@@ -41,6 +41,30 @@ const MERGE_MARKER_BG: Color = Color::rgba(0.48, 0.20, 0.10, 0.50);
 const MERGE_BASE_BG: Color = Color::rgba(0.14, 0.25, 0.38, 0.40);
 const MERGE_ANCESTOR_BG: Color = Color::rgba(0.30, 0.30, 0.30, 0.35);
 const MERGE_BRANCH_BG: Color = Color::rgba(0.14, 0.36, 0.20, 0.42);
+/// Each diff color above, as drawn on a light background.
+const LIGHT_DIFF_COLORS: [(Color, Color); 10] = [
+    (DIFF_ADD_FG, Color::rgba(0.06, 0.40, 0.17, 1.0)),
+    (DIFF_ADD_BG, Color::rgba(0.20, 0.70, 0.32, 0.16)),
+    (DIFF_DEL_FG, Color::rgba(0.68, 0.11, 0.13, 1.0)),
+    (DIFF_DEL_BG, Color::rgba(0.90, 0.25, 0.25, 0.13)),
+    (DIFF_HUNK_FG, Color::rgba(0.05, 0.33, 0.60, 1.0)),
+    (DIFF_HUNK_BG, Color::rgba(0.20, 0.45, 0.85, 0.11)),
+    (DIFF_META_FG, Color::rgba(0.50, 0.36, 0.02, 1.0)),
+    (MERGE_MARKER_FG, Color::rgba(0.70, 0.28, 0.04, 1.0)),
+    (MERGE_MARKER_BG, Color::rgba(0.95, 0.55, 0.25, 0.20)),
+    (MERGE_ANCESTOR_BG, Color::rgba(0.50, 0.50, 0.50, 0.14)),
+];
+
+/// `color` for the theme's appearance: the colors above are the dark ones.
+fn diff_color(color: Color, light: bool) -> Color {
+    if !light {
+        return color;
+    }
+    LIGHT_DIFF_COLORS
+        .iter()
+        .find(|(dark, _)| *dark == color)
+        .map_or(color, |(_, light)| *light)
+}
 
 #[derive(Debug, Clone)]
 enum PaletteAction {
@@ -167,6 +191,10 @@ pub struct RepoBrowser {
     merge_request: u64,
     /// Whether the log view holds a merge preview rather than a diff.
     shown_merge: bool,
+    /// Whether the log view's colors are the light theme's.
+    shown_light: bool,
+    /// The theme changed since the log view was colored.
+    appearance_changed: bool,
     /// The worktree `--worktree=PATH` asked for, until a listing can say
     /// whether it is there.
     pending_worktree: Option<String>,
@@ -208,12 +236,22 @@ pub struct RepoBrowser {
     outer_split: WidgetId,
     browser_host: WidgetId,
     browser: WidgetId,
+    /// "フィルタを解除" in the browser while the filter hides every worktree.
+    clear_filter_btn: Option<WidgetId>,
+    /// The selected worktree's state in words, under the browser whose rows
+    /// can only hold the most urgent of them.
+    selection_summary: WidgetId,
     find_bar: WidgetId,
     diff_header: WidgetId,
     diff_log: WidgetId,
     drop_zone: WidgetId,
     side_tabs: WidgetId,
+    side_wrap: WidgetId,
+    terminal_host: WidgetId,
     terminal: WidgetId,
+    /// The terminal's height in lines: a tab page is only as tall as its
+    /// content, so the terminal is rebuilt to fill what the panel leaves.
+    terminal_rows: usize,
     commit_head: WidgetId,
     commit_table: WidgetId,
     quote_btn: WidgetId,
@@ -235,6 +273,9 @@ pub struct RepoBrowser {
     recent_commands: RecentCommands,
     last_terminal_key: TerminalShown,
     pending_browser_path: Option<Vec<usize>>,
+    /// The right panel's state the user chose with its button; until then it
+    /// folds to its rail in a window too narrow for it beside the diff.
+    inspector_choice: Option<bool>,
     /// The pane the user picked to receive the prompt, while the selected
     /// worktree stays `target_wt`; `None` means the worktree's primary pane.
     target_pane: Option<u64>,
@@ -297,8 +338,42 @@ impl RepoBrowser {
             .background(Role::Background),
         );
 
-        // ── Top toolbar ───────────────────────────────────────────────────────
-        let toolbar = tree.insert(
+        let header = insert_header(&mut tree, root);
+        let path_bar_host = header.context;
+        let path_control = tree.insert(
+            Some(path_bar_host),
+            PathControl::new(["リポジトリ未選択"]).control_size(scaled_control(ControlSize::Small)),
+        );
+        let refresh_btn = tree.insert(
+            Some(header.actions),
+            Button::new("更新")
+                .control_size(ControlSize::Small)
+                .tooltip("再読み込み (⌘R)"),
+        );
+        let palette_btn = tree.insert(
+            Some(header.actions),
+            Button::new("⌘K 検索").control_size(ControlSize::Small),
+        );
+        let focus_btn = tree.insert(
+            Some(header.actions),
+            ComboButton::new(
+                "ペインを開く",
+                vec![
+                    MenuItem::new("ここでシェルを開く").key(SHELL_SHORTCUT),
+                    MenuItem::new("エディタで開く").key(EDITOR_SHORTCUT),
+                ],
+            )
+            .control_size(scaled_control(ControlSize::Small)),
+        );
+        let toggle_side_btn = tree.insert(
+            Some(header.actions),
+            Button::new("右パネル")
+                .control_size(ControlSize::Small)
+                .tooltip("右パネルの開閉 (⌘B)"),
+        );
+
+        // What the diff shows: which changes, against which base, which files.
+        let view_bar = tree.insert(
             Some(root),
             Container::new(Style {
                 flex_direction: FlexDirection::Row,
@@ -306,14 +381,14 @@ impl RepoBrowser {
                 align_items: AlignItems::CENTER,
                 flex_shrink: 0.0,
                 gap: LayoutSize {
-                    width: length(8.0),
-                    height: length(0.0),
+                    width: length(crate::appearance::space(10.0)),
+                    height: length(crate::appearance::space(6.0)),
                 },
                 padding: LayoutRect {
-                    left: length(10.0),
-                    right: length(10.0),
-                    top: length(6.0),
-                    bottom: length(6.0),
+                    left: length(crate::appearance::space(10.0)),
+                    right: length(crate::appearance::space(10.0)),
+                    top: length(crate::appearance::space(4.0)),
+                    bottom: length(crate::appearance::space(6.0)),
                 },
                 size: LayoutSize {
                     width: percent(1.0),
@@ -323,24 +398,36 @@ impl RepoBrowser {
             })
             .background(Role::SurfaceAlt),
         );
-
-        let path_bar_host = tree.insert(
-            Some(toolbar),
+        let diff_mode_seg = tree.insert(
+            Some(view_bar),
+            SegmentedControl::new(DiffMode::ALL.map(DiffMode::label), SegmentMode::SelectOne)
+                .control_size(scaled_control(ControlSize::Small)),
+        );
+        let comparison_host = tree.insert(
+            Some(view_bar),
             Container::new(Style {
                 flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
                 align_items: AlignItems::CENTER,
-                flex_grow: 1.0,
-                min_size: LayoutSize {
-                    width: length(180.0),
-                    height: auto(),
+                flex_shrink: 1.0,
+                gap: LayoutSize {
+                    width: length(crate::appearance::space(8.0)),
+                    height: length(crate::appearance::space(4.0)),
                 },
                 ..Default::default()
             }),
         );
-        let path_control = tree.insert(Some(path_bar_host), PathControl::new(["リポジトリ未選択"]));
-
+        let filter_host = tree.insert(
+            Some(view_bar),
+            Container::new(Style {
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::FLEX_END,
+                flex_grow: 1.0,
+                ..Default::default()
+            }),
+        );
         let token_field = tree.insert(
-            Some(toolbar),
+            Some(filter_host),
             TokenField::new("フィルタ (path:src/, status:M, dirty…)", 280.0).completions([
                 "dirty",
                 "conflict",
@@ -359,65 +446,6 @@ impl RepoBrowser {
                 "status:?",
                 "-status:D",
             ]),
-        );
-
-        let diff_mode_seg = tree.insert(
-            Some(toolbar),
-            SegmentedControl::new(
-                ["Unstaged", "Staged", "比較元との差分"],
-                SegmentMode::SelectOne,
-            )
-            .control_size(ControlSize::Small),
-        );
-
-        let palette_btn = tree.insert(
-            Some(toolbar),
-            Button::new("⌘K 検索").control_size(ControlSize::Small),
-        );
-        let refresh_btn = tree.insert(
-            Some(toolbar),
-            Button::new("更新").control_size(ControlSize::Small),
-        );
-        let focus_btn = tree.insert(
-            Some(toolbar),
-            ComboButton::new(
-                "ペインを開く",
-                vec![
-                    MenuItem::new("ここでシェルを開く").key(SHELL_SHORTCUT),
-                    MenuItem::new("エディタで開く").key(EDITOR_SHORTCUT),
-                ],
-            )
-            .control_size(ControlSize::Small),
-        );
-        let toggle_side_btn = tree.insert(
-            Some(toolbar),
-            Button::new("右パネル").control_size(ControlSize::Small),
-        );
-
-        let comparison_host = tree.insert(
-            Some(root),
-            Container::new(Style {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_items: AlignItems::CENTER,
-                flex_shrink: 0.0,
-                gap: LayoutSize {
-                    width: length(8.0),
-                    height: length(4.0),
-                },
-                padding: LayoutRect {
-                    left: length(10.0),
-                    right: length(10.0),
-                    top: length(4.0),
-                    bottom: length(4.0),
-                },
-                size: LayoutSize {
-                    width: percent(1.0),
-                    height: auto(),
-                },
-                ..Default::default()
-            })
-            .background(Role::SurfaceAlt),
         );
 
         // ── Main body: horizontal SplitView (Explorer+Diff | Live Terminal+Composer) ──
@@ -451,7 +479,7 @@ impl RepoBrowser {
                 .pane(SplitPane::flexible().min(200.0)),
         );
 
-        let browser_host = tree.insert(
+        let browser_pane = tree.insert(
             Some(left_split),
             Container::new(Style {
                 flex_direction: FlexDirection::Column,
@@ -462,6 +490,53 @@ impl RepoBrowser {
                 ..Default::default()
             })
             .background(Role::Surface),
+        );
+        let browser_host = tree.insert(
+            Some(browser_pane),
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: length(0.0),
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                min_size: LayoutSize {
+                    width: auto(),
+                    height: length(0.0),
+                },
+                overflow: noa_gpui_core::style::Point {
+                    x: Overflow::Hidden,
+                    y: Overflow::Hidden,
+                },
+                ..Default::default()
+            }),
+        );
+        let summary_box = tree.insert(
+            Some(browser_pane),
+            Container::new(Style {
+                flex_shrink: 0.0,
+                padding: LayoutRect {
+                    left: length(crate::appearance::space(10.0)),
+                    right: length(crate::appearance::space(10.0)),
+                    top: length(crate::appearance::space(4.0)),
+                    bottom: length(crate::appearance::space(5.0)),
+                },
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        let selection_summary = tree.insert(
+            Some(summary_box),
+            Label::new("")
+                .font_size(crate::appearance::font(12.0))
+                .color(Role::Muted)
+                .wrap(true)
+                .max_lines(2),
         );
         let browser = tree.insert(
             Some(browser_host),
@@ -516,14 +591,6 @@ impl RepoBrowser {
                 .fill_height(),
         );
 
-        let drop_zone = tree.insert(
-            Some(diff_col),
-            FileDropZone::new()
-                .title("ここにファイルをドロップして選択ペインへパスを送信")
-                .message("外部スクショやログの共有に使えます")
-                .height(76.0),
-        );
-
         // Right pane: TabView (Live Terminal | Review Composer)
         let right_wrap = tree.insert(
             Some(outer_split),
@@ -536,7 +603,8 @@ impl RepoBrowser {
                 padding: LayoutRect::length(crate::appearance::space(6.0)),
                 ..Default::default()
             })
-            .background(Role::SurfaceAlt),
+            .background(Role::SurfaceAlt)
+            .clip(true),
         );
 
         let side_tabs = tree.insert(
@@ -561,11 +629,25 @@ impl RepoBrowser {
                 ..Default::default()
             }),
         );
-        let terminal = tree.insert(
+        let terminal_host = tree.insert(
             Some(term_page),
-            Terminal::new()
-                .font_size(crate::appearance::font(12.0))
-                .rows(36),
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        let terminal = tree.insert(Some(terminal_host), terminal_widget(TERMINAL_MIN_ROWS));
+        // The paths go to the pane this tab shows.
+        let drop_zone = tree.insert(
+            Some(term_page),
+            FileDropZone::new()
+                .title("ファイルをドロップしてこのペインへパスを送信")
+                .message("外部スクショやログの共有に使えます")
+                .height(crate::appearance::font(64.0)),
         );
 
         // Tab 1: Review Composer
@@ -623,7 +705,9 @@ impl RepoBrowser {
         );
         let quote_btn = tree.insert(
             Some(composer_actions),
-            Button::new("選択行を引用").control_size(ControlSize::Small),
+            Button::new("選択行を引用")
+                .control_size(ControlSize::Small)
+                .tooltip("選択した行をレビュー指示に追加 (⌘L)"),
         );
         let clear_btn = tree.insert(
             Some(composer_actions),
@@ -755,6 +839,8 @@ impl RepoBrowser {
             merge_request: 0,
             requested_merge: None,
             shown_merge: false,
+            shown_light: false,
+            appearance_changed: false,
             pending_worktree: None,
             shown_commits: None,
             gutter: None,
@@ -780,12 +866,17 @@ impl RepoBrowser {
             outer_split,
             browser_host,
             browser,
+            selection_summary,
+            clear_filter_btn: None,
             find_bar,
             diff_header,
             diff_log,
             drop_zone,
             side_tabs,
+            side_wrap: right_wrap,
+            terminal_host,
             terminal,
+            terminal_rows: TERMINAL_MIN_ROWS,
             commit_head,
             commit_table,
             quote_btn,
@@ -802,6 +893,7 @@ impl RepoBrowser {
             recent_commands: RecentCommands::default(),
             last_terminal_key: TerminalShown::Nothing,
             pending_browser_path: None,
+            inspector_choice: None,
             target_pane: None,
             target_wt: None,
             target_key: String::new(),
@@ -987,6 +1079,10 @@ impl RepoBrowser {
             .update::<LogView, _>(self.diff_log, |log, cx| log.select_lines(cx, hunk + 1..end));
     }
 
+    fn light_theme(&self) -> bool {
+        self.tree.theme().appearance == noa_gpui_core::Appearance::Light
+    }
+
     fn current_repo(&self) -> Option<&Repo> {
         self.filtered.repos.get(self.sel_repo)
     }
@@ -1032,7 +1128,7 @@ impl RepoBrowser {
 
     fn diff_mode_label(&self, mode: DiffMode) -> String {
         if mode == DiffMode::VsMain {
-            format!("vs {}", self.comparison_name())
+            format!("{} との差分", self.comparison_name())
         } else {
             mode.label().into()
         }
@@ -1119,15 +1215,6 @@ impl RepoBrowser {
                 .color(Role::Muted)
                 .wrap(true),
         );
-        if let Link::Local(why) = &self.link {
-            self.tree.insert(
-                Some(self.comparison_host),
-                Label::new(format!("ローカル閲覧 · Noa 未接続: {why}"))
-                    .font_size(crate::appearance::font(11.5))
-                    .color(Role::Muted)
-                    .wrap(true),
-            );
-        }
     }
 
     fn set_comparison(&mut self, root: String, reference: Option<String>, text: &mut TextStore) {
@@ -1472,12 +1559,22 @@ impl RepoBrowser {
             return;
         }
 
+        self.clear_filter_btn = None;
         if self.filtered.repos.is_empty() {
+            if !self.tokens.is_empty() && !self.raw_data.repos.is_empty() {
+                let parts = EmptyState::new("フィルタに一致する worktree がありません")
+                    .message(format!("フィルタ: {}", self.tokens.join(" ")))
+                    .action(CLEAR_FILTER_LABEL)
+                    .insert(&mut self.tree, self.browser_host);
+                self.clear_filter_btn = parts.action;
+                self.browser = self.browser_host;
+                return;
+            }
             let msg = match &self.link {
                 Link::Connecting => "Noa サーバーに接続しています…",
                 Link::Down(why) => why.as_str(),
-                Link::Local(_) => "条件に一致するローカルのリポジトリ／worktree がありません",
-                Link::Live => "条件に一致するリポジトリ／worktree がありません",
+                Link::Local(_) => "ローカルのリポジトリ／worktree が見つかりません",
+                Link::Live => "Noa にリポジトリ／worktree の一覧がありません",
             };
             EmptyState::new("表示できるリポジトリがありません")
                 .message(msg)
@@ -1496,65 +1593,19 @@ impl RepoBrowser {
             let repo_id = next_id;
             next_id += 1;
             self.node_map.push(NodeKind::Repo(ri));
-            let conflict_tag = if repo.conflict_count() > 0 {
-                format!(" ⚠{}", repo.conflict_count())
-            } else {
-                String::new()
-            };
-            let mut repo_item = OutlineItem::new(format!(
-                "{} ({} files){conflict_tag}",
-                repo.name,
-                repo.total_files()
-            ));
+            let mut repo_item = OutlineItem::new(repo_row_title(repo));
 
             for (wi, wt) in repo.worktrees.iter().enumerate() {
                 let wt_id = next_id;
                 next_id += 1;
                 self.node_map.push(NodeKind::Worktree(ri, wi));
-                let act = wt.activity();
-                let act_str = if act == AgentActivity::None {
-                    String::new()
-                } else {
-                    format!(" [{}]", act.badge())
-                };
-                let conf = if wt.has_conflict() { " ⚠衝突" } else { "" };
-                let merge = if wt.merge_conflicts.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ⛔マージ衝突 {}", wt.merge_conflicts.len())
-                };
-                let no_pane = if wt.has_pane() {
-                    ""
-                } else {
-                    " · ペインなし"
-                };
-                let ab = if wt.ahead > 0 || wt.behind > 0 {
-                    format!(" ↑{}↓{}", wt.ahead, wt.behind)
-                } else {
-                    String::new()
-                };
-                let mut wt_item =
-                    OutlineItem::new(format!("{}{ab}{merge}{no_pane}{act_str}{conf}", wt.branch));
+                let mut wt_item = OutlineItem::new(worktree_row_title(wt));
 
                 for (fi, file) in wt.files.iter().enumerate() {
                     let file_id = next_id;
                     next_id += 1;
                     self.node_map.push(NodeKind::File(ri, wi, fi));
-                    let c = if file.conflict_worktrees.is_empty() {
-                        ""
-                    } else {
-                        " ⚠"
-                    };
-                    let m = if wt.is_merge_conflict(&file.path) {
-                        " ⛔"
-                    } else {
-                        ""
-                    };
-                    let title = format!(
-                        "{} {} (+{}/-{}){m}{c}",
-                        file.status, file.path, file.added, file.deleted
-                    );
-                    wt_item = wt_item.child(OutlineItem::new(title));
+                    wt_item = wt_item.child(OutlineItem::new(file_row_title(wt, file)));
                     // While a commit is shown the worktree is the highlighted
                     // node, so choosing a file is a change of selection again.
                     if ri == self.sel_repo
@@ -1605,9 +1656,55 @@ impl RepoBrowser {
         } else {
             crumbs.push("リポジトリ未選択".into());
         }
-        self.path_control = self
-            .tree
-            .insert(Some(self.path_bar_host), PathControl::new(crumbs));
+        self.path_control = self.tree.insert(
+            Some(self.path_bar_host),
+            PathControl::new(crumbs).control_size(scaled_control(ControlSize::Small)),
+        );
+        let summary = self.selection_summary_text();
+        self.tree
+            .update::<Label, _>(self.selection_summary, |l, cx| l.set_text(cx, summary));
+    }
+
+    /// The selected worktree's state, each part in words.
+    fn selection_summary_text(&self) -> String {
+        if self.comparison_pending() {
+            return String::new();
+        }
+        let Some(wt) = self.current_worktree() else {
+            return match self.current_repo() {
+                Some(repo) => repo_row_title(repo),
+                None => String::new(),
+            };
+        };
+        let base = self.comparison_name();
+        let mut parts = Vec::new();
+        if !wt.merge_conflicts.is_empty() {
+            parts.push(format!(
+                "{base} へのマージで衝突を予測 {} ファイル",
+                wt.merge_conflicts.len()
+            ));
+        }
+        let together = wt
+            .files
+            .iter()
+            .filter(|f| !f.conflict_worktrees.is_empty())
+            .count();
+        if together > 0 {
+            parts.push(format!("別の worktree と同時編集 {together} ファイル"));
+        }
+        match wt.activity() {
+            AgentActivity::None if !wt.has_pane() => parts.push("ペインなし".into()),
+            AgentActivity::None => {}
+            act => parts.push(format!("エージェント {}", act.badge())),
+        }
+        parts.push(format!("変更 {} ファイル", wt.files.len()));
+        if wt.ahead > 0 || wt.behind > 0 {
+            parts.push(format!(
+                "{base} より {} コミット先行・{} コミット遅れ",
+                wt.ahead, wt.behind
+            ));
+        }
+        format!("{}: {}", wt.branch, parts.join(" · "))
     }
 
     /// The shown diff body: the commit's `git show`, else the selected file's
@@ -1649,8 +1746,9 @@ impl RepoBrowser {
                 Label::new(message).font_size(crate::appearance::font(12.5)),
             );
             self.gutter = None;
+            let light = self.light_theme();
             self.tree.update::<LogView, _>(self.diff_log, |log, cx| {
-                log.set_lines(cx, vec![colorize_diff_line(message)]);
+                log.set_lines(cx, vec![colorize_diff_line(message, light)]);
             });
             self.shown_diff = None;
             return;
@@ -1726,7 +1824,7 @@ impl RepoBrowser {
                     && wt.is_merge_conflict(&file.path) =>
             {
                 Some(format!(
-                    "⛔ {} へのマージで衝突: {}",
+                    "{} へのマージで衝突: {}",
                     self.comparison_name(),
                     wt.merge_conflicts.join(", ")
                 ))
@@ -1739,7 +1837,7 @@ impl RepoBrowser {
                 .unwrap_or_else(|| "コミットを取得しています…".into());
             (
                 format!(
-                    "{}  ·  コミット  ({} files) · 比較元 {}",
+                    "{}  ·  コミット  ({} ファイル) · 比較元 {}",
                     commit.title(),
                     commit.files,
                     self.comparison_name()
@@ -1779,8 +1877,9 @@ impl RepoBrowser {
                     };
                     (
                         format!(
-                            "{}  ·  {}  (+{} / -{})",
+                            "{}  ·  {} · {}  (+{} / −{})",
                             file.path,
+                            file_status_label(&file.status),
                             self.diff_mode_label(self.diff_mode),
                             file.added,
                             file.deleted
@@ -1840,21 +1939,29 @@ impl RepoBrowser {
         }
 
         let is_merge = merge_shown.is_some();
-        if self.shown_diff.as_deref() != Some(diff_text.as_str()) || self.shown_merge != is_merge {
+        let light = self.light_theme();
+        if self.shown_diff.as_deref() != Some(diff_text.as_str())
+            || self.shown_merge != is_merge
+            || self.shown_light != light
+        {
             let lines: Vec<LogLine> = if is_merge {
                 self.gutter = Gutter::numbered(&diff_text);
-                merge_lines(&diff_text, self.gutter.as_ref())
+                merge_lines(&diff_text, self.gutter.as_ref(), light)
             } else {
                 self.gutter = Gutter::of(&diff_text);
                 match &self.gutter {
                     Some(gutter) => diff_text
                         .lines()
                         .enumerate()
-                        .map(|(i, line)| gutter.line(i, line))
+                        .map(|(i, line)| gutter.line(i, line, light))
                         .collect(),
-                    None => diff_text.lines().map(colorize_diff_line).collect(),
+                    None => diff_text
+                        .lines()
+                        .map(|line| colorize_diff_line(line, light))
+                        .collect(),
                 }
             };
+            self.shown_light = light;
             self.tree
                 .update::<LogView, _>(self.diff_log, |log, cx| log.set_lines(cx, lines));
             self.shown_diff = Some(diff_text);
@@ -2024,31 +2131,22 @@ impl RepoBrowser {
         self.clear_children(self.status_leading, text);
         self.clear_children(self.status_trailing, text);
 
-        let (badge_label, tone) = match (&self.source, &self.link) {
-            (Source::Demo, _) => ("DEMO", Tone::Accent),
-            (_, Link::Live) => ("LIVE", Tone::Success),
-            (_, Link::Local(_)) => ("ローカル閲覧", Tone::Warning),
-            (_, Link::Connecting) => ("接続中", Tone::Warning),
-            (_, Link::Down(_)) => ("オフライン", Tone::Critical),
-        };
+        let (badge_label, tone, sentence) =
+            link_status(matches!(self.source, Source::Demo), &self.link);
         self.tree.insert(
             Some(self.status_leading),
             Badge::text(badge_label).tone(tone),
         );
-
-        let (repos, wts, files, conflicts) = self.filtered.totals();
-        self.tree.insert(
-            Some(self.status_leading),
-            Label::new(format!("{repos} repos · {wts} worktrees · {files} files"))
-                .font_size(crate::appearance::font(11.5))
-                .color(Role::Muted),
-        );
-        if conflicts > 0 {
+        if !sentence.is_empty() {
             self.tree.insert(
                 Some(self.status_leading),
-                Badge::text(format!("⚠ 衝突 {conflicts}")).tone(Tone::Warning),
+                Label::new(sentence)
+                    .font_size(crate::appearance::font(11.5))
+                    .color(Role::Muted)
+                    .max_lines(1),
             );
         }
+
         let merge_conflicts = if self.comparison_pending() {
             0
         } else {
@@ -2057,25 +2155,58 @@ impl RepoBrowser {
         if merge_conflicts > 0 {
             self.tree.insert(
                 Some(self.status_leading),
-                Badge::text(format!("⛔ マージ衝突 {merge_conflicts}")).tone(Tone::Critical),
+                Badge::text(format!("マージ衝突 {merge_conflicts}")).tone(Tone::Critical),
             );
         }
-
-        for (sc, text) in [
-            (Shortcut::command('k'), "検索"),
-            (Shortcut::command('f'), "差分検索"),
-            (SHELL_SHORTCUT, "シェル"),
-            (EDITOR_SHORTCUT, "エディタ"),
-            (QUOTE_SHORTCUT, "引用"),
-            (Shortcut::command('b'), "右パネル"),
-        ] {
-            self.tree
-                .insert(Some(self.status_trailing), Kbd::shortcut(sc));
+        let (repos, wts, files, conflicts) = self.filtered.totals();
+        if conflicts > 0 {
             self.tree.insert(
+                Some(self.status_leading),
+                Badge::text(format!("同時編集 {conflicts}")).tone(Tone::Warning),
+            );
+        }
+        self.tree.insert(
+            Some(self.status_leading),
+            Label::new(format!(
+                "{repos} リポジトリ · {wts} worktree · {files} ファイル"
+            ))
+            .font_size(crate::appearance::font(11.5))
+            .color(Role::Muted)
+            .max_lines(1),
+        );
+
+        for (keys, text) in [
+            ("⌘F", "差分内を検索"),
+            ("⌘L", "引用"),
+            ("⌘T", "シェル"),
+            ("⌘E", "エディタ"),
+            ("⌘B", "右パネル"),
+        ] {
+            let hint = self.tree.insert(
                 Some(self.status_trailing),
+                Container::new(Style {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    gap: LayoutSize {
+                        width: length(4.0),
+                        height: length(0.0),
+                    },
+                    margin: LayoutRect {
+                        left: length(crate::appearance::space(8.0)),
+                        right: length(0.0),
+                        top: length(0.0),
+                        bottom: length(0.0),
+                    },
+                    ..Default::default()
+                }),
+            );
+            self.tree.insert(Some(hint), Kbd::new([keys]));
+            self.tree.insert(
+                Some(hint),
                 Label::new(text)
                     .font_size(crate::appearance::font(11.0))
-                    .color(Role::Muted),
+                    .color(Role::Muted)
+                    .max_lines(1),
             );
         }
     }
@@ -2263,13 +2394,65 @@ impl RepoBrowser {
     }
 
     fn toggle_inspector(&mut self) {
-        let collapsed = self
+        let collapsed = self.inspector_collapsed();
+        self.inspector_choice = Some(!collapsed);
+        self.set_inspector_collapsed(!collapsed);
+    }
+
+    /// The terminal lines that fill the panel below the tabs, the drop zone
+    /// kept, once the panel is laid out and showing the terminal; the fewest
+    /// while the panel is folded, so its rail never holds the window open.
+    fn terminal_rows_to_fill(&self) -> Option<usize> {
+        if self.inspector_collapsed() {
+            return Some(TERMINAL_MIN_ROWS);
+        }
+        let wrap = self.tree.layout(self.side_wrap)?.rect;
+        let tabs = self.tree.layout(self.side_tabs)?.rect;
+        let term = self.tree.layout(self.terminal)?.rect;
+        if term.height <= 0.0 {
+            return None;
+        }
+        let line = noa_gpui_text::TextStyle::new(crate::appearance::font(12.0)).line_height;
+        let chrome = term.height - self.terminal_rows as f32 * line;
+        let slack = wrap.height - crate::appearance::space(6.0) - (tabs.y + tabs.height);
+        let room = term.height + slack - chrome;
+        Some(((room / line).floor() as usize).max(TERMINAL_MIN_ROWS))
+    }
+
+    /// Folds or opens the right panel without the rail's animation, for a
+    /// window that opens at that width: the split's restorable view state
+    /// applies a fold at once.
+    fn open_inspector_folded(&mut self, fold: bool) {
+        use noa_gpui_core::Widget as _;
+        let Some(state) = self
             .tree
             .get::<SplitView>(self.outer_split)
-            .is_some_and(|s| s.is_collapsed(1));
+            .and_then(|s| s.save_state())
+        else {
+            return;
+        };
+        self.tree.set_hidden(self.side_tabs, fold);
+        let sizes = state.split(";collapsed:").next().unwrap_or_default();
+        let state = format!("{sizes};collapsed:{}", if fold { "1" } else { "" });
         self.tree.update::<SplitView, _>(self.outer_split, |s, cx| {
-            s.set_collapsed(cx, 1, !collapsed);
+            s.restore_state(cx, &state);
         });
+    }
+
+    fn inspector_collapsed(&self) -> bool {
+        self.tree
+            .get::<SplitView>(self.outer_split)
+            .is_some_and(|s| s.is_collapsed(1))
+    }
+
+    fn set_inspector_collapsed(&mut self, collapsed: bool) {
+        // The rail is the way back, not a slice of the panel's content.
+        self.tree.set_hidden(self.side_tabs, collapsed);
+        if self.inspector_collapsed() != collapsed {
+            self.tree.update::<SplitView, _>(self.outer_split, |s, cx| {
+                s.set_collapsed(cx, 1, collapsed);
+            });
+        }
     }
 
     fn open_find_bar(&mut self) {
@@ -3337,6 +3520,13 @@ impl RepoBrowser {
                 self.focus_selected_pane();
             } else if message.source == self.toggle_side_btn {
                 self.toggle_inspector();
+            } else if Some(message.source) == self.clear_filter_btn {
+                self.tokens.clear();
+                self.tree
+                    .update::<TokenField, _>(self.token_field, |field, cx| {
+                        field.set_tokens(cx, Vec::<String>::new());
+                    });
+                self.sync_views(text);
             } else if message.source == self.quote_btn {
                 self.quote_selected_diff();
             } else if message.source == self.clear_btn {
@@ -3353,6 +3543,9 @@ impl RepoBrowser {
 impl Screen for RepoBrowser {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
+        if self.light_theme() != self.shown_light {
+            self.appearance_changed = true;
+        }
     }
     fn tree(&self) -> &UiTree {
         &self.tree
@@ -3364,7 +3557,39 @@ impl Screen for RepoBrowser {
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.poll_live(text);
+        if std::mem::take(&mut self.appearance_changed) {
+            self.rebuild_diff_view(text);
+        }
+        if self.inspector_choice.is_none() {
+            let fold = viewport.width < INSPECTOR_MIN_WINDOW;
+            let opened = self
+                .tree
+                .layout(self.side_wrap)
+                .is_some_and(|l| l.rect.width > 0.0);
+            if opened {
+                self.set_inspector_collapsed(fold);
+            } else if fold != self.inspector_collapsed() {
+                self.open_inspector_folded(fold);
+            }
+        }
+        // The key hints only where they fit beside the status, uncut.
+        self.tree.set_hidden(
+            self.status_trailing,
+            viewport.width < STATUS_HINTS_MIN_WIDTH * crate::appearance::font(1.0),
+        );
         let mut changed = self.tree.prepare(viewport, text).is_some();
+        if let Some(rows) = self.terminal_rows_to_fill()
+            && rows != self.terminal_rows
+        {
+            self.terminal_rows = rows;
+            self.clear_children(self.terminal_host, text);
+            self.terminal = self
+                .tree
+                .insert(Some(self.terminal_host), terminal_widget(rows));
+            self.last_terminal_key = TerminalShown::Nothing;
+            self.update_terminal();
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
         if let Some(host) = self.tree.layout(self.browser_host) {
             let size = browser_size_for(host.rect.width, host.rect.height);
             if size != self.browser_size {
@@ -3385,6 +3610,182 @@ impl Screen for RepoBrowser {
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
         self.handle_message(&message, text);
+    }
+}
+
+/// A repository's row: its name, its changed files, and files another
+/// worktree also edits.
+fn repo_row_title(repo: &Repo) -> String {
+    let mut title = format!("{}  {} ファイル", repo.name, repo.total_files());
+    if repo.conflict_count() > 0 {
+        title.push_str(&format!(" · 同時編集 {}", repo.conflict_count()));
+    }
+    title
+}
+
+/// The states of a worktree that call for attention, most urgent first.
+fn worktree_states(wt: &Worktree) -> Vec<String> {
+    let mut states = Vec::new();
+    if !wt.merge_conflicts.is_empty() {
+        states.push(format!("マージ衝突 {}", wt.merge_conflicts.len()));
+    }
+    match wt.activity() {
+        AgentActivity::Waiting => states.push(AgentActivity::Waiting.badge().into()),
+        AgentActivity::None if !wt.has_pane() => states.push("ペインなし".into()),
+        _ => {}
+    }
+    if wt.has_conflict() {
+        states.push("同時編集".into());
+    }
+    states
+}
+
+/// A worktree's row: its branch, then what needs attention, so a narrow
+/// column cuts the least urgent part first.
+fn worktree_row_title(wt: &Worktree) -> String {
+    let states = worktree_states(wt);
+    if states.is_empty() {
+        wt.branch.clone()
+    } else {
+        format!("{}  {}", wt.branch, states.join(" · "))
+    }
+}
+
+/// A changed file's row: its path, a predicted merge conflict or a file
+/// another worktree also edits, then the line counts.
+fn file_row_title(wt: &Worktree, file: &ChangedFile) -> String {
+    let mut title = file.path.clone();
+    if wt.is_merge_conflict(&file.path) {
+        title.push_str("  マージ衝突");
+    }
+    if !file.conflict_worktrees.is_empty() {
+        title.push_str("  同時編集");
+    }
+    title.push_str(&format!("  +{} −{}", file.added, file.deleted));
+    title
+}
+
+/// Git's one-letter status of a changed file, in words.
+fn file_status_label(status: &str) -> &str {
+    match status {
+        "M" => "変更",
+        "A" => "追加",
+        "D" => "削除",
+        "R" => "名前変更",
+        "C" => "コピー",
+        "T" => "種別変更",
+        "U" => "未解決の競合",
+        "?" => "未追跡",
+        other => other,
+    }
+}
+
+/// The header band's slots: the screen's context after its name, and its
+/// actions at the trailing edge.
+struct HeaderParts {
+    context: WidgetId,
+    actions: WidgetId,
+}
+
+/// The header band every Noa widget window opens with: the screen name as
+/// the menu names it, what it is looking at, then its actions.
+fn insert_header(tree: &mut UiTree, root: WidgetId) -> HeaderParts {
+    let band = tree.insert(
+        Some(root),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: LayoutSize {
+                width: length(crate::appearance::space(12.0)),
+                height: length(0.0),
+            },
+            padding: LayoutRect {
+                left: length(crate::appearance::space(12.0)),
+                right: length(crate::appearance::space(10.0)),
+                top: length(crate::appearance::space(8.0)),
+                bottom: length(crate::appearance::space(4.0)),
+            },
+            size: LayoutSize {
+                width: percent(1.0),
+                height: auto(),
+            },
+            ..Default::default()
+        })
+        .background(Role::SurfaceAlt),
+    );
+    tree.insert(
+        Some(band),
+        Label::new(SCREEN_NAME)
+            .font_size(crate::appearance::font(15.0))
+            .weight(600)
+            .max_lines(1),
+    );
+    let context = tree.insert(
+        Some(band),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            flex_basis: length(0.0),
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: auto(),
+            },
+            overflow: noa_gpui_core::style::Point {
+                x: Overflow::Hidden,
+                y: Overflow::Visible,
+            },
+            ..Default::default()
+        }),
+    );
+    let actions = tree.insert(
+        Some(band),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: LayoutSize {
+                width: length(crate::appearance::space(8.0)),
+                height: length(0.0),
+            },
+            ..Default::default()
+        }),
+    );
+    HeaderParts { context, actions }
+}
+
+const SCREEN_NAME: &str = "Repo Browser";
+
+/// The toolkit's segments, menus and breadcrumbs size their text by control
+/// size alone, so the size follows the user's text scale.
+fn scaled_control(base: ControlSize) -> ControlSize {
+    let scale = crate::appearance::font(1.0);
+    match base {
+        _ if scale >= 1.3 => ControlSize::Large,
+        ControlSize::Mini | ControlSize::Small if scale >= 1.15 => ControlSize::Regular,
+        size => size,
+    }
+}
+
+/// Where the data comes from, said once at the leading edge of the status
+/// bar: the badge, its tone, and the sentence after it.
+fn link_status(demo: bool, link: &Link) -> (&'static str, Tone, String) {
+    match (demo, link) {
+        (true, _) => (
+            "デモ",
+            Tone::Neutral,
+            "サンプルデータ。送信・起動は行いません".into(),
+        ),
+        (false, Link::Live) => ("Noa 接続中", Tone::Neutral, String::new()),
+        (false, Link::Local(why)) => (
+            "ローカル閲覧",
+            Tone::Warning,
+            format!("Noa 未接続（{why}）。差分の確認と引用はできます"),
+        ),
+        (false, Link::Connecting) => ("Noa に接続中…", Tone::Neutral, String::new()),
+        (false, Link::Down(why)) => ("Noa 未接続", Tone::Critical, why.clone()),
     }
 }
 
@@ -3524,9 +3925,23 @@ const PROMPT_MIN_HEIGHT: f32 = 220.0;
 const SHOW_MERGE_LABEL: &str = "マージ衝突を表示";
 const BACK_TO_DIFF_LABEL: &str = "差分に戻る";
 const CLEAR_LABEL: &str = "クリア";
+const CLEAR_FILTER_LABEL: &str = "フィルタを解除";
 const RESTORE_LABEL: &str = "元に戻す";
 
+const TERMINAL_MIN_ROWS: usize = 6;
+
+fn terminal_widget(rows: usize) -> Terminal {
+    Terminal::new()
+        .font_size(crate::appearance::font(12.0))
+        .rows(rows)
+}
+
 const BROWSER_HEIGHT: f32 = 240.0;
+/// The window width, at 100% text, from which the status bar has room for
+/// its key hints.
+const STATUS_HINTS_MIN_WIDTH: f32 = 1100.0;
+/// Below this window width the right panel starts folded to its rail.
+const INSPECTOR_MIN_WINDOW: f32 = 960.0;
 const BROWSER_COLUMN: f32 = 310.0;
 /// The browser shows three columns (repository, worktree, file) when its
 /// pane is wide enough, and never squeezes a column below this.
@@ -3695,13 +4110,13 @@ impl Gutter {
     }
 
     /// A plain file's line `n` behind its one-column gutter.
-    fn numbered_line(&self, raw: &str, n: Option<u32>, style: LineStyle) -> LogLine {
+    fn numbered_line(&self, raw: &str, n: Option<u32>, style: LineStyle, light: bool) -> LogLine {
         let num = n.map(|n| n.to_string()).unwrap_or_default();
-        styled_line(format!("{num:>w$} │ {raw}", w = self.digits), style)
+        styled_line(format!("{num:>w$} │ {raw}", w = self.digits), style, light)
     }
 
     /// Line `i` of the diff, `raw`, behind its gutter.
-    fn line(&self, i: usize, raw: &str) -> LogLine {
+    fn line(&self, i: usize, raw: &str, light: bool) -> LogLine {
         let (old, new) = self.numbers[i];
         let num = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
         let text = format!("{:>w$} {:>w$} │ {raw}", num(old), num(new), w = self.digits);
@@ -3723,7 +4138,7 @@ impl Gutter {
             // Outside a hunk the line is a header, or a hunk's `@@` line.
             (None, None) => diff_line_style(raw),
         };
-        styled_line(text, style)
+        styled_line(text, style, light)
     }
 
     /// `text` (lines copied from the log view) without the gutter.
@@ -3900,19 +4315,19 @@ fn diff_line_style(line: &str) -> LineStyle {
     }
 }
 
-fn styled_line(text: String, (color, background): LineStyle) -> LogLine {
+fn styled_line(text: String, (color, background): LineStyle, light: bool) -> LogLine {
     let mut line = LogLine::new(text);
     if let Some(color) = color {
-        line = line.color(color);
+        line = line.color(diff_color(color, light));
     }
     if let Some(fill) = background {
-        line = line.background(fill);
+        line = line.background(diff_color(fill, light));
     }
     line
 }
 
-fn colorize_diff_line(line: &str) -> LogLine {
-    styled_line(line.to_owned(), diff_line_style(line))
+fn colorize_diff_line(line: &str, light: bool) -> LogLine {
+    styled_line(line.to_owned(), diff_line_style(line), light)
 }
 
 /// The style of each line of a merge preview: conflict markers stand out,
@@ -4020,14 +4435,14 @@ fn conflict_blocks(text: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The log lines of a merge preview, numbered when `gutter` is given.
-fn merge_lines(text: &str, gutter: Option<&Gutter>) -> Vec<LogLine> {
+fn merge_lines(text: &str, gutter: Option<&Gutter>, light: bool) -> Vec<LogLine> {
     let styles = merge_line_styles(text);
     text.lines()
         .zip(styles)
         .enumerate()
         .map(|(i, (line, style))| match gutter {
-            Some(gutter) => gutter.numbered_line(line, gutter.numbers[i].1, style),
-            None => styled_line(line.to_owned(), style),
+            Some(gutter) => gutter.numbered_line(line, gutter.numbers[i].1, style, light),
+            None => styled_line(line.to_owned(), style, light),
         })
         .collect()
 }
@@ -4439,7 +4854,7 @@ mod tests {
             .collect();
         assert_eq!(
             badges.first().map(String::as_str),
-            Some("LIVE"),
+            Some("Noa 接続中"),
             "{badges:?}"
         );
     }
@@ -4728,19 +5143,146 @@ mod tests {
     #[test]
     fn quote_shortcut_is_shown_in_the_status_bar() {
         let h = LiveHarness::new();
-        let hints: Vec<String> = h
-            .screen
-            .tree()
+        let tree = h.screen.tree();
+        let hints: Vec<(Vec<String>, String)> = tree
             .children(h.screen.status_trailing)
             .iter()
-            .filter_map(|id| {
-                h.screen
-                    .tree()
-                    .get::<Label>(*id)
+            .map(|&hint| {
+                let parts = tree.children(hint);
+                let keys = parts
+                    .iter()
+                    .find_map(|id| tree.get::<Kbd>(*id))
+                    .map(|k| k.keys().to_vec())
+                    .unwrap_or_default();
+                let label = parts
+                    .iter()
+                    .find_map(|id| tree.get::<Label>(*id))
                     .map(|l| l.text().to_owned())
+                    .unwrap_or_default();
+                (keys, label)
             })
             .collect();
-        assert!(hints.contains(&"引用".to_owned()), "{hints:?}");
+        assert!(
+            hints.contains(&(vec!["⌘L".to_owned()], "引用".to_owned())),
+            "{hints:?}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_window_opens_with_the_right_panel_folded_until_the_user_opens_it() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        let narrow = Size::new(720.0, 640.0);
+        screen.prepare(narrow, &mut text);
+        assert!(screen.inspector_collapsed());
+        let side = screen.tree().layout(screen.outer_split).unwrap().rect;
+        assert!(side.width <= narrow.width, "{side:?}");
+        let browser = screen.tree().layout(screen.browser).unwrap().rect;
+        assert_eq!(
+            screen
+                .tree()
+                .get::<BrowserView>(screen.browser)
+                .unwrap()
+                .column_count(),
+            3
+        );
+        assert!(
+            3.0 * screen.browser_size.1 <= browser.width + 1.0,
+            "{browser:?}"
+        );
+
+        screen.prepare(Size::new(1280.0, 800.0), &mut text);
+        assert!(!screen.inspector_collapsed());
+
+        screen.toggle_inspector();
+        screen.prepare(Size::new(1280.0, 800.0), &mut text);
+        assert!(screen.inspector_collapsed(), "the user's fold stays");
+        screen.toggle_inspector();
+        screen.prepare(narrow, &mut text);
+        assert!(!screen.inspector_collapsed(), "the user's choice wins");
+    }
+
+    #[test]
+    fn the_status_bar_stays_in_the_window_and_the_terminal_fills_the_panel() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        for viewport in [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)] {
+            screen.prepare(viewport, &mut text);
+            let root = screen
+                .tree()
+                .children(screen.tree().root().unwrap())
+                .to_vec();
+            let bar = screen.tree().layout(*root.last().unwrap()).unwrap().rect;
+            assert!(
+                bar.y + bar.height <= viewport.height + 0.5,
+                "{viewport:?} {bar:?}"
+            );
+        }
+        screen.prepare(Size::new(1280.0, 800.0), &mut text);
+        assert!(screen.terminal_rows > 20, "{}", screen.terminal_rows);
+        let wrap = screen.tree().layout(screen.side_wrap).unwrap().rect;
+        let tabs = screen.tree().layout(screen.side_tabs).unwrap().rect;
+        assert!(tabs.y + tabs.height <= wrap.height, "{tabs:?} {wrap:?}");
+    }
+
+    #[test]
+    fn the_selected_worktree_is_summarized_in_words() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(Size::new(1280.0, 800.0), &mut text);
+        let summary = screen
+            .tree()
+            .get::<Label>(screen.selection_summary)
+            .unwrap()
+            .text()
+            .to_owned();
+        assert!(
+            summary.starts_with("feat/pane-subscriptions: "),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("main へのマージで衝突を予測 1 ファイル"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("main より 3 コミット先行・2 コミット遅れ"),
+            "{summary}"
+        );
+        assert!(
+            !summary.contains('↑') && !summary.contains('⛔'),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn a_filter_that_hides_every_worktree_offers_to_clear_it() {
+        let mut h = LiveHarness::new();
+        h.deliver(snapshot(DiffMode::Unstaged, None));
+        h.screen.tokens = vec!["branch:nothing-matches".into()];
+        h.screen.sync_views(&mut h.text);
+        assert!(h.screen.filtered.repos.is_empty());
+        let clear = h.screen.clear_filter_btn.expect("a way back");
+        h.screen.tree.set_focus(Some(clear));
+        dispatch(&mut h, vec![key(noa_gpui_core::Key::Space)]);
+        assert!(h.screen.tokens.is_empty());
+        assert!(!h.screen.filtered.repos.is_empty());
+        assert!(h.screen.clear_filter_btn.is_none());
+        let field = h
+            .screen
+            .tree()
+            .get::<TokenField>(h.screen.token_field)
+            .unwrap();
+        assert!(field.tokens().is_empty());
+    }
+
+    #[test]
+    fn key_hints_give_way_to_the_status_in_a_narrow_window() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(Size::new(1280.0, 800.0), &mut text);
+        assert!(!screen.tree().is_hidden(screen.status_trailing));
+        screen.prepare(Size::new(720.0, 640.0), &mut text);
+        assert!(screen.tree().is_hidden(screen.status_trailing));
     }
 
     #[test]
@@ -4992,13 +5534,16 @@ mod tests {
 
         let row = browser_title(&h.screen, |k| matches!(k, NodeKind::Worktree(0, 1)));
         assert!(row.contains("ペインなし"), "{row}");
-        assert!(row.contains("⛔マージ衝突 1"), "{row}");
-        assert!(row.contains("⚠衝突"), "same-file marking kept: {row}");
+        assert!(row.contains("マージ衝突 1"), "{row}");
+        assert!(row.contains("同時編集"), "same-file marking kept: {row}");
         let file = browser_title(&h.screen, |k| matches!(k, NodeKind::File(0, 1, 0)));
-        assert!(file.contains('⛔') && file.contains('⚠'), "{file}");
+        assert!(
+            file.contains("マージ衝突") && file.contains("同時編集"),
+            "{file}"
+        );
         // The worktree with a pane predicts no merge conflict on its a.rs.
         let main_file = browser_title(&h.screen, |k| matches!(k, NodeKind::File(0, 0, 0)));
-        assert!(!main_file.contains('⛔'), "{main_file}");
+        assert!(!main_file.contains("マージ衝突"), "{main_file}");
 
         let header = badge_labels(&h.screen, h.screen.diff_header);
         assert!(
@@ -5006,7 +5551,7 @@ mod tests {
             "{header:?}"
         );
         let status = badge_labels(&h.screen, h.screen.status_leading);
-        assert!(status.contains(&"⛔ マージ衝突 1".to_owned()), "{status:?}");
+        assert!(status.contains(&"マージ衝突 1".to_owned()), "{status:?}");
 
         let term = h.screen.tree().get::<Terminal>(h.screen.terminal).unwrap();
         let shown: Vec<String> = (0..6).map(|row| term.line_text(row)).collect();
@@ -6675,7 +7220,7 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
         assert!(
             labels_in(&h.screen, h.screen.diff_header)
                 .join("\n")
-                .contains("vs develop")
+                .contains("develop との差分")
         );
         assert!(
             labels_in(&h.screen, h.screen.commit_head)
@@ -6826,9 +7371,9 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
         h.deliver(local);
         assert!(badge_labels(&h.screen, h.screen.status_leading).contains(&"ローカル閲覧".into()));
         assert!(
-            labels_in(&h.screen, h.screen.comparison_host)
+            labels_in(&h.screen, h.screen.status_leading)
                 .join("\n")
-                .contains("Noa 未接続")
+                .contains("Noa 未接続（server-enable がオフです）")
         );
         h.screen.quote_selected_diff();
         assert!(prompt_text(&h.screen).contains("+local change"));
@@ -7048,7 +7593,7 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
                         let gutter = Gutter::of(&big).unwrap();
                         big.lines()
                             .enumerate()
-                            .map(|(i, line)| gutter.line(i, line))
+                            .map(|(i, line)| gutter.line(i, line, false))
                             .count()
                     });
                     assert_eq!(n, lines);

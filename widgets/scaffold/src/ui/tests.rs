@@ -237,6 +237,59 @@ fn the_header_shows_repo_commit_score_and_scan_time() {
 }
 
 #[test]
+fn a_real_project_shows_no_mode_badge() {
+    let (s, _, _) = demo_screen();
+    assert!(labels_under(&s.tree, s.ids.mode).is_empty());
+}
+
+#[test]
+fn only_checks_that_need_work_carry_a_tag() {
+    let (mut s, _, mut text) = demo_screen();
+    key_small(&mut s, &mut text, Key::Char('0'));
+    let mut tagged = Vec::new();
+    let mut quiet = Vec::new();
+    for (row, item) in &s.rows {
+        let Item::Setup(_) = item else { continue };
+        let tags: Vec<String> = descendants(&s.tree, *row)
+            .into_iter()
+            .filter_map(|id| s.tree.get::<Tag>(id).map(|t| t.text().to_owned()))
+            .collect();
+        let labels = labels_under(&s.tree, *row);
+        if has(&labels, "見つかりました") {
+            quiet.push(tags);
+        } else {
+            tagged.push(tags);
+        }
+    }
+    assert_eq!(quiet.len(), 4);
+    assert!(quiet.iter().all(Vec::is_empty), "{quiet:?}");
+    assert_eq!(tagged, vec![vec!["これから整える".to_owned()]; 2]);
+}
+
+#[test]
+fn the_setup_card_fills_one_next_step_and_enter_still_opens_the_detail() {
+    let (mut s, _, mut text) = demo_screen();
+    key_small(&mut s, &mut text, Key::Char('0'));
+    let filled: Vec<String> = s
+        .presses
+        .iter()
+        .filter_map(|(id, _)| s.tree.get::<Button>(*id))
+        .filter(|b| b.key_equivalent() == Some(noa_gpui_core::Shortcut::key(Key::Enter)))
+        .map(|b| b.label().to_owned())
+        .collect();
+    assert_eq!(filled, ["不足を整える作業指示を確認"]);
+    key_small(&mut s, &mut text, Key::Enter);
+    assert!(s.detail_open);
+    assert!(s.setup_preview.is_none());
+}
+
+fn descendants(tree: &UiTree, id: WidgetId) -> Vec<WidgetId> {
+    std::iter::once(id)
+        .chain(tree.children(id).iter().flat_map(|c| descendants(tree, *c)))
+        .collect()
+}
+
+#[test]
 fn no_score_without_a_registry_or_with_an_unknown_source() {
     let mut state = demo::state();
     state.registry = Err(LoadError::Absent);
@@ -391,7 +444,7 @@ fn the_sources_tab_lists_every_source_and_unknown_errors() {
     assert_eq!(s.items(Tab::Sources).len(), 18);
     assert!(has(&labels, "不明"));
     assert!(has(&labels, "anchor not found: fn launch_args"));
-    assert_eq!(labels.iter().filter(|l| *l == "ok").count(), 17);
+    assert_eq!(labels.iter().filter(|l| *l == "読込済み").count(), 17);
 }
 
 #[test]
@@ -640,7 +693,11 @@ fn the_demo_refuses_to_record() {
     let mut s = Scaffold::new(Box::new(demo::Demo));
     let mut text = TextStore::new(Default::default());
     s.prepare(window(), &mut text);
-    assert!(has(&header(&s), "デモ表示 · 最終スキャン 2026-11-26 09:30"));
+    assert!(has(&header(&s), "最終スキャン 2026-11-26 09:30"));
+    assert!(!has(&header(&s), "デモ"), "{:?}", header(&s));
+    let mode = labels_under(&s.tree, s.ids.mode);
+    assert_eq!(mode.first().map(String::as_str), Some("デモ"), "{mode:?}");
+    assert!(has(&mode, "記録しません"), "{mode:?}");
     key(&mut s, &mut text, '2');
     key(&mut s, &mut text, 't');
     assert!(has(&header_notice(&s), "デモ表示のため記録しません"));

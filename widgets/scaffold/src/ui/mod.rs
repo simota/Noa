@@ -13,7 +13,7 @@ mod style;
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, Pressable, ScrollView, SegmentMode,
+    Button, ButtonClicked, Container, ControlSize, Kbd, Label, Pressable, ScrollView, SegmentMode,
     SegmentedControl, SelectionChanged, Tag, TextArea, TextChanged, TextField, TextSubmitted, Tone,
 };
 use noa_gpui_core::{
@@ -105,6 +105,9 @@ enum Press {
 
 /// The widgets the screen updates in place.
 struct Ids {
+    /// What the window shows besides the project (the demo), at the
+    /// footer's leading edge.
+    mode: WidgetId,
     repo: WidgetId,
     commit: WidgetId,
     score: WidgetId,
@@ -165,40 +168,49 @@ impl Scaffold {
         let header = tree.insert(
             Some(root),
             Container::new(Style {
-                padding: LayoutRect::length(GUTTER),
-                ..style::column(10.0)
+                padding: LayoutRect {
+                    left: length(GUTTER),
+                    right: length(GUTTER),
+                    top: length(crate::appearance::space(12.0)),
+                    bottom: length(crate::appearance::space(12.0)),
+                },
+                ..style::column(crate::appearance::space(10.0))
             })
             .background(Role::Surface),
         );
-        let identity = tree.insert(Some(header), Container::new(row(12.0)));
-        tree.insert(
-            Some(identity),
-            Label::new("足場")
-                .font_size(crate::appearance::font(20.0))
-                .weight(700),
-        );
-        let repo_host = tree.insert(Some(identity), Container::new(grow()));
+        let band = insert_header_band(&mut tree, header);
         let repo = tree.insert(
-            Some(repo_host),
+            Some(band.context),
             Label::new("")
                 .font_size(crate::appearance::font(12.0))
                 .max_lines(1)
                 .color(Role::Muted),
         );
-        let rescan = tree.insert(Some(identity), Button::new("再スキャン (R)"));
-        let status = tree.insert(Some(header), Container::new(row(10.0)));
-        let score = tree.insert(Some(status), Tag::new(""));
-        let commit = tree.insert(Some(status), Tag::new(""));
+        let commit = tree.insert(Some(band.context), Tag::new(""));
+        let score = tree.insert(Some(band.context), Tag::new(""));
         let scanned = tree.insert(
-            Some(status),
+            Some(band.context),
             Label::new("")
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted),
+                .font_size(crate::appearance::font(11.5))
+                .color(Role::Muted)
+                .max_lines(1),
         );
-        let navigation = tree.insert(Some(header), Container::new(row(12.0)));
+        let rescan = tree.insert(Some(band.actions), Button::new("再スキャン (R)"));
+        let navigation = tree.insert(
+            Some(header),
+            Container::new(Style {
+                flex_wrap: noa_gpui_core::style::FlexWrap::Wrap,
+                gap: LayoutSize {
+                    width: length(crate::appearance::space(12.0)),
+                    height: length(crate::appearance::space(8.0)),
+                },
+                ..row(12.0)
+            }),
+        );
         let tabs = tree.insert(
             Some(navigation),
             SegmentedControl::new(Tab::ALL.map(Tab::label), SegmentMode::SelectOne)
+                .control_size(scaled_control(ControlSize::Regular))
                 .with_selected(&[0]),
         );
         let search = tree.insert(
@@ -208,14 +220,14 @@ impl Scaffold {
         let filter = tree.insert(
             Some(navigation),
             SegmentedControl::new(["すべて", "要対応"], SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(scaled_control(ControlSize::Small))
                 .with_selected(&[0]),
         );
-        let count_host = tree.insert(Some(navigation), Container::new(grow()));
+        let count_host = tree.insert(Some(navigation), Container::new(row(0.0)));
         let count = tree.insert(
             Some(count_host),
             Label::new("")
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(11.5))
                 .color(Role::Muted)
                 .max_lines(1),
         );
@@ -273,19 +285,37 @@ impl Scaffold {
         let footer = tree.insert(
             Some(root),
             Container::new(Style {
+                flex_direction: FlexDirection::Row,
+                align_items: noa_gpui_core::style::AlignItems::CENTER,
+                flex_wrap: noa_gpui_core::style::FlexWrap::Wrap,
+                gap: LayoutSize {
+                    width: length(crate::appearance::space(14.0)),
+                    height: length(crate::appearance::space(4.0)),
+                },
                 padding: LayoutRect {
                     left: length(GUTTER),
                     right: length(GUTTER),
-                    top: length(8.0),
-                    bottom: length(8.0),
+                    top: length(crate::appearance::space(6.0)),
+                    bottom: length(crate::appearance::space(6.0)),
                 },
-                ..style::column(0.0)
+                flex_shrink: 0.0,
+                ..Default::default()
             })
             .background(Role::Surface),
         );
-        tree.insert(Some(footer), Label::new(
-            "0 セットアップ · 1 資産 · 2 改善候補 · 3 情報源    ↑↓ 選択 · Enter 詳細 · / 検索 · Esc 戻る · R 再スキャン"
-        ).font_size(crate::appearance::font(10.0)).color(Role::Muted).max_lines(1));
+        let mode = tree.insert(Some(footer), Container::new(row(8.0)));
+        tree.insert(Some(footer), Container::new(grow()));
+        for (keys, what) in KEY_HINTS {
+            let hint = tree.insert(Some(footer), Container::new(row(4.0)));
+            tree.insert(Some(hint), Kbd::new([keys]));
+            tree.insert(
+                Some(hint),
+                Label::new(what)
+                    .font_size(crate::appearance::font(11.0))
+                    .color(Role::Muted)
+                    .max_lines(1),
+            );
+        }
 
         let mut backend = backend;
         let state = backend.scan();
@@ -305,6 +335,7 @@ impl Scaffold {
             swallow: None,
             reveal: false,
             ids: Ids {
+                mode,
                 repo,
                 commit,
                 score,
@@ -323,9 +354,25 @@ impl Scaffold {
             rows: Vec::new(),
             presses: Vec::new(),
         };
+        screen.show_mode();
         // Nothing is laid out yet: any store serves the first build.
         screen.rebuild(&mut TextStore::new(Default::default()));
         screen
+    }
+
+    fn show_mode(&mut self) {
+        let Some((badge, tone, sentence)) = mode_status(self.backend.is_demo()) else {
+            return;
+        };
+        self.tree
+            .insert(Some(self.ids.mode), Tag::new(badge).tone(tone));
+        self.tree.insert(
+            Some(self.ids.mode),
+            Label::new(sentence)
+                .font_size(crate::appearance::font(11.5))
+                .color(Role::Muted)
+                .max_lines(1),
+        );
     }
 
     /// The selected item of the shown tab.
@@ -670,17 +717,10 @@ impl Scaffold {
             None => "commit 不明".to_owned(),
         };
         let score = self.score_label();
-        let scanned = if self.backend.is_demo() {
-            format!(
-                "デモ表示 · 最終スキャン {}",
-                self.stamp(self.state.scanned_at)
-            )
-        } else {
-            format!("最終スキャン {}", self.stamp(self.state.scanned_at))
-        };
+        let scanned = format!("最終スキャン {}", self.stamp(self.state.scanned_at));
         let tab = self.tab.index();
         let count = format!(
-            "{} / {} 件",
+            "表示 {} / {} 件",
             self.items(self.tab).len(),
             self.all_items(self.tab).len()
         );
@@ -754,7 +794,7 @@ impl Scaffold {
                         "{}、{}",
                         s.path,
                         if s.state == SourceState::Ok {
-                            "読込済み"
+                            SOURCE_READ
                         } else {
                             "確認できません"
                         }
@@ -908,7 +948,7 @@ impl Scaffold {
             );
             self.tree.insert(
                 Some(bottom),
-                Tag::new(a.lifecycle().label()).tone(Tone::Accent),
+                Tag::new(a.lifecycle().label()).tone(Tone::Neutral),
             );
             if check_history(&a).is_err() {
                 self.tree
@@ -1020,14 +1060,18 @@ impl Scaffold {
                     .max_lines(1),
             );
             let ok = source.state == SourceState::Ok;
-            self.tree.insert(
-                Some(top),
-                Tag::new(if ok { "ok" } else { "不明" }).tone(if ok {
-                    Tone::Success
-                } else {
-                    Tone::Critical
-                }),
-            );
+            if ok {
+                self.tree.insert(
+                    Some(top),
+                    Label::new(SOURCE_READ)
+                        .font_size(crate::appearance::font(12.0))
+                        .color(Role::Muted)
+                        .max_lines(1),
+                );
+            } else {
+                self.tree
+                    .insert(Some(top), Tag::new("不明").tone(Tone::Critical));
+            }
             self.tree.insert(
                 Some(r),
                 Label::new(
@@ -1051,7 +1095,7 @@ impl Scaffold {
             Some(self.ids.info),
             Label::new(text)
                 .font_size(crate::appearance::font(14.0))
-                .weight(700)
+                .weight(style::HEADING_WEIGHT)
                 .wrap(true),
         );
     }
@@ -1077,10 +1121,18 @@ impl Scaffold {
     }
 
     fn button(&mut self, parent: WidgetId, label: &str, press: Press) {
-        let id = self.tree.insert(
-            Some(parent),
-            Button::new(label).control_size(ControlSize::Small),
-        );
+        self.insert_button(parent, Button::new(label), press);
+    }
+
+    /// The one next step of a region, filled.
+    fn primary_button(&mut self, parent: WidgetId, label: &str, press: Press) {
+        self.insert_button(parent, Button::new(label).default_button(true), press);
+    }
+
+    fn insert_button(&mut self, parent: WidgetId, button: Button, press: Press) {
+        let id = self
+            .tree
+            .insert(Some(parent), button.control_size(ControlSize::Small));
         if matches!(&press, Press::OpenTask(_)) {
             self.tree.set_enabled(id, self.state.git_repository);
         }
@@ -1626,6 +1678,73 @@ impl Scaffold {
     }
 }
 
+/// The header band's slots: the screen's context after its name, and its
+/// actions at the trailing edge.
+struct HeaderBand {
+    context: WidgetId,
+    actions: WidgetId,
+}
+
+const SCREEN_NAME: &str = "Scaffold";
+
+/// A source read as scan evidence: said quietly, as success is.
+const SOURCE_READ: &str = "読込済み";
+
+/// The header band every Noa widget window opens with: the screen name as
+/// the menu names it, what it is looking at, then its actions.
+fn insert_header_band(tree: &mut UiTree, parent: WidgetId) -> HeaderBand {
+    let band = tree.insert(Some(parent), Container::new(row(12.0)));
+    tree.insert(
+        Some(band),
+        Label::new(SCREEN_NAME)
+            .font_size(crate::appearance::font(18.0))
+            .weight(style::HEADING_WEIGHT)
+            .max_lines(1),
+    );
+    let context = tree.insert(
+        Some(band),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            align_items: noa_gpui_core::style::AlignItems::CENTER,
+            gap: gap(10.0),
+            ..grow()
+        }),
+    );
+    let actions = tree.insert(Some(band), Container::new(row(8.0)));
+    HeaderBand { context, actions }
+}
+
+/// What the window shows besides the project itself, said once at the
+/// footer's leading edge: the badge, its tone and the sentence after it.
+fn mode_status(demo: bool) -> Option<(&'static str, Tone, &'static str)> {
+    demo.then_some((
+        "デモ",
+        Tone::Neutral,
+        "サンプルのプロジェクトです。登録やタスク作成は記録しません",
+    ))
+}
+
+/// The toolkit's segments size their text by control size alone, so the
+/// size follows the user's text scale.
+fn scaled_control(base: ControlSize) -> ControlSize {
+    let scale = crate::appearance::font(1.0);
+    match base {
+        _ if scale >= 1.3 => ControlSize::Large,
+        ControlSize::Mini | ControlSize::Small if scale >= 1.15 => ControlSize::Regular,
+        size => size,
+    }
+}
+
+/// The keys outside text inputs, each with what it does.
+const KEY_HINTS: [(&str, &str); 6] = [
+    ("0–3", "タブ"),
+    ("↑↓", "選択"),
+    ("Enter", "詳細"),
+    ("/", "検索"),
+    ("Esc", "戻る"),
+    ("R", "再スキャン"),
+];
+
 fn verify_tone(v: VerifyState) -> Tone {
     match v {
         VerifyState::Verified => Tone::Success,
@@ -1638,7 +1757,7 @@ fn verify_tone(v: VerifyState) -> Tone {
 fn status_tone(s: &ImprovementStatus) -> Tone {
     match s {
         ImprovementStatus::Open => Tone::Warning,
-        ImprovementStatus::HandedOff(_) => Tone::Accent,
+        ImprovementStatus::HandedOff(_) => Tone::Neutral,
         ImprovementStatus::Resolved => Tone::Success,
     }
 }

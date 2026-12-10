@@ -247,6 +247,18 @@ p { margin: 0; }
 .preview__screen .r { color: var(--red); }
 .demo__foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 20px; padding: 10px 14px; background: var(--surface-2); border-top: 1px solid var(--line); font: .75rem/1.6 var(--mono); color: var(--muted); }
 .demo__foot kbd { margin-inline: 1px; }
+.fan { margin-top: clamp(20px, 3vw, 28px); box-shadow: 0 30px 60px -36px rgba(0, 0, 0, .9); }
+.fan__body { font-size: .76rem; line-height: 1.25; color: var(--text-2); }
+.fan__body i { display: inline-block; width: 1ch; font-style: normal; text-align: center; }
+.fan__body .a { color: var(--accent); }
+.fan__body .r { color: var(--red); }
+.fan__body .b { color: var(--blu); }
+.fan__body .g { color: var(--grn); }
+.fan__body .d { color: var(--muted); }
+.fan__body .k { color: var(--line-2); }
+.fan__body .B { color: var(--text); font-weight: 700; }
+.fan .term__cap { font-family: var(--sans); font-size: .84rem; line-height: 1.55; color: var(--text-2); }
+.fan .term__cap b { color: var(--text); }
 .legend b { font-weight: 700; }
 
 .steps { list-style: none; counter-reset: step; margin: clamp(36px, 5vw, 56px) 0 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px 28px; }

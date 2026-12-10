@@ -5,7 +5,10 @@ use super::{Action, style};
 use noa_gpui_core::style::{
     FlexDirection, Position, Rect as LayoutRect, Size as LayoutSize, length,
 };
-use noa_gpui_core::widgets::{Container, Label, Pressable, Tag, Tone};
+use noa_gpui_core::widgets::{Container, Label, Pressable, Tone};
+
+use crate::chrome::look::state_mark;
+use crate::chrome::text::STRONG;
 use noa_gpui_core::{PaintCx, Role, Style, UiTree, Widget, WidgetId};
 use noa_gpui_scene::Point;
 use workflow::model::{Edge, NodeKind, NodeState, Run, WorkflowDefinition};
@@ -220,7 +223,7 @@ pub(super) fn insert(
             style::tone_color(tree.theme(), Tone::Critical)
         } else {
             run.is_some()
-                .then(|| style::tone_color(tree.theme(), style::state_tone(state)))
+                .then(|| style::tone_color(tree.theme(), style::state_look(state).tone))
                 .flatten()
         };
         let outer = tree.insert(
@@ -272,7 +275,7 @@ pub(super) fn insert(
                 Some(body),
                 Label::new(format!("{:02}   {}", index + 1, node.kind.label()))
                     .font_size(crate::appearance::font((11.0 * zoom).max(11.0)))
-                    .weight(600)
+                    .weight(STRONG)
                     .color(Role::Muted),
             );
         }
@@ -280,25 +283,13 @@ pub(super) fn insert(
             Some(body),
             Label::new(&node.title)
                 .font_size(title_size)
-                .weight(600)
+                .weight(STRONG)
                 .wrap(overview)
                 .max_lines(title_lines),
         );
-        if run.is_some() && !style::state_is_quiet(state) {
+        if run.is_some() {
             let row = tree.insert(Some(body), Container::row());
-            tree.insert(
-                Some(row),
-                Tag::new(format!("{} {}", style::state_symbol(state), state.label()))
-                    .tone(style::state_tone(state)),
-            );
-        } else if run.is_some() {
-            tree.insert(
-                Some(body),
-                Label::new(format!("{}  {}", style::state_symbol(state), state.label()))
-                    .font_size(detail_size)
-                    .color(Role::Muted)
-                    .max_lines(1),
-            );
+            state_mark(tree, row, style::state_look(state));
         } else {
             let detail = if overview {
                 node.kind.label()

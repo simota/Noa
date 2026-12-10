@@ -1,8 +1,8 @@
 use crate::macos_overlay::model::{
     ModalAxActions, OverlayColors, PaneRectPt, ProcessMonitorViewModel, SETTINGS_DESCRIPTION_H,
-    SETTINGS_FOOTER_H, SETTINGS_ROW_H, SETTINGS_SEARCH_H, SETTINGS_TOP, THEME_FILTER_TOP,
-    THEME_LIST_TOP, THEME_ROW_H, ThemeSettingsLayout, ThemeSettingsViewModel, Tone, format_ax_item,
-    overlay_scroll_window, process_monitor_row_ax_label, theme_row_ax_label,
+    SETTINGS_FOOTER_H, SETTINGS_ROW_H, SETTINGS_SEARCH_H, SETTINGS_SEARCH_TOP, SETTINGS_TOP,
+    THEME_FILTER_TOP, THEME_LIST_TOP, THEME_ROW_H, ThemeSettingsLayout, ThemeSettingsViewModel,
+    Tone, format_ax_item, overlay_scroll_window, process_monitor_row_ax_label, theme_row_ax_label,
 };
 use crate::theme_settings::{Liveness, SettingsListItem, ThemeSettingsMode, settings_list_window};
 use noa_render::{CommandPaletteSnapshot, ConfirmDialogSnapshot, PaletteRow};
@@ -1142,13 +1142,7 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
             list_rows,
             settings_rows,
             card_h,
-        } = ThemeSettingsLayout::new(
-            pane.h,
-            vm.mode,
-            vm.themes.len(),
-            settings_total,
-            vm.search_active,
-        );
+        } = ThemeSettingsLayout::new(pane.h, vm.mode, vm.themes.len(), settings_total);
         let card_frame = NSRect::new(
             NSPoint::new(
                 (pane.w - card_w) / 2.0,
@@ -1592,39 +1586,27 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
             ThemeSettingsMode::Settings => {
                 // Full-width rows, windowed around the selection when the
                 // short-card policy cut the visible count down.
-                if !vm.search_active {
-                    let hint = make_label(
-                        "/ Press Tab to search settings",
-                        mono_digit_font(12.0),
-                        muted,
-                        NSRect::new(
-                            NSPoint::new(pad, from_top(card_h, 46.0, search_h)),
-                            NSSize::new(card_w - pad * 2.0, search_h),
-                        ),
-                    );
-                    if !hint.is_null() {
-                        let _: () = msg_send![effect, addSubview: hint];
-                    }
-                }
-                // R-5: the search line occupies the slot rows would
-                // otherwise start at, pushing the list down by exactly the
-                // height already reserved for it in `settings_rows_budget`.
-                if vm.search_active {
-                    let search_line = make_label(
-                        &format!("/{}", vm.search_query),
-                        mono_digit_font(12.0),
-                        muted,
-                        NSRect::new(
-                            NSPoint::new(pad, from_top(card_h, settings_top, search_h)),
-                            NSSize::new(card_w - pad * 2.0, search_h),
-                        ),
-                    );
-                    if !search_line.is_null() {
+                let search_text = if vm.search_active {
+                    format!("/{}", vm.search_query)
+                } else {
+                    "/ Press Tab to search settings".to_string()
+                };
+                let search_line = make_label(
+                    &search_text,
+                    mono_digit_font(12.0),
+                    muted,
+                    NSRect::new(
+                        NSPoint::new(pad, from_top(card_h, SETTINGS_SEARCH_TOP, search_h)),
+                        NSSize::new(card_w - pad * 2.0, search_h),
+                    ),
+                );
+                if !search_line.is_null() {
+                    if vm.search_active {
                         apply_text_field_ax(search_line, "Search settings", &vm.search_query, None);
-                        let _: () = msg_send![effect, addSubview: search_line];
                     }
+                    let _: () = msg_send![effect, addSubview: search_line];
                 }
-                let rows_top = settings_top + if vm.search_active { search_h } else { 0.0 };
+                let rows_top = settings_top;
                 if vm.search_active && vm.settings_visible.is_empty() {
                     let empty = make_label(
                         &format!("No settings match \u{201c}{}\u{201d}", vm.search_query),

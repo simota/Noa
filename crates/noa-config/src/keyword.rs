@@ -19,7 +19,8 @@ use crate::{
     AlphaBlendingMode, BackgroundImageFit, BackgroundImagePosition, ClipboardAccess, CursorShape,
     FileLinkEditor, MacosOptionAsAlt, MacosTitlebarProxyIcon, MacosTitlebarStyle,
     MiddleClickAction, MouseShiftCapture, QuickTerminalPosition, QuickTerminalScreen,
-    ResizeOverlay, RightClickAction, ScrollbackPersist, SyntheticStyleMode, WindowSaveState,
+    ResizeOverlay, RightClickAction, ScrollbackPersist, Scrollbar, SyntheticStyleMode,
+    WindowSaveState,
 };
 
 /// A value written in the config as one keyword. See the module docs.
@@ -69,6 +70,11 @@ keywords!(MouseShiftCapture {
     False => "false",
     True => "true",
     Always => "always",
+    Never => "never",
+});
+
+keywords!(Scrollbar {
+    System => "system",
     Never => "never",
 });
 
@@ -226,6 +232,7 @@ mod tests {
     fn every_keyword_type_round_trips() {
         round_trips::<ClipboardAccess>();
         round_trips::<MouseShiftCapture>();
+        round_trips::<Scrollbar>();
         round_trips::<crate::CopyOnSelect>();
         round_trips::<RightClickAction>();
         round_trips::<MiddleClickAction>();

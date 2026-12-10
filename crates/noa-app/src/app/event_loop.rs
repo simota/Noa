@@ -914,6 +914,7 @@ impl App {
                 // arrive): drop it now so the pane isn't left "pressed".
                 self.cancel_mouse_capture(window_id);
                 self.finish_active_split_drag(window_id);
+                self.finish_scrollbar_drag(window_id);
                 self.interrupt_float_pointer(window_id, floating::DragInterrupt::FocusLost);
                 // Cancel an in-flight overview pane drag when its host window
                 // loses focus (Cmd-Tab / native tab switch mid-drag): the
@@ -1667,6 +1668,7 @@ impl App {
             if let Some(state) = self.windows.get_mut(&window_id) {
                 state.last_mouse_pane = None;
             }
+            self.sync_scrollbar_hover(window_id, None, None);
             self.sync_hover_link(window_id);
             return;
         };
@@ -1681,6 +1683,9 @@ impl App {
                 return;
             }
             if self.drag_active_split(window_id, point) {
+                return;
+            }
+            if self.drag_active_scrollbar(window_id, point) {
                 return;
             }
         }
@@ -1707,6 +1712,7 @@ impl App {
             if let Some(state) = self.windows.get_mut(&window_id) {
                 state.last_mouse_pane = None;
             }
+            self.sync_scrollbar_hover(window_id, None, None);
             self.sync_hover_link(window_id);
             return;
         };
@@ -1730,6 +1736,10 @@ impl App {
             }
         }
         self.sync_hover_link(window_id);
+        // A drag captured by the pane keeps the strip it was not pressed in
+        // from lighting up under the pointer.
+        let hover_pane = (captured.is_none()).then_some(pane_id);
+        self.sync_scrollbar_hover(window_id, hover_pane, Some(point));
 
         let (tracking, format, capture_shift) = self.mouse_report_modes(window_id, pane_id);
         if tracking != MouseTracking::Off && (!self.modifiers.shift_key() || capture_shift) {
@@ -1796,6 +1806,7 @@ impl App {
         }
         self.update_sidebar_button_hover(window_id, None);
         self.context_menu_pointer_left(window_id);
+        self.sync_scrollbar_hover(window_id, None, None);
         self.sync_hover_link(window_id);
         #[cfg(target_os = "macos")]
         self.sync_child_exited_hover(window_id);
@@ -2080,6 +2091,9 @@ impl App {
                     {
                         return;
                     }
+                    if scripted.is_none() && self.start_scrollbar_drag(window_id) {
+                        return;
+                    }
                     // Cmd+click on a hovered link opens it and is fully
                     // consumed: no selection start, no SGR mouse report.
                     // Without a hovered link this falls through to the
@@ -2130,6 +2144,9 @@ impl App {
                         }
                     }
                     if scripted.is_none() && self.finish_active_split_drag(window_id) {
+                        return;
+                    }
+                    if scripted.is_none() && self.finish_scrollbar_drag(window_id) {
                         return;
                     }
                     // The matching half of the Cmd+click-to-open consume

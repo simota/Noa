@@ -115,6 +115,7 @@ pub const KEYS: &[KeySpec] = &[
     KeySpec::new("scrollback-persist-limit", KeyKind::Scalar),
     KeySpec::new("scrollback-persist-max-age-days", KeyKind::Scalar),
     KeySpec::new("scrollback-persist-total-limit", KeyKind::Scalar),
+    KeySpec::new("scrollbar", KeyKind::Scalar),
     KeySpec::new("selection-background", KeyKind::Scalar),
     KeySpec::new("selection-foreground", KeyKind::Scalar),
     KeySpec::new("selection-word-chars", KeyKind::Scalar),

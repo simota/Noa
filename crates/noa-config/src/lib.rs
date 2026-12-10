@@ -319,6 +319,16 @@ impl Default for MouseScrollMultiplier {
     }
 }
 
+/// Ghostty's `scrollbar`: whether panes show a scrollbar over their
+/// scrollback. `system` shows it while scrolled back and while the pointer
+/// is over the pane's right edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scrollbar {
+    #[default]
+    System,
+    Never,
+}
+
 /// Ghostty 1.4.0's `copy-on-select`: where a finished mouse selection is
 /// copied. `primary` is the selection clipboard (X11/Wayland PRIMARY, pasted
 /// with a middle click), which macOS lacks; `clipboard` is the system
@@ -940,6 +950,8 @@ pub struct StartupConfig {
     pub mouse_shift_capture: MouseShiftCapture,
     /// Rows one unit of wheel input scrolls (`mouse-scroll-multiplier`).
     pub mouse_scroll_multiplier: MouseScrollMultiplier,
+    /// Whether panes show a scrollbar (`scrollbar`).
+    pub scrollbar: Scrollbar,
     /// Editor command for Cmd-clicking local paths, including line/column.
     pub file_link_editor: FileLinkEditor,
     /// `confirm-quit`: whether app quit (`cmd+q`, menu, command palette)
@@ -1282,6 +1294,7 @@ impl Default for StartupConfig {
             middle_click_action: MiddleClickAction::default(),
             mouse_shift_capture: MouseShiftCapture::default(),
             mouse_scroll_multiplier: MouseScrollMultiplier::default(),
+            scrollbar: Scrollbar::default(),
             file_link_editor: FileLinkEditor::Default,
             confirm_quit: true,
             title_report: false,
@@ -1400,6 +1413,7 @@ pub struct ConfigOverrides {
     pub middle_click_action: Option<MiddleClickAction>,
     pub mouse_shift_capture: Option<MouseShiftCapture>,
     pub mouse_scroll_multiplier: Option<MouseScrollMultiplier>,
+    pub scrollbar: Option<Scrollbar>,
     pub file_link_editor: Option<FileLinkEditor>,
     pub confirm_quit: Option<bool>,
     pub title_report: Option<bool>,
@@ -1505,6 +1519,7 @@ macro_rules! impl_redacted_config_debug {
                     .field("middle_click_action", &self.middle_click_action)
                     .field("mouse_shift_capture", &self.mouse_shift_capture)
                     .field("mouse_scroll_multiplier", &self.mouse_scroll_multiplier)
+                    .field("scrollbar", &self.scrollbar)
                     .field(
                         "clipboard_paste_protection",
                         &self.clipboard_paste_protection,
@@ -1656,6 +1671,7 @@ impl ConfigOverrides {
             mouse_scroll_multiplier: higher_priority
                 .mouse_scroll_multiplier
                 .or(self.mouse_scroll_multiplier),
+            scrollbar: higher_priority.scrollbar.or(self.scrollbar),
             clipboard_paste_protection: higher_priority
                 .clipboard_paste_protection
                 .or(self.clipboard_paste_protection),
@@ -1862,6 +1878,7 @@ impl ConfigOverrides {
             mouse_scroll_multiplier: self
                 .mouse_scroll_multiplier
                 .unwrap_or(base.mouse_scroll_multiplier),
+            scrollbar: self.scrollbar.unwrap_or(base.scrollbar),
             copy_on_select: self.copy_on_select.unwrap_or(base.copy_on_select),
             right_click_action: self.right_click_action.unwrap_or(base.right_click_action),
             middle_click_action: self.middle_click_action.unwrap_or(base.middle_click_action),
@@ -2461,6 +2478,7 @@ mod tests {
                 middle_click_action: MiddleClickAction::default(),
                 mouse_shift_capture: MouseShiftCapture::default(),
                 mouse_scroll_multiplier: MouseScrollMultiplier::default(),
+                scrollbar: Scrollbar::default(),
                 file_link_editor: FileLinkEditor::Default,
                 confirm_quit: true,
                 title_report: false,

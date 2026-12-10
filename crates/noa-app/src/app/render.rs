@@ -635,6 +635,9 @@ impl App {
         // terminal lock the snapshot takes (no extra lock later).
         let mut scroll_thumbs: Vec<sidebar::ScrollThumb> = Vec::new();
         let mut scroll_thumb_panes: Vec<PaneId> = Vec::new();
+        let scrollbar_shown = self.config.scrollbar == noa_config::Scrollbar::System;
+        let scrollbar_dragged = state.scrollbar_drag.map(|drag| drag.pane);
+        let scrollbar_hovered = state.scrollbar_hover;
         // During a zoom transition every split pane is drawn (the siblings
         // fade, the zoomed pane is clipped), so all of them are snapshotted.
         let mut visible_panes = visible_pane_ids(&state.split_tree, state.draw_zoomed());
@@ -694,13 +697,25 @@ impl App {
                 };
                 focused_cwd_update = proxy_icon_update(&state.proxy_icon_cwd, cwd);
             }
-            if term.viewport_offset() > 0 && !thumb_suppressed {
+            let emphasis = if scrollbar_dragged == Some(pane_id) {
+                Some(scrollbar::Emphasis::Dragged)
+            } else if scrollbar_hovered == Some(pane_id) {
+                Some(scrollbar::Emphasis::Hovered)
+            } else {
+                (term.viewport_offset() > 0).then_some(scrollbar::Emphasis::Resting)
+            };
+            if let Some(emphasis) = emphasis.filter(|_| scrollbar_shown && !thumb_suppressed)
+                && term.scrollback_len() > 0
+            {
                 scroll_thumb_panes.push(pane_id);
                 scroll_thumbs.push(sidebar::ScrollThumb {
-                    rect: render_pane_rect(surface.rect),
-                    offset: term.viewport_offset(),
-                    scrollback: term.scrollback_len(),
-                    viewport_rows: term.active().rows,
+                    pane: surface.rect,
+                    scroll: scrollbar::ScrollState {
+                        offset: term.viewport_offset(),
+                        scrollback: term.scrollback_len(),
+                        viewport_rows: term.active().rows,
+                    },
+                    emphasis,
                 });
             }
             // Tab-switch stall fix (kaizen cycle 3, finding P1-1): a pane
@@ -1010,7 +1025,7 @@ impl App {
         // under a float stacked above its pane would show through the float
         // (floating-panes REQ-022): leave it out.
         if !float_draws.is_empty() {
-            let track_w = (9.0 * state.window.scale_factor()).round().max(2.0) as u32;
+            let scale = state.window.scale_factor() as f32;
             let mut index = 0;
             scroll_thumbs.retain(|thumb| {
                 let pane = scroll_thumb_panes[index];
@@ -1023,15 +1038,11 @@ impl App {
                     .iter()
                     .map(|draw| draw.placed.outer)
                     .collect();
-                let w = track_w.min(thumb.rect.w);
-                floating::scroll_thumb_shown(
-                    PaneRectApp::new(thumb.rect.right() - w, thumb.rect.y, w, thumb.rect.h),
-                    &covers,
-                )
+                floating::scroll_thumb_shown(scrollbar::strip(thumb.pane, scale), &covers)
             });
         }
-        // Scrollback thumbs along scrolled panes' right edges (state-driven:
-        // only panes with `viewport_offset > 0` collected one).
+        // Scrollbars along the right edges of panes scrolled back, hovered at
+        // that edge, or with their thumb held.
         if !scroll_thumbs.is_empty() {
             let surface_size = PixelSize {
                 w: state.surface_config.width,

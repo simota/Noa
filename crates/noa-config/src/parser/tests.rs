@@ -793,6 +793,22 @@ fn mouse_scroll_multiplier_rejects_malformed_values() {
 }
 
 #[test]
+fn scrollbar_accepts_system_and_never() {
+    for (value, expected) in [
+        ("system", crate::Scrollbar::System),
+        ("never", crate::Scrollbar::Never),
+    ] {
+        let (overrides, diagnostics) = parse_overrides(path(), &format!("scrollbar = {value}"));
+
+        assert!(diagnostics.is_empty(), "{value}: {diagnostics:?}");
+        assert_eq!(overrides.scrollbar, Some(expected));
+    }
+    let (overrides, diagnostics) = parse_overrides(path(), "scrollbar = always");
+    assert_eq!(overrides.scrollbar, None);
+    assert_eq!(diagnostics.len(), 1);
+}
+
+#[test]
 fn minimum_contrast_rejects_out_of_range_values() {
     for value in ["0.9", "22", "nan", "hard"] {
         let (overrides, diagnostics) =

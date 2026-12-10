@@ -173,8 +173,8 @@ pub(super) struct ChromeTextures {
     pub(super) tab_bar_scratch: Option<(PixelSize, wgpu::Texture, wgpu::TextureView)>,
     /// The non-macOS right-click menu card, cached like `palette_scratch`.
     pub(super) context_menu_scratch: Option<(PixelSize, wgpu::Texture, wgpu::TextureView)>,
-    /// 1x1 theme-tinted texture for the scrollback thumb drawn along a
-    /// scrolled pane's right edge (its alpha carries the thumb opacity).
+    /// 1x1 opaque theme-tinted texture for pane scrollbars; each thumb and
+    /// track takes its opacity when drawn.
     pub(super) scrollbar_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// 1x1 translucent-white texture for the `visual-bell` full-window flash.
     pub(super) bell_flash_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -331,6 +331,10 @@ pub(super) struct WindowState {
     /// no position of its own.
     pub(super) last_mouse_physical_position: Option<PhysicalPosition<f64>>,
     pub(super) active_split_drag: Option<SplitResizeDrag>,
+    /// The pane whose scrollbar strip the pointer is over.
+    pub(super) scrollbar_hover: Option<PaneId>,
+    /// A scrollbar thumb being dragged.
+    pub(super) scrollbar_drag: Option<ScrollbarDrag>,
     /// Modifier state tracked by winit for this native window's view.
     pub(super) modifiers: ModifiersState,
     pub(super) key_modifiers: input::KeyModifierState,
@@ -525,6 +529,14 @@ pub(super) struct SidebarDrag {
     /// True once the pointer moved past the threshold; distinguishes a drag
     /// from a click.
     pub(super) active: bool,
+}
+
+/// A pane's scrollbar thumb held by the left button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScrollbarDrag {
+    pub(super) pane: PaneId,
+    /// Pixels from the thumb's top to the point it was grabbed at.
+    pub(super) grab: u32,
 }
 
 /// Whether a drag (the Tab Overview's layout-minimap pane drag,

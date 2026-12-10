@@ -51,6 +51,7 @@ pub fn show_config(config: &StartupConfig) -> String {
         middle_click_action,
         mouse_shift_capture,
         mouse_scroll_multiplier,
+        scrollbar,
         file_link_editor,
         confirm_quit,
         title_report,
@@ -162,6 +163,7 @@ pub fn show_config(config: &StartupConfig) -> String {
         "mouse-scroll-multiplier",
         mouse_scroll_multiplier.config_value(),
     );
+    out.line("scrollbar", scrollbar.keyword());
     out.line("file-link-editor", file_link_editor.keyword());
     out.line("title-report", title_report);
     out.line("link-osc8", link_osc8);
@@ -587,6 +589,7 @@ mod tests {
         ("scrollback-persist-limit", "2048"),
         ("scrollback-persist-max-age-days", "3"),
         ("scrollback-persist-total-limit", "4096"),
+        ("scrollbar", "never"),
         ("selection-background", "#00ff00"),
         ("selection-foreground", "#ff0000"),
         ("selection-word-chars", "ab:"),

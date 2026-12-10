@@ -102,6 +102,7 @@ mod render;
 mod review_windows;
 mod scratch_terminal;
 mod scrollback_record;
+mod scrollbar;
 mod session_restore;
 mod sidebar;
 mod split_ops;

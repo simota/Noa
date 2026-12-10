@@ -37,6 +37,8 @@ pub struct AppConfig {
     pub mouse_shift_capture: noa_config::MouseShiftCapture,
     /// Rows one unit of wheel input scrolls (`mouse-scroll-multiplier`).
     pub mouse_scroll_multiplier: noa_config::MouseScrollMultiplier,
+    /// Whether panes show a scrollbar (`scrollbar`).
+    pub scrollbar: noa_config::Scrollbar,
     /// Where a finished mouse selection is copied (`copy-on-select`).
     pub copy_on_select: noa_config::CopyOnSelect,
     /// What a right click does (`right-click-action`).
@@ -341,6 +343,7 @@ impl AppConfig {
             clipboard_write_limit_bytes: config.clipboard_write_limit_bytes,
             mouse_shift_capture: config.mouse_shift_capture,
             mouse_scroll_multiplier: config.mouse_scroll_multiplier,
+            scrollbar: config.scrollbar,
             copy_on_select: config.copy_on_select,
             right_click_action: config.right_click_action,
             middle_click_action: config.middle_click_action,

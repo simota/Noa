@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use noa_gpui_core::widgets::{
-    Button, Image, PopUpButton, ScrollView, SegmentedControl, TextArea, TextField, TextView,
+    Button, Image, PopUpButton, ScrollView, SegmentedControl, Switch, TextArea, TextField, TextView,
 };
 use verify::model::reduce::Event;
 use verify::model::types::{
@@ -1082,6 +1082,68 @@ fn the_status_bar_and_the_header_fit_the_smallest_window_in_every_state() {
             }
         }
     }
+}
+
+#[test]
+fn round_hold_is_a_labelled_switch_that_sends_its_new_state() {
+    let (mut screen, link) = live_with(crate::demo::held());
+    let id = widget_for(&screen, &Action::SetHold(false)).expect("the hold switch");
+    assert!(screen.tree.get::<Switch>(id).expect("a switch").is_on());
+    let status = labels_under(&screen.tree, screen.status_trailing);
+    assert!(
+        status.contains(&"ラウンド後に停止".to_owned()),
+        "{status:?}"
+    );
+    screen.tree.set_focus(Some(id));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(commands(&link), [Command::SetHold { hold: false }]);
+}
+
+#[test]
+fn a_refused_hold_puts_the_switch_back_to_the_sessions_setting() {
+    let mut screen = Verify::demo_held();
+    let hold = Action::SetHold(false);
+    let id = widget_for(&screen, &hold).unwrap();
+    screen.tree.set_focus(Some(id));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert!(toasts(&screen).iter().any(|t| t.contains("デモ表示")));
+    let id = widget_for(&screen, &hold).unwrap();
+    assert!(screen.tree.get::<Switch>(id).unwrap().is_on());
+    assert_eq!(screen.tree.focused(), Some(id));
+}
+
+/// The tags (not plain words) under `root`, in tree order.
+fn tags_under(tree: &UiTree, root: WidgetId) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(tag) = tree.get::<Tag>(id) {
+            out.push(tag.text().to_owned());
+        }
+        stack.extend(tree.children(id).iter().rev());
+    }
+    out
+}
+
+#[test]
+fn a_submitted_brief_reads_as_a_quiet_word_and_a_waiting_one_as_a_tag() {
+    let done = Verify::demo();
+    assert!(!tags_under(&done.tree, done.left_host).contains(&"提出済".to_owned()));
+    assert!(labels_under(&done.tree, done.left_host).contains(&"提出済".to_owned()));
+    let confirming = Verify::demo_criteria();
+    assert!(tags_under(&confirming.tree, confirming.left_host).contains(&"待機中".to_owned()));
+}
+
+#[test]
+fn a_long_agent_setup_wraps_its_receipt_inside_the_card() {
+    let mut session = crate::demo::held();
+    session.verifiers[1].setup = verify::model::types::AgentSetup {
+        model: Some("gpt-6.2-sol-with-a-very-long-model-name".into()),
+        effort: Some("xhigh".into()),
+    };
+    let (mut screen, _link) = live_with(session);
+    lay_out(&mut screen, (1440.0, 900.0));
+    assert_eq!(cut_off(&screen, screen.left_host), vec![]);
 }
 
 #[test]

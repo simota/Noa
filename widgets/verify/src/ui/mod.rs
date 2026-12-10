@@ -43,7 +43,7 @@ use noa_gpui_core::style::{
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
     SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, StatusBar, Tag,
-    TextChanged, Toast, Tone,
+    TextChanged, Toast, Toggled, Tone,
 };
 use noa_gpui_core::{
     DragData, Event as UiEvent, Message as UiMessage, Role, Style, Theme, UiTree, WidgetId,
@@ -2252,7 +2252,12 @@ impl Verify {
                 }
             }
             Action::FocusPane(part) => self.send_cmd(Command::Focus { part }),
-            Action::SetHold(hold) => self.send_cmd(Command::SetHold { hold }),
+            Action::SetHold(hold) => {
+                self.send_cmd(Command::SetHold { hold });
+                if !matches!(self.source, Source::Live(_)) {
+                    self.rebuild(text);
+                }
+            }
             Action::Continue => self.send_cmd(Command::Continue),
             Action::Extend(by) => match self.stored_dir.clone() {
                 Some(dir) if self.read_only => {
@@ -2630,9 +2635,10 @@ impl Screen for Verify {
                 return;
             }
         }
-        if message
+        if (message
             .downcast_ref::<noa_gpui_core::widgets::ButtonClicked>()
             .is_some()
+            || message.downcast_ref::<Toggled>().is_some())
             && let Some((_, action)) = self
                 .actions
                 .iter()

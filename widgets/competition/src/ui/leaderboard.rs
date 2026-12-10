@@ -131,8 +131,7 @@ pub(super) fn insert(
                 Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
             );
             if let Some((no, brief)) = brief {
-                let (status_text, tone) = super::progress::delivery(&brief.receipt);
-                tag(tree, row, format!("R{no} {status_text}"), tone);
+                super::progress::receipt_state(tree, row, &format!("R{no}"), &brief.receipt);
             }
             spacer(tree, row);
             focus_button(tree, row, actions, part);
@@ -379,8 +378,7 @@ fn judge_card(
     if let Some(cur) = session.current_round()
         && let Some(brief) = judge_status_brief(session, cur, judge)
     {
-        let (status_text, tone) = super::progress::delivery(&brief.receipt);
-        tag(tree, row, format!("R{} {status_text}", cur.no), tone);
+        super::progress::receipt_state(tree, row, &format!("R{}", cur.no), &brief.receipt);
     }
     spacer(tree, row);
     focus_button(tree, row, actions, &judge.id);

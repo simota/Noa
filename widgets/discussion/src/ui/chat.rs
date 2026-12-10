@@ -127,7 +127,20 @@ fn brief_bar(
         // A click shows the agent's pane: what it is doing, or the prompt
         // it waits on.
         let link = pane_link(tree, row, &brief.to, live, actions);
-        let shown = tag(tree, link.unwrap_or(row), &format!("{name} {state}"), tone);
+        let parent = link.unwrap_or(row);
+        let shown = if delivery == Delivery::Replied {
+            let quiet = tree.insert(
+                Some(parent),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(4.0)),
+            );
+            caption(tree, quiet, name.clone());
+            caption(tree, quiet, state);
+            quiet
+        } else {
+            tag(tree, parent, &format!("{name} {state}"), tone)
+        };
         let label = match (&brief.receipt.failed, link) {
             (Some(why), Some(_)) => format!("{name}: {why}（クリックでペインを表示）"),
             (None, Some(_)) => format!("{name} のペインを表示"),

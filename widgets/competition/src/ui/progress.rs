@@ -28,11 +28,27 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     } else if receipt.replied.is_some() {
         ("提出済", Tone::Success)
     } else if receipt.started.is_some() {
-        ("制作中", Tone::Accent)
+        ("制作中", Tone::Neutral)
     } else if receipt.sent.is_some() {
-        ("送信済", Tone::Warning)
+        ("送信済", Tone::Neutral)
     } else {
         ("待機中", Tone::Neutral)
+    }
+}
+
+/// A brief's state beside `prefix`: a tag while it needs watching, muted
+/// text once it is submitted.
+pub(super) fn receipt_state(tree: &mut UiTree, parent: WidgetId, prefix: &str, receipt: &Receipt) {
+    let (state, tone) = delivery(receipt);
+    let label = if prefix.is_empty() {
+        state.to_owned()
+    } else {
+        format!("{prefix} {state}")
+    };
+    if tone == Tone::Success {
+        caption(tree, parent, label);
+    } else {
+        tag(tree, parent, label, tone);
     }
 }
 
@@ -340,8 +356,7 @@ fn part_chip(tree: &mut UiTree, parent: WidgetId, name: &str, brief: Option<&Bri
         tag(tree, chip, "提出待ち", Tone::Neutral);
         return;
     };
-    let (label, tone) = delivery(&brief.receipt);
-    tag(tree, chip, label, tone);
+    receipt_state(tree, chip, "", &brief.receipt);
     if let Some(time) = elapsed(&brief.receipt, now) {
         caption(tree, chip, time);
     }

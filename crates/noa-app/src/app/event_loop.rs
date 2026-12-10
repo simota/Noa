@@ -2554,6 +2554,20 @@ impl App {
         pane_id: PaneId,
         scroll: MouseWheelViewportScroll,
     ) {
+        self.scroll_pane_viewport(window_id, pane_id, |terminal| {
+            apply_mouse_wheel_viewport_scroll_and_snapshot(terminal, scroll)
+        });
+    }
+
+    /// Move `pane_id`'s viewport with `scroll`, which returns the snapshot
+    /// it leaves, under one terminal lock, and bring the copy-mode, overview
+    /// and window frames along.
+    pub(super) fn scroll_pane_viewport(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        scroll: impl FnOnce(&mut Terminal) -> Arc<FrameSnapshot>,
+    ) {
         let Some((terminal, overview_snapshot)) = self
             .windows
             .get(&window_id)
@@ -2566,7 +2580,7 @@ impl App {
         let (snapshot, viewport_changed) = {
             let mut terminal = terminal.lock();
             let viewport_before = terminal.viewport_offset();
-            let snapshot = apply_mouse_wheel_viewport_scroll_and_snapshot(&mut terminal, scroll);
+            let snapshot = scroll(&mut terminal);
             (snapshot, terminal.viewport_offset() != viewport_before)
         };
         if viewport_changed {

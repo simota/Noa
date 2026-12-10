@@ -27,6 +27,7 @@ mod organizer;
 mod planning;
 mod relations;
 pub mod style;
+mod surface;
 pub mod task_plan;
 pub mod views;
 

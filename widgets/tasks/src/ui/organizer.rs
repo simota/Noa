@@ -23,6 +23,7 @@ use tasks::workspace::{Change, Priority, TaskMeta, Workflow, effective_workflow}
 
 use super::columns::age;
 use super::style::{self, DETAIL_WIDTH, gap};
+use super::surface::RowSurface;
 
 /// A workspace navigation entry. Keys belong to the screen; the renderer
 /// never guesses whether a project or saved view is named by one.
@@ -388,7 +389,7 @@ pub(super) fn list(
         let is_selected = selected == Some(&task.r#ref);
         let frame = tree.insert(
             Some(scroll),
-            Container::new(Style {
+            RowSurface::new(Style {
                 flex_direction: FlexDirection::Column,
                 flex_shrink: 0.0,
                 size: LayoutSize {
@@ -398,9 +399,14 @@ pub(super) fn list(
                 padding: LayoutRect::length(crate::appearance::space(4.0)),
                 ..Default::default()
             })
-            .background(Role::Surface)
-            .radius(6.0),
+            .label(task.title.clone())
+            .tooltip(task.title.clone())
+            .selected(is_selected),
         );
+        controls
+            .buttons
+            .push((frame, Action::Open(task.r#ref.clone())));
+        rows.push((frame, task.r#ref.clone()));
         let row = tree.insert(
             Some(frame),
             Container::new(Style {
@@ -431,7 +437,7 @@ pub(super) fn list(
             .push((toggle, Action::ToggleSelection(task.r#ref.clone())));
         let open = tree.insert(
             Some(row),
-            Pressable::new(Style {
+            Container::new(Style {
                 flex_direction: FlexDirection::Column,
                 flex_grow: 1.0,
                 flex_shrink: 1.0,
@@ -448,16 +454,8 @@ pub(super) fn list(
                 },
                 gap: gap(3.0),
                 ..Default::default()
-            })
-            .label(task.title.clone())
-            .tooltip(task.title.clone())
-            .selected(is_selected)
-            .radius(5.0),
+            }),
         );
-        controls
-            .buttons
-            .push((open, Action::Open(task.r#ref.clone())));
-        rows.push((open, task.r#ref.clone()));
         let heading = tree.insert(Some(open), Container::new(style::row(6.0)));
         tree.insert(
             Some(heading),
@@ -483,7 +481,7 @@ pub(super) fn list(
             Some(title_host),
             Label::new(&task.title)
                 .font_size(crate::appearance::font(14.0))
-                .weight(if is_selected { 700 } else { 500 })
+                .weight(if is_selected { 700 } else { 600 })
                 .max_lines(1),
         );
         let facts = tree.insert(
@@ -508,9 +506,10 @@ pub(super) fn list(
         controls.priorities.push((priority, task.r#ref.clone()));
         let edit = tree.insert(
             Some(row),
-            Button::new("詳細設定")
+            Button::new("詳細")
                 .control_size(ControlSize::Small)
-                .style(ButtonStyle::Recessed),
+                .style(ButtonStyle::Recessed)
+                .tooltip("詳細設定"),
         );
         tree.set_accessible_label(edit, format!("{} の詳細設定", task.title));
         controls

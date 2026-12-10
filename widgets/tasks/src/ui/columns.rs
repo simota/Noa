@@ -4,12 +4,13 @@
 //! problem of a local file that does not parse, and the last run's agent
 //! and age. A card is pressed as a whole (its id is the press's source).
 
-use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
-use noa_gpui_core::widgets::{Container, Label, Pressable, ScrollView, Tag};
+use noa_gpui_core::style::{FlexDirection, FlexWrap, Size as LayoutSize, auto, length, percent};
+use noa_gpui_core::widgets::{Container, Label, ScrollView, Tag};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use tasks::model::types::{Column, Millis, RunView, Task, TaskRef};
 
 use super::style::{self, COLUMN_BASIS, gap};
+use super::surface::RowSurface;
 
 /// One card to show: the task and its last run.
 pub(super) struct Card<'a> {
@@ -108,25 +109,24 @@ fn insert_card(
             ..Default::default()
         })
         .background(Role::Surface)
-        .border(
-            if selected { 2.0 } else { 1.0 },
-            if selected {
-                Role::Accent
-            } else {
-                Role::Separator
-            },
-        )
+        .border(if selected { 0.0 } else { 1.0 }, Role::Separator)
         .radius(8.0)
         .clip(true),
     );
     let pressed = tree.insert(
         Some(frame),
-        Pressable::new(style::card_style())
+        RowSurface::new(style::card_style())
             .label(task.title.clone())
             .selected(selected)
             .radius(8.0),
     );
-    let top = tree.insert(Some(pressed), Container::new(style::row(6.0)));
+    let top = tree.insert(
+        Some(pressed),
+        Container::new(Style {
+            flex_wrap: FlexWrap::Wrap,
+            ..style::row(6.0)
+        }),
+    );
     let source = task.r#ref.source();
     tree.insert(
         Some(top),
@@ -141,7 +141,8 @@ fn insert_card(
                 age(now, run.run.started)
             ))
             .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
+            .color(Role::Muted)
+            .wrap(true),
         );
         style::remember_age(
             tree,

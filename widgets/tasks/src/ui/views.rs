@@ -22,6 +22,7 @@ use tasks::workspace::Workspace;
 use super::columns::Card;
 use super::dates::{self, Happened};
 use super::style::{self, gap};
+use super::surface::RowSurface;
 
 /// The days the timeline spans, ending today.
 pub(super) const TIMELINE_DAYS: usize = 14;
@@ -167,14 +168,7 @@ fn row_frame(tree: &mut UiTree, parent: WidgetId, selected: bool) -> WidgetId {
             ..Default::default()
         })
         .background(Role::Surface)
-        .border(
-            if selected { 2.0 } else { 1.0 },
-            if selected {
-                Role::Accent
-            } else {
-                Role::Separator
-            },
-        )
+        .border(if selected { 0.0 } else { 1.0 }, Role::Separator)
         .radius(6.0)
         .clip(true),
     )
@@ -183,7 +177,7 @@ fn row_frame(tree: &mut UiTree, parent: WidgetId, selected: bool) -> WidgetId {
 fn pressable_row(tree: &mut UiTree, frame: WidgetId, task: &Task, selected: bool) -> WidgetId {
     tree.insert(
         Some(frame),
-        Pressable::new(Style {
+        RowSurface::new(Style {
             padding: LayoutRect {
                 left: length(10.0),
                 right: length(10.0),

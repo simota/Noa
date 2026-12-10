@@ -188,14 +188,7 @@ fn relation(
     let (state, tone) = match item.workflow.filter(|_| item.task.is_some()) {
         Some(Workflow::Done) => ("完了", Tone::Success),
         Some(Workflow::Canceled) => ("キャンセル", Tone::Neutral),
-        Some(workflow) => (
-            workflow.label(),
-            if workflow == Workflow::InProgress {
-                Tone::Accent
-            } else {
-                Tone::Neutral
-            },
-        ),
+        Some(workflow) => (workflow.label(), Tone::Neutral),
         None if item.problem.is_some() => ("読込不可", Tone::Warning),
         None => ("未取得", Tone::Warning),
     };

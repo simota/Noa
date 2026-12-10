@@ -9,13 +9,177 @@ use super::*;
 const FLOW_COLUMNS: usize = 90;
 const CARD_ROWS: usize = 4;
 const FLOW_GAP: usize = 3;
-const FAN_CARD_ROWS: usize = 6;
+const FAN_CARD_ROWS: usize = 4;
 const FAN_MIN_CARD_COLS: usize = 26;
 const FAN_CONNECTOR_ROWS: usize = 2;
 const FAN_LEAD_ROWS: usize = 4;
 const FAN_MIN_LEAD_COLS: usize = 40;
 const TRUNK_COLS: usize = 2;
-const FAN_ROWS: usize = (FAN_LEAD_ROWS + 2) + FAN_CONNECTOR_ROWS + (FAN_CARD_ROWS + 2) + 2;
+const FAN_RETURN_ROWS: usize = 1;
+const FAN_ROWS: usize =
+    (FAN_LEAD_ROWS + 2) + FAN_CONNECTOR_ROWS + (FAN_CARD_ROWS + 2) + 1 + (FAN_RETURN_ROWS + 2);
+const BAR_COLS: (usize, usize) = (8, 40);
+const LOG_NAME_COLS: usize = 16;
+
+/// One styled run of text: in its colour, or bold when it has none.
+type Piece = (Option<Rgb>, String);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Solid,
+    Heavy,
+    Dashed,
+    HeavyDashed,
+}
+
+impl Edge {
+    /// The horizontal and vertical strokes, then ┌ ┐ └ ┘.
+    fn glyphs(self) -> (char, char, [char; 4]) {
+        match self {
+            Self::Solid => ('─', '│', ['┌', '┐', '└', '┘']),
+            Self::Heavy => ('━', '┃', ['┏', '┓', '┗', '┛']),
+            Self::Dashed => ('╌', '┆', ['┌', '┐', '└', '┘']),
+            Self::HeavyDashed => ('╍', '┇', ['┏', '┓', '┗', '┛']),
+        }
+    }
+
+    /// A light line's joint `light` where it meets this edge.
+    fn joint(self, light: char) -> char {
+        match (self, light) {
+            (Self::Heavy | Self::HeavyDashed, '┬') => '┯',
+            (Self::Heavy | Self::HeavyDashed, '┴') => '┷',
+            _ => light,
+        }
+    }
+}
+
+/// A box whose top border can carry a label on the left and a tag on the
+/// right, and whose borders can carry a joint where a connector meets them.
+struct Frame {
+    edge: Edge,
+    border: Rgb,
+    label: Vec<Piece>,
+    tag: Vec<Piece>,
+    top: Option<(usize, char)>,
+    bottom: Option<(usize, char)>,
+    centred: bool,
+}
+
+impl Frame {
+    fn new(edge: Edge, border: Rgb) -> Self {
+        Self {
+            edge,
+            border,
+            label: Vec::new(),
+            tag: Vec::new(),
+            top: None,
+            bottom: None,
+            centred: false,
+        }
+    }
+
+    /// `body` in `height` rows inside a frame exactly `cols` wide.
+    fn draw(&self, body: &[Vec<Piece>], cols: usize, height: usize) -> Vec<String> {
+        let (across, down, [top_left, top_right, bottom_left, bottom_right]) = self.edge.glyphs();
+        let inner = cols - 4;
+        let mut out = Vec::with_capacity(height + 2);
+        out.push(self.border_line(
+            (top_left, across, top_right),
+            &self.label,
+            &self.tag,
+            self.top,
+            cols,
+        ));
+        for index in 0..height {
+            let mut content = Line::default();
+            put(
+                &mut content,
+                body.get(index).map_or(&[][..], Vec::as_slice),
+                inner,
+            );
+            let before = if self.centred {
+                (inner - content.width) / 2
+            } else {
+                0
+            };
+            let after = inner - before - content.width;
+            let mut line = Line::default();
+            line.fg(self.border, &format!("{down} "))
+                .plain(&" ".repeat(before));
+            line.text.push_str(&content.text);
+            line.width += content.width;
+            line.plain(&" ".repeat(after))
+                .fg(self.border, &format!(" {down}"));
+            out.push(line.finish(cols));
+        }
+        out.push(self.border_line(
+            (bottom_left, across, bottom_right),
+            &[],
+            &[],
+            self.bottom,
+            cols,
+        ));
+        out
+    }
+
+    fn border_line(
+        &self,
+        (left, across, right): (char, char, char),
+        label: &[Piece],
+        tag: &[Piece],
+        mark: Option<(usize, char)>,
+        cols: usize,
+    ) -> String {
+        let mut label_text = Line::default();
+        put(&mut label_text, label, cols.saturating_sub(6));
+        let mut tag_text = Line::default();
+        if 3 + label_text.width + 2 + pieces_width(tag) + 3 <= cols {
+            put(&mut tag_text, tag, cols);
+        }
+        let spans = [(2, label_text), (cols - 3 - tag_text.width - 1, tag_text)];
+        let mut line = Line::default();
+        let mut run = String::from(left);
+        let mut x = 1;
+        while x < cols - 1 {
+            if let Some((_, text)) = spans.iter().find(|(at, text)| *at == x && text.width > 0) {
+                line.fg(self.border, &std::mem::take(&mut run)).plain(" ");
+                line.text.push_str(&text.text);
+                line.width += text.width;
+                line.plain(" ");
+                x += text.width + 2;
+                continue;
+            }
+            run.push(match mark {
+                Some((at, joint)) if at == x => self.edge.joint(joint),
+                _ => across,
+            });
+            x += 1;
+        }
+        run.push(right);
+        line.fg(self.border, &run);
+        line.finish(cols)
+    }
+}
+
+fn pieces_width(pieces: &[Piece]) -> usize {
+    pieces.iter().map(|(_, text)| text.width()).sum()
+}
+
+/// `pieces` written into `line`, cut with `…` to `room` columns.
+fn put(line: &mut Line, pieces: &[Piece], room: usize) {
+    let mut left = room;
+    for (color, text) in pieces {
+        if left == 0 {
+            break;
+        }
+        let text = fit(text, left);
+        left -= text.width();
+        match color {
+            Some(color) => line.fg(*color, &text),
+            None => line.bold(&text),
+        };
+    }
+}
 
 struct Card {
     pane: Option<u64>,
@@ -105,7 +269,7 @@ impl Board {
         let fans_out =
             self.of.is_some() && !nodes.is_empty() && cols >= FLOW_COLUMNS && room > FAN_ROWS;
         let laid = if fans_out {
-            self.fan_body(&nodes, cols, now)
+            self.fan_body(&nodes, cols, room, now)
         } else {
             self.path_body(&nodes, cols, now)
         };
@@ -173,7 +337,7 @@ impl Board {
     }
 
     fn log_strip(&self, nodes: &[Node<'_>], cols: usize, rows: usize, now: Instant) -> Vec<String> {
-        if rows < 2 {
+        if rows < 3 {
             return Vec::new();
         }
         let mut reports: Vec<(Instant, u64, &Report)> = nodes
@@ -191,27 +355,52 @@ impl Board {
             return Vec::new();
         }
         reports.sort_by_key(|(at, pane, report)| (*at, *pane, report.seq));
-        let shown = &reports[reports.len().saturating_sub(rows - 1)..];
-        let title = self.lang.pick("最近の報告", "Latest reports").to_string();
-        let mut lines = vec![rule(cols, &[(Some(DIM), title)], None)];
-        for (at, pane, report) in shown {
-            let mark_color = if self.offline.is_some() {
-                DIM
-            } else {
-                report.status.color()
-            };
-            let mut line = Line::default();
-            line.plain(" ")
-                .fg(DIM, &self.report_time(*at, now))
-                .plain(" ")
-                .plain(&self.name(*pane))
-                .plain(" ")
-                .fg(mark_color, report.status.mark())
-                .plain(" ")
-                .fg(DIM, &clean(&report.detail));
-            lines.push(line.finish(cols));
+        let shown = &reports[reports.len().saturating_sub(rows - 2)..];
+        let rows: Vec<(String, String, &Report)> = shown
+            .iter()
+            .map(|(at, pane, report)| (self.report_time(*at, now), self.name(*pane), *report))
+            .collect();
+        let time_cols = rows
+            .iter()
+            .map(|(time, ..)| time.width())
+            .max()
+            .unwrap_or(0);
+        let name_cols = rows
+            .iter()
+            .map(|(_, name, _)| name.width())
+            .max()
+            .unwrap_or(0)
+            .min(LOG_NAME_COLS);
+        let body: Vec<Vec<Piece>> = rows
+            .iter()
+            .map(|(time, name, report)| {
+                let mark_color = if self.offline.is_some() {
+                    DIM
+                } else {
+                    report.status.color()
+                };
+                vec![
+                    (Some(DIM), pad(time, time_cols)),
+                    (Some(DIM), "  ".to_string()),
+                    (None, pad(name, name_cols)),
+                    (Some(DIM), "  ".to_string()),
+                    (Some(mark_color), report.status.mark().to_string()),
+                    (Some(DIM), format!(" {}", clean(&report.detail))),
+                ]
+            })
+            .collect();
+        let mut frame = Frame::new(Edge::Solid, BORDER);
+        frame.label = vec![(
+            Some(DIM),
+            self.lang.pick("最近の報告", "Latest reports").to_string(),
+        )];
+        if self.offline.is_none() {
+            frame.tag = vec![(
+                Some(GREEN),
+                self.lang.pick("● 受信中", "● live").to_string(),
+            )];
         }
-        lines
+        frame.draw(&body, cols, body.len())
     }
 
     fn report_time(&self, at: Instant, now: Instant) -> String {
@@ -293,7 +482,7 @@ impl Board {
         laid
     }
 
-    fn fan_body(&self, nodes: &[Node<'_>], cols: usize, now: Instant) -> Laid {
+    fn fan_body(&self, nodes: &[Node<'_>], cols: usize, room: usize, now: Instant) -> Laid {
         let mut laid = Laid {
             shows_top_while_selection_fits: true,
             ..Laid::default()
@@ -327,16 +516,31 @@ impl Board {
         }
         .min(cols);
         let lead_left = hub.saturating_sub(lead_cols / 2).min(cols - lead_cols);
-        let right = cols - lead_left - lead_cols;
-        for line in self.lead_box(&lead, lead_cols) {
-            laid.body.push(format!(
-                "{}{line}{}",
-                " ".repeat(lead_left),
-                " ".repeat(right)
-            ));
-        }
+        let lead_hub = hub - lead_left;
+        let place = |lines: Vec<String>| -> Vec<String> {
+            lines
+                .into_iter()
+                .map(|line| {
+                    format!(
+                        "{}{line}{}",
+                        " ".repeat(lead_left),
+                        " ".repeat(cols - lead_left - lead_cols)
+                    )
+                })
+                .collect()
+        };
+        laid.body
+            .extend(place(self.lead_box(&lead, lead_cols, lead_hub)));
         if lead.pane.is_some() && lead.pane == self.selected {
             laid.mark_selected(0, 1);
+        }
+
+        let layer = self.state_layer(nodes, cols, hub);
+        let card_rows = active.len().div_ceil(per_row).max(1);
+        let height =
+            FAN_ROWS + (card_rows - 1) * (FAN_CONNECTOR_ROWS + FAN_CARD_ROWS + 2) + settled.len();
+        if room > height + layer.len() {
+            laid.body.extend(layer);
         }
 
         let cards: Vec<Card> = active
@@ -359,7 +563,7 @@ impl Board {
             let start = laid.body.len();
             let drawn: Vec<Vec<String>> = chunk
                 .iter()
-                .map(|card| self.fan_card(card, card_cols))
+                .map(|card| self.fan_card(card, card_cols, index == last))
                 .collect();
             for row in 0..FAN_CARD_ROWS + 2 {
                 let mut line = Line::default();
@@ -383,14 +587,20 @@ impl Board {
                 .iter()
                 .any(|card| card.pane.is_some() && card.pane == self.selected)
             {
-                laid.mark_selected(start, start + 2);
+                laid.mark_selected(start, start + 1);
             }
             if index == last {
                 self.push_dim(&mut laid, &bus(cols, &row_centers, &[hub]), cols);
             }
         }
 
-        laid.body.push(self.done_line(nodes, &lead.name, hub, cols));
+        let joint = if active.is_empty() { '┴' } else { '▼' };
+        laid.body.extend(place(self.return_box(
+            nodes,
+            &lead,
+            lead_cols,
+            (lead_hub, joint),
+        )));
         for node in settled {
             let start = laid.body.len();
             laid.body.push(self.settled_line(node, cols, now));
@@ -407,15 +617,15 @@ impl Board {
         laid.body.push(line.finish(cols));
     }
 
-    fn lead_box(&self, lead: &Card, cols: usize) -> Vec<String> {
+    fn ink(&self, color: Rgb) -> Rgb {
+        if self.offline.is_some() { DIM } else { color }
+    }
+
+    fn lead_box(&self, lead: &Card, cols: usize, hub: usize) -> Vec<String> {
         let selected = lead.pane.is_some() && lead.pane == self.selected;
-        let (color, state_color) = if self.offline.is_some() {
-            (DIM, DIM)
-        } else {
-            (lead.color, lead.state_color)
-        };
+        let color = self.ink(lead.color);
         let body = [
-            (
+            vec![(
                 Some(color),
                 format!(
                     "{} · {}{}",
@@ -423,20 +633,90 @@ impl Board {
                     if selected { "▶ " } else { "" },
                     lead.name
                 ),
-            ),
-            (Some(DIM), lead.facts.clone()),
-            (
-                Some(state_color),
-                format!("{}  {}", lead.state, lead.context),
-            ),
-            (Some(DIM), lead.detail.clone()),
+            )],
+            vec![(Some(DIM), lead.facts.clone())],
+            vec![
+                (Some(self.ink(lead.state_color)), lead.state.clone()),
+                (Some(DIM), format!("  {}", lead.context)),
+            ],
+            vec![(Some(DIM), lead.detail.clone())],
         ];
-        boxed(
-            &body,
-            cols,
-            FAN_LEAD_ROWS,
-            if selected { color } else { BORDER },
-        )
+        let mut frame = Frame::new(
+            if selected {
+                Edge::HeavyDashed
+            } else {
+                Edge::Dashed
+            },
+            color,
+        );
+        frame.centred = true;
+        frame.bottom = Some((hub, '┬'));
+        frame.draw(&body, cols, FAN_LEAD_ROWS)
+    }
+
+    /// How many workers stand in each state, as bars of one scale, between
+    /// the lead and its workers; nothing when there are none.
+    fn state_layer(&self, nodes: &[Node<'_>], cols: usize, hub: usize) -> Vec<String> {
+        let total = nodes.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let groups: Vec<(Group, Vec<&Node<'_>>)> = Group::ALL
+            .iter()
+            .map(|group| {
+                let members = nodes
+                    .iter()
+                    .filter(|node| Status::of(node.panel).group() == *group)
+                    .collect::<Vec<_>>();
+                (*group, members)
+            })
+            .filter(|(_, members)| !members.is_empty())
+            .collect();
+        let title_cols = groups
+            .iter()
+            .map(|(group, _)| group.title(self.lang).width())
+            .max()
+            .unwrap_or(0);
+        let bar_cols = ((cols - 4) / 3).clamp(BAR_COLS.0, BAR_COLS.1);
+        let count_cols = total.to_string().width() * 2 + 1;
+        let body: Vec<Vec<Piece>> = groups
+            .iter()
+            .map(|(group, members)| {
+                let color = self.ink(group.color());
+                let filled = (members.len() * bar_cols).div_ceil(total);
+                let names = members
+                    .iter()
+                    .map(|node| self.name(node.panel.pane_id.0))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                vec![
+                    (Some(color), format!("{} ", group.mark())),
+                    (Some(color), pad(group.title(self.lang), title_cols)),
+                    (Some(color), format!("  {}", "█".repeat(filled))),
+                    (Some(BORDER), "░".repeat(bar_cols - filled)),
+                    (
+                        None,
+                        format!("  {:>count_cols$}", format!("{}/{total}", members.len())),
+                    ),
+                    (Some(DIM), format!("  {names}")),
+                ]
+            })
+            .collect();
+        let mut frame = Frame::new(Edge::Solid, BORDER);
+        frame.label = vec![(
+            Some(BLUE),
+            self.lang
+                .pick("ワーカーの状態", "Worker states")
+                .to_string(),
+        )];
+        frame.tag = vec![(
+            Some(DIM),
+            self.lang
+                .pick(format!("ワーカー {total}"), format!("workers {total}")),
+        )];
+        frame.top = Some((hub, '┴'));
+        frame.bottom = Some((hub, '┬'));
+        frame.draw(&body, cols, body.len())
     }
 
     fn fan_worker(&self, node: &Node<'_>, now: Instant) -> Card {
@@ -454,34 +734,45 @@ impl Board {
         card
     }
 
-    fn done_line(&self, nodes: &[Node<'_>], lead: &str, hub: usize, cols: usize) -> String {
+    /// The bar the workers merge back into: how many are done, and where
+    /// their work goes back to.
+    fn return_box(
+        &self,
+        nodes: &[Node<'_>],
+        lead: &Card,
+        cols: usize,
+        top: (usize, char),
+    ) -> Vec<String> {
         let done = nodes.iter().filter(|node| settled_worker(node)).count();
         let total = nodes.len();
-        let (color, text) = if done == total {
+        let lead_name = &lead.name;
+        let (border, color, text) = if done == total {
             (
                 GREEN,
+                GREEN,
                 self.lang.pick(
-                    format!("全員完了 → {lead} へ戻る"),
-                    format!("all done → back to {lead}"),
+                    format!("全員完了 → {lead_name} へ戻る"),
+                    format!("all done → back to {lead_name}"),
                 ),
             )
         } else {
             (
+                lead.color,
                 DIM,
                 self.lang.pick(
-                    format!("完了 {done}/{total} → {lead}"),
-                    format!("done {done}/{total} → {lead}"),
+                    format!("完了 {done}/{total} → {lead_name}"),
+                    format!("done {done}/{total} → {lead_name}"),
                 ),
             )
         };
-        let color = if self.offline.is_some() { DIM } else { color };
-        let text = fit(&text, cols);
-        let start = hub
-            .saturating_sub(text.width() / 2)
-            .min(cols - text.width());
-        let mut line = Line::default();
-        line.plain(&" ".repeat(start)).fg(color, &text);
-        line.finish(cols)
+        let mut frame = Frame::new(Edge::Dashed, self.ink(border));
+        frame.centred = true;
+        frame.top = Some(top);
+        frame.draw(
+            &[vec![(Some(self.ink(color)), text)]],
+            cols,
+            FAN_RETURN_ROWS,
+        )
     }
 
     fn settled_line(&self, node: &Node<'_>, cols: usize, now: Instant) -> String {
@@ -616,43 +907,51 @@ impl Board {
     }
 
     fn flow_card(&self, card: &Card, cols: usize) -> Vec<String> {
-        self.card_box(card, cols, false)
-    }
-
-    fn fan_card(&self, card: &Card, cols: usize) -> Vec<String> {
-        self.card_box(card, cols, true)
-    }
-
-    fn card_box(&self, card: &Card, cols: usize, fanned: bool) -> Vec<String> {
         let selected = card.pane.is_some() && card.pane == self.selected;
-        let color = if self.offline.is_some() {
-            DIM
-        } else {
-            card.color
-        };
-        let state_color = if self.offline.is_some() {
-            DIM
-        } else {
-            card.state_color
-        };
-        let role = (Some(color), card.role.clone());
-        let name = (
-            None,
-            format!("{}{}", if selected { "▶ " } else { "" }, card.name),
-        );
-        let state = (Some(state_color), card.state.clone());
-        let detail = (Some(DIM), card.detail.clone());
-        let (body, rows) = if fanned {
-            let facts = (Some(DIM), card.facts.clone());
-            let context = (Some(DIM), card.context.clone());
+        let color = self.ink(card.color);
+        let body = [
+            (Some(color), card.role.clone()),
             (
-                vec![role, name, facts, state, context, detail],
-                FAN_CARD_ROWS,
-            )
-        } else {
-            (vec![role, name, state, detail], CARD_ROWS)
-        };
-        boxed(&body, cols, rows, if selected { color } else { BORDER })
+                None,
+                format!("{}{}", if selected { "▶ " } else { "" }, card.name),
+            ),
+            (Some(self.ink(card.state_color)), card.state.clone()),
+            (Some(DIM), card.detail.clone()),
+        ];
+        boxed(
+            &body,
+            cols,
+            CARD_ROWS,
+            if selected { color } else { BORDER },
+        )
+    }
+
+    /// A worker's card in the fan: framed in its state's colour, heavy while
+    /// selected, its number on the frame and its name, model, latest word and
+    /// state centred inside. The last row joins the line back to the lead.
+    fn fan_card(&self, card: &Card, cols: usize, merges: bool) -> Vec<String> {
+        let selected = card.pane.is_some() && card.pane == self.selected;
+        let color = self.ink(card.color);
+        let mut state = vec![(Some(self.ink(card.state_color)), card.state.clone())];
+        if !card.context.is_empty() {
+            state.push((Some(DIM), format!("  [ {} ]", card.context)));
+        }
+        let body = [
+            vec![(
+                None,
+                format!("{}{}", if selected { "▶ " } else { "" }, card.name),
+            )],
+            vec![(Some(color), card.facts.clone())],
+            vec![(Some(DIM), card.detail.clone())],
+            state,
+        ];
+        let mut frame = Frame::new(if selected { Edge::Heavy } else { Edge::Solid }, color);
+        frame.label = vec![(Some(color), card.role.clone())];
+        frame.centred = true;
+        if merges {
+            frame.bottom = Some((cols / 2, '┬'));
+        }
+        frame.draw(&body, cols, FAN_CARD_ROWS)
     }
 }
 
@@ -1001,12 +1300,16 @@ mod tests {
         board.select(3);
         let text = screen_text(&board, 140, 40);
         assert_eq!(text.matches("◆ Orchestrator").count(), 1, "{text}");
-        assert_eq!(text.matches('▼').count(), 2, "{text}");
-        assert_eq!(text.matches('┴').count(), 1, "{text}");
-        assert_eq!(text.matches('┬').count(), 1, "{text}");
+        assert_eq!(text.matches('▼').count(), 3, "{text}");
+        assert_eq!(text.matches('┴').count(), 2, "{text}");
+        assert_eq!(text.matches('┬').count(), 4, "{text}");
+        assert_eq!(text.matches('┯').count(), 1, "{text}");
+        assert!(text.contains("┏━ 2 ↳ api ━"), "{text}");
+        assert!(text.contains("─ Worker states ─"), "{text}");
+        assert!(text.contains("! needs you"), "{text}");
+        assert!(text.contains("1/3  api-tests"), "{text}");
         assert!(text.contains("approval"), "{text}");
         assert!(text.contains("▶ api-tests"), "{text}");
-        assert!(text.contains("↳ api"), "{text}");
         assert!(text.contains("!1 ●1 ✓1"), "{text}");
         assert!(text.contains("done 1/3 → lead"), "{text}");
         assert!(
@@ -1040,7 +1343,11 @@ mod tests {
         let short = screen_text(&board, 120, threshold);
         assert!(!short.contains('▼'), "{short}");
         assert!(short.contains(" → "), "{short}");
-        assert!(screen_text(&board, 120, threshold + 1).contains('▼'));
+        let minimum = screen_text(&board, 120, threshold + 1);
+        assert!(minimum.contains('▼'), "{minimum}");
+        assert!(!minimum.contains("Worker states"), "{minimum}");
+        assert!(!screen_text(&board, 120, threshold + 6).contains("Worker states"));
+        assert!(screen_text(&board, 120, threshold + 7).contains("Worker states"));
         assert!(screen_text(&board, 90, 24).contains('▼'));
         board.of = None;
         assert!(!screen_text(&board, 140, 40).contains('▼'));
@@ -1078,8 +1385,8 @@ mod tests {
         board.update(panels, Instant::now());
         let text = screen_text(&board, 140, 40);
         assert!(text.contains("claude · opus · effort high"), "{text}");
-        assert!(text.contains("│ orch/api "), "{text}");
-        assert!(text.contains("│ docs-pass "), "{text}");
+        assert!(text.contains("[ orch/api ]"), "{text}");
+        assert!(text.contains("[ docs-pass ]"), "{text}");
     }
 
     #[test]
@@ -1158,6 +1465,10 @@ mod tests {
             .collect()
     }
 
+    fn words(line: &str) -> String {
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     #[test]
     fn the_log_strip_lists_dated_reports_oldest_first_below_the_diagram() {
         let start = Instant::now();
@@ -1183,7 +1494,10 @@ mod tests {
             "wrote the guide",
             start + Duration::from_secs(10),
         );
-        let screen = rendered_at(&board, 140, 40, start + Duration::from_secs(20));
+        let screen: Vec<String> = rendered_at(&board, 140, 40, start + Duration::from_secs(20))
+            .iter()
+            .map(|line| words(line))
+            .collect();
         let settled = screen
             .iter()
             .position(|line| line.contains("✓ docs · done"))
@@ -1206,9 +1520,14 @@ mod tests {
             "{screen:#?}"
         );
         assert!(screen[older].contains("15s ago"), "{}", screen[older]);
+        assert!(screen[newer + 1].starts_with('└'), "{screen:#?}");
 
         let threshold = fan_rows_threshold(&board, 140);
-        let tight = rendered_at(&board, 140, threshold + 4, start + Duration::from_secs(20));
+        let tight: Vec<String> =
+            rendered_at(&board, 140, threshold + 5, start + Duration::from_secs(20))
+                .iter()
+                .map(|line| words(line))
+                .collect();
         assert!(tight.iter().any(|line| line.contains("Latest reports")));
         assert!(
             tight
@@ -1220,7 +1539,7 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("api ● mapped the routes"))
         );
-        let full = rendered_at(&board, 140, threshold + 3, start + Duration::from_secs(20));
+        let full = rendered_at(&board, 140, threshold + 4, start + Duration::from_secs(20));
         assert!(!full.iter().any(|line| line.contains("Latest reports")));
         let path = rendered_at(&board, 89, 40, start + Duration::from_secs(20));
         assert!(!path.iter().any(|line| line.contains("Latest reports")));
@@ -1265,9 +1584,10 @@ mod tests {
         board.open_workflow();
         let screen = rendered_at(&board, 90, 60, Instant::now());
         let arrow_rows: Vec<&String> = screen.iter().filter(|line| line.contains('▼')).collect();
-        assert_eq!(arrow_rows.len(), 2, "{screen:#?}");
+        assert_eq!(arrow_rows.len(), 3, "{screen:#?}");
         assert!(arrow_rows[0].starts_with('│'), "{screen:#?}");
         assert!(!arrow_rows[1].starts_with('│'), "{screen:#?}");
+        assert!(arrow_rows[2].trim_start().starts_with('┌'), "{screen:#?}");
         let branch = screen
             .iter()
             .position(|line| line.starts_with('└') && line.contains('┬'))
@@ -1284,13 +1604,15 @@ mod tests {
             .chars()
             .position(|ch| ch == '┼')
             .unwrap();
-        let merge: Vec<char> = screen[done - 1].chars().collect();
-        assert_eq!(merge[hub], '┤', "{}", screen[done - 1]);
+        let merge: Vec<char> = screen[done - 2].chars().collect();
+        assert_eq!(merge[hub], '┤', "{}", screen[done - 2]);
         assert!(
-            screen[done - 1].trim_start().starts_with('└'),
+            screen[done - 2].trim_start().starts_with('└'),
             "{}",
-            screen[done - 1]
+            screen[done - 2]
         );
+        let joint: Vec<char> = screen[done - 1].chars().collect();
+        assert_eq!(joint[hub], '▼', "{}", screen[done - 1]);
         for line in board.render(90, 60, Instant::now()) {
             assert_eq!(plain(&line).width(), 90);
         }
@@ -1337,7 +1659,7 @@ mod tests {
         let unix = 1_700_000_005;
         let clock =
             super::super::timeline::clock(unix + super::super::timeline::local_offset_at(unix));
-        let text = rendered_at(&board, 140, 40, start + Duration::from_secs(20)).join("\n");
+        let text = words(&rendered_at(&board, 140, 40, start + Duration::from_secs(20)).join("\n"));
         assert!(
             text.contains(&format!("{clock} 15s ago api ● mapped the routes")),
             "{text}"

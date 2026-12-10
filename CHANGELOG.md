@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.34] - 2026-12-10
+
+The board draws an orchestrator's workers as one fan-out diagram, and
+making a window taller no longer rebuilds the whole scrollback.
+
+### Added
+
+- When the board is scoped to an orchestrator and the pane is at least
+  90 columns by 19 body rows, the Workflow view draws the lead once, a
+  grid of cards for the workers under way and a line back to the lead
+  with the done count; finished workers are one line each, and the
+  latest reports across workers fill the rows left over with their
+  wall-clock time. Narrower panes keep the path layout. (#349, #350)
+
+### Changed
+
+- Growing a terminal's height at the same width pulls the rows it
+  needs from the scrollback tail instead of reflowing the whole
+  history: with 100,000 rows of history, a one-row resize went from a
+  127 ms median to 0.15 ms. (#348)
+- The board's rules and box borders are brighter, so they show on the
+  default background. (#350)
+
 ## [0.9.33] - 2026-12-09
 
 Session restore brings back the agent that was running in a pane, and a

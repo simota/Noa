@@ -134,13 +134,10 @@ pub fn card_style() -> Style {
     }
 }
 
-/// The source badge's tone: local tasks in the accent, issues neutral,
-/// the code's markers as a warning.
+/// The source badge's tone: neutral, its text names the source.
 pub fn source_tone(source: Source) -> Tone {
     match source {
-        Source::Local => Tone::Accent,
-        Source::GitHub => Tone::Neutral,
-        Source::Code => Tone::Warning,
+        Source::Local | Source::GitHub | Source::Code => Tone::Neutral,
     }
 }
 
@@ -148,7 +145,7 @@ pub fn source_tone(source: Source) -> Tone {
 pub fn column_tone(column: Column) -> Tone {
     match column {
         Column::Todo => Tone::Neutral,
-        Column::Running => Tone::Accent,
+        Column::Running => Tone::Neutral,
         Column::Review => Tone::Warning,
         Column::Done => Tone::Success,
     }

@@ -1788,6 +1788,24 @@ fn on_screen(screen: &Tasks) -> Vec<String> {
     shown_text(&screen.tree, screen.tree.root().unwrap())
 }
 
+fn primary_buttons(tree: &UiTree, id: WidgetId) -> Vec<String> {
+    use noa_gpui_core::Widget;
+    if tree.is_hidden(id) {
+        return Vec::new();
+    }
+    let own = tree
+        .get::<Button>(id)
+        .filter(|b| b.key_equivalent().is_some_and(|s| s.key == Key::Enter))
+        .map(|b| b.label().to_owned());
+    own.into_iter()
+        .chain(
+            tree.children(id)
+                .iter()
+                .flat_map(|c| primary_buttons(tree, *c)),
+        )
+        .collect()
+}
+
 #[test]
 fn the_demo_is_said_once_in_the_status_bar_and_never_by_a_live_feed() {
     let demo = demo_screen();
@@ -1836,4 +1854,37 @@ fn the_alert_strip_shows_while_a_notice_or_a_github_failure_stands() {
         screen.tree.is_hidden(screen.alerts),
         "a good listing clears it"
     );
+}
+
+#[test]
+fn the_detail_offers_one_primary_action_the_next_step() {
+    let mut text = TextStore::new(Default::default());
+    let mut screen = Tasks::new(Box::<DemoFeed>::default());
+    screen.prepare(window(), &mut text);
+    assert!(screen.select("t-3", &mut text));
+    screen.prepare(window(), &mut text);
+    assert_eq!(
+        primary_buttons(&screen.tree, screen.detail_host),
+        ["実行 (X)"]
+    );
+
+    assert!(screen.select("#15", &mut text));
+    screen.prepare(window(), &mut text);
+    assert_eq!(
+        primary_buttons(&screen.tree, screen.detail_host),
+        ["ペインを開く"],
+        "a live run's pane is the next step"
+    );
+}
+
+#[test]
+fn enter_away_from_the_tasks_takes_the_details_primary_action() {
+    let mut text = TextStore::new(Default::default());
+    let mut screen = Tasks::new(Box::<DemoFeed>::default());
+    screen.prepare(window(), &mut text);
+    assert!(screen.select("t-3", &mut text));
+    screen.prepare(window(), &mut text);
+    screen.tree.set_focus(Some(screen.layout_control));
+    special(&mut screen, &mut text, Key::Enter);
+    assert!(screen.form.is_some(), "the 実行 form opened");
 }

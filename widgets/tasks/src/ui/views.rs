@@ -30,6 +30,12 @@ const LABEL_WIDTH: f32 = 240.0;
 /// The most items a calendar day lists before 「+N 件」.
 const DAY_ITEMS: usize = 3;
 const DONE: Color = Color::hex(0x30d158);
+pub(super) const TIMELINE_LEGEND: [(&str, Color, bool); 4] = [
+    ("実行中", RUNNING, false),
+    ("報告ありで終了", REVIEW, false),
+    ("報告なしで終了", ENDED, false),
+    ("完了", DONE, true),
+];
 const REVIEW: Color = Color::hex(0xff9f0a);
 const RUNNING: Color = Color::hex(0x0a84ff);
 const ENDED: Color = Color::hex(0x8e8e93);
@@ -284,6 +290,30 @@ pub(super) fn timeline(
 ) -> Built {
     let days = dates::last_days(now, TIMELINE_DAYS);
     let (from, to) = (days[0], now.max(days[0] + 1));
+
+    let legend = tree.insert(Some(host), Container::wrapping_row(12.0, 4.0));
+    for (word, color, dot) in TIMELINE_LEGEND {
+        let item = tree.insert(Some(legend), Container::new(style::row(4.0)));
+        tree.insert(
+            Some(item),
+            Container::new(Style {
+                size: LayoutSize {
+                    width: length(if dot { 10.0 } else { 16.0 }),
+                    height: length(10.0),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .background(color)
+            .radius(if dot { 5.0 } else { 3.0 }),
+        );
+        tree.insert(
+            Some(item),
+            Label::new(word)
+                .font_size(crate::appearance::font(11.0))
+                .color(Role::Muted),
+        );
+    }
 
     let head = tree.insert(Some(host), Container::new(style::row(0.0)));
     tree.insert(

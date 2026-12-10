@@ -769,3 +769,108 @@ fn title_prompt_and_process_monitor_ax_actions_and_non_modal_cache_isolation() {
     assert!(!cache.has_modal());
     assert!(closed_pm.layout_changed);
 }
+
+#[test]
+fn view_model_lists_settings_under_section_headings() {
+    use crate::theme_settings::{SettingsListItem, SettingsRowKind};
+    let state = ThemeSettings::open(settings_init());
+    let vm = theme_settings_view_model(&state);
+    assert_eq!(vm.settings_items, state.settings_list());
+    let labels: Vec<&str> = vm
+        .settings_items
+        .iter()
+        .filter_map(|item| match item {
+            SettingsListItem::Heading(section) => Some(section.label()),
+            SettingsListItem::Row(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Text",
+            "Cursor",
+            "Window",
+            "Background Image",
+            "Sidebar",
+            "Quick & Scratch Terminals",
+            "Scrollback",
+            "Behavior",
+            "Agents",
+            "Control Server",
+        ]
+    );
+    let row_count = vm
+        .settings_items
+        .iter()
+        .filter(|item| matches!(item, SettingsListItem::Row(_)))
+        .count();
+    assert_eq!(row_count, SettingsRowKind::COUNT);
+}
+
+#[test]
+fn view_model_drops_headings_while_a_query_is_typed() {
+    use crate::theme_settings::SettingsListItem;
+    let mut state = ThemeSettings::open(settings_init());
+    state.toggle_settings_search();
+    assert!(
+        theme_settings_view_model(&state)
+            .settings_items
+            .iter()
+            .any(|item| matches!(item, SettingsListItem::Heading(_)))
+    );
+    state.push_text("cursor style", std::time::Instant::now());
+    let vm = theme_settings_view_model(&state);
+    assert_eq!(
+        vm.settings_items,
+        vec![SettingsListItem::Row(vm.settings_visible[0])]
+    );
+}
+
+#[test]
+fn settings_footer_hints_follow_the_search_state() {
+    let mut state = ThemeSettings::open(settings_init());
+    let footer = theme_settings_view_model(&state).footer;
+    assert!(footer.0.contains("\u{2318}\u{232b} Reset"), "{}", footer.0);
+    assert!(footer.0.contains("\u{21e5} Search"), "{}", footer.0);
+    assert_eq!(footer.1, super::model::Tone::Muted);
+    state.toggle_settings_search();
+    let footer = theme_settings_view_model(&state).footer;
+    assert!(footer.0.contains("\u{23ce} Go to setting"), "{}", footer.0);
+    assert!(footer.0.contains("\u{21e5} Show all"), "{}", footer.0);
+}
+
+#[test]
+fn short_settings_card_marks_the_lines_it_cuts_off() {
+    use super::model::ThemeSettingsLayout;
+    use crate::theme_settings::{SettingsListItem, SettingsRowKind, settings_list_window};
+    let mut state = ThemeSettings::open(settings_init());
+    let items = state.settings_list().len();
+    let layout = ThemeSettingsLayout::new(500.0, ThemeSettingsMode::Settings, 0, items, false);
+    assert!(layout.settings_rows < items);
+    let list = state.settings_list();
+    let first = settings_list_window(
+        items,
+        state.settings_list_highlight(&list).unwrap(),
+        layout.settings_rows,
+    );
+    assert!(!first.more_above && first.more_below);
+    assert_eq!(
+        list[first.offset],
+        SettingsListItem::Heading(SettingsRowKind::FontSize.section())
+    );
+
+    while state.selected_row() + 1 < SettingsRowKind::COUNT {
+        state.move_down();
+        let list = state.settings_list();
+        let highlight = state.settings_list_highlight(&list).unwrap();
+        let window = settings_list_window(items, highlight, layout.settings_rows);
+        assert!((window.offset..window.offset + window.shown).contains(&highlight));
+    }
+    let list = state.settings_list();
+    let last = settings_list_window(
+        items,
+        state.settings_list_highlight(&list).unwrap(),
+        layout.settings_rows,
+    );
+    assert!(last.more_above && !last.more_below);
+}

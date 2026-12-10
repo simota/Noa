@@ -25,9 +25,10 @@ pub(crate) use rich::{
     contrast_label, favorites_chip_label, footer_text, match_count_label, sample_lines,
 };
 pub(crate) use rows::{
-    Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section, SettingsRow,
-    SettingsRowKind, ThemePairContext, ThemeSettingsCarryover, ThemeSettingsInit,
-    ThemeSettingsMode, TokenCopyStatus, format_server_status, settings_row_display_value,
+    Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section, SettingsListItem,
+    SettingsRow, SettingsRowKind, ThemePairContext, ThemeSettingsCarryover, ThemeSettingsInit,
+    ThemeSettingsMode, TokenCopyStatus, format_server_status, settings_list_window,
+    settings_row_display_value,
 };
 pub(crate) use sample::{Swatch, sample_swatches};
 #[cfg(test)]

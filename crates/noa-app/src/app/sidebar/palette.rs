@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use super::render::ensure_scratch;
 use super::*;
 use crate::theme_settings::{
-    Liveness, RowDraft, SettingsRowKind, Swatch, ThemeSettings, ThemeSettingsMode,
-    attribute_chip_segments, contrast_label, match_count_label, sample_lines, sample_swatches,
-    settings_row_display_value,
+    Liveness, RowDraft, SettingsListItem, SettingsRowKind, Swatch, ThemeSettings,
+    ThemeSettingsMode, attribute_chip_segments, contrast_label, match_count_label, sample_lines,
+    sample_swatches, settings_list_window, settings_row_display_value,
 };
 
 /// Corner radius (logical px) of a modal overlay card (H) — the shared
@@ -1695,8 +1695,9 @@ fn theme_picker_overlay_text(
     let hints = footer_hints(
         &[
             ("\u{2191}\u{2193}", "Navigate", true),
-            ("Ctrl+F", "Favorite", true),
+            ("Tab", "Filter", true),
             ("Shift+Tab", "Settings", true),
+            ("Ctrl+F", "Favorite", true),
             ("Enter", "Save", false),
             ("Esc", "Cancel", false),
         ],
@@ -1883,59 +1884,43 @@ fn settings_rows_overlay_text(
             cols as usize - 2,
         ));
         sgr_reset(&mut out);
-    } else if search_active {
-        let total = state.settings_filtered_len();
-        let highlight = state.settings_highlighted_index();
-        let shown = (visible_cap as usize).min(total).max(1);
-        let offset = highlight
-            .saturating_sub(shown / 2)
-            .min(total.saturating_sub(shown));
-        for i in 0..shown {
-            let Some(row_idx) = state.settings_filtered_row_index(offset + i) else {
-                break;
-            };
-            let selected = offset + i == highlight;
-            write_settings_row(
-                &mut out,
-                state,
-                row_idx,
-                selected,
-                settings_top + i as u16,
-                cols,
-                colors,
-                reset_flash,
-            );
-        }
     } else {
-        let settings_len = SettingsRowKind::ALL.len();
-        let visible = settings_len.min(visible_cap as usize);
-        let settings_offset = state
-            .selected_row()
-            .saturating_sub(visible / 2)
-            .min(settings_len - visible);
-        for i in 0..visible {
-            let idx = settings_offset + i;
-            let selected = idx == state.selected_row();
-            write_settings_row(
-                &mut out,
-                state,
-                idx,
-                selected,
-                settings_top + i as u16,
-                cols,
-                colors,
-                reset_flash,
-            );
+        let items = state.settings_list();
+        let highlight = state.settings_list_highlight(&items).unwrap_or(0);
+        let window = settings_list_window(items.len(), highlight, visible_cap as usize);
+        for (i, item) in items[window.offset..window.offset + window.shown]
+            .iter()
+            .enumerate()
+        {
+            let row = settings_top + i as u16;
+            match *item {
+                SettingsListItem::Heading(section) => {
+                    cup(&mut out, row, 2);
+                    sgr_fg(&mut out, colors.muted);
+                    out.push_str(&fit_cols(section.label(), cols as usize - 4));
+                    sgr_reset(&mut out);
+                }
+                SettingsListItem::Row(row_idx) => write_settings_row(
+                    &mut out,
+                    state,
+                    row_idx,
+                    window.offset + i == highlight,
+                    row,
+                    cols,
+                    colors,
+                    reset_flash,
+                ),
+            }
         }
-        // Scroll cues when rows are off screen above or below.
-        if settings_offset > 0 {
+        // Scroll cues when lines are off screen above or below.
+        if window.more_above {
             cup(&mut out, settings_top, cols - 1);
             sgr_fg(&mut out, colors.muted);
             out.push('\u{2191}');
             sgr_reset(&mut out);
         }
-        if settings_offset + visible < settings_len {
-            cup(&mut out, settings_top + visible as u16 - 1, cols - 1);
+        if window.more_below {
+            cup(&mut out, settings_top + window.shown as u16 - 1, cols - 1);
             sgr_fg(&mut out, colors.muted);
             out.push('\u{2193}');
             sgr_reset(&mut out);

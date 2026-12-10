@@ -4,7 +4,7 @@ use crate::macos_overlay::model::{
     THEME_LIST_TOP, THEME_ROW_H, ThemeSettingsLayout, ThemeSettingsViewModel, Tone, format_ax_item,
     overlay_scroll_window, process_monitor_row_ax_label, theme_row_ax_label,
 };
-use crate::theme_settings::{Liveness, ThemeSettingsMode};
+use crate::theme_settings::{Liveness, SettingsListItem, ThemeSettingsMode, settings_list_window};
 use noa_render::{CommandPaletteSnapshot, ConfirmDialogSnapshot, PaletteRow};
 use objc2::msg_send;
 use objc2::rc::Retained;
@@ -1129,10 +1129,10 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
         let row_h = THEME_ROW_H;
         let srow_h = SETTINGS_ROW_H;
         let footer_h = SETTINGS_FOOTER_H;
-        let settings_total = vm.settings_visible.len();
+        let settings_total = vm.settings_items.len();
         // Settings mode has no filter line/theme list above it, so its
-        // section header sits where the "Theme"/"Sample" column headers
-        // otherwise would (y=46); rows start directly below the header.
+        // search hint sits where the "Theme"/"Sample" column headers
+        // otherwise would (y=46); rows start directly below the hint.
         let settings_top = SETTINGS_TOP;
         // R-6/R-5 fixed lines (Addendum D-3/FM-04): always reserve the
         // description line; reserve the search line only while active.
@@ -1592,17 +1592,20 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
             ThemeSettingsMode::Settings => {
                 // Full-width rows, windowed around the selection when the
                 // short-card policy cut the visible count down.
-                section_label(
-                    if vm.settings_focused {
-                        "Settings \u{25cf}"
-                    } else {
-                        "Settings"
-                    },
-                    vm.settings_focused,
-                    pad,
-                    46.0,
-                    200.0,
-                );
+                if !vm.search_active {
+                    let hint = make_label(
+                        "/ Press Tab to search settings",
+                        mono_digit_font(12.0),
+                        muted,
+                        NSRect::new(
+                            NSPoint::new(pad, from_top(card_h, 46.0, search_h)),
+                            NSSize::new(card_w - pad * 2.0, search_h),
+                        ),
+                    );
+                    if !hint.is_null() {
+                        let _: () = msg_send![effect, addSubview: hint];
+                    }
+                }
                 // R-5: the search line occupies the slot rows would
                 // otherwise start at, pushing the list down by exactly the
                 // height already reserved for it in `settings_rows_budget`.
@@ -1637,20 +1640,67 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                         let _: () = msg_send![effect, addSubview: empty];
                     }
                 } else {
-                    let settings_sel = vm
-                        .settings_visible
+                    let highlight = vm
+                        .settings_items
                         .iter()
-                        .position(|&idx| vm.rows[idx].selected)
+                        .position(|item| {
+                            matches!(item, SettingsListItem::Row(idx) if vm.rows[*idx].selected)
+                        })
                         .unwrap_or(0);
-                    let (settings_off, settings_shown) =
-                        overlay_scroll_window(settings_total, settings_sel, settings_rows);
-                    for (i, &row_idx) in vm.settings_visible
-                        [settings_off..settings_off + settings_shown]
+                    let window = settings_list_window(settings_total, highlight, settings_rows);
+                    let cue_w = 16.0;
+                    for (i, item) in vm.settings_items[window.offset..window.offset + window.shown]
                         .iter()
                         .enumerate()
                     {
-                        let row = &vm.rows[row_idx];
                         let y_top = rows_top + i as f64 * srow_h;
+                        let cue = if i == 0 && window.more_above {
+                            Some("\u{2191}")
+                        } else if i + 1 == window.shown && window.more_below {
+                            Some("\u{2193}")
+                        } else {
+                            None
+                        };
+                        if let Some(cue) = cue {
+                            let label = make_label(
+                                cue,
+                                system_font(12.0, WEIGHT_REGULAR),
+                                muted,
+                                NSRect::new(
+                                    NSPoint::new(
+                                        card_w - pad - cue_w + 4.0,
+                                        from_top(card_h, y_top + 4.0, 16.0),
+                                    ),
+                                    NSSize::new(cue_w, 16.0),
+                                ),
+                            );
+                            if !label.is_null() {
+                                set_alignment(label, ALIGN_RIGHT);
+                                let _: () = msg_send![effect, addSubview: label];
+                            }
+                        }
+                        let row_idx = match *item {
+                            SettingsListItem::Heading(section) => {
+                                let heading = make_label(
+                                    &section.label().to_uppercase(),
+                                    system_font(10.5, WEIGHT_SEMIBOLD),
+                                    muted,
+                                    NSRect::new(
+                                        NSPoint::new(
+                                            pad,
+                                            from_top(card_h, y_top + srow_h - 16.0, 13.0),
+                                        ),
+                                        NSSize::new(card_w - pad * 2.0 - cue_w, 13.0),
+                                    ),
+                                );
+                                if !heading.is_null() {
+                                    let _: () = msg_send![effect, addSubview: heading];
+                                }
+                                continue;
+                            }
+                            SettingsListItem::Row(row_idx) => row_idx,
+                        };
+                        let row = &vm.rows[row_idx];
                         // C-5: while flashing, every text color below is
                         // forced to `fg` — the row's background becomes
                         // `colors.accent`, and neither the badge's normal
@@ -1741,7 +1791,7 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                             },
                             NSRect::new(
                                 NSPoint::new(pad + 230.0 - row_x, from_top(srow_h, 4.0, 16.0)),
-                                NSSize::new(card_w - pad * 2.0 - 230.0, 16.0),
+                                NSSize::new(card_w - pad * 2.0 - 230.0 - cue_w, 16.0),
                             ),
                         );
                         if !value_label.is_null() {

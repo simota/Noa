@@ -315,7 +315,7 @@ L4:
 - RestartReason display: `None` → nothing; `CommitOnly` → `(restart to apply)` (existing string); `OpaqueStartup` → `(opaque window — restart to preview)`.
 - Descriptions: fixed one-line slot directly above the footer (12pt regular muted); never positioned under the selected row. 16 static strings per Vision's table (SettingsRowKind::description()).
 - Keys: `Tab` toggles search (SettingsRows only; Theme mode keeps no-op). `Enter` in search = confirm highlighted row + exit search; `Tab` again = exit restoring pre-search selection; `Esc` unchanged (whole-overlay cancel, never search-only). Reset = bare `Delete` (NamedKey::Delete; rejected: `r` collides with text entry, Backspace-hold needs a new primitive, cmd+Delete breaks bare-key vocabulary).
-- Footer hint: `↑↓ navigate   ←→ adjust   Tab search   Delete reset   Esc cancel   Enter save`.
+- Footer hint: `↑↓ Navigate   ←→ Change   ⇥ Search   ⌘⌫ Reset   ⏎ Save   Esc Cancel` (native card; the wgpu card says `Delete Reset`).
 - Empty state: `No settings match "{query}"` centered in the list area (muted 12.5pt).
 - wgpu fallback row format: `{badge:<10}{label:<22}{value}{reason}` — badge words identical to AppKit. Search/description/footer lines mirror AppKit content.
 - Implementation-time recommendation (non-mandatory): brief highlight feedback on Reset (reuse tint_layer pattern).
@@ -328,7 +328,7 @@ From Ripple (Conditional-Go conditions):
 
 From Echo (adopted design refinements):
 - C-3 (MAJOR-1): while search is active, the footer hint switches to a search-specific string (e.g. `Enter confirm row   Tab exit search   Esc cancel`) — Enter's row-confirm (vs save) meaning must be visible in the moment.
-- C-4 (MAJOR-2): Reset accepts BOTH `NamedKey::Delete` (forward delete) and `Cmd+Backspace` (laptop-reachable alias; bare Backspace stays text-delete). Footer text stays `Delete reset`.
+- C-4 (MAJOR-2): Reset accepts BOTH `NamedKey::Delete` (forward delete) and `Cmd+Backspace` (laptop-reachable alias; bare Backspace stays text-delete). The native footer names `⌘⌫ Reset`, the key every Mac keyboard has; the wgpu footer names `Delete Reset`.
 - C-5 (MAJOR-3): the brief Reset highlight feedback (tint_layer pattern) is MANDATORY, not optional — it is the only misfire detection cue.
 - C-6 (MODERATE-4): the badge derives from *effective* liveness: a live-class row downgraded by `RestartReason::OpaqueStartup` shows `ON LAUNCH` (muted) for that session, not `LIVE`. Zero-lie display is per-session truth.
 - C-7 (MODERATE-5, accepted deviation): Settings search row stays hidden when inactive (differs from Theme's always-visible filter row) — accepted for vertical-budget reasons; revisit only if user feedback contradicts.

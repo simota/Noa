@@ -153,29 +153,6 @@ sidebar leaves floating panes out.
   `mouse-shift-capture` resets the key instead of reporting it invalid; an
   empty or invalid `file-link-editor` resets to the default. (#332)
 
-### Fixed
-
-- Config: `+show-config` prints every key. It left out `background-image*`,
-  `resize-overlay`, `scratch-terminal-*`, `server-*` and `macos-applescript`
-  (the docs named only the first two), and its output now reads back as the
-  same configuration; `server-token` prints as `<redacted>`.
-- Config: an empty `copy-on-select`, `right-click-action`,
-  `middle-click-action` or `mouse-shift-capture` resets the key, as every
-  other key does, instead of reporting the empty value as invalid. An empty
-  or invalid `file-link-editor` after a valid one resets it to `default`
-  too, as its "using default" diagnostic says, instead of keeping the
-  earlier editor.
-
-### Changed
-
-- Config: the Settings panel writes `macos-option-as-alt = false`/`true`
-  (Ghostty's spellings, as `+show-config` prints them) instead of
-  `none`/`both`. Both still load.
-- Config keys, their value spellings and `+show-config` are defined once in
-  `noa-config` (`keys.rs`, `keyword.rs`, `show.rs`), and tests check every
-  key against the parser, `+show-config` and `docs/CONFIGURATION.md`. See
-  `docs/runbooks/add-config-key.md`.
-
 ## [0.9.29] - 2026-12-05
 
 Local bot clients can drive the Workflow runner through `workflow-control`,

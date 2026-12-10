@@ -16,7 +16,10 @@ use noa_gpui_core::widgets::{
 };
 use noa_gpui_core::{Role, Style, Theme, UiTree, WidgetId};
 
-use crate::chrome::{self, Emphasis, Look, Text};
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::Look;
+use crate::chrome::text::Text;
 use crate::fleet::{Fleet, Scope, Status, Worker, minutes_text, one_line};
 
 use super::filter::Filter;
@@ -256,7 +259,7 @@ pub(super) fn build(
         Some(toolbar),
         SegmentedControl::new(scope_titles(counts), SegmentMode::SelectOne)
             .with_selected(&[at])
-            .control_size(ControlSize::Small),
+            .control_size(control_size(ControlSize::Small)),
     );
     reg.scope_control = Some(switch);
     let outside = outside_attention(fleet, filter);
@@ -272,7 +275,7 @@ pub(super) fn build(
         reg.outside_note = Some(note);
         let clear = tree.insert(
             Some(toolbar),
-            chrome::button("絞り込みを解除", Emphasis::Normal).control_size(ControlSize::Small),
+            emphasis::button("絞り込みを解除", Emphasis::Normal).control_size(ControlSize::Small),
         );
         reg.clear_filter = Some(clear);
     }
@@ -280,11 +283,11 @@ pub(super) fn build(
     let indicator = indicator(tree, toolbar);
     reg.report_button = Some(tree.insert(
         Some(toolbar),
-        chrome::button("一覧を引継ぎ…", Emphasis::Normal).control_size(ControlSize::Small),
+        emphasis::button("一覧を引継ぎ…", Emphasis::Normal).control_size(ControlSize::Small),
     ));
     reg.analysis_button = Some(tree.insert(
         Some(toolbar),
-        chrome::button("分析", Emphasis::Normal).control_size(ControlSize::Small),
+        emphasis::button("分析", Emphasis::Normal).control_size(ControlSize::Small),
     ));
 
     let list = card_list(tree, panel, ROW_GAP);
@@ -430,7 +433,7 @@ fn row(
     );
     let button = tree.insert(
         Some(slot),
-        chrome::button(action.title(status), shape.emphasis).control_size(ControlSize::Small),
+        emphasis::button(action.title(status), shape.emphasis).control_size(ControlSize::Small),
     );
     reg.row_actions.push((button, pane, action));
     reg.rows.push((row, pane));

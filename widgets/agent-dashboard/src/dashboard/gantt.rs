@@ -11,7 +11,8 @@ use noa_gpui_core::widgets::{
 };
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
-use crate::chrome::Look;
+use crate::chrome::controls::control_size;
+use crate::chrome::look::Look;
 use crate::fleet::{Grouping, Phase, Worker, minutes_text, one_line};
 
 use super::graph::mark;
@@ -177,7 +178,7 @@ pub(super) fn build(
         Some(toolbar),
         SegmentedControl::new(TimeScale::ALL.map(TimeScale::title), SegmentMode::SelectOne)
             .with_selected(&[selected_idx])
-            .control_size(ControlSize::Small),
+            .control_size(control_size(ControlSize::Small)),
     );
     for phase in Phase::LEGEND {
         let item = tree.insert(

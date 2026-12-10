@@ -50,9 +50,16 @@ fn click(dashboard: &mut Dashboard, text: &mut TextStore, pos: Point) {
     dashboard.prepare(window(), text);
 }
 
+/// The status bar at the window's foot: its badge's row's parent.
+fn foot_bar(dashboard: &Dashboard) -> WidgetId {
+    let tree = &dashboard.tree;
+    tree.parent(tree.parent(dashboard.foot.badge).unwrap())
+        .unwrap()
+}
+
 /// The notice in the status bar at the window's foot.
 fn notice_of(dashboard: &Dashboard) -> String {
-    let label = dashboard.tree.get::<Label>(dashboard.foot.message).unwrap();
+    let label = dashboard.tree.get::<Label>(dashboard.foot.notice).unwrap();
     label.text().to_owned()
 }
 

@@ -18,7 +18,9 @@ use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{Color, Point, Size};
 use noa_gpui_text::TextStore;
 
-use crate::chrome::{self, HEADER_HEIGHT};
+use crate::chrome::controls::control_size;
+use crate::chrome::header::HEIGHT as HEADER_HEIGHT;
+use crate::chrome::status::{self, StatusBar};
 use crate::fleet::{self, Fleet, Grouping, Scope, State, Worker};
 use crate::live::{Channel, CloseTarget, Command, Link, Snapshot, Unsent};
 use crate::repo_browser::{self, Launcher};
@@ -216,7 +218,7 @@ struct Feed {
 
 const NOTICE_FOR: Duration = Duration::from_secs(8);
 /// The link status's width in the status bar: at least the first, at most
-/// the second (`chrome::status_bar`).
+/// the second (`status::status_bar`).
 const STATUS_WIDTH: (f32, f32) = (140.0, 360.0);
 /// What 差分を見る says where nothing is ever started.
 const DEMO_NO_LAUNCH: &str = "[DEMO] デモでは Repo Browser を起動しません";
@@ -501,7 +503,7 @@ fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Regist
             Some(bar),
             SegmentedControl::new(Tab::ANALYSIS.map(Tab::title), SegmentMode::SelectOne)
                 .with_selected(&[tab])
-                .control_size(ControlSize::Small),
+                .control_size(control_size(ControlSize::Small)),
         ),
     );
     spacer(tree, bar);
@@ -515,7 +517,7 @@ fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Regist
             Some(bar),
             SegmentedControl::new(Grouping::ALL.map(Grouping::title), SegmentMode::SelectOne)
                 .with_selected(&[grouping])
-                .control_size(ControlSize::Small),
+                .control_size(control_size(ControlSize::Small)),
         ),
     );
 }
@@ -586,18 +588,18 @@ pub struct Dashboard {
     feed: Feed,
     filter: Filter,
     header: HeaderParts,
-    /// The status bar's link status label (`foot.state`), as the tests
+    /// The status bar's link status label (`foot.sentence`), as the tests
     /// name it.
     #[cfg(test)]
     status: WidgetId,
     /// The container the list is built in; a filter change refills it.
     body: WidgetId,
     /// The appearance changed since the status texts took their tone's ink
-    /// (`chrome::tone_ink`): the next `prepare` builds the screen again.
+    /// (`look::tone_ink`): the next `prepare` builds the screen again.
     inks_stale: bool,
     /// The status bar at the foot of the window: the link state, then the
     /// notice (`health::tick`).
-    foot: chrome::StatusBarParts,
+    foot: StatusBar,
     /// The result file `view.result` shows, as read when 表示 was pressed:
     /// a rebuild shows it again without reading the file.
     preview: Option<(u64, PathBuf, drawer::Preview)>,
@@ -1299,7 +1301,7 @@ impl Dashboard {
         let registry = Registry::default();
         let header = header::header(&mut tree, root, &feed.fleet.workers, &filter);
         let body = tree.insert(Some(root), Container::new(body_style(false)));
-        let foot = chrome::status_bar(&mut tree, root, STATUS_WIDTH);
+        let (foot, _trailing) = status::status_bar(&mut tree, root, STATUS_WIDTH);
         health::show_built(&mut tree, &foot, &feed);
         if refocus {
             tree.set_focus(Some(header.filter_field));
@@ -1310,7 +1312,7 @@ impl Dashboard {
             feed,
             filter,
             #[cfg(test)]
-            status: foot.state,
+            status: foot.sentence,
             header,
             body,
             inks_stale: false,
@@ -2682,7 +2684,7 @@ impl Screen for Dashboard {
         if self.fold_rows(text) {
             return true;
         }
-        let header = header::fit(&mut self.tree, &self.header);
+        let header = crate::chrome::header::fit(&mut self.tree, &self.header.band);
         let pages = pager::fit(
             &mut self.tree,
             text,

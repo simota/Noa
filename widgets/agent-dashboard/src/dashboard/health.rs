@@ -6,13 +6,12 @@
 use std::time::{Duration, Instant};
 
 use noa_gpui_core::UiTree;
-use noa_gpui_core::widgets::Tag;
+use noa_gpui_core::widgets::{Tag, Tone};
 
-use crate::chrome::{self, Connection, StatusBarParts};
+use crate::chrome::status::{self, Presence, StatusBar};
 use crate::fleet::{Fleet, minutes_text, one_line};
 use crate::live::{Link, Snapshot};
 
-use super::style::set_label;
 use super::{Feed, NOTICE_FOR};
 
 pub(super) const DEMO_TEXT: &str = "実際のペインには接続していません";
@@ -48,13 +47,24 @@ pub(super) fn of(link: Option<&Link>, age: Duration, had_data: bool) -> Health {
 }
 
 impl Health {
-    pub(super) fn connection(self) -> Connection {
+    /// The status bar's badge: its word and tone.
+    pub(super) fn badge(self) -> (&'static str, Tone) {
         match self {
-            Health::Demo => Connection::Demo,
-            Health::Connecting => Connection::Connecting,
-            Health::Live => Connection::Connected,
-            Health::Stale => Connection::Stale,
-            Health::Down { .. } => Connection::Disconnected,
+            Health::Demo => ("デモ", Tone::Neutral),
+            Health::Connecting => ("接続待ち", Tone::Neutral),
+            Health::Live => ("接続済み", Tone::Success),
+            Health::Stale => ("遅延", Tone::Warning),
+            Health::Down { .. } => ("切断", Tone::Critical),
+        }
+    }
+
+    fn presence(self, sentence: String) -> Presence {
+        match self {
+            Health::Demo => Presence::demo(sentence),
+            health => {
+                let (word, tone) = health.badge();
+                Presence::new(word, tone, sentence)
+            }
         }
     }
 }
@@ -199,7 +209,7 @@ fn age(seen: Seen, now: Option<Instant>) -> Duration {
 /// for what is left.
 pub(super) fn tick(
     tree: &mut UiTree,
-    parts: &StatusBarParts,
+    parts: &StatusBar,
     feed: &Feed,
     held: Option<(&Snapshot, Instant)>,
     now: Instant,
@@ -209,7 +219,6 @@ pub(super) fn tick(
         None => Seen::of(feed),
     };
     show(tree, parts, seen, Some(now));
-    set_label(tree, parts.message, notice_text(seen, Some(now)));
     if let Some(left) = notice_left(seen, now) {
         tree.update::<Tag, _>(parts.badge, |_, cx| {
             cx.request_timer(left.as_secs_f64());
@@ -219,17 +228,17 @@ pub(super) fn tick(
 
 /// Gives a status bar that is just being built the badge, text and notice
 /// of `built_at`, all from that one moment.
-pub(super) fn show_built(tree: &mut UiTree, parts: &StatusBarParts, feed: &Feed) {
+pub(super) fn show_built(tree: &mut UiTree, parts: &StatusBar, feed: &Feed) {
     let seen = Seen::of(feed);
     let at = built_at(seen);
     show(tree, parts, seen, at);
-    set_label(tree, parts.message, notice_text(seen, at));
 }
 
-/// Sets the badge, the status text and its colour as of `now`.
-fn show(tree: &mut UiTree, parts: &StatusBarParts, seen: Seen, now: Option<Instant>) {
-    let health = health(seen, now);
-    chrome::show_connection(tree, parts, health.connection(), link_text(seen, now));
+/// Sets the badge, the status text and its colour, and the notice, as of
+/// `now`.
+fn show(tree: &mut UiTree, parts: &StatusBar, seen: Seen, now: Option<Instant>) {
+    let presence = health(seen, now).presence(link_text(seen, now));
+    status::show_status(tree, parts, &presence, &notice_text(seen, now));
 }
 
 /// The fleet to show after a snapshot: a `Down` link brings an empty fleet,

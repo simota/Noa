@@ -102,7 +102,7 @@ fn health_follows_link_and_age() {
         (Health::Down { had_data: true }, DOWN),
     ];
     for (health, word) in badges {
-        assert_eq!(health.connection().look().label, word, "{health:?}");
+        assert_eq!(health.badge().0, word, "{health:?}");
     }
 }
 
@@ -428,7 +428,7 @@ fn a_reason_with_line_breaks_shows_on_one_line() {
     // Drawn as one 12 px line, inside the status bar.
     dashboard.prepare(window(), &mut text);
     let [_, y, _, h] = rect(&dashboard.tree, dashboard.status);
-    let [_, bar_y, _, bar_h] = rect(&dashboard.tree, dashboard.foot.bar);
+    let [_, bar_y, _, bar_h] = rect(&dashboard.tree, foot_bar(&dashboard));
     assert!(h < 24.0, "{h} px tall");
     assert!(
         y >= bar_y && y + h <= bar_y + bar_h,

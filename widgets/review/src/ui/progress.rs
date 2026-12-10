@@ -27,9 +27,9 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     if receipt.failed.is_some() {
         ("失敗", Tone::Critical)
     } else if receipt.replied.is_some() {
-        ("提出済", Tone::Success)
+        ("提出済", Tone::Neutral)
     } else if receipt.started.is_some() {
-        ("レビュー中", Tone::Accent)
+        ("レビュー中", Tone::Neutral)
     } else if receipt.sent.is_some() {
         ("送信済", Tone::Warning)
     } else {
@@ -137,8 +137,8 @@ pub(super) fn insert(
         } else {
             match round.phase {
                 Phase::Briefing => ("配信中", Tone::Neutral),
-                Phase::Reviewing => ("レビュー中", Tone::Accent),
-                Phase::Consolidating => ("取りまとめ中", Tone::Accent),
+                Phase::Reviewing => ("レビュー中", Tone::Neutral),
+                Phase::Consolidating => ("取りまとめ中", Tone::Neutral),
                 Phase::Closed => ("ラウンド完了", Tone::Success),
             }
         };
@@ -287,7 +287,7 @@ fn steps(tree: &mut UiTree, parent: WidgetId, round: &Round, closed: bool) {
         } else if i == at && closed {
             (format!("中断 {name}"), Tone::Warning)
         } else if i == at {
-            (format!("● {name}"), Tone::Accent)
+            (format!("● {name}"), Tone::Neutral)
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };

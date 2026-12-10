@@ -41,6 +41,7 @@ pub(super) enum FixOffer {
         /// The review is still running: its reviewers read the work tree
         /// the fix changes.
         running: bool,
+        primary: bool,
     },
     Unavailable(String),
 }
@@ -53,7 +54,7 @@ pub(super) fn insert(
 ) {
     let c = card(tree, parent, false);
     caption(tree, c, "修正を依頼");
-    let (kinds, scopes) = match offer {
+    let (kinds, scopes, primary) = match offer {
         FixOffer::Unavailable(why) => {
             note(tree, c, why.clone());
             return;
@@ -62,6 +63,7 @@ pub(super) fn insert(
             kinds,
             scopes,
             running,
+            primary,
         } => {
             if *running {
                 note(
@@ -70,7 +72,7 @@ pub(super) fn insert(
                     "レビューの実行中です。レビュアーは作業ツリーも参照するため、修正が見えることがあります（判定はスナップショットに基づきます）",
                 );
             }
-            (kinds, scopes)
+            (kinds, scopes, *primary)
         }
     };
     if scopes.is_empty() {
@@ -85,8 +87,9 @@ pub(super) fn insert(
         );
         let label = scope.label(*n);
         caption(tree, row, format!("{label}:"));
-        for &agent in kinds {
-            let button = tree.insert(Some(row), small(agent.command()));
+        for (index, &agent) in kinds.iter().enumerate() {
+            let lead = primary && index == 0 && *scope == FixScope::MustFix;
+            let button = tree.insert(Some(row), small(agent.command()).default_button(lead));
             tree.set_accessible_label(button, format!("{} に{label}の修正を依頼", agent.command()));
             actions.push((
                 button,

@@ -438,7 +438,11 @@ pub(super) fn insert(
         tag(tree, top, f.severity.label(), severity_tone(f.severity));
         caption(tree, top, f.id.clone());
         super::spacer(tree, top);
-        tag(tree, top, f.status.label(), status_tone(f.status));
+        if f.status == FindingStatus::Agreed {
+            caption(tree, top, f.status.label());
+        } else {
+            tag(tree, top, f.status.label(), status_tone(f.status));
+        }
         tree.insert(
             Some(c),
             Label::new(f.claim.clone())

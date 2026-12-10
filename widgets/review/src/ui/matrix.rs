@@ -173,7 +173,7 @@ pub(super) fn insert(
             tree,
             row,
             total,
-            Tone::Accent,
+            Tone::Neutral,
             Action::ShowCell(id.clone(), None),
             actions,
         );

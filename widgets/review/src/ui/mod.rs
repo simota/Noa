@@ -10,6 +10,7 @@
 mod auto;
 mod board;
 mod cards;
+mod chrome;
 mod comparison;
 mod composer;
 mod fix;
@@ -391,6 +392,8 @@ use crate::session::fix::FixRequest;
 pub(crate) use fix::FixScope;
 pub(crate) use start::Form as StartForm;
 
+const PANE_NAMES: [&str; 3] = ["対象・パネル", "指摘・結果", "選択の詳細"];
+
 const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
@@ -415,6 +418,7 @@ pub enum Action {
     OpenPast(PathBuf),
     /// Continues a stored, unfinished review.
     ResumePast(PathBuf),
+    RevealPast(PathBuf),
     ShowTab(CenterTab),
     CompactPane(usize),
     ToggleSeverity(Severity),
@@ -637,7 +641,7 @@ pub struct Review {
     board: WidgetId,
     split: WidgetId,
     navigation: WidgetId,
-    navigation_buttons: [WidgetId; 3],
+    navigation_switch: WidgetId,
     pane_roots: [WidgetId; 3],
     compact: bool,
     compact_pane: usize,
@@ -645,6 +649,7 @@ pub struct Review {
     wide_sizes: (f32, f32),
     viewport_width: f32,
     layout_focus: Option<WidgetId>,
+    band_host: WidgetId,
     left_host: WidgetId,
     header_host: WidgetId,
     progress_host: WidgetId,
@@ -802,6 +807,7 @@ impl Review {
             })
             .background(Role::Background),
         );
+        let band_host = tree.insert(Some(root), chrome::band_host());
         let body = tree.insert(Some(root), Container::new(fill()));
         let start = start::insert(&mut tree, body);
         let auto = auto::Auto::new(&mut tree, start.auto_host);
@@ -816,12 +822,7 @@ impl Review {
             Some(board),
             Container::wrapping_row(6.0, 4.0).padding(crate::appearance::space(8.0)),
         );
-        let navigation_buttons = ["対象・パネル", "指摘・結果", "選択の詳細"].map(|name| {
-            tree.insert(
-                Some(navigation),
-                Button::new(name).control_size(ControlSize::Small),
-            )
-        });
+        let navigation_switch = chrome::view_switch(&mut tree, navigation, PANE_NAMES, 1);
         tree.set_hidden(navigation, true);
         let split = tree.insert(
             Some(board),
@@ -868,6 +869,15 @@ impl Review {
         footer.padding[0] = Some(Length::Px(4.0));
         footer.padding[2] = Some(Length::Px(4.0));
         tree.set_inline_style(status.bar, footer);
+        let mut leading = StylePatch::default();
+        leading.flex_wrap = Some(FlexWrap::Wrap);
+        leading.flex_basis = Some(Length::Px(0.0));
+        leading.min_width = Some(Length::Px(0.0));
+        leading.row_gap = Some(2.0);
+        tree.set_inline_style(status.leading, leading);
+        let mut trailing = StylePatch::default();
+        trailing.flex_shrink = Some(0.0);
+        tree.set_inline_style(status.trailing, trailing);
 
         let mut screen = Self {
             tree,
@@ -912,7 +922,7 @@ impl Review {
             board,
             split,
             navigation,
-            navigation_buttons,
+            navigation_switch,
             pane_roots: [left_host, center_col, right_host],
             compact: false,
             compact_pane: 1,
@@ -920,6 +930,7 @@ impl Review {
             wide_sizes: (LEFT_WIDTH, RIGHT_WIDTH),
             viewport_width: LEFT_WIDTH + CENTER_MIN + RIGHT_WIDTH + 12.0,
             layout_focus: None,
+            band_host,
             left_host,
             header_host,
             progress_host,
@@ -1052,16 +1063,17 @@ impl Review {
                 "現在の対象を新しく取得します。前回の結果・カバレッジは書き換えません。対象を確認して開始してください。",
             );
         }
-        for (index, button) in self.navigation_buttons.into_iter().enumerate() {
-            self.actions.push((button, Action::CompactPane(index)));
+        for index in 0..PANE_NAMES.len() {
+            self.actions
+                .push((self.navigation_switch, Action::CompactPane(index)));
         }
         self.adapt_layout(self.viewport_width);
         let started = self.session.is_some();
         self.tree.set_hidden(self.start.root, started);
         self.tree.set_hidden(self.board, !started);
+        self.rebuild_header(text);
         if started {
             self.rebuild_left(text);
-            self.rebuild_header(text);
             self.rebuild_progress(text);
             self.rebuild_center(text);
             self.rebuild_right(text);
@@ -1217,50 +1229,24 @@ impl Review {
     }
 
     fn rebuild_header(&mut self, text: &mut TextStore) {
+        clear_children(&mut self.tree, self.band_host, text);
         clear_children(&mut self.tree, self.header_host, text);
-        let Some(session) = &self.session else {
+        let Some(session) = self.session.clone() else {
+            chrome::header(&mut self.tree, self.band_host, None);
             return;
         };
-        let row = self.tree.insert(
-            Some(self.header_host),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(8.0))
-                .padding(crate::appearance::space(10.0)),
-        );
-        let title = self.tree.insert(
-            Some(row),
-            Container::new(Style {
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                min_size: LayoutSize {
-                    width: length(0.0),
-                    height: auto(),
-                },
-                ..Default::default()
-            }),
-        );
-        self.tree.insert(
-            Some(title),
-            Label::new(session.manifest.label.clone())
-                .font_size(crate::appearance::font(15.0))
-                .weight(600)
-                .truncation(noa_gpui_core::widgets::Truncation::Tail),
-        );
-        tag(
+        let row = chrome::header(
             &mut self.tree,
-            row,
-            session.target.kind.label(),
-            Tone::Neutral,
+            self.band_host,
+            Some(&session.manifest.label),
         );
         let (status, tone) = if session.closed {
             ("完了", Tone::Neutral)
         } else if session.waits_to_continue() {
             ("停止中", Tone::Warning)
         } else {
-            ("進行中", Tone::Accent)
+            ("進行中", Tone::Neutral)
         };
-        tag(&mut self.tree, row, status, tone);
         if let Some(verdict) = session.verdict() {
             tag(
                 &mut self.tree,
@@ -1271,6 +1257,13 @@ impl Review {
         } else if session.ended_by_user() {
             tag(&mut self.tree, row, "判定なし", Tone::Neutral);
         }
+        tag(&mut self.tree, row, status, tone);
+        tag(
+            &mut self.tree,
+            row,
+            session.target.kind.label(),
+            Tone::Neutral,
+        );
         let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
         if let Some(label) = self.timeline.label() {
             let row = self.tree.insert(
@@ -1282,7 +1275,7 @@ impl Review {
                     padding: LayoutRect {
                         left: length(12.0),
                         right: length(12.0),
-                        top: length(0.0),
+                        top: length(8.0),
                         bottom: length(8.0),
                     },
                     ..Default::default()
@@ -1421,14 +1414,19 @@ impl Review {
             },
             CenterTab::Report,
         ));
-        for (label, tab) in center_tabs {
-            let btn = self.tree.insert(
-                Some(tabs),
-                Button::new(label)
-                    .control_size(ControlSize::Small)
-                    .selected(self.tab == tab),
-            );
-            self.actions.push((btn, Action::ShowTab(tab)));
+        let shown = center_tabs
+            .iter()
+            .position(|(_, tab)| *tab == self.tab)
+            .unwrap_or(0);
+        let switch = chrome::view_switch(
+            &mut self.tree,
+            tabs,
+            center_tabs.iter().map(|(label, _)| label.clone()),
+            shown,
+        );
+        self.tree.set_accessible_label(switch, "指摘の見方");
+        for (_, tab) in center_tabs {
+            self.actions.push((switch, Action::ShowTab(tab)));
         }
         spacer(&mut self.tree, tabs);
         if self.tab == CenterTab::Findings {
@@ -1530,10 +1528,12 @@ impl Review {
         // holds the log.
         let running = !session.closed
             && (!self.read_only || (self.stored_dir.is_some() && !self.stored_free));
+        let primary = self.read_only || session.closed;
         Some(fix::FixOffer::Offered {
             kinds,
             scopes,
             running,
+            primary,
         })
     }
 
@@ -1603,13 +1603,12 @@ impl Review {
             self.tools_host,
             !self.session_tools || self.session.is_none(),
         );
-        let (link_label, link_tone) = match &self.link {
-            Link::Live => ("Noa 接続中", Tone::Success),
-            Link::Connecting => ("Noa 接続待ち…", Tone::Warning),
-            Link::Down(_) => ("Noa 未接続", Tone::Critical),
-        };
-        if !self.read_only {
-            tag(&mut self.tree, self.status_leading, link_label, link_tone);
+        if let Some(badge) = chrome::badge(
+            matches!(self.source, Source::Demo),
+            &self.link,
+            self.read_only,
+        ) {
+            chrome::insert_badge(&mut self.tree, self.status_leading, &badge);
         }
         let Some(session) = self.session.clone() else {
             return;
@@ -1641,7 +1640,12 @@ impl Review {
         if !self.read_only && !session.closed {
             let hold = self.tree.insert(
                 Some(self.status_trailing),
-                small("ラウンドごとに停止").selected(session.hold).tooltip(
+                small(if session.hold {
+                    "ラウンドごとに停止: オン"
+                } else {
+                    "ラウンドごとに停止: オフ"
+                })
+                .tooltip(
                     "オンにすると、リードの取りまとめのあと次のラウンドを始める前に止まります",
                 ),
             );
@@ -2156,6 +2160,10 @@ impl Review {
                     self.toast(why);
                 }
             }
+            Action::RevealPast(dir) => match self.source {
+                Source::Demo => self.toast("デモ表示には実体ファイルがありません"),
+                _ => self.open_in_os(&dir),
+            },
             Action::ResumePast(dir) => {
                 if self.starting {
                     return;
@@ -2604,6 +2612,18 @@ impl Screen for Review {
                 return;
             }
         }
+        if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>() {
+            if let Some(action) = self
+                .actions
+                .iter()
+                .filter(|(id, _)| *id == message.source)
+                .nth(*index)
+                .map(|(_, action)| action.clone())
+            {
+                self.handle_action(action, text);
+            }
+            return;
+        }
         if message.downcast_ref::<ButtonClicked>().is_some()
             && let Some((_, action)) = self
                 .actions
@@ -2708,8 +2728,7 @@ pub(super) fn severity_tone(severity: Severity) -> Tone {
     match severity {
         Severity::Critical | Severity::High => Tone::Critical,
         Severity::Medium => Tone::Warning,
-        Severity::Low => Tone::Accent,
-        Severity::Info => Tone::Neutral,
+        Severity::Low | Severity::Info => Tone::Neutral,
     }
 }
 
@@ -2717,16 +2736,17 @@ pub(super) fn status_tone(status: FindingStatus) -> Tone {
     match status {
         FindingStatus::Agreed => Tone::Success,
         FindingStatus::Disputed => Tone::Warning,
-        FindingStatus::Open => Tone::Accent,
-        FindingStatus::Rejected | FindingStatus::Withdrawn | FindingStatus::Merged => Tone::Neutral,
+        FindingStatus::Open
+        | FindingStatus::Rejected
+        | FindingStatus::Withdrawn
+        | FindingStatus::Merged => Tone::Neutral,
     }
 }
 
 pub(super) fn decision_tone(decision: Decision) -> Tone {
     match decision {
         Decision::Approve => Tone::Success,
-        Decision::ApproveWithFixes => Tone::Accent,
-        Decision::RequestChanges => Tone::Warning,
+        Decision::ApproveWithFixes | Decision::RequestChanges => Tone::Warning,
         Decision::Reject => Tone::Critical,
     }
 }

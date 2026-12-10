@@ -19,8 +19,7 @@ fn stance_tone(kind: StanceKind) -> Tone {
     match kind {
         StanceKind::Confirm => Tone::Success,
         StanceKind::Dispute => Tone::Critical,
-        StanceKind::Refine => Tone::Accent,
-        StanceKind::Unsure | StanceKind::Withdraw => Tone::Neutral,
+        StanceKind::Refine | StanceKind::Unsure | StanceKind::Withdraw => Tone::Neutral,
     }
 }
 
@@ -202,7 +201,7 @@ fn overview(
     keep_scroll(tree, list, session, "overview");
     match session.verdict() {
         Some(v) => {
-            let c = card(tree, list, true);
+            let c = card(tree, list, false);
             let top = tree.insert(
                 Some(c),
                 Container::row()

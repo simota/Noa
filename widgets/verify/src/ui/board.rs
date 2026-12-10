@@ -4,7 +4,7 @@
 //! and ワークツリーを削除.
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Switch, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 
@@ -342,18 +342,26 @@ impl Verify {
             && !self.extending
             && live_window;
         if !self.read_only && !session.closed {
-            button(
-                tree,
-                trailing,
-                small(if session.hold {
-                    "ラウンド後に停止: オン"
-                } else {
-                    "ラウンド後に停止: オフ"
-                })
-                .tooltip("オンにすると、判定のあと次のラウンドを始める前に止まります"),
-                Action::SetHold(!session.hold),
-                actions,
+            let hold = tree.insert(
+                Some(trailing),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(6.0)),
             );
+            caption(tree, hold, "ラウンド後に停止");
+            let switch = tree.insert(
+                Some(hold),
+                Switch::new(session.hold).control_size(ControlSize::Small),
+            );
+            tree.set_accessible_label(
+                switch,
+                if session.hold {
+                    "ラウンド後に停止: オン。判定のあと次のラウンドを始める前に止まります"
+                } else {
+                    "ラウンド後に停止: オフ。オンにすると、判定のあと次のラウンドを始める前に止まります"
+                },
+            );
+            actions.push((switch, Action::SetHold(!session.hold)));
             if session.waits_to_continue() {
                 button(
                     tree,

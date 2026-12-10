@@ -32,7 +32,7 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     if receipt.failed.is_some() {
         ("失敗", Tone::Critical)
     } else if receipt.replied.is_some() {
-        ("提出済", Tone::Success)
+        ("提出済", Tone::Neutral)
     } else if receipt.started.is_some() {
         ("作業中", Tone::Neutral)
     } else if receipt.sent.is_some() {

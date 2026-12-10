@@ -370,7 +370,7 @@ use noa_gpui_core::styling::{Length, StylePatch};
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Button, ButtonClicked, Container, ControlSize, Label,
     MenuChosen, STATUS_BAR_HEIGHT, ScrollView, SelectionChanged, SplitPane, SplitView, StatusBar,
-    Tag, TextChanged, TextField, Toast, Tone,
+    Switch, Tag, TextChanged, TextField, Toast, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Shortcut, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -1640,16 +1640,24 @@ impl Review {
         if !self.read_only && !session.closed {
             let hold = self.tree.insert(
                 Some(self.status_trailing),
-                small(if session.hold {
-                    "ラウンドごとに停止: オン"
-                } else {
-                    "ラウンドごとに停止: オフ"
-                })
-                .tooltip(
-                    "オンにすると、リードの取りまとめのあと次のラウンドを始める前に止まります",
-                ),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(6.0)),
             );
-            self.actions.push((hold, Action::SetHold(!session.hold)));
+            caption(&mut self.tree, hold, "ラウンドごとに停止");
+            let switch = self.tree.insert(
+                Some(hold),
+                Switch::new(session.hold).control_size(ControlSize::Small),
+            );
+            self.tree.set_accessible_label(
+                switch,
+                if session.hold {
+                    "ラウンドごとに停止: オン。リードの取りまとめのあと、次のラウンドを始める前に止まります"
+                } else {
+                    "ラウンドごとに停止: オフ。オンにすると、リードの取りまとめのあと次のラウンドを始める前に止まります"
+                },
+            );
+            self.actions.push((switch, Action::SetHold(!session.hold)));
             if waits {
                 let go = self.tree.insert(
                     Some(self.status_trailing),
@@ -2624,7 +2632,8 @@ impl Screen for Review {
             }
             return;
         }
-        if message.downcast_ref::<ButtonClicked>().is_some()
+        if (message.downcast_ref::<ButtonClicked>().is_some()
+            || message.downcast_ref::<Toggled>().is_some())
             && let Some((_, action)) = self
                 .actions
                 .iter()

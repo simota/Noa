@@ -4223,3 +4223,25 @@ fn a_past_review_that_cannot_be_read_says_why_and_opens_its_folder() {
     let texts = tag_texts(&screen, screen.start.past);
     assert!(texts.contains(&"記録を読めません".to_owned()), "{texts:?}");
 }
+
+#[test]
+fn the_round_hold_is_a_labelled_switch_that_sends_its_new_state() {
+    let (mut screen, link) = live_with(crate::demo::held());
+    let hold = screen.session.as_ref().unwrap().hold;
+    let action = Action::SetHold(!hold);
+    let id = widget_for(&screen, &action).unwrap();
+    assert_eq!(
+        screen
+            .tree
+            .get::<noa_gpui_core::widgets::Switch>(id)
+            .map(|s| s.is_on()),
+        Some(hold)
+    );
+    let label = screen.tree.accessible_label(id).unwrap_or_default();
+    assert!(
+        label.contains("次のラウンドを始める前に止まります"),
+        "{label}"
+    );
+    press_button(&mut screen, &action);
+    assert_eq!(commands(&link), vec![Command::SetHold { hold: !hold }]);
+}

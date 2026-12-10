@@ -285,7 +285,8 @@ saved personal memories. Project A's history, files and memories are not inserte
 into Project B's brief. Switching scope does not retarget work that has already
 been accepted. The conversation initially displays the selected scope's latest
 60 messages. Use the older/newer page controls or **最新へ** to navigate the
-retained history. An older page stays anchored while new replies arrive.
+retained history; they appear once there is more than one page. An older page
+stays anchored while new replies arrive.
 Activity and the recent activity cards use that same scope. Changing scope
 resets search and paging, without replacing the text being edited.
 

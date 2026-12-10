@@ -4,7 +4,7 @@ use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, auto, 
 use noa_gpui_core::widgets::{Container, Label};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
-use super::views::{button, label, row};
+use super::views::{button, label, quiet_button, row};
 use super::{Action, EmberScreen, Page, Suggestion, excerpt, runcard, style};
 
 fn space(value: f32) -> f32 {
@@ -67,15 +67,6 @@ impl EmberScreen {
                     title,
                     Action::Suggest(suggestion),
                     &mut self.actions,
-                );
-            }
-            if !self.git.1 {
-                label(
-                    &mut self.tree,
-                    welcome,
-                    "「変更を依頼」は、Git のプロジェクトを選ぶと使えます。",
-                    11.0,
-                    true,
                 );
             }
         } else {
@@ -157,14 +148,14 @@ impl EmberScreen {
                     label(&mut self.tree, group, text, 12.0, true);
                 }
                 let controls = row(&mut self.tree, group);
-                button(
+                quiet_button(
                     &mut self.tree,
                     controls,
                     "全文を表示",
                     Action::ReadMessage(message.id.clone()),
                     &mut self.actions,
                 );
-                button(
+                quiet_button(
                     &mut self.tree,
                     controls,
                     "記憶に保存…",
@@ -242,7 +233,7 @@ impl EmberScreen {
         if !activity.is_empty() {
             let heading = row(&mut self.tree, parent);
             label(&mut self.tree, heading, "最近のアクティビティ", 12.0, true);
-            button(
+            quiet_button(
                 &mut self.tree,
                 heading,
                 "すべて見る",
@@ -261,12 +252,12 @@ impl EmberScreen {
                     .radius(space(16.0)),
             );
             style::wide(&mut self.tree, card);
-            label(
+            runcard::heading(
                 &mut self.tree,
                 card,
+                &run,
                 format!("{} · {}", run.kind.label(), run.status.label()),
                 11.0,
-                true,
             );
             let title = run
                 .artifact
@@ -316,7 +307,7 @@ impl EmberScreen {
                     &mut self.actions,
                 );
             }
-            button(
+            quiet_button(
                 &mut self.tree,
                 controls,
                 "依頼の詳細",

@@ -2,7 +2,7 @@
 //! layout never rebuilds editors, so drafts, selection and scroll survive.
 
 use noa_gpui_core::WidgetId;
-use noa_gpui_core::widgets::{Button, SplitPane, SplitView};
+use noa_gpui_core::widgets::{SegmentedControl, SplitPane, SplitView};
 
 use super::{CENTER_MIN, LEFT_WIDTH, RIGHT_WIDTH, Verify, start};
 
@@ -60,25 +60,12 @@ impl Verify {
         for (index, root) in self.pane_roots.into_iter().enumerate() {
             self.tree.set_hidden(root, compact && index != pane);
         }
-        for (index, (button, name)) in self
-            .navigation_buttons
-            .into_iter()
-            .zip(["対象・パネル", "基準・結果", "選択の詳細"])
-            .enumerate()
-        {
-            self.tree.update::<Button, _>(button, |button, cx| {
-                button.set_label(
-                    cx,
-                    if index == pane {
-                        format!("● {name}")
-                    } else {
-                        name.into()
-                    },
-                );
+        self.tree
+            .update::<SegmentedControl, _>(self.navigation_switch, |switch, cx| {
+                switch.set_selected(cx, &[pane]);
             });
-        }
         if losing_focus {
-            self.tree.set_focus(Some(self.navigation_buttons[pane]));
+            self.tree.set_focus(Some(self.navigation_switch));
         } else if !compact && focused.is_some_and(|id| self.within(id, self.navigation)) {
             self.focus_action(&super::Action::ShowTab(self.tab), 0);
         }

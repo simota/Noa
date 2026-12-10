@@ -67,7 +67,7 @@ pub(super) fn insert(
         head,
         session.isolation.label(),
         match session.isolation {
-            Isolation::Worktree => Tone::Accent,
+            Isolation::Worktree => Tone::Neutral,
             Isolation::Shared => Tone::Warning,
         },
     );
@@ -128,7 +128,7 @@ pub(super) fn insert(
                 .weight(600),
         );
         if let Some(strategy) = &part.strategy {
-            tag(tree, top, strategy.label(), Tone::Accent);
+            tag(tree, top, strategy.label(), Tone::Neutral);
         }
         let line = tree.insert(
             Some(c),

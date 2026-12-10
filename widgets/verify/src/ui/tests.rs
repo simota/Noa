@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use noa_gpui_core::widgets::{
-    Button, Image, PopUpButton, ScrollView, TextArea, TextField, TextView,
+    Button, Image, PopUpButton, ScrollView, SegmentedControl, TextArea, TextField, TextView,
 };
 use verify::model::reduce::Event;
 use verify::model::types::{
@@ -156,6 +156,14 @@ fn labels_under(tree: &UiTree, root: WidgetId) -> Vec<String> {
             out.push(tag.text().to_owned());
         } else if let Some(button) = tree.get::<Button>(id) {
             out.push(button.label().to_owned());
+        } else if let Some(switch) = tree.get::<SegmentedControl>(id) {
+            use noa_gpui_core::Widget as _;
+            out.extend(
+                switch
+                    .accessibility_items()
+                    .iter()
+                    .filter_map(|segment| segment.label().map(str::to_owned)),
+            );
         }
         stack.extend(tree.children(id).iter().rev());
     }
@@ -216,6 +224,64 @@ fn press_button_with_text(screen: &mut Verify, action: &Action, text: &mut TextS
         },
         text,
     );
+}
+
+/// Chooses the segment carrying `action` from the keyboard, as a person
+/// would: focus its switch, arrow to it, Space.
+fn choose_with_text(screen: &mut Verify, action: &Action, text: &mut TextStore) {
+    let id = widget_for(screen, action).unwrap_or_else(|| panic!("no switch for {action:?}"));
+    assert!(!screen.tree.is_hidden(id), "{action:?} is hidden");
+    let to = screen
+        .actions
+        .iter()
+        .filter(|(w, _)| *w == id)
+        .position(|(_, a)| a == action)
+        .unwrap();
+    let from = segment_shown(screen, id);
+    screen.tree.set_focus(Some(id));
+    let key = if to > from {
+        noa_gpui_core::Key::ArrowRight
+    } else {
+        noa_gpui_core::Key::ArrowLeft
+    };
+    for key in std::iter::repeat_n(key, to.abs_diff(from)).chain([noa_gpui_core::Key::Space]) {
+        Screen::dispatch(
+            screen,
+            UiEvent::KeyDown {
+                key,
+                modifiers: Default::default(),
+            },
+            text,
+        );
+    }
+}
+
+fn choose(screen: &mut Verify, action: &Action) {
+    choose_with_text(screen, action, &mut TextStore::new(Default::default()));
+}
+
+/// The selected segment of the switch `id`.
+fn segment_shown(screen: &Verify, id: WidgetId) -> usize {
+    screen
+        .tree
+        .get::<SegmentedControl>(id)
+        .expect("a segmented switch")
+        .selected()
+        .iter()
+        .position(|on| *on)
+        .unwrap()
+}
+
+/// Whether the switch carrying `action` shows it selected.
+fn segment_on(screen: &Verify, action: &Action) -> bool {
+    let id = widget_for(screen, action).unwrap();
+    let at = screen
+        .actions
+        .iter()
+        .filter(|(w, _)| *w == id)
+        .position(|(_, a)| a == action)
+        .unwrap();
+    segment_shown(screen, id) == at
 }
 
 /// The smallest window the app allows, in logical pixels.
@@ -852,25 +918,38 @@ fn ac22_the_matrix_shows_the_latest_result_per_cell_with_rerun_and_cross_check_m
     let shown = labels_under(&screen.tree, screen.center_host);
     // claude / codex / claude-2 on AC-1, then the ruling.
     let at = shown.iter().position(|l| l == "AC-1").unwrap();
-    let row: Vec<&String> = shown[at..].iter().take(7).collect();
+    let row: Vec<&String> = shown[at..].iter().take(12).collect();
     assert_eq!(
         row,
         [
             "AC-1",
             "必須",
             "新しいタブはフォーカス中のペインの作業ディレクトリで開く",
-            "✗ ↻",
-            "✗ ↻ ⇄✓",
-            "✓ ≠ ⇄✗",
+            "✗ 失敗",
+            "↻ 再実行一致",
+            "✗ 失敗",
+            "↻ 再実行一致",
+            "⇄✓ 追試で再現",
+            "✓ 成功",
+            "≠ 再実行相違",
+            "⇄✗ 再現せず",
             "不合格"
         ],
         "{shown:#?}"
     );
     // AC-5: claude's latest is its round-2 update, not its R1 not_tested.
     let at = shown.iter().position(|l| l == "AC-5").unwrap();
-    assert_eq!(shown[at + 3], "✓ ↻");
-    assert_eq!(shown[at + 4], "✓ ↻ ⇄✓");
-    assert_eq!(shown[at + 5], "⊘");
+    assert_eq!(
+        shown[at + 3..at + 9],
+        [
+            "✓ 成功",
+            "↻ 再実行一致",
+            "✓ 成功",
+            "↻ 再実行一致",
+            "⇄✓ 追試で再現",
+            "⊘ 実行不能"
+        ]
+    );
     // A click on a row selects its criterion; the thread follows.
     let row = widget_for(&screen, &Action::SelectCriterion(Some("AC-1".into()))).unwrap();
     assert!(
@@ -917,10 +996,92 @@ fn ac22_a_cross_check_on_an_earlier_result_marks_not_the_latest_one() {
         note: String::new(),
         evidence: Vec::new(),
     }];
-    assert_eq!(matrix::cell(&session, &claude, "AC-1").text(), "✓");
+    assert_eq!(matrix::cell(&session, &claude, "AC-1").lines(), ["✓ 成功"]);
     // A check of R3 is about the R2 pass, the result the cell shows.
     session.cross_checks[0].round = 3;
-    assert_eq!(matrix::cell(&session, &claude, "AC-1").text(), "✓ ⇄✓");
+    assert_eq!(
+        matrix::cell(&session, &claude, "AC-1").lines(),
+        ["✓ 成功", "⇄✓ 追試で再現"]
+    );
+}
+
+#[test]
+fn the_demo_says_so_where_a_live_window_shows_its_link_to_noa() {
+    for screen in [Verify::demo(), Verify::demo_start(), Verify::demo_held()] {
+        let status = labels_under(&screen.tree, screen.status_leading);
+        assert_eq!(
+            status[..2],
+            ["デモ", "実エージェントは起動しません"],
+            "{status:?}"
+        );
+        assert!(!status.iter().any(|t| t.starts_with("Noa ")), "{status:?}");
+    }
+    let (screen, _link) = live_with(crate::demo::held());
+    let status = labels_under(&screen.tree, screen.status_leading);
+    assert_eq!(status[0], "Noa 接続中", "{status:?}");
+    assert!(!status.contains(&"デモ".to_owned()), "{status:?}");
+}
+
+#[test]
+fn the_header_band_names_the_screen_and_what_it_verifies() {
+    let start = Verify::demo_start();
+    let band = labels_under(&start.tree, start.header_host);
+    assert_eq!(band[..2], ["Verify", "新しい検証"], "{band:?}");
+    let done = Verify::demo();
+    let band = labels_under(&done.tree, done.header_host);
+    let session = done.session.as_ref().unwrap();
+    assert_eq!(
+        band[..2],
+        ["Verify", session.manifest.label.as_str()],
+        "{band:?}"
+    );
+    assert!(band.contains(&"総合判定: 不合格".to_owned()), "{band:?}");
+}
+
+#[test]
+fn a_failed_verdict_makes_its_first_blocker_the_one_primary_action() {
+    let mut screen = Verify::demo();
+    let primaries: Vec<Action> = screen
+        .actions
+        .iter()
+        .filter(|(id, _)| {
+            screen.tree.get::<Button>(*id).is_some_and(|button| {
+                use noa_gpui_core::Widget as _;
+                button.key_equivalent().is_some()
+            })
+        })
+        .map(|(_, a)| a.clone())
+        .collect();
+    assert_eq!(primaries, [Action::InspectCriterion("AC-1".into())]);
+    assert!(acts(&screen).contains(&Action::InspectDefect("D1".into())));
+    // Return goes to the primary: the first thing in the way.
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(screen.selected, Some(Selected::Criterion("AC-1".into())));
+}
+
+#[test]
+fn the_status_bar_and_the_header_fit_the_smallest_window_in_every_state() {
+    for mut screen in [
+        Verify::demo(),
+        Verify::demo_start(),
+        Verify::demo_held(),
+        Verify::demo_criteria(),
+    ] {
+        lay_out(&mut screen, SMALLEST);
+        for host in [screen.status_trailing, screen.header_host] {
+            let right = screen.tree.window_rect(host).unwrap().right();
+            assert!(right <= SMALLEST.0, "{right} past {}", SMALLEST.0);
+        }
+        // What ends or advances the verification stays on screen.
+        for action in [Action::Close, Action::Continue, Action::VerifyAgain(None)] {
+            if let Some(id) = widget_for(&screen, &action)
+                && screen.focus_scope(id) == screen.status_trailing
+            {
+                let rect = screen.tree.window_rect(id).unwrap();
+                assert!(rect.right() <= SMALLEST.0, "{action:?} at {rect:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -948,7 +1109,7 @@ fn compact_panes_keep_drafts_and_restore_the_wide_layout() {
     assert_eq!(screen.tree.focused(), Some(statement));
     assert!(!screen.tree.is_hidden(screen.navigation));
     for pane in 0..3 {
-        press_button_with_text(&mut screen, &Action::CompactPane(pane), &mut text);
+        choose_with_text(&mut screen, &Action::CompactPane(pane), &mut text);
         lay_out_with_text(&mut screen, SMALLEST, &mut text);
         for (index, root) in screen.pane_roots.iter().enumerate() {
             assert_eq!(screen.tree.is_hidden(*root), index != pane);
@@ -1682,13 +1843,16 @@ fn extending_is_not_offered_while_an_ended_verifications_worktree_is_left() {
         .get_mut(&PartId::new("codex"))
         .unwrap()
         .state = verify::model::types::WorktreeState::Made;
-    let (screen, _link) = live_with(session);
+    let (mut screen, _link) = live_with(session);
+    press_button(&mut screen, &Action::ToggleActions);
     let a = acts(&screen);
+    assert!(a.contains(&Action::CopyReport), "{a:?}");
     assert!(
         !a.contains(&Action::Extend(1)) && !a.contains(&Action::Extend(3)),
         "{a:?}"
     );
-    let (screen, _link) = live_with(crate::demo::session());
+    let (mut screen, _link) = live_with(crate::demo::session());
+    press_button(&mut screen, &Action::ToggleActions);
     let a = acts(&screen);
     assert!(
         a.contains(&Action::Extend(1)) && a.contains(&Action::Extend(3)),
@@ -1903,14 +2067,14 @@ fn ending_a_verification_asks_first_and_return_keeps_it_running() {
 }
 
 #[test]
-fn the_shown_tab_and_the_filters_on_are_selected_buttons() {
+fn the_shown_tab_is_a_selected_segment_and_the_filters_on_are_selected_buttons() {
     let mut screen = Verify::demo().with_view(Some(CenterTab::Defects), None);
     let is_selected = |screen: &Verify, action: &Action| {
         let id = widget_for(screen, action).unwrap();
         screen.tree.get::<Button>(id).unwrap().is_selected()
     };
-    assert!(is_selected(&screen, &Action::ShowTab(CenterTab::Defects)));
-    assert!(!is_selected(&screen, &Action::ShowTab(CenterTab::Criteria)));
+    assert!(segment_on(&screen, &Action::ShowTab(CenterTab::Defects)));
+    assert!(!segment_on(&screen, &Action::ShowTab(CenterTab::Criteria)));
     assert!(is_selected(
         &screen,
         &Action::ToggleStatus(DefectStatus::Agreed)
@@ -1920,9 +2084,19 @@ fn the_shown_tab_and_the_filters_on_are_selected_buttons() {
         &screen,
         &Action::ToggleSeverity(Severity::Critical)
     ));
-    // The gallery is the evidence tab's other face: its tab stays on.
+    // The gallery is the evidence tab's other face: its tab stays on, and
+    // the 一覧/ギャラリー switch under it shows ギャラリー.
     act(&mut screen, Action::ShowTab(CenterTab::Gallery));
-    assert!(is_selected(&screen, &Action::ShowTab(CenterTab::Gallery)));
+    let gallery = Action::ShowTab(CenterTab::Gallery);
+    assert!(segment_on(&screen, &gallery));
+    let views = screen
+        .actions
+        .iter()
+        .filter(|(id, a)| *a == gallery && screen.focus_scope(*id) == screen.center_host)
+        .map(|(id, _)| *id)
+        .next()
+        .expect("the 一覧/ギャラリー switch");
+    assert_eq!(segment_shown(&screen, views), 1);
 }
 
 /// Presses the focused widget with Space and returns the action the
@@ -1949,7 +2123,11 @@ fn keyboard_focus_stays_on_what_was_pressed() {
     assert_eq!(press_focused(&mut screen, &clear), Some(ac2));
     assert_eq!(screen.selected, None);
     let evidence = Action::ShowTab(CenterTab::Evidence);
-    assert_eq!(press_focused(&mut screen, &evidence), Some(evidence));
+    choose(&mut screen, &evidence);
+    assert_eq!(screen.tab, CenterTab::Evidence);
+    let focused = screen.tree.focused().expect("focus kept");
+    assert_eq!(widget_for(&screen, &evidence), Some(focused));
+    assert!(segment_on(&screen, &evidence));
 }
 
 #[test]
@@ -2966,9 +3144,11 @@ fn an_unfinished_verification_is_resumed_from_its_read_only_view_and_goes_live()
     assert!(acts(&screen).contains(&Action::Close));
     let done = stored_demo(&root);
     let (channel, _link) = Channel::fake();
-    let screen = stored_ready(channel, &done);
+    let mut screen = stored_ready(channel, &done);
     assert!(!acts(&screen).contains(&Action::ResumeShown));
-    // It ran all its rounds and no runner holds it: rounds can be added.
+    // It ran all its rounds and no runner holds it: rounds can be added
+    // from 操作.
+    press_button(&mut screen, &Action::ToggleActions);
     assert!(acts(&screen).contains(&Action::Extend(1)));
     let _ = std::fs::remove_dir_all(root);
 }

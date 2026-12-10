@@ -207,7 +207,7 @@ fn criterion(
         Some(list),
         Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
-    tag(tree, head, c.priority.label(), Tone::Accent);
+    tag(tree, head, c.priority.label(), Tone::Neutral);
     tag(
         tree,
         head,
@@ -509,7 +509,7 @@ fn overview(
     keep_scroll(tree, list, session, "overview");
     match session.verdict() {
         Some(v) => {
-            let c = card(tree, list, true);
+            let c = card(tree, list, false);
             let top = tree.insert(
                 Some(c),
                 Container::row()
@@ -521,7 +521,7 @@ fn overview(
             body(tree, c, v.rationale.clone());
             if !v.blocking.is_empty() {
                 caption(tree, c, "合格を妨げるもの");
-                for id in &v.blocking {
+                for (index, id) in v.blocking.iter().enumerate() {
                     let action = if session.criterion(id).is_some() {
                         Some(Action::InspectCriterion(id.clone()))
                     } else if session.defect(id).is_some() {
@@ -532,7 +532,9 @@ fn overview(
                     if let Some(action) = action {
                         let button = tree.insert(
                             Some(c),
-                            Button::new(format!("{id} を確認")).control_size(ControlSize::Small),
+                            Button::new(format!("{id} を確認"))
+                                .control_size(ControlSize::Small)
+                                .default_button(index == 0),
                         );
                         actions.push((button, action));
                     } else {

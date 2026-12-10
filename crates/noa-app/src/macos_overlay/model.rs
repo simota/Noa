@@ -304,13 +304,12 @@ pub(crate) fn theme_settings_caret(
         state.mode(),
         state.filtered_len().min(THEME_LIST_ROWS),
         settings_total,
-        state.settings_search_active(),
     );
     let card_x = (pane.w - card_w) / 2.0;
     let card_top = (pane.h - layout.card_h) / 2.0;
     let input_top = match state.mode() {
         ThemeSettingsMode::Theme => THEME_FILTER_TOP,
-        ThemeSettingsMode::Settings => SETTINGS_TOP,
+        ThemeSettingsMode::Settings => SETTINGS_SEARCH_TOP,
     };
     CaretPt {
         x: card_x + 20.0,
@@ -603,9 +602,8 @@ pub(crate) struct ThemeSettingsViewModel {
     /// R-5: whether the row-search modal sub-state is active.
     pub(crate) search_active: bool,
     pub(crate) search_query: String,
-    /// R-6: the currently selected row's description — always
-    /// `SettingsRowKind::ALL[selected_row].description()`, independent of
-    /// search/highlight state (AC-17).
+    /// R-6: the highlighted row's description — the selected row's, or
+    /// while searching the search highlight's (empty when nothing matches).
     pub(crate) selected_description: &'static str,
     /// R-7/C-5: whether the post-Reset highlight is still showing.
     pub(crate) reset_flash: bool,
@@ -624,6 +622,7 @@ pub(crate) const SETTINGS_ROW_H: f64 = 23.0;
 pub(crate) const SETTINGS_FOOTER_H: f64 = 34.0;
 pub(crate) const SETTINGS_DESCRIPTION_H: f64 = 19.0;
 pub(crate) const SETTINGS_SEARCH_H: f64 = 16.0;
+pub(crate) const SETTINGS_SEARCH_TOP: f64 = 46.0;
 
 pub(crate) struct ThemeSettingsLayout {
     pub(crate) list_rows: usize,
@@ -637,7 +636,6 @@ impl ThemeSettingsLayout {
         mode: crate::theme_settings::ThemeSettingsMode,
         theme_rows: usize,
         settings_total: usize,
-        search_active: bool,
     ) -> Self {
         use crate::theme_settings::ThemeSettingsMode;
         let avail = (pane_h - 24.0).max(240.0);
@@ -664,7 +662,7 @@ impl ThemeSettingsLayout {
                     SETTINGS_FOOTER_H,
                     SETTINGS_DESCRIPTION_H,
                     SETTINGS_SEARCH_H,
-                    search_active,
+                    false,
                 );
                 Self {
                     list_rows: 0,
@@ -770,7 +768,8 @@ pub(crate) fn theme_settings_view_model(
     };
 
     let settings_items = state.settings_list();
-    let selected_description = SettingsRowKind::ALL[state.selected_row()].description();
+    let selected_description =
+        highlighted_all_index.map_or("", |idx| SettingsRowKind::ALL[idx].description());
 
     let footer = match footer_text(state.mode(), search_active, state.commit_error()) {
         (text, true) => (text, Tone::Danger),

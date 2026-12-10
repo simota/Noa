@@ -1961,7 +1961,7 @@ fn unix_now() -> i64 {
 }
 
 /// "14:03:05" of a local Unix time.
-fn clock(local: i64) -> String {
+pub(super) fn clock(local: i64) -> String {
     let secs = local.rem_euclid(86_400);
     format!(
         "{:02}:{:02}:{:02}",

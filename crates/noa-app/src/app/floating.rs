@@ -686,6 +686,25 @@ impl App {
             .hit_test(point, &geometry.layout(), geometry.metrics)
     }
 
+    /// Each float of this tab with its outer rect, back to front.
+    pub(super) fn float_outer_rects(&self, window_id: WindowId) -> Vec<(PaneId, PaneRectApp)> {
+        let Some(state) = self.windows.get(&window_id) else {
+            return Vec::new();
+        };
+        if state.floats.is_empty() {
+            return Vec::new();
+        }
+        let Some(geometry) = self.window_float_geometry(window_id) else {
+            return Vec::new();
+        };
+        state
+            .floats
+            .draw_order(&geometry.layout(), geometry.metrics)
+            .into_iter()
+            .map(|placed| (placed.id, placed.outer))
+            .collect()
+    }
+
     /// Everything `redraw` needs to draw this tab's floats, back to front.
     pub(super) fn float_draws(&self, window_id: WindowId) -> Vec<FloatDraw> {
         let Some(state) = self.windows.get(&window_id) else {

@@ -636,8 +636,8 @@ impl App {
         let mut scroll_thumbs: Vec<sidebar::ScrollThumb> = Vec::new();
         let mut scroll_thumb_panes: Vec<PaneId> = Vec::new();
         let scrollbar_shown = self.config.scrollbar == noa_config::Scrollbar::System;
-        let scrollbar_dragged = state.scrollbar_drag.map(|drag| drag.pane);
-        let scrollbar_hovered = state.scrollbar_hover;
+        let scrollbar_dragged = state.scrollbar.drag.map(|drag| drag.pane);
+        let scrollbar_hovered = state.scrollbar.hover;
         // During a zoom transition every split pane is drawn (the siblings
         // fade, the zoomed pane is clipped), so all of them are snapshotted.
         let mut visible_panes = visible_pane_ids(&state.split_tree, state.draw_zoomed());
@@ -1026,19 +1026,15 @@ impl App {
         // (floating-panes REQ-022): leave it out.
         if !float_draws.is_empty() {
             let scale = state.window.scale_factor() as f32;
+            let order: Vec<(PaneId, PaneRectApp)> = float_draws
+                .iter()
+                .map(|draw| (draw.placed.id, draw.placed.outer))
+                .collect();
             let mut index = 0;
             scroll_thumbs.retain(|thumb| {
                 let pane = scroll_thumb_panes[index];
                 index += 1;
-                let above = float_draws
-                    .iter()
-                    .position(|draw| draw.placed.id == pane)
-                    .map_or(0, |at| at + 1);
-                let covers: Vec<PaneRectApp> = float_draws[above..]
-                    .iter()
-                    .map(|draw| draw.placed.outer)
-                    .collect();
-                floating::scroll_thumb_shown(scrollbar::strip(thumb.pane, scale), &covers)
+                scrollbar::drawn(thumb.pane, scale, &scrollbar::covers_above(&order, pane))
             });
         }
         // Scrollbars along the right edges of panes scrolled back, hovered at

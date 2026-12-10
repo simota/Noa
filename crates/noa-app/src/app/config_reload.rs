@@ -245,6 +245,7 @@ impl App {
         let blur_changed = previous.background_blur_radius != applied.background_blur_radius
             || previewed(SettingsRowKind::BackgroundBlurRadius);
         let glassmorphism_changed = previous.glassmorphism != applied.glassmorphism;
+        let scrollbar_changed = scrollbar_inputs_changed(&previous, &applied);
         let terminal_policy_changed = terminal_policy_inputs_changed(&previous, &applied);
         let sidebar_preview_changed =
             previous.sidebar_preview_lines != applied.sidebar_preview_lines;
@@ -273,6 +274,9 @@ impl App {
 
         self.apply_ember_idle_after(applied.ember_idle_after_secs);
         self.config = applied;
+        if scrollbar_changed {
+            self.clear_scrollbar_pointers();
+        }
 
         if scrollback_persist_disabled {
             // Turning it off means "stop keeping this", not "stop keeping it
@@ -414,6 +418,7 @@ impl App {
         {
             self.relayout_all_windows();
         } else if theme_changed
+            || scrollbar_changed
             || glassmorphism_changed
             || background_image_changed
             || opacity_changed
@@ -792,6 +797,10 @@ fn theme_inputs_changed(previous: &AppConfig, next: &AppConfig) -> bool {
         || previous.selection_foreground != next.selection_foreground
         || previous.selection_background != next.selection_background
         || previous.minimum_contrast != next.minimum_contrast
+}
+
+fn scrollbar_inputs_changed(previous: &AppConfig, next: &AppConfig) -> bool {
+    previous.scrollbar != next.scrollbar
 }
 
 fn background_image_inputs_changed(previous: &AppConfig, next: &AppConfig) -> bool {
@@ -1205,6 +1214,27 @@ mod tests {
         assert!(!terminal_policy_inputs_changed(&base, &option_as_alt));
         assert!(!cursor_inputs_changed(&base, &option_as_alt));
         assert!(!background_image_inputs_changed(&base, &option_as_alt));
+    }
+
+    /// Review finding: switching `scrollbar` between `system` and `never`
+    /// asked for no redraw, so the change showed only on the next frame
+    /// something else caused, and a drag under way kept going.
+    #[test]
+    fn a_scrollbar_change_is_seen_and_nothing_else_is() {
+        let base = AppConfig::from_startup(
+            noa_config::StartupConfig::default(),
+            false,
+            noa_config::ConfigOverrides::default(),
+        );
+        let mut never = base.clone();
+        never.scrollbar = noa_config::Scrollbar::Never;
+        let mut speed = base.clone();
+        speed.mouse_scroll_multiplier.discrete += 1.0;
+
+        assert!(scrollbar_inputs_changed(&base, &never));
+        assert!(scrollbar_inputs_changed(&never, &base));
+        assert!(!scrollbar_inputs_changed(&base, &speed));
+        assert!(!theme_inputs_changed(&base, &never));
     }
 
     #[test]

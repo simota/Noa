@@ -331,10 +331,8 @@ pub(super) struct WindowState {
     /// no position of its own.
     pub(super) last_mouse_physical_position: Option<PhysicalPosition<f64>>,
     pub(super) active_split_drag: Option<SplitResizeDrag>,
-    /// The pane whose scrollbar strip the pointer is over.
-    pub(super) scrollbar_hover: Option<PaneId>,
-    /// A scrollbar thumb being dragged.
-    pub(super) scrollbar_drag: Option<ScrollbarDrag>,
+    /// The scrollbar the pointer is over, and the thumb it holds.
+    pub(super) scrollbar: scrollbar::Pointer,
     /// Modifier state tracked by winit for this native window's view.
     pub(super) modifiers: ModifiersState,
     pub(super) key_modifiers: input::KeyModifierState,
@@ -529,14 +527,6 @@ pub(super) struct SidebarDrag {
     /// True once the pointer moved past the threshold; distinguishes a drag
     /// from a click.
     pub(super) active: bool,
-}
-
-/// A pane's scrollbar thumb held by the left button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ScrollbarDrag {
-    pub(super) pane: PaneId,
-    /// Pixels from the thumb's top to the point it was grabbed at.
-    pub(super) grab: u32,
 }
 
 /// Whether a drag (the Tab Overview's layout-minimap pane drag,

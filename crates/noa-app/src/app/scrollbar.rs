@@ -2,7 +2,9 @@
 //! thumb position stands for. The compositor and the pointer both read it,
 //! so a press lands on the thumb drawn under it.
 
-use crate::split_tree::{Point, Rect};
+use winit::dpi::PhysicalPosition;
+
+use crate::split_tree::{PaneId, Point, Rect};
 
 /// Logical width of the strip along a pane's right edge that reveals the
 /// scrollbar under the pointer and takes a press as a scrollbar press.
@@ -51,13 +53,68 @@ impl Emphasis {
     }
 }
 
-/// Where a press in a pane's strip landed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Hit {
-    /// On the thumb, `grab` pixels below its top.
-    Thumb { grab: u32 },
-    /// On the track above or below the thumb.
-    Track,
+/// A thumb held by the left button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Drag {
+    pub(super) pane: PaneId,
+    /// The pointer y the thumb was taken at, and the offset shown then: the
+    /// drag moves the view by how far the pointer moved since, never by
+    /// reading an offset back from the thumb's rounded position.
+    anchor_y: f64,
+    anchor_offset: usize,
+}
+
+/// A window's scrollbar pointer state: the pane whose strip the pointer is
+/// over, and the thumb being dragged.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Pointer {
+    pub(super) hover: Option<PaneId>,
+    pub(super) drag: Option<Drag>,
+}
+
+impl Pointer {
+    /// End a drag and the hover it held; `true` if one was under way.
+    pub(super) fn end_drag(&mut self) -> bool {
+        let ended = self.drag.take().is_some();
+        if ended {
+            self.hover = None;
+        }
+        ended
+    }
+
+    /// Forget hover and drag; `true` if either was set.
+    pub(super) fn clear(&mut self) -> bool {
+        let was_set = self.hover.is_some() || self.drag.is_some();
+        *self = Self::default();
+        was_set
+    }
+}
+
+/// The floats drawn over `pane`: every float when `pane` is a split pane,
+/// the floats stacked above it when it is a float. `order` is back to front.
+pub(super) fn covers_above(order: &[(PaneId, Rect)], pane: PaneId) -> Vec<Rect> {
+    let above = order
+        .iter()
+        .position(|(id, _)| *id == pane)
+        .map_or(0, |at| at + 1);
+    order[above..].iter().map(|(_, rect)| *rect).collect()
+}
+
+/// Whether the scrollbar is drawn at all: the strip must be clear of every
+/// float drawn over the pane.
+pub(super) fn drawn(pane: Rect, scale: f32, covers: &[Rect]) -> bool {
+    super::floating::scroll_thumb_shown(strip(pane, scale), covers)
+}
+
+/// Whether the pointer at `point` is on `pane`'s scrollbar.
+pub(super) fn takes_pointer(pane: Rect, scale: f32, point: Point, covers: &[Rect]) -> bool {
+    strip(pane, scale).contains(point) && drawn(pane, scale, covers)
+}
+
+/// The pointer y a held thumb follows for a motion to `position`, which may
+/// lie above or left of the window.
+pub(super) fn drag_pointer_y(position: PhysicalPosition<f64>) -> Option<f64> {
+    position.y.is_finite().then_some(position.y)
 }
 
 fn px(logical: f32, scale: f32) -> u32 {
@@ -118,24 +175,53 @@ pub(super) fn track(pane: Rect, scale: f32) -> Option<Rect> {
     Some(Rect::new(x, y, w, h))
 }
 
-/// What a press at `point` in `pane` grabs, if anything.
-pub(super) fn hit(pane: Rect, state: ScrollState, scale: f32, point: Point) -> Option<Hit> {
-    if !strip(pane, scale).contains(point) {
+/// A left press at `point` on `pane_id`'s scrollbar: the drag it starts and
+/// the offset to scroll to at once, if any. A press on the thumb takes it
+/// where it was grabbed; one on the track centres the thumb under it.
+pub(super) fn press(
+    pane_id: PaneId,
+    pane: Rect,
+    state: ScrollState,
+    scale: f32,
+    point: Point,
+    covers: &[Rect],
+) -> Option<(Drag, Option<usize>)> {
+    if !takes_pointer(pane, scale, point, covers) {
         return None;
     }
     let thumb = thumb(pane, state, scale, Emphasis::Hovered)?;
-    if (thumb.y..thumb.bottom()).contains(&point.y) {
-        Some(Hit::Thumb {
-            grab: point.y - thumb.y,
-        })
-    } else {
-        Some(Hit::Track)
-    }
+    let jump = (!(thumb.y..thumb.bottom()).contains(&point.y))
+        .then(|| offset_for_pointer(pane, state, scale, point.y, thumb.h / 2));
+    let drag = Drag {
+        pane: pane_id,
+        anchor_y: f64::from(point.y),
+        anchor_offset: jump.unwrap_or(state.offset),
+    };
+    Some((drag, jump))
 }
 
-/// The grab that centres the thumb under a press on the track.
-pub(super) fn centred_grab(pane: Rect, state: ScrollState, scale: f32) -> u32 {
-    thumb(pane, state, scale, Emphasis::Dragged).map_or(0, |thumb| thumb.h / 2)
+impl Drag {
+    /// The offset the held thumb shows with the pointer at `pointer_y`.
+    pub(super) fn offset_at(
+        &self,
+        pane: Rect,
+        state: ScrollState,
+        scale: f32,
+        pointer_y: f64,
+    ) -> usize {
+        let Some((_, track_h)) = track_span(pane, scale) else {
+            return state.offset;
+        };
+        let travel = track_h - thumb_height(track_h, state, scale);
+        if travel == 0 || state.scrollback == 0 {
+            return state.offset;
+        }
+        let rows_per_px = state.scrollback as f64 / f64::from(travel);
+        let moved = (pointer_y - self.anchor_y) * rows_per_px;
+        (self.anchor_offset as f64 - moved)
+            .round()
+            .clamp(0.0, state.scrollback as f64) as usize
+    }
 }
 
 /// The scrollback offset that puts the thumb's top at `pointer_y - grab`,
@@ -164,6 +250,7 @@ mod tests {
     use super::*;
 
     const PANE: Rect = Rect::new(100, 50, 800, 606);
+    const PANE_ID: PaneId = PaneId::new(3);
 
     fn state(offset: usize) -> ScrollState {
         ScrollState {
@@ -193,7 +280,14 @@ mod tests {
         };
         assert_eq!(thumb(PANE, empty, 1.0, Emphasis::Hovered), None);
         assert_eq!(
-            hit(PANE, empty, 1.0, Point::new(PANE.right() - 2, 300)),
+            press(
+                PANE_ID,
+                PANE,
+                empty,
+                1.0,
+                Point::new(PANE.right() - 2, 300),
+                &[]
+            ),
             None
         );
     }
@@ -211,22 +305,142 @@ mod tests {
     #[test]
     fn press_outside_the_strip_is_not_a_scrollbar_press() {
         let x = strip(PANE, 1.0).x - 1;
-        assert_eq!(hit(PANE, state(0), 1.0, Point::new(x, 600)), None);
+        assert_eq!(
+            press(PANE_ID, PANE, state(0), 1.0, Point::new(x, 600), &[]),
+            None
+        );
     }
 
     #[test]
-    fn press_tells_thumb_from_track() {
-        let thumb = thumb(PANE, state(0), 1.0, Emphasis::Hovered).unwrap();
+    fn a_press_on_the_track_centres_the_thumb_under_it() {
         let x = PANE.right() - 1;
+        let (_, jump) = press(PANE_ID, PANE, state(0), 1.0, Point::new(x, 200), &[]).unwrap();
+        let centred = thumb(PANE, state(jump.unwrap()), 1.0, Emphasis::Dragged).unwrap();
+
+        assert!(centred.y.abs_diff(200 - centred.h / 2) <= 1, "{centred:?}");
+    }
+
+    /// Review finding: with a long history the thumb's drawn position is
+    /// rounded to whole pixels, so reading the offset back from it moved the
+    /// view on a press that had not moved at all.
+    #[test]
+    fn pressing_and_holding_the_thumb_keeps_the_offset_with_a_long_history() {
+        let long = ScrollState {
+            offset: 80,
+            scrollback: 100_000,
+            viewport_rows: 25,
+        };
+        let at = thumb(PANE, long, 1.0, Emphasis::Hovered).unwrap();
+        let point = Point::new(PANE.right() - 1, at.y + 5);
+
+        let (drag, jump) = press(PANE_ID, PANE, long, 1.0, point, &[]).unwrap();
+
+        assert_eq!(jump, None);
+        assert_eq!(drag.offset_at(PANE, long, 1.0, f64::from(point.y)), 80);
+    }
+
+    #[test]
+    fn dragging_the_thumb_its_whole_travel_crosses_the_whole_history() {
+        let at = thumb(PANE, state(0), 1.0, Emphasis::Hovered).unwrap();
+        let start = Point::new(PANE.right() - 1, at.y + 5);
+        let (drag, _) = press(PANE_ID, PANE, state(0), 1.0, start, &[]).unwrap();
+        let travel = f64::from(at.y - (PANE.y + 3));
 
         assert_eq!(
-            hit(PANE, state(0), 1.0, Point::new(x, thumb.y + 5)),
-            Some(Hit::Thumb { grab: 5 })
+            drag.offset_at(PANE, state(0), 1.0, f64::from(start.y) - travel),
+            100
         );
+    }
+
+    /// Review finding: a float over part of the strip hides the whole
+    /// scrollbar, yet the uncovered part still took presses.
+    #[test]
+    fn a_hidden_scrollbar_takes_no_pointer() {
+        let x = PANE.right() - 1;
+        let float = Rect::new(PANE.right() - 200, 400, 300, 200);
+
+        assert!(!drawn(PANE, 1.0, &[float]));
+        assert!(!takes_pointer(PANE, 1.0, Point::new(x, 100), &[float]));
         assert_eq!(
-            hit(PANE, state(0), 1.0, Point::new(x, thumb.y - 1)),
-            Some(Hit::Track)
+            press(PANE_ID, PANE, state(10), 1.0, Point::new(x, 100), &[float]),
+            None
         );
+        assert!(takes_pointer(PANE, 1.0, Point::new(x, 100), &[]));
+    }
+
+    #[test]
+    fn only_floats_stacked_above_a_pane_cover_it() {
+        let a = (PaneId::new(7), Rect::new(0, 0, 10, 10));
+        let b = (PaneId::new(8), Rect::new(5, 5, 10, 10));
+
+        assert_eq!(covers_above(&[a, b], PANE_ID), vec![a.1, b.1]);
+        assert_eq!(covers_above(&[a, b], a.0), vec![b.1]);
+        assert_eq!(covers_above(&[a, b], b.0), vec![]);
+    }
+
+    /// Review finding: the hover stayed set after a drag ended outside the
+    /// strip, so the widened thumb and track lingered.
+    #[test]
+    fn ending_a_drag_drops_the_hover_it_held() {
+        let (drag, _) = press(
+            PANE_ID,
+            PANE,
+            state(10),
+            1.0,
+            Point::new(PANE.right() - 1, 300),
+            &[],
+        )
+        .unwrap();
+        let mut pointer = Pointer {
+            hover: Some(PANE_ID),
+            drag: Some(drag),
+        };
+
+        assert!(pointer.end_drag());
+        assert_eq!(pointer, Pointer::default());
+        assert!(!pointer.end_drag());
+    }
+
+    #[test]
+    fn clearing_drops_hover_and_drag() {
+        let (drag, _) = press(
+            PANE_ID,
+            PANE,
+            state(10),
+            1.0,
+            Point::new(PANE.right() - 1, 300),
+            &[],
+        )
+        .unwrap();
+        let mut pointer = Pointer {
+            hover: None,
+            drag: Some(drag),
+        };
+
+        assert!(pointer.clear());
+        assert_eq!(pointer, Pointer::default());
+        assert!(!pointer.clear());
+    }
+
+    /// Review finding: a drag pulled above or left of the window stopped
+    /// where the last in-window motion left it instead of reaching the top.
+    #[test]
+    fn a_drag_follows_the_pointer_past_the_window_edges() {
+        let at = thumb(PANE, state(0), 1.0, Emphasis::Hovered).unwrap();
+        let (drag, _) = press(
+            PANE_ID,
+            PANE,
+            state(0),
+            1.0,
+            Point::new(PANE.right() - 1, at.y + 5),
+            &[],
+        )
+        .unwrap();
+
+        let above = drag_pointer_y(PhysicalPosition::new(-30.0, -40.0));
+
+        assert_eq!(above, Some(-40.0));
+        assert_eq!(drag.offset_at(PANE, state(0), 1.0, above.unwrap()), 100);
     }
 
     #[test]

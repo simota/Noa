@@ -1663,6 +1663,9 @@ impl App {
         if point.is_some_and(|point| self.context_menu_cursor_moved(window_id, point)) {
             return;
         }
+        if self.script_mouse_pane.is_none() && self.drag_active_scrollbar(window_id, position) {
+            return;
+        }
         let Some(point) = point else {
             self.context_menu_pointer_left(window_id);
             if let Some(state) = self.windows.get_mut(&window_id) {
@@ -1683,9 +1686,6 @@ impl App {
                 return;
             }
             if self.drag_active_split(window_id, point) {
-                return;
-            }
-            if self.drag_active_scrollbar(window_id, point) {
                 return;
             }
         }
@@ -2147,6 +2147,13 @@ impl App {
                         return;
                     }
                     if scripted.is_none() && self.finish_scrollbar_drag(window_id) {
+                        if let Some(position) = self
+                            .windows
+                            .get(&window_id)
+                            .and_then(|tab| tab.last_mouse_physical_position)
+                        {
+                            self.on_cursor_moved(window_id, position);
+                        }
                         return;
                     }
                     // The matching half of the Cmd+click-to-open consume

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.36] - 2026-12-10
+
+The board's fan-out diagram reads as a dashboard: each worker's state
+shows in its frame, and the loop from the lead back to the lead is one
+line.
+
+### Changed
+
+- Worker cards in the fan-out diagram are framed in their state's
+  colour, heavy while selected, with the number on the frame and the
+  name, model, latest word and state centred inside. (#355)
+- The lead and the return are dashed boxes joined to the connectors, so
+  the loop from the lead through the workers and back is one line. (#355)
+- Latest reports sit in a frame with time and name in columns. (#355)
+
+### Added
+
+- A "Worker states" panel between the lead and the cards draws how many
+  workers stand in each state as bars of one scale, when the pane has
+  room for it after the diagram. (#355)
+
 ## [0.9.35] - 2026-12-10
 
 Panes get a scrollbar you can drag, and wheel scrolling speed is now a

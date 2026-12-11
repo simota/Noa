@@ -6,14 +6,14 @@ use std::collections::BTreeSet;
 
 use noa_gpui_core::style::{AlignItems, FlexWrap, Size as LayoutSize, auto, length};
 use noa_gpui_core::styling::{Length, StylePatch};
-use noa_gpui_core::widgets::{
-    Button, ButtonStyle, Container, Label, Tag, TextArea, TextField, Tone,
-};
+use noa_gpui_core::widgets::{Container, Label, Tag, TextArea, TextField, Tone};
 use noa_gpui_core::{Appearance, Paint, PaintCx, Role, Style, Theme, UiTree, Widget, WidgetId};
 use noa_gpui_scene::{Border, Color, Rect};
 use serde_json::{Value, json};
 
 use crate::appearance::{font, space};
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::text;
 use crate::images::{self, Picture};
 use crate::style;
 
@@ -608,23 +608,19 @@ fn insert_button(
     disabled: bool,
     inputs: &mut Inputs,
 ) -> WidgetId {
+    // A primary button is filled but registers no Return shortcut:
+    // text-input.submit remains the sole implicit form activation.
     let button = tree.insert(
         Some(parent),
-        Button::new(label).style(if variant == "quiet" {
-            ButtonStyle::Recessed
-        } else {
-            ButtonStyle::Push
-        }),
+        emphasis::button(
+            label,
+            match variant {
+                "primary" => Emphasis::Primary,
+                "quiet" => Emphasis::Quiet,
+                _ => Emphasis::Normal,
+            },
+        ),
     );
-    if variant == "primary" {
-        // A visual priority must not register a global Return shortcut:
-        // text-input.submit remains the sole implicit form activation.
-        let mut emphasis = StylePatch::default();
-        emphasis.background_color = Some(Role::Accent.into());
-        emphasis.color = Some(Role::OnAccent.into());
-        emphasis.border_width = Some(0.0);
-        tree.set_inline_style(button, emphasis);
-    }
     if disabled {
         inputs.disabled_buttons.push(button);
         tree.set_enabled(button, false);
@@ -729,7 +725,7 @@ pub fn insert(
                         Some(header),
                         Label::new(title)
                             .font_size(font(16.0))
-                            .weight(700)
+                            .weight(text::STRONG)
                             .max_lines(8),
                     );
                 }
@@ -776,7 +772,7 @@ pub fn insert(
             );
             tree.insert(
                 Some(container),
-                Label::new(title).font_size(font(15.0)).weight(700),
+                Label::new(title).font_size(font(15.0)).weight(text::STRONG),
             );
             for child in children {
                 insert(tree, container, child, actions, inputs);
@@ -827,7 +823,7 @@ pub fn insert(
                 Some(container),
                 Label::new(value)
                     .font_size(font(30.0))
-                    .weight(700)
+                    .weight(text::STRONG)
                     .color(color),
             );
             inputs.tones.push((value, tone.clone()));

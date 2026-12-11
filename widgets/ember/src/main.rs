@@ -2,6 +2,10 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/chrome"]
+mod chrome {
+    pub mod emphasis;
+}
 mod demo;
 mod ui;
 

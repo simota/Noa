@@ -3,8 +3,8 @@ use noa_gpui_core::style::{
     auto, length,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonStyle, Checkbox, Container, ControlSize, Label, PopUpButton, ScrollView, Tag,
-    TextArea, TextField, TextView, Tone,
+    Button, Checkbox, Container, ControlSize, Label, PopUpButton, ScrollView, Tag, TextArea,
+    TextField, TextView, Tone,
 };
 use noa_gpui_core::{Length, Role, Style, StylePatch, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
@@ -14,6 +14,7 @@ use super::{
     Action, ActivityFilter, EmberScreen, Ids, NOT_GIT, Page, Preview, Suggestion, excerpt, runcard,
     scope_description, style, visible,
 };
+use crate::chrome::emphasis::{self, Emphasis};
 use ember::model::{AgentKind, Run, RunKind, RunStatus, Scope};
 
 fn space(value: f32) -> f32 {
@@ -94,7 +95,7 @@ pub(super) fn button(
     action: Action,
     actions: &mut Vec<(WidgetId, Action)>,
 ) -> WidgetId {
-    styled_button(tree, parent, title, ButtonStyle::Push, action, actions)
+    styled_button(tree, parent, title, Emphasis::Normal, action, actions)
 }
 
 /// A supporting action or a switch between pages and filters: text that
@@ -106,22 +107,33 @@ pub(super) fn quiet_button(
     action: Action,
     actions: &mut Vec<(WidgetId, Action)>,
 ) -> WidgetId {
-    styled_button(tree, parent, title, ButtonStyle::Recessed, action, actions)
+    styled_button(tree, parent, title, Emphasis::Quiet, action, actions)
+}
+
+/// The one action an area exists for: a filled pill.
+pub(super) fn primary_button(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    title: &str,
+    action: Action,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> WidgetId {
+    let id = styled_button(tree, parent, title, Emphasis::Primary, action, actions);
+    style::pill(tree, id, true);
+    id
 }
 
 fn styled_button(
     tree: &mut UiTree,
     parent: WidgetId,
     title: &str,
-    bezel: ButtonStyle,
+    emphasis: Emphasis,
     action: Action,
     actions: &mut Vec<(WidgetId, Action)>,
 ) -> WidgetId {
     let id = tree.insert(
         Some(parent),
-        Button::new(title)
-            .style(bezel)
-            .control_size(ControlSize::Regular),
+        emphasis::button(title, emphasis).control_size(ControlSize::Regular),
     );
     style::pill(tree, id, false);
     actions.push((id, action));
@@ -404,8 +416,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         true,
     );
     tree.insert(Some(compose_actions), Container::row().grow(1.0));
-    let send = button(tree, compose_actions, "↑ 送信", Action::Send, &mut actions);
-    style::pill(tree, send, true);
+    let send = primary_button(tree, compose_actions, "↑ 送信", Action::Send, &mut actions);
     tree.set_accessible_label(send, "メッセージを送信");
     let stop = button(
         tree,
@@ -485,14 +496,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::Attachments,
         &mut actions,
     );
-    let start = button(
+    let start = primary_button(
         tree,
         request_buttons,
         "この内容を任せる",
         Action::Start,
         &mut actions,
     );
-    style::pill(tree, start, true);
     let form_note = label(tree, request_form, "", 11.0, true);
 
     let memory = pages[Page::Memory.index()];
@@ -528,14 +538,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     );
     let memory_text = area(tree, memory_form, "覚えておいてほしいことを入力", 3, 76.0);
     let memory_buttons = row(tree, memory_form);
-    let memory_save = button(
+    let memory_save = primary_button(
         tree,
         memory_buttons,
         "記憶に保存",
         Action::SaveMemory,
         &mut actions,
     );
-    style::pill(tree, memory_save, true);
     button(
         tree,
         memory_buttons,
@@ -605,14 +614,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Some(settings_body),
         Checkbox::new("依頼の完了・失敗を知らせる"),
     );
-    let settings_save = button(
+    let settings_save = primary_button(
         tree,
         settings_body,
         "エージェントと通知を保存",
         Action::SaveSettings,
         &mut actions,
     );
-    style::pill(tree, settings_save, true);
     label(tree, settings_body, "参照するプロジェクト", 13.0, false);
     let project_path = input(tree, settings_body, "プロジェクトのフォルダーのパス");
     button(

@@ -7,10 +7,13 @@ use std::process::{Command, Stdio};
 use noa_gpui_core::widgets::{Button, ButtonClicked, Container, Label, ScrollView, Tag, Tone};
 use noa_gpui_core::{Appearance, Event, Key, Message, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
+use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
 use crate::appearance::{font, space};
-use crate::chrome;
+use crate::chrome::header::{self, Header};
+use crate::chrome::status::{self, Presence};
+use crate::chrome::text::{self, Text};
 use crate::style;
 
 pub struct Catalog {
@@ -20,6 +23,7 @@ pub struct Catalog {
     entries: Vec<(WidgetId, String)>,
     reload: WidgetId,
     status: WidgetId,
+    header: Header,
 }
 
 impl Catalog {
@@ -36,22 +40,38 @@ impl Catalog {
             })
             .background(Role::Background),
         );
-        let header = chrome::header(
+        let header = header::header(&mut tree, root, "Repository Widgets");
+        header::set_context(
             &mut tree,
-            root,
-            "Repository Widgets",
+            &header,
             &context.worktree_root.display().to_string(),
-        )
-        .band;
-        let line = chrome::start_row(&mut tree, header);
-        tree.insert(Some(line), Label::new("共有定義とフィクスチャをプレビューできます。ライブ表示は担当エージェントから開きます。").font_size(font(13.0)).max_lines(3));
+        );
+        let about = style::sub_band(&mut tree, root);
+        let line = style::start_row(&mut tree, about);
+        tree.insert(
+            Some(line),
+            Text::Body
+                .label("共有定義とフィクスチャをプレビューできます。ライブ表示は担当エージェントから開きます。")
+                .max_lines(3),
+        );
         let reload = tree.insert(Some(line), Button::new("再読み込み · ⌘R / Ctrl+R"));
         let scroll = tree.insert(Some(root), ScrollView::new(style::fill()));
         let list = tree.insert(
             Some(scroll),
             Container::new(style::wide(style::column(12.0))).padding(space(20.0)),
         );
-        let status = chrome::status(&mut tree, root, None, "").message;
+        let (bar, _) = status::status_bar(&mut tree, root, (160.0, 420.0));
+        status::show_status(
+            &mut tree,
+            &bar,
+            &Presence::new(
+                "オフライン",
+                Tone::Neutral,
+                "定義とフィクスチャを読むだけです。",
+            ),
+            "",
+        );
+        let status = bar.notice;
         let mut catalog = Self {
             tree,
             repo: context.worktree_root,
@@ -59,6 +79,7 @@ impl Catalog {
             entries: Vec::new(),
             reload,
             status,
+            header,
         };
         catalog.populate();
         Ok(catalog)
@@ -66,6 +87,7 @@ impl Catalog {
 
     fn notice(&mut self, message: impl Into<String>) {
         let message = message.into();
+        self.tree.set_accessible_label(self.status, message.clone());
         self.tree
             .update::<Label, _>(self.status, |label, cx| label.set_text(cx, message));
     }
@@ -76,9 +98,7 @@ impl Catalog {
             Err(error) => {
                 self.tree.insert(
                     Some(self.list),
-                    Label::new("ウィジェット一覧を読み込めません")
-                        .font_size(font(18.0))
-                        .weight(700),
+                    Text::Heading.label("ウィジェット一覧を読み込めません"),
                 );
                 self.tree.insert(
                     Some(self.list),
@@ -101,14 +121,14 @@ impl Catalog {
                     .border(1.0, Role::Separator)
                     .radius(8.0),
             );
-            let title = chrome::start_row(&mut self.tree, card);
+            let title = style::start_row(&mut self.tree, card);
             self.tree
                 .insert(Some(title), Tag::new("要修正").tone(Tone::Critical));
             self.tree.insert(
                 Some(title),
                 Label::new("定義を読み込めません")
                     .font_size(font(15.0))
-                    .weight(700),
+                    .weight(text::STRONG),
             );
             self.tree.insert(
                 Some(card),
@@ -133,12 +153,12 @@ impl Catalog {
                     .border(1.0, Role::Separator)
                     .radius(8.0),
             );
-            let title = chrome::start_row(&mut self.tree, card);
+            let title = style::start_row(&mut self.tree, card);
             self.tree.insert(
                 Some(title),
                 Label::new(&manifest.title)
                     .font_size(font(17.0))
-                    .weight(700)
+                    .weight(text::STRONG)
                     .max_lines(3),
             );
             self.tree.insert(
@@ -153,7 +173,7 @@ impl Catalog {
                     .font_size(font(13.0))
                     .max_lines(5),
             );
-            let actions = chrome::start_row(&mut self.tree, card);
+            let actions = style::start_row(&mut self.tree, card);
             let button = self
                 .tree
                 .insert(Some(actions), Button::new("プレビューとフィクスチャ"));
@@ -162,9 +182,7 @@ impl Catalog {
         if self.entries.is_empty() && found.diagnostics.is_empty() {
             self.tree.insert(
                 Some(self.list),
-                Label::new("ウィジェットがありません")
-                    .font_size(font(18.0))
-                    .weight(700),
+                Text::Heading.label("ウィジェットがありません"),
             );
             self.tree.insert(
                 Some(self.list),
@@ -224,6 +242,15 @@ impl Catalog {
 }
 
 impl Screen for Catalog {
+    fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let drawn = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            self.tree.prepare(viewport, text);
+            return true;
+        }
+        drawn
+    }
+
     fn set_system_appearance(&mut self, appearance: Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
     }

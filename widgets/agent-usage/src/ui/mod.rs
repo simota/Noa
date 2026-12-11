@@ -9,7 +9,6 @@
 //! the index, the period or the filter changed.
 
 pub mod charts;
-pub mod chrome;
 pub mod explore;
 pub mod limits;
 pub mod prefs;
@@ -21,7 +20,7 @@ use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Chart, Container, ControlSize, ScrollView, SegmentMode,
+    Button, ButtonClicked, Chart, Container, ControlSize, Label, ScrollView, SegmentMode,
     SegmentedControl, SelectionChanged, TextField, Tone,
 };
 use noa_gpui_core::{
@@ -41,6 +40,9 @@ use agent_usage::stats::types::{
 use agent_usage::stats::{self as stats_index, Index, StatsHandle};
 use agent_usage::time::{self, FixedTz, SystemTz, Tz};
 
+use crate::chrome::status::{self, Presence, StatusBar};
+use crate::chrome::text::Text;
+use crate::chrome::{controls, header};
 use prefs::{FILTERS, PERIODS, Prefs, PrefsStore, Tab, cycle};
 use style::{GUTTER, fill, full, gap};
 
@@ -307,7 +309,10 @@ pub struct AgentUsage {
     period: WidgetId,
     agent: WidgetId,
     refresh: WidgetId,
-    status: chrome::Status,
+    header: header::Header,
+    status: StatusBar,
+    /// The log coverage at the status bar's right end.
+    coverage: WidgetId,
     limits_host: WidgetId,
     /// The limit history chart, stretched to the window's spare height.
     history_chart: Option<WidgetId>,
@@ -336,27 +341,41 @@ impl AgentUsage {
             })
             .background(Role::Background),
         );
-        let header = chrome::header(&mut tree, root, CONTEXT);
+        let header = header::header(&mut tree, root, TITLE);
+        header::set_context(&mut tree, &header, CONTEXT);
+        let refresh = tree.insert(Some(header.actions), Button::new("更新 (R)"));
+        let switches = tree.insert(
+            Some(root),
+            Container::new(Style {
+                padding: LayoutRect {
+                    left: length(GUTTER),
+                    right: length(GUTTER),
+                    top: length(crate::appearance::space(8.0)),
+                    bottom: length(crate::appearance::space(8.0)),
+                },
+                align_items: noa_gpui_core::style::AlignItems::CENTER,
+                ..style::wrap_row(10.0)
+            })
+            .background(Role::Surface),
+        );
         let tabs = tree.insert(
-            Some(header),
+            Some(switches),
             SegmentedControl::new(["制限", "統計"], SegmentMode::SelectOne)
-                .control_size(control_size(ControlSize::Regular))
+                .control_size(controls::control_size(ControlSize::Regular))
                 .with_selected(&[prefs.tab.index()]),
         );
         let period = tree.insert(
-            Some(header),
+            Some(switches),
             SegmentedControl::new(PERIOD_LABELS, SegmentMode::SelectOne)
-                .control_size(control_size(ControlSize::Small))
+                .control_size(controls::control_size(ControlSize::Small))
                 .with_selected(&[period_index(prefs.period)]),
         );
         let agent = tree.insert(
-            Some(header),
+            Some(switches),
             SegmentedControl::new(FILTER_LABELS, SegmentMode::SelectOne)
-                .control_size(control_size(ControlSize::Small))
+                .control_size(controls::control_size(ControlSize::Small))
                 .with_selected(&[filter_index(prefs.agent)]),
         );
-        style::spacer(&mut tree, header);
-        let refresh = tree.insert(Some(header), Button::new("更新 (R)"));
         tree.insert(
             Some(root),
             Container::new(Style {
@@ -380,7 +399,8 @@ impl AgentUsage {
         let stats_shell = tree.insert(Some(body), Container::new(fill()));
         let explorer = explore::Explorer::new(&mut tree, stats_shell);
         let stats_host = tree.insert(Some(stats_shell), ScrollView::new(scroll_style()));
-        let status = chrome::status_bar(&mut tree, root);
+        let (status, trailing) = status::status_bar(&mut tree, root, (160.0, 460.0));
+        let coverage = tree.insert(Some(trailing), Text::Note.label(""));
 
         let now = clock.now();
         let mut screen = AgentUsage {
@@ -399,7 +419,9 @@ impl AgentUsage {
             period,
             agent,
             refresh,
+            header,
             status,
+            coverage,
             limits_host,
             history_chart: None,
             stats_host,
@@ -498,8 +520,10 @@ impl AgentUsage {
         self.tree.set_hidden(self.limits_host, shown != Tab::Limits);
         self.tree.set_hidden(self.stats_shell, shown != Tab::Stats);
         self.tree.set_hidden(self.stats_host, shown != Tab::Stats);
-        let status = self.status_text();
-        chrome::set_status(&mut self.tree, &self.status, status);
+        let (presence, coverage) = self.status_text();
+        status::show_status(&mut self.tree, &self.status, &presence, "");
+        self.tree
+            .update::<Label, _>(self.coverage, |label, cx| label.set_text(cx, coverage));
         match shown {
             Tab::Limits => {
                 clear(&mut self.tree, self.limits_host, text);
@@ -561,37 +585,31 @@ impl AgentUsage {
         }
     }
 
-    fn status_text(&self) -> chrome::StatusText {
+    /// What the status bar says: whose values these are (the demo's, or
+    /// read from this machine), and how much of the logs is counted.
+    fn status_text(&self) -> (Presence, String) {
         let c = &self.report.coverage;
-        let detail = if c.running || c.files_done < c.files_total {
+        let coverage = if c.running || c.files_done < c.files_total {
             format!("集計中 {} / {} ファイル", c.files_done, c.files_total)
         } else {
             format!("ログ {} ファイル", c.files_total)
         };
-        let (badge, message) = if self.feed.is_demo() {
-            (
-                Some(("デモ", Tone::Neutral)),
-                "サンプルの値です。CLI・ログ・認証情報は読みません。".to_owned(),
+        let presence = if self.prefs_failed {
+            Presence::new(
+                "保存できません",
+                Tone::Warning,
+                "表示の切替を保存できません。",
             )
+        } else if self.feed.is_demo() {
+            Presence::demo("サンプルの値です。CLI・ログ・認証情報は読みません。")
         } else {
-            (None, String::new())
-        };
-        let (badge, message) = if self.prefs_failed {
-            (
-                badge.or(Some(("保存できません", Tone::Warning))),
-                [message.as_str(), "表示の切替を保存できません。"]
-                    .join(" ")
-                    .trim()
-                    .to_owned(),
+            Presence::new(
+                "読み取り専用",
+                Tone::Neutral,
+                "この端末のログと CLI の値を表示します。",
             )
-        } else {
-            (badge, message)
         };
-        chrome::StatusText {
-            badge,
-            message,
-            detail,
-        }
+        (presence, coverage)
     }
 
     /// Gives the history chart the window height the limits tab leaves
@@ -767,19 +785,8 @@ fn clear(tree: &mut UiTree, parent: WidgetId, text: &mut TextStore) {
     }
 }
 
-/// A segmented control's size one step up for large text: segments draw
-/// their labels at the control size, not at the user's text size.
-fn control_size(base: ControlSize) -> ControlSize {
-    if crate::appearance::font(1.0) < 1.3 {
-        base
-    } else {
-        match base {
-            ControlSize::Mini => ControlSize::Small,
-            ControlSize::Small => ControlSize::Regular,
-            ControlSize::Regular | ControlSize::Large => ControlSize::Large,
-        }
-    }
-}
+/// The screen's name, as View → Agent Usage calls it.
+const TITLE: &str = "Agent Usage";
 
 /// The header's context: what the screen reads.
 const CONTEXT: &str = "この端末のエージェント";
@@ -787,7 +794,8 @@ const CONTEXT: &str = "この端末のエージェント";
 impl Screen for AgentUsage {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         let drawn = self.tree.prepare(viewport, text).is_some();
-        if self.fit_history() {
+        let refit = header::fit(&mut self.tree, &self.header);
+        if self.fit_history() || refit {
             self.tree.prepare(viewport, text);
             return true;
         }

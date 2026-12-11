@@ -286,8 +286,6 @@ impl WidgetScreen {
         &self.preview_events
     }
 
-    /// The status bar's notice: one line, its whole text in the
-    /// accessible label.
     fn notice(&mut self, notice: impl Into<String>) {
         let notice = notice.into();
         self.tree.set_accessible_label(self.status, notice.clone());

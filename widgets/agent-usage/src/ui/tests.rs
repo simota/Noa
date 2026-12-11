@@ -1292,14 +1292,16 @@ fn the_history_chart_takes_the_height_the_limits_tab_leaves() {
 }
 
 /// The status bar's badge word, its sentence and the coverage at its end.
-fn status_texts(screen: &AgentUsage) -> (String, String, String) {
+fn status_texts(screen: &AgentUsage) -> (Option<String>, String, String) {
     let tree = &screen.tree;
     let text = |id| tree.get::<Label>(id).unwrap().text().to_owned();
     (
-        tree.get::<Tag>(screen.status.badge)
-            .unwrap()
-            .text()
-            .to_owned(),
+        (!tree.is_hidden(screen.status.badge)).then(|| {
+            tree.get::<Tag>(screen.status.badge)
+                .unwrap()
+                .text()
+                .to_owned()
+        }),
         text(screen.status.sentence),
         text(screen.coverage),
     )
@@ -1309,13 +1311,13 @@ fn status_texts(screen: &AgentUsage) -> (String, String, String) {
 fn the_status_bar_marks_the_demo_and_a_failed_save() {
     let demo = AgentUsage::demo(Prefs::default(), None);
     let (badge, sentence, coverage) = status_texts(&demo);
-    assert_eq!(badge, "デモ");
+    assert_eq!(badge.as_deref(), Some("デモ"));
     assert!(sentence.contains("読みません"), "{sentence}");
     assert!(coverage.starts_with("ログ "), "{coverage}");
 
     let (live, _, _) = screen_with(demo::sources(demo::now()), Prefs::default(), None);
     let (badge, sentence, _) = status_texts(&live);
-    assert_eq!(badge, "読み取り専用");
+    assert_eq!(badge, None);
     assert!(sentence.contains("この端末"), "{sentence}");
 
     // The prefs file cannot be written where a directory stands.
@@ -1325,6 +1327,6 @@ fn the_status_bar_marks_the_demo_and_a_failed_save() {
         screen_with(demo::sources(demo::now()), Prefs::default(), Some(store));
     key(&mut screen, &mut text, 'p');
     let (badge, sentence, _) = status_texts(&screen);
-    assert_eq!(badge, "保存できません");
+    assert_eq!(badge.as_deref(), Some("保存できません"));
     assert!(sentence.contains("保存できません"), "{sentence}");
 }

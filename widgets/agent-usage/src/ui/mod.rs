@@ -523,6 +523,8 @@ impl AgentUsage {
         let (presence, coverage) = self.status_text();
         status::show_status(&mut self.tree, &self.status, &presence, "");
         self.tree
+            .set_hidden(self.status.badge, presence.word.is_empty());
+        self.tree
             .update::<Label, _>(self.coverage, |label, cx| label.set_text(cx, coverage));
         match shown {
             Tab::Limits => {
@@ -603,11 +605,7 @@ impl AgentUsage {
         } else if self.feed.is_demo() {
             Presence::demo("サンプルの値です。CLI・ログ・認証情報は読みません。")
         } else {
-            Presence::new(
-                "読み取り専用",
-                Tone::Neutral,
-                "この端末のログと CLI の値を表示します。",
-            )
+            Presence::new("", Tone::Neutral, "この端末のログと CLI の値を表示します。")
         };
         (presence, coverage)
     }

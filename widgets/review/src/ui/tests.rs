@@ -4348,3 +4348,74 @@ fn a_stored_review_another_window_runs_does_not_say_no_agent_runs() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    type Setup = fn(&mut Review, &mut TextStore);
+    fn first_finding(screen: &mut Review, text: &mut TextStore) {
+        let id = screen.session.as_ref().unwrap().findings[0].id.clone();
+        screen.handle_action(Action::SelectFinding(Some(id)), text);
+    }
+    let screens: [(&str, fn() -> Review); 4] = [
+        ("finished", Review::demo),
+        ("comparison", Review::demo_comparison),
+        ("held", Review::demo_held),
+        ("start", Review::demo_start),
+    ];
+    let views: [(&str, Setup); 10] = [
+        ("as opened", |_, _| {}),
+        ("findings", |s, t| {
+            s.handle_action(Action::ShowTab(CenterTab::Findings), t)
+        }),
+        ("matrix", |s, t| {
+            s.handle_action(Action::ShowTab(CenterTab::Matrix), t)
+        }),
+        ("comparison", |s, t| {
+            s.handle_action(Action::ShowTab(CenterTab::Comparison), t)
+        }),
+        ("report", |s, t| {
+            s.handle_action(Action::ShowTab(CenterTab::Report), t)
+        }),
+        ("finding detail", first_finding),
+        ("search", |s, t| s.handle_action(Action::ToggleSearch, t)),
+        ("filter details", |s, t| {
+            s.handle_action(Action::ToggleFilterDetails, t)
+        }),
+        ("session tools", |s, t| {
+            s.handle_action(Action::ToggleSessionTools, t)
+        }),
+        ("narrow detail pane", |s, t| {
+            first_finding(s, t);
+            s.handle_action(Action::CompactPane(2), t);
+        }),
+    ];
+    let sizes = [(1440.0, 900.0), (1280.0, 800.0), (720.0, 700.0), SMALLEST];
+    for (state, make) in screens {
+        for (view, setup) in views {
+            if state == "start" && view != "as opened" {
+                continue;
+            }
+            for size in sizes {
+                let viewport = noa_gpui_scene::Size::new(size.0, size.1);
+                let mut text = TextStore::new(Default::default());
+                let mut screen = make();
+                noa_gpui_platform::Screen::prepare(&mut screen, viewport, &mut text);
+                setup(&mut screen, &mut text);
+                let mut changed = 0;
+                while noa_gpui_platform::Screen::prepare(&mut screen, viewport, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{state} {view} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{state} {view} {size:?} keeps asking for frames"
+                );
+                assert!(!noa_gpui_platform::Screen::prepare(
+                    &mut screen,
+                    viewport,
+                    &mut text
+                ));
+            }
+        }
+    }
+}

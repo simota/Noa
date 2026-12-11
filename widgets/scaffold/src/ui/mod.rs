@@ -112,7 +112,8 @@ enum Press {
 /// The widgets the screen updates in place.
 struct Ids {
     status: StatusBar,
-    hints: Vec<WidgetId>,
+    inline_hints: WidgetId,
+    hint_row: WidgetId,
     commit: WidgetId,
     score: WidgetId,
     rescan: WidgetId,
@@ -148,8 +149,7 @@ pub struct Scaffold {
     /// The selected row is scrolled into view after the next layout: the
     /// list keeps its offset while its rows are rebuilt.
     reveal: bool,
-    hint_widths: [f32; KEY_HINTS.len()],
-    hints_shown: usize,
+    inline_hints_width: f32,
     ids: Ids,
     rows: Vec<(WidgetId, Item)>,
     presses: Vec<(WidgetId, Press)>,
@@ -277,16 +277,33 @@ impl Scaffold {
         let info = tree.insert(Some(detail), Container::new(style::column(8.0)));
         let form_host = tree.insert(Some(detail), Container::new(style::column(8.0)));
 
-        let (status, trailing) = status_bar(&mut tree, root, (160.0, 380.0));
-        let hints = KEY_HINTS
-            .iter()
-            .map(|(keys, what)| {
-                let hint = tree.insert(Some(trailing), Container::new(row(4.0)));
-                tree.insert(Some(hint), Kbd::new([*keys]));
-                tree.insert(Some(hint), Text::Note.label(*what).max_lines(1));
-                hint
-            })
-            .collect();
+        let (status, inline_hints) = status_bar(&mut tree, root, (160.0, 380.0));
+        let hint_row = tree.insert(
+            Some(root),
+            Container::new(wide(Style {
+                flex_wrap: noa_gpui_core::style::FlexWrap::Wrap,
+                padding: LayoutRect {
+                    left: length(12.0),
+                    right: length(12.0),
+                    top: length(crate::appearance::space(2.0)),
+                    bottom: length(crate::appearance::space(4.0)),
+                },
+                gap: LayoutSize {
+                    width: length(crate::appearance::space(8.0)),
+                    height: length(crate::appearance::space(2.0)),
+                },
+                ..row(8.0)
+            }))
+            .background(Role::Surface),
+        );
+        tree.set_hidden(hint_row, true);
+        for parent in [inline_hints, hint_row] {
+            for (keys, what) in KEY_HINTS {
+                let hint = tree.insert(Some(parent), Container::new(row(4.0)));
+                tree.insert(Some(hint), Kbd::new([keys]));
+                tree.insert(Some(hint), Text::Note.label(what).max_lines(1));
+            }
+        }
 
         let mut backend = backend;
         let state = backend.scan();
@@ -306,11 +323,11 @@ impl Scaffold {
             swallow: None,
             reveal: false,
             header,
-            hint_widths: [0.0; KEY_HINTS.len()],
-            hints_shown: KEY_HINTS.len(),
+            inline_hints_width: 0.0,
             ids: Ids {
                 status,
-                hints,
+                inline_hints,
+                hint_row,
                 commit,
                 score,
                 rescan,
@@ -342,13 +359,12 @@ impl Scaffold {
     }
 
     fn fit_hints(&mut self) -> bool {
-        for (width, id) in self.hint_widths.iter_mut().zip(&self.ids.hints) {
-            if let Some(layout) = self.tree.layout(*id).filter(|_| !self.tree.is_hidden(*id)) {
-                *width = layout.rect.width;
-            }
+        let rect = |id| self.tree.layout(id).map(|l| l.rect);
+        let inline = !self.tree.is_hidden(self.ids.inline_hints);
+        if inline && let Some(hints) = rect(self.ids.inline_hints) {
+            self.inline_hints_width = hints.width;
         }
         let status = &self.ids.status;
-        let rect = |id| self.tree.layout(id).map(|l| l.rect);
         let (Some(leading), Some(slot), Some(room)) = (
             self.tree.parent(status.badge).and_then(rect),
             self.tree.parent(status.sentence).and_then(rect),
@@ -356,28 +372,23 @@ impl Scaffold {
         ) else {
             return false;
         };
-        let cut = self
-            .tree
-            .get::<Label>(status.sentence)
-            .is_some_and(|l| l.shown_text() != l.text());
-        let below = |upper: Rect, lower: Rect| lower.y >= upper.y + upper.height - 0.5;
-        let wrapped = rect(status.badge)
-            .filter(|_| !self.tree.is_hidden(status.badge))
-            .is_some_and(|badge| below(badge, slot))
-            || below(slot, room);
-        let crowded = cut || wrapped || slot.x + slot.width > leading.width + 0.5;
-        if crowded && self.hints_shown > 0 {
-            self.hints_shown -= 1;
-            self.tree.set_hidden(self.ids.hints[self.hints_shown], true);
-            return true;
-        }
-        let next = self.hints_shown;
-        if !crowded
-            && next < KEY_HINTS.len()
-            && room.width >= self.hint_widths[next] + crate::appearance::space(8.0)
-        {
-            self.tree.set_hidden(self.ids.hints[next], false);
-            self.hints_shown += 1;
+        let move_below = if inline {
+            let cut = self
+                .tree
+                .get::<Label>(status.sentence)
+                .is_some_and(|l| l.shown_text() != l.text());
+            let below = |upper: Rect, lower: Rect| lower.y >= upper.y + upper.height - 0.5;
+            let wrapped = rect(status.badge)
+                .filter(|_| !self.tree.is_hidden(status.badge))
+                .is_some_and(|badge| below(badge, slot))
+                || below(slot, room);
+            cut || wrapped || slot.x + slot.width > leading.width + 0.5
+        } else {
+            room.width < self.inline_hints_width + crate::appearance::space(12.0) + 1.0
+        };
+        if move_below == inline {
+            self.tree.set_hidden(self.ids.inline_hints, move_below);
+            self.tree.set_hidden(self.ids.hint_row, !move_below);
             return true;
         }
         false
@@ -1746,7 +1757,7 @@ impl Screen for Scaffold {
         if crate::chrome::header::fit(&mut self.tree, &self.header) {
             changed |= self.tree.prepare(viewport, text).is_some();
         }
-        for _ in 0..KEY_HINTS.len() {
+        for _ in 0..2 {
             if !self.fit_hints() {
                 break;
             }

@@ -329,46 +329,59 @@ fn the_footer_names_the_tab_each_number_opens() {
     }
 }
 
-fn assert_footer_clear(s: &Scaffold, what: &str) {
+fn assert_footer_clear(s: &Scaffold, viewport: Size, what: &str) {
     let sentence = s.tree.get::<Label>(s.ids.status.sentence).unwrap();
     assert_eq!(sentence.shown_text(), sentence.text(), "{what}");
-    let said = s.tree.window_rect(s.ids.status.sentence).unwrap();
+    let root = s.tree.root().unwrap();
+    let mut boxes = Vec::new();
+    if !sentence.text().is_empty() {
+        boxes.push((sentence.text().to_owned(), s.ids.status.sentence));
+    }
     if !s.tree.is_hidden(s.ids.status.badge) {
-        let badge = s.tree.window_rect(s.ids.status.badge).unwrap();
-        assert!(badge.width > 0.0, "{what}: {badge:?}");
-        assert!(
-            badge.x + badge.width <= said.x,
-            "{what}: {badge:?} {said:?}"
-        );
+        boxes.push(("badge".to_owned(), s.ids.status.badge));
     }
-    let leading = s.tree.parent(s.ids.status.badge).unwrap();
-    let bar = s.tree.parent(leading).unwrap();
-    let hints = *s.tree.children(bar).last().unwrap();
-    let shown: Vec<WidgetId> = s
-        .tree
-        .children(hints)
-        .iter()
-        .copied()
-        .filter(|id| !s.tree.is_hidden(*id))
-        .collect();
-    for hint in &shown {
-        let rect = s.tree.window_rect(*hint).unwrap();
-        assert!(
-            rect.x >= said.x + said.width,
-            "{what}: {:?} at {rect:?} over {said:?}",
-            labels_under(&s.tree, *hint)
-        );
+    for (keys, word) in KEY_HINTS {
+        let shown: Vec<WidgetId> = descendants(&s.tree, root)
+            .into_iter()
+            .filter(|id| {
+                s.tree.get::<Kbd>(*id).is_some_and(|k| k.keys() == [keys]) && s.tree.is_visible(*id)
+            })
+            .collect();
+        assert_eq!(shown.len(), 1, "{what}: key {keys:?} shown {shown:?}");
+        let label = s
+            .tree
+            .children(s.tree.parent(shown[0]).unwrap())
+            .iter()
+            .copied()
+            .find(|id| s.tree.get::<Label>(*id).is_some_and(|l| l.text() == word))
+            .unwrap_or_else(|| panic!("{what}: no {word:?} beside {keys:?}"));
+        boxes.push((keys.to_owned(), shown[0]));
+        boxes.push((word.to_owned(), label));
     }
-    let shown_keys: Vec<String> = shown
-        .iter()
-        .flat_map(|hint| descendants(&s.tree, *hint))
-        .filter_map(|id| s.tree.get::<Kbd>(id).map(|k| k.keys().join("")))
+    let rects: Vec<(String, Rect)> = boxes
+        .into_iter()
+        .map(|(name, id)| {
+            let whole = s.tree.window_rect(id).unwrap();
+            let seen = s.tree.visible_rect(id);
+            assert_eq!(seen, Some(whole), "{what}: {name:?} cut");
+            assert!(
+                whole.x >= 0.0
+                    && whole.y >= 0.0
+                    && whole.x + whole.width <= viewport.width + 0.5
+                    && whole.y + whole.height <= viewport.height + 0.5,
+                "{what}: {name:?} at {whole:?} outside {viewport:?}"
+            );
+            (name, whole)
+        })
         .collect();
-    for n in 0..Tab::ALL.len() {
-        assert!(
-            shown_keys.contains(&n.to_string()),
-            "{what}: {shown_keys:?}"
-        );
+    for (i, (a, ra)) in rects.iter().enumerate() {
+        for (b, rb) in &rects[i + 1..] {
+            let apart = ra.x + ra.width <= rb.x + 0.5
+                || rb.x + rb.width <= ra.x + 0.5
+                || ra.y + ra.height <= rb.y + 0.5
+                || rb.y + rb.height <= ra.y + 0.5;
+            assert!(apart, "{what}: {a:?} {ra:?} overlaps {b:?} {rb:?}");
+        }
     }
 }
 
@@ -430,29 +443,30 @@ fn prepare_settles_when_nothing_changes() {
 }
 
 #[test]
-fn the_footer_keys_clear_the_demo_sentence() {
-    for viewport in [smallest(), Size::new(1100.0, 700.0), window()] {
+fn the_footer_shows_every_key_apart_from_the_demo_sentence() {
+    let sizes = [
+        smallest(),
+        Size::new(1100.0, 700.0),
+        window(),
+        Size::new(1440.0, 900.0),
+        Size::new(640.0, 600.0),
+    ];
+    for viewport in sizes {
         let (mut s, mut text) = the_demo();
         assert_settles(&mut s, viewport, &mut text, "demo");
-        assert_footer_clear(&s, &format!("{viewport:?}"));
-        assert!(s.ids.hints.iter().all(|id| !s.tree.is_hidden(*id)));
+        assert_footer_clear(&s, viewport, &format!("{viewport:?}"));
     }
-}
-
-#[test]
-fn the_footer_keys_make_way_for_the_demo_sentence_where_they_crowd_it() {
-    let crowded = Size::new(640.0, 600.0);
     let (mut s, mut text) = the_demo();
-    assert_settles(&mut s, crowded, &mut text, "crowded");
-    assert_footer_clear(&s, "crowded");
-    assert!(s.ids.hints.iter().any(|id| s.tree.is_hidden(*id)));
-    assert_settles(&mut s, window(), &mut text, "widened");
-    assert!(s.ids.hints.iter().all(|id| !s.tree.is_hidden(*id)));
-    assert_footer_clear(&s, "widened");
-    each_view(crowded, |s, text, what| {
-        assert_settles(s, crowded, text, what);
-        assert_footer_clear(s, what);
-    });
+    for viewport in [Size::new(640.0, 600.0), window(), smallest()] {
+        assert_settles(&mut s, viewport, &mut text, "resized");
+        assert_footer_clear(&s, viewport, &format!("resized to {viewport:?}"));
+    }
+    for viewport in [Size::new(640.0, 600.0), smallest()] {
+        each_view(viewport, |s, text, what| {
+            assert_settles(s, viewport, text, what);
+            assert_footer_clear(s, viewport, what);
+        });
+    }
 }
 
 fn descendants(tree: &UiTree, id: WidgetId) -> Vec<WidgetId> {

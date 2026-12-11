@@ -1,7 +1,7 @@
 //! The screen on the demo state and on a recording backend. The tests
 //! assert labels, ids and tree order, never a position or a text width, so
-//! they run on Linux too; the one exception asks only whether the selected
-//! row lies within the list's visible area.
+//! they run on Linux too; the exceptions ask only whether one widget lies
+//! within or beside another.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -327,6 +327,132 @@ fn the_footer_names_the_tab_each_number_opens() {
         let pair = labels_under(&s.tree, s.tree.parent(key).unwrap());
         assert_eq!(pair, [tab.label()], "key {n}");
     }
+}
+
+fn assert_footer_clear(s: &Scaffold, what: &str) {
+    let sentence = s.tree.get::<Label>(s.ids.status.sentence).unwrap();
+    assert_eq!(sentence.shown_text(), sentence.text(), "{what}");
+    let said = s.tree.window_rect(s.ids.status.sentence).unwrap();
+    if !s.tree.is_hidden(s.ids.status.badge) {
+        let badge = s.tree.window_rect(s.ids.status.badge).unwrap();
+        assert!(badge.width > 0.0, "{what}: {badge:?}");
+        assert!(
+            badge.x + badge.width <= said.x,
+            "{what}: {badge:?} {said:?}"
+        );
+    }
+    let leading = s.tree.parent(s.ids.status.badge).unwrap();
+    let bar = s.tree.parent(leading).unwrap();
+    let hints = *s.tree.children(bar).last().unwrap();
+    let shown: Vec<WidgetId> = s
+        .tree
+        .children(hints)
+        .iter()
+        .copied()
+        .filter(|id| !s.tree.is_hidden(*id))
+        .collect();
+    for hint in &shown {
+        let rect = s.tree.window_rect(*hint).unwrap();
+        assert!(
+            rect.x >= said.x + said.width,
+            "{what}: {:?} at {rect:?} over {said:?}",
+            labels_under(&s.tree, *hint)
+        );
+    }
+    let shown_keys: Vec<String> = shown
+        .iter()
+        .flat_map(|hint| descendants(&s.tree, *hint))
+        .filter_map(|id| s.tree.get::<Kbd>(id).map(|k| k.keys().join("")))
+        .collect();
+    for n in 0..Tab::ALL.len() {
+        assert!(
+            shown_keys.contains(&n.to_string()),
+            "{what}: {shown_keys:?}"
+        );
+    }
+}
+
+fn the_demo() -> (Scaffold, TextStore) {
+    let mut s = Scaffold::new(Box::new(demo::Demo));
+    let mut text = TextStore::new(Default::default());
+    s.prepare(window(), &mut text);
+    (s, text)
+}
+
+fn assert_settles(s: &mut Scaffold, viewport: Size, text: &mut TextStore, what: &str) {
+    let mut changed = 0;
+    while s.prepare(viewport, text) {
+        changed += 1;
+        assert!(changed < 5, "{what} {viewport:?} never settles");
+    }
+    assert!(
+        !s.tree.wants_animation_frame(),
+        "{what} {viewport:?} keeps animating"
+    );
+    assert!(!s.prepare(viewport, text), "{what} {viewport:?}");
+}
+
+fn each_view(viewport: Size, mut check: impl FnMut(&mut Scaffold, &mut TextStore, &str)) {
+    for (tab, digit) in Tab::ALL.into_iter().zip(['0', '1', '2', '3']) {
+        let (mut s, mut text) = the_demo();
+        key(&mut s, &mut text, digit);
+        check(&mut s, &mut text, &format!("{tab:?}"));
+        if s.selection().is_some() && tab != Tab::Setup {
+            special(&mut s, &mut text, Key::Enter);
+            check(&mut s, &mut text, &format!("{tab:?} detail"));
+        }
+        s.query = "nothing-matches".into();
+        s.filters_changed(&mut text);
+        s.prepare(viewport, &mut text);
+        check(&mut s, &mut text, &format!("{tab:?} filtered out"));
+    }
+    let (mut s, mut text) = the_demo();
+    key(&mut s, &mut text, '2');
+    special(&mut s, &mut text, Key::Enter);
+    click(&mut s, &mut text, "作業指示を表示");
+    check(&mut s, &mut text, "brief");
+    let (mut s, mut text) = the_demo();
+    key(&mut s, &mut text, 'l');
+    check(&mut s, &mut text, "link form");
+    let (mut s, _, mut text) = screen_on(generic_setup_state(), None);
+    key(&mut s, &mut text, '0');
+    click(&mut s, &mut text, "不足を整える作業指示を確認");
+    check(&mut s, &mut text, "setup preview");
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    for viewport in [window(), smallest(), Size::new(1100.0, 700.0)] {
+        each_view(viewport, |s, text, what| {
+            assert_settles(s, viewport, text, what);
+        });
+    }
+}
+
+#[test]
+fn the_footer_keys_clear_the_demo_sentence() {
+    for viewport in [smallest(), Size::new(1100.0, 700.0), window()] {
+        let (mut s, mut text) = the_demo();
+        assert_settles(&mut s, viewport, &mut text, "demo");
+        assert_footer_clear(&s, &format!("{viewport:?}"));
+        assert!(s.ids.hints.iter().all(|id| !s.tree.is_hidden(*id)));
+    }
+}
+
+#[test]
+fn the_footer_keys_make_way_for_the_demo_sentence_where_they_crowd_it() {
+    let crowded = Size::new(640.0, 600.0);
+    let (mut s, mut text) = the_demo();
+    assert_settles(&mut s, crowded, &mut text, "crowded");
+    assert_footer_clear(&s, "crowded");
+    assert!(s.ids.hints.iter().any(|id| s.tree.is_hidden(*id)));
+    assert_settles(&mut s, window(), &mut text, "widened");
+    assert!(s.ids.hints.iter().all(|id| !s.tree.is_hidden(*id)));
+    assert_footer_clear(&s, "widened");
+    each_view(crowded, |s, text, what| {
+        assert_settles(s, crowded, text, what);
+        assert_footer_clear(s, what);
+    });
 }
 
 fn descendants(tree: &UiTree, id: WidgetId) -> Vec<WidgetId> {

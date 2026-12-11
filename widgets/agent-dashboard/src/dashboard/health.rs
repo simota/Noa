@@ -1,7 +1,5 @@
-//! Connection health at the left of the status bar (AC6): a badge and a
-//! status text that say whether the link is up, how long ago the server last
-//! answered, and when what is shown is old. What the last action said (a
-//! notice) has its own slot after it, so it never hides the link state.
+//! Connection health in the status bar (AC6): whether the link is up, how
+//! long ago the server last answered, and when what is shown is old.
 
 use std::time::{Duration, Instant};
 
@@ -236,8 +234,6 @@ pub(super) fn show_built(tree: &mut UiTree, parts: &StatusBar, alert: &Alert, fe
     show(tree, parts, alert, seen, at);
 }
 
-/// Sets the badge, the status text and its colour, and the notice, as of
-/// `now`.
 fn show(tree: &mut UiTree, parts: &StatusBar, alert: &Alert, seen: Seen, now: Option<Instant>) {
     let health = health(seen, now);
     let presence = health.presence(link_text(seen, now), seen.read_only);

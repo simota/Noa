@@ -92,7 +92,6 @@ fn health_follows_link_and_age() {
         );
         assert_eq!(at(Some(&down), age, true), Health::Down { had_data: true });
     }
-    // The badge each health shows.
     let badges = [
         (Health::Demo, DEMO),
         (Health::Connecting, CONNECTING),
@@ -355,16 +354,19 @@ fn a_rebuilt_header_draws_the_health_it_had() {
     stale.rebuilt(stale.view, &mut text);
     assert_eq!(drawn(&mut stale, &mut text), before, "stale");
 
-    // A lost link with its data: strong text and 切断 after the rebuild too.
     let (mut lost, mut text) = live_at(base, 0);
     let at = base + secs(30);
     lost.apply_received(down("接続が切れました"), at, &mut text);
     lost.tick(at);
-    let (_, color, dot) = drawn(&mut lost, &mut text);
-    assert_eq!((color, dot), (strong(), DOWN.to_owned()));
+    let (_, color, badge) = drawn(&mut lost, &mut text);
+    assert_eq!((color, badge), (strong(), DOWN.to_owned()));
     lost.rebuilt(lost.view, &mut text);
-    let (status, color, dot) = drawn(&mut lost, &mut text);
-    assert_eq!((color, dot), (strong(), DOWN.to_owned()), "down");
+    let (status, color, badge) = drawn(&mut lost, &mut text);
+    assert_eq!(
+        (color, badge),
+        (strong(), DOWN.to_owned()),
+        "a lost link with its data reads down after the rebuild"
+    );
     assert!(status.starts_with("最後の受信から"), "{status}");
 }
 
@@ -429,7 +431,6 @@ fn a_reason_with_line_breaks_shows_on_one_line() {
         status_text(&dashboard),
         "最後の受信から 30 秒 · A B  C D E F"
     );
-    // Drawn as one 12 px line, inside the status bar.
     dashboard.prepare(window(), &mut text);
     let [_, y, _, h] = rect(&dashboard.tree, dashboard.status);
     let [_, bar_y, _, bar_h] = rect(&dashboard.tree, foot_bar(&dashboard));
@@ -491,17 +492,20 @@ fn a_lost_link_shows_while_a_composition_holds_the_snapshot() {
     assert_eq!(dashboard.feed.link, Some(Link::Live));
     assert_eq!(dashboard.header.filter_field, field);
     assert!(dashboard.composing(), "the composition goes on");
-    // ... the status bar does not: down, with the age of the last data.
     let down_text = "最後の受信から 30 秒 · 接続が切れました";
     assert_eq!(
         drawn(&mut dashboard, &mut text),
-        (down_text.into(), strong(), DOWN.to_owned())
+        (down_text.into(), strong(), DOWN.to_owned()),
+        "the status bar reads down while the body holds the live snapshot"
     );
-    // It stays down as time passes: not 遅延.
     dashboard.tick(base + secs(40));
-    let (status, color, dot) = drawn(&mut dashboard, &mut text);
+    let (status, color, badge) = drawn(&mut dashboard, &mut text);
     assert_eq!(status, "最後の受信から 40 秒 · 接続が切れました");
-    assert_eq!((color, dot), (strong(), DOWN.to_owned()));
+    assert_eq!(
+        (color, badge),
+        (strong(), DOWN.to_owned()),
+        "it stays down as time passes, never 遅延"
+    );
 
     // The composition ends: the snapshot is taken in, the header unchanged.
     typed(&mut dashboard, &mut text, "検");

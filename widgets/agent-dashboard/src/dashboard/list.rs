@@ -29,7 +29,7 @@ use super::style::{fill_remaining, fixed_width, gap, joined, spacer};
 use super::{Pulse, Registry, View};
 
 /// Every row's height at 100 % text, whatever its texts: 14 px and 12 px
-/// lines in 8 px of padding above and below (`row_height`).
+/// lines in 8 px of padding above and below.
 const ROW_HEIGHT: f32 = 60.0;
 const ROW_GAP: f32 = 4.0;
 const ROW_PADDING: f32 = 12.0;
@@ -216,7 +216,7 @@ pub(super) fn scope_titles(counts: [usize; 3]) -> [String; 3] {
 
 /// Builds the list into `body`: a panel with the toolbar (the scope switch,
 /// the out-of-filter notice, the pager's indicator, 分析) and the rows of
-/// `view.scope`, `folded` (`folds`) or in four columns.
+/// `view.scope`.
 pub(super) fn build(
     tree: &mut UiTree,
     body: WidgetId,
@@ -320,7 +320,7 @@ pub(super) fn build(
     });
 }
 
-/// A row's column, `width` wide at 100 % text and wider with the text.
+/// A row's column, `width` wide at 100 % text.
 fn column(tree: &mut UiTree, row: WidgetId, width: f32) -> WidgetId {
     tree.insert(
         Some(row),
@@ -357,11 +357,10 @@ struct Shape {
     emphasis: Emphasis,
 }
 
-/// One worker's row: 状態, 作業・最新の報告, エージェントと待ち／更新, 操作;
-/// `shape.folded`, the agent and the time go into the other columns'
-/// second lines. A focus group named by the worker's label, with the
-/// selection bar of a card; the row registers itself for a click that
-/// selects it, its time texts for `refresh`, and its button.
+/// One worker's row: 状態, 作業・最新の報告, エージェントと待ち／更新, 操作.
+/// A focus group named by the worker's label, with the selection bar of a
+/// card; the row registers itself for a click that selects it, its time
+/// texts for `refresh`, and its button.
 fn row(
     tree: &mut UiTree,
     list: WidgetId,

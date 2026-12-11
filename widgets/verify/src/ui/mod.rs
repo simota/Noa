@@ -2685,6 +2685,10 @@ impl Screen for Verify {
         {
             let had_focus = self.tree.focused() == Some(message.source);
             let scope = self.focus_scope(message.source);
+            let action = match (action, message.downcast_ref::<Toggled>()) {
+                (Action::SetHold(_), Some(Toggled(on))) => Action::SetHold(*on),
+                (action, _) => action,
+            };
             let again = pressed_again(&action, self.selected.as_ref());
             self.handle_action(action, text);
             // A toggle pressed from the keyboard now carries another

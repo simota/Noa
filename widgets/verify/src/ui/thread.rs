@@ -539,7 +539,6 @@ fn overview(
                             Some(c),
                             if index == 0 {
                                 emphasis::button(format!("{id} を確認"), Emphasis::Primary)
-                                    .default_button(true)
                             } else {
                                 emphasis::button(format!("{id} を確認"), Emphasis::Normal)
                             }

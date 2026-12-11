@@ -1038,24 +1038,34 @@ fn the_header_band_names_the_screen_and_what_it_verifies() {
     assert!(band.contains(&"総合判定: 不合格".to_owned()), "{band:?}");
 }
 
+/// Whether `button` is drawn filled, as a primary action. The flag has no
+/// accessor in noa-gpui 0.4.0; its `Debug` output is where it shows.
+fn filled(button: &Button) -> bool {
+    format!("{button:?}").contains("is_default: true")
+}
+
 #[test]
-fn a_failed_verdict_makes_its_first_blocker_the_one_primary_action() {
+fn a_failed_verdict_fills_its_first_blocker_and_return_keeps_the_selection() {
     let mut screen = Verify::demo();
-    let primaries: Vec<Action> = screen
+    let blockers: Vec<(String, bool)> = screen
         .actions
         .iter()
-        .filter(|(id, _)| {
-            screen.tree.get::<Button>(*id).is_some_and(|button| {
-                use noa_gpui_core::Widget as _;
-                button.key_equivalent().is_some()
-            })
-        })
-        .map(|(_, a)| a.clone())
+        .filter(|(_, a)| matches!(a, Action::InspectCriterion(_) | Action::InspectDefect(_)))
+        .filter_map(|(id, _)| screen.tree.get::<Button>(*id))
+        .map(|b| (b.label().to_owned(), filled(b)))
         .collect();
-    assert_eq!(primaries, [Action::InspectCriterion("AC-1".into())]);
-    assert!(acts(&screen).contains(&Action::InspectDefect("D1".into())));
-    // Return goes to the primary: the first thing in the way.
+    assert_eq!(
+        blockers,
+        [
+            ("AC-1 を確認".to_owned(), true),
+            ("D1 を確認".to_owned(), false)
+        ]
+    );
+    assert_eq!(screen.tree.focused(), None);
     press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(screen.selected, None, "Return without focus moves nothing");
+    // Pressed on purpose, it still inspects AC-1.
+    press_button(&mut screen, &Action::InspectCriterion("AC-1".into()));
     assert_eq!(screen.selected, Some(Selected::Criterion("AC-1".into())));
 }
 
@@ -1096,7 +1106,16 @@ fn round_hold_is_a_labelled_switch_that_sends_its_new_state() {
     );
     screen.tree.set_focus(Some(id));
     press(&mut screen, noa_gpui_core::Key::Space);
-    assert_eq!(commands(&link), [Command::SetHold { hold: false }]);
+    // Flipped back before the runner answers: each press sends what the
+    // switch now shows.
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(
+        commands(&link),
+        [
+            Command::SetHold { hold: false },
+            Command::SetHold { hold: true }
+        ]
+    );
 }
 
 #[test]
@@ -1110,6 +1129,15 @@ fn a_refused_hold_puts_the_switch_back_to_the_sessions_setting() {
     let id = widget_for(&screen, &hold).unwrap();
     assert!(screen.tree.get::<Switch>(id).unwrap().is_on());
     assert_eq!(screen.tree.focused(), Some(id));
+    // Refused again, it stays on the session's setting.
+    press(&mut screen, noa_gpui_core::Key::Space);
+    let id = widget_for(&screen, &hold).unwrap();
+    assert!(screen.tree.get::<Switch>(id).unwrap().is_on());
+    let refusals = toasts(&screen)
+        .iter()
+        .filter(|t| t.contains("デモ表示"))
+        .count();
+    assert_eq!(refusals, 2);
 }
 
 /// The tags (not plain words) under `root`, in tree order.
@@ -1144,6 +1172,50 @@ fn a_long_agent_setup_wraps_its_receipt_inside_the_card() {
     let (mut screen, _link) = live_with(session);
     lay_out(&mut screen, (1440.0, 900.0));
     assert_eq!(cut_off(&screen, screen.left_host), vec![]);
+}
+
+/// Set in the child process [`every_column_of_six_verifiers_fits_at_150_percent`]
+/// starts: the text scale is read once per process.
+const LARGE_TEXT_CHILD: &str = "NOA_VERIFY_LARGE_TEXT_CHILD";
+
+#[test]
+fn every_column_of_six_verifiers_fits_at_150_percent() {
+    const NAME: &str = "ui::tests::every_column_of_six_verifiers_fits_at_150_percent";
+    if std::env::var_os(LARGE_TEXT_CHILD).is_none() {
+        let settings = temp("large-text").join("appearance.json");
+        std::fs::write(
+            &settings,
+            r#"{"schema_version":1,"appearance":"dark","font_scale":1.5,"density":"standard"}"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(LARGE_TEXT_CHILD, "1")
+            .env("NOA_WIDGET_APPEARANCE_FILE", &settings)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    assert_eq!(crate::appearance::font(1.0), 1.5);
+    let mut session = crate::demo::session();
+    let model = session.verifiers[0].clone();
+    for n in session.verifiers.len() + 1..=6 {
+        let mut more = model.clone();
+        more.id = PartId::new(&format!("claude-{n}"));
+        session.verifiers.push(more);
+    }
+    let (mut screen, _link) = live_with(session);
+    lay_out(&mut screen, SMALLEST);
+    assert_eq!(cut_off(&screen, screen.center_host), vec![]);
+    let shown = labels_under(&screen.tree, screen.center_host);
+    assert!(shown.contains(&"claude-6".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"判定".to_owned()), "{shown:?}");
 }
 
 #[test]

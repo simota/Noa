@@ -1085,7 +1085,7 @@ pub(super) fn rebuild_past(
             (false, false, true) => ("旧版で実行中の可能性", Tone::Warning),
             (false, false, false) => ("中断", Tone::Warning),
         };
-        tag(tree, tags, status, tone);
+        super::state(tree, tags, status, tone);
         caption(tree, tags, age(now, summary.created_at));
         caption(tree, tags, format!("{}ラウンド", summary.rounds));
         if let Some(winner) = &summary.winner {

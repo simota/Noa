@@ -129,7 +129,7 @@ fn brief_bar(
         // it waits on.
         let link = pane_link(tree, row, &brief.to, live, actions);
         let parent = link.unwrap_or(row);
-        let shown = if delivery == Delivery::Replied {
+        let shown = if tone != Tone::Critical {
             let quiet = tree.insert(
                 Some(parent),
                 Container::row()
@@ -137,7 +137,7 @@ fn brief_bar(
                     .gap(crate::appearance::space(4.0)),
             );
             caption(tree, quiet, name.clone());
-            caption(tree, quiet, state);
+            super::state(tree, quiet, state, tone);
             quiet
         } else {
             tag(tree, parent, &format!("{name} {state}"), tone)

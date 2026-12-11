@@ -141,7 +141,7 @@ fn issue_node(
         Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
     let (state, tone) = state_tag(issue.state);
-    tag(tree, title, state, tone);
+    super::state(tree, title, state, tone);
     tree.insert(
         Some(title),
         Label::new(issue.id.to_string())

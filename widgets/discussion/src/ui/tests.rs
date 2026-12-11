@@ -1307,7 +1307,7 @@ fn hold_switch(screen: &Discussion) -> (WidgetId, bool) {
 }
 
 #[test]
-fn the_hold_switch_sends_the_state_it_was_turned_to_and_shows_the_sessions() {
+fn the_hold_switch_shows_what_was_asked_until_the_session_answers() {
     let (channel, feed) = test_channel();
     let mut h = Harness::new(channel, feed);
     let mut session = crate::demo::session();
@@ -1316,19 +1316,86 @@ fn the_hold_switch_sends_the_state_it_was_turned_to_and_shows_the_sessions() {
     assert!(!on);
     click(&mut h.screen, &mut h.text, switch);
     assert_eq!(h.drain(), vec![Command::SetHold { hold: true }]);
-    // Until the session holds, the switch shows that it does not.
-    assert!(!hold_switch(&h.screen).1);
-    let (switch, _) = hold_switch(&h.screen);
-    click(&mut h.screen, &mut h.text, switch);
-    assert_eq!(h.drain(), vec![Command::SetHold { hold: true }]);
+    assert!(hold_switch(&h.screen).1);
     session.hold = true;
     session.rev += 1;
-    h.deliver(Some(session));
+    h.deliver(Some(session.clone()));
     let (switch, on) = hold_switch(&h.screen);
     assert!(on);
     click(&mut h.screen, &mut h.text, switch);
     assert_eq!(h.drain(), vec![Command::SetHold { hold: false }]);
+    assert!(!hold_switch(&h.screen).1);
+    h.deliver(Some(session));
     assert!(hold_switch(&h.screen).1);
+}
+
+#[test]
+fn two_hold_toggles_before_an_answer_send_on_then_off() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver(Some(crate::demo::session()));
+    let (switch, on) = hold_switch(&h.screen);
+    assert!(!on);
+    click(&mut h.screen, &mut h.text, switch);
+    assert!(hold_switch(&h.screen).1);
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(
+        h.drain(),
+        vec![
+            Command::SetHold { hold: true },
+            Command::SetHold { hold: false }
+        ]
+    );
+    assert!(!hold_switch(&h.screen).1);
+}
+
+#[test]
+fn a_refused_hold_toggle_from_the_runner_puts_the_switch_back_on_the_sessions_state() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver(Some(crate::demo::session()));
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: true }]);
+    assert!(hold_switch(&h.screen).1);
+    h.feed
+        .notices
+        .send("議論が始まっていません".to_owned())
+        .unwrap();
+    h.screen.prepare(window(), &mut h.text);
+    assert_eq!(h.screen.toasts.last().unwrap(), "議論が始まっていません");
+    assert!(!hold_switch(&h.screen).1);
+}
+
+#[test]
+fn a_stored_discussion_follows_the_other_windows_lock_while_it_is_shown() {
+    let dir =
+        std::env::temp_dir().join(format!("noa-discussion-ui-released-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = std::fs::File::create(dir.join(discussion::store::EVENTS_FILE)).unwrap();
+    log.lock().unwrap();
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver_with(Link::Stored(dir.clone()), Some(crate::demo::session()));
+    let sentence = |screen: &Discussion| {
+        screen
+            .tree
+            .get::<Label>(screen.status.sentence)
+            .unwrap()
+            .text()
+            .to_owned()
+    };
+    let running = "別のウィンドウで実行中です。この画面からは操作できません";
+    assert_eq!(sentence(&h.screen), running);
+    log.unlock().unwrap();
+    h.screen.prepare(window(), &mut h.text);
+    assert_eq!(sentence(&h.screen), "エージェントは動いていません");
+    log.lock().unwrap();
+    h.screen.prepare(window(), &mut h.text);
+    assert_eq!(sentence(&h.screen), running);
+    drop(log);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -2927,5 +2994,57 @@ mod auto_assign {
         answer(jobs.try_recv().unwrap());
         h.poll();
         assert_eq!(h.screen.tree.focused(), Some(menu));
+    }
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let session = crate::demo::session();
+    let debate = Action::ShowDebate(session.debates[0].id.clone());
+    let issue = session.issues.issues[0].id.clone();
+    let stored = || Discussion::of_stored(demo_dir("disc-demo-1"), crate::demo::session());
+    let states: [(&str, fn() -> Discussion); 3] = [
+        ("demo", Discussion::demo),
+        ("held", Discussion::demo_held),
+        ("start", Discussion::demo_start),
+    ];
+    let views = [
+        None,
+        Some(Action::ShowChat),
+        Some(Action::ShowMap),
+        Some(debate),
+        Some(Action::DraftDebate(issue.clone())),
+        Some(Action::Filter(issue)),
+        Some(Action::ToggleTools),
+    ];
+    let sizes = [window(), Size::new(720.0, 640.0)];
+    let screens = states
+        .iter()
+        .map(|(name, make)| (*name, make as &dyn Fn() -> Discussion))
+        .chain([("stored", &stored as &dyn Fn() -> Discussion)]);
+    for (name, make) in screens {
+        for view in &views {
+            if name == "start" && view.is_some() {
+                continue;
+            }
+            for size in sizes {
+                let mut screen = make();
+                let mut text = TextStore::new(Default::default());
+                screen.prepare(size, &mut text);
+                if let Some(action) = view {
+                    screen.run(action.clone(), &mut text);
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{name} {view:?} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{name} {view:?} {size:?} keeps asking for frames"
+                );
+                assert!(!screen.prepare(size, &mut text));
+            }
+        }
     }
 }

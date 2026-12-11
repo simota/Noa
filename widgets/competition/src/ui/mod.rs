@@ -854,7 +854,7 @@ impl Competition {
                         .align_items(AlignItems::CENTER)
                         .gap(crate::appearance::space(6.0)),
                 );
-                caption(&mut self.tree, hold, "ラウンド後に停止");
+                caption(&mut self.tree, hold, "ラウンドごとに停止");
                 let switch = self.tree.insert(
                     Some(hold),
                     Switch::new(session.hold).control_size(control_size(ControlSize::Small)),
@@ -862,9 +862,9 @@ impl Competition {
                 self.tree.set_accessible_label(
                     switch,
                     if session.hold {
-                        "ラウンド後に停止: オン。審判の採点のあと次のラウンドを始める前に止まります"
+                        "ラウンドごとに停止: オン。審判の採点のあと次のラウンドを始める前に止まります"
                     } else {
-                        "ラウンド後に停止: オフ。オンにすると、審判の採点のあと次のラウンドを始める前に止まります"
+                        "ラウンドごとに停止: オフ。オンにすると、審判の採点のあと次のラウンドを始める前に止まります"
                     },
                 );
                 self.actions.push((switch, Action::SetHold(!session.hold)));
@@ -971,6 +971,7 @@ impl Competition {
     fn poll_live(&mut self, text: &mut TextStore) {
         self.poll_installed(text);
         self.poll_auto(text);
+        self.look_at_stored_lock();
         let mut latest = None;
         let mut notices = Vec::new();
         let mut released = false;
@@ -992,6 +993,7 @@ impl Competition {
                 released = true;
             }
         }
+        let answered = latest.is_some() || !notices.is_empty();
         for notice in notices {
             self.toast(notice);
         }
@@ -1028,6 +1030,37 @@ impl Competition {
             }
         }
         self.rebuild_if_changed(text);
+        if answered {
+            self.show_session_hold();
+        }
+    }
+
+    fn look_at_stored_lock(&mut self) {
+        let Some(dir) = self.stored_dir.as_deref().filter(|_| self.read_only) else {
+            return;
+        };
+        let busy = store::is_busy(dir);
+        let free = !busy && !store::may_run_unlocked(dir);
+        if (busy, free) != (self.stored_busy, self.stored_free) {
+            self.stored_busy = busy;
+            self.stored_free = free;
+            self.built = None;
+        }
+    }
+
+    fn show_session_hold(&mut self) {
+        let Some(hold) = self.session.as_ref().map(|s| s.hold) else {
+            return;
+        };
+        if let Some(switch) = self
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::SetHold(_)))
+            .map(|(id, _)| *id)
+        {
+            self.tree
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
+        }
     }
 
     fn rebuild_if_changed(&mut self, text: &mut TextStore) {
@@ -1500,10 +1533,8 @@ impl Screen for Competition {
         };
         if let (Action::SetHold(_), Some(Toggled(hold))) = (&action, message.downcast_ref()) {
             self.handle_action(Action::SetHold(*hold), text);
-            if let Some(session) = &self.session {
-                let held = session.hold;
-                self.tree
-                    .update::<Switch, _>(message.source, |switch, cx| switch.set_on(cx, held));
+            if !matches!(self.source, Source::Live(_)) {
+                self.show_session_hold();
             }
         } else if message.downcast_ref::<ButtonClicked>().is_some() {
             self.handle_action(action, text);
@@ -3105,7 +3136,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_switch_sends_the_state_it_was_turned_to_and_shows_the_sessions() {
+    fn the_hold_switch_shows_what_was_asked_until_the_session_answers() {
         let (channel, link) = Channel::fake();
         let mut screen = Competition::live(channel, installed_all());
         let mut text = TextStore::new(Default::default());
@@ -3126,10 +3157,7 @@ mod tests {
         assert!(!on);
         click(&mut screen, switch, &mut text);
         assert_eq!(commands(&link), [Command::SetHold { hold: true }]);
-        assert!(!hold_switch(&screen).1);
-        let switch = hold_switch(&screen).0;
-        click(&mut screen, switch, &mut text);
-        assert_eq!(commands(&link), [Command::SetHold { hold: true }]);
+        assert!(hold_switch(&screen).1);
         session.hold = true;
         session.rev += 1;
         deliver(&mut screen, &mut text, &session);
@@ -3137,6 +3165,8 @@ mod tests {
         let switch = hold_switch(&screen).0;
         click(&mut screen, switch, &mut text);
         assert_eq!(commands(&link), [Command::SetHold { hold: false }]);
+        assert!(!hold_switch(&screen).1);
+        deliver(&mut screen, &mut text, &session);
         assert!(hold_switch(&screen).1);
     }
 
@@ -3175,6 +3205,141 @@ mod tests {
         screen.handle_action(Action::OpenPast(dir), &mut text);
         assert_eq!(sentence(&screen), "エージェントは動いていません");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_stored_competition_follows_the_other_windows_lock_while_it_is_shown() {
+        let root = temp_root("view-released");
+        let dir = stored_competition_of(&root, 1);
+        let sentence = |screen: &Competition| {
+            screen
+                .tree
+                .get::<Label>(screen.status.sentence)
+                .unwrap()
+                .text()
+                .to_owned()
+        };
+        let running = "別のウィンドウで実行中です。この画面からは操作できません";
+        let (held, _) = Store::open(&dir).unwrap();
+        let (mut screen, _link, mut text) = live_on(&root);
+        screen.handle_action(Action::OpenPast(dir.clone()), &mut text);
+        assert_eq!(sentence(&screen), running);
+        assert!(widget_for(&screen, &Action::Extend(3)).is_none());
+        drop(held);
+        screen.woken(&mut text);
+        assert_eq!(sentence(&screen), "エージェントは動いていません");
+        open_tools(&mut screen, &mut text);
+        assert!(widget_for(&screen, &Action::Extend(3)).is_some());
+        let (held, _) = Store::open(&dir).unwrap();
+        screen.woken(&mut text);
+        assert_eq!(sentence(&screen), running);
+        drop(held);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prepare_settles_when_nothing_changes() {
+        let states: [(&str, fn() -> Competition); 4] = [
+            ("demo", Competition::demo),
+            ("held", Competition::demo_held),
+            ("judges", Competition::demo_panel),
+            ("start", Competition::demo_start),
+        ];
+        let views = [
+            None,
+            Some(Action::ShowCompare),
+            Some(Action::ShowTimeline),
+            Some(Action::ShowMap),
+            Some(Action::ToggleTools),
+            Some(Action::ToggleProgressDetails),
+        ];
+        for (name, make) in states {
+            for view in &views {
+                if name == "start" && view.is_some() {
+                    continue;
+                }
+                for size in [Size::new(1440.0, 900.0), Size::new(720.0, 640.0)] {
+                    let mut screen = make();
+                    let mut text = TextStore::new(Default::default());
+                    screen.before_frame(&mut text);
+                    screen.prepare(size, &mut text);
+                    if let Some(action) = view {
+                        screen.handle_action(action.clone(), &mut text);
+                    }
+                    let mut changed = 0;
+                    loop {
+                        screen.before_frame(&mut text);
+                        if !screen.prepare(size, &mut text) {
+                            break;
+                        }
+                        changed += 1;
+                        assert!(changed < 5, "{name} {view:?} {size:?} never settles");
+                    }
+                    assert!(
+                        !screen.tree.wants_animation_frame(),
+                        "{name} {view:?} {size:?} keeps asking for frames"
+                    );
+                    screen.woken(&mut text);
+                    assert!(!screen.prepare(size, &mut text));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_hold_toggles_before_an_answer_send_on_then_off() {
+        let (channel, link) = Channel::fake();
+        let mut screen = Competition::live(channel, installed_all());
+        let mut text = TextStore::new(Default::default());
+        link.snapshots
+            .send(Snapshot {
+                link: Link::Live,
+                session: Some(Arc::new(crate::demo::session())),
+                artifact_root: None,
+                generation: 0,
+            })
+            .unwrap();
+        screen.poll_live(&mut text);
+        let (switch, on) = hold_switch(&screen);
+        assert!(!on);
+        click(&mut screen, switch, &mut text);
+        assert!(hold_switch(&screen).1);
+        let switch = hold_switch(&screen).0;
+        click(&mut screen, switch, &mut text);
+        assert_eq!(
+            commands(&link),
+            [
+                Command::SetHold { hold: true },
+                Command::SetHold { hold: false }
+            ]
+        );
+        assert!(!hold_switch(&screen).1);
+    }
+
+    #[test]
+    fn a_refused_hold_toggle_from_the_runner_puts_the_switch_back_on_the_sessions_state() {
+        let (channel, link) = Channel::fake();
+        let mut screen = Competition::live(channel, installed_all());
+        let mut text = TextStore::new(Default::default());
+        link.snapshots
+            .send(Snapshot {
+                link: Link::Live,
+                session: Some(Arc::new(crate::demo::session())),
+                artifact_root: None,
+                generation: 0,
+            })
+            .unwrap();
+        screen.poll_live(&mut text);
+        let switch = hold_switch(&screen).0;
+        click(&mut screen, switch, &mut text);
+        assert_eq!(commands(&link), [Command::SetHold { hold: true }]);
+        assert!(hold_switch(&screen).1);
+        link.notices
+            .send((0, "コンペが始まっていません".to_owned()))
+            .unwrap();
+        screen.poll_live(&mut text);
+        assert!(toasts(&screen).contains(&"コンペが始まっていません".to_owned()));
+        assert!(!hold_switch(&screen).1);
     }
 
     #[test]

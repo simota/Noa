@@ -226,8 +226,6 @@ fn press_button_with_text(screen: &mut Verify, action: &Action, text: &mut TextS
     );
 }
 
-/// Chooses the segment carrying `action` from the keyboard, as a person
-/// would: focus its switch, arrow to it, Space.
 fn choose_with_text(screen: &mut Verify, action: &Action, text: &mut TextStore) {
     let id = widget_for(screen, action).unwrap_or_else(|| panic!("no switch for {action:?}"));
     assert!(!screen.tree.is_hidden(id), "{action:?} is hidden");
@@ -260,7 +258,6 @@ fn choose(screen: &mut Verify, action: &Action) {
     choose_with_text(screen, action, &mut TextStore::new(Default::default()));
 }
 
-/// The selected segment of the switch `id`.
 fn segment_shown(screen: &Verify, id: WidgetId) -> usize {
     screen
         .tree
@@ -272,7 +269,6 @@ fn segment_shown(screen: &Verify, id: WidgetId) -> usize {
         .unwrap()
 }
 
-/// Whether the switch carrying `action` shows it selected.
 fn segment_on(screen: &Verify, action: &Action) -> bool {
     let id = widget_for(screen, action).unwrap();
     let at = screen
@@ -1038,8 +1034,8 @@ fn the_header_band_names_the_screen_and_what_it_verifies() {
     assert!(band.contains(&"総合判定: 不合格".to_owned()), "{band:?}");
 }
 
-/// Whether `button` is drawn filled, as a primary action. The flag has no
-/// accessor in noa-gpui 0.4.0; its `Debug` output is where it shows.
+/// `is_default` has no accessor in noa-gpui 0.4.0; its `Debug` output is
+/// where it shows.
 fn filled(button: &Button) -> bool {
     format!("{button:?}").contains("is_default: true")
 }
@@ -1064,9 +1060,12 @@ fn a_failed_verdict_fills_its_first_blocker_and_return_keeps_the_selection() {
     assert_eq!(screen.tree.focused(), None);
     press(&mut screen, noa_gpui_core::Key::Enter);
     assert_eq!(screen.selected, None, "Return without focus moves nothing");
-    // Pressed on purpose, it still inspects AC-1.
     press_button(&mut screen, &Action::InspectCriterion("AC-1".into()));
-    assert_eq!(screen.selected, Some(Selected::Criterion("AC-1".into())));
+    assert_eq!(
+        screen.selected,
+        Some(Selected::Criterion("AC-1".into())),
+        "pressed on purpose, it still inspects AC-1"
+    );
 }
 
 #[test]
@@ -1082,13 +1081,15 @@ fn the_status_bar_and_the_header_fit_the_smallest_window_in_every_state() {
             let right = screen.tree.window_rect(host).unwrap().right();
             assert!(right <= SMALLEST.0, "{right} past {}", SMALLEST.0);
         }
-        // What ends or advances the verification stays on screen.
         for action in [Action::Close, Action::Continue, Action::VerifyAgain(None)] {
             if let Some(id) = widget_for(&screen, &action)
                 && screen.focus_scope(id) == screen.status_trailing
             {
                 let rect = screen.tree.window_rect(id).unwrap();
-                assert!(rect.right() <= SMALLEST.0, "{action:?} at {rect:?}");
+                assert!(
+                    rect.right() <= SMALLEST.0,
+                    "{action:?} ends or advances the verification, yet reaches {rect:?}"
+                );
             }
         }
     }
@@ -1114,15 +1115,14 @@ fn round_hold_is_a_labelled_switch_that_sends_its_new_state() {
     );
     screen.tree.set_focus(Some(id));
     press(&mut screen, noa_gpui_core::Key::Space);
-    // Flipped back before the runner answers: each press sends what the
-    // switch now shows.
     press(&mut screen, noa_gpui_core::Key::Space);
     assert_eq!(
         commands(&link),
         [
             Command::SetHold { hold: false },
             Command::SetHold { hold: true }
-        ]
+        ],
+        "flipped back before the runner answers, each press sends what the switch shows"
     );
 }
 
@@ -1137,10 +1137,12 @@ fn a_refused_hold_puts_the_switch_back_to_the_sessions_setting() {
     let id = widget_for(&screen, &hold).unwrap();
     assert!(screen.tree.get::<Switch>(id).unwrap().is_on());
     assert_eq!(screen.tree.focused(), Some(id));
-    // Refused again, it stays on the session's setting.
     press(&mut screen, noa_gpui_core::Key::Space);
     let id = widget_for(&screen, &hold).unwrap();
-    assert!(screen.tree.get::<Switch>(id).unwrap().is_on());
+    assert!(
+        screen.tree.get::<Switch>(id).unwrap().is_on(),
+        "refused again, it stays on the session's setting"
+    );
     let refusals = toasts(&screen)
         .iter()
         .filter(|t| t.contains("デモ表示"))
@@ -1155,7 +1157,40 @@ fn hold_shown(screen: &Verify) -> bool {
         .find(|(_, action)| matches!(action, Action::SetHold(_)))
         .map(|(id, _)| *id)
         .unwrap();
-    screen.tree.get::<Switch>(switch).unwrap().is_on()
+    let on = screen.tree.get::<Switch>(switch).unwrap().is_on();
+    assert_eq!(
+        screen.tree.accessible_label(switch).as_deref(),
+        Some(super::board::hold_switch_label(on)),
+        "the label reads what the switch shows"
+    );
+    on
+}
+
+#[test]
+fn the_hold_switch_reads_out_the_state_it_shows_before_the_runner_answers() {
+    for hold in [true, false] {
+        let mut session = crate::demo::held();
+        session.hold = hold;
+        let (mut screen, _link) = live_with(session);
+        let id = widget_for(&screen, &Action::SetHold(!hold)).unwrap();
+        screen.tree.set_focus(Some(id));
+        press(&mut screen, noa_gpui_core::Key::Space);
+        let shown = screen.tree.get::<Switch>(id).unwrap().is_on();
+        assert_eq!(shown, !hold, "the switch shows the change asked for");
+        let said = if shown {
+            "ラウンドごとに停止: オン"
+        } else {
+            "ラウンドごとに停止: オフ"
+        };
+        assert!(
+            screen
+                .tree
+                .accessible_label(id)
+                .is_some_and(|label| label.starts_with(said)),
+            "shows {shown}, reads {:?}",
+            screen.tree.accessible_label(id)
+        );
+    }
 }
 
 #[test]
@@ -1181,7 +1216,6 @@ fn a_hold_change_the_runner_answers_without_shows_the_sessions_hold_again() {
     assert_eq!(hold_shown(&screen), hold, "a snapshot that kept the hold");
 }
 
-/// The tags (not plain words) under `root`, in tree order.
 fn tags_under(tree: &UiTree, root: WidgetId) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![root];
@@ -1221,8 +1255,6 @@ fn a_long_agent_setup_wraps_its_receipt_inside_the_card() {
     assert_eq!(cut_off(&screen, screen.left_host), vec![]);
 }
 
-/// Set in the child process [`every_column_of_six_verifiers_fits_at_150_percent_in_every_width`]
-/// starts: the text scale is read once per process.
 const LARGE_TEXT_CHILD: &str = "NOA_VERIFY_LARGE_TEXT_CHILD";
 
 #[test]
@@ -1280,7 +1312,6 @@ fn every_column_of_six_verifiers_fits_at_150_percent_in_every_width() {
     }
 }
 
-/// Criterion ids in the matrix that reach into the first verifier column.
 fn ids_past_their_column(screen: &Verify) -> Vec<String> {
     let ids: Vec<&str> = screen
         .session
@@ -2361,8 +2392,7 @@ fn the_shown_tab_is_a_selected_segment_and_the_filters_on_are_selected_buttons()
         &screen,
         &Action::ToggleSeverity(Severity::Critical)
     ));
-    // The gallery is the evidence tab's other face: its tab stays on, and
-    // the 一覧/ギャラリー switch under it shows ギャラリー.
+    // The gallery is the evidence tab's other face: its tab stays on.
     act(&mut screen, Action::ShowTab(CenterTab::Gallery));
     let gallery = Action::ShowTab(CenterTab::Gallery);
     assert!(segment_on(&screen, &gallery));
@@ -3423,8 +3453,7 @@ fn an_unfinished_verification_is_resumed_from_its_read_only_view_and_goes_live()
     let (channel, _link) = Channel::fake();
     let mut screen = stored_ready(channel, &done);
     assert!(!acts(&screen).contains(&Action::ResumeShown));
-    // It ran all its rounds and no runner holds it: rounds can be added
-    // from 操作.
+    // It ran all its rounds and no runner holds it: rounds can be added.
     press_button(&mut screen, &Action::ToggleActions);
     assert!(acts(&screen).contains(&Action::Extend(1)));
     let _ = std::fs::remove_dir_all(root);

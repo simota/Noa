@@ -265,15 +265,14 @@ impl Verify {
         self.round_controls(buttons, &session);
     }
 
-    /// The round cap and the "+N" that raise it, as the engine takes +N:
-    /// not while an ended verification's worktree is still there (its
-    /// removal failed), and from a stored view only when nothing holds it.
     fn round_controls(&mut self, parent: WidgetId, session: &Session) {
         let stored_free = self.read_only
             && self.stored_dir.is_some()
             && self.stored_free
             && !self.extending
             && matches!(self.source, Source::Live(_));
+        // As the engine takes +N: not while an ended verification's
+        // worktree is still there (its removal failed).
         if session.extendable_now().is_err()
             || (self.read_only && !(session.closed && stored_free && !self.noa_viewer()))
         {
@@ -366,14 +365,7 @@ impl Verify {
                 Some(hold),
                 Switch::new(session.hold).control_size(ControlSize::Small),
             );
-            tree.set_accessible_label(
-                switch,
-                if session.hold {
-                    "ラウンドごとに停止: オン。判定のあと次のラウンドを始める前に止まります"
-                } else {
-                    "ラウンドごとに停止: オフ。オンにすると、判定のあと次のラウンドを始める前に止まります"
-                },
-            );
+            tree.set_accessible_label(switch, hold_switch_label(session.hold));
             actions.push((switch, Action::SetHold(!session.hold)));
             if session.waits_to_continue() {
                 button(
@@ -488,5 +480,13 @@ impl Verify {
             );
             tree.set_enabled(open, enabled);
         }
+    }
+}
+
+pub(super) fn hold_switch_label(on: bool) -> &'static str {
+    if on {
+        "ラウンドごとに停止: オン。判定のあと次のラウンドを始める前に止まります"
+    } else {
+        "ラウンドごとに停止: オフ。オンにすると、判定のあと次のラウンドを始める前に止まります"
     }
 }

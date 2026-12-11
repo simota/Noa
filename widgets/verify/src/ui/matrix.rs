@@ -20,16 +20,11 @@ use crate::chrome::text::{STRONG, Text};
 
 use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, state, tag};
 
-/// A verifier column's width at 100 % text; the columns grow with the
-/// text when there is room and narrow no further than [`CELL_MIN`], so six
-/// verifiers at 150 % text still fit 720 px.
+/// A verifier column's width at 100 % text when there is room; the columns
+/// narrow no further than [`CELL_MIN`].
 const CELL: f32 = 92.0;
 const CELL_MIN: f32 = 56.0;
-/// The ruling column holds one tag, whose text does not scale.
 const RULING: f32 = 76.0;
-/// The criterion column's width at 100 % text when the cells need room:
-/// it grows with the text and narrows once the cells are at [`CELL_MIN`],
-/// down to what the narrowest centre pane leaves it.
 const NAME: f32 = 140.0;
 const CELL_SHRINK: f32 = 8.0;
 
@@ -131,7 +126,6 @@ impl Crossed {
         }
     }
 
-    /// The cell's line for the cross-check: its mark and a word.
     fn line(self) -> Option<String> {
         let word = match self.mark()? {
             "⇄✓" => "追試で再現",
@@ -162,8 +156,6 @@ pub(super) struct Cell {
 }
 
 impl Cell {
-    /// What the cell reads, a mark and a word per line: the result, then
-    /// its re-run and its cross-check when there are any.
     pub(super) fn lines(&self) -> Vec<String> {
         let mut lines = vec![match self.outcome {
             Some(outcome) => format!("{} {}", outcome.mark(), outcome.label()),
@@ -284,7 +276,6 @@ fn cell_box(tree: &mut UiTree, parent: WidgetId, basis: f32, min: f32) -> Widget
     )
 }
 
-/// A verifier's column, as wide as its text needs at the person's scale.
 fn verifier_box(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
     cell_box(tree, parent, crate::appearance::font(CELL), CELL_MIN)
 }
@@ -524,7 +515,6 @@ pub(super) fn insert(
     legend(tree, list);
 }
 
-/// What each line of a cell says, one row per kind of line.
 const LEGEND: [(&str, &str); 3] = [
     (
         "結果",

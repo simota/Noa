@@ -115,9 +115,7 @@ pub(super) fn insert(
     if runnable {
         let id = tree.insert(
             Some(buttons),
-            emphasis::button("実行 (X)", Emphasis::Primary)
-                .default_button(true)
-                .control_size(ControlSize::Small),
+            emphasis::button("実行 (X)", Emphasis::Primary).control_size(ControlSize::Small),
         );
         actions.push((
             id,
@@ -578,7 +576,7 @@ fn insert_run(
     let buttons = tree.insert(Some(frame), Container::wrapping_row(6.0, 6.0));
     if matches!(view.liveness, Liveness::Alive { .. }) {
         let button = if lead {
-            emphasis::button("ペインを開く", Emphasis::Primary).default_button(true)
+            emphasis::button("ペインを開く", Emphasis::Primary)
         } else {
             emphasis::button("ペインを開く", Emphasis::Normal)
         };

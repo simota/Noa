@@ -303,6 +303,15 @@ platform integration, and `bin/noa` is a thin entry point. Only `noa-app` and
 `scripts/verify.sh` runs the checks a change reaches (`--full`: what CI runs).
 [AGENTS.md](AGENTS.md) holds the changes that need the maintainer's agreement.
 
+The Rust diff guard requires reasons on newly added `#[allow]`, `#[expect]`,
+and `#[ignore]` attributes. It also counts `#[test]` and path-qualified
+test attributes such as `#[tokio::test]` across the whole diff, so moving a
+test between files is allowed. If the test count drops, add a
+`Test-Removed: <reason>` trailer to a commit in the checked range
+(`VERIFY_BASE..HEAD`, using the merge base with `main` by default). For a
+standalone `scripts/check-diff-guards.py --diff FILE` check, pass
+`--test-removed-reason REASON`.
+
 ## Releasing
 
 Maintainers only. `scripts/release.sh` publishes the version declared in

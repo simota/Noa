@@ -12,6 +12,7 @@ fn subcommand_help_does_not_need_a_repository_or_controller() {
     let directory = tempfile::tempdir().unwrap();
     for operation in [
         "serve", "status", "submit", "start", "receipt", "run", "paths", "evidence", "metrics",
+        "wait",
     ]
     .into_iter()
     .chain(["enqueue", "integrate", "queue"])
@@ -64,6 +65,11 @@ fn invalid_arguments_use_stderr_and_exit_two() {
             "true",
         ],
         vec!["queue"],
+        vec!["wait"],
+        vec!["wait", "--run-id", "run-1", "--timeout-secs", "0"],
+        vec!["wait", "--run-id", "run-1", "--file", "x.json"],
+        vec!["status", "--handled-waits", "abc"],
+        vec!["queue", "--branch", "factory/unit", "--run-repo", "/lane"],
         vec!["queue", "--branch", "factory/unit", "--", "true"],
         vec!["status", "--branch", "factory/unit"],
         vec![
@@ -542,5 +548,272 @@ mod saved_runs {
         assert_eq!(snapshot(&fixture.data), before);
         assert!(!fixture.root.join("runner.lock").exists());
         assert!(!fixture.root.join("workflow.json").exists());
+    }
+}
+
+/// Two worktrees of one repository each get their own controller, so their
+/// runs are active at the same time. The unknown-cost gate holds both runs
+/// before any agent is dispatched.
+mod lanes {
+    use super::cli;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    use workflow::adapters::git;
+    use workflow::model::WorkflowDefinition;
+
+    struct Serving(Child);
+
+    impl Drop for Serving {
+        fn drop(&mut self) {
+            // SAFETY: the pid names this guard's own live child.
+            unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
+            let _ = self.0.wait();
+        }
+    }
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        base: PathBuf,
+        data: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let base = directory.path().canonicalize().unwrap();
+            let repository = base.join("repo");
+            std::fs::create_dir(&repository).unwrap();
+            let repo_git = |args: &[&str]| git::command(&repository, args).unwrap();
+            repo_git(&["init", "-q", "--initial-branch=main"]);
+            repo_git(&["config", "user.name", "Lane Test"]);
+            repo_git(&["config", "user.email", "lane@example.invalid"]);
+            repo_git(&["config", "commit.gpgsign", "false"]);
+            std::fs::write(repository.join("README.md"), "fixture\n").unwrap();
+            repo_git(&["add", "README.md"]);
+            repo_git(&["commit", "-qm", "fixture"]);
+            for lane in ["lane-a", "lane-b"] {
+                let path = base.join(lane);
+                repo_git(&["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+            }
+            let mut definition = WorkflowDefinition::standard();
+            definition.limits.max_cost_microusd = Some(1);
+            definition.limits.allow_unknown_cost = false;
+            for node in &mut definition.nodes {
+                if node.kind.uses_agent() {
+                    node.agent.provider = "codex".into();
+                }
+            }
+            std::fs::write(
+                base.join("definition.json"),
+                serde_json::to_vec(&definition).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(base.join("objective.md"), "Build the unit\n").unwrap();
+            Self {
+                data: base.join("home"),
+                base,
+                _directory: directory,
+            }
+        }
+
+        fn command(&self, lane: &str) -> Command {
+            let mut command = cli();
+            command.current_dir(self.base.join(lane));
+            if cfg!(target_os = "macos") {
+                command.env("HOME", &self.data);
+            } else {
+                command.env("XDG_DATA_HOME", &self.data);
+            }
+            command
+        }
+
+        fn json(&self, lane: &str, arguments: &[&str]) -> (Output, serde_json::Value) {
+            let output = self.command(lane).args(arguments).output().unwrap();
+            let value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+            (output, value)
+        }
+
+        fn serve(&self, lane: &str) -> Serving {
+            let child = self
+                .command(lane)
+                .arg("serve")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let serving = Serving(child);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let (output, status) = self.json(lane, &["status"]);
+                if output.status.success() {
+                    assert_eq!(status["view"]["can_control"], true, "{status}");
+                    return serving;
+                }
+                assert!(Instant::now() < deadline, "{lane} did not serve: {output:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn start(&self, lane: &str) -> String {
+            let request = self.base.join(format!("{lane}.start.1.json"));
+            let (output, started) = self.json(
+                lane,
+                &[
+                    "start",
+                    "--request",
+                    request.to_str().unwrap(),
+                    "--objective-file",
+                    self.path("objective.md").to_str().unwrap(),
+                    "--definition",
+                    self.path("definition.json").to_str().unwrap(),
+                ],
+            );
+            assert!(output.status.success(), "{output:?}");
+            started["receipt"]["run_id"].as_str().unwrap().to_owned()
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.base.join(name)
+        }
+    }
+
+    fn helper(fixture: &Fixture, arguments: &[&str]) -> Output {
+        let mut command = Command::new("sh");
+        command
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../skills/noa-workflow/scripts/wfc-helper.sh"
+            ))
+            .args(arguments)
+            .env("WFC_BIN", env!("CARGO_BIN_EXE_workflow-control"))
+            .stdin(Stdio::null());
+        if cfg!(target_os = "macos") {
+            command.env("HOME", &fixture.data);
+        } else {
+            command.env("XDG_DATA_HOME", &fixture.data);
+        }
+        command.output().unwrap()
+    }
+
+    fn serving(fixture: &Fixture, lane: &str) -> bool {
+        fixture.json(lane, &["status"]).0.status.success()
+    }
+
+    #[test]
+    fn stop_serve_stops_the_controller_it_started_and_no_other_process() {
+        let fixture = Fixture::new();
+        let lane_a = fixture.path("lane-a");
+        let lane_b = fixture.path("lane-b");
+        let other = Serving(
+            fixture
+                .command("lane-b")
+                .args(["serve", "--repo", lane_b.to_str().unwrap()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !serving(&fixture, "lane-b") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // A controller that ended left its record behind, and the process id
+        // now belongs to another worktree's controller.
+        let pid_file = state_root(&fixture, "lane-a").join("workflow-control.pid");
+        std::fs::create_dir_all(pid_file.parent().unwrap()).unwrap();
+        for record in [
+            format!("{}\n", other.0.id()),
+            format!("{}\n{}\n", other.0.id(), lane_a.display()),
+        ] {
+            std::fs::write(&pid_file, record).unwrap();
+            let output = helper(&fixture, &["stop-serve", "--repo", lane_a.to_str().unwrap()]);
+            assert!(output.status.success(), "{output:?}");
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(serving(&fixture, "lane-b"), "{output:?}");
+            assert!(!pid_file.exists());
+        }
+
+        let output = helper(&fixture, &["ensure-serve", "--repo", lane_a.to_str().unwrap()]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(serving(&fixture, "lane-a"));
+        let output = helper(&fixture, &["stop-serve", "--repo", lane_a.to_str().unwrap()]);
+        assert!(output.status.success(), "{output:?}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while serving(&fixture, "lane-a") {
+            assert!(Instant::now() < deadline, "{output:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(serving(&fixture, "lane-b"));
+    }
+
+    #[test]
+    fn a_wait_timeout_no_clock_can_hold_is_an_argument_error() {
+        let fixture = Fixture::new();
+        let output = fixture
+            .command("lane-a")
+            .args(["wait", "--run-id", "run-1", "--timeout-secs"])
+            .arg(u64::MAX.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+
+    #[test]
+    fn an_untracked_file_in_a_lane_makes_the_target_of_its_run_dirty() {
+        let fixture = Fixture::new();
+        let _serving = fixture.serve("lane-a");
+        std::fs::write(fixture.path("lane-a").join("check.log"), "left by a check\n").unwrap();
+        fixture.start("lane-a");
+        let (_, status) = fixture.json("lane-a", &["status"]);
+        assert_ne!(
+            status["view"]["run"]["target"]["dirty_digest"],
+            workflow::adapters::fs::hash(&[]),
+            "{status}"
+        );
+    }
+
+    fn state_root(fixture: &Fixture, lane: &str) -> PathBuf {
+        let (_, paths) = fixture.json(lane, &["paths"]);
+        Path::new(paths["state_root"].as_str().unwrap()).to_owned()
+    }
+
+    #[test]
+    fn two_worktrees_of_one_repository_hold_active_runs_at_the_same_time() {
+        let fixture = Fixture::new();
+        assert_ne!(
+            state_root(&fixture, "lane-a"),
+            state_root(&fixture, "lane-b")
+        );
+        let _serving = [fixture.serve("lane-a"), fixture.serve("lane-b")];
+        let first = fixture.start("lane-a");
+        let second = fixture.start("lane-b");
+
+        for (lane, run_id, other) in [
+            ("lane-a", &first, &second),
+            ("lane-b", &second, &first),
+        ] {
+            let (output, called) =
+                fixture.json(lane, &["wait", "--run-id", run_id, "--timeout-secs", "20"]);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(called["reason"], "stalled", "{called}");
+            assert_eq!(called["run_id"], run_id.as_str());
+            assert_eq!(called["state"], "waiting", "{called}");
+            assert_eq!(called["waiting"], serde_json::json!([]));
+            assert!(called.get("view").is_none());
+
+            let (_, status) = fixture.json(lane, &["status"]);
+            assert_eq!(status["view"]["run"]["id"], run_id.as_str());
+            if other != run_id {
+                let (output, called) =
+                    fixture.json(lane, &["wait", "--run-id", other, "--timeout-secs", "20"]);
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(called["reason"], "replaced", "{called}");
+            }
+        }
     }
 }

@@ -3,10 +3,11 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use workflow::client::Client;
 use workflow::command::{CommandError, CommandErrorCode, CommandRequest, MAX_COMMAND_BYTES};
+use workflow::model::{Attention, NodeState, Run};
 use workflow::runner::Channel;
 use workflow::service::{PROTOCOL_VERSION, Server};
 use workflow::start::{ObjectiveSource, StartInputs};
@@ -22,11 +23,14 @@ Usage:
       (--objective-file FILE | --task-origin HANDOFF.json)
       [--definition FILE] [--max-effort EFFORT]
   workflow-control receipt [--repo PATH] --request-id ID
+  workflow-control wait [--repo PATH] --run-id ID
+      [--timeout-secs N] [--handled-waits KEY[,KEY...]]
   workflow-control run [--repo PATH] --run-id ID
   workflow-control paths [--repo PATH] [--run-id ID]
   workflow-control evidence [--repo PATH] --run-id ID
   workflow-control metrics [--repo PATH] [--json]
   workflow-control enqueue [--repo PATH] --branch BRANCH --run-id ID
+      [--run-repo PATH]
   workflow-control integrate [--repo PATH] --branch BRANCH
       [--check-timeout-secs N] -- CMD [ARG...]
   workflow-control queue [--repo PATH] --branch BRANCH
@@ -45,13 +49,24 @@ waits from its events, as an aligned table or, with --json, one JSON object;
 unreadable runs are listed as skipped. None of these starts or connects to a
 controller.
 
+Wait blocks until the live run ID needs its follower, then prints its reason
+with the run's state, each stage's state and the open waits: waiting (an approval or an agent's question
+is open), ended (succeeded, failed or canceled), stalled (paused, uncertain,
+or the controller holds the run deferred, open waits included: \"deferred\"
+is true and a resume comes first), replaced (the controller's current
+run is another one) or timeout (default 300 s). Every reason exits 0. A run
+whose check failed while another stage still works has not ended. Each open
+wait has a key; pass the keys of the waits you answered as --handled-waits so
+they are not reported again before the agent consumes the answer.
+
 Enqueue, integrate and queue keep one integration queue per local branch
 BRANCH; none starts or connects to a controller. BRANCH must be a valid
 branch name other than main, master and the branch the local
 refs/remotes/origin/HEAD names; enqueue and integrate also need it to exist.
 Enqueue appends a saved run that succeeded with its approval granted for its
 current target; enqueuing a queued run again returns its entry with
-\"replayed\": true. Integrate takes one entry (an interrupted one first, else
+\"replayed\": true. --run-repo names the worktree of this repository whose
+controller saved the run, when that is not --repo. Integrate takes one entry (an interrupted one first, else
 the oldest waiting), commits the merge of noa-workflow/<run-id> into BRANCH
 as a candidate in the queue's own worktree and runs CMD there without a shell
 (default timeout 3600 s). BRANCH moves to the candidate, by compare-and-swap,
@@ -82,6 +97,9 @@ status completed describes the command, not completion of its workflow run.
 Exit codes: 0 success, 1 refused/unavailable, 2 invalid arguments, 3 outcome unknown.
 ";
 
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 300;
+const WAIT_POLL: Duration = Duration::from_millis(500);
+
 #[derive(Debug, PartialEq, Eq)]
 enum Operation {
     Serve,
@@ -89,6 +107,7 @@ enum Operation {
     Submit(PathBuf),
     Start(PathBuf, StartInputs),
     Receipt(String),
+    Wait(WaitArgs),
     Run(String),
     Paths(Option<String>),
     Evidence(String),
@@ -100,9 +119,17 @@ enum Operation {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct WaitArgs {
+    run_id: String,
+    timeout_secs: u64,
+    handled_waits: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct EnqueueArgs {
     branch: String,
     run_id: String,
+    run_repository: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +161,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             | "submit"
             | "start"
             | "receipt"
+            | "wait"
             | "run"
             | "paths"
             | "evidence"
@@ -155,6 +183,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut max_effort = None;
     let mut branch = None;
     let mut check_timeout = None;
+    let mut timeout = None;
+    let mut handled_waits = None;
+    let mut run_repository = None;
     let mut check = None;
     let mut json = false;
     while let Some(argument) = args.next() {
@@ -196,6 +227,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                         | "--max-effort"
                         | "--branch"
                         | "--check-timeout-secs"
+                        | "--timeout-secs"
+                        | "--handled-waits"
+                        | "--run-repo"
                 ) {
                     return Err(format!("不明な引数です: {argument}"));
                 }
@@ -223,11 +257,53 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--max-effort" => &mut max_effort,
             "--branch" => &mut branch,
             "--check-timeout-secs" => &mut check_timeout,
+            "--timeout-secs" => &mut timeout,
+            "--handled-waits" => &mut handled_waits,
+            "--run-repo" => &mut run_repository,
             _ => return Err(format!("不明な引数です: {key}")),
         };
         if slot.replace(value).is_some() {
             return Err(format!("{key}は一度だけ指定してください"));
         }
+    }
+    if name == "wait" {
+        if file.is_some()
+            || request_id.is_some()
+            || request.is_some()
+            || objective_file.is_some()
+            || task_origin.is_some()
+            || definition.is_some()
+            || max_effort.is_some()
+            || branch.is_some()
+            || check_timeout.is_some()
+            || run_repository.is_some()
+        {
+            return Err("操作に対応しない引数が含まれています".into());
+        }
+        let timeout_secs = match timeout {
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|secs| *secs > 0 && deadline_after(*secs).is_some())
+                .ok_or("--timeout-secsには1以上で期限を表せる整数秒が必要です")?,
+            None => DEFAULT_WAIT_TIMEOUT_SECS,
+        };
+        return Ok(Args {
+            operation: Operation::Wait(WaitArgs {
+                run_id: run_id.ok_or("waitには--run-idが必要です")?,
+                timeout_secs,
+                handled_waits: handled_waits
+                    .map(|keys| keys.split(',').map(str::to_owned).collect())
+                    .unwrap_or_default(),
+            }),
+            repository: repository_or_current(repository)?,
+        });
+    }
+    if timeout.is_some() || handled_waits.is_some() {
+        return Err("操作に対応しない引数が含まれています".into());
+    }
+    if run_repository.is_some() && name != "enqueue" {
+        return Err("--run-repoはenqueueだけで指定できます".into());
     }
     let start_options = request.is_some()
         || objective_file.is_some()
@@ -282,6 +358,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 Operation::Enqueue(EnqueueArgs {
                     branch,
                     run_id: run_id.ok_or("enqueueには--run-idが必要です")?,
+                    run_repository: run_repository.map(PathBuf::from),
                 })
             }
             "integrate" => {
@@ -542,8 +619,17 @@ fn execute(args: Args) -> Result<(), CommandError> {
         return Ok(());
     }
     match &args.operation {
-        Operation::Enqueue(EnqueueArgs { branch, run_id }) => {
-            let enqueued = workflow::integration::enqueue(&args.repository, branch, run_id)?;
+        Operation::Enqueue(EnqueueArgs {
+            branch,
+            run_id,
+            run_repository,
+        }) => {
+            let enqueued = workflow::integration::enqueue(
+                &args.repository,
+                branch,
+                run_id,
+                run_repository.as_deref(),
+            )?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -631,6 +717,7 @@ fn execute(args: Args) -> Result<(), CommandError> {
             "request_id": request_id,
             "receipt": client.receipt(&request_id)?,
         }),
+        Operation::Wait(wait) => follow(&client, &wait)?,
         Operation::Help
         | Operation::Serve
         | Operation::Start(..)
@@ -644,6 +731,86 @@ fn execute(args: Args) -> Result<(), CommandError> {
     };
     println!("{output}");
     Ok(())
+}
+
+fn deadline_after(secs: u64) -> Option<Instant> {
+    Instant::now().checked_add(Duration::from_secs(secs))
+}
+
+/// The reason a follower of `wait.run_id` is called now, with only what it
+/// needs to decide its next command; `status` has the whole view.
+fn called(
+    run: Option<&Run>,
+    deferred: bool,
+    version: u64,
+    wait: &WaitArgs,
+    timed_out: bool,
+) -> Option<serde_json::Value> {
+    let run = run.filter(|run| run.id == wait.run_id);
+    let reason = match run {
+        None => "replaced",
+        Some(run) => match run.attention(&wait.handled_waits) {
+            Some(Attention::Ended) => "ended",
+            // A deferred controller refuses approvals and answers until it
+            // gets a resume, so its open waits cannot be cleared yet.
+            _ if deferred => "stalled",
+            Some(Attention::Waiting) => "waiting",
+            Some(Attention::Stalled) => "stalled",
+            None if timed_out => "timeout",
+            None => return None,
+        },
+    };
+    let waiting: Vec<_> = run
+        .into_iter()
+        .flat_map(|run| run.nodes.values())
+        .filter(|node| node.state == NodeState::Waiting)
+        .map(|node| {
+            serde_json::json!({
+                "node_id": node.node_id,
+                "key": node.wait_key(),
+                "attempt": node.attempt,
+                "kind": if node.approval_digest.is_some() { "approval" } else { "input" },
+                "input_sequence": node.input_sequence,
+                "message": node.message,
+            })
+        })
+        .collect();
+    Some(serde_json::json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "reason": reason,
+        "run_id": wait.run_id,
+        "version": version,
+        "deferred": deferred,
+        "state": run.map(|run| run.state),
+        "nodes": run.map(|run| {
+            run.nodes
+                .values()
+                .map(|node| (node.node_id.clone(), node.state))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        }),
+        "open_waits": run.map(Run::open_waits).unwrap_or_default(),
+        "waiting": waiting,
+    }))
+}
+
+fn follow(client: &Client, wait: &WaitArgs) -> Result<serde_json::Value, CommandError> {
+    valid_run_id(&wait.run_id)?;
+    let deadline = deadline_after(wait.timeout_secs)
+        .ok_or_else(|| invalid_request("待ち時間の期限を表せません".into()))?;
+    loop {
+        let view = client.status()?;
+        let timed_out = Instant::now() >= deadline;
+        if let Some(output) = called(
+            view.run.as_ref(),
+            view.deferred,
+            view.version,
+            wait,
+            timed_out,
+        ) {
+            return Ok(output);
+        }
+        std::thread::sleep(WAIT_POLL);
+    }
 }
 
 fn arguments() -> Result<Vec<String>, String> {
@@ -846,6 +1013,130 @@ mod tests {
     }
 
     #[test]
+    fn parser_accepts_wait_and_a_run_saved_by_another_worktree() {
+        assert_eq!(
+            args(&["wait", "--run-id", "run-1"]).unwrap().operation,
+            Operation::Wait(WaitArgs {
+                run_id: "run-1".into(),
+                timeout_secs: DEFAULT_WAIT_TIMEOUT_SECS,
+                handled_waits: Vec::new(),
+            })
+        );
+        assert_eq!(
+            args(&[
+                "wait",
+                "--run-id=run-1",
+                "--timeout-secs",
+                "30",
+                "--handled-waits",
+                "abc,def"
+            ])
+            .unwrap()
+            .operation,
+            Operation::Wait(WaitArgs {
+                run_id: "run-1".into(),
+                timeout_secs: 30,
+                handled_waits: vec!["abc".into(), "def".into()],
+            })
+        );
+        assert!(args(&["wait"]).is_err());
+        assert!(args(&["wait", "--run-id", "run-1", "--timeout-secs", "0"]).is_err());
+        assert!(args(&["wait", "--run-id", "run-1", "--branch", "factory/x"]).is_err());
+        assert!(args(&["status", "--timeout-secs", "3"]).is_err());
+        assert!(args(&["status", "--handled-waits", "abc"]).is_err());
+        assert_eq!(
+            args(&[
+                "enqueue",
+                "--branch",
+                "factory/x",
+                "--run-id",
+                "run-1",
+                "--run-repo",
+                "/lane"
+            ])
+            .unwrap()
+            .operation,
+            Operation::Enqueue(EnqueueArgs {
+                branch: "factory/x".into(),
+                run_id: "run-1".into(),
+                run_repository: Some(PathBuf::from("/lane")),
+            })
+        );
+        assert!(
+            args(&[
+                "queue",
+                "--branch",
+                "factory/x",
+                "--run-repo",
+                "/lane"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_follower_is_called_with_the_reason_and_the_open_waits_only() {
+        let run = Run::demo();
+        let wait = |handled: Vec<String>| WaitArgs {
+            run_id: run.id.clone(),
+            timeout_secs: 1,
+            handled_waits: handled,
+        };
+        let output = called(Some(&run), false, 7, &wait(Vec::new()), false).unwrap();
+        assert_eq!(output["reason"], "waiting");
+        assert_eq!(output["version"], 7);
+        assert_eq!(output["open_waits"], serde_json::json!(run.open_waits()));
+        assert_eq!(output["waiting"][0]["key"], run.open_waits()[0]);
+        assert_eq!(output["waiting"].as_array().unwrap().len(), 1);
+        assert_eq!(output["waiting"][0]["kind"], "approval");
+        assert_eq!(output["nodes"]["approval"], "waiting");
+        assert!(output.get("view").is_none());
+
+        let handled = wait(run.open_waits());
+        assert_eq!(called(Some(&run), false, 7, &handled, false), None);
+        let late = called(Some(&run), false, 7, &handled, true).unwrap();
+        assert_eq!(late["reason"], "timeout");
+        let held = called(Some(&run), true, 7, &handled, false).unwrap();
+        assert_eq!(held["reason"], "stalled");
+
+        let other = WaitArgs {
+            run_id: "run-other".into(),
+            timeout_secs: 1,
+            handled_waits: Vec::new(),
+        };
+        for current in [Some(&run), None] {
+            let output = called(current, false, 7, &other, false).unwrap();
+            assert_eq!(output["reason"], "replaced");
+            assert_eq!(output["state"], serde_json::Value::Null);
+        }
+    }
+
+    #[test]
+    fn a_deferred_controller_stalls_a_run_with_open_waits_until_it_is_resumed() {
+        let run = Run::demo();
+        let wait = WaitArgs {
+            run_id: run.id.clone(),
+            timeout_secs: 1,
+            handled_waits: Vec::new(),
+        };
+        let held = called(Some(&run), true, 7, &wait, false).unwrap();
+        assert_eq!(held["reason"], "stalled", "{held}");
+        assert_eq!(held["deferred"], true);
+        assert_eq!(held["waiting"].as_array().unwrap().len(), 1);
+        let live = called(Some(&run), false, 7, &wait, false).unwrap();
+        assert_eq!(live["reason"], "waiting");
+        assert_eq!(live["deferred"], false);
+
+        let mut ended = run.clone();
+        ended.state = NodeState::Succeeded;
+        for node in ended.nodes.values_mut() {
+            node.state = NodeState::Succeeded;
+        }
+        let output = called(Some(&ended), true, 7, &wait, false).unwrap();
+        assert_eq!(output["reason"], "ended");
+    }
+
+    #[test]
     fn parser_accepts_metrics() {
         let parsed = args(&["metrics", "--repo", "/a repo"]).unwrap();
         assert_eq!(parsed.repository, PathBuf::from("/a repo"));
@@ -886,6 +1177,7 @@ mod tests {
             Operation::Enqueue(EnqueueArgs {
                 branch: "factory/unit".into(),
                 run_id: "run-1".into(),
+                run_repository: None,
             })
         );
         assert_eq!(

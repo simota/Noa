@@ -1628,6 +1628,71 @@ mod tests {
     }
 
     #[test]
+    fn a_definition_without_a_plan_stage_implements_straight_from_the_task() {
+        let mut definition = WorkflowDefinition::standard();
+        definition.nodes.retain(|node| node.kind != NodeKind::Plan);
+        definition
+            .edges
+            .retain(|edge| edge.from != "plan" && edge.to != "plan");
+        definition.edges.push(Edge {
+            from: "task".into(),
+            to: "implement".into(),
+            artifact: ArtifactKind::Task,
+        });
+        let mut engine = Engine::new(
+            "run-1".into(),
+            definition,
+            PathBuf::from("/example/repo"),
+            "仕様済みの変更を実装する".into(),
+            engine().run.target.clone(),
+            0,
+        )
+        .unwrap();
+        engine.handle(Input::Start { now: 1 }).unwrap();
+        let input = completion(&engine, "task", 2);
+        let effects = engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["implement"].state, NodeState::Running);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Execute { node, inputs, .. }
+                if node.id == "implement"
+                    && inputs.iter().map(|a| a.kind).collect::<Vec<_>>() == [ArtifactKind::Task]
+        )));
+    }
+
+    #[test]
+    fn a_failed_check_does_not_end_the_run_for_its_follower_while_a_sibling_works() {
+        let mut engine = engine();
+        to_review(&mut engine);
+        engine
+            .handle(Input::Failed {
+                node_id: "review".into(),
+                attempt: 1,
+                message: "blocking finding".into(),
+                retryable: false,
+                outputs: Vec::new(),
+                now: 3,
+            })
+            .unwrap();
+        assert_eq!(engine.run.state, NodeState::Failed);
+        assert_eq!(engine.run.nodes["verify"].state, NodeState::Running);
+        assert_eq!(engine.run.attention(&[]), None);
+
+        engine
+            .handle(Input::Waiting {
+                node_id: "verify".into(),
+                attempt: 1,
+                external_ref: None,
+                message: "May I run the tests?".into(),
+                input_sequence: Some(4),
+                now: 4,
+            })
+            .unwrap();
+        assert_eq!(engine.run.state, NodeState::Failed);
+        assert_eq!(engine.run.attention(&[]), Some(Attention::Waiting));
+    }
+
+    #[test]
     fn both_reports_and_matching_human_approval_are_required() {
         let mut engine = engine();
         to_review(&mut engine);

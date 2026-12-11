@@ -104,6 +104,9 @@ workflow-control start --repo /absolute/project \
 workflow-control receipt \
   --repo /absolute/project --request-id bot-start-001
 
+workflow-control wait --repo /absolute/project --run-id run-123-4 \
+  [--timeout-secs 300] [--handled-waits KEY[,KEY...]]
+
 workflow-control run \
   --repo /absolute/project --run-id run-123-4
 
@@ -115,7 +118,7 @@ workflow-control evidence \
 workflow-control metrics --repo /absolute/project --json
 
 workflow-control enqueue --repo /absolute/project \
-  --branch factory/unit --run-id run-123-4
+  --branch factory/unit --run-id run-123-4 [--run-repo /absolute/worktree]
 workflow-control integrate --repo /absolute/project \
   --branch factory/unit [--check-timeout-secs 3600] -- cargo test --locked
 workflow-control queue --repo /absolute/project --branch factory/unit
@@ -159,6 +162,35 @@ is required.
 Output and exit codes are those of `submit`, plus `"request_file"` (also on
 errors) and `"replayed"` (`true` when an existing file was submitted). After exit
 3, rerun the same command: the replay returns the original receipt.
+
+### Follow a live run without polling
+
+`wait --run-id ID` reads `status` twice a second and returns when the run
+needs its follower:
+
+| `reason` | Meaning |
+|---|---|
+| `waiting` | An approval or an agent's question is open; `waiting` lists each with `node_id`, `key`, `attempt`, `kind` (`approval` or `input`), `input_sequence` and `message`. |
+| `ended` | The run succeeded, failed or was canceled, and none of its stages is running, waiting or uncertain. A run is `failed` from the moment one check fails; while a sibling stage still works it is not reported, because the runner repairs the run or ends it only after that stage stops. |
+| `stalled` | The run is paused, uncertain or held by a limit, or the controller holds it deferred (`deferred` is `true`). A deferred controller refuses approvals and answers, so a run with open waits is `stalled` too until a `resume` is accepted. |
+| `replaced` | The controller's current run is not `ID`. |
+| `timeout` | None of the above within `--timeout-secs` (default 300). |
+
+Every reason exits 0. The output is
+`{"protocol_version":1,"reason":...,"run_id":...,"version":...,"deferred":...,"state":...,"nodes":{"<node>":"<state>"},"open_waits":...,"waiting":[...]}`;
+it leaves out the view, which `status` returns. `open_waits` lists the key of
+every open wait, the same `key` each `waiting` item carries. A stage stays
+`waiting` after its answer was sent until the agent consumes it, so pass the
+keys of the waits you answered, comma-separated, as `--handled-waits` on the
+next call: those are not reported again, a wait you did not name still is,
+and a `timeout` with a named key still in `open_waits` means that answer did
+not take. A controller that cannot be reached
+is exit 1 with `unavailable`.
+
+Controllers are per checkout: each worktree of a repository has its own state
+root, runner lease and socket, so `serve --repo` in two worktrees keeps two
+runs active at the same time. Their `noa-workflow/<run-id>` branches share the
+repository's refs.
 
 ### Inspect a saved run
 
@@ -270,6 +302,12 @@ digest. A run that is not, a definition without an Approval stage and an
 unknown run ID are refused with `invalid_request`, and the queue is unchanged.
 A run already in the queue, in any state, returns its existing entry with
 `"replayed": true` and is never added twice.
+
+`--run-repo PATH` reads the saved run from the state root of another worktree
+of the same repository, the one whose controller ran it. A path in another
+repository is refused with `invalid_request`. The queue, its worktree and the
+branch stay those of `--repo`, so runs from several worktrees are merged
+through one queue in enqueue order.
 
 #### The queue's worktree
 

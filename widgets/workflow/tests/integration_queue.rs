@@ -144,6 +144,17 @@ impl Fixture {
     }
 
     fn save_run(&self, id: &str, target: TargetSnapshot, saved: Saved) {
+        self.save_run_of(&self.repository, id, target, saved);
+    }
+
+    fn state_root_of(&self, checkout: &Path) -> PathBuf {
+        self.root
+            .parent()
+            .unwrap()
+            .join(fs::hash(checkout.as_os_str().as_encoded_bytes()))
+    }
+
+    fn save_run_of(&self, checkout: &Path, id: &str, target: TargetSnapshot, saved: Saved) {
         let mut definition = WorkflowDefinition::standard();
         definition.nodes.retain(|node| match saved {
             Saved::WithoutApproval => {
@@ -162,7 +173,7 @@ impl Fixture {
         let mut engine = Engine::new(
             id.into(),
             definition,
-            self.repository.clone(),
+            checkout.to_owned(),
             format!("Objective for {id}"),
             target,
             1,
@@ -210,7 +221,15 @@ impl Fixture {
                 .unwrap();
         }
         let run = engine.into_run();
-        fs::write_json(&self.root.join("runs").join(id).join("run.json"), &run).unwrap();
+        fs::write_json(
+            &self
+                .state_root_of(checkout)
+                .join("runs")
+                .join(id)
+                .join("run.json"),
+            &run,
+        )
+        .unwrap();
     }
 
     fn approved_run(&self, id: &str, file: &str, content: &str) -> TargetSnapshot {
@@ -222,6 +241,14 @@ impl Fixture {
     fn enqueue(&self, id: &str) -> Output {
         self.command()
             .args(["enqueue", "--branch", BRANCH, "--run-id", id])
+            .output()
+            .unwrap()
+    }
+
+    fn enqueue_saved_by(&self, checkout: &Path, id: &str) -> Output {
+        self.command()
+            .args(["enqueue", "--branch", BRANCH, "--run-id", id, "--run-repo"])
+            .arg(checkout)
             .output()
             .unwrap()
     }
@@ -1266,4 +1293,35 @@ fn an_absent_queue_is_empty_and_a_foreign_or_broken_one_is_never_overwritten() {
         );
         assert_eq!(fixture.observe(), before);
     }
+}
+
+#[test]
+fn a_run_saved_by_another_worktrees_controller_is_enqueued_only_when_named() {
+    let fixture = Fixture::new();
+    let target = fixture.run_branch("run-lane", "lane.txt", "lane\n");
+    fixture.save_run_of(&fixture.author, "run-lane", target.clone(), Saved::Approved);
+
+    refused(fixture.enqueue("run-lane"), "invalid_request");
+    assert_eq!(fixture.queue_bytes(), None);
+
+    let foreign = fixture.base.join("foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    git::command(&foreign, &["init", "-q"]).unwrap();
+    let response = refused(
+        fixture.enqueue_saved_by(&foreign, "run-lane"),
+        "invalid_request",
+    );
+    assert!(message(&response).contains("--run-repo"), "{response}");
+    assert_eq!(fixture.queue_bytes(), None);
+
+    let enqueued = success(fixture.enqueue_saved_by(&fixture.author, "run-lane"));
+    assert_eq!(enqueued["replayed"], false);
+    assert_eq!(enqueued["entry"]["tip_sha"], target.head_sha);
+    let merged = success(fixture.integrate(&["test", "-f", "lane.txt"]));
+    assert_eq!(merged["outcome"], "merged", "{merged}");
+    assert_eq!(merged["entry"]["run_id"], "run-lane");
+    assert_eq!(
+        fixture.git(&["show", &format!("{BRANCH}:lane.txt")]),
+        "lane"
+    );
 }

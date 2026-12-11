@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "noa-ipc"
-version = "0.9.36"
+version = "0.9.37"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "noa-widget"
-version = "0.9.36"
+version = "0.9.37"
 dependencies = [
  "libc",
  "serde",

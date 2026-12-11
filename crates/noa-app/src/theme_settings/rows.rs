@@ -43,8 +43,7 @@ impl ThemeSettingsMode {
     }
 }
 
-/// The fixed settings rows (SHAPE table). [`SettingsRowKind::ALL`] is the
-/// display/array order, grouped by [`SettingsRowKind::section`].
+/// The fixed settings rows (SHAPE table), in display/array order.
 /// `SettingsRow` storage in [`super::ThemeSettings::rows`] uses this same order, so
 /// `ALL[i]` always names the kind stored at `rows[i]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -940,9 +940,7 @@ mod tests {
     // still fit `avail` with the description line included — the AppKit
     // card's `avail` floor is 240.0 (`(pane.h - 24.0).max(240.0)`), so this
     // proves the shrink loop never needs the "drop the description before
-    // violating the row floor" fallback D-3 describes. An open search adds
-    // no line of its own: the query is drawn on the search-hint line above
-    // the rows, so the same layout holds with search open.
+    // violating the row floor" fallback D-3 describes.
     #[test]
     fn settings_rows_budget_floor_of_three_fits_smallest_pane_with_search() {
         let avail = 240.0_f64;

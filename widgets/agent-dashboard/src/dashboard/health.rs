@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use noa_gpui_core::UiTree;
 use noa_gpui_core::widgets::{Tag, Tone};
 
+use crate::chrome::alert::{Alert, show_alert};
+use crate::chrome::link;
+use crate::chrome::look::Look;
 use crate::chrome::status::{self, Presence, StatusBar};
 use crate::fleet::{Fleet, minutes_text, one_line};
 use crate::live::{Link, Snapshot};
@@ -15,6 +18,10 @@ use crate::live::{Link, Snapshot};
 use super::{Feed, NOTICE_FOR};
 
 pub(super) const DEMO_TEXT: &str = "実際のペインには接続していません";
+
+/// What a live link Noa grants only `read` cannot do.
+pub(super) const READ_ONLY: &str =
+    "ペインへの移動と送信には server-scopes の control と input が必要です";
 
 /// A live link whose last answer is this old marks the data stale.
 pub(super) const STALE_AFTER: Duration = Duration::from_secs(10);
@@ -47,24 +54,17 @@ pub(super) fn of(link: Option<&Link>, age: Duration, had_data: bool) -> Health {
 }
 
 impl Health {
-    /// The status bar's badge: its word and tone.
-    pub(super) fn badge(self) -> (&'static str, Tone) {
-        match self {
-            Health::Demo => ("デモ", Tone::Neutral),
-            Health::Connecting => ("接続待ち", Tone::Neutral),
-            Health::Live => ("接続済み", Tone::Success),
-            Health::Stale => ("遅延", Tone::Warning),
-            Health::Down { .. } => ("切断", Tone::Critical),
-        }
-    }
-
-    fn presence(self, sentence: String) -> Presence {
+    /// The status bar's badge and line: `sentence` after the word of the
+    /// link (`chrome::link`), or of the demo, of a read-only link, of stale
+    /// data.
+    pub(super) fn presence(self, sentence: String, read_only: bool) -> Presence {
         match self {
             Health::Demo => Presence::demo(sentence),
-            health => {
-                let (word, tone) = health.badge();
-                Presence::new(word, tone, sentence)
-            }
+            Health::Connecting => link::connecting(sentence),
+            Health::Live if read_only => Presence::read_only(format!("{sentence} · {READ_ONLY}")),
+            Health::Live => link::connected(sentence),
+            Health::Stale => Presence::new("遅延", Tone::Warning, sentence),
+            Health::Down { .. } => link::disconnected(sentence),
         }
     }
 }
@@ -78,6 +78,9 @@ struct Seen<'a> {
     synced_secs: u64,
     had_data: bool,
     notice: Option<&'a (String, Instant)>,
+    /// Noa granted neither `control` nor `input`: nothing can be moved to
+    /// or sent from here.
+    read_only: bool,
 }
 
 impl<'a> Seen<'a> {
@@ -88,6 +91,7 @@ impl<'a> Seen<'a> {
             synced_secs: feed.synced_secs,
             had_data: feed.had_data,
             notice: feed.notice.as_ref(),
+            read_only: !feed.can_focus && !feed.can_input,
         }
     }
 
@@ -107,6 +111,7 @@ impl<'a> Seen<'a> {
             synced_secs: held.synced_secs,
             had_data: feed.had_data || kept > 0,
             notice: feed.notice.as_ref(),
+            read_only: !held.can_focus && !held.can_input,
         }
     }
 }
@@ -210,6 +215,7 @@ fn age(seen: Seen, now: Option<Instant>) -> Duration {
 pub(super) fn tick(
     tree: &mut UiTree,
     parts: &StatusBar,
+    alert: &Alert,
     feed: &Feed,
     held: Option<(&Snapshot, Instant)>,
     now: Instant,
@@ -218,7 +224,7 @@ pub(super) fn tick(
         Some((snapshot, received)) => Seen::held(feed, snapshot, received),
         None => Seen::of(feed),
     };
-    show(tree, parts, seen, Some(now));
+    show(tree, parts, alert, seen, Some(now));
     if let Some(left) = notice_left(seen, now) {
         tree.update::<Tag, _>(parts.badge, |_, cx| {
             cx.request_timer(left.as_secs_f64());
@@ -228,17 +234,35 @@ pub(super) fn tick(
 
 /// Gives a status bar that is just being built the badge, text and notice
 /// of `built_at`, all from that one moment.
-pub(super) fn show_built(tree: &mut UiTree, parts: &StatusBar, feed: &Feed) {
+pub(super) fn show_built(tree: &mut UiTree, parts: &StatusBar, alert: &Alert, feed: &Feed) {
     let seen = Seen::of(feed);
     let at = built_at(seen);
-    show(tree, parts, seen, at);
+    show(tree, parts, alert, seen, at);
 }
 
 /// Sets the badge, the status text and its colour, and the notice, as of
 /// `now`.
-fn show(tree: &mut UiTree, parts: &StatusBar, seen: Seen, now: Option<Instant>) {
-    let presence = health(seen, now).presence(link_text(seen, now));
-    status::show_status(tree, parts, &presence, &notice_text(seen, now));
+fn show(tree: &mut UiTree, parts: &StatusBar, alert: &Alert, seen: Seen, now: Option<Instant>) {
+    let health = health(seen, now);
+    let presence = health.presence(link_text(seen, now), seen.read_only);
+    status::show_status(tree, parts, Some(&presence), &notice_text(seen, now));
+    let lost = match (health, seen.link) {
+        (Health::Down { had_data: true }, Some(Link::Down(reason))) => Some(lost_text(reason)),
+        _ => None,
+    };
+    let content = lost
+        .as_deref()
+        .map(|text| (Look::new(Tone::Critical, "切断"), text));
+    show_alert(tree, alert, content);
+}
+
+/// What the band under the header says while a lost link leaves the last
+/// workers on screen: why, whole.
+pub(super) fn lost_text(reason: &str) -> String {
+    format!(
+        "Noa に接続できません: {}。最後に受け取った一覧を表示しています",
+        one_line(reason)
+    )
 }
 
 /// The fleet to show after a snapshot: a `Down` link brings an empty fleet,

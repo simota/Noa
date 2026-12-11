@@ -18,6 +18,7 @@ use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{Color, Point, Size};
 use noa_gpui_text::TextStore;
 
+use crate::chrome::alert::{self, Alert};
 use crate::chrome::controls::control_size;
 use crate::chrome::header::HEIGHT as HEADER_HEIGHT;
 use crate::chrome::status::{self, StatusBar};
@@ -542,6 +543,25 @@ fn body_style(drawer: bool) -> Style {
     }
 }
 
+/// The alert band's host: the window's width, less the drawer's while it
+/// is open, as the body.
+fn alert_host_style(drawer: bool) -> Style {
+    let right = if drawer {
+        crate::appearance::font(DRAWER_WIDTH)
+    } else {
+        0.0
+    };
+    Style {
+        flex_direction: FlexDirection::Column,
+        flex_shrink: 0.0,
+        padding: LayoutRect {
+            right: length(right),
+            ..LayoutRect::length(0.0)
+        },
+        ..Default::default()
+    }
+}
+
 /// The scroll views under `id`, depth first.
 fn scroll_views(tree: &UiTree, id: WidgetId) -> Vec<WidgetId> {
     let own = tree.get::<ScrollView>(id).map(|_| id);
@@ -600,6 +620,10 @@ pub struct Dashboard {
     /// The status bar at the foot of the window: the link state, then the
     /// notice (`health::tick`).
     foot: StatusBar,
+    /// The band under the header that says a lost link's reason whole
+    /// (`health::tick`), and the host that keeps it clear of the drawer.
+    alert: Alert,
+    alert_host: WidgetId,
     /// The result file `view.result` shows, as read when 表示 was pressed:
     /// a rebuild shows it again without reading the file.
     preview: Option<(u64, PathBuf, drawer::Preview)>,
@@ -1132,7 +1156,14 @@ impl Dashboard {
     fn tick(&mut self, now: Instant) {
         self.ticked = Some(now);
         let held = self.pending.as_ref().map(|(snapshot, at)| (snapshot, *at));
-        health::tick(&mut self.tree, &self.foot, &self.feed, held, now);
+        health::tick(
+            &mut self.tree,
+            &self.foot,
+            &self.alert,
+            &self.feed,
+            held,
+            now,
+        );
     }
 
     /// Brings what time changes up to date in place: the rows' times and a
@@ -1300,9 +1331,11 @@ impl Dashboard {
         );
         let registry = Registry::default();
         let header = header::header(&mut tree, root, &feed.fleet.workers, &filter);
+        let alert_host = tree.insert(Some(root), Container::new(alert_host_style(false)));
+        let (alert, _alert_actions) = alert::alert(&mut tree, alert_host);
         let body = tree.insert(Some(root), Container::new(body_style(false)));
         let (foot, _trailing) = status::status_bar(&mut tree, root, STATUS_WIDTH);
-        health::show_built(&mut tree, &foot, &feed);
+        health::show_built(&mut tree, &foot, &alert, &feed);
         if refocus {
             tree.set_focus(Some(header.filter_field));
         }
@@ -1317,6 +1350,8 @@ impl Dashboard {
             body,
             inks_stale: false,
             foot,
+            alert,
+            alert_host,
             preview,
             drafts: drafts.text,
             multiline: drafts.multiline,
@@ -1432,7 +1467,8 @@ impl Dashboard {
     }
 
     /// Builds the list again when its width calls for the other row layout
-    /// (`list::folds`), laid out at once; true when it did.
+    /// (`list::folds`), laid out at once; true when it did. A row's button
+    /// that had the focus has it again in the new list.
     fn fold_rows(&mut self, text: &mut TextStore) -> bool {
         let Some(list) = self.registry.list.as_ref() else {
             return false;
@@ -1443,7 +1479,24 @@ impl Dashboard {
             return false;
         }
         self.view.folded = folded;
+        let focused = self.tree.focused().and_then(|id| {
+            let actions = &self.registry.row_actions;
+            actions
+                .iter()
+                .find(|(button, ..)| *button == id)
+                .map(|(_, pane, action)| (*pane, *action))
+        });
         self.refill_body(text);
+        let refocus = focused.and_then(|(pane, action)| {
+            let actions = &self.registry.row_actions;
+            actions
+                .iter()
+                .find(|(_, p, a)| (*p, *a) == (pane, action))
+                .map(|(button, ..)| *button)
+        });
+        if let Some(button) = refocus {
+            self.tree.set_focus(Some(button));
+        }
         true
     }
 
@@ -1634,9 +1687,13 @@ impl Dashboard {
     /// Narrows the body by the drawer's width while it is open, so the
     /// drawer lies beside the list, not over its rows' times and buttons.
     fn fit_body(&mut self) {
-        let style = body_style(self.registry.drawer.is_some());
+        let drawer = self.registry.drawer.is_some();
+        let style = body_style(drawer);
         self.tree
             .update::<Container, _>(self.body, |c, cx| c.set_style(cx, style));
+        let style = alert_host_style(drawer);
+        self.tree
+            .update::<Container, _>(self.alert_host, |c, cx| c.set_style(cx, style));
     }
 
     fn close_drawer(&mut self, text: &mut TextStore) {

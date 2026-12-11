@@ -9,10 +9,10 @@ use crate::dashboard::health::DEMO_TEXT;
 use crate::dashboard::health::{self, Health, STALE_AFTER};
 
 const DEMO: &str = "デモ";
-const CONNECTING: &str = "接続待ち";
-const LIVE: &str = "接続済み";
+const CONNECTING: &str = "Noa に接続中…";
+const LIVE: &str = "Noa 接続中";
 const STALE: &str = "遅延";
-const DOWN: &str = "切断";
+const DOWN: &str = "Noa 未接続";
 
 /// The colour a status that needs reading (stale, down) is drawn in.
 fn strong() -> Color {
@@ -102,7 +102,11 @@ fn health_follows_link_and_age() {
         (Health::Down { had_data: true }, DOWN),
     ];
     for (health, word) in badges {
-        assert_eq!(health.badge().0, word, "{health:?}");
+        assert_eq!(
+            health.presence(String::new(), false).word,
+            word,
+            "{health:?}"
+        );
     }
 }
 
@@ -644,4 +648,72 @@ fn a_header_built_before_any_tick_draws_the_feeds_health() {
     );
     let demo = Feed::demo();
     assert_eq!(built(demo), (DEMO_TEXT.into(), muted, DEMO.to_owned()));
+}
+
+#[test]
+fn a_link_that_grants_only_read_says_so_in_the_status_bar() {
+    let base = Instant::now();
+    let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
+    let read = Snapshot {
+        can_focus: false,
+        can_input: false,
+        ..live(fleet::canned(), 0)
+    };
+    dashboard.apply_received(read, base, &mut text);
+    dashboard.tick(base);
+    assert_eq!(badge(&dashboard), "閲覧専用");
+    assert_eq!(
+        status_text(&dashboard),
+        format!("同期済み · {}", health::READ_ONLY)
+    );
+    // With either scope it is an ordinary live link.
+    let control = Snapshot {
+        can_focus: true,
+        can_input: false,
+        ..live(fleet::canned(), 0)
+    };
+    dashboard.apply_received(control, base, &mut text);
+    dashboard.tick(base);
+    assert_eq!(badge(&dashboard), LIVE);
+}
+
+/// The band under the header and what it says, when shown.
+fn alert_text(dashboard: &Dashboard) -> Option<String> {
+    let tree = &dashboard.tree;
+    (!tree.is_hidden(dashboard.alert.band)).then(|| {
+        let label = tree.get::<Label>(dashboard.alert.body).unwrap();
+        label.text().to_owned()
+    })
+}
+
+#[test]
+fn a_lost_link_that_keeps_the_last_workers_says_why_whole_under_the_header() {
+    let base = Instant::now();
+    let (mut dashboard, mut text) = live_at(base, 0);
+    assert_eq!(alert_text(&dashboard), None);
+    let reason = "接続が切れました。".repeat(20);
+    dashboard.apply_received(down(&reason), base + secs(30), &mut text);
+    dashboard.tick(base + secs(30));
+    dashboard.prepare(window(), &mut text);
+    assert_eq!(alert_text(&dashboard), Some(health::lost_text(&reason)));
+    let band = rect(&dashboard.tree, dashboard.alert.band);
+    assert!(band[3] > 0.0, "the band takes room: {band:?}");
+    let body = dashboard.tree.get::<Label>(dashboard.alert.body).unwrap();
+    assert_eq!(body.shown_text(), body.text(), "the reason is not cut");
+
+    // The server comes back: the band goes and gives its room back.
+    let back = base + secs(40);
+    dashboard.apply_received(live(fleet::canned(), 0), back, &mut text);
+    dashboard.tick(back);
+    dashboard.prepare(window(), &mut text);
+    assert_eq!(alert_text(&dashboard), None);
+    assert_eq!(rect(&dashboard.tree, dashboard.alert.band)[3], 0.0);
+
+    // With nothing ever shown the body says why: no band repeats it.
+    let mut empty = Dashboard::new(Grouping::Orchestrator);
+    empty.prepare(window(), &mut text);
+    empty.apply_received(live(Fleet::default(), 0), base, &mut text);
+    empty.apply_received(down("接続できません"), base, &mut text);
+    empty.tick(base);
+    assert_eq!(alert_text(&empty), None);
 }

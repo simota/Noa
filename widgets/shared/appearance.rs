@@ -351,7 +351,12 @@ impl SettingsScreen {
                 .wrap(true),
         );
         let row = tree.insert(Some(root), Container::row().gap(12.0));
-        let save = tree.insert(Some(row), Button::new("保存").default_button(true));
+        let save = tree.insert(
+            Some(row),
+            Button::new("保存")
+                .default_button(true)
+                .cancel_button(false),
+        );
         let reset = tree.insert(Some(row), Button::new("標準に戻す"));
         let notice = tree.insert(
             Some(root),
@@ -557,5 +562,13 @@ mod tests {
         assert!(notice(&screen).contains("未保存"), "{}", notice(&screen));
         screen.choose(screen.font, 0);
         assert_eq!(notice(&screen), "");
+    }
+
+    #[test]
+    fn return_does_not_save_the_draft() {
+        use noa_gpui_core::Widget;
+        let screen = SettingsScreen::from_settings(Settings::default(), None);
+        let save = screen.tree.get::<Button>(screen.save).unwrap();
+        assert_eq!(save.key_equivalent(), None);
     }
 }

@@ -608,7 +608,7 @@ fn insert_button(
     disabled: bool,
     inputs: &mut Inputs,
 ) -> WidgetId {
-    // A primary button is filled but registers no Return shortcut:
+    // A visual priority must not register a global Return shortcut:
     // text-input.submit remains the sole implicit form activation.
     let button = tree.insert(
         Some(parent),

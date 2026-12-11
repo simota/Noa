@@ -552,7 +552,7 @@ impl Worker {
             Credential::Unreadable(reason) => return self.unavailable(&reason, false),
             Credential::Malformed => {
                 return self.unavailable(
-                    "認証情報の形式を認識できません（Claude Code 側で変わった可能性があります）",
+                    "認証情報から Claude Code のアクセストークンを読み取れません（claude を起動してログインし直してください）",
                     false,
                 );
             }

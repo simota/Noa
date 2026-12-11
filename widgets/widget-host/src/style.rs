@@ -54,13 +54,10 @@ pub fn grow() -> Style {
     }
 }
 
-/// A wrapping row that keeps its children at their own width.
 pub fn start_row(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
     tree.insert(Some(parent), Container::new(row(8.0)).wrap(true))
 }
 
-/// The band under the header for a screen's description and its own
-/// controls.
 pub fn sub_band(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
     tree.insert(
         Some(parent),

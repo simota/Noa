@@ -48,7 +48,6 @@ const MERGE_MARKER_BG: Color = Color::rgba(0.48, 0.20, 0.10, 0.50);
 const MERGE_BASE_BG: Color = Color::rgba(0.14, 0.25, 0.38, 0.40);
 const MERGE_ANCESTOR_BG: Color = Color::rgba(0.30, 0.30, 0.30, 0.35);
 const MERGE_BRANCH_BG: Color = Color::rgba(0.14, 0.36, 0.20, 0.42);
-/// Each diff color above, as drawn on a light background.
 const LIGHT_DIFF_COLORS: [(Color, Color); 10] = [
     (DIFF_ADD_FG, Color::rgba(0.06, 0.40, 0.17, 1.0)),
     (DIFF_ADD_BG, Color::rgba(0.20, 0.70, 0.32, 0.16)),
@@ -62,7 +61,6 @@ const LIGHT_DIFF_COLORS: [(Color, Color); 10] = [
     (MERGE_ANCESTOR_BG, Color::rgba(0.50, 0.50, 0.50, 0.14)),
 ];
 
-/// `color` for the theme's appearance: the colors above are the dark ones.
 fn diff_color(color: Color, light: bool) -> Color {
     if !light {
         return color;
@@ -198,9 +196,7 @@ pub struct RepoBrowser {
     merge_request: u64,
     /// Whether the log view holds a merge preview rather than a diff.
     shown_merge: bool,
-    /// Whether the log view's colors are the light theme's.
     shown_light: bool,
-    /// The theme changed since the log view was colored.
     appearance_changed: bool,
     /// The worktree `--worktree=PATH` asked for, until a listing can say
     /// whether it is there.
@@ -243,10 +239,7 @@ pub struct RepoBrowser {
     outer_split: WidgetId,
     browser_host: WidgetId,
     browser: WidgetId,
-    /// "フィルタを解除" in the browser while the filter hides every worktree.
     clear_filter_btn: Option<WidgetId>,
-    /// The selected worktree's state in words, under the browser whose rows
-    /// can only hold the most urgent of them.
     selection_summary: WidgetId,
     find_bar: WidgetId,
     diff_header: WidgetId,
@@ -256,9 +249,7 @@ pub struct RepoBrowser {
     side_wrap: WidgetId,
     terminal_host: WidgetId,
     terminal: WidgetId,
-    /// The terminal's height: a tab page is only as tall as its content, so
-    /// the terminal's box is sized to what the panel leaves, and the same
-    /// terminal (its focus and text) fills it.
+    /// noa-gpui 0.4's `TabView` sizes a page to its content.
     terminal_height: f32,
     commit_head: WidgetId,
     commit_table: WidgetId,
@@ -274,15 +265,10 @@ pub struct RepoBrowser {
     /// "マージ衝突を表示" / "差分に戻る" in the diff header, when offered.
     merge_btn: Option<WidgetId>,
     header: Header,
-    /// The widest the breadcrumbs may be beside the screen name and actions.
     crumbs_room: f32,
-    /// The screen name's width when last shown, which the breadcrumbs leave
-    /// to it even while the header hides it.
     title_width: f32,
     status: Status,
-    /// Merge conflicts and files edited in two worktrees, counted.
     status_attention: WidgetId,
-    /// The key hints, hidden where the window has no room for them uncut.
     status_hints: WidgetId,
 
     // Active CommandPalette overlay state.
@@ -290,8 +276,6 @@ pub struct RepoBrowser {
     recent_commands: RecentCommands,
     last_terminal_key: TerminalShown,
     pending_browser_path: Option<Vec<usize>>,
-    /// The right panel's state the user chose with its button; until then it
-    /// folds to its rail in a window too narrow for it beside the diff.
     inspector_choice: Option<bool>,
     /// The pane the user picked to receive the prompt, while the selected
     /// worktree stays `target_wt`; `None` means the worktree's primary pane.
@@ -392,7 +376,6 @@ impl RepoBrowser {
                 .tooltip(format!("右パネルの開閉 ({})", key_name(INSPECTOR_SHORTCUT))),
         );
 
-        // What the diff shows: which changes, against which base, which files.
         let view_bar = tree.insert(
             Some(root),
             Container::new(Style {
@@ -658,7 +641,6 @@ impl RepoBrowser {
             Some(terminal_host),
             Terminal::new().font_size(crate::appearance::font(12.0)),
         );
-        // The paths go to the pane this tab shows.
         let drop_zone = tree.insert(
             Some(term_page),
             FileDropZone::new()
@@ -1701,7 +1683,6 @@ impl RepoBrowser {
             .update::<Label, _>(self.selection_summary, |l, cx| l.set_text(cx, summary));
     }
 
-    /// The selected worktree's state, each part in words.
     fn selection_summary_text(&self) -> String {
         if self.comparison_pending() {
             return String::new();
@@ -2378,9 +2359,6 @@ impl RepoBrowser {
         self.set_inspector_collapsed(!collapsed);
     }
 
-    /// Lets the breadcrumbs take what the screen name and the actions leave,
-    /// collapsing their middle beyond it, then lets the shared header hide
-    /// the name if even that does not fit; whether it needs another layout.
     fn fit_header(&mut self) -> bool {
         let width = |id| self.tree.layout(id).map_or(0.0, |l| l.rect.width);
         if !self.tree.is_hidden(self.header.title) {
@@ -2404,12 +2382,16 @@ impl RepoBrowser {
         crate::chrome::header::fit(&mut self.tree, &self.header)
     }
 
-    /// The terminal height that fills the panel below the tabs, the drop
-    /// zone kept, once the panel is laid out; the least while the panel is
-    /// folded, so its rail never holds the window open.
     fn terminal_height_to_fill(&self) -> Option<f32> {
         if self.inspector_collapsed() {
             return Some(terminal_min_height());
+        }
+        let shown = self
+            .tree
+            .get::<TabView>(self.side_tabs)
+            .is_some_and(|tabs| tabs.selected() == TERMINAL_TAB);
+        if !shown {
+            return None;
         }
         let wrap = self.tree.layout(self.side_wrap)?.rect;
         let tabs = self.tree.layout(self.side_tabs)?.rect;
@@ -2424,9 +2406,8 @@ impl RepoBrowser {
         )
     }
 
-    /// Folds or opens the right panel without the rail's animation, for a
-    /// window that opens at that width: the split's restorable view state
-    /// applies a fold at once.
+    /// noa-gpui 0.4's `SplitView` folds without its animation only through
+    /// `restore_state`.
     fn open_inspector_folded(&mut self, fold: bool) {
         use noa_gpui_core::Widget as _;
         let Some(state) = self
@@ -2444,6 +2425,13 @@ impl RepoBrowser {
         });
     }
 
+    /// noa-gpui 0.4's `Terminal` drops its selection when its grid changes.
+    fn terminal_has_selection(&self) -> bool {
+        self.tree
+            .get::<Terminal>(self.terminal)
+            .is_some_and(|term| term.selected_text().is_some())
+    }
+
     fn inspector_collapsed(&self) -> bool {
         self.tree
             .get::<SplitView>(self.outer_split)
@@ -2451,7 +2439,6 @@ impl RepoBrowser {
     }
 
     fn set_inspector_collapsed(&mut self, collapsed: bool) {
-        // The rail is the way back, not a slice of the panel's content.
         self.tree.set_hidden(self.side_tabs, collapsed);
         if self.inspector_collapsed() != collapsed {
             self.tree.update::<SplitView, _>(self.outer_split, |s, cx| {
@@ -3577,7 +3564,6 @@ impl Screen for RepoBrowser {
                 self.open_inspector_folded(fold);
             }
         }
-        // The key hints only where they fit beside the status, uncut.
         self.tree.set_hidden(
             self.status_hints,
             viewport.width < STATUS_HINTS_MIN_WIDTH * crate::appearance::font(1.0),
@@ -3591,6 +3577,7 @@ impl Screen for RepoBrowser {
         }
         if let Some(height) = self.terminal_height_to_fill()
             && (height - self.terminal_height).abs() >= 1.0
+            && !(height > self.terminal_height && self.terminal_has_selection())
         {
             self.terminal_height = height;
             self.tree
@@ -3598,8 +3585,8 @@ impl Screen for RepoBrowser {
                     host.set_style(cx, terminal_host_style(height));
                 });
             self.tree.prepare(viewport, text);
-            // Lines fed at the old height scroll off its top: the pane's
-            // tail is fed again at the new one, into the same terminal.
+            // noa-gpui 0.4's `Terminal` keeps lines fed at the old height in
+            // its scrollback.
             if self.last_terminal_key != TerminalShown::Nothing {
                 self.last_terminal_key = TerminalShown::Nothing;
                 self.update_terminal();
@@ -3630,8 +3617,6 @@ impl Screen for RepoBrowser {
     }
 }
 
-/// A repository's row: its name, its changed files, and files another
-/// worktree also edits.
 fn repo_row_title(repo: &Repo) -> String {
     let mut title = format!("{}  {} ファイル", repo.name, repo.total_files());
     if repo.conflict_count() > 0 {
@@ -3640,7 +3625,6 @@ fn repo_row_title(repo: &Repo) -> String {
     title
 }
 
-/// The states of a worktree that call for attention, most urgent first.
 fn worktree_states(wt: &Worktree) -> Vec<String> {
     let mut states = Vec::new();
     if !wt.merge_conflicts.is_empty() {
@@ -3657,9 +3641,6 @@ fn worktree_states(wt: &Worktree) -> Vec<String> {
     states
 }
 
-/// A worktree's row: its branch, what needs attention, then how its agent
-/// runs and how far it stands from the base, so a narrow column cuts the
-/// least urgent part first.
 fn worktree_row_title(wt: &Worktree) -> String {
     let mut parts = worktree_states(wt);
     if matches!(wt.activity(), AgentActivity::Running | AgentActivity::Done) {
@@ -3675,8 +3656,6 @@ fn worktree_row_title(wt: &Worktree) -> String {
     }
 }
 
-/// A changed file's row: its path, a predicted merge conflict or a file
-/// another worktree also edits, then its Git status and line counts.
 fn file_row_title(wt: &Worktree, file: &ChangedFile) -> String {
     let mut title = file.path.clone();
     if wt.is_merge_conflict(&file.path) {
@@ -3694,7 +3673,6 @@ fn file_row_title(wt: &Worktree, file: &ChangedFile) -> String {
     title
 }
 
-/// Git's one-letter status of a changed file, in words.
 fn file_status_label(status: &str) -> &str {
     match status {
         "M" => "変更",
@@ -3711,7 +3689,6 @@ fn file_status_label(status: &str) -> &str {
 
 const SCREEN_NAME: &str = "Repo Browser";
 
-/// The keys of the status bar's hints, each with what it does.
 const KEY_HINTS: [(Shortcut, &str); 5] = [
     (FIND_SHORTCUT, "差分内を検索"),
     (QUOTE_SHORTCUT, "引用"),
@@ -3720,12 +3697,9 @@ const KEY_HINTS: [(Shortcut, &str); 5] = [
     (INSPECTOR_SHORTCUT, "右パネル"),
 ];
 
-/// The shared header's side padding, which the breadcrumbs' room leaves.
 const HEADER_PADDING: f32 = 16.0;
-/// Sizing the breadcrumbs, then hiding the screen name, then showing it
-/// again: each takes a layout.
 const HEADER_FIT_PASSES: usize = 3;
-/// The breadcrumbs keep at least their first and last parts readable.
+const TERMINAL_TAB: usize = 0;
 const CRUMBS_MIN_WIDTH: f32 = 160.0;
 
 fn crumbs_style(max_width: f32) -> Style {
@@ -3757,10 +3731,6 @@ fn status_row(gap: f32) -> Container {
     })
 }
 
-/// Where the data comes from, said once at the leading edge of the status
-/// bar.
-/// A live link that lets the browser neither move to nor send to a pane
-/// reads as view-only.
 fn presence(demo: bool, link: &Link, acts_on_panes: bool) -> Presence {
     match (demo, link) {
         (true, _) => Presence::demo("サンプルデータ。送信・起動は行いません"),
@@ -3911,7 +3881,6 @@ const QUOTE_SHORTCUT: Shortcut = Shortcut::command('l');
 const INSPECTOR_SHORTCUT: Shortcut = Shortcut::command('b');
 const REFRESH_SHORTCUT: Shortcut = Shortcut::command('r');
 
-/// A shortcut as this platform writes it: Mac glyphs, else key names.
 fn key_name(shortcut: Shortcut) -> String {
     shortcut.label(cfg!(target_vendor = "apple"))
 }
@@ -3943,10 +3912,7 @@ fn terminal_host_style(height: f32) -> Style {
 }
 
 const BROWSER_HEIGHT: f32 = 240.0;
-/// The window width, at 100% text, from which the status bar has room for
-/// its key hints.
 const STATUS_HINTS_MIN_WIDTH: f32 = 1100.0;
-/// Below this window width the right panel starts folded to its rail.
 const INSPECTOR_MIN_WINDOW: f32 = 960.0;
 const BROWSER_COLUMN: f32 = 310.0;
 /// The browser shows three columns (repository, worktree, file) when its
@@ -5261,6 +5227,199 @@ mod tests {
             "{}",
             shown(&screen)
         );
+    }
+
+    fn show_side_tab(screen: &mut RepoBrowser, tab: usize) {
+        screen
+            .tree
+            .update::<TabView, _>(screen.side_tabs, |tabs, cx| tabs.set_selected(cx, tab));
+    }
+
+    fn assert_settles(screen: &mut RepoBrowser, viewport: Size, text: &mut TextStore, what: &str) {
+        let mut changed = 0;
+        while screen.prepare(viewport, text) {
+            changed += 1;
+            assert!(changed < 5, "{what} {viewport:?} never settles");
+        }
+        assert!(
+            !screen.tree.wants_animation_frame(),
+            "{what} {viewport:?} keeps animating"
+        );
+        assert!(!screen.prepare(viewport, text), "{what} {viewport:?}");
+    }
+
+    #[test]
+    fn the_commit_tab_leaves_the_hidden_terminal_its_height() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        let viewport = Size::new(1280.0, 960.0);
+        screen.prepare(viewport, &mut text);
+        let height = screen.terminal_height;
+        show_side_tab(&mut screen, 2);
+        assert_settles(&mut screen, viewport, &mut text, "commit tab");
+        assert_eq!(screen.terminal_height, height);
+        show_side_tab(&mut screen, 0);
+        assert_settles(&mut screen, viewport, &mut text, "terminal tab");
+        assert_eq!(screen.terminal_height, height);
+    }
+
+    #[test]
+    fn a_selection_in_the_terminal_survives_a_taller_window() {
+        use noa_gpui_core::{Event, PointerButton};
+        use noa_gpui_scene::Point;
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(Size::new(1280.0, 800.0), &mut text);
+        let term = screen.tree().window_origin(screen.terminal).unwrap();
+        let row = Point::new(term.x + 8.0, term.y + 10.0);
+        let end = Point::new(term.x + 90.0, term.y + 10.0);
+        for event in [
+            Event::PointerDown {
+                pos: row,
+                button: PointerButton::Primary,
+            },
+            Event::PointerMove { pos: end },
+            Event::PointerUp {
+                pos: end,
+                button: PointerButton::Primary,
+            },
+        ] {
+            screen.tree.dispatch(event, &mut text);
+        }
+        let selected = |screen: &RepoBrowser| {
+            screen
+                .tree()
+                .get::<Terminal>(screen.terminal)
+                .unwrap()
+                .selected_text()
+        };
+        let before = selected(&screen).expect("the drag selects the first line");
+        assert!(!before.is_empty());
+
+        let taller = Size::new(1280.0, 960.0);
+        assert_settles(&mut screen, taller, &mut text, "selection held");
+        assert_eq!(selected(&screen), Some(before));
+
+        for event in [
+            Event::PointerDown {
+                pos: row,
+                button: PointerButton::Primary,
+            },
+            Event::PointerUp {
+                pos: row,
+                button: PointerButton::Primary,
+            },
+        ] {
+            screen.tree.dispatch(event, &mut text);
+        }
+        assert_eq!(selected(&screen), None);
+        assert_settles(&mut screen, taller, &mut text, "selection cleared");
+        let term = screen.tree().layout(screen.terminal).unwrap().rect;
+        let wrap = screen.tree().layout(screen.side_wrap).unwrap().rect;
+        assert!(term.height > wrap.height / 2.0, "{term:?} {wrap:?}");
+        let first = screen
+            .tree()
+            .get::<Terminal>(screen.terminal)
+            .unwrap()
+            .line_text(0);
+        assert!(first.contains("Claude Code"), "{first:?}");
+    }
+
+    #[test]
+    fn prepare_settles_when_nothing_changes() {
+        let sizes = [
+            Size::new(1440.0, 900.0),
+            Size::new(1280.0, 960.0),
+            Size::new(720.0, 640.0),
+        ];
+        for viewport in sizes {
+            for mode in [DiffMode::Unstaged, DiffMode::Staged, DiffMode::VsMain] {
+                for tab in 0..3 {
+                    let mut screen = RepoBrowser::demo();
+                    let mut text = TextStore::new(Default::default());
+                    screen.prepare(viewport, &mut text);
+                    screen.set_diff_mode(mode, &mut text);
+                    show_side_tab(&mut screen, tab);
+                    assert_settles(
+                        &mut screen,
+                        viewport,
+                        &mut text,
+                        &format!("demo {mode:?} tab {tab}"),
+                    );
+                }
+            }
+            let mut screen = RepoBrowser::demo();
+            let mut text = TextStore::new(Default::default());
+            screen.show_first_merge(&mut text);
+            assert_settles(&mut screen, viewport, &mut text, "demo merge");
+            screen.show_first_commit(&mut text);
+            assert_settles(&mut screen, viewport, &mut text, "demo commit");
+            screen.open_find_bar();
+            assert_settles(&mut screen, viewport, &mut text, "demo find bar");
+            screen.tokens = vec!["branch:nothing-matches".into()];
+            screen.sync_views(&mut text);
+            assert_settles(&mut screen, viewport, &mut text, "demo filtered out");
+        }
+        let links = [
+            Link::Live,
+            Link::Connecting,
+            Link::Local("server-enable がオフです".into()),
+            Link::Down("Noa is not running".into()),
+        ];
+        let live_at = |viewport: Size, snap: Snapshot| {
+            let (channel, feed) = test_channel();
+            let mut h = LiveHarness {
+                screen: RepoBrowser::live(channel),
+                text: TextStore::new(Default::default()),
+                feed,
+            };
+            h.feed.snapshots.send(snap).unwrap();
+            h.screen.prepare(viewport, &mut h.text);
+            h
+        };
+        for viewport in sizes {
+            for link in &links {
+                let mut snap = snapshot(DiffMode::Unstaged, Some(("a.rs", "+a v1")));
+                snap.link = link.clone();
+                let mut h = live_at(viewport, snap);
+                assert_settles(&mut h.screen, viewport, &mut h.text, &format!("{link:?}"));
+            }
+            let mut h = live_at(viewport, snapshot_with_paneless_worktree());
+            h.screen.sel_wt = 1;
+            h.screen.sync_views(&mut h.text);
+            assert_settles(&mut h.screen, viewport, &mut h.text, "paneless worktree");
+        }
+    }
+
+    #[test]
+    fn prepare_settles_after_the_window_narrows_and_the_user_folds_the_panel() {
+        let finish_animations = |screen: &mut RepoBrowser, viewport: Size, text: &mut TextStore| {
+            let mut now = screen.tree.now();
+            for _ in 0..600 {
+                if !screen.tree.wants_animation_frame() {
+                    return;
+                }
+                now += 1.0 / 60.0;
+                screen.tree.animate(now, text);
+                screen.prepare(viewport, text);
+            }
+            panic!("{viewport:?} animates for ten seconds");
+        };
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        let wide = Size::new(1280.0, 960.0);
+        let narrow = Size::new(720.0, 640.0);
+        assert_settles(&mut screen, wide, &mut text, "wide");
+        screen.prepare(narrow, &mut text);
+        finish_animations(&mut screen, narrow, &mut text);
+        assert_settles(&mut screen, narrow, &mut text, "narrowed");
+        screen.prepare(wide, &mut text);
+        finish_animations(&mut screen, wide, &mut text);
+        assert_settles(&mut screen, wide, &mut text, "widened");
+        screen.toggle_inspector();
+        screen.prepare(wide, &mut text);
+        finish_animations(&mut screen, wide, &mut text);
+        assert_settles(&mut screen, wide, &mut text, "folded by the user");
     }
 
     #[test]

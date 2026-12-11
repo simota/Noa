@@ -91,11 +91,14 @@ pub(super) fn insert(
             let lead = primary && index == 0 && *scope == FixScope::MustFix;
             let button = tree.insert(
                 Some(row),
-                if lead {
-                    emphasis::button(agent.command(), Emphasis::Primary).default_button(true)
-                } else {
-                    emphasis::button(agent.command(), Emphasis::Normal)
-                }
+                emphasis::button(
+                    agent.command(),
+                    if lead {
+                        Emphasis::Primary
+                    } else {
+                        Emphasis::Normal
+                    },
+                )
                 .control_size(ControlSize::Small),
             );
             tree.set_accessible_label(button, format!("{} に{label}の修正を依頼", agent.command()));

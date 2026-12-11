@@ -24,7 +24,7 @@ use verify::model::types::{
 };
 
 use super::defects::filter_row;
-use super::{Action, caption, fill, keep_scroll, note, scroll_column, spacer, tag};
+use super::{Action, caption, fill, keep_scroll, note, scroll_column, spacer, state, tag};
 
 /// What kind of evidence an item is, as the filter names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -308,14 +308,14 @@ pub(super) fn rerun_details(tree: &mut UiTree, parent: WidgetId, item: &Evidence
         Some(column),
         Container::wrapping_row(crate::appearance::space(6.0), crate::appearance::space(4.0)),
     );
-    tag(tree, line, text, rerun_tone(item));
+    state(tree, line, text, rerun_tone(item));
     let log = match rerun {
         Rerun::Matched { log, .. }
         | Rerun::Differed { log, .. }
         | Rerun::TimedOut { log }
         | Rerun::NotRun { log, .. } => log,
     };
-    tag(
+    state(
         tree,
         line,
         if log.is_some() {

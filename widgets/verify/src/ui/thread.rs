@@ -20,7 +20,7 @@ use super::evidence::{self, Kind};
 use super::fix::{self, FixOffer};
 use super::{
     Action, body, caption, card, decision_tone, heading, keep_scroll, note, ruling_tone,
-    scroll_column, severity_tone, status_tone, tag,
+    scroll_column, severity_tone, state, status_tone, tag,
 };
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::text::{STRONG, Text};
@@ -99,7 +99,7 @@ fn ruling_card(
         Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
     caption(tree, top, format!("R{}", ruling.round));
-    tag(tree, top, ruling.kind.label(), ruling_tone(ruling.kind));
+    state(tree, top, ruling.kind.label(), ruling_tone(ruling.kind));
     if !ruling.rationale.is_empty() {
         body(tree, box_, ruling.rationale.clone());
     }
@@ -220,8 +220,8 @@ fn criterion(
         Tone::Neutral,
     );
     match session.ruling(id) {
-        Some(r) => tag(tree, head, r.kind.label(), ruling_tone(r.kind)),
-        None => tag(tree, head, "未判定", Tone::Neutral),
+        Some(r) => state(tree, head, r.kind.label(), ruling_tone(r.kind)),
+        None => state(tree, head, "未判定", Tone::Neutral),
     }
     if c.edited {
         tag(tree, head, "あなたが変更", Tone::Warning);
@@ -283,7 +283,7 @@ fn criterion(
                     .weight(600),
             );
             caption(tree, top, format!("R{}", r.round));
-            tag(
+            state(
                 tree,
                 top,
                 format!("{} {}", r.outcome.mark(), r.outcome.label()),
@@ -350,7 +350,7 @@ fn criterion(
                 .weight(600),
         );
         caption(tree, top, format!("R{}", ch.round));
-        tag(
+        state(
             tree,
             top,
             format!("⇄ {}", ch.outcome.label()),
@@ -392,7 +392,7 @@ fn defect(
         session.category_label(&d.category),
         Tone::Neutral,
     );
-    tag(tree, head, d.status.label(), status_tone(d.status));
+    state(tree, head, d.status.label(), status_tone(d.status));
     caption(tree, head, d.confidence.label());
     tree.insert(
         Some(list),
@@ -476,7 +476,7 @@ fn defect(
                 .weight(600),
         );
         caption(tree, top, format!("R{}", ch.round));
-        tag(
+        state(
             tree,
             top,
             format!("⇄ {}", ch.outcome.label()),
@@ -522,7 +522,7 @@ fn overview(
                     .align_items(AlignItems::CENTER),
             );
             caption(tree, top, "総合判定");
-            tag(tree, top, v.decision.label(), decision_tone(v.decision));
+            state(tree, top, v.decision.label(), decision_tone(v.decision));
             body(tree, c, v.rationale.clone());
             if !v.blocking.is_empty() {
                 caption(tree, c, "合格を妨げるもの");

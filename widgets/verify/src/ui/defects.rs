@@ -11,7 +11,9 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use verify::model::types::{Agreement, Defect, DefectStatus, PartId, Session, Severity};
 
-use super::{Action, caption, keep_scroll, note, scroll_column, severity_tone, status_tone, tag};
+use super::{
+    Action, caption, keep_scroll, note, scroll_column, severity_tone, state, status_tone, tag,
+};
 
 /// What the board shows. An empty set means every value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,7 +359,7 @@ pub(super) fn insert(
             session.category_label(&d.category),
             Tone::Neutral,
         );
-        tag(tree, top, d.status.label(), status_tone(d.status));
+        state(tree, top, d.status.label(), status_tone(d.status));
         let tally = session.tally(d);
         caption(
             tree,

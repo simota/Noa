@@ -9,6 +9,8 @@ mod chrome {
     pub mod controls;
     pub mod emphasis;
     pub mod header;
+    pub mod link;
+    pub mod look;
     pub mod status;
     pub mod text;
 }

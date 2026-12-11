@@ -18,7 +18,7 @@ use verify::model::types::{
 
 use crate::chrome::text::{STRONG, Text};
 
-use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, tag};
+use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, state, tag};
 
 /// A verifier column's width at 100 % text; the columns grow with the
 /// text when there is room and narrow no further than [`CELL_MIN`], so six
@@ -496,7 +496,7 @@ pub(super) fn insert(
                 );
                 let mut lines = cell.lines().into_iter();
                 if let Some(result) = lines.next() {
-                    tag(tree, press, result, cell.tone());
+                    state(tree, press, result, cell.tone());
                 }
                 for line in lines {
                     tree.insert(
@@ -515,7 +515,7 @@ pub(super) fn insert(
         }
         let at = cell_box(tree, row, RULING, RULING);
         match session.ruling(&criterion.id) {
-            Some(r) => tag(tree, at, r.kind.label(), ruling_tone(r.kind)),
+            Some(r) => state(tree, at, r.kind.label(), ruling_tone(r.kind)),
             None => caption(tree, at, "未判定"),
         }
     }

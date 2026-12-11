@@ -36,8 +36,6 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     }
 }
 
-/// A brief's state beside `prefix`: a tag while it needs watching, muted
-/// text once it is submitted.
 pub(super) fn receipt_state(tree: &mut UiTree, parent: WidgetId, prefix: &str, receipt: &Receipt) {
     let (state, tone) = delivery(receipt);
     let label = if prefix.is_empty() {

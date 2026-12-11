@@ -253,14 +253,8 @@ impl Discussion {
                 Some(hold),
                 Switch::new(session.hold).control_size(control_size(ControlSize::Small)),
             );
-            self.tree.set_accessible_label(
-                switch,
-                if session.hold {
-                    "ラウンドごとに停止: オン。司会の要約のあと、次のラウンドを始める前に止まります"
-                } else {
-                    "ラウンドごとに停止: オフ。ラウンドを続けて進めます"
-                },
-            );
+            self.tree
+                .set_accessible_label(switch, super::hold_label(session.hold));
             self.actions.push((switch, Action::SetHold(!session.hold)));
             if session.waits_to_continue() {
                 let go = self.tree.insert(

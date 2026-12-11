@@ -150,24 +150,3 @@ pub fn column_tone(column: Column) -> Tone {
         Column::Done => Tone::Success,
     }
 }
-
-pub fn alert_strip(tree: &mut UiTree, root: WidgetId) -> WidgetId {
-    tree.insert(
-        Some(root),
-        Container::new(Style {
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            align_items: AlignItems::CENTER,
-            gap: gap(8.0),
-            flex_shrink: 0.0,
-            padding: LayoutRect {
-                left: length(GUTTER),
-                right: length(GUTTER),
-                top: length(crate::appearance::space(6.0)),
-                bottom: length(crate::appearance::space(6.0)),
-            },
-            ..Default::default()
-        })
-        .background(Role::SurfaceAlt),
-    )
-}

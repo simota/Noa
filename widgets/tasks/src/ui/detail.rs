@@ -33,6 +33,7 @@ use super::organizer::Controls;
 use super::relations::{self, Summary};
 use super::style::{self, gap};
 use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::{Look, state_mark};
 use crate::chrome::text::Text;
 
 /// A problem's or a failure's colour.
@@ -80,10 +81,7 @@ pub(super) fn insert(
         Some(head),
         Tag::new(task.r#ref.badge()).tone(style::source_tone(task.r#ref.source())),
     );
-    tree.insert(
-        Some(head),
-        Tag::new(col.label()).tone(style::column_tone(col)),
-    );
+    state_mark(tree, head, Look::new(style::column_tone(col), col.label()));
     tree.insert(
         Some(pane),
         Label::new(task.title.clone())

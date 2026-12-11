@@ -680,7 +680,7 @@ fn j_past_the_bottom_of_a_column_scrolls_the_selected_card_into_view() {
 fn notice(screen: &Tasks) -> String {
     screen
         .tree
-        .get::<Label>(screen.notice)
+        .get::<Label>(screen.notice_alert.body)
         .unwrap()
         .text()
         .to_owned()
@@ -759,10 +759,10 @@ fn header(screen: &Tasks) -> (String, Option<String>) {
         .unwrap()
         .text()
         .to_owned();
-    let failure = (!screen.tree.is_hidden(screen.gh_failure)).then(|| {
+    let failure = (!screen.tree.is_hidden(screen.gh_alert.body)).then(|| {
         screen
             .tree
-            .get::<Label>(screen.gh_failure)
+            .get::<Label>(screen.gh_alert.body)
             .unwrap()
             .text()
             .to_owned()
@@ -1784,6 +1784,10 @@ fn shown_text(tree: &UiTree, id: WidgetId) -> Vec<String> {
         .collect()
 }
 
+fn alerts_hidden(screen: &Tasks) -> bool {
+    screen.tree.is_hidden(screen.notice_alert.band) && screen.tree.is_hidden(screen.gh_alert.band)
+}
+
 fn on_screen(screen: &Tasks) -> Vec<String> {
     shown_text(&screen.tree, screen.tree.root().unwrap())
 }
@@ -1813,7 +1817,7 @@ fn the_demo_is_said_once_in_the_status_bar_and_never_by_a_live_feed() {
     for word in [badge, demo::DEMO_SENTENCE] {
         assert_eq!(shown.iter().filter(|s| *s == word).count(), 1, "{word}");
     }
-    assert!(demo.tree.is_hidden(demo.alerts), "the demo is not a notice");
+    assert!(alerts_hidden(&demo), "the demo is not a notice");
 
     let (live, _, _) = screen_on(demo::view());
     let shown = on_screen(&live);
@@ -1831,14 +1835,14 @@ fn the_alert_strip_shows_while_a_notice_or_a_github_failure_stands() {
     }));
     let mut text = TextStore::new(Default::default());
     screen.prepare(window(), &mut text);
-    assert!(screen.tree.is_hidden(screen.alerts));
+    assert!(alerts_hidden(&screen));
 
     screen.select_ref(&local("t-5"));
     key(&mut screen, &mut text, 'x');
-    assert!(!screen.tree.is_hidden(screen.alerts));
+    assert!(!alerts_hidden(&screen));
     assert!(on_screen(&screen).contains(&notice(&screen)));
     key(&mut screen, &mut text, 'j');
-    assert!(screen.tree.is_hidden(screen.alerts), "the notice gave way");
+    assert!(alerts_hidden(&screen), "the notice gave way");
 
     let mut failed = view.clone();
     failed.github.failure = Some(GhFailure::Timeout);
@@ -1850,10 +1854,7 @@ fn the_alert_strip_shows_while_a_notice_or_a_github_failure_stands() {
 
     views.borrow_mut().push(view);
     screen.woken(&mut text);
-    assert!(
-        screen.tree.is_hidden(screen.alerts),
-        "a good listing clears it"
-    );
+    assert!(alerts_hidden(&screen), "a good listing clears it");
 }
 
 #[test]

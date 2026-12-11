@@ -28,8 +28,10 @@ const CELL_MIN: f32 = 56.0;
 /// The ruling column holds one tag, whose text does not scale.
 const RULING: f32 = 76.0;
 /// The criterion column's width at 100 % text when the cells need room:
-/// it grows with the text and narrows with the cells, to no less than this.
-const NAME_MIN: f32 = 140.0;
+/// it grows with the text and narrows once the cells are at [`CELL_MIN`],
+/// down to what the narrowest centre pane leaves it.
+const NAME: f32 = 140.0;
+const CELL_SHRINK: f32 = 8.0;
 
 /// A question a person can ask of the latest results and rulings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -274,7 +276,7 @@ fn cell_box(tree: &mut UiTree, parent: WidgetId, basis: f32, min: f32) -> Widget
             },
             flex_basis: length(basis),
             flex_grow: 0.0,
-            flex_shrink: 1.0,
+            flex_shrink: CELL_SHRINK,
             align_items: AlignItems::CENTER,
             justify_content: JustifyContent::CENTER,
             ..Default::default()
@@ -295,9 +297,9 @@ fn name_box(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
             flex_direction: FlexDirection::Column,
             flex_grow: 1.0,
             flex_shrink: 1.0,
-            flex_basis: length(crate::appearance::font(NAME_MIN)),
+            flex_basis: length(crate::appearance::font(NAME)),
             min_size: LayoutSize {
-                width: length(NAME_MIN),
+                width: length(0.0),
                 height: auto(),
             },
             gap: super::gap(2.0),
@@ -399,6 +401,7 @@ pub(super) fn insert(
         let press = tree.insert(
             Some(grid),
             Container::new(Style {
+                flex_direction: FlexDirection::Column,
                 size: LayoutSize {
                     width: percent(1.0),
                     height: auto(),
@@ -441,8 +444,7 @@ pub(super) fn insert(
         ));
         let line = tree.insert(
             Some(name),
-            Container::row()
-                .gap(crate::appearance::space(4.0))
+            Container::wrapping_row(crate::appearance::space(4.0), 2.0)
                 .align_items(AlignItems::CENTER),
         );
         tree.insert(

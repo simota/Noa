@@ -41,8 +41,8 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
-    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Tag, TextChanged, Toast,
-    Toggled, Tone,
+    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag,
+    TextChanged, Toast, Toggled, Tone,
 };
 use noa_gpui_core::{
     DragData, Event as UiEvent, Message as UiMessage, Role, Style, Theme, UiTree, WidgetId,
@@ -1543,6 +1543,7 @@ impl Verify {
             self.refresh_past();
             self.built = None;
         }
+        let answered = latest.is_some() || !notices.is_empty();
         if let Some(snapshot) = latest {
             self.link = snapshot.link;
             if self.read_only {
@@ -1586,6 +1587,24 @@ impl Verify {
             }
         }
         self.rebuild_if_changed(text);
+        if answered {
+            self.show_session_hold();
+        }
+    }
+
+    fn show_session_hold(&mut self) {
+        let Some(hold) = self.session.as_ref().map(|s| s.hold) else {
+            return;
+        };
+        if let Some(switch) = self
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::SetHold(_)))
+            .map(|(id, _)| *id)
+        {
+            self.tree
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
+        }
     }
 
     fn rebuild_if_changed(&mut self, text: &mut TextStore) {

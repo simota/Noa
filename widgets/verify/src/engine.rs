@@ -610,7 +610,7 @@ pub struct Engine {
     /// it starts on the first tick after every one is made.
     pending_start: bool,
     /// Whether that start goes past the hold (次のラウンドへ asked for it);
-    /// ラウンド後に停止 turned on meanwhile takes it back.
+    /// ラウンドごとに停止 turned on meanwhile takes it back.
     pending_go: bool,
 }
 

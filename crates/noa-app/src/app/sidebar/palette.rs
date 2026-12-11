@@ -13,7 +13,7 @@ use super::*;
 use crate::theme_settings::{
     Liveness, RowDraft, SettingsListItem, SettingsRowKind, Swatch, ThemeSettings,
     ThemeSettingsMode, attribute_chip_segments, contrast_label, match_count_label, sample_lines,
-    sample_swatches, settings_list_window, settings_row_display_value,
+    sample_swatches, settings_footer_hints, settings_list_window, settings_row_display_value,
 };
 
 /// Corner radius (logical px) of a modal overlay card (H) — the shared
@@ -1946,29 +1946,13 @@ fn settings_rows_overlay_text(
     }
     sgr_reset(&mut out);
 
-    let hints = if search_active {
-        footer_hints(
-            &[
-                ("\u{2191}\u{2193}", "Navigate", true),
-                ("Enter", "Go to setting", false),
-                ("Tab", "Show all", false),
-                ("Esc", "Cancel", false),
-            ],
-            cols as usize,
-        )
-    } else {
-        footer_hints(
-            &[
-                ("\u{2191}\u{2193}", "Navigate", true),
-                ("\u{2190}\u{2192}", "Change", false),
-                ("Tab", "Search", true),
-                ("Delete", "Reset", true),
-                ("Enter", "Save", false),
-                ("Esc", "Cancel", false),
-            ],
-            cols as usize,
-        )
-    };
+    let hints = footer_hints(
+        &settings_footer_hints(search_active)
+            .iter()
+            .map(|hint| (hint.key, hint.action, hint.optional))
+            .collect::<Vec<_>>(),
+        cols as usize,
+    );
     write_card_footer(
         &mut out,
         footer_row,

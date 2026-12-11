@@ -829,13 +829,22 @@ fn view_model_drops_headings_while_a_query_is_typed() {
 fn settings_footer_hints_follow_the_search_state() {
     let mut state = ThemeSettings::open(settings_init());
     let footer = theme_settings_view_model(&state).footer;
-    assert!(footer.0.contains("\u{2318}\u{232b} Reset"), "{}", footer.0);
-    assert!(footer.0.contains("\u{21e5} Search"), "{}", footer.0);
-    assert_eq!(footer.1, super::model::Tone::Muted);
+    assert_eq!(
+        footer,
+        (
+            crate::theme_settings::footer_text(ThemeSettingsMode::Settings, false, None).0,
+            super::model::Tone::Muted
+        )
+    );
+    assert!(footer.0.contains(" Reset"), "{}", footer.0);
     state.toggle_settings_search();
     let footer = theme_settings_view_model(&state).footer;
-    assert!(footer.0.contains("\u{23ce} Go to setting"), "{}", footer.0);
-    assert!(footer.0.contains("\u{21e5} Show all"), "{}", footer.0);
+    assert_eq!(
+        footer.0,
+        crate::theme_settings::footer_text(ThemeSettingsMode::Settings, true, None).0
+    );
+    assert!(footer.0.contains(" Go to setting"), "{}", footer.0);
+    assert!(footer.0.contains(" Show all"), "{}", footer.0);
 }
 
 #[test]

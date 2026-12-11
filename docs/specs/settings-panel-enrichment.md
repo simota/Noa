@@ -58,7 +58,7 @@ Per the magi verdict (2026-07-11, not to be re-litigated), the adopted scope is 
 - R-3 (always-on badges for all rows): Derive "Live"/"Next launch" badges from `SettingsRowKind::is_live()` (existing, static classification) and display them at all times on all 16 rows (20 after nice#9 is adopted), regardless of `touched` state. Keep this as a signal independent of R-1's reason-annotated note, so both coexist (zero misleading display — resolving the current issue where an unedited commit-only row is indistinguishable from a live row at a glance).
 - R-4 (eliminate per-frame clone): Remove `session.state.clone()` (a full clone of `ThemeSettings`, including `filtered: Vec<ThemeMatch>` up to 574 entries) at `app/render.rs:48`. Make `ThemeSettingsSession.state` an `Arc<ThemeSettings>`; the render path uses `Arc::clone` (a refcount bump only), and mutating methods go through `Arc::make_mut`.
 - R-5 (fuzzy search over settings rows): Repurpose `command_palette::fuzzy_match` to fuzzy-search the 16 (20) Settings-mode rows by label. Empty query shows all rows; no matches shows zero rows.
-- R-6 (description for the selected row): Add a static one-line description to every `SettingsRowKind`, and display it in the view for the currently selected row (both the AppKit card and the wgpu text card).
+- R-6 (description for the selected row): Add a static one-line description to every `SettingsRowKind`, and display it in the view for the highlighted row — the selected row, or while searching the search highlight, with no description when nothing matches (both the AppKit card and the wgpu text card).
 - R-7 (Reset to Default): Add an operation to reset the currently selected row, per-row, to the default value derived from `noa_config::StartupConfig::default()`.
 - R-8 (zero existing regressions, hard gate): Do not change the externally observable behavior of the existing 16 rows' values, key operations, commit/revert, or restart-note detection logic in any way. All existing tests in `theme_settings/tests.rs` (981 lines) and `app/input_ops/theme_settings.rs` must stay green without modification.
 
@@ -310,12 +310,12 @@ L4:
 
 ## Addendum B — UX design (Vision, binding)
 
-- Search row: below the section header (`settings_top` slot), hidden entirely when inactive; active row = mono 12pt muted `/{query}` (byte-identical convention to Theme filter). `needed()` unconditionally adds `description_h(19)`, plus `16` when search active.
+- Search row: the line above the rows; inactive = mono 12pt muted `/ Press Tab to search settings`, active = mono 12pt muted `/{query}` (byte-identical convention to Theme filter) on the same line. `needed()` unconditionally adds `description_h(19)`; an open search adds no height.
 - Badges: label column slack — label w 220→170; badge x=196 w=44 right-aligned 9.5pt semibold. `LIVE` (accent) for `is_live()==true` rows; `ON LAUNCH` (muted) for the rest. Never depends on `touched`. Do NOT use "●" (semantic collision with section-focus glyph).
 - RestartReason display: `None` → nothing; `CommitOnly` → `(restart to apply)` (existing string); `OpaqueStartup` → `(opaque window — restart to preview)`.
 - Descriptions: fixed one-line slot directly above the footer (12pt regular muted); never positioned under the selected row. 16 static strings per Vision's table (SettingsRowKind::description()).
 - Keys: `Tab` toggles search (SettingsRows only; Theme mode keeps no-op). `Enter` in search = confirm highlighted row + exit search; `Tab` again = exit restoring pre-search selection; `Esc` unchanged (whole-overlay cancel, never search-only). Reset = bare `Delete` (NamedKey::Delete; rejected: `r` collides with text entry, Backspace-hold needs a new primitive, cmd+Delete breaks bare-key vocabulary).
-- Footer hint: `↑↓ Navigate   ←→ Change   ⇥ Search   ⌘⌫ Reset   ⏎ Save   Esc Cancel` (native card; the wgpu card says `Delete Reset`).
+- Footer hint: `↑↓ Navigate   ←→ Change   ⇥ Search   ⌦/⌘⌫ Reset   ⏎ Save   Esc Cancel` on macOS; the non-macOS card names the same keys as `Tab`, `Delete/Super+Backspace` and `Enter`. Both cards take it from `settings_footer_hints`.
 - Empty state: `No settings match "{query}"` centered in the list area (muted 12.5pt).
 - wgpu fallback row format: `{badge:<10}{label:<22}{value}{reason}` — badge words identical to AppKit. Search/description/footer lines mirror AppKit content.
 - Implementation-time recommendation (non-mandatory): brief highlight feedback on Reset (reuse tint_layer pattern).
@@ -328,7 +328,7 @@ From Ripple (Conditional-Go conditions):
 
 From Echo (adopted design refinements):
 - C-3 (MAJOR-1): while search is active, the footer hint switches to a search-specific string (e.g. `Enter confirm row   Tab exit search   Esc cancel`) — Enter's row-confirm (vs save) meaning must be visible in the moment.
-- C-4 (MAJOR-2): Reset accepts BOTH `NamedKey::Delete` (forward delete) and `Cmd+Backspace` (laptop-reachable alias; bare Backspace stays text-delete). The native footer names `⌘⌫ Reset`, the key every Mac keyboard has; the wgpu footer names `Delete Reset`.
+- C-4 (MAJOR-2): Reset accepts BOTH `NamedKey::Delete` (forward delete) and `Cmd+Backspace` (laptop-reachable alias; bare Backspace stays text-delete). Both footers name both reset keys (`⌦/⌘⌫` on macOS, `Delete/Super+Backspace` elsewhere).
 - C-5 (MAJOR-3): the brief Reset highlight feedback (tint_layer pattern) is MANDATORY, not optional — it is the only misfire detection cue.
 - C-6 (MODERATE-4): the badge derives from *effective* liveness: a live-class row downgraded by `RestartReason::OpaqueStartup` shows `ON LAUNCH` (muted) for that session, not `LIVE`. Zero-lie display is per-session truth.
 - C-7 (MODERATE-5, accepted deviation): Settings search row stays hidden when inactive (differs from Theme's always-visible filter row) — accepted for vertical-budget reasons; revisit only if user feedback contradicts.

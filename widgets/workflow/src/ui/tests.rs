@@ -1437,7 +1437,7 @@ fn demo_and_connection_states_are_named_once_in_the_status_bar() {
     let presence = |screen: &WorkflowScreen| {
         screen
             .tree
-            .get::<Tag>(screen.status_bar.presence)
+            .get::<Tag>(screen.status_bar.badge)
             .unwrap()
             .text()
             .to_string()

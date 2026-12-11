@@ -1,5 +1,4 @@
 mod canvas;
-mod chrome;
 mod editor;
 mod evidence;
 mod style;
@@ -12,7 +11,7 @@ use std::path::PathBuf;
 
 use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, ButtonStyle, Container, ControlSize, Label, PopUpButton, ScrollView,
+    Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView, SegmentMode,
     SegmentedControl, SelectionChanged, Tag, TextArea, TextChanged, TextField, TextView, Tone,
 };
 use noa_gpui_core::{
@@ -26,6 +25,65 @@ use workflow::model::{AgentChoice, AgentPreset, NodeKind, NodeState, WorkflowDef
 use workflow::runner::{Connection, Intent, View};
 
 use editor::Editor;
+
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::header::{self, Header};
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::status::{self, Presence, StatusBar};
+use crate::chrome::text::Text;
+
+const SCREEN_NAME: &str = "Workflow";
+const STATUS_WIDTH: (f32, f32) = (140.0, 360.0);
+
+struct Chrome {
+    band: Header,
+    state_tag: WidgetId,
+    state_word: WidgetId,
+    prepare: WidgetId,
+    validate: WidgetId,
+    save: WidgetId,
+    nav: WidgetId,
+    views: WidgetId,
+    toolbar: WidgetId,
+}
+
+fn insert_chrome(tree: &mut UiTree, root: WidgetId) -> Chrome {
+    let band = header::header(tree, root, SCREEN_NAME);
+    let state_tag = tree.insert(Some(band.tags), Tag::new(""));
+    let state_word = tree.insert(Some(band.tags), Text::Note.label(""));
+    let action =
+        |label: &str| emphasis::button(label, Emphasis::Normal).control_size(ControlSize::Small);
+    let prepare = tree.insert(Some(band.actions), action("新しい実行を準備"));
+    let validate = tree.insert(
+        Some(band.actions),
+        action("フローを検査").tooltip("型・接続・到達性・承認条件・上限を確認します"),
+    );
+    let save = tree.insert(Some(band.actions), action("保存"));
+    let nav = tree.insert(
+        Some(root),
+        Container::wrapping_row(14.0, 6.0)
+            .padding(crate::appearance::space(8.0))
+            .align_items(AlignItems::CENTER)
+            .background(Role::Surface),
+    );
+    let views = tree.insert(Some(nav), Container::row());
+    let toolbar = tree.insert(
+        Some(nav),
+        Container::wrapping_row(6.0, 6.0).align_items(AlignItems::CENTER),
+    );
+    Chrome {
+        band,
+        state_tag,
+        state_word,
+        prepare,
+        validate,
+        save,
+        nav,
+        views,
+        toolbar,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -148,8 +206,8 @@ struct Drag {
 
 pub(crate) struct WorkflowScreen {
     tree: UiTree,
-    header: chrome::Header,
-    status_bar: chrome::StatusBar,
+    header: Chrome,
+    status_bar: StatusBar,
     view_tabs: Vec<Tab>,
     views: Option<WidgetId>,
     body: WidgetId,
@@ -399,7 +457,7 @@ impl WorkflowScreen {
             None,
             Container::new(style::root()).background(Role::Background),
         );
-        let header = chrome::header(&mut tree, root);
+        let header = insert_chrome(&mut tree, root);
         let palette = tree.insert(
             Some(root),
             Container::wrapping_row(8.0, 8.0)
@@ -407,7 +465,7 @@ impl WorkflowScreen {
                 .background(Role::SurfaceAlt),
         );
         let body = tree.insert(Some(root), Container::new(style::column()));
-        let status_bar = chrome::status_bar(&mut tree, root);
+        let (status_bar, _) = status::status_bar(&mut tree, root, STATUS_WIDTH);
         let mut actions = vec![
             (header.save, Action::Save),
             (header.validate, Action::Validate),
@@ -416,7 +474,8 @@ impl WorkflowScreen {
         for kind in NodeKind::ALL {
             let button = tree.insert(
                 Some(palette),
-                Button::new(format!("＋ {}", kind.label())).control_size(ControlSize::Small),
+                emphasis::button(format!("＋ {}", kind.label()), Emphasis::Normal)
+                    .control_size(ControlSize::Small),
             );
             actions.push((button, Action::Add(kind)));
         }
@@ -505,7 +564,7 @@ impl WorkflowScreen {
     fn button(&mut self, parent: WidgetId, title: impl Into<String>, action: Action) -> WidgetId {
         let id = self.tree.insert(
             Some(parent),
-            Button::new(title).control_size(ControlSize::Small),
+            emphasis::button(title, Emphasis::Normal).control_size(ControlSize::Small),
         );
         if matches!(
             action,
@@ -521,11 +580,25 @@ impl WorkflowScreen {
         self.actions.push((id, action));
         id
     }
-    fn state_line(&mut self, parent: WidgetId, state: NodeState, text: String) {
-        if style::state_is_quiet(state) {
-            self.label(parent, text, 12.0, true);
-        } else {
-            self.tag(parent, text, style::state_tone(state));
+    fn state_row(
+        &mut self,
+        parent: WidgetId,
+        subject: Option<String>,
+        look: Look,
+        detail: Option<String>,
+    ) {
+        let row = self.tree.insert(
+            Some(parent),
+            Container::row()
+                .gap(crate::appearance::space(8.0))
+                .align_items(AlignItems::CENTER),
+        );
+        if let Some(subject) = subject {
+            self.tree.insert(Some(row), Text::Body.label(subject));
+        }
+        state_mark(&mut self.tree, row, look);
+        if let Some(detail) = detail {
+            self.tree.insert(Some(row), Text::Note.label(detail));
         }
     }
     fn tag(&mut self, parent: WidgetId, text: impl Into<String>, tone: Tone) {
@@ -534,12 +607,7 @@ impl WorkflowScreen {
             .insert(Some(row), Tag::new(text.into()).tone(tone));
     }
     fn section(&mut self, parent: WidgetId, title: &str) {
-        self.tree.insert(
-            Some(parent),
-            Label::new(title)
-                .font_size(crate::appearance::font(13.0))
-                .weight(650),
-        );
+        self.tree.insert(Some(parent), Text::Heading.label(title));
     }
 
     fn evidence_buttons(
@@ -661,24 +729,18 @@ impl WorkflowScreen {
         self.fields.retain(|(id, _)| self.tree.contains(*id));
     }
 
-    fn presence(&self) -> chrome::Presence {
-        let (label, tone, sentence) = if self.saved_sample {
-            (
-                "デモ",
-                Tone::Neutral,
-                "保存済み実行の表示サンプルです。読み取り専用で、実処理は行いません",
-            )
-        } else if self.is_saved_run() {
+    fn presence(&self) -> Presence {
+        if self.saved_sample {
+            return Presence::demo("保存済み実行のサンプル。読み取り専用で実処理は行いません");
+        }
+        if self.demo {
+            return Presence::demo("実エージェントの起動・PR作成は行いません");
+        }
+        let (word, tone, sentence) = if self.is_saved_run() {
             (
                 "読み取り専用",
                 Tone::Neutral,
                 "エージェントの起動や結果の再利用は行いません",
-            )
-        } else if self.demo {
-            (
-                "デモ",
-                Tone::Neutral,
-                "実エージェントの起動・PR作成は行いません",
             )
         } else if !self.view.can_control && self.channel.is_some() {
             (
@@ -701,11 +763,7 @@ impl WorkflowScreen {
                 }
             }
         };
-        chrome::Presence {
-            label,
-            tone,
-            sentence,
-        }
+        Presence::new(word, tone, sentence)
     }
 
     fn available_tabs(&self) -> Vec<Tab> {
@@ -721,15 +779,36 @@ impl WorkflowScreen {
         if self.views.is_none() || tabs != self.view_tabs {
             let labels: Vec<_> = tabs.iter().map(|tab| tab.label()).collect();
             let selected = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
-            self.views = Some(chrome::views(
-                &mut self.tree,
-                self.header.views,
-                &labels,
-                selected,
-                text,
-            ));
+            for child in self.tree.children(self.header.views).to_vec() {
+                self.tree.remove(child, text);
+            }
+            let views = self.tree.insert(
+                Some(self.header.views),
+                SegmentedControl::new(labels, SegmentMode::SelectOne)
+                    .control_size(control_size(ControlSize::Regular))
+                    .with_selected(&[selected]),
+            );
+            self.tree.set_accessible_label(views, "表示");
+            self.views = Some(views);
             self.view_tabs = tabs;
         }
+    }
+
+    fn show_state(&mut self, look: Look) {
+        let attention = look.needs_attention();
+        self.tree
+            .update::<Tag, _>(self.header.state_tag, |tag, cx| {
+                tag.set_text(cx, look.label);
+                tag.set_tone(cx, look.tone);
+            });
+        let ink = look.ink(self.tree.theme());
+        self.tree
+            .update::<Label, _>(self.header.state_word, |label, cx| {
+                label.set_text(cx, look.label);
+                label.set_color(cx, ink);
+            });
+        self.tree.set_hidden(self.header.state_tag, !attention);
+        self.tree.set_hidden(self.header.state_word, attention);
     }
 
     fn prepare_opens_run(&self) -> bool {
@@ -754,28 +833,22 @@ impl WorkflowScreen {
                 ""
             }
         );
-        self.tree
-            .update::<Label, _>(self.header.context, |label, cx| label.set_text(cx, context));
-        let presence = self.presence();
-        chrome::set_presence(&mut self.tree, &self.status_bar, presence);
-        let (state, tone) = if self.cannot_open() {
-            ("開けません".to_string(), Tone::Critical)
+        header::set_context(&mut self.tree, &self.header.band, &context);
+        let look = if self.cannot_open() {
+            Look::new(Tone::Critical, "開けません")
         } else if self.planning_busy() {
-            ("Noaが工程を作成中".to_string(), Tone::Neutral)
+            Look::new(Tone::Neutral, "Noaが工程を作成中")
         } else if self.preparing_run {
-            ("新しい実行の準備".to_string(), Tone::Neutral)
+            Look::new(Tone::Neutral, "新しい実行の準備")
         } else {
-            self.view.run.as_ref().map_or_else(
-                || ("実行なし".to_string(), Tone::Neutral),
-                |r| {
-                    (
-                        format!("{} {}", style::state_symbol(r.state), r.state.label()),
-                        style::state_tone(r.state),
-                    )
-                },
-            )
+            self.view
+                .run
+                .as_ref()
+                .map_or(Look::new(Tone::Neutral, "実行なし"), |run| {
+                    style::state_look(run.state)
+                })
         };
-        chrome::set_state(&mut self.tree, &self.header, state, tone);
+        self.show_state(look);
         let validation = self.editor.definition.validate();
         let default = if read_only {
             "保存済みの実行を閲覧しています · 工程を選ぶと成果物と根拠を確認できます".into()
@@ -809,10 +882,10 @@ impl WorkflowScreen {
         } else {
             self.notice.clone()
         };
+        let presence = self.presence();
+        status::show_status(&mut self.tree, &self.status_bar, &presence, &footer);
         self.tree
-            .update::<Label, _>(self.status_bar.message, |label, cx| {
-                label.set_text(cx, footer)
-            });
+            .set_accessible_label(self.status_bar.notice, footer);
         self.tree.set_enabled(
             self.header.save,
             (self.demo || self.channel.is_some())
@@ -956,9 +1029,7 @@ impl WorkflowScreen {
     ) -> WidgetId {
         let id = self.tree.insert(
             Some(parent),
-            Button::new(title)
-                .style(ButtonStyle::Recessed)
-                .control_size(ControlSize::Small),
+            emphasis::button(title, Emphasis::Quiet).control_size(ControlSize::Small),
         );
         self.actions.push((id, action));
         id
@@ -970,10 +1041,9 @@ impl WorkflowScreen {
         title: impl Into<String>,
         action: Action,
     ) -> WidgetId {
-        let id = self.tree.insert(
-            Some(parent),
-            Button::new(title).default_button(true).cancel_button(false),
-        );
+        let id = self
+            .tree
+            .insert(Some(parent), emphasis::button(title, Emphasis::Primary));
         self.actions.push((id, action));
         id
     }
@@ -1603,7 +1673,12 @@ impl WorkflowScreen {
             self.section(host, "検査結果");
             let issues = self.editor.definition.validate();
             if issues.is_empty() {
-                self.tag(host, "✓ 接続と実行条件を確認済み", Tone::Success);
+                self.state_row(
+                    host,
+                    None,
+                    Look::new(Tone::Success, "✓ 接続と実行条件を確認済み"),
+                    None,
+                );
             } else {
                 self.tag(
                     host,
@@ -2038,15 +2113,11 @@ impl WorkflowScreen {
         };
         self.section(host, "選択中の工程");
         self.label(host, &node.title, 17.0, false);
-        self.state_line(
+        self.state_row(
             host,
-            state.state,
-            format!(
-                "{} {}  ·  試行 {}",
-                style::state_symbol(state.state),
-                state.state.label(),
-                state.attempt
-            ),
+            None,
+            style::state_look(state.state),
+            Some(format!("試行 {}", state.attempt)),
         );
         self.label(host, &state.message, 12.0, true);
         if node.kind == NodeKind::Approval && state.state == NodeState::Waiting {
@@ -2057,15 +2128,11 @@ impl WorkflowScreen {
                     NodeKind::Implement | NodeKind::Review | NodeKind::Verify
                 ) && let Some(result) = run.nodes.get(&candidate.id)
                 {
-                    self.state_line(
+                    self.state_row(
                         host,
-                        result.state,
-                        format!(
-                            "{} {} · {}",
-                            style::state_symbol(result.state),
-                            candidate.title,
-                            result.state.label()
-                        ),
+                        Some(candidate.title.clone()),
+                        style::state_look(result.state),
+                        None,
                     );
                     for output in &result.outputs {
                         self.label(host, clipped(&output.summary, 700), 11.0, true);
@@ -3280,9 +3347,11 @@ impl Screen for WorkflowScreen {
         if self.deferred_inspector && !self.text_focused() {
             self.build_inspector(text);
         }
-        let changed = self.tree.prepare(viewport, text).is_some();
-        if self.follow_pending && self.scroll_to_attention() {
-            return self.tree.prepare(viewport, text).is_some() || changed;
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        let refit = header::fit(&mut self.tree, &self.header.band);
+        let scrolled = self.follow_pending && self.scroll_to_attention();
+        if refit || scrolled {
+            changed |= self.tree.prepare(viewport, text).is_some();
         }
         changed
     }

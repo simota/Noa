@@ -2,6 +2,8 @@ use noa_gpui_core::style::{
     FlexDirection, Position, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::Tone;
+
+use crate::chrome::look::Look;
 use noa_gpui_core::{Appearance, Style, Theme};
 use noa_gpui_scene::Color;
 use workflow::model::NodeState;
@@ -59,36 +61,22 @@ pub(super) fn absolute(x: f32, y: f32, w: f32, h: f32) -> Style {
 pub(super) fn theme() -> Theme {
     Theme::for_appearance(Appearance::Dark)
 }
-pub(super) fn state_tone(state: NodeState) -> Tone {
+pub(super) fn state_look(state: NodeState) -> Look {
     match state {
-        NodeState::Succeeded => Tone::Success,
-        NodeState::Waiting | NodeState::Paused => Tone::Warning,
-        NodeState::Failed | NodeState::Uncertain => Tone::Critical,
-        NodeState::Running | NodeState::Pending | NodeState::Canceled => Tone::Neutral,
+        NodeState::Succeeded => Look::new(Tone::Success, "✓ 完了"),
+        NodeState::Running => Look::new(Tone::Neutral, "● 実行中"),
+        NodeState::Waiting => Look::new(Tone::Warning, "◇ 判断待ち"),
+        NodeState::Failed => Look::new(Tone::Critical, "! 問題あり"),
+        NodeState::Uncertain => Look::new(Tone::Critical, "? 結果確認中"),
+        NodeState::Paused => Look::new(Tone::Warning, "Ⅱ 一時停止"),
+        NodeState::Canceled => Look::new(Tone::Neutral, "× 中断"),
+        NodeState::Pending => Look::new(Tone::Neutral, "○ 未開始"),
     }
-}
-pub(super) fn state_is_quiet(state: NodeState) -> bool {
-    matches!(
-        state,
-        NodeState::Succeeded | NodeState::Pending | NodeState::Canceled
-    )
 }
 pub(super) fn tone_color(theme: &Theme, tone: Tone) -> Option<Color> {
     match tone {
         Tone::Warning => Some(theme.warning),
         Tone::Critical => Some(theme.critical),
         Tone::Success | Tone::Neutral | Tone::Accent => None,
-    }
-}
-pub(super) fn state_symbol(state: NodeState) -> &'static str {
-    match state {
-        NodeState::Succeeded => "✓",
-        NodeState::Running => "●",
-        NodeState::Waiting => "◇",
-        NodeState::Failed => "!",
-        NodeState::Uncertain => "?",
-        NodeState::Paused => "Ⅱ",
-        NodeState::Canceled => "×",
-        NodeState::Pending => "○",
     }
 }

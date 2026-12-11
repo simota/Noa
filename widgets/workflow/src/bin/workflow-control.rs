@@ -26,6 +26,10 @@ Usage:
   workflow-control paths [--repo PATH] [--run-id ID]
   workflow-control evidence [--repo PATH] --run-id ID
   workflow-control metrics [--repo PATH] [--json]
+  workflow-control enqueue [--repo PATH] --branch BRANCH --run-id ID
+  workflow-control integrate [--repo PATH] --branch BRANCH
+      [--check-timeout-secs N] -- CMD [ARG...]
+  workflow-control queue [--repo PATH] --branch BRANCH
 
 The repository defaults to the current directory. Status, submit and receipt
 connect to an existing owner; they do not start a runner. Serve stays in the
@@ -40,6 +44,21 @@ measures every saved run's lead time, rework, first-pass yield and approval
 waits from its events, as an aligned table or, with --json, one JSON object;
 unreadable runs are listed as skipped. None of these starts or connects to a
 controller.
+
+Enqueue, integrate and queue keep one integration queue per local branch
+BRANCH; none starts or connects to a controller. BRANCH must be a valid
+branch name other than main, master and the branch the local
+refs/remotes/origin/HEAD names; enqueue and integrate also need it to exist.
+Enqueue appends a saved run that succeeded with its approval granted for its
+current target; enqueuing a queued run again returns its entry with
+\"replayed\": true. Integrate takes one entry (an interrupted one first, else
+the oldest waiting), commits the merge of noa-workflow/<run-id> into BRANCH
+as a candidate in the queue's own worktree and runs CMD there without a shell
+(default timeout 3600 s). BRANCH moves to the candidate, by compare-and-swap,
+only when CMD exits 0 and left the candidate's files unchanged; otherwise the
+entry is returned with a reason. Outcomes merged, returned and idle all exit
+0. Rerun integrate after an interruption. Queue lists the entries and creates
+nothing.
 
 Submit reads one versioned CommandRequest with an explicit request_id,
 expected_version, expected_run_id and expected_planning_id. Approval still
@@ -74,7 +93,23 @@ enum Operation {
     Paths(Option<String>),
     Evidence(String),
     Metrics { json: bool },
+    Enqueue(EnqueueArgs),
+    Integrate(IntegrateArgs),
+    Queue { branch: String },
     Help,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EnqueueArgs {
+    branch: String,
+    run_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IntegrateArgs {
+    branch: String,
+    check_timeout_secs: u64,
+    check: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,6 +138,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             | "paths"
             | "evidence"
             | "metrics"
+            | "enqueue"
+            | "integrate"
+            | "queue"
     ) {
         return Err(format!("不明な操作です: {name}"));
     }
@@ -115,8 +153,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut task_origin = None;
     let mut definition = None;
     let mut max_effort = None;
+    let mut branch = None;
+    let mut check_timeout = None;
+    let mut check = None;
     let mut json = false;
     while let Some(argument) = args.next() {
+        if argument == "--" {
+            if name != "integrate" {
+                return Err("--はintegrateだけで指定できます".into());
+            }
+            check = Some(args.by_ref().collect::<Vec<_>>());
+            break;
+        }
         if matches!(argument.as_str(), "--help" | "-h") {
             return Ok(Args {
                 operation: Operation::Help,
@@ -146,6 +194,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                         | "--task-origin"
                         | "--definition"
                         | "--max-effort"
+                        | "--branch"
+                        | "--check-timeout-secs"
                 ) {
                     return Err(format!("不明な引数です: {argument}"));
                 }
@@ -171,6 +221,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--task-origin" => &mut task_origin,
             "--definition" => &mut definition,
             "--max-effort" => &mut max_effort,
+            "--branch" => &mut branch,
+            "--check-timeout-secs" => &mut check_timeout,
             _ => return Err(format!("不明な引数です: {key}")),
         };
         if slot.replace(value).is_some() {
@@ -183,7 +235,12 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         || definition.is_some()
         || max_effort.is_some();
     if name == "start" {
-        if file.is_some() || request_id.is_some() || run_id.is_some() {
+        if file.is_some()
+            || request_id.is_some()
+            || run_id.is_some()
+            || branch.is_some()
+            || check_timeout.is_some()
+        {
             return Err("操作に対応しない引数が含まれています".into());
         }
         let request = request.ok_or("startには--requestが必要です")?;
@@ -210,6 +267,57 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         });
     }
     if start_options {
+        return Err("操作に対応しない引数が含まれています".into());
+    }
+    if matches!(name.as_str(), "enqueue" | "integrate" | "queue") {
+        if file.is_some() || request_id.is_some() {
+            return Err("操作に対応しない引数が含まれています".into());
+        }
+        let branch = branch.ok_or_else(|| format!("{name}には--branchが必要です"))?;
+        let operation = match name.as_str() {
+            "enqueue" => {
+                if check_timeout.is_some() {
+                    return Err("操作に対応しない引数が含まれています".into());
+                }
+                Operation::Enqueue(EnqueueArgs {
+                    branch,
+                    run_id: run_id.ok_or("enqueueには--run-idが必要です")?,
+                })
+            }
+            "integrate" => {
+                if run_id.is_some() {
+                    return Err("操作に対応しない引数が含まれています".into());
+                }
+                let check = check
+                    .filter(|check| !check.is_empty())
+                    .ok_or("integrateには -- の後に検査コマンドが必要です")?;
+                let check_timeout_secs = match check_timeout {
+                    Some(value) => value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|secs| *secs > 0)
+                        .ok_or("--check-timeout-secsには1以上の整数秒が必要です")?,
+                    None => workflow::integration::DEFAULT_CHECK_TIMEOUT_SECS,
+                };
+                Operation::Integrate(IntegrateArgs {
+                    branch,
+                    check_timeout_secs,
+                    check,
+                })
+            }
+            _ => {
+                if run_id.is_some() || check_timeout.is_some() {
+                    return Err("操作に対応しない引数が含まれています".into());
+                }
+                Operation::Queue { branch }
+            }
+        };
+        return Ok(Args {
+            operation,
+            repository: repository_or_current(repository)?,
+        });
+    }
+    if branch.is_some() || check_timeout.is_some() {
         return Err("操作に対応しない引数が含まれています".into());
     }
     let operation = match (name.as_str(), file, request_id, run_id) {
@@ -433,6 +541,59 @@ fn execute(args: Args) -> Result<(), CommandError> {
         );
         return Ok(());
     }
+    match &args.operation {
+        Operation::Enqueue(EnqueueArgs { branch, run_id }) => {
+            let enqueued = workflow::integration::enqueue(&args.repository, branch, run_id)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "entry": enqueued.entry,
+                    "replayed": enqueued.replayed,
+                    "position": enqueued.position,
+                })
+            );
+            return Ok(());
+        }
+        Operation::Integrate(IntegrateArgs {
+            branch,
+            check_timeout_secs,
+            check,
+        }) => {
+            install_signals().map_err(unavailable)?;
+            let integrated = workflow::integration::integrate(
+                &args.repository,
+                branch,
+                Duration::from_secs(*check_timeout_secs),
+                check,
+                &STOP,
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "outcome": integrated.outcome,
+                    "entry": integrated.entry,
+                    "waiting": integrated.waiting,
+                })
+            );
+            return Ok(());
+        }
+        Operation::Queue { branch } => {
+            let listing = workflow::integration::list(&args.repository, branch)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "branch": listing.branch,
+                    "queue_dir": listing.queue_dir,
+                    "entries": listing.entries,
+                })
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     if let Operation::Metrics { json } = args.operation {
         let repository =
             workflow::adapters::git::repository(&args.repository).map_err(unavailable)?;
@@ -476,14 +637,28 @@ fn execute(args: Args) -> Result<(), CommandError> {
         | Operation::Run(_)
         | Operation::Paths(_)
         | Operation::Evidence(_)
-        | Operation::Metrics { .. } => unreachable!(),
+        | Operation::Metrics { .. }
+        | Operation::Enqueue(_)
+        | Operation::Integrate(_)
+        | Operation::Queue { .. } => unreachable!(),
     };
     println!("{output}");
     Ok(())
 }
 
+fn arguments() -> Result<Vec<String>, String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|argument| {
+            argument.into_string().map_err(|argument| {
+                format!("UTF-8でない引数は指定できません: {}", argument.display())
+            })
+        })
+        .collect()
+}
+
 fn main() {
-    let args = match parse(std::env::args().skip(1)) {
+    let args = match arguments().and_then(|arguments| parse(arguments.into_iter())) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("{message}\n\n{HELP}");
@@ -542,6 +717,12 @@ mod tests {
             "serve", "status", "submit", "start", "receipt", "run", "paths", "evidence", "metrics",
         ] {
             assert_eq!(args(&[operation, "--help"]).unwrap().operation, Operation::Help);
+        }
+        for operation in ["enqueue", "integrate", "queue"] {
+            assert_eq!(
+                args(&[operation, "--help"]).unwrap().operation,
+                Operation::Help
+            );
         }
     }
 
@@ -684,6 +865,144 @@ mod tests {
             vec!["metrics", "--repo", "--json"],
             vec!["status", "--json"],
             vec!["run", "--run-id", "run-1", "--json"],
+        ] {
+            assert!(args(&values).is_err(), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn parser_accepts_the_integration_queue_operations() {
+        let parsed = args(&[
+            "enqueue",
+            "--repo=/r",
+            "--branch",
+            "factory/unit",
+            "--run-id=run-1",
+        ])
+        .unwrap();
+        assert_eq!(parsed.repository, PathBuf::from("/r"));
+        assert_eq!(
+            parsed.operation,
+            Operation::Enqueue(EnqueueArgs {
+                branch: "factory/unit".into(),
+                run_id: "run-1".into(),
+            })
+        );
+        assert_eq!(
+            args(&["queue", "--branch=factory/unit"]).unwrap().operation,
+            Operation::Queue {
+                branch: "factory/unit".into()
+            }
+        );
+        assert_eq!(
+            args(&[
+                "integrate",
+                "--branch",
+                "factory/unit",
+                "--",
+                "cargo",
+                "test",
+                "--help",
+                "--",
+                "-q",
+            ])
+            .unwrap()
+            .operation,
+            Operation::Integrate(IntegrateArgs {
+                branch: "factory/unit".into(),
+                check_timeout_secs: 3600,
+                check: ["cargo", "test", "--help", "--", "-q"]
+                    .map(String::from)
+                    .to_vec(),
+            })
+        );
+        assert_eq!(
+            args(&[
+                "integrate",
+                "--check-timeout-secs=5",
+                "--branch=factory/unit",
+                "--",
+                "true",
+            ])
+            .unwrap()
+            .operation,
+            Operation::Integrate(IntegrateArgs {
+                branch: "factory/unit".into(),
+                check_timeout_secs: 5,
+                check: vec!["true".into()],
+            })
+        );
+        for values in [
+            vec!["enqueue", "--run-id", "run-1"],
+            vec!["enqueue", "--branch", "factory/unit"],
+            vec![
+                "enqueue",
+                "--branch",
+                "b",
+                "--run-id",
+                "r",
+                "--check-timeout-secs",
+                "5",
+            ],
+            vec!["enqueue", "--branch", "b", "--run-id", "r", "--", "true"],
+            vec!["integrate", "--branch", "b"],
+            vec!["integrate", "--branch", "b", "--"],
+            vec!["integrate", "--", "true"],
+            vec!["integrate", "--branch", "b", "--run-id", "r", "--", "true"],
+            vec![
+                "integrate",
+                "--branch",
+                "b",
+                "--check-timeout-secs",
+                "0",
+                "--",
+                "true",
+            ],
+            vec![
+                "integrate",
+                "--branch",
+                "b",
+                "--check-timeout-secs=x",
+                "--",
+                "true",
+            ],
+            vec!["integrate", "--branch", "b", "--file", "f", "--", "true"],
+            vec!["integrate", "--branch", "b", "--json", "--", "true"],
+            vec!["integrate", "--branch", "b", "--branch", "c", "--", "true"],
+            vec!["integrate", "--branch=", "--", "true"],
+            vec!["integrate", "--branch", "-b", "--", "true"],
+            vec!["queue"],
+            vec!["queue", "--branch", "b", "--run-id", "r"],
+            vec!["queue", "--branch", "b", "--", "true"],
+            vec!["status", "--branch", "b"],
+            vec![
+                "start",
+                "--request",
+                "r.json",
+                "--objective-file",
+                "o.md",
+                "--branch",
+                "b",
+            ],
+            vec![
+                "start",
+                "--request",
+                "r.json",
+                "--objective-file",
+                "o.md",
+                "--check-timeout-secs=5",
+            ],
+            vec![
+                "start",
+                "--request",
+                "r.json",
+                "--objective-file",
+                "o.md",
+                "--",
+                "true",
+            ],
+            vec!["run", "--run-id", "r", "--check-timeout-secs", "5"],
+            vec!["status", "--", "true"],
         ] {
             assert!(args(&values).is_err(), "{values:?}");
         }

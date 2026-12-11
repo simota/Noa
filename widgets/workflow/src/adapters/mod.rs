@@ -5,7 +5,7 @@ pub mod fs;
 pub mod git;
 mod github;
 pub mod ipc;
-mod process;
+pub(crate) mod process;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

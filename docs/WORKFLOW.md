@@ -213,6 +213,7 @@ The principal files are:
 | `workflow-control.log` | Output of a controller started by the `noa-workflow` skill's `wfc-helper.sh ensure-serve`. |
 | `runs/<run-id>/implementation/` | The implementation worktree, reused for bounded repairs. |
 | `runs/<run-id>/<node-id>-<attempt>/` | Detached worktrees for other agent stages. |
+| `integration/<sha256 of branch>/` | One integration queue per local branch: `queue.json`, its check logs, `integrate.lock` and the queue's own worktree. See [Bot integration](BOT.md#integrate-approved-runs-one-at-a-time). |
 | `<stage worktree>/.noa/workflow/<node-id>-<attempt>/` | Request, structured result, local copies of input artifacts, and evidence files. |
 
 The state store uses one atomic JSON snapshot, not an append-only JSONL journal. Run events have contiguous sequence numbers inside that snapshot. A save acquires an exclusive file lock, checks the expected store version, writes and syncs a new file, atomically renames it, and syncs the containing directory. A stale editor or writer receives a conflict instead of overwriting newer state. The store revision is distinct from the definition revision: recording execution progress also advances the store version.

@@ -1,6 +1,7 @@
 //! A run edits an owned worktree; verification gets separate copies of its
 //! exact commit, tracked delta and untracked files.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -35,7 +36,7 @@ pub fn command(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     command_with_limit(repo, args, MAX_SNAPSHOT_BYTES)
 }
 
-fn command_with_limit(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+fn git(repo: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .args([
@@ -47,13 +48,222 @@ fn command_with_limit(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8
         ])
         .arg(repo)
         .args(args);
+    remove_git_environment(&mut command);
+    command
+}
+
+pub fn remove_git_environment(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
             command.env_remove(name);
         }
     }
-    super::process::output_with_limit(&mut command, std::time::Duration::from_secs(30), limit)
-        .map_err(|message| format!("git {}: {message}", args.first().copied().unwrap_or("")))
+}
+
+fn command_with_limit(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+    super::process::output_with_limit(
+        &mut git(repo, args),
+        std::time::Duration::from_secs(30),
+        limit,
+    )
+    .map_err(|message| format!("git {}: {message}", args.first().copied().unwrap_or("")))
+}
+
+pub struct Outcome {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Outcome {
+    pub fn message(&self) -> String {
+        let stderr = self.stderr.trim();
+        if stderr.is_empty() {
+            self.stdout.trim().to_owned()
+        } else {
+            stderr.to_owned()
+        }
+    }
+}
+
+pub fn outcome(repo: &Path, args: &[&str]) -> Result<Outcome, String> {
+    let name = args.first().copied().unwrap_or("");
+    let captured = super::process::capture(
+        &mut git(repo, args),
+        std::time::Duration::from_secs(30),
+        MAX_SNAPSHOT_BYTES,
+    )
+    .map_err(|message| format!("git {name}: {message}"))?;
+    let code = captured
+        .finished
+        .and_then(|status| status.code())
+        .ok_or_else(|| format!("git {name}: 応答が時間内に確認できません"))?;
+    if captured.exceeded {
+        return Err(format!("git {name}: 出力が読込上限を超えました"));
+    }
+    Ok(Outcome {
+        code,
+        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+    })
+}
+
+fn object_id(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if !(value.len() == 40 || value.len() == 64) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Gitのオブジェクト識別子が不正です: {value}"));
+    }
+    Ok(value.to_owned())
+}
+
+pub fn resolve_commit(repo: &Path, revision: &str) -> Result<Option<String>, String> {
+    let revision = format!("{revision}^{{commit}}");
+    let result = outcome(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &revision,
+        ],
+    )?;
+    match result.code {
+        0 => object_id(&result.stdout).map(Some),
+        1 => Ok(None),
+        _ => Err(format!("git rev-parse: {}", result.message())),
+    }
+}
+
+pub fn merge_head(repo: &Path) -> Result<Option<String>, String> {
+    let result = outcome(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])?;
+    match result.code {
+        0 => object_id(&result.stdout).map(Some),
+        1 => Ok(None),
+        _ => Err(format!("git rev-parse: {}", result.message())),
+    }
+}
+
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let result = outcome(repo, &["merge-base", "--is-ancestor", ancestor, descendant])?;
+    match result.code {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(format!("git merge-base: {}", result.message())),
+    }
+}
+
+pub fn parents(repo: &Path, commit: &str) -> Result<Vec<String>, String> {
+    text(repo, &["rev-list", "--parents", "-n", "1", commit, "--"])?
+        .split_whitespace()
+        .skip(1)
+        .map(object_id)
+        .collect()
+}
+
+pub fn symbolic_head(repo: &Path) -> Result<Option<String>, String> {
+    let result = outcome(repo, &["symbolic-ref", "--quiet", "HEAD"])?;
+    match result.code {
+        0 => Ok(Some(result.stdout.trim_end_matches('\n').to_owned())),
+        1 => Ok(None),
+        _ => Err(format!("git symbolic-ref: {}", result.message())),
+    }
+}
+
+pub fn origin_default_branch(repo: &Path) -> Result<Option<String>, String> {
+    let result = outcome(
+        repo,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )?;
+    match result.code {
+        0 => Ok(result
+            .stdout
+            .trim_end_matches('\n')
+            .strip_prefix("refs/remotes/origin/")
+            .map(str::to_owned)),
+        1 => Ok(None),
+        _ => Err(format!("git symbolic-ref: {}", result.message())),
+    }
+}
+
+pub fn valid_branch_name(repo: &Path, name: &str) -> Result<bool, String> {
+    let result = outcome(repo, &["check-ref-format", "--branch", name])?;
+    Ok(result.code == 0 && result.stdout.trim_end_matches('\n') == name)
+}
+
+pub fn unmerged_paths(repo: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let names = command(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--name-only",
+            "--diff-filter=U",
+            "-z",
+        ],
+    )?;
+    Ok(names
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+pub fn has_tracked_changes(repo: &Path) -> Result<bool, String> {
+    let status = command(
+        repo,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    Ok(!status.is_empty())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+}
+
+pub fn parse_worktrees(listing: &[u8]) -> Result<Vec<Worktree>, String> {
+    let mut worktrees = Vec::new();
+    let mut current: Option<Worktree> = None;
+    for field in listing.split(|b| *b == 0) {
+        if field.is_empty() {
+            worktrees.extend(current.take());
+            continue;
+        }
+        let (key, value) = match field.iter().position(|b| *b == b' ') {
+            Some(space) => (&field[..space], &field[space + 1..]),
+            None => (field, &field[field.len()..]),
+        };
+        let text = || String::from_utf8_lossy(value).into_owned();
+        match (key, current.as_mut()) {
+            (b"worktree", _) => {
+                worktrees.extend(current.take());
+                current = Some(Worktree {
+                    path: PathBuf::from(std::ffi::OsStr::from_bytes(value)),
+                    head: None,
+                    branch: None,
+                });
+            }
+            (b"HEAD", Some(worktree)) => worktree.head = Some(text()),
+            (b"branch", Some(worktree)) => worktree.branch = Some(text()),
+            (_, Some(_)) => {}
+            (_, None) => return Err("worktree一覧の形式が不正です".into()),
+        }
+    }
+    worktrees.extend(current);
+    Ok(worktrees)
+}
+
+pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
+    parse_worktrees(&command(repo, &["worktree", "list", "--porcelain", "-z"])?)
 }
 
 pub fn text(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -292,6 +502,31 @@ pub fn branch(repo: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_listings_keep_paths_with_spaces_and_newlines() {
+        let listing = b"worktree /repo\0HEAD 1111111111111111111111111111111111111111\0branch refs/heads/main\0\0worktree /state/a b\nc\0HEAD 2222222222222222222222222222222222222222\0detached\0\0";
+        assert_eq!(
+            parse_worktrees(listing).unwrap(),
+            [
+                Worktree {
+                    path: PathBuf::from("/repo"),
+                    head: Some("1111111111111111111111111111111111111111".into()),
+                    branch: Some("refs/heads/main".into()),
+                },
+                Worktree {
+                    path: PathBuf::from("/state/a b\nc"),
+                    head: Some("2222222222222222222222222222222222222222".into()),
+                    branch: None,
+                },
+            ]
+        );
+        assert!(parse_worktrees(b"HEAD 1111\0\0").is_err());
+        let listing = b"worktree /state/\xffname\0HEAD 1111111111111111111111111111111111111111\0branch refs/heads/factory/unit\0\0";
+        let parsed = parse_worktrees(listing).unwrap();
+        assert_eq!(parsed[0].path.as_os_str().as_bytes(), b"/state/\xffname");
+        assert_eq!(parsed[0].branch.as_deref(), Some("refs/heads/factory/unit"));
+    }
 
     #[test]
     fn untracked_paths_cannot_escape_the_snapshot() {

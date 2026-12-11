@@ -12,7 +12,10 @@ fn subcommand_help_does_not_need_a_repository_or_controller() {
     let directory = tempfile::tempdir().unwrap();
     for operation in [
         "serve", "status", "submit", "start", "receipt", "run", "paths", "evidence", "metrics",
-    ] {
+    ]
+    .into_iter()
+    .chain(["enqueue", "integrate", "queue"])
+    {
         let output = cli()
             .current_dir(directory.path())
             .args([operation, "--help"])
@@ -47,11 +50,66 @@ fn invalid_arguments_use_stderr_and_exit_two() {
         vec!["submit", "--file", "x.json", "--max-effort", "low"],
         vec!["metrics", "--run-id", "run-1"],
         vec!["metrics", "--json", "--json"],
+        vec!["enqueue", "--run-id", "run-1"],
+        vec!["enqueue", "--branch", "factory/unit"],
+        vec!["integrate", "--branch", "factory/unit"],
+        vec!["integrate", "--branch", "factory/unit", "--"],
+        vec![
+            "integrate",
+            "--branch",
+            "b",
+            "--check-timeout-secs",
+            "0",
+            "--",
+            "true",
+        ],
+        vec!["queue"],
+        vec!["queue", "--branch", "factory/unit", "--", "true"],
+        vec!["status", "--branch", "factory/unit"],
+        vec![
+            "start",
+            "--request",
+            "r.json",
+            "--objective-file",
+            "o.md",
+            "--branch",
+            "b",
+        ],
+        vec![
+            "start",
+            "--request",
+            "r.json",
+            "--objective-file",
+            "o.md",
+            "--check-timeout-secs",
+            "5",
+        ],
     ] {
         let output = cli().args(&arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn a_non_utf8_argument_is_an_argument_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let invalid = std::ffi::OsStr::from_bytes(b"\xff");
+    for arguments in [
+        vec![std::ffi::OsStr::new("status"), invalid],
+        vec![
+            std::ffi::OsStr::new("integrate"),
+            std::ffi::OsStr::new("--branch=factory/unit"),
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("cat"),
+            invalid,
+        ],
+    ] {
+        let output = cli().args(&arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
     }
 }
 

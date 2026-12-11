@@ -34,7 +34,7 @@ REPO=$(git rev-parse --show-toplevel)
 | Mode | Unattended only if requested; ask once if unspecified |
 
 Pre-flight:
-1. Commit or set aside uncommitted tracked changes with the human's agreement. Every run's base is the checkout's `HEAD` when it starts.
+1. Commit or set aside uncommitted tracked changes and untracked files with the human's agreement (`git status --porcelain` prints nothing). Every run's base is the checkout's `HEAD` when it starts, and a run copies the checkout's uncommitted and untracked files into its target, which then fails step 3's clean-target check.
 2. Check out `factory/<slug>` and stay on it so every run starts from it and merges land on it.
 3. Run the check command once yourself on the starting commit and keep its log: pre-existing red checks are not regressions.
 4. Factory directory, under the state root `workflow-control paths` reports; stop if it reports none:
@@ -42,9 +42,10 @@ Pre-flight:
    root=$("$wfc" paths --repo "$REPO" | jq -er '.state_root // empty') &&
      dir="$root/factory/<slug>" && mkdir -p -m 700 "$dir"
    ```
-   It holds `definition.json`, the request files, evidence, check logs and merge-conflict lists; nothing else records factory state.
+   It holds `definition.json`, the request files, evidence and each attempt's `enqueue`/`integrate` output; the integration queue (`"$wfc" queue --repo "$REPO" --branch "factory/<slug>"`) records every merge decision.
 5. Controller: `"$wfc_sh" ensure-serve --repo "$REPO"`. A `view.can_control: false` means another process owns the runner: stop and tell the human.
-6. Brief the human (criteria, branch, limit, mode, factory directory).
+6. Queue: `"$wfc" queue --repo "$REPO" --branch "factory/<slug>"` must exit 0. Exit 2 means this `workflow-control` predates the integration queue: stop and tell the human (`WFC_BIN` selects another binary).
+7. Brief the human (criteria, branch, limit, mode, factory directory).
 
 ## Definition
 
@@ -117,7 +118,7 @@ and the prohibitions (no push, no branch switch, no new dependency).
 
 A run whose `"$wfc" run --repo "$REPO" --run-id "$RUN_ID"` shows `.run.state`
 `failed` before its approval wait (repairs exhausted), or `canceled` at it
-(step 3 or 4), is a failed attempt: save its evidence as in step 3, read the
+(step 3), is a failed attempt: save its evidence as in step 3, read the
 failing stage's latest bundle (highest `attempt`) and report (or the defects
 that made you cancel), and
 start attempt `n+1` with that failure in the objective, under the
@@ -157,86 +158,63 @@ criterion or gives wrong results on plausible caller input; record anything you
 overrule as a preference with its rationale.
 
 ### 4. Merge and check
-After the run succeeds, merge without committing and run the check command
-yourself only on a clean, in-progress merge of this run's branch. A merge that
-an interruption left in progress (`MERGE_HEAD` is the branch tip, no unmerged
-paths) gets its check rerun instead of a second merge. An aborted merge renames
-the attempt's start file to `.aborted.json`, so neither recovery nor a later
-pass merges that attempt again. The block ends by printing its outcome:
+After the run succeeds, hand its branch to the integration queue. The queue
+merges it into a candidate commit in its own worktree, runs the check command
+there and moves `factory/<slug>` only to a candidate whose check passed; your
+checkout is never merged in. `<check command>` is an argv run without a shell
+(wrap a compound command in `sh -c '…'`).
 
 ```sh
-outcome=
-tip=$(git rev-parse --verify -q "noa-workflow/$RUN_ID^{commit}") &&
-  base=$("$wfc" run --repo "$REPO" --run-id "$RUN_ID" | jq -er '.run.target.base_sha') ||
-  outcome=refused
-merge_head=$(git rev-parse -q --verify MERGE_HEAD) || merge_head=
-if [ -n "$outcome" ]; then
-  :
-elif [ -n "$merge_head" ]; then
-  if [ "$merge_head" != "$tip" ]; then
-    outcome=foreign
-  elif [ -n "$(git diff --name-only --diff-filter=U)" ]; then
-    outcome=conflict
-  else
-    outcome=check
-  fi
-elif git merge --no-ff --no-commit "noa-workflow/$RUN_ID"; then
-  if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
-    outcome=check
-  elif [ "$tip" != "$base" ] && git merge-base --is-ancestor "$tip" "factory/<slug>"; then
-    outcome=merged
-  else
-    outcome=empty
-  fi
-elif git rev-parse -q --verify MERGE_HEAD >/dev/null; then
-  outcome=conflict
-else
-  outcome=refused
-fi
-case $outcome in
-  check)
-    if <check command> > "$dir/$key.check.$n.log" 2>&1; then
-      git commit --no-edit && outcome=green || outcome=refused
-    else
-      git merge --abort &&
-        mv "$dir/$key.start.$n.json" "$dir/$key.start.$n.aborted.json" &&
-        outcome=red || outcome=refused
-    fi ;;
-  conflict)
-    git diff --name-only --diff-filter=U > "$dir/$key.conflict.$n.txt" &&
-      git merge --abort &&
-      mv "$dir/$key.start.$n.json" "$dir/$key.start.$n.aborted.json" ||
-      outcome=refused ;;
-  empty)
-    mv "$dir/$key.start.$n.json" "$dir/$key.start.$n.aborted.json" ||
-      outcome=refused ;;
-esac
-echo "$outcome"
+"$wfc" enqueue --repo "$REPO" --branch "factory/<slug>" --run-id "$RUN_ID" \
+  > "$dir/$key.enqueue.$n.json" &&
+  "$wfc" integrate --repo "$REPO" --branch "factory/<slug>" -- <check command> \
+  > "$dir/$key.integrate.$n.json"
+jq -r '[.outcome, .entry.run_id, .entry.reason // "", .error.code // ""] | @tsv' \
+  "$dir/$key.integrate.$n.json"
 ```
 
-- **green**: the merge is committed; next unit.
-- **merged**: the branch tip differs from the run's `base_sha` and is already
-  in `factory/<slug>`; nothing to commit, next unit.
-- **red**: the merge is aborted and the start file renamed; start attempt `n+1`
-  with the failing log excerpt in the objective.
-- **conflict**: `$key.conflict.$n.txt` is written, the merge aborted and the
-  start file renamed; start attempt `n+1` with those files in the objective. It
-  starts from the updated `factory/<slug>`.
-- **empty**: the branch has no commit beyond the run's `base_sha`, so nothing
-  the run verified reached it; the start file is renamed, and attempt `n+1`'s
+`integrate` handles one entry per call, oldest first; rerun it until the entry
+it reports is `$RUN_ID`. Keep the call under your shell tool's timeout
+(`--check-timeout-secs N`); after a timeout or an interruption rerun the same
+command, which resumes that entry and never merges twice.
+
+- **merged**: `factory/<slug>` is at `.entry.merge_commit` (or the tip was
+  already in it, `already_merged`); next unit.
+- **returned** `check_failed` / `check_timeout`: rename the start file as
+  below and start attempt `n+1` with the failing excerpt of `.entry.check.log`
+  in the objective.
+- **returned** `conflict`: rename, and start attempt `n+1` with
+  `.entry.conflicts` in the objective. It starts from the updated
+  `factory/<slug>`.
+- **returned** `empty` / `uncommitted` / `tip_changed`: nothing the run
+  verified is on its branch as committed; rename, and attempt `n+1`'s
   objective requires committing every change on its branch.
-- **foreign**: `MERGE_HEAD` names another branch; stop and tell the human.
-- **refused**: the branch or run could not be read, the merge was refused (such
-  as uncommitted changes in the checkout), or a commit, abort or rename failed;
-  stop and tell the human.
+- **returned** `check_changed_tree`: the check rewrote tracked files, so what
+  it passed is not what would be merged; rename, and attempt `n+1`'s objective
+  requires the check to leave tracked files unchanged (run the formatter and
+  commit its result).
+- **exit 1**: read `.error.message`. `enqueue` refused with `invalid_request`
+  means the run is not approved for its target: do not merge it. `integrate`
+  refused with `conflict` naming a process group means an earlier check still
+  runs: wait for it. Any other refusal (a file in your checkout in the way of
+  the fast-forward, a moved branch, storage): fix the named cause and rerun
+  the same `integrate`; if you cannot, stop and tell the human.
+
+Every returned entry renames the attempt's start file, so neither recovery nor
+a later pass merges that attempt again:
+
+```sh
+mv "$dir/$key.start.$n.json" "$dir/$key.start.$n.aborted.json"
+```
+
 - **A defect found at approval**: do not approve; `cancel` the run (a
   CommandRequest built like the resume below) and start attempt `n+1` with the
   confirmed defects in the objective.
 - **Same failure twice**: the next attempt's objective re-slices the unit or asks
   for a root-cause analysis first.
-- **Three attempts**: a unit whose third run failed, was canceled or had its
-  merge aborted stays unmerged; record its blockers and continue with the
-  others. Refused starts leave no run and do not count.
+- **Three attempts**: a unit whose third run failed, was canceled or was
+  returned by the queue stays unmerged; record its blockers and continue with
+  the others. Refused starts leave no run and do not count.
 
 ### 5. Close pass
 After all units merge or defer, run the full check command on `factory/<slug>`
@@ -246,7 +224,8 @@ remaining open criteria until all hold or the loop limit is reached.
 
 ## Restart recovery
 
-The start request files are the only factory state. After an interruption:
+The start request files and the integration queue are the only factory state.
+After an interruption:
 
 1. `"$wfc_sh" ensure-serve --repo "$REPO"`.
 2. Find each request key's latest attempt `n`: the highest number among its
@@ -271,18 +250,19 @@ The start request files are the only factory state. After an interruption:
      intent: {kind: "resume"}}' > "$dir/resume.json"
    "$wfc" submit --repo "$REPO" --file "$dir/resume.json"
    ```
-4. Decide each key from its latest attempt. When `MERGE_HEAD` exists, first
-   decide the key whose `noa-workflow/<run-id>` tip it names: its step 4 block
-   reruns the check on that clean in-progress merge instead of merging again.
-   - `succeeded` and merged (`git merge-base --is-ancestor noa-workflow/<run-id>
-     factory/<slug>` exits 0 and its tip differs from the run's
-     `.run.target.base_sha`): done, skip the unit.
-   - `succeeded` and not merged: step 4 of the loop.
-   - `failed` or `canceled`, or `.aborted.json`: the unit is stopped at the
-     attempt cap when this was its third run (live and `.aborted.json` attempts
-     counted); skip it and record its blockers. Otherwise start attempt `n+1`
-     under the failed-attempt rule of step 2 (an aborted merge brings its
-     conflict list or check log; one with neither had an empty branch).
+4. Decide each key from its latest attempt and its run's queue entry
+   (`"$wfc" queue --repo "$REPO" --branch "factory/<slug>" | jq --arg id "$RUN_ID" '.entries[] | select(.run_id == $id)'`).
+   Handle an entry in state `checking` first: rerunning step 4's `integrate`
+   resumes it.
+   - `succeeded` and its entry is `merged`: done, skip the unit.
+   - `succeeded` and its entry is absent, `waiting` or `checking`: step 4 of
+     the loop (`enqueue` replays an existing entry).
+   - `succeeded` and its entry is `returned`, `failed` or `canceled`, or
+     `.aborted.json`: rename a still-live start file to `.aborted.json`. The
+     unit is stopped at the attempt cap when this was its third run (live and
+     `.aborted.json` attempts counted); skip it and record its blockers.
+     Otherwise start attempt `n+1` under the failed-attempt rule of step 2 (a
+     returned entry brings its `reason`, check log or conflict list).
    - `.refused.json`: fix the refusal's cause and start attempt `n+1`.
    - Any other state: follow the run as usual.
 
@@ -302,4 +282,4 @@ Report in this order:
 3. Check commands run and outcomes (including baseline pre-existing failures).
 4. Every approval sent (run ID, node, digest) and every agent wait answered.
 5. Decisions made on the human's behalf, overruled review findings with rationale, and open human decisions.
-6. Unmerged `noa-workflow/<run-id>` branches (why) and the factory directory path. Workflow does not prune its worktrees; removing them is a manual Git step.
+6. Unmerged `noa-workflow/<run-id>` branches (why, with the queue entry's `reason`), the factory directory path and the queue directory (`queue` prints it). Workflow does not prune its worktrees, the queue's included; removing them is a manual Git step.

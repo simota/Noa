@@ -11,10 +11,6 @@ use noa_gpui_scene::Color;
 pub const RED: Color = Color::hex(0xff453a);
 
 pub const GUTTER: f32 = 16.0;
-/// Headings stop at semibold: at 700 the text crate's fallback (cosmic-text
-/// 0.14 under noa-gpui-text 0.4.0) takes kanji from AppleSDGothicNeo-Bold and
-/// a kanji that font lacks, such as 発, from STSongti-SC-Bold, a serif.
-pub const HEADING_WEIGHT: u16 = 600;
 /// The detail pane's width.
 pub const DETAIL_WIDTH: f32 = 440.0;
 /// The opacity of a resolved candidate's row.

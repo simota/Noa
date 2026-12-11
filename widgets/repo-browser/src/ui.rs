@@ -12,14 +12,19 @@ use noa_gpui_core::widgets::{
     FileDropZone, FilesDropped, FindBar, Kbd, Label, LogLine, LogView, MenuChosen, MenuItem,
     OutlineItem, PaletteCommand, PathControl, PathItemClicked, PullDownButton, RecentCommands,
     RowSelectionChanged, ScrollView, SegmentMode, SegmentedControl, SelectionChanged,
-    SelectionMode, SplitPane, SplitView, StatusBar, TABLE_HEADER, TabView, TableColumn, TableData,
-    TableView, Terminal, TextArea, Toast, TokenField, TokensChanged, Tone, Truncation, drive_find,
+    SelectionMode, SplitPane, SplitView, TABLE_HEADER, TabView, TableColumn, TableData, TableView,
+    Terminal, TextArea, Toast, TokenField, TokensChanged, Tone, Truncation, drive_find,
 };
 use noa_gpui_core::{Message, Role, Shortcut, ShortcutPressed, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
 use noa_gpui_scene::{Color, Size};
 use noa_gpui_text::TextStore;
 
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::header::Header;
+use crate::chrome::status::{Presence, StatusBar as Status, show_status, status_bar};
+use crate::chrome::text::Text;
 use crate::live::{AGENT_PROMPT_MAX, Channel, Command, Link, agent_prompt_too_large};
 use crate::model::{
     AgentActivity, AgentKind, ChangedFile, CommitInfo, DiffMode, PaneSummary, Repo, RepoData,
@@ -265,8 +270,17 @@ pub struct RepoBrowser {
     agent_btn: WidgetId,
     /// "マージ衝突を表示" / "差分に戻る" in the diff header, when offered.
     merge_btn: Option<WidgetId>,
-    status_leading: WidgetId,
-    status_trailing: WidgetId,
+    header: Header,
+    /// The widest the breadcrumbs may be beside the screen name and actions.
+    crumbs_room: f32,
+    /// The screen name's width when last shown, which the breadcrumbs leave
+    /// to it even while the header hides it.
+    title_width: f32,
+    status: Status,
+    /// Merge conflicts and files edited in two worktrees, counted.
+    status_attention: WidgetId,
+    /// The key hints, hidden where the window has no room for them uncut.
+    status_hints: WidgetId,
 
     // Active CommandPalette overlay state.
     active_palette: Option<(WidgetId, Vec<PaletteAction>)>,
@@ -338,21 +352,24 @@ impl RepoBrowser {
             .background(Role::Background),
         );
 
-        let header = insert_header(&mut tree, root);
-        let path_bar_host = header.context;
+        let header = crate::chrome::header::header(&mut tree, root, SCREEN_NAME);
+        let path_bar_host = tree.insert(
+            Some(header.tags),
+            Container::new(crumbs_style(f32::INFINITY)),
+        );
         let path_control = tree.insert(
             Some(path_bar_host),
-            PathControl::new(["リポジトリ未選択"]).control_size(scaled_control(ControlSize::Small)),
+            PathControl::new(["リポジトリ未選択"]).control_size(control_size(ControlSize::Small)),
         );
         let refresh_btn = tree.insert(
             Some(header.actions),
-            Button::new("更新")
+            button("更新", Emphasis::Normal)
                 .control_size(ControlSize::Small)
                 .tooltip("再読み込み (⌘R)"),
         );
         let palette_btn = tree.insert(
             Some(header.actions),
-            Button::new("⌘K 検索").control_size(ControlSize::Small),
+            button("⌘K 検索", Emphasis::Normal).control_size(ControlSize::Small),
         );
         let focus_btn = tree.insert(
             Some(header.actions),
@@ -363,11 +380,11 @@ impl RepoBrowser {
                     MenuItem::new("エディタで開く").key(EDITOR_SHORTCUT),
                 ],
             )
-            .control_size(scaled_control(ControlSize::Small)),
+            .control_size(control_size(ControlSize::Small)),
         );
         let toggle_side_btn = tree.insert(
             Some(header.actions),
-            Button::new("右パネル")
+            button("右パネル", Emphasis::Normal)
                 .control_size(ControlSize::Small)
                 .tooltip("右パネルの開閉 (⌘B)"),
         );
@@ -401,7 +418,7 @@ impl RepoBrowser {
         let diff_mode_seg = tree.insert(
             Some(view_bar),
             SegmentedControl::new(DiffMode::ALL.map(DiffMode::label), SegmentMode::SelectOne)
-                .control_size(scaled_control(ControlSize::Small)),
+                .control_size(control_size(ControlSize::Small)),
         );
         let comparison_host = tree.insert(
             Some(view_bar),
@@ -705,17 +722,17 @@ impl RepoBrowser {
         );
         let quote_btn = tree.insert(
             Some(composer_actions),
-            Button::new("選択行を引用")
+            button("選択行を引用", Emphasis::Normal)
                 .control_size(ControlSize::Small)
                 .tooltip("選択した行をレビュー指示に追加 (⌘L)"),
         );
         let clear_btn = tree.insert(
             Some(composer_actions),
-            Button::new(CLEAR_LABEL).control_size(ControlSize::Small),
+            button(CLEAR_LABEL, Emphasis::Quiet).control_size(ControlSize::Small),
         );
         let send_btn = tree.insert(
             Some(composer_actions),
-            Button::new("ペインへ送信")
+            button("ペインへ送信", Emphasis::Primary)
                 .default_button(true)
                 .control_size(ControlSize::Small),
         );
@@ -798,8 +815,14 @@ impl RepoBrowser {
             .height(commit_table_height(0)),
         );
 
-        // ── Bottom StatusBar ──────────────────────────────────────────────────
-        let status_parts = StatusBar::insert(&mut tree, root);
+        let (status, status_trailing) = status_bar(&mut tree, root, (140.0, 320.0));
+        let status_attention = tree.insert(Some(status_trailing), status_row(8.0));
+        let status_hints = tree.insert(Some(status_trailing), status_row(4.0));
+        for (keys, what) in KEY_HINTS {
+            let hint = tree.insert(Some(status_hints), status_row(4.0));
+            tree.insert(Some(hint), Kbd::new([keys]));
+            tree.insert(Some(hint), Text::Note.label(what).max_lines(1));
+        }
 
         // Register global shortcuts on tree.
         for sc in COMMAND_PALETTE_SHORTCUTS {
@@ -887,8 +910,12 @@ impl RepoBrowser {
             send_btn,
             agent_btn,
             merge_btn: None,
-            status_leading: status_parts.leading,
-            status_trailing: status_parts.trailing,
+            header,
+            crumbs_room: 0.0,
+            title_width: 0.0,
+            status,
+            status_attention,
+            status_hints,
             active_palette: None,
             recent_commands: RecentCommands::default(),
             last_terminal_key: TerminalShown::Nothing,
@@ -1170,7 +1197,7 @@ impl RepoBrowser {
             if matches!(self.source, Source::Demo) {
                 self.tree.insert(
                     Some(self.comparison_host),
-                    Label::new("比較元: main（デモ固定）").font_size(crate::appearance::font(12.0)),
+                    Text::Body.label("比較元: main（デモ固定）"),
                 );
             } else {
                 let mut items = vec![MenuItem::new("自動 (main / master / origin/HEAD)")];
@@ -1529,7 +1556,7 @@ impl RepoBrowser {
         );
         let tone = match pane.activity {
             AgentActivity::None => None,
-            AgentActivity::Running => Some(Tone::Accent),
+            AgentActivity::Running => Some(Tone::Neutral),
             AgentActivity::Waiting => Some(Tone::Warning),
             AgentActivity::Done => Some(Tone::Success),
         };
@@ -1658,8 +1685,14 @@ impl RepoBrowser {
         }
         self.path_control = self.tree.insert(
             Some(self.path_bar_host),
-            PathControl::new(crumbs).control_size(scaled_control(ControlSize::Small)),
+            PathControl::new(crumbs).control_size(control_size(ControlSize::Small)),
         );
+        let context = match (self.current_worktree(), self.current_repo()) {
+            (Some(wt), _) => wt.cwd.clone(),
+            (None, Some(repo)) => repo.root.clone(),
+            (None, None) => String::new(),
+        };
+        crate::chrome::header::set_context(&mut self.tree, &self.header, &context);
         let summary = self.selection_summary_text();
         self.tree
             .update::<Label, _>(self.selection_summary, |l, cx| l.set_text(cx, summary));
@@ -1741,10 +1774,8 @@ impl RepoBrowser {
         self.merge_btn = None;
         if self.comparison_pending() {
             let message = "比較元を切り替えています。新しい差分の表示後に引用できます";
-            self.tree.insert(
-                Some(self.diff_header),
-                Label::new(message).font_size(crate::appearance::font(12.5)),
-            );
+            self.tree
+                .insert(Some(self.diff_header), Text::Body.label(message));
             self.gutter = None;
             let light = self.light_theme();
             self.tree.update::<LogView, _>(self.diff_log, |log, cx| {
@@ -1914,9 +1945,8 @@ impl RepoBrowser {
 
         self.tree.insert(
             Some(self.diff_header),
-            Label::new(header_text)
-                .font_size(crate::appearance::font(12.5))
-                .weight(600)
+            Text::Heading
+                .label(header_text)
                 .truncation(Truncation::Tail),
         );
         if let Some(note) = merge_note {
@@ -1928,7 +1958,7 @@ impl RepoBrowser {
         if let Some(label) = merge_button {
             self.merge_btn = Some(self.tree.insert(
                 Some(self.diff_header),
-                Button::new(label).control_size(ControlSize::Small),
+                button(label, Emphasis::Normal).control_size(ControlSize::Small),
             ));
         }
         if let Some(note) = conflict_note {
@@ -2128,25 +2158,12 @@ impl RepoBrowser {
     }
 
     fn rebuild_status_bar(&mut self, text: &mut TextStore) {
-        self.clear_children(self.status_leading, text);
-        self.clear_children(self.status_trailing, text);
+        let presence = presence(matches!(self.source, Source::Demo), &self.link);
+        let (repos, wts, files, conflicts) = self.filtered.totals();
+        let counts = format!("{repos} リポジトリ · {wts} worktree · {files} ファイル");
+        show_status(&mut self.tree, &self.status, &presence, &counts);
 
-        let (badge_label, tone, sentence) =
-            link_status(matches!(self.source, Source::Demo), &self.link);
-        self.tree.insert(
-            Some(self.status_leading),
-            Badge::text(badge_label).tone(tone),
-        );
-        if !sentence.is_empty() {
-            self.tree.insert(
-                Some(self.status_leading),
-                Label::new(sentence)
-                    .font_size(crate::appearance::font(11.5))
-                    .color(Role::Muted)
-                    .max_lines(1),
-            );
-        }
-
+        self.clear_children(self.status_attention, text);
         let merge_conflicts = if self.comparison_pending() {
             0
         } else {
@@ -2154,59 +2171,14 @@ impl RepoBrowser {
         };
         if merge_conflicts > 0 {
             self.tree.insert(
-                Some(self.status_leading),
+                Some(self.status_attention),
                 Badge::text(format!("マージ衝突 {merge_conflicts}")).tone(Tone::Critical),
             );
         }
-        let (repos, wts, files, conflicts) = self.filtered.totals();
         if conflicts > 0 {
             self.tree.insert(
-                Some(self.status_leading),
+                Some(self.status_attention),
                 Badge::text(format!("同時編集 {conflicts}")).tone(Tone::Warning),
-            );
-        }
-        self.tree.insert(
-            Some(self.status_leading),
-            Label::new(format!(
-                "{repos} リポジトリ · {wts} worktree · {files} ファイル"
-            ))
-            .font_size(crate::appearance::font(11.5))
-            .color(Role::Muted)
-            .max_lines(1),
-        );
-
-        for (keys, text) in [
-            ("⌘F", "差分内を検索"),
-            ("⌘L", "引用"),
-            ("⌘T", "シェル"),
-            ("⌘E", "エディタ"),
-            ("⌘B", "右パネル"),
-        ] {
-            let hint = self.tree.insert(
-                Some(self.status_trailing),
-                Container::new(Style {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    gap: LayoutSize {
-                        width: length(4.0),
-                        height: length(0.0),
-                    },
-                    margin: LayoutRect {
-                        left: length(crate::appearance::space(8.0)),
-                        right: length(0.0),
-                        top: length(0.0),
-                        bottom: length(0.0),
-                    },
-                    ..Default::default()
-                }),
-            );
-            self.tree.insert(Some(hint), Kbd::new([keys]));
-            self.tree.insert(
-                Some(hint),
-                Label::new(text)
-                    .font_size(crate::appearance::font(11.0))
-                    .color(Role::Muted)
-                    .max_lines(1),
             );
         }
     }
@@ -2397,6 +2369,32 @@ impl RepoBrowser {
         let collapsed = self.inspector_collapsed();
         self.inspector_choice = Some(!collapsed);
         self.set_inspector_collapsed(!collapsed);
+    }
+
+    /// Lets the breadcrumbs take what the screen name and the actions leave,
+    /// collapsing their middle beyond it, then lets the shared header hide
+    /// the name if even that does not fit; whether it needs another layout.
+    fn fit_header(&mut self) -> bool {
+        let width = |id| self.tree.layout(id).map_or(0.0, |l| l.rect.width);
+        if !self.tree.is_hidden(self.header.title) {
+            self.title_width = width(self.header.title);
+        }
+        let room = (width(self.header.bar)
+            - 2.0 * HEADER_PADDING
+            - self.title_width
+            - width(self.header.actions)
+            - 4.0 * crate::appearance::space(12.0))
+        .max(crate::appearance::font(CRUMBS_MIN_WIDTH))
+        .floor();
+        if (room - self.crumbs_room).abs() >= 1.0 {
+            self.crumbs_room = room;
+            self.tree
+                .update::<Container, _>(self.path_bar_host, |host, cx| {
+                    host.set_style(cx, crumbs_style(room));
+                });
+            return true;
+        }
+        crate::chrome::header::fit(&mut self.tree, &self.header)
     }
 
     /// The terminal lines that fill the panel below the tabs, the drop zone
@@ -3574,10 +3572,16 @@ impl Screen for RepoBrowser {
         }
         // The key hints only where they fit beside the status, uncut.
         self.tree.set_hidden(
-            self.status_trailing,
+            self.status_hints,
             viewport.width < STATUS_HINTS_MIN_WIDTH * crate::appearance::font(1.0),
         );
         let mut changed = self.tree.prepare(viewport, text).is_some();
+        for _ in 0..HEADER_FIT_PASSES {
+            if !self.fit_header() {
+                break;
+            }
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
         if let Some(rows) = self.terminal_rows_to_fill()
             && rows != self.terminal_rows
         {
@@ -3680,112 +3684,67 @@ fn file_status_label(status: &str) -> &str {
     }
 }
 
-/// The header band's slots: the screen's context after its name, and its
-/// actions at the trailing edge.
-struct HeaderParts {
-    context: WidgetId,
-    actions: WidgetId,
-}
-
-/// The header band every Noa widget window opens with: the screen name as
-/// the menu names it, what it is looking at, then its actions.
-fn insert_header(tree: &mut UiTree, root: WidgetId) -> HeaderParts {
-    let band = tree.insert(
-        Some(root),
-        Container::new(Style {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            flex_shrink: 0.0,
-            gap: LayoutSize {
-                width: length(crate::appearance::space(12.0)),
-                height: length(0.0),
-            },
-            padding: LayoutRect {
-                left: length(crate::appearance::space(12.0)),
-                right: length(crate::appearance::space(10.0)),
-                top: length(crate::appearance::space(8.0)),
-                bottom: length(crate::appearance::space(4.0)),
-            },
-            size: LayoutSize {
-                width: percent(1.0),
-                height: auto(),
-            },
-            ..Default::default()
-        })
-        .background(Role::SurfaceAlt),
-    );
-    tree.insert(
-        Some(band),
-        Label::new(SCREEN_NAME)
-            .font_size(crate::appearance::font(15.0))
-            .weight(600)
-            .max_lines(1),
-    );
-    let context = tree.insert(
-        Some(band),
-        Container::new(Style {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            flex_basis: length(0.0),
-            min_size: LayoutSize {
-                width: length(0.0),
-                height: auto(),
-            },
-            overflow: noa_gpui_core::style::Point {
-                x: Overflow::Hidden,
-                y: Overflow::Visible,
-            },
-            ..Default::default()
-        }),
-    );
-    let actions = tree.insert(
-        Some(band),
-        Container::new(Style {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            flex_shrink: 0.0,
-            gap: LayoutSize {
-                width: length(crate::appearance::space(8.0)),
-                height: length(0.0),
-            },
-            ..Default::default()
-        }),
-    );
-    HeaderParts { context, actions }
-}
-
 const SCREEN_NAME: &str = "Repo Browser";
 
-/// The toolkit's segments, menus and breadcrumbs size their text by control
-/// size alone, so the size follows the user's text scale.
-fn scaled_control(base: ControlSize) -> ControlSize {
-    let scale = crate::appearance::font(1.0);
-    match base {
-        _ if scale >= 1.3 => ControlSize::Large,
-        ControlSize::Mini | ControlSize::Small if scale >= 1.15 => ControlSize::Regular,
-        size => size,
+/// The keys of the status bar's hints, each with what it does.
+const KEY_HINTS: [(&str, &str); 5] = [
+    ("⌘F", "差分内を検索"),
+    ("⌘L", "引用"),
+    ("⌘T", "シェル"),
+    ("⌘E", "エディタ"),
+    ("⌘B", "右パネル"),
+];
+
+/// The shared header's side padding, which the breadcrumbs' room leaves.
+const HEADER_PADDING: f32 = 16.0;
+/// Sizing the breadcrumbs, then hiding the screen name, then showing it
+/// again: each takes a layout.
+const HEADER_FIT_PASSES: usize = 3;
+/// The breadcrumbs keep at least their first and last parts readable.
+const CRUMBS_MIN_WIDTH: f32 = 160.0;
+
+fn crumbs_style(max_width: f32) -> Style {
+    Style {
+        flex_direction: FlexDirection::Row,
+        align_items: AlignItems::CENTER,
+        max_size: LayoutSize {
+            width: if max_width.is_finite() {
+                length(max_width)
+            } else {
+                auto()
+            },
+            height: auto(),
+        },
+        ..Default::default()
     }
 }
 
+fn status_row(gap: f32) -> Container {
+    Container::new(Style {
+        flex_direction: FlexDirection::Row,
+        align_items: AlignItems::CENTER,
+        gap: LayoutSize {
+            width: length(crate::appearance::space(gap)),
+            height: length(0.0),
+        },
+        flex_shrink: 0.0,
+        ..Default::default()
+    })
+}
+
 /// Where the data comes from, said once at the leading edge of the status
-/// bar: the badge, its tone, and the sentence after it.
-fn link_status(demo: bool, link: &Link) -> (&'static str, Tone, String) {
+/// bar.
+fn presence(demo: bool, link: &Link) -> Presence {
     match (demo, link) {
-        (true, _) => (
-            "デモ",
-            Tone::Neutral,
-            "サンプルデータ。送信・起動は行いません".into(),
-        ),
-        (false, Link::Live) => ("Noa 接続中", Tone::Neutral, String::new()),
-        (false, Link::Local(why)) => (
+        (true, _) => Presence::demo("サンプルデータ。送信・起動は行いません"),
+        (false, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
+        (false, Link::Local(why)) => Presence::new(
             "ローカル閲覧",
             Tone::Warning,
             format!("Noa 未接続（{why}）。差分の確認と引用はできます"),
         ),
-        (false, Link::Connecting) => ("Noa に接続中…", Tone::Neutral, String::new()),
-        (false, Link::Down(why)) => ("Noa 未接続", Tone::Critical, why.clone()),
+        (false, Link::Connecting) => Presence::new("Noa に接続中…", Tone::Neutral, ""),
+        (false, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
     }
 }
 
@@ -4485,6 +4444,7 @@ mod tests {
     // ── Live-mode regression tests driven through a fake channel ─────────────
 
     use crate::live::{Snapshot, TestFeed, test_channel};
+    use noa_gpui_core::widgets::Tag;
 
     const CWD: &str = "/repo";
 
@@ -4845,18 +4805,7 @@ mod tests {
     fn live_snapshot_render_shows_link_state() {
         let mut h = LiveHarness::new();
         h.deliver(snapshot(DiffMode::Unstaged, None));
-        let screen = h.screen;
-        let badges: Vec<String> = screen
-            .tree()
-            .children(screen.status_leading)
-            .iter()
-            .filter_map(|id| screen.tree().get::<Badge>(*id).and_then(Badge::label))
-            .collect();
-        assert_eq!(
-            badges.first().map(String::as_str),
-            Some("Noa 接続中"),
-            "{badges:?}"
-        );
+        assert_eq!(presence_word(&h.screen), "Noa 接続中");
     }
 
     const NUMBERED: &str = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -10,3 +10,4 @@ fn f\n ctx\n-old\n+new1\n+new2\n ctx2\n";
@@ -5145,7 +5094,7 @@ mod tests {
         let h = LiveHarness::new();
         let tree = h.screen.tree();
         let hints: Vec<(Vec<String>, String)> = tree
-            .children(h.screen.status_trailing)
+            .children(h.screen.status_hints)
             .iter()
             .map(|&hint| {
                 let parts = tree.children(hint);
@@ -5280,9 +5229,9 @@ mod tests {
         let mut screen = RepoBrowser::demo();
         let mut text = TextStore::new(Default::default());
         screen.prepare(Size::new(1280.0, 800.0), &mut text);
-        assert!(!screen.tree().is_hidden(screen.status_trailing));
+        assert!(!screen.tree().is_hidden(screen.status_hints));
         screen.prepare(Size::new(720.0, 640.0), &mut text);
-        assert!(screen.tree().is_hidden(screen.status_trailing));
+        assert!(screen.tree().is_hidden(screen.status_hints));
     }
 
     #[test]
@@ -5509,6 +5458,11 @@ mod tests {
         snap
     }
 
+    fn presence_word(screen: &RepoBrowser) -> String {
+        let tag = screen.tree().get::<Tag>(screen.status.badge).unwrap();
+        tag.text().to_owned()
+    }
+
     fn badge_labels(screen: &RepoBrowser, parent: WidgetId) -> Vec<String> {
         screen
             .tree()
@@ -5550,7 +5504,7 @@ mod tests {
             header.iter().any(|b| b.contains("マージで衝突: a.rs")),
             "{header:?}"
         );
-        let status = badge_labels(&h.screen, h.screen.status_leading);
+        let status = badge_labels(&h.screen, h.screen.status_attention);
         assert!(status.contains(&"マージ衝突 1".to_owned()), "{status:?}");
 
         let term = h.screen.tree().get::<Terminal>(h.screen.terminal).unwrap();
@@ -7369,10 +7323,15 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
         local.can_send = false;
         local.data.repos[0].worktrees[0].panes.clear();
         h.deliver(local);
-        assert!(badge_labels(&h.screen, h.screen.status_leading).contains(&"ローカル閲覧".into()));
+        assert_eq!(presence_word(&h.screen), "ローカル閲覧");
+        let sentence = h
+            .screen
+            .tree()
+            .get::<Label>(h.screen.status.sentence)
+            .unwrap();
         assert!(
-            labels_in(&h.screen, h.screen.status_leading)
-                .join("\n")
+            sentence
+                .text()
                 .contains("Noa 未接続（server-enable がオフです）")
         );
         h.screen.quote_selected_diff();

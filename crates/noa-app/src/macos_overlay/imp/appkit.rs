@@ -1134,8 +1134,8 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
         // search hint sits where the "Theme"/"Sample" column headers
         // otherwise would (y=46); rows start directly below the hint.
         let settings_top = SETTINGS_TOP;
-        // R-6/R-5 fixed lines (Addendum D-3/FM-04): always reserve the
-        // description line; reserve the search line only while active.
+        // R-6 fixed line (Addendum D-3/FM-04): always reserve the
+        // description line.
         let description_h = SETTINGS_DESCRIPTION_H;
         let search_h = SETTINGS_SEARCH_H;
         let ThemeSettingsLayout {

@@ -105,7 +105,7 @@ workflow-control receipt \
   --repo /absolute/project --request-id bot-start-001
 
 workflow-control wait --repo /absolute/project --run-id run-123-4 \
-  [--timeout-secs 300] [--handled-waits KEY]
+  [--timeout-secs 300] [--handled-waits KEY[,KEY...]]
 
 workflow-control run \
   --repo /absolute/project --run-id run-123-4
@@ -170,19 +170,21 @@ needs its follower:
 
 | `reason` | Meaning |
 |---|---|
-| `waiting` | An approval or an agent's question is open; `waiting` lists each with `node_id`, `attempt`, `kind` (`approval` or `input`), `input_sequence` and `message`. |
-| `ended` | The run succeeded, failed or was canceled. |
+| `waiting` | An approval or an agent's question is open; `waiting` lists each with `node_id`, `key`, `attempt`, `kind` (`approval` or `input`), `input_sequence` and `message`. |
+| `ended` | The run succeeded, failed or was canceled, and none of its stages is running, waiting or uncertain. A run is `failed` from the moment one check fails; while a sibling stage still works it is not reported, because the runner repairs the run or ends it only after that stage stops. |
 | `stalled` | The run is paused, uncertain or held by a limit, or the controller holds it deferred (`deferred` is `true`). A deferred controller refuses approvals and answers, so a run with open waits is `stalled` too until a `resume` is accepted. |
 | `replaced` | The controller's current run is not `ID`. |
 | `timeout` | None of the above within `--timeout-secs` (default 300). |
 
 Every reason exits 0. The output is
 `{"protocol_version":1,"reason":...,"run_id":...,"version":...,"deferred":...,"state":...,"nodes":{"<node>":"<state>"},"open_waits":...,"waiting":[...]}`;
-it leaves out the view, which `status` returns. `open_waits` identifies the
-exact set of open waits. A stage stays `waiting` after its answer was sent
-until the agent consumes it, so pass that value as `--handled-waits` on the
-next call: the same set is then not reported again, and a `timeout` with it
-still open means the answer did not take. A controller that cannot be reached
+it leaves out the view, which `status` returns. `open_waits` lists the key of
+every open wait, the same `key` each `waiting` item carries. A stage stays
+`waiting` after its answer was sent until the agent consumes it, so pass the
+keys of the waits you answered, comma-separated, as `--handled-waits` on the
+next call: those are not reported again, a wait you did not name still is,
+and a `timeout` with a named key still in `open_waits` means that answer did
+not take. A controller that cannot be reached
 is exit 1 with `unavailable`.
 
 Controllers are per checkout: each worktree of a repository has its own state

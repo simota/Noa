@@ -79,7 +79,7 @@ Follow the run with one blocking command instead of polling `status`:
 
 It prints why you are called and exits 0: `waiting` (an approval or an agent's
 question is open, each listed under `waiting`), `ended` (`state` is
-`succeeded`, `failed` or `canceled`), `stalled` (paused, uncertain, held by a
+`succeeded`, `failed` or `canceled` and no stage still works), `stalled` (paused, uncertain, held by a
 limit, or `deferred` is `true`: a deferred controller refuses approvals and
 answers until a `resume`; tell the human unless that `resume` is yours to
 send),
@@ -90,9 +90,10 @@ inspect a saved/historical run.
 
 As the bot, you clear `waiting` stages one command at a time from a fresh
 `status` snapshot, then call `wait` again with `--handled-waits` set to the
-`open_waits` the last call printed, so an answer the agent has not consumed
-yet is not reported again (a `timeout` with it still open means the answer
-did not take):
+`key` of every wait you answered, comma-separated, so an answer the agent has
+not consumed yet is not reported again. Name only the waits you answered: one
+you left open is still reported. A `timeout` with a named key still in
+`open_waits` means that answer did not take:
 
 ```sh
 "$wfc" status --repo "$REPO" > "$d/status.json"

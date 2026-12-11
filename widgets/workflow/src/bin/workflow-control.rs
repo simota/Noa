@@ -24,7 +24,7 @@ Usage:
       [--definition FILE] [--max-effort EFFORT]
   workflow-control receipt [--repo PATH] --request-id ID
   workflow-control wait [--repo PATH] --run-id ID
-      [--timeout-secs N] [--handled-waits KEY]
+      [--timeout-secs N] [--handled-waits KEY[,KEY...]]
   workflow-control run [--repo PATH] --run-id ID
   workflow-control paths [--repo PATH] [--run-id ID]
   workflow-control evidence [--repo PATH] --run-id ID
@@ -54,9 +54,10 @@ with the run's state, each stage's state and the open waits: waiting (an approva
 is open), ended (succeeded, failed or canceled), stalled (paused, uncertain,
 or the controller holds the run deferred, open waits included: \"deferred\"
 is true and a resume comes first), replaced (the controller's current
-run is another one) or timeout (default 300 s). Every reason exits 0. After
-answering, pass the printed open_waits as --handled-waits so the same waits
-are not reported again before the agent consumes the answer.
+run is another one) or timeout (default 300 s). Every reason exits 0. A run
+whose check failed while another stage still works has not ended. Each open
+wait has a key; pass the keys of the waits you answered as --handled-waits so
+they are not reported again before the agent consumes the answer.
 
 Enqueue, integrate and queue keep one integration queue per local branch
 BRANCH; none starts or connects to a controller. BRANCH must be a valid
@@ -121,7 +122,7 @@ enum Operation {
 struct WaitArgs {
     run_id: String,
     timeout_secs: u64,
-    handled_waits: Option<String>,
+    handled_waits: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -291,7 +292,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             operation: Operation::Wait(WaitArgs {
                 run_id: run_id.ok_or("waitには--run-idが必要です")?,
                 timeout_secs,
-                handled_waits,
+                handled_waits: handled_waits
+                    .map(|keys| keys.split(',').map(str::to_owned).collect())
+                    .unwrap_or_default(),
             }),
             repository: repository_or_current(repository)?,
         });
@@ -742,7 +745,7 @@ fn called(
     let run = run.filter(|run| run.id == wait.run_id);
     let reason = match run {
         None => "replaced",
-        Some(run) => match run.attention(wait.handled_waits.as_deref()) {
+        Some(run) => match run.attention(&wait.handled_waits) {
             Some(Attention::Ended) => "ended",
             // A deferred controller refuses approvals and answers until it
             // gets a resume, so its open waits cannot be cleared yet.
@@ -760,6 +763,7 @@ fn called(
         .map(|node| {
             serde_json::json!({
                 "node_id": node.node_id,
+                "key": node.wait_key(),
                 "attempt": node.attempt,
                 "kind": if node.approval_digest.is_some() { "approval" } else { "input" },
                 "input_sequence": node.input_sequence,
@@ -780,7 +784,7 @@ fn called(
                 .map(|node| (node.node_id.clone(), node.state))
                 .collect::<std::collections::BTreeMap<_, _>>()
         }),
-        "open_waits": run.and_then(Run::open_waits),
+        "open_waits": run.map(Run::open_waits).unwrap_or_default(),
         "waiting": waiting,
     }))
 }
@@ -1010,7 +1014,7 @@ mod tests {
             Operation::Wait(WaitArgs {
                 run_id: "run-1".into(),
                 timeout_secs: DEFAULT_WAIT_TIMEOUT_SECS,
-                handled_waits: None,
+                handled_waits: Vec::new(),
             })
         );
         assert_eq!(
@@ -1020,14 +1024,14 @@ mod tests {
                 "--timeout-secs",
                 "30",
                 "--handled-waits",
-                "abc"
+                "abc,def"
             ])
             .unwrap()
             .operation,
             Operation::Wait(WaitArgs {
                 run_id: "run-1".into(),
                 timeout_secs: 30,
-                handled_waits: Some("abc".into()),
+                handled_waits: vec!["abc".into(), "def".into()],
             })
         );
         assert!(args(&["wait"]).is_err());
@@ -1068,15 +1072,16 @@ mod tests {
     #[test]
     fn a_follower_is_called_with_the_reason_and_the_open_waits_only() {
         let run = Run::demo();
-        let wait = |handled: Option<String>| WaitArgs {
+        let wait = |handled: Vec<String>| WaitArgs {
             run_id: run.id.clone(),
             timeout_secs: 1,
             handled_waits: handled,
         };
-        let output = called(Some(&run), false, 7, &wait(None), false).unwrap();
+        let output = called(Some(&run), false, 7, &wait(Vec::new()), false).unwrap();
         assert_eq!(output["reason"], "waiting");
         assert_eq!(output["version"], 7);
-        assert_eq!(output["open_waits"], run.open_waits().unwrap());
+        assert_eq!(output["open_waits"], serde_json::json!(run.open_waits()));
+        assert_eq!(output["waiting"][0]["key"], run.open_waits()[0]);
         assert_eq!(output["waiting"].as_array().unwrap().len(), 1);
         assert_eq!(output["waiting"][0]["kind"], "approval");
         assert_eq!(output["nodes"]["approval"], "waiting");
@@ -1092,7 +1097,7 @@ mod tests {
         let other = WaitArgs {
             run_id: "run-other".into(),
             timeout_secs: 1,
-            handled_waits: None,
+            handled_waits: Vec::new(),
         };
         for current in [Some(&run), None] {
             let output = called(current, false, 7, &other, false).unwrap();
@@ -1107,7 +1112,7 @@ mod tests {
         let wait = WaitArgs {
             run_id: run.id.clone(),
             timeout_secs: 1,
-            handled_waits: None,
+            handled_waits: Vec::new(),
         };
         let held = called(Some(&run), true, 7, &wait, false).unwrap();
         assert_eq!(held["reason"], "stalled", "{held}");
@@ -1119,6 +1124,9 @@ mod tests {
 
         let mut ended = run.clone();
         ended.state = NodeState::Succeeded;
+        for node in ended.nodes.values_mut() {
+            node.state = NodeState::Succeeded;
+        }
         let output = called(Some(&ended), true, 7, &wait, false).unwrap();
         assert_eq!(output["reason"], "ended");
     }

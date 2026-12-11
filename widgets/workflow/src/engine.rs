@@ -1661,6 +1661,38 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_does_not_end_the_run_for_its_follower_while_a_sibling_works() {
+        let mut engine = engine();
+        to_review(&mut engine);
+        engine
+            .handle(Input::Failed {
+                node_id: "review".into(),
+                attempt: 1,
+                message: "blocking finding".into(),
+                retryable: false,
+                outputs: Vec::new(),
+                now: 3,
+            })
+            .unwrap();
+        assert_eq!(engine.run.state, NodeState::Failed);
+        assert_eq!(engine.run.nodes["verify"].state, NodeState::Running);
+        assert_eq!(engine.run.attention(&[]), None);
+
+        engine
+            .handle(Input::Waiting {
+                node_id: "verify".into(),
+                attempt: 1,
+                external_ref: None,
+                message: "May I run the tests?".into(),
+                input_sequence: Some(4),
+                now: 4,
+            })
+            .unwrap();
+        assert_eq!(engine.run.state, NodeState::Failed);
+        assert_eq!(engine.run.attention(&[]), Some(Attention::Waiting));
+    }
+
+    #[test]
     fn both_reports_and_matching_human_approval_are_required() {
         let mut engine = engine();
         to_review(&mut engine);

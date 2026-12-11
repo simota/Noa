@@ -817,44 +817,56 @@ impl Run {
         crate::engine::demo_waiting(0)
     }
 
-    /// Identifies the exact set of approvals and agent questions now open.
-    /// It changes when any of them is settled or another one opens.
-    pub fn open_waits(&self) -> Option<String> {
-        let waits: Vec<_> = self
-            .nodes
+    /// One key per open approval or agent question, in stage order. A key
+    /// names that exact wait: it is gone once the wait is settled, and a
+    /// later question of the same stage gets another one.
+    pub fn open_waits(&self) -> Vec<String> {
+        self.nodes
             .values()
             .filter(|node| node.state == NodeState::Waiting)
-            .map(|node| {
-                (
-                    &node.node_id,
-                    node.attempt,
-                    node.input_sequence,
-                    &node.approval_digest,
-                )
-            })
-            .collect();
-        (!waits.is_empty()).then(|| {
-            digest_bytes(&serde_json::to_vec(&waits).expect("waits contain JSON values only"))
-        })
+            .map(NodeRun::wait_key)
+            .collect()
     }
 
     /// Why a follower of this run has to act or stop following, if it does.
-    /// `handled_waits` is the `open_waits` value the follower already
-    /// answered, so an answer the agent has not consumed yet is not reported
-    /// a second time.
-    pub fn attention(&self, handled_waits: Option<&str>) -> Option<Attention> {
+    /// `handled_waits` are the keys the follower already answered, so an
+    /// answer the agent has not consumed yet is not reported a second time.
+    pub fn attention(&self, handled_waits: &[String]) -> Option<Attention> {
+        if matches!(self.state, NodeState::Paused | NodeState::Uncertain) {
+            return Some(Attention::Stalled);
+        }
+        let waits = self.open_waits();
+        if waits.iter().any(|wait| !handled_waits.contains(wait)) {
+            return Some(Attention::Waiting);
+        }
+        // A failed check leaves the run failed while a sibling stage still
+        // works; the run is repaired or ends only after that stage stops.
+        if self.nodes.values().any(|node| node.state.active()) {
+            return (self.state == NodeState::Waiting && waits.is_empty())
+                .then_some(Attention::Stalled);
+        }
         match self.state {
             NodeState::Succeeded | NodeState::Failed | NodeState::Canceled => {
-                return Some(Attention::Ended);
+                Some(Attention::Ended)
             }
-            NodeState::Paused | NodeState::Uncertain => return Some(Attention::Stalled),
-            NodeState::Pending | NodeState::Running | NodeState::Waiting => {}
-        }
-        let Some(waits) = self.open_waits() else {
             // A limit holds the whole run with no stage to answer.
-            return (self.state == NodeState::Waiting).then_some(Attention::Stalled);
-        };
-        (handled_waits != Some(waits.as_str())).then_some(Attention::Waiting)
+            NodeState::Waiting => Some(Attention::Stalled),
+            _ => None,
+        }
+    }
+}
+
+impl NodeRun {
+    pub fn wait_key(&self) -> String {
+        let identity = (
+            &self.node_id,
+            self.attempt,
+            self.input_sequence,
+            &self.approval_digest,
+        );
+        let digest =
+            digest_bytes(&serde_json::to_vec(&identity).expect("a wait holds JSON values only"));
+        digest[..16].to_owned()
     }
 }
 
@@ -1003,9 +1015,10 @@ mod tests {
     #[test]
     fn a_follower_is_called_for_open_waits_endings_and_stalls_only() {
         let mut run = Run::demo();
-        let waits = run.open_waits().unwrap();
-        assert_eq!(run.attention(None), Some(Attention::Waiting));
-        assert_eq!(run.attention(Some(&waits)), None);
+        let waits = run.open_waits();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(run.attention(&[]), Some(Attention::Waiting));
+        assert_eq!(run.attention(&waits), None);
 
         let approval = run
             .nodes
@@ -1013,28 +1026,43 @@ mod tests {
             .find(|node| node.state == NodeState::Waiting)
             .unwrap();
         approval.attempt += 1;
-        assert_ne!(run.open_waits().unwrap(), waits);
-        assert_eq!(run.attention(Some(&waits)), Some(Attention::Waiting));
+        assert_ne!(run.open_waits(), waits);
+        assert_eq!(run.attention(&waits), Some(Attention::Waiting));
 
         for node in run.nodes.values_mut() {
             if node.state == NodeState::Waiting {
-                node.state = NodeState::Running;
+                node.state = NodeState::Succeeded;
             }
         }
-        run.state = NodeState::Running;
-        assert_eq!(run.open_waits(), None);
-        assert_eq!(run.attention(None), None);
+        assert_eq!(run.open_waits(), Vec::<String>::new());
         for (state, attention) in [
-            (NodeState::Waiting, Attention::Stalled),
-            (NodeState::Succeeded, Attention::Ended),
-            (NodeState::Failed, Attention::Ended),
-            (NodeState::Canceled, Attention::Ended),
-            (NodeState::Paused, Attention::Stalled),
-            (NodeState::Uncertain, Attention::Stalled),
+            (NodeState::Running, None),
+            (NodeState::Waiting, Some(Attention::Stalled)),
+            (NodeState::Succeeded, Some(Attention::Ended)),
+            (NodeState::Failed, Some(Attention::Ended)),
+            (NodeState::Canceled, Some(Attention::Ended)),
+            (NodeState::Paused, Some(Attention::Stalled)),
+            (NodeState::Uncertain, Some(Attention::Stalled)),
         ] {
             run.state = state;
-            assert_eq!(run.attention(None), Some(attention));
+            assert_eq!(run.attention(&[]), attention, "{state:?}");
         }
+    }
+
+    #[test]
+    fn a_wait_left_unanswered_is_still_reported_after_another_was_handled() {
+        let mut run = Run::demo();
+        let review = run.nodes.get_mut("review").unwrap();
+        review.state = NodeState::Waiting;
+        review.input_sequence = Some(3);
+        let approval = run.nodes["approval"].wait_key();
+        let review = run.nodes["review"].wait_key();
+        assert_eq!(run.open_waits(), [approval.clone(), review.clone()]);
+        assert_eq!(
+            run.attention(std::slice::from_ref(&approval)),
+            Some(Attention::Waiting)
+        );
+        assert_eq!(run.attention(&[review, approval]), None);
     }
 
     #[test]

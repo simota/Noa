@@ -3,15 +3,15 @@
 //! this round's receipt, what it wrote, its pane), and the lead's card.
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{
-    Button, ButtonStyle, Container, ControlSize, Label, Tone, Truncation,
-};
+use noa_gpui_core::widgets::{Container, ControlSize, Label, Tone, Truncation};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::types::{Millis, PartId, Participant, Session, short_id};
 
 use super::progress::{delivery, elapsed};
 use super::{Action, caption, card, heading, keep_scroll, note, scroll_column, spacer, tag};
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::{Look, state_mark};
 
 pub(super) fn insert(
     tree: &mut UiTree,
@@ -117,11 +117,8 @@ pub(super) fn insert(
             );
         }
         let buttons = tree.insert(Some(c), Container::wrapping_row(6.0, 4.0));
-        let small = |label: &str| {
-            Button::new(label)
-                .control_size(ControlSize::Small)
-                .style(ButtonStyle::Recessed)
-        };
+        let small =
+            |label: &str| emphasis::button(label, Emphasis::Quiet).control_size(ControlSize::Small);
         let filter = tree.insert(
             Some(buttons),
             small(if selected {
@@ -169,9 +166,7 @@ pub(super) fn insert(
         let row = tree.insert(Some(lead), Container::row());
         let open = tree.insert(
             Some(row),
-            Button::new("ペインを開く")
-                .control_size(ControlSize::Small)
-                .style(ButtonStyle::Recessed),
+            emphasis::button("ペインを開く", Emphasis::Quiet).control_size(ControlSize::Small),
         );
         actions.push((open, Action::FocusPane(session.lead.id.clone())));
     }
@@ -194,16 +189,12 @@ fn receipt_tag(
 ) {
     let Some(brief) = session.current_round().and_then(|r| r.brief(&part.id)) else {
         if !session.closed {
-            tag(tree, parent, "待機中", Tone::Neutral);
+            state_mark(tree, parent, Look::new(Tone::Neutral, "待機中"));
         }
         return;
     };
     let (label, tone) = delivery(&brief.receipt);
-    if brief.receipt.replied.is_some() && brief.receipt.failed.is_none() {
-        caption(tree, parent, label);
-    } else {
-        tag(tree, parent, label, tone);
-    }
+    state_mark(tree, parent, Look::new(tone, label));
     if let Some(time) = elapsed(&brief.receipt, now).filter(|_| !session.closed) {
         caption(tree, parent, time);
     }

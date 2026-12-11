@@ -10,7 +10,6 @@
 mod auto;
 mod board;
 mod cards;
-mod chrome;
 mod comparison;
 mod composer;
 mod fix;
@@ -369,7 +368,7 @@ use noa_gpui_core::style::{
 use noa_gpui_core::styling::{Length, StylePatch};
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Button, ButtonClicked, Container, ControlSize, Label,
-    MenuChosen, STATUS_BAR_HEIGHT, ScrollView, SelectionChanged, SplitPane, SplitView, StatusBar,
+    MenuChosen, ScrollView, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
     Switch, Tag, TextChanged, TextField, Toast, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Shortcut, Style, Theme, UiTree, WidgetId};
@@ -385,12 +384,22 @@ use review::store::{self, Listed};
 use review::task_links::{self, Origin, SessionKind};
 use review::timeline::Status;
 
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::header::{self, Header};
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::status::{self, Presence};
+use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::{Channel, Command, Link, Snapshot};
 use crate::session::fix::FixRequest;
 
 pub(crate) use fix::FixScope;
 pub(crate) use start::Form as StartForm;
+
+const SCREEN_NAME: &str = "Review";
+const STATUS_SENTENCE: (f32, f32) = (140.0, 360.0);
+const FOCUS_RING: f32 = 3.0;
 
 const PANE_NAMES: [&str; 3] = ["対象・パネル", "指摘・結果", "選択の詳細"];
 
@@ -649,7 +658,7 @@ pub struct Review {
     wide_sizes: (f32, f32),
     viewport_width: f32,
     layout_focus: Option<WidgetId>,
-    band_host: WidgetId,
+    header: Header,
     left_host: WidgetId,
     header_host: WidgetId,
     progress_host: WidgetId,
@@ -664,7 +673,7 @@ pub struct Review {
     right_host: WidgetId,
     composer: composer::Parts,
     tools_host: WidgetId,
-    status_leading: WidgetId,
+    status: status::StatusBar,
     status_trailing: WidgetId,
 
     actions: Vec<(WidgetId, Action)>,
@@ -807,7 +816,7 @@ impl Review {
             })
             .background(Role::Background),
         );
-        let band_host = tree.insert(Some(root), chrome::band_host());
+        let header = header::header(&mut tree, root, SCREEN_NAME);
         let body = tree.insert(Some(root), Container::new(fill()));
         let start = start::insert(&mut tree, body);
         let auto = auto::Auto::new(&mut tree, start.auto_host);
@@ -822,7 +831,7 @@ impl Review {
             Some(board),
             Container::wrapping_row(6.0, 4.0).padding(crate::appearance::space(8.0)),
         );
-        let navigation_switch = chrome::view_switch(&mut tree, navigation, PANE_NAMES, 1);
+        let navigation_switch = view_switch(&mut tree, navigation, PANE_NAMES, 1);
         tree.set_hidden(navigation, true);
         let split = tree.insert(
             Some(board),
@@ -860,24 +869,11 @@ impl Review {
         let composer = composer::insert(&mut tree, center_col);
         let right_host = tree.insert(Some(split), pane_column(Role::Surface));
         let tools_host = tree.insert(Some(root), strip_host());
-        let status = StatusBar::insert(&mut tree, root);
-        // The bar's default fixed height is shorter than our small buttons.
-        // Grow with their text and leave room for keyboard focus rings.
-        let mut footer = StylePatch::default();
-        footer.height = Some(Length::Auto);
-        footer.min_height = Some(Length::Px(STATUS_BAR_HEIGHT));
-        footer.padding[0] = Some(Length::Px(4.0));
-        footer.padding[2] = Some(Length::Px(4.0));
-        tree.set_inline_style(status.bar, footer);
-        let mut leading = StylePatch::default();
-        leading.flex_wrap = Some(FlexWrap::Wrap);
-        leading.flex_basis = Some(Length::Px(0.0));
-        leading.min_width = Some(Length::Px(0.0));
-        leading.row_gap = Some(2.0);
-        tree.set_inline_style(status.leading, leading);
-        let mut trailing = StylePatch::default();
-        trailing.flex_shrink = Some(0.0);
-        tree.set_inline_style(status.trailing, trailing);
+        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
+        let mut ring_room = StylePatch::default();
+        ring_room.padding[0] = Some(Length::Px(FOCUS_RING));
+        ring_room.padding[2] = Some(Length::Px(FOCUS_RING));
+        tree.set_inline_style(status_trailing, ring_room);
 
         let mut screen = Self {
             tree,
@@ -930,7 +926,7 @@ impl Review {
             wide_sizes: (LEFT_WIDTH, RIGHT_WIDTH),
             viewport_width: LEFT_WIDTH + CENTER_MIN + RIGHT_WIDTH + 12.0,
             layout_focus: None,
-            band_host,
+            header,
             left_host,
             header_host,
             progress_host,
@@ -942,8 +938,8 @@ impl Review {
             right_host,
             composer,
             tools_host,
-            status_leading: status.leading,
-            status_trailing: status.trailing,
+            status,
+            status_trailing,
             actions: Vec::new(),
         };
         screen.refresh_past();
@@ -1229,38 +1225,36 @@ impl Review {
     }
 
     fn rebuild_header(&mut self, text: &mut TextStore) {
-        clear_children(&mut self.tree, self.band_host, text);
+        clear_children(&mut self.tree, self.header.tags, text);
+        clear_children(&mut self.tree, self.header.actions, text);
         clear_children(&mut self.tree, self.header_host, text);
         let Some(session) = self.session.clone() else {
-            chrome::header(&mut self.tree, self.band_host, None);
+            header::set_context(&mut self.tree, &self.header, "");
             return;
         };
-        let row = chrome::header(
-            &mut self.tree,
-            self.band_host,
-            Some(&session.manifest.label),
-        );
-        let (status, tone) = if session.closed {
-            ("完了", Tone::Neutral)
-        } else if session.waits_to_continue() {
-            ("停止中", Tone::Warning)
-        } else {
-            ("進行中", Tone::Neutral)
-        };
+        header::set_context(&mut self.tree, &self.header, &session.manifest.label);
+        let tags = self.header.tags;
         if let Some(verdict) = session.verdict() {
-            tag(
+            self.tree.insert(Some(tags), Text::Note.label("総合判定"));
+            state_mark(
                 &mut self.tree,
-                row,
-                format!("総合判定: {}", verdict.decision.label()),
-                decision_tone(verdict.decision),
+                tags,
+                Look::new(decision_tone(verdict.decision), verdict.decision.label()),
             );
         } else if session.ended_by_user() {
-            tag(&mut self.tree, row, "判定なし", Tone::Neutral);
+            state_mark(&mut self.tree, tags, Look::new(Tone::Neutral, "判定なし"));
         }
-        tag(&mut self.tree, row, status, tone);
+        let state = if session.closed {
+            Look::new(Tone::Neutral, "完了")
+        } else if session.waits_to_continue() {
+            Look::new(Tone::Warning, "停止中")
+        } else {
+            Look::new(Tone::Neutral, "進行中")
+        };
+        state_mark(&mut self.tree, tags, state);
         tag(
             &mut self.tree,
-            row,
+            tags,
             session.target.kind.label(),
             Tone::Neutral,
         );
@@ -1317,7 +1311,7 @@ impl Review {
         // In the header (the title gives way), not the tab row, which the
         // smallest window fills: ⌘F works from every tab.
         let search = self.tree.insert(
-            Some(row),
+            Some(self.header.actions),
             small("検索")
                 .selected(self.search_open)
                 .shortcut(Shortcut::command('f'))
@@ -1418,7 +1412,7 @@ impl Review {
             .iter()
             .position(|(_, tab)| *tab == self.tab)
             .unwrap_or(0);
-        let switch = chrome::view_switch(
+        let switch = view_switch(
             &mut self.tree,
             tabs,
             center_tabs.iter().map(|(label, _)| label.clone()),
@@ -1596,21 +1590,15 @@ impl Review {
     }
 
     fn rebuild_status(&mut self, text: &mut TextStore) {
-        clear_children(&mut self.tree, self.status_leading, text);
         clear_children(&mut self.tree, self.status_trailing, text);
         clear_children(&mut self.tree, self.tools_host, text);
         self.tree.set_hidden(
             self.tools_host,
             !self.session_tools || self.session.is_none(),
         );
-        if let Some(badge) = chrome::badge(
-            matches!(self.source, Source::Demo),
-            &self.link,
-            self.read_only,
-        ) {
-            chrome::insert_badge(&mut self.tree, self.status_leading, &badge);
-        }
+        let presence = self.presence();
         let Some(session) = self.session.clone() else {
+            status::show_status(&mut self.tree, &self.status, &presence, "");
             return;
         };
         let phase_text = if session.closed {
@@ -1626,15 +1614,9 @@ impl Review {
         } else {
             "準備中".to_owned()
         };
-        caption(&mut self.tree, self.status_leading, phase_text);
-        if self.read_only {
-            tag(
-                &mut self.tree,
-                self.status_leading,
-                "閲覧専用",
-                Tone::Neutral,
-            );
-        }
+        status::show_status(&mut self.tree, &self.status, &presence, &phase_text);
+        self.tree
+            .set_accessible_label(self.status.notice, phase_text.clone());
         let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
         let waits = session.waits_to_continue();
         if !self.read_only && !session.closed {
@@ -1661,7 +1643,9 @@ impl Review {
             if waits {
                 let go = self.tree.insert(
                     Some(self.status_trailing),
-                    small("次のラウンドへ").default_button(true),
+                    emphasis::button("次のラウンドへ", Emphasis::Primary)
+                        .control_size(ControlSize::Small)
+                        .default_button(true),
                 );
                 self.actions.push((go, Action::Continue));
             }
@@ -1797,6 +1781,24 @@ impl Review {
             && let Some(detail) = self.timeline.detail()
         {
             note(&mut self.tree, tools, detail);
+        }
+    }
+
+    fn presence(&self) -> Presence {
+        if let Source::Demo = self.source {
+            return Presence::demo("組み込みのデータです。実エージェントは起動しません");
+        }
+        if self.read_only {
+            return Presence::new(
+                "閲覧専用",
+                Tone::Neutral,
+                "保存された記録を表示しています。エージェントは動いていません",
+            );
+        }
+        match &self.link {
+            Link::Live => Presence::new("Noa 接続中", Tone::Neutral, ""),
+            Link::Connecting => Presence::new("Noa 接続待ち…", Tone::Warning, ""),
+            Link::Down(why) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
         }
     }
 
@@ -2554,7 +2556,10 @@ impl Screen for Review {
     }
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
         self.adapt_layout(viewport.width);
-        let changed = self.tree.prepare(viewport, text).is_some();
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
         if let Some(id) = self.layout_focus.take() {
             self.tree.set_focus(Some(id));
             return self.tree.prepare(viewport, text).is_some() || changed;
@@ -2819,6 +2824,20 @@ fn pane_column(bg: Role) -> Container {
     .background(bg)
 }
 
+fn view_switch<S: Into<String>>(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    labels: impl IntoIterator<Item = S>,
+    selected: usize,
+) -> WidgetId {
+    tree.insert(
+        Some(parent),
+        SegmentedControl::new(labels, SegmentMode::SelectOne)
+            .control_size(control_size(ControlSize::Small))
+            .with_selected(&[selected]),
+    )
+}
+
 pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
     let bar = tree.insert(
         Some(parent),
@@ -2833,12 +2852,7 @@ pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
             ..Default::default()
         }),
     );
-    tree.insert(
-        Some(bar),
-        Label::new(text)
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
-    );
+    tree.insert(Some(bar), Text::Heading.label(text));
 }
 
 pub(super) fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
@@ -2863,10 +2877,7 @@ pub(super) fn note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>)
 pub(super) fn body(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(14.0))
-            .wrap(true)
-            .selectable(true),
+        Text::Body.label(text).wrap(true).selectable(true),
     );
 }
 

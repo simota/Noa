@@ -10,6 +10,7 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use review::model::types::{Brief, Millis, Phase, Receipt, Round, Session};
 
 use super::{caption, gap, spacer, tag};
+use crate::chrome::look::{Look, state_mark};
 
 const BAR_WIDTH: f32 = 140.0;
 
@@ -320,11 +321,11 @@ fn part_chip(
             .weight(600),
     );
     let Some(brief) = brief else {
-        tag(tree, chip, "取りまとめ待ち", Tone::Neutral);
+        state_mark(tree, chip, Look::new(Tone::Neutral, "取りまとめ待ち"));
         return;
     };
     let (label, tone) = delivery(&brief.receipt);
-    tag(tree, chip, label, tone);
+    state_mark(tree, chip, Look::new(tone, label));
     // A reply fixes its duration. Unanswered work has no end timestamp,
     // so reopening a closed review must not count time after it stopped.
     if (!closed || brief.receipt.replied.is_some())

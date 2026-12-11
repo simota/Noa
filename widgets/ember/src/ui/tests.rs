@@ -2918,13 +2918,13 @@ fn a_disabled_action_says_why_beside_it_and_the_reason_goes_when_it_can_run() {
     let send = screen.ids.send;
     assert!(row_note(&screen, send).contains("デモ表示では実行できません"));
 
-    // A live window without Noa names the link instead.
+    // A live window without its service names the link instead.
     screen.demo = false;
     screen.connected = false;
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     let stop = button_with_label(&screen, "停止").unwrap();
     assert!(!screen.tree.is_enabled(stop));
-    assert!(row_note(&screen, stop).contains("Noa に接続していないため"));
+    assert!(row_note(&screen, stop).contains("エンバーのサービスに接続していないため"));
 
     // Linked and idle: the stop button works and its row says nothing more.
     screen.connected = true;
@@ -3031,9 +3031,48 @@ fn runs_that_need_a_person_carry_a_tag_and_the_footer_names_the_link() {
     screen.connected = false;
     screen.view.notice = None;
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
-    assert_eq!(badge(&screen).as_deref(), Some("未接続"));
-    assert!(label_text(&screen, screen.ids.notice).contains("再接続"));
+    assert_eq!(badge(&screen).as_deref(), Some("サービス未接続"));
+    let notice = label_text(&screen, screen.ids.notice);
+    assert!(notice.contains("エンバーのサービス"), "{notice}");
+    assert!(notice.contains("再接続"), "{notice}");
     screen.connected = true;
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     assert_eq!(badge(&screen), None);
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let kinds = [
+        "welcome",
+        "conversation",
+        "requests",
+        "memory",
+        "settings",
+        "error",
+        "change",
+        "delegated",
+        "attention",
+    ];
+    let sizes = [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)];
+    for kind in kinds {
+        for page in [None].into_iter().chain(Page::ALL.map(Some)) {
+            for size in sizes {
+                let mut screen = EmberScreen::demo(kind, None);
+                let mut text = TextStore::new(Default::default());
+                if let Some(page) = page {
+                    screen.act(Action::Page(page), &mut text).unwrap();
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{kind} {page:?} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{kind} {page:?} {size:?}"
+                );
+                assert!(!screen.prepare(size, &mut text));
+            }
+        }
+    }
 }

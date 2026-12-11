@@ -391,4 +391,49 @@ mod tests {
         tags(&catalog.tree, cards[1], &mut second);
         assert!(second.is_empty(), "{second:?}");
     }
+
+    #[test]
+    fn prepare_settles_when_nothing_changes() {
+        let broken = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(broken.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let package = broken.path().join(".noa-widgets/test-summary");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("widget.json"),
+            include_bytes!("../../../.noa-widgets/test-summary/widget.json"),
+        )
+        .unwrap();
+        let bad = broken.path().join(".noa-widgets/agent-request");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("widget.json"), b"bad json").unwrap();
+        let shared = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let sizes = [
+            Size::new(1280.0, 860.0),
+            Size::new(960.0, 720.0),
+            Size::new(720.0, 640.0),
+        ];
+        for (case, repo) in [
+            ("shared", shared.as_path()),
+            ("needs fixing", broken.path()),
+        ] {
+            for size in sizes {
+                let mut catalog = Catalog::open(repo).unwrap();
+                let mut text = TextStore::new(Default::default());
+                let mut changed = 0;
+                while catalog.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{case} {size:?} never settles");
+                }
+                assert!(!catalog.tree.wants_animation_frame(), "{case} {size:?}");
+                assert!(!catalog.prepare(size, &mut text), "{case} {size:?}");
+            }
+        }
+    }
 }

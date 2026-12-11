@@ -571,4 +571,39 @@ mod tests {
         let save = screen.tree.get::<Button>(screen.save).unwrap();
         assert_eq!(save.key_equivalent(), None);
     }
+
+    #[test]
+    fn prepare_settles_when_nothing_changes() {
+        let large = Settings {
+            font_scale: 1.5,
+            ..Settings::default()
+        };
+        let cases = [
+            ("default", Settings::default(), None, None),
+            ("large", large, None, None),
+            ("unsaved", Settings::default(), None, Some(3)),
+            (
+                "unreadable",
+                Settings::default(),
+                Some("読み込めません".to_owned()),
+                None,
+            ),
+        ];
+        for (case, settings, error, font) in cases {
+            for size in [Size::new(520.0, 480.0), Size::new(720.0, 640.0)] {
+                let mut screen = SettingsScreen::from_settings(settings.clone(), error.clone());
+                if let Some(choice) = font {
+                    screen.choose(screen.font, choice);
+                }
+                let mut text = TextStore::new(Default::default());
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{case} {size:?} never settles");
+                }
+                assert!(!screen.tree.wants_animation_frame(), "{case} {size:?}");
+                assert!(!screen.prepare(size, &mut text), "{case} {size:?}");
+            }
+        }
+    }
 }

@@ -1335,3 +1335,51 @@ fn the_status_bar_marks_the_demo_and_a_failed_save() {
     assert_eq!(badge.as_deref(), Some("保存できません"));
     assert!(sentence.contains("保存できません"), "{sentence}");
 }
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let sizes = [window(), MIN_WINDOW, Size::new(1280.0, 1300.0)];
+    let views: [(&str, Tab, &[char]); 6] = [
+        ("limits", Tab::Limits, &[]),
+        ("limits codex", Tab::Limits, &['a', 'a']),
+        ("stats", Tab::Stats, &[]),
+        ("stats all time", Tab::Stats, &['p', 'p']),
+        ("stats claude", Tab::Stats, &['a']),
+        ("stats explorer", Tab::Stats, &['/']),
+    ];
+    let live = |prefs| {
+        let (screen, _, text) = feed_screen(Vec::new(), None, prefs, None);
+        (screen, text)
+    };
+    let demo = |prefs| {
+        (
+            AgentUsage::demo(prefs, None),
+            TextStore::new(Default::default()),
+        )
+    };
+    let screens: [(&str, &dyn Fn(Prefs) -> (AgentUsage, TextStore)); 2] =
+        [("demo", &demo), ("fetching", &live)];
+    for (state, make) in screens {
+        for (view, tab, keys) in views {
+            for size in sizes {
+                let (mut screen, mut text) = make(Prefs {
+                    tab,
+                    ..Prefs::default()
+                });
+                for c in keys {
+                    assert!(screen.press(*c, &mut text));
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{state} {view} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{state} {view} {size:?}"
+                );
+                assert!(!screen.prepare(size, &mut text));
+            }
+        }
+    }
+}

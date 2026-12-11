@@ -104,7 +104,7 @@ Failed structured reports retain their evidence too. After a retry or repair, op
 | --- | --- | --- | --- |
 | Trigger | None | Task | Captures the person's objective as a local artifact. |
 | Plan | One Task | Plan | Runs an agent in a separate worktree to write a plan and acceptance criteria. Project changes invalidate the result. |
-| Implement | One Plan | Change | Runs the only implementation writer in the run's owned `noa-workflow/…` branch. The agent is instructed to commit the completed change and report its checks. |
+| Implement | One Plan, or the Task directly | Change | Runs the only implementation writer in the run's owned `noa-workflow/…` branch. The agent is instructed to commit the completed change and report its checks. |
 | Review | One Change | Evidence | Runs a separate agent against the exact implementation target. It reports findings and must explicitly report that no blocking findings remain. Project changes invalidate the result. |
 | Verify | One Change | Evidence | Runs a separate agent against the same target. At least one structured check, its argument vector, exit code, and nonempty log are required. Project changes invalidate the result. |
 | Approval | One Change and evidence from both Review and Verify | Approval | Waits for a person's approval of the displayed target and evidence. Agents cannot complete this stage. |
@@ -112,7 +112,7 @@ Failed structured reports retain their evidence too. After a retry or repair, op
 
 Review and Verify are new structured-report stages. They do not embed or reuse the existing Review and Verify widget sessions. Their evidence is produced by the stage's agent and validated by the workflow adapter; the adapter does not independently rerun reported commands.
 
-The definition must be a directed acyclic graph with exactly one Trigger and exactly one Implement stage. Every stage must be reachable from Trigger. Connections must reference existing stages, match their output and input types, and avoid duplicates. Each required Task, Plan, Change, or Approval input must occur exactly once. Every Approval needs evidence from at least one Review and at least one Verify. A graph without a PR stage can finish without publishing; removing a stage does not bypass the input requirements of stages that remain.
+The definition must be a directed acyclic graph with exactly one Trigger and exactly one Implement stage. Every stage must be reachable from Trigger. Connections must reference existing stages, match their output and input types, and avoid duplicates. Each required Task, Plan, Change, or Approval input must occur exactly once; Implement takes either one Plan or, in a graph that needs no Plan stage because the objective already carries the design, the Task itself, never both. Every Approval needs evidence from at least one Review and at least one Verify. A graph without a PR stage can finish without publishing; removing a stage does not bypass the input requirements of stages that remain.
 
 The default graph fans out from Implement to Review and Verify and joins their evidence at Approval. There is no arbitrary script stage, expression language, conditional branch, or user-authored graph cycle. Repair is a bounded runner operation, not a back edge in the graph.
 

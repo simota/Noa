@@ -1628,6 +1628,39 @@ mod tests {
     }
 
     #[test]
+    fn a_definition_without_a_plan_stage_implements_straight_from_the_task() {
+        let mut definition = WorkflowDefinition::standard();
+        definition.nodes.retain(|node| node.kind != NodeKind::Plan);
+        definition
+            .edges
+            .retain(|edge| edge.from != "plan" && edge.to != "plan");
+        definition.edges.push(Edge {
+            from: "task".into(),
+            to: "implement".into(),
+            artifact: ArtifactKind::Task,
+        });
+        let mut engine = Engine::new(
+            "run-1".into(),
+            definition,
+            PathBuf::from("/example/repo"),
+            "仕様済みの変更を実装する".into(),
+            engine().run.target.clone(),
+            0,
+        )
+        .unwrap();
+        engine.handle(Input::Start { now: 1 }).unwrap();
+        let input = completion(&engine, "task", 2);
+        let effects = engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["implement"].state, NodeState::Running);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Execute { node, inputs, .. }
+                if node.id == "implement"
+                    && inputs.iter().map(|a| a.kind).collect::<Vec<_>>() == [ArtifactKind::Task]
+        )));
+    }
+
+    #[test]
     fn both_reports_and_matching_human_approval_are_required() {
         let mut engine = engine();
         to_review(&mut engine);

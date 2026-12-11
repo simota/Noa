@@ -6,6 +6,7 @@ usage() {
 Usage:
   wfc-helper.sh find-bin
   wfc-helper.sh ensure-serve --repo REPO [--wait-secs N]
+  wfc-helper.sh stop-serve --repo REPO
   wfc-helper.sh waiting (--repo REPO | --status-file FILE)
   wfc-helper.sh make-start   --status-file FILE --objective TEXT --out FILE [--request-id ID]
   wfc-helper.sh make-approve --status-file FILE --node NODE_ID --out FILE [--request-id ID]
@@ -79,6 +80,7 @@ cmd_ensure_serve() {
   log="$state_root/workflow-control.log"
   (umask 077 && mkdir -p "$state_root")
   nohup "$wfc" serve --repo "$repo" > "$log" 2>&1 </dev/null &
+  printf '%s\n%s\n' "$!" "$repo" > "$state_root/workflow-control.pid"
   i=0
   while [ "$i" -lt $((wait_secs * 5)) ]; do
     if out=$("$wfc" status --repo "$repo" 2>/dev/null); then
@@ -90,6 +92,40 @@ cmd_ensure_serve() {
   done
   echo "error: workflow-control serve did not become ready within ${wait_secs}s (see $log)" >&2
   exit 1
+}
+
+cmd_stop_serve() {
+  repo=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --repo) repo=$2; shift 2 ;;
+      -h | --help) usage; exit 0 ;;
+      *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+  done
+  [ -n "$repo" ] || { echo "error: --repo is required" >&2; exit 2; }
+  wfc=$(find_bin)
+  state_root=$("$wfc" paths --repo "$repo" | jq -r '.state_root // empty')
+  [ -n "$state_root" ] || { echo "error: workflow-control paths reported no state_root for $repo" >&2; exit 1; }
+  pid_file="$state_root/workflow-control.pid"
+  if [ ! -f "$pid_file" ]; then
+    echo "not started by ensure-serve: $repo"
+    return 0
+  fi
+  pid=$(sed -n 1p "$pid_file")
+  served=$(sed -n 2p "$pid_file")
+  case $pid in
+    '' | *[!0-9]*) echo "error: $pid_file does not hold a process id" >&2; exit 1 ;;
+  esac
+  # The process id can belong to another program by now: stop it only while
+  # it still runs the exact serve command ensure-serve launched.
+  command=$(ps -p "$pid" -o command= 2>/dev/null || true)
+  if [ -n "$served" ] && [ "${command%" serve --repo $served"}" != "$command" ]; then
+    kill -TERM "$pid" && echo "stopped: $pid"
+  else
+    echo "already stopped: $pid"
+  fi
+  rm -f "$pid_file"
 }
 
 cmd_waiting() {
@@ -299,6 +335,7 @@ shift
 case $sub in
   find-bin) find_bin ;;
   ensure-serve) cmd_ensure_serve "$@" ;;
+  stop-serve) cmd_stop_serve "$@" ;;
   waiting) cmd_waiting "$@" ;;
   make-start) cmd_make_start "$@" ;;
   make-approve) cmd_make_approve "$@" ;;

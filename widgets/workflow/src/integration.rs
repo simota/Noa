@@ -600,8 +600,8 @@ impl Target {
     }
 }
 
-fn read_saved_run(target: &Target, run_id: &str) -> Result<Run, CommandError> {
-    let state_root = crate::bundle::state_root(&target.repository).map_err(unavailable)?;
+fn read_saved_run(repository: &Path, run_id: &str) -> Result<Run, CommandError> {
+    let state_root = crate::bundle::state_root(repository).map_err(unavailable)?;
     let path = crate::bundle::run_dir(&state_root.join("runs"), run_id)
         .map_err(invalid)?
         .join("run.json");
@@ -612,14 +612,36 @@ fn read_saved_run(target: &Target, run_id: &str) -> Result<Run, CommandError> {
         Err(error) => return Err(unavailable(error.to_string())),
         Ok(_) => {}
     }
-    crate::runner::read_run(&target.repository, run_id).map_err(unavailable)
+    crate::runner::read_run(repository, run_id).map_err(unavailable)
 }
 
-pub fn enqueue(path: &Path, branch: &str, run_id: &str) -> Result<Enqueued, CommandError> {
+/// `run_checkout` names the checkout whose controller saved the run when it
+/// is another worktree of the same repository than `path`. Its branch
+/// `noa-workflow/<run-id>` is in the shared refs either way.
+pub fn enqueue(
+    path: &Path,
+    branch: &str,
+    run_id: &str,
+    run_checkout: Option<&Path>,
+) -> Result<Enqueued, CommandError> {
     if !crate::model::valid_id(run_id) {
         return Err(invalid("実行IDが不正です"));
     }
     let target = Target::open(path, branch, true)?;
+    let run_repository = match run_checkout {
+        Some(checkout) => {
+            let checkout = git::repository(checkout).map_err(invalid)?;
+            if git::common_dir(&checkout).map_err(unavailable)?
+                != git::common_dir(&target.repository).map_err(unavailable)?
+            {
+                return Err(invalid(
+                    "--run-repoは統合先と同じリポジトリのworktreeを指定してください",
+                ));
+            }
+            checkout
+        }
+        None => target.repository.clone(),
+    };
     let _lock = target.lock_queue()?;
     let mut queue = target
         .read()?
@@ -631,7 +653,7 @@ pub fn enqueue(path: &Path, branch: &str, run_id: &str) -> Result<Enqueued, Comm
             position: queue.position(entry.seq),
         });
     }
-    let run = read_saved_run(&target, run_id)?;
+    let run = read_saved_run(&run_repository, run_id)?;
     check_admissible(&run).map_err(invalid)?;
     let entry = queue.append(run_id, &run.target, now()).map_err(storage)?;
     target.write(&queue, ENQUEUE_LIMIT_BYTES)?;

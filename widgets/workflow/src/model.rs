@@ -240,7 +240,7 @@ impl NodeKind {
         match self {
             Self::Trigger => false,
             Self::Plan => artifact == ArtifactKind::Task,
-            Self::Implement => artifact == ArtifactKind::Plan,
+            Self::Implement => matches!(artifact, ArtifactKind::Plan | ArtifactKind::Task),
             Self::Review | Self::Verify => artifact == ArtifactKind::Change,
             Self::Approval => {
                 matches!(artifact, ArtifactKind::Change | ArtifactKind::Evidence)
@@ -551,22 +551,27 @@ impl WorkflowDefinition {
         }
         for node in &self.nodes {
             let incoming: Vec<_> = self.edges.iter().filter(|e| e.to == node.id).collect();
-            let required = match node.kind {
-                NodeKind::Trigger => None,
-                NodeKind::Plan => Some(ArtifactKind::Task),
-                NodeKind::Implement => Some(ArtifactKind::Plan),
+            let required: &[ArtifactKind] = match node.kind {
+                NodeKind::Trigger => &[],
+                NodeKind::Plan => &[ArtifactKind::Task],
+                NodeKind::Implement => &[ArtifactKind::Plan, ArtifactKind::Task],
                 NodeKind::Review | NodeKind::Verify | NodeKind::Approval => {
-                    Some(ArtifactKind::Change)
+                    &[ArtifactKind::Change]
                 }
-                NodeKind::PullRequest => Some(ArtifactKind::Approval),
+                NodeKind::PullRequest => &[ArtifactKind::Approval],
             };
-            if let Some(kind) = required
-                && incoming.iter().filter(|e| e.artifact == kind).count() != 1
+            if !required.is_empty()
+                && incoming
+                    .iter()
+                    .filter(|e| required.contains(&e.artifact))
+                    .count()
+                    != 1
             {
+                let labels: Vec<_> = required.iter().map(|kind| kind.label()).collect();
                 errors.push(issue(
                     Some(&node.id),
                     "missing_input",
-                    format!("{}の入力を1つ接続してください", kind.label()),
+                    format!("{}の入力を1つ接続してください", labels.join("または")),
                 ));
             }
             if node.kind == NodeKind::Approval {
@@ -811,6 +816,58 @@ impl Run {
     pub fn demo() -> Self {
         crate::engine::demo_waiting(0)
     }
+
+    /// Identifies the exact set of approvals and agent questions now open.
+    /// It changes when any of them is settled or another one opens.
+    pub fn open_waits(&self) -> Option<String> {
+        let waits: Vec<_> = self
+            .nodes
+            .values()
+            .filter(|node| node.state == NodeState::Waiting)
+            .map(|node| {
+                (
+                    &node.node_id,
+                    node.attempt,
+                    node.input_sequence,
+                    &node.approval_digest,
+                )
+            })
+            .collect();
+        (!waits.is_empty()).then(|| {
+            digest_bytes(&serde_json::to_vec(&waits).expect("waits contain JSON values only"))
+        })
+    }
+
+    /// Why a follower of this run has to act or stop following, if it does.
+    /// `handled_waits` is the `open_waits` value the follower already
+    /// answered, so an answer the agent has not consumed yet is not reported
+    /// a second time.
+    pub fn attention(&self, handled_waits: Option<&str>) -> Option<Attention> {
+        match self.state {
+            NodeState::Succeeded | NodeState::Failed | NodeState::Canceled => {
+                return Some(Attention::Ended);
+            }
+            NodeState::Paused | NodeState::Uncertain => return Some(Attention::Stalled),
+            NodeState::Pending | NodeState::Running | NodeState::Waiting => {}
+        }
+        let Some(waits) = self.open_waits() else {
+            // A limit holds the whole run with no stage to answer.
+            return (self.state == NodeState::Waiting).then_some(Attention::Stalled);
+        };
+        (handled_waits != Some(waits.as_str())).then_some(Attention::Waiting)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attention {
+    /// An approval or an agent's question is open.
+    Waiting,
+    /// Succeeded, failed or canceled.
+    Ended,
+    /// Paused, uncertain or held by a limit: it moves again only after a
+    /// command.
+    Stalled,
 }
 
 #[cfg(test)]
@@ -908,6 +965,76 @@ mod tests {
         let errors = definition.validate();
         assert!(errors.iter().any(|i| i.code == "single_node"));
         assert!(errors.iter().any(|i| i.code == "unreachable"));
+    }
+
+    fn without_plan() -> WorkflowDefinition {
+        let mut definition = WorkflowDefinition::standard();
+        definition.nodes.retain(|node| node.kind != NodeKind::Plan);
+        definition
+            .edges
+            .retain(|edge| edge.from != "plan" && edge.to != "plan");
+        definition.edges.push(Edge {
+            from: "task".into(),
+            to: "implement".into(),
+            artifact: ArtifactKind::Task,
+        });
+        definition
+    }
+
+    #[test]
+    fn implementation_can_take_the_task_directly_without_a_plan_stage() {
+        assert_eq!(without_plan().validate(), Vec::new());
+    }
+
+    #[test]
+    fn implementation_takes_either_a_plan_or_the_task_never_both() {
+        let mut both = WorkflowDefinition::standard();
+        both.edges.push(Edge {
+            from: "task".into(),
+            to: "implement".into(),
+            artifact: ArtifactKind::Task,
+        });
+        assert!(both.validate().iter().any(|i| i.code == "missing_input"));
+        let mut neither = without_plan();
+        neither.edges.retain(|edge| edge.to != "implement");
+        assert!(neither.validate().iter().any(|i| i.code == "missing_input"));
+    }
+
+    #[test]
+    fn a_follower_is_called_for_open_waits_endings_and_stalls_only() {
+        let mut run = Run::demo();
+        let waits = run.open_waits().unwrap();
+        assert_eq!(run.attention(None), Some(Attention::Waiting));
+        assert_eq!(run.attention(Some(&waits)), None);
+
+        let approval = run
+            .nodes
+            .values_mut()
+            .find(|node| node.state == NodeState::Waiting)
+            .unwrap();
+        approval.attempt += 1;
+        assert_ne!(run.open_waits().unwrap(), waits);
+        assert_eq!(run.attention(Some(&waits)), Some(Attention::Waiting));
+
+        for node in run.nodes.values_mut() {
+            if node.state == NodeState::Waiting {
+                node.state = NodeState::Running;
+            }
+        }
+        run.state = NodeState::Running;
+        assert_eq!(run.open_waits(), None);
+        assert_eq!(run.attention(None), None);
+        for (state, attention) in [
+            (NodeState::Waiting, Attention::Stalled),
+            (NodeState::Succeeded, Attention::Ended),
+            (NodeState::Failed, Attention::Ended),
+            (NodeState::Canceled, Attention::Ended),
+            (NodeState::Paused, Attention::Stalled),
+            (NodeState::Uncertain, Attention::Stalled),
+        ] {
+            run.state = state;
+            assert_eq!(run.attention(None), Some(attention));
+        }
     }
 
     #[test]

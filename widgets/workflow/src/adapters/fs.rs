@@ -186,6 +186,28 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     result
 }
 
+pub fn create_new(path: &Path) -> Result<File, String> {
+    let parent = path.parent().ok_or("保存先に親ディレクトリがありません")?;
+    let directory = open_directory(parent, true).map_err(|e| e.to_string())?;
+    let filename = name(path.file_name().ok_or("保存名が不正です")?).map_err(|e| e.to_string())?;
+    let descriptor = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            filename.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if descriptor < 0 {
+        return Err(format!(
+            "{}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(unsafe { File::from_raw_fd(descriptor) })
+}
+
 /// A runner owns this lease until its thread exits. A second window can
 /// never dispatch a side effect from the same repository concurrently.
 pub struct Lease(File);
@@ -236,6 +258,12 @@ impl Lease {
                 _ => return Err(format!("実行ロックを確認できません: {error}")),
             }
         }
+    }
+}
+
+impl AsRawFd for Lease {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
     }
 }
 

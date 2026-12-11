@@ -11,19 +11,11 @@ fn cli() -> Command {
 fn subcommand_help_does_not_need_a_repository_or_controller() {
     let directory = tempfile::tempdir().unwrap();
     for operation in [
-        "serve",
-        "status",
-        "submit",
-        "start",
-        "receipt",
-        "run",
-        "paths",
-        "evidence",
-        "metrics",
-        "enqueue",
-        "integrate",
-        "queue",
-    ] {
+        "serve", "status", "submit", "start", "receipt", "run", "paths", "evidence", "metrics",
+    ]
+    .into_iter()
+    .chain(["enqueue", "integrate", "queue"])
+    {
         let output = cli()
             .current_dir(directory.path())
             .args([operation, "--help"])
@@ -31,11 +23,7 @@ fn subcommand_help_does_not_need_a_repository_or_controller() {
             .unwrap();
         assert!(output.status.success(), "{operation}: {output:?}");
         assert!(output.stderr.is_empty());
-        assert!(
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .contains("--run-id ID")
-        );
+        assert!(String::from_utf8(output.stdout).unwrap().contains("--run-id ID"));
     }
 }
 
@@ -69,7 +57,7 @@ fn invalid_arguments_use_stderr_and_exit_two() {
         vec![
             "integrate",
             "--branch",
-            "factory/unit",
+            "b",
             "--check-timeout-secs",
             "0",
             "--",
@@ -78,11 +66,50 @@ fn invalid_arguments_use_stderr_and_exit_two() {
         vec!["queue"],
         vec!["queue", "--branch", "factory/unit", "--", "true"],
         vec!["status", "--branch", "factory/unit"],
+        vec![
+            "start",
+            "--request",
+            "r.json",
+            "--objective-file",
+            "o.md",
+            "--branch",
+            "b",
+        ],
+        vec![
+            "start",
+            "--request",
+            "r.json",
+            "--objective-file",
+            "o.md",
+            "--check-timeout-secs",
+            "5",
+        ],
     ] {
         let output = cli().args(&arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn a_non_utf8_argument_is_an_argument_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let invalid = std::ffi::OsStr::from_bytes(b"\xff");
+    for arguments in [
+        vec![std::ffi::OsStr::new("status"), invalid],
+        vec![
+            std::ffi::OsStr::new("integrate"),
+            std::ffi::OsStr::new("--branch=factory/unit"),
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("cat"),
+            invalid,
+        ],
+    ] {
+        let output = cli().args(&arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
     }
 }
 
@@ -212,10 +239,7 @@ mod saved_runs {
         }
 
         fn lookup(&self, id: &str) -> Output {
-            self.command()
-                .args(["run", "--run-id", id])
-                .output()
-                .unwrap()
+            self.command().args(["run", "--run-id", id]).output().unwrap()
         }
     }
 
@@ -223,10 +247,7 @@ mod saved_runs {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            response["protocol_version"],
-            workflow::service::PROTOCOL_VERSION
-        );
+        assert_eq!(response["protocol_version"], workflow::service::PROTOCOL_VERSION);
         assert_eq!(response["error"]["code"], code);
         assert!(response.get("run").is_none());
     }
@@ -249,10 +270,7 @@ mod saved_runs {
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty());
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            response["protocol_version"],
-            workflow::service::PROTOCOL_VERSION
-        );
+        assert_eq!(response["protocol_version"], workflow::service::PROTOCOL_VERSION);
         assert_eq!(response["run"], serde_json::to_value(&old).unwrap());
         assert_eq!(std::fs::read(snapshot).unwrap(), before);
         assert_eq!(std::fs::read(fixture.path(&old.id)).unwrap(), saved_before);
@@ -274,10 +292,7 @@ mod saved_runs {
         let path = fixture.path(&run.id);
         for (field, value) in [
             ("id", serde_json::json!("another-run")),
-            (
-                "repository",
-                serde_json::json!(fixture.repository.join("other")),
-            ),
+            ("repository", serde_json::json!(fixture.repository.join("other"))),
             ("definition_digest", serde_json::json!("invalid")),
         ] {
             let mut invalid = serde_json::to_value(&run).unwrap();

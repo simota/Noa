@@ -1,7 +1,9 @@
 //! A bounded subprocess for GitHub CLI. No command string is constructed.
 
 use std::io::Read;
+use std::os::fd::RawFd;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub fn output(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, String> {
@@ -73,7 +75,10 @@ pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> Result
     }
     let out = std::thread::spawn(move || read(stdout, limit));
     let err = std::thread::spawn(move || read(stderr, 1024 * 1024));
-    let finished = wait_group(&mut child, timeout);
+    let finished = match wait_group(&mut child, timeout, None) {
+        Waited::Exited(status) => Some(status),
+        Waited::TimedOut | Waited::Interrupted | Waited::Lost => None,
+    };
     let (stdout, exceeded) = out.join().map_err(|_| "標準出力の読込が終了しました")?;
     let (stderr, _) = err.join().map_err(|_| "標準エラーの読込が終了しました")?;
     Ok(Captured {
@@ -84,36 +89,41 @@ pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> Result
     })
 }
 
-fn wait_group(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+enum Waited {
+    Exited(ExitStatus),
+    TimedOut,
+    Interrupted,
+    Lost,
+}
+
+fn wait_group(child: &mut Child, timeout: Duration, interrupt: Option<&AtomicBool>) -> Waited {
     let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Err(_) => {
-                // SAFETY: the child owns this dedicated process group.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.wait();
-                break None;
+    let waited = loop {
+        let stop = match child.try_wait() {
+            Ok(Some(status)) => break Waited::Exited(status),
+            Err(_) => Waited::Lost,
+            Ok(None) if interrupt.is_some_and(|flag| flag.load(Ordering::Acquire)) => {
+                Waited::Interrupted
             }
-            Ok(None) if start.elapsed() >= timeout => {
-                // SAFETY: the child was placed in its own process group.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.wait();
-                break None;
+            Ok(None) if start.elapsed() >= timeout => Waited::TimedOut,
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        };
+        // SAFETY: the child was placed in its own process group.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
         }
+        let _ = child.wait();
+        break stop;
     };
     // A CLI or login rc file may leave a background child holding a pipe.
     // It belongs to the dedicated session created above, never the GUI's.
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    status
+    waited
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,33 +131,57 @@ pub enum Ended {
     Exited(i32),
     Signaled,
     TimedOut,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    NotStarted(String),
+    Failed(String),
 }
 
 pub fn run_logged(
-    argv: &[String],
-    directory: &std::path::Path,
+    mut command: Command,
     log: std::fs::File,
     timeout: Duration,
-) -> Result<Ended, String> {
+    inherited: RawFd,
+    interrupt: &AtomicBool,
+    started: impl FnOnce(u32) -> Result<(), String>,
+) -> Result<Ended, RunError> {
     use std::os::unix::process::CommandExt;
-    let (program, arguments) = argv.split_first().ok_or("コマンドが空です")?;
-    let error_log = log.try_clone().map_err(|e| e.to_string())?;
-    let mut child = Command::new(program)
-        .args(arguments)
-        .current_dir(directory)
+    let error_log = log
+        .try_clone()
+        .map_err(|e| RunError::NotStarted(e.to_string()))?;
+    command
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(error_log)
-        .process_group(0)
+        .process_group(0);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(inherited, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
         .spawn()
-        .map_err(|e| format!("{program} を開始できません: {e}"))?;
-    Ok(
-        match wait_group(&mut child, timeout).map(|status| status.code()) {
-            Some(Some(code)) => Ended::Exited(code),
-            Some(None) => Ended::Signaled,
-            None => Ended::TimedOut,
-        },
-    )
+        .map_err(|e| RunError::NotStarted(format!("{program} を開始できません: {e}")))?;
+    if let Err(message) = started(child.id()) {
+        let stop = AtomicBool::new(true);
+        wait_group(&mut child, timeout, Some(&stop));
+        return Err(RunError::Failed(message));
+    }
+    match wait_group(&mut child, timeout, Some(interrupt)) {
+        Waited::Exited(status) => Ok(status.code().map_or(Ended::Signaled, Ended::Exited)),
+        Waited::TimedOut => Ok(Ended::TimedOut),
+        Waited::Interrupted => Ok(Ended::Interrupted),
+        Waited::Lost => Err(RunError::Failed(format!(
+            "{program} の終了を確認できません"
+        ))),
+    }
 }
 
 #[cfg(test)]

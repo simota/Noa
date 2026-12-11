@@ -1,17 +1,21 @@
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::fs::{self, Lease};
 use crate::adapters::git;
-use crate::adapters::process::{self, Ended};
+use crate::adapters::process::{self, Ended, RunError};
 use crate::command::{CommandError, CommandErrorCode};
 use crate::model::{ArtifactKind, Millis, NodeKind, NodeState, Run, TargetSnapshot};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 3600;
-const MAX_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+pub const ENQUEUE_LIMIT_BYTES: usize = MAX_QUEUE_BYTES / 2;
 const QUEUE_LOCK_WAIT: Duration = Duration::from_secs(10);
 const PROTECTED_BRANCHES: [&str; 2] = ["main", "master"];
 
@@ -39,6 +43,7 @@ pub enum ReturnReason {
     Conflict,
     CheckFailed,
     CheckTimeout,
+    CheckChangedTree,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +53,7 @@ pub struct CheckRecord {
     pub exit_code: Option<i32>,
     pub log: PathBuf,
     pub duration_ms: u64,
+    pub passed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +70,10 @@ pub struct Entry {
     #[serde(default)]
     pub head_before: Option<String>,
     #[serde(default)]
+    pub candidate: Option<String>,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
     pub merge_commit: Option<String>,
     #[serde(default)]
     pub already_merged: bool,
@@ -77,6 +87,14 @@ pub struct Entry {
     pub check: Option<CheckRecord>,
     #[serde(default)]
     pub finished_at: Option<Millis>,
+}
+
+impl Entry {
+    pub fn passed_candidate(&self) -> Option<&str> {
+        self.candidate
+            .as_deref()
+            .filter(|_| self.check.as_ref().is_some_and(|check| check.passed))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +145,7 @@ impl Queue {
                 || entry.source_branch != source_branch(&entry.run_id)
                 || !object_id(&entry.tip_sha)
                 || !object_id(&entry.base_sha)
+                || entry.candidate.as_deref().is_some_and(|c| !object_id(c))
                 || entry.dirty_digest.is_empty()
                 || self.entries[..index]
                     .iter()
@@ -138,7 +157,7 @@ impl Queue {
                 checking += 1;
                 if entry.head_before.is_none() {
                     return Err(format!(
-                        "検査中の項目 {} に開始前のHEADがありません",
+                        "検査中の項目 {} に開始時のブランチ先頭がありません",
                         entry.seq
                     ));
                 }
@@ -150,13 +169,35 @@ impl Queue {
         Ok(())
     }
 
+    pub fn encode(&self, limit: usize) -> Result<Vec<u8>, String> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        if bytes.len() > limit {
+            return Err(format!(
+                "統合キューが上限 {limit} バイトを超えるため保存できません"
+            ));
+        }
+        Ok(bytes)
+    }
+
     pub fn find_run(&self, run_id: &str) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.run_id == run_id)
     }
 
-    pub fn append(&mut self, run_id: &str, target: &TargetSnapshot, now: Millis) -> Entry {
+    pub fn append(
+        &mut self,
+        run_id: &str,
+        target: &TargetSnapshot,
+        now: Millis,
+    ) -> Result<Entry, String> {
+        let seq = match self.entries.last() {
+            Some(last) => last
+                .seq
+                .checked_add(1)
+                .ok_or("統合キューの順序番号が上限に達しました")?,
+            None => 1,
+        };
         let entry = Entry {
-            seq: self.entries.last().map_or(1, |last| last.seq + 1),
+            seq,
             run_id: run_id.to_owned(),
             source_branch: source_branch(run_id),
             tip_sha: target.head_sha.clone(),
@@ -165,6 +206,8 @@ impl Queue {
             enqueued_at: now,
             state: EntryState::Waiting,
             head_before: None,
+            candidate: None,
+            attempt: 0,
             merge_commit: None,
             already_merged: false,
             reason: None,
@@ -174,7 +217,7 @@ impl Queue {
             finished_at: None,
         };
         self.entries.push(entry.clone());
-        entry
+        Ok(entry)
     }
 
     pub fn next(&self) -> Option<&Entry> {
@@ -260,7 +303,7 @@ pub fn check_admissible(run: &Run) -> Result<(), String> {
 
 pub struct FreshObservation {
     pub source_tip: Option<String>,
-    pub tip_in_head: bool,
+    pub tip_in_branch: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -277,55 +320,61 @@ pub fn decide_fresh(entry: &Entry, observed: &FreshObservation) -> Fresh {
         Fresh::Return(ReturnReason::Empty)
     } else if entry.dirty_digest != fs::hash(&[]) {
         Fresh::Return(ReturnReason::Uncommitted)
-    } else if observed.tip_in_head {
+    } else if observed.tip_in_branch {
         Fresh::AlreadyMerged
     } else {
         Fresh::Merge
     }
 }
 
-pub struct ResumeObservation {
-    pub merge_head: Option<String>,
-    pub unmerged: bool,
-    pub head: String,
-    pub head_parents: Vec<String>,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resume {
-    Recheck,
-    Landed,
-    Fresh,
-    Refuse(String),
+    Merged,
+    Publish,
+    Rebuild,
 }
 
-pub fn decide_resume(entry: &Entry, observed: &ResumeObservation) -> Resume {
-    let Some(before) = entry.head_before.as_deref() else {
-        return Resume::Refuse("検査中の項目に開始前のHEADがありません".into());
-    };
-    match observed.merge_head.as_deref() {
-        Some(merge_head)
-            if merge_head == entry.tip_sha && !observed.unmerged && observed.head == before =>
-        {
-            Resume::Recheck
-        }
-        Some(merge_head) => Resume::Refuse(format!(
-            "中断した統合と異なるマージが進行中です (MERGE_HEAD {merge_head})。作業ツリーを確認してください"
-        )),
-        None if observed.head == before => Resume::Fresh,
-        None if observed.head_parents == [before, entry.tip_sha.as_str()] => Resume::Landed,
-        None => Resume::Refuse(
-            "中断した統合の開始後にHEADが別のコミットへ移動しています。作業ツリーを確認してください"
-                .into(),
-        ),
+pub fn decide_resume(entry: &Entry, branch_tip: &str) -> Resume {
+    match entry.passed_candidate() {
+        Some(candidate) if candidate == branch_tip => Resume::Merged,
+        Some(_) if entry.head_before.as_deref() == Some(branch_tip) => Resume::Publish,
+        _ => Resume::Rebuild,
     }
 }
 
-pub fn check_verdict(ended: Ended) -> Option<ReturnReason> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Passed,
+    Returned(ReturnReason),
+    Interrupted,
+}
+
+pub fn check_verdict(ended: Ended, tree_intact: bool) -> Verdict {
     match ended {
-        Ended::Exited(0) => None,
-        Ended::Exited(_) | Ended::Signaled => Some(ReturnReason::CheckFailed),
-        Ended::TimedOut => Some(ReturnReason::CheckTimeout),
+        Ended::Exited(0) if tree_intact => Verdict::Passed,
+        Ended::Exited(0) => Verdict::Returned(ReturnReason::CheckChangedTree),
+        Ended::Exited(_) | Ended::Signaled => Verdict::Returned(ReturnReason::CheckFailed),
+        Ended::TimedOut => Verdict::Returned(ReturnReason::CheckTimeout),
+        Ended::Interrupted => Verdict::Interrupted,
+    }
+}
+
+pub fn publish_holder(
+    worktrees: &[git::Worktree],
+    branch_ref: &str,
+    owned: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let holders: Vec<_> = worktrees
+        .iter()
+        .filter(|worktree| worktree.branch.as_deref() == Some(branch_ref))
+        .filter(|worktree| worktree.path != owned)
+        .collect();
+    match holders.as_slice() {
+        [] => Ok(None),
+        [holder] => Ok(Some(holder.path.clone())),
+        _ => Err(format!(
+            "{branch_ref} が複数のworktreeでチェックアウトされています"
+        )),
     }
 }
 
@@ -382,6 +431,10 @@ fn now() -> Millis {
         })
 }
 
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
 struct Target {
     repository: PathBuf,
     branch: String,
@@ -396,27 +449,48 @@ impl Target {
         }
         let origin_default = git::origin_default_branch(&repository).map_err(unavailable)?;
         refuse_default_branch(branch, origin_default.as_deref()).map_err(invalid)?;
-        if must_exist
-            && git::resolve_commit(&repository, &format!("refs/heads/{branch}"))
-                .map_err(unavailable)?
-                .is_none()
-        {
-            return Err(invalid(format!("ブランチ {branch} がありません")));
-        }
-        let state_root = crate::bundle::state_root(&repository).map_err(unavailable)?;
-        Ok(Self {
-            dir: queue_dir(&state_root, branch),
+        let target = Self {
+            dir: queue_dir(
+                &crate::bundle::state_root(&repository).map_err(unavailable)?,
+                branch,
+            ),
             repository,
             branch: branch.to_owned(),
-        })
+        };
+        if must_exist && target.branch_tip()?.is_none() {
+            return Err(invalid(format!("ブランチ {branch} がありません")));
+        }
+        Ok(target)
+    }
+
+    fn branch_ref(&self) -> String {
+        format!("refs/heads/{}", self.branch)
+    }
+
+    fn branch_tip(&self) -> Result<Option<String>, CommandError> {
+        git::resolve_commit(&self.repository, &self.branch_ref()).map_err(unavailable)
+    }
+
+    fn existing_tip(&self) -> Result<String, CommandError> {
+        self.branch_tip()?
+            .ok_or_else(|| conflict(format!("ブランチ {} がありません", self.branch)))
+    }
+
+    fn worktree(&self) -> PathBuf {
+        self.dir.join("worktree")
     }
 
     fn queue_file(&self) -> PathBuf {
         self.dir.join("queue.json")
     }
 
+    fn pgid_file(&self) -> PathBuf {
+        self.dir.join("check.pgid")
+    }
+
     fn read(&self) -> Result<Option<Queue>, CommandError> {
-        let Some(bytes) = fs::read(&self.queue_file(), MAX_QUEUE_BYTES).map_err(unavailable)?
+        let Some(bytes) =
+            fs::read(&self.queue_file(), MAX_QUEUE_BYTES as u64).map_err(unavailable)?
         else {
             return Ok(None);
         };
@@ -428,8 +502,9 @@ impl Target {
         Ok(Some(queue))
     }
 
-    fn write(&self, queue: &Queue) -> Result<(), CommandError> {
-        fs::write_json(&self.queue_file(), queue).map_err(storage)
+    fn write(&self, queue: &Queue, limit: usize) -> Result<(), CommandError> {
+        let bytes = queue.encode(limit).map_err(storage)?;
+        fs::atomic_write(&self.queue_file(), &bytes).map_err(storage)
     }
 
     fn lock_queue(&self) -> Result<Lease, CommandError> {
@@ -461,13 +536,21 @@ impl Target {
         queue
             .validate(&self.repository, &self.branch)
             .map_err(unavailable)?;
-        self.write(&queue)?;
+        self.write(&queue, MAX_QUEUE_BYTES)?;
         Ok(queue)
     }
 
-    fn on_branch(&self) -> Result<bool, CommandError> {
-        Ok(git::symbolic_head(&self.repository).map_err(unavailable)?
-            == Some(format!("refs/heads/{}", self.branch)))
+    fn busy(&self) -> CommandError {
+        let running = match fs::read(&self.pgid_file(), 64) {
+            Ok(Some(bytes)) => format!(
+                "。検査のプロセスグループ {} が実行中です",
+                String::from_utf8_lossy(&bytes).trim()
+            ),
+            Ok(None) | Err(_) => String::new(),
+        };
+        conflict(format!(
+            "この統合ブランチは別の integrate が処理中です{running}"
+        ))
     }
 }
 
@@ -504,8 +587,8 @@ pub fn enqueue(path: &Path, branch: &str, run_id: &str) -> Result<Enqueued, Comm
     }
     let run = read_saved_run(&target, run_id)?;
     check_admissible(&run).map_err(invalid)?;
-    let entry = queue.append(run_id, &run.target, now());
-    target.write(&queue)?;
+    let entry = queue.append(run_id, &run.target, now()).map_err(storage)?;
+    target.write(&queue, ENQUEUE_LIMIT_BYTES)?;
     Ok(Enqueued {
         position: queue.position(entry.seq),
         entry,
@@ -531,6 +614,7 @@ pub fn integrate(
     branch: &str,
     timeout: Duration,
     argv: &[String],
+    interrupt: &AtomicBool,
 ) -> Result<Integrated, CommandError> {
     if argv.is_empty() {
         return Err(invalid("検査コマンドが必要です"));
@@ -545,33 +629,29 @@ pub fn integrate(
         Some(queue) if queue.next().is_some() => {}
         queue => return Ok(idle(queue.as_ref())),
     }
-    let _lease = Lease::try_acquire(&target.dir.join("integrate.lock"))
+    let lease = Lease::try_acquire(&target.dir.join("integrate.lock"))
         .map_err(unavailable)?
-        .ok_or_else(|| conflict("この統合ブランチは別の integrate が処理中です"))?;
+        .ok_or_else(|| target.busy())?;
     let queue = target.read()?;
     let Some(entry) = queue.as_ref().and_then(Queue::next).cloned() else {
         return Ok(idle(queue.as_ref()));
     };
-    if !target.on_branch()? {
-        return Err(conflict(format!(
-            "リポジトリで {branch} がチェックアウトされていません"
-        )));
-    }
     let work = Work {
         target: &target,
         entry,
         argv,
         timeout,
+        interrupt,
+        lease: &lease,
     };
     if work.entry.state == EntryState::Checking {
-        match decide_resume(&work.entry, &work.observe_resume()?) {
-            Resume::Recheck => return work.check(),
-            Resume::Landed => {
-                let head = git::head(&target.repository).map_err(unavailable)?;
-                return work.finish_merged(Some(head), false);
+        match decide_resume(&work.entry, &target.existing_tip()?) {
+            Resume::Merged => {
+                let candidate = work.entry.candidate.clone();
+                return work.finish_merged(candidate, false);
             }
-            Resume::Fresh => {}
-            Resume::Refuse(message) => return Err(conflict(message)),
+            Resume::Publish => return work.publish(),
+            Resume::Rebuild => {}
         }
     }
     work.fresh()
@@ -582,6 +662,8 @@ struct Work<'a> {
     entry: Entry,
     argv: &'a [String],
     timeout: Duration,
+    interrupt: &'a AtomicBool,
+    lease: &'a Lease,
 }
 
 impl Work<'_> {
@@ -589,47 +671,25 @@ impl Work<'_> {
         &self.target.repository
     }
 
-    fn observe_resume(&self) -> Result<ResumeObservation, CommandError> {
-        let repository = self.repository();
-        let head = git::head(repository).map_err(unavailable)?;
-        Ok(ResumeObservation {
-            merge_head: git::merge_head(repository).map_err(unavailable)?,
-            unmerged: !git::unmerged_paths(repository)
-                .map_err(unavailable)?
-                .is_empty(),
-            head_parents: git::parents(repository, &head).map_err(unavailable)?,
-            head,
-        })
-    }
-
     fn fresh(mut self) -> Result<Integrated, CommandError> {
         let repository = self.repository().to_owned();
-        if git::merge_head(&repository).map_err(unavailable)?.is_some() {
-            return Err(conflict(
-                "マージが進行中です (MERGE_HEAD)。完了か中止をしてから再実行してください",
-            ));
-        }
-        if git::has_tracked_changes(&repository).map_err(unavailable)? {
-            return Err(conflict(
-                "追跡ファイルに未コミットの変更があります。コミットか破棄をしてから再実行してください",
-            ));
-        }
-        let head = git::head(&repository).map_err(unavailable)?;
+        let head = self.target.existing_tip()?;
         let source_tip = git::resolve_commit(
             &repository,
             &format!("refs/heads/{}", self.entry.source_branch),
         )
         .map_err(unavailable)?;
-        let tip_in_head = source_tip.as_deref() == Some(self.entry.tip_sha.as_str())
+        let tip_in_branch = source_tip.as_deref() == Some(self.entry.tip_sha.as_str())
             && git::is_ancestor(&repository, &self.entry.tip_sha, &head).map_err(unavailable)?;
         let decision = decide_fresh(
             &self.entry,
             &FreshObservation {
                 source_tip: source_tip.clone(),
-                tip_in_head,
+                tip_in_branch,
             },
         );
         self.entry.head_before = Some(head);
+        self.entry.candidate = None;
         match decision {
             Fresh::Return(reason) => {
                 if reason == ReturnReason::TipChanged {
@@ -638,154 +698,304 @@ impl Work<'_> {
                 self.finish_returned(reason)
             }
             Fresh::AlreadyMerged => self.finish_merged(None, true),
-            Fresh::Merge => self.merge(),
+            Fresh::Merge => self.build(),
         }
     }
 
-    fn merge(mut self) -> Result<Integrated, CommandError> {
+    fn build(mut self) -> Result<Integrated, CommandError> {
         self.entry.state = EntryState::Checking;
         self.entry.check = None;
         self.entry.conflicts.clear();
         self.target.save(&self.entry)?;
-        let repository = self.repository().to_owned();
+        let head_before = self.entry.head_before.clone().unwrap_or_default();
+        let worktree = self.prepare_worktree(&head_before)?;
         let message = format!(
             "Merge branch '{}' into {}",
             self.entry.source_branch, self.target.branch
         );
         let merged = git::outcome(
-            &repository,
+            &worktree,
             &[
                 "merge",
                 "--no-ff",
-                "--no-commit",
+                "--no-overwrite-ignore",
                 "-m",
                 &message,
                 &self.entry.tip_sha,
             ],
         )
         .map_err(unavailable)?;
-        match git::merge_head(&repository).map_err(unavailable)? {
-            None => {
-                self.back_to_waiting()?;
-                Err(conflict(format!("マージできません: {}", merged.message())))
-            }
-            Some(merge_head) if merge_head != self.entry.tip_sha => Err(conflict(format!(
-                "マージ後のMERGE_HEAD {merge_head} が対象と一致しません。作業ツリーを確認してください"
-            ))),
-            Some(_) => {
-                let unmerged = git::unmerged_paths(&repository).map_err(unavailable)?;
-                if !unmerged.is_empty() {
-                    self.entry.conflicts = unmerged;
-                    return self.abort_and_return(ReturnReason::Conflict);
+        if merged.code != 0 {
+            let unmerged = git::unmerged_paths(&worktree).map_err(unavailable)?;
+            if git::merge_head(&worktree).map_err(unavailable)?.is_some() && !unmerged.is_empty() {
+                self.entry.conflicts = unmerged
+                    .iter()
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect();
+                let aborted =
+                    git::outcome(&worktree, &["merge", "--abort"]).map_err(unavailable)?;
+                if aborted.code != 0 {
+                    self.target.save(&self.entry)?;
+                    return Err(conflict(format!(
+                        "統合用worktreeのマージを中止できません: {}",
+                        aborted.message()
+                    )));
                 }
-                if merged.code != 0 {
-                    self.abort()?;
-                    self.back_to_waiting()?;
-                    return Err(conflict(format!("マージできません: {}", merged.message())));
-                }
-                self.check()
+                return self.finish_returned(ReturnReason::Conflict);
             }
+            self.back_to_waiting()?;
+            return Err(conflict(format!(
+                "候補のマージコミットを作れません ({}): {}",
+                worktree.display(),
+                merged.message()
+            )));
+        }
+        let candidate = git::head(&worktree).map_err(unavailable)?;
+        let parents = git::parents(&worktree, &candidate).map_err(unavailable)?;
+        if parents != [head_before.as_str(), self.entry.tip_sha.as_str()] {
+            self.target.save(&self.entry)?;
+            return Err(conflict(format!(
+                "候補 {candidate} の親が開始時のブランチ先頭と対象ではありません"
+            )));
+        }
+        self.entry.candidate = Some(candidate);
+        self.entry.attempt = self
+            .entry
+            .attempt
+            .checked_add(1)
+            .ok_or_else(|| storage("検査の試行番号が上限に達しました"))?;
+        self.target.save(&self.entry)?;
+        self.check(&worktree)
+    }
+
+    fn prepare_worktree(&self, head_before: &str) -> Result<PathBuf, CommandError> {
+        let worktree = self.target.worktree();
+        match std::fs::symlink_metadata(&worktree) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let path = worktree
+                    .to_str()
+                    .ok_or_else(|| unavailable("統合用worktreeのパスがUTF-8ではありません"))?;
+                let added = git::outcome(
+                    self.repository(),
+                    &["worktree", "add", "--detach", "--force", path, head_before],
+                )
+                .map_err(unavailable)?;
+                if added.code != 0 {
+                    return Err(unavailable(format!(
+                        "統合用worktreeを作れません: {}",
+                        added.message()
+                    )));
+                }
+            }
+            Err(error) => return Err(unavailable(error.to_string())),
+            Ok(_) => self.verify_owned(&worktree)?,
+        }
+        for args in [
+            ["reset", "--hard", "--quiet"].as_slice(),
+            &["checkout", "--force", "--detach", "--quiet", head_before],
+            &["clean", "-fd", "--quiet"],
+        ] {
+            git::command(&worktree, args).map_err(unavailable)?;
+        }
+        let ready = git::head(&worktree).map_err(unavailable)? == head_before
+            && git::symbolic_head(&worktree)
+                .map_err(unavailable)?
+                .is_none()
+            && git::merge_head(&worktree).map_err(unavailable)?.is_none()
+            && !git::has_tracked_changes(&worktree).map_err(unavailable)?;
+        if !ready {
+            return Err(unavailable(format!(
+                "統合用worktree {} を開始状態に戻せません",
+                worktree.display()
+            )));
+        }
+        Ok(worktree)
+    }
+
+    fn verify_owned(&self, worktree: &Path) -> Result<(), CommandError> {
+        let refused = || {
+            conflict(format!(
+                "{} はこのリポジトリの統合用worktreeではありません。削除せずに停止しました",
+                worktree.display()
+            ))
+        };
+        let owned = canonical(worktree);
+        let listed = git::worktrees(self.repository())
+            .map_err(unavailable)?
+            .iter()
+            .any(|listed| canonical(&listed.path) == owned);
+        if !listed || !std::fs::symlink_metadata(worktree).is_ok_and(|meta| meta.is_dir()) {
+            return Err(refused());
+        }
+        match git::repository(worktree) {
+            Ok(top) if top == owned => Ok(()),
+            _ => Err(refused()),
         }
     }
 
-    fn check(mut self) -> Result<Integrated, CommandError> {
+    fn check(mut self, worktree: &Path) -> Result<Integrated, CommandError> {
         let log = self.target.dir.join(format!(
-            "{}-{}.check.log",
-            self.entry.seq, self.entry.run_id
+            "{}-{}.check.{}.log",
+            self.entry.seq, self.entry.run_id, self.entry.attempt
         ));
-        let file = open_log(&log).map_err(storage)?;
+        let file = fs::create_new(&log).map_err(storage)?;
+        let (program, arguments) = self
+            .argv
+            .split_first()
+            .ok_or_else(|| invalid("検査コマンドが必要です"))?;
+        let mut command = Command::new(program);
+        command.args(arguments).current_dir(worktree);
+        git::remove_git_environment(&mut command);
+        let pgid_file = self.target.pgid_file();
         let started = Instant::now();
-        let ended = match process::run_logged(self.argv, self.repository(), file, self.timeout) {
+        let ran = process::run_logged(
+            command,
+            file,
+            self.timeout,
+            self.lease.as_raw_fd(),
+            self.interrupt,
+            |pid| fs::atomic_write(&pgid_file, pid.to_string().as_bytes()),
+        );
+        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        match std::fs::remove_file(&pgid_file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(storage(error.to_string()));
+            }
+            _ => {}
+        }
+        let ended = match ran {
             Ok(ended) => ended,
-            Err(message) => {
-                self.abort()?;
+            Err(RunError::NotStarted(message)) => {
                 self.back_to_waiting()?;
                 return Err(invalid(message));
             }
-        };
-        self.entry.check = Some(CheckRecord {
-            argv: self.argv.to_vec(),
-            exit_code: match ended {
-                Ended::Exited(code) => Some(code),
-                Ended::Signaled | Ended::TimedOut => None,
-            },
-            log,
-            duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-        });
-        match check_verdict(ended) {
-            None => self.commit(),
-            Some(reason) => self.abort_and_return(reason),
-        }
-    }
-
-    fn commit(self) -> Result<Integrated, CommandError> {
-        let repository = self.repository().to_owned();
-        let unchanged = self.target.on_branch()?
-            && Some(git::head(&repository).map_err(unavailable)?) == self.entry.head_before
-            && git::merge_head(&repository)
-                .map_err(unavailable)?
-                .as_deref()
-                == Some(self.entry.tip_sha.as_str())
-            && git::unmerged_paths(&repository)
-                .map_err(unavailable)?
-                .is_empty();
-        if !unchanged {
-            self.target.save(&self.entry)?;
-            return Err(conflict(
-                "検査中にブランチ・HEAD・MERGE_HEADが変わりました。作業ツリーを確認してください",
-            ));
-        }
-        let committed = match git::outcome(&repository, &["commit", "--no-edit", "--quiet"]) {
-            Ok(committed) => committed,
-            Err(message) => {
+            Err(RunError::Failed(message)) => {
                 self.target.save(&self.entry)?;
                 return Err(unavailable(message));
             }
         };
-        if committed.code != 0 {
-            self.target.save(&self.entry)?;
+        let tree_intact = ended == Ended::Exited(0) && self.tree_intact(worktree)?;
+        let verdict = check_verdict(ended, tree_intact);
+        self.entry.check = Some(CheckRecord {
+            argv: self.argv.to_vec(),
+            exit_code: match ended {
+                Ended::Exited(code) => Some(code),
+                Ended::Signaled | Ended::TimedOut | Ended::Interrupted => None,
+            },
+            log,
+            duration_ms,
+            passed: verdict == Verdict::Passed,
+        });
+        match verdict {
+            Verdict::Passed => {
+                self.target.save(&self.entry)?;
+                self.publish()
+            }
+            Verdict::Returned(reason) => self.finish_returned(reason),
+            Verdict::Interrupted => {
+                self.target.save(&self.entry)?;
+                Err(unavailable(
+                    "検査を中断しました。項目は検査中のままです。integrate を再実行してください",
+                ))
+            }
+        }
+    }
+
+    fn tree_intact(&self, worktree: &Path) -> Result<bool, CommandError> {
+        Ok(self.entry.candidate.as_deref()
+            == Some(git::head(worktree).map_err(unavailable)?.as_str())
+            && git::symbolic_head(worktree).map_err(unavailable)?.is_none()
+            && !git::has_tracked_changes(worktree).map_err(unavailable)?)
+    }
+
+    fn publish(self) -> Result<Integrated, CommandError> {
+        let (Some(candidate), Some(head_before)) = (
+            self.entry.passed_candidate().map(str::to_owned),
+            self.entry.head_before.clone(),
+        ) else {
+            return Err(unavailable("合格した候補がないため公開できません"));
+        };
+        let repository = self.repository().to_owned();
+        let branch_ref = self.target.branch_ref();
+        let worktrees: Vec<_> = git::worktrees(&repository)
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|mut worktree| {
+                worktree.path = canonical(&worktree.path);
+                worktree
+            })
+            .collect();
+        let holder = publish_holder(&worktrees, &branch_ref, &canonical(&self.target.worktree()))
+            .map_err(conflict)?;
+        match holder {
+            Some(holder) => {
+                if self.target.existing_tip()? != head_before {
+                    return self.moved();
+                }
+                let merged = git::outcome(
+                    &holder,
+                    &[
+                        "merge",
+                        "--ff-only",
+                        "--no-overwrite-ignore",
+                        "--quiet",
+                        &candidate,
+                    ],
+                )
+                .map_err(unavailable)?;
+                if merged.code != 0 {
+                    return Err(conflict(format!(
+                        "{} を {candidate} へ早送りできません: {}。原因を解消して再実行すると公開だけを行います",
+                        holder.display(),
+                        merged.message()
+                    )));
+                }
+            }
+            None => {
+                let reason = format!("workflow-control integrate {}", self.entry.run_id);
+                let updated = git::outcome(
+                    &repository,
+                    &[
+                        "update-ref",
+                        "-m",
+                        &reason,
+                        &branch_ref,
+                        &candidate,
+                        &head_before,
+                    ],
+                )
+                .map_err(unavailable)?;
+                if updated.code != 0 {
+                    if self.target.existing_tip()? != head_before {
+                        return self.moved();
+                    }
+                    return Err(conflict(format!(
+                        "{branch_ref} を更新できません: {}",
+                        updated.message()
+                    )));
+                }
+            }
+        }
+        if self.target.existing_tip()? != candidate {
             return Err(conflict(format!(
-                "マージをコミットできません: {}",
-                committed.message()
+                "公開後の {branch_ref} が候補 {candidate} と一致しません"
             )));
         }
-        let head = git::head(&repository).map_err(unavailable)?;
-        self.finish_merged(Some(head), false)
+        self.finish_merged(Some(candidate), false)
     }
 
-    fn abort(&self) -> Result<(), CommandError> {
-        let repository = self.repository();
-        let fail = |message: String| -> Result<(), CommandError> {
-            self.target.save(&self.entry)?;
-            Err(conflict(message))
-        };
-        match git::outcome(repository, &["merge", "--abort"]) {
-            Ok(aborted) if aborted.code == 0 => {}
-            Ok(aborted) => {
-                return fail(format!("マージを中止できません: {}", aborted.message()));
-            }
-            Err(message) => return fail(message),
-        }
-        let restored = git::merge_head(repository).map_err(unavailable)?.is_none()
-            && Some(git::head(repository).map_err(unavailable)?) == self.entry.head_before
-            && !git::has_tracked_changes(repository).map_err(unavailable)?;
-        if !restored {
-            return fail(
-                "マージ中止後の作業ツリーが開始前の状態に戻っていません。作業ツリーを確認してください"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-
-    fn abort_and_return(self, reason: ReturnReason) -> Result<Integrated, CommandError> {
-        self.abort()?;
-        self.finish_returned(reason)
+    fn moved(mut self) -> Result<Integrated, CommandError> {
+        self.back_to_waiting()?;
+        Err(conflict(format!(
+            "検査中に {} が移動したため公開しませんでした。再実行すると新しい先頭で作り直します",
+            self.target.branch
+        )))
     }
 
     fn back_to_waiting(&mut self) -> Result<(), CommandError> {
         self.entry.state = EntryState::Waiting;
         self.entry.head_before = None;
+        self.entry.candidate = None;
         self.target.save(&self.entry).map(|_| ())
     }
 
@@ -817,18 +1027,6 @@ impl Work<'_> {
     }
 }
 
-fn open_log(path: &Path) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,14 +1051,14 @@ mod tests {
     }
 
     fn entry() -> Entry {
-        queue().append("run-1", &clean_target(), 7)
+        queue().append("run-1", &clean_target(), 7).unwrap()
     }
 
     #[test]
     fn appended_entries_wait_in_order_with_increasing_sequence_numbers() {
         let mut queue = queue();
-        let first = queue.append("run-1", &clean_target(), 1);
-        let second = queue.append("run-2", &clean_target(), 2);
+        let first = queue.append("run-1", &clean_target(), 1).unwrap();
+        let second = queue.append("run-2", &clean_target(), 2).unwrap();
         assert_eq!((first.seq, second.seq), (1, 2));
         assert_eq!(first.source_branch, "noa-workflow/run-1");
         assert_eq!(first.tip_sha, TIP);
@@ -876,7 +1074,7 @@ mod tests {
         queue.entries[0].state = EntryState::Returned;
         assert_eq!(queue.next().unwrap().run_id, "run-2");
         assert_eq!((queue.position(1), queue.position(2)), (0, 1));
-        let third = queue.append("run-3", &clean_target(), 3);
+        let third = queue.append("run-3", &clean_target(), 3).unwrap();
         assert_eq!(third.seq, 3);
         queue.entries[2].state = EntryState::Checking;
         queue.entries[2].head_before = Some(HEAD.into());
@@ -888,16 +1086,17 @@ mod tests {
     #[test]
     fn a_queue_for_another_place_or_with_broken_entries_is_refused() {
         let mut valid = queue();
-        valid.append("run-1", &clean_target(), 1);
-        valid.append("run-2", &clean_target(), 2);
+        valid.append("run-1", &clean_target(), 1).unwrap();
+        valid.append("run-2", &clean_target(), 2).unwrap();
         assert!(valid.validate(Path::new("/other"), "factory/unit").is_err());
         assert!(valid.validate(Path::new("/repo"), "factory/other").is_err());
-        let broken: [fn(&mut Queue); 7] = [
+        let broken: [fn(&mut Queue); 8] = [
             |q| q.schema_version = 2,
             |q| q.entries[1].seq = 1,
             |q| q.entries[1].run_id = "run-1".into(),
             |q| q.entries[1].source_branch = "noa-workflow/other".into(),
             |q| q.entries[1].tip_sha = "main".into(),
+            |q| q.entries[1].candidate = Some("HEAD".into()),
             |q| q.entries[0].state = EntryState::Checking,
             |q| {
                 for entry in &mut q.entries {
@@ -920,6 +1119,18 @@ mod tests {
     }
 
     #[test]
+    fn sequence_numbers_never_wrap_and_writes_respect_the_size_bound() {
+        let mut queue = queue();
+        queue.append("run-1", &clean_target(), 1).unwrap();
+        queue.entries[0].seq = u64::MAX;
+        assert!(queue.append("run-2", &clean_target(), 2).is_err());
+        assert_eq!(queue.entries.len(), 1);
+        let size = queue.encode(MAX_QUEUE_BYTES).unwrap().len();
+        assert!(queue.encode(size).is_ok());
+        assert!(queue.encode(size - 1).is_err());
+    }
+
+    #[test]
     fn queue_directories_are_one_hashed_component_per_branch() {
         let root = Path::new("/state");
         let first = queue_dir(root, "factory/a");
@@ -939,12 +1150,12 @@ mod tests {
         assert!(refuse_default_branch("factory/unit", Some("trunk")).is_ok());
     }
 
-    fn fresh(entry: &Entry, source_tip: Option<&str>, tip_in_head: bool) -> Fresh {
+    fn fresh(entry: &Entry, source_tip: Option<&str>, tip_in_branch: bool) -> Fresh {
         decide_fresh(
             entry,
             &FreshObservation {
                 source_tip: source_tip.map(str::to_owned),
-                tip_in_head,
+                tip_in_branch,
             },
         )
     }
@@ -976,67 +1187,87 @@ mod tests {
         assert_eq!(fresh(&entry, Some(TIP), false), Fresh::Merge);
     }
 
-    fn resume(merge_head: Option<&str>, unmerged: bool, head: &str, parents: &[&str]) -> Resume {
+    fn checking(candidate: Option<&str>, passed: Option<bool>) -> Entry {
         let mut entry = entry();
         entry.state = EntryState::Checking;
         entry.head_before = Some(HEAD.into());
-        decide_resume(
-            &entry,
-            &ResumeObservation {
-                merge_head: merge_head.map(str::to_owned),
-                unmerged,
-                head: head.into(),
-                head_parents: parents.iter().map(|p| (*p).to_owned()).collect(),
-            },
-        )
+        entry.candidate = candidate.map(str::to_owned);
+        entry.check = passed.map(|passed| CheckRecord {
+            argv: vec!["true".into()],
+            exit_code: Some(0),
+            log: PathBuf::from("/state/1-run-1.check.1.log"),
+            duration_ms: 1,
+            passed,
+        });
+        entry
     }
 
     #[test]
-    fn an_interrupted_entry_is_rechecked_marked_landed_restarted_or_refused() {
-        assert_eq!(resume(Some(TIP), false, HEAD, &[BASE]), Resume::Recheck);
-        assert_eq!(resume(None, false, MERGED, &[HEAD, TIP]), Resume::Landed);
-        assert_eq!(resume(None, false, HEAD, &[BASE]), Resume::Fresh);
-        for refused in [
-            resume(Some(TIP), true, HEAD, &[BASE]),
-            resume(Some(MERGED), false, HEAD, &[BASE]),
-            resume(Some(TIP), false, MERGED, &[HEAD, TIP]),
-            resume(None, false, MERGED, &[HEAD]),
-            resume(None, false, MERGED, &[TIP, HEAD]),
-            resume(None, false, MERGED, &[HEAD, BASE]),
+    fn an_interrupted_entry_resumes_only_from_a_persisted_passed_candidate() {
+        let passed = checking(Some(MERGED), Some(true));
+        assert_eq!(decide_resume(&passed, MERGED), Resume::Merged);
+        assert_eq!(decide_resume(&passed, HEAD), Resume::Publish);
+        assert_eq!(decide_resume(&passed, TIP), Resume::Rebuild);
+        for unproven in [
+            checking(Some(MERGED), Some(false)),
+            checking(Some(MERGED), None),
+            checking(None, Some(true)),
+            checking(None, None),
         ] {
-            assert!(matches!(refused, Resume::Refuse(_)), "{refused:?}");
+            assert_eq!(decide_resume(&unproven, MERGED), Resume::Rebuild);
+            assert_eq!(decide_resume(&unproven, HEAD), Resume::Rebuild);
         }
-        let mut unrecorded = entry();
-        unrecorded.state = EntryState::Checking;
-        assert!(matches!(
-            decide_resume(
-                &unrecorded,
-                &ResumeObservation {
-                    merge_head: Some(TIP.into()),
-                    unmerged: false,
-                    head: HEAD.into(),
-                    head_parents: vec![BASE.into()],
-                }
-            ),
-            Resume::Refuse(_)
-        ));
     }
 
     #[test]
-    fn only_a_zero_exit_passes_the_check() {
-        assert_eq!(check_verdict(Ended::Exited(0)), None);
+    fn only_a_zero_exit_on_an_unchanged_tree_passes_the_check() {
+        assert_eq!(check_verdict(Ended::Exited(0), true), Verdict::Passed);
         assert_eq!(
-            check_verdict(Ended::Exited(1)),
-            Some(ReturnReason::CheckFailed)
+            check_verdict(Ended::Exited(0), false),
+            Verdict::Returned(ReturnReason::CheckChangedTree)
+        );
+        for ended in [Ended::Exited(1), Ended::Signaled] {
+            assert_eq!(
+                check_verdict(ended, true),
+                Verdict::Returned(ReturnReason::CheckFailed)
+            );
+        }
+        assert_eq!(
+            check_verdict(Ended::TimedOut, true),
+            Verdict::Returned(ReturnReason::CheckTimeout)
         );
         assert_eq!(
-            check_verdict(Ended::Signaled),
-            Some(ReturnReason::CheckFailed)
+            check_verdict(Ended::Interrupted, true),
+            Verdict::Interrupted
         );
+    }
+
+    #[test]
+    fn a_branch_is_published_where_it_is_checked_out_or_by_ref_update() {
+        let worktree = |path: &str, branch: Option<&str>| git::Worktree {
+            path: PathBuf::from(path),
+            head: Some(HEAD.into()),
+            branch: branch.map(str::to_owned),
+        };
+        let owned = Path::new("/state/worktree");
+        let branch = "refs/heads/factory/unit";
+        let listed = [
+            worktree("/repo", Some("refs/heads/main")),
+            worktree("/state/worktree", None),
+        ];
+        assert_eq!(publish_holder(&listed, branch, owned).unwrap(), None);
+        let listed = [
+            worktree("/repo", Some("refs/heads/main")),
+            worktree("/elsewhere", Some(branch)),
+        ];
         assert_eq!(
-            check_verdict(Ended::TimedOut),
-            Some(ReturnReason::CheckTimeout)
+            publish_holder(&listed, branch, owned).unwrap(),
+            Some(PathBuf::from("/elsewhere"))
         );
+        let listed = [worktree("/state/worktree", Some(branch))];
+        assert_eq!(publish_holder(&listed, branch, owned).unwrap(), None);
+        let listed = [worktree("/a", Some(branch)), worktree("/b", Some(branch))];
+        assert!(publish_holder(&listed, branch, owned).is_err());
     }
 
     fn run(definition: WorkflowDefinition) -> Run {

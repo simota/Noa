@@ -47,12 +47,16 @@ fn git(repo: &Path, args: &[&str]) -> Command {
         ])
         .arg(repo)
         .args(args);
+    remove_git_environment(&mut command);
+    command
+}
+
+pub fn remove_git_environment(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
             command.env_remove(name);
         }
     }
-    command
 }
 
 fn command_with_limit(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
@@ -112,6 +116,7 @@ fn object_id(value: &str) -> Result<String, String> {
 }
 
 pub fn resolve_commit(repo: &Path, revision: &str) -> Result<Option<String>, String> {
+    let revision = format!("{revision}^{{commit}}");
     let result = outcome(
         repo,
         &[
@@ -119,7 +124,7 @@ pub fn resolve_commit(repo: &Path, revision: &str) -> Result<Option<String>, Str
             "--verify",
             "--quiet",
             "--end-of-options",
-            &format!("{revision}^{{commit}}"),
+            &revision,
         ],
     )?;
     match result.code {
@@ -185,7 +190,7 @@ pub fn valid_branch_name(repo: &Path, name: &str) -> Result<bool, String> {
     Ok(result.code == 0 && result.stdout.trim_end_matches('\n') == name)
 }
 
-pub fn unmerged_paths(repo: &Path) -> Result<Vec<String>, String> {
+pub fn unmerged_paths(repo: &Path) -> Result<Vec<Vec<u8>>, String> {
     let names = command(
         repo,
         &[
@@ -196,17 +201,15 @@ pub fn unmerged_paths(repo: &Path) -> Result<Vec<String>, String> {
             "-z",
         ],
     )?;
-    names
+    Ok(names
         .split(|b| *b == 0)
         .filter(|name| !name.is_empty())
-        .map(|name| {
-            String::from_utf8(name.to_vec()).map_err(|_| "git の応答がUTF-8ではありません".into())
-        })
-        .collect()
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 pub fn has_tracked_changes(repo: &Path) -> Result<bool, String> {
-    Ok(!command(
+    let status = command(
         repo,
         &[
             "status",
@@ -215,8 +218,49 @@ pub fn has_tracked_changes(repo: &Path) -> Result<bool, String> {
             "--untracked-files=no",
             "--ignore-submodules=none",
         ],
-    )?
-    .is_empty())
+    )?;
+    Ok(!status.is_empty())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+}
+
+pub fn parse_worktrees(listing: &[u8]) -> Result<Vec<Worktree>, String> {
+    let mut worktrees = Vec::new();
+    let mut current: Option<Worktree> = None;
+    for field in listing.split(|b| *b == 0) {
+        if field.is_empty() {
+            worktrees.extend(current.take());
+            continue;
+        }
+        let field = std::str::from_utf8(field)
+            .map_err(|_| "worktree一覧にUTF-8でないパスがあります".to_owned())?;
+        let (key, value) = field.split_once(' ').unwrap_or((field, ""));
+        match (key, current.as_mut()) {
+            ("worktree", _) => {
+                worktrees.extend(current.take());
+                current = Some(Worktree {
+                    path: PathBuf::from(value),
+                    head: None,
+                    branch: None,
+                });
+            }
+            ("HEAD", Some(worktree)) => worktree.head = Some(value.to_owned()),
+            ("branch", Some(worktree)) => worktree.branch = Some(value.to_owned()),
+            (_, Some(_)) => {}
+            (_, None) => return Err("worktree一覧の形式が不正です".into()),
+        }
+    }
+    worktrees.extend(current);
+    Ok(worktrees)
+}
+
+pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
+    parse_worktrees(&command(repo, &["worktree", "list", "--porcelain", "-z"])?)
 }
 
 pub fn text(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -455,6 +499,27 @@ pub fn branch(repo: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_listings_keep_paths_with_spaces_and_newlines() {
+        let listing = b"worktree /repo\0HEAD 1111111111111111111111111111111111111111\0branch refs/heads/main\0\0worktree /state/a b\nc\0HEAD 2222222222222222222222222222222222222222\0detached\0\0";
+        assert_eq!(
+            parse_worktrees(listing).unwrap(),
+            [
+                Worktree {
+                    path: PathBuf::from("/repo"),
+                    head: Some("1111111111111111111111111111111111111111".into()),
+                    branch: Some("refs/heads/main".into()),
+                },
+                Worktree {
+                    path: PathBuf::from("/state/a b\nc"),
+                    head: Some("2222222222222222222222222222222222222222".into()),
+                    branch: None,
+                },
+            ]
+        );
+        assert!(parse_worktrees(b"HEAD 1111\0\0").is_err());
+    }
 
     #[test]
     fn untracked_paths_cannot_escape_the_snapshot() {
@@ -697,10 +762,7 @@ mod tests {
             ("tracked.txt", "unstaged final edit\n"),
             ("untracked.txt", "keep untracked\n"),
         ] {
-            assert_eq!(
-                std::fs::read_to_string(isolated.join(name)).unwrap(),
-                content
-            );
+            assert_eq!(std::fs::read_to_string(isolated.join(name)).unwrap(), content);
             assert_eq!(std::fs::read_to_string(source.join(name)).unwrap(), content);
         }
         for name in ["original.txt", "removed.txt"] {
@@ -708,17 +770,10 @@ mod tests {
             assert!(!source.join(name).exists());
         }
         assert_eq!(
-            command(
-                &isolated,
-                &["ls-files", "--others", "--exclude-standard", "-z"]
-            )
-            .unwrap(),
+            command(&isolated, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
             b"untracked.txt\0"
         );
-        assert_eq!(
-            command(&source, &["ls-files", "--stage", "-z"]).unwrap(),
-            staged
-        );
+        assert_eq!(command(&source, &["ls-files", "--stage", "-z"]).unwrap(), staged);
         assert_eq!(
             command(&source, &["status", "--porcelain=v1", "-z"]).unwrap(),
             status
@@ -754,11 +809,7 @@ mod tests {
 
         assert_eq!(snapshot(&isolated, &base).unwrap(), target);
         assert_eq!(
-            command(
-                &isolated,
-                &["ls-files", "--others", "--exclude-standard", "-z"]
-            )
-            .unwrap(),
+            command(&isolated, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
             b"replaced.txt\0"
         );
         for repository in [&source, &isolated] {
@@ -767,10 +818,7 @@ mod tests {
                 "untracked replacement\n"
             );
         }
-        assert_eq!(
-            command(&source, &["ls-files", "--stage", "-z"]).unwrap(),
-            staged
-        );
+        assert_eq!(command(&source, &["ls-files", "--stage", "-z"]).unwrap(), staged);
         assert_eq!(
             command(&source, &["status", "--porcelain=v1", "-z"]).unwrap(),
             status

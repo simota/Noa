@@ -3,12 +3,13 @@
 //! or the selected one), in a new Noa tab in the review's workdir.
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize};
+use noa_gpui_core::widgets::{Container, ControlSize};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::types::AgentKind;
 
 use super::{Action, caption, card, note};
+use crate::chrome::emphasis::{self, Emphasis};
 
 /// Which findings a fix request takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +80,6 @@ pub(super) fn insert(
         note(tree, c, "依頼できる指摘はありません");
         return;
     }
-    let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
     for (scope, n) in scopes {
         let row = tree.insert(
             Some(c),
@@ -89,7 +89,15 @@ pub(super) fn insert(
         caption(tree, row, format!("{label}:"));
         for (index, &agent) in kinds.iter().enumerate() {
             let lead = primary && index == 0 && *scope == FixScope::MustFix;
-            let button = tree.insert(Some(row), small(agent.command()).default_button(lead));
+            let button = tree.insert(
+                Some(row),
+                if lead {
+                    emphasis::button(agent.command(), Emphasis::Primary).default_button(true)
+                } else {
+                    emphasis::button(agent.command(), Emphasis::Normal)
+                }
+                .control_size(ControlSize::Small),
+            );
             tree.set_accessible_label(button, format!("{} に{label}の修正を依頼", agent.command()));
             actions.push((
                 button,

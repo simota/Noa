@@ -24,6 +24,7 @@ use review::model::types::{
 use review::store::Listed;
 
 use super::{Action, caption, clear_children, gap, spacer, tag};
+use crate::chrome::emphasis::{self, Emphasis};
 use crate::installed::Installed;
 use crate::live::Link;
 
@@ -799,7 +800,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             TargetKind::ALL.iter().map(|k| k.label()),
             SegmentMode::SelectOne,
         )
-        .control_size(super::chrome::segment_size(ControlSize::Regular))
+        .control_size(crate::chrome::controls::control_size(ControlSize::Regular))
         .with_selected(&[0]),
     );
     let git = tree.insert(
@@ -989,7 +990,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     let auto_note = tree.insert(Some(notes), Container::column());
     let start_button = tree.insert(
         Some(foot),
-        Button::new("レビューを開始").default_button(true),
+        emphasis::button("レビューを開始", Emphasis::Primary).default_button(true),
     );
     let past = insert_past_card(tree, cards);
     let mut parts = Parts {

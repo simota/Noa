@@ -78,6 +78,10 @@ fn arrow_to(screen: &mut Review, switch: WidgetId, nth: usize) {
     }
 }
 
+fn status_leading(screen: &Review) -> WidgetId {
+    screen.tree.parent(screen.status.badge).unwrap()
+}
+
 fn act(screen: &mut Review, action: Action) {
     let mut text = TextStore::new(Default::default());
     screen.handle_action(action, &mut text);
@@ -1078,7 +1082,7 @@ fn the_status_bar_contains_its_controls_and_their_focus_rings() {
                 let bar = screen.tree.parent(screen.status_trailing).unwrap();
                 let footer = screen.tree.window_rect(bar).unwrap();
                 assert!(footer.y >= 0.0 && footer.bottom() <= size.1 + 0.5);
-                for host in [screen.status_leading, screen.status_trailing] {
+                for host in [status_leading(&screen), screen.status_trailing] {
                     for &id in screen.tree.children(host) {
                         let rect = screen.tree.window_rect(id).unwrap();
                         // A focused button paints its ring three pixels beyond
@@ -4171,13 +4175,13 @@ fn refilling_a_past_session_clears_an_unrelated_task_handoff() {
 #[test]
 fn a_demo_says_so_where_a_live_screen_shows_its_noa_link() {
     let screen = Review::demo();
-    let leading = tag_texts(&screen, screen.status_leading);
+    let leading = tag_texts(&screen, status_leading(&screen));
     assert_eq!(leading, vec!["デモ".to_owned()]);
-    let notes = labels_under(&screen.tree, screen.status_leading).join("\n");
+    let notes = labels_under(&screen.tree, status_leading(&screen)).join("\n");
     assert!(notes.contains("実エージェントは起動しません"), "{notes}");
     let (screen, _link) = live_with(crate::demo::held());
     assert_eq!(
-        tag_texts(&screen, screen.status_leading),
+        tag_texts(&screen, status_leading(&screen)),
         vec!["Noa 接続中".to_owned()]
     );
 }
@@ -4244,4 +4248,18 @@ fn the_round_hold_is_a_labelled_switch_that_sends_its_new_state() {
     );
     press_button(&mut screen, &action);
     assert_eq!(commands(&link), vec![Command::SetHold { hold: !hold }]);
+}
+
+#[test]
+fn the_round_phase_stays_readable_whole_when_the_status_bar_cuts_it() {
+    let mut screen = Review::demo_held();
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(noa_gpui_scene::Size::new(SMALLEST.0, SMALLEST.1), &mut text);
+    let notice = screen.status.notice;
+    let shown = screen.tree.get::<Label>(notice).unwrap().text().to_owned();
+    assert!(shown.starts_with("R1"), "{shown}");
+    assert_eq!(
+        screen.tree.accessible_label(notice).as_deref(),
+        Some(shown.as_str())
+    );
 }

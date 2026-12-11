@@ -735,6 +735,95 @@ fn a_published_candidate_whose_completion_was_not_saved_is_marked_merged_once() 
 }
 
 #[test]
+fn a_branch_that_moved_past_the_published_candidate_records_that_candidate() {
+    let fixture = Fixture::new();
+    let (_, candidate, marker) = passed_but_unpublished(&fixture);
+    fixture.git(&["merge", "-q", "--ff-only", &candidate]);
+    let later = fixture.commit_on(BRANCH, "later.txt", "later\n");
+
+    let response = success(fixture.integrate(&["touch", marker.to_str().unwrap()]));
+    assert_eq!(response["outcome"], "merged", "{response}");
+    assert_eq!(response["entry"]["merge_commit"], candidate);
+    assert_eq!(response["entry"]["already_merged"], false);
+    assert_eq!(response["entry"]["check"]["candidate"], candidate);
+    assert!(!marker.exists());
+    assert_eq!(fixture.branch_tip(), later);
+}
+
+#[test]
+fn a_passed_candidate_that_no_longer_exists_is_rebuilt_and_checked_again() {
+    let fixture = Fixture::new();
+    let (before, _, marker) = passed_but_unpublished(&fixture);
+    let path = fixture.queue_dir().join("queue.json");
+    let mut queue: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    queue["entries"][0]["candidate"] = serde_json::json!(missing);
+    queue["entries"][0]["check"]["candidate"] = serde_json::json!(missing);
+    std::fs::write(&path, serde_json::to_vec(&queue).unwrap()).unwrap();
+    assert_eq!(
+        git::resolve_commit(&fixture.repository, missing).unwrap(),
+        None
+    );
+
+    let response = success(fixture.integrate(&["touch", marker.to_str().unwrap()]));
+    assert_eq!(response["outcome"], "merged", "{response}");
+    assert!(marker.exists());
+    let merge = fixture.branch_tip();
+    assert_ne!(merge, missing);
+    assert_eq!(response["entry"]["merge_commit"], merge);
+    assert_eq!(response["entry"]["check"]["candidate"], merge);
+    assert_eq!(
+        git::parents(&fixture.repository, &merge).unwrap()[0],
+        before
+    );
+}
+
+#[test]
+fn a_contradictory_passed_record_makes_the_queue_unavailable() {
+    let fixture = Fixture::new();
+    passed_but_unpublished(&fixture);
+    let path = fixture.queue_dir().join("queue.json");
+    let mut queue: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    queue["entries"][0]["check"]["exit_code"] = serde_json::json!(1);
+    std::fs::write(&path, serde_json::to_vec(&queue).unwrap()).unwrap();
+    let before = fixture.observe();
+
+    refused(fixture.integrate(&["true"]), "unavailable");
+    assert_eq!(fixture.observe(), before);
+}
+
+#[test]
+fn autostash_cannot_carry_a_local_edit_through_the_publishing_fast_forward() {
+    let fixture = Fixture::new();
+    fixture.approved_run("run-readme", "README.md", "from the run\n");
+    success(fixture.enqueue("run-readme"));
+    fixture.git(&["config", "merge.autoStash", "true"]);
+    fixture.git(&[
+        "config",
+        &format!("branch.{BRANCH}.mergeOptions"),
+        "--squash",
+    ]);
+    std::fs::write(fixture.repository.join("README.md"), "local edit\n").unwrap();
+    let before = fixture.observe();
+
+    refused(fixture.integrate(&["true"]), "conflict");
+    let after = fixture.observe();
+    assert_eq!(after.refs, before.refs);
+    assert_eq!(after.head, before.head);
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.merge_head, None);
+    assert_eq!(
+        std::fs::read_to_string(fixture.repository.join("README.md")).unwrap(),
+        "local edit\n"
+    );
+    assert_eq!(fixture.git(&["stash", "list"]), "");
+    let entry = fixture.entry();
+    assert_eq!(entry["state"], "checking");
+    assert_eq!(entry["check"]["passed"], true);
+    assert_eq!(entry["check"]["candidate"], entry["candidate"]);
+}
+
+#[test]
 fn another_commit_with_the_same_parents_is_not_taken_for_the_checked_candidate() {
     let fixture = Fixture::new();
     let (before, candidate, marker) = passed_but_unpublished(&fixture);
@@ -889,18 +978,24 @@ fn an_orphaned_check_keeps_the_lease_until_its_process_group_ends() {
     fixture.approved_run("run-orphan", "orphan.txt", "orphan\n");
     success(fixture.enqueue("run-orphan"));
     let pid = fixture.base.join("orphan.pid");
+    let recorded = fixture.queue_dir().join("check.pgid");
     let orphan = format!(
-        r#"echo $$ > '{}'; kill -9 "$PPID"; exec sleep 60"#,
-        pid.display()
+        r#"echo $$ > '{}'; while [ ! -s '{}' ]; do sleep 0.05; done; kill -9 "$PPID"; exec sleep 60"#,
+        pid.display(),
+        recorded.display()
     );
 
     let output = fixture.integrate(&["sh", "-c", &orphan]);
     assert_eq!(output.status.code(), None, "{output:?}");
     let pgid = wait_for_line(&pid);
     assert!(alive(&pgid));
+    assert_eq!(std::fs::read_to_string(&recorded).unwrap(), pgid);
 
     let response = refused(fixture.integrate(&["true"]), "conflict");
-    assert!(message(&response).contains(&pgid), "{response}");
+    assert!(
+        message(&response).contains(&format!("記録された検査のプロセスグループ: {pgid}")),
+        "{response}"
+    );
     assert_eq!(fixture.entry()["state"], "checking");
 
     Command::new("kill")

@@ -225,6 +225,12 @@ integration branch and add them to it one at a time. The branch only ever moves
 to a merge commit that the check command passed unchanged. None of the three
 connects to or starts a controller.
 
+The queue serves one trusted OS user, like the rest of `workflow-control`. The
+check command is trusted code, and nothing stops it from running Git against
+the shared repository. A person or tool that runs Git on BRANCH, or replaces
+the queue's worktree path, at the same moment as `integrate` is outside these
+guarantees.
+
 `--branch BRANCH` is required by all three. It must pass
 `git check-ref-format --branch`, and `main`, `master` and the branch that the
 local `refs/remotes/origin/HEAD` points to are refused with `invalid_request`.
@@ -252,7 +258,7 @@ keeps room for the entries already in it to finish.
 | `attempt` | Number of candidates checked so far; it names each check log. |
 | `merge_commit`, `already_merged` | The published candidate, or `null` with `already_merged: true` when the tip was already in BRANCH. |
 | `reason`, `source_tip`, `conflicts` | Why it was returned; the branch tip found for `tip_changed`; the unmerged paths for `conflict` (bytes that are not UTF-8 are shown as U+FFFD). |
-| `check` | `argv`, `exit_code` (`null` after a signal, timeout or interruption), `log`, `duration_ms` and `passed` of the last check. |
+| `check` | `candidate` (the commit it judged), `argv`, `exit_code` (`null` after a signal, timeout or interruption), `log`, `duration_ms` and `passed` of the last check. A queue whose passed check has a non-zero `exit_code` or names another commit than the entry's `candidate` is refused with `unavailable`. |
 | `finished_at` | When it became `merged` or `returned`. |
 
 `enqueue --branch BRANCH --run-id ID` appends the saved run and returns
@@ -267,7 +273,9 @@ A run already in the queue, in any state, returns its existing entry with
 
 #### The queue's worktree
 
-`integrate` never merges in your checkout. The first call creates a detached
+`integrate` never builds or checks a merge in your checkout; the only change
+it makes there is the fast-forward that publishes a checked candidate (step 5).
+The first call creates a detached
 worktree at `<queue dir>/worktree` (`git worktree add --detach`) and later calls
 reuse it, so ignored build output stays warm. The first check therefore pays a
 full checkout on disk and a cold build. Before each use it is forced back to a
@@ -311,13 +319,20 @@ nothing is created.
    `check_changed_tree`. Untracked and ignored files the check writes are
    allowed.
 5. On a pass the check record is saved with `passed: true` before anything is
-   published. Where BRANCH is checked out decides how it moves:
+   published. Just before publishing, a SIGINT or SIGTERM received so far
+   stops the call: the entry stays `checking` with its passed candidate, the
+   call exits 1 with `unavailable`, and the next call publishes. The candidate
+   must still exist with exactly the parents `head_before` and `tip_sha`;
+   otherwise the passed record is dropped and the entry is built and checked
+   again. Where BRANCH is checked out decides how it moves:
    - Checked out in your checkout or another worktree: it must still be at
-     `head_before`, and `git merge --ff-only --no-overwrite-ignore <candidate>`
-     runs there. Local edits it would overwrite, or an untracked or ignored
-     file in the way, refuse the call with `conflict`; nothing in that
-     checkout changes, the entry stays `checking` with its passed candidate,
-     and the next call only publishes.
+     `head_before`, and `git merge --ff-only --no-autostash --no-squash
+     --no-overwrite-ignore <candidate>` runs there with `merge.autoStash` and
+     `branch.<BRANCH>.mergeOptions` overridden. Local edits it would
+     overwrite, or an untracked or ignored file in the way, refuse the call
+     with `conflict`; nothing in that checkout changes, nothing is stashed,
+     the entry stays `checking` with its passed candidate, and the next call
+     only publishes.
    - Checked out nowhere: `git update-ref refs/heads/BRANCH <candidate>
      <head_before>`, a compare-and-swap with the reflog message
      `workflow-control integrate <run-id>`.
@@ -339,21 +354,23 @@ run for the merge or the fast-forward.
 Recovery is rerunning the same `integrate`. A `checking` entry is resumed from
 its saved fields and BRANCH's commit only:
 
-- A passed `candidate` that BRANCH now points to: marked `merged` without
-  running the check or making another commit.
+- A passed `candidate` that BRANCH points to or descends from: marked
+  `merged` with `merge_commit` set to that candidate, without running the
+  check or making another commit.
 - A passed `candidate` and BRANCH still at `head_before`: published as in
   step 5, without running the check again.
-- Anything else, including a candidate whose check never finished or a
-  BRANCH that moved to another commit: built and checked again from step 1. A
-  commit that merely has the same two parents is never taken for the checked
-  candidate; if it already contains the run's tip, step 1 records it as
-  `already_merged`.
+- Anything else, including a candidate whose check never finished, a passed
+  candidate that no longer exists (for example collected after the worktree
+  was removed), or a BRANCH that moved to a commit that does not contain the
+  candidate: built and checked again from step 1. A commit that merely has
+  the same two parents is never taken for the checked candidate; if it
+  already contains the run's tip, step 1 records it as `already_merged`.
 
 The check holds the queue's `integrate.lock` for as long as any process in its
 group runs: the check inherits that lock's descriptor. When `integrate` is
 killed but its check keeps running, another `integrate` on the same branch is
-refused with `conflict`, naming the process group recorded in
-`<queue dir>/check.pgid`. SIGINT or SIGTERM during the check kills its process
+refused with `conflict`; when `<queue dir>/check.pgid` exists, the message
+names the process group recorded there. SIGINT or SIGTERM during the check kills its process
 group, leaves the entry `checking`, and exits 1 with `unavailable`.
 
 `queue --branch BRANCH` returns

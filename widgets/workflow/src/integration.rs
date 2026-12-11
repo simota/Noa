@@ -1,7 +1,7 @@
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,7 @@ pub enum ReturnReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckRecord {
+    pub candidate: String,
     pub argv: Vec<String>,
     pub exit_code: Option<i32>,
     pub log: PathBuf,
@@ -91,9 +92,11 @@ pub struct Entry {
 
 impl Entry {
     pub fn passed_candidate(&self) -> Option<&str> {
-        self.candidate
-            .as_deref()
-            .filter(|_| self.check.as_ref().is_some_and(|check| check.passed))
+        self.candidate.as_deref().filter(|candidate| {
+            self.check
+                .as_ref()
+                .is_some_and(|check| check.passed && check.candidate == *candidate)
+        })
     }
 }
 
@@ -152,6 +155,17 @@ impl Queue {
                     .any(|other| other.run_id == entry.run_id)
             {
                 return Err(format!("統合キューの項目 {} が不正です", entry.seq));
+            }
+            if let Some(check) = &entry.check
+                && (!object_id(&check.candidate)
+                    || (check.passed
+                        && (check.exit_code != Some(0)
+                            || entry.candidate.as_deref() != Some(check.candidate.as_str()))))
+            {
+                return Err(format!(
+                    "統合キューの項目 {} の検査記録が候補・終了コードと矛盾しています",
+                    entry.seq
+                ));
             }
             if entry.state == EntryState::Checking {
                 checking += 1;
@@ -334,11 +348,43 @@ pub enum Resume {
     Rebuild,
 }
 
-pub fn decide_resume(entry: &Entry, branch_tip: &str) -> Resume {
-    match entry.passed_candidate() {
-        Some(candidate) if candidate == branch_tip => Resume::Merged,
-        Some(_) if entry.head_before.as_deref() == Some(branch_tip) => Resume::Publish,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateSeen {
+    Missing,
+    InBranch,
+    NotInBranch,
+}
+
+pub fn decide_resume(entry: &Entry, branch_tip: &str, seen: Option<CandidateSeen>) -> Resume {
+    match (entry.passed_candidate(), seen) {
+        (Some(_), Some(CandidateSeen::InBranch)) => Resume::Merged,
+        (Some(_), Some(CandidateSeen::NotInBranch))
+            if entry.head_before.as_deref() == Some(branch_tip) =>
+        {
+            Resume::Publish
+        }
         _ => Resume::Rebuild,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Gate {
+    Stop,
+    Rebuild,
+    Publish,
+}
+
+pub fn publish_gate(entry: &Entry, stop_requested: bool, parents: Option<&[String]>) -> Gate {
+    let exact_parents = match (entry.head_before.as_deref(), parents) {
+        (Some(head), Some(parents)) => parents == [head, entry.tip_sha.as_str()],
+        _ => false,
+    };
+    if stop_requested {
+        Gate::Stop
+    } else if entry.passed_candidate().is_none() || !exact_parents {
+        Gate::Rebuild
+    } else {
+        Gate::Publish
     }
 }
 
@@ -543,7 +589,7 @@ impl Target {
     fn busy(&self) -> CommandError {
         let running = match fs::read(&self.pgid_file(), 64) {
             Ok(Some(bytes)) => format!(
-                "。検査のプロセスグループ {} が実行中です",
+                "。記録された検査のプロセスグループ: {}",
                 String::from_utf8_lossy(&bytes).trim()
             ),
             Ok(None) | Err(_) => String::new(),
@@ -645,7 +691,23 @@ pub fn integrate(
         lease: &lease,
     };
     if work.entry.state == EntryState::Checking {
-        match decide_resume(&work.entry, &target.existing_tip()?) {
+        let tip = target.existing_tip()?;
+        let seen = match work.entry.passed_candidate() {
+            None => None,
+            Some(candidate) => Some(
+                match git::resolve_commit(&target.repository, candidate).map_err(unavailable)? {
+                    None => CandidateSeen::Missing,
+                    Some(_)
+                        if git::is_ancestor(&target.repository, candidate, &tip)
+                            .map_err(unavailable)? =>
+                    {
+                        CandidateSeen::InBranch
+                    }
+                    Some(_) => CandidateSeen::NotInBranch,
+                },
+            ),
+        };
+        match decide_resume(&work.entry, &tip, seen) {
             Resume::Merged => {
                 let candidate = work.entry.candidate.clone();
                 return work.finish_merged(candidate, false);
@@ -690,6 +752,7 @@ impl Work<'_> {
         );
         self.entry.head_before = Some(head);
         self.entry.candidate = None;
+        self.entry.check = None;
         match decision {
             Fresh::Return(reason) => {
                 if reason == ReturnReason::TipChanged {
@@ -877,6 +940,7 @@ impl Work<'_> {
         let tree_intact = ended == Ended::Exited(0) && self.tree_intact(worktree)?;
         let verdict = check_verdict(ended, tree_intact);
         self.entry.check = Some(CheckRecord {
+            candidate: self.entry.candidate.clone().unwrap_or_default(),
             argv: self.argv.to_vec(),
             exit_code: match ended {
                 Ended::Exited(code) => Some(code),
@@ -909,13 +973,35 @@ impl Work<'_> {
     }
 
     fn publish(self) -> Result<Integrated, CommandError> {
+        let repository = self.repository().to_owned();
+        let parents = match self.entry.passed_candidate() {
+            Some(candidate) => {
+                match git::resolve_commit(&repository, candidate).map_err(unavailable)? {
+                    Some(_) => Some(git::parents(&repository, candidate).map_err(unavailable)?),
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        match publish_gate(
+            &self.entry,
+            self.interrupt.load(Ordering::Acquire),
+            parents.as_deref(),
+        ) {
+            Gate::Stop => {
+                return Err(unavailable(
+                    "中断要求により公開前に停止しました。合格した候補は保存済みです。integrate を再実行すると公開します",
+                ));
+            }
+            Gate::Rebuild => return self.fresh(),
+            Gate::Publish => {}
+        }
         let (Some(candidate), Some(head_before)) = (
             self.entry.passed_candidate().map(str::to_owned),
             self.entry.head_before.clone(),
         ) else {
             return Err(unavailable("合格した候補がないため公開できません"));
         };
-        let repository = self.repository().to_owned();
         let branch_ref = self.target.branch_ref();
         let worktrees: Vec<_> = git::worktrees(&repository)
             .map_err(unavailable)?
@@ -932,11 +1018,18 @@ impl Work<'_> {
                 if self.target.existing_tip()? != head_before {
                     return self.moved();
                 }
+                let merge_options = format!("branch.{}.mergeOptions=", self.target.branch);
                 let merged = git::outcome(
                     &holder,
                     &[
+                        "-c",
+                        "merge.autoStash=false",
+                        "-c",
+                        &merge_options,
                         "merge",
                         "--ff-only",
+                        "--no-autostash",
+                        "--no-squash",
                         "--no-overwrite-ignore",
                         "--quiet",
                         &candidate,
@@ -996,6 +1089,7 @@ impl Work<'_> {
         self.entry.state = EntryState::Waiting;
         self.entry.head_before = None;
         self.entry.candidate = None;
+        self.entry.check = None;
         self.target.save(&self.entry).map(|_| ())
     }
 
@@ -1090,13 +1184,45 @@ mod tests {
         valid.append("run-2", &clean_target(), 2).unwrap();
         assert!(valid.validate(Path::new("/other"), "factory/unit").is_err());
         assert!(valid.validate(Path::new("/repo"), "factory/other").is_err());
-        let broken: [fn(&mut Queue); 8] = [
+        let broken: [fn(&mut Queue); 11] = [
             |q| q.schema_version = 2,
             |q| q.entries[1].seq = 1,
             |q| q.entries[1].run_id = "run-1".into(),
             |q| q.entries[1].source_branch = "noa-workflow/other".into(),
             |q| q.entries[1].tip_sha = "main".into(),
             |q| q.entries[1].candidate = Some("HEAD".into()),
+            |q| {
+                q.entries[1].candidate = Some(MERGED.into());
+                q.entries[1].check = Some(CheckRecord {
+                    candidate: MERGED.into(),
+                    argv: vec!["false".into()],
+                    exit_code: Some(1),
+                    log: PathBuf::from("/state/2-run-2.check.1.log"),
+                    duration_ms: 1,
+                    passed: true,
+                });
+            },
+            |q| {
+                q.entries[1].candidate = Some(MERGED.into());
+                q.entries[1].check = Some(CheckRecord {
+                    candidate: TIP.into(),
+                    argv: vec!["true".into()],
+                    exit_code: Some(0),
+                    log: PathBuf::from("/state/2-run-2.check.1.log"),
+                    duration_ms: 1,
+                    passed: true,
+                });
+            },
+            |q| {
+                q.entries[1].check = Some(CheckRecord {
+                    candidate: "HEAD".into(),
+                    argv: vec!["false".into()],
+                    exit_code: Some(1),
+                    log: PathBuf::from("/state/2-run-2.check.1.log"),
+                    duration_ms: 1,
+                    passed: false,
+                });
+            },
             |q| q.entries[0].state = EntryState::Checking,
             |q| {
                 for entry in &mut q.entries {
@@ -1193,6 +1319,7 @@ mod tests {
         entry.head_before = Some(HEAD.into());
         entry.candidate = candidate.map(str::to_owned);
         entry.check = passed.map(|passed| CheckRecord {
+            candidate: MERGED.into(),
             argv: vec!["true".into()],
             exit_code: Some(0),
             log: PathBuf::from("/state/1-run-1.check.1.log"),
@@ -1204,19 +1331,54 @@ mod tests {
 
     #[test]
     fn an_interrupted_entry_resumes_only_from_a_persisted_passed_candidate() {
+        use CandidateSeen::{InBranch, Missing, NotInBranch};
         let passed = checking(Some(MERGED), Some(true));
-        assert_eq!(decide_resume(&passed, MERGED), Resume::Merged);
-        assert_eq!(decide_resume(&passed, HEAD), Resume::Publish);
-        assert_eq!(decide_resume(&passed, TIP), Resume::Rebuild);
+        assert_eq!(
+            decide_resume(&passed, MERGED, Some(InBranch)),
+            Resume::Merged
+        );
+        assert_eq!(decide_resume(&passed, TIP, Some(InBranch)), Resume::Merged);
+        assert_eq!(
+            decide_resume(&passed, HEAD, Some(NotInBranch)),
+            Resume::Publish
+        );
+        assert_eq!(
+            decide_resume(&passed, TIP, Some(NotInBranch)),
+            Resume::Rebuild
+        );
+        assert_eq!(decide_resume(&passed, HEAD, Some(Missing)), Resume::Rebuild);
+        let mut other = checking(Some(TIP), Some(true));
+        other.check.as_mut().unwrap().candidate = MERGED.into();
         for unproven in [
             checking(Some(MERGED), Some(false)),
             checking(Some(MERGED), None),
             checking(None, Some(true)),
             checking(None, None),
+            other,
         ] {
-            assert_eq!(decide_resume(&unproven, MERGED), Resume::Rebuild);
-            assert_eq!(decide_resume(&unproven, HEAD), Resume::Rebuild);
+            assert_eq!(
+                decide_resume(&unproven, MERGED, Some(InBranch)),
+                Resume::Rebuild
+            );
+            assert_eq!(
+                decide_resume(&unproven, HEAD, Some(NotInBranch)),
+                Resume::Rebuild
+            );
+            assert_eq!(decide_resume(&unproven, HEAD, None), Resume::Rebuild);
         }
+    }
+
+    #[test]
+    fn a_stop_request_or_an_unprovable_candidate_blocks_the_publish() {
+        let passed = checking(Some(MERGED), Some(true));
+        let parents = [HEAD.to_owned(), TIP.to_owned()];
+        assert_eq!(publish_gate(&passed, false, Some(&parents)), Gate::Publish);
+        assert_eq!(publish_gate(&passed, true, Some(&parents)), Gate::Stop);
+        assert_eq!(publish_gate(&passed, false, None), Gate::Rebuild);
+        let swapped = [TIP.to_owned(), HEAD.to_owned()];
+        assert_eq!(publish_gate(&passed, false, Some(&swapped)), Gate::Rebuild);
+        let failed = checking(Some(MERGED), Some(false));
+        assert_eq!(publish_gate(&failed, false, Some(&parents)), Gate::Rebuild);
     }
 
     #[test]

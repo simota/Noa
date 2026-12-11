@@ -1,6 +1,7 @@
 //! A run edits an owned worktree; verification gets separate copies of its
 //! exact commit, tracked delta and untracked files.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -237,20 +238,22 @@ pub fn parse_worktrees(listing: &[u8]) -> Result<Vec<Worktree>, String> {
             worktrees.extend(current.take());
             continue;
         }
-        let field = std::str::from_utf8(field)
-            .map_err(|_| "worktree一覧にUTF-8でないパスがあります".to_owned())?;
-        let (key, value) = field.split_once(' ').unwrap_or((field, ""));
+        let (key, value) = match field.iter().position(|b| *b == b' ') {
+            Some(space) => (&field[..space], &field[space + 1..]),
+            None => (field, &field[field.len()..]),
+        };
+        let text = || String::from_utf8_lossy(value).into_owned();
         match (key, current.as_mut()) {
-            ("worktree", _) => {
+            (b"worktree", _) => {
                 worktrees.extend(current.take());
                 current = Some(Worktree {
-                    path: PathBuf::from(value),
+                    path: PathBuf::from(std::ffi::OsStr::from_bytes(value)),
                     head: None,
                     branch: None,
                 });
             }
-            ("HEAD", Some(worktree)) => worktree.head = Some(value.to_owned()),
-            ("branch", Some(worktree)) => worktree.branch = Some(value.to_owned()),
+            (b"HEAD", Some(worktree)) => worktree.head = Some(text()),
+            (b"branch", Some(worktree)) => worktree.branch = Some(text()),
             (_, Some(_)) => {}
             (_, None) => return Err("worktree一覧の形式が不正です".into()),
         }
@@ -519,6 +522,10 @@ mod tests {
             ]
         );
         assert!(parse_worktrees(b"HEAD 1111\0\0").is_err());
+        let listing = b"worktree /state/\xffname\0HEAD 1111111111111111111111111111111111111111\0branch refs/heads/factory/unit\0\0";
+        let parsed = parse_worktrees(listing).unwrap();
+        assert_eq!(parsed[0].path.as_os_str().as_bytes(), b"/state/\xffname");
+        assert_eq!(parsed[0].branch.as_deref(), Some("refs/heads/factory/unit"));
     }
 
     #[test]

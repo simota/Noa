@@ -274,7 +274,7 @@ impl Form {
         let buttons = tree.insert(Some(column), Container::new(style::row(8.0)));
         let submit = tree.insert(
             Some(buttons),
-            emphasis::button(submit_label, Emphasis::Primary).default_button(true),
+            emphasis::button(submit_label, Emphasis::Primary),
         );
         let cancel = tree.insert(Some(buttons), Button::new("キャンセル (Esc)"));
         self.ids.set(Some(Ids {

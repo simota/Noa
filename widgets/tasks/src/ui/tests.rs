@@ -1789,13 +1789,12 @@ fn on_screen(screen: &Tasks) -> Vec<String> {
 }
 
 fn primary_buttons(tree: &UiTree, id: WidgetId) -> Vec<String> {
-    use noa_gpui_core::Widget;
     if tree.is_hidden(id) {
         return Vec::new();
     }
     let own = tree
         .get::<Button>(id)
-        .filter(|b| b.key_equivalent().is_some_and(|s| s.key == Key::Enter))
+        .filter(|b| format!("{b:?}").contains("is_default: true"))
         .map(|b| b.label().to_owned());
     own.into_iter()
         .chain(
@@ -1879,7 +1878,7 @@ fn the_detail_offers_one_primary_action_the_next_step() {
 }
 
 #[test]
-fn enter_away_from_the_tasks_takes_the_details_primary_action() {
+fn return_never_takes_the_details_primary_action_but_x_and_its_button_do() {
     let mut text = TextStore::new(Default::default());
     let mut screen = Tasks::new(Box::<DemoFeed>::default());
     screen.prepare(window(), &mut text);
@@ -1887,7 +1886,38 @@ fn enter_away_from_the_tasks_takes_the_details_primary_action() {
     screen.prepare(window(), &mut text);
     screen.tree.set_focus(Some(screen.layout_control));
     special(&mut screen, &mut text, Key::Enter);
-    assert!(screen.form.is_some(), "the 実行 form opened");
+    assert!(screen.form.is_none(), "Return opened the 実行 form");
+
+    key(&mut screen, &mut text, 'x');
+    assert!(screen.form.is_some(), "x opens the 実行 form");
+    special(&mut screen, &mut text, Key::Escape);
+    assert!(screen.form.is_none());
+
+    let run = screen
+        .detail_actions
+        .iter()
+        .find(|(_, intent)| matches!(intent, Intent::Run { .. }))
+        .map(|(id, _)| *id)
+        .expect("the detail offers 実行");
+    click(&mut screen, &mut text, run);
+    assert!(screen.form.is_some(), "the 実行 button opens the form");
+}
+
+#[test]
+fn return_in_the_run_form_keeps_the_form_and_starts_nothing() {
+    let (mut screen, log, mut text) = screen_on(demo::view());
+    screen.select_ref(&local("t-1"));
+    key(&mut screen, &mut text, 'x');
+    assert!(screen.form.is_some(), "x opens the 実行 form");
+    sent(&log);
+    screen.tree.set_focus(None);
+    special(&mut screen, &mut text, Key::Enter);
+    assert!(screen.form.is_some(), "Return closed the form");
+    let started = sent(&log);
+    assert!(
+        !started.iter().any(|i| matches!(i, Intent::Run { .. })),
+        "Return started an agent: {started:?}"
+    );
 }
 
 #[test]

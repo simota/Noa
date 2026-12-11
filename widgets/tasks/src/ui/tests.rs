@@ -1966,3 +1966,30 @@ fn labelled_under(tree: &UiTree, id: WidgetId, text: &str) -> Option<WidgetId> {
         .iter()
         .find_map(|c| labelled_under(tree, *c, text))
 }
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let cases = [
+        (Layout::List, None, Size::new(1280.0, 860.0)),
+        (Layout::Board, None, Size::new(1280.0, 860.0)),
+        (Layout::List, Some("t-3"), Size::new(1280.0, 860.0)),
+        (Layout::Board, Some("#15"), Size::new(720.0, 640.0)),
+        (Layout::Timeline, None, Size::new(720.0, 640.0)),
+        (Layout::Calendar, None, Size::new(1000.0, 700.0)),
+    ];
+    for (layout, select, size) in cases {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = Tasks::new(Box::<DemoFeed>::default());
+        screen.set_layout(layout, &mut text);
+        if let Some(id) = select {
+            assert!(screen.select(id, &mut text));
+        }
+        let mut changed = 0;
+        while screen.prepare(size, &mut text) {
+            changed += 1;
+            assert!(changed < 5, "{layout:?} {select:?} {size:?} never settles");
+        }
+        assert!(!screen.tree.wants_animation_frame());
+        assert!(!screen.prepare(size, &mut text));
+    }
+}

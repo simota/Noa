@@ -23,6 +23,7 @@ mod state;
 pub(crate) use rich::{
     ATTRIBUTE_CHIP_HINT, Attribute, AttributeChipSegment, attribute_chip_segments, attribute_of,
     contrast_label, favorites_chip_label, footer_text, match_count_label, sample_lines,
+    settings_footer_hints,
 };
 pub(crate) use rows::{
     Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section, SettingsListItem,

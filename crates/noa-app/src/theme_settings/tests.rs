@@ -4941,29 +4941,65 @@ fn an_unset_font_family_reads_as_the_default_font() {
 
 #[test]
 fn settings_footer_names_every_key_the_rows_and_search_handle() {
+    use super::rich::{FOOTER_KEY_ENTER, FOOTER_KEY_RESET, FOOTER_KEY_TAB};
     let (rows, error) = footer_text(ThemeSettingsMode::Settings, false, None);
     assert!(!error);
     for hint in [
-        "\u{2191}\u{2193} Navigate",
-        "\u{2190}\u{2192} Change",
-        "\u{21e5} Search",
-        "\u{2318}\u{232b} Reset",
-        "\u{23ce} Save",
-        "Esc Cancel",
+        "\u{2191}\u{2193} Navigate".to_string(),
+        "\u{2190}\u{2192} Change".to_string(),
+        format!("{FOOTER_KEY_TAB} Search"),
+        format!("{FOOTER_KEY_RESET} Reset"),
+        format!("{FOOTER_KEY_ENTER} Save"),
+        "Esc Cancel".to_string(),
     ] {
-        assert!(rows.contains(hint), "{hint} in {rows}");
+        assert!(rows.contains(&hint), "{hint} in {rows}");
     }
     let (search, _) = footer_text(ThemeSettingsMode::Settings, true, None);
     for hint in [
-        "\u{2191}\u{2193} Navigate",
-        "\u{23ce} Go to setting",
-        "\u{21e5} Show all",
-        "Esc Cancel",
+        "\u{2191}\u{2193} Navigate".to_string(),
+        format!("{FOOTER_KEY_ENTER} Go to setting"),
+        format!("{FOOTER_KEY_TAB} Show all"),
+        "Esc Cancel".to_string(),
     ] {
-        assert!(search.contains(hint), "{hint} in {search}");
+        assert!(search.contains(&hint), "{hint} in {search}");
     }
     assert_eq!(
         footer_text(ThemeSettingsMode::Settings, true, Some("disk full")),
         ("disk full".to_string(), true)
+    );
+}
+
+#[test]
+fn settings_footer_text_is_the_shared_hint_list_joined() {
+    for search_active in [false, true] {
+        let joined = settings_footer_hints(search_active)
+            .iter()
+            .map(|hint| format!("{} {}", hint.key, hint.action))
+            .collect::<Vec<_>>()
+            .join("   ");
+        assert_eq!(
+            footer_text(ThemeSettingsMode::Settings, search_active, None).0,
+            joined
+        );
+    }
+}
+
+#[test]
+fn settings_reset_hint_names_both_keys_the_router_resets_on() {
+    let reset = settings_footer_hints(false)
+        .iter()
+        .find(|hint| hint.action == "Reset")
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    let keys = ["\u{2326}", "\u{2318}\u{232b}"];
+    #[cfg(not(target_os = "macos"))]
+    let keys = ["Delete", "Super+Backspace"];
+    for key in keys {
+        assert!(reset.key.contains(key), "{key} in {}", reset.key);
+    }
+    assert!(
+        settings_footer_hints(true)
+            .iter()
+            .all(|hint| hint.action != "Reset")
     );
 }

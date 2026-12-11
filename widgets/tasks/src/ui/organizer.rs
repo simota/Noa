@@ -11,8 +11,8 @@ use noa_gpui_core::style::{
     percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, ButtonStyle, CheckState, Checkbox, Container, ControlSize, Label,
-    PopUpButton, Pressable, ScrollView, SelectionChanged, Tag, TextArea, TextField, Tone,
+    Button, ButtonClicked, CheckState, Checkbox, Container, ControlSize, Label, PopUpButton,
+    Pressable, ScrollView, SelectionChanged, Tag, TextArea, TextField, Tone,
 };
 use noa_gpui_core::{Message, Role, Style, UiTree, WidgetId};
 
@@ -24,6 +24,8 @@ use tasks::workspace::{Change, Priority, TaskMeta, Workflow, effective_workflow}
 use super::columns::age;
 use super::style::{self, DETAIL_WIDTH, gap};
 use super::surface::RowSurface;
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::text::{self, Text};
 
 /// A workspace navigation entry. Keys belong to the screen; the renderer
 /// never guesses whether a project or saved view is named by one.
@@ -133,13 +135,7 @@ impl Controls {
 }
 
 fn heading(tree: &mut UiTree, host: WidgetId, text: &str) {
-    tree.insert(
-        Some(host),
-        Label::new(text)
-            .font_size(crate::appearance::font(11.0))
-            .weight(700)
-            .color(Role::Muted),
-    );
+    tree.insert(Some(host), Text::Heading.label(text).color(Role::Muted));
 }
 
 fn muted(tree: &mut UiTree, host: WidgetId, text: impl Into<String>) {
@@ -174,7 +170,7 @@ pub(super) fn sidebar(
         Some(scroll),
         Label::new(repo_title)
             .font_size(crate::appearance::font(14.0))
-            .weight(700)
+            .weight(crate::chrome::text::STRONG)
             .max_lines(2)
             .wrap(true),
     );
@@ -217,7 +213,11 @@ pub(super) fn sidebar(
             Some(row),
             Label::new(&entry.label)
                 .font_size(crate::appearance::font(12.0))
-                .weight(if chosen { 700 } else { 400 })
+                .weight(if chosen {
+                    crate::chrome::text::STRONG
+                } else {
+                    400
+                })
                 .max_lines(1),
         );
         style::spacer(tree, row);
@@ -326,7 +326,7 @@ fn workflow_menu(
             std::iter::once(automatic).chain(Workflow::ALL.iter().map(|w| w.label().to_owned())),
         )
         .selected_index(workflow_choice(meta))
-        .control_size(ControlSize::Small),
+        .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     )
 }
 
@@ -335,7 +335,7 @@ fn priority_menu(tree: &mut UiTree, host: WidgetId, meta: &TaskMeta) -> WidgetId
         Some(host),
         PopUpButton::new(Priority::ALL.iter().map(|p| p.label()))
             .selected_index(priority_choice(meta))
-            .control_size(ControlSize::Small),
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     )
 }
 
@@ -372,7 +372,7 @@ pub(super) fn list(
             Some(empty),
             Label::new("このビューにタスクはありません")
                 .font_size(crate::appearance::font(15.0))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         muted(
             tree,
@@ -421,13 +421,15 @@ pub(super) fn list(
         );
         let toggle = tree.insert(
             Some(row),
-            Button::new(if checked.contains(&task.r#ref) {
-                "✓"
-            } else {
-                "□"
-            })
+            emphasis::button(
+                if checked.contains(&task.r#ref) {
+                    "✓"
+                } else {
+                    "□"
+                },
+                Emphasis::Quiet,
+            )
             .control_size(ControlSize::Small)
-            .style(ButtonStyle::Recessed)
             .selected(checked.contains(&task.r#ref))
             .tooltip(format!("{} の複数選択を切り替え", task.title)),
         );
@@ -479,9 +481,9 @@ pub(super) fn list(
         );
         tree.insert(
             Some(title_host),
-            Label::new(&task.title)
-                .font_size(crate::appearance::font(14.0))
-                .weight(if is_selected { 700 } else { 600 })
+            Text::Body
+                .label(&task.title)
+                .weight(text::STRONG)
                 .max_lines(1),
         );
         let facts = tree.insert(
@@ -506,9 +508,8 @@ pub(super) fn list(
         controls.priorities.push((priority, task.r#ref.clone()));
         let edit = tree.insert(
             Some(row),
-            Button::new("詳細")
+            emphasis::button("詳細", Emphasis::Quiet)
                 .control_size(ControlSize::Small)
-                .style(ButtonStyle::Recessed)
                 .tooltip("詳細設定"),
         );
         tree.set_accessible_label(edit, format!("{} の詳細設定", task.title));
@@ -517,9 +518,8 @@ pub(super) fn list(
             .push((edit, Action::Edit(task.r#ref.clone())));
         let pin = tree.insert(
             Some(row),
-            Button::new(if card.meta.pinned { "★" } else { "☆" })
+            emphasis::button(if card.meta.pinned { "★" } else { "☆" }, Emphasis::Quiet)
                 .control_size(ControlSize::Small)
-                .style(ButtonStyle::Recessed)
                 .selected(card.meta.pinned)
                 .tooltip(if card.meta.pinned {
                     "ピン留めを外す"
@@ -720,7 +720,7 @@ impl PropertyForm {
             Some(column),
             Label::new(&self.title)
                 .font_size(crate::appearance::font(15.0))
-                .weight(700)
+                .weight(crate::chrome::text::STRONG)
                 .wrap(true),
         );
         muted(tree, column, "Noa の作業管理 · GitHub の状態は変更しません");
@@ -732,7 +732,7 @@ impl PropertyForm {
                     .chain(Workflow::ALL.iter().map(|w| w.label().to_owned())),
             )
             .selected_index(workflow_choice(&self.original))
-            .control_size(ControlSize::Small),
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
         );
         heading(tree, column, "優先度");
         let priority = priority_menu(tree, column, &self.original);
@@ -772,7 +772,7 @@ impl PropertyForm {
                     .chain(self.choices.iter().map(|(_, label)| label.clone())),
             )
             .selected_index(selected_parent)
-            .control_size(ControlSize::Small),
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
         );
         if self.original.parent.is_some() && selected_parent == 0 {
             muted(

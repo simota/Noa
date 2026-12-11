@@ -221,7 +221,7 @@ fn heading(tree: &mut UiTree, host: WidgetId, value: &str) {
         Some(host),
         Label::new(value)
             .font_size(crate::appearance::font(12.0))
-            .weight(700)
+            .weight(crate::chrome::text::STRONG)
             .color(Role::Muted)
             .wrap(true),
     );

@@ -1810,15 +1810,16 @@ fn primary_buttons(tree: &UiTree, id: WidgetId) -> Vec<String> {
 fn the_demo_is_said_once_in_the_status_bar_and_never_by_a_live_feed() {
     let demo = demo_screen();
     let shown = on_screen(&demo);
-    for word in [chrome::DEMO_BADGE, chrome::DEMO_SENTENCE] {
+    let badge = crate::chrome::status::Presence::demo("").word;
+    for word in [badge, demo::DEMO_SENTENCE] {
         assert_eq!(shown.iter().filter(|s| *s == word).count(), 1, "{word}");
     }
     assert!(demo.tree.is_hidden(demo.alerts), "the demo is not a notice");
 
     let (live, _, _) = screen_on(demo::view());
     let shown = on_screen(&live);
-    assert!(!shown.iter().any(|s| s == chrome::DEMO_BADGE), "{shown:?}");
-    assert!(!shown.iter().any(|s| s == chrome::DEMO_SENTENCE));
+    assert!(!shown.iter().any(|s| s == badge), "{shown:?}");
+    assert!(!shown.iter().any(|s| s == demo::DEMO_SENTENCE));
 }
 
 #[test]

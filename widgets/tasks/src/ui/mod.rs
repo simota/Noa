@@ -18,7 +18,6 @@
 //! (or another overlay) has focus, every key is the menu's.
 
 pub mod auto;
-pub mod chrome;
 pub mod columns;
 pub mod dates;
 pub mod detail;
@@ -59,6 +58,9 @@ use tasks::timeline::Status;
 
 use noa_ipc::timeline::Outcome;
 
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::text::{self, Text};
+use crate::chrome::{header, status};
 use columns::Card;
 use forms::{Form, FormOutcome};
 use style::{DETAIL_WIDTH, GUTTER, gap};
@@ -189,8 +191,8 @@ pub trait Feed {
     fn task_planner(&self) -> Option<Box<task_plan::PlanFn>> {
         None
     }
-    fn mode(&self) -> chrome::Mode {
-        chrome::Mode::Live
+    fn presence(&self) -> Option<status::Presence> {
+        None
     }
     /// The reply confirms a complete plan, keeping its preview available on
     /// failure. Reusing the same batch makes a failed save safe to retry.
@@ -214,6 +216,7 @@ const SOURCES: [(&str, Option<Source>); 4] = [
 /// The label filter's first choice.
 const ALL_LABELS: &str = "すべてのラベル";
 const FAILURE: Color = Color::hex(0xff9f0a);
+const STATUS_SENTENCE: (f32, f32) = (160.0, 360.0);
 const DAY_MS: Millis = 86_400_000;
 
 enum SemanticFocus {
@@ -242,7 +245,7 @@ pub struct Tasks {
     /// A key taken as a shortcut, whose text event is dropped.
     swallow: Option<char>,
     notice: WidgetId,
-    repo_label: WidgetId,
+    header: header::Header,
     new_button: WidgetId,
     plan_button: WidgetId,
     refresh_button: WidgetId,
@@ -318,21 +321,18 @@ impl Tasks {
             .background(Role::Background),
         );
 
-        let header = chrome::header(
-            &mut tree,
-            root,
-            "Tasks",
-            [
-                ("Noaに計画を依頼", chrome::Weight::Normal),
-                ("新規 (C)", chrome::Weight::Normal),
-                ("コマンド ⌘K", chrome::Weight::Quiet),
-                ("再取得 (R)", chrome::Weight::Quiet),
-            ],
-        );
-        let sidebar_button = header.sidebar;
-        let repo_label = header.context;
-        let [plan_button, new_button, palette_button, refresh_button] = header.actions;
-        let alerts = chrome::alert_strip(&mut tree, root);
+        let header = header::header(&mut tree, root, "Tasks");
+        let quiet =
+            |label| emphasis::button(label, Emphasis::Quiet).control_size(ControlSize::Small);
+        let normal =
+            |label| emphasis::button(label, Emphasis::Normal).control_size(ControlSize::Small);
+        let placeholder = header.context;
+        let sidebar_button = tree.insert(Some(header.actions), quiet("ビュー"));
+        let plan_button = tree.insert(Some(header.actions), normal("Noaに計画を依頼"));
+        let new_button = tree.insert(Some(header.actions), normal("新規 (C)"));
+        let palette_button = tree.insert(Some(header.actions), quiet("コマンド ⌘K"));
+        let refresh_button = tree.insert(Some(header.actions), quiet("再取得 (R)"));
+        let alerts = style::alert_strip(&mut tree, root);
         let notice = tree.insert(
             Some(alerts),
             Label::new("")
@@ -355,7 +355,7 @@ impl Tasks {
         let layout_control = tree.insert(
             Some(filters),
             SegmentedControl::new(Layout::ALL.map(Layout::label), SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                 .with_selected(&[0]),
         );
         tree.insert(
@@ -367,13 +367,14 @@ impl Tasks {
         let source = tree.insert(
             Some(filters),
             SegmentedControl::new(SOURCES.map(|(label, _)| label), SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                 .with_selected(&[0]),
         );
         let label_host = tree.insert(Some(filters), Container::new(style::row(0.0)));
         let label_popup = tree.insert(
             Some(label_host),
-            PopUpButton::new([ALL_LABELS]).control_size(ControlSize::Small),
+            PopUpButton::new([ALL_LABELS])
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
         );
         let text = tree.insert(
             Some(filters),
@@ -454,19 +455,19 @@ impl Tasks {
         let detail_host = tree.insert(Some(side), Container::new(style::fill()));
         let form_host = tree.insert(Some(side), Container::new(style::fill()));
 
-        let status = chrome::status_bar(&mut tree, root, feed.mode());
+        let (status, trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
+        match feed.presence() {
+            Some(presence) => status::show_status(&mut tree, &status, &presence, ""),
+            None => {
+                tree.set_hidden(status.badge, true);
+                tree.set_hidden(status.sentence, true);
+            }
+        }
         tree.insert(
-            Some(status),
-            Label::new("GitHub")
-                .font_size(crate::appearance::font(11.0))
-                .weight(700),
+            Some(trailing),
+            Text::Note.label("GitHub").weight(text::STRONG),
         );
-        let gh_status = tree.insert(
-            Some(status),
-            Label::new("")
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted),
-        );
+        let gh_status = tree.insert(Some(trailing), Text::Note.label(""));
 
         let planning = planning::Planning::new(
             feed.as_ref(),
@@ -496,7 +497,7 @@ impl Tasks {
             own_notice: None,
             swallow: None,
             notice,
-            repo_label,
+            header,
             new_button,
             plan_button,
             refresh_button,
@@ -513,7 +514,7 @@ impl Tasks {
             side,
             detail_host,
             form_host,
-            columns: [repo_label; 4],
+            columns: [placeholder; 4],
             column_scrolls: None,
             detail_scroll: None,
             cards: Vec::new(),
@@ -619,8 +620,7 @@ impl Tasks {
         self.keep_selection();
         self.show_notice();
         let repo = self.view.repo.display().to_string();
-        self.tree
-            .update::<Label, _>(self.repo_label, |l, cx| l.set_text(cx, repo));
+        header::set_context(&mut self.tree, &self.header, &repo);
         let (status, failure) = github_header(&self.view.github, self.view.now);
         self.tree
             .update::<Label, _>(self.gh_status, |l, cx| l.set_text(cx, status));
@@ -855,7 +855,7 @@ impl Tasks {
         self.label_popup = self.tree.insert(
             Some(self.label_host),
             PopUpButton::new(std::iter::once(ALL_LABELS.to_owned()).chain(labels.iter().cloned()))
-                .control_size(ControlSize::Small)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                 .selected_index(at),
         );
         self.label_choices = labels;
@@ -1420,7 +1420,11 @@ impl Screen for Tasks {
             self.deferred_rebuild = false;
             self.rebuild(text);
         }
-        self.tree.prepare(viewport, text).is_some()
+        let laid = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            return self.tree.prepare(viewport, text).is_some() || laid;
+        }
+        laid
     }
 
     fn woken(&mut self, text: &mut TextStore) {

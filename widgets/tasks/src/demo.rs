@@ -278,6 +278,8 @@ pub fn view() -> View {
     }
 }
 
+pub const DEMO_SENTENCE: &str = "実エージェントは起動せず、変更も保存しません";
+
 /// The task whose 関連成果 the demo fills.
 pub const LINKED_TASK: &str = "t-3";
 
@@ -440,8 +442,8 @@ impl Feed for DemoFeed {
         Some(&self.related)
     }
 
-    fn mode(&self) -> crate::ui::chrome::Mode {
-        crate::ui::chrome::Mode::Demo
+    fn presence(&self) -> Option<crate::chrome::status::Presence> {
+        Some(crate::chrome::status::Presence::demo(DEMO_SENTENCE))
     }
 
     fn planner(&self) -> Option<Box<PlanFn>> {

@@ -14,6 +14,7 @@ use noa_gpui_core::widgets::{
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
+use crate::chrome::controls::control_size;
 use crate::fleet::{Fleet, State, Tier, Worker, one_line};
 
 use super::filter::Filter;
@@ -84,7 +85,7 @@ pub(super) fn build(
         Some(toolbar),
         SegmentedControl::new(MapAxis::ALL.map(MapAxis::title), SegmentMode::SelectOne)
             .with_selected(&[selected_idx])
-            .control_size(ControlSize::Small),
+            .control_size(control_size(ControlSize::Small)),
     );
     spacer(tree, toolbar);
     caption(tree, toolbar, "ノードをクリックすると選択・詳細表示します");
@@ -446,7 +447,7 @@ fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg
     );
     tree.insert(
         Some(head),
-        Tag::new(one_line(&worker.kind)).tone(Tone::Accent),
+        Tag::new(one_line(&worker.kind)).tone(Tone::Neutral),
     );
 
     let meta = tree.insert(

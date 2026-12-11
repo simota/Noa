@@ -150,9 +150,8 @@ fn view_model_includes_live_idle_ember_row() {
     assert_eq!(vm.rows[idx].value, "Off");
 }
 
-// AC-17: `selected_description` always matches
-// `SettingsRowKind::ALL[selected_row].description()`, independent of
-// search/highlight state.
+// AC-17: outside search, `selected_description` matches
+// `SettingsRowKind::ALL[selected_row].description()`.
 #[test]
 fn view_model_selected_description_matches_the_selected_row() {
     let mut state = ThemeSettings::open(settings_init());
@@ -457,9 +456,9 @@ fn theme_caret_uses_filtered_rows_short_panes_and_settings_search_layout() {
     settings.push_text("no-such-setting-999999999", std::time::Instant::now());
     assert!(settings.settings_search_active());
     assert_eq!(settings.settings_filtered_len(), 0);
-    // Settings reserve the description and search lines, yielding 158pt;
-    // their search input starts at 66pt rather than the theme's 64pt.
-    assert_eq!(theme_settings_caret(pane, &settings).y, 387.0);
+    // Settings reserve the description line, yielding 142pt; the search
+    // input reuses the 46pt search-hint line rather than adding one.
+    assert_eq!(theme_settings_caret(pane, &settings).y, 375.0);
 }
 
 #[test]
@@ -768,4 +767,177 @@ fn title_prompt_and_process_monitor_ax_actions_and_non_modal_cache_isolation() {
         process_monitor_sync_decision(&mut cache, None, &colors).expect("closing process monitor");
     assert!(!cache.has_modal());
     assert!(closed_pm.layout_changed);
+}
+
+#[test]
+fn view_model_lists_settings_under_section_headings() {
+    use crate::theme_settings::{SettingsListItem, SettingsRowKind};
+    let state = ThemeSettings::open(settings_init());
+    let vm = theme_settings_view_model(&state);
+    assert_eq!(vm.settings_items, state.settings_list());
+    let labels: Vec<&str> = vm
+        .settings_items
+        .iter()
+        .filter_map(|item| match item {
+            SettingsListItem::Heading(section) => Some(section.label()),
+            SettingsListItem::Row(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Text",
+            "Cursor",
+            "Window",
+            "Background Image",
+            "Sidebar",
+            "Quick & Scratch Terminals",
+            "Scrollback",
+            "Behavior",
+            "Agents",
+            "Control Server",
+        ]
+    );
+    let row_count = vm
+        .settings_items
+        .iter()
+        .filter(|item| matches!(item, SettingsListItem::Row(_)))
+        .count();
+    assert_eq!(row_count, SettingsRowKind::COUNT);
+}
+
+#[test]
+fn view_model_drops_headings_while_a_query_is_typed() {
+    use crate::theme_settings::SettingsListItem;
+    let mut state = ThemeSettings::open(settings_init());
+    state.toggle_settings_search();
+    assert!(
+        theme_settings_view_model(&state)
+            .settings_items
+            .iter()
+            .any(|item| matches!(item, SettingsListItem::Heading(_)))
+    );
+    state.push_text("cursor style", std::time::Instant::now());
+    let vm = theme_settings_view_model(&state);
+    assert_eq!(
+        vm.settings_items,
+        vec![SettingsListItem::Row(vm.settings_visible[0])]
+    );
+}
+
+#[test]
+fn settings_footer_hints_follow_the_search_state() {
+    let mut state = ThemeSettings::open(settings_init());
+    let footer = theme_settings_view_model(&state).footer;
+    assert_eq!(
+        footer,
+        (
+            crate::theme_settings::footer_text(ThemeSettingsMode::Settings, false, None).0,
+            super::model::Tone::Muted
+        )
+    );
+    assert!(footer.0.contains(" Reset"), "{}", footer.0);
+    state.toggle_settings_search();
+    let footer = theme_settings_view_model(&state).footer;
+    assert_eq!(
+        footer.0,
+        crate::theme_settings::footer_text(ThemeSettingsMode::Settings, true, None).0
+    );
+    assert!(footer.0.contains(" Go to setting"), "{}", footer.0);
+    assert!(footer.0.contains(" Show all"), "{}", footer.0);
+}
+
+#[test]
+fn short_settings_card_marks_the_lines_it_cuts_off() {
+    use super::model::ThemeSettingsLayout;
+    use crate::theme_settings::{SettingsListItem, SettingsRowKind, settings_list_window};
+    let mut state = ThemeSettings::open(settings_init());
+    let items = state.settings_list().len();
+    let layout = ThemeSettingsLayout::new(500.0, ThemeSettingsMode::Settings, 0, items);
+    assert!(layout.settings_rows < items);
+    let list = state.settings_list();
+    let first = settings_list_window(
+        items,
+        state.settings_list_highlight(&list).unwrap(),
+        layout.settings_rows,
+    );
+    assert!(!first.more_above && first.more_below);
+    assert_eq!(
+        list[first.offset],
+        SettingsListItem::Heading(SettingsRowKind::FontSize.section())
+    );
+
+    while state.selected_row() + 1 < SettingsRowKind::COUNT {
+        state.move_down();
+        let list = state.settings_list();
+        let highlight = state.settings_list_highlight(&list).unwrap();
+        let window = settings_list_window(items, highlight, layout.settings_rows);
+        assert!((window.offset..window.offset + window.shown).contains(&highlight));
+    }
+    let list = state.settings_list();
+    let last = settings_list_window(
+        items,
+        state.settings_list_highlight(&list).unwrap(),
+        layout.settings_rows,
+    );
+    assert!(last.more_above && !last.more_below);
+}
+
+#[test]
+fn settings_description_follows_the_search_highlight() {
+    use crate::theme_settings::SettingsRowKind;
+    let mut state = ThemeSettings::open(settings_init());
+    while SettingsRowKind::ALL[state.selected_row()] != SettingsRowKind::FileLinkEditor {
+        state.move_down();
+    }
+    state.toggle_settings_search();
+    state.push_text("cur", std::time::Instant::now());
+    let highlighted = state
+        .settings_filtered_row_index(state.settings_highlighted_index())
+        .unwrap();
+    assert_ne!(
+        SettingsRowKind::ALL[highlighted],
+        SettingsRowKind::FileLinkEditor
+    );
+    let vm = theme_settings_view_model(&state);
+    assert_eq!(
+        vm.selected_description,
+        SettingsRowKind::ALL[highlighted].description()
+    );
+
+    state.move_down();
+    let highlighted = state
+        .settings_filtered_row_index(state.settings_highlighted_index())
+        .unwrap();
+    assert_eq!(
+        theme_settings_view_model(&state).selected_description,
+        SettingsRowKind::ALL[highlighted].description()
+    );
+
+    state.push_text("zzzzzz", std::time::Instant::now());
+    assert_eq!(state.settings_filtered_len(), 0);
+    assert_eq!(theme_settings_view_model(&state).selected_description, "");
+}
+
+#[test]
+fn settings_search_line_takes_the_hint_line_instead_of_adding_one() {
+    use super::model::ThemeSettingsLayout;
+    let pane = PaneRectPt {
+        x: 0.0,
+        y: 0.0,
+        w: 1200.0,
+        h: 800.0,
+    };
+    let mut state = ThemeSettings::open(settings_init());
+    let idle_caret = theme_settings_caret(pane, &state);
+    state.toggle_settings_search();
+    let search_caret = theme_settings_caret(pane, &state);
+    assert_eq!(search_caret, idle_caret);
+    let layout = ThemeSettingsLayout::new(
+        pane.h,
+        ThemeSettingsMode::Settings,
+        0,
+        state.settings_list().len(),
+    );
+    assert_eq!(search_caret.y, (pane.h - layout.card_h) / 2.0 + 46.0);
 }

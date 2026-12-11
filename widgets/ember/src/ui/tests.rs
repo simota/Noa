@@ -2894,3 +2894,185 @@ fn ordinary_receipts_clear_unchanged_drafts_and_sources() {
         assert!(screen.attachments.is_empty(), "{page:?}");
     }
 }
+
+fn row_note(screen: &EmberScreen, button: WidgetId) -> String {
+    let row = screen.tree.parent(button).unwrap();
+    screen
+        .tree
+        .children(row)
+        .iter()
+        .filter(|id| !screen.tree.is_hidden(**id))
+        .filter_map(|id| screen.tree.get::<Label>(*id))
+        .map(|label| label.text().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_disabled_action_says_why_beside_it_and_the_reason_goes_when_it_can_run() {
+    let (mut screen, mut text) = prepared("conversation");
+    let stop = button_with_label(&screen, "停止").expect("the running request has a stop button");
+    assert!(!screen.tree.is_enabled(stop));
+    assert!(row_note(&screen, stop).contains("デモ表示では実行できません"));
+    let send = screen.ids.send;
+    assert!(row_note(&screen, send).contains("デモ表示では実行できません"));
+
+    screen.demo = false;
+    screen.connected = false;
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    let stop = button_with_label(&screen, "停止").unwrap();
+    assert!(!screen.tree.is_enabled(stop));
+    assert!(
+        row_note(&screen, stop).contains("エンバーのサービスに接続していないため"),
+        "a live window without its service names that link"
+    );
+
+    screen.connected = true;
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    let stop = button_with_label(&screen, "停止").unwrap();
+    assert!(screen.tree.is_enabled(stop));
+    assert!(
+        !row_note(&screen, stop).contains("ため"),
+        "{}",
+        row_note(&screen, stop)
+    );
+}
+
+#[test]
+fn a_held_run_says_why_it_cannot_be_deleted() {
+    let (mut screen, mut text) = prepared("attention");
+    screen.demo = false;
+    screen.connected = true;
+    screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    let held = screen
+        .view
+        .state
+        .runs
+        .iter()
+        .find(|run| run.held && run.status.terminal())
+        .map(|run| run.id.clone())
+        .expect("the attention demo has a held run");
+    let delete = screen
+        .actions
+        .iter()
+        .find(|(_, action)| *action == Action::DeleteRun(held.clone()))
+        .map(|(id, _)| *id)
+        .expect("a terminal held run offers delete");
+    assert!(!screen.tree.is_enabled(delete));
+    assert!(row_note(&screen, delete).contains("削除できません"));
+}
+
+#[test]
+fn the_pager_shows_only_when_there_is_another_page() {
+    let (mut screen, mut text) = prepared("conversation");
+    for id in [
+        screen.ids.history_older,
+        screen.ids.history_newer,
+        screen.ids.history_latest,
+    ] {
+        assert!(screen.tree.is_hidden(id));
+    }
+    screen.view.state.messages = (0..130)
+        .map(|index| ember::model::Message {
+            id: format!("history-{index}"),
+            scope: screen.scope.clone(),
+            content: format!("history:{index}:end"),
+            ..Default::default()
+        })
+        .collect();
+    screen.refresh_needed = true;
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    assert!(!screen.tree.is_hidden(screen.ids.history_older));
+    assert!(screen.tree.is_enabled(screen.ids.history_older));
+    assert!(!screen.tree.is_enabled(screen.ids.history_newer));
+}
+
+#[test]
+fn runs_that_need_a_person_carry_a_tag_and_the_footer_names_the_link() {
+    let (mut screen, mut text) = prepared("error");
+    screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    fn tags(screen: &EmberScreen, id: WidgetId, out: &mut Vec<String>) {
+        if let Some(tag) = screen.tree.get::<noa_gpui_core::widgets::Tag>(id) {
+            out.push(tag.text().to_owned());
+        }
+        for child in screen.tree.children(id) {
+            tags(screen, *child, out);
+        }
+    }
+    let mut found = Vec::new();
+    tags(&screen, screen.ids.request_list, &mut found);
+    let failed = screen
+        .view
+        .state
+        .runs
+        .iter()
+        .filter(|run| matches!(run.status, RunStatus::Failed | RunStatus::Uncertain))
+        .count();
+    assert!(failed > 0);
+    assert_eq!(found.iter().filter(|t| *t == "要確認").count(), failed);
+
+    let badge = |screen: &EmberScreen| {
+        (!screen.tree.is_hidden(screen.ids.status_badge)
+            && !screen.tree.is_hidden(screen.ids.notice_container))
+        .then(|| {
+            screen
+                .tree
+                .get::<noa_gpui_core::widgets::Tag>(screen.ids.status_badge)
+                .unwrap()
+                .text()
+                .to_owned()
+        })
+    };
+    assert_eq!(badge(&screen).as_deref(), Some("デモ"));
+    assert!(!label_text(&screen, screen.ids.status).contains("デモ"));
+    screen.demo = false;
+    screen.connected = false;
+    screen.view.notice = None;
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    assert_eq!(badge(&screen).as_deref(), Some("サービス未接続"));
+    let notice = label_text(&screen, screen.ids.notice);
+    assert!(notice.contains("エンバーのサービス"), "{notice}");
+    assert!(notice.contains("再接続"), "{notice}");
+    screen.connected = true;
+    screen.prepare(Size::new(1120.0, 780.0), &mut text);
+    assert_eq!(badge(&screen), None);
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let kinds = [
+        "welcome",
+        "conversation",
+        "requests",
+        "memory",
+        "settings",
+        "error",
+        "change",
+        "delegated",
+        "attention",
+    ];
+    let sizes = [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)];
+    for kind in kinds {
+        for page in [None].into_iter().chain(Page::ALL.map(Some)) {
+            for size in sizes {
+                let mut screen = EmberScreen::demo(kind, None);
+                let mut text = TextStore::new(Default::default());
+                if let Some(page) = page {
+                    screen.act(Action::Page(page), &mut text).unwrap();
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{kind} {page:?} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{kind} {page:?} {size:?}"
+                );
+                assert!(!screen.prepare(size, &mut text));
+            }
+        }
+    }
+}

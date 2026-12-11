@@ -1352,7 +1352,7 @@ fn a_hold_set_while_an_extension_rebuilds_the_worktrees_stops_before_its_round()
     let at = rig.tick();
     rig.feed(Input::UserExtend { by: 1, at });
     assert_eq!(rig.effects.last(), Some(&Effect::MakeWorktrees));
-    // ラウンド後に停止 turned on while they are made.
+    // ラウンドごとに停止 turned on while they are made.
     let at = rig.tick();
     rig.feed(Input::UserSetHold { hold: true, at });
     let sends = |rig: &Rig| {

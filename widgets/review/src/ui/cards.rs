@@ -3,13 +3,15 @@
 //! this round's receipt, what it wrote, its pane), and the lead's card.
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone, Truncation};
+use noa_gpui_core::widgets::{Container, ControlSize, Label, Tone, Truncation};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::types::{Millis, PartId, Participant, Session, short_id};
 
 use super::progress::{delivery, elapsed};
 use super::{Action, caption, card, heading, keep_scroll, note, scroll_column, spacer, tag};
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::{Look, state_mark};
 
 pub(super) fn insert(
     tree: &mut UiTree,
@@ -49,7 +51,7 @@ pub(super) fn insert(
             .wrap(true),
     );
     if let (Some(base), Some(head_sha)) = (&m.base_sha, &m.head_sha) {
-        caption(
+        note(
             tree,
             target,
             format!(
@@ -84,13 +86,11 @@ pub(super) fn insert(
                 .weight(600),
         );
         if let Some(lens) = &part.lens {
-            tag(tree, top, lens.label(), Tone::Accent);
+            tag(tree, top, lens.label(), Tone::Neutral);
         }
         let line = tree.insert(
             Some(c),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(6.0)),
+            Container::wrapping_row(6.0, 2.0).align_items(AlignItems::CENTER),
         );
         caption(tree, line, setup_line(part));
         spacer(tree, line);
@@ -116,8 +116,9 @@ pub(super) fn insert(
                     .truncation(Truncation::Tail),
             );
         }
-        let buttons = tree.insert(Some(c), Container::row().gap(crate::appearance::space(6.0)));
-        let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
+        let buttons = tree.insert(Some(c), Container::wrapping_row(6.0, 4.0));
+        let small =
+            |label: &str| emphasis::button(label, Emphasis::Quiet).control_size(ControlSize::Small);
         let filter = tree.insert(
             Some(buttons),
             small(if selected {
@@ -151,9 +152,7 @@ pub(super) fn insert(
     );
     let line = tree.insert(
         Some(lead),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(6.0)),
+        Container::wrapping_row(6.0, 2.0).align_items(AlignItems::CENTER),
     );
     caption(tree, line, setup_line(&session.lead));
     spacer(tree, line);
@@ -164,9 +163,10 @@ pub(super) fn insert(
         "毎ラウンド指摘を統合し、最終ラウンドで総合判定を出します",
     );
     if live {
+        let row = tree.insert(Some(lead), Container::row());
         let open = tree.insert(
-            Some(lead),
-            Button::new("ペインを開く").control_size(ControlSize::Small),
+            Some(row),
+            emphasis::button("ペインを開く", Emphasis::Quiet).control_size(ControlSize::Small),
         );
         actions.push((open, Action::FocusPane(session.lead.id.clone())));
     }
@@ -189,12 +189,12 @@ fn receipt_tag(
 ) {
     let Some(brief) = session.current_round().and_then(|r| r.brief(&part.id)) else {
         if !session.closed {
-            tag(tree, parent, "待機中", Tone::Neutral);
+            state_mark(tree, parent, Look::new(Tone::Neutral, "待機中"));
         }
         return;
     };
     let (label, tone) = delivery(&brief.receipt);
-    tag(tree, parent, label, tone);
+    state_mark(tree, parent, Look::new(tone, label));
     if let Some(time) = elapsed(&brief.receipt, now).filter(|_| !session.closed) {
         caption(tree, parent, time);
     }

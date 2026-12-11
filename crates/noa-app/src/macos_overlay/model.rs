@@ -296,25 +296,20 @@ pub(crate) fn theme_settings_caret(
     pane: PaneRectPt,
     state: &crate::theme_settings::ThemeSettings,
 ) -> CaretPt {
-    use crate::theme_settings::{SettingsRowKind, ThemeSettingsMode};
+    use crate::theme_settings::ThemeSettingsMode;
     let card_w = THEME_SETTINGS_WIDTH.min(pane.w - 32.0).max(320.0);
-    let settings_total = if state.settings_search_active() {
-        state.settings_filtered_len()
-    } else {
-        SettingsRowKind::COUNT
-    };
+    let settings_total = state.settings_list().len();
     let layout = ThemeSettingsLayout::new(
         pane.h,
         state.mode(),
         state.filtered_len().min(THEME_LIST_ROWS),
         settings_total,
-        state.settings_search_active(),
     );
     let card_x = (pane.w - card_w) / 2.0;
     let card_top = (pane.h - layout.card_h) / 2.0;
     let input_top = match state.mode() {
         ThemeSettingsMode::Theme => THEME_FILTER_TOP,
-        ThemeSettingsMode::Settings => SETTINGS_TOP,
+        ThemeSettingsMode::Settings => SETTINGS_SEARCH_TOP,
     };
     CaretPt {
         x: card_x + 20.0,
@@ -603,12 +598,12 @@ pub(crate) struct ThemeSettingsViewModel {
     /// while search is inactive, or the R-5 fuzzy-filtered subset (best
     /// match first) while it is.
     pub(crate) settings_visible: Vec<usize>,
+    pub(crate) settings_items: Vec<crate::theme_settings::SettingsListItem>,
     /// R-5: whether the row-search modal sub-state is active.
     pub(crate) search_active: bool,
     pub(crate) search_query: String,
-    /// R-6: the currently selected row's description — always
-    /// `SettingsRowKind::ALL[selected_row].description()`, independent of
-    /// search/highlight state (AC-17).
+    /// R-6: the highlighted row's description — the selected row's, or
+    /// while searching the search highlight's (empty when nothing matches).
     pub(crate) selected_description: &'static str,
     /// R-7/C-5: whether the post-Reset highlight is still showing.
     pub(crate) reset_flash: bool,
@@ -627,6 +622,7 @@ pub(crate) const SETTINGS_ROW_H: f64 = 23.0;
 pub(crate) const SETTINGS_FOOTER_H: f64 = 34.0;
 pub(crate) const SETTINGS_DESCRIPTION_H: f64 = 19.0;
 pub(crate) const SETTINGS_SEARCH_H: f64 = 16.0;
+pub(crate) const SETTINGS_SEARCH_TOP: f64 = 46.0;
 
 pub(crate) struct ThemeSettingsLayout {
     pub(crate) list_rows: usize,
@@ -640,7 +636,6 @@ impl ThemeSettingsLayout {
         mode: crate::theme_settings::ThemeSettingsMode,
         theme_rows: usize,
         settings_total: usize,
-        search_active: bool,
     ) -> Self {
         use crate::theme_settings::ThemeSettingsMode;
         let avail = (pane_h - 24.0).max(240.0);
@@ -666,8 +661,6 @@ impl ThemeSettingsLayout {
                     SETTINGS_ROW_H,
                     SETTINGS_FOOTER_H,
                     SETTINGS_DESCRIPTION_H,
-                    SETTINGS_SEARCH_H,
-                    search_active,
                 );
                 Self {
                     list_rows: 0,
@@ -772,29 +765,13 @@ pub(crate) fn theme_settings_view_model(
         (0..SettingsRowKind::COUNT).collect()
     };
 
-    let selected_description = SettingsRowKind::ALL[state.selected_row()].description();
+    let settings_items = state.settings_list();
+    let selected_description =
+        highlighted_all_index.map_or("", |idx| SettingsRowKind::ALL[idx].description());
 
-    // Reconciled footer hints. Settings mode owns R-5 search + R-7 reset, so
-    // it keeps the search-aware settings hint (Tab = search under the merged
-    // routing); Theme mode uses the branch's mode-aware `footer_text` (Tab =
-    // Settings, ⌃F favorite). `search_active` is only ever true in Settings
-    // mode.
-    let footer = match state.commit_error() {
-        Some(error) => (error.to_string(), Tone::Danger),
-        None if search_active => (
-            "Enter confirm row   Tab exit search   Esc cancel".to_string(),
-            Tone::Muted,
-        ),
-        None => match state.mode() {
-            crate::theme_settings::ThemeSettingsMode::Settings => (
-                "\u{2191}\u{2193} navigate   \u{2190}\u{2192} adjust   Tab search   Delete reset   Esc cancel   Enter save"
-                    .to_string(),
-                Tone::Muted,
-            ),
-            crate::theme_settings::ThemeSettingsMode::Theme => {
-                (footer_text(state.mode(), None).0, Tone::Muted)
-            }
-        },
+    let footer = match footer_text(state.mode(), search_active, state.commit_error()) {
+        (text, true) => (text, Tone::Danger),
+        (text, false) => (text, Tone::Muted),
     };
 
     ThemeSettingsViewModel {
@@ -818,6 +795,7 @@ pub(crate) fn theme_settings_view_model(
         settings_focused: state.section() == Section::SettingsRows,
         rows,
         settings_visible,
+        settings_items,
         search_active,
         search_query: state.settings_filter().to_string(),
         selected_description,
@@ -827,12 +805,11 @@ pub(crate) fn theme_settings_view_model(
 }
 
 /// Settings-mode row-shrink policy (Addendum D-3/FM-04): how many rows fit
-/// `avail` height once the footer, the always-on description line, and
-/// (while active) the search line are reserved — the same floor-of-3
-/// degradation the pre-existing Theme-mode list policy uses, extended to
-/// account for R-5/R-6's new fixed lines so the shrink loop re-solves with
-/// them included. Returns `(row_count, card_height)`.
-#[allow(clippy::too_many_arguments)]
+/// `avail` height once the footer and the always-on description line are
+/// reserved — the same floor-of-3 degradation the pre-existing Theme-mode
+/// list policy uses, extended to account for R-6's fixed description line so
+/// the shrink loop re-solves with it included. Returns
+/// `(row_count, card_height)`.
 pub(crate) fn settings_rows_budget(
     total_rows: usize,
     avail: f64,
@@ -840,11 +817,8 @@ pub(crate) fn settings_rows_budget(
     row_h: f64,
     footer_h: f64,
     description_h: f64,
-    search_h: f64,
-    search_active: bool,
 ) -> (usize, f64) {
-    let extra = description_h + if search_active { search_h } else { 0.0 };
-    let needed = |rows: usize| settings_top + rows as f64 * row_h + footer_h + extra;
+    let needed = |rows: usize| settings_top + rows as f64 * row_h + footer_h + description_h;
     let mut rows = total_rows.max(1);
     while needed(rows) > avail && rows > 3 {
         rows -= 1;
@@ -963,55 +937,60 @@ mod tests {
     }
 
     // FM-04: at the smallest supported pane, the floor-of-3 row budget must
-    // still fit `avail` with the description line (and, while searching,
-    // the search line) included — the AppKit card's `avail` floor is 240.0
-    // (`(pane.h - 24.0).max(240.0)`), so this proves the shrink loop never
-    // needs the "drop description/search before violating the row floor"
-    // fallback D-3 describes; the numbers alone already guarantee it holds.
+    // still fit `avail` with the description line included — the AppKit
+    // card's `avail` floor is 240.0 (`(pane.h - 24.0).max(240.0)`), so this
+    // proves the shrink loop never needs the "drop the description before
+    // violating the row floor" fallback D-3 describes.
     #[test]
     fn settings_rows_budget_floor_of_three_fits_smallest_pane_with_search() {
         let avail = 240.0_f64;
-        let settings_top = 66.0;
-        let row_h = 23.0;
-        let footer_h = 34.0;
-        let description_h = 19.0;
-        let search_h = 16.0;
 
         let (rows, height) = settings_rows_budget(
             3,
             avail,
-            settings_top,
-            row_h,
-            footer_h,
-            description_h,
-            search_h,
-            true,
+            SETTINGS_TOP,
+            SETTINGS_ROW_H,
+            SETTINGS_FOOTER_H,
+            SETTINGS_DESCRIPTION_H,
         );
         assert_eq!(rows, 3);
-        assert!(height <= avail, "needed(3) with search must fit avail");
+        assert!(height <= avail, "needed(3) must fit avail");
+        const {
+            assert!(
+                SETTINGS_SEARCH_TOP + SETTINGS_SEARCH_H <= SETTINGS_TOP,
+                "the search line sits above the first row, not inside the budget"
+            )
+        };
+        let layout = ThemeSettingsLayout::new(
+            avail + 24.0,
+            crate::theme_settings::ThemeSettingsMode::Settings,
+            0,
+            3,
+        );
+        assert_eq!((layout.settings_rows, layout.card_h), (rows, height));
     }
 
     #[test]
     fn settings_rows_budget_shrinks_to_floor_of_three_when_too_small() {
-        let (rows, height) = settings_rows_budget(16, 100.0, 66.0, 23.0, 34.0, 19.0, 16.0, false);
+        let (rows, height) = settings_rows_budget(16, 100.0, 66.0, 23.0, 34.0, 19.0);
         assert_eq!(rows, 3, "never shrinks below the floor of 3 rows");
         assert!(height <= 100.0f64.max(240.0));
     }
 
     #[test]
     fn settings_rows_budget_shows_every_row_when_it_fits() {
-        let (rows, _) = settings_rows_budget(16, 1000.0, 66.0, 23.0, 34.0, 19.0, 16.0, false);
+        let (rows, _) = settings_rows_budget(16, 1000.0, 66.0, 23.0, 34.0, 19.0);
         assert_eq!(rows, 16);
     }
 
     // Radar edge case: the two tests above only exercise the shrink loop's
     // extremes (fits everything, or bottoms out at the floor of 3). This
-    // pins a middle value — the AppKit floor pane (240.0) without search —
+    // pins a middle value — the AppKit floor pane (240.0) —
     // to prove the decrement loop actually converges to the row count that
     // fits, rather than always landing on one of the two extremes.
     #[test]
     fn settings_rows_budget_shrinks_partially_to_the_row_count_that_fits() {
-        let (rows, height) = settings_rows_budget(16, 240.0, 66.0, 23.0, 34.0, 19.0, 16.0, false);
+        let (rows, height) = settings_rows_budget(16, 240.0, 66.0, 23.0, 34.0, 19.0);
         assert_eq!(
             rows, 5,
             "must land strictly between the floor (3) and the full count (16)"

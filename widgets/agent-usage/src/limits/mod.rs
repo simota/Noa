@@ -1,7 +1,7 @@
 //! Limits sources: one thread per agent (Claude Code, Codex, Antigravity),
 //! each publishing normalised `UsageSource`s. A failure, a hang or a dead
 //! thread affects only its own source: every child has a timeout, and a source
-//! whose thread is gone is reported once as `Error("internal error")`.
+//! whose thread is gone is reported once as `Error("内部エラー")`.
 //!
 //! Read-only: credentials and logs are only read; no token is ever refreshed.
 
@@ -261,8 +261,8 @@ impl LimitsHandle {
 
 fn internal_error(agent: Agent) -> UsageSource {
     UsageSource {
-        state: SourceState::Error("internal error".into()),
-        notes: vec!["internal error".into()],
+        state: SourceState::Error("内部エラー".into()),
+        notes: vec!["内部エラー".into()],
         ..UsageSource::placeholder(agent)
     }
 }
@@ -314,12 +314,12 @@ pub(crate) fn unavailable(
     }
 }
 
-/// "in 45s" / "in 3m" for a short delay.
+/// "45秒後" / "3分後" for a short delay.
 pub(crate) fn in_secs(secs: i64) -> String {
     if secs < 60 {
-        format!("in {}s", secs.max(0))
+        format!("{}秒後", secs.max(0))
     } else {
-        format!("in {}m", secs.saturating_add(59) / 60)
+        format!("{}分後", secs.saturating_add(59) / 60)
     }
 }
 
@@ -493,7 +493,7 @@ pub(crate) mod tests {
         );
         let got = collect(&h, 3);
         let agy = by_agent(&got, Agent::Agy);
-        assert_eq!(agy.state, SourceState::Error("internal error".into()));
+        assert_eq!(agy.state, SourceState::Error("内部エラー".into()));
         assert_eq!(by_agent(&got, Agent::Claude).state, SourceState::Ok);
         // Reported once; the others keep working.
         h.refresh();
@@ -589,8 +589,8 @@ pub(crate) mod tests {
             Some("Self Serve Business")
         );
         assert_eq!(plan_name(""), None);
-        assert_eq!(in_secs(30), "in 30s");
-        assert_eq!(in_secs(120), "in 2m");
-        assert_eq!(in_secs(150), "in 3m");
+        assert_eq!(in_secs(30), "30秒後");
+        assert_eq!(in_secs(120), "2分後");
+        assert_eq!(in_secs(150), "3分後");
     }
 }

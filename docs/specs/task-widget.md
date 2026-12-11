@@ -78,7 +78,7 @@ Reason: GitHub stores only open/closed. Storing a column per task would need eit
 
 ### L1-3. GitHub issues
 
-- Repository: `gh repo view --json nameWithOwner` in `--repo`. Not a GitHub repo / `gh` missing / not authenticated → the GitHub source shows that reason in its header; local tasks work unchanged.
+- Repository: `gh repo view --json nameWithOwner` in `--repo`. Not a GitHub repo / `gh` missing / not authenticated → the window shows that reason under its header; local tasks work unchanged.
 - List: `gh issue list --state open --limit 200 --json number,title,state,labels,updatedAt,closedAt,url` plus `--state closed --limit 30 --search sort:updated-desc` (recently closed, so a closed issue reaches 完了 rather than vanishing; unsorted, gh lists newest-created first, which drops an old issue closed today). 完了's 7 days count from `closedAt` (a local task: its mtime). Body and comments on select: `gh issue view N --json body,comments`.
 - `gh` runs through the login shell (`$SHELL -l -i -c`, as `widgets/verify/src/installed.rs` asks it which agents are installed), because a widget started from `Noa.app` inherits a GUI PATH without `/opt/homebrew/bin`.
 - Refresh: on open, every 5 min, and `r` (noa-gpui 0.2.1 gives a `Screen` no window-focus event, so there is no refresh on focus). The last listing is cached in the data dir so the window opens with it at once (marked 「n 分前の取得」) and offline.

@@ -5,14 +5,14 @@
 
 use noa_gpui_core::style::AlignItems;
 use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone, Truncation};
-use noa_gpui_core::{UiTree, WidgetId};
+use noa_gpui_core::{Role, UiTree, WidgetId};
 
 use verify::model::types::{
     BriefKind, Isolation, Millis, Outcome, Participant, Session, WorktreeState, short_id,
 };
 
 use super::progress::{delivery, elapsed};
-use super::{Action, caption, card, heading, keep_scroll, note, scroll_column, spacer, tag};
+use super::{Action, caption, card, heading, keep_scroll, note, scroll_column, spacer, state, tag};
 
 /// `✓ 3 ✗ 1 ⊘ 1` for `part`'s results of the current round (`–` for those
 /// it did not test).
@@ -67,7 +67,7 @@ pub(super) fn insert(
         head,
         session.isolation.label(),
         match session.isolation {
-            Isolation::Worktree => Tone::Accent,
+            Isolation::Worktree => Tone::Neutral,
             Isolation::Shared => Tone::Warning,
         },
     );
@@ -128,16 +128,9 @@ pub(super) fn insert(
                 .weight(600),
         );
         if let Some(strategy) = &part.strategy {
-            tag(tree, top, strategy.label(), Tone::Accent);
+            tag(tree, top, strategy.label(), Tone::Neutral);
         }
-        let line = tree.insert(
-            Some(c),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(6.0)),
-        );
-        caption(tree, line, setup_line(part));
-        spacer(tree, line);
+        let line = receipt_line(tree, c, part);
         receipt_tag(tree, line, session, part, now);
         if let Some(round) = round {
             let mut text = format!("R{} の結果 {}", round.no, round_tally(session, part));
@@ -205,14 +198,7 @@ pub(super) fn insert(
             .font_size(crate::appearance::font(13.0))
             .weight(600),
     );
-    let line = tree.insert(
-        Some(judge),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(6.0)),
-    );
-    caption(tree, line, setup_line(&session.judge));
-    spacer(tree, line);
+    let line = receipt_line(tree, judge, &session.judge);
     receipt_tag(tree, line, session, &session.judge, now);
     note(
         tree,
@@ -227,6 +213,28 @@ pub(super) fn insert(
         actions.push((open, Action::FocusPane(session.judge.id.clone())));
     }
     target
+}
+
+fn receipt_line(tree: &mut UiTree, card: WidgetId, part: &Participant) -> WidgetId {
+    let line = tree.insert(
+        Some(card),
+        Container::wrapping_row(crate::appearance::space(6.0), crate::appearance::space(4.0))
+            .align_items(AlignItems::CENTER),
+    );
+    tree.insert(
+        Some(line),
+        Label::new(setup_line(part))
+            .font_size(crate::appearance::font(11.0))
+            .color(Role::Muted)
+            .wrap(true),
+    );
+    spacer(tree, line);
+    tree.insert(
+        Some(line),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(6.0)),
+    )
 }
 
 fn setup_line(part: &Participant) -> String {
@@ -251,12 +259,12 @@ fn receipt_tag(
     };
     let Some(brief) = brief else {
         if !session.closed {
-            tag(tree, parent, "待機中", Tone::Neutral);
+            state(tree, parent, "待機中", Tone::Neutral);
         }
         return;
     };
     let (label, tone) = delivery(&brief.receipt);
-    tag(tree, parent, label, tone);
+    state(tree, parent, label, tone);
     if let Some(time) = elapsed(&brief.receipt, now).filter(|_| !session.closed) {
         caption(tree, parent, time);
     }

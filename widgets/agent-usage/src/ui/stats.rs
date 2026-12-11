@@ -3,7 +3,7 @@
 //! project, tool, skill and Noa worker. A value an agent cannot provide is
 //! "—".
 
-use noa_gpui_core::style::{FlexDirection, FlexWrap, Size as LayoutSize, auto, length};
+use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length};
 use noa_gpui_core::widgets::{
     Chart, ChartSeries, Container, Label, ScrollView, ScrollerStyle, Truncation,
 };
@@ -327,67 +327,69 @@ fn flex(grow: f32) -> Style {
 
 /// The width a KPI card asks for before the row shares out the rest.
 fn kpi_basis(title: &str) -> f32 {
-    match title {
+    crate::appearance::font(match title {
         "総トークン" => 290.0,
         "推定コスト" => 200.0,
         "稼働時間" => 150.0,
         _ => 110.0,
-    }
+    })
 }
 
 fn kpi_grow(title: &str) -> f32 {
     match title {
         "総トークン" => 2.6,
         "推定コスト" => 1.8,
-        "稼働時間" => 1.3,
         _ => 1.0,
     }
 }
 
-/// The counts, then tokens and cost: two groups that share a line where
-/// both fit and wrap as wholes where not.
+fn kpi(tree: &mut UiTree, parent: WidgetId, title: &str, value: &str, detail: &str) {
+    caption(tree, parent, title);
+    tree.insert(
+        Some(parent),
+        Label::new(value.to_owned())
+            .font_size(crate::appearance::font(20.0))
+            .weight(crate::chrome::text::STRONG)
+            .wrap(true),
+    );
+    for text in detail.lines() {
+        tree.insert(
+            Some(parent),
+            Label::new(text.to_owned())
+                .font_size(crate::appearance::font(11.0))
+                .color(Role::Muted)
+                .wrap(true),
+        );
+    }
+}
+
+/// The counts in one card, then a card each for tokens and cost.
 fn kpi_row(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
-    let row = tree.insert(Some(parent), Container::new(wrap_row(style::GUTTER)));
     let all = kpis(report);
-    for group in [&all[..5], &all[5..]] {
-        let basis = group.iter().map(|k| kpi_basis(k.0)).sum::<f32>()
-            + style::GUTTER * (group.len() - 1) as f32;
-        let line = tree.insert(
-            Some(row),
+    let counts = card(tree, parent, Style::default());
+    let line = tree.insert(Some(counts), Container::new(wrap_row(style::GUTTER)));
+    for (title, value, detail) in &all[..5] {
+        let cell = tree.insert(
+            Some(line),
             Container::new(Style {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                gap: gap(style::GUTTER),
-                ..wrap_item(basis, basis / 100.0)
+                flex_direction: FlexDirection::Column,
+                gap: gap(4.0),
+                ..wrap_item(kpi_basis(title), kpi_grow(title))
             }),
         );
-        for (title, value, detail) in group {
-            let c = card(
-                tree,
-                line,
-                Style {
-                    gap: gap(4.0),
-                    ..wrap_item(kpi_basis(title), kpi_grow(title))
-                },
-            );
-            caption(tree, c, *title);
-            tree.insert(
-                Some(c),
-                Label::new(value.clone())
-                    .font_size(crate::appearance::font(20.0))
-                    .weight(700)
-                    .wrap(true),
-            );
-            for text in detail.lines() {
-                tree.insert(
-                    Some(c),
-                    Label::new(text.to_owned())
-                        .font_size(crate::appearance::font(11.0))
-                        .color(Role::Muted)
-                        .wrap(true),
-                );
-            }
-        }
+        kpi(tree, cell, title, value, detail);
+    }
+    let amounts = tree.insert(Some(parent), Container::new(wrap_row(style::GUTTER)));
+    for (title, value, detail) in &all[5..] {
+        let c = card(
+            tree,
+            amounts,
+            Style {
+                gap: gap(4.0),
+                ..wrap_item(kpi_basis(title), kpi_grow(title))
+            },
+        );
+        kpi(tree, c, title, value, detail);
     }
 }
 

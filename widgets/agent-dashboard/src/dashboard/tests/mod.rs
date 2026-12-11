@@ -20,6 +20,7 @@ mod help_overlay;
 mod hints;
 mod instructions;
 mod keys;
+mod layout_states;
 mod list;
 mod paging;
 mod paragraphs;
@@ -49,9 +50,15 @@ fn click(dashboard: &mut Dashboard, text: &mut TextStore, pos: Point) {
     dashboard.prepare(window(), text);
 }
 
-/// The notice line at the window's foot.
+fn foot_bar(dashboard: &Dashboard) -> WidgetId {
+    let tree = &dashboard.tree;
+    tree.parent(tree.parent(dashboard.foot.badge).unwrap())
+        .unwrap()
+}
+
+/// The notice in the status bar at the window's foot.
 fn notice_of(dashboard: &Dashboard) -> String {
-    let label = dashboard.tree.get::<Label>(dashboard.notice).unwrap();
+    let label = dashboard.tree.get::<Label>(dashboard.foot.notice).unwrap();
     label.text().to_owned()
 }
 

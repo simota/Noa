@@ -13,6 +13,8 @@ use noa_gpui_text::TextStore;
 
 use agent_usage::model::{Agent, Severity};
 
+use crate::chrome::text::Text;
+
 pub const CLAUDE: Color = Color::hex(0xd97757);
 pub const CODEX: Color = Color::hex(0x10a37f);
 pub const AGY: Color = Color::hex(0x4285f4);
@@ -252,12 +254,7 @@ pub fn cut_cell(
 }
 
 pub fn heading(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) -> WidgetId {
-    tree.insert(
-        Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    )
+    tree.insert(Some(parent), Text::Heading.label(text))
 }
 
 pub fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) -> WidgetId {

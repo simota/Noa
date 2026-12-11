@@ -292,7 +292,7 @@ fn ac05_hjkl_move_the_selection() {
     assert!(
         screen
             .tree
-            .get::<noa_gpui_core::widgets::Pressable>(card)
+            .get::<surface::RowSurface>(card)
             .unwrap()
             .is_selected()
     );
@@ -680,7 +680,7 @@ fn j_past_the_bottom_of_a_column_scrolls_the_selected_card_into_view() {
 fn notice(screen: &Tasks) -> String {
     screen
         .tree
-        .get::<Label>(screen.notice)
+        .get::<Label>(screen.notice_alert.body)
         .unwrap()
         .text()
         .to_owned()
@@ -759,10 +759,10 @@ fn header(screen: &Tasks) -> (String, Option<String>) {
         .unwrap()
         .text()
         .to_owned();
-    let failure = (!screen.tree.is_hidden(screen.gh_failure)).then(|| {
+    let failure = (!screen.tree.is_hidden(screen.gh_alert.body)).then(|| {
         screen
             .tree
-            .get::<Label>(screen.gh_failure)
+            .get::<Label>(screen.gh_alert.body)
             .unwrap()
             .text()
             .to_owned()
@@ -1769,4 +1769,227 @@ fn auto_in_the_demo_the_canned_answer_shows_without_a_wake() {
         "{:?}",
         form_texts(&screen)
     );
+}
+
+fn shown_text(tree: &UiTree, id: WidgetId) -> Vec<String> {
+    if tree.is_hidden(id) {
+        return Vec::new();
+    }
+    let own = tree
+        .get::<Label>(id)
+        .map(|l| l.text().to_owned())
+        .or_else(|| tree.get::<Tag>(id).map(|t| t.text().to_owned()));
+    own.into_iter()
+        .chain(tree.children(id).iter().flat_map(|c| shown_text(tree, *c)))
+        .collect()
+}
+
+fn alerts_hidden(screen: &Tasks) -> bool {
+    screen.tree.is_hidden(screen.notice_alert.band) && screen.tree.is_hidden(screen.gh_alert.band)
+}
+
+fn on_screen(screen: &Tasks) -> Vec<String> {
+    shown_text(&screen.tree, screen.tree.root().unwrap())
+}
+
+fn primary_buttons(tree: &UiTree, id: WidgetId) -> Vec<String> {
+    if tree.is_hidden(id) {
+        return Vec::new();
+    }
+    let own = tree
+        .get::<Button>(id)
+        .filter(|b| format!("{b:?}").contains("is_default: true"))
+        .map(|b| b.label().to_owned());
+    own.into_iter()
+        .chain(
+            tree.children(id)
+                .iter()
+                .flat_map(|c| primary_buttons(tree, *c)),
+        )
+        .collect()
+}
+
+#[test]
+fn the_demo_is_said_once_in_the_status_bar_and_never_by_a_live_feed() {
+    let demo = demo_screen();
+    let shown = on_screen(&demo);
+    let badge = crate::chrome::status::Presence::demo("").word;
+    for word in [badge, demo::DEMO_SENTENCE] {
+        assert_eq!(shown.iter().filter(|s| *s == word).count(), 1, "{word}");
+    }
+    assert!(alerts_hidden(&demo), "the demo is not a notice");
+
+    let (live, _, _) = screen_on(demo::view());
+    let shown = on_screen(&live);
+    assert!(!shown.iter().any(|s| s == badge), "{shown:?}");
+    assert!(!shown.iter().any(|s| s == demo::DEMO_SENTENCE));
+}
+
+#[test]
+fn the_alert_strip_shows_while_a_notice_or_a_github_failure_stands() {
+    let view = demo::view();
+    let views = Rc::new(RefCell::new(vec![view.clone()]));
+    let mut screen = Tasks::new(Box::new(QueueFeed {
+        views: views.clone(),
+        sent: Rc::new(RefCell::new(Vec::new())),
+    }));
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(window(), &mut text);
+    assert!(alerts_hidden(&screen));
+
+    screen.select_ref(&local("t-5"));
+    key(&mut screen, &mut text, 'x');
+    assert!(!alerts_hidden(&screen));
+    assert!(on_screen(&screen).contains(&notice(&screen)));
+    key(&mut screen, &mut text, 'j');
+    assert!(alerts_hidden(&screen), "the notice gave way");
+
+    let mut failed = view.clone();
+    failed.github.failure = Some(GhFailure::Timeout);
+    views.borrow_mut().push(failed);
+    screen.woken(&mut text);
+    let shown = on_screen(&screen);
+    assert!(shown.contains(&GhFailure::Timeout.reason()), "{shown:?}");
+    assert!(shown.contains(&"GitHub の取得に失敗".to_owned()));
+
+    views.borrow_mut().push(view);
+    screen.woken(&mut text);
+    assert!(alerts_hidden(&screen), "a good listing clears it");
+}
+
+#[test]
+fn the_detail_offers_one_primary_action_the_next_step() {
+    let mut text = TextStore::new(Default::default());
+    let mut screen = Tasks::new(Box::<DemoFeed>::default());
+    screen.prepare(window(), &mut text);
+    assert!(screen.select("t-3", &mut text));
+    screen.prepare(window(), &mut text);
+    assert_eq!(
+        primary_buttons(&screen.tree, screen.detail_host),
+        ["実行 (X)"]
+    );
+
+    assert!(screen.select("#15", &mut text));
+    screen.prepare(window(), &mut text);
+    assert_eq!(
+        primary_buttons(&screen.tree, screen.detail_host),
+        ["ペインを開く"],
+        "a live run's pane is the next step"
+    );
+}
+
+#[test]
+fn return_never_takes_the_details_primary_action_but_x_and_its_button_do() {
+    let mut text = TextStore::new(Default::default());
+    let mut screen = Tasks::new(Box::<DemoFeed>::default());
+    screen.prepare(window(), &mut text);
+    assert!(screen.select("t-3", &mut text));
+    screen.prepare(window(), &mut text);
+    screen.tree.set_focus(Some(screen.layout_control));
+    special(&mut screen, &mut text, Key::Enter);
+    assert!(screen.form.is_none(), "Return opened the 実行 form");
+
+    key(&mut screen, &mut text, 'x');
+    assert!(screen.form.is_some(), "x opens the 実行 form");
+    special(&mut screen, &mut text, Key::Escape);
+    assert!(screen.form.is_none());
+
+    let run = screen
+        .detail_actions
+        .iter()
+        .find(|(_, intent)| matches!(intent, Intent::Run { .. }))
+        .map(|(id, _)| *id)
+        .expect("the detail offers 実行");
+    click(&mut screen, &mut text, run);
+    assert!(screen.form.is_some(), "the 実行 button opens the form");
+}
+
+#[test]
+fn return_in_the_run_form_keeps_the_form_and_starts_nothing() {
+    let (mut screen, log, mut text) = screen_on(demo::view());
+    screen.select_ref(&local("t-1"));
+    key(&mut screen, &mut text, 'x');
+    assert!(screen.form.is_some(), "x opens the 実行 form");
+    sent(&log);
+    screen.tree.set_focus(None);
+    special(&mut screen, &mut text, Key::Enter);
+    assert!(screen.form.is_some(), "Return closed the form");
+    let started = sent(&log);
+    assert!(
+        !started.iter().any(|i| matches!(i, Intent::Run { .. })),
+        "Return started an agent: {started:?}"
+    );
+}
+
+#[test]
+fn a_press_on_a_rows_title_selects_the_whole_row() {
+    let (mut screen, _, mut text) = screen_on(demo::view());
+    screen.set_layout(Layout::List, &mut text);
+    screen.prepare(window(), &mut text);
+    let r = local("t-2");
+    let title = demo::view()
+        .tasks
+        .into_iter()
+        .find(|t| t.r#ref == r)
+        .unwrap()
+        .title;
+    let row = card_of(&screen, &r);
+    let label = labelled_under(&screen.tree, row, &title).expect("the row shows its title");
+    click(&mut screen, &mut text, label);
+    assert_eq!(screen.detail, Some(r.clone()));
+    let row = card_of(&screen, &r);
+    let surface = screen.tree.get::<surface::RowSurface>(row).unwrap();
+    assert!(surface.is_selected(), "the row as a whole is selected");
+    let row_rect = screen.tree.window_rect(row).unwrap();
+    let pin = screen
+        .planning
+        .row_controls
+        .buttons
+        .iter()
+        .find(|(_, action)| {
+            matches!(action, organizer::Action::Apply { tasks, .. } if tasks == &[r.clone()])
+        })
+        .map(|(id, _)| *id)
+        .unwrap();
+    let pin_rect = screen.tree.window_rect(pin).unwrap();
+    assert!(
+        row_rect.contains(noa_gpui_scene::Point::new(pin_rect.x, pin_rect.y)),
+        "the row's controls sit inside its selected surface"
+    );
+}
+
+fn labelled_under(tree: &UiTree, id: WidgetId, text: &str) -> Option<WidgetId> {
+    if tree.get::<Label>(id).is_some_and(|l| l.text() == text) {
+        return Some(id);
+    }
+    tree.children(id)
+        .iter()
+        .find_map(|c| labelled_under(tree, *c, text))
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let cases = [
+        (Layout::List, None, Size::new(1280.0, 860.0)),
+        (Layout::Board, None, Size::new(1280.0, 860.0)),
+        (Layout::List, Some("t-3"), Size::new(1280.0, 860.0)),
+        (Layout::Board, Some("#15"), Size::new(720.0, 640.0)),
+        (Layout::Timeline, None, Size::new(720.0, 640.0)),
+        (Layout::Calendar, None, Size::new(1000.0, 700.0)),
+    ];
+    for (layout, select, size) in cases {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = Tasks::new(Box::<DemoFeed>::default());
+        screen.set_layout(layout, &mut text);
+        if let Some(id) = select {
+            assert!(screen.select(id, &mut text));
+        }
+        let mut changed = 0;
+        while screen.prepare(size, &mut text) {
+            changed += 1;
+            assert!(changed < 5, "{layout:?} {select:?} {size:?} never settles");
+        }
+        assert!(!screen.tree.wants_animation_frame());
+        assert!(!screen.prepare(size, &mut text));
+    }
 }

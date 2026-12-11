@@ -365,11 +365,10 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, FlexWrap, LengthPercentage, Overflow, Point as LayoutPoint,
     Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::styling::{Length, StylePatch};
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Button, ButtonClicked, Container, ControlSize, Label,
-    MenuChosen, STATUS_BAR_HEIGHT, ScrollView, SelectionChanged, SplitPane, SplitView, StatusBar,
-    Tag, TextChanged, TextField, Toast, Tone,
+    MenuChosen, ScrollView, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
+    Switch, Tag, TextChanged, TextField, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Shortcut, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -384,12 +383,24 @@ use review::store::{self, Listed};
 use review::task_links::{self, Origin, SessionKind};
 use review::timeline::Status;
 
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::header::{self, Header};
+use crate::chrome::link;
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::status::{self, Presence};
+use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::{Channel, Command, Link, Snapshot};
 use crate::session::fix::FixRequest;
 
 pub(crate) use fix::FixScope;
 pub(crate) use start::Form as StartForm;
+
+const SCREEN_NAME: &str = "Review";
+const STATUS_SENTENCE: (f32, f32) = (140.0, 360.0);
+
+const PANE_NAMES: [&str; 3] = ["対象・パネル", "指摘・結果", "選択の詳細"];
 
 const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
@@ -415,6 +426,7 @@ pub enum Action {
     OpenPast(PathBuf),
     /// Continues a stored, unfinished review.
     ResumePast(PathBuf),
+    RevealPast(PathBuf),
     ShowTab(CenterTab),
     CompactPane(usize),
     ToggleSeverity(Severity),
@@ -637,7 +649,7 @@ pub struct Review {
     board: WidgetId,
     split: WidgetId,
     navigation: WidgetId,
-    navigation_buttons: [WidgetId; 3],
+    navigation_switch: WidgetId,
     pane_roots: [WidgetId; 3],
     compact: bool,
     compact_pane: usize,
@@ -645,6 +657,7 @@ pub struct Review {
     wide_sizes: (f32, f32),
     viewport_width: f32,
     layout_focus: Option<WidgetId>,
+    header: Header,
     left_host: WidgetId,
     header_host: WidgetId,
     progress_host: WidgetId,
@@ -659,7 +672,7 @@ pub struct Review {
     right_host: WidgetId,
     composer: composer::Parts,
     tools_host: WidgetId,
-    status_leading: WidgetId,
+    status: status::StatusBar,
     status_trailing: WidgetId,
 
     actions: Vec<(WidgetId, Action)>,
@@ -802,6 +815,7 @@ impl Review {
             })
             .background(Role::Background),
         );
+        let header = header::header(&mut tree, root, SCREEN_NAME);
         let body = tree.insert(Some(root), Container::new(fill()));
         let start = start::insert(&mut tree, body);
         let auto = auto::Auto::new(&mut tree, start.auto_host);
@@ -816,12 +830,7 @@ impl Review {
             Some(board),
             Container::wrapping_row(6.0, 4.0).padding(crate::appearance::space(8.0)),
         );
-        let navigation_buttons = ["対象・パネル", "指摘・結果", "選択の詳細"].map(|name| {
-            tree.insert(
-                Some(navigation),
-                Button::new(name).control_size(ControlSize::Small),
-            )
-        });
+        let navigation_switch = view_switch(&mut tree, navigation, PANE_NAMES, 1);
         tree.set_hidden(navigation, true);
         let split = tree.insert(
             Some(board),
@@ -859,15 +868,7 @@ impl Review {
         let composer = composer::insert(&mut tree, center_col);
         let right_host = tree.insert(Some(split), pane_column(Role::Surface));
         let tools_host = tree.insert(Some(root), strip_host());
-        let status = StatusBar::insert(&mut tree, root);
-        // The bar's default fixed height is shorter than our small buttons.
-        // Grow with their text and leave room for keyboard focus rings.
-        let mut footer = StylePatch::default();
-        footer.height = Some(Length::Auto);
-        footer.min_height = Some(Length::Px(STATUS_BAR_HEIGHT));
-        footer.padding[0] = Some(Length::Px(4.0));
-        footer.padding[2] = Some(Length::Px(4.0));
-        tree.set_inline_style(status.bar, footer);
+        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
 
         let mut screen = Self {
             tree,
@@ -912,7 +913,7 @@ impl Review {
             board,
             split,
             navigation,
-            navigation_buttons,
+            navigation_switch,
             pane_roots: [left_host, center_col, right_host],
             compact: false,
             compact_pane: 1,
@@ -920,6 +921,7 @@ impl Review {
             wide_sizes: (LEFT_WIDTH, RIGHT_WIDTH),
             viewport_width: LEFT_WIDTH + CENTER_MIN + RIGHT_WIDTH + 12.0,
             layout_focus: None,
+            header,
             left_host,
             header_host,
             progress_host,
@@ -931,8 +933,8 @@ impl Review {
             right_host,
             composer,
             tools_host,
-            status_leading: status.leading,
-            status_trailing: status.trailing,
+            status,
+            status_trailing,
             actions: Vec::new(),
         };
         screen.refresh_past();
@@ -1052,16 +1054,17 @@ impl Review {
                 "現在の対象を新しく取得します。前回の結果・カバレッジは書き換えません。対象を確認して開始してください。",
             );
         }
-        for (index, button) in self.navigation_buttons.into_iter().enumerate() {
-            self.actions.push((button, Action::CompactPane(index)));
+        for index in 0..PANE_NAMES.len() {
+            self.actions
+                .push((self.navigation_switch, Action::CompactPane(index)));
         }
         self.adapt_layout(self.viewport_width);
         let started = self.session.is_some();
         self.tree.set_hidden(self.start.root, started);
         self.tree.set_hidden(self.board, !started);
+        self.rebuild_header(text);
         if started {
             self.rebuild_left(text);
-            self.rebuild_header(text);
             self.rebuild_progress(text);
             self.rebuild_center(text);
             self.rebuild_right(text);
@@ -1217,60 +1220,41 @@ impl Review {
     }
 
     fn rebuild_header(&mut self, text: &mut TextStore) {
+        clear_children(&mut self.tree, self.header.tags, text);
+        clear_children(&mut self.tree, self.header.actions, text);
         clear_children(&mut self.tree, self.header_host, text);
-        let Some(session) = &self.session else {
+        let Some(session) = self.session.clone() else {
+            header::set_context(&mut self.tree, &self.header, "");
             return;
         };
-        let row = self.tree.insert(
-            Some(self.header_host),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(8.0))
-                .padding(crate::appearance::space(10.0)),
-        );
-        let title = self.tree.insert(
-            Some(row),
-            Container::new(Style {
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                min_size: LayoutSize {
-                    width: length(0.0),
-                    height: auto(),
-                },
-                ..Default::default()
-            }),
-        );
-        self.tree.insert(
-            Some(title),
-            Label::new(session.manifest.label.clone())
-                .font_size(crate::appearance::font(15.0))
-                .weight(600)
-                .truncation(noa_gpui_core::widgets::Truncation::Tail),
-        );
+        header::set_context(&mut self.tree, &self.header, &session.manifest.label);
+        let tags = self.header.tags;
+        if let Some(verdict) = session.verdict() {
+            state_mark(
+                &mut self.tree,
+                tags,
+                Look::new(
+                    decision_tone(verdict.decision),
+                    format!("総合判定: {}", verdict.decision.label()),
+                ),
+            );
+        } else if session.ended_by_user() {
+            state_mark(&mut self.tree, tags, Look::new(Tone::Neutral, "判定なし"));
+        }
+        let state = if session.closed {
+            Look::new(Tone::Neutral, "完了")
+        } else if session.waits_to_continue() {
+            Look::new(Tone::Warning, "停止中")
+        } else {
+            Look::new(Tone::Neutral, "進行中")
+        };
+        state_mark(&mut self.tree, tags, state);
         tag(
             &mut self.tree,
-            row,
+            tags,
             session.target.kind.label(),
             Tone::Neutral,
         );
-        let (status, tone) = if session.closed {
-            ("完了", Tone::Neutral)
-        } else if session.waits_to_continue() {
-            ("停止中", Tone::Warning)
-        } else {
-            ("進行中", Tone::Accent)
-        };
-        tag(&mut self.tree, row, status, tone);
-        if let Some(verdict) = session.verdict() {
-            tag(
-                &mut self.tree,
-                row,
-                format!("総合判定: {}", verdict.decision.label()),
-                decision_tone(verdict.decision),
-            );
-        } else if session.ended_by_user() {
-            tag(&mut self.tree, row, "判定なし", Tone::Neutral);
-        }
         let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
         if let Some(label) = self.timeline.label() {
             let row = self.tree.insert(
@@ -1282,7 +1266,7 @@ impl Review {
                     padding: LayoutRect {
                         left: length(12.0),
                         right: length(12.0),
-                        top: length(0.0),
+                        top: length(8.0),
                         bottom: length(8.0),
                     },
                     ..Default::default()
@@ -1293,7 +1277,7 @@ impl Review {
             } else {
                 Tone::Neutral
             };
-            tag(&mut self.tree, row, label, tone);
+            state_mark(&mut self.tree, row, Look::new(tone, label));
             if !matches!(self.timeline, Status::Published { .. })
                 && let Some(detail) = self.timeline.detail()
             {
@@ -1324,7 +1308,7 @@ impl Review {
         // In the header (the title gives way), not the tab row, which the
         // smallest window fills: ⌘F works from every tab.
         let search = self.tree.insert(
-            Some(row),
+            Some(self.header.actions),
             small("検索")
                 .selected(self.search_open)
                 .shortcut(Shortcut::command('f'))
@@ -1421,14 +1405,19 @@ impl Review {
             },
             CenterTab::Report,
         ));
-        for (label, tab) in center_tabs {
-            let btn = self.tree.insert(
-                Some(tabs),
-                Button::new(label)
-                    .control_size(ControlSize::Small)
-                    .selected(self.tab == tab),
-            );
-            self.actions.push((btn, Action::ShowTab(tab)));
+        let shown = center_tabs
+            .iter()
+            .position(|(_, tab)| *tab == self.tab)
+            .unwrap_or(0);
+        let switch = view_switch(
+            &mut self.tree,
+            tabs,
+            center_tabs.iter().map(|(label, _)| label.clone()),
+            shown,
+        );
+        self.tree.set_accessible_label(switch, "指摘の見方");
+        for (_, tab) in center_tabs {
+            self.actions.push((switch, Action::ShowTab(tab)));
         }
         spacer(&mut self.tree, tabs);
         if self.tab == CenterTab::Findings {
@@ -1530,10 +1519,12 @@ impl Review {
         // holds the log.
         let running = !session.closed
             && (!self.read_only || (self.stored_dir.is_some() && !self.stored_free));
+        let primary = self.read_only || session.closed;
         Some(fix::FixOffer::Offered {
             kinds,
             scopes,
             running,
+            primary,
         })
     }
 
@@ -1596,22 +1587,15 @@ impl Review {
     }
 
     fn rebuild_status(&mut self, text: &mut TextStore) {
-        clear_children(&mut self.tree, self.status_leading, text);
         clear_children(&mut self.tree, self.status_trailing, text);
         clear_children(&mut self.tree, self.tools_host, text);
         self.tree.set_hidden(
             self.tools_host,
             !self.session_tools || self.session.is_none(),
         );
-        let (link_label, link_tone) = match &self.link {
-            Link::Live => ("Noa 接続中", Tone::Success),
-            Link::Connecting => ("Noa 接続待ち…", Tone::Warning),
-            Link::Down(_) => ("Noa 未接続", Tone::Critical),
-        };
-        if !self.read_only {
-            tag(&mut self.tree, self.status_leading, link_label, link_tone);
-        }
+        let presence = self.presence();
         let Some(session) = self.session.clone() else {
+            status::show_status(&mut self.tree, &self.status, Some(&presence), "");
             return;
         };
         let phase_text = if session.closed {
@@ -1627,29 +1611,30 @@ impl Review {
         } else {
             "準備中".to_owned()
         };
-        caption(&mut self.tree, self.status_leading, phase_text);
-        if self.read_only {
-            tag(
-                &mut self.tree,
-                self.status_leading,
-                "閲覧専用",
-                Tone::Neutral,
-            );
-        }
+        status::show_status(&mut self.tree, &self.status, Some(&presence), &phase_text);
         let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
         let waits = session.waits_to_continue();
         if !self.read_only && !session.closed {
             let hold = self.tree.insert(
                 Some(self.status_trailing),
-                small("ラウンドごとに停止").selected(session.hold).tooltip(
-                    "オンにすると、リードの取りまとめのあと次のラウンドを始める前に止まります",
-                ),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(6.0)),
             );
-            self.actions.push((hold, Action::SetHold(!session.hold)));
+            caption(&mut self.tree, hold, "ラウンドごとに停止");
+            let switch = self.tree.insert(
+                Some(hold),
+                Switch::new(session.hold).control_size(ControlSize::Small),
+            );
+            self.tree
+                .set_accessible_label(switch, hold_label(session.hold));
+            self.actions.push((switch, Action::SetHold(!session.hold)));
             if waits {
                 let go = self.tree.insert(
                     Some(self.status_trailing),
-                    small("次のラウンドへ").default_button(true),
+                    emphasis::button("次のラウンドへ", Emphasis::Primary)
+                        .control_size(ControlSize::Small)
+                        .default_button(true),
                 );
                 self.actions.push((go, Action::Continue));
             }
@@ -1785,6 +1770,20 @@ impl Review {
             && let Some(detail) = self.timeline.detail()
         {
             note(&mut self.tree, tools, detail);
+        }
+    }
+
+    fn presence(&self) -> Presence {
+        if let Source::Demo = self.source {
+            return Presence::demo("組み込みのデータです。実エージェントは起動しません");
+        }
+        if self.read_only {
+            return crate::chrome::readonly::read_only("保存された記録を表示しています");
+        }
+        match &self.link {
+            Link::Live => link::connected(""),
+            Link::Connecting => link::connecting(""),
+            Link::Down(why) => link::disconnected(why.clone()),
         }
     }
 
@@ -1931,6 +1930,7 @@ impl Review {
             self.refresh_past();
             self.built = None;
         }
+        let answered = latest.is_some() || !notices.is_empty();
         if let Some(snapshot) = latest {
             self.link = snapshot.link;
             if self.read_only {
@@ -1970,6 +1970,28 @@ impl Review {
             }
         }
         self.rebuild_if_changed(text);
+        if answered {
+            self.show_session_hold();
+        }
+    }
+
+    fn show_session_hold(&mut self) {
+        if let Some(hold) = self.session.as_ref().map(|s| s.hold) {
+            self.show_hold(hold);
+        }
+    }
+
+    fn show_hold(&mut self, on: bool) {
+        if let Some(switch) = self
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::SetHold(_)))
+            .map(|(id, _)| *id)
+        {
+            self.tree
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, on));
+            self.tree.set_accessible_label(switch, hold_label(on));
+        }
     }
 
     fn rebuild_if_changed(&mut self, text: &mut TextStore) {
@@ -2031,7 +2053,7 @@ impl Review {
     }
 
     fn toast(&mut self, message: impl Into<String>) {
-        Toast::new(message.into()).show(&mut self.tree);
+        crate::chrome::toast::show(&mut self.tree, message);
     }
 
     /// Why the stored review on screen cannot start its agents again
@@ -2156,6 +2178,10 @@ impl Review {
                     self.toast(why);
                 }
             }
+            Action::RevealPast(dir) => match self.source {
+                Source::Demo => self.toast("デモ表示には実体ファイルがありません"),
+                _ => self.open_in_os(&dir),
+            },
             Action::ResumePast(dir) => {
                 if self.starting {
                     return;
@@ -2351,7 +2377,13 @@ impl Review {
                 self.rebuild(text);
             }
             Action::FocusPane(part) => self.send_cmd(Command::Focus { part }),
-            Action::SetHold(hold) => self.send_cmd(Command::SetHold { hold }),
+            Action::SetHold(hold) => {
+                self.show_hold(hold);
+                self.send_cmd(Command::SetHold { hold });
+                if !matches!(self.source, Source::Live(_)) {
+                    self.show_session_hold();
+                }
+            }
             Action::Continue => self.send_cmd(Command::Continue),
             Action::ClosePanes => self.send_cmd(Command::ClosePanes),
             Action::OpenOriginalTask => {
@@ -2532,13 +2564,24 @@ impl Review {
     }
 }
 
+fn hold_label(on: bool) -> &'static str {
+    if on {
+        "ラウンドごとに停止: オン。リードの取りまとめのあと、次のラウンドを始める前に止まります"
+    } else {
+        "ラウンドごとに停止: オフ。オンにすると、リードの取りまとめのあと次のラウンドを始める前に止まります"
+    }
+}
+
 impl Screen for Review {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
     }
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
         self.adapt_layout(viewport.width);
-        let changed = self.tree.prepare(viewport, text).is_some();
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
         if let Some(id) = self.layout_focus.take() {
             self.tree.set_focus(Some(id));
             return self.tree.prepare(viewport, text).is_some() || changed;
@@ -2604,13 +2647,30 @@ impl Screen for Review {
                 return;
             }
         }
-        if message.downcast_ref::<ButtonClicked>().is_some()
+        if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>() {
+            if let Some(action) = self
+                .actions
+                .iter()
+                .filter(|(id, _)| *id == message.source)
+                .nth(*index)
+                .map(|(_, action)| action.clone())
+            {
+                self.handle_action(action, text);
+            }
+            return;
+        }
+        if (message.downcast_ref::<ButtonClicked>().is_some()
+            || message.downcast_ref::<Toggled>().is_some())
             && let Some((_, action)) = self
                 .actions
                 .iter()
                 .find(|(id, _)| *id == message.source)
                 .cloned()
         {
+            let action = match (message.downcast_ref::<Toggled>(), action) {
+                (Some(Toggled(on)), Action::SetHold(_)) => Action::SetHold(*on),
+                (_, action) => action,
+            };
             let had_focus = self.tree.focused() == Some(message.source);
             let again = pressed_again(
                 &action,
@@ -2708,8 +2768,7 @@ pub(super) fn severity_tone(severity: Severity) -> Tone {
     match severity {
         Severity::Critical | Severity::High => Tone::Critical,
         Severity::Medium => Tone::Warning,
-        Severity::Low => Tone::Accent,
-        Severity::Info => Tone::Neutral,
+        Severity::Low | Severity::Info => Tone::Neutral,
     }
 }
 
@@ -2717,16 +2776,17 @@ pub(super) fn status_tone(status: FindingStatus) -> Tone {
     match status {
         FindingStatus::Agreed => Tone::Success,
         FindingStatus::Disputed => Tone::Warning,
-        FindingStatus::Open => Tone::Accent,
-        FindingStatus::Rejected | FindingStatus::Withdrawn | FindingStatus::Merged => Tone::Neutral,
+        FindingStatus::Open
+        | FindingStatus::Rejected
+        | FindingStatus::Withdrawn
+        | FindingStatus::Merged => Tone::Neutral,
     }
 }
 
 pub(super) fn decision_tone(decision: Decision) -> Tone {
     match decision {
         Decision::Approve => Tone::Success,
-        Decision::ApproveWithFixes => Tone::Accent,
-        Decision::RequestChanges => Tone::Warning,
+        Decision::ApproveWithFixes | Decision::RequestChanges => Tone::Warning,
         Decision::Reject => Tone::Critical,
     }
 }
@@ -2790,6 +2850,20 @@ fn pane_column(bg: Role) -> Container {
     .background(bg)
 }
 
+fn view_switch<S: Into<String>>(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    labels: impl IntoIterator<Item = S>,
+    selected: usize,
+) -> WidgetId {
+    tree.insert(
+        Some(parent),
+        SegmentedControl::new(labels, SegmentMode::SelectOne)
+            .control_size(control_size(ControlSize::Small))
+            .with_selected(&[selected]),
+    )
+}
+
 pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
     let bar = tree.insert(
         Some(parent),
@@ -2804,12 +2878,7 @@ pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
             ..Default::default()
         }),
     );
-    tree.insert(
-        Some(bar),
-        Label::new(text)
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
-    );
+    tree.insert(Some(bar), Text::Heading.label(text));
 }
 
 pub(super) fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
@@ -2834,10 +2903,7 @@ pub(super) fn note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>)
 pub(super) fn body(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(14.0))
-            .wrap(true)
-            .selectable(true),
+        Text::Body.label(text).wrap(true).selectable(true),
     );
 }
 

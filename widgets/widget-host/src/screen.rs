@@ -2,11 +2,11 @@
 //! Button clicks are requests, not optimistic data mutations.
 
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, Label, ScrollView, Tag, TextSubmitted,
+    Button, ButtonClicked, Container, Label, ScrollView, TextSubmitted, Tone,
 };
 use noa_gpui_core::{Appearance, Event, Key, Message, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
-use noa_gpui_scene::ImageId;
+use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use noa_ipc::widget::{HostMessage, HostRequest, OperationState, WidgetOperation};
 use noa_widget::{Asset, Manifest};
@@ -14,6 +14,11 @@ use serde_json::Value;
 
 use crate::appearance::{font, space};
 use crate::bridge::{Bridge, Update};
+use crate::chrome::alert::{self, Alert};
+use crate::chrome::header::{self, Header};
+use crate::chrome::look::Look;
+use crate::chrome::status::{self, Presence, StatusBar};
+use crate::chrome::text::Text;
 use crate::images::Images;
 use crate::render::{self, Action};
 use crate::style;
@@ -59,10 +64,12 @@ struct OperationUi {
 pub struct WidgetScreen {
     tree: UiTree,
     body: WidgetId,
-    status: WidgetId,
+    bar: StatusBar,
+    presence: Presence,
+    alert: Alert,
     footer: WidgetId,
     retry: Option<WidgetId>,
-    version: WidgetId,
+    header: Header,
     manifest: Manifest,
     manifest_value: Value,
     rendered: render::Node,
@@ -155,44 +162,18 @@ impl WidgetScreen {
             })
             .background(Role::Background),
         );
-        let header = tree.insert(
-            Some(root),
-            Container::new(style::wide(style::column(6.0)))
-                .background(Role::Surface)
-                .padding(space(20.0)),
+        let header = header::header(&mut tree, root, &manifest.title);
+        header::set_context(
+            &mut tree,
+            &header,
+            &version_label(&manifest, instance.as_ref()),
         );
-        let title = tree.insert(
-            Some(header),
-            Container::new(style::wide(style::row(12.0))).wrap(true),
-        );
+        let about = style::sub_band(&mut tree, root);
         tree.insert(
-            Some(title),
-            Label::new(&manifest.title)
-                .font_size(font(20.0))
-                .weight(700)
-                .max_lines(3),
+            Some(about),
+            Text::Note.label(&manifest.description).max_lines(3),
         );
-        tree.insert(
-            Some(title),
-            Tag::new(if instance.is_some() {
-                "ライブ"
-            } else {
-                "プレビュー"
-            }),
-        );
-        tree.insert(
-            Some(header),
-            Label::new(&manifest.description)
-                .font_size(font(12.0))
-                .color(Role::Muted)
-                .max_lines(3),
-        );
-        let version = tree.insert(
-            Some(header),
-            Label::new(version_label(&manifest, instance.as_ref()))
-                .font_size(font(11.0))
-                .color(Role::Muted),
-        );
+        let (alert, _) = alert::alert(&mut tree, root);
         let scroll = tree.insert(Some(root), ScrollView::new(style::fill()));
         let body = tree.insert(
             Some(scroll),
@@ -204,20 +185,25 @@ impl WidgetScreen {
         let footer = tree.insert(
             Some(root),
             Container::new(style::wide(style::column(8.0)))
-                .padding(space(14.0))
+                .padding(space(12.0))
                 .background(Role::Surface),
         );
-        let status = tree.insert(
-            Some(footer),
-            Label::new(match images.failures().first() {
-                Some(error) => format!("画像を表示できません: {error}"),
-                None if instance.is_some() => "操作は担当エージェントへ送信されます。".into(),
-                None => "プレビューでは操作のイベントを表示します。処理は実行されません。".into(),
-            })
-            .font_size(font(12.0))
-            .color(Role::Muted)
-            .max_lines(4),
-        );
+        tree.set_hidden(footer, instance.is_none());
+        let (bar, _) = status::status_bar(&mut tree, root, (200.0, 520.0));
+        let presence = if instance.is_some() {
+            Presence::new(
+                "ライブ",
+                Tone::Neutral,
+                "操作は担当エージェントへ送信されます。",
+            )
+        } else {
+            Presence::demo("プレビュー: 操作のイベントを表示し、処理は実行しません。")
+        };
+        status::show_status(&mut tree, &bar, Some(&presence), "");
+        if let Some(error) = images.failures().first() {
+            let look = Look::new(Tone::Critical, "画像を表示できません");
+            alert::show_alert(&mut tree, &alert, Some((look, error)));
+        }
         let operation_ui = instance.as_ref().map(|_| {
             let context = tree.insert(
                 Some(footer),
@@ -262,10 +248,12 @@ impl WidgetScreen {
         let mut screen = Self {
             tree,
             body,
-            status,
+            bar,
+            presence,
+            alert,
             footer,
             retry: None,
-            version,
+            header,
             manifest_value: serde_json::to_value(&manifest).expect("validated manifest"),
             rendered: view,
             manifest,
@@ -303,9 +291,19 @@ impl WidgetScreen {
     }
 
     fn notice(&mut self, notice: impl Into<String>) {
-        let notice = notice.into();
-        self.tree
-            .update::<Label, _>(self.status, |label, cx| label.set_text(cx, notice));
+        alert::show_alert(&mut self.tree, &self.alert, None);
+        status::show_status(
+            &mut self.tree,
+            &self.bar,
+            Some(&self.presence),
+            &notice.into(),
+        );
+    }
+
+    fn problem(&mut self, look: Look, message: impl Into<String>) {
+        let message = message.into();
+        alert::show_alert(&mut self.tree, &self.alert, Some((look, &message)));
+        status::show_status(&mut self.tree, &self.bar, Some(&self.presence), "");
     }
 
     fn update_buttons(&mut self) {
@@ -395,8 +393,7 @@ impl WidgetScreen {
         instance.revision = data_revision;
         instance.valid = true;
         let label = version_label(&self.manifest, Some(instance));
-        self.tree
-            .update::<Label, _>(self.version, |view, cx| view.set_text(cx, label));
+        header::set_context(&mut self.tree, &self.header, &label);
         self.update_buttons();
         Ok(())
     }
@@ -484,6 +481,7 @@ impl WidgetScreen {
             data: self.data.clone(),
         }];
         values.extend(fixtures.values);
+        self.tree.set_hidden(self.footer, false);
         let toolbar = self.tree.insert(
             Some(self.footer),
             Container::new(style::wide(style::row(8.0))).wrap(true),
@@ -506,16 +504,19 @@ impl WidgetScreen {
             label,
         });
         if !fixtures.diagnostics.is_empty() {
-            self.notice(format!(
-                "{} 件のフィクスチャを読み込めません: {}",
-                fixtures.diagnostics.len(),
-                fixtures
-                    .diagnostics
-                    .iter()
-                    .map(|item| item.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
+            self.problem(
+                Look::new(Tone::Critical, "読み込めません"),
+                format!(
+                    "{} 件のフィクスチャを読み込めません: {}",
+                    fixtures.diagnostics.len(),
+                    fixtures
+                        .diagnostics
+                        .iter()
+                        .map(|item| item.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            );
         }
         self
     }
@@ -539,7 +540,10 @@ impl WidgetScreen {
         {
             Ok(view) => view,
             Err(error) => {
-                self.notice(format!("フィクスチャを表示できません: {error}"));
+                self.problem(
+                    Look::new(Tone::Critical, "表示できません"),
+                    format!("フィクスチャを表示できません: {error}"),
+                );
                 return;
             }
         };
@@ -575,7 +579,10 @@ impl WidgetScreen {
                     || total_operations < operations.len()
                     || pending_operations > total_operations
                 {
-                    self.notice("処理状況の識別情報が一致しません。最新の表示を確認してください。");
+                    self.problem(
+                        Look::new(Tone::Warning, "要確認"),
+                        "処理状況の識別情報が一致しません。最新の表示を確認してください。",
+                    );
                     return;
                 }
                 let Some(ui) = &mut self.operation_ui else {
@@ -681,7 +688,10 @@ impl WidgetScreen {
                     if let Some(instance) = &mut self.instance {
                         instance.valid = false;
                     }
-                    self.notice(format!("更新を表示できません: {error}"));
+                    self.problem(
+                        Look::new(Tone::Critical, "表示できません"),
+                        format!("更新を表示できません: {error}"),
+                    );
                     self.update_buttons();
                 }
             }
@@ -706,10 +716,12 @@ impl WidgetScreen {
                     // The event may already be durable. A new click must not
                     // turn this uncertain receipt into a second operation.
                     instance.pending.as_mut().expect("matched above").uncertain = true;
-                    self.notice(
+                    self.problem(
+                        Look::new(Tone::Warning, "要確認"),
                         "操作の受付をまだ確認できません。同じ操作の受付を再確認してください。",
                     );
                     if self.retry.is_none() {
+                        self.tree.set_hidden(self.footer, false);
                         self.retry = Some(
                             self.tree
                                 .insert(Some(self.footer), Button::new("受付を再確認")),
@@ -725,14 +737,17 @@ impl WidgetScreen {
                 if ok {
                     self.clear_inputs(&pending.clear);
                 }
-                self.notice(if ok {
-                    "操作を受け付けました。処理状況は操作履歴に表示されます。".into()
+                if ok {
+                    self.notice("操作を受け付けました。処理状況は操作履歴に表示されます。");
                 } else {
-                    format!(
-                        "操作を送信できません: {}",
-                        error.unwrap_or_else(|| "理由不明".into())
-                    )
-                });
+                    self.problem(
+                        Look::new(Tone::Critical, "送信できません"),
+                        format!(
+                            "操作を送信できません: {}",
+                            error.unwrap_or_else(|| "理由不明".into())
+                        ),
+                    );
+                }
                 self.update_buttons();
             }
             Update::Message(HostMessage::Asset { .. }) => {
@@ -741,7 +756,10 @@ impl WidgetScreen {
                 if let Some(instance) = &mut self.instance {
                     instance.valid = false;
                 }
-                self.notice("更新を表示できません: 画像は初期スナップショットでのみ受け付けます");
+                self.problem(
+                    Look::new(Tone::Critical, "表示できません"),
+                    "更新を表示できません: 画像は初期スナップショットでのみ受け付けます",
+                );
                 self.update_buttons();
             }
             Update::Message(HostMessage::Closed) => {
@@ -752,7 +770,15 @@ impl WidgetScreen {
                 if let Some(instance) = &mut self.instance {
                     instance.valid = false;
                 }
-                self.notice(format!("接続が利用できません: {error}"));
+                self.presence = Presence::new(
+                    "Noa 未接続",
+                    Tone::Critical,
+                    "接続が切れたため、操作は送信できません。",
+                );
+                self.problem(
+                    Look::new(Tone::Critical, "接続できません"),
+                    format!("接続が利用できません: {error}"),
+                );
                 self.update_buttons();
             }
         }
@@ -797,7 +823,7 @@ impl WidgetScreen {
             if let Some(max) = field.max_length
                 && count > max
             {
-                self.notice(format!(
+                self.problem(Look::new(Tone::Warning, "入力を確認"), format!(
                     "入力 {input} は {max} 文字以内にしてください（現在 {count} 文字）。送信していません。"
                 ));
                 return;
@@ -836,7 +862,10 @@ impl WidgetScreen {
 
     fn activate_with(&mut self, action: Action, clear: Vec<(String, String)>) {
         if let Err(error) = self.manifest.validate_action(&action.id, &action.payload) {
-            self.notice(format!("操作の入力が不正です: {error}"));
+            self.problem(
+                Look::new(Tone::Warning, "入力を確認"),
+                format!("操作の入力が不正です: {error}"),
+            );
             return;
         }
         let Some(instance) = &mut self.instance else {
@@ -878,7 +907,10 @@ impl WidgetScreen {
                 });
                 self.notice("操作を送信しています…");
             }
-            Err(error) => self.notice(format!("操作を送信できません: {error}")),
+            Err(error) => self.problem(
+                Look::new(Tone::Critical, "送信できません"),
+                format!("操作を送信できません: {error}"),
+            ),
         }
         self.update_buttons();
     }
@@ -903,7 +935,10 @@ impl WidgetScreen {
                 pending.uncertain = false;
                 self.notice("同じ操作の受付を再確認しています…");
             }
-            Err(error) => self.notice(format!("受付を再確認できません: {error}")),
+            Err(error) => self.problem(
+                Look::new(Tone::Critical, "再確認できません"),
+                format!("受付を再確認できません: {error}"),
+            ),
         }
         self.update_buttons();
     }
@@ -961,6 +996,15 @@ fn version_label(manifest: &Manifest, instance: Option<&Instance>) -> String {
 }
 
 impl Screen for WidgetScreen {
+    fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let drawn = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            self.tree.prepare(viewport, text);
+            return true;
+        }
+        drawn
+    }
+
     fn set_system_appearance(&mut self, appearance: Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
         render::refresh_tones(&mut self.tree, &self.inputs);
@@ -1082,6 +1126,7 @@ mod expressiveness_tests;
 mod tests {
     use super::*;
     use noa_gpui_core::widgets::Button;
+    use noa_gpui_core::widgets::Tag;
     use noa_gpui_core::{Event, Key, Modifiers};
     use serde_json::json;
     use std::path::Path;

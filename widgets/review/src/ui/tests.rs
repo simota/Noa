@@ -1,7 +1,7 @@
 use super::*;
 
+use noa_gpui_core::widgets::{TextArea, Toast};
 use std::cell::RefCell;
-use noa_gpui_core::widgets::TextArea;
 
 thread_local! {
     /// Run once right after a stored view read its log, before it goes on
@@ -31,6 +31,55 @@ fn widget_for(screen: &Review, action: &Action) -> Option<WidgetId> {
         .iter()
         .find(|(_, a)| a == action)
         .map(|(id, _)| *id)
+}
+
+fn segment_of(screen: &Review, action: &Action) -> Option<(WidgetId, usize)> {
+    let id = widget_for(screen, action)?;
+    screen
+        .tree
+        .get::<noa_gpui_core::widgets::SegmentedControl>(id)?;
+    let nth = screen
+        .actions
+        .iter()
+        .filter(|(carrier, _)| *carrier == id)
+        .position(|(_, a)| a == action)?;
+    Some((id, nth))
+}
+
+fn focused_action(screen: &Review) -> Option<Action> {
+    let focused = screen.tree.focused()?;
+    let mut carried = screen
+        .actions
+        .iter()
+        .filter(|(id, _)| *id == focused)
+        .map(|(_, a)| a.clone());
+    match screen
+        .tree
+        .get::<noa_gpui_core::widgets::SegmentedControl>(focused)
+    {
+        Some(switch) => carried.nth(switch.selected().iter().position(|on| *on)?),
+        None => carried.next(),
+    }
+}
+
+fn arrow_to(screen: &mut Review, switch: WidgetId, nth: usize) {
+    let (from, n) = {
+        let control = screen
+            .tree
+            .get::<noa_gpui_core::widgets::SegmentedControl>(switch)
+            .unwrap();
+        (
+            control.selected().iter().position(|on| *on).unwrap(),
+            control.selected().len(),
+        )
+    };
+    for _ in 0..(nth + n - from) % n {
+        press(screen, noa_gpui_core::Key::ArrowRight);
+    }
+}
+
+fn status_leading(screen: &Review) -> WidgetId {
+    screen.tree.parent(screen.status.badge).unwrap()
 }
 
 fn act(screen: &mut Review, action: Action) {
@@ -1033,7 +1082,7 @@ fn the_status_bar_contains_its_controls_and_their_focus_rings() {
                 let bar = screen.tree.parent(screen.status_trailing).unwrap();
                 let footer = screen.tree.window_rect(bar).unwrap();
                 assert!(footer.y >= 0.0 && footer.bottom() <= size.1 + 0.5);
-                for host in [screen.status_leading, screen.status_trailing] {
+                for host in [status_leading(&screen), screen.status_trailing] {
                     for &id in screen.tree.children(host) {
                         let rect = screen.tree.window_rect(id).unwrap();
                         // A focused button paints its ring three pixels beyond
@@ -1069,6 +1118,13 @@ fn press(screen: &mut Review, key: noa_gpui_core::Key) {
 }
 
 fn is_selected(screen: &Review, action: &Action) -> bool {
+    if let Some((switch, nth)) = segment_of(screen, action) {
+        return screen
+            .tree
+            .get::<noa_gpui_core::widgets::SegmentedControl>(switch)
+            .unwrap()
+            .selected()[nth];
+    }
     let id = widget_for(screen, action).unwrap();
     screen
         .tree
@@ -1127,13 +1183,11 @@ fn the_shown_tab_and_the_filters_on_are_selected_buttons() {
 fn press_focused(screen: &mut Review, action: &Action) -> Option<Action> {
     let id = widget_for(screen, action).unwrap();
     screen.tree.set_focus(Some(id));
+    if let Some((switch, nth)) = segment_of(screen, action) {
+        arrow_to(screen, switch, nth);
+    }
     press(screen, noa_gpui_core::Key::Space);
-    let focused = screen.tree.focused()?;
-    screen
-        .actions
-        .iter()
-        .find(|(id, _)| *id == focused)
-        .map(|(_, a)| a.clone())
+    focused_action(screen)
 }
 
 #[test]
@@ -1177,9 +1231,9 @@ fn a_held_review_does_not_read_as_finished() {
     let summary = tag_texts(&screen, screen.progress_host);
     assert!(summary.contains(&"一時停止中".to_owned()), "{summary:?}");
     act(&mut screen, Action::ToggleProgressDetails);
-    let tags = tag_texts(&screen, screen.progress_host);
-    assert!(tags.contains(&"✓ ラウンド完了".to_owned()), "{tags:?}");
-    assert!(!tags.contains(&"✓ 完了".to_owned()), "{tags:?}");
+    let marks = labels_under(&screen.tree, screen.progress_host);
+    assert!(marks.contains(&"✓ ラウンド完了".to_owned()), "{marks:?}");
+    assert!(!marks.contains(&"✓ 完了".to_owned()), "{marks:?}");
 }
 
 #[test]
@@ -1354,8 +1408,16 @@ fn comparison_and_its_filters_fit_wide_and_compact_windows() {
         for filter in std::iter::once(None).chain(Outcome::ALL.into_iter().map(Some)) {
             screen.handle_action(Action::FilterComparison(filter), &mut text);
             screen.prepare(noa_gpui_scene::Size::new(size.0, size.1), &mut text);
-            assert_eq!(cut_off(&screen, screen.center_host), vec![], "{size:?} {filter:?}");
-            assert_eq!(cut_off(&screen, screen.tabs_host), vec![], "{size:?} {filter:?}");
+            assert_eq!(
+                cut_off(&screen, screen.center_host),
+                vec![],
+                "{size:?} {filter:?}"
+            );
+            assert_eq!(
+                cut_off(&screen, screen.tabs_host),
+                vec![],
+                "{size:?} {filter:?}"
+            );
         }
     }
 }
@@ -2184,7 +2246,9 @@ fn an_in_flight_start_keeps_the_baseline_that_was_sent() {
     act(&mut screen, Action::ClearRecheck);
     assert_eq!(screen.start_recheck, baseline);
     let sent = commands(&link);
-    assert!(sent.iter().any(|c| matches!(c, Command::Start { recheck, .. } if recheck.as_deref() == baseline.as_ref())));
+    assert!(sent.iter().any(
+        |c| matches!(c, Command::Start { recheck, .. } if recheck.as_deref() == baseline.as_ref())
+    ));
     let Source::Live(channel) = &screen.source else {
         unreachable!()
     };
@@ -2208,16 +2272,32 @@ fn deletion_evidence_opens_the_saved_diff_instead_of_a_missing_post_image() {
     let previous = &current.recheck.as_ref().unwrap().findings[0];
     let previous_id = previous.id.clone();
     let path = previous.location.as_ref().unwrap().path.clone();
-    let file = current.manifest.files.iter_mut().find(|f| f.path == path).unwrap();
+    let file = current
+        .manifest
+        .files
+        .iter_mut()
+        .find(|f| f.path == path)
+        .unwrap();
     file.status = FileStatus::Deleted;
     file.lines = 0;
     current.manifest.diff_digest = Some(42);
-    current.rounds.last_mut().unwrap().outcome.as_mut().unwrap().rechecks = vec![Assessment {
+    current
+        .rounds
+        .last_mut()
+        .unwrap()
+        .outcome
+        .as_mut()
+        .unwrap()
+        .rechecks = vec![Assessment {
         previous_id,
         outcome: Outcome::Resolved,
         rationale: "The obsolete path was removed.".into(),
         evidence: vec![Evidence {
-            location: Location { path: path.clone(), line: None, end_line: None },
+            location: Location {
+                path: path.clone(),
+                line: None,
+                end_line: None,
+            },
             note: "The captured diff removes the unsafe implementation.".into(),
         }],
         current_findings: Vec::new(),
@@ -2726,6 +2806,9 @@ fn press_button(screen: &mut Review, action: &Action) {
         Some(id),
         "{action:?} cannot take focus"
     );
+    if let Some((switch, nth)) = segment_of(screen, action) {
+        arrow_to(screen, switch, nth);
+    }
     press(screen, noa_gpui_core::Key::Space);
 }
 
@@ -2734,7 +2817,10 @@ fn comparison_filters_and_finding_links_work_from_the_keyboard() {
     use review::model::recheck::Outcome;
     let mut screen = Review::demo_comparison();
     press_button(&mut screen, &Action::ShowTab(CenterTab::Comparison));
-    press_button(&mut screen, &Action::FilterComparison(Some(Outcome::Persists)));
+    press_button(
+        &mut screen,
+        &Action::FilterComparison(Some(Outcome::Persists)),
+    );
     assert_eq!(screen.comparison_filter, Some(Outcome::Persists));
     let labels = labels_under(&screen.tree, screen.center_host);
     assert!(labels.iter().any(|s| s == "rev-demo/F2"));
@@ -3029,13 +3115,13 @@ fn reviewing_again_from_far_down_the_list_shows_the_form_with_focus() {
     let mut screen = Review::demo_start();
     screen
         .tree
-        .update::<noa_gpui_core::widgets::ScrollView, _>(screen.start.root, |s, cx| {
+        .update::<noa_gpui_core::widgets::ScrollView, _>(screen.start.scroll, |s, cx| {
             s.set_offset(cx, 2000.0)
         });
     let scrolled = |screen: &Review| {
         screen
             .tree
-            .get::<noa_gpui_core::widgets::ScrollView>(screen.start.root)
+            .get::<noa_gpui_core::widgets::ScrollView>(screen.start.scroll)
             .unwrap()
             .offset()
     };
@@ -3047,7 +3133,7 @@ fn reviewing_again_from_far_down_the_list_shows_the_form_with_focus() {
     press_button(&mut screen, &again);
     let offset = screen
         .tree
-        .get::<noa_gpui_core::widgets::ScrollView>(screen.start.root)
+        .get::<noa_gpui_core::widgets::ScrollView>(screen.start.scroll)
         .unwrap()
         .offset();
     assert_eq!(offset, 0.0);
@@ -4084,4 +4170,271 @@ fn refilling_a_past_session_clears_an_unrelated_task_handoff() {
     });
     act(&mut screen, Action::ReviewAgain(None));
     assert!(screen.start_origin.is_none());
+}
+
+#[test]
+fn a_demo_says_so_where_a_live_screen_shows_its_noa_link() {
+    let screen = Review::demo();
+    let leading = tag_texts(&screen, status_leading(&screen));
+    assert_eq!(leading, vec!["デモ".to_owned()]);
+    let notes = labels_under(&screen.tree, status_leading(&screen)).join("\n");
+    assert!(notes.contains("実エージェントは起動しません"), "{notes}");
+    let (screen, _link) = live_with(crate::demo::held());
+    assert_eq!(
+        tag_texts(&screen, status_leading(&screen)),
+        vec!["Noa 接続中".to_owned()]
+    );
+}
+
+#[test]
+fn return_on_a_finished_review_that_needs_fixes_asks_no_agent_and_the_primary_button_does() {
+    let session = crate::demo::session();
+    let must_fix = session.verdict().unwrap().must_fix.clone();
+    let (mut screen, link) = live_with_dirs(session);
+    let (first, _) = fix_actions(&screen)[0].clone();
+    let primary = Action::RequestFix {
+        agent: first,
+        scope: FixScope::MustFix,
+    };
+    let id = widget_for(&screen, &primary).unwrap();
+    assert!(
+        noa_gpui_core::Widget::key_equivalent(screen.tree.get::<Button>(id).unwrap()).is_none(),
+        "the must-fix request takes no key"
+    );
+    screen.tree.set_focus(None);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), vec![]);
+    press_button(&mut screen, &primary);
+    let sent = commands(&link);
+    let [Command::RequestFix(req)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(req.agent, first);
+    assert_eq!(req.ids, must_fix);
+}
+
+#[test]
+fn the_center_views_switch_from_the_keyboard_and_keep_the_filters() {
+    let mut screen = Review::demo();
+    act(&mut screen, Action::ToggleSeverity(Severity::Critical));
+    press_button(&mut screen, &Action::ShowTab(CenterTab::Report));
+    assert_eq!(screen.tab, CenterTab::Report);
+    assert!(is_selected(&screen, &Action::ShowTab(CenterTab::Report)));
+    press_button(&mut screen, &Action::ShowTab(CenterTab::Findings));
+    assert_eq!(screen.tab, CenterTab::Findings);
+    assert_eq!(rows(&screen), 1, "the severity filter is still on");
+}
+
+#[test]
+fn a_past_review_that_cannot_be_read_says_why_and_opens_its_folder() {
+    let screen = Review::demo_start();
+    let broken = screen
+        .past
+        .iter()
+        .find(|listed| listed.summary.is_err())
+        .unwrap()
+        .dir
+        .clone();
+    assert!(acts(&screen).contains(&Action::RevealPast(broken)));
+    let texts = tag_texts(&screen, screen.start.past);
+    assert!(texts.contains(&"記録を読めません".to_owned()), "{texts:?}");
+}
+
+#[test]
+fn the_round_hold_is_a_labelled_switch_that_sends_its_new_state() {
+    let (mut screen, link) = live_with(crate::demo::held());
+    let hold = screen.session.as_ref().unwrap().hold;
+    let action = Action::SetHold(!hold);
+    let id = widget_for(&screen, &action).unwrap();
+    assert_eq!(
+        screen
+            .tree
+            .get::<noa_gpui_core::widgets::Switch>(id)
+            .map(|s| s.is_on()),
+        Some(hold)
+    );
+    let label = screen.tree.accessible_label(id).unwrap_or_default();
+    assert!(
+        label.contains("次のラウンドを始める前に止まります"),
+        "{label}"
+    );
+    press_button(&mut screen, &action);
+    assert_eq!(commands(&link), vec![Command::SetHold { hold: !hold }]);
+}
+
+#[test]
+fn the_round_phase_stays_readable_whole_when_the_status_bar_cuts_it() {
+    let mut screen = Review::demo_held();
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(noa_gpui_scene::Size::new(SMALLEST.0, SMALLEST.1), &mut text);
+    let notice = screen.status.notice;
+    let shown = screen.tree.get::<Label>(notice).unwrap().text().to_owned();
+    assert!(shown.starts_with("R1"), "{shown}");
+    assert_eq!(
+        screen.tree.accessible_label(notice).as_deref(),
+        Some(shown.as_str())
+    );
+}
+
+fn hold_switch(screen: &Review) -> WidgetId {
+    screen
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::SetHold(_)))
+        .map(|(id, _)| *id)
+        .unwrap()
+}
+
+fn hold_shown(screen: &Review) -> bool {
+    screen
+        .tree
+        .get::<noa_gpui_core::widgets::Switch>(hold_switch(screen))
+        .unwrap()
+        .is_on()
+}
+
+#[test]
+fn toggling_the_hold_twice_before_the_runner_answers_sends_each_new_state() {
+    let (mut screen, link) = live_with(crate::demo::held());
+    let hold = screen.session.as_ref().unwrap().hold;
+    let switch = hold_switch(&screen);
+    screen.tree.set_focus(Some(switch));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(
+        commands(&link),
+        vec![Command::SetHold { hold: !hold }, Command::SetHold { hold },]
+    );
+}
+
+#[test]
+fn a_refused_hold_change_shows_the_sessions_hold_again() {
+    let mut screen = Review::demo_held();
+    let hold = screen.session.as_ref().unwrap().hold;
+    let switch = hold_switch(&screen);
+    screen.tree.set_focus(Some(switch));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(hold_shown(&screen), hold, "the demo sends nothing");
+
+    let (mut screen, link) = live_with(crate::demo::held());
+    let switch = hold_switch(&screen);
+    screen.tree.set_focus(Some(switch));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(hold_shown(&screen), !hold, "it shows the change asked for");
+    link.notices
+        .send((0, "レビューは終了しています".to_owned()))
+        .unwrap();
+    screen.poll_live(&mut TextStore::new(Default::default()));
+    assert_eq!(hold_shown(&screen), hold, "the runner refused it");
+}
+
+#[test]
+fn a_stored_review_another_window_runs_does_not_say_no_agent_runs() {
+    let root = std::env::temp_dir().join(format!("noa-review-busy-note-{}", std::process::id()));
+    let dir = stored_unfinished(&root);
+    let (_held, _) = Store::open(&dir).unwrap();
+    let (channel, _link) = Channel::fake();
+    let screen = stored_ready(channel, &dir);
+    assert!(screen.read_only);
+    let sentence = screen
+        .tree
+        .get::<Label>(screen.status.sentence)
+        .unwrap()
+        .text()
+        .to_owned();
+    assert!(
+        !sentence.contains("エージェントは動いていません"),
+        "{sentence}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    type Setup = fn(&mut Review, &mut TextStore);
+    fn first_finding(screen: &mut Review, text: &mut TextStore) {
+        let id = screen.session.as_ref().unwrap().findings[0].id.clone();
+        screen.handle_action(Action::SelectFinding(Some(id)), text);
+    }
+    let screens: [(&str, fn() -> Review); 4] = [
+        ("finished", Review::demo),
+        ("comparison", Review::demo_comparison),
+        ("held", Review::demo_held),
+        ("start", Review::demo_start),
+    ];
+    let views: [(&str, Setup); 10] = [
+        ("as opened", |_, _| {}),
+        ("findings", |s, t| {
+            s.handle_action(Action::ShowTab(CenterTab::Findings), t)
+        }),
+        ("matrix", |s, t| {
+            s.handle_action(Action::ShowTab(CenterTab::Matrix), t)
+        }),
+        ("comparison", |s, t| {
+            s.handle_action(Action::ShowTab(CenterTab::Comparison), t)
+        }),
+        ("report", |s, t| {
+            s.handle_action(Action::ShowTab(CenterTab::Report), t)
+        }),
+        ("finding detail", first_finding),
+        ("search", |s, t| s.handle_action(Action::ToggleSearch, t)),
+        ("filter details", |s, t| {
+            s.handle_action(Action::ToggleFilterDetails, t)
+        }),
+        ("session tools", |s, t| {
+            s.handle_action(Action::ToggleSessionTools, t)
+        }),
+        ("narrow detail pane", |s, t| {
+            first_finding(s, t);
+            s.handle_action(Action::CompactPane(2), t);
+        }),
+    ];
+    let sizes = [(1440.0, 900.0), (1280.0, 800.0), (720.0, 700.0), SMALLEST];
+    for (state, make) in screens {
+        for (view, setup) in views {
+            if state == "start" && view != "as opened" {
+                continue;
+            }
+            for size in sizes {
+                let viewport = noa_gpui_scene::Size::new(size.0, size.1);
+                let mut text = TextStore::new(Default::default());
+                let mut screen = make();
+                noa_gpui_platform::Screen::prepare(&mut screen, viewport, &mut text);
+                setup(&mut screen, &mut text);
+                let mut changed = 0;
+                while noa_gpui_platform::Screen::prepare(&mut screen, viewport, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{state} {view} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{state} {view} {size:?} keeps asking for frames"
+                );
+                assert!(!noa_gpui_platform::Screen::prepare(
+                    &mut screen,
+                    viewport,
+                    &mut text
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_hold_switch_reads_out_what_it_shows_before_the_runner_answers() {
+    for hold in [false, true] {
+        let mut session = crate::demo::held();
+        session.hold = hold;
+        let (mut screen, link) = live_with(session);
+        let switch = hold_switch(&screen);
+        screen.tree.set_focus(Some(switch));
+        press(&mut screen, noa_gpui_core::Key::Space);
+        assert_eq!(commands(&link), vec![Command::SetHold { hold: !hold }]);
+        let shown = if hold_shown(&screen) { "オン" } else { "オフ" };
+        let label = screen.tree.accessible_label(switch).unwrap_or_default();
+        assert!(
+            label.starts_with(&format!("ラウンドごとに停止: {shown}。")),
+            "from hold {hold}: shows {shown}, reads {label}"
+        );
+    }
 }

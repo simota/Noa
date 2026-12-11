@@ -13,7 +13,7 @@ use verify::model::types::{
     Session,
 };
 
-use super::{Action, caption, gap, spacer, tag};
+use super::{Action, caption, gap, spacer, state, tag};
 
 const BAR_WIDTH: f32 = 140.0;
 
@@ -32,11 +32,11 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     if receipt.failed.is_some() {
         ("失敗", Tone::Critical)
     } else if receipt.replied.is_some() {
-        ("提出済", Tone::Success)
+        ("提出済", Tone::Neutral)
     } else if receipt.started.is_some() {
-        ("作業中", Tone::Accent)
+        ("作業中", Tone::Neutral)
     } else if receipt.sent.is_some() {
-        ("送信済", Tone::Warning)
+        ("送信済", Tone::Neutral)
     } else {
         ("待機中", Tone::Neutral)
     }
@@ -235,11 +235,7 @@ pub(super) fn insert(
                     tree,
                     mid,
                     format!("再実行 {reran} / {asked}"),
-                    if reran == asked {
-                        Tone::Neutral
-                    } else {
-                        Tone::Accent
-                    },
+                    Tone::Neutral,
                 );
             }
             let mut warnings = [0; 3];
@@ -352,11 +348,11 @@ fn steps(tree: &mut UiTree, parent: WidgetId, session: &Session) {
         } else if i == at && session.phase() == Phase::Confirming {
             (format!("● {name}（確認待ち）"), Tone::Warning)
         } else if i == at {
-            (format!("● {name}"), Tone::Accent)
+            (format!("● {name}"), Tone::Neutral)
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };
-        tag(tree, parent, text, tone);
+        state(tree, parent, text, tone);
     }
 }
 
@@ -385,11 +381,11 @@ fn part_chip(
             .weight(600),
     );
     let Some(brief) = brief else {
-        tag(tree, chip, "判定待ち", Tone::Neutral);
+        state(tree, chip, "判定待ち", Tone::Neutral);
         return;
     };
     let (label, tone) = delivery(&brief.receipt);
-    tag(tree, chip, label, tone);
+    state(tree, chip, label, tone);
     if let Some(time) = elapsed(&brief.receipt, now) {
         caption(tree, chip, time);
     }
@@ -403,7 +399,7 @@ fn part_chip(
             (_, tone) if rerun.receipt.sent.is_some() => ("再実行中", tone),
             (_, tone) => ("再実行待ち", tone),
         };
-        tag(tree, chip, label, tone);
+        state(tree, chip, label, tone);
     }
 }
 

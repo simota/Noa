@@ -32,6 +32,9 @@ use super::columns::age;
 use super::organizer::Controls;
 use super::relations::{self, Summary};
 use super::style::{self, gap};
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::text::Text;
 
 /// A problem's or a failure's colour.
 const PROBLEM: Color = Color::hex(0xff9f0a);
@@ -78,15 +81,12 @@ pub(super) fn insert(
         Some(head),
         Tag::new(task.r#ref.badge()).tone(style::source_tone(task.r#ref.source())),
     );
-    tree.insert(
-        Some(head),
-        Tag::new(col.label()).tone(style::column_tone(col)),
-    );
+    state_mark(tree, head, Look::new(style::column_tone(col), col.label()));
     tree.insert(
         Some(pane),
         Label::new(task.title.clone())
             .font_size(crate::appearance::font(15.0))
-            .weight(700)
+            .weight(crate::chrome::text::STRONG)
             .wrap(true),
     );
     if !task.labels.is_empty() {
@@ -107,20 +107,16 @@ pub(super) fn insert(
 
     // What can be done with the task.
     let buttons = tree.insert(Some(pane), Container::wrapping_row(6.0, 6.0));
-    let mut button = |tree: &mut UiTree, parent, label: &str, intent: Intent| {
-        let id = tree.insert(
-            Some(parent),
-            Button::new(label).control_size(ControlSize::Small),
-        );
-        actions.push((id, intent));
-    };
     // While a run is live (also on a closed task): the run's ペインを開く,
     // below, instead. Never on a file that does not parse.
-    if runs::may_start(task, runs.first().copied()).is_ok() {
-        button(
-            tree,
-            buttons,
-            "実行 (X)",
+    let runnable = runs::may_start(task, runs.first().copied()).is_ok();
+    if runnable {
+        let id = tree.insert(
+            Some(buttons),
+            emphasis::button("実行 (X)", Emphasis::Primary).control_size(ControlSize::Small),
+        );
+        actions.push((
+            id,
             Intent::Run {
                 task: task.r#ref.clone(),
                 // The form chooses both.
@@ -128,8 +124,15 @@ pub(super) fn insert(
                 isolation: Isolation::Worktree,
                 auto: None,
             },
-        );
+        ));
     }
+    let mut button = |tree: &mut UiTree, parent, label: &str, intent: Intent| {
+        let id = tree.insert(
+            Some(parent),
+            Button::new(label).control_size(ControlSize::Small),
+        );
+        actions.push((id, intent));
+    };
     if task.problem.is_none() {
         button(
             tree,
@@ -239,9 +242,10 @@ pub(super) fn insert(
     if runs.is_empty() {
         muted(tree, pane, "まだ実行していません");
     }
-    for run in runs {
+    for (at, run) in runs.iter().enumerate() {
         let share = shares.map(|all| all.get(&run.run.run));
-        insert_run(tree, pane, run, share, now, &mut actions);
+        let lead = !runnable && at == 0;
+        insert_run(tree, pane, (run, lead), share, now, &mut actions);
     }
     DetailBuilt { actions, relations }
 }
@@ -298,7 +302,7 @@ fn insert_related(
             None => Line::plain(id.to_string()),
         })
         .collect();
-    groups.push(("実行", Tone::Accent, lines));
+    groups.push(("実行", Tone::Neutral, lines));
 
     let current = related.current().map(|v| v.no);
     // The current version first, then the others newest first.
@@ -520,7 +524,7 @@ pub(super) type Shares<'a> = Option<&'a BTreeMap<RunId, Status>>;
 fn insert_run(
     tree: &mut UiTree,
     parent: WidgetId,
-    view: &RunView,
+    (view, lead): (&RunView, bool),
     share: Option<Option<&Status>>,
     now: Millis,
     actions: &mut Vec<(WidgetId, Intent)>,
@@ -568,6 +572,15 @@ fn insert_run(
             .color(Role::Muted),
     );
     let buttons = tree.insert(Some(frame), Container::wrapping_row(6.0, 6.0));
+    if matches!(view.liveness, Liveness::Alive { .. }) {
+        let button = if lead {
+            emphasis::button("ペインを開く", Emphasis::Primary)
+        } else {
+            emphasis::button("ペインを開く", Emphasis::Normal)
+        };
+        let id = tree.insert(Some(buttons), button.control_size(ControlSize::Small));
+        actions.push((id, Intent::OpenPane(run.run.clone())));
+    }
     let mut button = |tree: &mut UiTree, label: &str, intent: Intent| {
         let id = tree.insert(
             Some(buttons),
@@ -575,9 +588,6 @@ fn insert_run(
         );
         actions.push((id, intent));
     };
-    if matches!(view.liveness, Liveness::Alive { .. }) {
-        button(tree, "ペインを開く", Intent::OpenPane(run.run.clone()));
-    }
     // Until the run is closed: an ended agent's float stays open on the
     // board until it is.
     if run.closed.is_none() {
@@ -694,13 +704,7 @@ fn liveness(liveness: &Liveness) -> &'static str {
 }
 
 fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
-    tree.insert(
-        Some(parent),
-        Label::new(text)
-            .font_size(crate::appearance::font(12.0))
-            .weight(700)
-            .color(Role::Muted),
-    );
+    tree.insert(Some(parent), Text::Heading.label(text).color(Role::Muted));
 }
 
 fn muted(tree: &mut UiTree, parent: WidgetId, text: &str) {

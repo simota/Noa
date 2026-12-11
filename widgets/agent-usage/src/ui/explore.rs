@@ -69,7 +69,7 @@ pub struct Explorer {
     list: WidgetId,
     scope: WidgetId,
     count: WidgetId,
-    notice: WidgetId,
+    pub notice: WidgetId,
 }
 
 impl Explorer {
@@ -77,22 +77,35 @@ impl Explorer {
         let host = tree.insert(
             Some(parent),
             Container::new(Style {
-                padding: Rect::length(style::GUTTER),
+                padding: Rect {
+                    left: length(style::GUTTER),
+                    right: length(style::GUTTER),
+                    top: length(crate::appearance::space(10.0)),
+                    bottom: length(crate::appearance::space(10.0)),
+                },
                 ..style::column(6.0)
             })
             .background(Role::Surface),
         );
-        let actions = tree.insert(Some(host), Container::new(style::wrap_row(8.0)));
-        let toggle = tree.insert(Some(actions), Button::new("プロジェクトを選択 (/)"));
-        let clear = tree.insert(Some(actions), Button::new("全プロジェクトに戻す"));
-        let json = tree.insert(Some(actions), Button::new("JSONをコピー"));
-        let csv = tree.insert(Some(actions), Button::new("CSVをコピー"));
-        let scope = tree.insert(
+        let actions = tree.insert(
             Some(host),
+            Container::new(Style {
+                align_items: noa_gpui_core::style::AlignItems::CENTER,
+                ..style::wrap_row(8.0)
+            }),
+        );
+        let scope = tree.insert(
+            Some(actions),
             Label::new("対象: 全プロジェクト")
-                .font_size(crate::appearance::font(12.0))
+                .font_size(crate::appearance::font(13.0))
+                .weight(600)
                 .wrap(true),
         );
+        let toggle = tree.insert(Some(actions), Button::new("プロジェクトを選択 (/)"));
+        let clear = tree.insert(Some(actions), Button::new("全プロジェクトに戻す"));
+        style::spacer(tree, actions);
+        let json = tree.insert(Some(actions), Button::new("JSONをコピー"));
+        let csv = tree.insert(Some(actions), Button::new("CSVをコピー"));
         let notice = tree.insert(
             Some(host),
             Label::new("")
@@ -119,6 +132,7 @@ impl Explorer {
         let next = tree.insert(Some(pages), Button::new("次の5件"));
         tree.set_hidden(panel, true);
         tree.set_hidden(clear, true);
+        tree.set_hidden(notice, true);
         Self {
             toggle,
             search,
@@ -153,6 +167,7 @@ impl Explorer {
 
     pub fn notice(&self, tree: &mut UiTree, text: impl Into<String>) {
         let text = text.into();
+        tree.set_hidden(self.notice, text.is_empty());
         tree.update::<Label, _>(self.notice, |label, cx| label.set_text(cx, text));
     }
 

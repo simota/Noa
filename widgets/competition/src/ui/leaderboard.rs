@@ -6,13 +6,14 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone};
+use noa_gpui_core::widgets::{Container, ControlSize, Label, Pressable, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use competition::model::aggregate::{PanelScores, SPREAD_WARN};
 use competition::model::types::{Brief, PartId, Participant, Round, RoundKind, RoundNo, Session};
 
-use super::{Action, caption, gap, heading, keep_scroll, scroll_column, spacer, tag};
+use super::{Action, caption, disclosure, gap, heading, keep_scroll, scroll_column, spacer, tag};
+use crate::chrome::emphasis::{Emphasis, button};
 
 pub(super) fn insert(
     tree: &mut UiTree,
@@ -28,7 +29,7 @@ pub(super) fn insert(
         if can_focus {
             let btn = tree.insert(
                 Some(row),
-                Button::new("ペインを開く").control_size(ControlSize::Small),
+                button("ペインを開く", Emphasis::Quiet).control_size(ControlSize::Small),
             );
             actions.push((btn, Action::FocusPane(part.clone())));
         }
@@ -37,13 +38,14 @@ pub(super) fn insert(
     spacer(tree, header);
     let details = tree.insert(
         Some(header),
-        Button::new(if expanded {
-            "詳細を閉じる"
-        } else {
-            "スコアの詳細"
-        })
-        .control_size(ControlSize::Small)
-        .selected(expanded),
+        disclosure(
+            if expanded {
+                "詳細を閉じる"
+            } else {
+                "スコアの詳細"
+            },
+            expanded,
+        ),
     );
     actions.push((details, Action::ToggleScoreDetails));
     let list = scroll_column(tree, host, 10.0);
@@ -87,17 +89,15 @@ pub(super) fn insert(
                 .align_items(AlignItems::CENTER)
                 .gap(crate::appearance::space(6.0)),
         );
-        let rank_label = if is_winner {
-            format!("🏆 #{} {part}", idx + 1)
-        } else {
-            format!("#{} {part}", idx + 1)
-        };
         tree.insert(
             Some(top),
-            Label::new(rank_label)
+            Label::new(format!("#{} {part}", idx + 1))
                 .font_size(crate::appearance::font(14.0))
                 .weight(600),
         );
+        if is_winner {
+            tag(tree, top, "優勝", Tone::Success);
+        }
         spacer(tree, top);
         let score_hist = session.score_history(part);
         // Which model and effort this entry runs on: what tells two entries
@@ -110,7 +110,7 @@ pub(super) fn insert(
         } else if let Some(&(_, score)) = score_hist.last() {
             tag(tree, top, format!("{score} pt"), Tone::Neutral);
         } else {
-            tag(tree, top, "未採点", Tone::Neutral);
+            super::state(tree, top, "未採点", Tone::Neutral);
         }
 
         if expanded && !session.is_panel() && !score_hist.is_empty() {
@@ -133,16 +133,30 @@ pub(super) fn insert(
                 Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
             );
             if let Some((no, brief)) = brief {
-                let (status_text, tone) = super::progress::delivery(&brief.receipt);
-                tag(tree, row, format!("R{no} {status_text}"), tone);
+                super::progress::receipt_state(tree, row, &format!("R{no}"), &brief.receipt);
             }
             spacer(tree, row);
             focus_button(tree, row, actions, part);
             let btn = tree.insert(
                 Some(row),
-                Button::new(if is_selected { "解除" } else { "絞込" })
-                    .control_size(ControlSize::Small)
-                    .selected(is_selected),
+                button(
+                    if is_selected {
+                        "絞込を解除"
+                    } else {
+                        "絞込"
+                    },
+                    Emphasis::Quiet,
+                )
+                .control_size(ControlSize::Small)
+                .selected(is_selected),
+            );
+            tree.set_accessible_label(
+                btn,
+                if is_selected {
+                    format!("{part} の絞込を解除")
+                } else {
+                    format!("{part} の成果物だけを表示")
+                },
             );
             let action = if is_selected {
                 Action::ClearPartFilter
@@ -194,20 +208,48 @@ pub(super) fn insert(
     );
 
     let active_no = selected_round.or_else(|| session.current_round().map(|r| r.no));
+    let current_no = session.current_round().map(|r| r.no);
+    let rounds = tree.insert(Some(list), Container::column());
     for round in session.rounds.iter().rev() {
         let is_active = active_no == Some(round.no);
-        let badge = match round.kind {
-            RoundKind::Blind => "🔒 ブラインド",
-            RoundKind::Reveal => "👁 相互閲覧",
+        let kind = match round.kind {
+            RoundKind::Blind => "ブラインド",
+            RoundKind::Reveal => "相互閲覧",
         };
-        let label = format!("R{} · {badge}", round.no);
-        let btn = tree.insert(
-            Some(list),
-            Button::new(label)
-                .control_size(ControlSize::Small)
-                .selected(is_active),
+        let row = tree.insert(
+            Some(rounds),
+            Pressable::new(Style {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                gap: gap(8.0),
+                padding: LayoutRect {
+                    left: length(crate::appearance::space(10.0)),
+                    right: length(crate::appearance::space(10.0)),
+                    top: length(crate::appearance::space(5.0)),
+                    bottom: length(crate::appearance::space(5.0)),
+                },
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            })
+            .label(format!("ラウンド {} ({kind}) を表示", round.no))
+            .radius(6.0)
+            .selected(is_active),
         );
-        actions.push((btn, Action::SelectRound(round.no)));
+        tree.insert(
+            Some(row),
+            Label::new(format!("R{}", round.no))
+                .font_size(crate::appearance::font(13.0))
+                .weight(600),
+        );
+        caption(tree, row, kind);
+        if current_no == Some(round.no) && !session.closed {
+            spacer(tree, row);
+            caption(tree, row, "現在");
+        }
+        actions.push((row, Action::SelectRound(round.no)));
     }
 }
 
@@ -229,7 +271,7 @@ fn panel_scores(
             .unwrap_or_else(|| "—".to_owned())
     };
     let Some(&(last, _)) = score_hist.last() else {
-        tag(tree, top, "未採点", Tone::Neutral);
+        super::state(tree, top, "未採点", Tone::Neutral);
         return;
     };
     tag(tree, top, format!("{} pt", label(last)), Tone::Neutral);
@@ -250,7 +292,12 @@ fn panel_scores(
             if expanded {
                 super::note(tree, row, judge_scores(&panel));
             }
-            tag(tree, row, format!("⚠ 差 {}", panel.spread()), Tone::Warning);
+            tag(
+                tree,
+                row,
+                format!("審判間の差 {}", panel.spread()),
+                Tone::Warning,
+            );
         } else if expanded {
             super::note(tree, card, judge_line(&panel));
         }
@@ -337,8 +384,7 @@ fn judge_card(
     if let Some(cur) = session.current_round()
         && let Some(brief) = judge_status_brief(session, cur, judge)
     {
-        let (status_text, tone) = super::progress::delivery(&brief.receipt);
-        tag(tree, row, format!("R{} {status_text}", cur.no), tone);
+        super::progress::receipt_state(tree, row, &format!("R{}", cur.no), &brief.receipt);
     }
     spacer(tree, row);
     focus_button(tree, row, actions, &judge.id);

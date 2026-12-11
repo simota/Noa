@@ -47,13 +47,17 @@ pub(super) fn wide(tree: &mut UiTree, id: WidgetId) {
 }
 
 pub(super) fn reading_width(tree: &mut UiTree, id: WidgetId, max: f32) {
+    tree.set_inline_style(id, reading_patch(max));
+}
+
+pub(super) fn reading_patch(max: f32) -> StylePatch {
     let mut patch = StylePatch::default();
     patch.width = Some(Length::Percent(1.0));
     patch.min_width = Some(Length::Px(0.0));
     patch.max_width = Some(Length::Px(max));
     patch.margin[1] = Some(Length::Auto);
     patch.margin[3] = Some(Length::Auto);
-    tree.set_inline_style(id, patch);
+    patch
 }
 
 pub(super) fn pill(tree: &mut UiTree, id: WidgetId, primary: bool) {

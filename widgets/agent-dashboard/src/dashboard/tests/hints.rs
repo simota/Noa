@@ -10,14 +10,14 @@ fn the_header_holds_no_counts_longest_or_chips() {
     for digit in ['2', '3', '4', '5'] {
         press(&mut dashboard, &mut text, digit, Modifiers::default());
         let tree = &dashboard.tree;
-        let header = texts_under(tree, dashboard.header.bar);
+        let header = texts_under(tree, dashboard.header.band.bar);
         for gone in ["承認 ", "質問 ", "失敗 ", "静止 ", "最長", "作業中", "完了"] {
             assert!(
                 !header.iter().any(|t| t.starts_with(gone)),
                 "{digit}: {gone:?} in {header:?}"
             );
         }
-        let mut under = vec![dashboard.header.bar];
+        let mut under = vec![dashboard.header.band.bar];
         while let Some(id) = under.pop() {
             if let Some(kbd) = tree.get::<Kbd>(id) {
                 assert_eq!(kbd.keys(), ["?".to_owned()].as_slice(), "{digit}");

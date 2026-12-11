@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView,
-    SelectionChanged, TextArea, TextChanged, TextField, TextView,
+    Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView, SegmentMode,
+    SegmentedControl, SelectionChanged, Tag, TextArea, TextChanged, TextField, TextView, Tone,
 };
 use noa_gpui_core::{
     Event, Key, Length, Message, PointerButton, Role, Style, StylePatch, UiTree, WidgetId,
@@ -26,12 +26,84 @@ use workflow::runner::{Connection, Intent, View};
 
 use editor::Editor;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+use crate::chrome::alert::{self, Alert};
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::header::{self, Header};
+use crate::chrome::link;
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::status::{self, Presence, StatusBar};
+use crate::chrome::text::Text;
+
+const SCREEN_NAME: &str = "Workflow";
+const STATUS_WIDTH: (f32, f32) = (140.0, 360.0);
+
+struct Chrome {
+    band: Header,
+    state_tag: WidgetId,
+    state_word: WidgetId,
+    prepare: WidgetId,
+    validate: WidgetId,
+    save: WidgetId,
+    nav: WidgetId,
+    views: WidgetId,
+    toolbar: WidgetId,
+}
+
+fn insert_chrome(tree: &mut UiTree, root: WidgetId) -> Chrome {
+    let band = header::header(tree, root, SCREEN_NAME);
+    let state_tag = tree.insert(Some(band.tags), Tag::new(""));
+    let state_word = tree.insert(Some(band.tags), Text::Note.label(""));
+    let action =
+        |label: &str| emphasis::button(label, Emphasis::Normal).control_size(ControlSize::Small);
+    let prepare = tree.insert(Some(band.actions), action("新しい実行を準備"));
+    let validate = tree.insert(
+        Some(band.actions),
+        action("フローを検査").tooltip("型・接続・到達性・承認条件・上限を確認します"),
+    );
+    let save = tree.insert(Some(band.actions), action("保存"));
+    let nav = tree.insert(
+        Some(root),
+        Container::wrapping_row(14.0, 6.0)
+            .padding(crate::appearance::space(8.0))
+            .align_items(AlignItems::CENTER)
+            .background(Role::Surface),
+    );
+    let views = tree.insert(Some(nav), Container::row());
+    let toolbar = tree.insert(
+        Some(nav),
+        Container::wrapping_row(6.0, 6.0).align_items(AlignItems::CENTER),
+    );
+    Chrome {
+        band,
+        state_tag,
+        state_word,
+        prepare,
+        validate,
+        save,
+        nav,
+        views,
+        toolbar,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Plan,
     Build,
     Run,
     History,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Plan => "依頼・計画",
+            Tab::Build => "構築",
+            Tab::Run => "実行",
+            Tab::History => "履歴",
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -136,25 +208,32 @@ struct Drag {
 
 pub(crate) struct WorkflowScreen {
     tree: UiTree,
-    header: WidgetId,
-    status: WidgetId,
-    footer: WidgetId,
+    header: Chrome,
+    status_bar: StatusBar,
+    alert: Alert,
+    problem: Option<(Look, String)>,
+    view_tabs: Vec<Tab>,
+    views: Option<WidgetId>,
     body: WidgetId,
     palette: WidgetId,
     canvas_host: Option<WidgetId>,
     canvas: Option<canvas::Canvas>,
     inspector: Option<WidgetId>,
+    decision_dock: Option<(WidgetId, WidgetId)>,
+    canvas_follow: bool,
+    canvas_auto: Option<Point>,
+    follow_pending: bool,
+    showing_run: bool,
     actions: Vec<(WidgetId, Action)>,
     fields: Vec<(WidgetId, Field)>,
     origin_task: Option<workflow::tasks::TaskOrigin>,
     has_ember_draft: bool,
     preset_name: String,
-    save_button: WidgetId,
-    start_button: WidgetId,
     editor: Editor,
     view: View,
     channel: Option<Channel>,
     demo: bool,
+    saved_sample: bool,
     tab: Tab,
     selected_run: Option<String>,
     preparing_run: bool,
@@ -194,6 +273,34 @@ fn clipped(value: &str, count: usize) -> String {
         format!("{part}…")
     } else {
         part
+    }
+}
+
+fn event_label(kind: &str) -> &str {
+    match kind {
+        "created" => "作成",
+        "scheduled" => "予定",
+        "started" => "開始",
+        "observed" => "観測",
+        "succeeded" => "完了",
+        "failed" => "失敗",
+        "timeout" => "時間切れ",
+        "retry" | "retry_scheduled" => "再試行",
+        "retry_target" => "再試行の対象",
+        "repair" => "修正",
+        "paused" => "一時停止",
+        "resumed" => "再開",
+        "reconciling" => "照合",
+        "cancel_requested" => "停止を要求",
+        "canceled" => "停止",
+        "approval_waiting" => "承認待ち",
+        "approved" => "承認",
+        "approval_invalidated" | "invalidated" => "無効化",
+        "target_changed" => "対象の変更",
+        "limit_reached" => "上限到達",
+        "cost_observed" => "費用を取得",
+        "cost_unknown" => "費用不明",
+        other => other,
     }
 }
 
@@ -252,9 +359,7 @@ impl WorkflowScreen {
                 version: 0,
                 run: Some(run),
                 connection: Connection::Disconnected("保存済みの実行を閲覧中".into()),
-                notice: Some(
-                    "保存済みの実行です。エージェントの起動や結果の再利用は行いません。".into(),
-                ),
+                notice: None,
                 can_control: false,
                 deferred: false,
                 presets: Vec::new(),
@@ -270,8 +375,8 @@ impl WorkflowScreen {
     pub fn demo(kind: &str) -> Self {
         if kind == "saved" {
             let mut screen = Self::saved(workflow::model::Run::demo());
-            screen.notice =
-                "保存済み実行の表示サンプル · 読み取り専用です。実処理は実行しません。".into();
+            screen.saved_sample = true;
+            screen.notice.clear();
             return screen;
         }
         let run = match kind {
@@ -356,90 +461,26 @@ impl WorkflowScreen {
             None,
             Container::new(style::root()).background(Role::Background),
         );
-        let top = tree.insert(
-            Some(root),
-            Container::wrapping_row(20.0, 10.0)
-                .padding(crate::appearance::space(20.0))
-                .align_items(AlignItems::CENTER),
-        );
-        let title = tree.insert(
-            Some(top),
-            Container::column()
-                .grow(1.0)
-                .gap(crate::appearance::space(5.0)),
-        );
-        tree.insert(
-            Some(title),
-            Label::new("N O A   /   D E V E L O P M E N T")
-                .font_size(crate::appearance::font(10.0))
-                .weight(600)
-                .color(Role::Muted),
-        );
-        let header = tree.insert(
-            Some(title),
-            Label::new("Workflow")
-                .font_size(crate::appearance::font(26.0))
-                .weight(650),
-        );
-        let buttons = tree.insert(
-            Some(top),
-            Container::row()
-                .gap(crate::appearance::space(8.0))
-                .align_items(AlignItems::CENTER),
-        );
-        let save_button = tree.insert(Some(buttons), Button::new("保存"));
-        let validate = tree.insert(Some(buttons), Button::new("検証"));
-        let start_button = tree.insert(Some(buttons), Button::new("依頼・計画"));
-        let nav = tree.insert(
-            Some(root),
-            Container::wrapping_row(8.0, 6.0)
-                .padding(crate::appearance::space(12.0))
-                .background(Role::Surface),
-        );
-        let plan = tree.insert(Some(nav), Button::new("依頼・計画"));
-        let build = tree.insert(Some(nav), Button::new("構築"));
-        let run = tree.insert(Some(nav), Button::new("実行"));
-        let history = tree.insert(Some(nav), Button::new("履歴"));
-        let status = tree.insert(
-            Some(nav),
-            Label::new("")
-                .font_size(crate::appearance::font(12.0))
-                .color(Role::Muted),
-        );
+        let header = insert_chrome(&mut tree, root);
+        let (alert, _) = alert::alert(&mut tree, root);
         let palette = tree.insert(
             Some(root),
             Container::wrapping_row(8.0, 8.0)
-                .padding(crate::appearance::space(12.0))
+                .padding(crate::appearance::space(10.0))
                 .background(Role::SurfaceAlt),
         );
         let body = tree.insert(Some(root), Container::new(style::column()));
-        let bottom = tree.insert(
-            Some(root),
-            Container::row()
-                .padding(crate::appearance::space(10.0))
-                .background(Role::Surface),
-        );
-        let footer = tree.insert(
-            Some(bottom),
-            Label::new("")
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted)
-                .wrap(true)
-                .max_lines(3),
-        );
+        let (status_bar, _) = status::status_bar(&mut tree, root, STATUS_WIDTH);
         let mut actions = vec![
-            (save_button, Action::Save),
-            (validate, Action::Validate),
-            (start_button, Action::Prepare),
-            (plan, Action::Tab(Tab::Plan)),
-            (build, Action::Tab(Tab::Build)),
-            (run, Action::Tab(Tab::Run)),
-            (history, Action::Tab(Tab::History)),
+            (header.save, Action::Save),
+            (header.validate, Action::Validate),
+            (header.prepare, Action::Prepare),
         ];
         for kind in NodeKind::ALL {
             let button = tree.insert(
                 Some(palette),
-                Button::new(format!("＋ {}", kind.label())).control_size(ControlSize::Small),
+                emphasis::button(format!("＋ {}", kind.label()), Emphasis::Normal)
+                    .control_size(ControlSize::Small),
             );
             actions.push((button, Action::Add(kind)));
         }
@@ -462,24 +503,31 @@ impl WorkflowScreen {
         Self {
             tree,
             header,
-            status,
-            footer,
+            status_bar,
+            alert,
+            problem: None,
+            view_tabs: Vec::new(),
+            views: None,
             body,
             palette,
             canvas_host: None,
             canvas: None,
             inspector: None,
+            decision_dock: None,
+            canvas_follow: true,
+            canvas_auto: None,
+            follow_pending: false,
+            showing_run: false,
             actions,
             fields: Vec::new(),
             origin_task: None,
             has_ember_draft: false,
             preset_name: String::new(),
-            save_button,
-            start_button,
             editor,
             view,
             channel,
             demo,
+            saved_sample: false,
             tab,
             selected_run: None,
             preparing_run,
@@ -523,7 +571,7 @@ impl WorkflowScreen {
     fn button(&mut self, parent: WidgetId, title: impl Into<String>, action: Action) -> WidgetId {
         let id = self.tree.insert(
             Some(parent),
-            Button::new(title).control_size(ControlSize::Small),
+            emphasis::button(title, Emphasis::Normal).control_size(ControlSize::Small),
         );
         if matches!(
             action,
@@ -539,14 +587,20 @@ impl WorkflowScreen {
         self.actions.push((id, action));
         id
     }
-    fn section(&mut self, parent: WidgetId, title: &str) {
-        self.tree.insert(
+    fn state_row(&mut self, parent: WidgetId, subject: Option<String>, look: Look) {
+        let row = self.tree.insert(
             Some(parent),
-            Label::new(title)
-                .font_size(crate::appearance::font(11.0))
-                .weight(650)
-                .color(Role::Muted),
+            Container::row()
+                .gap(crate::appearance::space(8.0))
+                .align_items(AlignItems::CENTER),
         );
+        if let Some(subject) = subject {
+            self.tree.insert(Some(row), Text::Body.label(subject));
+        }
+        state_mark(&mut self.tree, row, look);
+    }
+    fn section(&mut self, parent: WidgetId, title: &str) {
+        self.tree.insert(Some(parent), Text::Heading.label(title));
     }
 
     fn evidence_buttons(
@@ -627,6 +681,17 @@ impl WorkflowScreen {
         self.fields.push((id, field));
         id
     }
+    fn short_input(&mut self, parent: WidgetId, label: &str, value: String, field: Field) {
+        self.label(parent, label, 11.0, true);
+        let id = self.tree.insert(
+            Some(parent),
+            TextField::new(label, crate::appearance::font(125.0)),
+        );
+        self.tree
+            .update::<TextField, _>(id, |f, cx| f.set_text(cx, value));
+        self.tree.set_accessible_label(id, label);
+        self.fields.push((id, field));
+    }
     fn area(
         &mut self,
         parent: WidgetId,
@@ -657,6 +722,84 @@ impl WorkflowScreen {
         self.fields.retain(|(id, _)| self.tree.contains(*id));
     }
 
+    fn presence(&self) -> Presence {
+        if self.saved_sample {
+            return Presence::demo("保存済み実行のサンプル。閲覧専用で実処理は行いません");
+        }
+        if self.demo {
+            return Presence::demo("実エージェントの起動・PR作成は行いません");
+        }
+        if self.is_saved_run() {
+            return crate::chrome::readonly::read_only(
+                "エージェントの起動や結果の再利用は行いません",
+            );
+        }
+        match &self.view.connection {
+            Connection::Disconnected(reason) => link::disconnected(reason.clone()),
+            _ if !self.view.can_control && self.channel.is_some() => Presence::new(
+                "監視中",
+                Tone::Warning,
+                "実行サービスの操作権を待っています。変更操作はできません",
+            ),
+            _ if self.view.deferred => Presence::new(
+                "開始待ち",
+                Tone::Neutral,
+                "保存済みの実行は自動再開しません",
+            ),
+            Connection::Connected => link::connected(""),
+            Connection::Connecting => link::connecting(""),
+        }
+    }
+
+    fn available_tabs(&self) -> Vec<Tab> {
+        if self.is_saved_run() {
+            vec![Tab::Run, Tab::History]
+        } else {
+            vec![Tab::Plan, Tab::Build, Tab::Run, Tab::History]
+        }
+    }
+
+    fn sync_views(&mut self, text: &mut TextStore) {
+        let tabs = self.available_tabs();
+        if self.views.is_none() || tabs != self.view_tabs {
+            let labels: Vec<_> = tabs.iter().map(|tab| tab.label()).collect();
+            let selected = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+            for child in self.tree.children(self.header.views).to_vec() {
+                self.tree.remove(child, text);
+            }
+            let views = self.tree.insert(
+                Some(self.header.views),
+                SegmentedControl::new(labels, SegmentMode::SelectOne)
+                    .control_size(control_size(ControlSize::Regular))
+                    .with_selected(&[selected]),
+            );
+            self.tree.set_accessible_label(views, "表示");
+            self.views = Some(views);
+            self.view_tabs = tabs;
+        }
+    }
+
+    fn show_state(&mut self, look: Look) {
+        let attention = look.needs_attention();
+        self.tree
+            .update::<Tag, _>(self.header.state_tag, |tag, cx| {
+                tag.set_text(cx, look.label.clone());
+                tag.set_tone(cx, look.tone);
+            });
+        let ink = look.ink(self.tree.theme());
+        self.tree
+            .update::<Label, _>(self.header.state_word, |label, cx| {
+                label.set_text(cx, look.label);
+                label.set_color(cx, ink);
+            });
+        self.tree.set_hidden(self.header.state_tag, !attention);
+        self.tree.set_hidden(self.header.state_word, attention);
+    }
+
+    fn prepare_opens_run(&self) -> bool {
+        self.is_saved_run() || !self.can_start_run() && !self.planning_busy()
+    }
+
     fn status(&mut self) {
         let read_only = self.is_saved_run();
         let repo = self
@@ -666,44 +809,34 @@ impl WorkflowScreen {
             .unwrap_or_default()
             .to_string_lossy();
         let changed = self.editor.dirty() || self.form.dirty;
-        let title = format!(
-            "{}{}",
+        let context = format!(
+            "{repo} · {}{}",
             self.editor.definition.name,
-            if changed { "  ·" } else { "" }
-        );
-        self.tree
-            .update::<Label, _>(self.header, |label, cx| label.set_text(cx, title));
-        let connection = if read_only {
-            "保存済みの実行 · 読み取り専用"
-        } else if self.demo {
-            "表示サンプル"
-        } else if !self.view.can_control && self.channel.is_some() {
-            "監視中 · 実行サービスの操作権を待機"
-        } else if self.view.deferred {
-            "開始待ち · 保存済み実行は自動再開しません"
-        } else {
-            match self.view.connection {
-                Connection::Connected => "Noa 接続済み",
-                Connection::Connecting => "接続中",
-                Connection::Disconnected(_) => "Noa 未接続",
+            if changed {
+                " · 未保存の変更あり"
+            } else {
+                ""
             }
-        };
-        let state = if self.planning_busy() {
-            "Noaが工程を作成中"
+        );
+        header::set_context(&mut self.tree, &self.header.band, &context);
+        let look = if self.cannot_open() {
+            Look::new(Tone::Critical, "開けません")
+        } else if self.planning_busy() {
+            Look::new(Tone::Neutral, "Noaが工程を作成中")
         } else if self.preparing_run {
-            "新しい実行の準備"
+            Look::new(Tone::Neutral, "新しい実行の準備")
         } else {
             self.view
                 .run
                 .as_ref()
-                .map_or("実行なし", |r| r.state.label())
+                .map_or(Look::new(Tone::Neutral, "実行なし"), |run| {
+                    style::state_look(run.state)
+                })
         };
-        let line = format!("{repo}   /   {connection}   /   {state}");
-        self.tree
-            .update::<Label, _>(self.status, |label, cx| label.set_text(cx, line));
+        self.show_state(look);
         let validation = self.editor.definition.validate();
-        let default = if self.editor.conflict {
-            "保存競合があります。ドラフトを保持しています。設定から保存済みの内容を確認してください。".into()
+        let default = if read_only {
+            "保存済みの実行を閲覧しています · 工程を選ぶと成果物と根拠を確認できます".into()
         } else if let Some(source) = &self.editor.source {
             format!("接続元: {source}  ·  接続先の入力ポートを選択  ·  Escで解除")
         } else if !validation.is_empty() {
@@ -712,13 +845,17 @@ impl WorkflowScreen {
                 validation.len(),
                 validation[0].message
             )
-        } else if self.demo {
-            "表示サンプル · 編集操作を試せます。実エージェントの起動・PR作成は行いません。".into()
         } else if self.tab == Tab::Plan && self.view.planning.is_none() {
             "依頼を入力してNoaに工程の作成を依頼できます。作成後も工程の変更・追加ができます。"
                 .into()
         } else if changed {
             "未保存の編集があります · ⌘/Ctrl S で保存 · 実行中のフローには影響しません".into()
+        } else if self.tab == Tab::Run {
+            "工程を選ぶと、進行状況・成果物・根拠を確認できます".into()
+        } else if self.tab == Tab::History && self.view.run.is_some() {
+            "記録の「工程を見る」で、その工程の詳細へ移動します".into()
+        } else if self.demo {
+            "編集操作を試せます · ポートをつないで構築 · ノードをドラッグ · 矢印キーで移動 · ⌘/Ctrl Zで戻す".into()
         } else {
             "保存済み · ポートをつないで構築 · ノードをドラッグ · 矢印キーで移動 · ⌘/Ctrl Zで戻す"
                 .into()
@@ -728,41 +865,66 @@ impl WorkflowScreen {
         } else {
             self.notice.clone()
         };
-        self.tree
-            .update::<Label, _>(self.footer, |label, cx| label.set_text(cx, footer));
+        let presence = self.presence();
+        status::show_status(&mut self.tree, &self.status_bar, Some(&presence), &footer);
+        let alert = self.problem.clone().or_else(|| {
+            self.editor.conflict.then(|| {
+                (
+                    Look::new(Tone::Warning, "保存競合"),
+                    "別の場所で保存された内容と競合しました。編集中のドラフトは保持しています。フロー設定の「保存済みの内容に戻す」で、保存済みの内容を確認できます。".to_string(),
+                )
+            })
+        });
+        alert::show_alert(
+            &mut self.tree,
+            &self.alert,
+            alert
+                .as_ref()
+                .map(|(look, body)| (look.clone(), body.as_str())),
+        );
         self.tree.set_enabled(
-            self.save_button,
+            self.header.save,
             (self.demo || self.channel.is_some())
                 && self.view.can_control
                 && changed
                 && !self.editor.conflict
                 && self.editor.pending_save.is_none(),
         );
+        let cannot_open = self.cannot_open();
         self.tree
-            .update::<Button, _>(self.start_button, |button, cx| {
+            .set_hidden(self.header.save, read_only || cannot_open);
+        self.tree
+            .set_hidden(self.header.validate, read_only || cannot_open);
+        self.tree.set_hidden(self.header.nav, cannot_open);
+        let opens_run = self.prepare_opens_run();
+        self.tree
+            .update::<Button, _>(self.header.prepare, |button, cx| {
                 button.set_label(
                     cx,
-                    if read_only
-                        || self
-                            .view
-                            .run
-                            .as_ref()
-                            .is_some_and(|r| r.nodes.values().any(|n| n.state.active()))
-                    {
+                    if opens_run {
                         "実行を表示"
                     } else {
-                        "依頼・計画"
+                        "新しい実行を準備"
                     },
                 )
             });
+        let already_there = if opens_run {
+            self.tab == Tab::Run && !self.preparing_run
+        } else {
+            self.tab == Tab::Plan
+        };
+        self.tree
+            .set_hidden(self.header.prepare, already_there || cannot_open);
+        if let Some(views) = self.views
+            && let Some(index) = self.view_tabs.iter().position(|tab| *tab == self.tab)
+        {
+            self.tree
+                .update::<SegmentedControl, _>(views, |control, cx| {
+                    control.set_selected(cx, &[index])
+                });
+        }
         for (id, action) in &self.actions {
             match action {
-                Action::Tab(tab) => {
-                    self.tree
-                        .update::<Button, _>(*id, |b, cx| b.set_selected(cx, *tab == self.tab));
-                    self.tree
-                        .set_enabled(*id, !read_only || matches!(tab, Tab::Run | Tab::History));
-                }
                 Action::Validate => self.tree.set_enabled(*id, !read_only),
                 Action::Undo => self
                     .tree
@@ -841,11 +1003,55 @@ impl WorkflowScreen {
             .set_hidden(self.palette, !self.show_palette || self.tab != Tab::Build);
     }
 
+    fn divider(&mut self, parent: WidgetId) {
+        self.tree.insert(
+            Some(parent),
+            Container::new(Style {
+                size: LayoutSize {
+                    width: length(1.0),
+                    height: length(crate::appearance::font(18.0)),
+                },
+                ..Default::default()
+            })
+            .background(Role::Separator),
+        );
+    }
+
+    fn quiet_button(
+        &mut self,
+        parent: WidgetId,
+        title: impl Into<String>,
+        action: Action,
+    ) -> WidgetId {
+        let id = self.tree.insert(
+            Some(parent),
+            emphasis::button(title, Emphasis::Quiet).control_size(ControlSize::Small),
+        );
+        self.actions.push((id, action));
+        id
+    }
+
+    fn primary_button(
+        &mut self,
+        parent: WidgetId,
+        title: impl Into<String>,
+        action: Action,
+    ) -> WidgetId {
+        let id = self
+            .tree
+            .insert(Some(parent), emphasis::button(title, Emphasis::Primary));
+        self.actions.push((id, action));
+        id
+    }
+
     fn build_body(&mut self, text: &mut TextStore) {
+        self.sync_views(text);
+        self.clear(self.header.toolbar, text);
         self.clear(self.body, text);
         self.canvas_host = None;
         self.canvas = None;
         self.inspector = None;
+        self.decision_dock = None;
         if let Some((title, body)) = self.evidence_preview.clone() {
             let bar = self.tree.insert(
                 Some(self.body),
@@ -877,7 +1083,7 @@ impl WorkflowScreen {
             self.status();
             return;
         }
-        if self.channel.is_none() && !self.demo && !self.is_saved_run() {
+        if self.cannot_open() {
             let content = self.tree.insert(
                 Some(self.body),
                 Container::column()
@@ -920,16 +1126,15 @@ impl WorkflowScreen {
             self.status();
             return;
         }
-        let toolbar = self.tree.insert(
-            Some(self.body),
-            Container::wrapping_row(6.0, 6.0).padding(crate::appearance::space(10.0)),
-        );
+        let toolbar = self.header.toolbar;
         if self.tab == Tab::Build {
             self.button(toolbar, "＋ 工程", Action::Palette);
-            self.button(toolbar, "設定", Action::Settings);
+            self.button(toolbar, "フロー設定", Action::Settings);
+            self.divider(toolbar);
             self.button(toolbar, "元に戻す", Action::Undo);
             self.button(toolbar, "やり直す", Action::Redo);
             self.button(toolbar, "整列", Action::Arrange);
+            self.divider(toolbar);
         } else if !self.is_saved_run() {
             self.button(toolbar, "再接続", Action::Refresh);
             if let Some(run) = &self.view.run {
@@ -952,16 +1157,19 @@ impl WorkflowScreen {
                     self.button(toolbar, "停止", Action::Cancel);
                 }
             }
+            self.divider(toolbar);
+        } else {
+            self.divider(toolbar);
         }
-        self.button(toolbar, "−", Action::Zoom(-0.1));
+        self.quiet_button(toolbar, "−", Action::Zoom(-0.1));
         self.label(
             toolbar,
             format!("{}%", (self.zoom * 100.0).round() as u32),
             11.0,
             true,
         );
-        self.button(toolbar, "＋", Action::Zoom(0.1));
-        self.button(toolbar, "全体", Action::Fit);
+        self.quiet_button(toolbar, "＋", Action::Zoom(0.1));
+        self.quiet_button(toolbar, "全体", Action::Fit);
         if self.narrow {
             self.button(
                 toolbar,
@@ -985,8 +1193,15 @@ impl WorkflowScreen {
             }),
         );
         if !self.narrow || !self.detail_only {
-            let host = self.tree.insert(
+            let column = self.tree.insert(
                 Some(row),
+                Container::new(Style {
+                    flex_direction: FlexDirection::Column,
+                    ..style::fill()
+                }),
+            );
+            let host = self.tree.insert(
+                Some(column),
                 ScrollView::new(style::fill())
                     .horizontal(true)
                     .vertical(true),
@@ -994,6 +1209,14 @@ impl WorkflowScreen {
             self.tree.set_autosave_name(host, "workflow/canvas");
             self.canvas_host = Some(host);
             self.build_canvas(text);
+            let legend = self.legend();
+            if !legend.is_empty() {
+                let line = self.tree.insert(
+                    Some(column),
+                    Container::row().padding(crate::appearance::space(8.0)),
+                );
+                self.label(line, legend, 11.0, true);
+            }
         }
         if !self.narrow || self.detail_only {
             let pane = self.tree.insert(
@@ -1006,7 +1229,7 @@ impl WorkflowScreen {
                         width: if self.narrow {
                             noa_gpui_core::style::auto()
                         } else {
-                            length(308.0)
+                            length(crate::appearance::font(308.0))
                         },
                         height: noa_gpui_core::style::auto(),
                     },
@@ -1028,10 +1251,53 @@ impl WorkflowScreen {
                     .padding(crate::appearance::space(18.0))
                     .gap(crate::appearance::space(10.0)),
             );
+            let dock = self.tree.insert(Some(pane), Container::column());
+            self.divider_line(dock);
+            let decision = self.tree.insert(
+                Some(dock),
+                Container::column()
+                    .padding(crate::appearance::space(18.0))
+                    .gap(crate::appearance::space(8.0)),
+            );
             self.inspector = Some(content);
+            self.decision_dock = Some((dock, decision));
             self.build_inspector(text);
         }
+        let showing_run = self.tab == Tab::Run && !self.preparing_run && self.view.run.is_some();
+        if showing_run && !self.showing_run {
+            self.follow_attention(true);
+        }
+        self.showing_run = showing_run;
         self.status();
+    }
+
+    fn shown_definition(&self) -> &WorkflowDefinition {
+        if self.tab == Tab::Build || self.preparing_run {
+            &self.editor.definition
+        } else {
+            self.view
+                .run
+                .as_ref()
+                .map_or(&self.editor.definition, |r| &r.definition)
+        }
+    }
+
+    fn legend(&self) -> String {
+        let mut parts = Vec::new();
+        if self.tab == Tab::Build {
+            parts.push("● 出力 → ○ 入力 でつなぐ");
+        } else if self.view.run.is_some() && !self.preparing_run {
+            parts.push("濃い線: 受け渡し済み");
+        }
+        let definition = self.shown_definition();
+        if definition
+            .edges
+            .iter()
+            .any(|edge| canvas::is_direct_change(definition, edge))
+        {
+            parts.push("破線: 実装の変更を承認へ直接渡す接続");
+        }
+        parts.join("  ·  ")
     }
 
     fn build_canvas(&mut self, text: &mut TextStore) {
@@ -1079,6 +1345,15 @@ impl WorkflowScreen {
                 source: self.editor.source.as_deref(),
                 zoom: self.zoom,
                 editable: self.tab == Tab::Build,
+                flagged: &if self.tab == Tab::Build {
+                    definition
+                        .validate()
+                        .into_iter()
+                        .filter_map(|issue| issue.node_id)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             },
             &mut self.actions,
         );
@@ -1095,12 +1370,124 @@ impl WorkflowScreen {
             return;
         };
         self.clear(host, text);
+        if let Some((_, decision)) = self.decision_dock {
+            self.clear(decision, text);
+        }
         self.deferred_inspector = false;
         if self.tab == Tab::Build {
             self.build_edit_inspector(host);
         } else {
             self.build_run_inspector(host);
         }
+        if let Some((dock, decision)) = self.decision_dock {
+            let empty = self.tree.children(decision).is_empty();
+            self.tree.set_hidden(dock, empty);
+        }
+    }
+
+    fn follow_attention(&mut self, entering: bool) {
+        if entering {
+            self.canvas_follow = true;
+            self.canvas_auto = None;
+        }
+        if self.canvas_follow {
+            self.follow_pending = true;
+        }
+    }
+
+    fn attention_node(&self) -> Option<String> {
+        let run = self.view.run.as_ref()?;
+        let needs_person = |id: &str| {
+            run.nodes.get(id).is_some_and(|node| {
+                matches!(
+                    node.state,
+                    NodeState::Waiting | NodeState::Failed | NodeState::Uncertain
+                )
+            })
+        };
+        self.selected_run
+            .clone()
+            .filter(|id| needs_person(id))
+            .or_else(|| {
+                run.definition
+                    .nodes
+                    .iter()
+                    .find(|node| needs_person(&node.id))
+                    .map(|node| node.id.clone())
+            })
+    }
+
+    fn scroll_to_attention(&mut self) -> bool {
+        self.follow_pending = false;
+        if self.tab != Tab::Run || self.preparing_run {
+            return false;
+        }
+        let (Some(host), Some(id)) = (self.canvas_host, self.attention_node()) else {
+            return false;
+        };
+        let (Some(view), Some(current)) = (
+            self.bounds(host),
+            self.tree
+                .get::<ScrollView>(host)
+                .map(ScrollView::scroll_position),
+        ) else {
+            return false;
+        };
+        if self.canvas_auto.is_some_and(|auto| {
+            (auto.x - current.x).abs() > 1.0 || (auto.y - current.y).abs() > 1.0
+        }) {
+            self.canvas_follow = false;
+            return false;
+        }
+        let Some(run) = self.view.run.as_ref() else {
+            return false;
+        };
+        let Some(node) = run.definition.node(&id) else {
+            return false;
+        };
+        let (w, h) = canvas::extent(&run.definition);
+        let card = Rect::new(
+            node.position.x * self.zoom,
+            node.position.y * self.zoom,
+            canvas::CARD_W * self.zoom,
+            canvas::CARD_H * self.zoom,
+        );
+        let max_x = (w * self.zoom - view.width).max(0.0);
+        let max_y = (h * self.zoom - view.height).max(0.0);
+        let mut target = current;
+        if card.x < current.x || card.x + card.width > current.x + view.width {
+            target.x = (card.x - 24.0).clamp(0.0, max_x);
+        }
+        if card.y < current.y || card.y + card.height > current.y + view.height {
+            target.y = (card.y - (view.height - card.height) / 2.0).clamp(0.0, max_y);
+        }
+        self.canvas_auto = Some(target);
+        if target == current {
+            return false;
+        }
+        self.tree
+            .update::<ScrollView, _>(host, |scroll, cx| scroll.set_scroll_position(cx, target));
+        true
+    }
+
+    fn decision_host(&self, fallback: WidgetId) -> WidgetId {
+        self.decision_dock
+            .map_or(fallback, |(_, decision)| decision)
+    }
+
+    fn divider_line(&mut self, parent: WidgetId) {
+        self.tree.insert(
+            Some(parent),
+            Container::new(Style {
+                size: LayoutSize {
+                    width: noa_gpui_core::style::percent(1.0),
+                    height: length(1.0),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .background(Role::Separator),
+        );
     }
 
     fn build_edit_inspector(&mut self, host: WidgetId) {
@@ -1111,8 +1498,8 @@ impl WorkflowScreen {
             .and_then(|id| self.editor.definition.node(id))
             .cloned();
         if let Some(node) = node {
-            self.section(host, "NODE / 工程設定");
-            self.label(host, node.kind.label(), 21.0, false);
+            self.section(host, "工程設定");
+            self.label(host, node.kind.label(), 17.0, false);
             self.label(host, node.kind.description(), 12.0, true);
             if !self.form.dirty || self.form.node.as_deref() != Some(&node.id) {
                 self.form = Form {
@@ -1169,20 +1556,25 @@ impl WorkflowScreen {
                 Field::Instruction,
                 4,
             );
-            self.input(
-                host,
+            let limits = self
+                .tree
+                .insert(Some(host), Container::wrapping_row(10.0, 8.0));
+            let timeout = self.tree.insert(Some(limits), Container::column().gap(4.0));
+            self.short_input(
+                timeout,
                 "タイムアウト（分）",
                 self.form.timeout.clone(),
                 Field::Timeout,
             );
-            self.input(
-                host,
+            let retries = self.tree.insert(Some(limits), Container::column().gap(4.0));
+            self.short_input(
+                retries,
                 "再試行の上限",
                 self.form.retries.clone(),
                 Field::Retries,
             );
             self.button(host, "設定を適用", Action::Apply);
-            self.section(host, "CONNECTIONS / 接続");
+            self.section(host, "接続");
             let edges: Vec<_> = self
                 .editor
                 .definition
@@ -1231,8 +1623,8 @@ impl WorkflowScreen {
             }
             self.button(host, "工程を削除", Action::Delete(node.id));
         } else {
-            self.section(host, "WORKFLOW / 実行ポリシー");
-            self.label(host, "自律性に境界を", 21.0, false);
+            self.section(host, "実行ポリシー");
+            self.label(host, "自律性に境界を", 17.0, false);
             let d = &self.editor.definition;
             if !self.form.dirty || self.form.node.is_some() {
                 self.form = Form {
@@ -1274,7 +1666,39 @@ impl WorkflowScreen {
             );
             self.label(host,"費用が取得できないエージェントでは上限を保証できません。上限を設定すると、費用不明の状態では開始を保留します。",11.0,true);
             self.button(host, "設定を適用", Action::Apply);
-            self.section(host, "VALIDATION / 検証結果");
+            self.section(host, "検査結果");
+            let issues = self.editor.definition.validate();
+            if issues.is_empty() {
+                self.state_row(
+                    host,
+                    None,
+                    Look::new(Tone::Success, "✓ 接続と実行条件を確認済み"),
+                );
+            } else {
+                self.state_row(
+                    host,
+                    None,
+                    Look::new(
+                        Tone::Critical,
+                        format!("! 実行前に修正が必要: {}件", issues.len()),
+                    ),
+                );
+            }
+            for issue in issues {
+                let subject = issue.node_id.map_or_else(
+                    || "全体".to_string(),
+                    |id| {
+                        self.editor
+                            .definition
+                            .node(&id)
+                            .map_or(id.clone(), |node| node.title.clone())
+                    },
+                );
+                self.label(host, format!("{subject}: {}", issue.message), 12.0, false);
+            }
+            if self.editor.conflict {
+                self.button(host, "保存済みの内容に戻す", Action::Reload);
+            }
             self.section(host, "担当構成のプリセット");
             self.input(
                 host,
@@ -1291,25 +1715,6 @@ impl WorkflowScreen {
                 );
             }
             self.label(host, "計画・実装・レビュー・検証の担当設定だけを保存します。読み込み後はフローを保存して適用してください。", 11.0, true);
-            let issues = self.editor.definition.validate();
-            if issues.is_empty() {
-                self.label(host, "✓ 接続と実行条件を確認済み", 12.0, false);
-            }
-            for issue in issues {
-                self.label(
-                    host,
-                    format!(
-                        "{}: {}",
-                        issue.node_id.unwrap_or_else(|| "全体".into()),
-                        issue.message
-                    ),
-                    12.0,
-                    true,
-                );
-            }
-            if self.editor.conflict {
-                self.button(host, "保存済みの内容に戻す", Action::Reload);
-            }
             self.label(
                 host,
                 "編集内容は保存後の新しい実行に使われます。実行中の定義と承認対象は固定されます。",
@@ -1317,6 +1722,10 @@ impl WorkflowScreen {
                 true,
             );
         }
+    }
+
+    fn cannot_open(&self) -> bool {
+        self.channel.is_none() && !self.demo && !self.is_saved_run()
     }
 
     fn is_saved_run(&self) -> bool {
@@ -1379,14 +1788,14 @@ impl WorkflowScreen {
             })
     }
 
-    fn build_planning_status(&mut self, host: WidgetId) {
+    fn build_planning_status(&mut self, host: WidgetId, apply_primary: bool) {
         if self.generation_pending {
             self.label(host, "Noaに計画の作成を依頼しています…", 14.0, false);
         }
         let Some(plan) = self.view.planning.clone() else {
             return;
         };
-        self.section(host, "PLAN / Noaの計画");
+        self.section(host, "Noaの計画");
         let state = match plan.state {
             NodeState::Pending | NodeState::Running => "工程と指示を作成しています",
             NodeState::Waiting => "Noaから確認の依頼があります",
@@ -1467,21 +1876,57 @@ impl WorkflowScreen {
                     true,
                 );
             }
-            self.button(
+            let title = if applied {
+                "生成した計画を再適用"
+            } else {
+                "生成した計画を適用"
+            };
+            if apply_primary && !applied {
+                self.primary_button(host, title, Action::ApplyPlanning(plan.id));
+            } else {
+                self.button(host, title, Action::ApplyPlanning(plan.id));
+            }
+        }
+    }
+
+    fn build_previous_run(
+        &mut self,
+        host: WidgetId,
+        previous: &workflow::model::Run,
+        can_start: bool,
+    ) {
+        self.section(host, "以前の実行");
+        self.label(
+            host,
+            format!("{} · {}", previous.id, previous.state.label()),
+            12.0,
+            false,
+        );
+        self.label(host, clipped(&previous.objective, 240), 11.0, true);
+        self.label(
                 host,
-                if applied {
-                    "生成した計画を再適用"
+                if can_start {
+                    "このタスクは未開始です。新しい実行を開始すると、以前の実行は履歴に残ります。"
+                } else if previous.state == NodeState::Paused
+                    && !previous.nodes.values().any(|n| n.state.active())
+                {
+                    "このタスクは未開始です。以前の実行が一時停止中のため、再開するか中断してから新しい実行を開始してください。"
                 } else {
-                    "生成した計画を適用"
+                    "このタスクは未開始です。以前の実行に動作中・判断待ちの工程があるため、新しい実行は開始できません。"
                 },
-                Action::ApplyPlanning(plan.id),
+                11.0,
+                true,
             );
+        if can_start {
+            self.button(host, "以前の実行を表示", Action::SavedRun);
+        } else {
+            self.primary_button(host, "以前の実行を表示", Action::SavedRun);
         }
     }
 
     fn build_run_inspector(&mut self, host: WidgetId) {
         if self.confirm_cancel {
-            self.section(host, "STOP / 停止の確認");
+            self.section(host, "停止の確認");
             self.label(host, "この実行を停止しますか？", 20.0, false);
             self.label(host,"動作中の工程には中断を要求します。外部処理の終了を確認するまで停止済みとは扱いません。成果物と履歴は残ります。",12.0,true);
             self.button(host, "停止を要求する", Action::ConfirmCancel);
@@ -1491,8 +1936,31 @@ impl WorkflowScreen {
         let run = self.view.run.clone();
         let can_start = self.can_start_run();
         if self.preparing_run || run.is_none() {
-            self.section(host, "PLAN / 依頼・計画");
-            self.label(host, "依頼から工程を作成", 24.0, false);
+            let blocked = run.is_some() && !can_start;
+            let start_ready = !self.demo
+                && self.channel.is_some()
+                && can_start
+                && !self.start_pending
+                && !self.editor.dirty()
+                && !self.form.dirty
+                && self.editor.definition.validate().is_empty();
+            let candidate = self.view.planning.as_ref().is_some_and(|plan| {
+                plan.state == NodeState::Succeeded
+                    && plan.definition.is_some()
+                    && self.applied_plan.as_deref() != Some(&plan.id)
+            });
+            if blocked && let Some(previous) = &run {
+                self.state_row(
+                    host,
+                    None,
+                    Look::new(
+                        Tone::Warning,
+                        "! 以前の実行が終わっていないため、新しい実行は開始できません",
+                    ),
+                );
+                self.build_previous_run(host, previous, can_start);
+            }
+            self.label(host, "依頼から工程を作成", 20.0, false);
             if let Some(origin) = self.origin_task.clone() {
                 self.label(
                     host,
@@ -1510,50 +1978,35 @@ impl WorkflowScreen {
                 Field::Objective,
                 7,
             );
-            self.button(host, "Noaに工程を作成してもらう", Action::Generate);
-            self.label(host, "ここでは計画を作成します。工程を確認して保存し、「このフローで開始」を押すと実行が始まります。", 12.0, true);
-            self.build_planning_status(host);
-            self.section(host, "WORKFLOW / 工程の確認と実行");
-            self.button(host, "工程を確認・編集", Action::Tab(Tab::Build));
-            self.label(host, "手動で工程を調整して開始することもできます。実行時は独立した作業領域で作業し、PR作成の前に変更と検証結果を確認できます。", 12.0, true);
-            let start = self.button(host, "このフローで開始", Action::Start);
-            self.tree.set_enabled(
-                start,
-                !self.demo
-                    && self.channel.is_some()
-                    && can_start
-                    && !self.start_pending
-                    && !self.editor.dirty()
-                    && !self.form.dirty
-                    && self.editor.definition.validate().is_empty(),
-            );
-            if self.editor.dirty() || self.form.dirty {
-                self.label(host, "先に編集内容を保存してください。", 12.0, true);
+            if start_ready || candidate || blocked {
+                self.button(host, "Noaに工程を作成してもらう", Action::Generate);
+            } else {
+                self.primary_button(host, "Noaに工程を作成してもらう", Action::Generate);
             }
-            if let Some(previous) = &run {
-                self.section(host, "PREVIOUS RUN / 以前の実行");
+            if self.demo {
                 self.label(
                     host,
-                    format!("{} · {}", previous.id, previous.state.label()),
-                    12.0,
-                    false,
-                );
-                self.label(host, clipped(&previous.objective, 240), 11.0, true);
-                self.label(
-                    host,
-                    if can_start {
-                        "上のタスクは未開始です。新しい実行を開始すると、以前の実行は履歴に残ります。"
-                    } else if previous.state == NodeState::Paused
-                        && !previous.nodes.values().any(|n| n.state.active())
-                    {
-                        "上のタスクは未開始です。以前の実行が一時停止中のため、再開するか中断してから新しい実行を開始してください。"
-                    } else {
-                        "上のタスクは未開始です。以前の実行に動作中・判断待ちの工程があるため、新しい実行は開始できません。"
-                    },
+                    "デモではエージェントを起動しないため、工程の作成と実行の開始はできません。",
                     11.0,
                     true,
                 );
-                self.button(host, "以前の実行を表示", Action::SavedRun);
+            }
+            self.label(host, "ここでは計画を作成します。工程を確認して保存し、「このフローで開始」を押すと実行が始まります。", 12.0, true);
+            self.build_planning_status(host, !start_ready);
+            self.section(host, "工程の確認と実行");
+            self.button(host, "工程を確認・編集", Action::Tab(Tab::Build));
+            self.label(host, "手動で工程を調整して開始することもできます。実行時は独立した作業領域で作業し、PR作成の前に変更と検証結果を確認できます。", 12.0, true);
+            let start = if start_ready {
+                self.primary_button(host, "このフローで開始", Action::Start)
+            } else {
+                self.button(host, "このフローで開始", Action::Start)
+            };
+            self.tree.set_enabled(start, start_ready);
+            if self.editor.dirty() || self.form.dirty {
+                self.label(host, "先に編集内容を保存してください。", 12.0, true);
+            }
+            if !blocked && let Some(previous) = &run {
+                self.build_previous_run(host, previous, can_start);
             }
             if let Connection::Disconnected(message) = &self.view.connection {
                 self.label(host, message.clone(), 11.0, true);
@@ -1563,7 +2016,10 @@ impl WorkflowScreen {
         let Some(run) = run else {
             return;
         };
-        self.section(host, "RUN / 固定された実行");
+        if let Some(reason) = &run.limit_reason {
+            self.state_row(host, None, Look::new(Tone::Critical, "! 上限に達しました"));
+            self.label(host, reason, 12.0, false);
+        }
         if self.view.deferred {
             self.label(host, "保存済みの実行を閲覧しています。このウィンドウからは自動再開しません。「以前の実行を再開」を押すと、この保存済みの工程が動作します。", 12.0, true);
         }
@@ -1587,23 +2043,33 @@ impl WorkflowScreen {
             );
             self.button(host, "Tasksで元タスクを開く", Action::OpenTask);
         }
-        self.label(host, "結果の出所: Workflow の構造化エージェント報告。Review/Verify ウィジェットのセッションとは別の実行です。", 11.0, true);
-        for node in &run.definition.nodes {
-            if node.kind.uses_agent() {
+        let id = self.selected_run.clone().or_else(|| {
+            run.nodes
+                .values()
+                .find(|n| {
+                    matches!(
+                        n.state,
+                        NodeState::Waiting | NodeState::Failed | NodeState::Uncertain
+                    )
+                })
+                .map(|n| n.node_id.clone())
+        });
+        match id {
+            Some(id) => self.build_node_detail(host, &run, id),
+            None => {
+                self.label(host, &run.objective, 12.0, true);
                 self.label(
                     host,
-                    format!("{}: {}", node.title, node.agent.label()),
-                    11.0,
+                    "工程を選ぶと、進行状況と成果物を確認できます。",
+                    12.0,
                     true,
                 );
             }
         }
-        self.label(
-            host,
-            format!("{}  {}", style::state_symbol(run.state), run.state.label()),
-            20.0,
-            false,
-        );
+        if can_start {
+            self.button(host, "次の実行を準備", Action::Select(String::new()));
+        }
+        self.section(host, "実行の詳細");
         self.label(
             host,
             format!(
@@ -1629,73 +2095,62 @@ impl WorkflowScreen {
             11.0,
             true,
         );
-        if let Some(reason) = &run.limit_reason {
-            self.label(host, reason, 12.0, false);
+        for node in &run.definition.nodes {
+            if node.kind.uses_agent() {
+                self.label(
+                    host,
+                    format!("{}: {}", node.title, node.agent.label()),
+                    11.0,
+                    true,
+                );
+            }
         }
-        if can_start {
-            self.button(host, "次の実行を準備", Action::Select(String::new()));
-        }
-        let id = self.selected_run.clone().or_else(|| {
-            run.nodes
-                .values()
-                .find(|n| {
-                    matches!(
-                        n.state,
-                        NodeState::Waiting | NodeState::Failed | NodeState::Uncertain
-                    )
-                })
-                .map(|n| n.node_id.clone())
-        });
-        let Some(id) = id else {
-            self.label(host, &run.objective, 12.0, true);
-            self.label(
-                host,
-                "工程を選ぶと、進行状況と成果物を確認できます。",
-                12.0,
-                true,
-            );
-            return;
-        };
+        self.label(host, "結果の出所: Workflow の構造化エージェント報告。Review/Verify ウィジェットのセッションとは別の実行です。", 11.0, true);
+    }
+
+    fn build_node_detail(&mut self, host: WidgetId, run: &workflow::model::Run, id: String) {
         let (Some(node), Some(state)) = (run.definition.node(&id), run.nodes.get(&id)) else {
             return;
         };
-        self.label(host, &node.title, 19.0, false);
-        self.label(
+        self.section(host, "選択中の工程");
+        self.label(host, &node.title, 17.0, false);
+        let look = style::state_look(state.state);
+        self.state_row(
             host,
-            format!(
-                "{}  {}  ·  試行 {}",
-                style::state_symbol(state.state),
-                state.state.label(),
-                state.attempt
+            None,
+            Look::new(
+                look.tone,
+                format!("{} · 試行 {}", look.label, state.attempt),
             ),
-            12.0,
-            false,
         );
         self.label(host, &state.message, 12.0, true);
         if node.kind == NodeKind::Approval && state.state == NodeState::Waiting {
-            self.section(host, "EVIDENCE / この変更の根拠");
+            self.section(host, "この変更の根拠");
             for candidate in &run.definition.nodes {
                 if matches!(
                     candidate.kind,
                     NodeKind::Implement | NodeKind::Review | NodeKind::Verify
                 ) && let Some(result) = run.nodes.get(&candidate.id)
                 {
-                    self.label(
+                    self.state_row(
                         host,
-                        format!(
-                            "{} {} · {}",
-                            style::state_symbol(result.state),
-                            candidate.title,
-                            result.state.label()
-                        ),
-                        12.0,
-                        false,
+                        Some(candidate.title.clone()),
+                        style::state_look(result.state),
                     );
                     for output in &result.outputs {
                         self.label(host, clipped(&output.summary, 700), 11.0, true);
                         self.evidence_buttons(host, output, None);
                         if let Some(publication) = output.data.get("publication") {
-                            self.section(host, "PUBLICATION / 公開内容");
+                            self.section(host, "公開内容");
+                            self.label(
+                                host,
+                                publication
+                                    .get("title")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("PRタイトル未確定"),
+                                13.0,
+                                false,
+                            );
                             self.label(
                                 host,
                                 format!(
@@ -1716,22 +2171,6 @@ impl WorkflowScreen {
                                 11.0,
                                 true,
                             );
-                            if let Some(body) = publication.get("body").and_then(|v| v.as_str()) {
-                                self.button(
-                                    host,
-                                    "公開するPR本文を読む",
-                                    Action::PreviewText("公開するPR本文".into(), body.into()),
-                                );
-                            }
-                            self.label(
-                                host,
-                                publication
-                                    .get("title")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("PRタイトル未確定"),
-                                13.0,
-                                false,
-                            );
                             self.label(
                                 host,
                                 clipped(
@@ -1739,17 +2178,26 @@ impl WorkflowScreen {
                                         .get("body")
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("PR本文未確定"),
-                                    6000,
+                                    400,
                                 ),
                                 11.0,
                                 true,
                             );
+                            if let Some(body) = publication.get("body").and_then(|v| v.as_str()) {
+                                self.button(
+                                    host,
+                                    "公開するPR本文を読む",
+                                    Action::PreviewText("公開するPR本文".into(), body.into()),
+                                );
+                            }
                         }
                     }
                 }
             }
+            let dock = self.decision_host(host);
+            self.section(dock, "承認");
             self.label(
-                host,
+                dock,
                 format!("承認対象: {}", run.target.digest()),
                 10.0,
                 true,
@@ -1759,12 +2207,12 @@ impl WorkflowScreen {
                 .nodes
                 .iter()
                 .any(|n| n.kind == NodeKind::PullRequest);
-            self.label(host,if publishes {"承認後、この対象版からブランチを公開してPRを作成します。変更が加わった場合、この承認は利用できません。"}else{"この対象版と検証結果を承認します。変更が加わった場合、この承認は利用できません。"},12.0,true);
+            self.label(dock,if publishes {"承認後、この対象版からブランチを公開してPRを作成します。変更が加わった場合、この承認は利用できません。"}else{"この対象版と検証結果を承認します。変更が加わった場合、この承認は利用できません。"},12.0,true);
             if let Some(digest) = &state.approval_digest
                 && !self.is_saved_run()
             {
-                let approve = self.button(
-                    host,
+                let approve = self.primary_button(
+                    dock,
                     if publishes {
                         "この変更を承認してPR作成"
                     } else {
@@ -1774,18 +2222,28 @@ impl WorkflowScreen {
                 );
                 self.tree
                     .set_enabled(approve, !self.demo && self.channel.is_some());
+                if self.demo {
+                    self.label(dock, "デモでは承認・PR作成を行いません。", 11.0, true);
+                }
             }
         } else if state.state == NodeState::Waiting && !self.is_saved_run() {
             if let Some(input_sequence) = state.input_sequence {
+                let dock = self.decision_host(host);
+                self.label(
+                    dock,
+                    format!("回答先: {} · 試行 {}", node.title, state.attempt),
+                    11.0,
+                    true,
+                );
                 self.area(
-                    host,
+                    dock,
                     "エージェントへの回答",
                     self.answers.get(&id).cloned().unwrap_or_default(),
                     Field::Answer(id.clone()),
                     4,
                 );
-                self.button(
-                    host,
+                self.primary_button(
+                    dock,
                     "回答を送る",
                     Action::Answer(AnswerTarget {
                         run_id: run.id.clone(),
@@ -1805,9 +2263,19 @@ impl WorkflowScreen {
             }
         }
         if state.state == NodeState::Failed && !self.is_saved_run() {
-            self.button(host, "この工程を再試行", Action::Retry(id.clone()));
+            let dock = self.decision_host(host);
+            self.label(
+                dock,
+                format!("対象: {} · 試行 {}", node.title, state.attempt),
+                11.0,
+                true,
+            );
+            self.primary_button(dock, "この工程を再試行", Action::Retry(id.clone()));
             if matches!(node.kind, NodeKind::Review | NodeKind::Verify) {
-                self.button(host, "根拠を渡して修正", Action::Repair);
+                self.button(dock, "根拠を渡して修正", Action::Repair);
+            }
+            if self.demo {
+                self.label(dock, "デモでは再試行・修正を行いません。", 11.0, true);
             }
         }
         if !self.is_saved_run()
@@ -1823,7 +2291,7 @@ impl WorkflowScreen {
             self.button(host, "エージェントの詳細を表示", Action::Focus(id.clone()));
         }
         if !state.outputs.is_empty() {
-            self.section(host, "ARTIFACTS / 成果物");
+            self.section(host, "成果物");
             for artifact in &state.outputs {
                 self.label(host, artifact.kind.label(), 12.0, false);
                 self.label(host, clipped(&artifact.summary, 3000), 12.0, true);
@@ -1853,7 +2321,7 @@ impl WorkflowScreen {
             }
         }
         if !state.history.is_empty() {
-            self.section(host, "ATTEMPTS / 過去の試行");
+            self.section(host, "過去の試行");
             for previous in state.history.iter().rev() {
                 let context = format!(
                     "過去の試行 #{} · 対象 {}",
@@ -1895,7 +2363,7 @@ impl WorkflowScreen {
                 .padding(crate::appearance::space(24.0))
                 .gap(crate::appearance::space(12.0)),
         );
-        self.section(content, "TIMELINE / この実行の記録");
+        self.section(content, "この実行の記録");
         let Some(run) = self.view.run.clone() else {
             self.label(
                 content,
@@ -1935,19 +2403,20 @@ impl WorkflowScreen {
             self.label(
                 row,
                 format!(
-                    "#{:03}   +{}:{:02}   {}   /   {}",
+                    "#{:03}   +{}:{:02}   {}   ·   {}",
                     event.seq,
                     elapsed / 60,
                     elapsed % 60,
                     node,
-                    event.kind
+                    event_label(&event.kind)
                 ),
                 11.0,
                 true,
             );
             self.label(row, &event.message, 13.0, false);
             if let Some(id) = &event.node_id {
-                self.button(row, "工程を見る", Action::Select(id.clone()));
+                let line = self.tree.insert(Some(row), Container::row());
+                self.quiet_button(line, "工程を見る →", Action::Select(id.clone()));
             }
         }
         if run.events.len() > 500 {
@@ -2199,6 +2668,7 @@ impl WorkflowScreen {
             self.apply_form()?;
         }
         self.notice.clear();
+        self.problem = None;
         match action {
             Action::Prepare => {
                 if self.is_saved_run() || !self.can_start_run() && !self.planning_busy() {
@@ -2393,13 +2863,12 @@ impl WorkflowScreen {
                         .map_or(&self.editor.definition, |r| &r.definition)
                 };
                 let (w, h) = canvas::extent(definition);
-                let width = if self.narrow {
-                    self.viewport.width
-                } else {
-                    self.viewport.width - 310.0
-                };
-                self.zoom = ((width - 24.0) / w)
-                    .min((self.viewport.height - 250.0) / h)
+                let area = self.canvas_host.and_then(|host| self.bounds(host)).map_or(
+                    Size::new(self.viewport.width, self.viewport.height - 150.0),
+                    |rect| Size::new(rect.width, rect.height),
+                );
+                self.zoom = ((area.width - 24.0) / w)
+                    .min((area.height - 24.0) / h)
                     .clamp(0.5, 1.5);
                 self.build_body(text);
                 if let Some(host) = self.canvas_host {
@@ -2565,7 +3034,7 @@ impl WorkflowScreen {
 
     fn do_action(&mut self, action: Action, text: &mut TextStore) {
         if let Err(message) = self.act(action, text) {
-            self.notice = message;
+            self.problem = Some((Look::new(Tone::Critical, "実行できませんでした"), message));
         }
         self.status();
     }
@@ -2574,6 +3043,7 @@ impl WorkflowScreen {
         let planning_changed = self.view.planning != view.planning;
         let plan_replaced = self.view.planning.as_ref().map(|plan| &plan.id)
             != view.planning.as_ref().map(|plan| &plan.id);
+        let generation_refused = self.generation_pending && !plan_replaced && view.notice.is_some();
         if self.generation_pending && (plan_replaced || view.notice.is_some()) {
             self.generation_pending = false;
         }
@@ -2588,7 +3058,7 @@ impl WorkflowScreen {
         let before = self.editor.definition.clone();
         self.editor
             .receive(&view.definition, view.version, self.form.dirty);
-        if view.notice.as_ref().is_some_and(|notice| {
+        let save_refused = view.notice.as_ref().is_some_and(|notice| {
             [
                 "表示後に",
                 "保存",
@@ -2598,10 +3068,21 @@ impl WorkflowScreen {
             ]
             .iter()
             .any(|prefix| notice.starts_with(prefix))
-        }) {
+        });
+        if save_refused {
             self.editor.reject_save();
         }
-        if let Some(notice) = &view.notice {
+        let refused = save_refused
+            || generation_refused
+            || self.start_pending && view.notice.is_some()
+            || matches!(view.connection, Connection::Disconnected(_));
+        if let Some(notice) = view.notice.clone().filter(|_| refused) {
+            self.problem = Some((
+                Look::new(Tone::Critical, "受け付けられませんでした"),
+                notice,
+            ));
+            self.notice.clear();
+        } else if let Some(notice) = &view.notice {
             self.notice = notice.clone();
         } else if self.notice.starts_with("操作を受け付けました") {
             self.notice.clear();
@@ -2692,6 +3173,9 @@ impl WorkflowScreen {
                     self.deferred_inspector = true;
                 } else {
                     self.build_body(text);
+                }
+                if changed && self.tab == Tab::Run {
+                    self.follow_attention(false);
                 }
             }
         }
@@ -2879,7 +3363,13 @@ impl Screen for WorkflowScreen {
         if self.deferred_inspector && !self.text_focused() {
             self.build_inspector(text);
         }
-        self.tree.prepare(viewport, text).is_some()
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        let refit = header::fit(&mut self.tree, &self.header.band);
+        let scrolled = self.follow_pending && self.scroll_to_attention();
+        if refit || scrolled {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        changed
     }
     fn woken(&mut self, text: &mut TextStore) {
         if let Some(view) = self.channel.as_ref().and_then(Channel::poll) {
@@ -2887,6 +3377,11 @@ impl Screen for WorkflowScreen {
         }
     }
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        if let Event::Wheel { pos, .. } = &event
+            && self.on_canvas(*pos)
+        {
+            self.canvas_follow = false;
+        }
         if self.pointer(&event, text) {
             return;
         }
@@ -2969,7 +3464,13 @@ impl Screen for WorkflowScreen {
         }
     }
     fn handle(&mut self, message: Message, text: &mut TextStore) {
-        if message.downcast_ref::<SelectionChanged>().is_some() {
+        if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>()
+            && Some(message.source) == self.views
+        {
+            if let Some(tab) = self.view_tabs.get(*index).copied() {
+                self.do_action(Action::Tab(tab), text);
+            }
+        } else if message.downcast_ref::<SelectionChanged>().is_some() {
             if let Some(field) = self
                 .fields
                 .iter()
@@ -3071,6 +3572,7 @@ impl Screen for WorkflowScreen {
                     }
                 }
                 self.notice.clear();
+                self.problem = None;
                 self.status();
             }
         } else if message.downcast_ref::<ButtonClicked>().is_some()

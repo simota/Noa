@@ -5,7 +5,7 @@
 //! read, and re-read every cycle. The token is never refreshed: the refresh
 //! token rotates server-side, so refreshing here would break the user's Claude
 //! Code login. An expired token, or a 401/403, turns the card stale with
-//! "Token expired (launch Claude Code to renew)". The token is held in a
+//! "トークンの期限が切れています（Claude Code を起動すると更新されます）". The token is held in a
 //! `Secret` (redacted `Debug`, no `Display`) and reaches only curl's stdin.
 
 use std::io::{ErrorKind, Read};
@@ -27,7 +27,7 @@ use crate::time::parse_rfc3339;
 /// Below this gap the endpoint drops the caller into a throttled bucket; it
 /// holds for manual refreshes too.
 pub const MIN_GAP_SECS: i64 = 180;
-const EXPIRED: &str = "Token expired (launch Claude Code to renew)";
+const EXPIRED: &str = "トークンの期限が切れています（Claude Code を起動すると更新されます）";
 const MAX_CREDENTIAL_BYTES: u64 = 1 << 20;
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -114,10 +114,10 @@ pub fn read_credential_file(path: &Path, now: Unix) -> Credential {
         Err(e) if e.kind() == ErrorKind::NotFound => return Credential::Missing,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
             return Credential::Unreadable(
-                "Credentials file unreadable (permission denied)".into(),
+                "認証情報ファイルを読めません（権限がありません）".into(),
             );
         }
-        Err(_) => return Credential::Unreadable("Credentials file unreadable".into()),
+        Err(_) => return Credential::Unreadable("認証情報ファイルを読めません".into()),
     };
     let mut bytes = Vec::new();
     if file
@@ -125,10 +125,10 @@ pub fn read_credential_file(path: &Path, now: Unix) -> Credential {
         .read_to_end(&mut bytes)
         .is_err()
     {
-        return Credential::Unreadable("Credentials file unreadable".into());
+        return Credential::Unreadable("認証情報ファイルを読めません".into());
     }
     if bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
-        return Credential::Unreadable("Credentials file too large".into());
+        return Credential::Unreadable("認証情報ファイルが大きすぎます".into());
     }
     parse_credential(&bytes, now)
 }
@@ -338,7 +338,7 @@ fn window(
 
 /// The response body as a source, or the reason it is not one.
 fn normalise(body: &[u8], now: Unix) -> Result<UsageSource, &'static str> {
-    let usage: Usage = serde_json::from_slice(body).map_err(|_| "Could not read the response")?;
+    let usage: Usage = serde_json::from_slice(body).map_err(|_| "応答を読めません")?;
     let mut windows = Vec::new();
     let mut buckets = Vec::new();
     for limit in usage.limits.unwrap_or_default() {
@@ -381,7 +381,7 @@ fn normalise(body: &[u8], now: Unix) -> Result<UsageSource, &'static str> {
         }
     }
     if windows.is_empty() {
-        return Err("No limit data returned");
+        return Err("制限の値が返されませんでした");
     }
     Ok(UsageSource {
         windows,
@@ -405,7 +405,7 @@ fn spend_row(spend: Option<Spend>) -> Option<UsageSpend> {
         other => format!("{other} "),
     };
     Some(UsageSpend {
-        label: "Credits".into(),
+        label: "クレジット".into(),
         used_percent: spend.percent.unwrap_or(used / limit_minor * 100.0),
         detail: format!("{symbol}{:.2}", used / divisor),
     })
@@ -504,15 +504,12 @@ impl Worker {
     }
 
     fn publish_deferred(&mut self, wait: Duration) {
-        let note = format!(
-            "Refresh deferred (next request {})",
-            in_secs(ceil_secs(wait))
-        );
+        let note = format!("更新を延期しています（次回は{}）", in_secs(ceil_secs(wait)));
         let mut s = self
             .last_published
             .clone()
             .unwrap_or_else(|| UsageSource::placeholder(Agent::Claude));
-        s.notes.retain(|n| !n.starts_with("Refresh deferred"));
+        s.notes.retain(|n| !n.starts_with("更新を延期しています"));
         s.notes.push(note);
         self.link.publish(s);
     }
@@ -547,13 +544,15 @@ impl Worker {
                 // this one's.
                 self.last_good = None;
                 self.plan = None;
-                return self
-                    .unavailable("Not signed in to Claude Code (run claude and log in)", true);
+                return self.unavailable(
+                    "Claude Code にログインしていません（claude を起動してログインしてください）",
+                    true,
+                );
             }
             Credential::Unreadable(reason) => return self.unavailable(&reason, false),
             Credential::Malformed => {
                 return self.unavailable(
-                    "Credential format not recognised (Claude Code may have changed it)",
+                    "認証情報から Claude Code のアクセストークンを読み取れません（claude を起動してログインし直してください）",
                     false,
                 );
             }
@@ -562,7 +561,7 @@ impl Worker {
             self.http = (self.deps.http)();
         }
         let Some(http) = self.http.clone() else {
-            return self.unavailable("curl not found", false);
+            return self.unavailable("curl が見つかりません", false);
         };
         let version = self.deps.version.clone();
         let ua = self
@@ -607,16 +606,16 @@ impl Worker {
                 self.backoff_until = Some(now.saturating_add(secs(delay)));
                 self.due = self.earliest();
                 let what = match (response.status, response.sent) {
-                    (0, false) => "Cannot connect",
-                    (0, true) => "No response",
-                    _ => "Rate limited",
+                    (0, false) => "接続できません",
+                    (0, true) => "応答がありません",
+                    _ => "リクエストが制限されています",
                 };
                 let wait = self.due.saturating_sub(now);
-                let reason = format!("{what} (retry {})", in_secs(ceil_secs(wait)));
+                let reason = format!("{what}（{}に再試行）", in_secs(ceil_secs(wait)));
                 self.unavailable(&reason, false);
             }
             401 | 403 => self.unavailable(EXPIRED, false),
-            status => self.unavailable(&format!("Unavailable (HTTP {status})"), false),
+            status => self.unavailable(&format!("取得できません（HTTP {status}）"), false),
         }
     }
 }
@@ -730,7 +729,7 @@ pub(crate) mod tests {
         assert_eq!(s.buckets[0].id, "claude-fable");
         assert_eq!(s.buckets[0].used_percent, 12.0);
         let spend = s.spend.unwrap();
-        assert_eq!(spend.label, "Credits");
+        assert_eq!(spend.label, "クレジット");
         assert_eq!(spend.detail, "$79.71");
         assert!((spend.used_percent - 53.14).abs() < 0.01);
         assert_eq!(s.state, SourceState::Ok);
@@ -760,11 +759,11 @@ pub(crate) mod tests {
             parse_rfc3339("2027-01-18T00:00:00.123456+09:00")
         );
         assert!(s.buckets.is_empty() && s.spend.is_none());
-        assert_eq!(normalise(b"{}", T0).unwrap_err(), "No limit data returned");
         assert_eq!(
-            normalise(b"not json", T0).unwrap_err(),
-            "Could not read the response"
+            normalise(b"{}", T0).unwrap_err(),
+            "制限の値が返されませんでした"
         );
+        assert_eq!(normalise(b"not json", T0).unwrap_err(), "応答を読めません");
     }
 
     #[test]
@@ -821,24 +820,30 @@ pub(crate) mod tests {
         let count = || fake.requests.lock().unwrap().len();
         let after = |secs: i64| at.store(T0 + secs, Ordering::SeqCst);
         // No connection: 30 s, then 60 s.
-        assert_eq!(next(&h).notes, ["Cannot connect (retry in 30s)"]);
+        assert_eq!(next(&h).notes, ["接続できません（30秒後に再試行）"]);
         after(29);
         quiet(&h);
         after(30);
-        assert_eq!(next(&h).notes, ["Cannot connect (retry in 1m)"]);
+        assert_eq!(next(&h).notes, ["接続できません（1分後に再試行）"]);
         // 429 without Retry-After: the 120 s step is floored to the 180 s gap.
         after(90);
-        assert_eq!(next(&h).notes, ["Rate limited (retry in 3m)"]);
+        assert_eq!(
+            next(&h).notes,
+            ["リクエストが制限されています（3分後に再試行）"]
+        );
         after(269);
         quiet(&h);
         assert_eq!(count(), 3);
         // 429 with Retry-After: 600 s; a manual refresh does not jump it.
         after(270);
-        assert_eq!(next(&h).notes, ["Rate limited (retry in 10m)"]);
+        assert_eq!(
+            next(&h).notes,
+            ["リクエストが制限されています（10分後に再試行）"]
+        );
         h.refresh();
         assert_eq!(
             next(&h).notes.last().map(String::as_str),
-            Some("Refresh deferred (next request in 10m)")
+            Some("更新を延期しています（次回は10分後）")
         );
         after(869);
         quiet(&h);
@@ -859,7 +864,7 @@ pub(crate) mod tests {
         let s = next(&h);
         // The value stays as it was, with a note saying when the request runs.
         assert_eq!(s.state, SourceState::Ok);
-        assert_eq!(s.notes, ["Refresh deferred (next request in 2m)"]);
+        assert_eq!(s.notes, ["更新を延期しています（次回は2分後）"]);
         assert_eq!(fake.requests.lock().unwrap().len(), 1);
         at.store(T0 + 179, Ordering::SeqCst);
         quiet(&h);
@@ -981,14 +986,14 @@ pub(crate) mod tests {
         let sp = spawner();
         let h = handle(vec![spawn(d, &sp)], &sp);
         let s = next(&h);
-        assert_eq!(s.state, SourceState::Error("curl not found".into()));
+        assert_eq!(s.state, SourceState::Error("curl が見つかりません".into()));
         *fake.credential.lock().unwrap() = Credential::Missing;
         h.refresh();
         let s = next(&h);
         assert_eq!(s.state, SourceState::Unconfigured);
         assert_eq!(
             s.notes,
-            ["Not signed in to Claude Code (run claude and log in)"]
+            ["Claude Code にログインしていません（claude を起動してログインしてください）"]
         );
     }
 
@@ -1023,7 +1028,7 @@ pub(crate) mod tests {
         // The refresh is not answered by the request already out.
         let deferred = next(&h);
         assert_eq!(deferred.state, SourceState::Ok);
-        assert_eq!(deferred.notes, ["Refresh deferred (next request in 3m)"]);
+        assert_eq!(deferred.notes, ["更新を延期しています（次回は3分後）"]);
         at.store(T0 + 179, Ordering::SeqCst);
         quiet(&h);
         assert_eq!(count(), 1);
@@ -1040,10 +1045,10 @@ pub(crate) mod tests {
         let (h, fake, at) = started(vec![HttpResponse::interrupted(), ok(USAGE)]);
         let count = || fake.requests.lock().unwrap().len();
         let s = next(&h);
-        assert_eq!(s.notes, ["No response (retry in 3m)"]);
+        assert_eq!(s.notes, ["応答がありません（3分後に再試行）"]);
         assert_eq!(
             s.state,
-            SourceState::Error("No response (retry in 3m)".into())
+            SourceState::Error("応答がありません（3分後に再試行）".into())
         );
         // Not at the 30 s connection back-off.
         at.store(T0 + 30, Ordering::SeqCst);
@@ -1051,7 +1056,7 @@ pub(crate) mod tests {
         h.refresh();
         assert_eq!(
             next(&h).notes.last().map(String::as_str),
-            Some("Refresh deferred (next request in 3m)")
+            Some("更新を延期しています（次回は3分後）")
         );
         at.store(T0 + 179, Ordering::SeqCst);
         quiet(&h);
@@ -1061,7 +1066,7 @@ pub(crate) mod tests {
         assert_eq!(count(), 2);
         // A connection that never opened backs off 30 s only.
         let (h, fake, at) = started(vec![HttpResponse::no_connection(), ok(USAGE)]);
-        assert_eq!(next(&h).notes, ["Cannot connect (retry in 30s)"]);
+        assert_eq!(next(&h).notes, ["接続できません（30秒後に再試行）"]);
         at.store(T0 + 30, Ordering::SeqCst);
         assert_eq!(next(&h).state, SourceState::Ok);
         assert_eq!(fake.requests.lock().unwrap().len(), 2);
@@ -1084,7 +1089,7 @@ pub(crate) mod tests {
         h.refresh();
         assert_eq!(
             next(&h).notes.last().map(String::as_str),
-            Some("Refresh deferred (next request in 3m)")
+            Some("更新を延期しています（次回は3分後）")
         );
         quiet(&h);
         assert_eq!(count(), 1);

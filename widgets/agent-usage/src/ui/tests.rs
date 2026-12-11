@@ -201,7 +201,7 @@ fn limits_view_shows_every_window_with_reset_and_percent() {
         "5h",
         "7d",
         "34%",
-        "in 3h08m",
+        "残り3時間08分",
         "Sonnet 7d",
         "22%",
         "40秒前に取得",
@@ -211,9 +211,9 @@ fn limits_view_shows_every_window_with_reset_and_percent() {
     // Rows in order: 5h, 7d, the scoped bucket under 7d, then the spend.
     let pos = |t: &str| claude.iter().position(|l| l == t).unwrap();
     assert!(pos("5h") < pos("7d") && pos("7d") < pos("Sonnet 7d"));
-    assert!(pos("Sonnet 7d") < pos("Extra usage"));
+    assert!(pos("Sonnet 7d") < pos("クレジット"));
     let codex = card_labels(&screen, Agent::Codex);
-    assert!(has(&codex, "in 48m") && has(&codex, "Pro") && has(&codex, "Credits balance: 42"));
+    assert!(has(&codex, "残り48分") && has(&codex, "Pro") && has(&codex, "クレジット残高 42"));
     // The account e-mail is never shown: no label holds an "@".
     let all = labels_under(&screen.tree, screen.tree.root().unwrap());
     assert!(all.iter().all(|l| !l.contains('@')));
@@ -234,12 +234,18 @@ fn pace_tick_and_over_pace_line_appear_when_ahead() {
     let labels = card_labels(&screen, Agent::Codex);
     let line = labels
         .iter()
-        .find(|l| l.contains("over pace"))
+        .find(|l| l.contains("ペース超過"))
         .expect("over-pace line");
-    assert!(line.starts_with("+16% over pace · maxes out "), "{line}");
-    assert!(line.ends_with(" at this pace"), "{line}");
+    assert!(
+        line.starts_with("ペース超過 +16% · このペースだと"),
+        "{line}"
+    );
+    assert!(line.ends_with("に上限"), "{line}");
     // 5h is under pace: one over-pace line only.
-    assert_eq!(labels.iter().filter(|l| l.contains("over pace")).count(), 1);
+    assert_eq!(
+        labels.iter().filter(|l| l.contains("ペース超過")).count(),
+        1
+    );
     // The scoped bucket and the spend carry no tick.
     let claude = gauges_under(&screen.tree, card_of(&screen, Agent::Claude));
     assert_eq!(claude.len(), 4);
@@ -254,7 +260,7 @@ fn pace_tick_and_over_pace_line_appear_when_ahead() {
     assert!(
         !card_labels(&screen, Agent::Codex)
             .iter()
-            .any(|l| l.contains("over pace"))
+            .any(|l| l.contains("ペース超過"))
     );
 }
 
@@ -264,7 +270,9 @@ fn stale_card_is_dimmed_with_age_and_reason() {
     let labels = card_labels(&screen, Agent::Agy);
     assert!(has(&labels, "古い値 · 12分前"), "{labels:?}");
     assert!(
-        labels.iter().any(|l| l.contains("agy timed out after 12s")),
+        labels
+            .iter()
+            .any(|l| l.contains("Antigravity の使用量の取得がタイムアウトしました")),
         "{labels:?}"
     );
     let gauges = gauges_under(&screen.tree, card_of(&screen, Agent::Agy));
@@ -348,7 +356,7 @@ fn summary_names_the_binding_window() {
         format::exhaustion(codex, now, &tz).unwrap()
     );
     assert_eq!(summary, expected);
-    assert!(summary.starts_with("Codex 7d 56% · maxes out "));
+    assert!(summary.starts_with("Codex 7d 56% · このペースだと"));
     // Nothing on course to run out.
     let mut s = demo::sources(now);
     for src in &mut s {
@@ -356,10 +364,7 @@ fn summary_names_the_binding_window() {
             w.used_percent = 1.0;
         }
     }
-    assert_eq!(
-        limits::summary_text(&s, now, &tz),
-        "No limit is on course to run out"
-    );
+    assert_eq!(limits::summary_text(&s, now, &tz), limits::NONE_RUNS_OUT);
     // Nothing current.
     let stale: Vec<UsageSource> = demo::sources(now)
         .into_iter()
@@ -837,15 +842,19 @@ fn notes_and_buckets_show_without_windows() {
     // A first fetch that failed, then a refresh the source deferred.
     let mut s = demo::sources(now);
     s[0] = UsageSource {
-        state: SourceState::Error("Token expired (launch Claude Code to renew)".into()),
-        notes: vec!["Refresh deferred (next request in 2m)".into()],
+        state: SourceState::Error(
+            "トークンの期限が切れています（Claude Code を起動すると更新されます）".into(),
+        ),
+        notes: vec!["更新を延期しています（次回は2分後）".into()],
         ..UsageSource::placeholder(Agent::Claude)
     };
     let (screen, _, _) = screen_with(s, Prefs::default(), None);
     let claude = card_labels(&screen, Agent::Claude);
     assert!(
-        has(&claude, "Token expired (launch Claude Code to renew)")
-            && has(&claude, "Refresh deferred (next request in 2m)"),
+        has(
+            &claude,
+            "トークンの期限が切れています（Claude Code を起動すると更新されます）"
+        ) && has(&claude, "更新を延期しています（次回は2分後）"),
         "{claude:?}"
     );
 }
@@ -1253,4 +1262,130 @@ fn project_tokens_are_unknown_for_agy_only_and_partial_when_mixed() {
             .iter()
             .all(|r| r[3] == stats::DASH && r[4] == stats::DASH)
     );
+}
+
+fn chart_height(screen: &AgentUsage) -> f32 {
+    let chart = screen.history_chart.expect("the demo has a history");
+    screen.tree.layout(chart).unwrap().rect.height
+}
+
+#[test]
+fn the_history_chart_takes_the_height_the_limits_tab_leaves() {
+    let tall = Size::new(1280.0, 1300.0);
+    let (mut screen, _, mut text) = screen_at(demo::sources(demo::now()), Prefs::default(), tall);
+    let host = window_rect(&screen.tree, screen.limits_host);
+    let last = *screen.tree.children(screen.limits_host).last().unwrap();
+    let card = window_rect(&screen.tree, last);
+    assert!(chart_height(&screen) > limits::HISTORY_MIN_HEIGHT + 100.0);
+    assert!(
+        (host.bottom() - style::GUTTER - card.bottom()).abs() <= 1.0,
+        "the card ends at the window's foot: {card:?} in {host:?}"
+    );
+    screen.prepare(MIN_WINDOW, &mut text);
+    assert_eq!(
+        chart_height(&screen),
+        limits::HISTORY_MIN_HEIGHT,
+        "a short window gives the chart its minimum"
+    );
+    screen.prepare(tall, &mut text);
+    screen.press('r', &mut text);
+    screen.prepare(tall, &mut text);
+    assert!(
+        chart_height(&screen) > limits::HISTORY_MIN_HEIGHT + 100.0,
+        "taller again after a refresh, the chart fills again"
+    );
+}
+
+fn status_texts(screen: &AgentUsage) -> (Option<String>, String, String) {
+    let tree = &screen.tree;
+    let text = |id| tree.get::<Label>(id).unwrap().text().to_owned();
+    let shown = |id| (!tree.is_hidden(id)).then(|| text(id));
+    (
+        (!tree.is_hidden(screen.status.badge)).then(|| {
+            tree.get::<Tag>(screen.status.badge)
+                .unwrap()
+                .text()
+                .to_owned()
+        }),
+        [shown(screen.status.sentence), shown(screen.status.notice)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" "),
+        text(screen.coverage),
+    )
+}
+
+#[test]
+fn the_status_bar_marks_the_demo_and_a_failed_save() {
+    let demo = AgentUsage::demo(Prefs::default(), None);
+    let (badge, sentence, coverage) = status_texts(&demo);
+    assert_eq!(badge.as_deref(), Some("デモ"));
+    assert!(sentence.contains("読みません"), "{sentence}");
+    assert!(coverage.starts_with("ログ "), "{coverage}");
+
+    let (live, _, _) = screen_with(demo::sources(demo::now()), Prefs::default(), None);
+    let (badge, sentence, _) = status_texts(&live);
+    assert_eq!(badge, None);
+    assert!(sentence.is_empty(), "{sentence}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let unwritable_store = PrefsStore::at(dir.path().to_path_buf());
+    let (mut screen, _, mut text) = screen_with(
+        demo::sources(demo::now()),
+        Prefs::default(),
+        Some(unwritable_store),
+    );
+    key(&mut screen, &mut text, 'p');
+    let (badge, sentence, _) = status_texts(&screen);
+    assert_eq!(badge.as_deref(), Some("保存できません"));
+    assert!(sentence.contains("保存できません"), "{sentence}");
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let sizes = [window(), MIN_WINDOW, Size::new(1280.0, 1300.0)];
+    let views: [(&str, Tab, &[char]); 6] = [
+        ("limits", Tab::Limits, &[]),
+        ("limits codex", Tab::Limits, &['a', 'a']),
+        ("stats", Tab::Stats, &[]),
+        ("stats all time", Tab::Stats, &['p', 'p']),
+        ("stats claude", Tab::Stats, &['a']),
+        ("stats explorer", Tab::Stats, &['/']),
+    ];
+    let live = |prefs| {
+        let (screen, _, text) = feed_screen(Vec::new(), None, prefs, None);
+        (screen, text)
+    };
+    let demo = |prefs| {
+        (
+            AgentUsage::demo(prefs, None),
+            TextStore::new(Default::default()),
+        )
+    };
+    let screens: [(&str, &dyn Fn(Prefs) -> (AgentUsage, TextStore)); 2] =
+        [("demo", &demo), ("fetching", &live)];
+    for (state, make) in screens {
+        for (view, tab, keys) in views {
+            for size in sizes {
+                let (mut screen, mut text) = make(Prefs {
+                    tab,
+                    ..Prefs::default()
+                });
+                for c in keys {
+                    assert!(screen.press(*c, &mut text));
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{state} {view} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{state} {view} {size:?}"
+                );
+                assert!(!screen.prepare(size, &mut text));
+            }
+        }
+    }
 }

@@ -220,6 +220,7 @@ struct Ids {
     pages: [WidgetId; 4],
     status: WidgetId,
     notice_container: WidgetId,
+    status_badge: WidgetId,
     notice: WidgetId,
     retry: WidgetId,
     scope: WidgetId,
@@ -311,6 +312,7 @@ pub(crate) struct EmberScreen {
     diff_pending: Option<PendingDiff>,
     refresh_needed: bool,
     narrow: Option<bool>,
+    explanations: std::collections::HashMap<WidgetId, WidgetId>,
 }
 
 impl EmberScreen {
@@ -384,6 +386,7 @@ impl EmberScreen {
             diff_pending: None,
             refresh_needed: true,
             narrow: None,
+            explanations: std::collections::HashMap::new(),
         };
         screen.sync_settings();
         screen.sync_chrome();

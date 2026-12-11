@@ -16,13 +16,17 @@ use verify::model::types::{
     Criterion, CrossOutcome, Outcome, PartId, Priority, Rerun, RulingKind, Session, Subject,
 };
 
-use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, tag};
+use crate::chrome::text::{STRONG, Text};
 
-/// A verifier column's width when there is room; the columns narrow no
-/// further than [`CELL_MIN`].
-const CELL: f32 = 76.0;
-const CELL_MIN: f32 = 52.0;
+use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, state, tag};
+
+/// A verifier column's width at 100 % text when there is room; the columns
+/// narrow no further than [`CELL_MIN`].
+const CELL: f32 = 92.0;
+const CELL_MIN: f32 = 56.0;
 const RULING: f32 = 76.0;
+const NAME: f32 = 140.0;
+const CELL_SHRINK: f32 = 8.0;
 
 /// A question a person can ask of the latest results and rulings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -122,6 +126,16 @@ impl Crossed {
         }
     }
 
+    fn line(self) -> Option<String> {
+        let word = match self.mark()? {
+            "⇄✓" => "追試で再現",
+            "⇄✗" => "再現せず",
+            "⇄?" => "異議あり",
+            _ => "追試が混在",
+        };
+        Some(format!("{} {word}", self.mark()?))
+    }
+
     fn needs_attention(self) -> bool {
         self.not_reproduced || self.disputed
     }
@@ -142,12 +156,23 @@ pub(super) struct Cell {
 }
 
 impl Cell {
-    /// Compact marks; the accessible name also spells their meaning out.
-    pub(super) fn text(&self) -> String {
-        let mut parts: Vec<&str> = vec![self.outcome.map_or("·", Outcome::mark)];
-        parts.extend(self.rerun);
-        parts.extend(self.crossed.mark());
-        parts.join(" ")
+    pub(super) fn lines(&self) -> Vec<String> {
+        let mut lines = vec![match self.outcome {
+            Some(outcome) => format!("{} {}", outcome.mark(), outcome.label()),
+            None => "· 結果なし".to_owned(),
+        }];
+        lines.extend(self.rerun.map(|mark| {
+            let word = match mark {
+                "≠" => "再実行相違",
+                "↻" => "再実行一致",
+                "↻!" => "ログ未保存",
+                "⏱" => "時間切れ",
+                _ => "未再実行",
+            };
+            format!("{mark} {word}")
+        }));
+        lines.extend(self.crossed.line());
+        lines
     }
 
     pub(super) fn tone(&self) -> Tone {
@@ -237,22 +262,22 @@ fn cell_box(tree: &mut UiTree, parent: WidgetId, basis: f32, min: f32) -> Widget
     tree.insert(
         Some(parent),
         Container::new(Style {
-            size: LayoutSize {
-                width: auto(),
-                height: length(28.0),
-            },
             min_size: LayoutSize {
                 width: length(min),
-                height: auto(),
+                height: length(28.0),
             },
             flex_basis: length(basis),
             flex_grow: 0.0,
-            flex_shrink: 1.0,
+            flex_shrink: CELL_SHRINK,
             align_items: AlignItems::CENTER,
             justify_content: JustifyContent::CENTER,
             ..Default::default()
         }),
     )
+}
+
+fn verifier_box(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+    cell_box(tree, parent, crate::appearance::font(CELL), CELL_MIN)
 }
 
 /// The criterion column: takes what the cells leave.
@@ -263,7 +288,7 @@ fn name_box(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
             flex_direction: FlexDirection::Column,
             flex_grow: 1.0,
             flex_shrink: 1.0,
-            flex_basis: length(0.0),
+            flex_basis: length(crate::appearance::font(NAME)),
             min_size: LayoutSize {
                 width: length(0.0),
                 height: auto(),
@@ -292,9 +317,7 @@ pub(super) fn insert(
     keep_scroll(tree, list, session, "matrix");
     tree.insert(
         Some(list),
-        Label::new("受け入れ基準 × 検証者（各検証者の最新の結果）")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
+        Text::Heading.label("受け入れ基準 × 検証者（各検証者の最新の結果）"),
     );
     let filters = tree.insert(Some(list), Container::wrapping_row(6.0, 4.0));
     for candidate in Filter::ALL {
@@ -339,7 +362,7 @@ pub(super) fn insert(
     let h = name_box(tree, header);
     caption(tree, h, "基準");
     for part in &session.verifiers {
-        let c = cell_box(tree, header, CELL, CELL_MIN);
+        let c = verifier_box(tree, header);
         tree.insert(
             Some(c),
             Label::new(part.id.to_string())
@@ -369,6 +392,7 @@ pub(super) fn insert(
         let press = tree.insert(
             Some(grid),
             Container::new(Style {
+                flex_direction: FlexDirection::Column,
                 size: LayoutSize {
                     width: percent(1.0),
                     height: auto(),
@@ -411,22 +435,21 @@ pub(super) fn insert(
         ));
         let line = tree.insert(
             Some(name),
-            Container::row()
-                .gap(crate::appearance::space(4.0))
+            Container::wrapping_row(crate::appearance::space(4.0), 2.0)
                 .align_items(AlignItems::CENTER),
         );
         tree.insert(
             Some(line),
             Label::new(criterion.id.clone())
                 .font_size(crate::appearance::font(12.0))
-                .weight(700),
+                .weight(STRONG),
         );
         tag(
             tree,
             line,
             criterion.priority.label(),
             match criterion.priority {
-                verify::model::types::Priority::Must => Tone::Accent,
+                verify::model::types::Priority::Must => Tone::Neutral,
                 verify::model::types::Priority::Should => Tone::Neutral,
             },
         );
@@ -437,7 +460,7 @@ pub(super) fn insert(
                 .truncation(Truncation::Tail),
         );
         for part in &session.verifiers {
-            let at = cell_box(tree, row, CELL, CELL_MIN);
+            let at = verifier_box(tree, row);
             let cell = cell(session, &part.id, &criterion.id);
             if cell.outcome.is_none() {
                 tree.insert(
@@ -449,16 +472,34 @@ pub(super) fn insert(
             } else {
                 let press = tree.insert(
                     Some(at),
-                    Pressable::new(Style::default())
-                        .label(format!(
-                            "{} {}: {}。引用した証跡を表示",
-                            criterion.id,
-                            part.id,
-                            cell.description()
-                        ))
-                        .radius(4.0),
+                    Pressable::new(Style {
+                        flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::CENTER,
+                        gap: super::gap(2.0),
+                        ..Default::default()
+                    })
+                    .label(format!(
+                        "{} {}: {}。引用した証跡を表示",
+                        criterion.id,
+                        part.id,
+                        cell.description()
+                    ))
+                    .tooltip(cell.description())
+                    .radius(4.0),
                 );
-                tag(tree, press, cell.text(), cell.tone());
+                let mut lines = cell.lines().into_iter();
+                if let Some(result) = lines.next() {
+                    state(tree, press, result, cell.tone());
+                }
+                for line in lines {
+                    tree.insert(
+                        Some(press),
+                        Label::new(line)
+                            .font_size(crate::appearance::font(10.5))
+                            .color(Role::Muted)
+                            .wrap(true),
+                    );
+                }
                 actions.push((
                     press,
                     Action::ShowResultEvidence(part.id.clone(), criterion.id.clone()),
@@ -467,14 +508,83 @@ pub(super) fn insert(
         }
         let at = cell_box(tree, row, RULING, RULING);
         match session.ruling(&criterion.id) {
-            Some(r) => tag(tree, at, r.kind.label(), ruling_tone(r.kind)),
+            Some(r) => state(tree, at, r.kind.label(), ruling_tone(r.kind)),
             None => caption(tree, at, "未判定"),
         }
     }
+    legend(tree, list);
+}
+
+const LEGEND: [(&str, &str); 3] = [
+    (
+        "結果",
+        "検証者が報告した最新の結果（✓ 成功 · ✗ 失敗 · ⊘ 実行不能 · – 未実施）。黄は下の行に要確認があることを示します",
+    ),
+    (
+        "再実行",
+        "証跡のコマンドを再実行して終了コードだけを比べた結果（出力内容は未比較）。↻ 再実行一致 · ↻! 一致したがログ未保存 · ≠ 再実行相違 · ⏱ 時間切れ · ↻– 未再実行",
+    ),
+    (
+        "追試",
+        "次のラウンドで別の検証者が試した結果。⇄✓ 追試で再現 · ⇄✗ 再現せず · ⇄? 異議あり · ⇄± 追試が混在",
+    ),
+];
+
+fn legend(tree: &mut UiTree, list: WidgetId) {
+    let block = tree.insert(
+        Some(list),
+        Container::column().gap(crate::appearance::space(4.0)),
+    );
+    caption(tree, block, "セルの読み方");
+    for (key, text) in LEGEND {
+        let row = tree.insert(
+            Some(block),
+            Container::row()
+                .gap(crate::appearance::space(8.0))
+                .align_items(AlignItems::START),
+        );
+        let key_box = tree.insert(
+            Some(row),
+            Container::new(Style {
+                flex_shrink: 0.0,
+                min_size: LayoutSize {
+                    width: length(crate::appearance::font(48.0)),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        tree.insert(
+            Some(key_box),
+            Label::new(key)
+                .font_size(crate::appearance::font(11.5))
+                .weight(600),
+        );
+        let text_box = tree.insert(
+            Some(row),
+            Container::new(Style {
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: length(0.0),
+                min_size: LayoutSize {
+                    width: length(0.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        tree.insert(
+            Some(text_box),
+            Label::new(text)
+                .font_size(crate::appearance::font(11.5))
+                .color(Role::Muted)
+                .wrap(true),
+        );
+    }
     note(
         tree,
-        list,
-        "✓ 成功 · ✗ 失敗 · ⊘ 実行不能 · – 未実施 ／ ↻ 終了コード一致・ログ保存済み · ↻! 終了コード一致・ログ未保存 · ≠ 終了コード相違（出力内容はいずれも未比較） · ⏱ 時間切れ · ↻– 未実行 ／ ⇄✓ 追試で再現 · ⇄✗ 再現せず · ⇄? 異議 · ⇄± 結果が混在。基準を選ぶと詳細、結果を選ぶと引用した証跡を表示します",
+        block,
+        "基準を選ぶと右に詳細、結果を選ぶと引用した証跡を表示します",
     );
 }
 
@@ -485,17 +595,20 @@ mod tests {
     #[test]
     fn a_cell_reads_the_latest_result_its_reruns_and_its_cross_checks() {
         let s = crate::demo::session();
-        let at = |part: &str, c: &str| cell(&s, &PartId::new(part), c).text();
+        let at = |part: &str, c: &str| cell(&s, &PartId::new(part), c).lines().join(" / ");
         // claude's fail matched on re-run; nobody cross-checked it.
-        assert_eq!(at("claude", "AC-1"), "✗ ↻");
+        assert_eq!(at("claude", "AC-1"), "✗ 失敗 / ↻ 再実行一致");
         // claude-2's pass differed on re-run, and codex cross-checked it.
-        assert_eq!(at("claude-2", "AC-1"), "✓ ≠ ⇄✗");
+        assert_eq!(
+            at("claude-2", "AC-1"),
+            "✓ 成功 / ≠ 再実行相違 / ⇄✗ 再現せず"
+        );
         // codex's fail matched and claude-2 reproduced it.
-        assert_eq!(at("codex", "AC-1"), "✗ ↻ ⇄✓");
+        assert_eq!(at("codex", "AC-1"), "✗ 失敗 / ↻ 再実行一致 / ⇄✓ 追試で再現");
         // claude's AC-5: the round-2 update, not the round-1 not_tested.
-        assert_eq!(at("claude", "AC-5"), "✓ ↻");
-        assert_eq!(at("codex", "AC-3"), "⊘");
-        assert_eq!(at("claude-2", "AC-3"), "–");
+        assert_eq!(at("claude", "AC-5"), "✓ 成功 / ↻ 再実行一致");
+        assert_eq!(at("codex", "AC-3"), "⊘ 実行不能");
+        assert_eq!(at("claude-2", "AC-3"), "– 未実施");
     }
 
     #[test]
@@ -573,7 +686,7 @@ mod tests {
         reproduced.outcome = CrossOutcome::Reproduced;
         session.cross_checks.push(reproduced);
         let shown = cell(&session, &part, "AC-1");
-        assert!(shown.text().contains("⇄±"));
+        assert!(shown.lines().contains(&"⇄± 追試が混在".to_owned()));
         assert!(matches!(shown.tone(), Tone::Warning));
     }
 

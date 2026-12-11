@@ -22,11 +22,14 @@ use noa_gpui_core::{Key, MeasureInput, Modifiers, Role, Style, UiTree, WidgetId,
 use noa_gpui_scene::{Point, Size};
 use noa_gpui_text::TextStore;
 
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::state_mark;
+use crate::chrome::text::Text;
 use crate::fleet::{Phase, State, Worker, minutes_text};
 
 use super::graph::mark;
-use super::list::{NO_TASK, RowAction, qualifiers, time_text};
-use super::style::{caption, fill_remaining, gap, phase_color, set_label, spacer, status_color};
+use super::list::{NO_TASK, RowAction, qualifiers, status_look, time_text};
+use super::style::{caption, fill_remaining, gap, phase_color, set_label, spacer};
 use super::{Feed, Pulse, Registry};
 use crate::live::Link;
 
@@ -519,7 +522,7 @@ fn section(tree: &mut UiTree, parent: WidgetId, title: &str) -> WidgetId {
         .border(1.0, Role::Separator)
         .radius(8.0),
     );
-    caption(tree, column, title);
+    tree.insert(Some(column), Text::Heading.label(title));
     column
 }
 
@@ -589,12 +592,19 @@ fn muted_line(tree: &mut UiTree, parent: WidgetId, text: &str, lines: u32) -> Wi
     id
 }
 
-fn small_button(tree: &mut UiTree, parent: WidgetId, label: &str, selected: bool) -> WidgetId {
+fn small_button(tree: &mut UiTree, parent: WidgetId, label: &str, emphasis: Emphasis) -> WidgetId {
+    tree.insert(
+        Some(parent),
+        emphasis::button(label, emphasis).control_size(ControlSize::Small),
+    )
+}
+
+fn arming_button(tree: &mut UiTree, parent: WidgetId, label: &str, armed: bool) -> WidgetId {
     tree.insert(
         Some(parent),
         Button::new(label)
             .control_size(ControlSize::Small)
-            .selected(selected),
+            .selected(armed),
     )
 }
 
@@ -694,7 +704,7 @@ pub(super) fn build(
     tree.insert(
         Some(head),
         FitTag::new(worker.kind.as_str())
-            .tone(Tone::Accent)
+            .tone(Tone::Neutral)
             .floor(KIND_FLOOR)
             .shrink(KIND_SHRINK),
     );
@@ -707,12 +717,7 @@ pub(super) fn build(
         Container::wrapping_row(8.0, 2.0).align_items(AlignItems::CENTER),
     );
     let status = worker.status();
-    let mut title = Label::new(status.title()).font_size(crate::appearance::font(14.0));
-    title = match status_color(status) {
-        Some(color) => title.weight(700).color(color),
-        None => title.color(Role::Muted),
-    };
-    tree.insert(Some(status_row), title);
+    state_mark(tree, status_row, status_look(status));
     let qualifiers = qualifiers(worker);
     let qualifier = tree.insert(
         Some(status_row),
@@ -743,22 +748,31 @@ pub(super) fn build(
         let row = tree.insert(Some(actions), Container::wrapping_row(6.0, 6.0));
         let action = RowAction::of(worker);
         if action == RowAction::StartSend {
-            start_send = Some(small_button(tree, row, action.title(status), true));
+            start_send = Some(small_button(
+                tree,
+                row,
+                action.title(status),
+                Emphasis::Normal,
+            ));
         }
         let open_label = match action {
             RowAction::OpenPane => action.title(status),
             _ => "開く",
         };
-        let primary = action == RowAction::OpenPane;
-        open = Some(small_button(tree, row, open_label, primary));
+        let emphasis = if action == RowAction::OpenPane {
+            Emphasis::Primary
+        } else {
+            Emphasis::Normal
+        };
+        open = Some(small_button(tree, row, open_label, emphasis));
         let close_label = if confirm_close {
             "本当に閉じる"
         } else {
             "ペインを閉じる"
         };
-        close_pane = Some(small_button(tree, row, close_label, confirm_close));
+        close_pane = Some(arming_button(tree, row, close_label, confirm_close));
         if !multiline && worker.state != State::Permission {
-            multiline_button = Some(small_button(tree, row, "複数行で編集", false));
+            multiline_button = Some(small_button(tree, row, "複数行で編集", Emphasis::Normal));
         }
         if feed.link.as_ref() == Some(&Link::Live) && !feed.can_focus {
             muted_line(tree, actions, NEEDS_CONTROL, 4);
@@ -801,7 +815,7 @@ pub(super) fn build(
             );
             let row = tree.insert(Some(actions), Container::wrapping_row(6.0, 6.0));
             if !draft.contains(['\n', '\r']) {
-                multiline_button = Some(small_button(tree, row, "短文入力へ", false));
+                multiline_button = Some(small_button(tree, row, "短文入力へ", Emphasis::Normal));
             }
             (field, row)
         } else {
@@ -813,7 +827,10 @@ pub(super) fn build(
             );
             let field = tree.insert(
                 Some(row),
-                TextField::new("メッセージを入力（Enter で送信）", 268.0),
+                TextField::new(
+                    "メッセージを入力（Enter で送信）",
+                    crate::appearance::font(268.0),
+                ),
             );
             tree.update::<TextField, _>(field, |f, cx| {
                 f.set_text(cx, draft);
@@ -821,7 +838,7 @@ pub(super) fn build(
             });
             (field, row)
         };
-        let send = small_button(tree, row, "送信", true);
+        let send = small_button(tree, row, "送信", Emphasis::Primary);
         if feed.link.as_ref() == Some(&Link::Live) && !feed.can_input {
             muted_line(tree, actions, NEEDS_INPUT, 3);
         } else if feed.link.as_ref() == Some(&Link::Live) && !feed.safe_send {
@@ -848,7 +865,7 @@ pub(super) fn build(
             Some(results),
             Container::row().gap(crate::appearance::space(6.0)),
         );
-        small_button(tree, row, DIFF, false)
+        small_button(tree, row, DIFF, Emphasis::Normal)
     });
     // 4. 指示と画面ログ (collapsed): the task and the screen tail.
     let instructions = disclosure(tree, scroll, DISCLOSURES[0], expanded[0]);
@@ -912,9 +929,9 @@ pub(super) fn build(
             );
         }
         let row = tree.insert(Some(task), Container::wrapping_row(6.0, 6.0));
-        instruction_copy = Some(small_button(tree, row, "記録をコピー", false));
+        instruction_copy = Some(small_button(tree, row, "記録をコピー", Emphasis::Normal));
         if instruction.can_reuse() && !worker.is_closed() && worker.state != State::Permission {
-            instruction_reuse = Some(small_button(tree, row, "編集して再利用", false));
+            instruction_reuse = Some(small_button(tree, row, "編集して再利用", Emphasis::Normal));
         }
     } else if worker.task.is_empty() {
         muted_line(tree, task, NO_TASK, 1);
@@ -1009,7 +1026,7 @@ pub(super) fn build(
         } else {
             format!("完了・失敗をまとめて閉じる（{count} 件）")
         };
-        small_button(tree, row, &label, armed)
+        arming_button(tree, row, &label, armed)
     });
 
     // Both actions stay reachable while reading long instructions or
@@ -1029,9 +1046,9 @@ pub(super) fn build(
             ..Default::default()
         }),
     );
-    let handoff = small_button(tree, buttons, "引継ぎを作成…", false);
+    let handoff = small_button(tree, buttons, "引継ぎを作成…", Emphasis::Normal);
     spacer(tree, buttons);
-    let close = small_button(tree, buttons, "閉じる", false);
+    let close = small_button(tree, buttons, "閉じる", Emphasis::Normal);
     DrawerButtons {
         open,
         start_send,
@@ -1092,8 +1109,8 @@ fn screen_tail(
     );
     caption(tree, tail_head, "画面の末尾");
     spacer(tree, tail_head);
-    let tail_copy =
-        (!worker.screen_tail.is_empty()).then(|| small_button(tree, tail_head, "コピー", false));
+    let tail_copy = (!worker.screen_tail.is_empty())
+        .then(|| small_button(tree, tail_head, "コピー", Emphasis::Normal));
     if worker.screen_tail.is_empty() {
         let empty = if worker.is_closed() {
             TAIL_NONE
@@ -1184,11 +1201,12 @@ fn result_section(
     } else {
         "表示"
     };
-    let toggle = small_button(tree, row, label, false);
+    let toggle = small_button(tree, row, label, Emphasis::Normal);
     let reload = preview
         .is_some()
-        .then(|| small_button(tree, row, "再読込", false));
-    let copy = matches!(preview, Some(Ok(_))).then(|| small_button(tree, row, "コピー", false));
+        .then(|| small_button(tree, row, "再読込", Emphasis::Normal));
+    let copy =
+        matches!(preview, Some(Ok(_))).then(|| small_button(tree, row, "コピー", Emphasis::Normal));
     (toggle, reload, copy)
 }
 

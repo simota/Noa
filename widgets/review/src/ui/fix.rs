@@ -3,12 +3,13 @@
 //! or the selected one), in a new Noa tab in the review's workdir.
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize};
+use noa_gpui_core::widgets::{Container, ControlSize};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::types::AgentKind;
 
 use super::{Action, caption, card, note};
+use crate::chrome::emphasis::{self, Emphasis};
 
 /// Which findings a fix request takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub(super) enum FixOffer {
         /// The review is still running: its reviewers read the work tree
         /// the fix changes.
         running: bool,
+        primary: bool,
     },
     Unavailable(String),
 }
@@ -53,7 +55,7 @@ pub(super) fn insert(
 ) {
     let c = card(tree, parent, false);
     caption(tree, c, "修正を依頼");
-    let (kinds, scopes) = match offer {
+    let (kinds, scopes, primary) = match offer {
         FixOffer::Unavailable(why) => {
             note(tree, c, why.clone());
             return;
@@ -62,6 +64,7 @@ pub(super) fn insert(
             kinds,
             scopes,
             running,
+            primary,
         } => {
             if *running {
                 note(
@@ -70,14 +73,13 @@ pub(super) fn insert(
                     "レビューの実行中です。レビュアーは作業ツリーも参照するため、修正が見えることがあります（判定はスナップショットに基づきます）",
                 );
             }
-            (kinds, scopes)
+            (kinds, scopes, *primary)
         }
     };
     if scopes.is_empty() {
         note(tree, c, "依頼できる指摘はありません");
         return;
     }
-    let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
     for (scope, n) in scopes {
         let row = tree.insert(
             Some(c),
@@ -85,8 +87,20 @@ pub(super) fn insert(
         );
         let label = scope.label(*n);
         caption(tree, row, format!("{label}:"));
-        for &agent in kinds {
-            let button = tree.insert(Some(row), small(agent.command()));
+        for (index, &agent) in kinds.iter().enumerate() {
+            let lead = primary && index == 0 && *scope == FixScope::MustFix;
+            let button = tree.insert(
+                Some(row),
+                emphasis::button(
+                    agent.command(),
+                    if lead {
+                        Emphasis::Primary
+                    } else {
+                        Emphasis::Normal
+                    },
+                )
+                .control_size(ControlSize::Small),
+            );
             tree.set_accessible_label(button, format!("{} に{label}の修正を依頼", agent.command()));
             actions.push((
                 button,

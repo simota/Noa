@@ -100,7 +100,7 @@ impl Form {
             Some(column),
             Label::new(self.heading())
                 .font_size(crate::appearance::font(13.0))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         let mut ids = Ids::default();
         match &self.kind {

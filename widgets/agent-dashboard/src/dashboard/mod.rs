@@ -7,8 +7,8 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, Toggled, Truncation,
+    Button, ButtonClicked, Container, ControlSize, ScrollView, SegmentMode, SegmentedControl,
+    SelectionChanged, TextArea, TextChanged, TextField, Toggled,
 };
 use noa_gpui_core::{
     Appearance, Dirty, Edge, Event, Key, Message, OverlayOptions, Placement, PointerButton, Role,
@@ -18,6 +18,10 @@ use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{Color, Point, Size};
 use noa_gpui_text::TextStore;
 
+use crate::chrome::alert::{self, Alert};
+use crate::chrome::controls::control_size;
+use crate::chrome::header::HEIGHT as HEADER_HEIGHT;
+use crate::chrome::status::{self, StatusBar};
 use crate::fleet::{self, Fleet, Grouping, Scope, State, Worker};
 use crate::live::{Channel, CloseTarget, Command, Link, Snapshot, Unsent};
 use crate::repo_browser::{self, Launcher};
@@ -51,7 +55,7 @@ use pager::ListParts;
 use panel::empty;
 pub use prefs::{Prefs, PrefsStore, default_path as default_prefs_path};
 use select::Step;
-use style::{GUTTER, HEADER_HEIGHT, caption, fill_remaining, gap, set_label, spacer};
+use style::{GUTTER, caption, fill_remaining, gap, set_label, spacer};
 
 /// What a rebuild carries over to the drawer it builds: the unsent
 /// messages (`Dashboard::drafts`, `Dashboard::send_caret`), so the drawer
@@ -132,6 +136,7 @@ struct View {
     /// (`drawer::DISCLOSURES`): kept across rebuilds and workers for the
     /// run, never saved.
     drawer_open: [bool; 2],
+    folded: bool,
 }
 
 impl View {
@@ -151,6 +156,7 @@ impl View {
             anchor: None,
             reveal: None,
             drawer_open: [false; 2],
+            folded: false,
         }
     }
 
@@ -210,7 +216,7 @@ struct Feed {
 }
 
 const NOTICE_FOR: Duration = Duration::from_secs(8);
-const NOTICE_HEIGHT: f32 = 24.0;
+const STATUS_WIDTH: (f32, f32) = (140.0, 360.0);
 /// What 差分を見る says where nothing is ever started.
 const DEMO_NO_LAUNCH: &str = "[DEMO] デモでは Repo Browser を起動しません";
 const SNAPSHOT_NO_LAUNCH: &str = "スナップショットでは Repo Browser を起動しません";
@@ -360,6 +366,7 @@ enum Pulse {
     /// A quiet row's qualifiers, which say how long its output stood still
     /// (`list::qualifiers`).
     RowQuiet(u64),
+    RowFolded(u64),
     /// A label in the details drawer that time changes (`drawer::refresh`).
     Drawer(u64, drawer::Slot),
 }
@@ -464,42 +471,6 @@ impl Registry {
     }
 }
 
-/// The footer bar under the body: the notice text, cut at the available
-/// width. Keeps its fixed height (`NOTICE_HEIGHT`) so switching notices
-/// moves nothing. The tabs are reached from the list's 分析 and switched in
-/// the analysis tabs' own row (`analysis_bar`).
-fn notice_line(tree: &mut UiTree, root: WidgetId, feed: &Feed) -> WidgetId {
-    let line = tree.insert(
-        Some(root),
-        Container::new(Style {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            gap: gap(10.0),
-            size: LayoutSize {
-                width: percent(1.0),
-                height: length(NOTICE_HEIGHT),
-            },
-            padding: LayoutRect {
-                left: length(GUTTER),
-                right: length(GUTTER),
-                top: length(0.0),
-                bottom: length(0.0),
-            },
-            flex_shrink: 0.0,
-            ..Default::default()
-        })
-        .background(Role::Surface)
-        .border(1.0, Role::Separator),
-    );
-    let slot = tree.insert(Some(line), Container::new(fill_remaining()));
-    tree.insert(
-        Some(slot),
-        Label::new(health::initial_notice(feed))
-            .font_size(crate::appearance::font(12.0))
-            .truncation(Truncation::Tail),
-    )
-}
-
 /// An analysis tab's first row: 一覧へ戻る, the 統計 / マップ / タイムライン
 /// switch, and the grouping control (it orders the タイムライン only: the
 /// list has no groups, and 統計 and マップ do not read it).
@@ -527,7 +498,7 @@ fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Regist
             Some(bar),
             SegmentedControl::new(Tab::ANALYSIS.map(Tab::title), SegmentMode::SelectOne)
                 .with_selected(&[tab])
-                .control_size(ControlSize::Small),
+                .control_size(control_size(ControlSize::Small)),
         ),
     );
     spacer(tree, bar);
@@ -541,7 +512,7 @@ fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Regist
             Some(bar),
             SegmentedControl::new(Grouping::ALL.map(Grouping::title), SegmentMode::SelectOne)
                 .with_selected(&[grouping])
-                .control_size(ControlSize::Small),
+                .control_size(control_size(ControlSize::Small)),
         ),
     );
 }
@@ -551,7 +522,7 @@ fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Regist
 /// the list, so every row's time and button stay in reach.
 fn body_style(drawer: bool) -> Style {
     let right = if drawer {
-        DRAWER_WIDTH + GUTTER
+        crate::appearance::font(DRAWER_WIDTH) + GUTTER
     } else {
         GUTTER
     };
@@ -563,6 +534,23 @@ fn body_style(drawer: bool) -> Style {
             ..LayoutRect::length(GUTTER)
         },
         ..fill_remaining()
+    }
+}
+
+fn alert_host_style(drawer: bool) -> Style {
+    let right = if drawer {
+        crate::appearance::font(DRAWER_WIDTH)
+    } else {
+        0.0
+    };
+    Style {
+        flex_direction: FlexDirection::Column,
+        flex_shrink: 0.0,
+        padding: LayoutRect {
+            right: length(right),
+            ..LayoutRect::length(0.0)
+        },
+        ..Default::default()
     }
 }
 
@@ -612,14 +600,16 @@ pub struct Dashboard {
     feed: Feed,
     filter: Filter,
     header: HeaderParts,
-    /// The header's status label (`header.health.status`), as the tests
+    /// The status bar's link status label (`foot.sentence`), as the tests
     /// name it.
     #[cfg(test)]
     status: WidgetId,
     /// The container the list is built in; a filter change refills it.
     body: WidgetId,
-    /// The notice line at the foot of the window (`health::tick`).
-    notice: WidgetId,
+    inks_stale: bool,
+    foot: StatusBar,
+    alert: Alert,
+    alert_host: WidgetId,
     /// The result file `view.result` shows, as read when 表示 was pressed:
     /// a rebuild shows it again without reading the file.
     preview: Option<(u64, PathBuf, drawer::Preview)>,
@@ -1154,8 +1144,8 @@ impl Dashboard {
         let held = self.pending.as_ref().map(|(snapshot, at)| (snapshot, *at));
         health::tick(
             &mut self.tree,
-            &self.header,
-            self.notice,
+            &self.foot,
+            &self.alert,
             &self.feed,
             held,
             now,
@@ -1171,6 +1161,9 @@ impl Dashboard {
             match pulse {
                 Pulse::RowTime(pane) => set_label(tree, id, list::time_text(worker(pane))),
                 Pulse::RowQuiet(pane) => set_label(tree, id, list::qualifiers(worker(pane))),
+                Pulse::RowFolded(pane) => {
+                    set_label(tree, id, list::folded_text(fleet, worker(pane)));
+                }
                 Pulse::Drawer(pane, slot) => drawer::refresh(tree, id, slot, worker(pane)),
             }
         }
@@ -1323,9 +1316,12 @@ impl Dashboard {
             .background(Role::Background),
         );
         let registry = Registry::default();
-        let header = header::header(&mut tree, root, &feed, &filter);
+        let header = header::header(&mut tree, root, &feed.fleet.workers, &filter);
+        let alert_host = tree.insert(Some(root), Container::new(alert_host_style(false)));
+        let (alert, _alert_actions) = alert::alert(&mut tree, alert_host);
         let body = tree.insert(Some(root), Container::new(body_style(false)));
-        let notice = notice_line(&mut tree, root, &feed);
+        let (foot, _trailing) = status::status_bar(&mut tree, root, STATUS_WIDTH);
+        health::show_built(&mut tree, &foot, &alert, &feed);
         if refocus {
             tree.set_focus(Some(header.filter_field));
         }
@@ -1335,10 +1331,13 @@ impl Dashboard {
             feed,
             filter,
             #[cfg(test)]
-            status: header.health.status,
+            status: foot.sentence,
             header,
             body,
-            notice,
+            inks_stale: false,
+            foot,
+            alert,
+            alert_host,
             preview,
             drafts: drafts.text,
             multiline: drafts.multiline,
@@ -1406,9 +1405,15 @@ impl Dashboard {
         }
         match (nobody, view.tab) {
             (Some(link), _) => empty(tree, body, link),
-            (None, Tab::Operations) => {
-                list::build(tree, body, &feed.fleet, &view, filter, registry)
-            }
+            (None, Tab::Operations) => list::build(
+                tree,
+                body,
+                &feed.fleet,
+                &view,
+                filter,
+                view.folded,
+                registry,
+            ),
             (None, Tab::Analytics) => {
                 analytics::build(tree, body, &matching, output_caption, filtering, registry);
             }
@@ -1445,6 +1450,37 @@ impl Dashboard {
         self.registry.clear_body();
         self.fill_body();
         self.lay_out_again(text);
+    }
+
+    fn fold_rows(&mut self, text: &mut TextStore) -> bool {
+        let Some(list) = self.registry.list.as_ref() else {
+            return false;
+        };
+        let width = self.tree.layout(list.list).map_or(0.0, |l| l.rect.width);
+        let folded = list::folds(width);
+        if folded == self.view.folded {
+            return false;
+        }
+        self.view.folded = folded;
+        let focused = self.tree.focused().and_then(|id| {
+            let actions = &self.registry.row_actions;
+            actions
+                .iter()
+                .find(|(button, ..)| *button == id)
+                .map(|(_, pane, action)| (*pane, *action))
+        });
+        self.refill_body(text);
+        let refocus = focused.and_then(|(pane, action)| {
+            let actions = &self.registry.row_actions;
+            actions
+                .iter()
+                .find(|(_, p, a)| (*p, *a) == (pane, action))
+                .map(|(button, ..)| *button)
+        });
+        if let Some(button) = refocus {
+            self.tree.set_focus(Some(button));
+        }
+        true
     }
 
     /// Shows the selection on every widget registered for it, in place.
@@ -1549,7 +1585,7 @@ impl Dashboard {
                 gap: gap(10.0),
                 padding: LayoutRect::length(crate::appearance::space(14.0)),
                 size: LayoutSize {
-                    width: length(DRAWER_WIDTH),
+                    width: length(crate::appearance::font(DRAWER_WIDTH)),
                     height: percent(1.0),
                 },
                 ..Default::default()
@@ -1634,9 +1670,13 @@ impl Dashboard {
     /// Narrows the body by the drawer's width while it is open, so the
     /// drawer lies beside the list, not over its rows' times and buttons.
     fn fit_body(&mut self) {
-        let style = body_style(self.registry.drawer.is_some());
+        let drawer = self.registry.drawer.is_some();
+        let style = body_style(drawer);
         self.tree
             .update::<Container, _>(self.body, |c, cx| c.set_style(cx, style));
+        let style = alert_host_style(drawer);
+        self.tree
+            .update::<Container, _>(self.alert_host, |c, cx| c.set_style(cx, style));
     }
 
     fn close_drawer(&mut self, text: &mut TextStore) {
@@ -1714,7 +1754,7 @@ impl Dashboard {
                 gap: gap(5.0),
                 padding: LayoutRect::length(crate::appearance::space(16.0)),
                 size: LayoutSize {
-                    width: length(HELP_WIDTH),
+                    width: length(crate::appearance::font(HELP_WIDTH)),
                     height: noa_gpui_core::style::auto(),
                 },
                 ..Default::default()
@@ -2542,7 +2582,9 @@ impl Dashboard {
 
 impl Screen for Dashboard {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        self.inks_stale |= self.tree.theme().appearance != before;
     }
     fn tree(&self) -> &UiTree {
         &self.tree
@@ -2674,8 +2716,15 @@ impl Screen for Dashboard {
             self.open_report();
             self.restore_report(position, focus);
         }
+        if std::mem::take(&mut self.inks_stale) {
+            self.rebuilt(self.view, text);
+            return true;
+        }
         let mut changed = self.tree.prepare(viewport, text).is_some();
-        let header = header::fit(&mut self.tree, text, viewport, &self.header);
+        if self.fold_rows(text) {
+            return true;
+        }
+        let header = crate::chrome::header::fit(&mut self.tree, &self.header.band);
         let pages = pager::fit(
             &mut self.tree,
             text,

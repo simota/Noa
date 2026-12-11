@@ -13,8 +13,9 @@ use discussion::model::types::{Author, IssueId, Message, MsgKind, PartId, RoundK
 
 use super::{
     Action, Delivery, author_color, author_name, caption, debate_in_play, gap, is_about,
-    keep_scroll, kind_label, outlined, part_name, phase_label, spacer, subtree, tag, tail_column,
+    keep_scroll, kind_label, part_name, phase_label, spacer, subtree, tag, tail_column,
 };
+use crate::chrome::emphasis::Emphasis;
 
 /// The messages the chat shows: all of them, or those about `filter` and
 /// its sub-issues.
@@ -113,7 +114,7 @@ fn brief_bar(
             .weight(600),
     );
     if let RoundKind::Debate(id) = &round.kind {
-        tag(tree, row, &format!("⚔ 討論 {id}"), Tone::Warning);
+        tag(tree, row, &format!("討論 {id}"), Tone::Warning);
     }
     caption(tree, row, phase_label(round.phase));
     if session.waits_to_continue() {
@@ -127,7 +128,20 @@ fn brief_bar(
         // A click shows the agent's pane: what it is doing, or the prompt
         // it waits on.
         let link = pane_link(tree, row, &brief.to, live, actions);
-        let shown = tag(tree, link.unwrap_or(row), &format!("{name} {state}"), tone);
+        let parent = link.unwrap_or(row);
+        let shown = if tone != Tone::Critical {
+            let quiet = tree.insert(
+                Some(parent),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(4.0)),
+            );
+            caption(tree, quiet, name.clone());
+            super::state(tree, quiet, state, tone);
+            quiet
+        } else {
+            tag(tree, parent, &format!("{name} {state}"), tone)
+        };
         let label = match (&brief.receipt.failed, link) {
             (Some(why), Some(_)) => format!("{name}: {why}（クリックでペインを表示）"),
             (None, Some(_)) => format!("{name} のペインを表示"),
@@ -172,7 +186,7 @@ fn debate_banner(
             "討論を表示",
         ),
     };
-    tag(tree, row, "⚔", Tone::Warning);
+    tag(tree, row, "討論", Tone::Warning);
     tree.insert(
         Some(row),
         Label::new(text)
@@ -182,7 +196,7 @@ fn debate_banner(
     spacer(tree, row);
     let open = tree.insert(
         Some(row),
-        Button::new(button)
+        crate::chrome::emphasis::button(button, Emphasis::Primary)
             .default_button(true)
             .control_size(ControlSize::Small),
     );
@@ -210,7 +224,8 @@ fn filter_bar(
     spacer(tree, row);
     let clear = tree.insert(
         Some(row),
-        Button::new("すべて表示").control_size(ControlSize::Small),
+        crate::chrome::emphasis::button("すべて表示", Emphasis::Quiet)
+            .control_size(ControlSize::Small),
     );
     actions.push((clear, Action::ClearFilter));
 }
@@ -250,8 +265,8 @@ pub(super) fn message_card(
     card = match message.kind {
         MsgKind::Brief => card,
         MsgKind::Intervention => card
-            .background(noa_gpui_scene::Color::rgba(1.0, 0.8, 0.0, 0.08))
-            .border(1.0, noa_gpui_scene::Color::rgba(1.0, 0.8, 0.0, 0.35)),
+            .background(Role::SurfaceAlt)
+            .border(1.0, Role::Separator),
         _ if emphasis => card
             .background(Role::Surface)
             .border(1.0, noa_gpui_scene::Color::rgba(0.39, 0.82, 1.0, 0.45)),
@@ -290,7 +305,10 @@ pub(super) fn message_card(
             ),
         );
     }
-    outlined(tree, head, kind_label(message.kind));
+    caption(tree, head, kind_label(message.kind));
+    if !message.issues.is_empty() {
+        caption(tree, head, "論点");
+    }
     for issue in &message.issues {
         issue_link(tree, head, issue, actions);
     }
@@ -331,7 +349,7 @@ pub(super) fn pane_link(
     Some(link)
 }
 
-/// `[B]`: a tag that filters the chat to the issue.
+/// The issue's id as a pill that filters the chat to the issue.
 pub(super) fn issue_link(
     tree: &mut UiTree,
     parent: WidgetId,
@@ -342,12 +360,10 @@ pub(super) fn issue_link(
         Some(parent),
         Pressable::new(Style::default())
             .label(format!("{issue} で絞り込む"))
-            .radius(9.0),
+            .tooltip(format!("論点 {issue} の発言だけを表示"))
+            .radius(10.0),
     );
-    tree.insert(
-        Some(link),
-        Tag::new(format!("[{issue}]")).style(noa_gpui_core::widgets::TagStyle::Outlined),
-    );
+    tree.insert(Some(link), Tag::new(issue.as_str()).tone(Tone::Neutral));
     actions.push((link, Action::Filter(issue.clone())));
     link
 }

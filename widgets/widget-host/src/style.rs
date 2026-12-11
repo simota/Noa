@@ -1,8 +1,9 @@
 use crate::appearance::space;
-use noa_gpui_core::Style;
 use noa_gpui_core::style::{
     AlignItems, Dimension, FlexDirection, LengthPercentage, Size, auto, length, percent,
 };
+use noa_gpui_core::widgets::Container;
+use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 pub fn gap(px: f32) -> Size<LengthPercentage> {
     Size {
@@ -51,6 +52,19 @@ pub fn grow() -> Style {
         },
         ..Default::default()
     }
+}
+
+pub fn start_row(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+    tree.insert(Some(parent), Container::new(row(8.0)).wrap(true))
+}
+
+pub fn sub_band(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+    tree.insert(
+        Some(parent),
+        Container::new(wide(column(6.0)))
+            .padding(space(16.0))
+            .background(Role::Surface),
+    )
 }
 
 pub fn full() -> Size<Dimension> {

@@ -20,6 +20,7 @@ use super::{
     Action, author_color, caption, debate_in_play, fill, gap, keep_scroll, part_name, spacer,
     state_tag, tag, tail_column,
 };
+use crate::chrome::emphasis::{Emphasis, button};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DebateTarget {
@@ -174,8 +175,8 @@ fn status_label(status: Option<DebateStatus>) -> (&'static str, Tone) {
     match status {
         None => ("下書き", Tone::Neutral),
         Some(DebateStatus::Proposed) => ("提案中", Tone::Warning),
-        Some(DebateStatus::Approved) => ("承認済み", Tone::Accent),
-        Some(DebateStatus::Active) => ("進行中", Tone::Accent),
+        Some(DebateStatus::Approved) => ("承認済み", Tone::Neutral),
+        Some(DebateStatus::Active) => ("進行中", Tone::Neutral),
         Some(DebateStatus::Closed) => ("終了", Tone::Success),
         Some(DebateStatus::Declined) => ("却下", Tone::Neutral),
     }
@@ -223,14 +224,14 @@ pub(super) fn insert(
     tree.insert(
         Some(head),
         Label::new(match debate {
-            Some(d) => format!("⚔ 討論 {}", d.id),
-            None => "⚔ 討論の準備".to_owned(),
+            Some(d) => format!("討論 {}", d.id),
+            None => "討論の準備".to_owned(),
         })
         .font_size(crate::appearance::font(13.0))
         .weight(600),
     );
     if let Some(issue) = issue {
-        tag(tree, head, issue.id.as_str(), Tone::Accent);
+        tag(tree, head, issue.id.as_str(), Tone::Neutral);
         tree.insert(
             Some(head),
             Label::new(issue.title.clone())
@@ -239,7 +240,7 @@ pub(super) fn insert(
         );
     }
     let (status, tone) = status_label(debate.map(|d| d.status));
-    tag(tree, head, status, tone);
+    super::state(tree, head, status, tone);
     if let Some(d) = debate {
         let exchanges = session
             .rounds
@@ -267,7 +268,7 @@ pub(super) fn insert(
         actions.push((cancel, Action::CancelDebate));
         let confirm = tree.insert(
             Some(head),
-            Button::new(confirm)
+            button(confirm, Emphasis::Primary)
                 .default_button(true)
                 .control_size(ControlSize::Small),
         );
@@ -295,7 +296,7 @@ pub(super) fn insert(
         );
         caption(tree, row, "判定");
         let (outcome, tone) = state_tag(verdict.outcome);
-        tag(tree, row, outcome, tone);
+        super::state(tree, row, outcome, tone);
         let text = tree.insert(Some(row), Container::new(fill()));
         tree.insert(
             Some(text),

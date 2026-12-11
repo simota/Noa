@@ -22,6 +22,7 @@ use tasks::workspace::Workspace;
 use super::columns::Card;
 use super::dates::{self, Happened};
 use super::style::{self, gap};
+use super::surface::RowSurface;
 
 /// The days the timeline spans, ending today.
 pub(super) const TIMELINE_DAYS: usize = 14;
@@ -30,6 +31,12 @@ const LABEL_WIDTH: f32 = 240.0;
 /// The most items a calendar day lists before 「+N 件」.
 const DAY_ITEMS: usize = 3;
 const DONE: Color = Color::hex(0x30d158);
+pub(super) const TIMELINE_LEGEND: [(&str, Color, bool); 4] = [
+    ("実行中", RUNNING, false),
+    ("報告ありで終了", REVIEW, false),
+    ("報告なしで終了", ENDED, false),
+    ("完了", DONE, true),
+];
 const REVIEW: Color = Color::hex(0xff9f0a);
 const RUNNING: Color = Color::hex(0x0a84ff);
 const ENDED: Color = Color::hex(0x8e8e93);
@@ -161,14 +168,7 @@ fn row_frame(tree: &mut UiTree, parent: WidgetId, selected: bool) -> WidgetId {
             ..Default::default()
         })
         .background(Role::Surface)
-        .border(
-            if selected { 2.0 } else { 1.0 },
-            if selected {
-                Role::Accent
-            } else {
-                Role::Separator
-            },
-        )
+        .border(if selected { 0.0 } else { 1.0 }, Role::Separator)
         .radius(6.0)
         .clip(true),
     )
@@ -177,7 +177,7 @@ fn row_frame(tree: &mut UiTree, parent: WidgetId, selected: bool) -> WidgetId {
 fn pressable_row(tree: &mut UiTree, frame: WidgetId, task: &Task, selected: bool) -> WidgetId {
     tree.insert(
         Some(frame),
-        Pressable::new(Style {
+        RowSurface::new(Style {
             padding: LayoutRect {
                 left: length(10.0),
                 right: length(10.0),
@@ -284,6 +284,30 @@ pub(super) fn timeline(
 ) -> Built {
     let days = dates::last_days(now, TIMELINE_DAYS);
     let (from, to) = (days[0], now.max(days[0] + 1));
+
+    let legend = tree.insert(Some(host), Container::wrapping_row(12.0, 4.0));
+    for (word, color, dot) in TIMELINE_LEGEND {
+        let item = tree.insert(Some(legend), Container::new(style::row(4.0)));
+        tree.insert(
+            Some(item),
+            Container::new(Style {
+                size: LayoutSize {
+                    width: length(if dot { 10.0 } else { 16.0 }),
+                    height: length(10.0),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .background(color)
+            .radius(if dot { 5.0 } else { 3.0 }),
+        );
+        tree.insert(
+            Some(item),
+            Label::new(word)
+                .font_size(crate::appearance::font(11.0))
+                .color(Role::Muted),
+        );
+    }
 
     let head = tree.insert(Some(host), Container::new(style::row(0.0)));
     tree.insert(
@@ -460,7 +484,7 @@ pub(super) fn calendar(
         Some(head),
         Label::new(format!("{year}年{m}月"))
             .font_size(crate::appearance::font(15.0))
-            .weight(700),
+            .weight(crate::chrome::text::STRONG),
     );
     style::spacer(tree, head);
     let mode_control = tree.insert(
@@ -469,7 +493,7 @@ pub(super) fn calendar(
             CalendarMode::ALL.map(CalendarMode::label),
             SegmentMode::SelectOne,
         )
-        .control_size(ControlSize::Small)
+        .control_size(crate::chrome::controls::control_size(ControlSize::Small))
         .with_selected(&[CalendarMode::ALL
             .iter()
             .position(|m| *m == mode)
@@ -513,7 +537,7 @@ pub(super) fn calendar(
             Some(scroll),
             Label::new(format!("{} のすべての予定・実績", dates::month_day(day)))
                 .font_size(crate::appearance::font(13.0))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         for (_, item) in happened
             .iter()
@@ -574,7 +598,11 @@ pub(super) fn calendar(
                 Some(cell),
                 Label::new(dates::day_of(day).day.to_string())
                     .font_size(crate::appearance::font(11.0))
-                    .weight(if today { 700 } else { 400 })
+                    .weight(if today {
+                        crate::chrome::text::STRONG
+                    } else {
+                        400
+                    })
                     .color(if in_month { Role::Text } else { Role::Muted }),
             );
             let items: Vec<&(Millis, Happened)> = happened
@@ -640,7 +668,7 @@ pub(super) fn calendar(
             Some(scroll),
             Label::new(format!("期限なし · {} 件", undated.len()))
                 .font_size(crate::appearance::font(13.0))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         for task in undated {
             let button = tree.insert(

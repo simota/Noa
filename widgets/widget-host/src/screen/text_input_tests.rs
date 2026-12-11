@@ -4,7 +4,7 @@
 
 use super::*;
 use noa_gpui_core::Modifiers;
-use noa_gpui_core::widgets::{TextArea, TextField};
+use noa_gpui_core::widgets::{Tag, TextArea, TextField};
 use serde_json::json;
 
 fn document() -> Value {
@@ -96,13 +96,13 @@ fn click_send(screen: &mut WidgetScreen, text: &mut TextStore) {
     key(screen, Key::Space, Modifiers::default(), text);
 }
 
-fn notice(screen: &WidgetScreen) -> String {
-    screen
-        .tree
-        .get::<Label>(screen.status)
-        .unwrap()
-        .text()
-        .to_owned()
+fn latest_message(screen: &WidgetScreen) -> String {
+    let id = if screen.tree.is_hidden(screen.alert.band) {
+        screen.bar.notice
+    } else {
+        screen.alert.body
+    };
+    screen.tree.get::<Label>(id).unwrap().text().to_owned()
 }
 
 fn request(subject: &str, details: &str) -> Action {
@@ -133,7 +133,11 @@ fn enter_in_a_single_line_input_sends_the_typed_text_as_a_payload_string() {
     enter(&mut screen, &mut text);
     assert_eq!(screen.preview_events(), &[request(literal, "背景")]);
     // The offline preview displays the event with the typed value.
-    assert!(notice(&screen).contains("unwanted"), "{}", notice(&screen));
+    assert!(
+        latest_message(&screen).contains("unwanted"),
+        "{}",
+        latest_message(&screen)
+    );
     // clearInputs: the preview accepts the event, so the inputs are cleared.
     assert_eq!(text_of(&screen, "subject"), "");
     assert_eq!(text_of(&screen, "details"), "");
@@ -195,7 +199,7 @@ fn an_input_longer_than_its_max_length_is_not_sent() {
     type_into(&mut screen, "subject", &"あ".repeat(121), &mut text);
     enter(&mut screen, &mut text);
     assert!(screen.preview_events().is_empty());
-    let message = notice(&screen);
+    let message = latest_message(&screen);
     assert!(
         message.contains("subject") && message.contains("120") && message.contains("121"),
         "{message}"
@@ -222,7 +226,11 @@ fn schema_limits_and_the_payload_size_are_checked_before_sending() {
     type_into(&mut screen, "subject", &"x".repeat(121), &mut text);
     click_send(&mut screen, &mut text);
     assert!(screen.preview_events().is_empty());
-    assert!(notice(&screen).contains("maxLength"), "{}", notice(&screen));
+    assert!(
+        latest_message(&screen).contains("maxLength"),
+        "{}",
+        latest_message(&screen)
+    );
 
     let mut screen = {
         let manifest = manifest_from(&value);
@@ -233,12 +241,20 @@ fn schema_limits_and_the_payload_size_are_checked_before_sending() {
     type_into(&mut screen, "details", &"x".repeat(17 * 1024), &mut text);
     click_send(&mut screen, &mut text);
     assert!(screen.preview_events().is_empty());
-    assert!(notice(&screen).contains("16384"), "{}", notice(&screen));
+    assert!(
+        latest_message(&screen).contains("16384"),
+        "{}",
+        latest_message(&screen)
+    );
     // An empty required subject (minLength 1) is refused the same way.
     let mut screen = preview();
     click_send(&mut screen, &mut text);
     assert!(screen.preview_events().is_empty());
-    assert!(notice(&screen).contains("subject"), "{}", notice(&screen));
+    assert!(
+        latest_message(&screen).contains("subject"),
+        "{}",
+        latest_message(&screen)
+    );
 }
 
 #[test]
@@ -353,4 +369,24 @@ fn a_live_data_snapshot_during_an_ime_composition_keeps_it_and_enter_does_not_su
         screen.instance.as_ref().unwrap().pending.is_none(),
         "Enter during a conversion must not send"
     );
+}
+
+#[test]
+fn a_refused_input_is_explained_in_full_in_the_alert_band_until_a_send_goes_through() {
+    let mut screen = preview();
+    let mut text = TextStore::new(Default::default());
+    click_send(&mut screen, &mut text);
+    assert!(screen.preview_events().is_empty());
+    assert!(!screen.tree.is_hidden(screen.alert.band));
+    let tag = screen.tree.get::<Tag>(screen.alert.tag).unwrap();
+    assert_eq!(tag.text(), "入力を確認");
+    let body = screen.tree.get::<Label>(screen.alert.body).unwrap().text();
+    assert!(body.contains("subject"), "{body}");
+
+    type_into(&mut screen, "subject", "件名", &mut text);
+    click_send(&mut screen, &mut text);
+    assert_eq!(screen.preview_events().len(), 1);
+    assert!(screen.tree.is_hidden(screen.alert.band));
+    let status = screen.tree.get::<Label>(screen.bar.notice).unwrap().text();
+    assert!(status.starts_with("プレビューイベント"), "{status}");
 }

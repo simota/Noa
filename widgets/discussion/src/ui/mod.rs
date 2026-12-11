@@ -30,8 +30,8 @@ use noa_gpui_core::style::{
     Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SelectionChanged, SplitPane,
-    SplitView, StatusBar, Tag, TagStyle, Toast, Tone,
+    Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -45,6 +45,10 @@ use discussion::model::types::{
 
 use discussion::store::Summary;
 
+use crate::chrome::controls::control_size;
+use crate::chrome::header::{self, Header};
+use crate::chrome::status::{self, StatusBar};
+use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::{Channel, Command, Link, Snapshot};
 
@@ -131,6 +135,29 @@ pub enum Action {
     ShowTimelineDetails,
 }
 
+const SCREEN_NAME: &str = "Discussion";
+
+const STATUS_SENTENCE_WIDTH: (f32, f32) = (140.0, 320.0);
+
+fn hold_label(on: bool) -> &'static str {
+    if on {
+        "ラウンドごとに停止: オン。司会の要約のあと、次のラウンドを始める前に止まります"
+    } else {
+        "ラウンドごとに停止: オフ。ラウンドを続けて進めます"
+    }
+}
+
+fn runs_elsewhere(link: &Link) -> bool {
+    matches!(link, Link::Stored(dir) if discussion::store::is_busy(dir))
+}
+
+fn demo_toast(what: &str) -> String {
+    format!("デモ: {what}")
+}
+
+const CENTER_VIEWS: [(&str, Action); 2] =
+    [("チャット", Action::ShowChat), ("マップ", Action::ShowMap)];
+
 /// The round counts the "+N ラウンド" buttons offer.
 pub(crate) const EXTEND_BY: [RoundNo; 2] = [1, 3];
 
@@ -185,7 +212,6 @@ enum FocusArea {
     Minutes,
     Composer,
     Tools,
-    StatusLeading,
     StatusTrailing,
 }
 
@@ -229,7 +255,10 @@ pub struct Discussion {
     composer: composer::Parts,
     tools_host: WidgetId,
     tools_open: bool,
-    status_leading: WidgetId,
+    header: Header,
+    stored_running: bool,
+    center_tabs: Option<WidgetId>,
+    status: StatusBar,
     status_trailing: WidgetId,
 
     /// Every clickable widget of the current build and what it does.
@@ -310,6 +339,7 @@ impl Discussion {
             })
             .background(Role::Background),
         );
+        let header = header::header(&mut tree, root, SCREEN_NAME);
         let body = tree.insert(
             Some(root),
             Container::new(Style {
@@ -349,7 +379,7 @@ impl Discussion {
                 .padding(crate::appearance::space(12.0))
                 .background(Role::Surface),
         );
-        let status = StatusBar::insert(&mut tree, root);
+        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE_WIDTH);
         let installed = match source {
             Source::Live(_) => None,
             Source::Demo | Source::Snapshot => Some(Installed::all()),
@@ -358,6 +388,7 @@ impl Discussion {
         let mut screen = Self {
             tree,
             source,
+            stored_running: runs_elsewhere(&link),
             link,
             session,
             filter: None,
@@ -384,8 +415,10 @@ impl Discussion {
             composer,
             tools_host,
             tools_open: false,
-            status_leading: status.leading,
-            status_trailing: status.trailing,
+            header,
+            center_tabs: None,
+            status,
+            status_trailing,
             actions: Vec::new(),
             #[cfg(test)]
             toasts: Vec::new(),
@@ -425,6 +458,7 @@ impl Discussion {
     /// Rebuilds every pane from the session and the view state.
     fn rebuild(&mut self, text: &mut TextStore) {
         let focused = self.focused_action();
+        let tabs_focused = self.center_tabs.is_some() && self.tree.focused() == self.center_tabs;
         self.built = Some((self.session_key(), self.link.clone()));
         self.actions.clear();
         // A filter or a debate whose issue is gone falls back.
@@ -470,11 +504,30 @@ impl Discussion {
         if self.read_only() {
             self.strip_controls();
         }
-        if self.tree.focused().is_none()
+        let context = self.context_text();
+        header::set_context(&mut self.tree, &self.header, &context);
+        if tabs_focused && self.center_tabs.is_some() {
+            self.tree.set_focus(self.center_tabs);
+        } else if self.tree.focused().is_none()
             && let Some((area, action, nth)) = focused
         {
             self.restore_focus(area, &action, nth);
         }
+    }
+
+    fn context_text(&self) -> String {
+        let Some(session) = &self.session else {
+            return String::new();
+        };
+        let repo = session
+            .workdir
+            .as_ref()
+            .and_then(|dir| dir.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        repo.into_iter()
+            .chain(std::iter::once(session.topic.clone()))
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 
     fn focus_area(&self, id: WidgetId) -> Option<FocusArea> {
@@ -485,7 +538,6 @@ impl Discussion {
             (self.minutes_host, FocusArea::Minutes),
             (self.composer.root, FocusArea::Composer),
             (self.tools_host, FocusArea::Tools),
-            (self.status_leading, FocusArea::StatusLeading),
             (self.status_trailing, FocusArea::StatusTrailing),
         ];
         let mut ancestor = Some(id);
@@ -594,12 +646,14 @@ impl Discussion {
         let Some(session) = &self.session else {
             return;
         };
+        self.center_tabs = None;
         match &self.center {
             Center::Chat | Center::Map => {
                 let tabs = self.tree.insert(
                     Some(self.center_host),
                     Container::new(Style {
                         flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
                         flex_shrink: 0.0,
                         gap: gap(6.0),
                         padding: LayoutRect {
@@ -612,18 +666,17 @@ impl Discussion {
                     }),
                 );
                 let on_map = self.center == Center::Map;
-                for (label, action, current) in [
-                    ("チャット", Action::ShowChat, !on_map),
-                    ("マップ", Action::ShowMap, on_map),
-                ] {
-                    let button = self.tree.insert(
-                        Some(tabs),
-                        Button::new(label)
-                            .control_size(ControlSize::Small)
-                            .selected(current),
-                    );
-                    self.actions.push((button, action));
-                }
+                let views = self.tree.insert(
+                    Some(tabs),
+                    SegmentedControl::new(
+                        CENTER_VIEWS.map(|(label, _)| label),
+                        SegmentMode::SelectOne,
+                    )
+                    .control_size(control_size(ControlSize::Small))
+                    .with_selected(&[usize::from(on_map)]),
+                );
+                self.tree.set_accessible_label(views, "表示の切り替え");
+                self.center_tabs = Some(views);
                 if on_map {
                     spacer(&mut self.tree, tabs);
                     let save = self.tree.insert(
@@ -701,7 +754,7 @@ impl Discussion {
         let message = message.into();
         #[cfg(test)]
         self.toasts.push(message.clone());
-        Toast::new(message).show(&mut self.tree);
+        crate::chrome::toast::show(&mut self.tree, message);
     }
 
     /// Sends `cmd` on the live feed; the demo and a one-off snapshot only
@@ -711,7 +764,7 @@ impl Discussion {
             Source::Live(ch) => ch.send(cmd),
             Source::Demo | Source::Snapshot => {
                 let note = demo_note.into();
-                self.toast(format!("[DEMO] {note}"));
+                self.toast(demo_toast(&note));
             }
         }
     }
@@ -738,6 +791,7 @@ impl Discussion {
         if let Some(installed) = installed {
             self.installed_known(installed, text);
         }
+        let answered = latest.is_some() || !notices.is_empty();
         let listed = history.is_some();
         let mut stale = false;
         if let Some(listed) = history {
@@ -757,6 +811,11 @@ impl Discussion {
             self.settle_intervention();
             stale |= self.built != Some((self.session_key(), self.link.clone()));
         }
+        let running = runs_elsewhere(&self.link);
+        if self.stored_running != running {
+            self.stored_running = running;
+            stale = true;
+        }
         // A new list is shown on the start view, also when a snapshot in the
         // same poll left the view as it was built (the start view's first
         // one at launch).
@@ -774,6 +833,25 @@ impl Discussion {
         self.poll_auto(text);
         for notice in notices {
             self.toast(notice);
+        }
+        if answered {
+            self.show_session_hold();
+        }
+    }
+
+    fn show_session_hold(&mut self) {
+        let Some(hold) = self.session.as_ref().map(|s| s.hold) else {
+            return;
+        };
+        if let Some(switch) = self
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::SetHold(_)))
+            .map(|(id, _)| *id)
+        {
+            self.tree
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
+            self.tree.set_accessible_label(switch, hold_label(hold));
         }
     }
 
@@ -944,14 +1022,12 @@ impl Discussion {
                 self.pending_reuse = None;
                 self.send(Command::NewDiscussion, "開始画面に戻ります");
             }
-            Action::SetHold(hold) => self.send(
-                Command::SetHold { hold },
-                if hold {
-                    "各ラウンドのあとで止めます"
-                } else {
-                    "ラウンドを続けて進めます"
-                },
-            ),
+            Action::SetHold(hold) => match &self.source {
+                Source::Live(ch) => ch.send(Command::SetHold { hold }),
+                Source::Demo | Source::Snapshot => {
+                    self.toast("デモ表示では操作を送信できません");
+                }
+            },
             Action::Continue => self.send(Command::Continue, "次のラウンドを始めます"),
             Action::Extend(by) => self.send(
                 Command::Extend { by },
@@ -1036,7 +1112,7 @@ impl Discussion {
                 self.send(Command::Intervene { to, body }, "");
             }
             Source::Demo | Source::Snapshot => {
-                self.toast(format!("[DEMO] {label} へ介入を送りました"));
+                self.toast(demo_toast(&format!("{label} へ介入を送りました")));
                 composer::clear(&mut self.tree, &self.composer);
             }
         }
@@ -1118,7 +1194,18 @@ impl Discussion {
                 self.render_auto(text);
             }
         }
-        if message.downcast_ref::<ButtonClicked>().is_none() {
+        if let (Some(SelectionChanged(index)), Some(tabs)) =
+            (message.downcast_ref::<SelectionChanged>(), self.center_tabs)
+            && message.source == tabs
+        {
+            if let Some((_, action)) = CENTER_VIEWS.get(*index) {
+                self.run(action.clone(), text);
+            }
+            return;
+        }
+        if message.downcast_ref::<ButtonClicked>().is_none()
+            && message.downcast_ref::<Toggled>().is_none()
+        {
             return;
         }
         let action = self
@@ -1126,8 +1213,17 @@ impl Discussion {
             .iter()
             .find(|(id, _)| *id == message.source)
             .map(|(_, action)| action.clone());
-        if let Some(action) = action {
-            self.run(action, text);
+        match (action, message.downcast_ref::<Toggled>()) {
+            (Some(Action::SetHold(_)), Some(Toggled(hold))) => {
+                self.tree
+                    .set_accessible_label(message.source, hold_label(*hold));
+                self.run(Action::SetHold(*hold), text);
+                if !matches!(self.source, Source::Live(_)) {
+                    self.show_session_hold();
+                }
+            }
+            (Some(action), _) => self.run(action, text),
+            (None, _) => {}
         }
     }
 }
@@ -1173,7 +1269,11 @@ impl Screen for Discussion {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.poll_live(text);
         self.poll_tasks(text);
-        self.tree.prepare(viewport, text).is_some()
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        changed
     }
 
     fn handle(&mut self, message: UiMessage, text: &mut TextStore) {
@@ -1197,7 +1297,7 @@ pub(crate) fn state_tag(state: IssueState) -> (&'static str, Tone) {
         IssueState::Open => ("未決", Tone::Neutral),
         IssueState::Contested => ("対立", Tone::Warning),
         IssueState::Agreed => ("合意", Tone::Success),
-        IssueState::Conditional => ("条件付き", Tone::Accent),
+        IssueState::Conditional => ("条件付き", Tone::Neutral),
         IssueState::Deferred => ("保留", Tone::Neutral),
     }
 }
@@ -1252,8 +1352,8 @@ impl Delivery {
         match self {
             Delivery::Queued => ("未送信", Tone::Neutral),
             Delivery::Sent => ("送信済", Tone::Neutral),
-            Delivery::Started => ("着手", Tone::Accent),
-            Delivery::Replied => ("✓ 返信", Tone::Success),
+            Delivery::Started => ("着手", Tone::Neutral),
+            Delivery::Replied => ("返信済", Tone::Success),
             Delivery::Failed => ("✗ 失敗", Tone::Critical),
         }
     }
@@ -1274,9 +1374,9 @@ pub(crate) fn author_name(author: &Author) -> String {
     }
 }
 
-pub(crate) fn author_color(session: &Session, author: &Author) -> Color {
-    match author {
-        Author::User => Color::hex(0xffcc00),
+pub(crate) fn author_color(session: &Session, author: &Author) -> noa_gpui_core::Paint {
+    let color = match author {
+        Author::User => return Role::Text.into(),
         Author::Part(part) if part.as_str() == MODERATOR_ID => Color::hex(0x64d2ff),
         Author::Part(part) => match session.participant(part).map(|p| p.kind) {
             Some(AgentKind::Claude) => Color::hex(0xe8936b),
@@ -1284,7 +1384,8 @@ pub(crate) fn author_color(session: &Session, author: &Author) -> Color {
             Some(AgentKind::Agy) => Color::hex(0x8ab4f8),
             None => Color::hex(0x8e8e93),
         },
-    }
+    };
+    color.into()
 }
 
 /// Every issue at or below `root`.
@@ -1446,12 +1547,7 @@ pub(crate) fn heading(tree: &mut UiTree, parent: WidgetId, title: &str) -> Widge
             ..Default::default()
         }),
     );
-    tree.insert(
-        Some(row),
-        Label::new(title)
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
-    );
+    tree.insert(Some(row), Text::Heading.label(title));
     row
 }
 
@@ -1480,8 +1576,12 @@ pub(crate) fn tag(tree: &mut UiTree, parent: WidgetId, text: &str, tone: Tone) -
     tree.insert(Some(parent), Tag::new(text).tone(tone))
 }
 
-pub(crate) fn outlined(tree: &mut UiTree, parent: WidgetId, text: &str) -> WidgetId {
-    tree.insert(Some(parent), Tag::new(text).style(TagStyle::Outlined))
+pub(crate) fn state(tree: &mut UiTree, parent: WidgetId, text: &str, tone: Tone) -> WidgetId {
+    crate::chrome::look::state_mark(
+        tree,
+        parent,
+        crate::chrome::look::Look::new(tone, text.to_owned()),
+    )
 }
 
 pub(crate) fn spacer(tree: &mut UiTree, parent: WidgetId) {
@@ -1534,25 +1634,30 @@ mod timeline_header_tests {
         ] {
             screen.timeline_state = Some(state);
             screen.rebuild(&mut text);
-            let text_visible = screen
+            let notice = screen
                 .tree
-                .children(screen.status_leading)
-                .iter()
-                .any(|&w| {
-                    screen
-                        .tree
-                        .get::<Label>(w)
-                        .is_some_and(|l| l.text() == expected)
-                        || screen
+                .get::<Label>(screen.status.notice)
+                .unwrap()
+                .text()
+                .to_owned();
+            let shown = screen.tree.children(screen.header.tags).iter();
+            let text_visible = notice.split(" · ").any(|part| part == expected)
+                || shown
+                    .chain(screen.tree.children(screen.status_trailing))
+                    .any(|&w| {
+                        screen
                             .tree
-                            .get::<noa_gpui_core::widgets::Badge>(w)
-                            .and_then(noa_gpui_core::widgets::Badge::label)
-                            .is_some_and(|label| label == expected)
-                        || screen.tree.get::<Button>(w).is_some_and(|b| {
-                            b.label() == expected
-                                && screen.actions.contains(&(w, Action::RetryTimeline))
-                        })
-                });
+                            .get::<Label>(w)
+                            .is_some_and(|l| l.text() == expected)
+                            || screen
+                                .tree
+                                .get::<Tag>(w)
+                                .is_some_and(|tag| tag.text() == expected)
+                            || screen.tree.get::<Button>(w).is_some_and(|b| {
+                                b.label() == expected
+                                    && screen.actions.contains(&(w, Action::RetryTimeline))
+                            })
+                    });
             assert!(text_visible, "{expected}");
         }
     }

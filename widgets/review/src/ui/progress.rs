@@ -10,6 +10,7 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use review::model::types::{Brief, Millis, Phase, Receipt, Round, Session};
 
 use super::{caption, gap, spacer, tag};
+use crate::chrome::look::{Look, state_mark};
 
 const BAR_WIDTH: f32 = 140.0;
 
@@ -27,9 +28,9 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     if receipt.failed.is_some() {
         ("失敗", Tone::Critical)
     } else if receipt.replied.is_some() {
-        ("提出済", Tone::Success)
+        ("提出済", Tone::Neutral)
     } else if receipt.started.is_some() {
-        ("レビュー中", Tone::Accent)
+        ("レビュー中", Tone::Neutral)
     } else if receipt.sent.is_some() {
         ("送信済", Tone::Warning)
     } else {
@@ -137,12 +138,12 @@ pub(super) fn insert(
         } else {
             match round.phase {
                 Phase::Briefing => ("配信中", Tone::Neutral),
-                Phase::Reviewing => ("レビュー中", Tone::Accent),
-                Phase::Consolidating => ("取りまとめ中", Tone::Accent),
+                Phase::Reviewing => ("レビュー中", Tone::Neutral),
+                Phase::Consolidating => ("取りまとめ中", Tone::Neutral),
                 Phase::Closed => ("ラウンド完了", Tone::Success),
             }
         };
-        tag(tree, top, phase, tone);
+        state_mark(tree, top, Look::new(tone, phase));
         let submitted = round
             .briefs
             .iter()
@@ -287,11 +288,11 @@ fn steps(tree: &mut UiTree, parent: WidgetId, round: &Round, closed: bool) {
         } else if i == at && closed {
             (format!("中断 {name}"), Tone::Warning)
         } else if i == at {
-            (format!("● {name}"), Tone::Accent)
+            (format!("● {name}"), Tone::Neutral)
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };
-        tag(tree, parent, text, tone);
+        state_mark(tree, parent, Look::new(tone, text));
     }
 }
 
@@ -320,11 +321,11 @@ fn part_chip(
             .weight(600),
     );
     let Some(brief) = brief else {
-        tag(tree, chip, "取りまとめ待ち", Tone::Neutral);
+        state_mark(tree, chip, Look::new(Tone::Neutral, "取りまとめ待ち"));
         return;
     };
     let (label, tone) = delivery(&brief.receipt);
-    tag(tree, chip, label, tone);
+    state_mark(tree, chip, Look::new(tone, label));
     // A reply fixes its duration. Unanswered work has no end timestamp,
     // so reopening a closed review must not count time after it stopped.
     if (!closed || brief.receipt.replied.is_some())

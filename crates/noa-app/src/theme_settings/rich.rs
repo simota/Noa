@@ -177,6 +177,7 @@ pub(crate) fn attribute_chip_segments(active: Option<Attribute>) -> [AttributeCh
 /// pre-existing behavior both draw paths already had independently.
 pub(crate) fn footer_text(
     mode: super::ThemeSettingsMode,
+    search_active: bool,
     commit_error: Option<&str>,
 ) -> (String, bool) {
     if let Some(error) = commit_error {
@@ -185,12 +186,60 @@ pub(crate) fn footer_text(
     let hint = match mode {
         super::ThemeSettingsMode::Theme => {
             "\u{2191}\u{2193} Navigate   \u{21e5} Filter   \u{21e7}\u{21e5} Settings   \u{2303}F Favorite   \u{23ce} Save   Esc Cancel"
+                .to_string()
         }
-        super::ThemeSettingsMode::Settings => {
-            "\u{2191}\u{2193} Navigate   \u{21e5} Search   \u{2190}\u{2192} Adjust   \u{23ce} Save   Esc Cancel"
-        }
+        super::ThemeSettingsMode::Settings => settings_footer_hints(search_active)
+            .iter()
+            .map(|hint| format!("{} {}", hint.key, hint.action))
+            .collect::<Vec<_>>()
+            .join("   "),
     };
-    (hint.to_string(), false)
+    (hint, false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FooterHint {
+    pub(crate) key: &'static str,
+    pub(crate) action: &'static str,
+    pub(crate) optional: bool,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const FOOTER_KEY_TAB: &str = "\u{21e5}";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const FOOTER_KEY_TAB: &str = "Tab";
+#[cfg(target_os = "macos")]
+pub(crate) const FOOTER_KEY_ENTER: &str = "\u{23ce}";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const FOOTER_KEY_ENTER: &str = "Enter";
+#[cfg(target_os = "macos")]
+pub(crate) const FOOTER_KEY_RESET: &str = "\u{2326}/\u{2318}\u{232b}";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const FOOTER_KEY_RESET: &str = "Delete/Super+Backspace";
+
+pub(crate) fn settings_footer_hints(search_active: bool) -> &'static [FooterHint] {
+    const fn hint(key: &'static str, action: &'static str, optional: bool) -> FooterHint {
+        FooterHint {
+            key,
+            action,
+            optional,
+        }
+    }
+    const SEARCH: [FooterHint; 4] = [
+        hint("\u{2191}\u{2193}", "Navigate", true),
+        hint(FOOTER_KEY_ENTER, "Go to setting", false),
+        hint(FOOTER_KEY_TAB, "Show all", false),
+        hint("Esc", "Cancel", false),
+    ];
+    const ROWS: [FooterHint; 6] = [
+        hint("\u{2191}\u{2193}", "Navigate", true),
+        hint("\u{2190}\u{2192}", "Change", false),
+        hint(FOOTER_KEY_TAB, "Search", true),
+        hint(FOOTER_KEY_RESET, "Reset", true),
+        hint(FOOTER_KEY_ENTER, "Save", false),
+        hint("Esc", "Cancel", false),
+    ];
+    if search_active { &SEARCH } else { &ROWS }
 }
 
 #[cfg(test)]

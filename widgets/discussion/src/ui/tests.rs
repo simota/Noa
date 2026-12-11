@@ -1,4 +1,6 @@
-use noa_gpui_core::widgets::{Badge, ComboBox, Label, PopUpButton, Pressable, TextArea};
+use noa_gpui_core::widgets::{
+    ComboBox, Label, PopUpButton, Pressable, SegmentedControl, Switch, TextArea,
+};
 use noa_gpui_core::{Event, PointerButton};
 use noa_gpui_scene::Point;
 
@@ -54,6 +56,37 @@ fn click(screen: &mut Discussion, text: &mut TextStore, id: WidgetId) {
     screen.prepare(window(), text);
 }
 
+fn selected_view(screen: &Discussion) -> usize {
+    let tabs = screen
+        .center_tabs
+        .expect("the chat and map show their views");
+    screen
+        .tree
+        .get::<SegmentedControl>(tabs)
+        .unwrap()
+        .selected()
+        .iter()
+        .position(|on| *on)
+        .unwrap()
+}
+
+fn choose_view(screen: &mut Discussion, text: &mut TextStore, target: usize) {
+    let current = selected_view(screen);
+    screen.tree.set_focus(screen.center_tabs);
+    for _ in 0..current.abs_diff(target) {
+        press(
+            screen,
+            text,
+            if target > current {
+                noa_gpui_core::Key::ArrowRight
+            } else {
+                noa_gpui_core::Key::ArrowLeft
+            },
+        );
+    }
+    press(screen, text, noa_gpui_core::Key::Space);
+}
+
 fn open_tools(screen: &mut Discussion, text: &mut TextStore) {
     if !screen.tools_open {
         let toggle = widget_for(screen, &Action::ToggleTools);
@@ -87,7 +120,10 @@ fn the_three_panes_sit_side_by_side() {
     let [tx, ty, tw, th] = rect(tree, screen.tree_host);
     let [cx, _, cw, _] = rect(tree, screen.center_host);
     let [mx, _, mw, _] = rect(tree, screen.minutes_host);
-    assert_eq!((tx, ty), (0.0, 0.0));
+    let band = screen.header.bar;
+    let [bx, by, _, bh] = rect(tree, band);
+    assert_eq!((bx, by), (0.0, 0.0));
+    assert_eq!((tx, ty), (0.0, by + bh));
     assert!((tw - TREE_WIDTH).abs() < 1.0, "tree {tw}");
     assert!((mw - MINUTES_WIDTH).abs() < 1.0, "minutes {mw}");
     assert!(tx + tw <= cx && cx + cw <= mx, "{tx} {tw} {cx} {cw} {mx}");
@@ -1063,7 +1099,7 @@ fn a_stored_discussion_shows_read_only_without_controls() {
     h.deliver_with(Link::Stored(demo_dir("disc-demo-1")), Some(session));
     open_tools(&mut h.screen, &mut h.text);
     assert!(!h.screen.tree.is_hidden(h.screen.meeting));
-    assert_eq!(status_badges(&h.screen)[0], "記録");
+    assert_eq!(status_badges(&h.screen)[0], "閲覧専用");
     for action in h.screen.actions.iter().map(|(_, a)| a) {
         assert!(!action.acts_on_session(), "{action:?} offered read-only");
     }
@@ -1228,7 +1264,7 @@ fn a_stored_discussion_has_no_panes_to_jump_to() {
 fn the_demo_only_says_which_pane_it_would_show() {
     let (mut screen, mut text) = laid_out();
     screen.run(Action::Focus(p(MODERATOR_ID)), &mut text);
-    assert_eq!(screen.toasts, ["[DEMO] Noa のペインを表示します"]);
+    assert_eq!(screen.toasts, ["デモ: Noa のペインを表示します"]);
 }
 
 // ── Holding and extending ───────────────────────────────────────────────────
@@ -1257,6 +1293,193 @@ fn the_hold_toggle_sends_the_other_state() {
     // Held mid-round: nothing to continue yet.
     assert!(has_widget_for(&h.screen, &Action::SetHold(false)));
     assert!(!has_widget_for(&h.screen, &Action::Continue));
+}
+
+fn hold_switch(screen: &Discussion) -> (WidgetId, bool) {
+    let (id, _) = screen
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::SetHold(_)))
+        .expect("the hold switch");
+    let on = screen.tree.get::<Switch>(*id).unwrap().is_on();
+    (*id, on)
+}
+
+#[test]
+fn the_hold_switch_shows_what_was_asked_until_the_session_answers() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    let mut session = crate::demo::session();
+    h.deliver(Some(session.clone()));
+    let (switch, on) = hold_switch(&h.screen);
+    assert!(!on);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: true }]);
+    assert!(hold_switch(&h.screen).1);
+    session.hold = true;
+    session.rev += 1;
+    h.deliver(Some(session.clone()));
+    let (switch, on) = hold_switch(&h.screen);
+    assert!(on);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: false }]);
+    assert!(!hold_switch(&h.screen).1);
+    h.deliver(Some(session));
+    assert!(hold_switch(&h.screen).1);
+}
+
+#[test]
+fn the_hold_switch_reads_out_the_state_it_shows_before_and_after_the_answer() {
+    let on = "ラウンドごとに停止: オン。司会の要約のあと、次のラウンドを始める前に止まります";
+    let off = "ラウンドごとに停止: オフ。ラウンドを続けて進めます";
+    let reading = |screen: &Discussion| {
+        let (id, shown) = hold_switch(screen);
+        (shown, screen.tree.accessible_label(id).unwrap().to_owned())
+    };
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver(Some(crate::demo::session()));
+    assert_eq!(reading(&h.screen), (false, off.to_owned()));
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(reading(&h.screen), (true, on.to_owned()));
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(reading(&h.screen), (false, off.to_owned()));
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(reading(&h.screen), (true, on.to_owned()));
+    h.feed
+        .notices
+        .send("議論が始まっていません".to_owned())
+        .unwrap();
+    h.screen.prepare(window(), &mut h.text);
+    assert_eq!(reading(&h.screen), (false, off.to_owned()));
+}
+
+#[test]
+fn two_hold_toggles_before_an_answer_send_on_then_off() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver(Some(crate::demo::session()));
+    let (switch, on) = hold_switch(&h.screen);
+    assert!(!on);
+    click(&mut h.screen, &mut h.text, switch);
+    assert!(hold_switch(&h.screen).1);
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(
+        h.drain(),
+        vec![
+            Command::SetHold { hold: true },
+            Command::SetHold { hold: false }
+        ]
+    );
+    assert!(!hold_switch(&h.screen).1);
+}
+
+#[test]
+fn a_refused_hold_toggle_from_the_runner_puts_the_switch_back_on_the_sessions_state() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver(Some(crate::demo::session()));
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: true }]);
+    assert!(hold_switch(&h.screen).1);
+    h.feed
+        .notices
+        .send("議論が始まっていません".to_owned())
+        .unwrap();
+    h.screen.prepare(window(), &mut h.text);
+    assert_eq!(h.screen.toasts.last().unwrap(), "議論が始まっていません");
+    assert!(!hold_switch(&h.screen).1);
+}
+
+#[test]
+fn a_stored_discussion_follows_the_other_windows_lock_while_it_is_shown() {
+    let dir =
+        std::env::temp_dir().join(format!("noa-discussion-ui-released-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = std::fs::File::create(dir.join(discussion::store::EVENTS_FILE)).unwrap();
+    log.lock().unwrap();
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver_with(Link::Stored(dir.clone()), Some(crate::demo::session()));
+    let sentence = |screen: &Discussion| {
+        screen
+            .tree
+            .get::<Label>(screen.status.sentence)
+            .unwrap()
+            .text()
+            .to_owned()
+    };
+    let running = "別のウィンドウで実行中です。この画面からは操作できません";
+    assert_eq!(sentence(&h.screen), running);
+    log.unlock().unwrap();
+    h.screen.prepare(window(), &mut h.text);
+    assert_eq!(sentence(&h.screen), "エージェントは動いていません");
+    log.lock().unwrap();
+    h.screen.prepare(window(), &mut h.text);
+    assert_eq!(sentence(&h.screen), running);
+    drop(log);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_refused_hold_toggle_leaves_the_switch_on_the_sessions_state() {
+    let mut screen = Discussion::demo_held();
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(window(), &mut text);
+    let (switch, on) = hold_switch(&screen);
+    assert!(on);
+    screen.tree.set_focus(Some(switch));
+    press(&mut screen, &mut text, noa_gpui_core::Key::Space);
+    assert_eq!(screen.toasts, ["デモ表示では操作を送信できません"]);
+    assert!(hold_switch(&screen).1);
+    screen.prepare(window(), &mut text);
+    let switch = screen.tree.window_rect(hold_switch(&screen).0).unwrap();
+    let tree = &screen.tree;
+    let toast_rects: Vec<_> = tree
+        .overlays()
+        .flat_map(|stack| tree.children(stack).iter())
+        .filter(|&&id| tree.get::<noa_gpui_core::widgets::Toast>(id).is_some())
+        .filter_map(|&id| tree.window_rect(id))
+        .collect();
+    assert_eq!(toast_rects.len(), 1);
+    assert!(
+        !toast_rects[0].intersects(&switch),
+        "the toast {:?} covers the switch at {switch:?}",
+        toast_rects[0]
+    );
+}
+
+#[test]
+fn a_stored_discussion_another_window_runs_does_not_say_nothing_runs_it() {
+    let dir =
+        std::env::temp_dir().join(format!("noa-discussion-ui-running-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = std::fs::File::create(dir.join(discussion::store::EVENTS_FILE)).unwrap();
+    log.lock().unwrap();
+    let running = Discussion::of_stored(dir.clone(), crate::demo::session());
+    let sentence = |screen: &Discussion| {
+        screen
+            .tree
+            .get::<Label>(screen.status.sentence)
+            .unwrap()
+            .text()
+            .to_owned()
+    };
+    assert_eq!(status_badges(&running)[0], "閲覧専用");
+    assert_eq!(
+        sentence(&running),
+        "別のウィンドウで実行中です。この画面からは操作できません"
+    );
+    log.unlock().unwrap();
+    let idle = Discussion::of_stored(dir.clone(), crate::demo::session());
+    assert_eq!(sentence(&idle), "エージェントは動いていません");
+    drop(log);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1341,7 +1564,8 @@ fn every_status_control_fits_the_smallest_window() {
         let [x, _, cw, _] = rect(&h.screen.tree, child);
         assert!(x >= 0.0 && x + cw <= size.width + 0.5, "{x}+{cw}");
     }
-    let [lx, _, lw, _] = rect(&h.screen.tree, h.screen.status_leading);
+    let leading = h.screen.tree.parent(h.screen.status.badge).unwrap();
+    let [lx, _, lw, _] = rect(&h.screen.tree, leading);
     let [tx, _, _, _] = rect(&h.screen.tree, h.screen.status_trailing);
     assert!(
         lx + lw <= tx + 0.5,
@@ -1435,9 +1659,16 @@ fn a_blocked_timeline_post_explains_why_from_the_footer() {
     screen.timeline_state = Some(Status::Publish(PublishState::Pending));
     screen.rebuild(&mut text);
     assert!(!has_widget_for(&screen, &Action::ShowTimelineDetails));
+    let notice = screen
+        .tree
+        .get::<Label>(screen.status.notice)
+        .unwrap()
+        .text();
     assert!(
-        labels_under(&screen.tree, screen.status_leading)
-            .contains(&"タイムライン: 投稿待ち".to_owned())
+        notice
+            .split(" · ")
+            .any(|part| part == "タイムライン: 投稿待ち"),
+        "{notice}"
     );
 
     screen.timeline_state = Some(Status::Waiting {
@@ -1447,7 +1678,7 @@ fn a_blocked_timeline_post_explains_why_from_the_footer() {
     assert!(screen.tree.is_hidden(screen.tools_host));
     assert!(status_badges(&screen).contains(&"タイムライン: 要確認".to_owned()));
     let reason = widget_for(&screen, &Action::ShowTimelineDetails);
-    assert_eq!(screen.tree.parent(reason), Some(screen.status_leading));
+    assert_eq!(screen.tree.parent(reason), Some(screen.status_trailing));
     assert_eq!(
         noa_gpui_core::Widget::tooltip(
             screen.tree.get::<Button>(reason).unwrap(),
@@ -1497,13 +1728,26 @@ fn the_expanded_tools_fit_the_smallest_window() {
 }
 
 #[test]
+fn the_view_switch_keeps_focus_and_choice_across_live_updates() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    let mut session = crate::demo::session();
+    h.deliver(Some(session.clone()));
+    choose_view(&mut h.screen, &mut h.text, 1);
+    assert_eq!(h.screen.center, Center::Map);
+    session.rev += 1;
+    h.deliver(Some(session));
+    assert_eq!(selected_view(&h.screen), 1);
+    assert_eq!(h.screen.tree.focused(), h.screen.center_tabs);
+}
+
+#[test]
 fn return_uses_the_next_step_while_tabs_only_indicate_the_selected_view() {
     let (channel, feed) = test_channel();
     let mut h = Harness::new(channel, feed);
     let mut session = crate::demo::held();
     h.deliver(Some(session.clone()));
-    let chat = widget_for(&h.screen, &Action::ShowChat);
-    assert!(h.screen.tree.get::<Button>(chat).unwrap().is_selected());
+    assert_eq!(selected_view(&h.screen), 0);
     h.screen.tree.set_focus(None);
     press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Enter);
     assert_eq!(h.drain(), vec![Command::Continue]);
@@ -1512,10 +1756,7 @@ fn return_uses_the_next_step_while_tabs_only_indicate_the_selected_view() {
     session.rev += 1;
     h.deliver(Some(session));
     h.screen.run(Action::ShowMap, &mut h.text);
-    let map = widget_for(&h.screen, &Action::ShowMap);
-    let chat = widget_for(&h.screen, &Action::ShowChat);
-    assert!(h.screen.tree.get::<Button>(map).unwrap().is_selected());
-    assert!(!h.screen.tree.get::<Button>(chat).unwrap().is_selected());
+    assert_eq!(selected_view(&h.screen), 1);
     h.set_text(h.screen.composer.area, "運用コストも見てください");
     h.screen.tree.set_focus(None);
     press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Enter);
@@ -1771,34 +2012,39 @@ fn a_one_off_stored_render_offers_nothing_it_cannot_do() {
             Action::Resume(_) | Action::Extend(_) | Action::NewDiscussion
         )));
     }
-    assert_eq!(status_badges(&ended)[0], "記録");
+    assert_eq!(status_badges(&ended)[0], "閲覧専用");
 }
 
 // ── Link state ──────────────────────────────────────────────────────────────
 
 fn status_badges(screen: &Discussion) -> Vec<String> {
-    screen
-        .tree
-        .children(screen.status_leading)
-        .iter()
-        .filter_map(|id| screen.tree.get::<Badge>(*id).and_then(Badge::label))
+    let tag = |id: WidgetId| screen.tree.get::<Tag>(id).map(|t| t.text().to_owned());
+    tag(screen.status.badge)
+        .into_iter()
+        .chain(
+            screen
+                .tree
+                .children(screen.header.tags)
+                .iter()
+                .filter_map(|id| tag(*id)),
+        )
         .collect()
 }
 
 #[test]
 fn the_status_bar_shows_the_link() {
     let (screen, _text) = laid_out();
-    assert_eq!(status_badges(&screen)[0], "DEMO");
+    assert_eq!(status_badges(&screen)[0], "デモ");
     let down = Discussion::of_snapshot(Snapshot {
         link: Link::Down("refused".into()),
         session: Some(std::sync::Arc::new(crate::demo::session())),
     });
-    assert_eq!(status_badges(&down)[0], "オフライン");
+    assert_eq!(status_badges(&down)[0], "Noa 未接続");
     let live = Discussion::of_snapshot(Snapshot {
         link: Link::Live,
         session: Some(std::sync::Arc::new(crate::demo::session())),
     });
-    assert_eq!(status_badges(&live)[0], "LIVE");
+    assert_eq!(status_badges(&live)[0], "Noa 接続中");
 }
 
 #[test]
@@ -2021,8 +2267,7 @@ fn an_ended_discussion_offers_no_retry_and_no_debate_controls() {
 #[test]
 fn the_map_tab_shows_every_issue_and_a_click_filters_the_chat() {
     let (mut screen, mut text) = laid_out();
-    let map = widget_for(&screen, &Action::ShowMap);
-    click(&mut screen, &mut text, map);
+    choose_view(&mut screen, &mut text, 1);
     assert_eq!(screen.center, Center::Map);
     // Every issue has a node on the map that opens it.
     let node_for = |s: &Discussion, issue: &IssueId| {
@@ -2075,8 +2320,7 @@ fn the_map_lays_its_nodes_out_without_overlap() {
             assert!(apart, "{a:?} overlaps {b:?}");
         }
     }
-    let chat = widget_for(&screen, &Action::ShowChat);
-    click(&mut screen, &mut text, chat);
+    choose_view(&mut screen, &mut text, 0);
     assert_eq!(screen.center, Center::Chat);
 }
 
@@ -2226,11 +2470,14 @@ fn a_live_update_keeps_the_map_where_the_user_panned_it() {
     let mut h = Harness::new(channel, feed);
     h.deliver(Some(crate::demo::session()));
     h.screen.run(Action::ShowMap, &mut h.text);
-    h.screen.prepare(window(), &mut h.text);
+    let size = Size::new(window().width, 720.0);
+    h.screen.prepare(size, &mut h.text);
     let host = h.screen.center_host;
-    let (before, after) =
-        scrolled_across_an_update(&mut h, host, Point::new(-120.0, -80.0), window());
-    assert!(before.x > 1.0, "the map did not scroll: {before:?}");
+    let (before, after) = scrolled_across_an_update(&mut h, host, Point::new(-120.0, -80.0), size);
+    assert!(
+        before.x > 1.0 && before.y > 1.0,
+        "the map did not scroll: {before:?}"
+    );
     assert!(
         (after.x - before.x).abs() < 1.0 && (after.y - before.y).abs() < 1.0,
         "{before:?} -> {after:?}"
@@ -2789,5 +3036,57 @@ mod auto_assign {
         answer(jobs.try_recv().unwrap());
         h.poll();
         assert_eq!(h.screen.tree.focused(), Some(menu));
+    }
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let session = crate::demo::session();
+    let debate = Action::ShowDebate(session.debates[0].id.clone());
+    let issue = session.issues.issues[0].id.clone();
+    let stored = || Discussion::of_stored(demo_dir("disc-demo-1"), crate::demo::session());
+    let states: [(&str, fn() -> Discussion); 3] = [
+        ("demo", Discussion::demo),
+        ("held", Discussion::demo_held),
+        ("start", Discussion::demo_start),
+    ];
+    let views = [
+        None,
+        Some(Action::ShowChat),
+        Some(Action::ShowMap),
+        Some(debate),
+        Some(Action::DraftDebate(issue.clone())),
+        Some(Action::Filter(issue)),
+        Some(Action::ToggleTools),
+    ];
+    let sizes = [window(), Size::new(720.0, 640.0)];
+    let screens = states
+        .iter()
+        .map(|(name, make)| (*name, make as &dyn Fn() -> Discussion))
+        .chain([("stored", &stored as &dyn Fn() -> Discussion)]);
+    for (name, make) in screens {
+        for view in &views {
+            if name == "start" && view.is_some() {
+                continue;
+            }
+            for size in sizes {
+                let mut screen = make();
+                let mut text = TextStore::new(Default::default());
+                screen.prepare(size, &mut text);
+                if let Some(action) = view {
+                    screen.run(action.clone(), &mut text);
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{name} {view:?} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{name} {view:?} {size:?} keeps asking for frames"
+                );
+                assert!(!screen.prepare(size, &mut text));
+            }
+        }
     }
 }

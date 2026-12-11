@@ -5,6 +5,7 @@ use noa_gpui_core::style::{AlignItems, Size as LayoutSize, auto, percent};
 use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
+use crate::chrome::look::{Look, state_mark};
 use review::model::types::{Agreement, Finding, FindingStatus, Session, Severity};
 
 use super::{
@@ -438,7 +439,11 @@ pub(super) fn insert(
         tag(tree, top, f.severity.label(), severity_tone(f.severity));
         caption(tree, top, f.id.clone());
         super::spacer(tree, top);
-        tag(tree, top, f.status.label(), status_tone(f.status));
+        state_mark(
+            tree,
+            top,
+            Look::new(status_tone(f.status), f.status.label()),
+        );
         tree.insert(
             Some(c),
             Label::new(f.claim.clone())

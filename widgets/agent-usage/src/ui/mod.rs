@@ -20,13 +20,14 @@ use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, TextField,
+    Button, ButtonClicked, Chart, Container, ControlSize, Label, ScrollView, SegmentMode,
+    SegmentedControl, SelectionChanged, TextField, Tone,
 };
 use noa_gpui_core::{
     Appearance, Event, Key, Message, Role, Style, Theme, UiTree, Widget, WidgetId,
 };
 use noa_gpui_platform::Screen;
+use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
 use agent_usage::history::{self, History, Series};
@@ -39,6 +40,9 @@ use agent_usage::stats::types::{
 use agent_usage::stats::{self as stats_index, Index, StatsHandle};
 use agent_usage::time::{self, FixedTz, SystemTz, Tz};
 
+use crate::chrome::status::{self, Presence, StatusBar};
+use crate::chrome::text::Text;
+use crate::chrome::{controls, header};
 use prefs::{FILTERS, PERIODS, Prefs, PrefsStore, Tab, cycle};
 use style::{GUTTER, fill, full, gap};
 
@@ -305,8 +309,11 @@ pub struct AgentUsage {
     period: WidgetId,
     agent: WidgetId,
     refresh: WidgetId,
-    status: WidgetId,
+    header: header::Header,
+    status: StatusBar,
+    coverage: WidgetId,
     limits_host: WidgetId,
+    history_chart: Option<WidgetId>,
     stats_host: WidgetId,
     stats_shell: WidgetId,
     /// The minute the shown tab was built for (ages and "today" move).
@@ -332,50 +339,41 @@ impl AgentUsage {
             })
             .background(Role::Background),
         );
-        let header = tree.insert(
+        let header = header::header(&mut tree, root, TITLE);
+        header::set_context(&mut tree, &header, CONTEXT);
+        let refresh = tree.insert(Some(header.actions), Button::new("更新 (R)"));
+        let switches = tree.insert(
             Some(root),
             Container::new(Style {
                 padding: LayoutRect {
                     left: length(GUTTER),
                     right: length(GUTTER),
-                    top: length(10.0),
-                    bottom: length(10.0),
+                    top: length(crate::appearance::space(8.0)),
+                    bottom: length(crate::appearance::space(8.0)),
                 },
+                align_items: noa_gpui_core::style::AlignItems::CENTER,
                 ..style::wrap_row(10.0)
             })
             .background(Role::Surface),
         );
-        tree.insert(
-            Some(header),
-            Label::new("エージェント使用量")
-                .font_size(crate::appearance::font(15.0))
-                .weight(700),
-        );
         let tabs = tree.insert(
-            Some(header),
+            Some(switches),
             SegmentedControl::new(["制限", "統計"], SegmentMode::SelectOne)
+                .control_size(controls::control_size(ControlSize::Regular))
                 .with_selected(&[prefs.tab.index()]),
         );
         let period = tree.insert(
-            Some(header),
+            Some(switches),
             SegmentedControl::new(PERIOD_LABELS, SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(controls::control_size(ControlSize::Small))
                 .with_selected(&[period_index(prefs.period)]),
         );
         let agent = tree.insert(
-            Some(header),
+            Some(switches),
             SegmentedControl::new(FILTER_LABELS, SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(controls::control_size(ControlSize::Small))
                 .with_selected(&[filter_index(prefs.agent)]),
         );
-        style::spacer(&mut tree, header);
-        let status = tree.insert(
-            Some(header),
-            Label::new("")
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted),
-        );
-        let refresh = tree.insert(Some(header), Button::new("更新 (R)"));
         tree.insert(
             Some(root),
             Container::new(Style {
@@ -399,6 +397,8 @@ impl AgentUsage {
         let stats_shell = tree.insert(Some(body), Container::new(fill()));
         let explorer = explore::Explorer::new(&mut tree, stats_shell);
         let stats_host = tree.insert(Some(stats_shell), ScrollView::new(scroll_style()));
+        let (status, trailing) = status::status_bar(&mut tree, root, (160.0, 460.0));
+        let coverage = tree.insert(Some(trailing), Text::Note.label(""));
 
         let now = clock.now();
         let mut screen = AgentUsage {
@@ -417,8 +417,11 @@ impl AgentUsage {
             period,
             agent,
             refresh,
+            header,
             status,
+            coverage,
             limits_host,
+            history_chart: None,
             stats_host,
             stats_shell,
             built_minute: None,
@@ -515,9 +518,10 @@ impl AgentUsage {
         self.tree.set_hidden(self.limits_host, shown != Tab::Limits);
         self.tree.set_hidden(self.stats_shell, shown != Tab::Stats);
         self.tree.set_hidden(self.stats_host, shown != Tab::Stats);
-        let status = self.status_text();
+        let (presence, coverage) = self.status_text();
+        status::show_status(&mut self.tree, &self.status, presence.as_ref(), "");
         self.tree
-            .update::<Label, _>(self.status, |l, cx| l.set_text(cx, status));
+            .update::<Label, _>(self.coverage, |label, cx| label.set_text(cx, coverage));
         match shown {
             Tab::Limits => {
                 clear(&mut self.tree, self.limits_host, text);
@@ -528,7 +532,7 @@ impl AgentUsage {
                     .into_iter()
                     .filter(|s| series_matches(&s.label, self.prefs.agent))
                     .collect();
-                limits::build(
+                self.history_chart = limits::build(
                     &mut self.tree,
                     self.limits_host,
                     &limits::Input {
@@ -579,23 +583,53 @@ impl AgentUsage {
         }
     }
 
-    fn status_text(&self) -> String {
+    fn status_text(&self) -> (Option<Presence>, String) {
         let c = &self.report.coverage;
-        let files = if c.running || c.files_done < c.files_total {
+        let coverage = if c.running || c.files_done < c.files_total {
             format!("集計中 {} / {} ファイル", c.files_done, c.files_total)
         } else {
             format!("ログ {} ファイル", c.files_total)
         };
-        let files = if self.feed.is_demo() {
-            format!("デモ表示 · {files}")
-        } else {
-            files
-        };
         if self.prefs_failed {
-            format!("{files} · 表示設定を保存できません")
+            let failed = Presence::new(
+                "保存できません",
+                Tone::Warning,
+                "表示の切替を保存できません。",
+            );
+            (Some(failed), coverage)
+        } else if self.feed.is_demo() {
+            let demo = Presence::demo("サンプルの値です。CLI・ログ・認証情報は読みません。");
+            (Some(demo), coverage)
         } else {
-            files
+            (None, coverage)
         }
+    }
+
+    fn fit_history(&mut self) -> bool {
+        let Some(chart) = self.history_chart.filter(|_| self.prefs.tab == Tab::Limits) else {
+            return false;
+        };
+        let last = self.tree.children(self.limits_host).last().copied();
+        let (Some(host), Some(drawn), Some(last)) = (
+            self.tree.layout(self.limits_host),
+            self.tree.layout(chart),
+            last.and_then(|id| self.tree.layout(id)),
+        ) else {
+            return false;
+        };
+        let spare = host.rect.height - (last.rect.y + last.rect.height) - GUTTER;
+        let height = (drawn.rect.height + spare)
+            .max(limits::HISTORY_MIN_HEIGHT)
+            .floor();
+        if (height - drawn.rect.height).abs() < 1.0 {
+            return false;
+        }
+        self.tree.update::<Chart, _>(chart, |chart, cx| {
+            let sized = std::mem::replace(chart, Chart::line(Vec::new())).height(height);
+            *chart = sized;
+            cx.request_layout();
+        });
+        true
     }
 
     fn set_prefs(&mut self, prefs: Prefs, text: &mut TextStore) {
@@ -742,7 +776,21 @@ fn clear(tree: &mut UiTree, parent: WidgetId, text: &mut TextStore) {
     }
 }
 
+const TITLE: &str = "Agent Usage";
+
+const CONTEXT: &str = "この端末のエージェント";
+
 impl Screen for AgentUsage {
+    fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let drawn = self.tree.prepare(viewport, text).is_some();
+        let refit = header::fit(&mut self.tree, &self.header);
+        if self.fit_history() || refit {
+            self.tree.prepare(viewport, text);
+            return true;
+        }
+        drawn
+    }
+
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
     }

@@ -21,6 +21,11 @@ use discussion::model::types::{
 };
 use discussion::store::Summary;
 
+#[cfg(not(test))]
+const STORED_LOCK_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const STORED_LOCK_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Link {
     Connecting,
@@ -284,7 +289,19 @@ fn run_commands(
     spawn_session: impl Fn(runner::Start) -> SessionHandle,
 ) {
     let mut shown = Shown::Nothing;
-    for cmd in commands {
+    loop {
+        let next = match shown {
+            Shown::Stored(_) => commands.recv_timeout(STORED_LOCK_RECHECK),
+            _ => commands.recv().map_err(mpsc::RecvTimeoutError::from),
+        };
+        let cmd = match next {
+            Ok(cmd) => cmd,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                (out.wake)();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         // Extending a stored discussion resumes it, then extends it.
         if let (Command::Extend { by }, Shown::Stored(dir)) = (&cmd, &shown) {
             if let Some(running) = resume_to_extend(dir.clone(), *by, &out, &spawn_session) {
@@ -758,6 +775,43 @@ mod tests {
         assert_eq!(listed.len(), 2);
         let back = snapshot_within(&channel, Duration::from_secs(1)).unwrap();
         assert!(back.session.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_shown_stored_discussion_wakes_the_screen_to_look_at_its_lock_again() {
+        let root = temp_root("stored-wakes");
+        let dir = stored(&root, "disc-1", true);
+        let (woke, wakes) = mpsc::channel();
+        let woke = std::sync::Mutex::new(woke);
+        let channel = start_with(
+            Some(root.clone()),
+            move || {
+                let _ = woke.lock().unwrap().send(());
+            },
+            None,
+            |s| runner::spawn_session(s, || {}),
+        );
+        channel.send(Command::Open { dir: dir.clone() });
+        let stored = Link::Stored(dir);
+        while snapshot_within(&channel, Duration::from_secs(1))
+            .unwrap()
+            .link
+            != stored
+        {}
+        while wakes.recv_timeout(Duration::from_millis(1)).is_ok() {}
+        assert!(
+            wakes.recv_timeout(STORED_LOCK_RECHECK * 5).is_ok(),
+            "no wake while the stored discussion is shown"
+        );
+        channel.send(Command::NewDiscussion);
+        while snapshot_within(&channel, Duration::from_secs(1))
+            .unwrap()
+            .session
+            .is_some()
+        {}
+        while wakes.recv_timeout(STORED_LOCK_RECHECK * 2).is_ok() {}
+        assert!(wakes.recv_timeout(STORED_LOCK_RECHECK * 5).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

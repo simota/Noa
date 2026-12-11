@@ -3,8 +3,8 @@ use noa_gpui_core::style::{
     auto, length,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonStyle, Checkbox, Container, ControlSize, Label, PopUpButton, ScrollView,
-    TextArea, TextField, TextView,
+    Button, Checkbox, Container, ControlSize, Label, PopUpButton, ScrollView, Tag, TextArea,
+    TextField, TextView, Tone,
 };
 use noa_gpui_core::{Length, Role, Style, StylePatch, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
@@ -14,10 +14,27 @@ use super::{
     Action, ActivityFilter, EmberScreen, Ids, NOT_GIT, Page, Preview, Suggestion, excerpt, runcard,
     scope_description, style, visible,
 };
+use crate::chrome::emphasis::{self, Emphasis};
 use ember::model::{AgentKind, Run, RunKind, RunStatus, Scope};
 
 fn space(value: f32) -> f32 {
     crate::appearance::space(value)
+}
+
+const DEMO_BLOCKED: &str = "デモ表示では実行できません";
+const OFFLINE: &str = "エンバーのサービスに接続していないため実行できません";
+const BUSY: &str = "前の操作の完了を待っています";
+const NO_BACKEND: &str = "エージェントを使える状態にしてください（設定を確認）";
+const HELD: &str = "エージェントが動作中の可能性があるため削除できません";
+const PREVIEWING: &str = "プレビューの準備が終わるまで待ってください";
+const REUSING: &str = "再利用の準備が終わるまで待ってください";
+const DIFFING: &str = "差分を読み込んでいます";
+const CHANGE_NEEDS_GIT: &str = "「変更を依頼」は、Git のプロジェクトを選ぶと使えます。";
+
+pub(super) enum Gate {
+    Untouched,
+    Open,
+    Blocked(&'static str),
 }
 
 /// What Ember lets the agent do, per task tier (memo D4/D8/D9).
@@ -75,15 +92,62 @@ pub(super) fn button(
     action: Action,
     actions: &mut Vec<(WidgetId, Action)>,
 ) -> WidgetId {
+    styled_button(tree, parent, title, Emphasis::Normal, action, actions)
+}
+
+pub(super) fn quiet_button(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    title: &str,
+    action: Action,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> WidgetId {
+    styled_button(tree, parent, title, Emphasis::Quiet, action, actions)
+}
+
+pub(super) fn primary_button(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    title: &str,
+    action: Action,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> WidgetId {
+    let id = styled_button(tree, parent, title, Emphasis::Primary, action, actions);
+    style::pill(tree, id, true);
+    id
+}
+
+fn styled_button(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    title: &str,
+    emphasis: Emphasis,
+    action: Action,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> WidgetId {
     let id = tree.insert(
         Some(parent),
-        Button::new(title)
-            .style(ButtonStyle::Recessed)
-            .control_size(ControlSize::Regular),
+        emphasis::button(title, emphasis).control_size(ControlSize::Regular),
     );
     style::pill(tree, id, false);
     actions.push((id, action));
     id
+}
+
+fn rule(tree: &mut UiTree, parent: WidgetId) {
+    let id = tree.insert(
+        Some(parent),
+        Container::new(Style {
+            size: LayoutSize {
+                width: auto(),
+                height: length(1.0),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        })
+        .background(Role::Separator),
+    );
+    style::reading_width(tree, id, 780.0);
 }
 
 fn column(tree: &mut UiTree, parent: WidgetId, padding: f32) -> WidgetId {
@@ -202,7 +266,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     );
     style::avatar(tree, top, 44.0, avatar);
     let brand = tree.insert(Some(top), Container::column().gap(space(1.0)));
-    let profile = button(
+    let profile = quiet_button(
         tree,
         brand,
         "エンバー  ▾",
@@ -220,7 +284,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     let shell = tree.insert(Some(root), Container::new(shell_style(false)));
     let navigation = tree.insert(Some(shell), Container::new(navigation_style(false)));
     let navigation_buttons = Page::ALL.map(|page| {
-        button(
+        quiet_button(
             tree,
             navigation,
             page.label(),
@@ -286,6 +350,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::LatestHistory,
         &mut actions,
     );
+    rule(tree, conversation);
     let history_scroll = tree.insert(
         Some(conversation),
         ScrollView::new(style::fill())
@@ -343,8 +408,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         true,
     );
     tree.insert(Some(compose_actions), Container::row().grow(1.0));
-    let send = button(tree, compose_actions, "↑ 送信", Action::Send, &mut actions);
-    style::pill(tree, send, true);
+    let send = primary_button(tree, compose_actions, "↑ 送信", Action::Send, &mut actions);
     tree.set_accessible_label(send, "メッセージを送信");
     let stop = button(
         tree,
@@ -375,7 +439,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     );
     let filters = row(tree, request_header);
     let activity_filters = ActivityFilter::ALL.map(|filter| {
-        button(
+        quiet_button(
             tree,
             filters,
             filter.label(),
@@ -424,14 +488,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::Attachments,
         &mut actions,
     );
-    let start = button(
+    let start = primary_button(
         tree,
         request_buttons,
         "この内容を任せる",
         Action::Start,
         &mut actions,
     );
-    style::pill(tree, start, true);
     let form_note = label(tree, request_form, "", 11.0, true);
 
     let memory = pages[Page::Memory.index()];
@@ -467,14 +530,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     );
     let memory_text = area(tree, memory_form, "覚えておいてほしいことを入力", 3, 76.0);
     let memory_buttons = row(tree, memory_form);
-    let memory_save = button(
+    let memory_save = primary_button(
         tree,
         memory_buttons,
         "記憶に保存",
         Action::SaveMemory,
         &mut actions,
     );
-    style::pill(tree, memory_save, true);
     button(
         tree,
         memory_buttons,
@@ -544,14 +606,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Some(settings_body),
         Checkbox::new("依頼の完了・失敗を知らせる"),
     );
-    let settings_save = button(
+    let settings_save = primary_button(
         tree,
         settings_body,
         "エージェントと通知を保存",
         Action::SaveSettings,
         &mut actions,
     );
-    style::pill(tree, settings_save, true);
     label(tree, settings_body, "参照するプロジェクト", 13.0, false);
     let project_path = input(tree, settings_body, "プロジェクトのフォルダーのパス");
     button(
@@ -696,7 +757,11 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             .padding(space(10.0))
             .background(Role::Surface),
     );
-    style::reading_width(tree, notice_container, 780.0);
+    let mut bar = style::reading_patch(780.0);
+    bar.padding[0] = Some(Length::Px(space(7.5)));
+    bar.padding[2] = Some(Length::Px(space(7.5)));
+    tree.set_inline_style(notice_container, bar);
+    let status_badge = tree.insert(Some(notice_container), Tag::new(""));
     let notice = tree.insert(
         Some(notice_container),
         Label::new("")
@@ -721,6 +786,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             pages,
             status,
             notice_container,
+            status_badge,
             notice,
             retry,
             scope,
@@ -795,12 +861,13 @@ impl EmberScreen {
                 .filter(|run| self.activity_run_matches(run, filter))
                 .count()
         });
+        let agent = self.picked_agent().command();
         let status = if self.demo {
-            format!("デモ · {} · 外部通信なし", self.picked_agent().command())
+            format!("{agent} · サンプルの会話と依頼")
         } else if !self.connected {
-            "未接続 · 設定から再接続".into()
+            format!("{agent} · 設定から再接続できます")
         } else if !self.view.backend_available() {
-            "設定から接続してください".into()
+            format!("{agent} · 設定から接続してください")
         } else if counts[1] > 0 {
             format!(
                 "{} · {}件の依頼を進めています",
@@ -811,15 +878,35 @@ impl EmberScreen {
             format!("{} · 相談を受け付けています", self.picked_agent().command())
         };
         self.label(self.ids.status, status);
+        let badge = if self.demo {
+            Some(("デモ", Tone::Neutral))
+        } else if !self.connected {
+            Some(("サービス未接続", Tone::Critical))
+        } else {
+            None
+        };
         let notice = if !self.notice.is_empty() {
             self.notice.clone()
+        } else if let Some(notice) = self.view.notice.clone() {
+            notice
+        } else if badge.is_some() && !self.demo {
+            "エンバーのサービスに接続していません。設定から再接続してください。".to_owned()
         } else {
-            self.view.notice.clone().unwrap_or_default()
+            String::new()
         };
         self.label(self.ids.notice, excerpt(&notice, 700));
+        self.tree.set_hidden(self.ids.status_badge, badge.is_none());
+        if let Some((text, tone)) = badge {
+            self.tree
+                .update::<Tag, _>(self.ids.status_badge, |tag, cx| {
+                    tag.set_text(cx, text);
+                    tag.set_tone(cx, tone);
+                });
+        }
         self.tree.set_hidden(
             self.ids.notice_container,
             notice.is_empty()
+                && badge.is_none()
                 && self
                     .pending
                     .as_ref()
@@ -875,6 +962,14 @@ impl EmberScreen {
         self.tree.set_enabled(self.ids.history_newer, end < total);
         self.tree
             .set_enabled(self.ids.history_latest, self.history_anchor.is_some());
+        let one_page = start == 0 && end == total && self.history_anchor.is_none();
+        for id in [
+            self.ids.history_older,
+            self.ids.history_newer,
+            self.ids.history_latest,
+        ] {
+            self.tree.set_hidden(id, one_page);
+        }
         for (index, page) in [Page::Conversation, Page::Requests].into_iter().enumerate() {
             self.tree.set_hidden(
                 self.ids.reuse_panels[index],
@@ -1086,53 +1181,134 @@ impl EmberScreen {
             self.view.readiness.guidance(self.view.state.settings.agent)
         };
         self.label(self.ids.backend_notice, readiness);
-        for (id, action) in &self.actions {
-            match action {
-                Action::DeleteRun(run_id) => {
-                    // A held run cannot be deleted (its agent may still run).
-                    let held = self
-                        .view
-                        .state
-                        .runs
-                        .iter()
-                        .any(|r| r.id == *run_id && r.held);
-                    self.tree.set_enabled(*id, writable && !held)
+        let gates: Vec<(WidgetId, Gate)> = self
+            .actions
+            .iter()
+            .map(|(id, action)| (*id, self.gate(action)))
+            .collect();
+        let mut blocked = Vec::new();
+        for (id, gate) in gates {
+            match gate {
+                Gate::Untouched => {}
+                Gate::Open => self.tree.set_enabled(id, true),
+                Gate::Blocked(reason) => {
+                    self.tree.set_enabled(id, false);
+                    blocked.push((id, reason));
                 }
-                Action::ClearConversation => {
-                    let held = self
-                        .view
-                        .state
-                        .runs
-                        .iter()
-                        .any(|r| r.scope == self.scope && r.held);
-                    self.tree.set_enabled(*id, writable && !held)
-                }
-                Action::DeleteMemory(_)
-                | Action::Cancel(_)
-                | Action::Archive(..)
-                | Action::Confirm
-                | Action::OpenHandoff
-                | Action::ResolveChange(_) => self.tree.set_enabled(*id, writable),
-                Action::PrepareHandoff(_) | Action::Export => self
-                    .tree
-                    .set_enabled(*id, writable && self.preview_pending.is_none()),
-                Action::Artifact(_) => self.tree.set_enabled(
-                    *id,
-                    (self.demo || self.connected) && self.preview_pending.is_none(),
-                ),
-                Action::PrepareReuse(..) => self
-                    .tree
-                    .set_enabled(*id, writable && self.reuse_pending.is_none()),
-                Action::ClearReuse(_) => self.tree.set_enabled(*id, !pending),
-                Action::ChangePreview(_) => self.tree.set_enabled(
-                    *id,
-                    self.connected && !self.demo && self.diff_pending.is_none(),
-                ),
-                Action::Reconnect | Action::ApplyProject => self.tree.set_enabled(*id, !self.demo),
-                Action::Suggest(Suggestion::Change) => self.tree.set_enabled(*id, self.git.1),
-                Action::FocusRun(_) => self.tree.set_enabled(*id, self.connected && !pending),
-                _ => {}
             }
+        }
+        let backend = (!self.view.backend_available()).then_some(NO_BACKEND);
+        for (id, reason) in [
+            (self.ids.send, self.write_block().or(backend)),
+            (self.ids.start, self.write_block().or(backend)),
+            (self.ids.memory_save, self.write_block()),
+        ] {
+            if let Some(reason) = reason {
+                blocked.push((id, reason));
+            }
+        }
+        self.explain(blocked);
+    }
+
+    fn write_block(&self) -> Option<&'static str> {
+        if self.demo {
+            Some(DEMO_BLOCKED)
+        } else if !self.connected {
+            Some(OFFLINE)
+        } else if self.pending.is_some() {
+            Some(BUSY)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn gate(&self, action: &Action) -> Gate {
+        let first = |blocks: &[Option<&'static str>]| {
+            blocks
+                .iter()
+                .flatten()
+                .next()
+                .map_or(Gate::Open, |reason| Gate::Blocked(reason))
+        };
+        let write = self.write_block();
+        let held = |matches: &dyn Fn(&Run) -> bool| {
+            self.view
+                .state
+                .runs
+                .iter()
+                .any(|r| matches(r) && r.held)
+                .then_some(HELD)
+        };
+        let previewing = self.preview_pending.is_some().then_some(PREVIEWING);
+        match action {
+            // A held run cannot be deleted (its agent may still run).
+            Action::DeleteRun(run_id) => first(&[write, held(&|r| r.id == *run_id)]),
+            Action::ClearConversation => first(&[write, held(&|r| r.scope == self.scope)]),
+            Action::DeleteMemory(_)
+            | Action::Cancel(_)
+            | Action::Archive(..)
+            | Action::Confirm
+            | Action::OpenHandoff
+            | Action::ResolveChange(_) => first(&[write]),
+            Action::PrepareHandoff(_) | Action::Export => first(&[write, previewing]),
+            Action::Artifact(_) => first(&[
+                (!(self.demo || self.connected)).then_some(OFFLINE),
+                previewing,
+            ]),
+            Action::PrepareReuse(..) => {
+                first(&[write, self.reuse_pending.is_some().then_some(REUSING)])
+            }
+            Action::ClearReuse(_) => first(&[self.pending.is_some().then_some(BUSY)]),
+            Action::ChangePreview(_) => first(&[
+                self.demo.then_some(DEMO_BLOCKED),
+                (!self.connected).then_some(OFFLINE),
+                self.diff_pending.is_some().then_some(DIFFING),
+            ]),
+            Action::Reconnect | Action::ApplyProject => first(&[self.demo.then_some(DEMO_BLOCKED)]),
+            Action::Suggest(Suggestion::Change) => {
+                first(&[(!self.git.1).then_some(CHANGE_NEEDS_GIT)])
+            }
+            Action::FocusRun(_) => first(&[
+                (!self.connected).then_some(OFFLINE),
+                self.pending.is_some().then_some(BUSY),
+            ]),
+            _ => Gate::Untouched,
+        }
+    }
+
+    fn explain(&mut self, blocked: Vec<(WidgetId, &'static str)>) {
+        self.explanations
+            .retain(|row, label| self.tree.contains(*row) && self.tree.contains(*label));
+        let mut rows: Vec<(WidgetId, Vec<&'static str>)> = Vec::new();
+        for (id, reason) in blocked {
+            if self.tree.is_hidden(id) {
+                continue;
+            }
+            let Some(row) = self.tree.parent(id) else {
+                continue;
+            };
+            match rows.iter_mut().find(|(r, _)| *r == row) {
+                Some((_, reasons)) if !reasons.contains(&reason) => reasons.push(reason),
+                Some(_) => {}
+                None => rows.push((row, vec![reason])),
+            }
+        }
+        for (row, label) in &self.explanations {
+            if !rows.iter().any(|(r, _)| r == row) {
+                self.tree.set_hidden(*label, true);
+            }
+        }
+        for (row, reasons) in rows {
+            let label = match self.explanations.get(&row) {
+                Some(label) => *label,
+                None => {
+                    let label = label(&mut self.tree, row, "", 11.0, true);
+                    self.explanations.insert(row, label);
+                    label
+                }
+            };
+            self.tree.set_hidden(label, false);
+            self.label(label, reasons.join(" · "));
         }
     }
 
@@ -1235,9 +1411,10 @@ impl EmberScreen {
                     .border(1.0, Role::Separator)
                     .radius(18.0),
             );
-            label(
+            runcard::heading(
                 &mut self.tree,
                 card,
+                &run,
                 format!(
                     "{} · {}{}",
                     run.status.label(),
@@ -1245,7 +1422,6 @@ impl EmberScreen {
                     if run.archived { " · 保管済み" } else { "" }
                 ),
                 12.0,
-                true,
             );
             if let Some(artifact) = &run.artifact {
                 label(

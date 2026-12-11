@@ -67,7 +67,7 @@ pub fn sources(now: Unix) -> Vec<UsageSource> {
             used_percent: 22.0,
         }],
         spend: Some(UsageSpend {
-            label: "Extra usage".into(),
+            label: "クレジット".into(),
             used_percent: 40.0,
             detail: "$79.71 / $200.00".into(),
         }),
@@ -86,7 +86,7 @@ pub fn sources(now: Unix) -> Vec<UsageSource> {
             },
             window("codex-7d", "7d", 56.0, (4.2 * D as f64) as i64, 10_080, now),
         ],
-        notes: vec!["Credits balance: 42".into()],
+        notes: vec!["クレジット残高 42".into()],
         last_updated: Some(now - 95),
         state: SourceState::Ok,
         origin: Origin::Live,
@@ -99,8 +99,8 @@ pub fn sources(now: Unix) -> Vec<UsageSource> {
             window("agy-claude-gpt-5h", "Claude/GPT 5h", 15.0, 4 * H, 300, now),
         ],
         notes: vec![
-            "agy timed out after 12s".into(),
-            "Shared with the desktop app and SDK".into(),
+            "Antigravity の使用量の取得がタイムアウトしました".into(),
+            "デスクトップアプリ・SDK と共有の枠です".into(),
         ],
         last_updated: Some(now - 12 * 60),
         state: SourceState::Stale {

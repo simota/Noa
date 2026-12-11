@@ -10,6 +10,7 @@ use review::model::export;
 use review::model::types::{Session, Severity, covers};
 
 use super::{Action, caption, heading, keep_scroll, note, scroll_column, severity_tone, tag};
+use crate::chrome::look::{Look, state_mark};
 
 /// The lens column's width when there is room; it gives way first in a
 /// narrow pane (its label truncates).
@@ -151,7 +152,7 @@ pub(super) fn insert(
                 .truncation(Truncation::Tail),
         );
         if !held {
-            tag(tree, line, "担当なし", Tone::Neutral);
+            state_mark(tree, line, Look::new(Tone::Neutral, "担当なし"));
         }
         let mut total = 0;
         for s in Severity::ALL {
@@ -173,7 +174,7 @@ pub(super) fn insert(
             tree,
             row,
             total,
-            Tone::Accent,
+            Tone::Neutral,
             Action::ShowCell(id.clone(), None),
             actions,
         );

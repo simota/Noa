@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use noa_gpui_core::widgets::{
-    Button, Image, PopUpButton, ScrollView, TextArea, TextField, TextView,
+    Button, Image, PopUpButton, ScrollView, SegmentedControl, Switch, TextArea, TextField,
+    TextView, Toast,
 };
 use verify::model::reduce::Event;
 use verify::model::types::{
@@ -156,6 +157,14 @@ fn labels_under(tree: &UiTree, root: WidgetId) -> Vec<String> {
             out.push(tag.text().to_owned());
         } else if let Some(button) = tree.get::<Button>(id) {
             out.push(button.label().to_owned());
+        } else if let Some(switch) = tree.get::<SegmentedControl>(id) {
+            use noa_gpui_core::Widget as _;
+            out.extend(
+                switch
+                    .accessibility_items()
+                    .iter()
+                    .filter_map(|segment| segment.label().map(str::to_owned)),
+            );
         }
         stack.extend(tree.children(id).iter().rev());
     }
@@ -216,6 +225,60 @@ fn press_button_with_text(screen: &mut Verify, action: &Action, text: &mut TextS
         },
         text,
     );
+}
+
+fn choose_with_text(screen: &mut Verify, action: &Action, text: &mut TextStore) {
+    let id = widget_for(screen, action).unwrap_or_else(|| panic!("no switch for {action:?}"));
+    assert!(!screen.tree.is_hidden(id), "{action:?} is hidden");
+    let to = screen
+        .actions
+        .iter()
+        .filter(|(w, _)| *w == id)
+        .position(|(_, a)| a == action)
+        .unwrap();
+    let from = segment_shown(screen, id);
+    screen.tree.set_focus(Some(id));
+    let key = if to > from {
+        noa_gpui_core::Key::ArrowRight
+    } else {
+        noa_gpui_core::Key::ArrowLeft
+    };
+    for key in std::iter::repeat_n(key, to.abs_diff(from)).chain([noa_gpui_core::Key::Space]) {
+        Screen::dispatch(
+            screen,
+            UiEvent::KeyDown {
+                key,
+                modifiers: Default::default(),
+            },
+            text,
+        );
+    }
+}
+
+fn choose(screen: &mut Verify, action: &Action) {
+    choose_with_text(screen, action, &mut TextStore::new(Default::default()));
+}
+
+fn segment_shown(screen: &Verify, id: WidgetId) -> usize {
+    screen
+        .tree
+        .get::<SegmentedControl>(id)
+        .expect("a segmented switch")
+        .selected()
+        .iter()
+        .position(|on| *on)
+        .unwrap()
+}
+
+fn segment_on(screen: &Verify, action: &Action) -> bool {
+    let id = widget_for(screen, action).unwrap();
+    let at = screen
+        .actions
+        .iter()
+        .filter(|(w, _)| *w == id)
+        .position(|(_, a)| a == action)
+        .unwrap();
+    segment_shown(screen, id) == at
 }
 
 /// The smallest window the app allows, in logical pixels.
@@ -852,25 +915,38 @@ fn ac22_the_matrix_shows_the_latest_result_per_cell_with_rerun_and_cross_check_m
     let shown = labels_under(&screen.tree, screen.center_host);
     // claude / codex / claude-2 on AC-1, then the ruling.
     let at = shown.iter().position(|l| l == "AC-1").unwrap();
-    let row: Vec<&String> = shown[at..].iter().take(7).collect();
+    let row: Vec<&String> = shown[at..].iter().take(12).collect();
     assert_eq!(
         row,
         [
             "AC-1",
             "必須",
             "新しいタブはフォーカス中のペインの作業ディレクトリで開く",
-            "✗ ↻",
-            "✗ ↻ ⇄✓",
-            "✓ ≠ ⇄✗",
+            "✗ 失敗",
+            "↻ 再実行一致",
+            "✗ 失敗",
+            "↻ 再実行一致",
+            "⇄✓ 追試で再現",
+            "✓ 成功",
+            "≠ 再実行相違",
+            "⇄✗ 再現せず",
             "不合格"
         ],
         "{shown:#?}"
     );
     // AC-5: claude's latest is its round-2 update, not its R1 not_tested.
     let at = shown.iter().position(|l| l == "AC-5").unwrap();
-    assert_eq!(shown[at + 3], "✓ ↻");
-    assert_eq!(shown[at + 4], "✓ ↻ ⇄✓");
-    assert_eq!(shown[at + 5], "⊘");
+    assert_eq!(
+        shown[at + 3..at + 9],
+        [
+            "✓ 成功",
+            "↻ 再実行一致",
+            "✓ 成功",
+            "↻ 再実行一致",
+            "⇄✓ 追試で再現",
+            "⊘ 実行不能"
+        ]
+    );
     // A click on a row selects its criterion; the thread follows.
     let row = widget_for(&screen, &Action::SelectCriterion(Some("AC-1".into()))).unwrap();
     assert!(
@@ -917,10 +993,439 @@ fn ac22_a_cross_check_on_an_earlier_result_marks_not_the_latest_one() {
         note: String::new(),
         evidence: Vec::new(),
     }];
-    assert_eq!(matrix::cell(&session, &claude, "AC-1").text(), "✓");
+    assert_eq!(matrix::cell(&session, &claude, "AC-1").lines(), ["✓ 成功"]);
     // A check of R3 is about the R2 pass, the result the cell shows.
     session.cross_checks[0].round = 3;
-    assert_eq!(matrix::cell(&session, &claude, "AC-1").text(), "✓ ⇄✓");
+    assert_eq!(
+        matrix::cell(&session, &claude, "AC-1").lines(),
+        ["✓ 成功", "⇄✓ 追試で再現"]
+    );
+}
+
+#[test]
+fn the_demo_says_so_where_a_live_window_shows_its_link_to_noa() {
+    for screen in [Verify::demo(), Verify::demo_start(), Verify::demo_held()] {
+        let status = labels_under(&screen.tree, screen.status_leading);
+        assert_eq!(
+            status[..2],
+            ["デモ", "実エージェントは起動しません"],
+            "{status:?}"
+        );
+        assert!(!status.iter().any(|t| t.starts_with("Noa ")), "{status:?}");
+    }
+    let (screen, _link) = live_with(crate::demo::held());
+    let status = labels_under(&screen.tree, screen.status_leading);
+    assert_eq!(status[0], "Noa 接続中", "{status:?}");
+    assert!(!status.contains(&"デモ".to_owned()), "{status:?}");
+}
+
+#[test]
+fn the_header_band_names_the_screen_and_what_it_verifies() {
+    let start = Verify::demo_start();
+    let band = labels_under(&start.tree, start.header_host);
+    assert_eq!(band[..2], ["Verify", "新しい検証"], "{band:?}");
+    let done = Verify::demo();
+    let band = labels_under(&done.tree, done.header_host);
+    let session = done.session.as_ref().unwrap();
+    assert_eq!(
+        band[..2],
+        ["Verify", session.manifest.label.as_str()],
+        "{band:?}"
+    );
+    assert!(band.contains(&"総合判定: 不合格".to_owned()), "{band:?}");
+}
+
+/// `is_default` has no accessor in noa-gpui 0.4.0; its `Debug` output is
+/// where it shows.
+fn filled(button: &Button) -> bool {
+    format!("{button:?}").contains("is_default: true")
+}
+
+#[test]
+fn a_failed_verdict_fills_its_first_blocker_and_return_keeps_the_selection() {
+    let mut screen = Verify::demo();
+    let blockers: Vec<(String, bool)> = screen
+        .actions
+        .iter()
+        .filter(|(_, a)| matches!(a, Action::InspectCriterion(_) | Action::InspectDefect(_)))
+        .filter_map(|(id, _)| screen.tree.get::<Button>(*id))
+        .map(|b| (b.label().to_owned(), filled(b)))
+        .collect();
+    assert_eq!(
+        blockers,
+        [
+            ("AC-1 を確認".to_owned(), true),
+            ("D1 を確認".to_owned(), false)
+        ]
+    );
+    assert_eq!(screen.tree.focused(), None);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(screen.selected, None, "Return without focus moves nothing");
+    press_button(&mut screen, &Action::InspectCriterion("AC-1".into()));
+    assert_eq!(
+        screen.selected,
+        Some(Selected::Criterion("AC-1".into())),
+        "pressed on purpose, it still inspects AC-1"
+    );
+}
+
+#[test]
+fn the_status_bar_and_the_header_fit_the_smallest_window_in_every_state() {
+    for mut screen in [
+        Verify::demo(),
+        Verify::demo_start(),
+        Verify::demo_held(),
+        Verify::demo_criteria(),
+    ] {
+        lay_out(&mut screen, SMALLEST);
+        for host in [screen.status_trailing, screen.header_host] {
+            let right = screen.tree.window_rect(host).unwrap().right();
+            assert!(right <= SMALLEST.0, "{right} past {}", SMALLEST.0);
+        }
+        for action in [Action::Close, Action::Continue, Action::VerifyAgain(None)] {
+            if let Some(id) = widget_for(&screen, &action)
+                && screen.focus_scope(id) == screen.status_trailing
+            {
+                let rect = screen.tree.window_rect(id).unwrap();
+                assert!(
+                    rect.right() <= SMALLEST.0,
+                    "{action:?} ends or advances the verification, yet reaches {rect:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn round_hold_is_a_labelled_switch_that_sends_its_new_state() {
+    let (mut screen, link) = live_with(crate::demo::held());
+    let id = widget_for(&screen, &Action::SetHold(false)).expect("the hold switch");
+    assert!(screen.tree.get::<Switch>(id).expect("a switch").is_on());
+    let status = labels_under(&screen.tree, screen.status_trailing);
+    assert!(
+        status.contains(&"ラウンドごとに停止".to_owned()),
+        "{status:?}"
+    );
+    assert!(
+        screen
+            .tree
+            .accessible_label(id)
+            .is_some_and(|label| label.starts_with("ラウンドごとに停止: オン")),
+        "{:?}",
+        screen.tree.accessible_label(id)
+    );
+    screen.tree.set_focus(Some(id));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(
+        commands(&link),
+        [
+            Command::SetHold { hold: false },
+            Command::SetHold { hold: true }
+        ],
+        "flipped back before the runner answers, each press sends what the switch shows"
+    );
+}
+
+fn toast_rects(screen: &Verify) -> Vec<noa_gpui_scene::Rect> {
+    let mut out = Vec::new();
+    let mut stack: Vec<WidgetId> = screen.tree.overlays().collect();
+    while let Some(id) = stack.pop() {
+        if screen.tree.get::<Toast>(id).is_some() {
+            out.push(screen.tree.window_rect(id).unwrap());
+        }
+        stack.extend(screen.tree.children(id).iter().rev());
+    }
+    out
+}
+
+#[test]
+fn a_refusal_toast_leaves_the_round_controls_uncovered() {
+    for size in [(1372.0, 888.0), (1280.0, 800.0), (720.0, 640.0)] {
+        let mut screen = Verify::demo_held();
+        let mut text = TextStore::new(Default::default());
+        lay_out_with_text(&mut screen, size, &mut text);
+        screen.handle_action(Action::SetHold(false), &mut text);
+        lay_out_with_text(&mut screen, size, &mut text);
+        let toasts = toast_rects(&screen);
+        assert_eq!(toasts.len(), 1, "{size:?}");
+        let controls = [Action::SetHold(false), Action::Continue];
+        for action in &controls {
+            let id = widget_for(&screen, action).unwrap();
+            let rect = screen.tree.window_rect(id).unwrap();
+            assert!(
+                !toasts[0].intersects(&rect),
+                "{size:?}: the toast {:?} covers {action:?} at {rect:?}",
+                toasts[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_refused_hold_puts_the_switch_back_to_the_sessions_setting() {
+    let mut screen = Verify::demo_held();
+    let hold = Action::SetHold(false);
+    let id = widget_for(&screen, &hold).unwrap();
+    screen.tree.set_focus(Some(id));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert!(toasts(&screen).iter().any(|t| t.contains("デモ表示")));
+    let id = widget_for(&screen, &hold).unwrap();
+    assert!(screen.tree.get::<Switch>(id).unwrap().is_on());
+    assert_eq!(screen.tree.focused(), Some(id));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    let id = widget_for(&screen, &hold).unwrap();
+    assert!(
+        screen.tree.get::<Switch>(id).unwrap().is_on(),
+        "refused again, it stays on the session's setting"
+    );
+    let refusals = toasts(&screen)
+        .iter()
+        .filter(|t| t.contains("デモ表示"))
+        .count();
+    assert_eq!(refusals, 2);
+}
+
+fn hold_shown(screen: &Verify) -> bool {
+    let switch = screen
+        .actions
+        .iter()
+        .find(|(_, action)| matches!(action, Action::SetHold(_)))
+        .map(|(id, _)| *id)
+        .unwrap();
+    let on = screen.tree.get::<Switch>(switch).unwrap().is_on();
+    assert_eq!(
+        screen.tree.accessible_label(switch).as_deref(),
+        Some(super::board::hold_switch_label(on)),
+        "the label reads what the switch shows"
+    );
+    on
+}
+
+#[test]
+fn the_hold_switch_reads_out_the_state_it_shows_before_the_runner_answers() {
+    for hold in [true, false] {
+        let mut session = crate::demo::held();
+        session.hold = hold;
+        let (mut screen, _link) = live_with(session);
+        let id = widget_for(&screen, &Action::SetHold(!hold)).unwrap();
+        screen.tree.set_focus(Some(id));
+        press(&mut screen, noa_gpui_core::Key::Space);
+        let shown = screen.tree.get::<Switch>(id).unwrap().is_on();
+        assert_eq!(shown, !hold, "the switch shows the change asked for");
+        let said = if shown {
+            "ラウンドごとに停止: オン"
+        } else {
+            "ラウンドごとに停止: オフ"
+        };
+        assert!(
+            screen
+                .tree
+                .accessible_label(id)
+                .is_some_and(|label| label.starts_with(said)),
+            "shows {shown}, reads {:?}",
+            screen.tree.accessible_label(id)
+        );
+    }
+}
+
+#[test]
+fn a_hold_change_the_runner_answers_without_shows_the_sessions_hold_again() {
+    let held = crate::demo::held();
+    let hold = held.hold;
+    let (mut screen, link) = live_with(held.clone());
+    let mut text = TextStore::new(Default::default());
+    let id = widget_for(&screen, &Action::SetHold(!hold)).unwrap();
+    screen.tree.set_focus(Some(id));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(hold_shown(&screen), !hold, "it shows the change asked for");
+    link.notices
+        .send((0, "検証が始まっていません".to_owned()))
+        .unwrap();
+    screen.poll_live(&mut text);
+    assert_eq!(hold_shown(&screen), hold, "a refusal notice alone");
+
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(hold_shown(&screen), !hold);
+    link.snapshots.send(snapshot(held, None, 0)).unwrap();
+    screen.poll_live(&mut text);
+    assert_eq!(hold_shown(&screen), hold, "a snapshot that kept the hold");
+}
+
+fn tags_under(tree: &UiTree, root: WidgetId) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(tag) = tree.get::<Tag>(id) {
+            out.push(tag.text().to_owned());
+        }
+        stack.extend(tree.children(id).iter().rev());
+    }
+    out
+}
+
+#[test]
+fn briefs_in_progress_or_done_read_as_quiet_words_and_a_failure_as_a_tag() {
+    let done = Verify::demo();
+    assert!(!tags_under(&done.tree, done.left_host).contains(&"提出済".to_owned()));
+    assert!(labels_under(&done.tree, done.left_host).contains(&"提出済".to_owned()));
+    let confirming = Verify::demo_criteria();
+    assert!(!tags_under(&confirming.tree, confirming.left_host).contains(&"待機中".to_owned()));
+    assert!(labels_under(&confirming.tree, confirming.left_host).contains(&"待機中".to_owned()));
+    let mut session = crate::demo::held();
+    let round = session.rounds.last_mut().unwrap();
+    round.briefs[0].receipt.failed = Some("pane gone".into());
+    let (failed, _link) = live_with(session);
+    assert!(tags_under(&failed.tree, failed.left_host).contains(&"失敗".to_owned()));
+}
+
+#[test]
+fn a_long_agent_setup_wraps_its_receipt_inside_the_card() {
+    let mut session = crate::demo::held();
+    session.verifiers[1].setup = verify::model::types::AgentSetup {
+        model: Some("gpt-6.2-sol-with-a-very-long-model-name".into()),
+        effort: Some("xhigh".into()),
+    };
+    let (mut screen, _link) = live_with(session);
+    lay_out(&mut screen, (1440.0, 900.0));
+    assert_eq!(cut_off(&screen, screen.left_host), vec![]);
+}
+
+const LARGE_TEXT_CHILD: &str = "NOA_VERIFY_LARGE_TEXT_CHILD";
+
+#[test]
+fn every_column_of_six_verifiers_fits_at_150_percent_in_every_width() {
+    const NAME: &str =
+        "ui::tests::every_column_of_six_verifiers_fits_at_150_percent_in_every_width";
+    if std::env::var_os(LARGE_TEXT_CHILD).is_none() {
+        let settings = temp("large-text").join("appearance.json");
+        std::fs::write(
+            &settings,
+            r#"{"schema_version":1,"appearance":"dark","font_scale":1.5,"density":"standard"}"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(LARGE_TEXT_CHILD, "1")
+            .env("NOA_WIDGET_APPEARANCE_FILE", &settings)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    assert_eq!(crate::appearance::font(1.0), 1.5);
+    let mut session = crate::demo::session();
+    let model = session.verifiers[0].clone();
+    for n in session.verifiers.len() + 1..=6 {
+        let mut more = model.clone();
+        more.id = PartId::new(&format!("claude-{n}"));
+        session.verifiers.push(more);
+    }
+    let (mut screen, _link) = live_with(session);
+    let widths = (SMALLEST.0 as u32..=1400)
+        .step_by(20)
+        .chain([1151, 1152, 1153, 1180]);
+    let mut text = TextStore::new(Default::default());
+    for width in widths {
+        lay_out_with_text(&mut screen, (width as f32, SMALLEST.1), &mut text);
+        assert_eq!(cut_off(&screen, screen.center_host), vec![], "{width} px");
+        let shown = labels_under(&screen.tree, screen.center_host);
+        assert!(
+            shown.contains(&"claude-6".to_owned()),
+            "{width} px: {shown:?}"
+        );
+        assert!(shown.contains(&"判定".to_owned()), "{width} px: {shown:?}");
+        assert_eq!(
+            ids_past_their_column(&screen),
+            Vec::<String>::new(),
+            "{width} px"
+        );
+    }
+}
+
+fn ids_past_their_column(screen: &Verify) -> Vec<String> {
+    let ids: Vec<&str> = screen
+        .session
+        .as_ref()
+        .unwrap()
+        .criteria
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    let mut out = Vec::new();
+    let mut stack = vec![screen.center_host];
+    while let Some(id) = stack.pop() {
+        stack.extend_from_slice(screen.tree.children(id));
+        let Some(label) = screen.tree.get::<Label>(id) else {
+            continue;
+        };
+        if !ids.contains(&label.text()) {
+            continue;
+        }
+        let column = (0..3).try_fold(id, |at, _| screen.tree.parent(at)).unwrap();
+        let right = |id| screen.tree.window_rect(id).unwrap().right();
+        if right(id) > right(column) + 0.5 {
+            out.push(label.text().to_owned());
+        }
+    }
+    out
+}
+
+fn settles(screen: &mut Verify, size: (f32, f32), text: &mut TextStore, case: &str) {
+    let viewport = noa_gpui_scene::Size::new(size.0, size.1);
+    let mut changed = 0;
+    while Screen::prepare(screen, viewport, text) {
+        changed += 1;
+        assert!(changed < 5, "{case} at {size:?} never settles");
+    }
+    assert!(!screen.tree.wants_animation_frame(), "{case} at {size:?}");
+    assert!(
+        !Screen::prepare(screen, viewport, text),
+        "{case} at {size:?}"
+    );
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let tabs = [
+        CenterTab::Criteria,
+        CenterTab::Evidence,
+        CenterTab::Gallery,
+        CenterTab::Defects,
+        CenterTab::Report,
+    ];
+    let mut cases: Vec<(String, Verify)> = vec![
+        ("start".into(), Verify::demo_start()),
+        ("held".into(), Verify::demo_held()),
+        ("criteria".into(), Verify::demo_criteria()),
+        (
+            "criterion".into(),
+            Verify::demo().with_view(None, Some("AC-2".into())),
+        ),
+    ];
+    cases.extend(tabs.iter().map(|tab| {
+        (
+            format!("{tab:?}"),
+            Verify::demo().with_view(Some(*tab), None),
+        )
+    }));
+    for (case, mut screen) in cases {
+        let mut text = TextStore::new(Default::default());
+        for size in [(1440.0, 900.0), (1280.0, 800.0), (1180.0, 640.0), SMALLEST] {
+            settles(&mut screen, size, &mut text, &case);
+            if size == SMALLEST && screen.session.is_some() {
+                for pane in 0..3 {
+                    choose_with_text(&mut screen, &Action::CompactPane(pane), &mut text);
+                    settles(&mut screen, size, &mut text, &format!("{case} pane {pane}"));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -948,7 +1453,7 @@ fn compact_panes_keep_drafts_and_restore_the_wide_layout() {
     assert_eq!(screen.tree.focused(), Some(statement));
     assert!(!screen.tree.is_hidden(screen.navigation));
     for pane in 0..3 {
-        press_button_with_text(&mut screen, &Action::CompactPane(pane), &mut text);
+        choose_with_text(&mut screen, &Action::CompactPane(pane), &mut text);
         lay_out_with_text(&mut screen, SMALLEST, &mut text);
         for (index, root) in screen.pane_roots.iter().enumerate() {
             assert_eq!(screen.tree.is_hidden(*root), index != pane);
@@ -1682,13 +2187,16 @@ fn extending_is_not_offered_while_an_ended_verifications_worktree_is_left() {
         .get_mut(&PartId::new("codex"))
         .unwrap()
         .state = verify::model::types::WorktreeState::Made;
-    let (screen, _link) = live_with(session);
+    let (mut screen, _link) = live_with(session);
+    press_button(&mut screen, &Action::ToggleActions);
     let a = acts(&screen);
+    assert!(a.contains(&Action::CopyReport), "{a:?}");
     assert!(
         !a.contains(&Action::Extend(1)) && !a.contains(&Action::Extend(3)),
         "{a:?}"
     );
-    let (screen, _link) = live_with(crate::demo::session());
+    let (mut screen, _link) = live_with(crate::demo::session());
+    press_button(&mut screen, &Action::ToggleActions);
     let a = acts(&screen);
     assert!(
         a.contains(&Action::Extend(1)) && a.contains(&Action::Extend(3)),
@@ -1903,14 +2411,14 @@ fn ending_a_verification_asks_first_and_return_keeps_it_running() {
 }
 
 #[test]
-fn the_shown_tab_and_the_filters_on_are_selected_buttons() {
+fn the_shown_tab_is_a_selected_segment_and_the_filters_on_are_selected_buttons() {
     let mut screen = Verify::demo().with_view(Some(CenterTab::Defects), None);
     let is_selected = |screen: &Verify, action: &Action| {
         let id = widget_for(screen, action).unwrap();
         screen.tree.get::<Button>(id).unwrap().is_selected()
     };
-    assert!(is_selected(&screen, &Action::ShowTab(CenterTab::Defects)));
-    assert!(!is_selected(&screen, &Action::ShowTab(CenterTab::Criteria)));
+    assert!(segment_on(&screen, &Action::ShowTab(CenterTab::Defects)));
+    assert!(!segment_on(&screen, &Action::ShowTab(CenterTab::Criteria)));
     assert!(is_selected(
         &screen,
         &Action::ToggleStatus(DefectStatus::Agreed)
@@ -1922,7 +2430,16 @@ fn the_shown_tab_and_the_filters_on_are_selected_buttons() {
     ));
     // The gallery is the evidence tab's other face: its tab stays on.
     act(&mut screen, Action::ShowTab(CenterTab::Gallery));
-    assert!(is_selected(&screen, &Action::ShowTab(CenterTab::Gallery)));
+    let gallery = Action::ShowTab(CenterTab::Gallery);
+    assert!(segment_on(&screen, &gallery));
+    let views = screen
+        .actions
+        .iter()
+        .filter(|(id, a)| *a == gallery && screen.focus_scope(*id) == screen.center_host)
+        .map(|(id, _)| *id)
+        .next()
+        .expect("the 一覧/ギャラリー switch");
+    assert_eq!(segment_shown(&screen, views), 1);
 }
 
 /// Presses the focused widget with Space and returns the action the
@@ -1949,7 +2466,11 @@ fn keyboard_focus_stays_on_what_was_pressed() {
     assert_eq!(press_focused(&mut screen, &clear), Some(ac2));
     assert_eq!(screen.selected, None);
     let evidence = Action::ShowTab(CenterTab::Evidence);
-    assert_eq!(press_focused(&mut screen, &evidence), Some(evidence));
+    choose(&mut screen, &evidence);
+    assert_eq!(screen.tab, CenterTab::Evidence);
+    let focused = screen.tree.focused().expect("focus kept");
+    assert_eq!(widget_for(&screen, &evidence), Some(focused));
+    assert!(segment_on(&screen, &evidence));
 }
 
 #[test]
@@ -2966,9 +3487,10 @@ fn an_unfinished_verification_is_resumed_from_its_read_only_view_and_goes_live()
     assert!(acts(&screen).contains(&Action::Close));
     let done = stored_demo(&root);
     let (channel, _link) = Channel::fake();
-    let screen = stored_ready(channel, &done);
+    let mut screen = stored_ready(channel, &done);
     assert!(!acts(&screen).contains(&Action::ResumeShown));
     // It ran all its rounds and no runner holds it: rounds can be added.
+    press_button(&mut screen, &Action::ToggleActions);
     assert!(acts(&screen).contains(&Action::Extend(1)));
     let _ = std::fs::remove_dir_all(root);
 }

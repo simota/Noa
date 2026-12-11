@@ -14,7 +14,7 @@ use super::{caption, gap, keep_scroll, note, scroll_column, tag};
 fn kind_badge(kind: MsgKind) -> (&'static str, Tone) {
     match kind {
         MsgKind::Submission => ("提出", Tone::Neutral),
-        MsgKind::Judgment => ("審判講評", Tone::Accent),
+        MsgKind::Judgment => ("審判講評", Tone::Neutral),
         MsgKind::Intervention => ("ユーザー指示", Tone::Warning),
         MsgKind::FinalVerdict => ("最終結果", Tone::Success),
     }

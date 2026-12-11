@@ -24,7 +24,7 @@ use verify::model::types::{
 };
 
 use super::defects::filter_row;
-use super::{Action, caption, fill, keep_scroll, note, scroll_column, spacer, tag};
+use super::{Action, caption, fill, keep_scroll, note, scroll_column, spacer, state, tag};
 
 /// What kind of evidence an item is, as the filter names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -308,14 +308,14 @@ pub(super) fn rerun_details(tree: &mut UiTree, parent: WidgetId, item: &Evidence
         Some(column),
         Container::wrapping_row(crate::appearance::space(6.0), crate::appearance::space(4.0)),
     );
-    tag(tree, line, text, rerun_tone(item));
+    state(tree, line, text, rerun_tone(item));
     let log = match rerun {
         Rerun::Matched { log, .. }
         | Rerun::Differed { log, .. }
         | Rerun::TimedOut { log }
         | Rerun::NotRun { log, .. } => log,
     };
-    tag(
+    state(
         tree,
         line,
         if log.is_some() {
@@ -522,22 +522,22 @@ pub(super) fn insert(
         Container::wrapping_row(crate::appearance::space(6.0), crate::appearance::space(4.0))
             .align_items(AlignItems::CENTER),
     );
-    for (label, to_gallery) in [("一覧", false), ("ギャラリー", true)] {
-        let id = tree.insert(
-            Some(top),
-            Button::new(label)
-                .control_size(ControlSize::Small)
-                .selected(gallery == to_gallery),
-        );
-        actions.push((
-            id,
-            Action::ShowTab(if to_gallery {
-                super::CenterTab::Gallery
-            } else {
-                super::CenterTab::Evidence
-            }),
-        ));
-    }
+    super::switch(
+        tree,
+        top,
+        vec![
+            (
+                "一覧".to_owned(),
+                Action::ShowTab(super::CenterTab::Evidence),
+            ),
+            (
+                "ギャラリー".to_owned(),
+                Action::ShowTab(super::CenterTab::Gallery),
+            ),
+        ],
+        usize::from(gallery),
+        actions,
+    );
     spacer(tree, top);
     let items = match focus {
         Some(focus) => focus
@@ -636,7 +636,7 @@ fn row(tree: &mut UiTree, list: WidgetId, item: &Evidence, actions: &mut Vec<(Wi
         Some(top),
         Label::new(item.key.to_string())
             .font_size(crate::appearance::font(12.0))
-            .weight(700),
+            .weight(crate::chrome::text::STRONG),
     );
     let kind = Kind::of(item);
     let format = item.media().map(Media::name);
@@ -650,7 +650,7 @@ fn row(tree: &mut UiTree, list: WidgetId, item: &Evidence, actions: &mut Vec<(Wi
         Tone::Neutral,
     );
     if item.key.is_user() {
-        tag(tree, top, "あなた", Tone::Accent);
+        tag(tree, top, "あなた", Tone::Neutral);
     }
     caption(tree, top, format!("R{}", round_of(item)));
     match &item.body {
@@ -922,7 +922,7 @@ pub(super) fn media_card(
             .align_items(AlignItems::CENTER),
     );
     if item.key.is_user() {
-        tag(tree, who, "あなた", Tone::Accent);
+        tag(tree, who, "あなた", Tone::Neutral);
     } else {
         caption(tree, who, owner_label(item));
     }

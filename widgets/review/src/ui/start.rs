@@ -24,6 +24,8 @@ use review::model::types::{
 use review::store::Listed;
 
 use super::{Action, caption, clear_children, gap, spacer, tag};
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::{Look, state_mark};
 use crate::installed::Installed;
 use crate::live::Link;
 
@@ -35,6 +37,7 @@ const FIELD_WIDTH: f32 = 612.0;
 
 pub(super) struct Parts {
     pub(super) root: WidgetId,
+    pub(super) scroll: WidgetId,
     pub(super) handoff: WidgetId,
     pub(super) follow_up: WidgetId,
     cards: WidgetId,
@@ -80,7 +83,7 @@ pub(super) struct Parts {
     pub(super) auto_host: WidgetId,
     pub(super) auto_note: WidgetId,
     note: WidgetId,
-    past: WidgetId,
+    pub(super) past: WidgetId,
 }
 
 impl Parts {
@@ -712,6 +715,13 @@ fn field(tree: &mut UiTree, parent: WidgetId, label: &str, placeholder: &str) ->
 pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     let root = tree.insert(
         Some(parent),
+        Container::new(Style {
+            flex_direction: FlexDirection::Column,
+            ..super::fill()
+        }),
+    );
+    let scroll = tree.insert(
+        Some(root),
         ScrollView::new(Style {
             overflow: LayoutPoint {
                 x: Overflow::Hidden,
@@ -721,7 +731,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         }),
     );
     let centered = tree.insert(
-        Some(root),
+        Some(scroll),
         Container::new(Style {
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::CENTER,
@@ -791,6 +801,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             TargetKind::ALL.iter().map(|k| k.label()),
             SegmentMode::SelectOne,
         )
+        .control_size(crate::chrome::controls::control_size(ControlSize::Regular))
         .with_selected(&[0]),
     );
     let git = tree.insert(
@@ -955,21 +966,37 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
 
     let foot = tree.insert(
-        Some(card),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(8.0)),
+        Some(root),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: gap(crate::appearance::space(12.0)),
+            padding: LayoutRect {
+                left: length(crate::appearance::space(24.0)),
+                right: length(crate::appearance::space(24.0)),
+                top: length(crate::appearance::space(10.0)),
+                bottom: length(crate::appearance::space(10.0)),
+            },
+            size: LayoutSize {
+                width: percent(1.0),
+                height: auto(),
+            },
+            ..Default::default()
+        })
+        .background(Role::Surface),
     );
     let notes = tree.insert(Some(foot), Container::column().grow(1.0));
     let note = tree.insert(Some(notes), Container::column());
     let auto_note = tree.insert(Some(notes), Container::column());
     let start_button = tree.insert(
         Some(foot),
-        Button::new("レビューを開始").default_button(true),
+        emphasis::button("レビューを開始", Emphasis::Primary).default_button(true),
     );
     let past = insert_past_card(tree, cards);
     let mut parts = Parts {
         root,
+        scroll,
         handoff,
         follow_up,
         cards,
@@ -1024,7 +1051,7 @@ fn rounds_input(cap: RoundNo, value: RoundNo) -> NumberInput {
 /// Brings the top of the filled form into view and focuses its first
 /// field (the repository, the root, or the document).
 pub(super) fn show_top(tree: &mut UiTree, parts: &Parts, kind: TargetKind) {
-    tree.update::<ScrollView, _>(parts.root, |s, cx| s.set_offset(cx, 0.0));
+    tree.update::<ScrollView, _>(parts.scroll, |s, cx| s.set_offset(cx, 0.0));
     let first = match kind {
         TargetKind::Git => parts.repo,
         TargetKind::Files => parts.root_dir,
@@ -1537,9 +1564,7 @@ pub(super) fn rebuild_past(
     for listed in past {
         let row = tree.insert(
             Some(parts.past),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(10.0)),
+            Container::column().gap(crate::appearance::space(6.0)),
         );
         let info = tree.insert(
             Some(row),
@@ -1564,7 +1589,20 @@ pub(super) fn rebuild_past(
                         .font_size(crate::appearance::font(12.5))
                         .weight(600),
                 );
-                super::note(tree, info, format!("読めません: {why}"));
+                let tags = tree.insert(
+                    Some(info),
+                    Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+                );
+                tag(tree, tags, "記録を読めません", Tone::Critical);
+                super::note(tree, info, why.clone());
+                let buttons = tree.insert(Some(row), Container::wrapping_row(6.0, 4.0));
+                let reveal = tree.insert(
+                    Some(buttons),
+                    small("フォルダを開く").tooltip(
+                        "記録のフォルダを Finder で開きます（中身を確かめる・移す・消すため）",
+                    ),
+                );
+                actions.push((reveal, Action::RevealPast(listed.dir.clone())));
                 continue;
             }
         };
@@ -1581,13 +1619,17 @@ pub(super) fn rebuild_past(
         );
         let (status, tone) = match (summary.closed, summary.busy) {
             (true, _) => ("完了", Tone::Neutral),
-            (false, true) => ("他のウィンドウで実行中", Tone::Success),
+            (false, true) => ("他のウィンドウで実行中", Tone::Neutral),
             (false, false) => ("中断", Tone::Warning),
         };
-        tag(tree, tags, status, tone);
+        state_mark(tree, tags, Look::new(tone, status));
         tag(tree, tags, summary.kind.label(), Tone::Neutral);
         if let Some(decision) = summary.decision {
-            tag(tree, tags, decision.label(), super::decision_tone(decision));
+            state_mark(
+                tree,
+                tags,
+                Look::new(super::decision_tone(decision), decision.label()),
+            );
         }
         let counts: Vec<String> = Severity::ALL
             .iter()
@@ -1605,13 +1647,10 @@ pub(super) fn rebuild_past(
         );
         caption(tree, tags, age(now, summary.created_at));
 
-        let buttons = tree.insert(
-            Some(row),
-            Container::row().gap(crate::appearance::space(6.0)),
-        );
+        let buttons = tree.insert(Some(row), Container::wrapping_row(6.0, 4.0));
         let dir: PathBuf = listed.dir.clone();
         let open = if !summary.closed && !summary.busy {
-            let resume = tree.insert(Some(buttons), small("再開").default_button(true));
+            let resume = tree.insert(Some(buttons), small("再開"));
             (resume, Action::ResumePast(dir.clone()))
         } else {
             (

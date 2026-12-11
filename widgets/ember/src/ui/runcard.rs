@@ -3,10 +3,24 @@
 
 use ember::model::{Message, Role as MessageRole, Run, RunKind, RunStatus};
 use ember::reuse::ReuseMode;
+use noa_gpui_core::widgets::{Tag, Tone};
 use noa_gpui_core::{UiTree, WidgetId};
 
-use super::views::{button, label};
+use super::views::{button, label, row};
 use super::{Action, excerpt};
+
+pub(super) fn heading(tree: &mut UiTree, card: WidgetId, run: &Run, text: String, size: f32) {
+    let line = row(tree, card);
+    let tone = match run.status {
+        RunStatus::Failed => Some(Tone::Critical),
+        RunStatus::Uncertain => Some(Tone::Warning),
+        _ => None,
+    };
+    if let Some(tone) = tone {
+        tree.insert(Some(line), Tag::new("要確認").tone(tone));
+    }
+    label(tree, line, text, size, true);
+}
 
 /// File lines of the diff summary shown on a card.
 const STAT_FILES: usize = 5;

@@ -5,10 +5,13 @@ use super::{Action, style};
 use noa_gpui_core::style::{
     FlexDirection, Position, Rect as LayoutRect, Size as LayoutSize, length,
 };
-use noa_gpui_core::widgets::{Container, Label, Pressable};
+use noa_gpui_core::widgets::{Container, Label, Pressable, Tone};
+
+use crate::chrome::look::state_mark;
+use crate::chrome::text::STRONG;
 use noa_gpui_core::{PaintCx, Role, Style, UiTree, Widget, WidgetId};
 use noa_gpui_scene::Point;
-use workflow::model::{NodeKind, NodeState, Run, WorkflowDefinition};
+use workflow::model::{Edge, NodeKind, NodeState, Run, WorkflowDefinition};
 
 pub(super) const CARD_W: f32 = 204.0;
 pub(super) const CARD_H: f32 = 132.0;
@@ -50,7 +53,7 @@ impl Widget for Background {
         }
         for wire in &self.wires {
             let color = if wire.done {
-                cx.color(Role::Accent)
+                cx.color(Role::Muted)
             } else {
                 cx.color(Role::Outline)
             };
@@ -94,6 +97,11 @@ pub(super) fn extent(definition: &WorkflowDefinition) -> (f32, f32) {
         })
 }
 
+pub(super) fn is_direct_change(definition: &WorkflowDefinition, edge: &Edge) -> bool {
+    definition.node(&edge.from).map(|n| n.kind) == Some(NodeKind::Implement)
+        && definition.node(&edge.to).map(|n| n.kind) == Some(NodeKind::Approval)
+}
+
 pub(super) struct Card {
     pub id: String,
     pub widget: WidgetId,
@@ -109,6 +117,7 @@ pub(super) struct Options<'a> {
     pub source: Option<&'a str>,
     pub zoom: f32,
     pub editable: bool,
+    pub flagged: &'a [String],
 }
 
 pub(super) fn insert(
@@ -124,6 +133,7 @@ pub(super) fn insert(
         source,
         zoom,
         editable,
+        flagged,
     } = options;
     let (w, h) = extent(definition);
     let size = (w * zoom, h * zoom);
@@ -147,7 +157,7 @@ pub(super) fn insert(
         };
         let a = (from.position.x + CARD_W, from.position.y + CARD_H / 2.0);
         let b = (to.position.x, to.position.y + CARD_H / 2.0);
-        let auxiliary = from.kind == NodeKind::Implement && to.kind == NodeKind::Approval;
+        let auxiliary = is_direct_change(definition, edge);
         let points = if b.0 > a.0 && (a.1 - b.1).abs() < 1.0 {
             vec![a, b]
         } else if auxiliary {
@@ -209,6 +219,13 @@ pub(super) fn insert(
         let state = run
             .and_then(|r| r.nodes.get(&node.id))
             .map_or(NodeState::Pending, |n| n.state);
+        let attention = if flagged.contains(&node.id) {
+            style::tone_color(tree.theme(), Tone::Critical)
+        } else {
+            run.is_some()
+                .then(|| style::tone_color(tree.theme(), style::state_look(state).tone))
+                .flatten()
+        };
         let outer = tree.insert(
             Some(canvas),
             Pressable::new(style::absolute(x, y, CARD_W * zoom, CARD_H * zoom))
@@ -240,11 +257,15 @@ pub(super) fn insert(
             })
             .background(Role::Surface)
             .border(
-                if is_selected { 2.0 } else { 1.0 },
-                if is_selected {
-                    Role::Accent
+                if is_selected || attention.is_some() {
+                    2.0
                 } else {
-                    Role::Separator
+                    1.0
+                },
+                match (is_selected, attention) {
+                    (true, _) => noa_gpui_core::Paint::Role(Role::Accent),
+                    (false, Some(color)) => color.into(),
+                    (false, None) => Role::Separator.into(),
                 },
             )
             .radius(10.0),
@@ -254,7 +275,7 @@ pub(super) fn insert(
                 Some(body),
                 Label::new(format!("{:02}   {}", index + 1, node.kind.label()))
                     .font_size(crate::appearance::font((11.0 * zoom).max(11.0)))
-                    .weight(600)
+                    .weight(STRONG)
                     .color(Role::Muted),
             );
         }
@@ -262,37 +283,32 @@ pub(super) fn insert(
             Some(body),
             Label::new(&node.title)
                 .font_size(title_size)
-                .weight(600)
+                .weight(STRONG)
                 .wrap(overview)
                 .max_lines(title_lines),
         );
-        let detail = if overview {
-            if run.is_some() {
-                format!("{} {}", style::state_symbol(state), state.label())
-            } else {
-                node.kind.label().into()
-            }
-        } else if run.is_some() {
-            format!("{}  {}", style::state_symbol(state), state.label())
-        } else if node.kind == NodeKind::Approval {
-            "◇  変更と根拠を確認".into()
-        } else if node.kind == NodeKind::PullRequest {
-            "↗  承認後に公開".into()
+        if run.is_some() {
+            let row = tree.insert(Some(body), Container::row());
+            state_mark(tree, row, style::state_look(state));
         } else {
-            node.kind.description().into()
-        };
-        tree.insert(
-            Some(body),
-            Label::new(detail)
-                .font_size(detail_size)
-                .color(if run.is_some() {
-                    style::state_color(state).into()
-                } else {
-                    noa_gpui_core::Paint::Role(Role::Muted)
-                })
-                .wrap(true)
-                .max_lines(if overview { 1 } else { 2 }),
-        );
+            let detail = if overview {
+                node.kind.label()
+            } else if node.kind == NodeKind::Approval {
+                "◇  変更と根拠を確認"
+            } else if node.kind == NodeKind::PullRequest {
+                "↗  承認後に公開"
+            } else {
+                node.kind.description()
+            };
+            tree.insert(
+                Some(body),
+                Label::new(detail)
+                    .font_size(detail_size)
+                    .color(Role::Muted)
+                    .wrap(true)
+                    .max_lines(if overview { 1 } else { 2 }),
+            );
+        }
         if !overview {
             tree.insert(
                 Some(body),
@@ -319,7 +335,11 @@ pub(super) fn insert(
                     Some(input),
                     Label::new("○")
                         .font_size(crate::appearance::font((18.0 * zoom).max(14.0)))
-                        .color(Role::Accent),
+                        .color(if source.is_some() {
+                            Role::Accent
+                        } else {
+                            Role::Muted
+                        }),
                 );
                 actions.push((input, Action::Connect(node.id.clone())));
             }
@@ -341,7 +361,11 @@ pub(super) fn insert(
                     Some(output),
                     Label::new("●")
                         .font_size(crate::appearance::font((15.0 * zoom).max(14.0)))
-                        .color(Role::Accent),
+                        .color(if source == Some(node.id.as_str()) {
+                            Role::Accent
+                        } else {
+                            Role::Muted
+                        }),
                 );
                 actions.push((output, Action::Source(node.id.clone())));
             }

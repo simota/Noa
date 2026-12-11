@@ -13,7 +13,7 @@ mod style;
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, Pressable, ScrollView, SegmentMode,
+    Button, ButtonClicked, Container, ControlSize, Kbd, Label, Pressable, ScrollView, SegmentMode,
     SegmentedControl, SelectionChanged, Tag, TextArea, TextChanged, TextField, TextSubmitted, Tone,
 };
 use noa_gpui_core::{
@@ -32,6 +32,12 @@ use scaffold::scan::{REGISTRY, SourceState};
 use scaffold::store::LinkKind;
 use scaffold::time::{self, Millis};
 
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::header::Header;
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::status::{Presence, StatusBar, show_status, status_bar};
+use crate::chrome::text::Text;
 pub use backend::{Action, Backend, Live, State};
 use form::{Form, Kind as FormKind, Outcome};
 use style::{DETAIL_WIDTH, Faded, GUTTER, RESOLVED_OPACITY, fill, full, gap, grow, row, wide};
@@ -105,10 +111,11 @@ enum Press {
 
 /// The widgets the screen updates in place.
 struct Ids {
-    repo: WidgetId,
+    status: StatusBar,
+    inline_hints: WidgetId,
+    hint_row: WidgetId,
     commit: WidgetId,
     score: WidgetId,
-    scanned: WidgetId,
     rescan: WidgetId,
     tabs: WidgetId,
     notice: WidgetId,
@@ -123,6 +130,7 @@ struct Ids {
 
 pub struct Scaffold {
     tree: UiTree,
+    header: Header,
     backend: Box<dyn Backend>,
     state: State,
     tab: Tab,
@@ -141,6 +149,7 @@ pub struct Scaffold {
     /// The selected row is scrolled into view after the next layout: the
     /// list keeps its offset while its rows are rebuilt.
     reveal: bool,
+    inline_hints_width: f32,
     ids: Ids,
     rows: Vec<(WidgetId, Item)>,
     presses: Vec<(WidgetId, Press)>,
@@ -162,43 +171,41 @@ impl Scaffold {
             })
             .background(Role::Background),
         );
-        let header = tree.insert(
+        let header = crate::chrome::header::header(&mut tree, root, SCREEN_NAME);
+        let commit = tree.insert(Some(header.tags), Tag::new(""));
+        let score = tree.insert(Some(header.tags), Tag::new(""));
+        let rescan = tree.insert(
+            Some(header.actions),
+            button("再スキャン (R)", Emphasis::Normal).control_size(ControlSize::Small),
+        );
+        let views = tree.insert(
             Some(root),
             Container::new(Style {
-                padding: LayoutRect::length(GUTTER),
-                ..style::column(10.0)
+                padding: LayoutRect {
+                    left: length(GUTTER),
+                    right: length(GUTTER),
+                    top: length(crate::appearance::space(10.0)),
+                    bottom: length(crate::appearance::space(10.0)),
+                },
+                ..style::column(0.0)
             })
             .background(Role::Surface),
         );
-        let identity = tree.insert(Some(header), Container::new(row(12.0)));
-        tree.insert(
-            Some(identity),
-            Label::new("足場")
-                .font_size(crate::appearance::font(20.0))
-                .weight(700),
+        let navigation = tree.insert(
+            Some(views),
+            Container::new(Style {
+                flex_wrap: noa_gpui_core::style::FlexWrap::Wrap,
+                gap: LayoutSize {
+                    width: length(crate::appearance::space(12.0)),
+                    height: length(crate::appearance::space(8.0)),
+                },
+                ..row(12.0)
+            }),
         );
-        let repo_host = tree.insert(Some(identity), Container::new(grow()));
-        let repo = tree.insert(
-            Some(repo_host),
-            Label::new("")
-                .font_size(crate::appearance::font(12.0))
-                .max_lines(1)
-                .color(Role::Muted),
-        );
-        let rescan = tree.insert(Some(identity), Button::new("再スキャン (R)"));
-        let status = tree.insert(Some(header), Container::new(row(10.0)));
-        let score = tree.insert(Some(status), Tag::new(""));
-        let commit = tree.insert(Some(status), Tag::new(""));
-        let scanned = tree.insert(
-            Some(status),
-            Label::new("")
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted),
-        );
-        let navigation = tree.insert(Some(header), Container::new(row(12.0)));
         let tabs = tree.insert(
             Some(navigation),
             SegmentedControl::new(Tab::ALL.map(Tab::label), SegmentMode::SelectOne)
+                .control_size(control_size(ControlSize::Regular))
                 .with_selected(&[0]),
         );
         let search = tree.insert(
@@ -208,14 +215,14 @@ impl Scaffold {
         let filter = tree.insert(
             Some(navigation),
             SegmentedControl::new(["すべて", "要対応"], SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(control_size(ControlSize::Small))
                 .with_selected(&[0]),
         );
-        let count_host = tree.insert(Some(navigation), Container::new(grow()));
+        let count_host = tree.insert(Some(navigation), Container::new(row(0.0)));
         let count = tree.insert(
             Some(count_host),
             Label::new("")
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(11.5))
                 .color(Role::Muted)
                 .max_lines(1),
         );
@@ -270,22 +277,33 @@ impl Scaffold {
         let info = tree.insert(Some(detail), Container::new(style::column(8.0)));
         let form_host = tree.insert(Some(detail), Container::new(style::column(8.0)));
 
-        let footer = tree.insert(
+        let (status, inline_hints) = status_bar(&mut tree, root, (160.0, 380.0));
+        let hint_row = tree.insert(
             Some(root),
-            Container::new(Style {
+            Container::new(wide(Style {
+                flex_wrap: noa_gpui_core::style::FlexWrap::Wrap,
                 padding: LayoutRect {
-                    left: length(GUTTER),
-                    right: length(GUTTER),
-                    top: length(8.0),
-                    bottom: length(8.0),
+                    left: length(12.0),
+                    right: length(12.0),
+                    top: length(crate::appearance::space(2.0)),
+                    bottom: length(crate::appearance::space(4.0)),
                 },
-                ..style::column(0.0)
-            })
+                gap: LayoutSize {
+                    width: length(crate::appearance::space(8.0)),
+                    height: length(crate::appearance::space(2.0)),
+                },
+                ..row(8.0)
+            }))
             .background(Role::Surface),
         );
-        tree.insert(Some(footer), Label::new(
-            "0 セットアップ · 1 資産 · 2 改善候補 · 3 情報源    ↑↓ 選択 · Enter 詳細 · / 検索 · Esc 戻る · R 再スキャン"
-        ).font_size(crate::appearance::font(10.0)).color(Role::Muted).max_lines(1));
+        tree.set_hidden(hint_row, true);
+        for parent in [inline_hints, hint_row] {
+            for (keys, what) in KEY_HINTS {
+                let hint = tree.insert(Some(parent), Container::new(row(4.0)));
+                tree.insert(Some(hint), Kbd::new([keys]));
+                tree.insert(Some(hint), Text::Note.label(what).max_lines(1));
+            }
+        }
 
         let mut backend = backend;
         let state = backend.scan();
@@ -304,11 +322,14 @@ impl Scaffold {
             notice: None,
             swallow: None,
             reveal: false,
+            header,
+            inline_hints_width: 0.0,
             ids: Ids {
-                repo,
+                status,
+                inline_hints,
+                hint_row,
                 commit,
                 score,
-                scanned,
                 rescan,
                 tabs,
                 notice,
@@ -323,9 +344,54 @@ impl Scaffold {
             rows: Vec::new(),
             presses: Vec::new(),
         };
+        screen.show_mode();
         // Nothing is laid out yet: any store serves the first build.
         screen.rebuild(&mut TextStore::new(Default::default()));
         screen
+    }
+
+    fn show_mode(&mut self) {
+        let demo = self
+            .backend
+            .is_demo()
+            .then(|| Presence::demo("登録・タスク作成は記録しません"));
+        show_status(&mut self.tree, &self.ids.status, demo.as_ref(), "");
+    }
+
+    fn fit_hints(&mut self) -> bool {
+        let rect = |id| self.tree.layout(id).map(|l| l.rect);
+        let inline = !self.tree.is_hidden(self.ids.inline_hints);
+        if inline && let Some(hints) = rect(self.ids.inline_hints) {
+            self.inline_hints_width = hints.width;
+        }
+        let status = &self.ids.status;
+        let (Some(leading), Some(slot), Some(room)) = (
+            self.tree.parent(status.badge).and_then(rect),
+            self.tree.parent(status.sentence).and_then(rect),
+            self.tree.parent(status.notice).and_then(rect),
+        ) else {
+            return false;
+        };
+        let move_below = if inline {
+            let cut = self
+                .tree
+                .get::<Label>(status.sentence)
+                .is_some_and(|l| l.shown_text() != l.text());
+            let below = |upper: Rect, lower: Rect| lower.y >= upper.y + upper.height - 0.5;
+            let wrapped = rect(status.badge)
+                .filter(|_| !self.tree.is_hidden(status.badge))
+                .is_some_and(|badge| below(badge, slot))
+                || below(slot, room);
+            cut || wrapped || slot.x + slot.width > leading.width + 0.5
+        } else {
+            room.width < self.inline_hints_width + crate::appearance::space(12.0) + 1.0
+        };
+        if move_below == inline {
+            self.tree.set_hidden(self.ids.inline_hints, move_below);
+            self.tree.set_hidden(self.ids.hint_row, !move_below);
+            return true;
+        }
+        false
     }
 
     /// The selected item of the shown tab.
@@ -664,31 +730,26 @@ impl Scaffold {
     }
 
     fn update_header(&mut self) {
-        let repo = self.state.repo.display().to_string();
+        let context = format!(
+            "{} · 最終スキャン {}",
+            self.state.repo.display(),
+            self.stamp(self.state.scanned_at)
+        );
         let commit = match &self.state.commit {
             Some(c) => format!("commit {}", c.chars().take(7).collect::<String>()),
             None => "commit 不明".to_owned(),
         };
         let score = self.score_label();
-        let scanned = if self.backend.is_demo() {
-            format!(
-                "デモ表示 · 最終スキャン {}",
-                self.stamp(self.state.scanned_at)
-            )
-        } else {
-            format!("最終スキャン {}", self.stamp(self.state.scanned_at))
-        };
         let tab = self.tab.index();
         let count = format!(
-            "{} / {} 件",
+            "表示 {} / {} 件",
             self.items(self.tab).len(),
             self.all_items(self.tab).len()
         );
         let tree = &mut self.tree;
-        tree.update::<Label, _>(self.ids.repo, |l, cx| l.set_text(cx, repo));
+        crate::chrome::header::set_context(tree, &self.header, &context);
         tree.update::<Tag, _>(self.ids.commit, |t, cx| t.set_text(cx, commit));
         tree.update::<Tag, _>(self.ids.score, |t, cx| t.set_text(cx, score));
-        tree.update::<Label, _>(self.ids.scanned, |l, cx| l.set_text(cx, scanned));
         tree.update::<Label, _>(self.ids.count, |l, cx| l.set_text(cx, count));
         tree.update::<SegmentedControl, _>(self.ids.tabs, |s, cx| {
             if s.selected().get(tab) != Some(&true) {
@@ -754,7 +815,7 @@ impl Scaffold {
                         "{}、{}",
                         s.path,
                         if s.state == SourceState::Ok {
-                            "読込済み"
+                            SOURCE_READ
                         } else {
                             "確認できません"
                         }
@@ -893,9 +954,10 @@ impl Scaffold {
                     .weight(600)
                     .max_lines(1),
             );
-            self.tree.insert(
-                Some(top),
-                Tag::new(verify.label()).tone(verify_tone(verify)),
+            state_mark(
+                &mut self.tree,
+                top,
+                Look::new(verify_tone(verify), verify.label()),
             );
             let bottom = self.tree.insert(Some(r), Container::new(wide(row(8.0))));
             let host = self.tree.insert(Some(bottom), Container::new(grow()));
@@ -906,9 +968,10 @@ impl Scaffold {
                     .max_lines(1)
                     .color(Role::Muted),
             );
-            self.tree.insert(
-                Some(bottom),
-                Tag::new(a.lifecycle().label()).tone(Tone::Accent),
+            state_mark(
+                &mut self.tree,
+                bottom,
+                Look::new(Tone::Neutral, a.lifecycle().label()),
             );
             if check_history(&a).is_err() {
                 self.tree
@@ -965,9 +1028,10 @@ impl Scaffold {
                     .weight(600)
                     .max_lines(1),
             );
-            self.tree.insert(
-                Some(top),
-                Tag::new(status.label()).tone(status_tone(&status)),
+            state_mark(
+                &mut self.tree,
+                top,
+                Look::new(status_tone(&status), status.label()),
             );
             let evidence = imp
                 .evidence
@@ -1020,14 +1084,12 @@ impl Scaffold {
                     .max_lines(1),
             );
             let ok = source.state == SourceState::Ok;
-            self.tree.insert(
-                Some(top),
-                Tag::new(if ok { "ok" } else { "不明" }).tone(if ok {
-                    Tone::Success
-                } else {
-                    Tone::Critical
-                }),
-            );
+            let look = if ok {
+                Look::new(Tone::Success, SOURCE_READ)
+            } else {
+                Look::new(Tone::Critical, "不明")
+            };
+            state_mark(&mut self.tree, top, look);
             self.tree.insert(
                 Some(r),
                 Label::new(
@@ -1047,13 +1109,8 @@ impl Scaffold {
     }
 
     fn heading(&mut self, text: impl Into<String>) {
-        self.tree.insert(
-            Some(self.ids.info),
-            Label::new(text)
-                .font_size(crate::appearance::font(14.0))
-                .weight(700)
-                .wrap(true),
-        );
+        self.tree
+            .insert(Some(self.ids.info), Text::Heading.label(text).wrap(true));
     }
 
     fn section(&mut self, text: &str) {
@@ -1069,18 +1126,26 @@ impl Scaffold {
     fn line(&mut self, text: impl Into<String>) {
         self.tree.insert(
             Some(self.ids.info),
-            Label::new(text)
-                .font_size(crate::appearance::font(12.0))
-                .wrap(true)
-                .selectable(true),
+            Text::Body.label(text).wrap(true).selectable(true),
         );
     }
 
     fn button(&mut self, parent: WidgetId, label: &str, press: Press) {
-        let id = self.tree.insert(
-            Some(parent),
-            Button::new(label).control_size(ControlSize::Small),
-        );
+        self.insert_button(parent, button(label, Emphasis::Normal), press);
+    }
+
+    fn primary_button(&mut self, parent: WidgetId, label: &str, press: Press) {
+        self.insert_button(parent, button(label, Emphasis::Primary), press);
+    }
+
+    fn quiet_button(&mut self, parent: WidgetId, label: &str, press: Press) {
+        self.insert_button(parent, button(label, Emphasis::Quiet), press);
+    }
+
+    fn insert_button(&mut self, parent: WidgetId, button: Button, press: Press) {
+        let id = self
+            .tree
+            .insert(Some(parent), button.control_size(ControlSize::Small));
         if matches!(&press, Press::OpenTask(_)) {
             self.tree.set_enabled(id, self.state.git_repository);
         }
@@ -1109,7 +1174,7 @@ impl Scaffold {
     }
 
     fn build_detail(&mut self, item: &Item) {
-        self.button(self.ids.info, "詳細を閉じる (Esc)", Press::CloseDetail);
+        self.quiet_button(self.ids.info, "詳細を閉じる (Esc)", Press::CloseDetail);
         match item {
             Item::Setup(id) => self.setup_detail(id),
             Item::Asset(id) => self.asset_detail(id),
@@ -1626,6 +1691,22 @@ impl Scaffold {
     }
 }
 
+const SCREEN_NAME: &str = "Scaffold";
+
+const SOURCE_READ: &str = "読込済み";
+
+const KEY_HINTS: [(&str, &str); 9] = [
+    ("0", "セットアップ"),
+    ("1", "資産"),
+    ("2", "改善候補"),
+    ("3", "情報源"),
+    ("↑↓", "選択"),
+    ("Enter", "詳細"),
+    ("/", "検索"),
+    ("Esc", "戻る"),
+    ("R", "再スキャン"),
+];
+
 fn verify_tone(v: VerifyState) -> Tone {
     match v {
         VerifyState::Verified => Tone::Success,
@@ -1638,7 +1719,7 @@ fn verify_tone(v: VerifyState) -> Tone {
 fn status_tone(s: &ImprovementStatus) -> Tone {
     match s {
         ImprovementStatus::Open => Tone::Warning,
-        ImprovementStatus::HandedOff(_) => Tone::Accent,
+        ImprovementStatus::HandedOff(_) => Tone::Neutral,
         ImprovementStatus::Resolved => Tone::Success,
     }
 }
@@ -1672,7 +1753,16 @@ impl Screen for Scaffold {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
-        let changed = self.tree.prepare(viewport, text).is_some();
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        if crate::chrome::header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        for _ in 0..2 {
+            if !self.fit_hints() {
+                break;
+            }
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
         if std::mem::take(&mut self.reveal) && self.reveal_selection() {
             self.tree.prepare(viewport, text);
             return true;

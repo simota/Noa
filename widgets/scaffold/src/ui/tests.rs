@@ -1,7 +1,7 @@
 //! The screen on the demo state and on a recording backend. The tests
 //! assert labels, ids and tree order, never a position or a text width, so
-//! they run on Linux too; the one exception asks only whether the selected
-//! row lies within the list's visible area.
+//! they run on Linux too; the exceptions ask only whether one widget lies
+//! within or beside another.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -123,7 +123,7 @@ fn detail_labels(s: &Scaffold) -> Vec<String> {
 }
 
 fn header(s: &Scaffold) -> Vec<String> {
-    [s.ids.repo, s.ids.commit, s.ids.score, s.ids.scanned]
+    [s.header.context, s.ids.commit, s.ids.score]
         .iter()
         .flat_map(|id| labels_under(&s.tree, *id))
         .collect()
@@ -228,12 +228,251 @@ fn the_header_shows_repo_commit_score_and_scan_time() {
     assert_eq!(
         header(&s),
         [
-            "/Users/demo/src/noa",
+            "/Users/demo/src/noa · 最終スキャン 2026-11-26 09:30",
             "commit 4cb1762",
             "整合 2/4",
-            "最終スキャン 2026-11-26 09:30",
         ]
     );
+}
+
+#[test]
+fn a_real_project_shows_no_mode_badge() {
+    let (s, _, _) = demo_screen();
+    assert!(s.tree.is_hidden(s.ids.status.badge));
+}
+
+#[test]
+fn only_checks_that_need_work_carry_a_tag() {
+    let (mut s, _, mut text) = demo_screen();
+    key_small(&mut s, &mut text, Key::Char('0'));
+    let mut tagged = Vec::new();
+    let mut quiet = Vec::new();
+    for (row, item) in &s.rows {
+        let Item::Setup(_) = item else { continue };
+        let tags: Vec<String> = descendants(&s.tree, *row)
+            .into_iter()
+            .filter_map(|id| s.tree.get::<Tag>(id).map(|t| t.text().to_owned()))
+            .collect();
+        let labels = labels_under(&s.tree, *row);
+        if has(&labels, "見つかりました") {
+            quiet.push(tags);
+        } else {
+            tagged.push(tags);
+        }
+    }
+    assert_eq!(quiet.len(), 4);
+    assert!(quiet.iter().all(Vec::is_empty), "{quiet:?}");
+    assert_eq!(tagged, vec![vec!["これから整える".to_owned()]; 2]);
+}
+
+#[test]
+fn assets_and_candidates_tag_only_what_needs_someone() {
+    let (mut s, _, mut text) = demo_screen();
+    let tags = |s: &Scaffold| -> Vec<String> {
+        descendants(&s.tree, s.ids.list)
+            .into_iter()
+            .filter_map(|id| s.tree.get::<Tag>(id).map(|t| t.text().to_owned()))
+            .collect()
+    };
+    key_small(&mut s, &mut text, Key::Char('1'));
+    assert!(tags(&s).is_empty(), "{:?}", tags(&s));
+    let words = list_labels(&s);
+    for word in ["確認済み", "評価中", "省略", "試作"] {
+        assert!(has(&words, word), "{word}: {words:?}");
+    }
+    key_small(&mut s, &mut text, Key::Char('2'));
+    assert_eq!(tags(&s), ["未着手"]);
+    let words = list_labels(&s);
+    assert!(
+        has(&words, "引き渡し済み") && has(&words, "解消"),
+        "{words:?}"
+    );
+}
+
+#[test]
+fn the_setup_card_leads_with_one_next_step_and_return_stays_the_screens() {
+    let (mut s, _, mut text) = demo_screen();
+    key_small(&mut s, &mut text, Key::Char('0'));
+    assert_eq!(
+        s.presses.first().map(|(_, press)| press),
+        Some(&Press::SetupTaskPreview)
+    );
+    let taking_return: Vec<String> = s
+        .presses
+        .iter()
+        .filter_map(|(id, _)| s.tree.get::<Button>(*id))
+        .filter(|b| b.key_equivalent().is_some())
+        .map(|b| b.label().to_owned())
+        .collect();
+    assert!(taking_return.is_empty(), "{taking_return:?}");
+    key_small(&mut s, &mut text, Key::Enter);
+    assert!(s.detail_open);
+    assert!(s.setup_preview.is_none());
+}
+
+#[test]
+fn the_footer_names_the_tab_each_number_opens() {
+    let (s, _, _) = demo_screen();
+    let leading = s.tree.parent(s.ids.status.badge).unwrap();
+    let bar = s.tree.parent(leading).unwrap();
+    for (n, tab) in Tab::ALL.iter().enumerate() {
+        let key = descendants(&s.tree, bar)
+            .into_iter()
+            .find(|id| {
+                s.tree
+                    .get::<Kbd>(*id)
+                    .is_some_and(|k| k.keys() == [n.to_string()])
+            })
+            .unwrap_or_else(|| panic!("no key {n} in the footer"));
+        let pair = labels_under(&s.tree, s.tree.parent(key).unwrap());
+        assert_eq!(pair, [tab.label()], "key {n}");
+    }
+}
+
+fn assert_footer_clear(s: &Scaffold, viewport: Size, what: &str) {
+    let sentence = s.tree.get::<Label>(s.ids.status.sentence).unwrap();
+    assert_eq!(sentence.shown_text(), sentence.text(), "{what}");
+    let root = s.tree.root().unwrap();
+    let mut boxes = Vec::new();
+    if !sentence.text().is_empty() {
+        boxes.push((sentence.text().to_owned(), s.ids.status.sentence));
+    }
+    if !s.tree.is_hidden(s.ids.status.badge) {
+        boxes.push(("badge".to_owned(), s.ids.status.badge));
+    }
+    for (keys, word) in KEY_HINTS {
+        let shown: Vec<WidgetId> = descendants(&s.tree, root)
+            .into_iter()
+            .filter(|id| {
+                s.tree.get::<Kbd>(*id).is_some_and(|k| k.keys() == [keys]) && s.tree.is_visible(*id)
+            })
+            .collect();
+        assert_eq!(shown.len(), 1, "{what}: key {keys:?} shown {shown:?}");
+        let label = s
+            .tree
+            .children(s.tree.parent(shown[0]).unwrap())
+            .iter()
+            .copied()
+            .find(|id| s.tree.get::<Label>(*id).is_some_and(|l| l.text() == word))
+            .unwrap_or_else(|| panic!("{what}: no {word:?} beside {keys:?}"));
+        boxes.push((keys.to_owned(), shown[0]));
+        boxes.push((word.to_owned(), label));
+    }
+    let rects: Vec<(String, Rect)> = boxes
+        .into_iter()
+        .map(|(name, id)| {
+            let whole = s.tree.window_rect(id).unwrap();
+            let seen = s.tree.visible_rect(id);
+            assert_eq!(seen, Some(whole), "{what}: {name:?} cut");
+            assert!(
+                whole.x >= 0.0
+                    && whole.y >= 0.0
+                    && whole.x + whole.width <= viewport.width + 0.5
+                    && whole.y + whole.height <= viewport.height + 0.5,
+                "{what}: {name:?} at {whole:?} outside {viewport:?}"
+            );
+            (name, whole)
+        })
+        .collect();
+    for (i, (a, ra)) in rects.iter().enumerate() {
+        for (b, rb) in &rects[i + 1..] {
+            let apart = ra.x + ra.width <= rb.x + 0.5
+                || rb.x + rb.width <= ra.x + 0.5
+                || ra.y + ra.height <= rb.y + 0.5
+                || rb.y + rb.height <= ra.y + 0.5;
+            assert!(apart, "{what}: {a:?} {ra:?} overlaps {b:?} {rb:?}");
+        }
+    }
+}
+
+fn the_demo() -> (Scaffold, TextStore) {
+    let mut s = Scaffold::new(Box::new(demo::Demo));
+    let mut text = TextStore::new(Default::default());
+    s.prepare(window(), &mut text);
+    (s, text)
+}
+
+fn assert_settles(s: &mut Scaffold, viewport: Size, text: &mut TextStore, what: &str) {
+    let mut changed = 0;
+    while s.prepare(viewport, text) {
+        changed += 1;
+        assert!(changed < 5, "{what} {viewport:?} never settles");
+    }
+    assert!(
+        !s.tree.wants_animation_frame(),
+        "{what} {viewport:?} keeps animating"
+    );
+    assert!(!s.prepare(viewport, text), "{what} {viewport:?}");
+}
+
+fn each_view(viewport: Size, mut check: impl FnMut(&mut Scaffold, &mut TextStore, &str)) {
+    for (tab, digit) in Tab::ALL.into_iter().zip(['0', '1', '2', '3']) {
+        let (mut s, mut text) = the_demo();
+        key(&mut s, &mut text, digit);
+        check(&mut s, &mut text, &format!("{tab:?}"));
+        if s.selection().is_some() && tab != Tab::Setup {
+            special(&mut s, &mut text, Key::Enter);
+            check(&mut s, &mut text, &format!("{tab:?} detail"));
+        }
+        s.query = "nothing-matches".into();
+        s.filters_changed(&mut text);
+        s.prepare(viewport, &mut text);
+        check(&mut s, &mut text, &format!("{tab:?} filtered out"));
+    }
+    let (mut s, mut text) = the_demo();
+    key(&mut s, &mut text, '2');
+    special(&mut s, &mut text, Key::Enter);
+    click(&mut s, &mut text, "作業指示を表示");
+    check(&mut s, &mut text, "brief");
+    let (mut s, mut text) = the_demo();
+    key(&mut s, &mut text, 'l');
+    check(&mut s, &mut text, "link form");
+    let (mut s, _, mut text) = screen_on(generic_setup_state(), None);
+    key(&mut s, &mut text, '0');
+    click(&mut s, &mut text, "不足を整える作業指示を確認");
+    check(&mut s, &mut text, "setup preview");
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    for viewport in [window(), smallest(), Size::new(1100.0, 700.0)] {
+        each_view(viewport, |s, text, what| {
+            assert_settles(s, viewport, text, what);
+        });
+    }
+}
+
+#[test]
+fn the_footer_shows_every_key_apart_from_the_demo_sentence() {
+    let sizes = [
+        smallest(),
+        Size::new(1100.0, 700.0),
+        window(),
+        Size::new(1440.0, 900.0),
+        Size::new(640.0, 600.0),
+    ];
+    for viewport in sizes {
+        let (mut s, mut text) = the_demo();
+        assert_settles(&mut s, viewport, &mut text, "demo");
+        assert_footer_clear(&s, viewport, &format!("{viewport:?}"));
+    }
+    let (mut s, mut text) = the_demo();
+    for viewport in [Size::new(640.0, 600.0), window(), smallest()] {
+        assert_settles(&mut s, viewport, &mut text, "resized");
+        assert_footer_clear(&s, viewport, &format!("resized to {viewport:?}"));
+    }
+    for viewport in [Size::new(640.0, 600.0), smallest()] {
+        each_view(viewport, |s, text, what| {
+            assert_settles(s, viewport, text, what);
+            assert_footer_clear(s, viewport, what);
+        });
+    }
+}
+
+fn descendants(tree: &UiTree, id: WidgetId) -> Vec<WidgetId> {
+    std::iter::once(id)
+        .chain(tree.children(id).iter().flat_map(|c| descendants(tree, *c)))
+        .collect()
 }
 
 #[test]
@@ -391,7 +630,7 @@ fn the_sources_tab_lists_every_source_and_unknown_errors() {
     assert_eq!(s.items(Tab::Sources).len(), 18);
     assert!(has(&labels, "不明"));
     assert!(has(&labels, "anchor not found: fn launch_args"));
-    assert_eq!(labels.iter().filter(|l| *l == "ok").count(), 17);
+    assert_eq!(labels.iter().filter(|l| *l == "読込済み").count(), 17);
 }
 
 #[test]
@@ -640,7 +879,17 @@ fn the_demo_refuses_to_record() {
     let mut s = Scaffold::new(Box::new(demo::Demo));
     let mut text = TextStore::new(Default::default());
     s.prepare(window(), &mut text);
-    assert!(has(&header(&s), "デモ表示 · 最終スキャン 2026-11-26 09:30"));
+    assert!(has(&header(&s), "最終スキャン 2026-11-26 09:30"));
+    assert!(!has(&header(&s), "デモ"), "{:?}", header(&s));
+    assert!(!s.tree.is_hidden(s.ids.status.badge));
+    let badge = s.tree.get::<Tag>(s.ids.status.badge).unwrap();
+    assert_eq!(badge.text(), "デモ");
+    let sentence = s.tree.get::<Label>(s.ids.status.sentence).unwrap();
+    assert!(
+        sentence.text().contains("記録しません"),
+        "{}",
+        sentence.text()
+    );
     key(&mut s, &mut text, '2');
     key(&mut s, &mut text, 't');
     assert!(has(&header_notice(&s), "デモ表示のため記録しません"));
@@ -790,7 +1039,10 @@ fn a_subdirectory_opens_its_repository() {
     let mut text = TextStore::new(Default::default());
     s.prepare(window(), &mut text);
     let shown = header(&s);
-    assert!(shown.contains(&root.display().to_string()), "{shown:?}");
+    assert!(
+        shown[0].starts_with(&format!("{} · 最終スキャン ", root.display())),
+        "{shown:?}"
+    );
     assert!(!has(&list_labels(&s), "未登録"));
 }
 
@@ -1094,10 +1346,9 @@ fn the_toolbar_and_detail_fit_the_minimum_window() {
     let (mut s, _, mut text) = screen_on(generic_setup_state(), None);
     key_small(&mut s, &mut text, Key::Char('0'));
     for id in [
-        s.ids.repo,
+        s.header.context,
         s.ids.commit,
         s.ids.score,
-        s.ids.scanned,
         s.ids.rescan,
         s.ids.tabs,
         s.ids.search,

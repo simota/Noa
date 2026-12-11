@@ -140,7 +140,7 @@ pub(super) fn insert(
         let label = if let Some(rest) = line.strip_prefix("# ") {
             Label::new(plain(rest))
                 .font_size(crate::appearance::font(17.0))
-                .weight(700)
+                .weight(crate::chrome::text::STRONG)
         } else if let Some(rest) = line.strip_prefix("## ") {
             // A little air above each section.
             tree.insert(

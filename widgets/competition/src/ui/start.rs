@@ -1066,6 +1066,11 @@ pub(super) fn rebuild_past(
                         .font_size(crate::appearance::font(12.5))
                         .weight(600),
                 );
+                let state = tree.insert(
+                    Some(info),
+                    Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+                );
+                tag(tree, state, "読み込み失敗", Tone::Critical);
                 super::note(tree, info, format!("読めません: {why}"));
                 continue;
             }
@@ -1080,11 +1085,11 @@ pub(super) fn rebuild_past(
             (false, false, true) => ("旧版で実行中の可能性", Tone::Warning),
             (false, false, false) => ("中断", Tone::Warning),
         };
-        tag(tree, tags, status, tone);
+        super::state(tree, tags, status, tone);
         caption(tree, tags, age(now, summary.created_at));
         caption(tree, tags, format!("{}ラウンド", summary.rounds));
         if let Some(winner) = &summary.winner {
-            tag(tree, tags, format!("🏆 {winner}"), Tone::Success);
+            tag(tree, tags, format!("優勝 {winner}"), Tone::Success);
         }
         tree.insert(
             Some(info),

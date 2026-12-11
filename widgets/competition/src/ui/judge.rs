@@ -14,7 +14,10 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use competition::model::aggregate::SPREAD_WARN;
 use competition::model::types::{AgentKind, JUDGE_ID, Round, RoundKind, RoundNo, Session};
 
-use super::{Action, caption, gap, heading, keep_scroll, note, scroll_column, spacer, tag};
+use super::{
+    Action, caption, disclosure, gap, heading, keep_scroll, note, scroll_column, spacer, tag,
+};
+use crate::chrome::text::Text;
 
 pub(super) fn insert(
     tree: &mut UiTree,
@@ -90,7 +93,7 @@ pub(super) fn insert(
             .border(1.0, Role::Accent)
             .radius(8.0),
         );
-        tag(tree, banner, format!("🏆 優勝: {winner}"), Tone::Success);
+        tag(tree, banner, format!("優勝: {winner}"), Tone::Success);
         if can_act && session.workdir.is_some() && !agents.is_empty() {
             let adopt = tree.insert(
                 Some(banner),
@@ -113,12 +116,7 @@ pub(super) fn insert(
     let list = scroll_column(tree, host, 12.0);
     keep_scroll(tree, list, session, "judge");
     if let Some(verdict) = session.final_verdict() {
-        tree.insert(
-            Some(list),
-            Label::new(verdict.to_owned())
-                .font_size(crate::appearance::font(14.0))
-                .wrap(true),
-        );
+        tree.insert(Some(list), Text::Body.label(verdict.to_owned()).wrap(true));
     }
 
     let mut any = false;
@@ -152,15 +150,13 @@ pub(super) fn insert(
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         let (kind_label, tone) = match round.kind {
-            RoundKind::Blind => ("🔒 ブラインド", Tone::Neutral),
-            RoundKind::Reveal => ("👁 相互閲覧", Tone::Accent),
+            RoundKind::Blind => ("ブラインド", Tone::Neutral),
+            RoundKind::Reveal => ("相互閲覧", Tone::Neutral),
         };
         tag(tree, row, format!("R{} {kind_label}", round.no), tone);
         tree.insert(
             Some(card),
-            Label::new(outcome.overview.clone())
-                .font_size(crate::appearance::font(14.0))
-                .wrap(true),
+            Text::Body.label(outcome.overview.clone()).wrap(true),
         );
         let panel = !round.scorecards.is_empty();
         let ranks: Vec<String> = outcome
@@ -186,26 +182,30 @@ pub(super) fn insert(
         note(tree, card, ranks.join(" · "));
         if panel {
             let expanded = expanded_rounds.contains(&round.no);
+            let details = tree.insert(Some(card), Container::row().align_items(AlignItems::CENTER));
             let details = tree.insert(
-                Some(card),
-                small(if expanded {
-                    "審判別の詳細を閉じる"
-                } else {
-                    "審判別の評価"
-                })
-                .selected(expanded),
+                Some(details),
+                disclosure(
+                    if expanded {
+                        "審判別の詳細を閉じる"
+                    } else {
+                        "審判別の評価"
+                    },
+                    expanded,
+                ),
             );
             actions.push((details, Action::ToggleJudgeDetails(round.no)));
             if expanded {
                 panel_details(tree, card, session, round);
             } else {
+                let spreads = tree.insert(Some(card), Container::wrapping_row(6.0, 4.0));
                 for part in &outcome.ranking {
                     if let Some(scores) = session.panel_scores(round.no, part)
                         && scores.spread() >= SPREAD_WARN
                     {
                         tag(
                             tree,
-                            card,
+                            spreads,
                             format!("{part} · 審判間の差 {}", scores.spread()),
                             Tone::Warning,
                         );
@@ -224,7 +224,7 @@ pub(super) fn insert(
             note(
                 tree,
                 card,
-                format!("この時点の判定: 🏆 {winner} — {}", verdict.trim()),
+                format!("この時点の判定: 優勝 {winner} — {}", verdict.trim()),
             );
         }
     }
@@ -295,7 +295,7 @@ fn panel_details(tree: &mut UiTree, card: WidgetId, session: &Session, round: &R
         }
         let spread = panel.spread();
         if spread >= SPREAD_WARN {
-            tag(tree, row, format!("⚠ 差 {spread}"), Tone::Warning);
+            tag(tree, row, format!("審判間の差 {spread}"), Tone::Warning);
         } else {
             cell(tree, row, spread.to_string(), SCORE_WIDTH, false);
         }
@@ -311,9 +311,7 @@ fn panel_details(tree: &mut UiTree, card: WidgetId, session: &Session, round: &R
         );
         tree.insert(
             Some(card),
-            Label::new(card_out.overview.clone())
-                .font_size(crate::appearance::font(14.0))
-                .wrap(true),
+            Text::Body.label(card_out.overview.clone()).wrap(true),
         );
     }
 }

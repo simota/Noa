@@ -968,9 +968,7 @@ fn an_inline_priority_change_updates_only_its_row_and_does_not_open_detail() {
         .find(|(_, task)| *task == local("t-2"))
         .unwrap()
         .0;
-    let row = h.screen.tree.parent(open).unwrap();
-    let frame = h.screen.tree.parent(row).unwrap();
-    let priority = popups_under(&h.screen.tree, frame)[1];
+    let priority = popups_under(&h.screen.tree, open)[1];
     h.screen.tree.set_focus(Some(priority));
     h.key(Key::ArrowDown);
     assert_eq!(

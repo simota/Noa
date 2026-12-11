@@ -3,7 +3,7 @@
 //! work or a navigation button that cannot open its destination.
 
 use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, auto, length};
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tag, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
@@ -13,6 +13,7 @@ use tasks::workspace::Workflow;
 
 use super::organizer::{Action, Controls};
 use super::style;
+use crate::chrome::look::{Look, state_mark};
 
 #[derive(Debug, Default)]
 pub(super) struct Summary {
@@ -62,7 +63,7 @@ pub(super) fn insert(tree: &mut UiTree, host: WidgetId, summary: &Summary) -> Co
             &format!("先行タスク {}", summary.dependencies.len()),
         );
         if summary.dependencies.iter().all(|item| item.satisfied) {
-            tree.insert(Some(host), Tag::new("前提を確認済み").tone(Tone::Success));
+            state_mark(tree, host, Look::new(Tone::Success, "前提を確認済み"));
         }
         for item in &summary.dependencies {
             relation(tree, host, item, "先行タスク", &mut controls);
@@ -108,7 +109,7 @@ pub(super) fn insert(tree: &mut UiTree, host: WidgetId, summary: &Summary) -> Co
 
 fn readiness(tree: &mut UiTree, host: WidgetId, summary: &Summary) {
     if summary.ready {
-        tree.insert(Some(host), Tag::new("着手可能").tone(Tone::Success));
+        state_mark(tree, host, Look::new(Tone::Success, "着手可能"));
     } else if let Some(reason) = &summary.blocked_reason {
         tree.insert(
             Some(host),
@@ -188,19 +189,12 @@ fn relation(
     let (state, tone) = match item.workflow.filter(|_| item.task.is_some()) {
         Some(Workflow::Done) => ("完了", Tone::Success),
         Some(Workflow::Canceled) => ("キャンセル", Tone::Neutral),
-        Some(workflow) => (
-            workflow.label(),
-            if workflow == Workflow::InProgress {
-                Tone::Accent
-            } else {
-                Tone::Neutral
-            },
-        ),
+        Some(workflow) => (workflow.label(), Tone::Neutral),
         None if item.problem.is_some() => ("読込不可", Tone::Warning),
         None => ("未取得", Tone::Warning),
     };
     let state_row = tree.insert(Some(description), Container::wrapping_row(4.0, 4.0));
-    tree.insert(Some(state_row), Tag::new(state).tone(tone));
+    state_mark(tree, state_row, Look::new(tone, state));
     if let Some(problem) = &item.problem {
         muted(
             tree,
@@ -228,7 +222,7 @@ fn heading(tree: &mut UiTree, host: WidgetId, value: &str) {
         Some(host),
         Label::new(value)
             .font_size(crate::appearance::font(12.0))
-            .weight(700)
+            .weight(crate::chrome::text::STRONG)
             .color(Role::Muted)
             .wrap(true),
     );
@@ -246,6 +240,7 @@ fn muted(tree: &mut UiTree, host: WidgetId, value: impl Into<String>) {
 
 #[cfg(test)]
 mod tests {
+    use noa_gpui_core::widgets::Tag;
     use noa_gpui_core::{Event, Key, Modifiers};
     use noa_gpui_scene::Size;
     use noa_gpui_text::TextStore;

@@ -40,8 +40,9 @@ use noa_gpui_core::style::{
     Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Alert, AlertResponse, AlertStyle, Button, Container, ControlSize, Label, MenuChosen,
-    ScrollView, SelectionChanged, SplitPane, SplitView, StatusBar, Tag, TextChanged, Toast, Tone,
+    Alert, AlertResponse, AlertStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
+    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag,
+    TextChanged, Toggled, Tone,
 };
 use noa_gpui_core::{
     DragData, Event as UiEvent, Message as UiMessage, Role, Style, Theme, UiTree, WidgetId,
@@ -58,6 +59,7 @@ use verify::store::{self, Listed};
 use verify::task_links::{self, Origin, SessionKind};
 use verify::timeline::Status;
 
+use crate::chrome;
 use crate::installed::Installed;
 use crate::live::{Attachment, Channel, Command, Link, Snapshot};
 use crate::session::fix::FixRequest;
@@ -68,6 +70,9 @@ pub(crate) use start::Form as StartForm;
 const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
+const SCREEN_NAME: &str = "Verify";
+const STATUS_SENTENCE: (f32, f32) = (120.0, 240.0);
+const COMPACT_PANES: [&str; 3] = ["対象・パネル", "基準・結果", "選択の詳細"];
 pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
 /// The shortest time between two looks at a stored verification on screen
@@ -350,7 +355,7 @@ pub struct Verify {
     board: WidgetId,
     split: WidgetId,
     navigation: WidgetId,
-    navigation_buttons: [WidgetId; 3],
+    navigation_switch: WidgetId,
     pane_roots: [WidgetId; 3],
     compact: bool,
     compact_pane: usize,
@@ -361,6 +366,8 @@ pub struct Verify {
     viewport_width: f32,
     left_host: WidgetId,
     header_host: WidgetId,
+    header: chrome::header::Header,
+    header_rows: WidgetId,
     progress_host: WidgetId,
     tabs_host: WidgetId,
     center_host: WidgetId,
@@ -368,6 +375,7 @@ pub struct Verify {
     attach: evidence::AttachParts,
     right_host: WidgetId,
     composer: composer::Parts,
+    status: chrome::status::StatusBar,
     status_leading: WidgetId,
     status_trailing: WidgetId,
 
@@ -539,6 +547,26 @@ impl Verify {
             })
             .background(Role::Background),
         );
+        let header_host = tree.insert(
+            Some(root),
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        let header = chrome::header::header(&mut tree, header_host, SCREEN_NAME);
+        let header_rows = tree.insert(
+            Some(header_host),
+            Container::column()
+                .gap(crate::appearance::space(6.0))
+                .padding(crate::appearance::space(8.0))
+                .background(Role::Surface),
+        );
         let body = tree.insert(Some(root), Container::new(fill()));
         let start = start::insert(&mut tree, body);
         let board = tree.insert(
@@ -552,12 +580,12 @@ impl Verify {
             Some(board),
             Container::wrapping_row(6.0, 4.0).padding(crate::appearance::space(8.0)),
         );
-        let navigation_buttons = ["対象・パネル", "基準・結果", "選択の詳細"].map(|label| {
-            tree.insert(
-                Some(navigation),
-                Button::new(label).control_size(ControlSize::Small),
-            )
-        });
+        let navigation_switch = tree.insert(
+            Some(navigation),
+            SegmentedControl::new(COMPACT_PANES, SegmentMode::SelectOne)
+                .control_size(chrome::controls::control_size(ControlSize::Small))
+                .with_selected(&[1]),
+        );
         tree.set_hidden(navigation, true);
         let split = tree.insert(
             Some(board),
@@ -568,7 +596,6 @@ impl Verify {
         );
         let left_host = tree.insert(Some(split), pane_column(Role::Surface));
         let center_col = tree.insert(Some(split), pane_column(Role::Background));
-        let header_host = tree.insert(Some(center_col), strip_host());
         let progress_host = tree.insert(Some(center_col), strip_host());
         let tabs_host = tree.insert(Some(center_col), strip_host());
         let center_host = tree.insert(Some(center_col), Container::new(fill()));
@@ -585,7 +612,11 @@ impl Verify {
         );
         let attach = evidence::insert_attach(&mut tree, attach_host);
         let right_host = tree.insert(Some(right_col), Container::new(fill()));
-        let status = StatusBar::insert(&mut tree, root);
+        let (status, status_trailing) =
+            chrome::status::status_bar(&mut tree, root, STATUS_SENTENCE);
+        let status_leading = tree
+            .parent(status.badge)
+            .expect("the status bar's badge sits in its leading row");
 
         let mut screen = Self {
             tree,
@@ -647,7 +678,7 @@ impl Verify {
             board,
             split,
             navigation,
-            navigation_buttons,
+            navigation_switch,
             pane_roots: [left_host, center_col, right_col],
             compact: false,
             compact_pane: 1,
@@ -657,6 +688,8 @@ impl Verify {
             viewport_width: LEFT_WIDTH + CENTER_MIN + RIGHT_WIDTH + 12.0,
             left_host,
             header_host,
+            header,
+            header_rows,
             progress_host,
             tabs_host,
             center_host,
@@ -664,8 +697,9 @@ impl Verify {
             attach,
             right_host,
             composer,
-            status_leading: status.leading,
-            status_trailing: status.trailing,
+            status,
+            status_leading,
+            status_trailing,
             actions: Vec::new(),
         };
         screen.refresh_past();
@@ -778,11 +812,11 @@ impl Verify {
         self.tree.set_hidden(self.start.root, started);
         self.tree.set_hidden(self.board, !started);
         if started {
-            for (index, button) in self.navigation_buttons.into_iter().enumerate() {
-                self.actions.push((button, Action::CompactPane(index)));
+            for index in 0..COMPACT_PANES.len() {
+                self.actions
+                    .push((self.navigation_switch, Action::CompactPane(index)));
             }
             self.rebuild_left(text);
-            self.rebuild_header(text);
             self.rebuild_progress(text);
             self.rebuild_center(text);
             self.rebuild_right(text);
@@ -820,6 +854,7 @@ impl Verify {
                 text,
             );
         }
+        self.rebuild_header(text);
         self.rebuild_status(text);
         self.adapt_layout(self.viewport_width);
     }
@@ -1033,7 +1068,7 @@ impl Verify {
         } else {
             CenterTab::Evidence
         };
-        for (label, tab) in [
+        let segments = [
             (
                 format!("基準 {}", session.criteria.len()),
                 CenterTab::Criteria,
@@ -1048,18 +1083,23 @@ impl Verify {
                 },
                 CenterTab::Report,
             ),
-        ] {
-            let on = self.tab == tab
-                || (tab == evidence_tab
-                    && matches!(self.tab, CenterTab::Evidence | CenterTab::Gallery));
-            let btn = self.tree.insert(
-                Some(tabs),
-                noa_gpui_core::widgets::Button::new(label)
-                    .control_size(noa_gpui_core::widgets::ControlSize::Small)
-                    .selected(on),
-            );
-            self.actions.push((btn, Action::ShowTab(tab)));
-        }
+        ];
+        let shown = match self.tab {
+            CenterTab::Criteria => 0,
+            CenterTab::Evidence | CenterTab::Gallery => 1,
+            CenterTab::Defects => 2,
+            CenterTab::Report => 3,
+        };
+        switch(
+            &mut self.tree,
+            tabs,
+            segments
+                .into_iter()
+                .map(|(label, tab)| (label, Action::ShowTab(tab)))
+                .collect(),
+            shown,
+            &mut self.actions,
+        );
         spacer(&mut self.tree, tabs);
         if self.tab == CenterTab::Defects {
             defects::summary(
@@ -1498,6 +1538,7 @@ impl Verify {
             self.refresh_past();
             self.built = None;
         }
+        let answered = latest.is_some() || !notices.is_empty();
         if let Some(snapshot) = latest {
             self.link = snapshot.link;
             if self.read_only {
@@ -1541,6 +1582,29 @@ impl Verify {
             }
         }
         self.rebuild_if_changed(text);
+        if answered {
+            self.show_session_hold();
+        }
+    }
+
+    fn show_session_hold(&mut self) {
+        if let Some(hold) = self.session.as_ref().map(|s| s.hold) {
+            self.show_hold(hold);
+        }
+    }
+
+    fn show_hold(&mut self, on: bool) {
+        if let Some(switch) = self
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::SetHold(_)))
+            .map(|(id, _)| *id)
+        {
+            self.tree
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, on));
+            self.tree
+                .set_accessible_label(switch, board::hold_switch_label(on));
+        }
     }
 
     fn rebuild_if_changed(&mut self, text: &mut TextStore) {
@@ -1594,7 +1658,7 @@ impl Verify {
     }
 
     fn toast(&mut self, message: impl Into<String>) {
-        Toast::new(message.into()).show(&mut self.tree);
+        crate::chrome::toast::show(&mut self.tree, message);
     }
 
     /// Why the stored verification on screen cannot start its agents
@@ -2242,7 +2306,14 @@ impl Verify {
                 }
             }
             Action::FocusPane(part) => self.send_cmd(Command::Focus { part }),
-            Action::SetHold(hold) => self.send_cmd(Command::SetHold { hold }),
+            Action::SetHold(hold) => {
+                self.send_cmd(Command::SetHold { hold });
+                if matches!(self.source, Source::Live(_)) {
+                    self.show_hold(hold);
+                } else {
+                    self.rebuild(text);
+                }
+            }
             Action::Continue => self.send_cmd(Command::Continue),
             Action::Extend(by) => match self.stored_dir.clone() {
                 Some(dir) if self.read_only => {
@@ -2477,7 +2548,10 @@ impl Screen for Verify {
     }
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
         self.adapt_layout(viewport.width);
-        let changed = self.tree.prepare(viewport, text).is_some();
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        if chrome::header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
         if let Some((action, scope, nth)) = self.layout_focus.take() {
             // SplitView synchronizes hidden children during prepare, so a
             // newly revealed pane can take focus only after that first pass.
@@ -2580,6 +2654,18 @@ impl Screen for Verify {
             }
             return;
         }
+        if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>()
+            && self.tree.get::<SegmentedControl>(message.source).is_some()
+            && let Some(action) = self
+                .actions
+                .iter()
+                .filter(|(id, _)| *id == message.source)
+                .nth(*index)
+                .map(|(_, action)| action.clone())
+        {
+            self.handle_action(action, text);
+            return;
+        }
         if message.downcast_ref::<SelectionChanged>().is_some() {
             if message.source == self.start.judge {
                 start::judge_kind_changed(&mut self.tree, &mut self.start, text);
@@ -2608,9 +2694,10 @@ impl Screen for Verify {
                 return;
             }
         }
-        if message
+        if (message
             .downcast_ref::<noa_gpui_core::widgets::ButtonClicked>()
             .is_some()
+            || message.downcast_ref::<Toggled>().is_some())
             && let Some((_, action)) = self
                 .actions
                 .iter()
@@ -2619,6 +2706,10 @@ impl Screen for Verify {
         {
             let had_focus = self.tree.focused() == Some(message.source);
             let scope = self.focus_scope(message.source);
+            let action = match (action, message.downcast_ref::<Toggled>()) {
+                (Action::SetHold(_), Some(Toggled(on))) => Action::SetHold(*on),
+                (action, _) => action,
+            };
             let again = pressed_again(&action, self.selected.as_ref());
             self.handle_action(action, text);
             // A toggle pressed from the keyboard now carries another
@@ -2713,7 +2804,7 @@ pub(super) fn severity_tone(severity: Severity) -> Tone {
     match severity {
         Severity::Critical | Severity::High => Tone::Critical,
         Severity::Medium => Tone::Warning,
-        Severity::Low => Tone::Accent,
+        Severity::Low => Tone::Neutral,
         Severity::Info => Tone::Neutral,
     }
 }
@@ -2722,7 +2813,7 @@ pub(super) fn status_tone(status: DefectStatus) -> Tone {
     match status {
         DefectStatus::Agreed => Tone::Success,
         DefectStatus::Disputed => Tone::Warning,
-        DefectStatus::Open => Tone::Accent,
+        DefectStatus::Open => Tone::Warning,
         DefectStatus::Rejected | DefectStatus::Withdrawn | DefectStatus::Merged => Tone::Neutral,
     }
 }
@@ -2730,7 +2821,7 @@ pub(super) fn status_tone(status: DefectStatus) -> Tone {
 pub(super) fn decision_tone(decision: Decision) -> Tone {
     match decision {
         Decision::Pass => Tone::Success,
-        Decision::PassWithIssues => Tone::Accent,
+        Decision::PassWithIssues => Tone::Warning,
         Decision::Fail => Tone::Critical,
         Decision::Inconclusive => Tone::Warning,
     }
@@ -2817,12 +2908,7 @@ pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
             ..Default::default()
         }),
     );
-    tree.insert(
-        Some(bar),
-        Label::new(text)
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
-    );
+    tree.insert(Some(bar), chrome::text::Text::Heading.label(text));
 }
 
 pub(super) fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
@@ -2852,6 +2938,28 @@ pub(super) fn body(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>)
             .wrap(true)
             .selectable(true),
     );
+}
+
+pub(super) fn switch(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    segments: Vec<(String, Action)>,
+    selected: usize,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> WidgetId {
+    let (labels, carried): (Vec<String>, Vec<Action>) = segments.into_iter().unzip();
+    let id = tree.insert(
+        Some(parent),
+        SegmentedControl::new(labels, SegmentMode::SelectOne)
+            .control_size(chrome::controls::control_size(ControlSize::Small))
+            .with_selected(&[selected]),
+    );
+    actions.extend(carried.into_iter().map(|action| (id, action)));
+    id
+}
+
+pub(super) fn state(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {
+    chrome::look::state_mark(tree, parent, chrome::look::Look::new(tone, text.into()));
 }
 
 pub(super) fn tag(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {

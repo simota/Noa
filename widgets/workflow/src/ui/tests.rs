@@ -1353,3 +1353,435 @@ fn run_controls_the_engine_would_refuse_are_not_offered() {
     run.cancel_requested = true;
     assert!(!screen.run_accepts(&retry));
 }
+
+fn click(screen: &mut WorkflowScreen, text: &mut TextStore, at: Point) {
+    for event in [
+        Event::PointerDown {
+            pos: at,
+            button: PointerButton::Primary,
+        },
+        Event::PointerUp {
+            pos: at,
+            button: PointerButton::Primary,
+        },
+    ] {
+        screen.dispatch(event, text);
+    }
+}
+
+fn label_texts(screen: &WorkflowScreen, root: WidgetId) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(label) = screen.tree.get::<Label>(id) {
+            texts.push(label.text().to_string());
+        }
+        stack.extend(screen.tree.children(id).iter().copied());
+    }
+    texts
+}
+
+#[test]
+fn the_view_switch_changes_views_and_a_saved_run_offers_only_its_own_views() {
+    let (mut screen, mut text) = prepared("editor");
+    assert_eq!(
+        screen.view_tabs,
+        [Tab::Plan, Tab::Build, Tab::Run, Tab::History]
+    );
+    let views = screen.views.unwrap();
+    let bounds = screen.bounds(views).unwrap();
+    click(
+        &mut screen,
+        &mut text,
+        Point::new(
+            bounds.x + bounds.width - 4.0,
+            bounds.y + bounds.height / 2.0,
+        ),
+    );
+    assert!(screen.tab == Tab::History);
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    let bounds = screen.bounds(screen.views.unwrap()).unwrap();
+    click(
+        &mut screen,
+        &mut text,
+        Point::new(bounds.x + 4.0, bounds.y + bounds.height / 2.0),
+    );
+    assert!(screen.tab == Tab::Plan && screen.preparing_run);
+
+    let (saved, _) = prepared("saved");
+    assert_eq!(saved.view_tabs, [Tab::Run, Tab::History]);
+}
+
+#[test]
+fn the_window_names_itself_after_its_menu_entry_and_shows_the_flow_as_context() {
+    let (mut screen, mut text) = prepared("editor");
+    screen.editor.definition.name = "検索の改善".into();
+    screen.status();
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    let texts = label_texts(&screen, screen.tree.root().unwrap());
+    assert!(texts.iter().any(|t| t == "Workflow"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("検索の改善") && t.contains("未保存"))
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("N O A") || t.contains("NODE"))
+    );
+}
+
+#[test]
+fn demo_and_connection_states_are_named_once_in_the_status_bar() {
+    let presence = |screen: &WorkflowScreen| {
+        screen
+            .tree
+            .get::<Tag>(screen.status_bar.badge)
+            .unwrap()
+            .text()
+            .to_string()
+    };
+    for kind in ["planning", "editor", "approval", "failed", "saved"] {
+        let (screen, _) = prepared(kind);
+        assert_eq!(presence(&screen), "デモ", "{kind}");
+        let texts = label_texts(&screen, screen.tree.root().unwrap());
+        assert!(!texts.iter().any(|t| t.contains("接続済み")), "{kind}");
+    }
+    let mut screen = WorkflowScreen::saved(workflow::model::Run::demo());
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    assert_eq!(presence(&screen), "閲覧専用");
+    let mut screen = WorkflowScreen::unavailable(
+        PathBuf::from("/example/Noa"),
+        "保存先を読み取れません".into(),
+    );
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    assert_eq!(presence(&screen), "Noa 未接続");
+    assert!(screen.tree.is_hidden(screen.header.nav));
+    assert!(screen.tree.is_hidden(screen.header.save));
+}
+
+#[test]
+fn a_lost_link_is_named_before_waiting_for_control() {
+    let repository = PathBuf::from("/nonexistent/noa-workflow-presence");
+    let channel = Channel::open(repository.clone(), || {}).unwrap();
+    let mut screen = WorkflowScreen::live(repository, channel);
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    let cases = [
+        (
+            Connection::Disconnected("ソケットが閉じました".into()),
+            false,
+            false,
+            "Noa 未接続",
+        ),
+        (
+            Connection::Disconnected("ソケットが閉じました".into()),
+            true,
+            true,
+            "Noa 未接続",
+        ),
+        (Connection::Connected, false, false, "監視中"),
+        (Connection::Connected, true, true, "開始待ち"),
+        (Connection::Connected, true, false, "Noa 接続中"),
+        (Connection::Connecting, true, false, "Noa に接続中…"),
+    ];
+    for (connection, can_control, deferred, word) in cases {
+        screen.view.connection = connection.clone();
+        screen.view.can_control = can_control;
+        screen.view.deferred = deferred;
+        screen.status();
+        let badge = screen.tree.get::<Tag>(screen.status_bar.badge).unwrap();
+        assert_eq!(
+            badge.text(),
+            word,
+            "{connection:?} {can_control} {deferred}"
+        );
+    }
+}
+
+#[test]
+fn a_blocked_new_run_explains_the_previous_run_before_the_request_form() {
+    let mut screen = WorkflowScreen::demo("approval");
+    screen.view.deferred = true;
+    let mut screen = screen.with_ember("次の依頼".into());
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    let position = |screen: &WorkflowScreen, wanted: &dyn Fn(WidgetId) -> bool| {
+        let host = screen.inspector.unwrap();
+        screen.tree.children(host).iter().position(|id| wanted(*id))
+    };
+    let previous = position(&screen, &|id| {
+        screen
+            .actions
+            .iter()
+            .any(|(widget, action)| *widget == id && matches!(action, Action::SavedRun))
+    })
+    .unwrap();
+    let objective = position(&screen, &|id| {
+        screen
+            .fields
+            .iter()
+            .any(|(widget, field)| *widget == id && matches!(field, Field::Objective))
+    })
+    .unwrap();
+    assert!(previous < objective);
+}
+
+#[test]
+fn history_names_engine_events_in_japanese() {
+    let (mut screen, mut text) = prepared("approval");
+    screen.act(Action::Tab(Tab::History), &mut text).unwrap();
+    let kinds: Vec<_> = screen
+        .view
+        .run
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .map(|event| event.kind.clone())
+        .collect();
+    assert!(!kinds.is_empty());
+    let texts = label_texts(&screen, screen.body);
+    for kind in kinds {
+        assert!(
+            !texts.iter().any(|t| t.contains(&kind)),
+            "{kind} is shown untranslated"
+        );
+    }
+}
+
+fn canvas_position(screen: &WorkflowScreen) -> Point {
+    screen
+        .tree
+        .get::<ScrollView>(screen.canvas_host.unwrap())
+        .unwrap()
+        .scroll_position()
+}
+
+fn card_is_visible(screen: &WorkflowScreen, node: &str) -> bool {
+    let host = screen.bounds(screen.canvas_host.unwrap()).unwrap();
+    let card = screen
+        .canvas
+        .as_ref()
+        .unwrap()
+        .cards
+        .iter()
+        .find(|card| card.id == node)
+        .unwrap()
+        .widget;
+    let card = screen.bounds(card).unwrap();
+    card.y >= host.y - 1.0
+        && card.y + card.height <= host.y + host.height + 1.0
+        && card.x >= host.x - 1.0
+        && card.x + card.width <= host.x + host.width + 1.0
+}
+
+#[test]
+fn the_decision_stays_visible_below_scrolling_evidence() {
+    for size in [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)] {
+        let mut screen = WorkflowScreen::demo("approval");
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(size, &mut text);
+        if screen.narrow {
+            screen.act(Action::Details, &mut text).unwrap();
+            screen.prepare(size, &mut text);
+        }
+        let approve = screen
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Approve(..)))
+            .unwrap()
+            .0;
+        let (dock, decision) = screen.decision_dock.unwrap();
+        assert!(!screen.tree.is_hidden(dock));
+        assert!(screen.tree.children(decision).contains(&approve));
+        let bounds = screen.bounds(approve).unwrap();
+        assert!(
+            bounds.y >= 0.0 && bounds.y + bounds.height <= size.height,
+            "{size:?}: {bounds:?}"
+        );
+        let publication = screen
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::PreviewText(..)))
+            .unwrap()
+            .0;
+        assert!(screen.bounds(publication).unwrap().y < bounds.y);
+    }
+    let (screen, _) = prepared("editor");
+    assert!(screen.tree.is_hidden(screen.decision_dock.unwrap().0));
+}
+
+#[test]
+fn a_narrow_run_view_scrolls_to_the_stage_that_needs_a_person() {
+    let size = Size::new(720.0, 640.0);
+    let mut screen = WorkflowScreen::demo("approval");
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    assert!(card_is_visible(&screen, "approval"));
+    assert!(canvas_position(&screen).y > 0.0);
+
+    screen.act(Action::Tab(Tab::History), &mut text).unwrap();
+    screen.prepare(size, &mut text);
+    screen.act(Action::Tab(Tab::Run), &mut text).unwrap();
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    assert!(card_is_visible(&screen, "approval"));
+}
+
+#[test]
+fn a_state_change_follows_the_new_wait_until_a_wheel_or_scrollbar_moves_the_canvas() {
+    let size = Size::new(720.0, 640.0);
+    let mut screen = WorkflowScreen::demo("failed");
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    let before = canvas_position(&screen);
+
+    let mut waiting = screen.view.clone();
+    let run = waiting.run.as_mut().unwrap();
+    run.nodes.get_mut("verify").unwrap().state = NodeState::Succeeded;
+    run.nodes.get_mut("approval").unwrap().state = NodeState::Waiting;
+    screen.selected_run = None;
+    screen.receive(waiting.clone(), &mut text);
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    assert!(card_is_visible(&screen, "approval"));
+    assert!(canvas_position(&screen).y > before.y);
+
+    let host = screen.bounds(screen.canvas_host.unwrap()).unwrap();
+    screen.dispatch(
+        Event::Wheel {
+            pos: Point::new(host.x + 40.0, host.y + 40.0),
+            delta: Point::new(0.0, -40.0),
+        },
+        &mut text,
+    );
+    assert!(!screen.canvas_follow);
+
+    let mut screen = WorkflowScreen::demo("failed");
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    let mut approval_waits = screen.view.clone();
+    let run = approval_waits.run.as_mut().unwrap();
+    run.nodes.get_mut("verify").unwrap().state = NodeState::Succeeded;
+    run.nodes.get_mut("approval").unwrap().state = NodeState::Waiting;
+    screen.selected_run = None;
+    screen.receive(approval_waits.clone(), &mut text);
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    let moved = Point::new(0.0, 12.0);
+    screen
+        .tree
+        .update::<ScrollView, _>(screen.canvas_host.unwrap(), |scroll, cx| {
+            scroll.set_scroll_position(cx, moved)
+        });
+    screen.prepare(size, &mut text);
+    let run = approval_waits.run.as_mut().unwrap();
+    run.nodes.get_mut("approval").unwrap().message = "別の判断を待っています".into();
+    screen.receive(approval_waits, &mut text);
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+    assert_eq!(canvas_position(&screen), moved);
+    assert!(!screen.canvas_follow);
+}
+
+#[test]
+fn a_refused_action_and_a_save_conflict_are_told_whole_in_the_alert_band() {
+    let size = Size::new(720.0, 640.0);
+    let (mut screen, mut text) = prepared("planning");
+    screen.prepare(size, &mut text);
+    let band_text = |screen: &WorkflowScreen| {
+        (!screen.tree.is_hidden(screen.alert.band)).then(|| {
+            screen
+                .tree
+                .get::<Label>(screen.alert.body)
+                .unwrap()
+                .text()
+                .to_string()
+        })
+    };
+    assert_eq!(band_text(&screen), None);
+
+    screen.objective.clear();
+    screen.do_action(Action::Generate, &mut text);
+    screen.prepare(size, &mut text);
+    let refusal = band_text(&screen).unwrap();
+    assert!(refusal.contains("依頼を入力"), "{refusal}");
+    let band = screen.bounds(screen.alert.band).unwrap();
+    assert!(band.width <= size.width && band.height > 0.0);
+
+    screen.do_action(Action::Tab(Tab::Build), &mut text);
+    screen.prepare(size, &mut text);
+    assert_eq!(band_text(&screen), None);
+
+    screen.editor.conflict = true;
+    screen.status();
+    screen.prepare(size, &mut text);
+    assert!(band_text(&screen).unwrap().contains("保存済みの内容に戻す"));
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let sizes = [Size::new(1280.0, 860.0), Size::new(720.0, 640.0)];
+    let tabs = [Tab::Plan, Tab::Build, Tab::Run, Tab::History];
+    let opened = ["none", "selected", "details", "preview"];
+    let screens = [
+        "planning",
+        "editor",
+        "approval",
+        "failed",
+        "saved",
+        "saved run",
+    ];
+    for kind in screens {
+        for tab in tabs {
+            for size in sizes {
+                for open in opened {
+                    let mut screen = if kind == "saved run" {
+                        WorkflowScreen::saved(workflow::model::Run::demo())
+                    } else {
+                        WorkflowScreen::demo(kind)
+                    };
+                    let mut text = TextStore::new(Default::default());
+                    screen.prepare(size, &mut text);
+                    if screen.is_saved_run() && matches!(tab, Tab::Plan | Tab::Build) {
+                        continue;
+                    }
+                    screen.act(Action::Tab(tab), &mut text).unwrap();
+                    let node = screen.editor.definition.nodes[0].id.clone();
+                    match open {
+                        "selected" => screen.act(Action::Select(node), &mut text).unwrap(),
+                        "details" => {
+                            screen.act(Action::Select(node), &mut text).unwrap();
+                            screen.act(Action::Details, &mut text).unwrap();
+                        }
+                        "preview" => screen
+                            .act(
+                                Action::PreviewText("PR本文".into(), "本文".repeat(400)),
+                                &mut text,
+                            )
+                            .unwrap(),
+                        _ => {}
+                    }
+                    let mut changed = 0;
+                    while screen.prepare(size, &mut text) {
+                        changed += 1;
+                        assert!(changed < 5, "{kind} {tab:?} {open} {size:?} never settles");
+                    }
+                    assert!(
+                        !screen.tree.wants_animation_frame(),
+                        "{kind} {tab:?} {open} {size:?} keeps animating"
+                    );
+                    assert!(
+                        !screen.prepare(size, &mut text),
+                        "{kind} {tab:?} {open} {size:?}"
+                    );
+                }
+            }
+        }
+    }
+}

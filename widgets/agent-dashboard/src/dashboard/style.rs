@@ -3,9 +3,8 @@ use noa_gpui_core::widgets::{Container, Label};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
-use crate::fleet::{Need, Phase, Status};
+use crate::fleet::{Need, Phase};
 
-pub(super) const HEADER_HEIGHT: f32 = 48.0;
 pub(super) const GUTTER: f32 = 12.0;
 
 pub(super) const GREEN: Color = Color::hex(0x34c759);
@@ -46,17 +45,6 @@ pub(super) fn need_color(need: Need) -> Color {
         Need::Question => ORANGE,
         Need::Notice => BLUE,
         Need::Quiet => GRAY,
-    }
-}
-
-/// The colour a row's status is drawn in: its need's, for what needs
-/// attention; `None` (muted) for what runs or has ended.
-pub(super) fn status_color(status: Status) -> Option<Color> {
-    match status {
-        Status::Approval => Some(need_color(Need::Approval)),
-        Status::Input => Some(need_color(Need::Question)),
-        Status::Failed => Some(need_color(Need::Failure)),
-        Status::Running | Status::Ended => None,
     }
 }
 

@@ -1,14 +1,18 @@
 //! The footer keeps the current state and next step in view. Result tools
 //! and less frequent controls share an expandable panel above it.
 
-use noa_gpui_core::Role;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Badge, Button, Container, ControlSize, Label, Tone};
+use noa_gpui_core::widgets::{Container, ControlSize, Switch, Tone};
 use noa_gpui_text::TextStore;
 
 use super::{
     Action, Discussion, EXTEND_BY, Link, Source, caption, clear_children, note, phase_label,
 };
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::link;
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::status::{Presence, show_status};
 
 impl Discussion {
     pub(super) fn rebuild_tools(&mut self, text: &mut TextStore) {
@@ -21,7 +25,7 @@ impl Discussion {
         let read_only = self.read_only();
         let navigates = self.navigates();
         let kinds = self.available_kinds();
-        let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
+        let small = |label: &str| button(label, Emphasis::Normal).control_size(ControlSize::Small);
 
         let result = self.tree.insert(
             Some(self.tools_host),
@@ -158,69 +162,54 @@ impl Discussion {
     }
 
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
-        clear_children(&mut self.tree, self.status_leading, text);
+        clear_children(&mut self.tree, self.header.tags, text);
         clear_children(&mut self.tree, self.status_trailing, text);
-        let (badge, tone) = match (&self.source, &self.link) {
-            (Source::Demo, _) => ("DEMO", Tone::Neutral),
-            (_, Link::Live) => ("LIVE", Tone::Neutral),
-            (_, Link::Connecting) => ("接続中", Tone::Warning),
-            (_, Link::Down(_)) => ("オフライン", Tone::Critical),
-            (_, Link::Stored(_)) => ("記録", Tone::Neutral),
+        let presence = match (&self.source, &self.link) {
+            (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
+            (_, Link::Live) => link::connected(""),
+            (_, Link::Connecting) => link::connecting(""),
+            (_, Link::Down(why)) => link::disconnected(why.clone()),
+            (_, Link::Stored(_)) => crate::chrome::readonly::read_only(if self.stored_running {
+                "別のウィンドウで実行中です。この画面からは操作できません"
+            } else {
+                "エージェントは動いていません"
+            }),
         };
-        let badge = self
-            .tree
-            .insert(Some(self.status_leading), Badge::text(badge).tone(tone));
-        if let Link::Down(why) = &self.link {
-            self.tree
-                .set_accessible_label(badge, format!("オフライン: {why}"));
-        }
         let Some(session) = self.session.clone() else {
-            if let Link::Down(why) = &self.link {
-                self.tree.insert(
-                    Some(self.status_leading),
-                    Label::new(why.clone())
-                        .font_size(crate::appearance::font(12.0))
-                        .color(Role::Muted)
-                        .truncation(noa_gpui_core::widgets::Truncation::Tail),
-                );
-            }
+            show_status(&mut self.tree, &self.status, Some(&presence), "");
             return;
         };
-        if let Some(round) = session.current_round() {
-            caption(
-                &mut self.tree,
-                self.status_leading,
-                format!("R{} · {}", round.no, phase_label(round.phase)),
-            );
-        }
+        let mut notice: Vec<String> = session
+            .current_round()
+            .map(|round| format!("R{} · {}", round.no, phase_label(round.phase)))
+            .into_iter()
+            .collect();
         if session.closed {
-            self.tree.insert(
-                Some(self.status_leading),
-                Badge::text("終了").tone(Tone::Neutral),
+            state_mark(
+                &mut self.tree,
+                self.header.tags,
+                Look::new(Tone::Neutral, "終了"),
             );
         } else if session.waits_to_continue() {
-            self.tree.insert(
-                Some(self.status_leading),
-                Badge::text("一時停止中").tone(Tone::Warning),
+            state_mark(
+                &mut self.tree,
+                self.header.tags,
+                Look::new(Tone::Warning, "一時停止中"),
             );
-        }
-        if self.read_only() {
-            let label = caption(&mut self.tree, self.status_leading, "読み取りのみ");
-            self.tree
-                .set_accessible_label(label, "読み取りのみ（エージェントは動いていません）");
         }
         if let Some(status) = &self.timeline_state {
             use crate::live::timeline::Status;
             use noa_ipc::timeline_outbox::PublishState;
             match status {
                 Status::Waiting { why } => {
-                    self.tree.insert(
-                        Some(self.status_leading),
-                        Badge::text("タイムライン: 要確認").tone(Tone::Warning),
+                    state_mark(
+                        &mut self.tree,
+                        self.header.tags,
+                        Look::new(Tone::Warning, "タイムライン: 要確認"),
                     );
                     let reason = self.tree.insert(
-                        Some(self.status_leading),
-                        Button::new("理由を確認")
+                        Some(self.status_trailing),
+                        button("理由を確認", Emphasis::Normal)
                             .control_size(ControlSize::Small)
                             .tooltip(why.clone()),
                     );
@@ -234,39 +223,43 @@ impl Discussion {
                     let label = crate::live::timeline::label(state);
                     if let PublishState::Failed { message, .. } = state {
                         let button = self.tree.insert(
-                            Some(self.status_leading),
-                            Button::new(label)
+                            Some(self.status_trailing),
+                            button(label, Emphasis::Normal)
                                 .tooltip(message.clone())
                                 .control_size(ControlSize::Small),
                         );
                         self.actions.push((button, Action::RetryTimeline));
                     } else {
-                        let shown = caption(&mut self.tree, self.status_leading, label.clone());
-                        if let PublishState::Published { post_id, .. } = state {
-                            self.tree
-                                .set_accessible_label(shown, format!("{label} ({post_id})"));
-                        }
+                        notice.push(label);
                     }
                 }
             }
         }
+        show_status(
+            &mut self.tree,
+            &self.status,
+            Some(&presence),
+            &notice.join(" · "),
+        );
         if !session.closed && !self.read_only() {
             let hold = self.tree.insert(
                 Some(self.status_trailing),
-                Button::new("ラウンドごとに停止")
-                    .selected(session.hold)
-                    .control_size(ControlSize::Small)
-                    .tooltip(if session.hold {
-                        "オン: 司会の要約のあと、次のラウンドを始める前に止まります"
-                    } else {
-                        "オフ: ラウンドを続けて進めます"
-                    }),
+                Container::row()
+                    .align_items(AlignItems::CENTER)
+                    .gap(crate::appearance::space(6.0)),
             );
-            self.actions.push((hold, Action::SetHold(!session.hold)));
+            caption(&mut self.tree, hold, "ラウンドごとに停止");
+            let switch = self.tree.insert(
+                Some(hold),
+                Switch::new(session.hold).control_size(control_size(ControlSize::Small)),
+            );
+            self.tree
+                .set_accessible_label(switch, super::hold_label(session.hold));
+            self.actions.push((switch, Action::SetHold(!session.hold)));
             if session.waits_to_continue() {
                 let go = self.tree.insert(
                     Some(self.status_trailing),
-                    Button::new("次のラウンドへ")
+                    button("次のラウンドへ", Emphasis::Primary)
                         .default_button(true)
                         .control_size(ControlSize::Small),
                 );
@@ -276,7 +269,7 @@ impl Discussion {
         if let (false, Link::Stored(dir), true) = (session.closed, &self.link, self.navigates()) {
             let resume = self.tree.insert(
                 Some(self.status_trailing),
-                Button::new("再開")
+                button("再開", Emphasis::Primary)
                     .default_button(true)
                     .control_size(ControlSize::Small),
             );
@@ -285,7 +278,7 @@ impl Discussion {
         if session.closed && self.navigates() {
             let new = self.tree.insert(
                 Some(self.status_trailing),
-                Button::new("新しい議論")
+                button("新しい議論", Emphasis::Primary)
                     .default_button(true)
                     .control_size(ControlSize::Small),
             );
@@ -295,7 +288,7 @@ impl Discussion {
         }
         let tools = self.tree.insert(
             Some(self.status_trailing),
-            Button::new("操作")
+            button("操作", Emphasis::Normal)
                 .selected(self.tools_open)
                 .control_size(ControlSize::Small)
                 .tooltip("結果のコピー・書き出し、実装の依頼、ラウンドの追加など"),

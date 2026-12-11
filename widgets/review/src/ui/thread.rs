@@ -14,13 +14,13 @@ use super::{
     Action, body, caption, card, decision_tone, heading, keep_scroll, note, scroll_column,
     severity_tone, status_tone, tag,
 };
+use crate::chrome::look::{Look, state_mark};
 
 fn stance_tone(kind: StanceKind) -> Tone {
     match kind {
         StanceKind::Confirm => Tone::Success,
         StanceKind::Dispute => Tone::Critical,
-        StanceKind::Refine => Tone::Accent,
-        StanceKind::Unsure | StanceKind::Withdraw => Tone::Neutral,
+        StanceKind::Refine | StanceKind::Unsure | StanceKind::Withdraw => Tone::Neutral,
     }
 }
 
@@ -52,7 +52,11 @@ pub(super) fn insert(
         session.category_label(&f.category),
         Tone::Neutral,
     );
-    tag(tree, head, f.status.label(), status_tone(f.status));
+    state_mark(
+        tree,
+        head,
+        Look::new(status_tone(f.status), f.status.label()),
+    );
     caption(tree, head, f.confidence.label());
     tree.insert(
         Some(list),
@@ -161,7 +165,7 @@ pub(super) fn insert(
                     .weight(600),
             );
             caption(tree, top, format!("R{}", s.round));
-            tag(tree, top, s.kind.label(), stance_tone(s.kind));
+            state_mark(tree, top, Look::new(stance_tone(s.kind), s.kind.label()));
             if let Some(sev) = s.severity {
                 caption(tree, top, format!("重大度の提案: {}", sev.label()));
             }
@@ -202,15 +206,21 @@ fn overview(
     keep_scroll(tree, list, session, "overview");
     match session.verdict() {
         Some(v) => {
-            let c = card(tree, list, true);
+            let c = card(tree, list, false);
             let top = tree.insert(
                 Some(c),
                 Container::row()
                     .gap(crate::appearance::space(6.0))
                     .align_items(AlignItems::CENTER),
             );
-            caption(tree, top, "総合判定");
-            tag(tree, top, v.decision.label(), decision_tone(v.decision));
+            state_mark(
+                tree,
+                top,
+                Look::new(
+                    decision_tone(v.decision),
+                    format!("総合判定: {}", v.decision.label()),
+                ),
+            );
             body(tree, c, v.rationale.clone());
             if !v.must_fix.is_empty() {
                 caption(tree, c, format!("必ず直すもの: {}", v.must_fix.join(", ")));

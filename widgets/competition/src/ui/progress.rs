@@ -4,7 +4,7 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, ProgressBar, Tone};
+use noa_gpui_core::widgets::{Container, ControlSize, Label, ProgressBar, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use competition::model::types::{Brief, JUDGE_ID, Millis, Phase, Receipt, Round, Session};
@@ -28,12 +28,22 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     } else if receipt.replied.is_some() {
         ("提出済", Tone::Success)
     } else if receipt.started.is_some() {
-        ("制作中", Tone::Accent)
+        ("制作中", Tone::Neutral)
     } else if receipt.sent.is_some() {
-        ("送信済", Tone::Warning)
+        ("送信済", Tone::Neutral)
     } else {
         ("待機中", Tone::Neutral)
     }
+}
+
+pub(super) fn receipt_state(tree: &mut UiTree, parent: WidgetId, prefix: &str, receipt: &Receipt) {
+    let (state, tone) = delivery(receipt);
+    let label = if prefix.is_empty() {
+        state.to_owned()
+    } else {
+        format!("{prefix} {state}")
+    };
+    super::state(tree, parent, label, tone);
 }
 
 /// The time a brief has taken: until its reply once replied, otherwise until
@@ -149,7 +159,7 @@ pub(super) fn insert(
             Phase::Judging => judging_label(session, round),
             Phase::Closed => "ラウンド完了".to_owned(),
         };
-        tag(tree, top, phase, Tone::Accent);
+        super::state(tree, top, phase, Tone::Neutral);
         let submitted = round
             .briefs
             .iter()
@@ -164,13 +174,14 @@ pub(super) fn insert(
     spacer(tree, top);
     let toggle = tree.insert(
         Some(top),
-        Button::new(if expanded {
-            "進捗を閉じる"
-        } else {
-            "進捗の詳細"
-        })
-        .control_size(ControlSize::Small)
-        .selected(expanded),
+        super::disclosure(
+            if expanded {
+                "進捗を閉じる"
+            } else {
+                "進捗の詳細"
+            },
+            expanded,
+        ),
     );
     tree.set_accessible_label(
         toggle,
@@ -181,17 +192,22 @@ pub(super) fn insert(
         },
     );
 
-    if session.waits_to_continue() {
-        tag(
-            tree,
-            strip,
-            "一時停止中 · 次のラウンドを待っています",
-            Tone::Warning,
-        );
+    let waits = session.waits_to_continue();
+    let verdict_due = current.is_some_and(|round| super::judge::awaits_verdict(session, round));
+    let state = (waits || verdict_due).then(|| {
+        tree.insert(
+            Some(strip),
+            Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
+        )
+    });
+    if let (true, Some(state)) = (waits, state) {
+        tag(tree, state, "一時停止中", Tone::Warning);
+        super::note(tree, state, "「次のラウンドへ」で再開します");
     }
     if let Some(round) = current {
-        if super::judge::awaits_verdict(session, round) {
-            tag(tree, strip, "採点完了 · 最終講評待ち", Tone::Warning);
+        if let (true, Some(state)) = (verdict_due, state) {
+            super::state(tree, state, "採点完了", Tone::Neutral);
+            caption(tree, state, "最終講評を待っています");
         }
         // Problems remain visible even while the delivery trace is collapsed.
         for brief in all_briefs(round) {
@@ -305,11 +321,11 @@ fn steps(tree: &mut UiTree, parent: WidgetId, session: &Session, round: &Round) 
         } else if i == at && closed {
             (format!("中断 {name}"), Tone::Warning)
         } else if i == at {
-            (format!("● {name}"), Tone::Accent)
+            (format!("● {name}"), Tone::Neutral)
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };
-        tag(tree, parent, text, tone);
+        super::state(tree, parent, text, tone);
     }
 }
 
@@ -331,11 +347,10 @@ fn part_chip(tree: &mut UiTree, parent: WidgetId, name: &str, brief: Option<&Bri
             .weight(600),
     );
     let Some(brief) = brief else {
-        tag(tree, chip, "提出待ち", Tone::Neutral);
+        super::state(tree, chip, "提出待ち", Tone::Neutral);
         return;
     };
-    let (label, tone) = delivery(&brief.receipt);
-    tag(tree, chip, label, tone);
+    receipt_state(tree, chip, "", &brief.receipt);
     if let Some(time) = elapsed(&brief.receipt, now) {
         caption(tree, chip, time);
     }

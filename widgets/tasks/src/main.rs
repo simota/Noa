@@ -5,6 +5,17 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/chrome"]
+mod chrome {
+    pub mod alert;
+    pub mod controls;
+    pub mod emphasis;
+    pub mod header;
+    pub mod look;
+    pub mod readonly;
+    pub mod status;
+    pub mod text;
+}
 mod demo;
 mod installed;
 mod live;
@@ -195,6 +206,12 @@ impl Unavailable {
 impl Feed for Unavailable {
     fn poll(&mut self) -> Option<View> {
         self.0.take()
+    }
+
+    fn presence(&self) -> Option<chrome::status::Presence> {
+        Some(chrome::readonly::read_only(
+            "この場所ではタスクを読み書きしません",
+        ))
     }
 
     fn act(&mut self, _intent: Intent) {}

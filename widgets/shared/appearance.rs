@@ -254,6 +254,7 @@ pub fn run_if_requested() -> Result<bool, String> {
 struct SettingsScreen {
     tree: UiTree,
     chosen: Settings,
+    saved: Settings,
     system: Appearance,
     mode: WidgetId,
     font: WidgetId,
@@ -349,7 +350,12 @@ impl SettingsScreen {
                 .wrap(true),
         );
         let row = tree.insert(Some(root), Container::row().gap(12.0));
-        let save = tree.insert(Some(row), Button::new("保存"));
+        let save = tree.insert(
+            Some(row),
+            Button::new("保存")
+                .default_button(true)
+                .cancel_button(false),
+        );
         let reset = tree.insert(Some(row), Button::new("標準に戻す"));
         let notice = tree.insert(
             Some(root),
@@ -359,6 +365,7 @@ impl SettingsScreen {
         );
         let mut screen = Self {
             tree,
+            saved: chosen.clone(),
             chosen,
             system: Appearance::Dark,
             mode,
@@ -384,6 +391,33 @@ impl SettingsScreen {
             cx.request_layout();
         });
     }
+    fn choose(&mut self, source: WidgetId, selected: usize) {
+        if source == self.mode {
+            self.chosen.mode = match selected {
+                1 => Mode::Light,
+                2 => Mode::Dark,
+                _ => Mode::System,
+            };
+        }
+        if source == self.font {
+            self.chosen.font_scale = [1.0, 1.15, 1.3, 1.5][selected.min(3)];
+        }
+        if source == self.density {
+            self.chosen.compact = selected == 1;
+        }
+        self.preview();
+        let notice = self.unsaved_notice();
+        self.notice(notice);
+    }
+
+    fn unsaved_notice(&self) -> String {
+        if self.chosen == self.saved {
+            String::new()
+        } else {
+            "未保存の変更があります。「保存」ですべてのウィジェットに適用します。".into()
+        }
+    }
+
     fn notice(&mut self, message: String) {
         self.tree
             .update::<Label, _>(self.notice, |label, cx| label.set_text(cx, message));
@@ -407,26 +441,17 @@ impl Screen for SettingsScreen {
                 .tree
                 .get::<PopUpButton>(message.source)
                 .map_or(0, PopUpButton::selected);
-            if message.source == self.mode {
-                self.chosen.mode = match selected {
-                    1 => Mode::Light,
-                    2 => Mode::Dark,
-                    _ => Mode::System,
-                };
-            }
-            if message.source == self.font {
-                self.chosen.font_scale = [1.0, 1.15, 1.3, 1.5][selected.min(3)];
-            }
-            if message.source == self.density {
-                self.chosen.compact = selected == 1;
-            }
-            self.preview();
+            self.choose(message.source, selected);
         } else if message.downcast_ref::<ButtonClicked>().is_some() {
             if message.source == self.save {
-                self.notice(match path().and_then(|path| save(&path, &self.chosen)) {
-                    Ok(()) => "保存しました。ウィジェットを開き直してください。".into(),
+                let notice = match path().and_then(|path| save(&path, &self.chosen)) {
+                    Ok(()) => {
+                        self.saved = self.chosen.clone();
+                        "保存しました。ウィジェットを開き直してください。".into()
+                    }
                     Err(error) => format!("保存できません: {error}"),
-                });
+                };
+                self.notice(notice);
             } else if message.source == self.reset {
                 self.chosen = Settings::default();
                 for id in [self.mode, self.font, self.density] {
@@ -517,5 +542,66 @@ mod tests {
         assert!(layout.content_size.height >= layout.rect.height);
         let save = screen.tree.layout(screen.save).unwrap().rect;
         assert!(save.height >= noa_gpui_text::TextStyle::new(21.0).line_height);
+    }
+
+    #[test]
+    fn a_changed_choice_says_it_is_unsaved_until_it_matches_the_file() {
+        let mut screen = SettingsScreen::from_settings(Settings::default(), None);
+        let notice = |screen: &SettingsScreen| {
+            screen
+                .tree
+                .get::<Label>(screen.notice)
+                .unwrap()
+                .text()
+                .to_owned()
+        };
+        assert_eq!(notice(&screen), "");
+        screen.choose(screen.font, 3);
+        assert!(notice(&screen).contains("未保存"), "{}", notice(&screen));
+        screen.choose(screen.font, 0);
+        assert_eq!(notice(&screen), "");
+    }
+
+    #[test]
+    fn return_does_not_save_the_draft() {
+        use noa_gpui_core::Widget;
+        let screen = SettingsScreen::from_settings(Settings::default(), None);
+        let save = screen.tree.get::<Button>(screen.save).unwrap();
+        assert_eq!(save.key_equivalent(), None);
+    }
+
+    #[test]
+    fn prepare_settles_when_nothing_changes() {
+        let large = Settings {
+            font_scale: 1.5,
+            ..Settings::default()
+        };
+        let cases = [
+            ("default", Settings::default(), None, None),
+            ("large", large, None, None),
+            ("unsaved", Settings::default(), None, Some(3)),
+            (
+                "unreadable",
+                Settings::default(),
+                Some("読み込めません".to_owned()),
+                None,
+            ),
+        ];
+        for (case, settings, error, font) in cases {
+            for size in [Size::new(520.0, 480.0), Size::new(720.0, 640.0)] {
+                let mut screen = SettingsScreen::from_settings(settings.clone(), error.clone());
+                if let Some(choice) = font {
+                    screen.choose(screen.font, choice);
+                }
+                let mut text = TextStore::new(Default::default());
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{case} {size:?} never settles");
+                }
+                assert!(!screen.tree.wants_animation_frame(), "{case} {size:?}");
+                assert!(!screen.prepare(size, &mut text), "{case} {size:?}");
+            }
+        }
     }
 }

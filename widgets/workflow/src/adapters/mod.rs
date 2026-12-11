@@ -84,6 +84,10 @@ struct Job {
     awaiting_publication: bool,
     finish_blocked: Option<String>,
     prepare_publication: bool,
+    /// The agent of a read-only stage died before leaving a report: an
+    /// infrastructure failure the engine may retry, never a quality verdict.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    transient_failure: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -443,6 +447,7 @@ impl Adapters {
                 .nodes
                 .iter()
                 .any(|node| node.kind == NodeKind::PullRequest),
+            transient_failure: false,
         };
         self.save(&job)?;
         if node.kind == NodeKind::PullRequest {
@@ -652,7 +657,7 @@ impl Adapters {
             return Ok(Observation::Failed {
                 message: job.failure.unwrap_or_else(|| "工程が失敗しました".into()),
                 // A failed PR job never began publishing (pr_outcome).
-                retryable: job.node.kind == NodeKind::PullRequest,
+                retryable: job.node.kind == NodeKind::PullRequest || job.transient_failure,
                 outputs: job.outputs,
             });
         }
@@ -724,12 +729,12 @@ impl Adapters {
                 input_sequence: agent.map(|agent| agent.seq),
             });
         }
-        if state == Some("error")
+        let died = state == Some("error")
             || pane
                 .exit
                 .as_ref()
-                .is_some_and(|exit| exit.code.is_some_and(|c| c != 0))
-        {
+                .is_some_and(|exit| exit.code.is_some_and(|c| c != 0));
+        if died && job.node.kind == NodeKind::Implement {
             job.phase = Phase::Finishing;
             job.failure = Some("エージェントが失敗を報告しました".into());
             self.save(&job)?;
@@ -737,8 +742,20 @@ impl Adapters {
         }
         // `exit` is present only after the child exited. An unknown status
         // (a pty read error) is still an exit: its receipt decides the result.
-        let complete = state == Some("finished") || pane.exit.is_some();
+        // A read-only stage that died after writing its report is judged by
+        // that report, never by how the agent process ended.
+        let complete = died || state == Some("finished") || pane.exit.is_some();
         let Some(bytes) = fs::read(&job.report, fs::MAX_REPORT_BYTES)? else {
+            if died {
+                job.phase = Phase::Finishing;
+                job.failure = Some(
+                    "エージェントが成果物を残さずに停止しました。品質の判定ではなく実行環境の問題として扱います"
+                        .into(),
+                );
+                job.transient_failure = true;
+                self.save(&job)?;
+                return self.finish_job(job);
+            }
             return Ok(if complete {
                 Observation::Waiting {
                     external_ref,
@@ -850,7 +867,7 @@ impl Adapters {
             self.save(&job)?;
             Ok(Observation::Failed {
                 message,
-                retryable: false,
+                retryable: job.transient_failure,
                 outputs: job.outputs,
             })
         } else {
@@ -1480,6 +1497,7 @@ mod tests {
             awaiting_publication: false,
             finish_blocked: None,
             prepare_publication: false,
+            transient_failure: false,
         }
     }
 
@@ -1618,6 +1636,91 @@ mod tests {
             matches!(&observed, Observation::Waiting { message, .. } if message.contains("終了")),
             "{observed:?}"
         );
+    }
+
+    fn died_worker(adapters: &mut Adapters, backend: &CancellationBackend, job: &mut Job) {
+        job.phase = Phase::Running;
+        job.pane_id = Some(7);
+        job.server_instance = Some(adapters.connection.as_ref().unwrap().instance());
+        fs::plain_dirs(&job.worktree).unwrap();
+        adapters.save(job).unwrap();
+        let mut panel = worker_panel(job);
+        panel.exit = Some(noa_ipc::PanelExit { code: Some(1) });
+        backend.panels.lock().unwrap().push(panel);
+    }
+
+    #[test]
+    fn a_review_that_dies_without_a_report_is_retryable_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        adapters.connection = Some(cancellation_connection(&server));
+        let mut job = job(&adapters.root);
+        job.node = Node::new("review", NodeKind::Review, 0.0, 0.0);
+        job.request_id = "run-review-1".into();
+        job.label = "wf:run:review:1".into();
+        died_worker(&mut adapters, &backend, &mut job);
+
+        let observed = adapters.observe("run", "review", 1, false);
+        assert!(
+            matches!(
+                &observed,
+                Observation::Failed { retryable: true, outputs, .. } if outputs.is_empty()
+            ),
+            "{observed:?}"
+        );
+        assert_eq!(*backend.closed.lock().unwrap(), vec![7]);
+        drop(adapters);
+        let mut reopened = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        assert!(matches!(
+            reopened.observe("run", "review", 1, false),
+            Observation::Failed { retryable: true, ref outputs, .. } if outputs.is_empty()
+        ));
+    }
+
+    #[test]
+    fn an_implementation_that_dies_stays_a_final_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        adapters.connection = Some(cancellation_connection(&server));
+        let mut job = job(&adapters.root);
+        job.node = Node::new("implement", NodeKind::Implement, 0.0, 0.0);
+        job.request_id = "run-implement-1".into();
+        job.label = "wf:run:implement:1".into();
+        died_worker(&mut adapters, &backend, &mut job);
+
+        let observed = adapters.observe("run", "implement", 1, false);
+        assert!(
+            matches!(&observed, Observation::Failed { retryable: false, .. }),
+            "{observed:?}"
+        );
+    }
+
+    #[test]
+    fn a_check_that_exits_nonzero_after_its_report_is_judged_by_the_report() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let (mut adapters, mut job) = stopped_verify(&root, true);
+        adapters.connection = Some(cancellation_connection(&server));
+        job.outputs.clear();
+        job.report_digest = None;
+        job.worker_stopped = false;
+        died_worker(&mut adapters, &backend, &mut job);
+
+        assert!(matches!(
+            adapters.observe("run", "verify", 1, false),
+            Observation::Running { .. }
+        ));
+        let observed = adapters.observe("run", "verify", 1, false);
+        assert!(
+            matches!(&observed, Observation::Complete { outputs, .. } if outputs.len() == 1),
+            "{observed:?}"
+        );
+        assert_eq!(*backend.closed.lock().unwrap(), vec![7]);
     }
 
     #[test]

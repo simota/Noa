@@ -1164,18 +1164,20 @@ impl Engine {
                 "期限超過を成功や未実行と推測せず、結果を照合します",
             );
         }
+        // Only a reported quality verdict feeds repair. A check that died
+        // without a report says nothing about the change; a person retries it.
         let failed: Vec<_> = self
             .run
             .definition
             .nodes
             .iter()
             .filter(|d| self.run.nodes[&d.id].state == NodeState::Failed)
-            .map(|d| d.kind)
+            .map(|d| (d.kind, !self.run.nodes[&d.id].outputs.is_empty()))
             .collect();
         if !failed.is_empty()
-            && failed
-                .iter()
-                .all(|k| matches!(k, NodeKind::Review | NodeKind::Verify))
+            && failed.iter().all(|&(kind, reported)| {
+                matches!(kind, NodeKind::Review | NodeKind::Verify) && reported
+            })
             && self.ensure_no_workers().is_ok()
             && self.run.repair_attempts < limits.max_repair_attempts
         {
@@ -1813,6 +1815,98 @@ mod tests {
         }
     }
 
+    fn quality_failure(engine: &Engine, id: &str, summary: &str, now: Millis) -> Input {
+        let mut findings = Artifact::new(
+            ArtifactKind::Evidence,
+            engine.run.target.digest(),
+            summary,
+        );
+        findings.data = serde_json::json!({"passed": false});
+        Input::Failed {
+            node_id: id.into(),
+            attempt: engine.run.nodes[id].attempt,
+            message: summary.into(),
+            retryable: false,
+            outputs: vec![findings],
+            now,
+        }
+    }
+
+    #[test]
+    fn a_check_that_died_without_a_report_retries_and_never_starts_a_repair() {
+        let mut engine = engine();
+        to_review(&mut engine);
+        let input = completion(&engine, "verify", 5);
+        engine.handle(input).unwrap();
+        let input = transient_failure(&engine, "review", 10_000);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.nodes["review"].state, NodeState::Pending);
+        assert!(engine.run.nodes["review"].retry_at.is_some());
+        assert_eq!(engine.run.repair_attempts, 0);
+        // Exhausting the retry budget leaves the run for a person: a crashed
+        // check is not a quality verdict and never resets the writer.
+        for now in [20_000, 30_000] {
+            engine.handle(Input::Tick { now: now - 1_000 }).unwrap();
+            let input = transient_failure(&engine, "review", now);
+            engine.handle(input).unwrap();
+        }
+        engine.handle(Input::Tick { now: 40_000 }).unwrap();
+        assert_eq!(engine.run.nodes["review"].attempt, 3);
+        assert_eq!(engine.run.nodes["review"].state, NodeState::Failed);
+        assert_eq!(engine.run.state, NodeState::Failed);
+        assert_eq!(engine.run.repair_attempts, 0);
+        assert_eq!(engine.run.nodes["implement"].state, NodeState::Succeeded);
+        assert_eq!(engine.run.nodes["implement"].attempt, 1);
+        assert!(engine.run.repair_context.is_empty());
+    }
+
+    #[test]
+    fn an_unreported_check_failure_blocks_repair_even_beside_a_reported_one() {
+        let mut engine = engine();
+        to_review(&mut engine);
+        engine
+            .handle(Input::Failed {
+                node_id: "review".into(),
+                attempt: 1,
+                message: "成果物の形式が不正です".into(),
+                retryable: false,
+                outputs: Vec::new(),
+                now: 3,
+            })
+            .unwrap();
+        let input = quality_failure(&engine, "verify", "tests fail", 4);
+        engine.handle(input).unwrap();
+        assert_eq!(engine.run.state, NodeState::Failed);
+        assert_eq!(engine.run.repair_attempts, 0);
+        assert_eq!(engine.run.nodes["implement"].attempt, 1);
+        // A person may still ask for the repair explicitly.
+        let effects = engine.handle(Input::Repair { now: 5 }).unwrap();
+        assert_eq!(engine.run.repair_attempts, 1);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Execute { node, .. } if node.kind == NodeKind::Implement
+        )));
+    }
+
+    #[test]
+    fn a_reported_quality_failure_still_starts_a_repair() {
+        let mut engine = engine();
+        to_review(&mut engine);
+        let input = completion(&engine, "verify", 3);
+        engine.handle(input).unwrap();
+        let input = quality_failure(&engine, "review", "missing boundary case", 4);
+        let effects = engine.handle(input).unwrap();
+        assert_eq!(engine.run.repair_attempts, 1);
+        assert_eq!(engine.run.nodes["implement"].attempt, 2);
+        assert_eq!(engine.run.nodes["implement"].state, NodeState::Running);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Execute { node, inputs, .. }
+                if node.kind == NodeKind::Implement
+                    && inputs.iter().any(|a| a.summary == "missing boundary case")
+        )));
+    }
+
     #[test]
     fn approval_waits_for_a_check_that_does_not_feed_it() {
         let mut definition = WorkflowDefinition::standard();
@@ -1906,7 +2000,10 @@ mod tests {
             engine.handle(Input::Tick { now: now + 9_000 }).unwrap();
         }
         assert_eq!(engine.run.nodes["review"].attempt, 3);
-        // The exhausted check starts an automatic repair: the writer runs again.
+        // The exhausted check leaves the run failed; a person starts the repair.
+        assert_eq!(engine.run.repair_attempts, 0);
+        assert_eq!(engine.run.state, NodeState::Failed);
+        engine.handle(Input::Repair { now: 39_500 }).unwrap();
         assert_eq!(engine.run.repair_attempts, 1);
         assert_eq!(engine.run.nodes["implement"].state, NodeState::Running);
         let input = completion(&engine, "implement", 40_000);
@@ -1937,16 +2034,8 @@ mod tests {
         engine.handle(input).unwrap();
         assert_eq!(engine.run.nodes["review"].state, NodeState::Pending);
         assert!(engine.run.nodes["review"].retry_at.is_some());
-        engine
-            .handle(Input::Failed {
-                node_id: "verify".into(),
-                attempt: 1,
-                message: "implementation needs a boundary fix".into(),
-                retryable: false,
-                outputs: Vec::new(),
-                now: 4,
-            })
-            .unwrap();
+        let input = quality_failure(&engine, "verify", "implementation needs a boundary fix", 4);
+        engine.handle(input).unwrap();
         assert_eq!(engine.run.repair_attempts, 1);
         assert_eq!(engine.run.nodes["implement"].state, NodeState::Running);
         assert!(engine.run.nodes["review"].retry_at.is_none());
@@ -2116,16 +2205,8 @@ mod tests {
         engine.run.definition.limits.max_repair_attempts = 1;
         engine.run.definition_digest = engine.run.definition.digest();
         to_review(&mut engine);
-        engine
-            .handle(Input::Failed {
-                node_id: "review".into(),
-                attempt: 1,
-                message: "missing boundary case".into(),
-                retryable: false,
-                outputs: Vec::new(),
-                now: 3,
-            })
-            .unwrap();
+        let input = quality_failure(&engine, "review", "missing boundary case", 3);
+        engine.handle(input).unwrap();
         let input = completion(&engine, "verify", 4);
         let effects = engine.handle(input).unwrap();
         assert_eq!(engine.run.repair_attempts, 1);
@@ -2135,16 +2216,8 @@ mod tests {
         assert_eq!(engine.run.nodes["verify"].history.len(), 1);
         let input = completion(&engine, "implement", 5);
         engine.handle(input).unwrap();
-        engine
-            .handle(Input::Failed {
-                node_id: "review".into(),
-                attempt: 2,
-                message: "still failing".into(),
-                retryable: false,
-                outputs: Vec::new(),
-                now: 6,
-            })
-            .unwrap();
+        let input = quality_failure(&engine, "review", "still failing", 6);
+        engine.handle(input).unwrap();
         let input = completion(&engine, "verify", 7);
         engine.handle(input).unwrap();
         assert_eq!(engine.run.state, NodeState::Failed);

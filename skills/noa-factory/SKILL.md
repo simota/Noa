@@ -199,6 +199,34 @@ that made you cancel), and
 start attempt `n+1` with that failure in the objective, under the
 same-failure-twice and three-attempts rules of step 4.
 
+**Escalate, never repeat.** Attempt `n+1`'s objective is the unit's original
+objective plus the concrete failure (check-log excerpt, review defects,
+conflicts), never "it failed". In the definition passed to that start, raise
+the failing agent stage's `effort` one step in its provider's ladder, within
+`--max-effort`; at the cap, switch that stage's `provider` instead.
+
+**No report is no attempt.** A Plan/Review/Verify agent that dies without a
+structured report (crash, login/plan/quota/rate-limit error) is retried
+automatically and starts no repair. If the run still ends `failed`, save its
+`run` and `evidence` as in step 3 and list failed nodes whose latest `attempt`
+has no bundle; `message` names the cause:
+
+```sh
+jq -n --slurpfile r "$dir/$key.run.$n.json" --slurpfile e "$dir/$key.evidence.$n.json" \
+  '($r[0].run.definition.nodes | map({(.id): .kind}) | add) as $kind
+  | [$r[0].run.nodes[] | select(.state == "failed")
+    | select($kind[.node_id] | IN("plan", "review", "verify")) | . as $f
+    | select(any($e[0].bundles[]; .node_id == $f.node_id and .attempt == $f.attempt) | not)
+    | {node_id, attempt, message}]'
+```
+
+A non-empty list is a provider outage, not a failed attempt: `touch
+"$dir/$key.infra.$n"` (the attempt does not count toward the cap), start no new
+run whose definition uses that provider in any lane, and apply the
+login/plan/quota limit below. Otherwise wait, make one probe start with
+attempt `n+1`, and stop and report if it ends the same way. Lanes on other
+providers continue.
+
 ### 3. Approval decision
 At the unit's approval wait:
 
@@ -296,7 +324,21 @@ mv "$dir/$key.start.$n.json" "$dir/$key.start.$n.aborted.json"
   for a root-cause analysis first.
 - **Three attempts**: a unit whose third run failed, was canceled or was
   returned by the queue stays unmerged; record its blockers and continue with
-  the others. Refused starts leave no run and do not count.
+  the others. Refused starts leave no run and do not count, nor do attempts
+  with a `.infra.<n>` marker.
+- **Recurring failure becomes a check**: on same-failure-twice, or a review
+  defect class the tests missed, record a follow-up with the noa-tasks skill
+  (`create`, local task): origin run ID and key, how to reproduce, the condition
+  it applies to, and a concrete regression test or guard to add. Never write
+  free-text lessons into prompts or memory.
+- **Real fork only**: at same-failure-twice, when the failures show two credible,
+  incompatible approaches, run both from the same tip in two free lanes as keys
+  `<unit>_a-p<p>` and `<unit>_b-p<p>`, same acceptance criteria, each objective
+  naming its approach. Approve and enqueue the first to reach its approval; hold
+  the other at its wait. When the first is `merged`, `cancel` the other and
+  rename its start file to `.aborted.json`; when `returned`, approve the other.
+  Record the winner and the loser. Variants count as attempts of the unit
+  (all its keys together) for the cap. Not for ordinary failures.
 
 ### 5. Close pass
 After all units merge or defer and the queue has no unfinished entry, run the
@@ -350,6 +392,11 @@ After an interruption:
      Otherwise start attempt `n+1` under the failed-attempt rule of step 2 (a
      returned entry brings its `reason`, check log or conflict list).
    - `.refused.json`: fix the refusal's cause and start attempt `n+1`.
+   - A variant key (`<unit>_a-p<p>`, `<unit>_b-p<p>`) recovers under its own
+     latest attempt. When the other variant's entry is `merged`, cancel it if
+     still live and rename its start file `.aborted.json`; never restart it.
+     Cap counts add all of the unit's keys and skip attempts with a
+     `<key>.infra.<n>` marker.
    - Any other state: follow the run as usual.
 
 ## Hard limits
@@ -358,7 +405,7 @@ After an interruption:
 - Never add dependencies, alter Noa/agent configs, or enable auto-approve flags.
 - Ambiguous requirements: take the safer interpretation and log it; for irreversible choices, leave the run waiting and ask the human.
 - Visual/human-only criteria (UI look, animation, physical device): report as `unconfirmed`, never `met`.
-- Login/plan/quota errors: report to the human; continue unaffected units.
+- Login/plan/quota errors: report to the human; continue unaffected units (other providers' lanes).
 
 ## Finishing
 
@@ -368,10 +415,16 @@ Report in this order:
 3. Check commands run and outcomes (including baseline pre-existing failures).
 4. Every approval sent (run ID, node, digest) and every agent wait answered.
 5. Decisions made on the human's behalf, overruled review findings with rationale, and open human decisions.
-6. Unmerged `noa-workflow/<run-id>` branches (why, with the queue entry's `reason`), the factory directory path and the queue directory (`queue` prints it).
+6. Follow-up tasks recorded (id, origin run ID and key), provider outages and variant winners/losers.
+7. Unmerged `noa-workflow/<run-id>` branches (why, with the queue entry's `reason`), the factory directory path and the queue directory (`queue` prints it).
 
 Before reporting, stop every lane's controller with
 `"$wfc_sh" stop-serve --repo "$lane"`; it stops only a controller that
 `ensure-serve` started. Workflow does not prune its worktrees, the lanes, the
 check worktree and the queue's included; removing them is a manual Git step
 (`git worktree remove`), and the report lists them.
+
+## Changing this skill
+
+Measure a change to this skill, its prompts or the definition with
+[harness-eval.md](harness-eval.md) before adopting it.

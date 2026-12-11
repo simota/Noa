@@ -1,13 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::adapters::fs;
 use crate::model::{Millis, NodeKind, NodeState, Run, RunEvent, RunState};
+use crate::service::PROTOCOL_VERSION;
 
 const MAX_RUN_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BASELINE_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Skipped {
     pub path: PathBuf,
     pub reason: String,
@@ -20,20 +23,25 @@ pub struct Report {
     pub summary: Summary,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunMetrics {
     pub run_id: String,
     pub state: RunState,
+    #[serde(deserialize_with = "required_nullable")]
     pub task_key: Option<String>,
     pub started_at: Millis,
+    #[serde(deserialize_with = "required_nullable")]
     pub lead_time_ms: Option<u64>,
     pub rework_count: u32,
+    #[serde(deserialize_with = "required_nullable")]
     pub first_pass_yield: Option<bool>,
     pub approval_waits: Vec<ApprovalWait>,
     pub approval_pending: Vec<ApprovalPending>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalWait {
     pub node_id: String,
     pub waiting_at: Millis,
@@ -42,29 +50,123 @@ pub struct ApprovalWait {
     pub wait_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalPending {
     pub node_id: String,
     pub since: Millis,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskMetrics {
+    #[serde(deserialize_with = "required_nullable")]
     pub task_key: Option<String>,
     pub run_ids: Vec<String>,
+    #[serde(deserialize_with = "required_nullable")]
     pub lead_time_ms: Option<u64>,
     pub rework_count: u32,
+    #[serde(deserialize_with = "required_nullable")]
     pub first_pass_yield: Option<bool>,
     pub approval_wait_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Summary {
     pub run_count: usize,
+    #[serde(deserialize_with = "required_nullable")]
     pub first_pass_yield_rate: Option<f64>,
+    #[serde(deserialize_with = "required_nullable")]
     pub median_lead_time_ms: Option<u64>,
     pub rework_count: u32,
+    #[serde(deserialize_with = "required_nullable")]
     pub median_approval_wait_ms: Option<u64>,
+}
+
+fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BaselineReport {
+    protocol_version: u64,
+    #[serde(rename = "runs")]
+    _runs: Vec<RunMetrics>,
+    #[serde(rename = "tasks")]
+    _tasks: Vec<TaskMetrics>,
+    summary: Summary,
+    #[serde(rename = "skipped")]
+    _skipped: Vec<Skipped>,
+}
+
+pub fn load_baseline(path: &Path) -> Result<Summary, String> {
+    let bytes = fs::read(path, MAX_BASELINE_BYTES)
+        .map_err(|error| format!("比較元は32 MiB以内の通常ファイルである必要があります: {error}"))?
+        .ok_or("比較元ファイルが見つかりません")?;
+    let baseline: BaselineReport = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("比較元のJSONが不正です: {error}"))?;
+    if baseline.protocol_version != u64::from(PROTOCOL_VERSION) {
+        return Err(format!(
+            "比較元のprotocol_versionは{PROTOCOL_VERSION}が必要です: {}",
+            baseline.protocol_version
+        ));
+    }
+    if baseline
+        .summary
+        .first_pass_yield_rate
+        .is_some_and(|rate| !(0.0..=1.0).contains(&rate))
+    {
+        return Err("比較元のfirst_pass_yield_rateは0から1の範囲が必要です".into());
+    }
+    Ok(baseline.summary)
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Comparison {
+    pub baseline: Summary,
+    pub deltas: SummaryDeltas,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct SummaryDeltas {
+    pub run_count: i128,
+    pub first_pass_yield_rate: Option<f64>,
+    pub median_lead_time_ms: Option<i128>,
+    pub rework_count: i64,
+    pub median_approval_wait_ms: Option<i128>,
+}
+
+impl Comparison {
+    pub fn new(current: &Summary, baseline: Summary) -> Self {
+        let time_delta = |after: Option<u64>, before: Option<u64>| {
+            after
+                .zip(before)
+                .map(|(after, before)| i128::from(after) - i128::from(before))
+        };
+        let deltas = SummaryDeltas {
+            run_count: current.run_count as i128 - baseline.run_count as i128,
+            first_pass_yield_rate: current
+                .first_pass_yield_rate
+                .zip(baseline.first_pass_yield_rate)
+                .map(|(after, before)| after - before),
+            median_lead_time_ms: time_delta(
+                current.median_lead_time_ms,
+                baseline.median_lead_time_ms,
+            ),
+            rework_count: i64::from(current.rework_count) - i64::from(baseline.rework_count),
+            median_approval_wait_ms: time_delta(
+                current.median_approval_wait_ms,
+                baseline.median_approval_wait_ms,
+            ),
+        };
+        Self { baseline, deltas }
+    }
 }
 
 pub fn load(root: &Path, repository: &Path) -> (Vec<Run>, Vec<Skipped>) {
@@ -355,24 +457,7 @@ pub fn table(report: &Report, skipped: &[Skipped]) -> String {
             run.approval_pending.len().to_string(),
         ]);
     }
-    let widths: Vec<usize> = (0..8)
-        .map(|column| {
-            rows.iter()
-                .map(|row| row[column].chars().count())
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let mut output = String::new();
-    for row in &rows {
-        let line: Vec<String> = row
-            .iter()
-            .zip(&widths)
-            .map(|(cell, width)| format!("{cell:<width$}"))
-            .collect();
-        output.push_str(line.join("  ").trim_end());
-        output.push('\n');
-    }
+    let mut output = aligned_rows(&rows);
     let summary = &report.summary;
     output.push_str(&format!(
         "\nruns: {}  fpy: {}  median lead: {}  rework: {}  median approval wait: {}\n",
@@ -394,6 +479,71 @@ pub fn table(report: &Report, skipped: &[Skipped]) -> String {
             item.path.display(),
             item.reason
         ));
+    }
+    output
+}
+
+pub fn comparison_table(current: &Summary, comparison: &Comparison) -> String {
+    let baseline = &comparison.baseline;
+    let deltas = &comparison.deltas;
+    let rate =
+        |rate: Option<f64>| rate.map_or_else(|| "-".into(), |r| format!("{:.2}%", r * 100.0));
+    let time = |ms: Option<u64>| ms.map_or_else(|| "-".into(), |ms| ms.to_string());
+    let time_delta = |ms: Option<i128>| ms.map_or_else(|| "-".into(), |ms| format!("{ms:+}"));
+    let rows = [
+        ["METRIC", "CURRENT", "BASELINE", "DELTA"].map(str::to_owned),
+        [
+            "Run count".into(),
+            current.run_count.to_string(),
+            baseline.run_count.to_string(),
+            format!("{:+}", deltas.run_count),
+        ],
+        [
+            "First-pass yield".into(),
+            rate(current.first_pass_yield_rate),
+            rate(baseline.first_pass_yield_rate),
+            deltas
+                .first_pass_yield_rate
+                .map_or_else(|| "-".into(), |r| format!("{:+.2} pp", r * 100.0)),
+        ],
+        [
+            "Median lead (ms)".into(),
+            time(current.median_lead_time_ms),
+            time(baseline.median_lead_time_ms),
+            time_delta(deltas.median_lead_time_ms),
+        ],
+        [
+            "Rework count".into(),
+            current.rework_count.to_string(),
+            baseline.rework_count.to_string(),
+            format!("{:+}", deltas.rework_count),
+        ],
+        [
+            "Median approval wait (ms)".into(),
+            time(current.median_approval_wait_ms),
+            time(baseline.median_approval_wait_ms),
+            time_delta(deltas.median_approval_wait_ms),
+        ],
+    ];
+    format!("\n{}", aligned_rows(&rows))
+}
+
+fn aligned_rows<const N: usize>(rows: &[[String; N]]) -> String {
+    let widths: [usize; N] = std::array::from_fn(|column| {
+        rows.iter()
+            .map(|row| row[column].chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+    let mut output = String::new();
+    for row in rows {
+        let line: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        output.push_str(line.join("  ").trim_end());
+        output.push('\n');
     }
     output
 }
@@ -432,6 +582,66 @@ mod tests {
     use crate::tasks::TaskOrigin;
 
     const REPOSITORY: &str = "/example/repo";
+
+    #[test]
+    fn comparison_subtracts_every_field_with_signed_deltas() {
+        let before = Summary {
+            run_count: 3,
+            first_pass_yield_rate: Some(0.5),
+            median_lead_time_ms: Some(u64::MAX),
+            rework_count: u32::MAX,
+            median_approval_wait_ms: Some(0),
+        };
+        let after = Summary {
+            run_count: 5,
+            first_pass_yield_rate: Some(0.75),
+            median_lead_time_ms: Some(0),
+            rework_count: 0,
+            median_approval_wait_ms: Some(u64::MAX),
+        };
+        let comparison = Comparison::new(&after, before.clone());
+        assert_eq!(comparison.baseline, before);
+        assert_eq!(
+            comparison.deltas,
+            SummaryDeltas {
+                run_count: 2,
+                first_pass_yield_rate: Some(0.25),
+                median_lead_time_ms: Some(-i128::from(u64::MAX)),
+                rework_count: -i64::from(u32::MAX),
+                median_approval_wait_ms: Some(i128::from(u64::MAX)),
+            }
+        );
+        let json = serde_json::to_string(&comparison).unwrap();
+        assert!(json.contains("\"median_lead_time_ms\":-18446744073709551615"));
+        assert!(json.contains("\"median_approval_wait_ms\":18446744073709551615"));
+        assert!(comparison_table(&after, &comparison).contains("+25.00 pp"));
+    }
+
+    #[test]
+    fn comparison_preserves_nulls_and_measured_zeroes() {
+        let before = Summary {
+            first_pass_yield_rate: Some(0.0),
+            median_lead_time_ms: None,
+            median_approval_wait_ms: Some(0),
+            ..compute(&[]).summary
+        };
+        let after = Summary {
+            first_pass_yield_rate: None,
+            median_lead_time_ms: Some(0),
+            ..before.clone()
+        };
+        let comparison = Comparison::new(&after, before);
+        assert_eq!(
+            serde_json::to_value(comparison.deltas).unwrap(),
+            serde_json::json!({
+                "run_count": 0,
+                "first_pass_yield_rate": null,
+                "median_lead_time_ms": null,
+                "rework_count": 0,
+                "median_approval_wait_ms": 0,
+            })
+        );
+    }
 
     fn definition() -> WorkflowDefinition {
         let mut definition = WorkflowDefinition::standard();
@@ -511,6 +721,27 @@ mod tests {
             .unwrap();
     }
 
+    fn reject(engine: &mut Engine, id: &str, now: Millis) {
+        let run = engine.run();
+        let attempt = run.nodes[id].attempt;
+        let mut findings = Artifact::new(
+            ArtifactKind::Evidence,
+            run.target.digest(),
+            format!("{id} failed"),
+        );
+        findings.data = serde_json::json!({"passed": false});
+        engine
+            .handle(Input::Failed {
+                node_id: id.into(),
+                attempt,
+                message: findings.summary.clone(),
+                retryable: false,
+                outputs: vec![findings],
+                now,
+            })
+            .unwrap();
+    }
+
     fn approve(engine: &mut Engine, current: TargetSnapshot, now: Millis) {
         let digest = engine.approval_digest("approval").unwrap();
         engine
@@ -567,7 +798,7 @@ mod tests {
         let mut engine = started("run-repair", 0, None);
         to_checks(&mut engine, 100);
         complete(&mut engine, "review", 400);
-        fail(&mut engine, "verify", false, 500);
+        reject(&mut engine, "verify", 500);
         assert!(kinds(engine.run()).contains(&"repair"));
         assert_eq!(engine.run().repair_attempts, 1);
         complete(&mut engine, "implement", 600);

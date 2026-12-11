@@ -661,8 +661,6 @@ impl ThemeSettingsLayout {
                     SETTINGS_ROW_H,
                     SETTINGS_FOOTER_H,
                     SETTINGS_DESCRIPTION_H,
-                    SETTINGS_SEARCH_H,
-                    false,
                 );
                 Self {
                     list_rows: 0,
@@ -807,12 +805,11 @@ pub(crate) fn theme_settings_view_model(
 }
 
 /// Settings-mode row-shrink policy (Addendum D-3/FM-04): how many rows fit
-/// `avail` height once the footer, the always-on description line, and
-/// (while active) the search line are reserved — the same floor-of-3
-/// degradation the pre-existing Theme-mode list policy uses, extended to
-/// account for R-5/R-6's new fixed lines so the shrink loop re-solves with
-/// them included. Returns `(row_count, card_height)`.
-#[allow(clippy::too_many_arguments)]
+/// `avail` height once the footer and the always-on description line are
+/// reserved — the same floor-of-3 degradation the pre-existing Theme-mode
+/// list policy uses, extended to account for R-6's fixed description line so
+/// the shrink loop re-solves with it included. Returns
+/// `(row_count, card_height)`.
 pub(crate) fn settings_rows_budget(
     total_rows: usize,
     avail: f64,
@@ -820,11 +817,8 @@ pub(crate) fn settings_rows_budget(
     row_h: f64,
     footer_h: f64,
     description_h: f64,
-    search_h: f64,
-    search_active: bool,
 ) -> (usize, f64) {
-    let extra = description_h + if search_active { search_h } else { 0.0 };
-    let needed = |rows: usize| settings_top + rows as f64 * row_h + footer_h + extra;
+    let needed = |rows: usize| settings_top + rows as f64 * row_h + footer_h + description_h;
     let mut rows = total_rows.max(1);
     while needed(rows) > avail && rows > 3 {
         rows -= 1;
@@ -943,55 +937,62 @@ mod tests {
     }
 
     // FM-04: at the smallest supported pane, the floor-of-3 row budget must
-    // still fit `avail` with the description line (and, while searching,
-    // the search line) included — the AppKit card's `avail` floor is 240.0
-    // (`(pane.h - 24.0).max(240.0)`), so this proves the shrink loop never
-    // needs the "drop description/search before violating the row floor"
-    // fallback D-3 describes; the numbers alone already guarantee it holds.
+    // still fit `avail` with the description line included — the AppKit
+    // card's `avail` floor is 240.0 (`(pane.h - 24.0).max(240.0)`), so this
+    // proves the shrink loop never needs the "drop the description before
+    // violating the row floor" fallback D-3 describes. An open search adds
+    // no line of its own: the query is drawn on the search-hint line above
+    // the rows, so the same layout holds with search open.
     #[test]
     fn settings_rows_budget_floor_of_three_fits_smallest_pane_with_search() {
         let avail = 240.0_f64;
-        let settings_top = 66.0;
-        let row_h = 23.0;
-        let footer_h = 34.0;
-        let description_h = 19.0;
-        let search_h = 16.0;
 
         let (rows, height) = settings_rows_budget(
             3,
             avail,
-            settings_top,
-            row_h,
-            footer_h,
-            description_h,
-            search_h,
-            true,
+            SETTINGS_TOP,
+            SETTINGS_ROW_H,
+            SETTINGS_FOOTER_H,
+            SETTINGS_DESCRIPTION_H,
         );
         assert_eq!(rows, 3);
-        assert!(height <= avail, "needed(3) with search must fit avail");
+        assert!(height <= avail, "needed(3) must fit avail");
+        const {
+            assert!(
+                SETTINGS_SEARCH_TOP + SETTINGS_SEARCH_H <= SETTINGS_TOP,
+                "the search line sits above the first row, not inside the budget"
+            )
+        };
+        let layout = ThemeSettingsLayout::new(
+            avail + 24.0,
+            crate::theme_settings::ThemeSettingsMode::Settings,
+            0,
+            3,
+        );
+        assert_eq!((layout.settings_rows, layout.card_h), (rows, height));
     }
 
     #[test]
     fn settings_rows_budget_shrinks_to_floor_of_three_when_too_small() {
-        let (rows, height) = settings_rows_budget(16, 100.0, 66.0, 23.0, 34.0, 19.0, 16.0, false);
+        let (rows, height) = settings_rows_budget(16, 100.0, 66.0, 23.0, 34.0, 19.0);
         assert_eq!(rows, 3, "never shrinks below the floor of 3 rows");
         assert!(height <= 100.0f64.max(240.0));
     }
 
     #[test]
     fn settings_rows_budget_shows_every_row_when_it_fits() {
-        let (rows, _) = settings_rows_budget(16, 1000.0, 66.0, 23.0, 34.0, 19.0, 16.0, false);
+        let (rows, _) = settings_rows_budget(16, 1000.0, 66.0, 23.0, 34.0, 19.0);
         assert_eq!(rows, 16);
     }
 
     // Radar edge case: the two tests above only exercise the shrink loop's
     // extremes (fits everything, or bottoms out at the floor of 3). This
-    // pins a middle value — the AppKit floor pane (240.0) without search —
+    // pins a middle value — the AppKit floor pane (240.0) —
     // to prove the decrement loop actually converges to the row count that
     // fits, rather than always landing on one of the two extremes.
     #[test]
     fn settings_rows_budget_shrinks_partially_to_the_row_count_that_fits() {
-        let (rows, height) = settings_rows_budget(16, 240.0, 66.0, 23.0, 34.0, 19.0, 16.0, false);
+        let (rows, height) = settings_rows_budget(16, 240.0, 66.0, 23.0, 34.0, 19.0);
         assert_eq!(
             rows, 5,
             "must land strictly between the floor (3) and the full count (16)"

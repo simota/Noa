@@ -108,7 +108,7 @@ impl PlanForm {
             Some(column),
             Label::new("Noaに計画を依頼")
                 .font_size(crate::appearance::font(15.0))
-                .weight(700)
+                .weight(crate::chrome::text::STRONG)
                 .wrap(true),
         );
         let input = tree.insert(
@@ -147,7 +147,8 @@ impl PlanForm {
         };
         let planner = tree.insert(
             Some(input),
-            PopUpButton::new(labels).control_size(ControlSize::Small),
+            PopUpButton::new(labels)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
         );
         tree.set_autosave_name(planner, "tasks/plan/planner");
         let generation = tree.insert(Some(input), Container::new(style::row(8.0)));

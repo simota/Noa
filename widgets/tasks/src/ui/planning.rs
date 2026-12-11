@@ -468,7 +468,7 @@ impl Tasks {
             Some(host),
             Label::new(format!("{label} · {} 件", visible.len()))
                 .font_size(crate::appearance::font(12.0))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         if !self.planning.checked.is_empty() {
             self.tree.insert(
@@ -483,7 +483,7 @@ impl Tasks {
                     PopUpButton::new(
                         std::iter::once("状態を一括変更").chain(Workflow::ALL.map(Workflow::label)),
                     )
-                    .control_size(ControlSize::Small),
+                    .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
                 ),
             );
             self.planning.bulk_priority = Some(
@@ -493,7 +493,7 @@ impl Tasks {
                         std::iter::once("優先度を一括変更")
                             .chain(Priority::ALL.map(Priority::label)),
                     )
-                    .control_size(ControlSize::Small),
+                    .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
                 ),
             );
             let clear_selection = self.tree.insert(
@@ -515,7 +515,7 @@ impl Tasks {
                             .position(|s| *s == self.planning.sort)
                             .unwrap_or(0),
                     )
-                    .control_size(ControlSize::Small),
+                    .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
             ),
         );
         if self.planning.workspace.can_undo() {
@@ -796,7 +796,7 @@ impl Tasks {
             Some(host),
             Label::new("現在のビューを保存")
                 .font_size(crate::appearance::font(16.0))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         self.tree.insert(
             Some(host),

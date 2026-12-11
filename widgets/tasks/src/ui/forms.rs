@@ -19,6 +19,7 @@ use super::Intent;
 use super::auto::{Auto, Env};
 use super::style::{self, DETAIL_WIDTH, gap};
 use super::task_plan::{self, PlanForm};
+use crate::chrome::emphasis::{self, Emphasis};
 
 /// What a message did to the form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +174,7 @@ impl Form {
             Some(column),
             Label::new(self.heading.clone())
                 .font_size(crate::appearance::font(15.0))
-                .weight(700)
+                .weight(crate::chrome::text::STRONG)
                 .wrap(true),
         );
         let field_width = DETAIL_WIDTH - 40.0;
@@ -232,7 +233,7 @@ impl Form {
                         agents.iter().map(|a| a.command()),
                         SegmentMode::SelectOne,
                     )
-                    .control_size(ControlSize::Small)
+                    .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                     .with_selected(&[0]),
                 );
                 if let Some(auto) = &mut self.auto {
@@ -245,7 +246,7 @@ impl Form {
                         ISOLATIONS.map(|(label, _)| label),
                         SegmentMode::SelectOne,
                     )
-                    .control_size(ControlSize::Small)
+                    .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                     .with_selected(&[0]),
                 );
                 muted(
@@ -273,7 +274,7 @@ impl Form {
         let buttons = tree.insert(Some(column), Container::new(style::row(8.0)));
         let submit = tree.insert(
             Some(buttons),
-            Button::new(submit_label).default_button(true),
+            emphasis::button(submit_label, Emphasis::Primary).default_button(true),
         );
         let cancel = tree.insert(Some(buttons), Button::new("キャンセル (Esc)"));
         self.ids.set(Some(Ids {

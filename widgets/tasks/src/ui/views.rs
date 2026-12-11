@@ -484,7 +484,7 @@ pub(super) fn calendar(
         Some(head),
         Label::new(format!("{year}年{m}月"))
             .font_size(crate::appearance::font(15.0))
-            .weight(700),
+            .weight(crate::chrome::text::STRONG),
     );
     style::spacer(tree, head);
     let mode_control = tree.insert(
@@ -493,7 +493,7 @@ pub(super) fn calendar(
             CalendarMode::ALL.map(CalendarMode::label),
             SegmentMode::SelectOne,
         )
-        .control_size(ControlSize::Small)
+        .control_size(crate::chrome::controls::control_size(ControlSize::Small))
         .with_selected(&[CalendarMode::ALL
             .iter()
             .position(|m| *m == mode)
@@ -537,7 +537,7 @@ pub(super) fn calendar(
             Some(scroll),
             Label::new(format!("{} のすべての予定・実績", dates::month_day(day)))
                 .font_size(crate::appearance::font(13.0))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         for (_, item) in happened
             .iter()
@@ -598,7 +598,11 @@ pub(super) fn calendar(
                 Some(cell),
                 Label::new(dates::day_of(day).day.to_string())
                     .font_size(crate::appearance::font(11.0))
-                    .weight(if today { 700 } else { 400 })
+                    .weight(if today {
+                        crate::chrome::text::STRONG
+                    } else {
+                        400
+                    })
                     .color(if in_month { Role::Text } else { Role::Muted }),
             );
             let items: Vec<&(Millis, Happened)> = happened
@@ -664,7 +668,7 @@ pub(super) fn calendar(
             Some(scroll),
             Label::new(format!("期限なし · {} 件", undated.len()))
                 .font_size(crate::appearance::font(13.0))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         for task in undated {
             let button = tree.insert(

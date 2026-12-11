@@ -511,6 +511,27 @@ mod tests {
             .unwrap();
     }
 
+    fn reject(engine: &mut Engine, id: &str, now: Millis) {
+        let run = engine.run();
+        let attempt = run.nodes[id].attempt;
+        let mut findings = Artifact::new(
+            ArtifactKind::Evidence,
+            run.target.digest(),
+            format!("{id} failed"),
+        );
+        findings.data = serde_json::json!({"passed": false});
+        engine
+            .handle(Input::Failed {
+                node_id: id.into(),
+                attempt,
+                message: findings.summary.clone(),
+                retryable: false,
+                outputs: vec![findings],
+                now,
+            })
+            .unwrap();
+    }
+
     fn approve(engine: &mut Engine, current: TargetSnapshot, now: Millis) {
         let digest = engine.approval_digest("approval").unwrap();
         engine
@@ -567,7 +588,7 @@ mod tests {
         let mut engine = started("run-repair", 0, None);
         to_checks(&mut engine, 100);
         complete(&mut engine, "review", 400);
-        fail(&mut engine, "verify", false, 500);
+        reject(&mut engine, "verify", 500);
         assert!(kinds(engine.run()).contains(&"repair"));
         assert_eq!(engine.run().repair_attempts, 1);
         complete(&mut engine, "implement", 600);

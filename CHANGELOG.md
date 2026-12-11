@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.37] - 2026-12-12
+
+The factory runs its units side by side and merges only what its checks
+passed, and the widgets share one set of chrome, state wording and keys.
+
+### Added
+
+- `workflow-control` gains `enqueue`, `integrate` and `queue`: an approved
+  run is merged through a durable queue, and only the merge commit its
+  check passed reaches the branch. (#360)
+- `workflow-control wait` blocks until a run needs its follower and prints
+  a summary instead of the whole view. (#361)
+- Saved metrics reports can be compared across harness evaluations to
+  measure quality and timing changes on fixed task sets. (#362)
+
+### Changed
+
+- noa-factory runs units side by side, each in a lane with its own
+  worktree and controller, and merges them through the integration queue;
+  the human's checkout is no longer switched or required to be clean.
+  (#360, #361)
+- Workflow, Repo Browser, Discussion, Competition, Review and Agent Usage
+  share one header band, toned state tags and Japanese state wording, and
+  fit their window instead of pushing the status bar out. (#359)
+- Settings rows are grouped under section headings. (#359)
+- The widgets build against noa-gpui 0.4.0. (#358)
+- The landing page shows the board's fan-out diagram. (#357)
+
+### Fixed
+
+- A Plan, Review or Verify agent that died without a report (crash, login,
+  plan or quota) is retried instead of being read as a failed verdict that
+  reset Implement and used up a repair attempt. (#362)
+- A follower keeps following a failed run while a sibling check still
+  works, and the factory's own checks no longer leave files in a lane
+  that made the next run there fail. (#361)
+
 ## [0.9.36] - 2026-12-10
 
 The board's fan-out diagram reads as a dashboard: each worker's state

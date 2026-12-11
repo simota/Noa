@@ -559,7 +559,7 @@ impl Engine {
             }
             Input::UserContinue { at } => {
                 if !self.session.hold {
-                    return rejected("ラウンド後に停止していません");
+                    return rejected("ラウンドごとに停止していません");
                 }
                 if !self.session.waits_to_continue() {
                     return rejected("ラウンドはまだ進行中です");

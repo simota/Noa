@@ -787,6 +787,7 @@ impl Discussion {
         if let Some(installed) = installed {
             self.installed_known(installed, text);
         }
+        let answered = latest.is_some() || !notices.is_empty();
         let listed = history.is_some();
         let mut stale = false;
         if let Some(listed) = history {
@@ -797,9 +798,6 @@ impl Discussion {
             if id(&snapshot.session) != id(&self.session) {
                 self.switched(snapshot.session.is_none());
             }
-            if self.link != snapshot.link {
-                self.stored_running = runs_elsewhere(&snapshot.link);
-            }
             self.link = snapshot.link;
             self.session = snapshot.session;
             if self.session.is_none() {
@@ -808,6 +806,11 @@ impl Discussion {
             self.note_debates();
             self.settle_intervention();
             stale |= self.built != Some((self.session_key(), self.link.clone()));
+        }
+        let running = runs_elsewhere(&self.link);
+        if self.stored_running != running {
+            self.stored_running = running;
+            stale = true;
         }
         // A new list is shown on the start view, also when a snapshot in the
         // same poll left the view as it was built (the start view's first
@@ -826,6 +829,24 @@ impl Discussion {
         self.poll_auto(text);
         for notice in notices {
             self.toast(notice);
+        }
+        if answered {
+            self.show_session_hold();
+        }
+    }
+
+    fn show_session_hold(&mut self) {
+        let Some(hold) = self.session.as_ref().map(|s| s.hold) else {
+            return;
+        };
+        if let Some(switch) = self
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::SetHold(_)))
+            .map(|(id, _)| *id)
+        {
+            self.tree
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
         }
     }
 
@@ -1192,10 +1213,8 @@ impl Discussion {
         match (action, message.downcast_ref::<Toggled>()) {
             (Some(Action::SetHold(_)), Some(Toggled(hold))) => {
                 self.run(Action::SetHold(*hold), text);
-                if let Some(session) = &self.session {
-                    let held = session.hold;
-                    self.tree
-                        .update::<Switch, _>(message.source, |switch, cx| switch.set_on(cx, held));
+                if !matches!(self.source, Source::Live(_)) {
+                    self.show_session_hold();
                 }
             }
             (Some(action), _) => self.run(action, text),

@@ -114,7 +114,7 @@ Why a second step: the lead scores blind, so a verdict written in the scorecard 
 ### L1-6. Interventions, holds, +N rounds (engine behaviour)
 
 1. Interventions: the composer offers 全員, 審判全員 (every judge id), each judge by id when there are two or more, and each contestant. A judge brief lists every intervention up to its round with its addressees, as today. An intervention posted while judges are judging reaches the briefs issued after it: the verdict brief, and next round's briefs. It does not reach a judge brief already sent (today's rule).
-2. ラウンド後に停止: the hold applies after the round is `Closed`, so after the combined judgment of a non-deciding round. `waits_to_continue` is unchanged.
+2. ラウンドごとに停止: the hold applies after the round is `Closed`, so after the combined judgment of a non-deciding round. `waits_to_continue` is unchanged.
 3. +1 / +3: unchanged rules (`extendable`), plus L1-5.5. After a verdict that ended the competition at its limit, an extension clears the winner as today. The verdict stays with its round, and the new last round is a deciding round with its own verdict step.
 4. 再試行 in `Judging` resets every failed judge brief, or the failed verdict brief.
 

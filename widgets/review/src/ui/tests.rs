@@ -4187,12 +4187,24 @@ fn a_demo_says_so_where_a_live_screen_shows_its_noa_link() {
 }
 
 #[test]
-fn return_on_a_finished_review_that_needs_fixes_asks_the_first_agent_for_the_must_fix() {
+fn return_on_a_finished_review_that_needs_fixes_asks_no_agent_and_the_primary_button_does() {
     let session = crate::demo::session();
     let must_fix = session.verdict().unwrap().must_fix.clone();
     let (mut screen, link) = live_with_dirs(session);
     let (first, _) = fix_actions(&screen)[0].clone();
+    let primary = Action::RequestFix {
+        agent: first,
+        scope: FixScope::MustFix,
+    };
+    let id = widget_for(&screen, &primary).unwrap();
+    assert!(
+        noa_gpui_core::Widget::key_equivalent(screen.tree.get::<Button>(id).unwrap()).is_none(),
+        "the must-fix request takes no key"
+    );
+    screen.tree.set_focus(None);
     press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), vec![]);
+    press_button(&mut screen, &primary);
     let sent = commands(&link);
     let [Command::RequestFix(req)] = sent.as_slice() else {
         panic!("{sent:?}");
@@ -4262,4 +4274,77 @@ fn the_round_phase_stays_readable_whole_when_the_status_bar_cuts_it() {
         screen.tree.accessible_label(notice).as_deref(),
         Some(shown.as_str())
     );
+}
+
+fn hold_switch(screen: &Review) -> WidgetId {
+    screen
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::SetHold(_)))
+        .map(|(id, _)| *id)
+        .unwrap()
+}
+
+fn hold_shown(screen: &Review) -> bool {
+    screen
+        .tree
+        .get::<noa_gpui_core::widgets::Switch>(hold_switch(screen))
+        .unwrap()
+        .is_on()
+}
+
+#[test]
+fn toggling_the_hold_twice_before_the_runner_answers_sends_each_new_state() {
+    let (mut screen, link) = live_with(crate::demo::held());
+    let hold = screen.session.as_ref().unwrap().hold;
+    let switch = hold_switch(&screen);
+    screen.tree.set_focus(Some(switch));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(
+        commands(&link),
+        vec![Command::SetHold { hold: !hold }, Command::SetHold { hold },]
+    );
+}
+
+#[test]
+fn a_refused_hold_change_shows_the_sessions_hold_again() {
+    let mut screen = Review::demo_held();
+    let hold = screen.session.as_ref().unwrap().hold;
+    let switch = hold_switch(&screen);
+    screen.tree.set_focus(Some(switch));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(hold_shown(&screen), hold, "the demo sends nothing");
+
+    let (mut screen, link) = live_with(crate::demo::held());
+    let switch = hold_switch(&screen);
+    screen.tree.set_focus(Some(switch));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(hold_shown(&screen), !hold, "it shows the change asked for");
+    link.notices
+        .send((0, "レビューは終了しています".to_owned()))
+        .unwrap();
+    screen.poll_live(&mut TextStore::new(Default::default()));
+    assert_eq!(hold_shown(&screen), hold, "the runner refused it");
+}
+
+#[test]
+fn a_stored_review_another_window_runs_does_not_say_no_agent_runs() {
+    let root = std::env::temp_dir().join(format!("noa-review-busy-note-{}", std::process::id()));
+    let dir = stored_unfinished(&root);
+    let (_held, _) = Store::open(&dir).unwrap();
+    let (channel, _link) = Channel::fake();
+    let screen = stored_ready(channel, &dir);
+    assert!(screen.read_only);
+    let sentence = screen
+        .tree
+        .get::<Label>(screen.status.sentence)
+        .unwrap()
+        .text()
+        .to_owned();
+    assert!(
+        !sentence.contains("エージェントは動いていません"),
+        "{sentence}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

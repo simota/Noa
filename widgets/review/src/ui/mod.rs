@@ -1789,11 +1789,7 @@ impl Review {
             return Presence::demo("組み込みのデータです。実エージェントは起動しません");
         }
         if self.read_only {
-            return Presence::new(
-                "閲覧専用",
-                Tone::Neutral,
-                "保存された記録を表示しています。エージェントは動いていません",
-            );
+            return Presence::new("閲覧専用", Tone::Neutral, "保存された記録を表示しています");
         }
         match &self.link {
             Link::Live => Presence::new("Noa 接続中", Tone::Neutral, ""),
@@ -1945,6 +1941,7 @@ impl Review {
             self.refresh_past();
             self.built = None;
         }
+        let answered = latest.is_some() || !notices.is_empty();
         if let Some(snapshot) = latest {
             self.link = snapshot.link;
             if self.read_only {
@@ -1984,6 +1981,24 @@ impl Review {
             }
         }
         self.rebuild_if_changed(text);
+        if answered {
+            self.show_session_hold();
+        }
+    }
+
+    fn show_session_hold(&mut self) {
+        let Some(hold) = self.session.as_ref().map(|s| s.hold) else {
+            return;
+        };
+        if let Some(switch) = self
+            .actions
+            .iter()
+            .find(|(_, action)| matches!(action, Action::SetHold(_)))
+            .map(|(id, _)| *id)
+        {
+            self.tree
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
+        }
     }
 
     fn rebuild_if_changed(&mut self, text: &mut TextStore) {
@@ -2369,7 +2384,12 @@ impl Review {
                 self.rebuild(text);
             }
             Action::FocusPane(part) => self.send_cmd(Command::Focus { part }),
-            Action::SetHold(hold) => self.send_cmd(Command::SetHold { hold }),
+            Action::SetHold(hold) => {
+                self.send_cmd(Command::SetHold { hold });
+                if !matches!(self.source, Source::Live(_)) {
+                    self.show_session_hold();
+                }
+            }
             Action::Continue => self.send_cmd(Command::Continue),
             Action::ClosePanes => self.send_cmd(Command::ClosePanes),
             Action::OpenOriginalTask => {
@@ -2645,6 +2665,10 @@ impl Screen for Review {
                 .find(|(id, _)| *id == message.source)
                 .cloned()
         {
+            let action = match (message.downcast_ref::<Toggled>(), action) {
+                (Some(Toggled(on)), Action::SetHold(_)) => Action::SetHold(*on),
+                (_, action) => action,
+            };
             let had_focus = self.tree.focused() == Some(message.source);
             let again = pressed_again(
                 &action,

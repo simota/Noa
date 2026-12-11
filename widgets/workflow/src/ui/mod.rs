@@ -26,9 +26,11 @@ use workflow::runner::{Connection, Intent, View};
 
 use editor::Editor;
 
+use crate::chrome::alert::{self, Alert};
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::header::{self, Header};
+use crate::chrome::link;
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::status::{self, Presence, StatusBar};
 use crate::chrome::text::Text;
@@ -208,6 +210,8 @@ pub(crate) struct WorkflowScreen {
     tree: UiTree,
     header: Chrome,
     status_bar: StatusBar,
+    alert: Alert,
+    problem: Option<(Look, String)>,
     view_tabs: Vec<Tab>,
     views: Option<WidgetId>,
     body: WidgetId,
@@ -458,6 +462,7 @@ impl WorkflowScreen {
             Container::new(style::root()).background(Role::Background),
         );
         let header = insert_chrome(&mut tree, root);
+        let (alert, _) = alert::alert(&mut tree, root);
         let palette = tree.insert(
             Some(root),
             Container::wrapping_row(8.0, 8.0)
@@ -499,6 +504,8 @@ impl WorkflowScreen {
             tree,
             header,
             status_bar,
+            alert,
+            problem: None,
             view_tabs: Vec::new(),
             views: None,
             body,
@@ -580,13 +587,7 @@ impl WorkflowScreen {
         self.actions.push((id, action));
         id
     }
-    fn state_row(
-        &mut self,
-        parent: WidgetId,
-        subject: Option<String>,
-        look: Look,
-        detail: Option<String>,
-    ) {
+    fn state_row(&mut self, parent: WidgetId, subject: Option<String>, look: Look) {
         let row = self.tree.insert(
             Some(parent),
             Container::row()
@@ -597,14 +598,6 @@ impl WorkflowScreen {
             self.tree.insert(Some(row), Text::Body.label(subject));
         }
         state_mark(&mut self.tree, row, look);
-        if let Some(detail) = detail {
-            self.tree.insert(Some(row), Text::Note.label(detail));
-        }
-    }
-    fn tag(&mut self, parent: WidgetId, text: impl Into<String>, tone: Tone) {
-        let row = self.tree.insert(Some(parent), Container::row());
-        self.tree
-            .insert(Some(row), Tag::new(text.into()).tone(tone));
     }
     fn section(&mut self, parent: WidgetId, title: &str) {
         self.tree.insert(Some(parent), Text::Heading.label(title));
@@ -731,39 +724,33 @@ impl WorkflowScreen {
 
     fn presence(&self) -> Presence {
         if self.saved_sample {
-            return Presence::demo("保存済み実行のサンプル。読み取り専用で実処理は行いません");
+            return Presence::demo("保存済み実行のサンプル。閲覧専用で実処理は行いません");
         }
         if self.demo {
             return Presence::demo("実エージェントの起動・PR作成は行いません");
         }
-        let (word, tone, sentence) = if self.is_saved_run() {
-            (
-                "読み取り専用",
-                Tone::Neutral,
-                "エージェントの起動や結果の再利用は行いません",
-            )
-        } else if !self.view.can_control && self.channel.is_some() {
-            (
+        if self.is_saved_run() {
+            return Presence::read_only("エージェントの起動や結果の再利用は行いません");
+        }
+        if !self.view.can_control && self.channel.is_some() {
+            return Presence::new(
                 "監視中",
                 Tone::Warning,
                 "実行サービスの操作権を待っています。変更操作はできません",
-            )
-        } else if self.view.deferred {
-            (
+            );
+        }
+        if self.view.deferred {
+            return Presence::new(
                 "開始待ち",
                 Tone::Neutral,
                 "保存済みの実行は自動再開しません",
-            )
-        } else {
-            match self.view.connection {
-                Connection::Connected => ("Noa 接続済み", Tone::Neutral, ""),
-                Connection::Connecting => ("接続中", Tone::Neutral, ""),
-                Connection::Disconnected(_) => {
-                    ("Noa 未接続", Tone::Critical, "実行サービスに接続できません")
-                }
-            }
-        };
-        Presence::new(word, tone, sentence)
+            );
+        }
+        match &self.view.connection {
+            Connection::Connected => link::connected(""),
+            Connection::Connecting => link::connecting(""),
+            Connection::Disconnected(reason) => link::disconnected(reason.clone()),
+        }
     }
 
     fn available_tabs(&self) -> Vec<Tab> {
@@ -798,7 +785,7 @@ impl WorkflowScreen {
         let attention = look.needs_attention();
         self.tree
             .update::<Tag, _>(self.header.state_tag, |tag, cx| {
-                tag.set_text(cx, look.label);
+                tag.set_text(cx, look.label.clone());
                 tag.set_tone(cx, look.tone);
             });
         let ink = look.ink(self.tree.theme());
@@ -852,8 +839,6 @@ impl WorkflowScreen {
         let validation = self.editor.definition.validate();
         let default = if read_only {
             "保存済みの実行を閲覧しています · 工程を選ぶと成果物と根拠を確認できます".into()
-        } else if self.editor.conflict {
-            "保存競合があります。ドラフトを保持しています。フロー設定から保存済みの内容を確認してください。".into()
         } else if let Some(source) = &self.editor.source {
             format!("接続元: {source}  ·  接続先の入力ポートを選択  ·  Escで解除")
         } else if !validation.is_empty() {
@@ -883,9 +868,22 @@ impl WorkflowScreen {
             self.notice.clone()
         };
         let presence = self.presence();
-        status::show_status(&mut self.tree, &self.status_bar, &presence, &footer);
-        self.tree
-            .set_accessible_label(self.status_bar.notice, footer);
+        status::show_status(&mut self.tree, &self.status_bar, Some(&presence), &footer);
+        let alert = self.problem.clone().or_else(|| {
+            self.editor.conflict.then(|| {
+                (
+                    Look::new(Tone::Warning, "保存競合"),
+                    "別の場所で保存された内容と競合しました。編集中のドラフトは保持しています。フロー設定の「保存済みの内容に戻す」で、保存済みの内容を確認できます。".to_string(),
+                )
+            })
+        });
+        alert::show_alert(
+            &mut self.tree,
+            &self.alert,
+            alert
+                .as_ref()
+                .map(|(look, body)| (look.clone(), body.as_str())),
+        );
         self.tree.set_enabled(
             self.header.save,
             (self.demo || self.channel.is_some())
@@ -1677,13 +1675,15 @@ impl WorkflowScreen {
                     host,
                     None,
                     Look::new(Tone::Success, "✓ 接続と実行条件を確認済み"),
-                    None,
                 );
             } else {
-                self.tag(
+                self.state_row(
                     host,
-                    format!("! 実行前に修正が必要: {}件", issues.len()),
-                    Tone::Critical,
+                    None,
+                    Look::new(
+                        Tone::Critical,
+                        format!("! 実行前に修正が必要: {}件", issues.len()),
+                    ),
                 );
             }
             for issue in issues {
@@ -1952,10 +1952,13 @@ impl WorkflowScreen {
                     && self.applied_plan.as_deref() != Some(&plan.id)
             });
             if blocked && let Some(previous) = &run {
-                self.tag(
+                self.state_row(
                     host,
-                    "! 以前の実行が終わっていないため、新しい実行は開始できません",
-                    Tone::Warning,
+                    None,
+                    Look::new(
+                        Tone::Warning,
+                        "! 以前の実行が終わっていないため、新しい実行は開始できません",
+                    ),
                 );
                 self.build_previous_run(host, previous, can_start);
             }
@@ -2016,7 +2019,7 @@ impl WorkflowScreen {
             return;
         };
         if let Some(reason) = &run.limit_reason {
-            self.tag(host, "! 上限に達しました", Tone::Critical);
+            self.state_row(host, None, Look::new(Tone::Critical, "! 上限に達しました"));
             self.label(host, reason, 12.0, false);
         }
         if self.view.deferred {
@@ -2113,11 +2116,14 @@ impl WorkflowScreen {
         };
         self.section(host, "選択中の工程");
         self.label(host, &node.title, 17.0, false);
+        let look = style::state_look(state.state);
         self.state_row(
             host,
             None,
-            style::state_look(state.state),
-            Some(format!("試行 {}", state.attempt)),
+            Look::new(
+                look.tone,
+                format!("{} · 試行 {}", look.label, state.attempt),
+            ),
         );
         self.label(host, &state.message, 12.0, true);
         if node.kind == NodeKind::Approval && state.state == NodeState::Waiting {
@@ -2132,7 +2138,6 @@ impl WorkflowScreen {
                         host,
                         Some(candidate.title.clone()),
                         style::state_look(result.state),
-                        None,
                     );
                     for output in &result.outputs {
                         self.label(host, clipped(&output.summary, 700), 11.0, true);
@@ -2665,6 +2670,7 @@ impl WorkflowScreen {
             self.apply_form()?;
         }
         self.notice.clear();
+        self.problem = None;
         match action {
             Action::Prepare => {
                 if self.is_saved_run() || !self.can_start_run() && !self.planning_busy() {
@@ -3030,7 +3036,7 @@ impl WorkflowScreen {
 
     fn do_action(&mut self, action: Action, text: &mut TextStore) {
         if let Err(message) = self.act(action, text) {
-            self.notice = message;
+            self.problem = Some((Look::new(Tone::Critical, "実行できませんでした"), message));
         }
         self.status();
     }
@@ -3039,6 +3045,7 @@ impl WorkflowScreen {
         let planning_changed = self.view.planning != view.planning;
         let plan_replaced = self.view.planning.as_ref().map(|plan| &plan.id)
             != view.planning.as_ref().map(|plan| &plan.id);
+        let generation_refused = self.generation_pending && !plan_replaced && view.notice.is_some();
         if self.generation_pending && (plan_replaced || view.notice.is_some()) {
             self.generation_pending = false;
         }
@@ -3053,7 +3060,7 @@ impl WorkflowScreen {
         let before = self.editor.definition.clone();
         self.editor
             .receive(&view.definition, view.version, self.form.dirty);
-        if view.notice.as_ref().is_some_and(|notice| {
+        let save_refused = view.notice.as_ref().is_some_and(|notice| {
             [
                 "表示後に",
                 "保存",
@@ -3063,10 +3070,21 @@ impl WorkflowScreen {
             ]
             .iter()
             .any(|prefix| notice.starts_with(prefix))
-        }) {
+        });
+        if save_refused {
             self.editor.reject_save();
         }
-        if let Some(notice) = &view.notice {
+        let refused = save_refused
+            || generation_refused
+            || self.start_pending && view.notice.is_some()
+            || matches!(view.connection, Connection::Disconnected(_));
+        if let Some(notice) = view.notice.clone().filter(|_| refused) {
+            self.problem = Some((
+                Look::new(Tone::Critical, "受け付けられませんでした"),
+                notice,
+            ));
+            self.notice.clear();
+        } else if let Some(notice) = &view.notice {
             self.notice = notice.clone();
         } else if self.notice.starts_with("操作を受け付けました") {
             self.notice.clear();
@@ -3556,6 +3574,7 @@ impl Screen for WorkflowScreen {
                     }
                 }
                 self.notice.clear();
+                self.problem = None;
                 self.status();
             }
         } else if message.downcast_ref::<ButtonClicked>().is_some()

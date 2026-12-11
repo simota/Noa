@@ -1451,7 +1451,7 @@ fn demo_and_connection_states_are_named_once_in_the_status_bar() {
     let mut screen = WorkflowScreen::saved(workflow::model::Run::demo());
     let mut text = TextStore::new(Default::default());
     screen.prepare(Size::new(1280.0, 860.0), &mut text);
-    assert_eq!(presence(&screen), "読み取り専用");
+    assert_eq!(presence(&screen), "閲覧専用");
     let mut screen = WorkflowScreen::unavailable(
         PathBuf::from("/example/Noa"),
         "保存先を読み取れません".into(),
@@ -1648,4 +1648,39 @@ fn a_state_change_follows_the_new_wait_until_a_wheel_or_scrollbar_moves_the_canv
     screen.prepare(size, &mut text);
     assert_eq!(canvas_position(&screen), moved);
     assert!(!screen.canvas_follow);
+}
+
+#[test]
+fn a_refused_action_and_a_save_conflict_are_told_whole_in_the_alert_band() {
+    let size = Size::new(720.0, 640.0);
+    let (mut screen, mut text) = prepared("planning");
+    screen.prepare(size, &mut text);
+    let band_text = |screen: &WorkflowScreen| {
+        (!screen.tree.is_hidden(screen.alert.band)).then(|| {
+            screen
+                .tree
+                .get::<Label>(screen.alert.body)
+                .unwrap()
+                .text()
+                .to_string()
+        })
+    };
+    assert_eq!(band_text(&screen), None);
+
+    screen.objective.clear();
+    screen.do_action(Action::Generate, &mut text);
+    screen.prepare(size, &mut text);
+    let refusal = band_text(&screen).unwrap();
+    assert!(refusal.contains("依頼を入力"), "{refusal}");
+    let band = screen.bounds(screen.alert.band).unwrap();
+    assert!(band.width <= size.width && band.height > 0.0);
+
+    screen.do_action(Action::Tab(Tab::Build), &mut text);
+    screen.prepare(size, &mut text);
+    assert_eq!(band_text(&screen), None);
+
+    screen.editor.conflict = true;
+    screen.status();
+    screen.prepare(size, &mut text);
+    assert!(band_text(&screen).unwrap().contains("保存済みの内容に戻す"));
 }

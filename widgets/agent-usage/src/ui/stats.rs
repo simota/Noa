@@ -325,8 +325,7 @@ fn flex(grow: f32) -> Style {
     }
 }
 
-/// The width a KPI asks for before its row shares out the rest; it grows
-/// with the user's text size.
+/// The width a KPI card asks for before the row shares out the rest.
 fn kpi_basis(title: &str) -> f32 {
     crate::appearance::font(match title {
         "総トークン" => 290.0,
@@ -344,7 +343,6 @@ fn kpi_grow(title: &str) -> f32 {
     }
 }
 
-/// The value of a KPI under its title, then its detail lines.
 fn kpi(tree: &mut UiTree, parent: WidgetId, title: &str, value: &str, detail: &str) {
     caption(tree, parent, title);
     tree.insert(
@@ -365,9 +363,7 @@ fn kpi(tree: &mut UiTree, parent: WidgetId, title: &str, value: &str, detail: &s
     }
 }
 
-/// The counts side by side in one card, then tokens and cost, each a card
-/// with its breakdown: cards of one line hold the same kind of content, so
-/// none stands taller than its text.
+/// The counts in one card, then a card each for tokens and cost.
 fn kpi_row(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
     let all = kpis(report);
     let counts = card(tree, parent, Style::default());

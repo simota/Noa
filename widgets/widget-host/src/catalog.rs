@@ -29,7 +29,6 @@ pub struct Catalog {
     alert: Alert,
 }
 
-/// The catalogue only reads definitions and fixtures.
 fn viewing() -> Presence {
     crate::chrome::readonly::read_only("定義とフィクスチャを読むだけです。")
 }
@@ -90,7 +89,6 @@ impl Catalog {
         status::show_status(&mut self.tree, &self.bar, Some(&viewing()), &message.into());
     }
 
-    /// A failure the person has to act on, in full in the alert band.
     fn problem(&mut self, word: &'static str, message: impl Into<String>) {
         let message = message.into();
         let look = Look::new(Tone::Critical, word);

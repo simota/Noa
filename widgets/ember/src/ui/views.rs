@@ -31,9 +31,7 @@ const REUSING: &str = "再利用の準備が終わるまで待ってください
 const DIFFING: &str = "差分を読み込んでいます";
 const CHANGE_NEEDS_GIT: &str = "「変更を依頼」は、Git のプロジェクトを選ぶと使えます。";
 
-/// Whether an action can run now.
 pub(super) enum Gate {
-    /// Not one this screen enables or disables.
     Untouched,
     Open,
     Blocked(&'static str),
@@ -87,7 +85,6 @@ pub(super) fn label(
     )
 }
 
-/// An ordinary action: a bordered pill, so it reads as something to press.
 pub(super) fn button(
     tree: &mut UiTree,
     parent: WidgetId,
@@ -98,8 +95,6 @@ pub(super) fn button(
     styled_button(tree, parent, title, Emphasis::Normal, action, actions)
 }
 
-/// A supporting action or a switch between pages and filters: text that
-/// shows its pill when hovered or selected.
 pub(super) fn quiet_button(
     tree: &mut UiTree,
     parent: WidgetId,
@@ -110,7 +105,6 @@ pub(super) fn quiet_button(
     styled_button(tree, parent, title, Emphasis::Quiet, action, actions)
 }
 
-/// The one action an area exists for: a filled pill.
 pub(super) fn primary_button(
     tree: &mut UiTree,
     parent: WidgetId,
@@ -140,8 +134,6 @@ fn styled_button(
     id
 }
 
-/// A hairline where a scrolling list meets fixed controls, so a card cut
-/// by the edge reads as scrolled, not broken.
 fn rule(tree: &mut UiTree, parent: WidgetId) {
     let id = tree.insert(
         Some(parent),
@@ -765,8 +757,6 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             .padding(space(10.0))
             .background(Role::Surface),
     );
-    // The badge stands taller than a line of text: less padding above and
-    // below keeps the bar no taller with it than a notice alone was.
     let mut bar = style::reading_patch(780.0);
     bar.padding[0] = Some(Length::Px(space(7.5)));
     bar.padding[2] = Some(Length::Px(space(7.5)));
@@ -1220,8 +1210,6 @@ impl EmberScreen {
         self.explain(blocked);
     }
 
-    /// Why ordinary writes cannot run now: the demo, no link to Noa, or an
-    /// operation still waiting for its answer.
     fn write_block(&self) -> Option<&'static str> {
         if self.demo {
             Some(DEMO_BLOCKED)
@@ -1234,7 +1222,6 @@ impl EmberScreen {
         }
     }
 
-    /// Whether `action` can run now, and why not.
     pub(super) fn gate(&self, action: &Action) -> Gate {
         let first = |blocks: &[Option<&'static str>]| {
             blocks
@@ -1289,8 +1276,6 @@ impl EmberScreen {
         }
     }
 
-    /// Says beside each row of buttons why its disabled ones cannot be
-    /// pressed: one muted line at the row's end, gone when all can be.
     fn explain(&mut self, blocked: Vec<(WidgetId, &'static str)>) {
         self.explanations
             .retain(|row, label| self.tree.contains(*row) && self.tree.contains(*label));

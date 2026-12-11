@@ -50,7 +50,6 @@ pub(super) fn reading_width(tree: &mut UiTree, id: WidgetId, max: f32) {
     tree.set_inline_style(id, reading_patch(max));
 }
 
-/// Full width up to `max`, centred.
 pub(super) fn reading_patch(max: f32) -> StylePatch {
     let mut patch = StylePatch::default();
     patch.width = Some(Length::Percent(1.0));

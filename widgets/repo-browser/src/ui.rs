@@ -3764,7 +3764,7 @@ fn status_row(gap: f32) -> Container {
 fn presence(demo: bool, link: &Link, acts_on_panes: bool) -> Presence {
     match (demo, link) {
         (true, _) => Presence::demo("サンプルデータ。送信・起動は行いません"),
-        (false, Link::Live) if !acts_on_panes => Presence::read_only(
+        (false, Link::Live) if !acts_on_panes => crate::chrome::readonly::read_only(
             "ペインへの移動と送信には server-scopes の control と input が必要です",
         ),
         (false, Link::Live) => link::connected(""),

@@ -8,7 +8,6 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use super::text::Text;
 
 const DEMO: &str = "デモ";
-const READ_ONLY: &str = "閲覧専用";
 const FOCUS_RING: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,10 +28,6 @@ impl Presence {
 
     pub fn demo(sentence: impl Into<String>) -> Self {
         Self::new(DEMO, Tone::Neutral, sentence)
-    }
-
-    pub fn read_only(sentence: impl Into<String>) -> Self {
-        Self::new(READ_ONLY, Tone::Neutral, sentence)
     }
 }
 
@@ -215,11 +210,9 @@ mod tests {
     }
 
     #[test]
-    fn the_demo_and_read_only_badges_read_the_same_everywhere() {
+    fn the_demo_badge_reads_the_same_everywhere() {
         let demo = Presence::demo("実エージェントは起動しません");
         assert_eq!((demo.word, demo.tone), ("デモ", Tone::Neutral));
-        let stored = Presence::read_only("エージェントは動いていません");
-        assert_eq!((stored.word, stored.tone), ("閲覧専用", Tone::Neutral));
     }
 
     #[test]

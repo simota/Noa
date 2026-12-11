@@ -10,6 +10,7 @@ mod chrome {
     pub mod header;
     pub mod link;
     pub mod look;
+    pub mod readonly;
     pub mod status;
     pub mod text;
 }

@@ -756,7 +756,7 @@ impl Competition {
 
         let presence = match (&self.source, &self.link) {
             (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
-            _ if self.read_only => Presence::read_only(if self.stored_busy {
+            _ if self.read_only => crate::chrome::readonly::read_only(if self.stored_busy {
                 "別のウィンドウで実行中です。この画面からは操作できません"
             } else if !self.stored_free {
                 "直前まで書き込まれていた記録です。この画面からは操作できません"

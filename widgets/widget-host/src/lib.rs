@@ -17,6 +17,7 @@ mod chrome {
     pub mod emphasis;
     pub mod header;
     pub mod look;
+    pub mod readonly;
     pub mod status;
     pub mod text;
 }

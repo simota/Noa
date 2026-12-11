@@ -310,7 +310,7 @@ impl Verify {
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
         clear_children(&mut self.tree, self.status_trailing, text);
         let presence = if self.read_only {
-            Presence::read_only("")
+            crate::chrome::readonly::read_only("")
         } else {
             match (&self.source, &self.link) {
                 (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),

@@ -730,7 +730,9 @@ impl WorkflowScreen {
             return Presence::demo("実エージェントの起動・PR作成は行いません");
         }
         if self.is_saved_run() {
-            return Presence::read_only("エージェントの起動や結果の再利用は行いません");
+            return crate::chrome::readonly::read_only(
+                "エージェントの起動や結果の再利用は行いません",
+            );
         }
         if !self.view.can_control && self.channel.is_some() {
             return Presence::new(

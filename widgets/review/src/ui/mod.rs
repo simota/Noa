@@ -1784,7 +1784,7 @@ impl Review {
             return Presence::demo("組み込みのデータです。実エージェントは起動しません");
         }
         if self.read_only {
-            return Presence::read_only("保存された記録を表示しています");
+            return crate::chrome::readonly::read_only("保存された記録を表示しています");
         }
         match &self.link {
             Link::Live => link::connected(""),

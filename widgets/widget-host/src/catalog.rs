@@ -31,7 +31,7 @@ pub struct Catalog {
 
 /// The catalogue only reads definitions and fixtures.
 fn viewing() -> Presence {
-    Presence::read_only("定義とフィクスチャを読むだけです。")
+    crate::chrome::readonly::read_only("定義とフィクスチャを読むだけです。")
 }
 
 impl Catalog {

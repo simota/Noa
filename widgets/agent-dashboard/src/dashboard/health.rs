@@ -61,7 +61,9 @@ impl Health {
         match self {
             Health::Demo => Presence::demo(sentence),
             Health::Connecting => link::connecting(sentence),
-            Health::Live if read_only => Presence::read_only(format!("{sentence} · {READ_ONLY}")),
+            Health::Live if read_only => {
+                crate::chrome::readonly::read_only(format!("{sentence} · {READ_ONLY}"))
+            }
             Health::Live => link::connected(sentence),
             Health::Stale => Presence::new("遅延", Tone::Warning, sentence),
             Health::Down { .. } => link::disconnected(sentence),

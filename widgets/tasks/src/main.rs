@@ -12,6 +12,7 @@ mod chrome {
     pub mod emphasis;
     pub mod header;
     pub mod look;
+    pub mod readonly;
     pub mod status;
     pub mod text;
 }
@@ -208,7 +209,7 @@ impl Feed for Unavailable {
     }
 
     fn presence(&self) -> Option<chrome::status::Presence> {
-        Some(chrome::status::Presence::read_only(
+        Some(chrome::readonly::read_only(
             "この場所ではタスクを読み書きしません",
         ))
     }

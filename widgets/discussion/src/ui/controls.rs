@@ -169,7 +169,7 @@ impl Discussion {
             (_, Link::Live) => link::connected(""),
             (_, Link::Connecting) => link::connecting(""),
             (_, Link::Down(why)) => link::disconnected(why.clone()),
-            (_, Link::Stored(_)) => Presence::read_only(if self.stored_running {
+            (_, Link::Stored(_)) => crate::chrome::readonly::read_only(if self.stored_running {
                 "別のウィンドウで実行中です。この画面からは操作できません"
             } else {
                 "エージェントは動いていません"

@@ -521,7 +521,7 @@ impl AgentUsage {
         self.tree.set_hidden(self.stats_shell, shown != Tab::Stats);
         self.tree.set_hidden(self.stats_host, shown != Tab::Stats);
         let (presence, coverage) = self.status_text();
-        status::show_status(&mut self.tree, &self.status, Some(&presence), "");
+        status::show_status(&mut self.tree, &self.status, presence.as_ref(), "");
         self.tree
             .update::<Label, _>(self.coverage, |label, cx| label.set_text(cx, coverage));
         match shown {
@@ -585,9 +585,9 @@ impl AgentUsage {
         }
     }
 
-    /// What the status bar says: whose values these are (the demo's, or
-    /// read from this machine), and how much of the logs is counted.
-    fn status_text(&self) -> (Presence, String) {
+    /// What the status bar says: a badge for the demo's values or a failed
+    /// save (none for this machine's own), and how much of the logs is counted.
+    fn status_text(&self) -> (Option<Presence>, String) {
         let c = &self.report.coverage;
         let coverage = if c.running || c.files_done < c.files_total {
             format!("集計中 {} / {} ファイル", c.files_done, c.files_total)
@@ -600,13 +600,12 @@ impl AgentUsage {
                 Tone::Warning,
                 "表示の切替を保存できません。",
             );
-            (failed, coverage)
+            (Some(failed), coverage)
         } else if self.feed.is_demo() {
             let demo = Presence::demo("サンプルの値です。CLI・ログ・認証情報は読みません。");
-            (demo, coverage)
+            (Some(demo), coverage)
         } else {
-            let viewing = Presence::read_only("この端末のログと CLI の値を表示します。");
-            (viewing, coverage)
+            (None, coverage)
         }
     }
 

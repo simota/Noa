@@ -34,7 +34,7 @@ REPO=$(git rev-parse --show-toplevel)
 | Mode | Unattended only if requested; ask once if unspecified |
 
 Pre-flight:
-1. Commit or set aside uncommitted tracked changes with the human's agreement. Every run's base is the checkout's `HEAD` when it starts.
+1. Commit or set aside uncommitted tracked changes and untracked files with the human's agreement (`git status --porcelain` prints nothing). Every run's base is the checkout's `HEAD` when it starts, and a run copies the checkout's uncommitted and untracked files into its target, which then fails step 3's clean-target check.
 2. Check out `factory/<slug>` and stay on it so every run starts from it and merges land on it.
 3. Run the check command once yourself on the starting commit and keep its log: pre-existing red checks are not regressions.
 4. Factory directory, under the state root `workflow-control paths` reports; stop if it reports none:

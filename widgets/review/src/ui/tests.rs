@@ -1,6 +1,6 @@
 use super::*;
 
-use noa_gpui_core::widgets::TextArea;
+use noa_gpui_core::widgets::{TextArea, Toast};
 use std::cell::RefCell;
 
 thread_local! {

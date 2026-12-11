@@ -31,7 +31,7 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, Toast, Toggled, Tone,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -754,7 +754,7 @@ impl Discussion {
         let message = message.into();
         #[cfg(test)]
         self.toasts.push(message.clone());
-        Toast::new(message).show(&mut self.tree);
+        crate::chrome::toast::show(&mut self.tree, message);
     }
 
     /// Sends `cmd` on the live feed; the demo and a one-off snapshot only
@@ -1022,14 +1022,12 @@ impl Discussion {
                 self.pending_reuse = None;
                 self.send(Command::NewDiscussion, "開始画面に戻ります");
             }
-            Action::SetHold(hold) => self.send(
-                Command::SetHold { hold },
-                if hold {
-                    "各ラウンドのあとで止めます"
-                } else {
-                    "ラウンドを続けて進めます"
-                },
-            ),
+            Action::SetHold(hold) => match &self.source {
+                Source::Live(ch) => ch.send(Command::SetHold { hold }),
+                Source::Demo | Source::Snapshot => {
+                    self.toast("デモ表示では操作を送信できません");
+                }
+            },
             Action::Continue => self.send(Command::Continue, "次のラウンドを始めます"),
             Action::Extend(by) => self.send(
                 Command::Extend { by },

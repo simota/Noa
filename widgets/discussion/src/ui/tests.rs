@@ -1435,8 +1435,23 @@ fn a_refused_hold_toggle_leaves_the_switch_on_the_sessions_state() {
     assert!(on);
     screen.tree.set_focus(Some(switch));
     press(&mut screen, &mut text, noa_gpui_core::Key::Space);
-    assert_eq!(screen.toasts, ["デモ: ラウンドを続けて進めます"]);
+    assert_eq!(screen.toasts, ["デモ表示では操作を送信できません"]);
     assert!(hold_switch(&screen).1);
+    screen.prepare(window(), &mut text);
+    let switch = screen.tree.window_rect(hold_switch(&screen).0).unwrap();
+    let tree = &screen.tree;
+    let toast_rects: Vec<_> = tree
+        .overlays()
+        .flat_map(|stack| tree.children(stack).iter())
+        .filter(|&&id| tree.get::<noa_gpui_core::widgets::Toast>(id).is_some())
+        .filter_map(|&id| tree.window_rect(id))
+        .collect();
+    assert_eq!(toast_rects.len(), 1);
+    assert!(
+        !toast_rects[0].intersects(&switch),
+        "the toast {:?} covers the switch at {switch:?}",
+        toast_rects[0]
+    );
 }
 
 #[test]

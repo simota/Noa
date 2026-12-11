@@ -42,7 +42,7 @@ use noa_gpui_core::style::{
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
     SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag,
-    TextChanged, Toast, Toggled, Tone,
+    TextChanged, Toggled, Tone,
 };
 use noa_gpui_core::{
     DragData, Event as UiEvent, Message as UiMessage, Role, Style, Theme, UiTree, WidgetId,
@@ -1658,7 +1658,7 @@ impl Verify {
     }
 
     fn toast(&mut self, message: impl Into<String>) {
-        Toast::new(message.into()).show(&mut self.tree);
+        crate::chrome::toast::show(&mut self.tree, message);
     }
 
     /// Why the stored verification on screen cannot start its agents

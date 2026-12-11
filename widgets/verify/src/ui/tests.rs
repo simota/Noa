@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use noa_gpui_core::widgets::{
-    Button, Image, PopUpButton, ScrollView, SegmentedControl, Switch, TextArea, TextField, TextView,
+    Button, Image, PopUpButton, ScrollView, SegmentedControl, Switch, TextArea, TextField,
+    TextView, Toast,
 };
 use verify::model::reduce::Event;
 use verify::model::types::{
@@ -1124,6 +1125,41 @@ fn round_hold_is_a_labelled_switch_that_sends_its_new_state() {
         ],
         "flipped back before the runner answers, each press sends what the switch shows"
     );
+}
+
+fn toast_rects(screen: &Verify) -> Vec<noa_gpui_scene::Rect> {
+    let mut out = Vec::new();
+    let mut stack: Vec<WidgetId> = screen.tree.overlays().collect();
+    while let Some(id) = stack.pop() {
+        if screen.tree.get::<Toast>(id).is_some() {
+            out.push(screen.tree.window_rect(id).unwrap());
+        }
+        stack.extend(screen.tree.children(id).iter().rev());
+    }
+    out
+}
+
+#[test]
+fn a_refusal_toast_leaves_the_round_controls_uncovered() {
+    for size in [(1372.0, 888.0), (1280.0, 800.0), (720.0, 640.0)] {
+        let mut screen = Verify::demo_held();
+        let mut text = TextStore::new(Default::default());
+        lay_out_with_text(&mut screen, size, &mut text);
+        screen.handle_action(Action::SetHold(false), &mut text);
+        lay_out_with_text(&mut screen, size, &mut text);
+        let toasts = toast_rects(&screen);
+        assert_eq!(toasts.len(), 1, "{size:?}");
+        let controls = [Action::SetHold(false), Action::Continue];
+        for action in &controls {
+            let id = widget_for(&screen, action).unwrap();
+            let rect = screen.tree.window_rect(id).unwrap();
+            assert!(
+                !toasts[0].intersects(&rect),
+                "{size:?}: the toast {:?} covers {action:?} at {rect:?}",
+                toasts[0]
+            );
+        }
+    }
 }
 
 #[test]

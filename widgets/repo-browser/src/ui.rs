@@ -13,7 +13,7 @@ use noa_gpui_core::widgets::{
     OutlineItem, PaletteCommand, PathControl, PathItemClicked, PullDownButton, RecentCommands,
     RowSelectionChanged, ScrollView, SegmentMode, SegmentedControl, SelectionChanged,
     SelectionMode, SplitPane, SplitView, TABLE_HEADER, TabView, TableColumn, TableData, TableView,
-    Terminal, TextArea, Toast, TokenField, TokensChanged, Tone, Truncation, drive_find,
+    Terminal, TextArea, TokenField, TokensChanged, Tone, Truncation, drive_find,
 };
 use noa_gpui_core::{Message, Role, Shortcut, ShortcutPressed, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
@@ -3072,7 +3072,7 @@ impl RepoBrowser {
         let message = message.into();
         #[cfg(test)]
         self.toasts.push(message.clone());
-        Toast::new(message).show(&mut self.tree);
+        crate::chrome::toast::show(&mut self.tree, message);
     }
 
     fn refuse_disconnected_action(&mut self, action: &str) -> bool {

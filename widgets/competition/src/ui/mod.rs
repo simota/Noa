@@ -23,8 +23,8 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, MenuChosen, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, TextChanged, Toast,
-    Toggled, Tone,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, TextChanged, Toggled,
+    Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -1087,7 +1087,7 @@ impl Competition {
 
     fn toast(&mut self, message: impl Into<String>) {
         let msg = message.into();
-        Toast::new(msg).show(&mut self.tree);
+        crate::chrome::toast::show(&mut self.tree, msg);
     }
 
     fn send_cmd(&mut self, cmd: Command) {
@@ -3178,6 +3178,21 @@ mod tests {
         click(&mut screen, switch, &mut text);
         assert_eq!(toasts(&screen), ["デモ表示では操作を送信できません"]);
         assert!(hold_switch(&screen).1);
+        screen.prepare(Size::new(1440.0, 900.0), &mut text);
+        let switch = screen.tree.window_rect(hold_switch(&screen).0).unwrap();
+        let tree = &screen.tree;
+        let toast_rects: Vec<_> = tree
+            .overlays()
+            .flat_map(|stack| tree.children(stack).iter())
+            .filter(|&&id| tree.get::<noa_gpui_core::widgets::Toast>(id).is_some())
+            .filter_map(|&id| tree.window_rect(id))
+            .collect();
+        assert_eq!(toast_rects.len(), 1);
+        assert!(
+            !toast_rects[0].intersects(&switch),
+            "the toast {:?} covers the switch at {switch:?}",
+            toast_rects[0]
+        );
     }
 
     #[test]

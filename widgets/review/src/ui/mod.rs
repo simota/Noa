@@ -368,7 +368,7 @@ use noa_gpui_core::style::{
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Button, ButtonClicked, Container, ControlSize, Label,
     MenuChosen, ScrollView, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
-    Switch, Tag, TextChanged, TextField, Toast, Toggled, Tone,
+    Switch, Tag, TextChanged, TextField, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Shortcut, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -2053,7 +2053,7 @@ impl Review {
     }
 
     fn toast(&mut self, message: impl Into<String>) {
-        Toast::new(message.into()).show(&mut self.tree);
+        crate::chrome::toast::show(&mut self.tree, message);
     }
 
     /// Why the stored review on screen cannot start its agents again

@@ -70,11 +70,8 @@ pub(crate) use start::Form as StartForm;
 const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
-/// The name the app menu gives this window.
 const SCREEN_NAME: &str = "Verify";
-/// The status sentence's narrowest and widest room, at 100 % text.
 const STATUS_SENTENCE: (f32, f32) = (120.0, 240.0);
-/// The panes a narrow window switches between, in order.
 const COMPACT_PANES: [&str; 3] = ["対象・パネル", "基準・結果", "選択の詳細"];
 pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
@@ -369,9 +366,7 @@ pub struct Verify {
     viewport_width: f32,
     left_host: WidgetId,
     header_host: WidgetId,
-    /// The shared header band at the top of `header_host`.
     header: chrome::header::Header,
-    /// Rows under the band: the timeline's post state, 操作's buttons.
     header_rows: WidgetId,
     progress_host: WidgetId,
     tabs_host: WidgetId,
@@ -1593,9 +1588,12 @@ impl Verify {
     }
 
     fn show_session_hold(&mut self) {
-        let Some(hold) = self.session.as_ref().map(|s| s.hold) else {
-            return;
-        };
+        if let Some(hold) = self.session.as_ref().map(|s| s.hold) {
+            self.show_hold(hold);
+        }
+    }
+
+    fn show_hold(&mut self, on: bool) {
         if let Some(switch) = self
             .actions
             .iter()
@@ -1603,7 +1601,9 @@ impl Verify {
             .map(|(id, _)| *id)
         {
             self.tree
-                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, on));
+            self.tree
+                .set_accessible_label(switch, board::hold_switch_label(on));
         }
     }
 
@@ -2308,7 +2308,9 @@ impl Verify {
             Action::FocusPane(part) => self.send_cmd(Command::Focus { part }),
             Action::SetHold(hold) => {
                 self.send_cmd(Command::SetHold { hold });
-                if !matches!(self.source, Source::Live(_)) {
+                if matches!(self.source, Source::Live(_)) {
+                    self.show_hold(hold);
+                } else {
                     self.rebuild(text);
                 }
             }
@@ -2938,8 +2940,6 @@ pub(super) fn body(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>)
     );
 }
 
-/// A segmented switch between views of the same thing; segment `i`
-/// carries `segments[i]`'s action.
 pub(super) fn switch(
     tree: &mut UiTree,
     parent: WidgetId,
@@ -2958,8 +2958,6 @@ pub(super) fn switch(
     id
 }
 
-/// A state of something: a tag when it needs a person (Warning,
-/// Critical), otherwise a muted word.
 pub(super) fn state(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {
     chrome::look::state_mark(tree, parent, chrome::look::Look::new(tone, text.into()));
 }

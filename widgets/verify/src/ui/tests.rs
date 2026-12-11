@@ -1154,12 +1154,18 @@ fn tags_under(tree: &UiTree, root: WidgetId) -> Vec<String> {
 }
 
 #[test]
-fn a_submitted_brief_reads_as_a_quiet_word_and_a_waiting_one_as_a_tag() {
+fn briefs_in_progress_or_done_read_as_quiet_words_and_a_failure_as_a_tag() {
     let done = Verify::demo();
     assert!(!tags_under(&done.tree, done.left_host).contains(&"提出済".to_owned()));
     assert!(labels_under(&done.tree, done.left_host).contains(&"提出済".to_owned()));
     let confirming = Verify::demo_criteria();
-    assert!(tags_under(&confirming.tree, confirming.left_host).contains(&"待機中".to_owned()));
+    assert!(!tags_under(&confirming.tree, confirming.left_host).contains(&"待機中".to_owned()));
+    assert!(labels_under(&confirming.tree, confirming.left_host).contains(&"待機中".to_owned()));
+    let mut session = crate::demo::held();
+    let round = session.rounds.last_mut().unwrap();
+    round.briefs[0].receipt.failed = Some("pane gone".into());
+    let (failed, _link) = live_with(session);
+    assert!(tags_under(&failed.tree, failed.left_host).contains(&"失敗".to_owned()));
 }
 
 #[test]

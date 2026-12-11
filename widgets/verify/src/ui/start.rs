@@ -25,7 +25,7 @@ use verify::model::types::{
 };
 use verify::store::Listed;
 
-use super::{Action, caption, clear_children, gap, spacer, tag};
+use super::{Action, caption, clear_children, gap, spacer, state, tag};
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::installed::Installed;
 use crate::live::Link;
@@ -1706,11 +1706,11 @@ pub(super) fn rebuild_past(
             (false, true) => ("他のウィンドウで実行中", Tone::Success),
             (false, false) => ("中断", Tone::Warning),
         };
-        tag(tree, tags, status, tone);
+        state(tree, tags, status, tone);
         tag(tree, tags, summary.kind.label(), Tone::Neutral);
         match summary.decision {
-            Some(decision) => tag(tree, tags, decision.label(), super::decision_tone(decision)),
-            None if summary.closed => tag(tree, tags, "判定なし", Tone::Neutral),
+            Some(decision) => state(tree, tags, decision.label(), super::decision_tone(decision)),
+            None if summary.closed => state(tree, tags, "判定なし", Tone::Neutral),
             None => {}
         }
         let counts = tally(&summary.rulings);

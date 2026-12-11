@@ -13,7 +13,7 @@ use verify::model::types::{Phase, Session, WorktreeState};
 use verify::task_links;
 
 use super::{
-    Action, EXTEND_BY, Source, Verify, caption, cards, clear_children, decision_tone, tag,
+    Action, EXTEND_BY, Source, Verify, caption, cards, clear_children, decision_tone, state, tag,
 };
 use crate::chrome;
 use crate::chrome::emphasis::{Emphasis, button as button_of};
@@ -135,16 +135,16 @@ impl Verify {
         } else {
             ("進行中", Tone::Neutral)
         };
-        tag(&mut self.tree, row, status, tone);
+        state(&mut self.tree, row, status, tone);
         if let Some(verdict) = session.verdict() {
-            tag(
+            state(
                 &mut self.tree,
                 row,
                 format!("総合判定: {}", verdict.decision.label()),
                 decision_tone(verdict.decision),
             );
         } else if session.ended_by_user() {
-            tag(&mut self.tree, row, "判定なし", Tone::Neutral);
+            state(&mut self.tree, row, "判定なし", Tone::Neutral);
         }
         // A running verification's runner sends what is pending; a stored
         // one has none, so 再試行 is what sends it (not from a `--session`
@@ -166,7 +166,7 @@ impl Verify {
             } else {
                 Tone::Neutral
             };
-            tag(&mut self.tree, line, label, tone);
+            state(&mut self.tree, line, label, tone);
             if let Some(detail) = self.timeline.detail() {
                 let detail_box = self.tree.insert(
                     Some(line),
@@ -310,13 +310,13 @@ impl Verify {
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
         clear_children(&mut self.tree, self.status_trailing, text);
         let presence = if self.read_only {
-            Presence::new("閲覧専用", Tone::Neutral, "")
+            Presence::read_only("")
         } else {
             match (&self.source, &self.link) {
                 (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
-                (_, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
-                (_, Link::Connecting) => Presence::new("Noa 接続待ち…", Tone::Warning, ""),
-                (_, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
+                (_, Link::Live) => chrome::link::connected(""),
+                (_, Link::Connecting) => chrome::link::connecting(""),
+                (_, Link::Down(why)) => chrome::link::disconnected(why.clone()),
             }
         };
         let phase = self.session.as_deref().map(|session| {
@@ -336,7 +336,7 @@ impl Verify {
         chrome::status::show_status(
             &mut self.tree,
             &self.status,
-            &presence,
+            Some(&presence),
             phase.as_deref().unwrap_or(""),
         );
         let Some(session) = self.session.clone() else {

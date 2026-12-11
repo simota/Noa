@@ -13,7 +13,7 @@ use verify::model::types::{
     Session,
 };
 
-use super::{Action, caption, gap, spacer, tag};
+use super::{Action, caption, gap, spacer, state, tag};
 
 const BAR_WIDTH: f32 = 140.0;
 
@@ -36,7 +36,7 @@ pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
     } else if receipt.started.is_some() {
         ("作業中", Tone::Neutral)
     } else if receipt.sent.is_some() {
-        ("送信済", Tone::Warning)
+        ("送信済", Tone::Neutral)
     } else {
         ("待機中", Tone::Neutral)
     }
@@ -352,7 +352,7 @@ fn steps(tree: &mut UiTree, parent: WidgetId, session: &Session) {
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };
-        tag(tree, parent, text, tone);
+        state(tree, parent, text, tone);
     }
 }
 
@@ -381,11 +381,11 @@ fn part_chip(
             .weight(600),
     );
     let Some(brief) = brief else {
-        tag(tree, chip, "判定待ち", Tone::Neutral);
+        state(tree, chip, "判定待ち", Tone::Neutral);
         return;
     };
     let (label, tone) = delivery(&brief.receipt);
-    tag(tree, chip, label, tone);
+    state(tree, chip, label, tone);
     if let Some(time) = elapsed(&brief.receipt, now) {
         caption(tree, chip, time);
     }
@@ -399,7 +399,7 @@ fn part_chip(
             (_, tone) if rerun.receipt.sent.is_some() => ("再実行中", tone),
             (_, tone) => ("再実行待ち", tone),
         };
-        tag(tree, chip, label, tone);
+        state(tree, chip, label, tone);
     }
 }
 

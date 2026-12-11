@@ -2939,6 +2939,12 @@ pub(super) fn switch(
     id
 }
 
+/// A state of something: a tag when it needs a person (Warning,
+/// Critical), otherwise a muted word.
+pub(super) fn state(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {
+    chrome::look::state_mark(tree, parent, chrome::look::Look::new(tone, text.into()));
+}
+
 pub(super) fn tag(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {
     tree.insert(Some(parent), Tag::new(text.into()).tone(tone));
 }

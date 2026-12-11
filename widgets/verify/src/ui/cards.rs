@@ -12,7 +12,7 @@ use verify::model::types::{
 };
 
 use super::progress::{delivery, elapsed};
-use super::{Action, caption, card, heading, keep_scroll, note, scroll_column, spacer, tag};
+use super::{Action, caption, card, heading, keep_scroll, note, scroll_column, spacer, state, tag};
 
 /// `✓ 3 ✗ 1 ⊘ 1` for `part`'s results of the current round (`–` for those
 /// it did not test).
@@ -259,16 +259,12 @@ fn receipt_tag(
     };
     let Some(brief) = brief else {
         if !session.closed {
-            tag(tree, parent, "待機中", Tone::Neutral);
+            state(tree, parent, "待機中", Tone::Neutral);
         }
         return;
     };
     let (label, tone) = delivery(&brief.receipt);
-    if brief.receipt.replied.is_some() && brief.receipt.failed.is_none() {
-        caption(tree, parent, label);
-    } else {
-        tag(tree, parent, label, tone);
-    }
+    state(tree, parent, label, tone);
     if let Some(time) = elapsed(&brief.receipt, now).filter(|_| !session.closed) {
         caption(tree, parent, time);
     }

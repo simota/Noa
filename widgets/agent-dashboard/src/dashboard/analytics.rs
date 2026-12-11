@@ -261,7 +261,6 @@ fn surface_card(tree: &mut UiTree, parent: WidgetId, extra: Style) -> WidgetId {
     )
 }
 
-/// A tone's own colour, for a mark beside text in its ink.
 fn tone_fill(theme: &Theme, tone: Tone) -> Color {
     match tone {
         Tone::Neutral => theme.muted,

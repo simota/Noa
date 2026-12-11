@@ -50,7 +50,6 @@ fn click(dashboard: &mut Dashboard, text: &mut TextStore, pos: Point) {
     dashboard.prepare(window(), text);
 }
 
-/// The status bar at the window's foot: its badge's row's parent.
 fn foot_bar(dashboard: &Dashboard) -> WidgetId {
     let tree = &dashboard.tree;
     tree.parent(tree.parent(dashboard.foot.badge).unwrap())

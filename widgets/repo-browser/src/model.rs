@@ -634,11 +634,11 @@ pub fn demo_data(mode: DiffMode) -> RepoData {
         repos: vec![
             Repo {
                 name: "Noa".into(),
-                root: "/Users/simota/repos/github.com/Noa".into(),
+                root: "/Users/demo/src/noa".into(),
                 worktrees: vec![
                     Worktree {
                         name: "feat/pane-subscriptions".into(),
-                        cwd: "/Users/simota/repos/github.com/Noa-wt-subs".into(),
+                        cwd: "/Users/demo/src/noa-wt-subs".into(),
                         branch: "feat/pane-subscriptions".into(),
                         ahead: 3,
                         behind: 2,
@@ -671,7 +671,7 @@ pub fn demo_data(mode: DiffMode) -> RepoData {
                                 busy: false,
                                 attention: false,
                                 terminal_tail:
-                                    "\x1b[32msimota@subs\x1b[0m % cargo test -p noa-ipc\r\n\
+                                    "\x1b[32mdemo@subs\x1b[0m % cargo test -p noa-ipc\r\n\
                                 test result: ok. 42 passed; 0 failed\r\n"
                                         .into(),
                             },
@@ -731,7 +731,7 @@ pub fn demo_data(mode: DiffMode) -> RepoData {
                     },
                     Worktree {
                         name: "fix/ipc-reconnect".into(),
-                        cwd: "/Users/simota/repos/github.com/Noa-wt-reconnect".into(),
+                        cwd: "/Users/demo/src/noa-wt-reconnect".into(),
                         branch: "fix/ipc-reconnect".into(),
                         ahead: 1,
                         behind: 1,
@@ -792,7 +792,7 @@ pub fn demo_data(mode: DiffMode) -> RepoData {
                     // closed: listed by `git worktree list`, waiting for review.
                     Worktree {
                         name: "orch/ipc-docs".into(),
-                        cwd: "/Users/simota/repos/github.com/Noa-wt/ipc-docs".into(),
+                        cwd: "/Users/demo/src/noa-wt/ipc-docs".into(),
                         branch: "orch/ipc-docs".into(),
                         ahead: 2,
                         behind: 1,
@@ -821,7 +821,7 @@ pub fn demo_data(mode: DiffMode) -> RepoData {
                     },
                     Worktree {
                         name: "main".into(),
-                        cwd: "/Users/simota/repos/github.com/Noa".into(),
+                        cwd: "/Users/demo/src/noa".into(),
                         branch: "main".into(),
                         ahead: 0,
                         behind: 0,
@@ -835,7 +835,7 @@ pub fn demo_data(mode: DiffMode) -> RepoData {
                             activity: AgentActivity::None,
                             busy: false,
                             attention: false,
-                            terminal_tail: "\x1b[32msimota@Noa\x1b[0m % git status -sb\r\n\
+                            terminal_tail: "\x1b[32mdemo@Noa\x1b[0m % git status -sb\r\n\
                                 ## main...origin/main\r\n\
                                  M docs/FEATURES.md\r\n"
                                 .into(),
@@ -861,10 +861,10 @@ pub fn demo_data(mode: DiffMode) -> RepoData {
             },
             Repo {
                 name: "noa-gpui".into(),
-                root: "/Users/simota/repos/github.com/noa-gpui".into(),
+                root: "/Users/demo/src/noa-gpui".into(),
                 worktrees: vec![Worktree {
                     name: "feat/diff-highlight".into(),
-                    cwd: "/Users/simota/repos/github.com/noa-gpui".into(),
+                    cwd: "/Users/demo/src/noa-gpui".into(),
                     branch: "feat/diff-highlight".into(),
                     ahead: 2,
                     behind: 0,
@@ -919,7 +919,7 @@ pub fn demo_data(mode: DiffMode) -> RepoData {
 /// (worktree cwd, path, text with conflict markers).
 pub fn demo_merge_previews() -> Vec<(String, String, String)> {
     vec![(
-        "/Users/simota/repos/github.com/Noa-wt-subs".into(),
+        "/Users/demo/src/noa-wt-subs".into(),
         "crates/noa-ipc/src/push.rs".into(),
         "use crate::protocol::{ChangedPanel, Panel};\n\
          \n\

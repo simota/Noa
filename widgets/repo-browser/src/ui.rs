@@ -254,9 +254,10 @@ pub struct RepoBrowser {
     side_wrap: WidgetId,
     terminal_host: WidgetId,
     terminal: WidgetId,
-    /// The terminal's height in lines: a tab page is only as tall as its
-    /// content, so the terminal is rebuilt to fill what the panel leaves.
-    terminal_rows: usize,
+    /// The terminal's height: a tab page is only as tall as its content, so
+    /// the terminal's box is sized to what the panel leaves, and the same
+    /// terminal (its focus and text) fills it.
+    terminal_height: f32,
     commit_head: WidgetId,
     commit_table: WidgetId,
     quote_btn: WidgetId,
@@ -365,7 +366,7 @@ impl RepoBrowser {
             Some(header.actions),
             button("更新", Emphasis::Normal)
                 .control_size(ControlSize::Small)
-                .tooltip("再読み込み (⌘R)"),
+                .tooltip(format!("再読み込み ({})", key_name(REFRESH_SHORTCUT))),
         );
         let palette_btn = tree.insert(
             Some(header.actions),
@@ -386,7 +387,7 @@ impl RepoBrowser {
             Some(header.actions),
             button("右パネル", Emphasis::Normal)
                 .control_size(ControlSize::Small)
-                .tooltip("右パネルの開閉 (⌘B)"),
+                .tooltip(format!("右パネルの開閉 ({})", key_name(INSPECTOR_SHORTCUT))),
         );
 
         // What the diff shows: which changes, against which base, which files.
@@ -646,18 +647,15 @@ impl RepoBrowser {
                 ..Default::default()
             }),
         );
+        let terminal_height = terminal_min_height();
         let terminal_host = tree.insert(
             Some(term_page),
-            Container::new(Style {
-                flex_direction: FlexDirection::Column,
-                size: LayoutSize {
-                    width: percent(1.0),
-                    height: auto(),
-                },
-                ..Default::default()
-            }),
+            Container::new(terminal_host_style(terminal_height)),
         );
-        let terminal = tree.insert(Some(terminal_host), terminal_widget(TERMINAL_MIN_ROWS));
+        let terminal = tree.insert(
+            Some(terminal_host),
+            Terminal::new().font_size(crate::appearance::font(12.0)),
+        );
         // The paths go to the pane this tab shows.
         let drop_zone = tree.insert(
             Some(term_page),
@@ -687,9 +685,10 @@ impl RepoBrowser {
         );
         tree.insert(
             Some(composer_page),
-            Label::new(
-                "ファイル・行範囲を何度でも引用して指示を組み立て、選んだペインへ送ります (⌘L で引用)。",
-            )
+            Label::new(format!(
+                "ファイル・行範囲を何度でも引用して指示を組み立て、選んだペインへ送ります ({} で引用)。",
+                key_name(QUOTE_SHORTCUT)
+            ))
             .font_size(crate::appearance::font(12.0))
             .color(Role::Muted)
             .wrap(true),
@@ -724,7 +723,10 @@ impl RepoBrowser {
             Some(composer_actions),
             button("選択行を引用", Emphasis::Normal)
                 .control_size(ControlSize::Small)
-                .tooltip("選択した行をレビュー指示に追加 (⌘L)"),
+                .tooltip(format!(
+                    "選択した行をレビュー指示に追加 ({})",
+                    key_name(QUOTE_SHORTCUT)
+                )),
         );
         let clear_btn = tree.insert(
             Some(composer_actions),
@@ -818,9 +820,9 @@ impl RepoBrowser {
         let (status, status_trailing) = status_bar(&mut tree, root, (140.0, 320.0));
         let status_attention = tree.insert(Some(status_trailing), status_row(8.0));
         let status_hints = tree.insert(Some(status_trailing), status_row(4.0));
-        for (keys, what) in KEY_HINTS {
+        for (shortcut, what) in KEY_HINTS {
             let hint = tree.insert(Some(status_hints), status_row(4.0));
-            tree.insert(Some(hint), Kbd::new([keys]));
+            tree.insert(Some(hint), Kbd::shortcut(shortcut));
             tree.insert(Some(hint), Text::Note.label(what).max_lines(1));
         }
 
@@ -829,8 +831,8 @@ impl RepoBrowser {
             tree.add_shortcut(sc, palette_btn);
         }
         tree.add_shortcut(FIND_SHORTCUT, find_bar);
-        tree.add_shortcut(Shortcut::command('r'), refresh_btn);
-        tree.add_shortcut(Shortcut::command('b'), toggle_side_btn);
+        tree.add_shortcut(REFRESH_SHORTCUT, refresh_btn);
+        tree.add_shortcut(INSPECTOR_SHORTCUT, toggle_side_btn);
         tree.add_shortcut(SHELL_SHORTCUT, focus_btn);
         tree.add_shortcut(EDITOR_SHORTCUT, focus_btn);
         tree.add_shortcut(QUOTE_SHORTCUT, quote_btn);
@@ -899,7 +901,7 @@ impl RepoBrowser {
             side_wrap: right_wrap,
             terminal_host,
             terminal,
-            terminal_rows: TERMINAL_MIN_ROWS,
+            terminal_height,
             commit_head,
             commit_table,
             quote_btn,
@@ -2397,24 +2399,24 @@ impl RepoBrowser {
         crate::chrome::header::fit(&mut self.tree, &self.header)
     }
 
-    /// The terminal lines that fill the panel below the tabs, the drop zone
-    /// kept, once the panel is laid out and showing the terminal; the fewest
-    /// while the panel is folded, so its rail never holds the window open.
-    fn terminal_rows_to_fill(&self) -> Option<usize> {
+    /// The terminal height that fills the panel below the tabs, the drop
+    /// zone kept, once the panel is laid out; the least while the panel is
+    /// folded, so its rail never holds the window open.
+    fn terminal_height_to_fill(&self) -> Option<f32> {
         if self.inspector_collapsed() {
-            return Some(TERMINAL_MIN_ROWS);
+            return Some(terminal_min_height());
         }
         let wrap = self.tree.layout(self.side_wrap)?.rect;
         let tabs = self.tree.layout(self.side_tabs)?.rect;
-        let term = self.tree.layout(self.terminal)?.rect;
-        if term.height <= 0.0 {
+        if wrap.height <= 0.0 {
             return None;
         }
-        let line = noa_gpui_text::TextStyle::new(crate::appearance::font(12.0)).line_height;
-        let chrome = term.height - self.terminal_rows as f32 * line;
         let slack = wrap.height - crate::appearance::space(6.0) - (tabs.y + tabs.height);
-        let room = term.height + slack - chrome;
-        Some(((room / line).floor() as usize).max(TERMINAL_MIN_ROWS))
+        Some(
+            (self.terminal_height + slack)
+                .floor()
+                .max(terminal_min_height()),
+        )
     }
 
     /// Folds or opens the right panel without the rail's animation, for a
@@ -3582,17 +3584,23 @@ impl Screen for RepoBrowser {
             }
             changed |= self.tree.prepare(viewport, text).is_some();
         }
-        if let Some(rows) = self.terminal_rows_to_fill()
-            && rows != self.terminal_rows
+        if let Some(height) = self.terminal_height_to_fill()
+            && (height - self.terminal_height).abs() >= 1.0
         {
-            self.terminal_rows = rows;
-            self.clear_children(self.terminal_host, text);
-            self.terminal = self
-                .tree
-                .insert(Some(self.terminal_host), terminal_widget(rows));
-            self.last_terminal_key = TerminalShown::Nothing;
-            self.update_terminal();
-            changed |= self.tree.prepare(viewport, text).is_some();
+            self.terminal_height = height;
+            self.tree
+                .update::<Container, _>(self.terminal_host, |host, cx| {
+                    host.set_style(cx, terminal_host_style(height));
+                });
+            self.tree.prepare(viewport, text);
+            // Lines fed at the old height scroll off its top: the pane's
+            // tail is fed again at the new one, into the same terminal.
+            if self.last_terminal_key != TerminalShown::Nothing {
+                self.last_terminal_key = TerminalShown::Nothing;
+                self.update_terminal();
+            }
+            self.tree.prepare(viewport, text);
+            changed = true;
         }
         if let Some(host) = self.tree.layout(self.browser_host) {
             let size = browser_size_for(host.rect.width, host.rect.height);
@@ -3644,19 +3652,26 @@ fn worktree_states(wt: &Worktree) -> Vec<String> {
     states
 }
 
-/// A worktree's row: its branch, then what needs attention, so a narrow
-/// column cuts the least urgent part first.
+/// A worktree's row: its branch, what needs attention, then how its agent
+/// runs and how far it stands from the base, so a narrow column cuts the
+/// least urgent part first.
 fn worktree_row_title(wt: &Worktree) -> String {
-    let states = worktree_states(wt);
-    if states.is_empty() {
+    let mut parts = worktree_states(wt);
+    if matches!(wt.activity(), AgentActivity::Running | AgentActivity::Done) {
+        parts.push(wt.activity().badge().into());
+    }
+    if wt.ahead > 0 || wt.behind > 0 {
+        parts.push(format!("先行{} 遅れ{}", wt.ahead, wt.behind));
+    }
+    if parts.is_empty() {
         wt.branch.clone()
     } else {
-        format!("{}  {}", wt.branch, states.join(" · "))
+        format!("{}  {}", wt.branch, parts.join(" · "))
     }
 }
 
 /// A changed file's row: its path, a predicted merge conflict or a file
-/// another worktree also edits, then the line counts.
+/// another worktree also edits, then its Git status and line counts.
 fn file_row_title(wt: &Worktree, file: &ChangedFile) -> String {
     let mut title = file.path.clone();
     if wt.is_merge_conflict(&file.path) {
@@ -3665,7 +3680,12 @@ fn file_row_title(wt: &Worktree, file: &ChangedFile) -> String {
     if !file.conflict_worktrees.is_empty() {
         title.push_str("  同時編集");
     }
-    title.push_str(&format!("  +{} −{}", file.added, file.deleted));
+    title.push_str(&format!(
+        "  {} +{} −{}",
+        file_status_label(&file.status),
+        file.added,
+        file.deleted
+    ));
     title
 }
 
@@ -3687,12 +3707,12 @@ fn file_status_label(status: &str) -> &str {
 const SCREEN_NAME: &str = "Repo Browser";
 
 /// The keys of the status bar's hints, each with what it does.
-const KEY_HINTS: [(&str, &str); 5] = [
-    ("⌘F", "差分内を検索"),
-    ("⌘L", "引用"),
-    ("⌘T", "シェル"),
-    ("⌘E", "エディタ"),
-    ("⌘B", "右パネル"),
+const KEY_HINTS: [(Shortcut, &str); 5] = [
+    (FIND_SHORTCUT, "差分内を検索"),
+    (QUOTE_SHORTCUT, "引用"),
+    (SHELL_SHORTCUT, "シェル"),
+    (EDITOR_SHORTCUT, "エディタ"),
+    (INSPECTOR_SHORTCUT, "右パネル"),
 ];
 
 /// The shared header's side padding, which the breadcrumbs' room leaves.
@@ -3878,6 +3898,13 @@ const EDITOR_SHORTCUT: Shortcut = Shortcut::command('e');
 const NO_FILE_TO_OPEN: &str = "開くファイルが選択されていません";
 /// Quotes the selected diff lines into the prompt.
 const QUOTE_SHORTCUT: Shortcut = Shortcut::command('l');
+const INSPECTOR_SHORTCUT: Shortcut = Shortcut::command('b');
+const REFRESH_SHORTCUT: Shortcut = Shortcut::command('r');
+
+/// A shortcut as this platform writes it: Mac glyphs, else key names.
+fn key_name(shortcut: Shortcut) -> String {
+    shortcut.label(cfg!(target_vendor = "apple"))
+}
 const QUOTE_LEAD: &str = "以下の箇所を修正してください:";
 /// The prompt box would otherwise collapse to one line in the tab page.
 const PROMPT_MIN_HEIGHT: f32 = 220.0;
@@ -3887,12 +3914,22 @@ const CLEAR_LABEL: &str = "クリア";
 const CLEAR_FILTER_LABEL: &str = "フィルタを解除";
 const RESTORE_LABEL: &str = "元に戻す";
 
-const TERMINAL_MIN_ROWS: usize = 6;
+const TERMINAL_MIN_ROWS: f32 = 6.0;
 
-fn terminal_widget(rows: usize) -> Terminal {
-    Terminal::new()
-        .font_size(crate::appearance::font(12.0))
-        .rows(rows)
+fn terminal_min_height() -> f32 {
+    TERMINAL_MIN_ROWS * noa_gpui_text::TextStyle::new(crate::appearance::font(12.0)).line_height
+}
+
+fn terminal_host_style(height: f32) -> Style {
+    Style {
+        flex_direction: FlexDirection::Column,
+        flex_shrink: 0.0,
+        size: LayoutSize {
+            width: percent(1.0),
+            height: length(height),
+        },
+        ..Default::default()
+    }
 }
 
 const BROWSER_HEIGHT: f32 = 240.0;
@@ -5111,10 +5148,8 @@ mod tests {
                 (keys, label)
             })
             .collect();
-        assert!(
-            hints.contains(&(vec!["⌘L".to_owned()], "引用".to_owned())),
-            "{hints:?}"
-        );
+        let quote = Kbd::shortcut(QUOTE_SHORTCUT).keys().to_vec();
+        assert!(hints.contains(&(quote, "引用".to_owned())), "{hints:?}");
     }
 
     #[test]
@@ -5152,6 +5187,73 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_rows_keep_distance_activity_and_file_status_in_words() {
+        let screen = RepoBrowser::demo();
+        let wt = browser_title(&screen, |k| matches!(k, NodeKind::Worktree(0, 0)));
+        assert!(
+            wt.starts_with("feat/pane-subscriptions  マージ衝突 1"),
+            "{wt}"
+        );
+        assert!(wt.ends_with("稼働中 · 先行3 遅れ2"), "{wt}");
+        let file = browser_title(&screen, |k| matches!(k, NodeKind::File(0, 0, 0)));
+        assert!(file.ends_with("  変更 +28 −6"), "{file}");
+        let mut wt = screen.filtered.repos[0].worktrees[0].clone();
+        wt.merge_conflicts.clear();
+        let mut added = wt.files[0].clone();
+        added.status = "A".into();
+        added.added = 0;
+        added.deleted = 0;
+        added.conflict_worktrees.clear();
+        assert_eq!(
+            file_row_title(&wt, &added),
+            format!("{}  追加 +0 −0", added.path)
+        );
+    }
+
+    #[test]
+    fn a_taller_window_keeps_the_focused_terminal_and_what_it_shows() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(Size::new(1280.0, 800.0), &mut text);
+        let terminal = screen.terminal;
+        screen.tree.set_focus(Some(terminal));
+        screen.prepare(Size::new(1280.0, 960.0), &mut text);
+        assert_eq!(screen.terminal, terminal);
+        assert_eq!(screen.tree().focused(), Some(terminal));
+        let first = screen
+            .tree()
+            .get::<Terminal>(terminal)
+            .unwrap()
+            .line_text(0);
+        assert!(first.contains("Claude Code"), "{first:?}");
+        let term = screen.tree().layout(terminal).unwrap().rect;
+        let wrap = screen.tree().layout(screen.side_wrap).unwrap().rect;
+        assert!(term.height > wrap.height / 2.0, "{term:?} {wrap:?}");
+
+        screen.tokens = vec!["branch:nothing-matches".into()];
+        screen.sync_views(&mut text);
+        screen.prepare(Size::new(1280.0, 960.0), &mut text);
+        let shown = |screen: &RepoBrowser| {
+            let term = screen.tree().get::<Terminal>(screen.terminal).unwrap();
+            (0..4)
+                .map(|row| term.line_text(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            shown(&screen).contains("紐づくペインがありません"),
+            "{}",
+            shown(&screen)
+        );
+        screen.prepare(Size::new(1280.0, 720.0), &mut text);
+        assert!(
+            shown(&screen).contains("紐づくペインがありません"),
+            "{}",
+            shown(&screen)
+        );
+    }
+
+    #[test]
     fn the_status_bar_stays_in_the_window_and_the_terminal_fills_the_panel() {
         let mut screen = RepoBrowser::demo();
         let mut text = TextStore::new(Default::default());
@@ -5168,7 +5270,13 @@ mod tests {
             );
         }
         screen.prepare(Size::new(1280.0, 800.0), &mut text);
-        assert!(screen.terminal_rows > 20, "{}", screen.terminal_rows);
+        let rows = screen
+            .tree()
+            .get::<Terminal>(screen.terminal)
+            .unwrap()
+            .grid_size()
+            .1;
+        assert!(rows > 20, "{rows}");
         let wrap = screen.tree().layout(screen.side_wrap).unwrap().rect;
         let tabs = screen.tree().layout(screen.side_tabs).unwrap().rect;
         assert!(tabs.y + tabs.height <= wrap.height, "{tabs:?} {wrap:?}");
@@ -6650,9 +6758,9 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
     #[test]
     fn the_worktree_given_at_launch_is_selected() {
         for path in [
-            "/Users/simota/repos/github.com/Noa-wt/ipc-docs",
-            "/Users/simota/repos/github.com/Noa-wt/ipc-docs/",
-            "/Users/simota/repos/github.com/Noa-wt/ipc-docs/docs/specs",
+            "/Users/demo/src/noa-wt/ipc-docs",
+            "/Users/demo/src/noa-wt/ipc-docs/",
+            "/Users/demo/src/noa-wt/ipc-docs/docs/specs",
         ] {
             let mut screen = RepoBrowser::demo();
             screen.preselect_worktree(path.into(), &mut TextStore::new(Default::default()));
@@ -6685,7 +6793,7 @@ diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\nindex 1..0\n--- a/gone
         // A sibling whose name only starts the same is not inside it.
         let mut screen = RepoBrowser::demo();
         screen.preselect_worktree(
-            "/Users/simota/repos/github.com/Noa-wt-subsidiary".into(),
+            "/Users/demo/src/noa-wt-subsidiary".into(),
             &mut TextStore::new(Default::default()),
         );
         assert_eq!(screen.toasts.len(), 1, "{:?}", screen.toasts);

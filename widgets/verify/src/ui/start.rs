@@ -26,6 +26,7 @@ use verify::model::types::{
 use verify::store::Listed;
 
 use super::{Action, caption, clear_children, gap, spacer, tag};
+use crate::chrome::emphasis::{self, Emphasis};
 use crate::installed::Installed;
 use crate::live::Link;
 
@@ -953,7 +954,10 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             .gap(crate::appearance::space(8.0)),
     );
     let note = tree.insert(Some(foot), Container::column().grow(1.0));
-    let start_button = tree.insert(Some(foot), Button::new("検証を開始").default_button(true));
+    let start_button = tree.insert(
+        Some(foot),
+        emphasis::button("検証を開始", Emphasis::Primary).default_button(true),
+    );
     let past = insert_past_card(tree, cards);
     let mut parts = Parts {
         root,
@@ -1726,7 +1730,12 @@ pub(super) fn rebuild_past(
         );
         let dir: PathBuf = listed.dir.clone();
         let open = if !summary.closed && !summary.busy {
-            let resume = tree.insert(Some(buttons), small("再開").default_button(true));
+            let resume = tree.insert(
+                Some(buttons),
+                emphasis::button("再開", Emphasis::Primary)
+                    .default_button(true)
+                    .control_size(ControlSize::Small),
+            );
             (resume, Action::ResumePast(dir.clone()))
         } else {
             (

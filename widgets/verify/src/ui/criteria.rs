@@ -18,6 +18,7 @@ use verify::model::types::{
 };
 
 use super::{Action, caption, card, keep_scroll, note, scroll_column, spacer, tag};
+use crate::chrome::emphasis::{self, Emphasis};
 
 /// `あなた`, `依頼`, `推定`, `仕様 12 行目`.
 pub(super) fn source_label(source: CriterionSource) -> String {
@@ -429,7 +430,7 @@ pub(super) fn insert(
             Some(top),
             Label::new(c.id.clone())
                 .font_size(crate::appearance::font(12.5))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         tag(
             tree,
@@ -554,7 +555,7 @@ pub(super) fn insert(
     });
     let go = tree.insert(
         Some(list),
-        Button::new("変更を保存して検証を開始").default_button(true),
+        emphasis::button("変更を保存して検証を開始", Emphasis::Primary).default_button(true),
     );
     actions.push((go, Action::StartVerify));
     editor.update_pending(tree, session);

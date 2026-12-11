@@ -22,6 +22,8 @@ use super::{
     Action, body, caption, card, decision_tone, heading, keep_scroll, note, ruling_tone,
     scroll_column, severity_tone, status_tone, tag,
 };
+use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::text::{STRONG, Text};
 
 pub(super) fn outcome_tone(outcome: Outcome) -> Tone {
     match outcome {
@@ -68,10 +70,13 @@ fn history_toggle(
     let open = cx.expanded.contains(key);
     let button = tree.insert(
         Some(parent),
-        Button::new(format!(
-            "{label}を{}（{count}件）",
-            if open { "閉じる" } else { "開く" }
-        ))
+        emphasis::button(
+            format!(
+                "{label}を{}（{count}件）",
+                if open { "閉じる" } else { "開く" }
+            ),
+            Emphasis::Quiet,
+        )
         .control_size(ControlSize::Small)
         .selected(open),
     );
@@ -223,9 +228,9 @@ fn criterion(
     }
     tree.insert(
         Some(list),
-        Label::new(c.statement.clone())
-            .font_size(crate::appearance::font(13.5))
-            .weight(600)
+        Text::Body
+            .label(c.statement.clone())
+            .weight(STRONG)
             .wrap(true)
             .selectable(true),
     );
@@ -532,9 +537,13 @@ fn overview(
                     if let Some(action) = action {
                         let button = tree.insert(
                             Some(c),
-                            Button::new(format!("{id} を確認"))
-                                .control_size(ControlSize::Small)
-                                .default_button(index == 0),
+                            if index == 0 {
+                                emphasis::button(format!("{id} を確認"), Emphasis::Primary)
+                                    .default_button(true)
+                            } else {
+                                emphasis::button(format!("{id} を確認"), Emphasis::Normal)
+                            }
+                            .control_size(ControlSize::Small),
                         );
                         actions.push((button, action));
                     } else {

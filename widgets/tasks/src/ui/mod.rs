@@ -37,7 +37,7 @@ use std::sync::Arc;
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, length};
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, Tag, TextArea, TextChanged, TextField, TextSubmitted, Tone,
+    SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, TextSubmitted, Tone,
 };
 use noa_gpui_core::{
     Appearance, Event, Key, Message, Modifiers, Role, Style, Theme, UiTree, WidgetId,
@@ -59,8 +59,9 @@ use tasks::timeline::Status;
 use noa_ipc::timeline::Outcome;
 
 use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::Look;
 use crate::chrome::text::{self, Text};
-use crate::chrome::{header, status};
+use crate::chrome::{alert, header, status};
 use columns::Card;
 use forms::{Form, FormOutcome};
 use style::{DETAIL_WIDTH, GUTTER, gap};
@@ -216,6 +217,8 @@ const SOURCES: [(&str, Option<Source>); 4] = [
 /// The label filter's first choice.
 const ALL_LABELS: &str = "すべてのラベル";
 const FAILURE: Color = Color::hex(0xff9f0a);
+const NOTICE: &str = "お知らせ";
+const GITHUB_FAILED: &str = "GitHub の取得に失敗";
 const STATUS_SENTENCE: (f32, f32) = (160.0, 360.0);
 const DAY_MS: Millis = 86_400_000;
 
@@ -244,7 +247,6 @@ pub struct Tasks {
     own_notice: Option<String>,
     /// A key taken as a shortcut, whose text event is dropped.
     swallow: Option<char>,
-    notice: WidgetId,
     header: header::Header,
     new_button: WidgetId,
     plan_button: WidgetId,
@@ -255,10 +257,9 @@ pub struct Tasks {
     /// The label filter's choices after [`ALL_LABELS`].
     label_choices: Vec<String>,
     text: WidgetId,
-    alerts: WidgetId,
+    notice_alert: alert::Alert,
+    gh_alert: alert::Alert,
     gh_status: WidgetId,
-    gh_failure: WidgetId,
-    gh_failure_tag: WidgetId,
     columns_host: WidgetId,
     side: WidgetId,
     detail_host: WidgetId,
@@ -332,23 +333,8 @@ impl Tasks {
         let new_button = tree.insert(Some(header.actions), normal("新規 (C)"));
         let palette_button = tree.insert(Some(header.actions), quiet("コマンド ⌘K"));
         let refresh_button = tree.insert(Some(header.actions), quiet("再取得 (R)"));
-        let alerts = style::alert_strip(&mut tree, root);
-        let notice = tree.insert(
-            Some(alerts),
-            Label::new("")
-                .font_size(crate::appearance::font(12.0))
-                .wrap(true),
-        );
-        let gh_failure_tag = tree.insert(
-            Some(alerts),
-            Tag::new("GitHub の取得に失敗").tone(Tone::Critical),
-        );
-        let gh_failure = tree.insert(
-            Some(alerts),
-            Label::new("")
-                .font_size(crate::appearance::font(12.0))
-                .wrap(true),
-        );
+        let (notice_alert, _) = alert::alert(&mut tree, root);
+        let (gh_alert, _) = alert::alert(&mut tree, root);
         style::hairline(&mut tree, root);
 
         let filters = style::bar(&mut tree, root, 10.0);
@@ -456,13 +442,7 @@ impl Tasks {
         let form_host = tree.insert(Some(side), Container::new(style::fill()));
 
         let (status, trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
-        match feed.presence() {
-            Some(presence) => status::show_status(&mut tree, &status, &presence, ""),
-            None => {
-                tree.set_hidden(status.badge, true);
-                tree.set_hidden(status.sentence, true);
-            }
-        }
+        status::show_status(&mut tree, &status, feed.presence().as_ref(), "");
         tree.insert(
             Some(trailing),
             Text::Note.label("GitHub").weight(text::STRONG),
@@ -496,7 +476,6 @@ impl Tasks {
             form: None,
             own_notice: None,
             swallow: None,
-            notice,
             header,
             new_button,
             plan_button,
@@ -506,10 +485,9 @@ impl Tasks {
             label_popup,
             label_choices: Vec::new(),
             text,
-            alerts,
+            notice_alert,
+            gh_alert,
             gh_status,
-            gh_failure,
-            gh_failure_tag,
             columns_host,
             side,
             detail_host,
@@ -624,12 +602,9 @@ impl Tasks {
         let (status, failure) = github_header(&self.view.github, self.view.now);
         self.tree
             .update::<Label, _>(self.gh_status, |l, cx| l.set_text(cx, status));
-        let failed = failure.is_empty();
-        self.tree
-            .update::<Label, _>(self.gh_failure, |l, cx| l.set_text(cx, failure));
-        self.tree.set_hidden(self.gh_failure, failed);
-        self.tree.set_hidden(self.gh_failure_tag, failed);
-        self.sync_alerts();
+        let failed = (!failure.is_empty())
+            .then(|| (Look::new(Tone::Critical, GITHUB_FAILED), failure.as_str()));
+        alert::show_alert(&mut self.tree, &self.gh_alert, failed);
         self.rebuild_labels(text);
 
         if self.layout != Layout::Board {
@@ -805,21 +780,9 @@ impl Tasks {
             .or_else(|| self.view.notice.clone())
             .or_else(|| self.planning.notice.clone())
             .unwrap_or_default();
-        let silent = notice.is_empty();
-        self.tree
-            .update::<Label, _>(self.notice, |l, cx| l.set_text(cx, notice));
-        self.tree.set_hidden(self.notice, silent);
-        self.sync_alerts();
-    }
-
-    fn sync_alerts(&mut self) {
-        let says = |id| {
-            self.tree
-                .get::<Label>(id)
-                .is_some_and(|label| !label.text().is_empty())
-        };
-        let quiet = !says(self.notice) && !says(self.gh_failure);
-        self.tree.set_hidden(self.alerts, quiet);
+        let shown =
+            (!notice.is_empty()).then(|| (Look::new(Tone::Neutral, NOTICE), notice.as_str()));
+        alert::show_alert(&mut self.tree, &self.notice_alert, shown);
     }
 
     /// The label filter's choices, from the tasks' labels; rebuilt only

@@ -25,6 +25,7 @@ use super::columns::age;
 use super::style::{self, DETAIL_WIDTH, gap};
 use super::surface::RowSurface;
 use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::{Look, state_mark};
 use crate::chrome::text::{self, Text};
 
 /// A workspace navigation entry. Keys belong to the screen; the renderer
@@ -557,39 +558,34 @@ pub(super) fn list(
 fn insert_facts(tree: &mut UiTree, host: WidgetId, card: &Row<'_>, now: Millis) {
     let task = card.task;
     if let Some(problem) = &task.problem {
-        tree.insert(Some(host), Tag::new(problem.clone()).tone(Tone::Warning));
+        state_mark(tree, host, Look::new(Tone::Warning, problem.clone()));
     }
     if let Some((status, tone)) = run_status(card.last) {
         let agent = card.last.map(|r| r.run.agent.command()).unwrap_or("");
-        tree.insert(
-            Some(host),
-            Tag::new(format!("{agent} · {status}")).tone(tone),
-        );
+        state_mark(tree, host, Look::new(tone, format!("{agent} · {status}")));
     }
     if card.unresolved > 0 {
-        tree.insert(
-            Some(host),
-            Tag::new(format!("未解決の依存 {}", card.unresolved)).tone(Tone::Warning),
+        state_mark(
+            tree,
+            host,
+            Look::new(Tone::Warning, format!("未解決の依存 {}", card.unresolved)),
         );
     } else if !card.meta.blocked_by.is_empty() {
-        tree.insert(Some(host), Tag::new("依存解決済み").tone(Tone::Neutral));
+        state_mark(tree, host, Look::new(Tone::Neutral, "依存解決済み"));
     }
     if card.ready {
-        tree.insert(Some(host), Tag::new("着手可能").tone(Tone::Neutral));
+        state_mark(tree, host, Look::new(Tone::Neutral, "着手可能"));
     }
     if !card.meta.due.is_empty() {
         muted(tree, host, format!("期限 {}", card.meta.due));
     }
     if let TaskRef::GitHub { .. } = &task.r#ref {
-        tree.insert(
-            Some(host),
-            Tag::new(if task.state == State::Closed {
-                "GitHub: closed"
-            } else {
-                "GitHub: open"
-            })
-            .tone(Tone::Neutral),
-        );
+        let state = if task.state == State::Closed {
+            "GitHub: closed"
+        } else {
+            "GitHub: open"
+        };
+        state_mark(tree, host, Look::new(Tone::Neutral, state));
     }
     for label in task.labels.iter().take(2) {
         tree.insert(Some(host), Tag::new(label.clone()).tone(Tone::Neutral));
@@ -624,9 +620,10 @@ pub(super) fn property_summary(
     let mut controls = Controls::default();
     let row = tree.insert(Some(host), Container::wrapping_row(6.0, 4.0));
     let workflow = effective_workflow(task, last, meta);
-    tree.insert(
-        Some(row),
-        Tag::new(workflow.label()).tone(workflow_tone(workflow)),
+    state_mark(
+        tree,
+        row,
+        Look::new(workflow_tone(workflow), workflow.label()),
     );
     tree.insert(
         Some(row),
@@ -646,7 +643,7 @@ pub(super) fn property_summary(
         tree.insert(Some(row), Tag::new(meta.cycle.clone()).tone(Tone::Neutral));
     }
     if let Some((status, tone)) = run_status(last) {
-        tree.insert(Some(row), Tag::new(status).tone(tone));
+        state_mark(tree, row, Look::new(tone, status));
     }
     let edit = tree.insert(
         Some(row),

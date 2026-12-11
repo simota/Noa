@@ -1626,14 +1626,8 @@ impl Review {
                 Some(hold),
                 Switch::new(session.hold).control_size(ControlSize::Small),
             );
-            self.tree.set_accessible_label(
-                switch,
-                if session.hold {
-                    "ラウンドごとに停止: オン。リードの取りまとめのあと、次のラウンドを始める前に止まります"
-                } else {
-                    "ラウンドごとに停止: オフ。オンにすると、リードの取りまとめのあと次のラウンドを始める前に止まります"
-                },
-            );
+            self.tree
+                .set_accessible_label(switch, hold_label(session.hold));
             self.actions.push((switch, Action::SetHold(!session.hold)));
             if waits {
                 let go = self.tree.insert(
@@ -1982,9 +1976,12 @@ impl Review {
     }
 
     fn show_session_hold(&mut self) {
-        let Some(hold) = self.session.as_ref().map(|s| s.hold) else {
-            return;
-        };
+        if let Some(hold) = self.session.as_ref().map(|s| s.hold) {
+            self.show_hold(hold);
+        }
+    }
+
+    fn show_hold(&mut self, on: bool) {
         if let Some(switch) = self
             .actions
             .iter()
@@ -1992,7 +1989,8 @@ impl Review {
             .map(|(id, _)| *id)
         {
             self.tree
-                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
+                .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, on));
+            self.tree.set_accessible_label(switch, hold_label(on));
         }
     }
 
@@ -2380,6 +2378,7 @@ impl Review {
             }
             Action::FocusPane(part) => self.send_cmd(Command::Focus { part }),
             Action::SetHold(hold) => {
+                self.show_hold(hold);
                 self.send_cmd(Command::SetHold { hold });
                 if !matches!(self.source, Source::Live(_)) {
                     self.show_session_hold();
@@ -2562,6 +2561,14 @@ impl Review {
                 self.rebuild(text);
             }
         }
+    }
+}
+
+fn hold_label(on: bool) -> &'static str {
+    if on {
+        "ラウンドごとに停止: オン。リードの取りまとめのあと、次のラウンドを始める前に止まります"
+    } else {
+        "ラウンドごとに停止: オフ。オンにすると、リードの取りまとめのあと次のラウンドを始める前に止まります"
     }
 }
 

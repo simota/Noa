@@ -23,6 +23,8 @@ use noa_gpui_text::TextStore;
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::header::Header;
+use crate::chrome::link;
+use crate::chrome::look::{Look, state_mark};
 use crate::chrome::status::{Presence, StatusBar as Status, show_status, status_bar};
 use crate::chrome::text::Text;
 use crate::live::{AGENT_PROMPT_MAX, Channel, Command, Link, agent_prompt_too_large};
@@ -1563,8 +1565,7 @@ impl RepoBrowser {
             AgentActivity::Done => Some(Tone::Success),
         };
         if let Some(tone) = tone {
-            self.tree
-                .insert(Some(row), Badge::text(pane.activity.badge()).tone(tone));
+            state_mark(&mut self.tree, row, Look::new(tone, pane.activity.badge()));
         }
         if panes.len() > 1 {
             let selected = panes.iter().position(|p| p.pane_id == pane.pane_id);
@@ -2160,10 +2161,14 @@ impl RepoBrowser {
     }
 
     fn rebuild_status_bar(&mut self, text: &mut TextStore) {
-        let presence = presence(matches!(self.source, Source::Demo), &self.link);
+        let presence = presence(
+            matches!(self.source, Source::Demo),
+            &self.link,
+            self.can_focus || self.can_send,
+        );
         let (repos, wts, files, conflicts) = self.filtered.totals();
         let counts = format!("{repos} リポジトリ · {wts} worktree · {files} ファイル");
-        show_status(&mut self.tree, &self.status, &presence, &counts);
+        show_status(&mut self.tree, &self.status, Some(&presence), &counts);
 
         self.clear_children(self.status_attention, text);
         let merge_conflicts = if self.comparison_pending() {
@@ -3754,17 +3759,22 @@ fn status_row(gap: f32) -> Container {
 
 /// Where the data comes from, said once at the leading edge of the status
 /// bar.
-fn presence(demo: bool, link: &Link) -> Presence {
+/// A live link that lets the browser neither move to nor send to a pane
+/// reads as view-only.
+fn presence(demo: bool, link: &Link, acts_on_panes: bool) -> Presence {
     match (demo, link) {
         (true, _) => Presence::demo("サンプルデータ。送信・起動は行いません"),
-        (false, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
+        (false, Link::Live) if !acts_on_panes => Presence::read_only(
+            "ペインへの移動と送信には server-scopes の control と input が必要です",
+        ),
+        (false, Link::Live) => link::connected(""),
         (false, Link::Local(why)) => Presence::new(
             "ローカル閲覧",
             Tone::Warning,
             format!("Noa 未接続（{why}）。差分の確認と引用はできます"),
         ),
-        (false, Link::Connecting) => Presence::new("Noa に接続中…", Tone::Neutral, ""),
-        (false, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
+        (false, Link::Connecting) => link::connecting(""),
+        (false, Link::Down(why)) => link::disconnected(why.clone()),
     }
 }
 
@@ -5471,6 +5481,31 @@ mod tests {
                 Command::OpenEditor { line: 1, .. }
             ]
         ));
+    }
+
+    #[test]
+    fn a_link_that_allows_no_pane_action_reads_as_view_only() {
+        let mut h = LiveHarness::new();
+        let mut snap = snapshot(DiffMode::Unstaged, None);
+        snap.can_focus = false;
+        snap.can_send = false;
+        h.deliver(snap);
+        assert_eq!(presence_word(&h.screen), "閲覧専用");
+        let sentence = h
+            .screen
+            .tree()
+            .get::<Label>(h.screen.status.sentence)
+            .unwrap();
+        assert!(
+            sentence.text().contains("server-scopes"),
+            "{}",
+            sentence.text()
+        );
+
+        let mut snap = snapshot(DiffMode::Unstaged, None);
+        snap.can_send = false;
+        h.deliver(snap);
+        assert_eq!(presence_word(&h.screen), "Noa 接続中");
     }
 
     #[test]

@@ -266,6 +266,30 @@ fn only_checks_that_need_work_carry_a_tag() {
 }
 
 #[test]
+fn assets_and_candidates_tag_only_what_needs_someone() {
+    let (mut s, _, mut text) = demo_screen();
+    let tags = |s: &Scaffold| -> Vec<String> {
+        descendants(&s.tree, s.ids.list)
+            .into_iter()
+            .filter_map(|id| s.tree.get::<Tag>(id).map(|t| t.text().to_owned()))
+            .collect()
+    };
+    key_small(&mut s, &mut text, Key::Char('1'));
+    assert!(tags(&s).is_empty(), "{:?}", tags(&s));
+    let words = list_labels(&s);
+    for word in ["確認済み", "評価中", "省略", "試作"] {
+        assert!(has(&words, word), "{word}: {words:?}");
+    }
+    key_small(&mut s, &mut text, Key::Char('2'));
+    assert_eq!(tags(&s), ["未着手"]);
+    let words = list_labels(&s);
+    assert!(
+        has(&words, "引き渡し済み") && has(&words, "解消"),
+        "{words:?}"
+    );
+}
+
+#[test]
 fn the_setup_card_leads_with_one_next_step_and_return_stays_the_screens() {
     let (mut s, _, mut text) = demo_screen();
     key_small(&mut s, &mut text, Key::Char('0'));

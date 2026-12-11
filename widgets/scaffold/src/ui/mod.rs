@@ -326,12 +326,11 @@ impl Scaffold {
     }
 
     fn show_mode(&mut self) {
-        if self.backend.is_demo() {
-            let demo = Presence::demo("登録・タスク作成は記録しません");
-            show_status(&mut self.tree, &self.ids.status, &demo, "");
-        } else {
-            self.tree.set_hidden(self.ids.status.badge, true);
-        }
+        let demo = self
+            .backend
+            .is_demo()
+            .then(|| Presence::demo("登録・タスク作成は記録しません"));
+        show_status(&mut self.tree, &self.ids.status, demo.as_ref(), "");
     }
 
     /// The selected item of the shown tab.
@@ -894,9 +893,10 @@ impl Scaffold {
                     .weight(600)
                     .max_lines(1),
             );
-            self.tree.insert(
-                Some(top),
-                Tag::new(verify.label()).tone(verify_tone(verify)),
+            state_mark(
+                &mut self.tree,
+                top,
+                Look::new(verify_tone(verify), verify.label()),
             );
             let bottom = self.tree.insert(Some(r), Container::new(wide(row(8.0))));
             let host = self.tree.insert(Some(bottom), Container::new(grow()));
@@ -907,9 +907,10 @@ impl Scaffold {
                     .max_lines(1)
                     .color(Role::Muted),
             );
-            self.tree.insert(
-                Some(bottom),
-                Tag::new(a.lifecycle().label()).tone(Tone::Neutral),
+            state_mark(
+                &mut self.tree,
+                bottom,
+                Look::new(Tone::Neutral, a.lifecycle().label()),
             );
             if check_history(&a).is_err() {
                 self.tree
@@ -966,9 +967,10 @@ impl Scaffold {
                     .weight(600)
                     .max_lines(1),
             );
-            self.tree.insert(
-                Some(top),
-                Tag::new(status.label()).tone(status_tone(&status)),
+            state_mark(
+                &mut self.tree,
+                top,
+                Look::new(status_tone(&status), status.label()),
             );
             let evidence = imp
                 .evidence

@@ -6,7 +6,7 @@ use noa_gpui_core::widgets::{
 };
 use noa_gpui_core::{Appearance, Event, Key, Message, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
-use noa_gpui_scene::ImageId;
+use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use noa_ipc::widget::{HostMessage, HostRequest, OperationState, WidgetOperation};
 use noa_widget::{Asset, Manifest};
@@ -14,7 +14,9 @@ use serde_json::Value;
 
 use crate::appearance::{font, space};
 use crate::bridge::{Bridge, Update};
-use crate::chrome;
+use crate::chrome::header::{self, Header};
+use crate::chrome::status::{self, Presence};
+use crate::chrome::text::Text;
 use crate::images::Images;
 use crate::render::{self, Action};
 use crate::style;
@@ -63,7 +65,7 @@ pub struct WidgetScreen {
     status: WidgetId,
     footer: WidgetId,
     retry: Option<WidgetId>,
-    version: WidgetId,
+    header: Header,
     manifest: Manifest,
     manifest_value: Value,
     rendered: render::Node,
@@ -156,19 +158,16 @@ impl WidgetScreen {
             })
             .background(Role::Background),
         );
-        let header = chrome::header(
+        let header = header::header(&mut tree, root, &manifest.title);
+        header::set_context(
             &mut tree,
-            root,
-            &manifest.title,
+            &header,
             &version_label(&manifest, instance.as_ref()),
         );
-        let version = header.context;
+        let about = style::sub_band(&mut tree, root);
         tree.insert(
-            Some(header.band),
-            Label::new(&manifest.description)
-                .font_size(font(12.0))
-                .color(Role::Muted)
-                .max_lines(3),
+            Some(about),
+            Text::Note.label(&manifest.description).max_lines(3),
         );
         let scroll = tree.insert(Some(root), ScrollView::new(style::fill()));
         let body = tree.insert(
@@ -178,26 +177,31 @@ impl WidgetScreen {
         let mut actions = Vec::new();
         let mut inputs = render::Inputs::default();
         render::insert(&mut tree, body, &view, &mut actions, &mut inputs);
-        let chrome::Status {
-            footer,
-            message: status,
-        } = chrome::status(
-            &mut tree,
-            root,
-            Some((
-                if instance.is_some() {
-                    "ライブ"
-                } else {
-                    "プレビュー"
-                },
-                Tone::Neutral,
-            )),
-            match images.failures().first() {
-                Some(error) => format!("画像を表示できません: {error}"),
-                None if instance.is_some() => "操作は担当エージェントへ送信されます。".into(),
-                None => "プレビューでは操作のイベントを表示します。処理は実行されません。".into(),
-            },
+        let footer = tree.insert(
+            Some(root),
+            Container::new(style::wide(style::column(8.0)))
+                .padding(space(12.0))
+                .background(Role::Surface),
         );
+        tree.set_hidden(footer, instance.is_none());
+        let (bar, _) = status::status_bar(&mut tree, root, (200.0, 520.0));
+        let presence = if instance.is_some() {
+            Presence::new(
+                "ライブ",
+                Tone::Neutral,
+                "操作は担当エージェントへ送信されます。",
+            )
+        } else {
+            Presence::demo("プレビュー: 操作のイベントを表示し、処理は実行しません。")
+        };
+        let notice = images
+            .failures()
+            .first()
+            .map(|error| format!("画像を表示できません: {error}"))
+            .unwrap_or_default();
+        status::show_status(&mut tree, &bar, &presence, &notice);
+        tree.set_accessible_label(bar.notice, notice);
+        let status = bar.notice;
         let operation_ui = instance.as_ref().map(|_| {
             let context = tree.insert(
                 Some(footer),
@@ -245,7 +249,7 @@ impl WidgetScreen {
             status,
             footer,
             retry: None,
-            version,
+            header,
             manifest_value: serde_json::to_value(&manifest).expect("validated manifest"),
             rendered: view,
             manifest,
@@ -282,8 +286,11 @@ impl WidgetScreen {
         &self.preview_events
     }
 
+    /// The status bar's notice: one line, its whole text in the
+    /// accessible label.
     fn notice(&mut self, notice: impl Into<String>) {
         let notice = notice.into();
+        self.tree.set_accessible_label(self.status, notice.clone());
         self.tree
             .update::<Label, _>(self.status, |label, cx| label.set_text(cx, notice));
     }
@@ -375,8 +382,7 @@ impl WidgetScreen {
         instance.revision = data_revision;
         instance.valid = true;
         let label = version_label(&self.manifest, Some(instance));
-        self.tree
-            .update::<Label, _>(self.version, |view, cx| view.set_text(cx, label));
+        header::set_context(&mut self.tree, &self.header, &label);
         self.update_buttons();
         Ok(())
     }
@@ -464,6 +470,7 @@ impl WidgetScreen {
             data: self.data.clone(),
         }];
         values.extend(fixtures.values);
+        self.tree.set_hidden(self.footer, false);
         let toolbar = self.tree.insert(
             Some(self.footer),
             Container::new(style::wide(style::row(8.0))).wrap(true),
@@ -690,6 +697,7 @@ impl WidgetScreen {
                         "操作の受付をまだ確認できません。同じ操作の受付を再確認してください。",
                     );
                     if self.retry.is_none() {
+                        self.tree.set_hidden(self.footer, false);
                         self.retry = Some(
                             self.tree
                                 .insert(Some(self.footer), Button::new("受付を再確認")),
@@ -941,6 +949,15 @@ fn version_label(manifest: &Manifest, instance: Option<&Instance>) -> String {
 }
 
 impl Screen for WidgetScreen {
+    fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let drawn = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            self.tree.prepare(viewport, text);
+            return true;
+        }
+        drawn
+    }
+
     fn set_system_appearance(&mut self, appearance: Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
         render::refresh_tones(&mut self.tree, &self.inputs);

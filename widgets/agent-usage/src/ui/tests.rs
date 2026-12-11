@@ -1291,18 +1291,32 @@ fn the_history_chart_takes_the_height_the_limits_tab_leaves() {
     assert!(chart_height(&screen) > limits::HISTORY_MIN_HEIGHT + 100.0);
 }
 
+/// The status bar's badge word, its sentence and the coverage at its end.
+fn status_texts(screen: &AgentUsage) -> (String, String, String) {
+    let tree = &screen.tree;
+    let text = |id| tree.get::<Label>(id).unwrap().text().to_owned();
+    (
+        tree.get::<Tag>(screen.status.badge)
+            .unwrap()
+            .text()
+            .to_owned(),
+        text(screen.status.sentence),
+        text(screen.coverage),
+    )
+}
+
 #[test]
 fn the_status_bar_marks_the_demo_and_a_failed_save() {
     let demo = AgentUsage::demo(Prefs::default(), None);
-    let (badge, message, detail) = chrome::status_texts(&demo.tree, &demo.status);
-    assert_eq!(badge.as_deref(), Some("デモ"));
-    assert!(message.contains("読みません"), "{message}");
-    assert!(detail.starts_with("ログ "), "{detail}");
+    let (badge, sentence, coverage) = status_texts(&demo);
+    assert_eq!(badge, "デモ");
+    assert!(sentence.contains("読みません"), "{sentence}");
+    assert!(coverage.starts_with("ログ "), "{coverage}");
 
     let (live, _, _) = screen_with(demo::sources(demo::now()), Prefs::default(), None);
-    let (badge, message, _) = chrome::status_texts(&live.tree, &live.status);
-    assert_eq!(badge, None);
-    assert_eq!(message, "");
+    let (badge, sentence, _) = status_texts(&live);
+    assert_eq!(badge, "読み取り専用");
+    assert!(sentence.contains("この端末"), "{sentence}");
 
     // The prefs file cannot be written where a directory stands.
     let dir = tempfile::tempdir().unwrap();
@@ -1310,7 +1324,7 @@ fn the_status_bar_marks_the_demo_and_a_failed_save() {
     let (mut screen, _, mut text) =
         screen_with(demo::sources(demo::now()), Prefs::default(), Some(store));
     key(&mut screen, &mut text, 'p');
-    let (badge, message, _) = chrome::status_texts(&screen.tree, &screen.status);
-    assert_eq!(badge.as_deref(), Some("保存できません"));
-    assert!(message.contains("保存できません"), "{message}");
+    let (badge, sentence, _) = status_texts(&screen);
+    assert_eq!(badge, "保存できません");
+    assert!(sentence.contains("保存できません"), "{sentence}");
 }

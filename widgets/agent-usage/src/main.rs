@@ -4,6 +4,13 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/chrome"]
+mod chrome {
+    pub mod controls;
+    pub mod header;
+    pub mod status;
+    pub mod text;
+}
 
 mod demo;
 mod ui;

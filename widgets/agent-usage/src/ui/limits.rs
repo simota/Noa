@@ -19,6 +19,7 @@ use super::style::{
     self, AGY, CLAUDE, CODEX, Faded, GREEN, ORANGE, RED, STALE_OPACITY, caption, cell, gap,
     heading, severity_paint,
 };
+use crate::chrome::text::{self, Text};
 
 const LABEL_W: f32 = 96.0;
 const PERCENT_W: f32 = 42.0;
@@ -110,9 +111,9 @@ pub fn build(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Option<Widge
     );
     tree.insert(
         Some(summary_row),
-        Label::new(summary_text(&answered, now, input.tz))
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
+        Text::Body
+            .label(summary_text(&answered, now, input.tz))
+            .weight(text::STRONG),
     );
 
     // Side by side where three fit, else wrapped two and one.
@@ -184,7 +185,7 @@ fn card_head(
         Some(header),
         Label::new(agent.display())
             .font_size(crate::appearance::font(15.0))
-            .weight(700),
+            .weight(text::STRONG),
     );
     (card, header)
 }
@@ -214,7 +215,10 @@ fn card(tree: &mut UiTree, parent: WidgetId, s: &UsageSource, now: Unix, tz: &dy
     };
     let (card, header) = card_head(tree, parent, s.agent, mark, filled);
     if let Some(plan) = &s.plan {
-        tree.insert(Some(header), Tag::new(capitalised(plan)).tone(Tone::Accent));
+        tree.insert(
+            Some(header),
+            Tag::new(capitalised(plan)).tone(Tone::Neutral),
+        );
     }
     style::spacer(tree, header);
 

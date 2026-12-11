@@ -351,7 +351,7 @@ fn kpi(tree: &mut UiTree, parent: WidgetId, title: &str, value: &str, detail: &s
         Some(parent),
         Label::new(value.to_owned())
             .font_size(crate::appearance::font(20.0))
-            .weight(700)
+            .weight(crate::chrome::text::STRONG)
             .wrap(true),
     );
     for text in detail.lines() {

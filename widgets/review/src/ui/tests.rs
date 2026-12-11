@@ -1231,9 +1231,9 @@ fn a_held_review_does_not_read_as_finished() {
     let summary = tag_texts(&screen, screen.progress_host);
     assert!(summary.contains(&"一時停止中".to_owned()), "{summary:?}");
     act(&mut screen, Action::ToggleProgressDetails);
-    let tags = tag_texts(&screen, screen.progress_host);
-    assert!(tags.contains(&"✓ ラウンド完了".to_owned()), "{tags:?}");
-    assert!(!tags.contains(&"✓ 完了".to_owned()), "{tags:?}");
+    let marks = labels_under(&screen.tree, screen.progress_host);
+    assert!(marks.contains(&"✓ ラウンド完了".to_owned()), "{marks:?}");
+    assert!(!marks.contains(&"✓ 完了".to_owned()), "{marks:?}");
 }
 
 #[test]

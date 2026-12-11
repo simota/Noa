@@ -25,6 +25,7 @@ use review::store::Listed;
 
 use super::{Action, caption, clear_children, gap, spacer, tag};
 use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::look::{Look, state_mark};
 use crate::installed::Installed;
 use crate::live::Link;
 
@@ -1621,10 +1622,14 @@ pub(super) fn rebuild_past(
             (false, true) => ("他のウィンドウで実行中", Tone::Neutral),
             (false, false) => ("中断", Tone::Warning),
         };
-        tag(tree, tags, status, tone);
+        state_mark(tree, tags, Look::new(tone, status));
         tag(tree, tags, summary.kind.label(), Tone::Neutral);
         if let Some(decision) = summary.decision {
-            tag(tree, tags, decision.label(), super::decision_tone(decision));
+            state_mark(
+                tree,
+                tags,
+                Look::new(super::decision_tone(decision), decision.label()),
+            );
         }
         let counts: Vec<String> = Severity::ALL
             .iter()

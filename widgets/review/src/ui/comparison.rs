@@ -9,6 +9,7 @@ use review::model::recheck::{self, Outcome};
 use review::model::types::{FileStatus, Session};
 
 use super::{Action, caption, card, keep_scroll, note, scroll_column, tag};
+use crate::chrome::look::{Look, state_mark};
 
 fn tone(outcome: Outcome) -> Tone {
     match outcome {
@@ -121,7 +122,7 @@ pub(super) fn insert(
             Some(item),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tag(tree, row, outcome.label(), tone(outcome));
+        state_mark(tree, row, Look::new(tone(outcome), outcome.label()));
         caption(tree, row, previous.id.clone());
         if previous.must_fix {
             tag(tree, row, "前回の要修正", Tone::Warning);

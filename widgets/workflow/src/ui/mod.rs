@@ -734,24 +734,20 @@ impl WorkflowScreen {
                 "エージェントの起動や結果の再利用は行いません",
             );
         }
-        if !self.view.can_control && self.channel.is_some() {
-            return Presence::new(
+        match &self.view.connection {
+            Connection::Disconnected(reason) => link::disconnected(reason.clone()),
+            _ if !self.view.can_control && self.channel.is_some() => Presence::new(
                 "監視中",
                 Tone::Warning,
                 "実行サービスの操作権を待っています。変更操作はできません",
-            );
-        }
-        if self.view.deferred {
-            return Presence::new(
+            ),
+            _ if self.view.deferred => Presence::new(
                 "開始待ち",
                 Tone::Neutral,
                 "保存済みの実行は自動再開しません",
-            );
-        }
-        match &self.view.connection {
+            ),
             Connection::Connected => link::connected(""),
             Connection::Connecting => link::connecting(""),
-            Connection::Disconnected(reason) => link::disconnected(reason.clone()),
         }
     }
 

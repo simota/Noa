@@ -1,5 +1,5 @@
 //! The Tasks screen: a header (title, repository, 新規, 再取得), the
-//! alert strip (notice, GitHub failure), the filter line (layout, source,
+//! alert bands (notice, GitHub failure), the filter line (layout, source,
 //! label, text, count, order), the tasks in the chosen layout (the four
 //! columns, a list, a timeline or a calendar: [`views`]), the side pane (a
 //! task's detail, or a form), and the status bar (the demo, the GitHub

@@ -35,7 +35,7 @@ pub fn command(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     command_with_limit(repo, args, MAX_SNAPSHOT_BYTES)
 }
 
-fn command_with_limit(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+fn git(repo: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .args([
@@ -52,8 +52,171 @@ fn command_with_limit(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8
             command.env_remove(name);
         }
     }
-    super::process::output_with_limit(&mut command, std::time::Duration::from_secs(30), limit)
-        .map_err(|message| format!("git {}: {message}", args.first().copied().unwrap_or("")))
+    command
+}
+
+fn command_with_limit(repo: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+    super::process::output_with_limit(
+        &mut git(repo, args),
+        std::time::Duration::from_secs(30),
+        limit,
+    )
+    .map_err(|message| format!("git {}: {message}", args.first().copied().unwrap_or("")))
+}
+
+pub struct Outcome {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Outcome {
+    pub fn message(&self) -> String {
+        let stderr = self.stderr.trim();
+        if stderr.is_empty() {
+            self.stdout.trim().to_owned()
+        } else {
+            stderr.to_owned()
+        }
+    }
+}
+
+pub fn outcome(repo: &Path, args: &[&str]) -> Result<Outcome, String> {
+    let name = args.first().copied().unwrap_or("");
+    let captured = super::process::capture(
+        &mut git(repo, args),
+        std::time::Duration::from_secs(30),
+        MAX_SNAPSHOT_BYTES,
+    )
+    .map_err(|message| format!("git {name}: {message}"))?;
+    let code = captured
+        .finished
+        .and_then(|status| status.code())
+        .ok_or_else(|| format!("git {name}: 応答が時間内に確認できません"))?;
+    if captured.exceeded {
+        return Err(format!("git {name}: 出力が読込上限を超えました"));
+    }
+    Ok(Outcome {
+        code,
+        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+    })
+}
+
+fn object_id(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if !(value.len() == 40 || value.len() == 64) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Gitのオブジェクト識別子が不正です: {value}"));
+    }
+    Ok(value.to_owned())
+}
+
+pub fn resolve_commit(repo: &Path, revision: &str) -> Result<Option<String>, String> {
+    let result = outcome(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ],
+    )?;
+    match result.code {
+        0 => object_id(&result.stdout).map(Some),
+        1 => Ok(None),
+        _ => Err(format!("git rev-parse: {}", result.message())),
+    }
+}
+
+pub fn merge_head(repo: &Path) -> Result<Option<String>, String> {
+    let result = outcome(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])?;
+    match result.code {
+        0 => object_id(&result.stdout).map(Some),
+        1 => Ok(None),
+        _ => Err(format!("git rev-parse: {}", result.message())),
+    }
+}
+
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let result = outcome(repo, &["merge-base", "--is-ancestor", ancestor, descendant])?;
+    match result.code {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(format!("git merge-base: {}", result.message())),
+    }
+}
+
+pub fn parents(repo: &Path, commit: &str) -> Result<Vec<String>, String> {
+    text(repo, &["rev-list", "--parents", "-n", "1", commit, "--"])?
+        .split_whitespace()
+        .skip(1)
+        .map(object_id)
+        .collect()
+}
+
+pub fn symbolic_head(repo: &Path) -> Result<Option<String>, String> {
+    let result = outcome(repo, &["symbolic-ref", "--quiet", "HEAD"])?;
+    match result.code {
+        0 => Ok(Some(result.stdout.trim_end_matches('\n').to_owned())),
+        1 => Ok(None),
+        _ => Err(format!("git symbolic-ref: {}", result.message())),
+    }
+}
+
+pub fn origin_default_branch(repo: &Path) -> Result<Option<String>, String> {
+    let result = outcome(
+        repo,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )?;
+    match result.code {
+        0 => Ok(result
+            .stdout
+            .trim_end_matches('\n')
+            .strip_prefix("refs/remotes/origin/")
+            .map(str::to_owned)),
+        1 => Ok(None),
+        _ => Err(format!("git symbolic-ref: {}", result.message())),
+    }
+}
+
+pub fn valid_branch_name(repo: &Path, name: &str) -> Result<bool, String> {
+    let result = outcome(repo, &["check-ref-format", "--branch", name])?;
+    Ok(result.code == 0 && result.stdout.trim_end_matches('\n') == name)
+}
+
+pub fn unmerged_paths(repo: &Path) -> Result<Vec<String>, String> {
+    let names = command(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--name-only",
+            "--diff-filter=U",
+            "-z",
+        ],
+    )?;
+    names
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            String::from_utf8(name.to_vec()).map_err(|_| "git の応答がUTF-8ではありません".into())
+        })
+        .collect()
+}
+
+pub fn has_tracked_changes(repo: &Path) -> Result<bool, String> {
+    Ok(!command(
+        repo,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ],
+    )?
+    .is_empty())
 }
 
 pub fn text(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -534,7 +697,10 @@ mod tests {
             ("tracked.txt", "unstaged final edit\n"),
             ("untracked.txt", "keep untracked\n"),
         ] {
-            assert_eq!(std::fs::read_to_string(isolated.join(name)).unwrap(), content);
+            assert_eq!(
+                std::fs::read_to_string(isolated.join(name)).unwrap(),
+                content
+            );
             assert_eq!(std::fs::read_to_string(source.join(name)).unwrap(), content);
         }
         for name in ["original.txt", "removed.txt"] {
@@ -542,10 +708,17 @@ mod tests {
             assert!(!source.join(name).exists());
         }
         assert_eq!(
-            command(&isolated, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
+            command(
+                &isolated,
+                &["ls-files", "--others", "--exclude-standard", "-z"]
+            )
+            .unwrap(),
             b"untracked.txt\0"
         );
-        assert_eq!(command(&source, &["ls-files", "--stage", "-z"]).unwrap(), staged);
+        assert_eq!(
+            command(&source, &["ls-files", "--stage", "-z"]).unwrap(),
+            staged
+        );
         assert_eq!(
             command(&source, &["status", "--porcelain=v1", "-z"]).unwrap(),
             status
@@ -581,7 +754,11 @@ mod tests {
 
         assert_eq!(snapshot(&isolated, &base).unwrap(), target);
         assert_eq!(
-            command(&isolated, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
+            command(
+                &isolated,
+                &["ls-files", "--others", "--exclude-standard", "-z"]
+            )
+            .unwrap(),
             b"replaced.txt\0"
         );
         for repository in [&source, &isolated] {
@@ -590,7 +767,10 @@ mod tests {
                 "untracked replacement\n"
             );
         }
-        assert_eq!(command(&source, &["ls-files", "--stage", "-z"]).unwrap(), staged);
+        assert_eq!(
+            command(&source, &["ls-files", "--stage", "-z"]).unwrap(),
+            staged
+        );
         assert_eq!(
             command(&source, &["status", "--porcelain=v1", "-z"]).unwrap(),
             status

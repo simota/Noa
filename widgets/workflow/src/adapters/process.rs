@@ -1,7 +1,7 @@
 //! A bounded subprocess for GitHub CLI. No command string is constructed.
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 pub fn output(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, String> {
@@ -13,6 +13,28 @@ pub fn output_with_limit(
     timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
+    let captured = capture(command, timeout, limit)?;
+    match captured.finished {
+        Some(status) if status.success() && !captured.exceeded => Ok(captured.stdout),
+        Some(status) if status.success() => Err("コマンドの出力が読込上限を超えました".into()),
+        Some(status) => Err(format!(
+            "コマンドが終了コード {} で失敗しました。認証・接続・対象リポジトリを確認してください",
+            status.code().unwrap_or(-1)
+        )),
+        None => {
+            Err("コマンドの応答が時間内に確認できません。外部操作の結果を照合してください".into())
+        }
+    }
+}
+
+pub struct Captured {
+    pub finished: Option<ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exceeded: bool,
+}
+
+pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> Result<Captured, String> {
     use std::os::unix::process::CommandExt;
     command
         .stdin(Stdio::null())
@@ -51,6 +73,18 @@ pub fn output_with_limit(
     }
     let out = std::thread::spawn(move || read(stdout, limit));
     let err = std::thread::spawn(move || read(stderr, 1024 * 1024));
+    let finished = wait_group(&mut child, timeout);
+    let (stdout, exceeded) = out.join().map_err(|_| "標準出力の読込が終了しました")?;
+    let (stderr, _) = err.join().map_err(|_| "標準エラーの読込が終了しました")?;
+    Ok(Captured {
+        finished,
+        stdout,
+        stderr,
+        exceeded,
+    })
+}
+
+fn wait_group(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -79,19 +113,41 @@ pub fn output_with_limit(
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    let (stdout, exceeded) = out.join().map_err(|_| "標準出力の読込が終了しました")?;
-    let _stderr = err.join().map_err(|_| "標準エラーの読込が終了しました")?;
-    match status {
-        Some(status) if status.success() && !exceeded => Ok(stdout),
-        Some(status) if status.success() => Err("コマンドの出力が読込上限を超えました".into()),
-        Some(status) => Err(format!(
-            "コマンドが終了コード {} で失敗しました。認証・接続・対象リポジトリを確認してください",
-            status.code().unwrap_or(-1)
-        )),
-        None => {
-            Err("コマンドの応答が時間内に確認できません。外部操作の結果を照合してください".into())
-        }
-    }
+    status
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Exited(i32),
+    Signaled,
+    TimedOut,
+}
+
+pub fn run_logged(
+    argv: &[String],
+    directory: &std::path::Path,
+    log: std::fs::File,
+    timeout: Duration,
+) -> Result<Ended, String> {
+    use std::os::unix::process::CommandExt;
+    let (program, arguments) = argv.split_first().ok_or("コマンドが空です")?;
+    let error_log = log.try_clone().map_err(|e| e.to_string())?;
+    let mut child = Command::new(program)
+        .args(arguments)
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(error_log)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("{program} を開始できません: {e}"))?;
+    Ok(
+        match wait_group(&mut child, timeout).map(|status| status.code()) {
+            Some(Some(code)) => Ended::Exited(code),
+            Some(None) => Ended::Signaled,
+            None => Ended::TimedOut,
+        },
+    )
 }
 
 #[cfg(test)]

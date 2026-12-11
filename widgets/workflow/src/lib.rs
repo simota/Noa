@@ -7,6 +7,7 @@ pub mod client;
 pub mod command;
 pub mod ember;
 pub mod engine;
+pub mod integration;
 pub mod metrics;
 pub mod model;
 pub mod planning;

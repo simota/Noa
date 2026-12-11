@@ -113,6 +113,12 @@ workflow-control evidence \
   --repo /absolute/project --run-id run-123-4
 
 workflow-control metrics --repo /absolute/project --json
+
+workflow-control enqueue --repo /absolute/project \
+  --branch factory/unit --run-id run-123-4
+workflow-control integrate --repo /absolute/project \
+  --branch factory/unit [--check-timeout-secs 3600] -- cargo test --locked
+workflow-control queue --repo /absolute/project --branch factory/unit
 ```
 
 Each subcommand accepts `--help`. A value beginning with `-` must use the
@@ -211,6 +217,106 @@ final event when the last run is finished, summed `rework_count`, the first
 run's `first_pass_yield` and summed decided `approval_wait_ms`. `summary` has
 `run_count`, `first_pass_yield_rate` (`true / (true + false)`),
 `median_lead_time_ms`, total `rework_count` and `median_approval_wait_ms`.
+
+### Integrate approved runs one at a time
+
+`enqueue`, `integrate` and `queue` keep one queue of approved runs per local
+integration branch and merge them onto it one at a time. A merge stays on the
+branch only when the check command exited 0 on it. None of the three connects
+to or starts a controller.
+
+`--branch BRANCH` is required by all three. It must pass
+`git check-ref-format --branch`, and `main`, `master` and the branch
+`refs/remotes/origin/HEAD` points to are refused with `invalid_request`: the
+queue is for a local integration branch, never the default branch. `enqueue`
+and `integrate` also require the branch to exist.
+
+The queue is one file, `<state_root>/integration/<sha256 of BRANCH>/queue.json`
+(`schema_version` 1, unknown fields refused), written atomically. Entries keep
+their order and an increasing `seq`. A queue file that fails to parse, or names
+another repository or branch, is refused with `unavailable` and is never
+overwritten.
+
+| Entry field | Meaning |
+| --- | --- |
+| `seq`, `run_id`, `enqueued_at` | Order, saved run and enqueue time in Unix milliseconds. |
+| `source_branch` | `noa-workflow/<run-id>`. |
+| `tip_sha`, `base_sha`, `dirty_digest` | The run's target `head_sha`, `base_sha` and `dirty_digest` at enqueue. |
+| `state` | `waiting`, `checking`, `merged` or `returned`. |
+| `head_before` | BRANCH's commit when `integrate` took the entry. |
+| `merge_commit`, `already_merged` | The merge commit, or `null` with `already_merged: true` when the tip was already in BRANCH. |
+| `reason`, `source_tip`, `conflicts` | Why it was returned; the branch tip found for `tip_changed`; the unmerged paths for `conflict`. |
+| `check` | `argv`, `exit_code` (`null` after a signal or timeout), `log` and `duration_ms` of the last check. |
+| `finished_at` | When it became `merged` or `returned`. |
+
+`enqueue --branch BRANCH --run-id ID` appends the saved run and returns
+`{"protocol_version":1,"entry":{...},"replayed":false,"position":N}`.
+`position` counts the unfinished entries up to this one, so 1 is next; a
+finished entry has 0. The run must be `succeeded` and every Approval stage of
+its definition `succeeded` with an approval for the run's current target
+digest. A run that is not, a definition without an Approval stage and an
+unknown run ID are refused with `invalid_request`, and the queue is unchanged.
+A run already in the queue, in any state, returns its existing entry with
+`"replayed": true` and is never added twice.
+
+`integrate --branch BRANCH [--check-timeout-secs N] -- CMD [ARG...]` handles
+exactly one entry: the one left `checking` by an interrupted call, else the
+oldest `waiting` one. Everything after `--` is the check's argv, run without a
+shell in the repository root; the default timeout is 3600 seconds. A second
+`integrate` on the same branch while one runs is refused with `conflict`.
+
+1. With no entry to handle the outcome is `idle`; nothing is touched.
+2. BRANCH must be checked out in the repository, else `conflict`.
+3. A fresh entry is refused with `conflict` while `MERGE_HEAD` exists or
+   tracked files have uncommitted changes; untracked files are allowed. It is
+   then decided without merging, in this order: `noa-workflow/<run-id>` missing
+   or not at `tip_sha` returns it as `tip_changed`; `tip_sha` equal to
+   `base_sha` returns it as `empty`; a target with uncommitted changes returns
+   it as `uncommitted`; a tip already in BRANCH marks it `merged` with
+   `already_merged: true` and no new commit.
+4. Otherwise the entry is saved as `checking` with `head_before`, and then
+   `git merge --no-ff --no-commit <tip_sha>` runs. Unmerged paths are recorded,
+   the merge is aborted and the entry returned as `conflict`; the check does
+   not run. A merge that fails without `MERGE_HEAD`, and a check command that
+   cannot be started, put the entry back to `waiting` and are refused with
+   Git's or the system's message.
+5. The check runs with stdin closed, stdout and stderr written as they come to
+   `<queue dir>/<seq>-<run-id>.check.log` (mode 0600), in its own process
+   group. The whole group is killed at the timeout.
+6. Exit 0: when BRANCH, `HEAD` (`head_before`) and `MERGE_HEAD` (`tip_sha`) are
+   unchanged, `git commit --no-edit` records the merge and the entry becomes
+   `merged`. Any other exit, a signal or the timeout aborts the merge and
+   returns the entry as `check_failed` or `check_timeout`.
+7. When the abort or the commit fails, or the checkout is not back at
+   `head_before` without changes after an abort, the entry stays `checking`
+   and the call exits 1 with the message for a person to resolve.
+
+The output is
+`{"protocol_version":1,"outcome":"merged"|"returned"|"idle","entry":{...},"waiting":N}`
+with `entry` `null` for `idle` and `waiting` the number of entries still
+`waiting`. All three outcomes exit 0: a returned change is a decision, not a
+CLI failure. Refusals print the usual error object and exit 1; invalid
+arguments exit 2.
+
+BRANCH moves only to a merge commit whose check exited 0, or not at all. After
+`returned` the checkout is clean, has no `MERGE_HEAD`, and `HEAD` is
+`head_before`. Git hooks do not run for the merge or the commit.
+
+Recovery is rerunning the same `integrate`. For a `checking` entry it reads the
+checkout first:
+
+- `MERGE_HEAD` is `tip_sha`, no unmerged paths and `HEAD` is `head_before`: the
+  check reruns on the merge in progress; nothing is merged again.
+- No `MERGE_HEAD` and `HEAD` is a merge commit with parents `head_before` and
+  `tip_sha`: the commit landed before the queue was saved, so the entry is
+  marked `merged` without running the check.
+- No `MERGE_HEAD` and `HEAD` is `head_before`: the entry is handled as fresh.
+- Anything else, such as another `MERGE_HEAD` or a moved `HEAD`, is refused
+  with `conflict` and the queue is unchanged.
+
+`queue --branch BRANCH` returns
+`{"protocol_version":1,"branch":...,"queue_dir":...,"entries":[...]}`. An
+absent queue is an empty list, and nothing is created.
 
 ### Submit a command against an observed view
 

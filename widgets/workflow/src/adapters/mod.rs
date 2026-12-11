@@ -5,7 +5,7 @@ pub mod fs;
 pub mod git;
 mod github;
 pub mod ipc;
-mod process;
+pub(crate) mod process;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1095,9 +1095,7 @@ fn stage_paths(run_root: &Path, node: &Node, attempt: u32) -> (PathBuf, PathBuf)
 }
 
 fn bundle_blocked(why: &str) -> String {
-    format!(
-        "成果物は受領しましたが、実行の証跡束を保存できません。結果の照合を待っています: {why}"
-    )
+    format!("成果物は受領しましたが、実行の証跡束を保存できません。結果の照合を待っています: {why}")
 }
 
 fn validate_identity(job: &Job, report: &AgentReport) -> Result<(), String> {
@@ -2280,7 +2278,12 @@ mod tests {
             ));
             let saved = adapters.load("run", "verify", 1).unwrap().unwrap();
             assert_eq!(saved.phase, Phase::Finishing);
-            assert!(saved.finish_blocked.as_deref().is_some_and(|m| m.contains("証跡束")));
+            assert!(
+                saved
+                    .finish_blocked
+                    .as_deref()
+                    .is_some_and(|m| m.contains("証跡束"))
+            );
         }
         drop(adapters);
         let mut reopened = Adapters::new(root.join("repository"), root.join("runs")).unwrap();

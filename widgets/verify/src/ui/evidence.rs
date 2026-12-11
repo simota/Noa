@@ -636,7 +636,7 @@ fn row(tree: &mut UiTree, list: WidgetId, item: &Evidence, actions: &mut Vec<(Wi
         Some(top),
         Label::new(item.key.to_string())
             .font_size(crate::appearance::font(12.0))
-            .weight(700),
+            .weight(crate::chrome::text::STRONG),
     );
     let kind = Kind::of(item);
     let format = item.media().map(Media::name);

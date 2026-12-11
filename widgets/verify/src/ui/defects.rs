@@ -348,7 +348,7 @@ pub(super) fn insert(
             Some(top),
             Label::new(d.id.clone())
                 .font_size(crate::appearance::font(12.5))
-                .weight(700),
+                .weight(crate::chrome::text::STRONG),
         );
         tag(tree, top, d.severity.label(), severity_tone(d.severity));
         tag(

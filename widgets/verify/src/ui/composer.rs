@@ -11,6 +11,7 @@ use noa_gpui_text::TextStore;
 use verify::model::types::{JUDGE_ID, PartId, Session};
 
 use super::{caption, clear_children, fill, gap, note};
+use crate::chrome::emphasis::{self, Emphasis};
 
 pub(super) struct Parts {
     pub(super) root: WidgetId,
@@ -100,7 +101,12 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
 }
 
 fn send_button(default: bool) -> Button {
-    Button::new("送信")
+    let emphasis = if default {
+        Emphasis::Primary
+    } else {
+        Emphasis::Normal
+    };
+    emphasis::button("送信", emphasis)
         .default_button(default)
         .control_size(ControlSize::Small)
 }

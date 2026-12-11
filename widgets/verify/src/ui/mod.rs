@@ -12,7 +12,6 @@
 mod auto;
 mod board;
 mod cards;
-mod chrome;
 mod composer;
 mod criteria;
 mod defects;
@@ -42,8 +41,8 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
-    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, StatusBar, Tag,
-    TextChanged, Toast, Toggled, Tone,
+    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Tag, TextChanged, Toast,
+    Toggled, Tone,
 };
 use noa_gpui_core::{
     DragData, Event as UiEvent, Message as UiMessage, Role, Style, Theme, UiTree, WidgetId,
@@ -60,6 +59,7 @@ use verify::store::{self, Listed};
 use verify::task_links::{self, Origin, SessionKind};
 use verify::timeline::Status;
 
+use crate::chrome;
 use crate::installed::Installed;
 use crate::live::{Attachment, Channel, Command, Link, Snapshot};
 use crate::session::fix::FixRequest;
@@ -70,6 +70,10 @@ pub(crate) use start::Form as StartForm;
 const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
+/// The name the app menu gives this window.
+const SCREEN_NAME: &str = "Verify";
+/// The status sentence's narrowest and widest room, at 100 % text.
+const STATUS_SENTENCE: (f32, f32) = (120.0, 240.0);
 /// The panes a narrow window switches between, in order.
 const COMPACT_PANES: [&str; 3] = ["対象・パネル", "基準・結果", "選択の詳細"];
 pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
@@ -365,6 +369,10 @@ pub struct Verify {
     viewport_width: f32,
     left_host: WidgetId,
     header_host: WidgetId,
+    /// The shared header band at the top of `header_host`.
+    header: chrome::header::Header,
+    /// Rows under the band: the timeline's post state, 操作's buttons.
+    header_rows: WidgetId,
     progress_host: WidgetId,
     tabs_host: WidgetId,
     center_host: WidgetId,
@@ -372,6 +380,7 @@ pub struct Verify {
     attach: evidence::AttachParts,
     right_host: WidgetId,
     composer: composer::Parts,
+    status: chrome::status::StatusBar,
     status_leading: WidgetId,
     status_trailing: WidgetId,
 
@@ -543,7 +552,26 @@ impl Verify {
             })
             .background(Role::Background),
         );
-        let header_host = tree.insert(Some(root), strip_host());
+        let header_host = tree.insert(
+            Some(root),
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        let header = chrome::header::header(&mut tree, header_host, SCREEN_NAME);
+        let header_rows = tree.insert(
+            Some(header_host),
+            Container::column()
+                .gap(crate::appearance::space(6.0))
+                .padding(crate::appearance::space(8.0))
+                .background(Role::Surface),
+        );
         let body = tree.insert(Some(root), Container::new(fill()));
         let start = start::insert(&mut tree, body);
         let board = tree.insert(
@@ -560,7 +588,7 @@ impl Verify {
         let navigation_switch = tree.insert(
             Some(navigation),
             SegmentedControl::new(COMPACT_PANES, SegmentMode::SelectOne)
-                .control_size(switch_size())
+                .control_size(chrome::controls::control_size(ControlSize::Small))
                 .with_selected(&[1]),
         );
         tree.set_hidden(navigation, true);
@@ -589,7 +617,11 @@ impl Verify {
         );
         let attach = evidence::insert_attach(&mut tree, attach_host);
         let right_host = tree.insert(Some(right_col), Container::new(fill()));
-        let status = StatusBar::insert(&mut tree, root);
+        let (status, status_trailing) =
+            chrome::status::status_bar(&mut tree, root, STATUS_SENTENCE);
+        let status_leading = tree
+            .parent(status.badge)
+            .expect("the status bar's badge sits in its leading row");
 
         let mut screen = Self {
             tree,
@@ -661,6 +693,8 @@ impl Verify {
             viewport_width: LEFT_WIDTH + CENTER_MIN + RIGHT_WIDTH + 12.0,
             left_host,
             header_host,
+            header,
+            header_rows,
             progress_host,
             tabs_host,
             center_host,
@@ -668,8 +702,9 @@ impl Verify {
             attach,
             right_host,
             composer,
-            status_leading: status.leading,
-            status_trailing: status.trailing,
+            status,
+            status_leading,
+            status_trailing,
             actions: Vec::new(),
         };
         screen.refresh_past();
@@ -2492,7 +2527,10 @@ impl Screen for Verify {
     }
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
         self.adapt_layout(viewport.width);
-        let changed = self.tree.prepare(viewport, text).is_some();
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        if chrome::header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
         if let Some((action, scope, nth)) = self.layout_focus.take() {
             // SplitView synchronizes hidden children during prepare, so a
             // newly revealed pane can take focus only after that first pass.
@@ -2845,12 +2883,7 @@ pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
             ..Default::default()
         }),
     );
-    tree.insert(
-        Some(bar),
-        Label::new(text)
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
-    );
+    tree.insert(Some(bar), chrome::text::Text::Heading.label(text));
 }
 
 pub(super) fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
@@ -2895,25 +2928,11 @@ pub(super) fn switch(
     let id = tree.insert(
         Some(parent),
         SegmentedControl::new(labels, SegmentMode::SelectOne)
-            .control_size(switch_size())
+            .control_size(chrome::controls::control_size(ControlSize::Small))
             .with_selected(&[selected]),
     );
     actions.extend(carried.into_iter().map(|action| (id, action)));
     id
-}
-
-/// The segment size nearest to a small control at the person's text
-/// scale: segments take no font size from the stylesheet
-/// (`appearance::apply_control_fonts`).
-fn switch_size() -> ControlSize {
-    let wanted = crate::appearance::font(ControlSize::Small.scale());
-    if wanted >= ControlSize::Large.scale() {
-        ControlSize::Large
-    } else if wanted >= ControlSize::Regular.scale() {
-        ControlSize::Regular
-    } else {
-        ControlSize::Small
-    }
 }
 
 pub(super) fn tag(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {

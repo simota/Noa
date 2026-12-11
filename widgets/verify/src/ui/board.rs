@@ -13,8 +13,12 @@ use verify::model::types::{Phase, Session, WorktreeState};
 use verify::task_links;
 
 use super::{
-    Action, EXTEND_BY, Source, Verify, caption, cards, chrome, clear_children, decision_tone, tag,
+    Action, EXTEND_BY, Source, Verify, caption, cards, clear_children, decision_tone, tag,
 };
+use crate::chrome;
+use crate::chrome::emphasis::{Emphasis, button as button_of};
+use crate::chrome::status::Presence;
+use crate::live::Link;
 
 /// Whether 再試行 has something to take up: exactly what the engine's
 /// `UserRetry` takes (`Engine::user_retry`). The judge's criteria brief
@@ -101,13 +105,21 @@ impl Verify {
     }
 
     pub(super) fn rebuild_header(&mut self, text: &mut TextStore) {
-        clear_children(&mut self.tree, self.header_host, text);
+        for host in [self.header.tags, self.header.actions, self.header_rows] {
+            clear_children(&mut self.tree, host, text);
+        }
+        self.build_header();
+        let empty = self.tree.children(self.header_rows).is_empty();
+        self.tree.set_hidden(self.header_rows, empty);
+    }
+
+    fn build_header(&mut self) {
         let Some(session) = self.session.clone() else {
-            chrome::header_band(&mut self.tree, self.header_host, "新しい検証");
+            chrome::header::set_context(&mut self.tree, &self.header, "新しい検証");
             return;
         };
-        let band = chrome::header_band(&mut self.tree, self.header_host, &session.manifest.label);
-        let row = band.tags;
+        chrome::header::set_context(&mut self.tree, &self.header, &session.manifest.label);
+        let row = self.header.tags;
         tag(
             &mut self.tree,
             row,
@@ -144,7 +156,7 @@ impl Verify {
         };
         if let Some(label) = self.timeline.label() {
             let line = self.tree.insert(
-                Some(band.column),
+                Some(self.header_rows),
                 Container::row()
                     .align_items(AlignItems::CENTER)
                     .gap(crate::appearance::space(8.0)),
@@ -189,7 +201,7 @@ impl Verify {
         }
         button(
             &mut self.tree,
-            band.trailing,
+            self.header.actions,
             small(if self.actions_expanded {
                 "操作を閉じる"
             } else {
@@ -204,7 +216,7 @@ impl Verify {
             return;
         }
         let buttons = self.tree.insert(
-            Some(band.column),
+            Some(self.header_rows),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         button(
@@ -296,39 +308,40 @@ impl Verify {
     }
 
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
-        clear_children(&mut self.tree, self.status_leading, text);
         clear_children(&mut self.tree, self.status_trailing, text);
-        if !self.read_only {
-            let reach = match self.source {
-                Source::Demo => chrome::Reach::Demo,
-                _ => chrome::Reach::Noa(&self.link),
-            };
-            chrome::status_badge(&mut self.tree, self.status_leading, reach);
-        }
+        let presence = if self.read_only {
+            Presence::new("閲覧専用", Tone::Neutral, "")
+        } else {
+            match (&self.source, &self.link) {
+                (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
+                (_, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
+                (_, Link::Connecting) => Presence::new("Noa 接続待ち…", Tone::Warning, ""),
+                (_, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
+            }
+        };
+        let phase = self.session.as_deref().map(|session| {
+            if session.closed {
+                "終了".to_owned()
+            } else if let Some(r) = session.current_round() {
+                // A round's own close is its ruling done, not the verification's end.
+                let phase = match r.phase {
+                    Phase::Closed => "判定済",
+                    phase => phase.label(),
+                };
+                format!("R{} ({}) · {phase}", r.no, r.kind.label())
+            } else {
+                session.phase().label().to_owned()
+            }
+        });
+        chrome::status::show_status(
+            &mut self.tree,
+            &self.status,
+            &presence,
+            phase.as_deref().unwrap_or(""),
+        );
         let Some(session) = self.session.clone() else {
             return;
         };
-        let phase_text = if session.closed {
-            "終了".to_owned()
-        } else if let Some(r) = session.current_round() {
-            // A round's own close is its ruling done, not the verification's end.
-            let phase = match r.phase {
-                Phase::Closed => "判定済",
-                phase => phase.label(),
-            };
-            format!("R{} ({}) · {phase}", r.no, r.kind.label())
-        } else {
-            session.phase().label().to_owned()
-        };
-        caption(&mut self.tree, self.status_leading, phase_text);
-        if self.read_only {
-            tag(
-                &mut self.tree,
-                self.status_leading,
-                "閲覧専用",
-                Tone::Neutral,
-            );
-        }
         let live_window = matches!(self.source, Source::Live(_));
         // What starts agents or closes panes in Noa: never in a `--session`
         // window's read-only view.
@@ -366,7 +379,9 @@ impl Verify {
                 button(
                     tree,
                     trailing,
-                    small("次のラウンドへ").default_button(true),
+                    button_of("次のラウンドへ", Emphasis::Primary)
+                        .default_button(true)
+                        .control_size(ControlSize::Small),
                     Action::Continue,
                     actions,
                 );

@@ -16,6 +16,8 @@ use verify::model::types::{
     Criterion, CrossOutcome, Outcome, PartId, Priority, Rerun, RulingKind, Session, Subject,
 };
 
+use crate::chrome::text::{STRONG, Text};
+
 use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, tag};
 
 /// A verifier column's width at 100 % text when there is room; the
@@ -326,9 +328,7 @@ pub(super) fn insert(
     keep_scroll(tree, list, session, "matrix");
     tree.insert(
         Some(list),
-        Label::new("受け入れ基準 × 検証者（各検証者の最新の結果）")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
+        Text::Heading.label("受け入れ基準 × 検証者（各検証者の最新の結果）"),
     );
     let filters = tree.insert(Some(list), Container::wrapping_row(6.0, 4.0));
     for candidate in Filter::ALL {
@@ -453,7 +453,7 @@ pub(super) fn insert(
             Some(line),
             Label::new(criterion.id.clone())
                 .font_size(crate::appearance::font(12.0))
-                .weight(700),
+                .weight(STRONG),
         );
         tag(
             tree,

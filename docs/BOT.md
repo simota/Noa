@@ -225,9 +225,10 @@ file over 8 MiB or a changed file is refused with `unavailable` and exit code 1.
 
 ### Measure saved runs
 
-`metrics [--json]` reads every saved `runs/<run-id>/run.json` with the same
-bounds and checks as `run`, and measures each run from its events. Without
-`--json` it prints an aligned table, one row per run, then the summary. With
+`metrics [--json] [--compare BEFORE.json]` reads every saved
+`runs/<run-id>/run.json` with the same bounds and checks as `run`, and measures
+each run from its events. Without `--json` it prints an aligned table, one row
+per run, then the summary. With
 `--json` it returns
 `{"protocol_version":1,"runs":[...],"tasks":[...],"summary":{...},"skipped":[...]}`.
 Like `run`, it neither connects to a controller nor creates state. A
@@ -249,6 +250,20 @@ final event when the last run is finished, summed `rework_count`, the first
 run's `first_pass_yield` and summed decided `approval_wait_ms`. `summary` has
 `run_count`, `first_pass_yield_rate` (`true / (true + false)`),
 `median_lead_time_ms`, total `rework_count` and `median_approval_wait_ms`.
+
+Save a baseline with `workflow-control metrics --repo /absolute/before --json > BEFORE.json`.
+Then run `workflow-control metrics --repo /absolute/after --compare BEFORE.json`.
+The comparison table follows the regular output and shows current, baseline
+and current-minus-baseline values for all five summary fields. In the table,
+first-pass yield deltas are percentage points and a missing value is `-`.
+With `--json`, the current values are in `summary` and the additional
+`compare` object contains `baseline` and `deltas`. JSON yield deltas subtract
+the fractional rates directly, so an increase from 0.5 to 0.75 gives a delta
+of 0.25. A `null` on either side gives a `null` delta.
+
+The baseline must be a regular, non-symlinked file of at most 32 MiB saved
+with `metrics --json`, with `protocol_version` 1. Unreadable files, unknown
+fields and malformed reports return a JSON `invalid_request` error and exit 1.
 
 ### Integrate approved runs one at a time
 

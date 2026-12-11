@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use workflow::client::Client;
 use workflow::command::{CommandError, CommandErrorCode, CommandRequest, MAX_COMMAND_BYTES};
+use workflow::metrics;
 use workflow::model::{Attention, NodeState, Run};
 use workflow::runner::Channel;
 use workflow::service::{PROTOCOL_VERSION, Server};
@@ -28,7 +29,7 @@ Usage:
   workflow-control run [--repo PATH] --run-id ID
   workflow-control paths [--repo PATH] [--run-id ID]
   workflow-control evidence [--repo PATH] --run-id ID
-  workflow-control metrics [--repo PATH] [--json]
+  workflow-control metrics [--repo PATH] [--json] [--compare BEFORE.json]
   workflow-control enqueue [--repo PATH] --branch BRANCH --run-id ID
       [--run-repo PATH]
   workflow-control integrate [--repo PATH] --branch BRANCH
@@ -46,8 +47,9 @@ run's directory; it creates nothing. Evidence lists a saved run's evidence
 bundles with absolute paths after checking every file's hash. Metrics
 measures every saved run's lead time, rework, first-pass yield and approval
 waits from its events, as an aligned table or, with --json, one JSON object;
-unreadable runs are listed as skipped. None of these starts or connects to a
-controller.
+unreadable runs are listed as skipped. --compare adds the baseline summary
+from an earlier metrics --json report and deltas from that baseline. None of
+these starts or connects to a controller.
 
 Wait blocks until the live run ID needs its follower, then prints its reason
 with the run's state, each stage's state and the open waits: waiting (an approval or an agent's question
@@ -111,10 +113,15 @@ enum Operation {
     Run(String),
     Paths(Option<String>),
     Evidence(String),
-    Metrics { json: bool },
+    Metrics {
+        json: bool,
+        compare: Option<PathBuf>,
+    },
     Enqueue(EnqueueArgs),
     Integrate(IntegrateArgs),
-    Queue { branch: String },
+    Queue {
+        branch: String,
+    },
     Help,
 }
 
@@ -188,6 +195,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut run_repository = None;
     let mut check = None;
     let mut json = false;
+    let mut compare = None;
     while let Some(argument) = args.next() {
         if argument == "--" {
             if name != "integrate" {
@@ -230,6 +238,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                         | "--timeout-secs"
                         | "--handled-waits"
                         | "--run-repo"
+                        | "--compare"
                 ) {
                     return Err(format!("不明な引数です: {argument}"));
                 }
@@ -260,6 +269,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--timeout-secs" => &mut timeout,
             "--handled-waits" => &mut handled_waits,
             "--run-repo" => &mut run_repository,
+            "--compare" if name == "metrics" => &mut compare,
+            "--compare" => return Err("--compareはmetricsだけで指定できます".into()),
             _ => return Err(format!("不明な引数です: {key}")),
         };
         if slot.replace(value).is_some() {
@@ -409,7 +420,10 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         ("paths", None, None, id) => Operation::Paths(id),
         ("evidence", None, None, Some(id)) => Operation::Evidence(id),
         ("evidence", None, None, None) => return Err("evidenceには--run-idが必要です".into()),
-        ("metrics", None, None, None) => Operation::Metrics { json },
+        ("metrics", None, None, None) => Operation::Metrics {
+            json,
+            compare: compare.map(PathBuf::from),
+        },
         _ => return Err("操作に対応しない引数が含まれています".into()),
     };
     Ok(Args {
@@ -680,25 +694,54 @@ fn execute(args: Args) -> Result<(), CommandError> {
         }
         _ => {}
     }
-    if let Operation::Metrics { json } = args.operation {
+    if let Operation::Metrics { json, compare } = args.operation {
+        let baseline = compare
+            .as_deref()
+            .map(|path| {
+                metrics::load_baseline(path).map_err(|error| {
+                    invalid_request(format!("--compare {}: {error}", path.display()))
+                })
+            })
+            .transpose()?;
         let repository =
             workflow::adapters::git::repository(&args.repository).map_err(unavailable)?;
         let state_root = workflow::bundle::state_root(&repository).map_err(unavailable)?;
-        let (runs, skipped) = workflow::metrics::load(&state_root, &repository);
-        let report = workflow::metrics::compute(&runs);
+        let (runs, skipped) = metrics::load(&state_root, &repository);
+        let report = metrics::compute(&runs);
+        let comparison =
+            baseline.map(|baseline| metrics::Comparison::new(&report.summary, baseline));
         if json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "protocol_version": PROTOCOL_VERSION,
-                    "runs": report.runs,
-                    "tasks": report.tasks,
-                    "summary": report.summary,
-                    "skipped": skipped,
+            let output = serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "runs": report.runs,
+                "tasks": report.tasks,
+                "summary": report.summary,
+                "skipped": skipped,
+            });
+            if let Some(compare) = comparison {
+                #[derive(serde::Serialize)]
+                struct ComparedReport {
+                    #[serde(flatten)]
+                    report: serde_json::Value,
+                    compare: metrics::Comparison,
+                }
+                let output = serde_json::to_string(&ComparedReport {
+                    report: output,
+                    compare,
                 })
-            );
+                .map_err(|error| unavailable(error.to_string()))?;
+                println!("{output}");
+            } else {
+                println!("{output}");
+            }
         } else {
-            print!("{}", workflow::metrics::table(&report, &skipped));
+            print!("{}", metrics::table(&report, &skipped));
+            if let Some(comparison) = comparison {
+                print!(
+                    "{}",
+                    metrics::comparison_table(&report.summary, &comparison)
+                );
+            }
         }
         return Ok(());
     }
@@ -1140,11 +1183,32 @@ mod tests {
     fn parser_accepts_metrics() {
         let parsed = args(&["metrics", "--repo", "/a repo"]).unwrap();
         assert_eq!(parsed.repository, PathBuf::from("/a repo"));
-        assert_eq!(parsed.operation, Operation::Metrics { json: false });
+        assert_eq!(
+            parsed.operation,
+            Operation::Metrics {
+                json: false,
+                compare: None
+            }
+        );
         assert_eq!(
             args(&["metrics", "--json", "--repo=/r"]).unwrap().operation,
-            Operation::Metrics { json: true }
+            Operation::Metrics {
+                json: true,
+                compare: None
+            }
         );
+        for flags in [
+            vec!["metrics", "--json", "--compare", "before report.json"],
+            vec!["metrics", "--compare=before report.json", "--json"],
+        ] {
+            assert_eq!(
+                args(&flags).unwrap().operation,
+                Operation::Metrics {
+                    json: true,
+                    compare: Some("before report.json".into()),
+                }
+            );
+        }
         for values in [
             vec!["metrics", "--run-id", "run-1"],
             vec!["metrics", "--json", "--run-id=run-1"],
@@ -1154,6 +1218,11 @@ mod tests {
             vec!["metrics", "--json", "--json"],
             vec!["metrics", "--json=true"],
             vec!["metrics", "--repo", "--json"],
+            vec!["metrics", "--compare"],
+            vec!["metrics", "--compare="],
+            vec!["metrics", "--compare=a", "--compare=b"],
+            vec!["wait", "--run-id", "run-1", "--compare=before.json"],
+            vec!["status", "--compare", "before.json"],
             vec!["status", "--json"],
             vec!["run", "--run-id", "run-1", "--json"],
         ] {

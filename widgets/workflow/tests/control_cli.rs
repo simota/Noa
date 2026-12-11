@@ -51,6 +51,9 @@ fn invalid_arguments_use_stderr_and_exit_two() {
         vec!["submit", "--file", "x.json", "--max-effort", "low"],
         vec!["metrics", "--run-id", "run-1"],
         vec!["metrics", "--json", "--json"],
+        vec!["metrics", "--compare"],
+        vec!["metrics", "--compare=a", "--compare=b"],
+        vec!["status", "--compare=before.json"],
         vec!["enqueue", "--run-id", "run-1"],
         vec!["enqueue", "--branch", "factory/unit"],
         vec!["integrate", "--branch", "factory/unit"],
@@ -161,6 +164,82 @@ fn start_without_a_controller_writes_no_request_file() {
     assert_eq!(response["error"]["code"], "unavailable");
     assert_eq!(response["request_file"], serde_json::json!(request));
     assert!(!request.exists());
+}
+
+#[test]
+fn metrics_rejects_invalid_baseline_files_with_exit_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let path = base.join("before.json");
+    let check = |path: &std::path::Path, reason: &str| {
+        let output = cli()
+            .args(["metrics", "--compare"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["protocol_version"], 1);
+        assert_eq!(response["error"]["code"], "invalid_request");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("--compare") && message.contains(reason),
+            "{message}"
+        );
+        assert!(response.get("summary").is_none());
+    };
+    check(&path, "見つかりません");
+    std::fs::write(&path, b"{truncated").unwrap();
+    check(&path, "JSON");
+
+    let report = serde_json::json!({
+        "protocol_version": 1,
+        "runs": [],
+        "tasks": [],
+        "skipped": [],
+        "summary": {
+            "run_count": 0,
+            "first_pass_yield_rate": null,
+            "median_lead_time_ms": null,
+            "rework_count": 0,
+            "median_approval_wait_ms": null
+        }
+    });
+    for (field, value, reason) in [
+        ("protocol_version", serde_json::json!(2), "protocol_version"),
+        ("protocol_version", serde_json::json!("1"), "JSON"),
+        ("extra", serde_json::json!(null), "unknown field"),
+        ("runs", serde_json::json!([true]), "JSON"),
+    ] {
+        let mut invalid = report.clone();
+        invalid[field] = value;
+        std::fs::write(&path, invalid.to_string()).unwrap();
+        check(&path, reason);
+    }
+    let mut invalid = report.clone();
+    invalid["summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("median_lead_time_ms");
+    std::fs::write(&path, invalid.to_string()).unwrap();
+    check(&path, "missing field");
+
+    let mut invalid = report;
+    invalid["summary"]["first_pass_yield_rate"] = serde_json::json!(1.5);
+    std::fs::write(&path, invalid.to_string()).unwrap();
+    check(&path, "first_pass_yield_rate");
+
+    let link = base.join("link.json");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    check(&link, "通常ファイル");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    check(&path, "32 MiB");
 }
 
 // Linux's data-directory override isolates saved state per subprocess without
@@ -748,6 +827,64 @@ mod lanes {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(serving(&fixture, "lane-b"));
+    }
+
+    #[test]
+    fn metrics_compares_a_saved_json_report_without_changing_current_output() {
+        let fixture = Fixture::new();
+        let lane = "lane-a";
+        let baseline = fixture.path("before.json");
+        let (before, report) = fixture.json(lane, &["metrics", "--json"]);
+        assert!(before.status.success(), "{before:?}");
+        std::fs::write(&baseline, &before.stdout).unwrap();
+
+        let serving = fixture.serve(lane);
+        fixture.start(lane);
+        drop(serving);
+
+        let (plain, current) = fixture.json(lane, &["metrics", "--json"]);
+        assert!(plain.status.success(), "{plain:?}");
+        let compare = baseline.to_str().unwrap();
+        let (output, mut compared) =
+            fixture.json(lane, &["metrics", "--json", "--compare", compare]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            compared.as_object_mut().unwrap().remove("compare").unwrap(),
+            serde_json::json!({
+                "baseline": report["summary"],
+                "deltas": {
+                    "run_count": 1,
+                    "first_pass_yield_rate": null,
+                    "median_lead_time_ms": null,
+                    "rework_count": 0,
+                    "median_approval_wait_ms": null,
+                },
+            }),
+        );
+        assert_eq!(compared, current);
+
+        let plain = fixture.command(lane).arg("metrics").output().unwrap();
+        let compared = fixture
+            .command(lane)
+            .args(["metrics", "--compare", compare])
+            .output()
+            .unwrap();
+        assert!(plain.status.success(), "{plain:?}");
+        assert!(compared.status.success(), "{compared:?}");
+        assert!(compared.stderr.is_empty());
+        let suffix = std::str::from_utf8(
+            compared.stdout.strip_prefix(plain.stdout.as_slice()).unwrap(),
+        )
+        .unwrap();
+        let mut rows = suffix.trim().lines();
+        assert_eq!(
+            rows.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            ["METRIC", "CURRENT", "BASELINE", "DELTA"]
+        );
+        assert_eq!(
+            rows.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            ["Run", "count", "1", "0", "+1"]
+        );
     }
 
     #[test]

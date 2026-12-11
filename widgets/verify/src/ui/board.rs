@@ -361,7 +361,7 @@ impl Verify {
                     .align_items(AlignItems::CENTER)
                     .gap(crate::appearance::space(6.0)),
             );
-            caption(tree, hold, "ラウンド後に停止");
+            caption(tree, hold, "ラウンドごとに停止");
             let switch = tree.insert(
                 Some(hold),
                 Switch::new(session.hold).control_size(ControlSize::Small),
@@ -369,9 +369,9 @@ impl Verify {
             tree.set_accessible_label(
                 switch,
                 if session.hold {
-                    "ラウンド後に停止: オン。判定のあと次のラウンドを始める前に止まります"
+                    "ラウンドごとに停止: オン。判定のあと次のラウンドを始める前に止まります"
                 } else {
-                    "ラウンド後に停止: オフ。オンにすると、判定のあと次のラウンドを始める前に止まります"
+                    "ラウンドごとに停止: オフ。オンにすると、判定のあと次のラウンドを始める前に止まります"
                 },
             );
             actions.push((switch, Action::SetHold(!session.hold)));

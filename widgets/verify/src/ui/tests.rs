@@ -1101,8 +1101,16 @@ fn round_hold_is_a_labelled_switch_that_sends_its_new_state() {
     assert!(screen.tree.get::<Switch>(id).expect("a switch").is_on());
     let status = labels_under(&screen.tree, screen.status_trailing);
     assert!(
-        status.contains(&"ラウンド後に停止".to_owned()),
+        status.contains(&"ラウンドごとに停止".to_owned()),
         "{status:?}"
+    );
+    assert!(
+        screen
+            .tree
+            .accessible_label(id)
+            .is_some_and(|label| label.starts_with("ラウンドごとに停止: オン")),
+        "{:?}",
+        screen.tree.accessible_label(id)
     );
     screen.tree.set_focus(Some(id));
     press(&mut screen, noa_gpui_core::Key::Space);
@@ -1138,6 +1146,39 @@ fn a_refused_hold_puts_the_switch_back_to_the_sessions_setting() {
         .filter(|t| t.contains("デモ表示"))
         .count();
     assert_eq!(refusals, 2);
+}
+
+fn hold_shown(screen: &Verify) -> bool {
+    let switch = screen
+        .actions
+        .iter()
+        .find(|(_, action)| matches!(action, Action::SetHold(_)))
+        .map(|(id, _)| *id)
+        .unwrap();
+    screen.tree.get::<Switch>(switch).unwrap().is_on()
+}
+
+#[test]
+fn a_hold_change_the_runner_answers_without_shows_the_sessions_hold_again() {
+    let held = crate::demo::held();
+    let hold = held.hold;
+    let (mut screen, link) = live_with(held.clone());
+    let mut text = TextStore::new(Default::default());
+    let id = widget_for(&screen, &Action::SetHold(!hold)).unwrap();
+    screen.tree.set_focus(Some(id));
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(hold_shown(&screen), !hold, "it shows the change asked for");
+    link.notices
+        .send((0, "検証が始まっていません".to_owned()))
+        .unwrap();
+    screen.poll_live(&mut text);
+    assert_eq!(hold_shown(&screen), hold, "a refusal notice alone");
+
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert_eq!(hold_shown(&screen), !hold);
+    link.snapshots.send(snapshot(held, None, 0)).unwrap();
+    screen.poll_live(&mut text);
+    assert_eq!(hold_shown(&screen), hold, "a snapshot that kept the hold");
 }
 
 /// The tags (not plain words) under `root`, in tree order.
@@ -1180,13 +1221,14 @@ fn a_long_agent_setup_wraps_its_receipt_inside_the_card() {
     assert_eq!(cut_off(&screen, screen.left_host), vec![]);
 }
 
-/// Set in the child process [`every_column_of_six_verifiers_fits_at_150_percent`]
+/// Set in the child process [`every_column_of_six_verifiers_fits_at_150_percent_in_every_width`]
 /// starts: the text scale is read once per process.
 const LARGE_TEXT_CHILD: &str = "NOA_VERIFY_LARGE_TEXT_CHILD";
 
 #[test]
-fn every_column_of_six_verifiers_fits_at_150_percent() {
-    const NAME: &str = "ui::tests::every_column_of_six_verifiers_fits_at_150_percent";
+fn every_column_of_six_verifiers_fits_at_150_percent_in_every_width() {
+    const NAME: &str =
+        "ui::tests::every_column_of_six_verifiers_fits_at_150_percent_in_every_width";
     if std::env::var_os(LARGE_TEXT_CHILD).is_none() {
         let settings = temp("large-text").join("appearance.json");
         std::fs::write(
@@ -1217,11 +1259,106 @@ fn every_column_of_six_verifiers_fits_at_150_percent() {
         session.verifiers.push(more);
     }
     let (mut screen, _link) = live_with(session);
-    lay_out(&mut screen, SMALLEST);
-    assert_eq!(cut_off(&screen, screen.center_host), vec![]);
-    let shown = labels_under(&screen.tree, screen.center_host);
-    assert!(shown.contains(&"claude-6".to_owned()), "{shown:?}");
-    assert!(shown.contains(&"判定".to_owned()), "{shown:?}");
+    let widths = (SMALLEST.0 as u32..=1400)
+        .step_by(20)
+        .chain([1151, 1152, 1153, 1180]);
+    let mut text = TextStore::new(Default::default());
+    for width in widths {
+        lay_out_with_text(&mut screen, (width as f32, SMALLEST.1), &mut text);
+        assert_eq!(cut_off(&screen, screen.center_host), vec![], "{width} px");
+        let shown = labels_under(&screen.tree, screen.center_host);
+        assert!(
+            shown.contains(&"claude-6".to_owned()),
+            "{width} px: {shown:?}"
+        );
+        assert!(shown.contains(&"判定".to_owned()), "{width} px: {shown:?}");
+        assert_eq!(
+            ids_past_their_column(&screen),
+            Vec::<String>::new(),
+            "{width} px"
+        );
+    }
+}
+
+/// Criterion ids in the matrix that reach into the first verifier column.
+fn ids_past_their_column(screen: &Verify) -> Vec<String> {
+    let ids: Vec<&str> = screen
+        .session
+        .as_ref()
+        .unwrap()
+        .criteria
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    let mut out = Vec::new();
+    let mut stack = vec![screen.center_host];
+    while let Some(id) = stack.pop() {
+        stack.extend_from_slice(screen.tree.children(id));
+        let Some(label) = screen.tree.get::<Label>(id) else {
+            continue;
+        };
+        if !ids.contains(&label.text()) {
+            continue;
+        }
+        let column = (0..3).try_fold(id, |at, _| screen.tree.parent(at)).unwrap();
+        let right = |id| screen.tree.window_rect(id).unwrap().right();
+        if right(id) > right(column) + 0.5 {
+            out.push(label.text().to_owned());
+        }
+    }
+    out
+}
+
+fn settles(screen: &mut Verify, size: (f32, f32), text: &mut TextStore, case: &str) {
+    let viewport = noa_gpui_scene::Size::new(size.0, size.1);
+    let mut changed = 0;
+    while Screen::prepare(screen, viewport, text) {
+        changed += 1;
+        assert!(changed < 5, "{case} at {size:?} never settles");
+    }
+    assert!(!screen.tree.wants_animation_frame(), "{case} at {size:?}");
+    assert!(
+        !Screen::prepare(screen, viewport, text),
+        "{case} at {size:?}"
+    );
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let tabs = [
+        CenterTab::Criteria,
+        CenterTab::Evidence,
+        CenterTab::Gallery,
+        CenterTab::Defects,
+        CenterTab::Report,
+    ];
+    let mut cases: Vec<(String, Verify)> = vec![
+        ("start".into(), Verify::demo_start()),
+        ("held".into(), Verify::demo_held()),
+        ("criteria".into(), Verify::demo_criteria()),
+        (
+            "criterion".into(),
+            Verify::demo().with_view(None, Some("AC-2".into())),
+        ),
+    ];
+    cases.extend(tabs.iter().map(|tab| {
+        (
+            format!("{tab:?}"),
+            Verify::demo().with_view(Some(*tab), None),
+        )
+    }));
+    for (case, mut screen) in cases {
+        let mut text = TextStore::new(Default::default());
+        for size in [(1440.0, 900.0), (1280.0, 800.0), (1180.0, 640.0), SMALLEST] {
+            settles(&mut screen, size, &mut text, &case);
+            if size == SMALLEST && screen.session.is_some() {
+                for pane in 0..3 {
+                    choose_with_text(&mut screen, &Action::CompactPane(pane), &mut text);
+                    settles(&mut screen, size, &mut text, &format!("{case} pane {pane}"));
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -31,7 +31,7 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, SplitPane, SplitView, Tag, Toast, Toggled, Tone,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, Toast, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -141,6 +141,10 @@ const SCREEN_NAME: &str = "Discussion";
 /// The narrowest and widest the status bar's presence sentence is shown.
 const STATUS_SENTENCE: (f32, f32) = (140.0, 320.0);
 
+fn runs_elsewhere(link: &Link) -> bool {
+    matches!(link, Link::Stored(dir) if discussion::store::is_busy(dir))
+}
+
 fn demo_toast(what: &str) -> String {
     format!("デモ: {what}")
 }
@@ -247,6 +251,8 @@ pub struct Discussion {
     tools_host: WidgetId,
     tools_open: bool,
     header: Header,
+    /// The stored discussion shown is held by a runner in another window.
+    stored_running: bool,
     center_tabs: Option<WidgetId>,
     status: StatusBar,
     status_trailing: WidgetId,
@@ -378,6 +384,7 @@ impl Discussion {
         let mut screen = Self {
             tree,
             source,
+            stored_running: runs_elsewhere(&link),
             link,
             session,
             filter: None,
@@ -790,6 +797,9 @@ impl Discussion {
             if id(&snapshot.session) != id(&self.session) {
                 self.switched(snapshot.session.is_none());
             }
+            if self.link != snapshot.link {
+                self.stored_running = runs_elsewhere(&snapshot.link);
+            }
             self.link = snapshot.link;
             self.session = snapshot.session;
             if self.session.is_none() {
@@ -1179,8 +1189,17 @@ impl Discussion {
             .iter()
             .find(|(id, _)| *id == message.source)
             .map(|(_, action)| action.clone());
-        if let Some(action) = action {
-            self.run(action, text);
+        match (action, message.downcast_ref::<Toggled>()) {
+            (Some(Action::SetHold(_)), Some(Toggled(hold))) => {
+                self.run(Action::SetHold(*hold), text);
+                if let Some(session) = &self.session {
+                    let held = session.hold;
+                    self.tree
+                        .update::<Switch, _>(message.source, |switch, cx| switch.set_on(cx, held));
+                }
+            }
+            (Some(action), _) => self.run(action, text),
+            (None, _) => {}
         }
     }
 }

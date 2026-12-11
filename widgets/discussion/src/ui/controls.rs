@@ -168,9 +168,15 @@ impl Discussion {
             (_, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
             (_, Link::Connecting) => Presence::new("Noa に接続しています", Tone::Neutral, ""),
             (_, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
-            (_, Link::Stored(_)) => {
-                Presence::new("閲覧専用", Tone::Neutral, "エージェントは動いていません")
-            }
+            (_, Link::Stored(_)) => Presence::new(
+                "閲覧専用",
+                Tone::Neutral,
+                if self.stored_running {
+                    "別のウィンドウで実行中です。この画面からは操作できません"
+                } else {
+                    "エージェントは動いていません"
+                },
+            ),
         };
         let Some(session) = self.session.clone() else {
             show_status(&mut self.tree, &self.status, &presence, "");

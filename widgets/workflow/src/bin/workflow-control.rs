@@ -284,8 +284,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             Some(value) => value
                 .parse::<u64>()
                 .ok()
-                .filter(|secs| *secs > 0)
-                .ok_or("--timeout-secsには1以上の整数秒が必要です")?,
+                .filter(|secs| *secs > 0 && deadline_after(*secs).is_some())
+                .ok_or("--timeout-secsには1以上で期限を表せる整数秒が必要です")?,
             None => DEFAULT_WAIT_TIMEOUT_SECS,
         };
         return Ok(Args {
@@ -733,6 +733,10 @@ fn execute(args: Args) -> Result<(), CommandError> {
     Ok(())
 }
 
+fn deadline_after(secs: u64) -> Option<Instant> {
+    Instant::now().checked_add(Duration::from_secs(secs))
+}
+
 /// The reason a follower of `wait.run_id` is called now, with only what it
 /// needs to decide its next command; `status` has the whole view.
 fn called(
@@ -791,7 +795,8 @@ fn called(
 
 fn follow(client: &Client, wait: &WaitArgs) -> Result<serde_json::Value, CommandError> {
     valid_run_id(&wait.run_id)?;
-    let deadline = Instant::now() + Duration::from_secs(wait.timeout_secs);
+    let deadline = deadline_after(wait.timeout_secs)
+        .ok_or_else(|| invalid_request("待ち時間の期限を表せません".into()))?;
     loop {
         let view = client.status()?;
         let timed_out = Instant::now() >= deadline;

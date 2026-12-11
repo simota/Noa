@@ -55,7 +55,11 @@ Pre-flight:
      "$wfc_sh" ensure-serve --repo "$lane" > "$dir/lane-$i.status.json"
    ```
    A `view.can_control: false` means another process owns that lane's runner: stop and tell the human.
-5. Run the check command once yourself in lane 1 on the starting commit and keep its log: pre-existing red checks are not regressions.
+5. A worktree for the checks you run yourself. It is never a lane: what a check leaves behind (logs, caches, build output) would enter the target of the lane's next run as untracked files and fail step 3's clean-target check.
+   ```sh
+   git -C "$REPO" worktree add --detach "$dir/check" "factory/<slug>"
+   ```
+   Run the check command once there on the starting commit and keep its log: pre-existing red checks are not regressions.
 6. Brief the human (criteria, branch, limit, lanes, mode, factory directory).
 
 ## Definition
@@ -111,6 +115,7 @@ Then:
 lane="$dir/lanes/$i"
 printf '%s\n' "$i" > "$dir/$key.start.$n.lane" &&
   git -C "$lane" checkout -q --detach "factory/<slug>" &&
+  [ -z "$(git -C "$lane" status --porcelain)" ] &&
   "$wfc" start --repo "$lane" --request "$dir/$key.start.$n.json" \
     --objective-file "$dir/$key.objective.$n.md" --definition "$dir/definition.json"
 ```
@@ -124,6 +129,11 @@ submits it. Rerunning the same command after a lost reply (exit 3), an exit 1
 with `not_controller`, `unavailable` or `storage`, a timeout or a restart
 submits that file unchanged and returns the same `run_id` (`"replayed": true`);
 it never starts a second run. A new attempt always gets a new `<n>`.
+
+The `status --porcelain` guard stops the start when the lane holds an
+uncommitted or untracked file, which the run would copy into its target. Run
+nothing in a lane yourself; when the guard stops a start, find what wrote the
+file before removing it.
 
 A refusal is exit 1 with `conflict` or `invalid_request` (a rejected receipt
 arrives as `invalid_request`); it leaves no run. Move its request file aside so
@@ -290,8 +300,8 @@ mv "$dir/$key.start.$n.json" "$dir/$key.start.$n.aborted.json"
 
 ### 5. Close pass
 After all units merge or defer and the queue has no unfinished entry, run the
-full check command in lane 1 at the branch's tip
-(`git -C "$dir/lanes/1" checkout -q --detach "factory/<slug>"`) and verify
+full check command in the check worktree at the branch's tip
+(`git -C "$dir/check" checkout -q --detach "factory/<slug>"`) and verify
 every acceptance criterion against actual code and results. Loop
 back to a new spec run, pass `p+1` (`spec-<p+1>.start.1.json`), only for
 remaining open criteria until all hold or the loop limit is reached.
@@ -362,6 +372,6 @@ Report in this order:
 
 Before reporting, stop every lane's controller with
 `"$wfc_sh" stop-serve --repo "$lane"`; it stops only a controller that
-`ensure-serve` started. Workflow does not prune its worktrees, the lanes and
-the queue's included; removing them is a manual Git step
+`ensure-serve` started. Workflow does not prune its worktrees, the lanes, the
+check worktree and the queue's included; removing them is a manual Git step
 (`git worktree remove`), and the report lists them.

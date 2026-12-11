@@ -750,6 +750,33 @@ mod lanes {
         assert!(serving(&fixture, "lane-b"));
     }
 
+    #[test]
+    fn a_wait_timeout_no_clock_can_hold_is_an_argument_error() {
+        let fixture = Fixture::new();
+        let output = fixture
+            .command("lane-a")
+            .args(["wait", "--run-id", "run-1", "--timeout-secs"])
+            .arg(u64::MAX.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+
+    #[test]
+    fn an_untracked_file_in_a_lane_makes_the_target_of_its_run_dirty() {
+        let fixture = Fixture::new();
+        let _serving = fixture.serve("lane-a");
+        std::fs::write(fixture.path("lane-a").join("check.log"), "left by a check\n").unwrap();
+        fixture.start("lane-a");
+        let (_, status) = fixture.json("lane-a", &["status"]);
+        assert_ne!(
+            status["view"]["run"]["target"]["dirty_digest"],
+            workflow::adapters::fs::hash(&[]),
+            "{status}"
+        );
+    }
+
     fn state_root(fixture: &Fixture, lane: &str) -> PathBuf {
         let (_, paths) = fixture.json(lane, &["paths"]);
         Path::new(paths["state_root"].as_str().unwrap()).to_owned()

@@ -96,9 +96,7 @@ fn click_send(screen: &mut WidgetScreen, text: &mut TextStore) {
     key(screen, Key::Space, Modifiers::default(), text);
 }
 
-/// What the window says last: the alert band when it is shown, else the
-/// status bar's notice.
-fn notice(screen: &WidgetScreen) -> String {
+fn latest_message(screen: &WidgetScreen) -> String {
     let id = if screen.tree.is_hidden(screen.alert.band) {
         screen.bar.notice
     } else {
@@ -135,7 +133,11 @@ fn enter_in_a_single_line_input_sends_the_typed_text_as_a_payload_string() {
     enter(&mut screen, &mut text);
     assert_eq!(screen.preview_events(), &[request(literal, "背景")]);
     // The offline preview displays the event with the typed value.
-    assert!(notice(&screen).contains("unwanted"), "{}", notice(&screen));
+    assert!(
+        latest_message(&screen).contains("unwanted"),
+        "{}",
+        latest_message(&screen)
+    );
     // clearInputs: the preview accepts the event, so the inputs are cleared.
     assert_eq!(text_of(&screen, "subject"), "");
     assert_eq!(text_of(&screen, "details"), "");
@@ -197,7 +199,7 @@ fn an_input_longer_than_its_max_length_is_not_sent() {
     type_into(&mut screen, "subject", &"あ".repeat(121), &mut text);
     enter(&mut screen, &mut text);
     assert!(screen.preview_events().is_empty());
-    let message = notice(&screen);
+    let message = latest_message(&screen);
     assert!(
         message.contains("subject") && message.contains("120") && message.contains("121"),
         "{message}"
@@ -224,7 +226,11 @@ fn schema_limits_and_the_payload_size_are_checked_before_sending() {
     type_into(&mut screen, "subject", &"x".repeat(121), &mut text);
     click_send(&mut screen, &mut text);
     assert!(screen.preview_events().is_empty());
-    assert!(notice(&screen).contains("maxLength"), "{}", notice(&screen));
+    assert!(
+        latest_message(&screen).contains("maxLength"),
+        "{}",
+        latest_message(&screen)
+    );
 
     let mut screen = {
         let manifest = manifest_from(&value);
@@ -235,12 +241,20 @@ fn schema_limits_and_the_payload_size_are_checked_before_sending() {
     type_into(&mut screen, "details", &"x".repeat(17 * 1024), &mut text);
     click_send(&mut screen, &mut text);
     assert!(screen.preview_events().is_empty());
-    assert!(notice(&screen).contains("16384"), "{}", notice(&screen));
+    assert!(
+        latest_message(&screen).contains("16384"),
+        "{}",
+        latest_message(&screen)
+    );
     // An empty required subject (minLength 1) is refused the same way.
     let mut screen = preview();
     click_send(&mut screen, &mut text);
     assert!(screen.preview_events().is_empty());
-    assert!(notice(&screen).contains("subject"), "{}", notice(&screen));
+    assert!(
+        latest_message(&screen).contains("subject"),
+        "{}",
+        latest_message(&screen)
+    );
 }
 
 #[test]

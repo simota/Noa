@@ -312,7 +312,6 @@ pub(crate) struct EmberScreen {
     diff_pending: Option<PendingDiff>,
     refresh_needed: bool,
     narrow: Option<bool>,
-    /// Each button row's line saying why its disabled buttons are disabled.
     explanations: std::collections::HashMap<WidgetId, WidgetId>,
 }
 

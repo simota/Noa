@@ -311,10 +311,8 @@ pub struct AgentUsage {
     refresh: WidgetId,
     header: header::Header,
     status: StatusBar,
-    /// The log coverage at the status bar's right end.
     coverage: WidgetId,
     limits_host: WidgetId,
-    /// The limit history chart, stretched to the window's spare height.
     history_chart: Option<WidgetId>,
     stats_host: WidgetId,
     stats_shell: WidgetId,
@@ -585,8 +583,6 @@ impl AgentUsage {
         }
     }
 
-    /// What the status bar says: a badge for the demo's values or a failed
-    /// save (none for this machine's own), and how much of the logs is counted.
     fn status_text(&self) -> (Option<Presence>, String) {
         let c = &self.report.coverage;
         let coverage = if c.running || c.files_done < c.files_total {
@@ -609,8 +605,6 @@ impl AgentUsage {
         }
     }
 
-    /// Gives the history chart the window height the limits tab leaves
-    /// unused, down to its minimum; `true` when its height changed.
     fn fit_history(&mut self) -> bool {
         let Some(chart) = self.history_chart.filter(|_| self.prefs.tab == Tab::Limits) else {
             return false;
@@ -782,10 +776,8 @@ fn clear(tree: &mut UiTree, parent: WidgetId, text: &mut TextStore) {
     }
 }
 
-/// The screen's name, as View → Agent Usage calls it.
 const TITLE: &str = "Agent Usage";
 
-/// The header's context: what the screen reads.
 const CONTEXT: &str = "この端末のエージェント";
 
 impl Screen for AgentUsage {

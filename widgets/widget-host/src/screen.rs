@@ -300,7 +300,6 @@ impl WidgetScreen {
         );
     }
 
-    /// What the person has to act on, in full in the alert band.
     fn problem(&mut self, look: Look, message: impl Into<String>) {
         let message = message.into();
         alert::show_alert(&mut self.tree, &self.alert, Some((look, &message)));

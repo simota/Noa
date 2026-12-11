@@ -32,7 +32,6 @@ const CARD_BASIS: f32 = 340.0;
 /// The header of a card whose source has not answered yet.
 pub const FETCHING: &str = "取得中…";
 
-/// The summary when current windows exist but none is on course to run out.
 pub const NONE_RUNS_OUT: &str = "このペースで上限に達する枠はありません";
 
 pub struct Input<'a> {
@@ -88,17 +87,14 @@ fn setup_hint(agent: Agent) -> &'static str {
     }
 }
 
-/// The history chart's height when the window leaves it no more room.
 pub const HISTORY_MIN_HEIGHT: f32 = 250.0;
 
-/// A column width that grows with the user's text size.
 fn width(points: f32) -> f32 {
     crate::appearance::font(points)
 }
 
 /// Children of `parent`, in order: the summary row (its label second), the
 /// row of cards (one per agent, in `Agent::ALL` order) and the history card.
-/// Returns the history chart, which the screen stretches to the window.
 pub fn build(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Option<WidgetId> {
     let now = input.now;
     let answered: Vec<UsageSource> = input.sources.iter().flatten().cloned().collect();

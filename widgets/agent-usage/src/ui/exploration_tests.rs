@@ -761,7 +761,9 @@ fn the_notice_line_takes_no_room_until_it_has_something_to_say() {
     assert!(h.screen.tree.is_hidden(notice));
     h.click(h.screen.explorer.json);
     assert!(!h.screen.tree.is_hidden(notice));
-    // A new selection clears the notice and its line goes away again.
     h.screen.press('p', &mut h.text);
-    assert!(h.screen.tree.is_hidden(notice));
+    assert!(
+        h.screen.tree.is_hidden(notice),
+        "a new selection clears the notice"
+    );
 }

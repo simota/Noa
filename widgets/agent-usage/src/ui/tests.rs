@@ -1281,17 +1281,21 @@ fn the_history_chart_takes_the_height_the_limits_tab_leaves() {
         (host.bottom() - style::GUTTER - card.bottom()).abs() <= 1.0,
         "the card ends at the window's foot: {card:?} in {host:?}"
     );
-    // A short window gives the chart its minimum and the page scrolls.
     screen.prepare(MIN_WINDOW, &mut text);
-    assert_eq!(chart_height(&screen), limits::HISTORY_MIN_HEIGHT);
-    // Taller again, and after a rebuild (a refresh), it fills again.
+    assert_eq!(
+        chart_height(&screen),
+        limits::HISTORY_MIN_HEIGHT,
+        "a short window gives the chart its minimum"
+    );
     screen.prepare(tall, &mut text);
     screen.press('r', &mut text);
     screen.prepare(tall, &mut text);
-    assert!(chart_height(&screen) > limits::HISTORY_MIN_HEIGHT + 100.0);
+    assert!(
+        chart_height(&screen) > limits::HISTORY_MIN_HEIGHT + 100.0,
+        "taller again after a refresh, the chart fills again"
+    );
 }
 
-/// The status bar's badge word, its sentence and the coverage at its end.
 fn status_texts(screen: &AgentUsage) -> (Option<String>, String, String) {
     let tree = &screen.tree;
     let text = |id| tree.get::<Label>(id).unwrap().text().to_owned();
@@ -1325,11 +1329,13 @@ fn the_status_bar_marks_the_demo_and_a_failed_save() {
     assert_eq!(badge, None);
     assert!(sentence.is_empty(), "{sentence}");
 
-    // The prefs file cannot be written where a directory stands.
     let dir = tempfile::tempdir().unwrap();
-    let store = PrefsStore::at(dir.path().to_path_buf());
-    let (mut screen, _, mut text) =
-        screen_with(demo::sources(demo::now()), Prefs::default(), Some(store));
+    let unwritable_store = PrefsStore::at(dir.path().to_path_buf());
+    let (mut screen, _, mut text) = screen_with(
+        demo::sources(demo::now()),
+        Prefs::default(),
+        Some(unwritable_store),
+    );
     key(&mut screen, &mut text, 'p');
     let (badge, sentence, _) = status_texts(&screen);
     assert_eq!(badge.as_deref(), Some("保存できません"));

@@ -9,9 +9,6 @@ use noa_gpui_core::{UiTree, WidgetId};
 use super::views::{button, label, row};
 use super::{Action, excerpt};
 
-/// A card's first line: its state and kind, led by a 要確認 tag when the
-/// run failed or its result is uncertain (the 要確認 filter's runs), so the
-/// runs that need a person stand out from the quiet ones.
 pub(super) fn heading(tree: &mut UiTree, card: WidgetId, run: &Run, text: String, size: f32) {
     let line = row(tree, card);
     let tone = match run.status {

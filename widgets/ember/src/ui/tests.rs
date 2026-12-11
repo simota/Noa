@@ -2895,7 +2895,6 @@ fn ordinary_receipts_clear_unchanged_drafts_and_sources() {
     }
 }
 
-/// The visible text of the labels beside `button` in its row.
 fn row_note(screen: &EmberScreen, button: WidgetId) -> String {
     let row = screen.tree.parent(button).unwrap();
     screen
@@ -2918,15 +2917,16 @@ fn a_disabled_action_says_why_beside_it_and_the_reason_goes_when_it_can_run() {
     let send = screen.ids.send;
     assert!(row_note(&screen, send).contains("デモ表示では実行できません"));
 
-    // A live window without its service names the link instead.
     screen.demo = false;
     screen.connected = false;
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     let stop = button_with_label(&screen, "停止").unwrap();
     assert!(!screen.tree.is_enabled(stop));
-    assert!(row_note(&screen, stop).contains("エンバーのサービスに接続していないため"));
+    assert!(
+        row_note(&screen, stop).contains("エンバーのサービスに接続していないため"),
+        "a live window without its service names that link"
+    );
 
-    // Linked and idle: the stop button works and its row says nothing more.
     screen.connected = true;
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     let stop = button_with_label(&screen, "停止").unwrap();

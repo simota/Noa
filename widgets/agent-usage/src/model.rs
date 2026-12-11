@@ -301,7 +301,6 @@ pub mod format {
         format!("{month}/{day}({})", WEEKDAYS[usize::from(t.weekday)])
     }
 
-    /// "48分" / "3時間08分", for spans shorter than a day.
     fn span(secs: Unix) -> String {
         if secs < 3600 {
             format!("{}分", secs / 60)
@@ -310,8 +309,7 @@ pub mod format {
         }
     }
 
-    /// When the window resets: "残り48分" / "残り3時間08分" / "11/28(金)まで" /
-    /// "リセット済み" / "—".
+    /// "残り48分" / "残り3時間08分" / "11/28(金)まで" / "リセット済み" / "—".
     pub fn resets_in(at: Option<Unix>, now: Unix, tz: &dyn Tz) -> String {
         let Some(at) = at else { return "—".into() };
         let s = at - now;

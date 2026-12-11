@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use noa_gpui_core::theme::{TEXT_CONTRAST, mix, over, readable};
 use noa_gpui_core::widgets::{Label, Tag, Tone};
 use noa_gpui_core::{Paint, Role, Theme, UiTree, WidgetId};
@@ -5,22 +7,25 @@ use noa_gpui_scene::Color;
 
 use super::text::{STRONG, Text};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Look {
     pub tone: Tone,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
 }
 
 impl Look {
-    pub const fn new(tone: Tone, label: &'static str) -> Self {
-        Self { tone, label }
+    pub fn new(tone: Tone, label: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            tone,
+            label: label.into(),
+        }
     }
 
-    pub fn needs_attention(self) -> bool {
+    pub fn needs_attention(&self) -> bool {
         matches!(self.tone, Tone::Warning | Tone::Critical)
     }
 
-    pub fn ink(self, theme: &Theme) -> Paint {
+    pub fn ink(&self, theme: &Theme) -> Paint {
         if self.needs_attention() {
             tone_ink(theme, self.tone).into()
         } else {
@@ -28,8 +33,8 @@ impl Look {
         }
     }
 
-    pub fn text(self, theme: &Theme, role: Text) -> Label {
-        let label = role.label(self.label).color(self.ink(theme));
+    pub fn text(&self, theme: &Theme, role: Text) -> Label {
+        let label = role.label(self.label.clone()).color(self.ink(theme));
         if self.needs_attention() {
             label.weight(STRONG)
         } else {
@@ -111,12 +116,24 @@ mod tests {
         let mut tree = UiTree::new();
         let root = tree.insert(None, Container::column());
         for look in [done, running] {
-            let id = state_mark(&mut tree, root, look);
+            let id = state_mark(&mut tree, root, look.clone());
             assert_eq!(tree.get::<Label>(id).unwrap().text(), look.label);
         }
         for look in [waiting, failed] {
-            let id = state_mark(&mut tree, root, look);
+            let id = state_mark(&mut tree, root, look.clone());
             assert_eq!(tree.get::<Tag>(id).unwrap().text(), look.label);
         }
+    }
+
+    #[test]
+    fn a_state_can_carry_a_word_made_at_run_time() {
+        let attempt = 1;
+        let waiting = Look::new(Tone::Warning, format!("判断待ち · 試行 {attempt}"));
+        let mut tree = UiTree::new();
+        let root = tree.insert(None, Container::column());
+        let id = state_mark(&mut tree, root, waiting);
+        assert_eq!(tree.get::<Tag>(id).unwrap().text(), "判断待ち · 試行 1");
+        let verdict = Look::new(Tone::Critical, String::from("総合判定: 要修正"));
+        assert!(verdict.needs_attention());
     }
 }

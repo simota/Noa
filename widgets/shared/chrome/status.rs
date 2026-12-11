@@ -8,6 +8,8 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use super::text::Text;
 
 const DEMO: &str = "デモ";
+const READ_ONLY: &str = "閲覧専用";
+const FOCUS_RING: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Presence {
@@ -27,6 +29,10 @@ impl Presence {
 
     pub fn demo(sentence: impl Into<String>) -> Self {
         Self::new(DEMO, Tone::Neutral, sentence)
+    }
+
+    pub fn read_only(sentence: impl Into<String>) -> Self {
+        Self::new(READ_ONLY, Tone::Neutral, sentence)
     }
 }
 
@@ -132,6 +138,12 @@ pub fn status_bar(
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
             gap: gap(8.0),
+            padding: LayoutRect {
+                left: length(0.0),
+                right: length(0.0),
+                top: length(FOCUS_RING),
+                bottom: length(FOCUS_RING),
+            },
             flex_shrink: 0.0,
             ..Default::default()
         }),
@@ -146,7 +158,15 @@ pub fn status_bar(
     )
 }
 
-pub fn show_status(tree: &mut UiTree, bar: &StatusBar, presence: &Presence, notice: &str) {
+pub fn show_status(tree: &mut UiTree, bar: &StatusBar, presence: Option<&Presence>, notice: &str) {
+    tree.set_accessible_label(bar.notice, notice);
+    let notice = notice.to_owned();
+    tree.update::<Label, _>(bar.notice, |label, cx| label.set_text(cx, notice));
+    tree.set_hidden(bar.badge, presence.is_none());
+    tree.set_hidden(bar.sentence, presence.is_none());
+    let Some(presence) = presence else {
+        return;
+    };
     let (word, tone) = (presence.word, presence.tone);
     tree.update::<Tag, _>(bar.badge, |tag, cx| {
         tag.set_text(cx, word);
@@ -162,8 +182,6 @@ pub fn show_status(tree: &mut UiTree, bar: &StatusBar, presence: &Presence, noti
         label.set_text(cx, sentence);
         label.set_color(cx, color);
     });
-    let notice = notice.to_owned();
-    tree.update::<Label, _>(bar.notice, |label, cx| label.set_text(cx, notice));
 }
 
 fn gap(px: f32) -> LayoutSize<LengthPercentage> {
@@ -180,14 +198,7 @@ mod tests {
     use noa_gpui_scene::Size;
     use noa_gpui_text::TextStore;
 
-    #[test]
-    fn the_demo_badge_reads_the_same_everywhere() {
-        let demo = Presence::demo("実エージェントは起動しません");
-        assert_eq!((demo.word, demo.tone), ("デモ", Tone::Neutral));
-    }
-
-    #[test]
-    fn the_trailing_actions_stay_in_a_narrow_window() {
+    fn window() -> (UiTree, WidgetId) {
         let mut tree = UiTree::new();
         let root = tree.insert(
             None,
@@ -200,9 +211,71 @@ mod tests {
                 ..Default::default()
             }),
         );
+        (tree, root)
+    }
+
+    #[test]
+    fn the_demo_and_read_only_badges_read_the_same_everywhere() {
+        let demo = Presence::demo("実エージェントは起動しません");
+        assert_eq!((demo.word, demo.tone), ("デモ", Tone::Neutral));
+        let stored = Presence::read_only("エージェントは動いていません");
+        assert_eq!((stored.word, stored.tone), ("閲覧専用", Tone::Neutral));
+    }
+
+    #[test]
+    fn a_screen_without_a_badge_hides_it_and_can_show_it_again() {
+        let (mut tree, root) = window();
+        let (bar, _trailing) = status_bar(&mut tree, root, (140.0, 360.0));
+        show_status(&mut tree, &bar, None, "同期しました");
+        assert!(tree.is_hidden(bar.badge) && tree.is_hidden(bar.sentence));
+        assert!(!tree.is_hidden(bar.notice));
+        let demo = Presence::demo("サンプルです");
+        show_status(&mut tree, &bar, Some(&demo), "");
+        assert!(!tree.is_hidden(bar.badge) && !tree.is_hidden(bar.sentence));
+        assert_eq!(tree.get::<Tag>(bar.badge).unwrap().text(), "デモ");
+    }
+
+    #[test]
+    fn the_whole_notice_is_readable_where_the_line_cuts_it() {
+        let (mut tree, root) = window();
+        let (bar, _trailing) = status_bar(&mut tree, root, (140.0, 360.0));
+        let notice = "保存できません: ".to_owned() + &"理由".repeat(80);
+        show_status(&mut tree, &bar, None, &notice);
+        let mut text = TextStore::new(Default::default());
+        tree.prepare(Size::new(480.0, 300.0), &mut text);
+        let label = tree.get::<Label>(bar.notice).unwrap();
+        assert_ne!(label.shown_text(), notice);
+        assert_eq!(tree.accessible_label(bar.notice), Some(notice.as_str()));
+    }
+
+    #[test]
+    fn a_focused_trailing_button_keeps_its_ring_inside_the_bar() {
+        let (mut tree, root) = window();
+        let (_bar, trailing) = status_bar(&mut tree, root, (140.0, 360.0));
+        let button = tree.insert(
+            Some(trailing),
+            Button::new("再取得").control_size(noa_gpui_core::widgets::ControlSize::Small),
+        );
+        let mut text = TextStore::new(Default::default());
+        tree.prepare(Size::new(800.0, 300.0), &mut text);
+        let bar = tree.parent(trailing).unwrap();
+        let bar_top = tree.window_origin(bar).unwrap().y;
+        let bar_bottom = bar_top + tree.layout(bar).unwrap().rect.height;
+        let top = tree.window_origin(button).unwrap().y;
+        let bottom = top + tree.layout(button).unwrap().rect.height;
+        assert!(top - FOCUS_RING >= bar_top, "{top} - ring above {bar_top}");
+        assert!(
+            bottom + FOCUS_RING <= bar_bottom,
+            "{bottom} + ring below {bar_bottom}"
+        );
+    }
+
+    #[test]
+    fn the_trailing_actions_stay_in_a_narrow_window() {
+        let (mut tree, root) = window();
         let (bar, trailing) = status_bar(&mut tree, root, (140.0, 360.0));
         let presence = Presence::new("未接続", Tone::Critical, "理由".repeat(60));
-        show_status(&mut tree, &bar, &presence, &"通知".repeat(80));
+        show_status(&mut tree, &bar, Some(&presence), &"通知".repeat(80));
         let action = tree.insert(Some(trailing), Button::new("再接続"));
         let mut text = TextStore::new(Default::default());
         let width = 360.0;

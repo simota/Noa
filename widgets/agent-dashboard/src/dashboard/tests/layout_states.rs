@@ -144,3 +144,34 @@ fn a_changed_appearance_draws_the_status_in_its_own_ink() {
     assert_eq!(light, tone_ink(&theme, Tone::Warning));
     assert_ne!(light, dark);
 }
+
+#[test]
+fn a_rows_button_keeps_the_focus_when_the_rows_fold_and_unfold() {
+    let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
+    let pane = rows_of(&dashboard)[2];
+    let button = row_button(&dashboard, pane);
+    dashboard.tree.set_focus(Some(button));
+    let action = |d: &Dashboard| {
+        let focused = d.tree.focused().expect("a widget has the focus");
+        let found = d
+            .registry
+            .row_actions
+            .iter()
+            .find(|(id, ..)| *id == focused);
+        found.map(|(_, pane, action)| (*pane, *action))
+    };
+    let before = action(&dashboard).expect("the focus is on a row's button");
+
+    dashboard.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(dashboard.view.folded);
+    assert_ne!(
+        row_button(&dashboard, pane),
+        button,
+        "the list was built again"
+    );
+    assert_eq!(action(&dashboard), Some(before));
+
+    dashboard.prepare(window(), &mut text);
+    assert!(!dashboard.view.folded);
+    assert_eq!(action(&dashboard), Some(before));
+}

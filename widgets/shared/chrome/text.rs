@@ -37,8 +37,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_role_has_its_own_size() {
-        let sizes = [Text::Screen, Text::Heading, Text::Body, Text::Note].map(Text::size);
-        assert!(sizes.windows(2).all(|pair| pair[0] != pair[1]));
+    fn the_roles_keep_their_order_of_size() {
+        let larger_first = [Text::Screen, Text::Body, Text::Heading, Text::Note];
+        for (at, larger) in larger_first.iter().enumerate() {
+            for smaller in &larger_first[at + 1..] {
+                assert!(
+                    larger.size() > smaller.size(),
+                    "{larger:?} {} vs {smaller:?} {}",
+                    larger.size(),
+                    smaller.size()
+                );
+            }
+        }
     }
 }

@@ -35,7 +35,8 @@ d=$(mktemp -d)
 - If `status` returns `{"protocol_version":1,"view":{...}}`, a controller is live.
 - If `unavailable`, `ensure-serve` reads `state_root` from `"$wfc" paths --repo "$REPO"`,
   launches `nohup "$wfc" serve --repo "$REPO" > "<state_root>/workflow-control.log" 2>&1 &`
-  and polls until ready. `serve` opens saved runs deferred (does not auto-resume);
+  and polls until ready; `"$wfc_sh" stop-serve --repo "$REPO"` stops a
+  controller it launched. `serve` opens saved runs deferred (does not auto-resume);
   stopping it (SIGINT/SIGTERM) leaves agent panes and durable state intact.
 - `view.can_control == false`: another process holds the runner lease; read-only,
   do not try to take over.
@@ -70,12 +71,28 @@ resends the exact same payload and `request_id`.
 
 ## 4. Follow and clear `waiting` stages
 
-Poll `status` calmly (read-only; never send `refresh` to poll). Use
-`"$wfc" run --repo "$REPO" --run-id "$RUN_ID"` to inspect a saved/historical run.
+Follow the run with one blocking command instead of polling `status`:
 
-States: `pending`, `running`, `waiting`, `uncertain`, `succeeded`, `failed`,
-`paused`, `canceled`. As the bot, you clear `waiting` stages one command at a
-time from a fresh `status` snapshot:
+```sh
+"$wfc" wait --repo "$REPO" --run-id "$RUN_ID" --timeout-secs 540
+```
+
+It prints why you are called and exits 0: `waiting` (an approval or an agent's
+question is open, each listed under `waiting`), `ended` (`state` is
+`succeeded`, `failed` or `canceled`), `stalled` (paused, uncertain, held by a
+limit, or `deferred` is `true`: a deferred controller refuses approvals and
+answers until a `resume`; tell the human unless that `resume` is yours to
+send),
+`replaced` (the controller's current run is another one) or `timeout` (call it
+again). Run it in the background when you have other work. Never send
+`refresh` to poll. Use `"$wfc" run --repo "$REPO" --run-id "$RUN_ID"` to
+inspect a saved/historical run.
+
+As the bot, you clear `waiting` stages one command at a time from a fresh
+`status` snapshot, then call `wait` again with `--handled-waits` set to the
+`open_waits` the last call printed, so an answer the agent has not consumed
+yet is not reported again (a `timeout` with it still open means the answer
+did not take):
 
 ```sh
 "$wfc" status --repo "$REPO" > "$d/status.json"

@@ -1295,6 +1295,7 @@ fn the_history_chart_takes_the_height_the_limits_tab_leaves() {
 fn status_texts(screen: &AgentUsage) -> (Option<String>, String, String) {
     let tree = &screen.tree;
     let text = |id| tree.get::<Label>(id).unwrap().text().to_owned();
+    let shown = |id| (!tree.is_hidden(id)).then(|| text(id));
     (
         (!tree.is_hidden(screen.status.badge)).then(|| {
             tree.get::<Tag>(screen.status.badge)
@@ -1302,7 +1303,11 @@ fn status_texts(screen: &AgentUsage) -> (Option<String>, String, String) {
                 .text()
                 .to_owned()
         }),
-        text(screen.status.sentence),
+        [shown(screen.status.sentence), shown(screen.status.notice)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" "),
         text(screen.coverage),
     )
 }
@@ -1317,7 +1322,7 @@ fn the_status_bar_marks_the_demo_and_a_failed_save() {
 
     let (live, _, _) = screen_with(demo::sources(demo::now()), Prefs::default(), None);
     let (badge, sentence, _) = status_texts(&live);
-    assert_eq!(badge, None);
+    assert_eq!(badge.as_deref(), Some("閲覧専用"));
     assert!(sentence.contains("この端末"), "{sentence}");
 
     // The prefs file cannot be written where a directory stands.

@@ -14,8 +14,10 @@ use serde_json::Value;
 
 use crate::appearance::{font, space};
 use crate::bridge::{Bridge, Update};
+use crate::chrome::alert::{self, Alert};
 use crate::chrome::header::{self, Header};
-use crate::chrome::status::{self, Presence};
+use crate::chrome::look::Look;
+use crate::chrome::status::{self, Presence, StatusBar};
 use crate::chrome::text::Text;
 use crate::images::Images;
 use crate::render::{self, Action};
@@ -62,7 +64,9 @@ struct OperationUi {
 pub struct WidgetScreen {
     tree: UiTree,
     body: WidgetId,
-    status: WidgetId,
+    bar: StatusBar,
+    presence: Presence,
+    alert: Alert,
     footer: WidgetId,
     retry: Option<WidgetId>,
     header: Header,
@@ -169,6 +173,7 @@ impl WidgetScreen {
             Some(about),
             Text::Note.label(&manifest.description).max_lines(3),
         );
+        let (alert, _) = alert::alert(&mut tree, root);
         let scroll = tree.insert(Some(root), ScrollView::new(style::fill()));
         let body = tree.insert(
             Some(scroll),
@@ -194,14 +199,11 @@ impl WidgetScreen {
         } else {
             Presence::demo("プレビュー: 操作のイベントを表示し、処理は実行しません。")
         };
-        let notice = images
-            .failures()
-            .first()
-            .map(|error| format!("画像を表示できません: {error}"))
-            .unwrap_or_default();
-        status::show_status(&mut tree, &bar, &presence, &notice);
-        tree.set_accessible_label(bar.notice, notice);
-        let status = bar.notice;
+        status::show_status(&mut tree, &bar, Some(&presence), "");
+        if let Some(error) = images.failures().first() {
+            let look = Look::new(Tone::Critical, "画像を表示できません");
+            alert::show_alert(&mut tree, &alert, Some((look, error)));
+        }
         let operation_ui = instance.as_ref().map(|_| {
             let context = tree.insert(
                 Some(footer),
@@ -246,7 +248,9 @@ impl WidgetScreen {
         let mut screen = Self {
             tree,
             body,
-            status,
+            bar,
+            presence,
+            alert,
             footer,
             retry: None,
             header,
@@ -287,10 +291,20 @@ impl WidgetScreen {
     }
 
     fn notice(&mut self, notice: impl Into<String>) {
-        let notice = notice.into();
-        self.tree.set_accessible_label(self.status, notice.clone());
-        self.tree
-            .update::<Label, _>(self.status, |label, cx| label.set_text(cx, notice));
+        alert::show_alert(&mut self.tree, &self.alert, None);
+        status::show_status(
+            &mut self.tree,
+            &self.bar,
+            Some(&self.presence),
+            &notice.into(),
+        );
+    }
+
+    /// What the person has to act on, in full in the alert band.
+    fn problem(&mut self, look: Look, message: impl Into<String>) {
+        let message = message.into();
+        alert::show_alert(&mut self.tree, &self.alert, Some((look, &message)));
+        status::show_status(&mut self.tree, &self.bar, Some(&self.presence), "");
     }
 
     fn update_buttons(&mut self) {
@@ -491,16 +505,19 @@ impl WidgetScreen {
             label,
         });
         if !fixtures.diagnostics.is_empty() {
-            self.notice(format!(
-                "{} 件のフィクスチャを読み込めません: {}",
-                fixtures.diagnostics.len(),
-                fixtures
-                    .diagnostics
-                    .iter()
-                    .map(|item| item.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
+            self.problem(
+                Look::new(Tone::Critical, "読み込めません"),
+                format!(
+                    "{} 件のフィクスチャを読み込めません: {}",
+                    fixtures.diagnostics.len(),
+                    fixtures
+                        .diagnostics
+                        .iter()
+                        .map(|item| item.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            );
         }
         self
     }
@@ -524,7 +541,10 @@ impl WidgetScreen {
         {
             Ok(view) => view,
             Err(error) => {
-                self.notice(format!("フィクスチャを表示できません: {error}"));
+                self.problem(
+                    Look::new(Tone::Critical, "表示できません"),
+                    format!("フィクスチャを表示できません: {error}"),
+                );
                 return;
             }
         };
@@ -560,7 +580,10 @@ impl WidgetScreen {
                     || total_operations < operations.len()
                     || pending_operations > total_operations
                 {
-                    self.notice("処理状況の識別情報が一致しません。最新の表示を確認してください。");
+                    self.problem(
+                        Look::new(Tone::Warning, "要確認"),
+                        "処理状況の識別情報が一致しません。最新の表示を確認してください。",
+                    );
                     return;
                 }
                 let Some(ui) = &mut self.operation_ui else {
@@ -666,7 +689,10 @@ impl WidgetScreen {
                     if let Some(instance) = &mut self.instance {
                         instance.valid = false;
                     }
-                    self.notice(format!("更新を表示できません: {error}"));
+                    self.problem(
+                        Look::new(Tone::Critical, "表示できません"),
+                        format!("更新を表示できません: {error}"),
+                    );
                     self.update_buttons();
                 }
             }
@@ -691,7 +717,8 @@ impl WidgetScreen {
                     // The event may already be durable. A new click must not
                     // turn this uncertain receipt into a second operation.
                     instance.pending.as_mut().expect("matched above").uncertain = true;
-                    self.notice(
+                    self.problem(
+                        Look::new(Tone::Warning, "要確認"),
                         "操作の受付をまだ確認できません。同じ操作の受付を再確認してください。",
                     );
                     if self.retry.is_none() {
@@ -711,14 +738,17 @@ impl WidgetScreen {
                 if ok {
                     self.clear_inputs(&pending.clear);
                 }
-                self.notice(if ok {
-                    "操作を受け付けました。処理状況は操作履歴に表示されます。".into()
+                if ok {
+                    self.notice("操作を受け付けました。処理状況は操作履歴に表示されます。");
                 } else {
-                    format!(
-                        "操作を送信できません: {}",
-                        error.unwrap_or_else(|| "理由不明".into())
-                    )
-                });
+                    self.problem(
+                        Look::new(Tone::Critical, "送信できません"),
+                        format!(
+                            "操作を送信できません: {}",
+                            error.unwrap_or_else(|| "理由不明".into())
+                        ),
+                    );
+                }
                 self.update_buttons();
             }
             Update::Message(HostMessage::Asset { .. }) => {
@@ -727,7 +757,10 @@ impl WidgetScreen {
                 if let Some(instance) = &mut self.instance {
                     instance.valid = false;
                 }
-                self.notice("更新を表示できません: 画像は初期スナップショットでのみ受け付けます");
+                self.problem(
+                    Look::new(Tone::Critical, "表示できません"),
+                    "更新を表示できません: 画像は初期スナップショットでのみ受け付けます",
+                );
                 self.update_buttons();
             }
             Update::Message(HostMessage::Closed) => {
@@ -738,7 +771,10 @@ impl WidgetScreen {
                 if let Some(instance) = &mut self.instance {
                     instance.valid = false;
                 }
-                self.notice(format!("接続が利用できません: {error}"));
+                self.problem(
+                    Look::new(Tone::Critical, "接続できません"),
+                    format!("接続が利用できません: {error}"),
+                );
                 self.update_buttons();
             }
         }
@@ -783,7 +819,7 @@ impl WidgetScreen {
             if let Some(max) = field.max_length
                 && count > max
             {
-                self.notice(format!(
+                self.problem(Look::new(Tone::Warning, "入力を確認"), format!(
                     "入力 {input} は {max} 文字以内にしてください（現在 {count} 文字）。送信していません。"
                 ));
                 return;
@@ -822,7 +858,10 @@ impl WidgetScreen {
 
     fn activate_with(&mut self, action: Action, clear: Vec<(String, String)>) {
         if let Err(error) = self.manifest.validate_action(&action.id, &action.payload) {
-            self.notice(format!("操作の入力が不正です: {error}"));
+            self.problem(
+                Look::new(Tone::Warning, "入力を確認"),
+                format!("操作の入力が不正です: {error}"),
+            );
             return;
         }
         let Some(instance) = &mut self.instance else {
@@ -864,7 +903,10 @@ impl WidgetScreen {
                 });
                 self.notice("操作を送信しています…");
             }
-            Err(error) => self.notice(format!("操作を送信できません: {error}")),
+            Err(error) => self.problem(
+                Look::new(Tone::Critical, "送信できません"),
+                format!("操作を送信できません: {error}"),
+            ),
         }
         self.update_buttons();
     }
@@ -889,7 +931,10 @@ impl WidgetScreen {
                 pending.uncertain = false;
                 self.notice("同じ操作の受付を再確認しています…");
             }
-            Err(error) => self.notice(format!("受付を再確認できません: {error}")),
+            Err(error) => self.problem(
+                Look::new(Tone::Critical, "再確認できません"),
+                format!("受付を再確認できません: {error}"),
+            ),
         }
         self.update_buttons();
     }

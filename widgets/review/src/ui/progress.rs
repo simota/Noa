@@ -143,7 +143,7 @@ pub(super) fn insert(
                 Phase::Closed => ("ラウンド完了", Tone::Success),
             }
         };
-        tag(tree, top, phase, tone);
+        state_mark(tree, top, Look::new(tone, phase));
         let submitted = round
             .briefs
             .iter()
@@ -292,7 +292,7 @@ fn steps(tree: &mut UiTree, parent: WidgetId, round: &Round, closed: bool) {
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };
-        tag(tree, parent, text, tone);
+        state_mark(tree, parent, Look::new(tone, text));
     }
 }
 

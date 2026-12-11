@@ -365,7 +365,6 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, FlexWrap, LengthPercentage, Overflow, Point as LayoutPoint,
     Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::styling::{Length, StylePatch};
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Button, ButtonClicked, Container, ControlSize, Label,
     MenuChosen, ScrollView, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
@@ -387,6 +386,7 @@ use review::timeline::Status;
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::header::{self, Header};
+use crate::chrome::link;
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::status::{self, Presence};
 use crate::chrome::text::Text;
@@ -399,7 +399,6 @@ pub(crate) use start::Form as StartForm;
 
 const SCREEN_NAME: &str = "Review";
 const STATUS_SENTENCE: (f32, f32) = (140.0, 360.0);
-const FOCUS_RING: f32 = 3.0;
 
 const PANE_NAMES: [&str; 3] = ["対象・パネル", "指摘・結果", "選択の詳細"];
 
@@ -870,10 +869,6 @@ impl Review {
         let right_host = tree.insert(Some(split), pane_column(Role::Surface));
         let tools_host = tree.insert(Some(root), strip_host());
         let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
-        let mut ring_room = StylePatch::default();
-        ring_room.padding[0] = Some(Length::Px(FOCUS_RING));
-        ring_room.padding[2] = Some(Length::Px(FOCUS_RING));
-        tree.set_inline_style(status_trailing, ring_room);
 
         let mut screen = Self {
             tree,
@@ -1235,11 +1230,13 @@ impl Review {
         header::set_context(&mut self.tree, &self.header, &session.manifest.label);
         let tags = self.header.tags;
         if let Some(verdict) = session.verdict() {
-            self.tree.insert(Some(tags), Text::Note.label("総合判定"));
             state_mark(
                 &mut self.tree,
                 tags,
-                Look::new(decision_tone(verdict.decision), verdict.decision.label()),
+                Look::new(
+                    decision_tone(verdict.decision),
+                    format!("総合判定: {}", verdict.decision.label()),
+                ),
             );
         } else if session.ended_by_user() {
             state_mark(&mut self.tree, tags, Look::new(Tone::Neutral, "判定なし"));
@@ -1280,7 +1277,7 @@ impl Review {
             } else {
                 Tone::Neutral
             };
-            tag(&mut self.tree, row, label, tone);
+            state_mark(&mut self.tree, row, Look::new(tone, label));
             if !matches!(self.timeline, Status::Published { .. })
                 && let Some(detail) = self.timeline.detail()
             {
@@ -1598,7 +1595,7 @@ impl Review {
         );
         let presence = self.presence();
         let Some(session) = self.session.clone() else {
-            status::show_status(&mut self.tree, &self.status, &presence, "");
+            status::show_status(&mut self.tree, &self.status, Some(&presence), "");
             return;
         };
         let phase_text = if session.closed {
@@ -1614,9 +1611,7 @@ impl Review {
         } else {
             "準備中".to_owned()
         };
-        status::show_status(&mut self.tree, &self.status, &presence, &phase_text);
-        self.tree
-            .set_accessible_label(self.status.notice, phase_text.clone());
+        status::show_status(&mut self.tree, &self.status, Some(&presence), &phase_text);
         let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
         let waits = session.waits_to_continue();
         if !self.read_only && !session.closed {
@@ -1789,12 +1784,12 @@ impl Review {
             return Presence::demo("組み込みのデータです。実エージェントは起動しません");
         }
         if self.read_only {
-            return Presence::new("閲覧専用", Tone::Neutral, "保存された記録を表示しています");
+            return Presence::read_only("保存された記録を表示しています");
         }
         match &self.link {
-            Link::Live => Presence::new("Noa 接続中", Tone::Neutral, ""),
-            Link::Connecting => Presence::new("Noa 接続待ち…", Tone::Warning, ""),
-            Link::Down(why) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
+            Link::Live => link::connected(""),
+            Link::Connecting => link::connecting(""),
+            Link::Down(why) => link::disconnected(why.clone()),
         }
     }
 

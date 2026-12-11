@@ -58,6 +58,14 @@ pub(crate) const MIN_WINDOW: (f64, f64) = (
     600.0,
 );
 
+fn hold_label(on: bool) -> &'static str {
+    if on {
+        "ラウンドごとに停止: オン。審判の採点のあと次のラウンドを始める前に止まります"
+    } else {
+        "ラウンドごとに停止: オフ。オンにすると、審判の採点のあと次のラウンドを始める前に止まります"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Start,
@@ -127,13 +135,10 @@ pub enum Action {
     ClosePanes,
 }
 
-/// The name the Noa menu gives this window.
 const SCREEN_NAME: &str = "Competition";
 
-/// The narrowest and widest the status bar's presence sentence is shown.
-const STATUS_SENTENCE: (f32, f32) = (140.0, 320.0);
+const STATUS_SENTENCE_WIDTH: (f32, f32) = (140.0, 320.0);
 
-/// The center pane's views, in the order its segmented control shows them.
 const CENTER_VIEWS: [(&str, CenterTab); 3] = [
     ("成果物を比較", CenterTab::Compare),
     ("タイムライン", CenterTab::Timeline),
@@ -185,7 +190,6 @@ pub struct Competition {
     /// That log is free to write: no runner holds it, and no widget from
     /// before the lock may (read when it was opened).
     stored_free: bool,
-    /// A runner in another window holds that log.
     stored_busy: bool,
     /// Rounds were asked for on the read-only competition on screen: it
     /// stays shown until the runner's first snapshot of it arrives.
@@ -370,7 +374,7 @@ impl Competition {
         let right_host = tree.insert(Some(split), pane_column(Role::Surface));
 
         let (alert, _) = alert::alert(&mut tree, root);
-        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
+        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE_WIDTH);
 
         let mut screen = Self {
             tree,
@@ -859,14 +863,8 @@ impl Competition {
                     Some(hold),
                     Switch::new(session.hold).control_size(control_size(ControlSize::Small)),
                 );
-                self.tree.set_accessible_label(
-                    switch,
-                    if session.hold {
-                        "ラウンドごとに停止: オン。審判の採点のあと次のラウンドを始める前に止まります"
-                    } else {
-                        "ラウンドごとに停止: オフ。オンにすると、審判の採点のあと次のラウンドを始める前に止まります"
-                    },
-                );
+                self.tree
+                    .set_accessible_label(switch, hold_label(session.hold));
                 self.actions.push((switch, Action::SetHold(!session.hold)));
                 if waits {
                     let go = self.tree.insert(
@@ -1060,6 +1058,7 @@ impl Competition {
         {
             self.tree
                 .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
+            self.tree.set_accessible_label(switch, hold_label(hold));
         }
     }
 
@@ -1532,6 +1531,8 @@ impl Screen for Competition {
             return;
         };
         if let (Action::SetHold(_), Some(Toggled(hold))) = (&action, message.downcast_ref()) {
+            self.tree
+                .set_accessible_label(message.source, hold_label(*hold));
             self.handle_action(Action::SetHold(*hold), text);
             if !matches!(self.source, Source::Live(_)) {
                 self.show_session_hold();
@@ -1685,13 +1686,11 @@ pub(super) fn tag(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, 
     tree.insert(Some(parent), Tag::new(text.into()).tone(tone));
 }
 
-/// Opens or closes details beside it; the triangle says which.
 pub(super) fn disclosure(label: &str, expanded: bool) -> Button {
     let label = format!("{} {label}", if expanded { "▾" } else { "▸" });
     button(label, Emphasis::Quiet).control_size(ControlSize::Small)
 }
 
-/// A state: a tag when it needs someone (warning, critical), else a muted word.
 pub(super) fn state(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {
     state_mark(tree, parent, Look::new(tone, text.into()));
 }
@@ -3284,6 +3283,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_hold_switch_reads_out_the_state_it_shows_before_and_after_the_answer() {
+        let on = "ラウンドごとに停止: オン。審判の採点のあと次のラウンドを始める前に止まります";
+        let off = "ラウンドごとに停止: オフ。オンにすると、審判の採点のあと次のラウンドを始める前に止まります";
+        let reading = |screen: &Competition| {
+            let (id, shown) = hold_switch(screen);
+            (shown, screen.tree.accessible_label(id).unwrap().to_owned())
+        };
+        let (channel, link) = Channel::fake();
+        let mut screen = Competition::live(channel, installed_all());
+        let mut text = TextStore::new(Default::default());
+        link.snapshots
+            .send(Snapshot {
+                link: Link::Live,
+                session: Some(Arc::new(crate::demo::session())),
+                artifact_root: None,
+                generation: 0,
+            })
+            .unwrap();
+        screen.poll_live(&mut text);
+        assert_eq!(reading(&screen), (false, off.to_owned()));
+        for expected in [(true, on), (false, off), (true, on)] {
+            let switch = hold_switch(&screen).0;
+            click(&mut screen, switch, &mut text);
+            assert_eq!(reading(&screen), (expected.0, expected.1.to_owned()));
+        }
+        link.notices
+            .send((0, "コンペが始まっていません".to_owned()))
+            .unwrap();
+        screen.poll_live(&mut text);
+        assert_eq!(reading(&screen), (false, off.to_owned()));
     }
 
     #[test]

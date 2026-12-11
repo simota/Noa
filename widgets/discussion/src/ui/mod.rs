@@ -135,11 +135,17 @@ pub enum Action {
     ShowTimelineDetails,
 }
 
-/// The name the Noa menu gives this window.
 const SCREEN_NAME: &str = "Discussion";
 
-/// The narrowest and widest the status bar's presence sentence is shown.
-const STATUS_SENTENCE: (f32, f32) = (140.0, 320.0);
+const STATUS_SENTENCE_WIDTH: (f32, f32) = (140.0, 320.0);
+
+fn hold_label(on: bool) -> &'static str {
+    if on {
+        "ラウンドごとに停止: オン。司会の要約のあと、次のラウンドを始める前に止まります"
+    } else {
+        "ラウンドごとに停止: オフ。ラウンドを続けて進めます"
+    }
+}
 
 fn runs_elsewhere(link: &Link) -> bool {
     matches!(link, Link::Stored(dir) if discussion::store::is_busy(dir))
@@ -149,7 +155,6 @@ fn demo_toast(what: &str) -> String {
     format!("デモ: {what}")
 }
 
-/// The center pane's views, in the order its segmented control shows them.
 const CENTER_VIEWS: [(&str, Action); 2] =
     [("チャット", Action::ShowChat), ("マップ", Action::ShowMap)];
 
@@ -251,7 +256,6 @@ pub struct Discussion {
     tools_host: WidgetId,
     tools_open: bool,
     header: Header,
-    /// The stored discussion shown is held by a runner in another window.
     stored_running: bool,
     center_tabs: Option<WidgetId>,
     status: StatusBar,
@@ -375,7 +379,7 @@ impl Discussion {
                 .padding(crate::appearance::space(12.0))
                 .background(Role::Surface),
         );
-        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
+        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE_WIDTH);
         let installed = match source {
             Source::Live(_) => None,
             Source::Demo | Source::Snapshot => Some(Installed::all()),
@@ -847,6 +851,7 @@ impl Discussion {
         {
             self.tree
                 .update::<Switch, _>(switch, |switch, cx| switch.set_on(cx, hold));
+            self.tree.set_accessible_label(switch, hold_label(hold));
         }
     }
 
@@ -1212,6 +1217,8 @@ impl Discussion {
             .map(|(_, action)| action.clone());
         match (action, message.downcast_ref::<Toggled>()) {
             (Some(Action::SetHold(_)), Some(Toggled(hold))) => {
+                self.tree
+                    .set_accessible_label(message.source, hold_label(*hold));
                 self.run(Action::SetHold(*hold), text);
                 if !matches!(self.source, Source::Live(_)) {
                     self.show_session_hold();
@@ -1571,7 +1578,6 @@ pub(crate) fn tag(tree: &mut UiTree, parent: WidgetId, text: &str, tone: Tone) -
     tree.insert(Some(parent), Tag::new(text).tone(tone))
 }
 
-/// A state: a tag when it needs someone (warning, critical), else a muted word.
 pub(crate) fn state(tree: &mut UiTree, parent: WidgetId, text: &str, tone: Tone) -> WidgetId {
     crate::chrome::look::state_mark(
         tree,

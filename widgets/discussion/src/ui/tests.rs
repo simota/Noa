@@ -70,7 +70,6 @@ fn selected_view(screen: &Discussion) -> usize {
         .unwrap()
 }
 
-/// Picks a view of the center pane from the keyboard, as a user would.
 fn choose_view(screen: &mut Discussion, text: &mut TextStore, target: usize) {
     let current = selected_view(screen);
     screen.tree.set_focus(screen.center_tabs);
@@ -1330,6 +1329,35 @@ fn the_hold_switch_shows_what_was_asked_until_the_session_answers() {
 }
 
 #[test]
+fn the_hold_switch_reads_out_the_state_it_shows_before_and_after_the_answer() {
+    let on = "ラウンドごとに停止: オン。司会の要約のあと、次のラウンドを始める前に止まります";
+    let off = "ラウンドごとに停止: オフ。ラウンドを続けて進めます";
+    let reading = |screen: &Discussion| {
+        let (id, shown) = hold_switch(screen);
+        (shown, screen.tree.accessible_label(id).unwrap().to_owned())
+    };
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver(Some(crate::demo::session()));
+    assert_eq!(reading(&h.screen), (false, off.to_owned()));
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(reading(&h.screen), (true, on.to_owned()));
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(reading(&h.screen), (false, off.to_owned()));
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(reading(&h.screen), (true, on.to_owned()));
+    h.feed
+        .notices
+        .send("議論が始まっていません".to_owned())
+        .unwrap();
+    h.screen.prepare(window(), &mut h.text);
+    assert_eq!(reading(&h.screen), (false, off.to_owned()));
+}
+
+#[test]
 fn two_hold_toggles_before_an_answer_send_on_then_off() {
     let (channel, feed) = test_channel();
     let mut h = Harness::new(channel, feed);
@@ -1974,7 +2002,6 @@ fn a_one_off_stored_render_offers_nothing_it_cannot_do() {
 
 // ── Link state ──────────────────────────────────────────────────────────────
 
-/// The presence badge, then the state tags the header shows.
 fn status_badges(screen: &Discussion) -> Vec<String> {
     let tag = |id: WidgetId| screen.tree.get::<Tag>(id).map(|t| t.text().to_owned());
     tag(screen.status.badge)

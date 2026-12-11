@@ -1,4 +1,6 @@
-use noa_gpui_core::widgets::{ComboBox, Label, PopUpButton, Pressable, SegmentedControl, TextArea};
+use noa_gpui_core::widgets::{
+    ComboBox, Label, PopUpButton, Pressable, SegmentedControl, Switch, TextArea,
+};
 use noa_gpui_core::{Event, PointerButton};
 use noa_gpui_scene::Point;
 
@@ -1292,6 +1294,82 @@ fn the_hold_toggle_sends_the_other_state() {
     // Held mid-round: nothing to continue yet.
     assert!(has_widget_for(&h.screen, &Action::SetHold(false)));
     assert!(!has_widget_for(&h.screen, &Action::Continue));
+}
+
+fn hold_switch(screen: &Discussion) -> (WidgetId, bool) {
+    let (id, _) = screen
+        .actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::SetHold(_)))
+        .expect("the hold switch");
+    let on = screen.tree.get::<Switch>(*id).unwrap().is_on();
+    (*id, on)
+}
+
+#[test]
+fn the_hold_switch_sends_the_state_it_was_turned_to_and_shows_the_sessions() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    let mut session = crate::demo::session();
+    h.deliver(Some(session.clone()));
+    let (switch, on) = hold_switch(&h.screen);
+    assert!(!on);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: true }]);
+    // Until the session holds, the switch shows that it does not.
+    assert!(!hold_switch(&h.screen).1);
+    let (switch, _) = hold_switch(&h.screen);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: true }]);
+    session.hold = true;
+    session.rev += 1;
+    h.deliver(Some(session));
+    let (switch, on) = hold_switch(&h.screen);
+    assert!(on);
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: false }]);
+    assert!(hold_switch(&h.screen).1);
+}
+
+#[test]
+fn a_refused_hold_toggle_leaves_the_switch_on_the_sessions_state() {
+    let mut screen = Discussion::demo_held();
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(window(), &mut text);
+    let (switch, on) = hold_switch(&screen);
+    assert!(on);
+    screen.tree.set_focus(Some(switch));
+    press(&mut screen, &mut text, noa_gpui_core::Key::Space);
+    assert_eq!(screen.toasts, ["デモ: ラウンドを続けて進めます"]);
+    assert!(hold_switch(&screen).1);
+}
+
+#[test]
+fn a_stored_discussion_another_window_runs_does_not_say_nothing_runs_it() {
+    let dir =
+        std::env::temp_dir().join(format!("noa-discussion-ui-running-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = std::fs::File::create(dir.join(discussion::store::EVENTS_FILE)).unwrap();
+    log.lock().unwrap();
+    let running = Discussion::of_stored(dir.clone(), crate::demo::session());
+    let sentence = |screen: &Discussion| {
+        screen
+            .tree
+            .get::<Label>(screen.status.sentence)
+            .unwrap()
+            .text()
+            .to_owned()
+    };
+    assert_eq!(status_badges(&running)[0], "閲覧専用");
+    assert_eq!(
+        sentence(&running),
+        "別のウィンドウで実行中です。この画面からは操作できません"
+    );
+    log.unlock().unwrap();
+    let idle = Discussion::of_stored(dir.clone(), crate::demo::session());
+    assert_eq!(sentence(&idle), "エージェントは動いていません");
+    drop(log);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

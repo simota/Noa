@@ -183,6 +183,8 @@ pub struct Competition {
     /// That log is free to write: no runner holds it, and no widget from
     /// before the lock may (read when it was opened).
     stored_free: bool,
+    /// A runner in another window holds that log.
+    stored_busy: bool,
     /// Rounds were asked for on the read-only competition on screen: it
     /// stays shown until the runner's first snapshot of it arrives.
     extending: bool,
@@ -387,6 +389,7 @@ impl Competition {
             past_root: store::default_root(),
             stored_dir: None,
             stored_free: false,
+            stored_busy: false,
             extending: false,
             detection: start::Detection::all_installed(),
             installed: None,
@@ -577,7 +580,8 @@ impl Competition {
         self.artifact_root = root;
         self.read_only = true;
         self.stored_dir = Some(dir.to_owned());
-        self.stored_free = !store::is_busy(dir) && !store::may_run_unlocked(dir);
+        self.stored_busy = store::is_busy(dir);
+        self.stored_free = !self.stored_busy && !store::may_run_unlocked(dir);
         self.rebuild(text);
         Ok(())
     }
@@ -747,9 +751,17 @@ impl Competition {
 
         let presence = match (&self.source, &self.link) {
             (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
-            _ if self.read_only => {
-                Presence::new("閲覧専用", Tone::Neutral, "エージェントは動いていません")
-            }
+            _ if self.read_only => Presence::new(
+                "閲覧専用",
+                Tone::Neutral,
+                if self.stored_busy {
+                    "別のウィンドウで実行中です。この画面からは操作できません"
+                } else if !self.stored_free {
+                    "直前まで書き込まれていた記録です。この画面からは操作できません"
+                } else {
+                    "エージェントは動いていません"
+                },
+            ),
             (_, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
             (_, Link::Connecting) => Presence::new("Noa に接続しています", Tone::Neutral, ""),
             (_, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
@@ -1466,14 +1478,22 @@ impl Screen for Competition {
         {
             self.render_auto(text);
         }
-        if (message.downcast_ref::<ButtonClicked>().is_some()
-            || message.downcast_ref::<Toggled>().is_some())
-            && let Some((_, action)) = self
-                .actions
-                .iter()
-                .find(|(id, _)| *id == message.source)
-                .cloned()
-        {
+        let Some((_, action)) = self
+            .actions
+            .iter()
+            .find(|(id, _)| *id == message.source)
+            .cloned()
+        else {
+            return;
+        };
+        if let (Action::SetHold(_), Some(Toggled(hold))) = (&action, message.downcast_ref()) {
+            self.handle_action(Action::SetHold(*hold), text);
+            if let Some(session) = &self.session {
+                let held = session.hold;
+                self.tree
+                    .update::<Switch, _>(message.source, |switch, cx| switch.set_on(cx, held));
+            }
+        } else if message.downcast_ref::<ButtonClicked>().is_some() {
             self.handle_action(action, text);
         }
     }
@@ -3055,6 +3075,89 @@ mod tests {
         let close = widget_for(&screen, &Action::ClosePanes).expect("ペインをすべて閉じる");
         click(&mut screen, close, &mut text);
         assert_eq!(commands(&link), [Command::ClosePanes]);
+    }
+
+    fn hold_switch(screen: &Competition) -> (WidgetId, bool) {
+        let (id, _) = screen
+            .actions
+            .iter()
+            .find(|(_, a)| matches!(a, Action::SetHold(_)))
+            .expect("the hold switch");
+        let on = screen.tree.get::<Switch>(*id).unwrap().is_on();
+        (*id, on)
+    }
+
+    #[test]
+    fn the_hold_switch_sends_the_state_it_was_turned_to_and_shows_the_sessions() {
+        let (channel, link) = Channel::fake();
+        let mut screen = Competition::live(channel, installed_all());
+        let mut text = TextStore::new(Default::default());
+        let mut session = crate::demo::session();
+        let deliver = |screen: &mut Competition, text: &mut TextStore, session: &Session| {
+            link.snapshots
+                .send(Snapshot {
+                    link: Link::Live,
+                    session: Some(Arc::new(session.clone())),
+                    artifact_root: None,
+                    generation: 0,
+                })
+                .unwrap();
+            screen.poll_live(text);
+        };
+        deliver(&mut screen, &mut text, &session);
+        let (switch, on) = hold_switch(&screen);
+        assert!(!on);
+        click(&mut screen, switch, &mut text);
+        assert_eq!(commands(&link), [Command::SetHold { hold: true }]);
+        assert!(!hold_switch(&screen).1);
+        let switch = hold_switch(&screen).0;
+        click(&mut screen, switch, &mut text);
+        assert_eq!(commands(&link), [Command::SetHold { hold: true }]);
+        session.hold = true;
+        session.rev += 1;
+        deliver(&mut screen, &mut text, &session);
+        assert!(hold_switch(&screen).1);
+        let switch = hold_switch(&screen).0;
+        click(&mut screen, switch, &mut text);
+        assert_eq!(commands(&link), [Command::SetHold { hold: false }]);
+        assert!(hold_switch(&screen).1);
+    }
+
+    #[test]
+    fn a_refused_hold_toggle_leaves_the_switch_on_the_sessions_state() {
+        let mut screen = Competition::demo_held();
+        let mut text = TextStore::new(Default::default());
+        let (switch, on) = hold_switch(&screen);
+        assert!(on);
+        click(&mut screen, switch, &mut text);
+        assert_eq!(toasts(&screen), ["デモ表示では操作を送信できません"]);
+        assert!(hold_switch(&screen).1);
+    }
+
+    #[test]
+    fn a_stored_competition_another_window_runs_does_not_say_nothing_runs_it() {
+        let root = temp_root("view-busy");
+        let dir = stored_competition_of(&root, 1);
+        let sentence = |screen: &Competition| {
+            screen
+                .tree
+                .get::<Label>(screen.status.sentence)
+                .unwrap()
+                .text()
+                .to_owned()
+        };
+        let (held, _) = Store::open(&dir).unwrap();
+        let (mut screen, _link, mut text) = live_on(&root);
+        screen.handle_action(Action::OpenPast(dir.clone()), &mut text);
+        assert!(screen.read_only);
+        assert_eq!(
+            sentence(&screen),
+            "別のウィンドウで実行中です。この画面からは操作できません"
+        );
+        drop(held);
+        screen.handle_action(Action::OpenPast(dir), &mut text);
+        assert_eq!(sentence(&screen), "エージェントは動いていません");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

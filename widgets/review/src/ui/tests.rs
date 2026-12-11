@@ -4419,3 +4419,22 @@ fn prepare_settles_when_nothing_changes() {
         }
     }
 }
+
+#[test]
+fn the_hold_switch_reads_out_what_it_shows_before_the_runner_answers() {
+    for hold in [false, true] {
+        let mut session = crate::demo::held();
+        session.hold = hold;
+        let (mut screen, link) = live_with(session);
+        let switch = hold_switch(&screen);
+        screen.tree.set_focus(Some(switch));
+        press(&mut screen, noa_gpui_core::Key::Space);
+        assert_eq!(commands(&link), vec![Command::SetHold { hold: !hold }]);
+        let shown = if hold_shown(&screen) { "オン" } else { "オフ" };
+        let label = screen.tree.accessible_label(switch).unwrap_or_default();
+        assert!(
+            label.starts_with(&format!("ラウンドごとに停止: {shown}。")),
+            "from hold {hold}: shows {shown}, reads {label}"
+        );
+    }
+}

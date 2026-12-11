@@ -111,9 +111,8 @@ enum Press {
 
 /// The widgets the screen updates in place.
 struct Ids {
-    /// What the window shows besides the project (the demo), at the
-    /// status bar's leading edge.
     status: StatusBar,
+    hints: Vec<WidgetId>,
     commit: WidgetId,
     score: WidgetId,
     rescan: WidgetId,
@@ -149,6 +148,8 @@ pub struct Scaffold {
     /// The selected row is scrolled into view after the next layout: the
     /// list keeps its offset while its rows are rebuilt.
     reveal: bool,
+    hint_widths: [f32; KEY_HINTS.len()],
+    hints_shown: usize,
     ids: Ids,
     rows: Vec<(WidgetId, Item)>,
     presses: Vec<(WidgetId, Press)>,
@@ -276,12 +277,16 @@ impl Scaffold {
         let info = tree.insert(Some(detail), Container::new(style::column(8.0)));
         let form_host = tree.insert(Some(detail), Container::new(style::column(8.0)));
 
-        let (status, hints) = status_bar(&mut tree, root, (160.0, 380.0));
-        for (keys, what) in KEY_HINTS {
-            let hint = tree.insert(Some(hints), Container::new(row(4.0)));
-            tree.insert(Some(hint), Kbd::new([keys]));
-            tree.insert(Some(hint), Text::Note.label(what).max_lines(1));
-        }
+        let (status, trailing) = status_bar(&mut tree, root, (160.0, 380.0));
+        let hints = KEY_HINTS
+            .iter()
+            .map(|(keys, what)| {
+                let hint = tree.insert(Some(trailing), Container::new(row(4.0)));
+                tree.insert(Some(hint), Kbd::new([*keys]));
+                tree.insert(Some(hint), Text::Note.label(*what).max_lines(1));
+                hint
+            })
+            .collect();
 
         let mut backend = backend;
         let state = backend.scan();
@@ -301,8 +306,11 @@ impl Scaffold {
             swallow: None,
             reveal: false,
             header,
+            hint_widths: [0.0; KEY_HINTS.len()],
+            hints_shown: KEY_HINTS.len(),
             ids: Ids {
                 status,
+                hints,
                 commit,
                 score,
                 rescan,
@@ -331,6 +339,48 @@ impl Scaffold {
             .is_demo()
             .then(|| Presence::demo("登録・タスク作成は記録しません"));
         show_status(&mut self.tree, &self.ids.status, demo.as_ref(), "");
+    }
+
+    fn fit_hints(&mut self) -> bool {
+        for (width, id) in self.hint_widths.iter_mut().zip(&self.ids.hints) {
+            if let Some(layout) = self.tree.layout(*id).filter(|_| !self.tree.is_hidden(*id)) {
+                *width = layout.rect.width;
+            }
+        }
+        let status = &self.ids.status;
+        let rect = |id| self.tree.layout(id).map(|l| l.rect);
+        let (Some(leading), Some(slot), Some(room)) = (
+            self.tree.parent(status.badge).and_then(rect),
+            self.tree.parent(status.sentence).and_then(rect),
+            self.tree.parent(status.notice).and_then(rect),
+        ) else {
+            return false;
+        };
+        let cut = self
+            .tree
+            .get::<Label>(status.sentence)
+            .is_some_and(|l| l.shown_text() != l.text());
+        let below = |upper: Rect, lower: Rect| lower.y >= upper.y + upper.height - 0.5;
+        let wrapped = rect(status.badge)
+            .filter(|_| !self.tree.is_hidden(status.badge))
+            .is_some_and(|badge| below(badge, slot))
+            || below(slot, room);
+        let crowded = cut || wrapped || slot.x + slot.width > leading.width + 0.5;
+        if crowded && self.hints_shown > 0 {
+            self.hints_shown -= 1;
+            self.tree.set_hidden(self.ids.hints[self.hints_shown], true);
+            return true;
+        }
+        let next = self.hints_shown;
+        if !crowded
+            && next < KEY_HINTS.len()
+            && room.width >= self.hint_widths[next] + crate::appearance::space(8.0)
+        {
+            self.tree.set_hidden(self.ids.hints[next], false);
+            self.hints_shown += 1;
+            return true;
+        }
+        false
     }
 
     /// The selected item of the shown tab.
@@ -1073,12 +1123,10 @@ impl Scaffold {
         self.insert_button(parent, button(label, Emphasis::Normal), press);
     }
 
-    /// The one next step of a region, filled; Return stays the screen's.
     fn primary_button(&mut self, parent: WidgetId, label: &str, press: Press) {
         self.insert_button(parent, button(label, Emphasis::Primary), press);
     }
 
-    /// A way out of a view, set back from the view's own actions.
     fn quiet_button(&mut self, parent: WidgetId, label: &str, press: Press) {
         self.insert_button(parent, button(label, Emphasis::Quiet), press);
     }
@@ -1634,10 +1682,8 @@ impl Scaffold {
 
 const SCREEN_NAME: &str = "Scaffold";
 
-/// A source read as scan evidence: said quietly, as success is.
 const SOURCE_READ: &str = "読込済み";
 
-/// The keys outside text inputs, each with what it does.
 const KEY_HINTS: [(&str, &str); 9] = [
     ("0", "セットアップ"),
     ("1", "資産"),
@@ -1698,6 +1744,12 @@ impl Screen for Scaffold {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if crate::chrome::header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        for _ in 0..KEY_HINTS.len() {
+            if !self.fit_hints() {
+                break;
+            }
             changed |= self.tree.prepare(viewport, text).is_some();
         }
         if std::mem::take(&mut self.reveal) && self.reveal_selection() {

@@ -361,7 +361,6 @@ impl Scaffold {
     }
 }
 
-/// A check's state: a found check is told quietly, the rest stand out.
 fn check_look(state: &CheckState) -> Look {
     let tone = match state {
         CheckState::Found => Tone::Success,

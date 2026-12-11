@@ -5,6 +5,8 @@
 
 use std::time::{Duration, Instant};
 
+use noa_gpui_core::widgets::ScrollView;
+
 use crate::dashboard::health::DEMO_TEXT;
 use crate::dashboard::health::{self, Health, STALE_AFTER};
 
@@ -14,7 +16,6 @@ const LIVE: &str = "Noa 接続中";
 const STALE: &str = "遅延";
 const DOWN: &str = "Noa 未接続";
 
-/// The colour a status that needs reading (stale, down) is drawn in.
 fn strong() -> Color {
     Theme::for_appearance(Appearance::Dark).color(Role::Text)
 }
@@ -46,7 +47,6 @@ fn status_text(dashboard: &Dashboard) -> String {
         .to_owned()
 }
 
-/// The word the status bar's badge shows.
 fn badge(dashboard: &Dashboard) -> String {
     let tag = dashboard.tree.get::<Tag>(dashboard.foot.badge).unwrap();
     tag.text().to_owned()
@@ -666,7 +666,6 @@ fn a_link_that_grants_only_read_says_so_in_the_status_bar() {
         status_text(&dashboard),
         format!("同期済み · {}", health::READ_ONLY)
     );
-    // With either scope it is an ordinary live link.
     let control = Snapshot {
         can_focus: true,
         can_input: false,
@@ -677,7 +676,6 @@ fn a_link_that_grants_only_read_says_so_in_the_status_bar() {
     assert_eq!(badge(&dashboard), LIVE);
 }
 
-/// The band under the header and what it says, when shown.
 fn alert_text(dashboard: &Dashboard) -> Option<String> {
     let tree = &dashboard.tree;
     (!tree.is_hidden(dashboard.alert.band)).then(|| {
@@ -701,7 +699,6 @@ fn a_lost_link_that_keeps_the_last_workers_says_why_whole_under_the_header() {
     let body = dashboard.tree.get::<Label>(dashboard.alert.body).unwrap();
     assert_eq!(body.shown_text(), body.text(), "the reason is not cut");
 
-    // The server comes back: the band goes and gives its room back.
     let back = base + secs(40);
     dashboard.apply_received(live(fleet::canned(), 0), back, &mut text);
     dashboard.tick(back);
@@ -709,11 +706,63 @@ fn a_lost_link_that_keeps_the_last_workers_says_why_whole_under_the_header() {
     assert_eq!(alert_text(&dashboard), None);
     assert_eq!(rect(&dashboard.tree, dashboard.alert.band)[3], 0.0);
 
-    // With nothing ever shown the body says why: no band repeats it.
     let mut empty = Dashboard::new(Grouping::Orchestrator);
     empty.prepare(window(), &mut text);
     empty.apply_received(live(Fleet::default(), 0), base, &mut text);
     empty.apply_received(down("接続できません"), base, &mut text);
     empty.tick(base);
     assert_eq!(alert_text(&empty), None);
+}
+
+#[test]
+fn a_very_long_reason_keeps_the_list_on_screen_and_scrolls_inside_the_band() {
+    let base = Instant::now();
+    let (mut dashboard, mut text) = live_at(base, 0);
+    let reason = "接続に失敗しました。".repeat(240);
+    dashboard.apply_received(down(&reason), base + secs(30), &mut text);
+    dashboard.tick(base + secs(30));
+    let size = Size::new(900.0, 640.0);
+    dashboard.prepare(size, &mut text);
+
+    let body = rect(&dashboard.tree, dashboard.body);
+    assert!(
+        body[1] + body[3] / 2.0 < size.height,
+        "the list starts inside the window: {body:?}"
+    );
+    let band = rect(&dashboard.tree, dashboard.alert.band);
+    assert!(
+        band[3] < size.height / 3.0,
+        "the band stays short: {band:?}"
+    );
+    let label = dashboard.tree.get::<Label>(dashboard.alert.body).unwrap();
+    assert_eq!(
+        label.shown_text(),
+        health::lost_text(&reason),
+        "nothing is cut"
+    );
+    let whole = rect(&dashboard.tree, dashboard.alert.body);
+    assert!(
+        whole[3] > band[3],
+        "the rest is read by scrolling: {whole:?}"
+    );
+
+    let mut changed = 0;
+    while dashboard.prepare(size, &mut text) {
+        changed += 1;
+        assert!(changed < 5, "never settles");
+    }
+    assert!(!dashboard.tree.wants_animation_frame());
+
+    let viewport = dashboard.tree.parent(dashboard.alert.body).unwrap();
+    let first = dashboard.view.first;
+    let pos = center(&dashboard.tree, viewport);
+    let delta = Point::new(0.0, -40.0);
+    dashboard.dispatch(Event::Wheel { pos, delta }, &mut text);
+    dashboard.prepare(size, &mut text);
+    let scrolled = dashboard.tree.get::<ScrollView>(viewport).unwrap();
+    assert!(scrolled.offset() > 0.0, "the wheel scrolls the band");
+    assert_eq!(
+        dashboard.view.first, first,
+        "and leaves the list where it was"
+    );
 }

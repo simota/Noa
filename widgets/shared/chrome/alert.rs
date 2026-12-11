@@ -2,11 +2,17 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, LengthPercentage, Rect as LayoutRect, Size as LayoutSize, auto,
     length, percent,
 };
-use noa_gpui_core::widgets::{Container, Label, Tag};
+use noa_gpui_core::widgets::{Container, Label, ScrollView, Tag};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use super::look::Look;
 use super::text::Text;
+
+const MOST_LINES: f32 = 4.0;
+
+fn most_height() -> f32 {
+    noa_gpui_text::TextStyle::new(Text::Body.size()).line_height * MOST_LINES
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Alert {
@@ -41,13 +47,18 @@ pub fn alert(tree: &mut UiTree, parent: WidgetId) -> (Alert, WidgetId) {
     let tag = tree.insert(Some(band), Tag::new(""));
     let slot = tree.insert(
         Some(band),
-        Container::new(Style {
+        ScrollView::new(Style {
+            flex_direction: FlexDirection::Column,
             flex_grow: 1.0,
             flex_shrink: 1.0,
             flex_basis: length(0.0),
             min_size: LayoutSize {
                 width: length(0.0),
                 height: auto(),
+            },
+            max_size: LayoutSize {
+                width: auto(),
+                height: length(most_height()),
             },
             ..Default::default()
         }),
@@ -159,6 +170,33 @@ mod tests {
         let band = tree.layout(alert.band).unwrap().rect;
         assert!(band.width <= 720.0 + 0.5);
         assert_eq!(tree.accessible_label(alert.body), Some(body.as_str()));
+    }
+
+    #[test]
+    fn a_body_longer_than_the_band_scrolls_inside_it_and_keeps_the_window_for_the_rest() {
+        let (mut tree, root, host) = window();
+        let (alert, _actions) = alert(&mut tree, host);
+        let rest = tree.insert(
+            Some(root),
+            Container::new(Style {
+                flex_grow: 1.0,
+                ..Default::default()
+            }),
+        );
+        let body = "接続に失敗しました。".repeat(240);
+        let failure = Look::new(Tone::Critical, "切断");
+        show_alert(&mut tree, &alert, Some((failure, &body)));
+        let mut text = TextStore::new(Default::default());
+        tree.prepare(Size::new(900.0, 640.0), &mut text);
+
+        let viewport = tree.parent(alert.body).unwrap();
+        assert!(tree.get::<ScrollView>(viewport).is_some());
+        assert!(height(&tree, viewport) <= most_height() + 0.5);
+        assert!(height(&tree, alert.body) > height(&tree, viewport));
+        let label = tree.get::<Label>(alert.body).unwrap();
+        assert_eq!(label.shown_text(), body);
+        assert_eq!(tree.accessible_label(alert.body), Some(body.as_str()));
+        assert!(height(&tree, rest) > 640.0 / 2.0);
     }
 
     #[test]

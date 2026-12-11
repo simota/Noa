@@ -45,9 +45,6 @@ pub(super) fn row_height() -> f32 {
     crate::appearance::font(ROW_HEIGHT)
 }
 
-/// Whether a list `width` wide lays its rows out in three columns, the
-/// agent and the time folded into the status and the task's lines, so the
-/// task keeps `TASK_MIN_WIDTH` where the four columns would not leave it.
 pub(super) fn folds(width: f32) -> bool {
     let font = crate::appearance::font;
     let columns = font(STATUS_WIDTH) + font(META_WIDTH) + font(ACTION_WIDTH);
@@ -55,7 +52,6 @@ pub(super) fn folds(width: f32) -> bool {
     width < columns + gaps + font(TASK_MIN_WIDTH)
 }
 
-/// The tone and words of a row's status.
 pub(super) fn status_look(status: Status) -> Look {
     let tone = match status {
         Status::Approval | Status::Input => Tone::Warning,
@@ -207,8 +203,6 @@ pub(super) fn report_text(fleet: &Fleet, worker: &Worker) -> String {
     joined(&[&one_line(&worker.detail), &parent], " · ")
 }
 
-/// A folded row's second line: the agent, the qualifiers, then
-/// `report_text`.
 pub(super) fn folded_text(fleet: &Fleet, worker: &Worker) -> String {
     let agent = joined(&[&one_line(&worker.kind), &one_line(&worker.label)], " ");
     let report = report_text(fleet, worker);
@@ -347,7 +341,6 @@ fn line(text: impl Into<String>, role: Text) -> Label {
     role.label(text).truncation(Truncation::Tail)
 }
 
-/// The time line: in its status's ink while the worker waits on a person.
 fn time_line(theme: &Theme, worker: &Worker) -> Label {
     let look = status_look(worker.status());
     let line = line(time_text(worker), Text::Note);
@@ -358,7 +351,6 @@ fn time_line(theme: &Theme, worker: &Worker) -> Label {
     }
 }
 
-/// How a row is laid out and how strongly its button speaks.
 #[derive(Clone, Copy)]
 struct Shape {
     folded: bool,
@@ -441,7 +433,6 @@ fn row(
     row
 }
 
-/// 状態, 作業・最新の報告, and エージェントと待ち／更新 as three columns.
 fn columns(
     tree: &mut UiTree,
     row: WidgetId,
@@ -499,8 +490,6 @@ fn columns(
     reg.pulses.push((id, Pulse::RowTime(pane)));
 }
 
-/// One column of two lines: the status and the task, then the time and
-/// `folded_text`.
 fn folded_columns(
     tree: &mut UiTree,
     row: WidgetId,

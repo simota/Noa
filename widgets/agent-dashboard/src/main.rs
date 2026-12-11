@@ -381,6 +381,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prepare_settles_when_nothing_changes() {
+        struct State {
+            name: &'static str,
+            closed: bool,
+            tab: Option<&'static str>,
+            filter: Option<&'static str>,
+            keys: &'static str,
+        }
+        let state = |name, closed, tab, filter, keys| State {
+            name,
+            closed,
+            tab,
+            filter,
+            keys,
+        };
+        let states = [
+            state("main", false, None, None, ""),
+            state("closed", true, None, None, ""),
+            state("drawer", false, None, None, "j "),
+            state("drawer-input", false, None, None, "jjj "),
+            state("stats", false, Some("stats"), None, ""),
+            state("map", false, Some("map"), None, ""),
+            state("timeline", false, Some("timeline"), None, ""),
+            state("nomatch", false, None, Some("zzzz"), ""),
+            state("outside", false, None, Some("agy"), ""),
+            state("help", false, None, None, "?"),
+            state("attention", false, None, None, "2"),
+            state("ended", true, None, None, "3"),
+            state("ended-drawer", true, None, None, "3j "),
+        ];
+        let sizes = [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)];
+        for State {
+            name,
+            closed,
+            tab,
+            filter,
+            keys,
+        } in states
+        {
+            for size in sizes {
+                let prefs = dashboard::Prefs::default().overridden(
+                    tab.map(|name| Tab::parse(name).unwrap()),
+                    None,
+                    filter.map(str::to_owned),
+                );
+                let fleet = if closed {
+                    fleet::canned_with_closed()
+                } else {
+                    fleet::canned()
+                };
+                let mut screen = Dashboard::with_prefs(&prefs, fleet);
+                let mut text = TextStore::new(Default::default());
+                screen.prepare(size, &mut text);
+                for key in parse_keys(keys).unwrap() {
+                    screen.dispatch(key, &mut text);
+                    screen.prepare(size, &mut text);
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{name} {size:?} never settles");
+                }
+                assert!(!screen.tree().wants_animation_frame(), "{name} {size:?}");
+                assert!(!screen.prepare(size, &mut text), "{name} {size:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_title_follows_the_locale() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |key: &str| {

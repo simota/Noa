@@ -136,8 +136,6 @@ struct View {
     /// (`drawer::DISCLOSURES`): kept across rebuilds and workers for the
     /// run, never saved.
     drawer_open: [bool; 2],
-    /// The list's rows are folded into fewer columns (`list::folds`): set
-    /// by the width the list was last laid out at, never saved.
     folded: bool,
 }
 
@@ -218,8 +216,6 @@ struct Feed {
 }
 
 const NOTICE_FOR: Duration = Duration::from_secs(8);
-/// The link status's width in the status bar: at least the first, at most
-/// the second (`status::status_bar`).
 const STATUS_WIDTH: (f32, f32) = (140.0, 360.0);
 /// What 差分を見る says where nothing is ever started.
 const DEMO_NO_LAUNCH: &str = "[DEMO] デモでは Repo Browser を起動しません";
@@ -370,8 +366,6 @@ enum Pulse {
     /// A quiet row's qualifiers, which say how long its output stood still
     /// (`list::qualifiers`).
     RowQuiet(u64),
-    /// A folded row's second line, which holds the qualifiers
-    /// (`list::folded_text`).
     RowFolded(u64),
     /// A label in the details drawer that time changes (`drawer::refresh`).
     Drawer(u64, drawer::Slot),
@@ -543,8 +537,6 @@ fn body_style(drawer: bool) -> Style {
     }
 }
 
-/// The alert band's host: the window's width, less the drawer's while it
-/// is open, as the body.
 fn alert_host_style(drawer: bool) -> Style {
     let right = if drawer {
         crate::appearance::font(DRAWER_WIDTH)
@@ -614,14 +606,8 @@ pub struct Dashboard {
     status: WidgetId,
     /// The container the list is built in; a filter change refills it.
     body: WidgetId,
-    /// The appearance changed since the status texts took their tone's ink
-    /// (`look::tone_ink`): the next `prepare` builds the screen again.
     inks_stale: bool,
-    /// The status bar at the foot of the window: the link state, then the
-    /// notice (`health::tick`).
     foot: StatusBar,
-    /// The band under the header that says a lost link's reason whole
-    /// (`health::tick`), and the host that keeps it clear of the drawer.
     alert: Alert,
     alert_host: WidgetId,
     /// The result file `view.result` shows, as read when 表示 was pressed:
@@ -1466,9 +1452,6 @@ impl Dashboard {
         self.lay_out_again(text);
     }
 
-    /// Builds the list again when its width calls for the other row layout
-    /// (`list::folds`), laid out at once; true when it did. A row's button
-    /// that had the focus has it again in the new list.
     fn fold_rows(&mut self, text: &mut TextStore) -> bool {
         let Some(list) = self.registry.list.as_ref() else {
             return false;

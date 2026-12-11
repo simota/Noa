@@ -19,7 +19,6 @@ use super::{Feed, NOTICE_FOR};
 
 pub(super) const DEMO_TEXT: &str = "実際のペインには接続していません";
 
-/// What a live link Noa grants only `read` cannot do.
 pub(super) const READ_ONLY: &str =
     "ペインへの移動と送信には server-scopes の control と input が必要です";
 
@@ -54,9 +53,6 @@ pub(super) fn of(link: Option<&Link>, age: Duration, had_data: bool) -> Health {
 }
 
 impl Health {
-    /// The status bar's badge and line: `sentence` after the word of the
-    /// link (`chrome::link`), or of the demo, of a read-only link, of stale
-    /// data.
     pub(super) fn presence(self, sentence: String, read_only: bool) -> Presence {
         match self {
             Health::Demo => Presence::demo(sentence),
@@ -80,8 +76,6 @@ struct Seen<'a> {
     synced_secs: u64,
     had_data: bool,
     notice: Option<&'a (String, Instant)>,
-    /// Noa granted neither `control` nor `input`: nothing can be moved to
-    /// or sent from here.
     read_only: bool,
 }
 
@@ -258,8 +252,6 @@ fn show(tree: &mut UiTree, parts: &StatusBar, alert: &Alert, seen: Seen, now: Op
     show_alert(tree, alert, content);
 }
 
-/// What the band under the header says while a lost link leaves the last
-/// workers on screen: why, whole.
 pub(super) fn lost_text(reason: &str) -> String {
     format!(
         "Noa に接続できません: {}。最後に受け取った一覧を表示しています",

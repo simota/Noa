@@ -599,7 +599,6 @@ fn small_button(tree: &mut UiTree, parent: WidgetId, label: &str, emphasis: Emph
     )
 }
 
-/// A button whose first press arms a second one: shown selected while armed.
 fn arming_button(tree: &mut UiTree, parent: WidgetId, label: &str, armed: bool) -> WidgetId {
     tree.insert(
         Some(parent),

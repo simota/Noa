@@ -118,7 +118,6 @@ fn shown_children(dashboard: &Dashboard) -> Vec<(WidgetId, [f32; 4])> {
         .collect()
 }
 
-/// The header's `?` keycap.
 fn keycap(dashboard: &Dashboard) -> WidgetId {
     let tree = &dashboard.tree;
     descendants(tree, dashboard.header.band.bar)

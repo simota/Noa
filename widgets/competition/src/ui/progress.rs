@@ -327,7 +327,7 @@ fn steps(tree: &mut UiTree, parent: WidgetId, session: &Session, round: &Round) 
         } else if i == at && closed {
             (format!("中断 {name}"), Tone::Warning)
         } else if i == at {
-            (format!("● {name}"), Tone::Accent)
+            (format!("● {name}"), Tone::Neutral)
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };

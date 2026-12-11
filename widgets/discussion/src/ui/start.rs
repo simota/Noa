@@ -25,6 +25,7 @@ pub(crate) const DEFAULT_MAX_ROUNDS: RoundNo = 5;
 const MAX_MAX_ROUNDS: RoundNo = 50;
 
 use super::{Action, caption, clear_children, gap, spacer};
+use crate::chrome::emphasis::{Emphasis, button};
 use crate::installed::Installed;
 use crate::live::Link;
 
@@ -297,7 +298,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     let note = tree.insert(Some(foot), Container::column().grow(1.0));
     let start_button = tree.insert(
         Some(foot),
-        Button::new("ディスカッションを開始").default_button(true),
+        button("ディスカッションを開始", Emphasis::Primary).default_button(true),
     );
     let (history, history_query, history_state, history_count) = insert_history_card(tree, cards);
     let mut parts = Parts {
@@ -515,12 +516,18 @@ fn history_row(
     caption(tree, line, rounds_label(outline.rounds, outline.max_rounds));
     caption(tree, line, local_date(outline.created_at));
     super::spacer(tree, line);
+    let buttons = tree.insert(
+        Some(line),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(6.0)),
+    );
     let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
-    let open = tree.insert(Some(line), small("表示"));
+    let open = tree.insert(Some(buttons), small("表示"));
     tree.set_accessible_label(open, format!("{} を表示（読み取りのみ）", outline.topic));
     actions.push((open, Action::Open(summary.dir.clone())));
     if !outline.closed {
-        let resume = tree.insert(Some(line), small("再開"));
+        let resume = tree.insert(Some(buttons), small("再開"));
         tree.set_accessible_label(resume, format!("{} を再開", outline.topic));
         actions.push((resume, Action::Resume(summary.dir.clone())));
     }

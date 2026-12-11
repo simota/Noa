@@ -1,6 +1,4 @@
-use noa_gpui_core::widgets::{
-    Badge, ComboBox, Label, PopUpButton, Pressable, SegmentedControl, TextArea,
-};
+use noa_gpui_core::widgets::{ComboBox, Label, PopUpButton, Pressable, SegmentedControl, TextArea};
 use noa_gpui_core::{Event, PointerButton};
 use noa_gpui_scene::Point;
 
@@ -121,7 +119,7 @@ fn the_three_panes_sit_side_by_side() {
     let [tx, ty, tw, th] = rect(tree, screen.tree_host);
     let [cx, _, cw, _] = rect(tree, screen.center_host);
     let [mx, _, mw, _] = rect(tree, screen.minutes_host);
-    let band = screen.tree.parent(screen.context).unwrap();
+    let band = screen.header.bar;
     let [bx, by, _, bh] = rect(tree, band);
     assert_eq!((bx, by), (0.0, 0.0));
     assert_eq!((tx, ty), (0.0, by + bh));
@@ -1378,7 +1376,8 @@ fn every_status_control_fits_the_smallest_window() {
         let [x, _, cw, _] = rect(&h.screen.tree, child);
         assert!(x >= 0.0 && x + cw <= size.width + 0.5, "{x}+{cw}");
     }
-    let [lx, _, lw, _] = rect(&h.screen.tree, h.screen.status_leading);
+    let leading = h.screen.tree.parent(h.screen.status.badge).unwrap();
+    let [lx, _, lw, _] = rect(&h.screen.tree, leading);
     let [tx, _, _, _] = rect(&h.screen.tree, h.screen.status_trailing);
     assert!(
         lx + lw <= tx + 0.5,
@@ -1472,9 +1471,16 @@ fn a_blocked_timeline_post_explains_why_from_the_footer() {
     screen.timeline_state = Some(Status::Publish(PublishState::Pending));
     screen.rebuild(&mut text);
     assert!(!has_widget_for(&screen, &Action::ShowTimelineDetails));
+    let notice = screen
+        .tree
+        .get::<Label>(screen.status.notice)
+        .unwrap()
+        .text();
     assert!(
-        labels_under(&screen.tree, screen.status_leading)
-            .contains(&"タイムライン: 投稿待ち".to_owned())
+        notice
+            .split(" · ")
+            .any(|part| part == "タイムライン: 投稿待ち"),
+        "{notice}"
     );
 
     screen.timeline_state = Some(Status::Waiting {
@@ -1484,7 +1490,7 @@ fn a_blocked_timeline_post_explains_why_from_the_footer() {
     assert!(screen.tree.is_hidden(screen.tools_host));
     assert!(status_badges(&screen).contains(&"タイムライン: 要確認".to_owned()));
     let reason = widget_for(&screen, &Action::ShowTimelineDetails);
-    assert_eq!(screen.tree.parent(reason), Some(screen.status_leading));
+    assert_eq!(screen.tree.parent(reason), Some(screen.status_trailing));
     assert_eq!(
         noa_gpui_core::Widget::tooltip(
             screen.tree.get::<Button>(reason).unwrap(),
@@ -1823,12 +1829,18 @@ fn a_one_off_stored_render_offers_nothing_it_cannot_do() {
 
 // ── Link state ──────────────────────────────────────────────────────────────
 
+/// The presence badge, then the state tags the header shows.
 fn status_badges(screen: &Discussion) -> Vec<String> {
-    screen
-        .tree
-        .children(screen.status_leading)
-        .iter()
-        .filter_map(|id| screen.tree.get::<Badge>(*id).and_then(Badge::label))
+    let tag = |id: WidgetId| screen.tree.get::<Tag>(id).map(|t| t.text().to_owned());
+    tag(screen.status.badge)
+        .into_iter()
+        .chain(
+            screen
+                .tree
+                .children(screen.header.tags)
+                .iter()
+                .filter_map(|id| tag(*id)),
+        )
         .collect()
 }
 

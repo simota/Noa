@@ -6,15 +6,14 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Container, Label, Pressable, Tone};
+use noa_gpui_core::widgets::{Container, ControlSize, Label, Pressable, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use competition::model::aggregate::{PanelScores, SPREAD_WARN};
 use competition::model::types::{Brief, PartId, Participant, Round, RoundKind, RoundNo, Session};
 
-use super::{
-    Action, aux, caption, disclosure, gap, heading, keep_scroll, scroll_column, spacer, tag,
-};
+use super::{Action, caption, disclosure, gap, heading, keep_scroll, scroll_column, spacer, tag};
+use crate::chrome::emphasis::{Emphasis, button};
 
 pub(super) fn insert(
     tree: &mut UiTree,
@@ -28,7 +27,10 @@ pub(super) fn insert(
 ) {
     let focus_button = |tree: &mut UiTree, row: WidgetId, actions: &mut Vec<_>, part: &PartId| {
         if can_focus {
-            let btn = tree.insert(Some(row), aux("ペインを開く"));
+            let btn = tree.insert(
+                Some(row),
+                button("ペインを開く", Emphasis::Quiet).control_size(ControlSize::Small),
+            );
             actions.push((btn, Action::FocusPane(part.clone())));
         }
     };
@@ -137,11 +139,15 @@ pub(super) fn insert(
             focus_button(tree, row, actions, part);
             let btn = tree.insert(
                 Some(row),
-                aux(if is_selected {
-                    "絞込を解除"
-                } else {
-                    "絞込"
-                })
+                button(
+                    if is_selected {
+                        "絞込を解除"
+                    } else {
+                        "絞込"
+                    },
+                    Emphasis::Quiet,
+                )
+                .control_size(ControlSize::Small)
                 .selected(is_selected),
             );
             tree.set_accessible_label(

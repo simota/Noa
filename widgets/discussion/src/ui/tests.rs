@@ -2361,11 +2361,14 @@ fn a_live_update_keeps_the_map_where_the_user_panned_it() {
     let mut h = Harness::new(channel, feed);
     h.deliver(Some(crate::demo::session()));
     h.screen.run(Action::ShowMap, &mut h.text);
-    h.screen.prepare(window(), &mut h.text);
+    let size = Size::new(window().width, 720.0);
+    h.screen.prepare(size, &mut h.text);
     let host = h.screen.center_host;
-    let (before, after) =
-        scrolled_across_an_update(&mut h, host, Point::new(-120.0, -80.0), window());
-    assert!(before.x > 1.0, "the map did not scroll: {before:?}");
+    let (before, after) = scrolled_across_an_update(&mut h, host, Point::new(-120.0, -80.0), size);
+    assert!(
+        before.x > 1.0 && before.y > 1.0,
+        "the map did not scroll: {before:?}"
+    );
     assert!(
         (after.x - before.x).abs() < 1.0 && (after.y - before.y).abs() < 1.0,
         "{before:?} -> {after:?}"

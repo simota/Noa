@@ -10,6 +10,7 @@ use super::{
 };
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::link;
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::status::{Presence, show_status};
 
@@ -165,21 +166,17 @@ impl Discussion {
         clear_children(&mut self.tree, self.status_trailing, text);
         let presence = match (&self.source, &self.link) {
             (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
-            (_, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
-            (_, Link::Connecting) => Presence::new("Noa に接続しています", Tone::Neutral, ""),
-            (_, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
-            (_, Link::Stored(_)) => Presence::new(
-                "閲覧専用",
-                Tone::Neutral,
-                if self.stored_running {
-                    "別のウィンドウで実行中です。この画面からは操作できません"
-                } else {
-                    "エージェントは動いていません"
-                },
-            ),
+            (_, Link::Live) => link::connected(""),
+            (_, Link::Connecting) => link::connecting(""),
+            (_, Link::Down(why)) => link::disconnected(why.clone()),
+            (_, Link::Stored(_)) => Presence::read_only(if self.stored_running {
+                "別のウィンドウで実行中です。この画面からは操作できません"
+            } else {
+                "エージェントは動いていません"
+            }),
         };
         let Some(session) = self.session.clone() else {
-            show_status(&mut self.tree, &self.status, &presence, "");
+            show_status(&mut self.tree, &self.status, Some(&presence), "");
             return;
         };
         let mut notice: Vec<String> = session
@@ -187,7 +184,6 @@ impl Discussion {
             .map(|round| format!("R{} · {}", round.no, phase_label(round.phase)))
             .into_iter()
             .collect();
-        let mut spoken = notice.clone();
         if session.closed {
             state_mark(
                 &mut self.tree,
@@ -234,20 +230,17 @@ impl Discussion {
                         );
                         self.actions.push((button, Action::RetryTimeline));
                     } else {
-                        spoken.push(match state {
-                            PublishState::Published { post_id, .. } => {
-                                format!("{label} ({post_id})")
-                            }
-                            _ => label.clone(),
-                        });
                         notice.push(label);
                     }
                 }
             }
         }
-        show_status(&mut self.tree, &self.status, &presence, &notice.join(" · "));
-        self.tree
-            .set_accessible_label(self.status.notice, spoken.join(" · "));
+        show_status(
+            &mut self.tree,
+            &self.status,
+            Some(&presence),
+            &notice.join(" · "),
+        );
         if !session.closed && !self.read_only() {
             let hold = self.tree.insert(
                 Some(self.status_trailing),

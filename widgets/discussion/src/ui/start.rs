@@ -512,7 +512,7 @@ fn history_row(
     } else {
         ("進行中", Tone::Neutral)
     };
-    super::tag(tree, line, state, tone);
+    super::state(tree, line, state, tone);
     caption(tree, line, rounds_label(outline.rounds, outline.max_rounds));
     caption(tree, line, local_date(outline.created_at));
     super::spacer(tree, line);

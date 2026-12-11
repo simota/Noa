@@ -240,7 +240,7 @@ pub(super) fn insert(
         );
     }
     let (status, tone) = status_label(debate.map(|d| d.status));
-    tag(tree, head, status, tone);
+    super::state(tree, head, status, tone);
     if let Some(d) = debate {
         let exchanges = session
             .rounds
@@ -296,7 +296,7 @@ pub(super) fn insert(
         );
         caption(tree, row, "判定");
         let (outcome, tone) = state_tag(verdict.outcome);
-        tag(tree, row, outcome, tone);
+        super::state(tree, row, outcome, tone);
         let text = tree.insert(Some(row), Container::new(fill()));
         tree.insert(
             Some(text),

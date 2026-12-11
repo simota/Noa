@@ -38,9 +38,11 @@ use competition::model::types::{
 };
 use competition::store;
 
+use crate::chrome::alert::{self, Alert, show_alert};
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::header::{self, Header};
+use crate::chrome::link;
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::status::{self, Presence, StatusBar, show_status};
 use crate::chrome::text::Text;
@@ -210,6 +212,7 @@ pub struct Competition {
     composer: composer::Parts,
     header: Header,
     center_tabs: Option<WidgetId>,
+    alert: Alert,
     status: StatusBar,
     status_trailing: WidgetId,
 
@@ -366,6 +369,7 @@ impl Competition {
         let composer = composer::insert(&mut tree, center_col);
         let right_host = tree.insert(Some(split), pane_column(Role::Surface));
 
+        let (alert, _) = alert::alert(&mut tree, root);
         let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
 
         let mut screen = Self {
@@ -406,6 +410,7 @@ impl Competition {
             composer,
             header,
             center_tabs: None,
+            alert,
             status,
             status_trailing,
             actions: Vec::new(),
@@ -751,24 +756,21 @@ impl Competition {
 
         let presence = match (&self.source, &self.link) {
             (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
-            _ if self.read_only => Presence::new(
-                "閲覧専用",
-                Tone::Neutral,
-                if self.stored_busy {
-                    "別のウィンドウで実行中です。この画面からは操作できません"
-                } else if !self.stored_free {
-                    "直前まで書き込まれていた記録です。この画面からは操作できません"
-                } else {
-                    "エージェントは動いていません"
-                },
-            ),
-            (_, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
-            (_, Link::Connecting) => Presence::new("Noa に接続しています", Tone::Neutral, ""),
-            (_, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
+            _ if self.read_only => Presence::read_only(if self.stored_busy {
+                "別のウィンドウで実行中です。この画面からは操作できません"
+            } else if !self.stored_free {
+                "直前まで書き込まれていた記録です。この画面からは操作できません"
+            } else {
+                "エージェントは動いていません"
+            }),
+            (_, Link::Live) => link::connected(""),
+            (_, Link::Connecting) => link::connecting(""),
+            (_, Link::Down(why)) => link::disconnected(why.clone()),
         };
 
         let Some(session) = self.session.clone() else {
-            show_status(&mut self.tree, &self.status, &presence, "");
+            show_status(&mut self.tree, &self.status, Some(&presence), "");
+            show_alert(&mut self.tree, &self.alert, None);
             return;
         };
         {
@@ -786,16 +788,13 @@ impl Competition {
                 "準備中".to_owned()
             };
             let mut notice = vec![phase_text];
-            let mut spoken = notice.clone();
+            let mut blocked = None;
             if let Some(status) = &self.timeline_state {
                 use crate::live::timeline::Status;
                 use noa_ipc::timeline_outbox::PublishState;
                 match status {
                     Status::Waiting { why } => {
-                        for part in ["タイムライン: 投稿待ち".to_owned(), why.clone()] {
-                            spoken.push(part.clone());
-                            notice.push(part);
-                        }
+                        blocked = Some(why.clone());
                     }
                     Status::Publish(state) => {
                         let label = crate::live::timeline::label(state);
@@ -810,20 +809,27 @@ impl Competition {
                                 self.actions.push((button, Action::RetryTimeline));
                             }
                             PublishState::Published { post_id, .. } => {
-                                spoken.push(format!("{label} ({post_id})"));
                                 notice.push(label);
+                                notice.push(format!("postId {post_id}"));
                             }
-                            PublishState::Pending => {
-                                spoken.push(label.clone());
-                                notice.push(label);
-                            }
+                            PublishState::Pending => notice.push(label),
                         }
                     }
                 }
             }
-            show_status(&mut self.tree, &self.status, &presence, &notice.join(" · "));
-            self.tree
-                .set_accessible_label(self.status.notice, spoken.join(" · "));
+            show_status(
+                &mut self.tree,
+                &self.status,
+                Some(&presence),
+                &notice.join(" · "),
+            );
+            show_alert(
+                &mut self.tree,
+                &self.alert,
+                blocked
+                    .as_deref()
+                    .map(|why| (Look::new(Tone::Warning, "タイムライン: 投稿待ち"), why)),
+            );
 
             let small =
                 |label: &str| button(label, Emphasis::Normal).control_size(ControlSize::Small);
@@ -1379,7 +1385,13 @@ mod timeline_header_tests {
                 .unwrap()
                 .text()
                 .to_owned();
-            let text_visible = notice.split(" · ").any(|part| part == expected)
+            let alerted = !screen.tree.is_hidden(screen.alert.band)
+                && screen
+                    .tree
+                    .get::<Label>(screen.alert.body)
+                    .is_some_and(|l| l.text() == expected);
+            let text_visible = alerted
+                || notice.split(" · ").any(|part| part == expected)
                 || screen
                     .tree
                     .children(screen.status_trailing)
@@ -1646,6 +1658,11 @@ pub(super) fn tag(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, 
 pub(super) fn disclosure(label: &str, expanded: bool) -> Button {
     let label = format!("{} {label}", if expanded { "▾" } else { "▸" });
     button(label, Emphasis::Quiet).control_size(ControlSize::Small)
+}
+
+/// A state: a tag when it needs someone (warning, critical), else a muted word.
+pub(super) fn state(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {
+    state_mark(tree, parent, Look::new(tone, text.into()));
 }
 
 pub(super) fn spacer(tree: &mut UiTree, parent: WidgetId) {

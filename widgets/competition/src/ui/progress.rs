@@ -45,11 +45,7 @@ pub(super) fn receipt_state(tree: &mut UiTree, parent: WidgetId, prefix: &str, r
     } else {
         format!("{prefix} {state}")
     };
-    if tone == Tone::Success {
-        caption(tree, parent, label);
-    } else {
-        tag(tree, parent, label, tone);
-    }
+    super::state(tree, parent, label, tone);
 }
 
 /// The time a brief has taken: until its reply once replied, otherwise until
@@ -165,7 +161,7 @@ pub(super) fn insert(
             Phase::Judging => judging_label(session, round),
             Phase::Closed => "ラウンド完了".to_owned(),
         };
-        tag(tree, top, phase, Tone::Neutral);
+        super::state(tree, top, phase, Tone::Neutral);
         let submitted = round
             .briefs
             .iter()
@@ -212,7 +208,7 @@ pub(super) fn insert(
     }
     if let Some(round) = current {
         if let (true, Some(state)) = (verdict_due, state) {
-            tag(tree, state, "採点完了", Tone::Neutral);
+            super::state(tree, state, "採点完了", Tone::Neutral);
             caption(tree, state, "最終講評を待っています");
         }
         // Problems remain visible even while the delivery trace is collapsed.
@@ -331,7 +327,7 @@ fn steps(tree: &mut UiTree, parent: WidgetId, session: &Session, round: &Round) 
         } else {
             ((*name).to_owned(), Tone::Neutral)
         };
-        tag(tree, parent, text, tone);
+        super::state(tree, parent, text, tone);
     }
 }
 
@@ -353,7 +349,7 @@ fn part_chip(tree: &mut UiTree, parent: WidgetId, name: &str, brief: Option<&Bri
             .weight(600),
     );
     let Some(brief) = brief else {
-        tag(tree, chip, "提出待ち", Tone::Neutral);
+        super::state(tree, chip, "提出待ち", Tone::Neutral);
         return;
     };
     receipt_state(tree, chip, "", &brief.receipt);

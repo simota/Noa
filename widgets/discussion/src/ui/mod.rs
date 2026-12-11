@@ -1552,6 +1552,15 @@ pub(crate) fn tag(tree: &mut UiTree, parent: WidgetId, text: &str, tone: Tone) -
     tree.insert(Some(parent), Tag::new(text).tone(tone))
 }
 
+/// A state: a tag when it needs someone (warning, critical), else a muted word.
+pub(crate) fn state(tree: &mut UiTree, parent: WidgetId, text: &str, tone: Tone) -> WidgetId {
+    crate::chrome::look::state_mark(
+        tree,
+        parent,
+        crate::chrome::look::Look::new(tone, text.to_owned()),
+    )
+}
+
 pub(crate) fn spacer(tree: &mut UiTree, parent: WidgetId) {
     tree.insert(Some(parent), Container::row().grow(1.0));
 }

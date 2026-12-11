@@ -110,7 +110,7 @@ pub(super) fn insert(
         } else if let Some(&(_, score)) = score_hist.last() {
             tag(tree, top, format!("{score} pt"), Tone::Neutral);
         } else {
-            tag(tree, top, "未採点", Tone::Neutral);
+            super::state(tree, top, "未採点", Tone::Neutral);
         }
 
         if expanded && !session.is_panel() && !score_hist.is_empty() {
@@ -271,7 +271,7 @@ fn panel_scores(
             .unwrap_or_else(|| "—".to_owned())
     };
     let Some(&(last, _)) = score_hist.last() else {
-        tag(tree, top, "未採点", Tone::Neutral);
+        super::state(tree, top, "未採点", Tone::Neutral);
         return;
     };
     tag(tree, top, format!("{} pt", label(last)), Tone::Neutral);

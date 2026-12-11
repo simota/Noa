@@ -202,7 +202,7 @@ pub(super) fn insert(
                         .gap(crate::appearance::space(6.0)),
                 );
                 let (state, tone) = state_tag(issue.state);
-                tag(tree, head, state, tone);
+                super::state(tree, head, state, tone);
                 tree.insert(
                     Some(head),
                     Label::new(format!("{} {}", issue.id, issue.title))

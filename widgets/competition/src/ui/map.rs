@@ -213,7 +213,7 @@ pub(super) fn insert(
                 );
                 match session.latest_score(part) {
                     Some(score) => tag(tree, row, format!("{score} pt"), Tone::Neutral),
-                    None => tag(tree, row, "未採点", Tone::Neutral),
+                    None => super::state(tree, row, "未採点", Tone::Neutral),
                 }
                 let count = session
                     .rounds

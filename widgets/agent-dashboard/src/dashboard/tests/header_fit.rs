@@ -1,8 +1,7 @@
 //! AC4 (header): the header fits from 1100 to 1920 px, and drops only its
 //! title when it must (dashboard-worker-list U5: the grouping control and
 //! its caption moved to the analysis tabs; no counts, 最長 or chips are
-//! left to drop). The link state lives in the status bar at the foot, where
-//! the notice can never squeeze it.
+//! left to drop).
 
 use std::time::Instant;
 

@@ -254,7 +254,6 @@ pub fn run_if_requested() -> Result<bool, String> {
 struct SettingsScreen {
     tree: UiTree,
     chosen: Settings,
-    /// What the file holds, to tell whether the choice still needs saving.
     saved: Settings,
     system: Appearance,
     mode: WidgetId,
@@ -392,7 +391,6 @@ impl SettingsScreen {
             cx.request_layout();
         });
     }
-    /// `selected` is the item now chosen in the menu `source`.
     fn choose(&mut self, source: WidgetId, selected: usize) {
         if source == self.mode {
             self.chosen.mode = match selected {

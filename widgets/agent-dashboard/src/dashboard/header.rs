@@ -10,8 +10,6 @@ use super::filter::Filter;
 pub(super) const SCREEN: &str = "Agent Dashboard";
 pub(super) const CONTEXT: &str = "この Noa のエージェントペイン";
 
-/// The header's widgets: the shared band (`chrome::header`), and the filter
-/// field and its match count in the band's actions.
 pub(super) struct HeaderParts {
     pub(super) band: Header,
     pub(super) filter_field: WidgetId,

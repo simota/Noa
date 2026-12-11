@@ -123,7 +123,7 @@ fn detail_labels(s: &Scaffold) -> Vec<String> {
 }
 
 fn header(s: &Scaffold) -> Vec<String> {
-    [s.ids.repo, s.ids.commit, s.ids.score, s.ids.scanned]
+    [s.header.context, s.ids.commit, s.ids.score]
         .iter()
         .flat_map(|id| labels_under(&s.tree, *id))
         .collect()
@@ -228,10 +228,9 @@ fn the_header_shows_repo_commit_score_and_scan_time() {
     assert_eq!(
         header(&s),
         [
-            "/Users/demo/src/noa",
+            "/Users/demo/src/noa · 最終スキャン 2026-11-26 09:30",
             "commit 4cb1762",
             "整合 2/4",
-            "最終スキャン 2026-11-26 09:30",
         ]
     );
 }
@@ -239,7 +238,7 @@ fn the_header_shows_repo_commit_score_and_scan_time() {
 #[test]
 fn a_real_project_shows_no_mode_badge() {
     let (s, _, _) = demo_screen();
-    assert!(labels_under(&s.tree, s.ids.mode).is_empty());
+    assert!(s.tree.is_hidden(s.ids.status.badge));
 }
 
 #[test]
@@ -695,9 +694,15 @@ fn the_demo_refuses_to_record() {
     s.prepare(window(), &mut text);
     assert!(has(&header(&s), "最終スキャン 2026-11-26 09:30"));
     assert!(!has(&header(&s), "デモ"), "{:?}", header(&s));
-    let mode = labels_under(&s.tree, s.ids.mode);
-    assert_eq!(mode.first().map(String::as_str), Some("デモ"), "{mode:?}");
-    assert!(has(&mode, "記録しません"), "{mode:?}");
+    assert!(!s.tree.is_hidden(s.ids.status.badge));
+    let badge = s.tree.get::<Tag>(s.ids.status.badge).unwrap();
+    assert_eq!(badge.text(), "デモ");
+    let sentence = s.tree.get::<Label>(s.ids.status.sentence).unwrap();
+    assert!(
+        sentence.text().contains("記録しません"),
+        "{}",
+        sentence.text()
+    );
     key(&mut s, &mut text, '2');
     key(&mut s, &mut text, 't');
     assert!(has(&header_notice(&s), "デモ表示のため記録しません"));
@@ -847,7 +852,10 @@ fn a_subdirectory_opens_its_repository() {
     let mut text = TextStore::new(Default::default());
     s.prepare(window(), &mut text);
     let shown = header(&s);
-    assert!(shown.contains(&root.display().to_string()), "{shown:?}");
+    assert!(
+        shown[0].starts_with(&format!("{} · 最終スキャン ", root.display())),
+        "{shown:?}"
+    );
     assert!(!has(&list_labels(&s), "未登録"));
 }
 
@@ -1151,10 +1159,9 @@ fn the_toolbar_and_detail_fit_the_minimum_window() {
     let (mut s, _, mut text) = screen_on(generic_setup_state(), None);
     key_small(&mut s, &mut text, Key::Char('0'));
     for id in [
-        s.ids.repo,
+        s.header.context,
         s.ids.commit,
         s.ids.score,
-        s.ids.scanned,
         s.ids.rescan,
         s.ids.tabs,
         s.ids.search,

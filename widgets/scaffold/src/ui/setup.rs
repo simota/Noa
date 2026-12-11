@@ -5,6 +5,7 @@
 use scaffold::setup::CheckState;
 
 use super::*;
+use crate::chrome::text::STRONG;
 
 #[derive(Debug, Clone)]
 pub(super) enum Preview {
@@ -30,7 +31,7 @@ impl Scaffold {
             Some(card),
             Label::new("開発を始める準備を確認")
                 .font_size(crate::appearance::font(20.0))
-                .weight(style::HEADING_WEIGHT)
+                .weight(STRONG)
                 .wrap(true),
         );
         self.note(
@@ -164,21 +165,7 @@ impl Scaffold {
                     .weight(600)
                     .max_lines(1),
             );
-            match check_tone(&check.state) {
-                Some(tone) => {
-                    self.tree
-                        .insert(Some(top), Tag::new(check.state.label()).tone(tone));
-                }
-                None => {
-                    self.tree.insert(
-                        Some(top),
-                        Label::new(check.state.label())
-                            .font_size(crate::appearance::font(12.0))
-                            .color(Role::Muted)
-                            .max_lines(1),
-                    );
-                }
-            }
+            state_mark(&mut self.tree, top, check_look(&check.state));
             self.tree.insert(
                 Some(r),
                 Label::new(check.description)
@@ -197,10 +184,7 @@ impl Scaffold {
         let state = self
             .tree
             .insert(Some(self.ids.info), Container::new(row(0.0)));
-        self.tree.insert(
-            Some(state),
-            Tag::new(check.state.label()).tone(check_tone(&check.state).unwrap_or(Tone::Success)),
-        );
+        state_mark(&mut self.tree, state, check_look(&check.state));
         self.line(check.description);
         self.section("確認の根拠");
         if check.evidence.is_empty() {
@@ -229,14 +213,14 @@ impl Scaffold {
                 .radius(8.0)
                 .padding(16.0),
         );
-        self.button(card, "確認を閉じる (Esc)", Press::ClosePreview);
+        self.quiet_button(card, "確認を閉じる (Esc)", Press::ClosePreview);
         match preview {
             Preview::Register(assets) => {
                 self.tree.insert(
                     Some(card),
                     Label::new("登録する内容を確認")
                         .font_size(crate::appearance::font(18.0))
-                        .weight(style::HEADING_WEIGHT),
+                        .weight(STRONG),
                 );
                 self.note(card, format!("書込先: {REGISTRY}"));
                 self.note(card, format!("次の {} 件を「候補」として資産台帳へ追加します。各資産の検証状態は「未実施」から始まります。", assets.len()));
@@ -278,7 +262,7 @@ impl Scaffold {
                     Some(card),
                     Label::new("セットアップの作業指示")
                         .font_size(crate::appearance::font(18.0))
-                        .weight(style::HEADING_WEIGHT),
+                        .weight(STRONG),
                 );
                 self.note(
                     card,
@@ -377,11 +361,12 @@ impl Scaffold {
     }
 }
 
-/// The tag a check's state stands out with; a found check is told quietly.
-fn check_tone(state: &CheckState) -> Option<Tone> {
-    match state {
-        CheckState::Found => None,
-        CheckState::Missing => Some(Tone::Warning),
-        CheckState::Unknown => Some(Tone::Critical),
-    }
+/// A check's state: a found check is told quietly, the rest stand out.
+fn check_look(state: &CheckState) -> Look {
+    let tone = match state {
+        CheckState::Found => Tone::Success,
+        CheckState::Missing => Tone::Warning,
+        CheckState::Unknown => Tone::Critical,
+    };
+    Look::new(tone, state.label())
 }

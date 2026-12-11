@@ -521,9 +521,7 @@ impl AgentUsage {
         self.tree.set_hidden(self.stats_shell, shown != Tab::Stats);
         self.tree.set_hidden(self.stats_host, shown != Tab::Stats);
         let (presence, coverage) = self.status_text();
-        status::show_status(&mut self.tree, &self.status, &presence, "");
-        self.tree
-            .set_hidden(self.status.badge, presence.word.is_empty());
+        status::show_status(&mut self.tree, &self.status, Some(&presence), "");
         self.tree
             .update::<Label, _>(self.coverage, |label, cx| label.set_text(cx, coverage));
         match shown {
@@ -596,18 +594,20 @@ impl AgentUsage {
         } else {
             format!("ログ {} ファイル", c.files_total)
         };
-        let presence = if self.prefs_failed {
-            Presence::new(
+        if self.prefs_failed {
+            let failed = Presence::new(
                 "保存できません",
                 Tone::Warning,
                 "表示の切替を保存できません。",
-            )
+            );
+            (failed, coverage)
         } else if self.feed.is_demo() {
-            Presence::demo("サンプルの値です。CLI・ログ・認証情報は読みません。")
+            let demo = Presence::demo("サンプルの値です。CLI・ログ・認証情報は読みません。");
+            (demo, coverage)
         } else {
-            Presence::new("", Tone::Neutral, "この端末のログと CLI の値を表示します。")
-        };
-        (presence, coverage)
+            let viewing = Presence::read_only("この端末のログと CLI の値を表示します。");
+            (viewing, coverage)
+        }
     }
 
     /// Gives the history chart the window height the limits tab leaves

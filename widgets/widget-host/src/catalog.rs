@@ -4,15 +4,17 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use noa_gpui_core::widgets::{Button, ButtonClicked, Container, Label, ScrollView, Tag, Tone};
+use noa_gpui_core::widgets::{Button, ButtonClicked, Container, Label, ScrollView, Tone};
 use noa_gpui_core::{Appearance, Event, Key, Message, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
 use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
 use crate::appearance::{font, space};
+use crate::chrome::alert::{self, Alert};
 use crate::chrome::header::{self, Header};
-use crate::chrome::status::{self, Presence};
+use crate::chrome::look::{self, Look};
+use crate::chrome::status::{self, Presence, StatusBar};
 use crate::chrome::text::{self, Text};
 use crate::style;
 
@@ -22,8 +24,14 @@ pub struct Catalog {
     list: WidgetId,
     entries: Vec<(WidgetId, String)>,
     reload: WidgetId,
-    status: WidgetId,
     header: Header,
+    bar: StatusBar,
+    alert: Alert,
+}
+
+/// The catalogue only reads definitions and fixtures.
+fn viewing() -> Presence {
+    Presence::read_only("定義とフィクスチャを読むだけです。")
 }
 
 impl Catalog {
@@ -55,41 +63,38 @@ impl Catalog {
                 .max_lines(3),
         );
         let reload = tree.insert(Some(line), Button::new("再読み込み · ⌘R / Ctrl+R"));
+        let (alert, _) = alert::alert(&mut tree, root);
         let scroll = tree.insert(Some(root), ScrollView::new(style::fill()));
         let list = tree.insert(
             Some(scroll),
             Container::new(style::wide(style::column(12.0))).padding(space(20.0)),
         );
         let (bar, _) = status::status_bar(&mut tree, root, (160.0, 420.0));
-        status::show_status(
-            &mut tree,
-            &bar,
-            &Presence::new(
-                "オフライン",
-                Tone::Neutral,
-                "定義とフィクスチャを読むだけです。",
-            ),
-            "",
-        );
-        let status = bar.notice;
+        status::show_status(&mut tree, &bar, Some(&viewing()), "");
         let mut catalog = Self {
             tree,
             repo: context.worktree_root,
             list,
             entries: Vec::new(),
             reload,
-            status,
             header,
+            bar,
+            alert,
         };
         catalog.populate();
         Ok(catalog)
     }
 
     fn notice(&mut self, message: impl Into<String>) {
+        alert::show_alert(&mut self.tree, &self.alert, None);
+        status::show_status(&mut self.tree, &self.bar, Some(&viewing()), &message.into());
+    }
+
+    /// A failure the person has to act on, in full in the alert band.
+    fn problem(&mut self, word: &'static str, message: impl Into<String>) {
         let message = message.into();
-        self.tree.set_accessible_label(self.status, message.clone());
-        self.tree
-            .update::<Label, _>(self.status, |label, cx| label.set_text(cx, message));
+        let look = Look::new(Tone::Critical, word);
+        alert::show_alert(&mut self.tree, &self.alert, Some((look, &message)));
     }
 
     fn populate(&mut self) {
@@ -106,7 +111,8 @@ impl Catalog {
                         .font_size(font(13.0))
                         .max_lines(8),
                 );
-                self.notice(
+                self.problem(
+                    "読み込めません",
                     "定義を確認して再読み込みしてください。安全に読めないフォルダーは開きません。",
                 );
                 return;
@@ -122,8 +128,7 @@ impl Catalog {
                     .radius(8.0),
             );
             let title = style::start_row(&mut self.tree, card);
-            self.tree
-                .insert(Some(title), Tag::new("要修正").tone(Tone::Critical));
+            look::state_mark(&mut self.tree, title, Look::new(Tone::Critical, "要修正"));
             self.tree.insert(
                 Some(title),
                 Label::new("定義を読み込めません")
@@ -211,9 +216,10 @@ impl Catalog {
         // Validate immediately so the catalogue can explain edits since its
         // last scan. The child repeats this descriptor-relative load.
         if let Err(error) = noa_widget::discovery::load(&self.repo, id) {
-            self.notice(format!(
-                "表示できません: {error}。定義を確認して再読み込みしてください。"
-            ));
+            self.problem(
+                "表示できません",
+                format!("{error}。定義を確認して再読み込みしてください。"),
+            );
             return;
         }
         let result = std::env::current_exe().and_then(|program| {
@@ -236,7 +242,7 @@ impl Catalog {
                     "プレビューを起動しています。フィクスチャはプレビュー内で切り替えられます。",
                 );
             }
-            Err(error) => self.notice(format!("プレビューを開けません: {error}")),
+            Err(error) => self.problem("開けません", format!("プレビューを開けません: {error}")),
         }
     }
 }
@@ -295,6 +301,7 @@ impl Screen for Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noa_gpui_core::widgets::Tag;
 
     #[test]
     fn reload_recovers_a_repaired_definition_and_keeps_valid_entries_visible() {
@@ -322,7 +329,7 @@ mod tests {
         assert!(
             catalog
                 .tree
-                .get::<Label>(catalog.status)
+                .get::<Label>(catalog.bar.notice)
                 .unwrap()
                 .text()
                 .contains("1 件の要修正")
@@ -339,7 +346,7 @@ mod tests {
         assert!(
             catalog
                 .tree
-                .get::<Label>(catalog.status)
+                .get::<Label>(catalog.bar.notice)
                 .unwrap()
                 .text()
                 .contains("0 件の要修正")

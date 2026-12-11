@@ -4,7 +4,7 @@
 
 use super::*;
 use noa_gpui_core::Modifiers;
-use noa_gpui_core::widgets::{TextArea, TextField};
+use noa_gpui_core::widgets::{Tag, TextArea, TextField};
 use serde_json::json;
 
 fn document() -> Value {
@@ -96,13 +96,15 @@ fn click_send(screen: &mut WidgetScreen, text: &mut TextStore) {
     key(screen, Key::Space, Modifiers::default(), text);
 }
 
+/// What the window says last: the alert band when it is shown, else the
+/// status bar's notice.
 fn notice(screen: &WidgetScreen) -> String {
-    screen
-        .tree
-        .get::<Label>(screen.status)
-        .unwrap()
-        .text()
-        .to_owned()
+    let id = if screen.tree.is_hidden(screen.alert.band) {
+        screen.bar.notice
+    } else {
+        screen.alert.body
+    };
+    screen.tree.get::<Label>(id).unwrap().text().to_owned()
 }
 
 fn request(subject: &str, details: &str) -> Action {
@@ -353,4 +355,24 @@ fn a_live_data_snapshot_during_an_ime_composition_keeps_it_and_enter_does_not_su
         screen.instance.as_ref().unwrap().pending.is_none(),
         "Enter during a conversion must not send"
     );
+}
+
+#[test]
+fn a_refused_input_is_explained_in_full_in_the_alert_band_until_a_send_goes_through() {
+    let mut screen = preview();
+    let mut text = TextStore::new(Default::default());
+    click_send(&mut screen, &mut text);
+    assert!(screen.preview_events().is_empty());
+    assert!(!screen.tree.is_hidden(screen.alert.band));
+    let tag = screen.tree.get::<Tag>(screen.alert.tag).unwrap();
+    assert_eq!(tag.text(), "入力を確認");
+    let body = screen.tree.get::<Label>(screen.alert.body).unwrap().text();
+    assert!(body.contains("subject"), "{body}");
+
+    type_into(&mut screen, "subject", "件名", &mut text);
+    click_send(&mut screen, &mut text);
+    assert_eq!(screen.preview_events().len(), 1);
+    assert!(screen.tree.is_hidden(screen.alert.band));
+    let status = screen.tree.get::<Label>(screen.bar.notice).unwrap().text();
+    assert!(status.starts_with("プレビューイベント"), "{status}");
 }

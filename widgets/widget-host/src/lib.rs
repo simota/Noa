@@ -13,8 +13,10 @@ mod style;
 pub mod appearance;
 #[path = "../../shared/chrome"]
 mod chrome {
+    pub mod alert;
     pub mod emphasis;
     pub mod header;
+    pub mod look;
     pub mod status;
     pub mod text;
 }

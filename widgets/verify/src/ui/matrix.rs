@@ -20,14 +20,15 @@ use crate::chrome::text::{STRONG, Text};
 
 use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, tag};
 
-/// A verifier column's width at 100 % text when there is room; the
-/// columns narrow no further than [`CELL_MIN`], and grow with the text.
+/// A verifier column's width at 100 % text; the columns grow with the
+/// text when there is room and narrow no further than [`CELL_MIN`], so six
+/// verifiers at 150 % text still fit 720 px.
 const CELL: f32 = 92.0;
 const CELL_MIN: f32 = 56.0;
 /// The ruling column holds one tag, whose text does not scale.
 const RULING: f32 = 76.0;
-/// The criterion column keeps this much (at 100 % text) before the cells
-/// narrow.
+/// The criterion column's width at 100 % text when the cells need room:
+/// it grows with the text and narrows with the cells, to no less than this.
 const NAME_MIN: f32 = 140.0;
 
 /// A question a person can ask of the latest results and rulings.
@@ -283,12 +284,7 @@ fn cell_box(tree: &mut UiTree, parent: WidgetId, basis: f32, min: f32) -> Widget
 
 /// A verifier's column, as wide as its text needs at the person's scale.
 fn verifier_box(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
-    cell_box(
-        tree,
-        parent,
-        crate::appearance::font(CELL),
-        crate::appearance::font(CELL_MIN),
-    )
+    cell_box(tree, parent, crate::appearance::font(CELL), CELL_MIN)
 }
 
 /// The criterion column: takes what the cells leave.
@@ -299,9 +295,9 @@ fn name_box(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
             flex_direction: FlexDirection::Column,
             flex_grow: 1.0,
             flex_shrink: 1.0,
-            flex_basis: length(0.0),
+            flex_basis: length(crate::appearance::font(NAME_MIN)),
             min_size: LayoutSize {
-                width: length(crate::appearance::font(NAME_MIN)),
+                width: length(NAME_MIN),
                 height: auto(),
             },
             gap: super::gap(2.0),

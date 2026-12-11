@@ -3039,3 +3039,40 @@ fn runs_that_need_a_person_carry_a_tag_and_the_footer_names_the_link() {
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     assert_eq!(badge(&screen), None);
 }
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let kinds = [
+        "welcome",
+        "conversation",
+        "requests",
+        "memory",
+        "settings",
+        "error",
+        "change",
+        "delegated",
+        "attention",
+    ];
+    let sizes = [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)];
+    for kind in kinds {
+        for page in [None].into_iter().chain(Page::ALL.map(Some)) {
+            for size in sizes {
+                let mut screen = EmberScreen::demo(kind, None);
+                let mut text = TextStore::new(Default::default());
+                if let Some(page) = page {
+                    screen.act(Action::Page(page), &mut text).unwrap();
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{kind} {page:?} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{kind} {page:?} {size:?}"
+                );
+                assert!(!screen.prepare(size, &mut text));
+            }
+        }
+    }
+}

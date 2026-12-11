@@ -281,3 +281,59 @@ fn thousand_row_updates_preserve_focus_and_skip_an_identical_resolved_view() {
         screen.tree.len()
     );
 }
+
+fn settles(screen: &mut WidgetScreen, text: &mut TextStore, size: Size, case: &str) {
+    let mut changed = 0;
+    while screen.prepare(size, text) {
+        changed += 1;
+        assert!(changed < 5, "{case} {size:?} never settles");
+    }
+    assert!(!screen.tree.wants_animation_frame(), "{case} {size:?}");
+    assert!(!screen.prepare(size, text), "{case} {size:?}");
+}
+
+#[test]
+fn prepare_settles_when_nothing_changes() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sizes = [
+        Size::new(1280.0, 860.0),
+        Size::new(960.0, 720.0),
+        Size::new(720.0, 640.0),
+    ];
+    for id in [
+        "test-summary",
+        "repository-overview",
+        "agent-request",
+        "image-gallery",
+    ] {
+        let definition = noa_widget::discovery::load(&repo, id).unwrap();
+        let fixtures = noa_widget::discovery::fixtures(&repo, &definition).unwrap();
+        let names: Vec<String> = fixtures.values.iter().map(|f| f.name.clone()).collect();
+        for size in sizes {
+            let mut text = TextStore::new(Default::default());
+            let mut screen = WidgetScreen::preview_package(
+                definition.manifest.clone(),
+                definition.manifest.initial_data.clone(),
+                &definition.assets,
+            )
+            .unwrap()
+            .with_fixtures(fixtures.clone());
+            settles(&mut screen, &mut text, size, &format!("{id} initial"));
+            for name in &names {
+                screen.switch_fixture(true, &mut text);
+                settles(&mut screen, &mut text, size, &format!("{id} {name}"));
+            }
+        }
+    }
+
+    let manifest = request_manifest();
+    for size in sizes {
+        let mut text = TextStore::new(Default::default());
+        let mut screen =
+            WidgetScreen::from_snapshot(snapshot(&manifest, 1, manifest.initial_data.clone()))
+                .unwrap();
+        settles(&mut screen, &mut text, size, "live");
+        screen.receive(Update::Failed("connection lost".into()), &mut text);
+        settles(&mut screen, &mut text, size, "live after a lost connection");
+    }
+}

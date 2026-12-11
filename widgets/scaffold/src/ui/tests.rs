@@ -266,20 +266,43 @@ fn only_checks_that_need_work_carry_a_tag() {
 }
 
 #[test]
-fn the_setup_card_fills_one_next_step_and_enter_still_opens_the_detail() {
+fn the_setup_card_leads_with_one_next_step_and_return_stays_the_screens() {
     let (mut s, _, mut text) = demo_screen();
     key_small(&mut s, &mut text, Key::Char('0'));
-    let filled: Vec<String> = s
+    assert_eq!(
+        s.presses.first().map(|(_, press)| press),
+        Some(&Press::SetupTaskPreview)
+    );
+    let taking_return: Vec<String> = s
         .presses
         .iter()
         .filter_map(|(id, _)| s.tree.get::<Button>(*id))
-        .filter(|b| b.key_equivalent() == Some(noa_gpui_core::Shortcut::key(Key::Enter)))
+        .filter(|b| b.key_equivalent().is_some())
         .map(|b| b.label().to_owned())
         .collect();
-    assert_eq!(filled, ["不足を整える作業指示を確認"]);
+    assert!(taking_return.is_empty(), "{taking_return:?}");
     key_small(&mut s, &mut text, Key::Enter);
     assert!(s.detail_open);
     assert!(s.setup_preview.is_none());
+}
+
+#[test]
+fn the_footer_names_the_tab_each_number_opens() {
+    let (s, _, _) = demo_screen();
+    let leading = s.tree.parent(s.ids.status.badge).unwrap();
+    let bar = s.tree.parent(leading).unwrap();
+    for (n, tab) in Tab::ALL.iter().enumerate() {
+        let key = descendants(&s.tree, bar)
+            .into_iter()
+            .find(|id| {
+                s.tree
+                    .get::<Kbd>(*id)
+                    .is_some_and(|k| k.keys() == [n.to_string()])
+            })
+            .unwrap_or_else(|| panic!("no key {n} in the footer"));
+        let pair = labels_under(&s.tree, s.tree.parent(key).unwrap());
+        assert_eq!(pair, [tab.label()], "key {n}");
+    }
 }
 
 fn descendants(tree: &UiTree, id: WidgetId) -> Vec<WidgetId> {

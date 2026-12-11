@@ -327,7 +327,7 @@ impl Scaffold {
 
     fn show_mode(&mut self) {
         if self.backend.is_demo() {
-            let demo = Presence::demo("サンプルのプロジェクトです。登録やタスク作成は記録しません");
+            let demo = Presence::demo("登録・タスク作成は記録しません");
             show_status(&mut self.tree, &self.ids.status, &demo, "");
         } else {
             self.tree.set_hidden(self.ids.status.badge, true);
@@ -1071,11 +1071,9 @@ impl Scaffold {
         self.insert_button(parent, button(label, Emphasis::Normal), press);
     }
 
-    /// The one next step of a region, filled; Return presses it when the
-    /// screen does not take the key itself.
+    /// The one next step of a region, filled; Return stays the screen's.
     fn primary_button(&mut self, parent: WidgetId, label: &str, press: Press) {
-        let filled = button(label, Emphasis::Primary).default_button(true);
-        self.insert_button(parent, filled, press);
+        self.insert_button(parent, button(label, Emphasis::Primary), press);
     }
 
     /// A way out of a view, set back from the view's own actions.
@@ -1638,8 +1636,11 @@ const SCREEN_NAME: &str = "Scaffold";
 const SOURCE_READ: &str = "読込済み";
 
 /// The keys outside text inputs, each with what it does.
-const KEY_HINTS: [(&str, &str); 6] = [
-    ("0–3", "タブ"),
+const KEY_HINTS: [(&str, &str); 9] = [
+    ("0", "セットアップ"),
+    ("1", "資産"),
+    ("2", "改善候補"),
+    ("3", "情報源"),
     ("↑↓", "選択"),
     ("Enter", "詳細"),
     ("/", "検索"),

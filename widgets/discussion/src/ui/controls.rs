@@ -2,13 +2,16 @@
 //! and less frequent controls share an expandable panel above it.
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Badge, Button, Container, ControlSize, Switch, Tone};
+use noa_gpui_core::widgets::{Container, ControlSize, Switch, Tone};
 use noa_gpui_text::TextStore;
 
-use super::chrome::{self, Presence};
 use super::{
     Action, Discussion, EXTEND_BY, Link, Source, caption, clear_children, note, phase_label,
 };
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::status::{Presence, show_status};
 
 impl Discussion {
     pub(super) fn rebuild_tools(&mut self, text: &mut TextStore) {
@@ -21,7 +24,7 @@ impl Discussion {
         let read_only = self.read_only();
         let navigates = self.navigates();
         let kinds = self.available_kinds();
-        let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
+        let small = |label: &str| button(label, Emphasis::Normal).control_size(ControlSize::Small);
 
         let result = self.tree.insert(
             Some(self.tools_host),
@@ -158,35 +161,38 @@ impl Discussion {
     }
 
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
-        clear_children(&mut self.tree, self.status_leading, text);
+        clear_children(&mut self.tree, self.header.tags, text);
         clear_children(&mut self.tree, self.status_trailing, text);
         let presence = match (&self.source, &self.link) {
-            (Source::Demo, _) => Presence::Demo,
-            (_, Link::Live) => Presence::Connected,
-            (_, Link::Connecting) => Presence::Connecting,
-            (_, Link::Down(why)) => Presence::Offline(why),
-            (_, Link::Stored(_)) => Presence::ReadOnly,
+            (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
+            (_, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
+            (_, Link::Connecting) => Presence::new("Noa に接続しています", Tone::Neutral, ""),
+            (_, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
+            (_, Link::Stored(_)) => {
+                Presence::new("閲覧専用", Tone::Neutral, "エージェントは動いていません")
+            }
         };
-        chrome::presence(&mut self.tree, self.status_leading, presence);
         let Some(session) = self.session.clone() else {
+            show_status(&mut self.tree, &self.status, &presence, "");
             return;
         };
-        if let Some(round) = session.current_round() {
-            caption(
-                &mut self.tree,
-                self.status_leading,
-                format!("R{} · {}", round.no, phase_label(round.phase)),
-            );
-        }
+        let mut notice: Vec<String> = session
+            .current_round()
+            .map(|round| format!("R{} · {}", round.no, phase_label(round.phase)))
+            .into_iter()
+            .collect();
+        let mut spoken = notice.clone();
         if session.closed {
-            self.tree.insert(
-                Some(self.status_leading),
-                Badge::text("終了").tone(Tone::Neutral),
+            state_mark(
+                &mut self.tree,
+                self.header.tags,
+                Look::new(Tone::Neutral, "終了"),
             );
         } else if session.waits_to_continue() {
-            self.tree.insert(
-                Some(self.status_leading),
-                Badge::text("一時停止中").tone(Tone::Warning),
+            state_mark(
+                &mut self.tree,
+                self.header.tags,
+                Look::new(Tone::Warning, "一時停止中"),
             );
         }
         if let Some(status) = &self.timeline_state {
@@ -194,13 +200,14 @@ impl Discussion {
             use noa_ipc::timeline_outbox::PublishState;
             match status {
                 Status::Waiting { why } => {
-                    self.tree.insert(
-                        Some(self.status_leading),
-                        Badge::text("タイムライン: 要確認").tone(Tone::Warning),
+                    state_mark(
+                        &mut self.tree,
+                        self.header.tags,
+                        Look::new(Tone::Warning, "タイムライン: 要確認"),
                     );
                     let reason = self.tree.insert(
-                        Some(self.status_leading),
-                        Button::new("理由を確認")
+                        Some(self.status_trailing),
+                        button("理由を確認", Emphasis::Normal)
                             .control_size(ControlSize::Small)
                             .tooltip(why.clone()),
                     );
@@ -214,22 +221,27 @@ impl Discussion {
                     let label = crate::live::timeline::label(state);
                     if let PublishState::Failed { message, .. } = state {
                         let button = self.tree.insert(
-                            Some(self.status_leading),
-                            Button::new(label)
+                            Some(self.status_trailing),
+                            button(label, Emphasis::Normal)
                                 .tooltip(message.clone())
                                 .control_size(ControlSize::Small),
                         );
                         self.actions.push((button, Action::RetryTimeline));
                     } else {
-                        let shown = caption(&mut self.tree, self.status_leading, label.clone());
-                        if let PublishState::Published { post_id, .. } = state {
-                            self.tree
-                                .set_accessible_label(shown, format!("{label} ({post_id})"));
-                        }
+                        spoken.push(match state {
+                            PublishState::Published { post_id, .. } => {
+                                format!("{label} ({post_id})")
+                            }
+                            _ => label.clone(),
+                        });
+                        notice.push(label);
                     }
                 }
             }
         }
+        show_status(&mut self.tree, &self.status, &presence, &notice.join(" · "));
+        self.tree
+            .set_accessible_label(self.status.notice, spoken.join(" · "));
         if !session.closed && !self.read_only() {
             let hold = self.tree.insert(
                 Some(self.status_trailing),
@@ -240,7 +252,7 @@ impl Discussion {
             caption(&mut self.tree, hold, "ラウンドごとに停止");
             let switch = self.tree.insert(
                 Some(hold),
-                Switch::new(session.hold).control_size(ControlSize::Small),
+                Switch::new(session.hold).control_size(control_size(ControlSize::Small)),
             );
             self.tree.set_accessible_label(
                 switch,
@@ -254,7 +266,7 @@ impl Discussion {
             if session.waits_to_continue() {
                 let go = self.tree.insert(
                     Some(self.status_trailing),
-                    Button::new("次のラウンドへ")
+                    button("次のラウンドへ", Emphasis::Primary)
                         .default_button(true)
                         .control_size(ControlSize::Small),
                 );
@@ -264,7 +276,7 @@ impl Discussion {
         if let (false, Link::Stored(dir), true) = (session.closed, &self.link, self.navigates()) {
             let resume = self.tree.insert(
                 Some(self.status_trailing),
-                Button::new("再開")
+                button("再開", Emphasis::Primary)
                     .default_button(true)
                     .control_size(ControlSize::Small),
             );
@@ -273,7 +285,7 @@ impl Discussion {
         if session.closed && self.navigates() {
             let new = self.tree.insert(
                 Some(self.status_trailing),
-                Button::new("新しい議論")
+                button("新しい議論", Emphasis::Primary)
                     .default_button(true)
                     .control_size(ControlSize::Small),
             );
@@ -283,7 +295,7 @@ impl Discussion {
         }
         let tools = self.tree.insert(
             Some(self.status_trailing),
-            Button::new("操作")
+            button("操作", Emphasis::Normal)
                 .selected(self.tools_open)
                 .control_size(ControlSize::Small)
                 .tooltip("結果のコピー・書き出し、実装の依頼、ラウンドの追加など"),

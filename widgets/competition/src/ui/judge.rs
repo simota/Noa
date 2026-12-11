@@ -17,6 +17,7 @@ use competition::model::types::{AgentKind, JUDGE_ID, Round, RoundKind, RoundNo, 
 use super::{
     Action, caption, disclosure, gap, heading, keep_scroll, note, scroll_column, spacer, tag,
 };
+use crate::chrome::text::Text;
 
 pub(super) fn insert(
     tree: &mut UiTree,
@@ -115,12 +116,7 @@ pub(super) fn insert(
     let list = scroll_column(tree, host, 12.0);
     keep_scroll(tree, list, session, "judge");
     if let Some(verdict) = session.final_verdict() {
-        tree.insert(
-            Some(list),
-            Label::new(verdict.to_owned())
-                .font_size(crate::appearance::font(14.0))
-                .wrap(true),
-        );
+        tree.insert(Some(list), Text::Body.label(verdict.to_owned()).wrap(true));
     }
 
     let mut any = false;
@@ -160,9 +156,7 @@ pub(super) fn insert(
         tag(tree, row, format!("R{} {kind_label}", round.no), tone);
         tree.insert(
             Some(card),
-            Label::new(outcome.overview.clone())
-                .font_size(crate::appearance::font(14.0))
-                .wrap(true),
+            Text::Body.label(outcome.overview.clone()).wrap(true),
         );
         let panel = !round.scorecards.is_empty();
         let ranks: Vec<String> = outcome
@@ -317,9 +311,7 @@ fn panel_details(tree: &mut UiTree, card: WidgetId, session: &Session, round: &R
         );
         tree.insert(
             Some(card),
-            Label::new(card_out.overview.clone())
-                .font_size(crate::appearance::font(14.0))
-                .wrap(true),
+            Text::Body.label(card_out.overview.clone()).wrap(true),
         );
     }
 }

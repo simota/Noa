@@ -13,6 +13,7 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use competition::model::types::{PartId, RoundKind, RoundNo, Session};
 
 use super::{Action, caption, disclosure, gap, keep_scroll, note, scroll_column, spacer, tag};
+use crate::chrome::text::Text;
 
 pub(super) fn insert(
     tree: &mut UiTree,
@@ -46,9 +47,7 @@ pub(super) fn insert(
     caption(tree, req, "依頼内容");
     tree.insert(
         Some(req),
-        Label::new(session.request.clone())
-            .font_size(crate::appearance::font(14.0))
-            .wrap(true),
+        Text::Body.label(session.request.clone()).wrap(true),
     );
 
     let round = selected_round
@@ -95,9 +94,7 @@ pub(super) fn insert(
         caption(tree, ov, "審判総評");
         tree.insert(
             Some(ov),
-            Label::new(outcome.overview.clone())
-                .font_size(crate::appearance::font(14.0))
-                .wrap(true),
+            Text::Body.label(outcome.overview.clone()).wrap(true),
         );
     }
 

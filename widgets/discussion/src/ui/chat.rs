@@ -15,6 +15,7 @@ use super::{
     Action, Delivery, author_color, author_name, caption, debate_in_play, gap, is_about,
     keep_scroll, kind_label, part_name, phase_label, spacer, subtree, tag, tail_column,
 };
+use crate::chrome::emphasis::Emphasis;
 
 /// The messages the chat shows: all of them, or those about `filter` and
 /// its sub-issues.
@@ -195,7 +196,7 @@ fn debate_banner(
     spacer(tree, row);
     let open = tree.insert(
         Some(row),
-        Button::new(button)
+        crate::chrome::emphasis::button(button, Emphasis::Primary)
             .default_button(true)
             .control_size(ControlSize::Small),
     );
@@ -223,7 +224,8 @@ fn filter_bar(
     spacer(tree, row);
     let clear = tree.insert(
         Some(row),
-        Button::new("すべて表示").control_size(ControlSize::Small),
+        crate::chrome::emphasis::button("すべて表示", Emphasis::Quiet)
+            .control_size(ControlSize::Small),
     );
     actions.push((clear, Action::ClearFilter));
 }

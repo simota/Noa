@@ -2,7 +2,6 @@
 //! with an intervention composer and a start view before any session exists.
 
 mod auto;
-mod chrome;
 mod compare;
 mod composer;
 mod judge;
@@ -23,9 +22,9 @@ use noa_gpui_core::style::{
     Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, ButtonStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
-    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, StatusBar, Switch, Tag,
-    TextChanged, Toast, Toggled, Tone,
+    Button, ButtonClicked, Container, ControlSize, Label, MenuChosen, ScrollView, SegmentMode,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, TextChanged, Toast,
+    Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -39,7 +38,12 @@ use competition::model::types::{
 };
 use competition::store;
 
-use self::chrome::Presence;
+use crate::chrome::controls::control_size;
+use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::header::{self, Header};
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::status::{self, Presence, StatusBar, show_status};
+use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::{Channel, Command, Link, Snapshot};
 use competition::store::Listed;
@@ -121,6 +125,12 @@ pub enum Action {
     ClosePanes,
 }
 
+/// The name the Noa menu gives this window.
+const SCREEN_NAME: &str = "Competition";
+
+/// The narrowest and widest the status bar's presence sentence is shown.
+const STATUS_SENTENCE: (f32, f32) = (140.0, 320.0);
+
 /// The center pane's views, in the order its segmented control shows them.
 const CENTER_VIEWS: [(&str, CenterTab); 3] = [
     ("成果物を比較", CenterTab::Compare),
@@ -196,9 +206,9 @@ pub struct Competition {
     right_host: WidgetId,
     tools_host: Option<WidgetId>,
     composer: composer::Parts,
-    context: WidgetId,
+    header: Header,
     center_tabs: Option<WidgetId>,
-    status_leading: WidgetId,
+    status: StatusBar,
     status_trailing: WidgetId,
 
     actions: Vec<(WidgetId, Action)>,
@@ -310,7 +320,7 @@ impl Competition {
             })
             .background(Role::Background),
         );
-        let context = chrome::header(&mut tree, root);
+        let header = header::header(&mut tree, root, SCREEN_NAME);
         let body = tree.insert(
             Some(root),
             Container::new(Style {
@@ -354,7 +364,7 @@ impl Competition {
         let composer = composer::insert(&mut tree, center_col);
         let right_host = tree.insert(Some(split), pane_column(Role::Surface));
 
-        let status = StatusBar::insert(&mut tree, root);
+        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
 
         let mut screen = Self {
             tree,
@@ -391,10 +401,10 @@ impl Competition {
             right_host,
             tools_host: None,
             composer,
-            context,
+            header,
             center_tabs: None,
-            status_leading: status.leading,
-            status_trailing: status.trailing,
+            status,
+            status_trailing,
             actions: Vec::new(),
         };
         screen.refresh_past();
@@ -458,7 +468,7 @@ impl Competition {
         }
         self.rebuild_status(text);
         let context = self.context_text();
-        chrome::set_context(&mut self.tree, self.context, &context);
+        header::set_context(&mut self.tree, &self.header, &context);
         if tabs_focused && self.center_tabs.is_some() {
             self.tree.set_focus(self.center_tabs);
         } else if let Some(action) = focused_action
@@ -650,7 +660,7 @@ impl Competition {
         let views = self.tree.insert(
             Some(tabs),
             SegmentedControl::new(CENTER_VIEWS.map(|(label, _)| label), SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(control_size(ControlSize::Small))
                 .with_selected(&[selected]),
         );
         self.tree.set_accessible_label(views, "表示の切り替え");
@@ -732,62 +742,24 @@ impl Competition {
     }
 
     fn rebuild_status(&mut self, text: &mut TextStore) {
-        clear_children(&mut self.tree, self.status_leading, text);
+        clear_children(&mut self.tree, self.header.tags, text);
         clear_children(&mut self.tree, self.status_trailing, text);
 
         let presence = match (&self.source, &self.link) {
-            (Source::Demo, _) => Presence::Demo,
-            _ if self.read_only => Presence::ReadOnly,
-            (_, Link::Live) => Presence::Connected,
-            (_, Link::Connecting) => Presence::Connecting,
-            (_, Link::Down(why)) => Presence::Offline(why),
-        };
-        chrome::presence(&mut self.tree, self.status_leading, presence);
-
-        if let Some(session) = &self.session {
-            if let Some(status) = &self.timeline_state {
-                use crate::live::timeline::Status;
-                use noa_ipc::timeline_outbox::PublishState;
-                match status {
-                    Status::Waiting { why } => {
-                        caption(
-                            &mut self.tree,
-                            self.status_leading,
-                            "タイムライン: 投稿待ち",
-                        );
-                        caption(&mut self.tree, self.status_leading, why.clone());
-                    }
-                    Status::Publish(state) => {
-                        let label = crate::live::timeline::label(state);
-                        match state {
-                            PublishState::Failed { message, .. } => {
-                                let button = self.tree.insert(
-                                    Some(self.status_leading),
-                                    Button::new(label)
-                                        .tooltip(message.clone())
-                                        .control_size(ControlSize::Small),
-                                );
-                                self.actions.push((button, Action::RetryTimeline));
-                            }
-                            PublishState::Published { post_id, .. } => {
-                                let published = self.tree.insert(
-                                    Some(self.status_leading),
-                                    Label::new(label.clone())
-                                        .font_size(crate::appearance::font(12.0))
-                                        .color(Role::Muted),
-                                );
-                                self.tree.set_accessible_label(
-                                    published,
-                                    format!("{label} ({post_id})"),
-                                );
-                            }
-                            PublishState::Pending => {
-                                caption(&mut self.tree, self.status_leading, label);
-                            }
-                        }
-                    }
-                }
+            (Source::Demo, _) => Presence::demo("実エージェントは起動しません"),
+            _ if self.read_only => {
+                Presence::new("閲覧専用", Tone::Neutral, "エージェントは動いていません")
             }
+            (_, Link::Live) => Presence::new("Noa 接続中", Tone::Neutral, ""),
+            (_, Link::Connecting) => Presence::new("Noa に接続しています", Tone::Neutral, ""),
+            (_, Link::Down(why)) => Presence::new("Noa 未接続", Tone::Critical, why.clone()),
+        };
+
+        let Some(session) = self.session.clone() else {
+            show_status(&mut self.tree, &self.status, &presence, "");
+            return;
+        };
+        {
             let phase_text = if session.closed {
                 "終了".to_owned()
             } else if let Some(r) = session.current_round() {
@@ -801,16 +773,60 @@ impl Competition {
             } else {
                 "準備中".to_owned()
             };
-            caption(&mut self.tree, self.status_leading, phase_text);
+            let mut notice = vec![phase_text];
+            let mut spoken = notice.clone();
+            if let Some(status) = &self.timeline_state {
+                use crate::live::timeline::Status;
+                use noa_ipc::timeline_outbox::PublishState;
+                match status {
+                    Status::Waiting { why } => {
+                        for part in ["タイムライン: 投稿待ち".to_owned(), why.clone()] {
+                            spoken.push(part.clone());
+                            notice.push(part);
+                        }
+                    }
+                    Status::Publish(state) => {
+                        let label = crate::live::timeline::label(state);
+                        match state {
+                            PublishState::Failed { message, .. } => {
+                                let button = self.tree.insert(
+                                    Some(self.status_trailing),
+                                    button(label, Emphasis::Normal)
+                                        .tooltip(message.clone())
+                                        .control_size(ControlSize::Small),
+                                );
+                                self.actions.push((button, Action::RetryTimeline));
+                            }
+                            PublishState::Published { post_id, .. } => {
+                                spoken.push(format!("{label} ({post_id})"));
+                                notice.push(label);
+                            }
+                            PublishState::Pending => {
+                                spoken.push(label.clone());
+                                notice.push(label);
+                            }
+                        }
+                    }
+                }
+            }
+            show_status(&mut self.tree, &self.status, &presence, &notice.join(" · "));
+            self.tree
+                .set_accessible_label(self.status.notice, spoken.join(" · "));
 
-            let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
+            let small =
+                |label: &str| button(label, Emphasis::Normal).control_size(ControlSize::Small);
             let waits = session.waits_to_continue();
-            if waits {
-                tag(
+            if session.closed {
+                state_mark(
                     &mut self.tree,
-                    self.status_leading,
-                    "一時停止中",
-                    Tone::Warning,
+                    self.header.tags,
+                    Look::new(Tone::Neutral, "終了"),
+                );
+            } else if waits {
+                state_mark(
+                    &mut self.tree,
+                    self.header.tags,
+                    Look::new(Tone::Warning, "一時停止中"),
                 );
             }
             if !self.read_only && !session.closed {
@@ -823,7 +839,7 @@ impl Competition {
                 caption(&mut self.tree, hold, "ラウンド後に停止");
                 let switch = self.tree.insert(
                     Some(hold),
-                    Switch::new(session.hold).control_size(ControlSize::Small),
+                    Switch::new(session.hold).control_size(control_size(ControlSize::Small)),
                 );
                 self.tree.set_accessible_label(
                     switch,
@@ -837,7 +853,9 @@ impl Competition {
                 if waits {
                     let go = self.tree.insert(
                         Some(self.status_trailing),
-                        small("次のラウンドへ").default_button(true),
+                        button("次のラウンドへ", Emphasis::Primary)
+                            .default_button(true)
+                            .control_size(ControlSize::Small),
                     );
                     self.actions.push((go, Action::Continue));
                 }
@@ -874,20 +892,16 @@ impl Competition {
                     .current_round()
                     .is_some_and(|r| !r.retryable().is_empty())
             {
-                let retry = self.tree.insert(
-                    Some(self.status_trailing),
-                    Button::new("失敗を再試行").control_size(ControlSize::Small),
-                );
+                let retry = self
+                    .tree
+                    .insert(Some(self.status_trailing), small("失敗を再試行"));
                 self.actions.push((retry, Action::Retry));
             }
             if let Some(tools) = self.tools_host
                 && !self.read_only
                 && !session.closed
             {
-                let close = self.tree.insert(
-                    Some(tools),
-                    Button::new("コンペを終了").control_size(ControlSize::Small),
-                );
+                let close = self.tree.insert(Some(tools), small("コンペを終了"));
                 self.actions.push((close, Action::Close));
             }
             if let Some(tools) = self.tools_host
@@ -1347,20 +1361,27 @@ mod timeline_header_tests {
         ] {
             screen.timeline_state = Some(state);
             screen.rebuild(&mut text);
-            let text_visible = screen
+            let notice = screen
                 .tree
-                .children(screen.status_leading)
-                .iter()
-                .any(|&w| {
-                    screen
-                        .tree
-                        .get::<Label>(w)
-                        .is_some_and(|l| l.text() == expected)
-                        || screen.tree.get::<Button>(w).is_some_and(|b| {
-                            b.label() == expected
-                                && screen.actions.contains(&(w, Action::RetryTimeline))
-                        })
-                });
+                .get::<Label>(screen.status.notice)
+                .unwrap()
+                .text()
+                .to_owned();
+            let text_visible = notice.split(" · ").any(|part| part == expected)
+                || screen
+                    .tree
+                    .children(screen.status_trailing)
+                    .iter()
+                    .any(|&w| {
+                        screen
+                            .tree
+                            .get::<Label>(w)
+                            .is_some_and(|l| l.text() == expected)
+                            || screen.tree.get::<Button>(w).is_some_and(|b| {
+                                b.label() == expected
+                                    && screen.actions.contains(&(w, Action::RetryTimeline))
+                            })
+                    });
             assert!(text_visible, "{expected}");
         }
     }
@@ -1376,6 +1397,14 @@ impl Screen for Competition {
 
     fn tree_mut(&mut self) -> &mut UiTree {
         &mut self.tree
+    }
+
+    fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        changed
     }
 
     fn before_frame(&mut self, text: &mut TextStore) {
@@ -1566,12 +1595,7 @@ pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) -> Widget
             ..Default::default()
         }),
     );
-    tree.insert(
-        Some(bar),
-        Label::new(text)
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
-    );
+    tree.insert(Some(bar), Text::Heading.label(text));
     bar
 }
 
@@ -1598,16 +1622,10 @@ pub(super) fn tag(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, 
     tree.insert(Some(parent), Tag::new(text.into()).tone(tone));
 }
 
-/// A secondary action: text weight, no frame, so the next step stands out.
-pub(super) fn aux(label: &str) -> Button {
-    Button::new(label)
-        .style(ButtonStyle::Recessed)
-        .control_size(ControlSize::Small)
-}
-
 /// Opens or closes details beside it; the triangle says which.
 pub(super) fn disclosure(label: &str, expanded: bool) -> Button {
-    aux(&format!("{} {label}", if expanded { "▾" } else { "▸" }))
+    let label = format!("{} {label}", if expanded { "▾" } else { "▸" });
+    button(label, Emphasis::Quiet).control_size(ControlSize::Small)
 }
 
 pub(super) fn spacer(tree: &mut UiTree, parent: WidgetId) {

@@ -9,6 +9,7 @@ use discussion::model::types::{MinuteSection, Session};
 
 use super::chat::issue_link;
 use super::{Action, caption, gap, heading, keep_scroll, scroll_column};
+use crate::chrome::text::Text;
 
 pub(crate) fn section_title(section: MinuteSection) -> &'static str {
     match section {
@@ -75,8 +76,8 @@ pub(super) fn insert(
             );
             tree.insert(
                 Some(entry),
-                Label::new(item.text.clone())
-                    .font_size(crate::appearance::font(14.0))
+                Text::Body
+                    .label(item.text.clone())
                     .wrap(true)
                     .selectable(true),
             );

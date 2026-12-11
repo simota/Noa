@@ -8,7 +8,6 @@
 
 mod auto;
 mod chat;
-mod chrome;
 mod composer;
 mod controls;
 mod debate;
@@ -32,7 +31,7 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, SplitPane, SplitView, StatusBar, Tag, Toast, Toggled, Tone,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, Tag, Toast, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -46,6 +45,10 @@ use discussion::model::types::{
 
 use discussion::store::Summary;
 
+use crate::chrome::controls::control_size;
+use crate::chrome::header::{self, Header};
+use crate::chrome::status::{self, StatusBar};
+use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::{Channel, Command, Link, Snapshot};
 
@@ -132,6 +135,16 @@ pub enum Action {
     ShowTimelineDetails,
 }
 
+/// The name the Noa menu gives this window.
+const SCREEN_NAME: &str = "Discussion";
+
+/// The narrowest and widest the status bar's presence sentence is shown.
+const STATUS_SENTENCE: (f32, f32) = (140.0, 320.0);
+
+fn demo_toast(what: &str) -> String {
+    format!("デモ: {what}")
+}
+
 /// The center pane's views, in the order its segmented control shows them.
 const CENTER_VIEWS: [(&str, Action); 2] =
     [("チャット", Action::ShowChat), ("マップ", Action::ShowMap)];
@@ -190,7 +203,6 @@ enum FocusArea {
     Minutes,
     Composer,
     Tools,
-    StatusLeading,
     StatusTrailing,
 }
 
@@ -234,9 +246,9 @@ pub struct Discussion {
     composer: composer::Parts,
     tools_host: WidgetId,
     tools_open: bool,
-    context: WidgetId,
+    header: Header,
     center_tabs: Option<WidgetId>,
-    status_leading: WidgetId,
+    status: StatusBar,
     status_trailing: WidgetId,
 
     /// Every clickable widget of the current build and what it does.
@@ -317,7 +329,7 @@ impl Discussion {
             })
             .background(Role::Background),
         );
-        let context = chrome::header(&mut tree, root);
+        let header = header::header(&mut tree, root, SCREEN_NAME);
         let body = tree.insert(
             Some(root),
             Container::new(Style {
@@ -357,7 +369,7 @@ impl Discussion {
                 .padding(crate::appearance::space(12.0))
                 .background(Role::Surface),
         );
-        let status = StatusBar::insert(&mut tree, root);
+        let (status, status_trailing) = status::status_bar(&mut tree, root, STATUS_SENTENCE);
         let installed = match source {
             Source::Live(_) => None,
             Source::Demo | Source::Snapshot => Some(Installed::all()),
@@ -392,10 +404,10 @@ impl Discussion {
             composer,
             tools_host,
             tools_open: false,
-            context,
+            header,
             center_tabs: None,
-            status_leading: status.leading,
-            status_trailing: status.trailing,
+            status,
+            status_trailing,
             actions: Vec::new(),
             #[cfg(test)]
             toasts: Vec::new(),
@@ -482,7 +494,7 @@ impl Discussion {
             self.strip_controls();
         }
         let context = self.context_text();
-        chrome::set_context(&mut self.tree, self.context, &context);
+        header::set_context(&mut self.tree, &self.header, &context);
         if tabs_focused && self.center_tabs.is_some() {
             self.tree.set_focus(self.center_tabs);
         } else if self.tree.focused().is_none()
@@ -515,7 +527,6 @@ impl Discussion {
             (self.minutes_host, FocusArea::Minutes),
             (self.composer.root, FocusArea::Composer),
             (self.tools_host, FocusArea::Tools),
-            (self.status_leading, FocusArea::StatusLeading),
             (self.status_trailing, FocusArea::StatusTrailing),
         ];
         let mut ancestor = Some(id);
@@ -650,7 +661,7 @@ impl Discussion {
                         CENTER_VIEWS.map(|(label, _)| label),
                         SegmentMode::SelectOne,
                     )
-                    .control_size(ControlSize::Small)
+                    .control_size(control_size(ControlSize::Small))
                     .with_selected(&[usize::from(on_map)]),
                 );
                 self.tree.set_accessible_label(views, "表示の切り替え");
@@ -742,7 +753,7 @@ impl Discussion {
             Source::Live(ch) => ch.send(cmd),
             Source::Demo | Source::Snapshot => {
                 let note = demo_note.into();
-                self.toast(chrome::demo_note(&note));
+                self.toast(demo_toast(&note));
             }
         }
     }
@@ -1067,7 +1078,7 @@ impl Discussion {
                 self.send(Command::Intervene { to, body }, "");
             }
             Source::Demo | Source::Snapshot => {
-                self.toast(chrome::demo_note(&format!("{label} へ介入を送りました")));
+                self.toast(demo_toast(&format!("{label} へ介入を送りました")));
                 composer::clear(&mut self.tree, &self.composer);
             }
         }
@@ -1215,7 +1226,11 @@ impl Screen for Discussion {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.poll_live(text);
         self.poll_tasks(text);
-        self.tree.prepare(viewport, text).is_some()
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        if header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        changed
     }
 
     fn handle(&mut self, message: UiMessage, text: &mut TextStore) {
@@ -1489,12 +1504,7 @@ pub(crate) fn heading(tree: &mut UiTree, parent: WidgetId, title: &str) -> Widge
             ..Default::default()
         }),
     );
-    tree.insert(
-        Some(row),
-        Label::new(title)
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
-    );
+    tree.insert(Some(row), Text::Heading.label(title));
     row
 }
 
@@ -1573,25 +1583,30 @@ mod timeline_header_tests {
         ] {
             screen.timeline_state = Some(state);
             screen.rebuild(&mut text);
-            let text_visible = screen
+            let notice = screen
                 .tree
-                .children(screen.status_leading)
-                .iter()
-                .any(|&w| {
-                    screen
-                        .tree
-                        .get::<Label>(w)
-                        .is_some_and(|l| l.text() == expected)
-                        || screen
+                .get::<Label>(screen.status.notice)
+                .unwrap()
+                .text()
+                .to_owned();
+            let shown = screen.tree.children(screen.header.tags).iter();
+            let text_visible = notice.split(" · ").any(|part| part == expected)
+                || shown
+                    .chain(screen.tree.children(screen.status_trailing))
+                    .any(|&w| {
+                        screen
                             .tree
-                            .get::<noa_gpui_core::widgets::Badge>(w)
-                            .and_then(noa_gpui_core::widgets::Badge::label)
-                            .is_some_and(|label| label == expected)
-                        || screen.tree.get::<Button>(w).is_some_and(|b| {
-                            b.label() == expected
-                                && screen.actions.contains(&(w, Action::RetryTimeline))
-                        })
-                });
+                            .get::<Label>(w)
+                            .is_some_and(|l| l.text() == expected)
+                            || screen
+                                .tree
+                                .get::<Tag>(w)
+                                .is_some_and(|tag| tag.text() == expected)
+                            || screen.tree.get::<Button>(w).is_some_and(|b| {
+                                b.label() == expected
+                                    && screen.actions.contains(&(w, Action::RetryTimeline))
+                            })
+                    });
             assert!(text_visible, "{expected}");
         }
     }

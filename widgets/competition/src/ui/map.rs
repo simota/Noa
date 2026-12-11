@@ -212,7 +212,7 @@ pub(super) fn insert(
                         .gap(crate::appearance::space(6.0)),
                 );
                 match session.latest_score(part) {
-                    Some(score) => tag(tree, row, format!("{score} pt"), Tone::Accent),
+                    Some(score) => tag(tree, row, format!("{score} pt"), Tone::Neutral),
                     None => tag(tree, row, "未採点", Tone::Neutral),
                 }
                 let count = session

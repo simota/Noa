@@ -20,6 +20,7 @@ use super::{
     Action, author_color, caption, debate_in_play, fill, gap, keep_scroll, part_name, spacer,
     state_tag, tag, tail_column,
 };
+use crate::chrome::emphasis::{Emphasis, button};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DebateTarget {
@@ -267,7 +268,7 @@ pub(super) fn insert(
         actions.push((cancel, Action::CancelDebate));
         let confirm = tree.insert(
             Some(head),
-            Button::new(confirm)
+            button(confirm, Emphasis::Primary)
                 .default_button(true)
                 .control_size(ControlSize::Small),
         );

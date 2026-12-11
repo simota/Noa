@@ -14,6 +14,7 @@ use super::{
     Action, caption, debate_in_play, gap, heading, keep_scroll, note, part_name, position_tag,
     scroll_column, state_tag, tag,
 };
+use crate::chrome::emphasis::{Emphasis, button};
 
 const INDENT: f32 = 16.0;
 
@@ -29,7 +30,7 @@ pub(super) fn insert(
         super::spacer(tree, head);
         let clear = tree.insert(
             Some(head),
-            Button::new("絞り込み解除").control_size(ControlSize::Mini),
+            button("絞り込み解除", Emphasis::Quiet).control_size(ControlSize::Mini),
         );
         actions.push((clear, Action::ClearFilter));
     }

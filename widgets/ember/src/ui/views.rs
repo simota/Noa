@@ -22,7 +22,7 @@ fn space(value: f32) -> f32 {
 }
 
 const DEMO_BLOCKED: &str = "デモ表示では実行できません";
-const OFFLINE: &str = "Noa に接続していないため実行できません";
+const OFFLINE: &str = "エンバーのサービスに接続していないため実行できません";
 const BUSY: &str = "前の操作の完了を待っています";
 const NO_BACKEND: &str = "エージェントを使える状態にしてください（設定を確認）";
 const HELD: &str = "エージェントが動作中の可能性があるため削除できません";
@@ -891,7 +891,7 @@ impl EmberScreen {
         let badge = if self.demo {
             Some(("デモ", Tone::Neutral))
         } else if !self.connected {
-            Some(("未接続", Tone::Warning))
+            Some(("サービス未接続", Tone::Critical))
         } else {
             None
         };
@@ -900,7 +900,7 @@ impl EmberScreen {
         } else if let Some(notice) = self.view.notice.clone() {
             notice
         } else if badge.is_some() && !self.demo {
-            "Noa に接続していません。設定から再接続してください。".to_owned()
+            "エンバーのサービスに接続していません。設定から再接続してください。".to_owned()
         } else {
             String::new()
         };

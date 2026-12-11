@@ -3,7 +3,7 @@
 
 use super::*;
 use noa_gpui_core::Modifiers;
-use noa_gpui_core::widgets::{TextArea, TextField};
+use noa_gpui_core::widgets::{Tag, TextArea, TextField};
 use noa_gpui_scene::{Rect, Size};
 use serde_json::json;
 
@@ -633,4 +633,35 @@ fn hiding_and_reshowing_a_card_preserves_ime_composition_without_submitting_it()
         panic!("expected the action after committing the conversion");
     };
     assert_eq!(payload, json!({"subject":"書き掛け","details":""}));
+}
+
+#[test]
+fn a_lost_connection_replaces_the_live_footer_with_the_link_state() {
+    let manifest = manifest(plain_button());
+    let mut screen =
+        WidgetScreen::from_snapshot(snapshot(&manifest, 1, manifest.initial_data.clone())).unwrap();
+    let mut text = TextStore::new(Default::default());
+    let footer = |screen: &WidgetScreen| {
+        let tree = &screen.tree;
+        (
+            tree.get::<Tag>(screen.bar.badge).unwrap().text().to_owned(),
+            tree.get::<Label>(screen.bar.sentence)
+                .unwrap()
+                .text()
+                .to_owned(),
+        )
+    };
+    assert_eq!(footer(&screen).0, "ライブ");
+
+    screen.receive(Update::Failed("connection lost".into()), &mut text);
+
+    let (badge, sentence) = footer(&screen);
+    assert_eq!(
+        (badge.as_str(), screen.presence.tone),
+        ("Noa 未接続", Tone::Critical)
+    );
+    assert!(!sentence.contains("送信されます"), "{sentence}");
+    assert!(sentence.contains("送信できません"), "{sentence}");
+    let body = screen.tree.get::<Label>(screen.alert.body).unwrap().text();
+    assert!(body.contains("connection lost"), "{body}");
 }

@@ -771,6 +771,11 @@ impl WidgetScreen {
                 if let Some(instance) = &mut self.instance {
                     instance.valid = false;
                 }
+                self.presence = Presence::new(
+                    "Noa 未接続",
+                    Tone::Critical,
+                    "接続が切れたため、操作は送信できません。",
+                );
                 self.problem(
                     Look::new(Tone::Critical, "接続できません"),
                     format!("接続が利用できません: {error}"),

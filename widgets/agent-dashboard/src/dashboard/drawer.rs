@@ -33,7 +33,7 @@ use super::graph::mark;
 use super::list::{
     END_PANE, END_PANE_ARMED, NO_TASK, RowAction, qualifiers, status_look, time_text,
 };
-use super::style::{caption, fill_remaining, gap, phase_color, set_label, spacer};
+use super::style::{caption, fill_remaining, gap, phase_mark, set_label, spacer};
 use super::{Feed, Pulse, Registry};
 use crate::live::Link;
 
@@ -680,7 +680,7 @@ pub(super) fn build(
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(8.0)),
     );
-    let (symbol, color) = mark(worker);
+    let (symbol, color) = mark(tree.theme(), worker);
     tree.insert(
         Some(head),
         Label::new(symbol)
@@ -1020,7 +1020,7 @@ pub(super) fn build(
             Container::row()
                 .width(10.0)
                 .height(10.0)
-                .background(phase_color(phase))
+                .background(phase_mark(tree.theme(), phase))
                 .radius(2.0),
         );
         time_label(tree, row, &text);

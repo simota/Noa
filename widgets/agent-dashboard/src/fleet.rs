@@ -31,8 +31,8 @@ impl Phase {
 
     pub fn title(self) -> &'static str {
         match self {
-            Phase::Running => "作業中",
-            Phase::Quiet => "静止",
+            Phase::Running => "実行中",
+            Phase::Quiet => "出力なし",
             Phase::Permission => "承認待ち",
             Phase::Input => "入力待ち",
             Phase::Ended => "終了後",

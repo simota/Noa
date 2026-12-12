@@ -270,7 +270,7 @@ fn the_help_cancels_a_left_press_whatever_else_is_held() {
 #[test]
 fn a_cancelled_release_leaves_a_press_begun_since_alone() {
     let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
-    super::tabs::show_tab(&mut dashboard, &mut text, Tab::Analytics);
+    super::tabs::show_tab(&mut dashboard, &mut text, Tab::Timeline);
     let control = dashboard.registry.grouping_control.unwrap();
     let [x, y, width, height] = rect(&dashboard.tree, control);
     let last = Point::new(x + width - 12.0, y + height / 2.0);

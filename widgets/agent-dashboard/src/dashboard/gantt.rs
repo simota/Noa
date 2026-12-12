@@ -2,24 +2,24 @@
 //! synced above an expanded per-worker Gantt view with time scale selection.
 
 use noa_gpui_core::style::{
-    AlignItems, FlexDirection, JustifyContent, Rect as LayoutRect, Size as LayoutSize, auto,
-    length, percent,
+    AlignItems, FlexDirection, FlexWrap, JustifyContent, Rect as LayoutRect, Size as LayoutSize,
+    auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Chart, ChartSeries, Container, ControlSize, Label, ScrollView, SegmentMode, SegmentedControl,
-    Tone, Truncation,
+    Chart, ChartSeries, Container, ControlSize, ScrollView, SegmentMode, SegmentedControl, Tone,
+    Truncation,
 };
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
+use noa_gpui_scene::Color;
 
 use crate::chrome::controls::control_size;
-use crate::chrome::look::Look;
-use crate::chrome::tag::Tag;
-use crate::fleet::{Grouping, Phase, Worker, minutes_text, one_line};
+use crate::chrome::text::{STRONG, Text};
+use crate::fleet::{Grouping, Phase, Status, Worker, minutes_text, one_line};
 
 use super::graph::mark;
 use super::panel::group_header;
-use super::style::{GREEN, ORANGE, caption, fill_remaining, gap, phase_color, spacer};
-use super::timeline::{LANE_SHARES, span_text, timeline_span};
+use super::style::{caption, fill_remaining, fixed_width, gap, ink, phase_mark, spacer};
+use super::timeline::{LANE_SHARES, timeline_span};
 use super::{Mark, Registry};
 
 const CONCURRENCY_BUCKETS: usize = 24;
@@ -135,8 +135,26 @@ fn clipped_phases(worker: &Worker, window: f64) -> Vec<(Phase, f64)> {
     out
 }
 
-/// Builds the full-body Timeline / Gantt tab into `body`; returns the scale
-/// selector `SegmentedControl` widget id.
+/// What a timeline lane's label column (its mark, label and kind) takes at
+/// 100 % text, and its totals column: every lane gives them the same room,
+/// so every track starts and ends at the same x and one time scale holds
+/// across the lanes.
+const LABEL_WIDTH: f32 = 190.0;
+const STATS_WIDTH: f32 = 150.0;
+/// The least a track keeps when the window is narrow: the columns beside it
+/// give way first, the same in every lane.
+const TRACK_MIN_WIDTH: f32 = 96.0;
+
+/// The timeline tab's own controls (`Registry`): its time scale and its
+/// grouping, which orders this tab's lanes only.
+pub(super) struct Controls {
+    pub(super) scale: WidgetId,
+    pub(super) grouping: WidgetId,
+}
+
+/// Builds the full-body Timeline / Gantt tab into `body`: a toolbar (title,
+/// scale, grouping, legend, span) that wraps rather than cut, the running
+/// and waiting concurrency cards, then one lane per worker.
 pub(super) fn build(
     tree: &mut UiTree,
     body: WidgetId,
@@ -144,7 +162,8 @@ pub(super) fn build(
     grouping: Grouping,
     scale: TimeScale,
     reg: &mut Registry,
-) -> WidgetId {
+) -> Controls {
+    let theme = tree.theme().clone();
     let shell = tree.insert(
         Some(body),
         Container::new(Style {
@@ -161,19 +180,13 @@ pub(super) fn build(
     let full_span = timeline_span(workers);
     let span = scale.window_minutes(full_span);
 
-    // Top toolbar: scale control + legend + span text.
     let toolbar = tree.insert(
         Some(shell),
-        Container::row()
+        Container::wrapping_row(12.0, 6.0)
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(12.0)),
     );
-    tree.insert(
-        Some(toolbar),
-        Label::new("タイムライン・並列度")
-            .font_size(crate::appearance::font(13.0))
-            .weight(700),
-    );
+    tree.insert(Some(toolbar), Text::Heading.label("タイムライン・並列度"));
     let selected_idx = TimeScale::ALL.iter().position(|s| *s == scale).unwrap_or(0);
     let scale_control = tree.insert(
         Some(toolbar),
@@ -181,37 +194,66 @@ pub(super) fn build(
             .with_selected(&[selected_idx])
             .control_size(control_size(ControlSize::Small)),
     );
+    let group = tree.insert(
+        Some(toolbar),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(6.0)),
+    );
+    caption(tree, group, "グループ");
+    let at = Grouping::ALL
+        .iter()
+        .position(|g| *g == grouping)
+        .unwrap_or(0);
+    let grouping_control = tree.insert(
+        Some(group),
+        SegmentedControl::new(Grouping::ALL.map(Grouping::title), SegmentMode::SelectOne)
+            .with_selected(&[at])
+            .control_size(control_size(ControlSize::Small)),
+    );
+    let legend = tree.insert(
+        Some(toolbar),
+        Container::wrapping_row(10.0, 4.0).align_items(AlignItems::CENTER),
+    );
     for phase in Phase::LEGEND {
         let item = tree.insert(
-            Some(toolbar),
+            Some(legend),
             Container::row()
                 .align_items(AlignItems::CENTER)
                 .gap(crate::appearance::space(4.0)),
         );
-        tree.insert(
-            Some(item),
-            Container::row()
-                .width(10.0)
-                .height(10.0)
-                .background(phase_color(phase))
-                .radius(2.0),
-        );
+        swatch(tree, item, phase_mark(&theme, phase));
         caption(tree, item, phase.title());
     }
-    spacer(tree, toolbar);
-    caption(tree, toolbar, span_text(span));
+    let controls = Controls {
+        scale: scale_control,
+        grouping: grouping_control,
+    };
 
     if workers.is_empty() {
         caption(tree, shell, "表示するワーカーがありません");
-        return scale_control;
+        return controls;
     }
 
-    // Concurrency & congestion summary strip.
+    // The cards and the lanes scroll together: a short window reaches the
+    // lanes past the cards.
+    let content = tree.insert(
+        Some(shell),
+        ScrollView::new(Style {
+            flex_direction: FlexDirection::Column,
+            gap: gap(10.0),
+            ..fill_remaining()
+        }),
+    );
+
+    // Concurrency & congestion summary strip: side by side, or one above
+    // the other where the window is narrow.
     let conc = compute_concurrency(workers, span);
     let chart_row = tree.insert(
-        Some(shell),
+        Some(content),
         Container::new(Style {
             flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
             align_items: AlignItems::STRETCH,
             gap: gap(12.0),
             flex_shrink: 0.0,
@@ -221,29 +263,38 @@ pub(super) fn build(
     concurrency_card(
         tree,
         chart_row,
-        "同時稼働数（作業中）",
-        format!("最大 {} 体", conc.peak_running),
-        conc.running,
-        GREEN,
+        Concurrent {
+            title: "同時稼働数（実行中）",
+            peak: conc.peak_running,
+            values: conc.running,
+            tone: Tone::Success,
+            mark: phase_mark(&theme, Phase::Running),
+            span,
+        },
     );
     concurrency_card(
         tree,
         chart_row,
-        "人待ち渋滞数（承認・入力待ち）",
-        format!("最大 {} 体", conc.peak_waiting),
-        conc.waiting,
-        ORANGE,
+        Concurrent {
+            title: "人待ち渋滞数（承認・入力待ち）",
+            peak: conc.peak_waiting,
+            values: conc.waiting,
+            tone: Tone::Warning,
+            mark: phase_mark(&theme, Phase::Input),
+            span,
+        },
     );
 
-    // Full-height scrollable Gantt lanes.
     let lanes = tree.insert(
-        Some(shell),
-        ScrollView::new(Style {
+        Some(content),
+        Container::new(Style {
             flex_direction: FlexDirection::Column,
             gap: gap(6.0),
-            ..fill_remaining()
+            flex_shrink: 0.0,
+            ..Default::default()
         }),
     );
+    axis_row(tree, lanes, span);
 
     for (name, group) in grouping.split(workers.iter().copied()) {
         if let Some(name) = name {
@@ -254,17 +305,91 @@ pub(super) fn build(
         }
     }
 
-    scale_control
+    controls
 }
 
-fn concurrency_card(
-    tree: &mut UiTree,
-    parent: WidgetId,
-    title: &str,
-    peak: String,
+fn swatch(tree: &mut UiTree, parent: WidgetId, color: Color) {
+    let side = crate::appearance::font(10.0);
+    tree.insert(
+        Some(parent),
+        Container::new(Style {
+            flex_shrink: 0.0,
+            ..Default::default()
+        })
+        .width(side)
+        .height(side)
+        .background(color)
+        .radius(2.0),
+    );
+}
+
+/// The lanes' time axis, laid out as a lane is so its ends meet the tracks':
+/// how long ago the span starts, and now.
+fn axis_row(tree: &mut UiTree, lanes: WidgetId, span: f64) {
+    let row = tree.insert(
+        Some(lanes),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: gap(10.0),
+            padding: LayoutRect {
+                left: length(LANE_PAD + 1.0),
+                right: length(LANE_PAD + 1.0),
+                top: length(0.0),
+                bottom: length(0.0),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        }),
+    );
+    tree.insert(Some(row), Container::new(column(LABEL_WIDTH, 1.0)));
+    let track = tree.insert(Some(row), Container::new(track_style()));
+    caption(tree, track, format!("← {}前", minutes_text(span)));
+    spacer(tree, track);
+    caption(tree, track, "いま →");
+    tree.insert(Some(row), Container::new(column(STATS_WIDTH, 1.0)));
+}
+
+/// A lane's track: what is left beside its columns, never under
+/// `TRACK_MIN_WIDTH`.
+fn track_style() -> Style {
+    Style {
+        flex_direction: FlexDirection::Row,
+        align_items: AlignItems::CENTER,
+        min_size: LayoutSize {
+            width: length(crate::appearance::font(TRACK_MIN_WIDTH)),
+            height: auto(),
+        },
+        flex_grow: 1.0,
+        flex_basis: length(0.0),
+        ..Default::default()
+    }
+}
+
+/// A lane's padding at either end.
+const LANE_PAD: f32 = 8.0;
+
+/// One concurrency card: what it counts, its peak, its samples, and the
+/// tone and mark its peak and line are drawn in.
+struct Concurrent {
+    title: &'static str,
+    peak: usize,
     values: Vec<f64>,
-    color: noa_gpui_scene::Color,
-) {
+    tone: Tone,
+    mark: Color,
+    span: f64,
+}
+
+fn concurrency_card(tree: &mut UiTree, parent: WidgetId, card: Concurrent) {
+    let Concurrent {
+        title,
+        peak,
+        values,
+        tone,
+        mark,
+        span,
+    } = card;
+    let theme = tree.theme().clone();
     let card = tree.insert(
         Some(parent),
         Container::new(Style {
@@ -276,7 +401,14 @@ fn concurrency_card(
                 top: length(8.0),
                 bottom: length(8.0),
             },
-            ..fill_remaining()
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            flex_basis: length(crate::appearance::font(CARD_BASIS)),
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: auto(),
+            },
+            ..Default::default()
         })
         .background(Role::SurfaceAlt)
         .border(1.0, Role::Separator)
@@ -288,35 +420,75 @@ fn concurrency_card(
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(8.0)),
     );
+    swatch(tree, head, mark);
+    let slot = tree.insert(Some(head), Container::new(fill_remaining()));
     tree.insert(
-        Some(head),
-        Container::row()
-            .width(8.0)
-            .height(8.0)
-            .background(color)
-            .radius(4.0),
+        Some(slot),
+        Text::Note.label(title).truncation(Truncation::Tail),
     );
-    caption(tree, head, title);
-    spacer(tree, head);
-    tree.insert(
+    let peak_text = format!("最大 {peak} 体");
+    let peak_label = tree.insert(
         Some(head),
-        Label::new(peak)
-            .font_size(crate::appearance::font(12.0))
-            .weight(700)
-            .color(color),
+        Text::Body
+            .label(peak_text.clone())
+            .weight(STRONG)
+            .color(ink(&theme, Some(tone))),
     );
+    tree.set_accessible_label(peak_label, format!("{title} {peak_text}"));
     tree.insert(
         Some(card),
         Chart::line(vec![String::new(); values.len()])
-            .series(ChartSeries::new(title, values))
+            .series(ChartSeries::new(title, values).color(mark))
             .sparkline()
-            .width(500.0)
             .height(44.0),
     );
+    let axis = tree.insert(Some(card), Container::row());
+    caption(tree, axis, format!("{}前", minutes_text(span)));
+    spacer(tree, axis);
+    caption(tree, axis, "いま");
+}
+
+/// The least a concurrency card asks for before the two stack.
+const CARD_BASIS: f32 = 200.0;
+
+/// What a lane's totals say: how long the worker ran in the window's
+/// span, and how long it waited on a person in all — in the warning ink
+/// only while it waits now.
+fn lane_stats(worker: &Worker) -> (String, Option<String>) {
+    let waited = worker.minutes_where(Phase::waits_on_a_person);
+    let wait = (waited > 0.0).then(|| format!("累計待ち {}", minutes_text(waited)));
+    (minutes_text(worker.total_minutes()), wait)
+}
+
+/// What a lane is named by for assistive technology: the worker, its state,
+/// its run time and waits, and how its time went phase by phase.
+pub(super) fn lane_name(worker: &Worker) -> String {
+    let (total, wait) = lane_stats(worker);
+    let phases = worker
+        .phases
+        .iter()
+        .filter(|(_, minutes)| *minutes > 0.0)
+        .map(|(phase, minutes)| format!("{} {}", phase.title(), minutes_text(*minutes)))
+        .collect::<Vec<_>>()
+        .join(" → ");
+    let parts = [
+        one_line(&worker.label),
+        worker.status().title().to_owned(),
+        format!("計 {total}"),
+        wait.unwrap_or_default(),
+        phases,
+    ];
+    parts
+        .iter()
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 fn gantt_row(tree: &mut UiTree, lanes: WidgetId, worker: &Worker, span: f64, reg: &mut Registry) {
-    let (symbol, color) = mark(worker);
+    let theme = tree.theme().clone();
+    let (symbol, color) = mark(&theme, worker);
     let row = tree.insert(
         Some(lanes),
         Container::new(Style {
@@ -324,48 +496,62 @@ fn gantt_row(tree: &mut UiTree, lanes: WidgetId, worker: &Worker, span: f64, reg
             align_items: AlignItems::CENTER,
             gap: gap(10.0),
             padding: LayoutRect {
-                left: length(8.0),
-                right: length(8.0),
+                left: length(LANE_PAD),
+                right: length(LANE_PAD),
                 top: length(5.0),
                 bottom: length(5.0),
             },
+            flex_shrink: 0.0,
             ..Default::default()
         })
         .background(Role::SurfaceAlt)
         .border(1.0, Role::Separator)
-        .radius(6.0),
+        .radius(6.0)
+        .focus_group(true),
     );
+    tree.set_accessible_label(row, lane_name(worker));
     reg.marks.push((row, worker.pane, Mark::Lane));
 
-    tree.insert(
-        Some(row),
-        Label::new(symbol)
-            .font_size(crate::appearance::font(12.0))
-            .weight(700)
-            .color(color),
+    let label = tree.insert(Some(row), Container::new(column(LABEL_WIDTH, 1.0)));
+    let head = tree.insert(
+        Some(label),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(6.0)),
     );
-    let name_col = tree.insert(Some(row), Container::row().width(120.0));
+    let symbol_slot = tree.insert(
+        Some(head),
+        Container::new(fixed_width(crate::appearance::font(SYMBOL_WIDTH)))
+            .align_items(AlignItems::CENTER),
+    );
     tree.insert(
-        Some(name_col),
-        Label::new(one_line(&worker.label))
-            .font_size(crate::appearance::font(12.0))
-            .weight(600)
+        Some(symbol_slot),
+        Text::Body.label(symbol).weight(STRONG).color(color),
+    );
+    let name = tree.insert(Some(head), Container::new(shrinking(1.0)));
+    tree.insert(
+        Some(name),
+        Text::Body
+            .label(one_line(&worker.label))
+            .weight(STRONG)
             .truncation(Truncation::Tail),
     );
+    let kind = tree.insert(Some(head), Container::new(shrinking(4.0)));
     tree.insert(
-        Some(row),
-        Tag::new(one_line(&worker.kind)).tone(Tone::Neutral),
+        Some(kind),
+        Text::Note
+            .label(one_line(&worker.kind))
+            .truncation(Truncation::Tail),
     );
 
     let track = tree.insert(
         Some(row),
         Container::new(Style {
-            flex_direction: FlexDirection::Row,
             size: LayoutSize {
                 width: auto(),
-                height: length(18.0),
+                height: length(crate::appearance::font(18.0)),
             },
-            ..fill_remaining()
+            ..track_style()
         })
         .background(Role::Background)
         .border(1.0, Role::Separator)
@@ -391,26 +577,68 @@ fn gantt_row(tree: &mut UiTree, lanes: WidgetId, worker: &Worker, span: f64, reg
     for (phase, minutes) in phases {
         tree.insert(
             Some(track),
-            Container::new(segment(minutes)).background(phase_color(phase)),
+            Container::new(segment(minutes)).background(phase_mark(&theme, phase)),
         );
     }
 
-    let waited = worker.minutes_where(Phase::waits_on_a_person);
+    let (total, wait) = lane_stats(worker);
     let stats = tree.insert(
         Some(row),
-        Container::row()
-            .width(116.0)
-            .justify_content(JustifyContent::END)
-            .gap(crate::appearance::space(6.0)),
+        Container::new(Style {
+            justify_content: JustifyContent::END,
+            align_items: AlignItems::CENTER,
+            gap: gap(6.0),
+            ..column(STATS_WIDTH, 1.0)
+        }),
     );
-    caption(tree, stats, minutes_text(worker.total_minutes()));
-    if waited > 0.0 {
+    let total_slot = tree.insert(Some(stats), Container::new(shrinking(0.0)));
+    caption(tree, total_slot, total);
+    if let Some(wait) = wait {
+        let waits_now = matches!(worker.status(), Status::Approval | Status::Input);
+        let tone = waits_now.then_some(Tone::Warning);
+        let slot = tree.insert(Some(stats), Container::new(shrinking(1.0)));
+        let label = Text::Note
+            .label(wait)
+            .color(ink(&theme, tone))
+            .truncation(Truncation::Tail);
         tree.insert(
-            Some(stats),
-            Label::new(format!("待 {}", minutes_text(waited)))
-                .font_size(crate::appearance::font(12.0))
-                .weight(600)
-                .color(Look::new(Tone::Warning, "").ink(tree.theme())),
+            Some(slot),
+            if waits_now {
+                label.weight(STRONG)
+            } else {
+                label
+            },
         );
+    }
+}
+
+/// The room a lane's symbol takes at 100 % text: the same in every lane.
+const SYMBOL_WIDTH: f32 = 14.0;
+
+/// A lane column `width` wide at 100 % text that gives way by `shrink`
+/// (the same in every lane), its content cut rather than drawn past it.
+fn column(width: f32, shrink: f32) -> Style {
+    Style {
+        flex_direction: FlexDirection::Row,
+        flex_grow: 0.0,
+        flex_shrink: shrink,
+        flex_basis: length(crate::appearance::font(width)),
+        min_size: LayoutSize {
+            width: length(0.0),
+            height: auto(),
+        },
+        ..Default::default()
+    }
+}
+
+/// A slot that gives way by `shrink` and holds a label cut at its edge.
+fn shrinking(shrink: f32) -> Style {
+    Style {
+        flex_shrink: shrink,
+        min_size: LayoutSize {
+            width: length(0.0),
+            height: auto(),
+        },
+        ..Default::default()
     }
 }

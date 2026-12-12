@@ -56,7 +56,7 @@ use pager::ListParts;
 use panel::empty;
 pub use prefs::{Prefs, PrefsStore, default_path as default_prefs_path};
 use select::Step;
-use style::{GUTTER, caption, fill_remaining, gap, set_label, spacer};
+use style::{GUTTER, fill_remaining, gap, set_label};
 
 /// What a rebuild carries over to the drawer it builds: the unsent
 /// messages (`Dashboard::drafts`, `Dashboard::send_caret`), so the drawer
@@ -496,14 +496,15 @@ struct RowConfirm {
     cancel: WidgetId,
 }
 
-/// An analysis tab's first row: 一覧へ戻る, the 統計 / マップ / タイムライン
-/// switch, and the grouping control (it orders the タイムライン only: the
-/// list has no groups, and 統計 and マップ do not read it).
+/// An analysis tab's first row: 一覧へ戻る and the 統計 / マップ /
+/// タイムライン switch, wrapping rather than cut. The grouping orders the
+/// タイムライン only, and is its toolbar's (`gantt::build`).
 fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Registry) {
     let bar = tree.insert(
         Some(body),
         Container::new(Style {
             flex_direction: FlexDirection::Row,
+            flex_wrap: noa_gpui_core::style::FlexWrap::Wrap,
             align_items: AlignItems::CENTER,
             gap: gap(10.0),
             flex_shrink: 0.0,
@@ -523,20 +524,6 @@ fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Regist
             Some(bar),
             SegmentedControl::new(Tab::ANALYSIS.map(Tab::title), SegmentMode::SelectOne)
                 .with_selected(&[tab])
-                .control_size(control_size(ControlSize::Small)),
-        ),
-    );
-    spacer(tree, bar);
-    caption(tree, bar, "グループ");
-    let grouping = Grouping::ALL
-        .iter()
-        .position(|g| *g == view.grouping)
-        .unwrap_or(0);
-    reg.grouping_control = Some(
-        tree.insert(
-            Some(bar),
-            SegmentedControl::new(Grouping::ALL.map(Grouping::title), SegmentMode::SelectOne)
-                .with_selected(&[grouping])
                 .control_size(control_size(ControlSize::Small)),
         ),
     );
@@ -1525,14 +1512,16 @@ impl Dashboard {
                 ));
             }
             (None, Tab::Timeline) => {
-                registry.scale_control = Some(gantt::build(
+                let controls = gantt::build(
                     tree,
                     body,
                     &matching,
                     view.grouping,
                     view.time_scale,
                     registry,
-                ));
+                );
+                registry.scale_control = Some(controls.scale);
+                registry.grouping_control = Some(controls.grouping);
             }
         }
         self.paint_selection();

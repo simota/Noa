@@ -489,7 +489,7 @@ fn a_switch_takes_back_a_waiting_close() {
         ("scope", Tab::Operations, |d| {
             d.registry.scope_control.unwrap()
         }),
-        ("grouping", Tab::Analytics, |d| {
+        ("grouping", Tab::Timeline, |d| {
             d.registry.grouping_control.unwrap()
         }),
         ("tab", Tab::Analytics, |d| d.registry.tab_control.unwrap()),

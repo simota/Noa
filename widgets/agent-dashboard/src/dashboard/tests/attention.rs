@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use noa_gpui_core::widgets::Badge;
-
 use crate::dashboard::analytics::compute_metrics;
 use crate::dashboard::filter::matches;
 use crate::dashboard::mindmap::MapAxis;
@@ -109,14 +107,14 @@ fn branch_and_cwd_qualifiers_match() {
 
 /// The 要対応 count a map hub titled `title` shows (0 without the tag), or
 /// `None` when no hub has that title. A hub is a container whose first
-/// child (its head) holds the title and the member count's badge.
+/// child (its head) holds the title, followed by its member count (N 体).
 fn hub_waiting(tree: &UiTree, id: WidgetId, title: &str) -> Option<usize> {
     let children = tree.children(id);
     if let Some(head) = children.first() {
-        let is_hub = tree
-            .children(*head)
+        let is_hub = children
             .iter()
-            .any(|c| tree.get::<Badge>(*c).is_some())
+            .filter_map(|c| tree.get::<Label>(*c))
+            .any(|l| l.text().ends_with(" 体"))
             && labels_under(tree, *head).iter().any(|l| l == title);
         if is_hub {
             let waiting = children
@@ -151,14 +149,22 @@ fn the_orchestrator_hubs_count_the_attention_set() {
     let (dashboard, _text) = map_of(&fleet, MapAxis::Orchestrator);
     let mut seen = 0;
     for orchestrator in &fleet.orchestrators {
-        // A hub counts the workers hung on it directly.
-        let expected = fleet
+        // A hub counts its whole tree: the workers hung on it, and theirs
+        // (D-06: a grandchild waiting counts for its parent's hub too).
+        let mut tree: Vec<&Worker> = fleet
             .workers
             .iter()
             .filter(|w| w.orchestrator == orchestrator.name && w.parent.is_none())
             .filter(|w| w.orchestrator_pane == orchestrator.pane)
-            .filter(|w| w.needs_attention())
-            .count();
+            .filter(|w| Some(w.pane) != orchestrator.pane)
+            .collect();
+        let mut at = 0;
+        while at < tree.len() {
+            let pane = tree[at].pane;
+            tree.extend(fleet.workers.iter().filter(|w| w.parent == Some(pane)));
+            at += 1;
+        }
+        let expected = tree.iter().filter(|w| w.needs_attention()).count();
         let shown = hub_waiting(&dashboard.tree, dashboard.body, &orchestrator.name);
         if let Some(shown) = shown {
             seen += 1;

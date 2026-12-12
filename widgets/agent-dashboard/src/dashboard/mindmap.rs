@@ -8,22 +8,24 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length,
 };
 use noa_gpui_core::widgets::{
-    Badge, Container, ControlSize, Label, ScrollView, SegmentMode, SegmentedControl, TagStyle,
-    Tone, Truncation,
+    Container, ControlSize, ScrollView, SegmentMode, SegmentedControl, TagStyle, Tone, Truncation,
 };
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
 use crate::chrome::controls::control_size;
 use crate::chrome::tag::Tag;
+use crate::chrome::text::{STRONG, Text};
 use crate::fleet::{Fleet, State, Tier, Worker, one_line};
 
 use super::filter::Filter;
 use super::graph::{edge, mark};
-use super::style::{
-    BLUE, GRAY, GREEN, ORANGE, RED, YELLOW, caption, fill_remaining, fixed_width, gap, spacer,
-};
+use super::style::{caption, fill_remaining, fixed_width, gap, ink, joined};
 use super::{Mark, Registry};
+
+/// A hub's and a worker node's width at 100 % text.
+const HUB_WIDTH: f32 = 196.0;
+const NODE_WIDTH: f32 = 296.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum MapAxis {
@@ -68,19 +70,14 @@ pub(super) fn build(
         .radius(12.0),
     );
 
-    // Top toolbar: axis switcher + legend + hint.
+    // Top toolbar: axis switcher + hint, wrapping rather than cut.
     let toolbar = tree.insert(
         Some(shell),
-        Container::row()
+        Container::wrapping_row(12.0, 6.0)
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(12.0)),
     );
-    tree.insert(
-        Some(toolbar),
-        Label::new("マップ表示")
-            .font_size(crate::appearance::font(13.0))
-            .weight(700),
-    );
+    tree.insert(Some(toolbar), Text::Heading.label("マップ表示"));
     let selected_idx = MapAxis::ALL.iter().position(|a| *a == axis).unwrap_or(0);
     let axis_control = tree.insert(
         Some(toolbar),
@@ -88,17 +85,23 @@ pub(super) fn build(
             .with_selected(&[selected_idx])
             .control_size(control_size(ControlSize::Small)),
     );
-    spacer(tree, toolbar);
-    caption(tree, toolbar, "ノードをクリックすると選択・詳細表示します");
+    caption(
+        tree,
+        toolbar,
+        "ノードをクリックすると選択・詳細表示します（J / K でも選択）",
+    );
 
+    // Scrolls both ways: a deep tree or a narrow window never cuts a node.
     let canvas = tree.insert(
         Some(shell),
         ScrollView::new(Style {
             flex_direction: FlexDirection::Column,
+            align_items: AlignItems::START,
             gap: gap(16.0),
             padding: LayoutRect::length(crate::appearance::space(6.0)),
             ..fill_remaining()
-        }),
+        })
+        .horizontal(true),
     );
 
     let matching: Vec<&Worker> = fleet.workers.iter().filter(|w| filter.matches(w)).collect();
@@ -123,6 +126,7 @@ fn build_orchestrator_map(
     filter: &Filter,
     reg: &mut Registry,
 ) {
+    let theme = tree.theme().clone();
     let workers = &fleet.workers;
     let keeps = |worker: &Worker| leads_to_match(workers, filter, worker);
 
@@ -143,8 +147,14 @@ fn build_orchestrator_map(
             Some(canvas),
             Container::row().align_items(AlignItems::CENTER),
         );
-        let (symbol, color) = own.map_or(("◆", BLUE), mark);
-        let waiting_count = children.iter().filter(|w| w.needs_attention()).count();
+        let (symbol, color) = own.map_or(("◆", ink(&theme, Some(Tone::Accent))), |w| {
+            mark(&theme, w)
+        });
+        let under = descendants(workers, filter, &children);
+        let waiting = under
+            .iter()
+            .filter(|w| w.needs_attention() && filter.matches(w))
+            .count();
         let root_card = root_hub(
             tree,
             row,
@@ -152,8 +162,8 @@ fn build_orchestrator_map(
                 symbol,
                 title: &one_line(&orchestrator.name),
                 color,
-                count: children.len(),
-                waiting: waiting_count,
+                count: format!("配下 {} 体", under.len()),
+                waiting,
                 warning: None,
             },
         );
@@ -168,6 +178,7 @@ fn build_orchestrator_map(
 }
 
 fn build_branch_map(tree: &mut UiTree, canvas: WidgetId, workers: &[&Worker], reg: &mut Registry) {
+    let theme = tree.theme().clone();
     let mut groups: BTreeMap<String, Vec<&Worker>> = BTreeMap::new();
     for worker in workers {
         let branch = if worker.branch.is_empty() {
@@ -184,7 +195,12 @@ fn build_branch_map(tree: &mut UiTree, canvas: WidgetId, workers: &[&Worker], re
             .count();
         let conflict = (active > 1 && branch != "（ブランチ不明）")
             .then(|| format!("並列 {active} 体（競合注意）"));
-        let color = if conflict.is_some() { ORANGE } else { BLUE };
+        let tone = if conflict.is_some() {
+            Tone::Warning
+        } else {
+            Tone::Accent
+        };
+        let color = ink(&theme, Some(tone));
         let row = tree.insert(
             Some(canvas),
             Container::row().align_items(AlignItems::CENTER),
@@ -197,7 +213,7 @@ fn build_branch_map(tree: &mut UiTree, canvas: WidgetId, workers: &[&Worker], re
                 symbol: "⎇",
                 title: &branch,
                 color,
-                count: members.len(),
+                count: format!("{} 体", members.len()),
                 waiting,
                 warning: conflict.as_deref(),
             },
@@ -207,18 +223,27 @@ fn build_branch_map(tree: &mut UiTree, canvas: WidgetId, workers: &[&Worker], re
 }
 
 fn build_state_map(tree: &mut UiTree, canvas: WidgetId, workers: &[&Worker], reg: &mut Registry) {
-    type StateCluster = (&'static str, &'static str, Color, fn(&Worker) -> bool);
+    let theme = tree.theme().clone();
+    type StateCluster = (
+        &'static str,
+        &'static str,
+        Option<Tone>,
+        fn(&Worker) -> bool,
+    );
     let clusters: [StateCluster; 4] = [
-        ("!", "判断待ち", YELLOW, |w| {
+        ("!", "承認・入力待ち", Some(Tone::Warning), |w| {
             w.need().is_some_and(|n| n.tier() == Tier::Decision)
         }),
-        ("×", "要確認（失敗）", RED, |w| {
+        ("×", "失敗", Some(Tone::Critical), |w| {
             w.state == State::Error
         }),
-        ("●", "作業中", GREEN, |w| w.state == State::Running),
-        ("✓", "完了", GRAY, |w| w.state == State::Finished),
+        ("●", "実行中", Some(Tone::Success), |w| {
+            w.state == State::Running
+        }),
+        ("✓", "完了", None, |w| w.state == State::Finished),
     ];
-    for (symbol, title, color, pred) in clusters {
+    for (symbol, title, tone, pred) in clusters {
+        let color = ink(&theme, tone);
         let members: Vec<&Worker> = workers.iter().copied().filter(|w| pred(w)).collect();
         if members.is_empty() {
             continue;
@@ -234,7 +259,7 @@ fn build_state_map(tree: &mut UiTree, canvas: WidgetId, workers: &[&Worker], reg
                 symbol,
                 title,
                 color,
-                count: members.len(),
+                count: format!("{} 体", members.len()),
                 waiting: 0,
                 warning: None,
             },
@@ -247,7 +272,10 @@ struct HubInfo<'a> {
     symbol: &'a str,
     title: &'a str,
     color: Color,
-    count: usize,
+    /// How many workers the hub holds, in words: 「配下 N 体」 for a parent
+    /// (its whole tree), 「N 体」 for a cluster.
+    count: String,
+    /// How many of them need attention, its whole tree for a parent.
     waiting: usize,
     warning: Option<&'a str>,
 }
@@ -273,7 +301,7 @@ fn root_hub(tree: &mut UiTree, row: WidgetId, info: HubInfo<'_>) -> WidgetId {
                 bottom: length(8.0),
             },
             size: LayoutSize {
-                width: length(196.0),
+                width: length(crate::appearance::font(HUB_WIDTH)),
                 height: auto(),
             },
             flex_shrink: 0.0,
@@ -281,30 +309,33 @@ fn root_hub(tree: &mut UiTree, row: WidgetId, info: HubInfo<'_>) -> WidgetId {
         })
         .background(Role::SurfaceAlt)
         .border(1.5, color)
-        .radius(10.0),
+        .radius(10.0)
+        .focus_group(true),
     );
+    let waits = (waiting > 0).then(|| format!("要対応 {waiting}"));
+    let name = joined(
+        &[
+            title,
+            &count,
+            waits.as_deref().unwrap_or(""),
+            warning.unwrap_or(""),
+        ],
+        "、",
+    );
+    tree.set_accessible_label(hub, name);
     let head = tree.insert(
         Some(hub),
         Container::row()
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(6.0)),
     );
-    tree.insert(
-        Some(head),
-        Label::new(symbol)
-            .font_size(crate::appearance::font(13.0))
-            .weight(700)
-            .color(color),
-    );
+    tree.insert(Some(head), Text::Heading.label(symbol).color(color));
     let slot = tree.insert(Some(head), Container::new(fill_remaining()));
     tree.insert(
         Some(slot),
-        Label::new(title)
-            .font_size(crate::appearance::font(12.0))
-            .weight(700)
-            .truncation(Truncation::Tail),
+        Text::Heading.label(title).truncation(Truncation::Tail),
     );
-    tree.insert(Some(head), Badge::count(count as u32).tone(Tone::Neutral));
+    caption(tree, hub, count);
     if waiting > 0 {
         tree.insert(
             Some(hub),
@@ -315,6 +346,22 @@ fn root_hub(tree: &mut UiTree, row: WidgetId, info: HubInfo<'_>) -> WidgetId {
         tree.insert(Some(hub), Tag::new(warning).tone(Tone::Warning));
     }
     hub
+}
+
+/// Every worker the map draws under `children` (theirs included), down the
+/// tree: what a parent's hub counts.
+fn descendants<'a>(all: &'a [Worker], filter: &Filter, children: &[&'a Worker]) -> Vec<&'a Worker> {
+    let mut found = Vec::new();
+    let mut next: Vec<&Worker> = children.to_vec();
+    while let Some(worker) = next.pop() {
+        found.push(worker);
+        next.extend(
+            all.iter()
+                .filter(|w| w.parent == Some(worker.pane))
+                .filter(|w| leads_to_match(all, filter, w)),
+        );
+    }
+    found
 }
 
 /// Whether `worker` matches the filter, or one of its workers does, down
@@ -389,9 +436,32 @@ fn connect_flat_list(tree: &mut UiTree, row: WidgetId, members: &[&Worker], reg:
     }
 }
 
+/// What a worker node is named by for assistive technology: the worker, its
+/// state, kind, model and branch, its update and its task.
+pub(super) fn node_name(worker: &Worker) -> String {
+    let model = if worker.is_agent() {
+        worker.model_line()
+    } else {
+        String::new()
+    };
+    joined(
+        &[
+            &one_line(&worker.label),
+            worker.status().title(),
+            &one_line(&worker.kind),
+            &model,
+            &one_line(&worker.branch),
+            &one_line(&worker.since),
+            &one_line(&worker.task),
+        ],
+        "、",
+    )
+}
+
 fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg: &mut Registry) {
-    let (symbol, color) = mark(worker);
-    let border_color = if muted { GRAY } else { color };
+    let theme = tree.theme().clone();
+    let (symbol, color) = mark(&theme, worker);
+    let border_color = if muted { ink(&theme, None) } else { color };
     let node = tree.insert(
         Some(row),
         Container::new(Style {
@@ -404,7 +474,7 @@ fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg
                 bottom: length(7.0),
             },
             size: LayoutSize {
-                width: length(296.0),
+                width: length(crate::appearance::font(NODE_WIDTH)),
                 height: auto(),
             },
             flex_shrink: 0.0,
@@ -413,8 +483,10 @@ fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg
         .background(Role::SurfaceAlt)
         .border(1.0, border_color)
         .radius(8.0)
-        .clip(true),
+        .clip(true)
+        .focus_group(true),
     );
+    tree.set_accessible_label(node, node_name(worker));
     if !muted {
         reg.marks
             .push((node, worker.pane, Mark::Node { normal: color }));
@@ -428,15 +500,12 @@ fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg
     );
     tree.insert(
         Some(head),
-        Label::new(symbol)
-            .font_size(crate::appearance::font(12.0))
-            .weight(700)
-            .color(color),
+        Text::Body.label(symbol).weight(STRONG).color(color),
     );
     let slot = tree.insert(Some(head), Container::new(fill_remaining()));
-    let title = Label::new(one_line(&worker.label))
-        .font_size(crate::appearance::font(12.0))
-        .weight(700)
+    let title = Text::Body
+        .label(one_line(&worker.label))
+        .weight(STRONG)
         .truncation(Truncation::Tail);
     tree.insert(
         Some(slot),
@@ -471,9 +540,8 @@ fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg
     if !worker.task.is_empty() {
         tree.insert(
             Some(node),
-            Label::new(one_line(&worker.task))
-                .font_size(crate::appearance::font(12.0))
-                .color(Role::Muted)
+            Text::Note
+                .label(one_line(&worker.task))
                 .truncation(Truncation::Tail),
         );
     }

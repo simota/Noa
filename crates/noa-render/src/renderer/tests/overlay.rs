@@ -62,6 +62,26 @@ fn search_prompt_display_text_reports_no_matches_for_non_empty_query() {
     assert_eq!(text, "Find: needle\u{258F} no matches");
 }
 
+// SRCH-2: while the typed text has not been searched yet, the previous
+// query's count is replaced by a pending mark.
+#[test]
+fn search_prompt_shows_pending_instead_of_a_stale_count() {
+    let mut search = SearchState::default();
+    search.set_query(
+        "need".to_string(),
+        Vec::new(),
+        noa_grid::SearchAnchor::Backward(SelectionPoint::new(0, 0)),
+    );
+    assert_eq!(
+        search_prompt_display_text("needle", 0, &search, 30),
+        "Find: needle\u{258F} \u{2026}"
+    );
+    assert_eq!(
+        search_prompt_display_text("need", 0, &search, 30),
+        "Find: need\u{258F} no matches"
+    );
+}
+
 #[test]
 fn search_prompt_caret_matches_rendered_cells_after_truncation() {
     let mut no_matches = SearchState::default();

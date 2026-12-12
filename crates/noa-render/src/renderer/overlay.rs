@@ -35,13 +35,19 @@ pub(super) fn append_search_prompt_instances(
     ));
     let mut cells = search_prompt_segment_cells(&text, text_color);
 
-    // Dim the trailing status suffix (` {i}/{n}` or ` no matches`) so it reads
-    // as secondary to the query — same muted tone as palette hints. The suffix
-    // is all narrow ASCII, so its column count equals its char count, and it
-    // always sits at the very end even after the front-drop clamp below (which
-    // only removes leading cells).
+    // Dim the trailing ` {i}/{n}` counter so it reads as secondary to the
+    // query — same muted tone as palette hints. ` no matches` keeps the full
+    // text colour: it is the answer, not a detail (SRCH-2). The suffix is
+    // narrow, so its column count equals its char count, and it always sits
+    // at the very end even after the front-drop clamp below (which only
+    // removes leading cells).
     let muted_color = to_u8_color(surface_output_rgba(style.muted_fg(), target_format_is_srgb));
     let suffix_cols = search_prompt_suffix_cols(buffer, &snap.search);
+    let suffix_color = if search_prompt_has_no_matches(buffer, &snap.search) {
+        text_color
+    } else {
+        muted_color
+    };
 
     // Second safety clamp: char-level truncation above can still overflow
     // the column count once double-width glyphs expand into a trailing
@@ -53,7 +59,7 @@ pub(super) fn append_search_prompt_instances(
     }
     let counter_start = cells.len().saturating_sub(suffix_cols);
     for cell in &mut cells[counter_start..] {
-        cell.color = muted_color;
+        cell.color = suffix_color;
     }
     let x_start = cols - cells.len() as u16;
 
@@ -1032,11 +1038,23 @@ fn search_prompt_visible_text<'a>(
     (&before[start..], &after[..end])
 }
 
-/// The trailing status suffix of the search prompt. A non-empty query with no
-/// hits gets a readable state instead of an ambiguous `0/0`; otherwise the
-/// suffix is the 1-based active index / total match count.
+/// Whether the prompt's answer is "no matches": the typed query has been
+/// searched and found nothing.
+fn search_prompt_has_no_matches(buffer: &str, search: &SearchState) -> bool {
+    !buffer.is_empty() && buffer == search.query() && search.matches().is_empty()
+}
+
+/// The trailing status suffix of the search prompt. While the typed text
+/// differs from the last searched query (the search is still running) it is
+/// ` …`, so the previous query's count is never shown as this one's
+/// (SRCH-2). A searched query with no hits gets a readable state instead of
+/// an ambiguous `0/0`; otherwise the suffix is the 1-based active index /
+/// total match count.
 pub(super) fn search_prompt_suffix(buffer: &str, search: &SearchState) -> String {
-    if !buffer.is_empty() && !search.query().is_empty() && search.matches().is_empty() {
+    if !search.query().is_empty() && buffer != search.query() {
+        return " \u{2026}".to_string();
+    }
+    if search_prompt_has_no_matches(buffer, search) {
         return " no matches".to_string();
     }
 
@@ -1045,8 +1063,8 @@ pub(super) fn search_prompt_suffix(buffer: &str, search: &SearchState) -> String
     format!(" {current}/{total}")
 }
 
-/// Column count of the search prompt's status suffix (all narrow ASCII, so
-/// columns == chars).
+/// Column count of the search prompt's status suffix (all narrow — ASCII
+/// and "…" — so columns == chars).
 pub(super) fn search_prompt_suffix_cols(buffer: &str, search: &SearchState) -> usize {
     search_prompt_suffix(buffer, search).chars().count()
 }

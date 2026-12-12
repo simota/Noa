@@ -105,6 +105,15 @@ fn press(screen: &mut Discussion, text: &mut TextStore, key: noa_gpui_core::Key)
     screen.prepare(window(), text);
 }
 
+/// Runs every animation to its end, as the frames of the next second do: a
+/// dialog that was answered is gone after it.
+fn settle(screen: &mut Discussion, text: &mut TextStore) {
+    let later = screen.tree.now() + 5.0;
+    screen.tree.set_now(later);
+    screen.animate(later, text);
+    screen.prepare(window(), text);
+}
+
 fn rect(tree: &UiTree, id: WidgetId) -> [f32; 4] {
     let origin = tree.window_origin(id).unwrap();
     let size = tree.layout(id).unwrap().rect;
@@ -2178,15 +2187,109 @@ fn the_panes_close_together_once_the_discussion_has_ended() {
     h.deliver(Some(session.clone()));
     open_tools(&mut h.screen, &mut h.text);
     let close = widget_for(&h.screen, &Action::ClosePanes);
+    let button = h.screen.tree.get::<Button>(close).unwrap();
+    assert_eq!(button.label(), CLOSE_PANES_LABEL);
+    assert!(
+        noa_gpui_core::Widget::key_equivalent(button).is_none(),
+        "never on Return"
+    );
+    // Irreversible: a press only asks, in a Critical dialog.
     click(&mut h.screen, &mut h.text, close);
-    // Irreversible: the first press only arms the button.
     assert_eq!(h.drain(), vec![]);
-    let close = widget_for(&h.screen, &Action::ClosePanes);
+    let (alert, _) = h.screen.close_panes_alert.clone().expect("asked first");
+    let asked = h.screen.tree.get::<Alert>(alert).unwrap();
+    assert_eq!(asked.buttons()[0], "キャンセル");
+    assert_eq!(asked.buttons()[1], CLOSE_PANES_CONFIRM);
+    // A double click is no confirmation: the second press meets the dialog.
     click(&mut h.screen, &mut h.text, close);
+    assert_eq!(h.drain(), vec![]);
+    // Escape keeps the panes and gives the focus back to the button.
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Escape);
+    assert!(h.screen.close_panes_alert.is_none());
+    assert_eq!(h.drain(), vec![]);
+    settle(&mut h.screen, &mut h.text);
+    assert_eq!(h.screen.tree.overlays().count(), 0);
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    assert_eq!(h.screen.tree.focused(), Some(close));
+    // Only the button named for the consequence closes them.
+    click(&mut h.screen, &mut h.text, close);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Tab);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Space);
     assert_eq!(h.drain(), vec![Command::ClosePanes]);
+    assert!(h.screen.close_panes_alert.is_none());
+    assert_eq!(
+        h.screen.tree.focused(),
+        Some(widget_for(&h.screen, &Action::ClosePanes))
+    );
     // A stored discussion has no runner and no panes of its own.
     h.deliver_with(Link::Stored(demo_dir("disc-demo-1")), Some(session));
     assert!(!has_widget_for(&h.screen, &Action::ClosePanes));
+}
+
+/// An ended discussion that was held after its rounds, with a draft left in
+/// the composer and the dialog asking to close its panes up.
+fn asking_to_close_panes() -> Harness {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    let mut session = crate::demo::held();
+    assert!(session.hold, "paused after each round");
+    session.closed = true;
+    h.deliver(Some(session));
+    h.set_text(h.screen.composer.area, "下書きの介入");
+    open_tools(&mut h.screen, &mut h.text);
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    click(&mut h.screen, &mut h.text, close);
+    assert!(h.screen.close_panes_alert.is_some());
+    h
+}
+
+#[test]
+fn return_sends_nothing_at_all_while_closing_the_panes_is_asked() {
+    let mut h = asking_to_close_panes();
+    // Return is bound in the window (the next discussion) and the draft is
+    // there to send: while the dialog shows, Return answers it with Cancel.
+    assert!(has_widget_for(&h.screen, &Action::NewDiscussion));
+    let (alert, _) = h.screen.close_panes_alert.clone().unwrap();
+    assert_eq!(
+        h.screen.tree.get::<Alert>(alert).unwrap().focused_control(),
+        0,
+        "the focus starts on Cancel"
+    );
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Enter);
+    assert_eq!(h.drain(), vec![]);
+    assert!(h.screen.close_panes_alert.is_none());
+    assert_eq!(
+        composer::text(&h.screen.tree, &h.screen.composer),
+        "下書きの介入"
+    );
+    settle(&mut h.screen, &mut h.text);
+    // Space on the button focused first cancels too.
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    click(&mut h.screen, &mut h.text, close);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Space);
+    assert_eq!(h.drain(), vec![]);
+    assert!(h.screen.close_panes_alert.is_none());
+    settle(&mut h.screen, &mut h.text);
+    // Without the dialog, the same Return does reach the window's default.
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Enter);
+    assert_eq!(h.drain(), vec![Command::NewDiscussion]);
+}
+
+#[test]
+fn the_question_about_the_panes_goes_when_the_discussion_does() {
+    let mut h = asking_to_close_panes();
+    let mut same = (*h.screen.session.clone().unwrap()).clone();
+    same.rev += 1;
+    h.deliver(Some(same.clone()));
+    assert!(h.screen.close_panes_alert.is_some(), "an update keeps it");
+    let mut other = same;
+    other.id = discussion::model::types::SessionId::new("disc-other");
+    h.deliver(Some(other));
+    assert!(h.screen.close_panes_alert.is_none());
+    assert_eq!(h.screen.tree.overlays().count(), 0);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Tab);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Space);
+    assert!(!h.drain().contains(&Command::ClosePanes));
 }
 
 #[test]

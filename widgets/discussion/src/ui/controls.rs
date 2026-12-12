@@ -106,38 +106,18 @@ impl Discussion {
         }
         if !read_only {
             if session.closed {
-                let armed = self.close_panes_armed;
                 let close = self.tree.insert(
                     Some(controls),
-                    destructive::button(if armed {
-                        "もう一度押して終了"
-                    } else {
-                        "ペインをすべて終了"
-                    })
-                    .control_size(ControlSize::Small)
-                    .tooltip("司会とパネリストのペインを Noa でまとめて閉じます。中のエージェントも終了し、元に戻せません"),
+                    destructive::button(super::CLOSE_PANES_LABEL)
+                        .control_size(ControlSize::Small)
+                        .tooltip("司会とパネリストのペインを Noa でまとめて閉じ、中のエージェントを終了します。確認が出ます"),
                 );
-                destructive::set_armed(&mut self.tree, close, armed);
+                destructive::set_armed(&mut self.tree, close, false);
                 self.tree.set_accessible_label(
                     close,
-                    if armed {
-                        "もう一度押すと、司会とパネリストのペインをすべて終了します"
-                    } else {
-                        "司会とパネリストのペインをすべて終了（確認あり）"
-                    },
+                    "司会とパネリストのペインをすべて閉じ、エージェントを終了する（確認あり）",
                 );
                 self.actions.push((close, Action::ClosePanes));
-                if armed {
-                    caption(
-                        &mut self.tree,
-                        controls,
-                        "ペインの中のエージェントも終了し、元に戻せません",
-                    );
-                    let keep = self.tree.insert(Some(controls), small("取り消し"));
-                    self.tree
-                        .set_accessible_label(keep, "ペインの終了を取り消す");
-                    self.actions.push((keep, Action::DisarmClosePanes));
-                }
             } else {
                 let end = self.tree.insert(Some(controls), small("議論を終える"));
                 self.actions.push((end, Action::Close));

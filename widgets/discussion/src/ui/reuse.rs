@@ -63,7 +63,7 @@ impl Discussion {
         match self.source {
             Source::Live(_) => self.send(Command::NewDiscussion, ""),
             Source::Demo => {
-                self.switched(true);
+                self.switched(true, text);
                 self.session = None;
                 self.apply_pending_reuse(text);
                 self.rebuild(text);

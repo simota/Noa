@@ -705,7 +705,7 @@ pub(in crate::app) fn tab_bar_geometry(metrics: noa_font::Metrics) -> (u32, u32)
 }
 
 /// Paint the non-macOS in-window tab bar across the top of the surface,
-/// starting at `x` (right of the sidebar band). `titles` are the OS window's
+/// starting at `x` (right of the sidebar band). `tabs` are the OS window's
 /// tabs in order; `active` is the one being drawn.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn draw_tab_bar(
@@ -715,7 +715,7 @@ pub(in crate::app) fn draw_tab_bar(
     view: &wgpu::TextureView,
     surface_size: PixelSize,
     x: u32,
-    titles: &[String],
+    tabs: &[super::super::linux_tabs::BarTab],
     active: usize,
 ) {
     let metrics = gpu.fonts.get(font_px).metrics();
@@ -751,10 +751,11 @@ pub(in crate::app) fn draw_tab_bar(
             rgb_from_rgba(style.muted_fg()),
             rgb_from_rgba(style.surface_fg()),
             rgb_from_rgba(style.accent()),
+            crate::chrome::overlay_danger(theme, &style),
             rgb_from_rgba(style.surface_bg()),
             theme.default_bg,
         );
-        let text = super::super::linux_tabs::tab_bar_row_ansi(titles, active, cols, &tones);
+        let text = super::super::linux_tabs::tab_bar_row_ansi(tabs, active, cols, &tones);
         let fg = rgb_from_rgba(style.muted_fg());
         let bg = rgb_from_rgba(style.surface_bg());
         let mut term = Terminal::new(GridSize::new(cols, 1));

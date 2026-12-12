@@ -1447,7 +1447,7 @@ impl App {
             );
         }
         #[cfg(not(target_os = "macos"))]
-        if let Some(((titles, active), x)) = tab_bar.as_ref() {
+        if let Some(((tabs, active), x)) = tab_bar.as_ref() {
             let surface_size = PixelSize {
                 w: state.surface_config.width,
                 h: state.surface_config.height,
@@ -1459,7 +1459,7 @@ impl App {
                 &view,
                 surface_size,
                 *x,
-                titles,
+                tabs,
                 *active,
             );
         }

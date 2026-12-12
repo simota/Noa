@@ -36,6 +36,7 @@ pub use renderer::{
     confirm_dialog_layout, paint_startup_frame, renderer_construction_count,
     search_prompt_caret_col,
 };
+pub use renderer::{copy_mode_badge_inks, copy_mode_badge_text};
 pub use shared::{GlyphAtlasCache, PipelineCache, SharedGlyphAtlases, SharedPipelines};
 pub use snapshot::{
     CommandPaletteSnapshot, ConfirmDialogSnapshot, FrameSnapshot, FrameSnapshotRecycle, HoverLink,

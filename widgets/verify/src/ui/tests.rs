@@ -1447,6 +1447,84 @@ fn every_column_of_six_verifiers_fits_at_150_percent_in_every_width() {
     }
 }
 
+/// Where the grid's verifier cells crowd each other at `width`: a cell's
+/// lines within a visible gap of the next column's, or a line broken
+/// inside a word. Empty in the stacked form.
+fn crowded_cells(screen: &mut Verify, width: f32, text: &mut TextStore) -> Vec<String> {
+    lay_out_with_text(screen, (width, 800.0), text);
+    if !screen.matrix_grid {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let one_line = crate::appearance::font(12.0) * 2.4;
+    let gap = crate::appearance::space(6.0);
+    let mut rows: std::collections::BTreeMap<String, Vec<noa_gpui_scene::Rect>> =
+        Default::default();
+    for (id, action) in &screen.actions {
+        let Action::ShowResultEvidence(part, criterion) = action else {
+            continue;
+        };
+        let Some(rect) = screen.tree.window_rect(*id) else {
+            continue;
+        };
+        rows.entry(criterion.clone()).or_default().push(rect);
+        for line in screen.tree.children(*id) {
+            if let Some(label) = screen.tree.get::<Label>(*line)
+                && screen.tree.window_rect(*line).unwrap().height > one_line
+            {
+                out.push(format!(
+                    "{width}: {criterion} {part} wraps {}",
+                    label.text()
+                ));
+            }
+        }
+    }
+    for (criterion, mut cells) in rows {
+        cells.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for pair in cells.windows(2) {
+            if pair[1].x - pair[0].right() < gap {
+                out.push(format!(
+                    "{width}: {criterion} {:?} touches {:?}",
+                    pair[0], pair[1]
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn neighbouring_verifier_columns_keep_a_gap_or_stack() {
+    let (mut screen, _link) = live_with(crate::demo::session());
+    let mut text = TextStore::new(Default::default());
+    for width in (SMALLEST.0 as u32..=1440).step_by(20) {
+        assert_eq!(
+            crowded_cells(&mut screen, width as f32, &mut text),
+            Vec::<String>::new()
+        );
+    }
+}
+
+#[test]
+fn at_150_percent_neighbouring_verifier_columns_keep_a_gap_or_stack() {
+    if !at_large_text("ui::tests::at_150_percent_neighbouring_verifier_columns_keep_a_gap_or_stack")
+    {
+        return;
+    }
+    let (mut screen, _link) = live_with(crate::demo::session());
+    let mut text = TextStore::new(Default::default());
+    let mut grids = 0;
+    for width in (SMALLEST.0 as u32..=1600).step_by(20) {
+        assert_eq!(
+            crowded_cells(&mut screen, width as f32, &mut text),
+            Vec::<String>::new()
+        );
+        grids += usize::from(screen.matrix_grid);
+    }
+    // Wide enough, it is still a grid.
+    assert!(grids > 0);
+}
+
 /// Runs the test `name` again in a child process whose saved text scale is
 /// 150 % (the scale is read once per process); `true` in that child.
 fn at_large_text(name: &str) -> bool {

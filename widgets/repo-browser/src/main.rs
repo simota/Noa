@@ -106,7 +106,7 @@ const USAGE: &str = "usage: repo-browser [--demo] [--worktree=PATH] [--base=REF]
                      --base sets the initial comparison ref for discovered repositories; --worktree selects the intended worktree;\n  \
                      comparison refs may name branches, remotes, tags or commits (not with --demo);\n  \
                      --merge shows a predicted merge conflict, --commit the newest commit, \
-                     --composer quotes the selection into the review prompt\n  --keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
+                     --composer quotes the selection into the review prompt\n  --keys=SEQ and --click=X,Y (logical px; --demo only) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
 const DEFAULT_SIZE: (u32, u32) = (1440, 900);
 const SNAPSHOT_SCALE: f32 = 2.0;
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(3);
@@ -185,56 +185,100 @@ fn render_snapshot(
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-fn main() -> Result<(), String> {
-    if appearance::run_if_requested()? {
-        return Ok(());
-    }
-    let mut snapshot_path = None;
-    let mut demo = false;
-    let mut composer = false;
-    let mut view = None;
-    let mut worktree = None;
-    let mut base = None;
-    let mut size = DEFAULT_SIZE;
-    let mut script = keys::Script::default();
+/// The command line, checked.
+#[derive(Debug, Default)]
+struct Args {
+    snapshot_path: Option<PathBuf>,
+    demo: bool,
+    composer: bool,
+    view: Option<String>,
+    worktree: Option<String>,
+    base: Option<String>,
+    size: (u32, u32),
+    script: keys::Script,
+    help: bool,
+}
 
-    for arg in std::env::args().skip(1) {
+/// Reads the arguments after the program name. Scripted input (`--keys`,
+/// `--click`) is refused unless the snapshot shows the demo: a live snapshot
+/// holds the running Noa's channel, and a scripted click on "ペインを開く" or
+/// "送信" would focus or type into a real pane.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut parsed = Args {
+        size: DEFAULT_SIZE,
+        ..Args::default()
+    };
+    let mut scripted = false;
+    for arg in args {
         if let Some(path) = arg.strip_prefix("--snapshot=") {
-            snapshot_path = Some(PathBuf::from(path));
-        } else if script.arg(&arg).map_err(|e| format!("{e}\n{USAGE}"))? {
-            // --keys / --click
+            parsed.snapshot_path = Some(PathBuf::from(path));
+        } else if parsed
+            .script
+            .arg(&arg)
+            .map_err(|e| format!("{e}\n{USAGE}"))?
+        {
+            scripted = true;
         } else if let Some(raw) = arg.strip_prefix("--size=") {
-            size = parse_size(raw)?;
+            parsed.size = parse_size(raw)?;
         } else if let Some(path) = parse_worktree_arg(&arg) {
-            worktree = Some(path?);
+            parsed.worktree = Some(path?);
         } else if let Some(reference) = arg.strip_prefix("--base=") {
-            base = Some(parse_base(reference)?);
+            parsed.base = Some(parse_base(reference)?);
         } else if arg == "--composer" {
-            composer = true;
+            parsed.composer = true;
         } else if arg == "--merge" || arg == "--commit" {
-            if view.is_some() {
+            if parsed.view.is_some() {
                 return Err(format!("--merge and --commit exclude each other\n{USAGE}"));
             }
-            view = Some(arg);
+            parsed.view = Some(arg);
         } else if arg == "--demo" {
-            demo = true;
+            parsed.demo = true;
         } else if arg == "--help" || arg == "-h" {
-            println!("{USAGE}");
-            return Ok(());
+            parsed.help = true;
+            return Ok(parsed);
         } else {
             return Err(format!("unknown option {arg:?}\n{USAGE}"));
         }
     }
 
-    if demo && base.is_some() {
+    if parsed.demo && parsed.base.is_some() {
         return Err(format!(
             "--base cannot be used with --demo (demo comparisons use main)\n{USAGE}"
         ));
     }
-
-    script
-        .needs_snapshot(snapshot_path.is_some())
+    parsed
+        .script
+        .needs_snapshot(parsed.snapshot_path.is_some())
         .map_err(|e| format!("{e}\n{USAGE}"))?;
+    if scripted && !parsed.demo {
+        return Err(format!(
+            "--keys and --click need --demo: a live snapshot is connected to the running Noa, \
+             which scripted input must never reach\n{USAGE}"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn main() -> Result<(), String> {
+    if appearance::run_if_requested()? {
+        return Ok(());
+    }
+    let Args {
+        snapshot_path,
+        demo,
+        composer,
+        view,
+        mut worktree,
+        base,
+        size,
+        script,
+        help,
+    } = parse_args(std::env::args().skip(1))?;
+    if help {
+        println!("{USAGE}");
+        return Ok(());
+    }
+
     if let Some(path) = snapshot_path {
         let view = match view.as_deref() {
             Some("--merge") => SnapshotView::Merge,
@@ -256,6 +300,7 @@ fn main() -> Result<(), String> {
             screen
         } else {
             // The live feed stays connected until the selection's text is in.
+            // No script reaches this screen (`parse_args` refuses one).
             RepoBrowser::live_snapshot(
                 if base.is_some() {
                     live::start_with_base(worktree.clone(), base.clone(), || {})
@@ -322,6 +367,31 @@ mod tests {
         }
         assert!(parse_worktree_arg("--base=develop").is_none());
         assert!(parse_worktree_arg("--repository=/repo").is_none());
+    }
+
+    fn args(list: &[&str]) -> Result<Args, String> {
+        parse_args(list.iter().map(|a| (*a).to_owned()))
+    }
+
+    #[test]
+    fn scripted_input_is_refused_unless_the_snapshot_shows_the_demo() {
+        for script in ["--keys=<Tab><Space>", "--click=120,48"] {
+            for live in [
+                vec!["--snapshot=/tmp/x.png", script],
+                vec![script, "--snapshot=/tmp/x.png", "--worktree=/repo"],
+                vec!["--snapshot=/tmp/x.png", "--commit", script, "--base=main"],
+            ] {
+                let error = args(&live).unwrap_err();
+                assert!(error.contains("need --demo"), "{live:?}: {error}");
+            }
+            assert!(args(&[script]).is_err(), "without --snapshot");
+            let demo = args(&["--demo", "--snapshot=/tmp/x.png", script]).unwrap();
+            assert!(demo.demo && demo.snapshot_path.is_some());
+            assert_ne!(demo.script, keys::Script::default());
+        }
+        let live = args(&["--snapshot=/tmp/x.png", "--worktree=/repo"]).unwrap();
+        assert!(!live.demo);
+        assert_eq!(live.script, keys::Script::default(), "nothing scripted");
     }
 
     #[test]

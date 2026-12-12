@@ -49,7 +49,9 @@ In a window shorter than about 760 px (more at larger text) the overview card
 keeps its counts, states and actions but closes its explanations, so the
 areas start inside the window; **説明を表示** opens them. The window narrows to
 720 × 640; when it is too narrow for the list and the details side by side, the
-details take the list's place until you close them (`Esc`).
+details take the list's place until you close them (`Esc` or **詳細を閉じる**);
+the focus then returns to the row they were opened from, so Tab goes on down
+the list.
 
 | Area | Examples of recognized entry points |
 |---|---|

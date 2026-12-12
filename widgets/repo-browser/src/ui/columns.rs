@@ -6,14 +6,15 @@
 //! person as tags, then the rest as a muted note, on one line while they fit; the
 //! tags and note wrap onto a second line instead of being cut, and the name is cut
 //! at its tail. Each row is pressed as a whole and is announced by its full title.
-//! A list with rows below its fold says how many under it.
+//! A list with rows below its fold says how many under it. The keyboard steps
+//! through a list as the table it replaced did: ↑↓, Home/End, PageUp/PageDown.
 
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, FlexWrap, Overflow, Rect as LayoutRect, Size as LayoutSize, auto,
     length, percent,
 };
 use noa_gpui_core::widgets::{Container, Label, Pressable, ScrollView, Truncation};
-use noa_gpui_core::{Role, Style, UiTree, WidgetId};
+use noa_gpui_core::{Key, Role, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 
 use crate::chrome::look::{Look, state_mark};
@@ -23,6 +24,11 @@ use crate::chrome::text::Text;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Row<K> {
     pub kind: K,
+    /// What the row stands for whatever its place: a repository's root, a
+    /// worktree's cwd, a file's cwd and path, a commit's cwd and SHA. A list
+    /// rebuilt after a refresh gives the focus back to the row with the same
+    /// identity, not to whatever row now has the old one's place.
+    pub id: String,
     pub name: String,
     pub states: Vec<Look>,
     pub note: String,
@@ -109,7 +115,7 @@ impl<K: Clone + PartialEq> List<K> {
             .focused()
             .and_then(|f| self.rows.iter().position(|&id| id == f))
             .and_then(|at| self.shown.get(at))
-            .map(|row| row.kind.clone());
+            .map(|row| row.id.clone());
         for child in tree.children(self.list).to_vec() {
             tree.remove(child, text);
         }
@@ -122,7 +128,7 @@ impl<K: Clone + PartialEq> List<K> {
         }
         for row in &rows {
             let id = insert_row(tree, self.list, row);
-            if focused.as_ref() == Some(&row.kind) {
+            if focused.as_ref() == Some(&row.id) {
                 tree.set_focus(Some(id));
             }
             self.rows.push(id);
@@ -170,11 +176,47 @@ impl<K: Clone + PartialEq> List<K> {
         self.shown.get(at).map(|row| &row.kind)
     }
 
+    /// The row a vertical move key goes to from the focused row of this list:
+    /// ↑↓ one row, Home/End the first and last, PageUp/PageDown as many rows
+    /// as the list shows at once; it stays at either end. None when the key
+    /// is another or no row of this list has the focus.
+    pub fn step(&self, tree: &UiTree, key: Key) -> Option<K> {
+        let at = tree
+            .focused()
+            .and_then(|f| self.rows.iter().position(|&id| id == f))?;
+        let last = self.shown.len().checked_sub(1)?;
+        let page = self.page(tree);
+        let to = match key {
+            Key::ArrowUp => at.saturating_sub(1),
+            Key::ArrowDown => (at + 1).min(last),
+            Key::Home => 0,
+            Key::End => last,
+            Key::PageUp => at.saturating_sub(page),
+            Key::PageDown => (at + page).min(last),
+            _ => return None,
+        };
+        self.shown.get(to).map(|row| row.kind.clone())
+    }
+
+    /// How many rows the list shows whole at once; at least one.
+    fn page(&self, tree: &UiTree) -> usize {
+        let Some(view) = tree.window_rect(self.scroll) else {
+            return 1;
+        };
+        self.rows
+            .iter()
+            .filter_map(|&row| tree.window_rect(row))
+            .filter(|row| row.y >= view.y - 0.5 && row.y + row.height <= view.y + view.height + 0.5)
+            .count()
+            .max(1)
+    }
+
     pub fn row_of(&self, kind: &K) -> Option<WidgetId> {
         let at = self.shown.iter().position(|row| row.kind == *kind)?;
         self.rows.get(at).copied()
     }
 
+    #[cfg(test)]
     pub fn shown(&self) -> &[Row<K>] {
         &self.shown
     }

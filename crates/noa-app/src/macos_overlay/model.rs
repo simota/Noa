@@ -902,7 +902,8 @@ mod tests {
     fn selected_row_and_accent_colors_meet_the_contrast_floor_for_a_real_theme() {
         let theme = crate::theme::resolve_theme(Some("3024 Day"));
         let style = noa_render::OverlayStyle::from_theme(&theme);
-        let colors = OverlayColors::from_style(&style, crate::chrome::palette().dot_red);
+        let colors =
+            OverlayColors::from_style(&style, crate::chrome::overlay_danger(&theme, &style));
 
         const WCAG_AA_LARGE_TEXT_FLOOR: f32 = 3.0;
         let selected_contrast =

@@ -1028,14 +1028,7 @@ pub(in crate::app) fn draw_theme_settings_card(
     let theme = active_theme(&gpu.theme, &gpu.preview_theme);
     let style = OverlayStyle::from_theme(theme);
     {
-        let colors = CardColors {
-            muted: rgb_from_rgba(style.muted_fg()),
-            accent: rgb_from_rgba(style.accent()),
-            danger: crate::chrome::palette().dot_red,
-            selected_bg: rgb_from_rgba(style.selected_bg()),
-            rule: rgb_from_rgba(style.border()),
-        };
-        let text = theme_settings_overlay_text(state, cols, rows, colors);
+        let text = theme_settings_overlay_text(state, cols, rows, card_colors(theme));
         let fg = rgb_from_rgba(style.surface_fg());
         let bg = rgb_from_rgba(style.surface_bg());
         let mut term = Terminal::new(GridSize::new(cols, rows));
@@ -1306,6 +1299,19 @@ struct CardColors {
     selected_bg: Rgb,
     /// Hairline rules between the card's header, body and footer.
     rule: Rgb,
+}
+
+/// The card colors for `theme` — the theme the card is drawn in, so a
+/// previewed theme's card carries its own danger ink, not the committed one.
+fn card_colors(theme: &noa_render::Theme) -> CardColors {
+    let style = OverlayStyle::from_theme(theme);
+    CardColors {
+        muted: rgb_from_rgba(style.muted_fg()),
+        accent: rgb_from_rgba(style.accent()),
+        danger: crate::chrome::overlay_danger(theme, &style),
+        selected_bg: rgb_from_rgba(style.selected_bg()),
+        rule: rgb_from_rgba(style.border()),
+    }
 }
 
 /// Build the overlay's whole content as one ANSI-escaped string, fed through

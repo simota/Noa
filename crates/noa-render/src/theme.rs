@@ -25,6 +25,10 @@ pub const BRAND_ACCENT: Rgb = Rgb::new(0xe8, 0xa3, 0x3d);
 /// the surfaces it is drawn on — enforced by [`accent_on`].
 pub const UI_ACCENT_MIN_CONTRAST: f32 = 3.0;
 
+/// WCAG AA floor for overlay *text* (hints, counters, headings, errors)
+/// against every ground it is drawn on — enforced by [`text_on`].
+pub const OVERLAY_TEXT_MIN_CONTRAST: f32 = 4.5;
+
 /// A resolved terminal color theme: default fg/bg plus the 256-color palette.
 ///
 /// `PartialEq` (WP4): every field is an integer `Rgb`, so value equality is
@@ -235,6 +239,51 @@ pub fn accent_on(accent: Rgb, surfaces: &[Rgb]) -> Rgb {
     out
 }
 
+/// `fg` moved the least distance toward black or white that clears
+/// [`OVERLAY_TEXT_MIN_CONTRAST`] against every one of `grounds` at once;
+/// returned unchanged when it already does. Unlike [`accent_on`], the
+/// direction is chosen for all grounds together: on a mid-tone ground a
+/// per-ground fix can pull one way for the face and the other way for the
+/// selected band and satisfy neither. When neither direction reaches the
+/// floor on every ground, the endpoint with the better worst case wins.
+pub fn text_on(fg: Rgb, grounds: &[Rgb]) -> Rgb {
+    const STEPS: u16 = 32;
+    let worst = |color: Rgb| {
+        grounds
+            .iter()
+            .map(|&ground| contrast_ratio(color, ground))
+            .fold(f32::MAX, f32::min)
+    };
+    if worst(fg) >= OVERLAY_TEXT_MIN_CONTRAST {
+        return fg;
+    }
+    let toward = |endpoint: Rgb| {
+        (1..=STEPS)
+            .map(|step| blend(fg, endpoint, f32::from(step) / f32::from(STEPS)))
+            .find(|&color| worst(color) >= OVERLAY_TEXT_MIN_CONTRAST)
+    };
+    let black = Rgb::new(0, 0, 0);
+    let white = Rgb::new(255, 255, 255);
+    match (toward(black), toward(white)) {
+        (Some(dark), Some(light)) => {
+            if rgb_distance_sq(fg, dark) <= rgb_distance_sq(fg, light) {
+                dark
+            } else {
+                light
+            }
+        }
+        (Some(dark), None) => dark,
+        (None, Some(light)) => light,
+        (None, None) => {
+            if worst(black) >= worst(white) {
+                black
+            } else {
+                white
+            }
+        }
+    }
+}
+
 pub(crate) fn rgba(rgb: Rgb) -> [f32; 4] {
     [
         rgb.r as f32 / 255.0,
@@ -410,7 +459,9 @@ impl OverlayStyle {
     /// - `surface_bg` = 8% of the way from the terminal bg toward its fg — an
     ///   "elevated" surface just distinct from the terminal background;
     /// - `surface_fg` = the theme's default foreground;
-    /// - `muted_fg` = 45% from fg toward bg — dimmed text for hints/counters;
+    /// - `muted_fg` = 45% from fg toward bg — dimmed text for hints/counters —
+    ///   raised to [`OVERLAY_TEXT_MIN_CONTRAST`] against both `surface_bg`
+    ///   and `selected_bg`, the two grounds it is drawn on;
     /// - `border` = 70% from fg toward bg — a low-contrast (~30% fg) outline;
     /// - `accent_bg`/`accent_fg` = the theme's selection colors (selected row).
     pub fn from_theme(theme: &Theme) -> Self {
@@ -420,18 +471,19 @@ impl OverlayStyle {
         // The vivid accent (highlighted-row bar, query-match highlight):
         // the theme's shared UI accent, legible on the card face.
         let accent = accent_on(theme.ui_accent(), &[surface_bg]);
+        // The highlighted row: the elevated surface tinted toward the
+        // accent so the selection reads as an accent-family highlight
+        // (with the 2px bar) without the heavy full-accent fill (D).
+        let selected_bg = blend(surface_bg, accent, 0.20);
         OverlayStyle {
             surface_bg,
             surface_fg: fg,
-            muted_fg: blend(fg, bg, 0.45),
+            muted_fg: text_on(blend(fg, bg, 0.45), &[surface_bg, selected_bg]),
             border: blend(fg, bg, 0.70),
             accent_bg: theme.selection_bg,
             accent_fg: theme.selection_fg,
             accent,
-            // The highlighted row: the elevated surface tinted toward the
-            // accent so the selection reads as an accent-family highlight
-            // (with the 2px bar) without the heavy full-accent fill (D).
-            selected_bg: blend(surface_bg, accent, 0.20),
+            selected_bg,
         }
     }
 
@@ -768,7 +820,10 @@ mod tests {
         assert_eq!(style.surface_fg, theme.default_fg);
         assert_eq!(
             style.muted_fg,
-            blend(theme.default_fg, theme.default_bg, 0.45)
+            text_on(
+                blend(theme.default_fg, theme.default_bg, 0.45),
+                &[style.surface_bg, style.selected_bg]
+            )
         );
         assert_eq!(
             style.border,

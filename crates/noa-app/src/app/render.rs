@@ -1092,9 +1092,11 @@ impl App {
         // R2's accent ring alone still identifies the popup there).
         #[cfg(target_os = "macos")]
         {
+            let overlay_theme = active_theme(&gpu.theme, &gpu.preview_theme);
+            let overlay_style = noa_render::OverlayStyle::from_theme(overlay_theme);
             let colors = crate::macos_overlay::OverlayColors::from_style(
-                &noa_render::OverlayStyle::from_theme(active_theme(&gpu.theme, &gpu.preview_theme)),
-                crate::chrome::palette().dot_red,
+                &overlay_style,
+                crate::chrome::overlay_danger(overlay_theme, &overlay_style),
             );
             let scale = state.window.scale_factor();
             let focused_rect = snapshots

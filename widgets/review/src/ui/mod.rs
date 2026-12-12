@@ -383,6 +383,7 @@ use review::task_links::{self, Origin, SessionKind};
 use review::timeline::Status;
 
 use crate::chrome::controls::control_size;
+use crate::chrome::destructive;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::header::{self, Header};
 use crate::chrome::link;
@@ -497,6 +498,9 @@ pub enum Action {
     FilterComparison(Option<review::model::recheck::Outcome>),
     /// Lists more of the past reviews.
     MorePast,
+    /// Brings the past reviews under a narrow form into view, focusing the
+    /// first one that can be resumed.
+    ShowPast,
     /// Asks to start `agent` on fixing the findings of `scope`: shows what
     /// will start and waits for [`Action::RequestFix`] or [`Action::CancelFix`].
     AskFix {
@@ -654,6 +658,8 @@ pub struct Review {
     starting: bool,
     /// The open alert that asks before the review is ended.
     close_alert: Option<WidgetId>,
+    /// The open alert that asks before the agents' panes are closed.
+    close_panes_alert: Option<WidgetId>,
     built: Option<BuiltKey>,
     /// Which agents are installed: unknown until the background check
     /// reports (always "all" in the demo and in stored views, which stay
@@ -930,6 +936,7 @@ impl Review {
             report_stale: false,
             starting: false,
             close_alert: None,
+            close_panes_alert: None,
             built: None,
             detection: start::Detection::all_installed(),
             installed: None,
@@ -1111,7 +1118,7 @@ impl Review {
             start::actions(&self.start, &mut self.actions);
             start::rebuild_past(
                 &mut self.tree,
-                &self.start,
+                &mut self.start,
                 &self.past,
                 self.past_total,
                 system_now(),
@@ -1826,15 +1833,23 @@ impl Review {
         let new = self.tree.insert(Some(tools), small("新しいレビュー"));
         self.actions.push((new, Action::NewReview));
         if !self.read_only && !session.closed {
-            let close = self.tree.insert(Some(tools), small("レビューを終了"));
+            let close = self.tree.insert(
+                Some(tools),
+                destructive::button("レビューを終了")
+                    .control_size(ControlSize::Small)
+                    .tooltip("総合判定なしで終わります。確認が出ます"),
+            );
+            destructive::set_armed(&mut self.tree, close, false);
             self.actions.push((close, Action::Close));
         }
         if !self.read_only && session.closed {
             let close = self.tree.insert(
                 Some(tools),
-                small("ペインをすべて閉じる")
-                    .tooltip("リードとレビュアーのペインとボードタブを Noa でまとめて閉じます（修正依頼のタブは残します）"),
+                destructive::button("ペインをすべて閉じる")
+                    .control_size(ControlSize::Small)
+                    .tooltip("リードとレビュアーのペインとボードタブを Noa でまとめて閉じます（修正依頼のタブは残します）。確認が出ます"),
             );
+            destructive::set_armed(&mut self.tree, close, false);
             self.actions.push((close, Action::ClosePanes));
         }
         if let Status::Published { .. } = self.timeline
@@ -2477,7 +2492,21 @@ impl Review {
                 }
             }
             Action::Continue => self.send_cmd(Command::Continue),
-            Action::ClosePanes => self.send_cmd(Command::ClosePanes),
+            // Closing the panes ends the agents' sessions in them, so it is
+            // asked first; Return and Escape keep them.
+            Action::ClosePanes => {
+                self.close_panes_alert = Some(
+                    Alert::new("リードとレビュアーのペインを閉じますか？")
+                        .informative_text(
+                            "ボードタブとエージェントのペインを Noa でまとめて閉じ、エージェントは終了します。修正依頼のタブは残ります。ラウンドを追加すると、エージェントを新しく起動します。",
+                        )
+                        .style(AlertStyle::Critical)
+                        .button("キャンセル")
+                        .button("ペインを閉じる")
+                        .cancel_button(0)
+                        .open(&mut self.tree),
+                );
+            }
             Action::OpenOriginalTask => {
                 if let Some(origin) = self.origin.clone() {
                     self.send_cmd(Command::OpenOriginalTask(origin));
@@ -2513,6 +2542,15 @@ impl Review {
             // One more page, reconciled with the folder as it is now:
             // unchanged rows are kept (their lock asked again), changed and
             // new ones read, vanished ones dropped.
+            Action::ShowPast => {
+                let first = self
+                    .actions
+                    .iter()
+                    .find(|(_, a)| matches!(a, Action::ResumePast(_)))
+                    .map(|(id, _)| *id);
+                start::reveal_past(&mut self.tree, &self.start);
+                self.tree.set_focus(first);
+            }
             Action::MorePast => {
                 if let (Source::Live(_) | Source::Snapshot, Some(root)) =
                     (&self.source, self.past_root.clone())
@@ -2730,6 +2768,15 @@ impl Screen for Review {
             self.close_alert = None;
             if answer.button == 1 {
                 self.send_cmd(Command::Close);
+            }
+            return;
+        }
+        if let Some(answer) = message.downcast_ref::<AlertResponse>()
+            && self.close_panes_alert == Some(message.source)
+        {
+            self.close_panes_alert = None;
+            if answer.button == 1 {
+                self.send_cmd(Command::ClosePanes);
             }
             return;
         }

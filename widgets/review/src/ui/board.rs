@@ -399,7 +399,13 @@ pub(super) fn insert(
                 },
                 ..Default::default()
             })
-            .label(format!("{} {}", f.id, f.claim))
+            .label(format!(
+                "{} {} {} {}",
+                f.id,
+                f.severity.label(),
+                f.status.label(),
+                f.claim
+            ))
             .selected(is_selected)
             .radius(8.0),
         );

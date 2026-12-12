@@ -146,7 +146,7 @@ pub(super) fn insert(
         tree.insert(
             Some(line),
             Text::Note
-                .label(label)
+                .label(label.clone())
                 .color(if held { Role::Text } else { Role::Muted })
                 .truncation(Truncation::Tail),
         );
@@ -165,6 +165,7 @@ pub(super) fn insert(
                 row,
                 n,
                 severity_tone(s),
+                format!("{label} · {}", s.label()),
                 Action::ShowCell(id.clone(), Some(s)),
                 actions,
             );
@@ -174,6 +175,7 @@ pub(super) fn insert(
             row,
             total,
             Tone::Neutral,
+            format!("{label} · 合計"),
             Action::ShowCell(id.clone(), None),
             actions,
         );
@@ -328,6 +330,7 @@ fn cell(
     row: WidgetId,
     n: usize,
     tone: Tone,
+    name: String,
     action: Action,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
@@ -345,7 +348,7 @@ fn cell(
             },
             ..Default::default()
         })
-        .label(format!("{n} 件"))
+        .label(format!("{name} {n} 件。この条件で絞り込む"))
         .radius(6.0),
     );
     actions.push((press, action));

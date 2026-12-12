@@ -84,7 +84,36 @@ pub(super) struct Parts {
     pub(super) auto_host: WidgetId,
     pub(super) auto_note: WidgetId,
     note: WidgetId,
+    /// Why the form cannot start yet, by the start button.
+    pub(super) blocker: WidgetId,
+    /// Under each typed path, what is wrong with it.
+    checks: [FieldCheck; 4],
+    /// The line atop a narrow form that points at resumable past reviews
+    /// (the list is under the form there), and how many it counts.
+    pub(super) resume_line: WidgetId,
+    resume_text: WidgetId,
+    pub(super) resume_button: WidgetId,
+    resumable: usize,
+    past_card: WidgetId,
     pub(super) past: WidgetId,
+}
+
+/// A typed path and the line under it that says what is wrong with it.
+#[derive(Clone, Copy)]
+struct FieldCheck {
+    field: WidgetId,
+    error: WidgetId,
+    name: &'static str,
+    slot: Slot,
+}
+
+/// Which typed path a problem is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Slot {
+    Repo,
+    Root,
+    DocumentFile,
+    Workdir,
 }
 
 impl Parts {
@@ -664,9 +693,9 @@ fn card_container() -> Container {
 const PAST_WIDTH: f32 = 380.0;
 const PAST_HEIGHT: f32 = 600.0;
 
-/// The card beside the form that lists the past runs; returns the list's
-/// column.
-fn insert_past_card(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+/// The card beside the form that lists the past runs; returns the card and
+/// the list's column.
+fn insert_past_card(tree: &mut UiTree, parent: WidgetId) -> (WidgetId, WidgetId) {
     let card = tree.insert(
         Some(parent),
         Container::new(Style {
@@ -691,7 +720,7 @@ fn insert_past_card(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
         .radius(10.0),
     );
     super::heading(tree, card, "過去のレビュー");
-    super::scroll_column(tree, card, 12.0)
+    (card, super::scroll_column(tree, card, 12.0))
 }
 
 fn section(tree: &mut UiTree, parent: WidgetId, title: &str) -> WidgetId {
@@ -705,7 +734,27 @@ fn section(tree: &mut UiTree, parent: WidgetId, title: &str) -> WidgetId {
 
 fn field(tree: &mut UiTree, parent: WidgetId, label: &str, placeholder: &str) -> WidgetId {
     caption(tree, parent, label);
-    tree.insert(Some(parent), TextField::new(placeholder, FIELD_WIDTH))
+    let id = tree.insert(Some(parent), TextField::new(placeholder, FIELD_WIDTH));
+    tree.set_accessible_label(id, label);
+    id
+}
+
+/// A path field with the line under it for what is wrong with the path.
+fn checked_field(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    (name, label, placeholder): (&'static str, &str, &str),
+    slot: Slot,
+) -> FieldCheck {
+    let field = field(tree, parent, label, placeholder);
+    let error = tree.insert(Some(parent), Text::Note.label("").wrap(true));
+    tree.set_hidden(error, true);
+    FieldCheck {
+        field,
+        error,
+        name,
+        slot,
+    }
 }
 
 pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
@@ -767,6 +816,20 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     tree.set_hidden(handoff, true);
     let follow_up = tree.insert(Some(card), Container::column().gap(6.0));
     tree.set_hidden(follow_up, true);
+    let resume_line = tree.insert(
+        Some(card),
+        Container::wrapping_row(8.0, 4.0)
+            .align_items(AlignItems::CENTER)
+            .padding(crate::appearance::space(8.0))
+            .background(Role::SurfaceAlt)
+            .radius(6.0),
+    );
+    let resume_text = tree.insert(Some(resume_line), Text::Body.label("").wrap(true));
+    let resume_button = tree.insert(
+        Some(resume_line),
+        Button::new("過去のレビューへ").control_size(ControlSize::Small),
+    );
+    tree.set_hidden(resume_line, true);
     tree.insert(Some(card), Text::Screen.label("新しいレビュー"));
     tree.insert(
         Some(card),
@@ -791,12 +854,17 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(target),
         Container::column().gap(crate::appearance::space(6.0)),
     );
-    let repo = field(
+    let repo_check = checked_field(
         tree,
         git,
-        "リポジトリ（作業ツリー内のパス）",
-        "例: ~/repos/my-app",
+        (
+            "リポジトリ",
+            "リポジトリ（作業ツリー内のパス）",
+            "例: ~/repos/my-app",
+        ),
+        Slot::Repo,
     );
+    let repo = repo_check.field;
     let refs = tree.insert(
         Some(git),
         Container::row().gap(crate::appearance::space(12.0)),
@@ -810,6 +878,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(base_col),
         TextField::new("自動（origin の既定ブランチ）", 300.0),
     );
+    tree.set_accessible_label(base, "比較元");
     let head_col = tree.insert(
         Some(refs),
         Container::column().gap(crate::appearance::space(6.0)),
@@ -819,24 +888,32 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(head_col),
         TextField::new("作業ツリー（未コミットを含む）", 300.0),
     );
+    tree.set_accessible_label(head, "比較先");
     caption(tree, git, "パスの絞り込み（任意・1行に1つ）");
     let filter = tree.insert(
         Some(git),
         TextArea::new("例: crates/noa-app\ndocs/release notes.md").min_lines(2),
     );
+    tree.set_accessible_label(filter, "パスの絞り込み（任意・1行に1つ）");
 
     let files = tree.insert(
         Some(target),
         Container::column().gap(crate::appearance::space(6.0)),
     );
-    let root_dir = field(
+    let root_check = checked_field(
         tree,
         files,
-        "ルートのフォルダ",
-        "例: ~/repos/my-app/crates/store",
+        (
+            "ルートのフォルダ",
+            "ルートのフォルダ",
+            "例: ~/repos/my-app/crates/store",
+        ),
+        Slot::Root,
     );
+    let root_dir = root_check.field;
     caption(tree, files, "パス（任意・1行に1つ。空欄でフォルダ全体）");
     let paths = tree.insert(Some(files), TextArea::new("src/\nCargo.toml").min_lines(2));
+    tree.set_accessible_label(paths, "パス（任意・1行に1つ。空欄でフォルダ全体）");
 
     let document = tree.insert(
         Some(target),
@@ -847,24 +924,35 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(document),
         TextArea::new("レビューしたい設計書・計画・仕様をここに貼り付けます").min_lines(4),
     );
-    let document_file = field(
+    tree.set_accessible_label(text, "文書（貼り付け）");
+    let file_check = checked_field(
         tree,
         document,
-        "またはファイル（本文が空のとき）",
-        "例: ~/repos/my-app/docs/plan.md",
+        (
+            "文書のファイル",
+            "またはファイル（本文が空のとき）",
+            "例: ~/repos/my-app/docs/plan.md",
+        ),
+        Slot::DocumentFile,
     );
+    let document_file = file_check.field;
     // In a row of its own, so it keeps its own width under the field.
     let pick_row = tree.insert(Some(document), Container::row());
     let pick_document = tree.insert(
         Some(pick_row),
         Button::new("選択…").control_size(ControlSize::Small),
     );
-    let document_workdir = field(
+    let workdir_check = checked_field(
         tree,
         document,
-        "作業ディレクトリ（任意・参照用）",
-        "例: ~/repos/my-app",
+        (
+            "作業ディレクトリ",
+            "作業ディレクトリ（任意・参照用）",
+            "例: ~/repos/my-app",
+        ),
+        Slot::Workdir,
     );
+    let document_workdir = workdir_check.field;
     tree.insert(
         Some(target),
         Text::Note.label(
@@ -879,12 +967,15 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         TextArea::new("例: ストアの書き換えです。ロックと再開まわりを重点的に見てください")
             .min_lines(2),
     );
+    tree.set_accessible_label(request, "依頼・重点（任意）");
 
     let lead_col = section(tree, card, "リード（取りまとめ役）");
     let auto_host = tree.insert(
         Some(lead_col),
         Container::row().gap(crate::appearance::space(8.0)),
     );
+    // What the auto assignment did, or why it cannot be used: under it.
+    let auto_note = tree.insert(Some(lead_col), Container::column());
     let lead_row = tree.insert(
         Some(lead_col),
         Container::row()
@@ -967,12 +1058,12 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
     let notes = tree.insert(Some(foot), Container::column().grow(1.0));
     let note = tree.insert(Some(notes), Container::column());
-    let auto_note = tree.insert(Some(notes), Container::column());
+    let blocker = tree.insert(Some(notes), Container::column());
     let start_button = tree.insert(
         Some(foot),
         emphasis::button("レビューを開始", Emphasis::Primary).default_button(true),
     );
-    let past = insert_past_card(tree, cards);
+    let (past_card, past) = insert_past_card(tree, cards);
     let mut parts = Parts {
         root,
         scroll,
@@ -1011,6 +1102,13 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         auto_host,
         auto_note,
         note,
+        blocker,
+        checks: [repo_check, root_check, file_check, workdir_check],
+        resume_line,
+        resume_text,
+        resume_button,
+        resumable: 0,
+        past_card,
         past,
     };
     show_kind(tree, &parts, TargetKind::Git);
@@ -1224,6 +1322,39 @@ fn sync_row_buttons(tree: &mut UiTree, parts: &mut Parts) {
     tree.set_enabled(parts.add_row, parts.panel.len() < MAX_PANEL);
 }
 
+/// Names every agent control by the row it belongs to (the rows' controls
+/// are made again when a kind changes, so this follows each change).
+pub(super) fn name_controls(tree: &mut UiTree, parts: &Parts) {
+    for (id, what) in [
+        (parts.lead, "リードのエージェント"),
+        (parts.lead_setup.model, "リードのモデル"),
+        (parts.lead_setup.effort, "リードのエフォート"),
+    ] {
+        tree.set_accessible_label(id, what);
+    }
+    let removable = parts.panel.len() > MIN_PANEL;
+    for (index, row) in parts.panel.iter().enumerate() {
+        let who = format!("レビュアー {}", index + 1);
+        for (id, what) in [
+            (row.kind, "のエージェント"),
+            (row.setup.model, "のモデル"),
+            (row.setup.effort, "のエフォート"),
+            (row.lens, "の観点"),
+            (row.custom, "の観点（自由記述）"),
+        ] {
+            tree.set_accessible_label(id, format!("{who}{what}"));
+        }
+        tree.set_accessible_label(
+            row.remove,
+            if removable {
+                format!("{who}を削除")
+            } else {
+                format!("{who}を削除（レビュアーは {MIN_PANEL} 体以上必要です）")
+            },
+        );
+    }
+}
+
 /// Adds a row of the last row's kind on the first lens nobody holds yet.
 pub(super) fn add_row(tree: &mut UiTree, parts: &mut Parts) {
     if parts.panel.len() >= MAX_PANEL {
@@ -1390,6 +1521,7 @@ pub(super) fn set_document_file(tree: &mut UiTree, parts: &Parts, path: &Path) {
 }
 
 pub(super) fn actions(parts: &Parts, actions: &mut Vec<(WidgetId, Action)>) {
+    actions.push((parts.resume_button, Action::ShowPast));
     actions.push((parts.start_button, Action::Start));
     actions.push((parts.add_row, Action::AddPanelRow));
     actions.push((parts.pick_document, Action::PickDocument));
@@ -1437,6 +1569,83 @@ pub(super) fn rebuild_note(
     for note in notes.into_iter().flatten() {
         super::note(tree, parts.note, note);
     }
+}
+
+/// What is wrong with each typed path of the form's target, by field. An
+/// empty required field is not wrong yet: the start button says it is
+/// needed ([`show_blocker`]).
+pub(super) fn problems(form: &Form) -> Vec<(Slot, String)> {
+    let typed = |value: &str| !value.trim().is_empty();
+    let mut out = Vec::new();
+    let mut check = |slot, result: Result<PathBuf, String>| {
+        if let Err(why) = result {
+            out.push((slot, why));
+        }
+    };
+    match form.kind {
+        TargetKind::Git if typed(&form.repo) => {
+            check(Slot::Repo, dir_path(&form.repo, "リポジトリ"))
+        }
+        TargetKind::Files if typed(&form.root) => {
+            check(Slot::Root, dir_path(&form.root, "ルートのフォルダ"))
+        }
+        TargetKind::Document => {
+            if !typed(&form.text) && typed(&form.document_file) {
+                check(Slot::DocumentFile, expand(&form.document_file));
+            }
+            if typed(&form.document_workdir) {
+                check(
+                    Slot::Workdir,
+                    dir_path(&form.document_workdir, "作業ディレクトリ"),
+                );
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Shows under each path field what is wrong with it, and names it in the
+/// field's accessible name too.
+pub(super) fn show_checks(tree: &mut UiTree, parts: &Parts, form: &Form) {
+    let found = problems(form);
+    for check in parts.checks {
+        let why = found
+            .iter()
+            .find(|(slot, _)| *slot == check.slot)
+            .map(|(_, why)| why.clone());
+        tree.set_hidden(check.error, why.is_none());
+        match why {
+            Some(why) => {
+                tree.set_accessible_label(check.field, format!("{}: {why}", check.name));
+                let ink = crate::chrome::look::tone_ink(tree.theme(), Tone::Critical);
+                tree.update::<noa_gpui_core::widgets::Label, _>(check.error, |label, cx| {
+                    label.set_text(cx, format!("⚠ {why}"));
+                    label.set_color(cx, ink);
+                });
+            }
+            None => tree.set_accessible_label(check.field, check.name),
+        }
+    }
+}
+
+/// Shows by the start button why the form cannot start yet, or nothing.
+pub(super) fn show_blocker(
+    tree: &mut UiTree,
+    parts: &Parts,
+    why: Option<&str>,
+    text: &mut TextStore,
+) {
+    clear_children(tree, parts.blocker, text);
+    let Some(why) = why else {
+        return;
+    };
+    let row = tree.insert(
+        Some(parts.blocker),
+        Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+    );
+    tag(tree, row, "開始できません", Tone::Critical);
+    tree.insert(Some(row), Text::Body.label(why).wrap(true));
 }
 
 /// Shows why the last start was refused under the form.
@@ -1532,7 +1741,7 @@ pub(super) fn read(tree: &UiTree, parts: &Parts) -> Form {
 /// (finished, or running in another window), or resume (unfinished).
 pub(super) fn rebuild_past(
     tree: &mut UiTree,
-    parts: &Parts,
+    parts: &mut Parts,
     past: &[Listed],
     total: usize,
     now: Millis,
@@ -1540,6 +1749,12 @@ pub(super) fn rebuild_past(
     text: &mut TextStore,
 ) {
     clear_children(tree, parts.past, text);
+    let resumable = past
+        .iter()
+        .filter(|l| l.summary.as_ref().is_ok_and(|s| !s.closed && !s.busy))
+        .count();
+    parts.resumable = resumable;
+    show_resume_line(tree, parts, resumable);
     if past.is_empty() {
         super::note(tree, parts.past, "まだレビューはありません");
         return;
@@ -1808,6 +2023,34 @@ mod tests {
     }
 }
 
+/// A narrow form stacks the past reviews under it: a line atop the form
+/// then says how many of them can be resumed and leads to them.
+fn show_resume_line(tree: &mut UiTree, parts: &Parts, resumable: usize) {
+    tree.set_hidden(parts.resume_line, !parts.stacked || resumable == 0);
+    tree.update::<noa_gpui_core::widgets::Label, _>(parts.resume_text, |label, cx| {
+        label.set_text(
+            cx,
+            format!(
+                "中断したレビューが {resumable} 件あります（フォームの下の一覧から再開できます）"
+            ),
+        )
+    });
+    tree.set_accessible_label(
+        parts.resume_button,
+        format!("過去のレビューへ移動（中断したレビュー {resumable} 件）"),
+    );
+}
+
+/// Brings the past reviews into view.
+pub(super) fn reveal_past(tree: &mut UiTree, parts: &Parts) {
+    if let Some(size) = tree.layout(parts.past_card).map(|l| l.rect) {
+        tree.reveal(
+            parts.past_card,
+            noa_gpui_scene::Rect::new(0.0, 0.0, size.width, size.height.min(240.0)),
+        );
+    }
+}
+
 /// Reflow the existing form and history without replacing text inputs.
 pub(super) fn adapt(tree: &mut UiTree, parts: &mut Parts, width: f32) {
     use noa_gpui_core::Widget;
@@ -1816,6 +2059,8 @@ pub(super) fn adapt(tree: &mut UiTree, parts: &mut Parts, width: f32) {
         return;
     }
     parts.stacked = stacked;
+    let resumable = parts.resumable;
+    show_resume_line(tree, parts, resumable);
     if let Some(mut style) = tree.get::<Container>(parts.cards).map(Widget::style) {
         style.flex_direction = if stacked {
             FlexDirection::Column

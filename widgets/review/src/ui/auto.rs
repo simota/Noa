@@ -155,15 +155,19 @@ impl Review {
         let auto = &mut self.auto;
         let tree = &mut self.tree;
         let parts = &self.start;
+        let form = start::read(tree, parts);
+        start::name_controls(tree, parts);
+        start::show_checks(tree, parts, &form);
+        let target = form.target();
+        start::show_blocker(tree, parts, target.as_ref().err().map(String::as_str), text);
         tree.set_enabled(
             parts.start_button,
-            self.detection.startable() && !self.starting,
+            self.detection.startable() && !self.starting && target.is_ok(),
         );
         let had_focus = tree
             .focused()
             .is_some_and(|id| id == auto.menu || id == auto.cancel);
         clear_children(tree, parts.auto_note, text);
-        let form = start::read(tree, parts);
         let running = matches!(auto.state, State::Running(_));
         tree.set_hidden(auto.status, !running);
         tree.set_hidden(auto.cancel, !running);
@@ -189,6 +193,9 @@ impl Review {
                 None // The installed-agents note already explains this.
             } else if auto.planners.is_empty() {
                 Some(PlanError::NoPlanner.message(""))
+            } else if target.is_err() {
+                // The field and the start button already say what is wrong.
+                Some("自動で割り当てるには、先にレビュー対象を正しく指定してください".to_owned())
             } else {
                 plan_target(&form).err()
             };

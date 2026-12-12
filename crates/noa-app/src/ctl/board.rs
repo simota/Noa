@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use noa_core::Rgb;
 use noa_ipc::{Client, ClientError, Panel, PanelSpawn, TextSource};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -62,13 +63,6 @@ const ROW_INDENT: usize = 6;
 /// How long a lone ESC waits for the rest of a sequence before it counts
 /// as the Esc key.
 const ESC_WAIT: Duration = Duration::from_millis(50);
-/// The `float.toggle-focus` binding, which folds an opened worker back
-/// into its row and takes focus to the board (agent-orchestration D10).
-const BACK_TO_BOARD: &str = if cfg!(target_os = "macos") {
-    "⌘⇧I"
-} else {
-    "^⇧I"
-};
 /// JSON-RPC code for a pane whose process ended or that closed.
 const RPC_PANE_CLOSED: i64 = -32004;
 /// The smallest pane the board draws in.
@@ -127,6 +121,37 @@ fn system_language() -> Option<String> {
 #[cfg(not(target_os = "macos"))]
 fn system_language() -> Option<String> {
     None
+}
+
+/// The `float.toggle-focus` chord of `keybinds`, which folds an opened
+/// worker back into its row and takes focus to the board
+/// (agent-orchestration D10), as the command palette shows chords.
+fn back_key_of(keybinds: &crate::commands::KeybindEngine) -> Option<String> {
+    keybinds
+        .chord_for(crate::commands::AppCommand::Float(
+            crate::commands::FloatAction::ToggleFocus,
+        ))
+        .map(|chord| crate::command_palette::keybind_symbols(&chord))
+}
+
+fn default_back_key() -> String {
+    back_key_of(&crate::commands::KeybindEngine::default())
+        .expect("float.toggle-focus has a default binding")
+}
+
+/// The chord as the person's config binds it. A config that cannot be read
+/// leaves the default binding.
+fn configured_back_key() -> Option<String> {
+    let Ok((config, _)) = noa_config::load_startup_config(noa_config::ConfigOverrides::default())
+    else {
+        return Some(default_back_key());
+    };
+    let (mut keybinds, _) = crate::commands::KeybindEngine::from_config(
+        &config.keybinds,
+        config.sidebar_hotkey.as_deref(),
+    );
+    let _ = keybinds.apply_scratch_terminal_key(config.scratch_terminal_key.as_deref());
+    back_key_of(&keybinds)
 }
 
 /// What a worker is doing, as far as its panel says.
@@ -304,7 +329,7 @@ impl Status {
         }
     }
 
-    fn color(self) -> Rgb {
+    fn color(self) -> Ink {
         match self {
             Self::Permission | Self::Question | Self::Input | Self::Attention => ORANGE,
             Self::Error => RED,
@@ -337,7 +362,7 @@ impl Group {
         }
     }
 
-    fn color(self) -> Rgb {
+    fn color(self) -> Ink {
         match self {
             Self::Needs => ORANGE,
             Self::Working => BLUE,
@@ -586,6 +611,14 @@ pub(crate) struct Board {
     worker_view: View,
     /// What the timeline asked of the connection, for the run loop.
     tl_io: Vec<TlAction>,
+    /// The pane's default colours as the terminal reported them (OSC
+    /// 10/11), Noa's defaults until it does, and the inks drawn from them.
+    terminal: (Rgb, Rgb),
+    palette: Palette,
+    /// The `float.toggle-focus` chord as the person bound it, which folds
+    /// an opened worker back into its row (agent-orchestration D10); `None`
+    /// when it is unbound, so no hint offers it.
+    pub(crate) back_key: Option<String>,
 }
 
 impl Board {
@@ -632,7 +665,19 @@ impl Board {
             timeline: timeline::Timeline::new(Lang::Ja, |_| 0),
             worker_view: View::List,
             tl_io: Vec::new(),
+            terminal: (noa_core::DEFAULT_FG, noa_core::DEFAULT_BG),
+            palette: Palette::default(),
+            back_key: Some(default_back_key()),
         }
+    }
+
+    /// Take a colour the terminal reported; the inks follow it.
+    pub(crate) fn set_terminal_color(&mut self, color: TermColor) {
+        match color {
+            TermColor::Fg(fg) => self.terminal.0 = fg,
+            TermColor::Bg(bg) => self.terminal.1 = bg,
+        }
+        self.palette = Palette::on(self.terminal.0, self.terminal.1);
     }
 
     /// Look at the workers' journals and result files when it is time, and
@@ -2121,9 +2166,68 @@ pub(crate) struct KeyReader {
     paste: Option<Vec<u8>>,
     /// When the held-over escape start arrived.
     pending_since: Option<Instant>,
+    /// The colours the terminal reported, in order, until taken.
+    reported: Vec<TermColor>,
+    /// The pane got focus (DECSET 1004) since this was last taken.
+    focused: bool,
+}
+
+/// A default colour the terminal reported in answer to [`COLOR_QUERY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TermColor {
+    Fg(Rgb),
+    Bg(Rgb),
+}
+
+/// Asks the terminal for its default foreground and background (OSC
+/// 10/11), which Noa answers from the pane's theme.
+const COLOR_QUERY: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+/// The longest colour report the reader waits to complete.
+const REPORT_MAX: usize = 64;
+
+/// A colour report's body, `11;rgb:ffff/ffff/ffff`, or `None` when it is
+/// no default-colour report.
+fn term_color(body: &[u8]) -> Option<TermColor> {
+    let text = std::str::from_utf8(body).ok()?;
+    let (code, spec) = text.split_once(';')?;
+    let rgb = spec.strip_prefix("rgb:")?;
+    let mut parts = rgb.split('/').map(|part| {
+        let digits = part.len();
+        if !(1..=4).contains(&digits) {
+            return None;
+        }
+        let value = u32::from_str_radix(part, 16).ok()?;
+        let max = (1u32 << (4 * digits)) - 1;
+        u8::try_from((value * 255 + max / 2) / max).ok()
+    });
+    let (r, g, b) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some() {
+        return None;
+    }
+    let rgb = Rgb::new(r, g, b);
+    match code {
+        "10" => Some(TermColor::Fg(rgb)),
+        "11" => Some(TermColor::Bg(rgb)),
+        _ => None,
+    }
+}
+
+/// Whether `byte` can be part of a colour report's body.
+fn in_color_report(byte: u8) -> bool {
+    byte.is_ascii_hexdigit() || matches!(byte, b';' | b':' | b'/' | b'r' | b'g')
 }
 
 impl KeyReader {
+    /// The colours reported since the last call, oldest first.
+    pub(crate) fn take_reported(&mut self) -> Vec<TermColor> {
+        std::mem::take(&mut self.reported)
+    }
+
+    /// Whether the pane got focus since the last call.
+    pub(crate) fn take_focused(&mut self) -> bool {
+        std::mem::take(&mut self.focused)
+    }
+
     /// Keys in `bytes`, which arrived at `at`. An escape start held over
     /// from a read [`ESC_WAIT`] or more before is settled first: keys
     /// pressed apart never join into one sequence, however late the loop
@@ -2204,6 +2308,32 @@ impl KeyReader {
                     self.pending = rest.to_vec();
                     return keys;
                 }
+                if rest[1] == b']' {
+                    // A colour report: `ESC ] 11 ; rgb:… ST` (or BEL). What
+                    // stops looking like one was Option/Meta with `]`.
+                    let body = &rest[2..];
+                    let end = body.iter().position(|b| !in_color_report(*b));
+                    match end {
+                        Some(at) if body[at] == 0x07 => {
+                            self.reported.extend(term_color(&body[..at]));
+                            i += 2 + at + 1;
+                        }
+                        Some(at) if body[at] == 0x1b && body.get(at + 1) == Some(&b'\\') => {
+                            self.reported.extend(term_color(&body[..at]));
+                            i += 2 + at + 2;
+                        }
+                        Some(at) if body[at] == 0x1b && at + 1 == body.len() => {
+                            self.pending = rest.to_vec();
+                            return keys;
+                        }
+                        None if body.len() < REPORT_MAX => {
+                            self.pending = rest.to_vec();
+                            return keys;
+                        }
+                        _ => i += 2,
+                    }
+                    continue;
+                }
                 if rest[1] == b'[' || rest[1] == b'O' {
                     match rest[2..]
                         .iter()
@@ -2215,6 +2345,7 @@ impl KeyReader {
                                 b'B' => keys.push(Key::Down),
                                 b'C' => keys.push(Key::Right),
                                 b'D' => keys.push(Key::Left),
+                                b'I' if rest[1] == b'[' && at == 0 => self.focused = true,
                                 _ => {}
                             }
                             i += 3 + at;
@@ -2294,16 +2425,130 @@ fn char_key(ch: char) -> Option<Key> {
 // ---------------------------------------------------------------------------
 // Drawing
 
-#[derive(Clone, Copy)]
-struct Rgb(u8, u8, u8);
+/// What a piece of the board says by its colour. The colour itself comes
+/// from the pane's terminal colours through the [`Palette`] that
+/// [`Board::render`] puts in place, so the board reads on a light theme as
+/// on a dark one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ink {
+    Orange,
+    Red,
+    Blue,
+    Green,
+    Grey,
+    Dim,
+    Border,
+}
 
-const ORANGE: Rgb = Rgb(240, 163, 94);
-const RED: Rgb = Rgb(255, 122, 122);
-const BLUE: Rgb = Rgb(106, 168, 255);
-const GREEN: Rgb = Rgb(95, 196, 160);
-const GREY: Rgb = Rgb(139, 144, 160);
-const DIM: Rgb = Rgb(158, 162, 177);
-const BORDER: Rgb = Rgb(104, 110, 128);
+const ORANGE: Ink = Ink::Orange;
+const RED: Ink = Ink::Red;
+const BLUE: Ink = Ink::Blue;
+const GREEN: Ink = Ink::Green;
+const GREY: Ink = Ink::Grey;
+const DIM: Ink = Ink::Dim;
+const BORDER: Ink = Ink::Border;
+
+/// WCAG floor for the board's text against the pane's background.
+const TEXT_CONTRAST: f32 = 4.5;
+/// WCAG floor for its rules and box borders, which are no text.
+const MARK_CONTRAST: f32 = 3.0;
+
+/// The colour of each [`Ink`] on one terminal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Palette {
+    orange: Rgb,
+    red: Rgb,
+    blue: Rgb,
+    green: Rgb,
+    grey: Rgb,
+    dim: Rgb,
+    border: Rgb,
+}
+
+impl Palette {
+    /// The inks on a terminal that draws `fg` on `bg`: the state hues
+    /// keep their hue and move toward black or white until they read on
+    /// `bg`; the greys are mixed from the theme's own two colours.
+    pub(crate) fn on(fg: Rgb, bg: Rgb) -> Self {
+        let text = |color| readable(color, bg, TEXT_CONTRAST);
+        Self {
+            orange: text(Rgb::new(240, 163, 94)),
+            red: text(Rgb::new(255, 122, 122)),
+            blue: text(Rgb::new(106, 168, 255)),
+            green: text(Rgb::new(95, 196, 160)),
+            grey: text(noa_render::blend(fg, bg, 0.42)),
+            dim: text(noa_render::blend(fg, bg, 0.35)),
+            border: readable(noa_render::blend(fg, bg, 0.55), bg, MARK_CONTRAST),
+        }
+    }
+
+    fn get(&self, ink: Ink) -> Rgb {
+        match ink {
+            Ink::Orange => self.orange,
+            Ink::Red => self.red,
+            Ink::Blue => self.blue,
+            Ink::Green => self.green,
+            Ink::Grey => self.grey,
+            Ink::Dim => self.dim,
+            Ink::Border => self.border,
+        }
+    }
+}
+
+/// `color` as it is when it reaches `floor` against `bg`, else moved
+/// toward black or white, whichever gets there with the smaller change
+/// (the better of the two where neither does).
+fn readable(color: Rgb, bg: Rgb, floor: f32) -> Rgb {
+    if noa_render::contrast_ratio(color, bg) >= floor {
+        return color;
+    }
+    let toward = |end: Rgb| {
+        if noa_render::contrast_ratio(end, bg) < floor {
+            return (end, 1.0);
+        }
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..12 {
+            let mid = (lo + hi) / 2.0;
+            if noa_render::contrast_ratio(noa_render::blend(color, end, mid), bg) >= floor {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        (noa_render::blend(color, end, hi), hi)
+    };
+    let (dark, dark_by) = toward(Rgb::new(0, 0, 0));
+    let (light, light_by) = toward(Rgb::new(255, 255, 255));
+    let reach = |rgb: Rgb| noa_render::contrast_ratio(rgb, bg) >= floor;
+    match (reach(dark), reach(light)) {
+        (true, true) if dark_by <= light_by => dark,
+        (true, true) | (false, true) => light,
+        (true, false) => dark,
+        (false, false) => {
+            if noa_render::contrast_ratio(dark, bg) >= noa_render::contrast_ratio(light, bg) {
+                dark
+            } else {
+                light
+            }
+        }
+    }
+}
+
+impl Default for Palette {
+    /// Noa's default colours, until the terminal says its own.
+    fn default() -> Self {
+        Self::on(noa_core::DEFAULT_FG, noa_core::DEFAULT_BG)
+    }
+}
+
+thread_local! {
+    /// The palette the frame being drawn on this thread uses.
+    static INKS: Cell<Palette> = Cell::new(Palette::default());
+}
+
+fn ink_rgb(ink: Ink) -> Rgb {
+    INKS.with(|inks| inks.get().get(ink))
+}
 
 /// A line built from styled pieces, tracking its display width.
 #[derive(Default)]
@@ -2319,10 +2564,19 @@ impl Line {
         self
     }
 
-    fn fg(&mut self, color: Rgb, s: &str) -> &mut Self {
-        let Rgb(r, g, b) = color;
+    fn fg(&mut self, color: Ink, s: &str) -> &mut Self {
+        let Rgb { r, g, b } = ink_rgb(color);
         self.text
             .push_str(&format!("\x1b[38;2;{r};{g};{b}m{s}\x1b[39m"));
+        self.width += s.width();
+        self
+    }
+
+    /// `s` in `color` and bold: a state that waits on a person.
+    fn strong(&mut self, color: Ink, s: &str) -> &mut Self {
+        let Rgb { r, g, b } = ink_rgb(color);
+        self.text
+            .push_str(&format!("\x1b[1;38;2;{r};{g};{b}m{s}\x1b[22;39m"));
         self.width += s.width();
         self
     }
@@ -2440,7 +2694,7 @@ fn more_line(
 /// A section's title rule, `─ title ─────── hint ─`, exactly `cols` wide;
 /// the hint goes first when it does not fit. A piece without a colour is
 /// bold.
-fn rule(cols: usize, title: &[(Option<Rgb>, String)], hint: Option<&str>) -> String {
+fn rule(cols: usize, title: &[(Option<Ink>, String)], hint: Option<&str>) -> String {
     let mut line = Line::default();
     line.fg(BORDER, "─ ");
     for (color, text) in title {
@@ -2588,7 +2842,7 @@ struct Tally {
 
 /// A tally as styled pieces: "▾ 子 3 · 要対応 1", "▾3 要対応1", or "▾" alone.
 /// Only parts with something in them are said.
-fn tally_pieces(tally: Tally, form: StateForm, lang: Lang) -> Vec<(Rgb, String)> {
+fn tally_pieces(tally: Tally, form: StateForm, lang: Lang) -> Vec<(Ink, String)> {
     let mark = if tally.collapsed { "▸" } else { "▾" };
     let Tally { kids, needs, .. } = tally;
     let mut pieces = Vec::new();
@@ -2654,7 +2908,7 @@ fn cut_styled(text: &str, width: usize) -> String {
 
 /// `body` (lines, each dimmed or plain) in a box `cols` wide with
 /// `height` rows inside, its borders in `border`; what does not fit is cut.
-fn boxed(body: &[(Option<Rgb>, String)], cols: usize, height: usize, border: Rgb) -> Vec<String> {
+fn boxed(body: &[(Option<Ink>, String)], cols: usize, height: usize, border: Ink) -> Vec<String> {
     let inner = cols - 4;
     let mut out = Vec::with_capacity(height + 2);
     let mut top = Line::default();
@@ -2714,6 +2968,7 @@ fn span_ago(span: Duration, lang: Lang) -> String {
 impl Board {
     /// The screen as `rows` lines of exactly `cols` columns each.
     pub(crate) fn render(&self, cols: usize, rows: usize, now: Instant) -> Vec<String> {
+        INKS.with(|inks| inks.set(self.palette));
         // Drawing wider than the pane would wrap every line; say so instead.
         if cols < MIN_COLS || rows < MIN_ROWS {
             let note = self.lang.pick(
@@ -2978,10 +3233,13 @@ impl Board {
                     line.fg(color, &fit(&clean(&notice.text), room));
                 }
                 (None, None) => {
-                    let mut hint = self.lang.pick(
-                        format!("{BACK_TO_BOARD} ワーカーをたたんでボードへ  ·  ? キー一覧"),
-                        format!("{BACK_TO_BOARD} fold an opened worker, back here  ·  ? keys"),
-                    );
+                    let mut hint = match &self.back_key {
+                        Some(back) => self.lang.pick(
+                            format!("{back} ワーカーをたたんでボードへ  ·  ? キー一覧"),
+                            format!("{back} fold an opened worker, back here  ·  ? keys"),
+                        ),
+                        None => self.lang.pick("? キー一覧", "? keys").to_string(),
+                    };
                     let switch = if self.view == View::Workflow {
                         self.lang.pick("  ·  v 一覧", "  ·  v list")
                     } else {
@@ -3062,7 +3320,7 @@ impl Board {
                 ),
             ),
             (
-                BACK_TO_BOARD,
+                self.back_key.as_deref().unwrap_or_default(),
                 l(
                     "開いたワーカーをたたんでボードへ戻る",
                     "fold the opened worker and come back here",
@@ -3165,7 +3423,11 @@ impl Board {
             ),
         ];
         // A description too long for the pane goes on under itself (U11).
-        for (key, what) in keys {
+        // A key the person left unbound is not offered.
+        for (key, what) in keys
+            .into_iter()
+            .filter(|(key, what)| !key.is_empty() || what.is_empty())
+        {
             if what.is_empty() {
                 let mut line = Line::default();
                 line.plain(" ").bold(key);
@@ -3317,7 +3579,7 @@ impl Board {
             let text = format!(" {} {n}", group.title(self.lang));
             // An empty section is dimmed, so the ones with workers stand out.
             if n == 0 {
-                chips.fg(BORDER, group.mark()).fg(BORDER, &text);
+                chips.fg(DIM, group.mark()).fg(DIM, &text);
             } else if group == Group::Needs {
                 chips
                     .fg(group.color(), group.mark())
@@ -4205,7 +4467,7 @@ impl Board {
             lines.push(title.finish(cols));
             let screen = self.screens.get(&pane).map(Vec::as_slice).unwrap_or(&[]);
             let skip = screen.len().saturating_sub(screen_rows);
-            let body: Vec<(Option<Rgb>, String)> = screen[skip..]
+            let body: Vec<(Option<Ink>, String)> = screen[skip..]
                 .iter()
                 .map(|line| (None, clean(line)))
                 .collect();
@@ -4337,7 +4599,7 @@ impl Board {
 
     /// What a result file's state says, and in which colour: written (how
     /// much, how long ago) or why there is nothing to read.
-    fn result_state(&self, state: &FileState, now: Instant) -> (Rgb, String) {
+    fn result_state(&self, state: &FileState, now: Instant) -> (Ink, String) {
         let l = |ja: &str, en: &str| self.lang.pick(ja, en).to_string();
         match state {
             FileState::Written {
@@ -4431,7 +4693,7 @@ impl Board {
     ) -> Vec<String> {
         let l = |ja, en| self.lang.pick(ja, en);
         let dim = |text: String| (Some(DIM), text);
-        let mut body: Vec<(Option<Rgb>, String)> = Vec::new();
+        let mut body: Vec<(Option<Ink>, String)> = Vec::new();
         match self.insight.result(pane) {
             None => body.push(dim(l("読んでいます…", "reading…").to_string())),
             Some(ResultFile::Unknown) => {
@@ -4684,7 +4946,10 @@ impl Screen {
         let mut out = std::io::stdout().lock();
         // Bracketed paste, so pasted text is never read as keys; the pane
         // title is saved (CSI 22 t) for `set_title`, and put back on drop.
-        let _ = out.write_all(b"\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J");
+        // Focus reports ask for the theme's colours again on each return,
+        // in case they changed meanwhile.
+        let _ = out.write_all(b"\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[2J");
+        let _ = out.write_all(COLOR_QUERY);
         let _ = out.flush();
         Self { saved }
     }
@@ -4751,7 +5016,7 @@ impl Frames {
 impl Drop for Screen {
     fn drop(&mut self) {
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(b"\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l\x1b[23;0t");
+        let _ = out.write_all(b"\x1b[0m\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[?1049l\x1b[23;0t");
         let _ = out.flush();
         if let Some(saved) = self.saved {
             // SAFETY: restores the termios read in `enter`.
@@ -4985,6 +5250,7 @@ fn run_until_quit(
 ) -> Result<i32, Failure> {
     let mut board = Board::new(of, me);
     board.lang = Lang::detect();
+    board.back_key = configured_back_key();
     board.timeline.lang = board.lang;
     board.timeline.offset_at = timeline::local_offset_at;
     board.timeline.unsupported = !client.supports_board_timeline();
@@ -5113,6 +5379,13 @@ fn run_until_quit(
                 return Ok(EXIT_OK);
             }
         };
+        for color in reader.take_reported() {
+            board.set_terminal_color(color);
+            dirty = true;
+        }
+        if reader.take_focused() {
+            Screen::write(COLOR_QUERY);
+        }
         for key in keys {
             dirty = true;
             let Some(action) = board.key_at(key, at) else {
@@ -7252,7 +7525,7 @@ mod tests {
             .iter()
             .find(|l| visible(l).contains("failer"))
             .unwrap();
-        let Rgb(r, g, b) = RED;
+        let Rgb { r, g, b } = ink_rgb(RED);
         assert!(
             line.contains(&format!("38;2;{r};{g};{b}m失敗 3")),
             "{line:?}"
@@ -7589,14 +7862,14 @@ mod tests {
                 .find(|line| visible(line).contains(" api "))
                 .unwrap()
         };
-        let Rgb(r, g, b) = BLUE;
+        let Rgb { r, g, b } = ink_rgb(BLUE);
         assert!(
             row(&board).contains(&format!("38;2;{r};{g};{b}m●")),
             "{:?}",
             row(&board)
         );
         board.offline = Some(t0);
-        let Rgb(r, g, b) = DIM;
+        let Rgb { r, g, b } = ink_rgb(DIM);
         assert!(
             row(&board).contains(&format!("38;2;{r};{g};{b}m●?")),
             "{:?}",
@@ -7662,7 +7935,7 @@ mod tests {
         assert!(all.contains("● api  作業中 出力なし 3 分"), "{all}");
         let lines = board.render(80, 40, at);
         let row = lines.iter().find(|l| visible(l).contains("● api")).unwrap();
-        let Rgb(r, g, b) = DIM;
+        let Rgb { r, g, b } = ink_rgb(DIM);
         assert!(
             row.contains(&format!("38;2;{r};{g};{b}m 出力なし 3 分")),
             "{row:?}"
@@ -11137,6 +11410,176 @@ mod tests {
         assert!(!header.contains("すべてのワーカー"), "{header}");
         assert!(header.contains("release"), "{header}");
         assert!(header.contains("ワーカー 1"), "{header}");
+    }
+
+    /// `line` as runs of text, each with the colour and weight it is drawn
+    /// in (`None`: the terminal's own foreground).
+    fn styled_runs(line: &str) -> Vec<(Option<Rgb>, bool, String)> {
+        let mut runs: Vec<(Option<Rgb>, bool, String)> = Vec::new();
+        let (mut color, mut bold) = (None, false);
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                let mut params = String::new();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                    params.push(next);
+                }
+                let fields: Vec<&str> = params.split(';').collect();
+                let mut at = 0;
+                while at < fields.len() {
+                    match fields[at] {
+                        "0" | "" => (color, bold) = (None, false),
+                        "1" => bold = true,
+                        "22" => bold = false,
+                        "39" => color = None,
+                        "38" if fields.get(at + 1) == Some(&"2") => {
+                            let channel = |n: usize| fields[at + n].parse::<u8>().unwrap();
+                            color = Some(Rgb::new(channel(2), channel(3), channel(4)));
+                            at += 4;
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+                continue;
+            }
+            match runs.last_mut() {
+                Some((c, b, text)) if *c == color && *b == bold => text.push(ch),
+                _ => runs.push((color, bold, ch.to_string())),
+            }
+        }
+        runs
+    }
+
+    /// The colour and weight of the run holding `text` in `line`.
+    fn style_of(line: &str, text: &str) -> (Option<Rgb>, bool) {
+        styled_runs(line)
+            .into_iter()
+            .find(|(_, _, run)| run.contains(text))
+            .map(|(color, bold, _)| (color, bold))
+            .unwrap_or_else(|| panic!("no run with {text:?} in {line:?}"))
+    }
+
+    /// Rules, box edges and separators: marks, not text.
+    fn is_mark(text: &str) -> bool {
+        text.chars().all(|ch| {
+            ch.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&ch) || "·▼▲".contains(ch)
+        })
+    }
+
+    /// Every coloured run of `lines` clears the floor for what it is on
+    /// `bg`: text 4.5:1, marks 3:1.
+    fn assert_every_run_reads(lines: &[String], bg: Rgb, what: &str) {
+        for line in lines {
+            for (color, _, text) in styled_runs(line) {
+                let Some(color) = color else { continue };
+                let floor = if is_mark(&text) {
+                    MARK_CONTRAST
+                } else {
+                    TEXT_CONTRAST
+                };
+                let ratio = noa_render::contrast_ratio(color, bg);
+                assert!(
+                    ratio >= floor,
+                    "{what}: {text:?} at {ratio:.2}:1 on {bg:?} in {:?}",
+                    visible(line)
+                );
+            }
+        }
+    }
+
+    // BD-1: every colour was a fixed truecolor value picked for a dark
+    // background; on a light theme "needs you" fell to 2.1:1.
+    #[test]
+    fn every_ink_reads_on_every_bundled_theme() {
+        assert_eq!(noa_theme::THEMES.len(), 575);
+        for (name, _) in noa_theme::THEMES {
+            let theme = crate::theme::resolve_theme(Some(name));
+            let bg = theme.default_bg;
+            let palette = Palette::on(theme.default_fg, bg);
+            for ink in [ORANGE, RED, BLUE, GREEN, GREY, DIM] {
+                let ratio = noa_render::contrast_ratio(palette.get(ink), bg);
+                assert!(ratio >= TEXT_CONTRAST, "{name}: {ink:?} {ratio:.2}");
+            }
+            let ratio = noa_render::contrast_ratio(palette.get(BORDER), bg);
+            assert!(ratio >= MARK_CONTRAST, "{name}: border {ratio:.2}");
+        }
+    }
+
+    // BD-1: the board asks the terminal for its colours and reads the
+    // answer out of the key stream, where its digits would select workers.
+    #[test]
+    fn a_colour_report_is_taken_and_never_read_as_keys() {
+        let mut reader = KeyReader::default();
+        let keys = reader.feed(b"\x1b]10;rgb:2020/2020/2020\x1b\\\x1b]11;rgb:ffff/fefe/fdfd\x07j");
+        assert_eq!(keys, vec![Key::Char('j')]);
+        assert_eq!(
+            reader.take_reported(),
+            vec![
+                TermColor::Fg(Rgb::new(0x20, 0x20, 0x20)),
+                TermColor::Bg(Rgb::new(0xff, 0xfe, 0xfd)),
+            ]
+        );
+        // Cut between two reads, it waits for the rest.
+        assert_eq!(reader.feed(b"\x1b]11;rgb:1e"), vec![]);
+        assert_eq!(reader.feed(b"1e/1e1e/1e1e\x1b"), vec![]);
+        assert_eq!(reader.feed(b"\\2"), vec![Key::Char('2')]);
+        assert_eq!(
+            reader.take_reported(),
+            vec![TermColor::Bg(Rgb::new(0x1e, 0x1e, 0x1e))]
+        );
+        // Option with `]` and a key is no report: the key stays a key.
+        assert_eq!(reader.feed(b"\x1b]x"), vec![Key::Char('x')]);
+        assert_eq!(reader.take_reported(), vec![]);
+        // A focus report asks again.
+        assert_eq!(reader.feed(b"\x1b[I"), vec![]);
+        assert!(reader.take_focused());
+        assert!(!reader.take_focused());
+    }
+
+    // BD-1: what the terminal reports is what the frame is drawn against,
+    // in a light theme as in a dark one.
+    #[test]
+    fn every_coloured_run_reads_on_light_and_dark_terminals() {
+        let now = Instant::now();
+        let mut failed = worker(6, 1, "build", None, 0);
+        failed.agent = None;
+        failed.exit = Some(PanelExit { code: Some(1) });
+        let mut panels = sample();
+        panels.push(failed);
+        panels.push(worker(7, 1, "ask", Some("input"), 3));
+        panels.push(worker(10, 1, "broke", Some("error"), 3));
+        for (fg, bg) in [
+            (Rgb::new(0x24, 0x29, 0x2e), Rgb::new(0xff, 0xff, 0xff)),
+            (Rgb::new(0x65, 0x7b, 0x83), Rgb::new(0xfd, 0xf6, 0xe3)),
+            (noa_core::DEFAULT_FG, noa_core::DEFAULT_BG),
+        ] {
+            let mut board = Board::new(Some(1), Some(8));
+            board.set_terminal_color(TermColor::Fg(fg));
+            board.set_terminal_color(TermColor::Bg(bg));
+            board.update(panels.clone(), now);
+            board.settled_open = true;
+            for cols in [120, 80, 40] {
+                assert_every_run_reads(&board.render(cols, 30, now), bg, "list");
+            }
+            board.key(Key::Char('v'));
+            assert_every_run_reads(&board.render(120, 40, now), bg, "flow");
+            board.key(Key::Char('v'));
+            board.key(Key::Enter);
+            assert_every_run_reads(&board.render(80, 30, now), bg, "detail");
+            // Empty sections, and no worker at all.
+            let mut lone = Board::new(Some(1), Some(8));
+            lone.set_terminal_color(TermColor::Fg(fg));
+            lone.set_terminal_color(TermColor::Bg(bg));
+            lone.update(vec![worker(2, 1, "api", Some("running"), 1)], now);
+            assert_every_run_reads(&lone.render(80, 24, now), bg, "one worker");
+            lone.update(Vec::new(), now);
+            assert_every_run_reads(&lone.render(80, 24, now), bg, "no worker");
+        }
     }
 }
 

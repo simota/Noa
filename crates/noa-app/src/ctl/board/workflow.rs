@@ -22,7 +22,7 @@ const BAR_COLS: (usize, usize) = (8, 40);
 const LOG_NAME_COLS: usize = 16;
 
 /// One styled run of text: in its colour, or bold when it has none.
-type Piece = (Option<Rgb>, String);
+type Piece = (Option<Ink>, String);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Edge {
@@ -57,7 +57,7 @@ impl Edge {
 /// right, and whose borders can carry a joint where a connector meets them.
 struct Frame {
     edge: Edge,
-    border: Rgb,
+    border: Ink,
     label: Vec<Piece>,
     tag: Vec<Piece>,
     top: Option<(usize, char)>,
@@ -66,7 +66,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(edge: Edge, border: Rgb) -> Self {
+    fn new(edge: Edge, border: Ink) -> Self {
         Self {
             edge,
             border,
@@ -189,8 +189,8 @@ struct Card {
     detail: String,
     facts: String,
     context: String,
-    color: Rgb,
-    state_color: Rgb,
+    color: Ink,
+    state_color: Ink,
 }
 
 #[derive(Default)]
@@ -617,7 +617,7 @@ impl Board {
         laid.body.push(line.finish(cols));
     }
 
-    fn ink(&self, color: Rgb) -> Rgb {
+    fn ink(&self, color: Ink) -> Ink {
         if self.offline.is_some() { DIM } else { color }
     }
 
@@ -1320,7 +1320,7 @@ mod tests {
         assert!(!text.contains("│ docs"), "{text}");
         assert!(!text.contains("other-board"));
         assert!(!text.contains(" → api"), "path arrows drawn: {text}");
-        let Rgb(r, g, b) = DIM;
+        let Rgb { r, g, b } = ink_rgb(DIM);
         let connector = board
             .render(140, 40, Instant::now())
             .into_iter()

@@ -17,7 +17,7 @@ use noa_ipc::{ClientError, Panel};
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    BLUE, BORDER, DIM, GREEN, GREY, Key, Lang, Line, ORANGE, RED, Rgb, STACKED_COLS, STACKED_ROWS,
+    BLUE, BORDER, DIM, GREEN, GREY, Ink, Key, Lang, Line, ORANGE, RED, STACKED_COLS, STACKED_ROWS,
     WIDE_COLS, clean, fit, rule, wrap,
 };
 
@@ -1119,7 +1119,7 @@ impl Timeline {
         title.fg(DIM, &fit(&name, cols.saturating_sub(title.width + 1)));
 
         let l = |ja: String, en: String| self.lang.pick(ja, en);
-        let mut status: Vec<(Rgb, String)> = Vec::new();
+        let mut status: Vec<(Ink, String)> = Vec::new();
         if self.stale {
             let at = self
                 .last_ok_unix
@@ -1534,7 +1534,7 @@ impl Timeline {
     /// What a post carries, beside its outcome: its task and run, its
     /// checks (verification is not the outcome, §6), issues, artifacts,
     /// corrections and where it came from.
-    fn aux_pieces(&self, post: &PostSummary) -> Vec<(Rgb, String)> {
+    fn aux_pieces(&self, post: &PostSummary) -> Vec<(Ink, String)> {
         let l = |ja: String, en: String| self.lang.pick(ja, en);
         let mut pieces = Vec::new();
         if let Some(task) = &post.task_ref {
@@ -1615,8 +1615,8 @@ impl Timeline {
             .find(|post| post.post_id == id);
         let body = self.bodies.get(id);
         let inner = cols.saturating_sub(2).max(1);
-        let mut text: Vec<(Option<Rgb>, String)> = Vec::new();
-        let push_wrapped = |text: &mut Vec<(Option<Rgb>, String)>, color, s: &str| {
+        let mut text: Vec<(Option<Ink>, String)> = Vec::new();
+        let push_wrapped = |text: &mut Vec<(Option<Ink>, String)>, color, s: &str| {
             for line in wrap(s, inner) {
                 text.push((color, line));
             }
@@ -1915,7 +1915,7 @@ fn outcome_label(outcome: Outcome, lang: Lang) -> &'static str {
     }
 }
 
-fn outcome_color(outcome: Outcome) -> Rgb {
+fn outcome_color(outcome: Outcome) -> Ink {
     match outcome {
         Outcome::Succeeded => GREEN,
         Outcome::Partial => ORANGE,

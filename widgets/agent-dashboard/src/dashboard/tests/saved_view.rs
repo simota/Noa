@@ -121,3 +121,39 @@ fn an_old_saved_view_starts_in_the_current_scope() {
     assert!(!saved.contains("shown"), "{saved}");
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+/// W-R8: a filter saved with a state's old word (or Tasks' word) starts
+/// showing the workers the word the list shows now finds.
+#[test]
+fn a_saved_filter_with_an_old_state_word_finds_the_same_workers() {
+    for (old, shown) in [
+        ("state:許可待ち", "state:承認待ち"),
+        ("state:エラー", "state:失敗"),
+        ("state:静止", "state:出力なし"),
+    ] {
+        let path = temp(&format!("alias-{}", old.len()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let saved = format!(
+            r#"{{"version":2,"tab":"ops","group":"orchestrator","scope":"current",
+            "mapAxis":"parent","timeScale":"all","filter":"{old}"}}"#
+        );
+        std::fs::write(&path, saved).unwrap();
+        let (dashboard, _text) = started(&path, None);
+        assert_eq!(dashboard.filter.query, old);
+        let found: Vec<u64> = dashboard.registry.rows.iter().map(|(_, p)| *p).collect();
+        let expected: Vec<u64> = crate::dashboard::list::rows(
+            &dashboard.feed.fleet,
+            Scope::Current,
+            &Filter {
+                query: shown.to_owned(),
+                caret: 0,
+            },
+        )
+        .iter()
+        .map(|w| w.pane)
+        .collect();
+        assert!(!found.is_empty(), "{old}");
+        assert_eq!(found, expected, "{old} = {shown}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

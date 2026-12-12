@@ -258,7 +258,7 @@ impl Board {
     }
 
     pub(super) fn render_workflow(&self, cols: usize, rows: usize, now: Instant) -> Vec<String> {
-        let mut lines = self.header(cols, now);
+        let mut lines = self.header(cols, rows, now);
         let room = rows.saturating_sub(lines.len() + 1);
         let nodes = self.tree();
         if nodes.is_empty() && self.lead().is_none() {
@@ -1288,7 +1288,7 @@ mod tests {
     }
 
     fn fan_rows_threshold(board: &Board, cols: usize) -> usize {
-        board.header(cols, Instant::now()).len() + 1 + FAN_ROWS
+        board.header(cols, 60, Instant::now()).len() + 1 + FAN_ROWS
     }
 
     #[test]

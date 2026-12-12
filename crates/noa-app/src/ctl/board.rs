@@ -3014,7 +3014,7 @@ impl Board {
                 let timeline_speaks = self.timeline.typing()
                     || (self.mode == Mode::Normal && self.timeline.owns_notice());
                 if board_notice && !timeline_speaks && lines.len() > 2 {
-                    lines[2] = self.notice_line(cols, now);
+                    lines.splice(2..3, self.notice_lines(cols, body_rows, now));
                 }
                 lines
             }
@@ -3052,6 +3052,88 @@ impl Board {
         } else {
             self.lang.pick("ボード", "Board").to_string()
         }
+    }
+
+    /// The lines under the header: the close prompt on as many lines as it
+    /// takes, up to `max`, else the one [`Self::notice_line`].
+    fn notice_lines(&self, cols: usize, max: usize, now: Instant) -> Vec<String> {
+        match self.mode {
+            Mode::ConfirmClose(pane) => self.close_prompt(pane, cols, max),
+            _ => vec![self.notice_line(cols, now)],
+        }
+    }
+
+    /// Asks whether to close `pane`, what closing it loses first and the
+    /// keys last, wrapped over at most `max` lines: what is lost is never
+    /// cut off at the right as one line was at 80 columns (BD-4). Only a
+    /// pane too short for it all gives up the end of the consequences,
+    /// never the keys.
+    fn close_prompt(&self, pane: u64, cols: usize, max: usize) -> Vec<String> {
+        // Closing a worker mid-task loses its work, not only its screen:
+        // say so.
+        let busy = self
+            .panel(pane)
+            .and_then(|panel| Status::of(panel).still(self.lang))
+            .unwrap_or_default();
+        // D13: its own workers close with it.
+        let kids = self
+            .listed()
+            .filter(|panel| panel.parent_pane_id.is_some_and(|p| p.0 == pane))
+            .count();
+        let kids = if kids > 0 {
+            self.lang.pick(
+                format!("ワーカーの子 {kids} 件も閉じます。"),
+                format!("Its {kids} workers close too. "),
+            )
+        } else {
+            String::new()
+        };
+        // The board only closes the pane: the worktree `spawn --worktree`
+        // made for it stays, and its branch (U6).
+        let worktree = self
+            .panel(pane)
+            .and_then(|panel| {
+                let label = panel.label.as_deref()?;
+                in_label_worktree(&panel.cwd, label).then(|| clean(label))
+            })
+            .map(|label| {
+                self.lang.pick(
+                    format!("worktree とブランチ orch/{label} は残ります。"),
+                    format!("Its worktree and branch orch/{label} stay. "),
+                )
+            })
+            .unwrap_or_default();
+        let name = self.name(pane);
+        let what = self.lang.pick(
+            format!("{name} を閉じますか? {busy}{kids}{worktree}出力は消えます。"),
+            format!("Close {name}? {busy}{kids}{worktree}Its output is lost."),
+        );
+        // The keys are in the prompt: an opened worker covers the footer
+        // that lists them (D10).
+        let keys = self.lang.pick(
+            "y で閉じる · ほかのキーで取り消し",
+            "y closes · other keys cancel",
+        );
+        let room = cols.saturating_sub(2).max(1);
+        let joined = format!("{what} {keys}");
+        let mut parts = wrap(&joined, room);
+        if parts.len() > max.max(2) {
+            let mut what = wrap(&what, room);
+            what.truncate(max.max(2) - 1);
+            if let Some(last) = what.last_mut() {
+                *last = fit(&format!("{last}…"), room);
+            }
+            what.push(keys.to_string());
+            parts = what;
+        }
+        parts
+            .iter()
+            .map(|part| {
+                let mut line = Line::default();
+                line.plain(" ").strong(RED, part);
+                line.finish(cols)
+            })
+            .collect()
     }
 
     /// The line under the header: the send line while typing, a prompt
@@ -3094,54 +3176,8 @@ impl Board {
                 }
                 line.plain(&tail).plain("█");
             }
-            Mode::ConfirmClose(pane) => {
-                // Closing a worker mid-task loses its work, not only its
-                // screen: say so.
-                let busy = self
-                    .panel(*pane)
-                    .and_then(|panel| Status::of(panel).still(self.lang))
-                    .unwrap_or_default();
-                // D13: its own workers close with it.
-                let kids = self
-                    .listed()
-                    .filter(|panel| panel.parent_pane_id.is_some_and(|p| p.0 == *pane))
-                    .count();
-                let kids = if kids > 0 {
-                    self.lang.pick(
-                        format!("ワーカーの子 {kids} 件も閉じます。"),
-                        format!("Its {kids} workers close too. "),
-                    )
-                } else {
-                    String::new()
-                };
-                // The board only closes the pane: the worktree `spawn
-                // --worktree` made for it stays, and its branch (U6).
-                let worktree = self
-                    .panel(*pane)
-                    .and_then(|panel| {
-                        let label = panel.label.as_deref()?;
-                        in_label_worktree(&panel.cwd, label).then(|| clean(label))
-                    })
-                    .map(|label| {
-                        self.lang.pick(
-                            format!("worktree とブランチ orch/{label} は残ります。"),
-                            format!("Its worktree and branch orch/{label} stay. "),
-                        )
-                    })
-                    .unwrap_or_default();
-                let name = self.name(*pane);
-                // The keys are in the prompt: an opened worker covers the
-                // footer that lists them (D10).
-                let ask = self.lang.pick(
-                    format!(
-                        "{name} を閉じますか? y で閉じる · ほかのキーで取り消し · {busy}{kids}{worktree}出力は消えます。"
-                    ),
-                    format!(
-                        "Close {name}? y closes · other keys cancel · {busy}{kids}{worktree}Its output is lost."
-                    ),
-                );
-                line.fg(RED, &fit(&ask, room));
-            }
+            // Drawn over lines of its own (see `notice_lines`).
+            Mode::ConfirmClose(_) => {}
             Mode::ConfirmQuit => {
                 let own = self.own_tree();
                 let kids = own
@@ -3471,7 +3507,7 @@ impl Board {
         (out, true)
     }
 
-    fn header(&self, cols: usize, now: Instant) -> Vec<String> {
+    fn header(&self, cols: usize, rows: usize, now: Instant) -> Vec<String> {
         let workers = self.workers();
         // When the list was last read: a stale one says how stale (an
         // unreachable server is said on the notice line too).
@@ -3626,11 +3662,9 @@ impl Board {
             chips = chips_line(true);
         }
         self.timeline_chip(&mut chips, cols);
-        vec![
-            title.finish(cols),
-            chips.finish(cols),
-            self.notice_line(cols, now),
-        ]
+        let mut lines = vec![title.finish(cols), chips.finish(cols)];
+        lines.extend(self.notice_lines(cols, rows.saturating_sub(3), now));
+        lines
     }
 
     /// The timeline beside the workers (proposal §4.1), at the end of the
@@ -3680,7 +3714,7 @@ impl Board {
     /// selected worker's screen beside it in a wide pane, under it in a
     /// tall enough one, and not at all in a narrow one (`Enter` shows it).
     fn render_list(&self, cols: usize, rows: usize, now: Instant) -> Vec<String> {
-        let mut lines = self.header(cols, now);
+        let mut lines = self.header(cols, rows, now);
         let room = rows.saturating_sub(lines.len() + 1);
         // The orchestrator needing someone is listed (and selectable) with
         // no worker too.
@@ -4475,7 +4509,7 @@ impl Board {
             head.plain(&" ".repeat(pad)).fg(DIM, &right);
         }
         lines.push(head.finish(cols));
-        lines.push(self.notice_line(cols, now));
+        lines.extend(self.notice_lines(cols, rows.saturating_sub(2), now));
         // Where it works, whole (U6): its branch and directory, on as many
         // lines as they take.
         let place = match branch_of(panel) {
@@ -7141,9 +7175,12 @@ mod tests {
         board.key(Key::Char('j'));
         board.key(Key::Char('x'));
         let lines = board.render(100, 20, Instant::now());
-        // U4: the keys are said where an opened worker does not cover them.
+        // U4: the keys are said where an opened worker does not cover them,
+        // after what closing loses (BD-4).
         assert!(
-            visible(&lines[2]).contains("api を閉じますか? y で閉じる · ほかのキーで取り消し"),
+            visible(&lines[2]).contains(
+                "api を閉じますか? まだ作業中です。出力は消えます。 y で閉じる · ほかのキーで取り消し"
+            ),
             "{}",
             visible(&lines[2])
         );
@@ -11646,6 +11683,78 @@ mod tests {
             wide.contains("! 要対応 1  ● 作業中 1  ✓ 応答終了 1  · 終了 1"),
             "{wide:?}"
         );
+    }
+
+    // BD-4: the close prompt was one line cut from the right, keys first:
+    // at 80 columns what else closing loses was cut off.
+    #[test]
+    fn the_close_prompt_wraps_what_is_lost_before_its_keys_at_any_width() {
+        let now = Instant::now();
+        let mut lead = worker(2, 1, "api-refactor", Some("running"), 4);
+        lead.cwd = "/Users/me/repo-wt/api-refactor".to_string();
+        let panels = vec![
+            lead,
+            worker(10, 2, "sub-a", Some("running"), 1),
+            worker(11, 2, "sub-b", Some("running"), 1),
+            worker(8, 1, "board", None, 0),
+        ];
+        for (lang, lost, keys) in [
+            (
+                Lang::Ja,
+                [
+                    "まだ作業中です。",
+                    "ワーカーの子 2 件も閉じます。",
+                    "worktree とブランチ orch/api-refactor は残ります。",
+                    "出力は消えます。",
+                ],
+                "y で閉じる · ほかのキーで取り消し",
+            ),
+            (
+                Lang::En,
+                [
+                    "It is still at work.",
+                    "Its 2 workers close too.",
+                    "Its worktree and branch orch/api-refactor stay.",
+                    "Its output is lost.",
+                ],
+                "y closes · other keys cancel",
+            ),
+        ] {
+            let mut board = Board::new(Some(1), Some(8));
+            board.lang = lang;
+            board.update(panels.clone(), now);
+            board.selected = Some(2);
+            board.key(Key::Char('x'));
+            assert_eq!(board.mode, Mode::ConfirmClose(2));
+            for cols in [120, 80, 40] {
+                let lines = board.render(cols, 24, now);
+                let prompt: Vec<String> = lines[2..]
+                    .iter()
+                    .map(|line| visible(line))
+                    .take_while(|line| !line.trim().is_empty() && !line.contains('─'))
+                    .collect();
+                let joined: String = prompt.join("").split_whitespace().collect();
+                let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+                let mut at = 0;
+                for part in lost.iter().chain([&keys]) {
+                    let found = joined[at..]
+                        .find(&squeeze(part))
+                        .unwrap_or_else(|| panic!("{lang:?} {cols}: no {part:?} in {prompt:#?}"));
+                    at += found;
+                }
+                assert!(!joined.contains('…'), "{cols}: {prompt:#?}");
+                for line in &lines {
+                    assert_eq!(visible(line).width(), cols);
+                }
+                let style = style_of(&lines[2], lang.pick("閉", "Close")).0;
+                assert_eq!(style, Some(ink_rgb(RED)));
+            }
+            // A pane too short for all of it gives up the end of what is
+            // lost, never the keys.
+            let short = rendered(&board, 30, 8, now);
+            assert!(short.contains('…'), "{short}");
+            assert!(short.contains(keys.split(" · ").next().unwrap()), "{short}");
+        }
     }
 
     // BD-9: an agent that has not reported yet was drawn grey, as an

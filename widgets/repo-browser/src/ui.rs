@@ -1945,7 +1945,7 @@ impl RepoBrowser {
                     && wt.is_merge_conflict(&file.path) =>
             {
                 Some(format!(
-                    "{} へのマージで衝突: {}",
+                    "マージ衝突（{} へのマージ予測）: {}",
                     self.comparison_name(),
                     wt.merge_conflicts.join(", ")
                 ))
@@ -1992,7 +1992,7 @@ impl RepoBrowser {
                         None
                     } else {
                         Some(format!(
-                            "競合注意: {} でも編集中",
+                            "同時編集: {} でも編集中",
                             file.conflict_worktrees.join(", ")
                         ))
                     };
@@ -6161,7 +6161,9 @@ mod tests {
 
         let header = badge_labels(&h.screen, h.screen.diff_header);
         assert!(
-            header.iter().any(|b| b.contains("マージで衝突: a.rs")),
+            header
+                .iter()
+                .any(|b| b.starts_with("マージ衝突（") && b.ends_with("へのマージ予測）: a.rs")),
             "{header:?}"
         );
         let status = badge_labels(&h.screen, h.screen.status_attention);

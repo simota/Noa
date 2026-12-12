@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use super::render::ensure_scratch;
 use super::*;
 use crate::theme_settings::{
-    FOOTER_KEY_BACKTAB, GLASS_MANAGED_NOTE, INVALID_VALUE_NOTE, Liveness, RowDraft,
-    SettingsListItem, SettingsRowKind, Swatch, ThemeSettings, ThemeSettingsMode,
+    CURRENT_THEME_NOTE, FOOTER_KEY_BACKTAB, GLASS_MANAGED_NOTE, INVALID_VALUE_NOTE, Liveness,
+    RowDraft, SettingsListItem, SettingsRowKind, Swatch, ThemeSettings, ThemeSettingsMode,
     attribute_chip_segments, contrast_label, footer_hint_list, match_count_label, sample_lines,
     sample_swatches, settings_list_window, settings_row_display_value, unsaved_label,
 };
@@ -1776,7 +1776,7 @@ fn theme_picker_overlay_text(
         // favorites, both kept clear of the name.
         let tag = match (is_current, is_favorite) {
             (true, true) => "current \u{2605}",
-            (true, false) => "current",
+            (true, false) => CURRENT_THEME_NOTE,
             (false, true) => "\u{2605}",
             (false, false) => "",
         };

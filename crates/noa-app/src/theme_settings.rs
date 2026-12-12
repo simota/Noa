@@ -20,14 +20,14 @@ mod rows;
 mod sample;
 mod state;
 
-#[cfg(test)]
-pub(crate) use rich::footer_text;
 pub(crate) use rich::{
     ATTRIBUTE_CHIP_HINT, Attribute, AttributeChipSegment, CURRENT_THEME_NOTE, FOOTER_KEY_BACKTAB,
     FooterHintLine, GLASS_MANAGED_NOTE, INVALID_VALUE_NOTE, attribute_chip_segments, attribute_of,
     contrast_label, favorites_chip_label, footer_hint_list, match_count_label, sample_lines,
-    settings_footer_hints, unsaved_label,
+    unsaved_label,
 };
+#[cfg(test)]
+pub(crate) use rich::{footer_text, settings_footer_hints};
 pub(crate) use rows::{
     Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section, SettingsListItem,
     SettingsRow, SettingsRowKind, ThemePairContext, ThemeSettingsCarryover, ThemeSettingsInit,

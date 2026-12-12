@@ -42,7 +42,7 @@ const BROWSER_MIN: f32 = 140.0;
 const BROWSER_HEIGHT: f32 = 250.0;
 const BROWSER_SHARE: f32 = 0.35;
 /// The most of the window's height the list takes to show all its rows.
-const BROWSER_MOST: f32 = 0.45;
+const BROWSER_MOST: f32 = 0.4;
 const DIFF_MIN: f32 = 200.0;
 
 impl RepoBrowser {

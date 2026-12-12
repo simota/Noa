@@ -111,7 +111,8 @@ pub fn status_bar(
                 height: auto(),
             },
             ..Default::default()
-        }),
+        })
+        .clip(true),
     );
     let sentence = tree.insert(
         Some(sentence_slot),
@@ -303,6 +304,12 @@ mod tests {
             assert!(sentence.x + sentence.width <= notice.x + 0.5, "at {width}");
             assert!(notice.x + notice.width <= trailing.x + 0.5, "at {width}");
             assert!(trailing.x + trailing.width <= width + 0.5, "at {width}");
+            if let Some(drawn) = tree.visible_rect(bar.sentence) {
+                assert!(
+                    drawn.x + drawn.width <= notice.x + 0.5,
+                    "at {width}: {drawn:?}"
+                );
+            }
             for part in [badge, sentence, notice, trailing] {
                 assert!(part.height <= height, "one line at {width}: {part:?}");
             }

@@ -334,6 +334,26 @@ fn closing_the_help_with_its_button_gives_the_focus_back() {
     );
 }
 
+/// The header's 「?」 opens the help for the pointer too, named for what it
+/// opens; its 閉じる gives the focus back to the 「?」 it came from.
+#[test]
+fn the_headers_help_button_opens_the_help_and_takes_the_focus_back() {
+    let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
+    let help = dashboard.header.help;
+    assert_eq!(
+        dashboard.tree.accessible_label(help),
+        Some(super::super::header::HELP_NAME)
+    );
+    let pos = center(&dashboard.tree, help);
+    click(&mut dashboard, &mut text, pos);
+    assert!(dashboard.view.help);
+    let (_, close) = dashboard.registry.help.expect("the help is open");
+    let pos = center(&dashboard.tree, close);
+    click(&mut dashboard, &mut text, pos);
+    assert!(!dashboard.view.help);
+    assert_eq!(dashboard.tree.focused(), Some(help));
+}
+
 #[test]
 fn the_help_leaves_disabled_what_it_found_disabled() {
     let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);

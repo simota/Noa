@@ -3242,6 +3242,8 @@ impl Dashboard {
             }
         } else if self.registry.help.is_some_and(|(_, close)| close == source) {
             self.close_help(text);
+        } else if source == self.header.help {
+            self.act(Action::OpenHelp, text);
         }
     }
 

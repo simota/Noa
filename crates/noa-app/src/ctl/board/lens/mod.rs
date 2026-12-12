@@ -16,6 +16,8 @@ mod signal;
 mod swimlane;
 mod treemap;
 
+pub(super) use heatmap::Activity;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lens {
     Mission,

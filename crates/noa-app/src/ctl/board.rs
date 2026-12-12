@@ -593,6 +593,7 @@ pub(crate) struct Board {
     tl_io: Vec<TlAction>,
     /// When the first listing was taken: a state found then has held since.
     opened: Option<Instant>,
+    activity: lens::Activity,
 }
 
 impl Board {
@@ -640,6 +641,7 @@ impl Board {
             worker_view: View::List,
             tl_io: Vec::new(),
             opened: None,
+            activity: lens::Activity::default(),
         }
     }
 
@@ -849,6 +851,7 @@ impl Board {
         self.drafts.retain(|pane, _| live.contains(pane));
         self.output.retain(|pane, _| live.contains(pane));
         self.moved.retain(|pane, _| live.contains(pane));
+        self.activity.retain(&live);
         // Only the work under way folds: a subtree that finished is listed
         // whole, and comes back open if it goes back to work.
         let at_work: HashSet<u64> = self
@@ -966,6 +969,13 @@ impl Board {
             } else {
                 self.moved.remove(&pane);
             }
+        }
+        if let Some(&(_, before)) = self.output.get(&pane)
+            && now.saturating_duration_since(before) <= MOVED_GAP
+            && let Some(panel) = self.panel(pane)
+        {
+            let status = Status::of(panel);
+            self.activity.record(pane, (before, now), status, changed);
         }
         let entry = self.output.entry(pane).or_insert((now, now));
         if changed {

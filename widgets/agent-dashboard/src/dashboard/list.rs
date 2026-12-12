@@ -42,9 +42,23 @@ const ACTION_WIDTH: f32 = 104.0;
 const TASK_MIN_WIDTH: f32 = 280.0;
 const FOLDED_STATUS_WIDTH: f32 = 64.0;
 const FOLDED_ACTION_WIDTH: f32 = 88.0;
+const PANEL_PADDING: f32 = 10.0;
 
 pub(super) fn row_height() -> f32 {
     crate::appearance::font(ROW_HEIGHT)
+}
+
+/// The narrowest the list may be beside the drawer: a folded row's task at
+/// its least and its button, in the panel. Narrower, the drawer takes the
+/// list's place (`Dashboard::drawer_fit`).
+pub(super) fn min_width() -> f32 {
+    let font = crate::appearance::font;
+    let space = crate::appearance::space;
+    font(TASK_MIN_WIDTH)
+        + font(FOLDED_ACTION_WIDTH)
+        + space(COLUMN_GAP)
+        + 2.0 * ROW_PADDING
+        + 2.0 * space(PANEL_PADDING)
 }
 
 pub(super) fn folds(width: f32) -> bool {
@@ -292,7 +306,7 @@ pub(super) fn build(
         Container::new(Style {
             flex_direction: FlexDirection::Column,
             gap: gap(8.0),
-            padding: LayoutRect::length(crate::appearance::space(10.0)),
+            padding: LayoutRect::length(crate::appearance::space(PANEL_PADDING)),
             ..fill_remaining()
         })
         .background(Role::Surface)

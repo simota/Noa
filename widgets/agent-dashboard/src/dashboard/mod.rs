@@ -542,9 +542,44 @@ fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Regist
     );
 }
 
+/// Where the open drawer lies: between the header band and the status bar
+/// (`top`, `height`), whose notice says what its actions did, and beside
+/// the list, or across the window (`in_place_of_list`) where the list would
+/// be narrower than `list::min_width` beside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DrawerFit {
+    top: f32,
+    height: Option<f32>,
+    in_place_of_list: bool,
+    width: f32,
+}
+
+impl DrawerFit {
+    /// The fit in `window`, under a header band `top` high and over a
+    /// status bar `bottom` high.
+    fn of(window: Option<Size>, top: f32, bottom: f32) -> Self {
+        let beside = crate::appearance::font(DRAWER_WIDTH);
+        let height = window.map(|w| (w.height - top - bottom).max(0.0));
+        match window {
+            Some(w) if w.width - beside - 3.0 * GUTTER < list::min_width() => DrawerFit {
+                top,
+                height,
+                in_place_of_list: true,
+                width: w.width,
+            },
+            _ => DrawerFit {
+                top,
+                height,
+                in_place_of_list: false,
+                width: beside,
+            },
+        }
+    }
+}
+
 /// The body's layout: the window's width less the gutters, and less the
-/// drawer's width too while the `drawer` is open: the drawer lies beside
-/// the list, so every row's time and button stay in reach.
+/// drawer's width too while the `drawer` lies beside the list, so every
+/// row's time and button stay in reach.
 fn body_style(drawer: bool) -> Style {
     let right = if drawer {
         crate::appearance::font(DRAWER_WIDTH) + GUTTER
@@ -694,6 +729,9 @@ pub struct Dashboard {
     /// What the open help disabled under it, to enable again when it
     /// closes (`open_help`).
     shielded: Vec<WidgetId>,
+    /// How the open drawer was laid out; `prepare` builds it again when the
+    /// window or the header band asks for another fit.
+    drawer_fit: Option<DrawerFit>,
     /// When the close `view.confirm_close` (or `close_ended`) waits for
     /// ends unconfirmed: as its notice does (`NOTICE_FOR`).
     close_until: Option<Instant>,
@@ -1407,6 +1445,7 @@ impl Dashboard {
             ticked: None,
             held: Vec::new(),
             shielded: Vec::new(),
+            drawer_fit: None,
             close_until: None,
             close_ended: drafts.close_ended,
             shift_up: false,
@@ -1679,14 +1718,16 @@ impl Dashboard {
             self.view.detail = None;
             return;
         };
+        let fit = self.wanted_drawer_fit();
+        self.drawer_fit = Some(fit);
         let root = self.tree.open_overlay(
             Container::new(Style {
                 flex_direction: FlexDirection::Column,
                 gap: gap(10.0),
                 padding: LayoutRect::length(crate::appearance::space(14.0)),
                 size: LayoutSize {
-                    width: length(crate::appearance::font(DRAWER_WIDTH)),
-                    height: percent(1.0),
+                    width: length(fit.width),
+                    height: fit.height.map_or(percent(1.0), length),
                 },
                 ..Default::default()
             })
@@ -1694,7 +1735,7 @@ impl Dashboard {
             .border(1.0, Role::Separator),
             Placement::Drawer {
                 edge: Edge::Right,
-                top: HEADER_HEIGHT,
+                top: fit.top,
             },
             OverlayOptions::PASSIVE,
         );
@@ -1734,6 +1775,7 @@ impl Dashboard {
                     _ => draft.len(),
                 },
                 confirm_close,
+                in_place_of_list: fit.in_place_of_list,
                 expanded: self.view.drawer_open,
             },
             &mut self.registry,
@@ -1762,7 +1804,8 @@ impl Dashboard {
     /// Narrows the body by the drawer's width while it is open, so the
     /// drawer lies beside the list, not over its rows' times and buttons.
     fn fit_body(&mut self) {
-        let drawer = self.registry.drawer.is_some();
+        let drawer = self.registry.drawer.is_some()
+            && self.drawer_fit.is_some_and(|fit| !fit.in_place_of_list);
         let style = body_style(drawer);
         self.tree
             .update::<Container, _>(self.body, |c, cx| c.set_style(cx, style));
@@ -1771,10 +1814,41 @@ impl Dashboard {
             .update::<Container, _>(self.alert_host, |c, cx| c.set_style(cx, style));
     }
 
+    /// The drawer's fit for the window and header band as last laid out.
+    fn wanted_drawer_fit(&self) -> DrawerFit {
+        let height = |id: WidgetId| self.tree.layout(id).map(|l| l.rect.height);
+        let top = height(self.header.band.bar).unwrap_or(HEADER_HEIGHT);
+        let foot = self
+            .tree
+            .root()
+            .and_then(|root| self.tree.children(root).last().copied());
+        let bottom = foot.and_then(height).unwrap_or(0.0);
+        DrawerFit::of(self.viewport, top, bottom)
+    }
+
+    /// Builds the open drawer again when the window or the header band
+    /// changed its fit (beside the list or in its place), keeping its draft
+    /// and the send field's focus; true when it did.
+    fn refit_drawer(&mut self, text: &mut TextStore) -> bool {
+        if self.registry.drawer.is_none() || self.drawer_fit == Some(self.wanted_drawer_fit()) {
+            return false;
+        }
+        let typing = self
+            .registry
+            .send_field
+            .is_some_and(|(id, _)| self.tree.focused() == Some(id));
+        self.reopen_drawer(text);
+        if typing && let Some((id, _)) = self.registry.send_field {
+            self.tree.set_focus(Some(id));
+        }
+        true
+    }
+
     fn close_drawer(&mut self, text: &mut TextStore) {
         if let Some((root, _)) = self.registry.drawer.take() {
             self.tree.close_overlay(root, text);
         }
+        self.drawer_fit = None;
         self.registry.open_buttons.clear();
         self.registry.close_pane_button = None;
         self.registry.diff_button = None;
@@ -2847,7 +2921,7 @@ impl Screen for Dashboard {
             return true;
         }
         let mut changed = self.tree.prepare(viewport, text).is_some();
-        if self.fold_rows(text) {
+        if self.refit_drawer(text) || self.fold_rows(text) {
             return true;
         }
         let header = crate::chrome::header::fit(&mut self.tree, &self.header.band);
@@ -3169,7 +3243,14 @@ impl Dashboard {
             .is_some_and(|(_, close)| close == source)
         {
             self.view.confirm_close = None;
+            let pane = self.view.detail;
             self.set_detail(None, text);
+            // The focus goes back to the row the drawer is about, as to
+            // where it came from when its button opened it.
+            let row = self.registry.row_actions.iter();
+            if let Some((button, ..)) = row.into_iter().find(|(_, p, _)| Some(*p) == pane) {
+                self.tree.set_focus(Some(*button));
+            }
         } else if self.registry.help.is_some_and(|(_, close)| close == source) {
             self.close_help(text);
         }

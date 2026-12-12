@@ -53,6 +53,8 @@ pub(super) const NEEDS_INPUT: &str = "送信するには Noa の server-scopes �
 pub(super) const CLOSED_PANE: &str = "ペインは閉じています（ctl の記録から表示）";
 /// The button that closes the drawer (the pane stays: that is ペインを終了).
 pub(super) const CLOSE_DETAIL: &str = "詳細を閉じる";
+/// The same, where the drawer took the list's place.
+pub(super) const BACK_TO_LIST: &str = "一覧に戻る";
 /// The button that opens the Repo Browser on the worker's worktree.
 pub(super) const DIFF: &str = "差分を見る";
 pub(super) const CLOSED_SEND_GUARD: &str = "ペインは閉じているため送信できません";
@@ -581,6 +583,9 @@ pub(super) struct DrawerInput<'a> {
     pub(super) multiline: bool,
     pub(super) send_caret: usize,
     pub(super) confirm_close: bool,
+    /// Whether the drawer takes the list's place (a narrow window): its
+    /// close then says it goes back to the list.
+    pub(super) in_place_of_list: bool,
     /// Whether 指示と画面ログ and 実行情報 are expanded (`DISCLOSURES`).
     pub(super) expanded: [bool; 2],
 }
@@ -651,6 +656,7 @@ pub(super) fn build(
         multiline,
         send_caret,
         confirm_close,
+        in_place_of_list,
         expanded,
     } = input;
     let pane = worker.pane;
@@ -1041,7 +1047,12 @@ pub(super) fn build(
     );
     let handoff = small_button(tree, buttons, "引継ぎを作成…", Emphasis::Normal);
     spacer(tree, buttons);
-    let close = small_button(tree, buttons, CLOSE_DETAIL, Emphasis::Normal);
+    let close_label = if in_place_of_list {
+        BACK_TO_LIST
+    } else {
+        CLOSE_DETAIL
+    };
+    let close = small_button(tree, buttons, close_label, Emphasis::Normal);
     DrawerButtons {
         open,
         start_send,

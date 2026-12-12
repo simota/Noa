@@ -3371,8 +3371,28 @@ fn shown(screen: &Discussion, id: WidgetId) -> bool {
 }
 
 #[test]
-fn the_smallest_window_is_the_one_every_widget_shares() {
-    assert_eq!(MIN_WINDOW, (720.0, 640.0));
+fn the_smallest_window_is_the_documented_one_and_shows_one_pane_at_a_time() {
+    let (w, h) = MIN_WINDOW;
+    // The size the guide promises for this window (and every widget's).
+    let guide = include_str!("../../../../docs/workflow-widgets-ui.md");
+    let promised = format!("ディスカッションの最小ウィンドウは{w}×{h}");
+    assert!(guide.contains(&promised), "{promised}");
+    // It is narrower than the three panes: the narrow layout is what makes
+    // it usable, with the state and the next step inside the window.
+    let size = Size::new(w as f32, h as f32);
+    assert!(size.width < layout::SPLIT_WIDTH);
+    let mut screen = Discussion::demo_held();
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(size, &mut text);
+    assert!(screen.layout.compact);
+    assert!(shown(&screen, screen.layout.bar));
+    let next = widget_for(&screen, &Action::Continue);
+    for id in [next, screen.status.notice, screen.header.tags] {
+        let [x, y, cw, ch] = rect(&screen.tree, id);
+        assert!(x >= 0.0 && x + cw <= size.width + 0.5, "{x}+{cw}");
+        assert!(y >= 0.0 && y + ch <= size.height + 0.5, "{y}+{ch}");
+    }
+    assert!(status_shown_whole(&screen));
 }
 
 #[test]

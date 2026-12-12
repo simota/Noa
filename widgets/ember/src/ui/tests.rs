@@ -3478,6 +3478,9 @@ fn a_delete_confirmation_names_what_it_deletes_in_its_body_and_its_button() {
         name.contains("「保存された文書」(preview-source)"),
         "{name}"
     );
+    for size in [size, Size::new(1280.0, 800.0)] {
+        visual_snapshot(&mut screen, &mut text, "delete-run-confirmation", size);
+    }
     screen.act(Action::ClosePreview, &mut text).unwrap();
 
     // A title of its own needs no id.

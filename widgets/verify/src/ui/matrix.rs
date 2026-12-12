@@ -16,6 +16,7 @@ use verify::model::types::{
     Criterion, CrossOutcome, Outcome, PartId, Priority, Rerun, RulingKind, Session, Subject,
 };
 
+use crate::chrome::look::Look;
 use crate::chrome::text::{STRONG, Text};
 
 use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, state, tag};
@@ -23,10 +24,21 @@ use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, stat
 /// A verifier column's width at 100 % text when there is room; the columns
 /// narrow no further than [`CELL_MIN`].
 const CELL: f32 = 92.0;
-const CELL_MIN: f32 = 56.0;
-const RULING: f32 = 76.0;
+const CELL_MIN: f32 = 72.0;
+const RULING: f32 = 80.0;
 const NAME: f32 = 140.0;
+/// The criterion column's least width at 100 % text in the grid.
+const NAME_MIN: f32 = 120.0;
 const CELL_SHRINK: f32 = 8.0;
+
+/// Whether the criteria × verifier grid fits a pane `width` wide with
+/// `verifiers` columns at the saved text scale; when it does not, each
+/// criterion lists its verifiers' results under it instead.
+pub(super) fn grid_fits(width: f32, verifiers: usize) -> bool {
+    let need = NAME_MIN + CELL_MIN * verifiers as f32 + RULING;
+    // The list's and the grid's padding, and the cells' gaps.
+    width >= crate::appearance::font(need) + 48.0 + 2.0 * (verifiers as f32 + 1.0)
+}
 
 /// A question a person can ask of the latest results and rulings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -175,6 +187,27 @@ impl Cell {
         lines
     }
 
+    /// The lines under the result, each with whether it needs a look.
+    fn marks(&self) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        if let Some(mark) = self.rerun {
+            let line = self.lines()[1].clone();
+            out.push((line, matches!(mark, "≠" | "⏱" | "↻–" | "↻!")));
+        }
+        if let Some(line) = self.crossed.line() {
+            out.push((line, self.crossed.needs_attention()));
+        }
+        out
+    }
+
+    /// The result's own tone: a reported pass stays a pass; what needs a
+    /// look is marked on its own line ([`Self::marks`]).
+    fn result_tone(&self) -> Tone {
+        outcome_tone(self.outcome)
+    }
+
+    /// Whether anything in the cell needs a look (the result, a re-run or a
+    /// cross-check).
     pub(super) fn tone(&self) -> Tone {
         if self.outcome == Some(Outcome::Fail) {
             Tone::Critical
@@ -258,12 +291,74 @@ fn outcome_tone(outcome: Option<Outcome>) -> Tone {
     }
 }
 
+/// One verifier's latest result for `criterion`: the result in its own tone,
+/// then each re-run and cross-check line, those that need a look in the
+/// warning ink. Pressed, it shows the evidence the result cites.
+fn result(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    session: &Session,
+    criterion: &Criterion,
+    part: &PartId,
+    centered: bool,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
+    let cell = cell(session, part, &criterion.id);
+    if cell.outcome.is_none() {
+        tree.insert(Some(parent), Text::Note.label("· 結果なし"));
+        return;
+    }
+    let press = tree.insert(
+        Some(parent),
+        Pressable::new(Style {
+            flex_direction: FlexDirection::Column,
+            align_items: if centered {
+                AlignItems::CENTER
+            } else {
+                AlignItems::START
+            },
+            gap: super::gap(2.0),
+            ..Default::default()
+        })
+        .label(format!(
+            "{} {}: {}{}。引用した証跡を表示",
+            criterion.id,
+            part,
+            cell.description(),
+            if cell.tone() != cell.result_tone() {
+                "（要確認）"
+            } else {
+                ""
+            }
+        ))
+        .tooltip(cell.description())
+        .radius(4.0),
+    );
+    if let Some(result) = cell.lines().into_iter().next() {
+        state(tree, press, result, cell.result_tone());
+    }
+    for (line, attention) in cell.marks() {
+        let label = if attention {
+            Look::new(Tone::Warning, line)
+                .text(tree.theme(), Text::Note)
+                .wrap(true)
+        } else {
+            Text::Note.label(line).wrap(true)
+        };
+        tree.insert(Some(press), label);
+    }
+    actions.push((
+        press,
+        Action::ShowResultEvidence(part.clone(), criterion.id.clone()),
+    ));
+}
+
 fn cell_box(tree: &mut UiTree, parent: WidgetId, basis: f32, min: f32) -> WidgetId {
     tree.insert(
         Some(parent),
         Container::new(Style {
             min_size: LayoutSize {
-                width: length(min),
+                width: length(crate::appearance::font(min)),
                 height: length(28.0),
             },
             flex_basis: length(basis),
@@ -278,6 +373,10 @@ fn cell_box(tree: &mut UiTree, parent: WidgetId, basis: f32, min: f32) -> Widget
 
 fn verifier_box(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
     cell_box(tree, parent, crate::appearance::font(CELL), CELL_MIN)
+}
+
+fn ruling_box(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+    cell_box(tree, parent, crate::appearance::font(RULING), RULING)
 }
 
 /// The criterion column: takes what the cells leave.
@@ -311,6 +410,7 @@ pub(super) fn insert(
     session: &Session,
     selected: Option<&str>,
     filter: Filter,
+    grid: bool,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let list = scroll_column(tree, host, 10.0);
@@ -344,6 +444,11 @@ pub(super) fn insert(
         list,
         format!("表示 {shown} / 全 {} 基準", session.criteria.len()),
     );
+    if !grid {
+        stacked(tree, list, session, selected, filter, actions);
+        legend(tree, list);
+        return;
+    }
     let grid = tree.insert(
         Some(list),
         Container::column()
@@ -371,7 +476,7 @@ pub(super) fn insert(
                 .truncation(Truncation::Tail),
         );
     }
-    let c = cell_box(tree, header, RULING, RULING);
+    let c = ruling_box(tree, header);
     caption(tree, c, "判定");
     if session.criteria.is_empty() {
         note(tree, list, "受け入れ基準はまだありません");
@@ -426,6 +531,7 @@ pub(super) fn insert(
                 ..Default::default()
             })
             .label(format!("{} {}", criterion.id, criterion.statement))
+            .tooltip(criterion.statement.clone())
             .selected(is_selected)
             .radius(6.0),
         );
@@ -458,49 +564,16 @@ pub(super) fn insert(
             Some(name),
             Text::Note
                 .label(criterion.statement.clone())
+                .wrap(true)
+                .max_lines(2)
                 .truncation(Truncation::Tail)
                 .color(Role::Text),
         );
         for part in &session.verifiers {
             let at = verifier_box(tree, row);
-            let cell = cell(session, &part.id, &criterion.id);
-            if cell.outcome.is_none() {
-                tree.insert(Some(at), Text::Note.label("·").color(Role::Muted));
-            } else {
-                let press = tree.insert(
-                    Some(at),
-                    Pressable::new(Style {
-                        flex_direction: FlexDirection::Column,
-                        align_items: AlignItems::CENTER,
-                        gap: super::gap(2.0),
-                        ..Default::default()
-                    })
-                    .label(format!(
-                        "{} {}: {}。引用した証跡を表示",
-                        criterion.id,
-                        part.id,
-                        cell.description()
-                    ))
-                    .tooltip(cell.description())
-                    .radius(4.0),
-                );
-                let mut lines = cell.lines().into_iter();
-                if let Some(result) = lines.next() {
-                    state(tree, press, result, cell.tone());
-                }
-                for line in lines {
-                    tree.insert(
-                        Some(press),
-                        Text::Note.label(line).color(Role::Muted).wrap(true),
-                    );
-                }
-                actions.push((
-                    press,
-                    Action::ShowResultEvidence(part.id.clone(), criterion.id.clone()),
-                ));
-            }
+            result(tree, at, session, criterion, &part.id, true, actions);
         }
-        let at = cell_box(tree, row, RULING, RULING);
+        let at = ruling_box(tree, row);
         match session.ruling(&criterion.id) {
             Some(r) => state(tree, at, r.kind.label(), ruling_tone(r.kind)),
             None => caption(tree, at, "未判定"),
@@ -509,10 +582,127 @@ pub(super) fn insert(
     legend(tree, list);
 }
 
+/// The narrow form of the grid: each criterion with its ruling, then one
+/// line per verifier with that verifier's result.
+fn stacked(
+    tree: &mut UiTree,
+    list: WidgetId,
+    session: &Session,
+    selected: Option<&str>,
+    filter: Filter,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
+    for criterion in session
+        .criteria
+        .iter()
+        .filter(|c| filter.passes(session, c))
+    {
+        let is_selected = selected == Some(criterion.id.as_str());
+        let card = tree.insert(
+            Some(list),
+            Container::column()
+                .gap(crate::appearance::space(6.0))
+                .padding(crate::appearance::space(8.0))
+                .background(if is_selected {
+                    Role::SurfaceAlt
+                } else {
+                    Role::Surface
+                })
+                .border(1.0, Role::Separator)
+                .radius(8.0),
+        );
+        let name = tree.insert(
+            Some(card),
+            Pressable::new(Style {
+                flex_direction: FlexDirection::Column,
+                gap: super::gap(2.0),
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            })
+            .label(format!("{} {}", criterion.id, criterion.statement))
+            .tooltip(criterion.statement.clone())
+            .selected(is_selected)
+            .radius(6.0),
+        );
+        actions.push((
+            name,
+            Action::SelectCriterion((!is_selected).then(|| criterion.id.clone())),
+        ));
+        let line = tree.insert(
+            Some(name),
+            Container::wrapping_row(crate::appearance::space(6.0), 2.0)
+                .align_items(AlignItems::CENTER),
+        );
+        tree.insert(Some(line), Text::Heading.label(criterion.id.clone()));
+        tag(tree, line, criterion.priority.label(), Tone::Neutral);
+        caption(tree, line, "判定");
+        match session.ruling(&criterion.id) {
+            Some(r) => state(tree, line, r.kind.label(), ruling_tone(r.kind)),
+            None => caption(tree, line, "未判定"),
+        }
+        tree.insert(
+            Some(name),
+            Text::Body
+                .label(criterion.statement.clone())
+                .wrap(true)
+                .max_lines(2)
+                .truncation(Truncation::Tail),
+        );
+        for part in &session.verifiers {
+            let row = tree.insert(
+                Some(card),
+                Container::row()
+                    .align_items(AlignItems::START)
+                    .gap(crate::appearance::space(8.0)),
+            );
+            let who = tree.insert(
+                Some(row),
+                Container::new(Style {
+                    flex_shrink: 0.0,
+                    min_size: LayoutSize {
+                        width: length(crate::appearance::font(84.0)),
+                        height: auto(),
+                    },
+                    padding: LayoutRect {
+                        left: length(0.0),
+                        right: length(0.0),
+                        top: length(4.0),
+                        bottom: length(0.0),
+                    },
+                    ..Default::default()
+                }),
+            );
+            tree.insert(
+                Some(who),
+                Text::Note
+                    .label(part.id.to_string())
+                    .truncation(Truncation::Tail),
+            );
+            let at = tree.insert(
+                Some(row),
+                Container::new(Style {
+                    flex_grow: 1.0,
+                    flex_shrink: 1.0,
+                    flex_basis: length(0.0),
+                    min_size: LayoutSize {
+                        width: length(0.0),
+                        height: auto(),
+                    },
+                    ..Default::default()
+                }),
+            );
+            result(tree, at, session, criterion, &part.id, false, actions);
+        }
+    }
+}
+
 const LEGEND: [(&str, &str); 3] = [
     (
         "結果",
-        "検証者が報告した最新の結果（✓ 成功 · ✗ 失敗 · ⊘ 実行不能 · – 未実施）。黄は下の行に要確認があることを示します",
+        "検証者が報告した最新の結果（✓ 成功 · ✗ 失敗 · ⊘ 実行不能 · – 未実施）。要確認の再実行・追試は、その行を黄の太字で示します",
     ),
     (
         "再実行",
@@ -662,6 +852,37 @@ mod tests {
                 .contains("ログ保存済み（出力内容は未比較）")
         );
         assert!(matches!(shown.tone(), Tone::Success));
+    }
+
+    #[test]
+    fn a_pass_reads_as_a_pass_and_its_differed_rerun_is_the_line_that_warns() {
+        let s = crate::demo::session();
+        let shown = cell(&s, &PartId::new("claude-2"), "AC-1");
+        assert_eq!(shown.result_tone(), Tone::Success);
+        assert_eq!(shown.tone(), Tone::Warning);
+        assert_eq!(
+            shown.marks(),
+            vec![
+                ("≠ 再実行相違".to_owned(), true),
+                ("⇄✗ 再現せず".to_owned(), true)
+            ]
+        );
+        let matched = cell(&s, &PartId::new("codex"), "AC-1");
+        assert_eq!(
+            matched.marks(),
+            vec![
+                ("↻ 再実行一致".to_owned(), false),
+                ("⇄✓ 追試で再現".to_owned(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_grid_gives_way_to_the_list_when_its_columns_do_not_fit() {
+        assert!(grid_fits(600.0, 3));
+        assert!(!grid_fits(400.0, 3));
+        assert!(grid_fits(720.0, 6));
+        assert!(!grid_fits(600.0, 6));
     }
 
     #[test]

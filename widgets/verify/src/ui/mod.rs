@@ -389,6 +389,9 @@ pub struct Verify {
     composer: composer::Parts,
     /// The center pane is too short for the whole composer.
     composer_short: bool,
+    /// The criteria × verifier grid fits the center pane (else each
+    /// criterion lists its results under it).
+    matrix_grid: bool,
     /// The person opened the composer while the pane is short.
     composer_open: bool,
     status: chrome::status::StatusBar,
@@ -717,6 +720,7 @@ impl Verify {
             right_host,
             composer,
             composer_short: false,
+            matrix_grid: true,
             composer_open: false,
             status,
             status_leading,
@@ -1181,6 +1185,7 @@ impl Verify {
                 &session,
                 selected_criterion,
                 self.criteria_filter,
+                self.matrix_grid,
                 &mut self.actions,
             ),
             CenterTab::Evidence | CenterTab::Gallery => {
@@ -1390,6 +1395,27 @@ impl Verify {
             self.composer_short,
             self.composer_open,
         );
+    }
+
+    /// Chooses the grid or the list form of the criteria × verifier view for
+    /// the center pane's width, once laid out. `true` when it changed.
+    fn fit_matrix(&mut self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let center = self.pane_roots[1];
+        if self.tree.is_hidden(center) {
+            return false;
+        }
+        let Some(width) = self.tree.layout(center).map(|l| l.rect.width) else {
+            return false;
+        };
+        let grid = matrix::grid_fits(width, session.verifiers.len());
+        if grid == self.matrix_grid {
+            return false;
+        }
+        self.matrix_grid = grid;
+        self.tab == CenterTab::Criteria && !session.rounds.is_empty()
     }
 
     /// Folds or unfolds the composer for the center pane's height: once the
@@ -2638,6 +2664,10 @@ impl Screen for Verify {
             changed |= self.tree.prepare(viewport, text).is_some();
         }
         if self.fit_composer() {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        if self.fit_matrix() {
+            self.rebuild(text);
             changed |= self.tree.prepare(viewport, text).is_some();
         }
         if let Some((action, scope, nth)) = self.layout_focus.take() {

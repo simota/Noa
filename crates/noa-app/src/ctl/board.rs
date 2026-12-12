@@ -3569,9 +3569,7 @@ impl Board {
         let pad = cols.saturating_sub(title.width + count.width());
         title.plain(&" ".repeat(pad)).fg(DIM, &count);
 
-        let mut chips = Line::default();
-        chips.plain(" ");
-        for group in Group::ALL {
+        let counts = Group::ALL.map(|group| {
             let n = match group {
                 Group::Needs => self.needing().len(),
                 _ => workers
@@ -3579,18 +3577,53 @@ impl Board {
                     .filter(|panel| Status::of(panel).group() == group)
                     .count(),
             };
-            let text = format!(" {} {n}", group.title(self.lang));
-            // An empty section is dimmed, so the ones with workers stand out.
-            if n == 0 {
-                chips.fg(DIM, group.mark()).fg(DIM, &text);
-            } else if group == Group::Needs {
-                chips
-                    .fg(group.color(), group.mark())
-                    .fg(group.color(), &text);
-            } else {
-                chips.fg(group.color(), group.mark()).plain(&text);
+            (group, n)
+        });
+        // Workers whose screens stopped moving, counted with the working
+        // ones so a stall shows from the header (BD-10).
+        let stalled = workers
+            .iter()
+            .filter(|panel| self.quiet_for(panel.pane_id.0, Status::of(panel)).is_some())
+            .count();
+        let stall_word = self.lang.pick("出力なし", "quiet");
+        // Each section as "! 要対応 1", or in a narrow pane as "!1": cut,
+        // the line would end in a bare separator (BD-5).
+        let chips_line = |compact: bool| {
+            let mut chips = Line::default();
+            chips.plain(" ");
+            for (group, n) in counts {
+                let mark = group.mark();
+                let text = if compact {
+                    n.to_string()
+                } else {
+                    format!(" {} {n}", group.title(self.lang))
+                };
+                // An empty section is dimmed, so the ones with workers stand
+                // out; the people waiting stand out most.
+                if n == 0 {
+                    chips.fg(DIM, mark).fg(DIM, &text);
+                } else if group == Group::Needs {
+                    chips
+                        .strong(group.color(), mark)
+                        .strong(group.color(), &text);
+                } else {
+                    chips.fg(group.color(), mark).plain(&text);
+                }
+                if group == Group::Working && stalled > 0 {
+                    let stall = if compact {
+                        format!(" {stall_word}{stalled}")
+                    } else {
+                        format!(" · {stall_word} {stalled}")
+                    };
+                    chips.fg(ORANGE, &stall);
+                }
+                chips.plain(if compact { " " } else { "  " });
             }
-            chips.plain("  ");
+            chips
+        };
+        let mut chips = chips_line(false);
+        if chips.width > cols {
+            chips = chips_line(true);
         }
         self.timeline_chip(&mut chips, cols);
         vec![
@@ -4086,10 +4119,12 @@ impl Board {
         if !kind.is_empty() {
             meta.fg(DIM, &format!("{kind} · "));
         }
-        meta.fg(
-            status.color(),
-            &self.state_text(pane, status, StateForm::Full, now),
-        );
+        let state = self.state_text(pane, status, StateForm::Full, now);
+        if status.group() == Group::Needs {
+            meta.strong(status.color(), &state);
+        } else {
+            meta.fg(status.color(), &state);
+        }
         if let Some(agent) = &panel.agent {
             let report = self.lang.pick("報告", "report");
             meta.fg(DIM, &format!(" · {report} {}", agent.seq));
@@ -4294,6 +4329,9 @@ impl Board {
             Some(_) => (DIM, format!("{}?", status.mark())),
             None => (status.color(), status.mark().to_string()),
         };
+        // A worker waiting on a person: its state in bold, and what it asks
+        // in the text colour, the most visible things on its row (BD-2).
+        let asks = status.group() == Group::Needs && self.offline.is_none() && !entry.echo;
 
         let mut line = Line::default();
         line.plain(" ");
@@ -4319,7 +4357,13 @@ impl Board {
             Some(number) => format!("{number:>width$}"),
             None => " ".repeat(width),
         };
-        line.fg(DIM, &number).plain(" ").fg(color, &mark).plain(" ");
+        line.fg(DIM, &number).plain(" ");
+        if asks {
+            line.strong(color, &mark);
+        } else {
+            line.fg(color, &mark);
+        }
+        line.plain(" ");
         let name = pad(&format!("{crumb}{}", self.name(pane)), name_width);
         if selected {
             line.bold(&name);
@@ -4334,10 +4378,17 @@ impl Board {
         }
         if columns.state > 0 {
             let (state, quiet) = self.state_parts(pane, status, columns.form, now);
-            line.plain("  ").fg(color, &state);
+            line.plain("  ");
+            if asks {
+                line.strong(color, &state);
+            } else {
+                line.fg(color, &state);
+            }
             let mut used = state.width();
+            // A worker whose screen stopped moving may be stuck (BD-10).
             if let Some(quiet) = quiet {
-                line.fg(DIM, &format!(" {quiet}"));
+                let ink = if self.offline.is_none() { ORANGE } else { DIM };
+                line.fg(ink, &format!(" {quiet}"));
                 used += 1 + quiet.width();
             }
             line.plain(&" ".repeat(columns.state.saturating_sub(used)));
@@ -4372,7 +4423,13 @@ impl Board {
                 detail = line.unwrap_or_default().to_string();
             }
             if !detail.is_empty() {
-                line.plain("  ").fg(DIM, &fit(&clean(&detail), room));
+                let detail = fit(&clean(&detail), room);
+                line.plain("  ");
+                if asks {
+                    line.plain(&detail);
+                } else {
+                    line.fg(DIM, &detail);
+                }
             }
         }
         line.finish(cols)
@@ -4399,8 +4456,12 @@ impl Board {
         if !kind.is_empty() {
             head.plain("  ").fg(DIM, &kind);
         }
-        head.plain("  ")
-            .fg(status.color(), &status.label(self.lang));
+        head.plain("  ");
+        if status.group() == Group::Needs {
+            head.strong(status.color(), &status.label(self.lang));
+        } else {
+            head.fg(status.color(), &status.label(self.lang));
+        }
         let right = match &panel.agent {
             Some(agent) => format!(
                 "pane {pane} · {} {} ",
@@ -7941,10 +8002,16 @@ mod tests {
         assert!(all.contains("● api  作業中 出力なし 3 分"), "{all}");
         let lines = board.render(80, 40, at);
         let row = lines.iter().find(|l| visible(l).contains("● api")).unwrap();
-        let Rgb { r, g, b } = ink_rgb(DIM);
+        // BD-10: drawn dim, a stall was easy to miss; it is in the warning
+        // ink, and counted in the header.
+        let Rgb { r, g, b } = ink_rgb(ORANGE);
         assert!(
             row.contains(&format!("38;2;{r};{g};{b}m 出力なし 3 分")),
             "{row:?}"
+        );
+        assert!(
+            line_with(&all, "要対応").contains("● 作業中 1 · 出力なし 1"),
+            "{all}"
         );
 
         // New work clears it.
@@ -11536,6 +11603,49 @@ mod tests {
             .find(|line| visible(line).contains("全員終了"))
             .unwrap_or_else(|| panic!("no return bar in {flow:#?}"));
         assert_ne!(style_of(bar, "全員終了").0, green, "{bar:?}");
+    }
+
+    // BD-2: what a waiting worker asks was dim, the least visible text on
+    // its row, and its state was not bold.
+    #[test]
+    fn a_waiting_workers_state_is_bold_and_its_question_in_the_text_colour() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        for cols in [120, 80, 40] {
+            let lines = board.render(cols, 30, now);
+            let row = lines
+                .iter()
+                .find(|line| visible(line).contains("! ui") && visible(line).contains("ui det"))
+                .unwrap_or_else(|| panic!("{cols}: {lines:#?}"));
+            let orange = Some(ink_rgb(ORANGE));
+            assert_eq!(style_of(row, "!"), (orange, true), "{cols}: {row:?}");
+            let state = if cols >= 80 { "承認待ち" } else { "承認" };
+            assert_eq!(style_of(row, state), (orange, true), "{cols}: {row:?}");
+            assert_eq!(style_of(row, "ui det").0, None, "{cols}: {row:?}");
+            // A worker at work keeps its detail dimmed.
+            let working = lines
+                .iter()
+                .find(|line| visible(line).contains("● api"))
+                .unwrap();
+            assert_eq!(style_of(working, "api det"), (Some(ink_rgb(DIM)), false));
+        }
+    }
+
+    // BD-5: at 40 columns the header's sections were cut, ending in a bare
+    // separator.
+    #[test]
+    fn narrow_header_sections_shorten_to_mark_and_count() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        let chips = visible(&board.render(40, 24, now)[1]);
+        assert!(chips.contains("!1 ●1 ✓1 ·1"), "{chips:?}");
+        let wide = visible(&board.render(80, 24, now)[1]);
+        assert!(
+            wide.contains("! 要対応 1  ● 作業中 1  ✓ 応答終了 1  · 終了 1"),
+            "{wide:?}"
+        );
     }
 
     // BD-9: an agent that has not reported yet was drawn grey, as an

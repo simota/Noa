@@ -148,8 +148,12 @@ pub enum UserEvent {
     SidebarFocusCard(SessionCardId),
     /// Approve was picked under a pane in Ember's menu bar list.
     EmberApprove(SessionCardId),
-    /// Approve was pressed on a pane's card in the permission panel.
-    PermissionPanelApprove(SessionCardId),
+    /// A tile of the tab overview was pressed through the accessibility
+    /// tree (VoiceOver): go to that tab, as Return on the tile does.
+    OverviewTilePressed(WindowId),
+    /// Approve was pressed on a pane's card in the permission panel; the
+    /// `u64` is the dialog the card was drawn for (its region hash).
+    PermissionPanelApprove(SessionCardId, u64),
     /// Go to pane was pressed on a card in the permission panel.
     PermissionPanelJump(SessionCardId),
     /// The permission panel's close button was pressed.

@@ -5,7 +5,7 @@ use crate::macos_overlay::model::{
     format_ax_item, overlay_scroll_window, process_monitor_row_ax_label, theme_row_ax_label,
 };
 use crate::macos_overlay::model::{
-    SETTINGS_CUE_W, SETTINGS_ERROR_H, THEME_SETTINGS_NARROW_W, settings_columns,
+    PALETTE_FOOTER_H, SETTINGS_CUE_W, SETTINGS_ERROR_H, THEME_SETTINGS_NARROW_W, settings_columns,
     settings_row_ax_label, theme_settings_card_w,
 };
 use crate::theme_settings::{CURRENT_THEME_NOTE, GLASS_MANAGED_NOTE, INVALID_VALUE_NOTE};
@@ -693,6 +693,24 @@ unsafe fn make_wrapping_label(
     }
 }
 
+/// Height `text` takes in `font` word-wrapped at `width` points, as a
+/// wrapping NSTextField lays it out (cell insets included).
+unsafe fn wrapped_text_height(text: &str, font: *mut AnyObject, width: f64) -> f64 {
+    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 10_000.0));
+    unsafe {
+        let label = make_wrapping_label(text, font, std::ptr::null_mut(), bounds, 0);
+        if label.is_null() {
+            return 0.0;
+        }
+        let cell: *mut AnyObject = msg_send![label, cell];
+        if cell.is_null() {
+            return 0.0;
+        }
+        let size: NSSize = msg_send![cell, cellSizeForBounds: bounds];
+        size.height.ceil()
+    }
+}
+
 /// Cut `label`'s text at its start instead of its end — for a value being
 /// typed into, so the caret and the latest characters stay visible.
 unsafe fn truncate_head(label: *mut AnyObject) {
@@ -1163,6 +1181,31 @@ pub(in crate::macos_overlay) fn rebuild_palette(
                     }
                 }
             }
+        }
+        // Key legend under the list (PAL-7), naming only keys that act now.
+        let footer_rule = make_view(NSRect::new(
+            NSPoint::new(0.0, from_top(card_h, card_h - PALETTE_FOOTER_H, 1.0)),
+            NSSize::new(card_w, 1.0),
+        ));
+        if !footer_rule.is_null() {
+            tint_layer(footer_rule, ns_color(colors.border, 0.5), 0.0);
+            let _: () = msg_send![effect, addSubview: footer_rule];
+            release_owned(footer_rule);
+        }
+        let legend = make_label(
+            &noa_render::command_palette_legend(snap, usize::MAX),
+            system_font(11.5, WEIGHT_REGULAR),
+            muted,
+            NSRect::new(
+                NSPoint::new(
+                    CARD_PAD_H,
+                    from_top(card_h, card_h - PALETTE_FOOTER_H + 6.0, 15.0),
+                ),
+                NSSize::new(card_w - CARD_PAD_H * 2.0, 15.0),
+            ),
+        );
+        if !legend.is_null() {
+            let _: () = msg_send![effect, addSubview: legend];
         }
         apply_modal_ax_actions(view, root, ax);
     }
@@ -2194,6 +2237,13 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
 
         let header_y = 16.0 + title_h + hint_h;
         let mono_header = system_font(11.0, WEIGHT_SEMIBOLD);
+        // A narrow card drops the columns it has no room for, from the
+        // right, instead of drawing them past its edge; each row's
+        // accessibility label still carries every field.
+        let available = card_w - pad * 2.0;
+        let fits = |x: f64, w: f64| {
+            crate::macos_overlay::model::process_monitor_column_width(x, w, available)
+        };
         for (label, x, w, align) in [
             (
                 "PROCESS",
@@ -2231,7 +2281,10 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
                 card_w - pad * 2.0 - PM_COL_LOCATION_X,
                 ALIGN_LEFT,
             ),
-        ] {
+        ]
+        .into_iter()
+        .filter_map(|(text, x, w, align)| fits(x, w).map(|w| (text, x, w, align)))
+        {
             let field = make_label(
                 label,
                 mono_header,
@@ -2299,7 +2352,10 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
                     card_w - pad * 2.0 - PM_COL_LOCATION_X,
                     ALIGN_LEFT,
                 ),
-            ] {
+            ]
+            .into_iter()
+            .filter_map(|(text, x, w, align)| fits(x, w).map(|w| (text, x, w, align)))
+            {
                 let field = make_label(
                     text,
                     row_font,
@@ -2341,7 +2397,17 @@ pub(in crate::macos_overlay) fn rebuild_confirm(
         };
 
         let card_w = 420.0_f64.min(pane.w - 32.0).max(240.0);
-        let card_h = 84.0;
+        // The message wraps rather than being cut at the right: what a
+        // close loses comes first in it, the key hint below it last.
+        let text_w = card_w - 32.0;
+        let message_font = system_font(13.5, WEIGHT_SEMIBOLD);
+        let hint_font = system_font(11.5, WEIGHT_REGULAR);
+        let geometry = crate::macos_overlay::model::ConfirmCardGeometry::new(
+            wrapped_text_height(&snap.message, message_font, text_w),
+            wrapped_text_height(&snap.hint, hint_font, text_w),
+            pane.h,
+        );
+        let card_h = geometry.card_h;
         let card_frame = NSRect::new(
             NSPoint::new(
                 (pane.w - card_w) / 2.0,
@@ -2364,27 +2430,32 @@ pub(in crate::macos_overlay) fn rebuild_confirm(
             return;
         }
 
-        let message = make_label(
+        let message = make_wrapping_label(
             &snap.message,
-            system_font(13.5, WEIGHT_SEMIBOLD),
+            message_font,
             ns_color(colors.surface_fg, 1.0),
             NSRect::new(
-                NSPoint::new(16.0, from_top(card_h, 18.0, 18.0)),
-                NSSize::new(card_w - 32.0, 18.0),
+                NSPoint::new(
+                    16.0,
+                    from_top(card_h, geometry.message_top, geometry.message_h),
+                ),
+                NSSize::new(text_w, geometry.message_h),
             ),
+            0,
         );
         if !message.is_null() {
             set_alignment(message, ALIGN_LEFT);
             let _: () = msg_send![effect, addSubview: message];
         }
-        let hint = make_label(
+        let hint = make_wrapping_label(
             &snap.hint,
-            system_font(11.5, WEIGHT_REGULAR),
+            hint_font,
             ns_color(colors.muted, 1.0),
             NSRect::new(
-                NSPoint::new(16.0, from_top(card_h, 48.0, 15.0)),
-                NSSize::new(card_w - 32.0, 15.0),
+                NSPoint::new(16.0, from_top(card_h, geometry.hint_top, geometry.hint_h)),
+                NSSize::new(text_w, geometry.hint_h),
             ),
+            0,
         );
         if !hint.is_null() {
             set_alignment(hint, ALIGN_CENTER);
@@ -2415,12 +2486,20 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
         };
 
         let card_w = TITLE_PROMPT_WIDTH.min(pane.w - 32.0).max(240.0);
-        let card_h = TITLE_PROMPT_H;
+        // The key hint wraps rather than losing "Esc to cancel" on a narrow
+        // card; the card grows downward by what it needs, so its top (and
+        // the IME caret anchored to it) stays where the model puts it.
+        let hint_font = system_font(11.5, WEIGHT_REGULAR);
+        let hint_h = wrapped_text_height(
+            crate::macos_overlay::TITLE_PROMPT_HINT,
+            hint_font,
+            card_w - CARD_PAD_H * 2.0,
+        )
+        .max(15.0);
+        let card_h = TITLE_PROMPT_H + (hint_h - 15.0);
+        let card_top = (pane.h * 0.30).min(pane.h - TITLE_PROMPT_H);
         let card_frame = NSRect::new(
-            NSPoint::new(
-                (pane.w - card_w) / 2.0,
-                from_top(pane.h, (pane.h * 0.30).min(pane.h - card_h), card_h),
-            ),
+            NSPoint::new((pane.w - card_w) / 2.0, from_top(pane.h, card_top, card_h)),
             NSSize::new(card_w, card_h),
         );
         let (root, effect) = card_for(
@@ -2471,14 +2550,15 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
             apply_text_field_ax(input_label, "Tab Title", input, None);
             let _: () = msg_send![effect, addSubview: input_label];
         }
-        let hint = make_label(
+        let hint = make_wrapping_label(
             crate::macos_overlay::TITLE_PROMPT_HINT,
-            system_font(11.5, WEIGHT_REGULAR),
+            hint_font,
             ns_color(colors.muted, 1.0),
             NSRect::new(
-                NSPoint::new(CARD_PAD_H, from_top(card_h, 72.0, 15.0)),
-                NSSize::new(card_w - CARD_PAD_H * 2.0, 15.0),
+                NSPoint::new(CARD_PAD_H, from_top(card_h, 72.0, hint_h)),
+                NSSize::new(card_w - CARD_PAD_H * 2.0, hint_h),
             ),
+            0,
         );
         if !hint.is_null() {
             set_alignment(hint, ALIGN_CENTER);
@@ -2757,3 +2837,39 @@ pub(in crate::macos_overlay) fn rebuild_child_exited_bars(
 
 /// `NSWindowOrderingMode.below`.
 const NS_WINDOW_BELOW: isize = -1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The confirm card measures its message wrapped at the card's text
+    // width: a close confirmation longer than a line takes several, which
+    // the card then grows to hold (`ConfirmCardGeometry`).
+    #[test]
+    fn a_long_confirmation_measures_taller_than_one_line() {
+        let font = unsafe { system_font(13.5, WEIGHT_SEMIBOLD) };
+        let short = unsafe { wrapped_text_height("Close tab?", font, 208.0) };
+        let long = unsafe {
+            wrapped_text_height(
+                "Stops claude, cargo and 2 more. Close tab \u{201C}api-refactor \
+                 日本語のタイトル\u{201D}?",
+                font,
+                208.0,
+            )
+        };
+        assert!(short > 0.0 && short < 24.0, "{short}");
+        assert!(long >= short * 2.0, "{short} {long}");
+    }
+
+    // At the narrowest title-prompt card (240pt, 208pt of text) its key hint
+    // takes a second line instead of losing "Esc to cancel" at the right.
+    #[test]
+    fn the_title_prompt_hint_wraps_on_the_narrowest_card() {
+        let font = unsafe { system_font(11.5, WEIGHT_REGULAR) };
+        let hint = crate::macos_overlay::TITLE_PROMPT_HINT;
+        let wide = unsafe { wrapped_text_height(hint, font, 420.0 - CARD_PAD_H * 2.0) };
+        let narrow = unsafe { wrapped_text_height(hint, font, 240.0 - CARD_PAD_H * 2.0) };
+        assert!(wide <= 16.0, "{wide}");
+        assert!(narrow > wide, "{wide} {narrow}");
+    }
+}

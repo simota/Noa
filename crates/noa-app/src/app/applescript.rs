@@ -366,6 +366,11 @@ impl App {
     /// (agent-automation REQ-015). Only the visible panes are listed: a
     /// zoomed tab shows just its zoomed pane.
     pub(super) fn sync_accessibility(&mut self) {
+        // The elements are native AppKit objects; elsewhere there is nothing
+        // to keep in line.
+        if !cfg!(target_os = "macos") {
+            return;
+        }
         let confirm_win = self.confirm_dialog.as_ref().map(|s| s.window_id);
         let title_win = self.tab_title_prompt.as_ref().map(|s| s.window_id);
         let palette_win = self.command_palette.as_ref().map(|s| s.window_id);
@@ -373,20 +378,28 @@ impl App {
         let remote_win = self.remote_ui.as_ref().map(|s| s.window_id);
         let theme_win = self.theme_settings.as_ref().map(|s| s.window_id);
         let monitor_win = self.process_monitor.as_ref().map(|s| s.window_id);
-        let shown_floats: Vec<(WindowId, Vec<PaneId>)> = self
-            .windows
-            .iter()
-            .filter(|(_, state)| !state.floats.is_empty())
-            .map(|(&window_id, _)| (window_id, self.expanded_visible_floats(window_id)))
-            .collect();
         let copy_pane = self
             .copy_mode
             .as_ref()
             .map(|session| (session.window_id, session.pane_id));
-        let search_pane = self
-            .search_prompt
-            .as_ref()
-            .map(|session| (session.window_id, session.pane_id));
+        // The search prompt's pane and what its title reads: the query as
+        // typed and, once searched, where the result stands (R-11).
+        let search = self.search_prompt.as_ref().and_then(|session| {
+            let surface = self
+                .windows
+                .get(&session.window_id)?
+                .surfaces
+                .get(&session.pane_id)?;
+            let terminal = surface.terminal.lock();
+            let search = &terminal.active().search;
+            let summary = crate::macos_accessibility::search_ax_summary(
+                session.prompt.buffer(),
+                search.query(),
+                search.matches().len(),
+                search.active_index(),
+            );
+            Some(((session.window_id, session.pane_id), summary))
+        });
         for (&window_id, state) in &mut self.windows {
             let modal_open = window_modal_overlay_open(
                 confirm_win == Some(window_id),
@@ -402,9 +415,7 @@ impl App {
                 .iter()
                 .filter(|(pane, _)| {
                     if state.is_float(**pane) {
-                        shown_floats
-                            .iter()
-                            .any(|(id, floats)| *id == window_id && floats.contains(pane))
+                        state.floats.laid_out(**pane)
                     } else {
                         state.zoomed.is_none_or(|zoomed| zoomed == **pane)
                     }
@@ -423,7 +434,10 @@ impl App {
                         focused: state.focused_pane == *pane,
                         terminal: Some(surface.terminal.clone()),
                         status: crate::macos_accessibility::ax_status(agent, copy_mode),
-                        searching: search_pane == Some((window_id, *pane)),
+                        search: search
+                            .as_ref()
+                            .filter(|(at, _)| *at == (window_id, *pane))
+                            .map(|(_, summary)| summary.clone()),
                     }
                 })
                 .collect();

@@ -215,6 +215,79 @@ pub(super) fn append_copy_mode_badge_instances(
     );
 }
 
+/// The zoom badge's text for a `cols`-wide pane and the columns of its
+/// waiting count (start, len), if any: that the pane is zoomed, how many
+/// split panes it hides, and how many of those wait on the person. The
+/// waiting count never gives way; the word "Zoomed" does first, then the
+/// hidden count.
+pub fn zoom_badge_text(badge: ZoomBadge, cols: u16) -> (String, Option<(usize, usize)>) {
+    let waiting = (badge.waiting > 0).then(|| format!("! {} waiting", badge.waiting));
+    let hidden = format!("{} hidden", badge.hidden);
+    let candidates = [
+        vec!["\u{2922} Zoomed", hidden.as_str()],
+        vec!["\u{2922}", hidden.as_str()],
+        vec!["\u{2922}"],
+    ];
+    let compose = |head: &[&str]| {
+        let mut segments: Vec<&str> = head.to_vec();
+        segments.extend(waiting.as_deref());
+        format!(" {} ", segments.join(" \u{00B7} "))
+    };
+    let text = candidates
+        .iter()
+        .map(|head| compose(head))
+        .find(|text| text_cols(text) <= usize::from(cols))
+        .unwrap_or_else(|| compose(&candidates[2]));
+    let text: String = text.chars().take(usize::from(cols)).collect();
+    let span = waiting.as_deref().and_then(|waiting| {
+        let start = text.find(waiting)?;
+        Some((text[..start].chars().count(), waiting.chars().count()))
+    });
+    (text, span)
+}
+
+/// Append the zoom badge at the zoomed pane's top right (PANE-3): with the
+/// other panes out of sight, it says how many the zoom hides and, bold in
+/// the theme's red behind a `!`, how many of them wait on the person. The
+/// search prompt and the copy-mode badge own the corner while they show.
+pub(super) fn append_zoom_badge_instances(
+    instances: &mut Vec<CellInstance>,
+    snap: &FrameSnapshot,
+    font: &mut FontGrid,
+    theme: &Theme,
+    target_format_is_srgb: bool,
+    metrics: Metrics,
+) {
+    let Some(badge) = snap.zoom_badge else {
+        return;
+    };
+    if snap.copy_cursor.is_some() || snap.search_prompt.is_some() || snap.cols == 0 {
+        return;
+    }
+    let style = OverlayStyle::from_theme(theme);
+    let (text_ink, _, band) = copy_mode_badge_inks(theme);
+    let waiting_ink = crate::theme::text_on(theme.palette[1], &[band]);
+    let ink = |c: noa_core::Rgb| to_u8_color(surface_output_rgba(rgba(c), target_format_is_srgb));
+    let (text, span) = zoom_badge_text(badge, snap.cols);
+    let mut cells = search_prompt_segment_cells(&text, ink(text_ink));
+    if let Some((start, len)) = span {
+        for cell in cells.iter_mut().skip(start).take(len) {
+            cell.color = ink(waiting_ink);
+            cell.bold = true;
+        }
+    }
+    let x_start = snap.cols - cells.len() as u16;
+    append_top_right_band(
+        instances,
+        &cells,
+        x_start,
+        &style,
+        font,
+        target_format_is_srgb,
+        metrics,
+    );
+}
+
 /// Append the inline IME pre-edit (composition) run, if any, to `instances`.
 /// Ghostty-style inline composition: the composing glyphs are drawn in place
 /// starting at the cursor cell, on the terminal's default background, with an
@@ -336,8 +409,9 @@ pub(super) fn append_command_palette_instances(
         offset,
         shown,
         show_empty,
+        show_legend,
         block_cols: block_w,
-        ..
+        block_rows,
     } = layout;
     let (inner, x0, y0) = (inner as usize, x0, y0);
     let visible = &palette.rows[offset..offset + shown];
@@ -507,6 +581,14 @@ pub(super) fn append_command_palette_instances(
             }
         }
     }
+    if show_legend {
+        let legend = command_palette_legend(palette, inner);
+        let text = confirm_line(&legend, inner);
+        let fg = vec![muted_fg; text.chars().count()];
+        let bold = vec![false; text.chars().count()];
+        let y = y0 + block_rows - 1;
+        emit_palette_row(instances, font, metrics, x0, y, None, &text, &fg, &bold);
+    }
     // No rectangular outline here: the palette's chrome (rounded corners,
     // border, drop shadow) is drawn by the rounded-card composite in `noa-app`
     // (H), which samples this block as a texture. The hairline rule and accent
@@ -539,6 +621,39 @@ fn palette_caret_chars(palette: &CommandPaletteSnapshot) -> usize {
 /// exactly the same strings.
 const PALETTE_PLACEHOLDER: &str = "Type a command\u{2026}";
 const PALETTE_EMPTY_LABEL: &str = "No matching commands. Backspace to edit, Esc to close.";
+
+/// The Return key as the product's key hints name it (the settings card's
+/// footer uses the same).
+const PALETTE_ENTER_KEY: &str = if cfg!(target_os = "macos") {
+    "\u{23ce}"
+} else {
+    "Enter"
+};
+
+/// The palette's key legend, in the footer hints' `key action` format,
+/// naming only keys that act now: ↑↓ and Return need an entry to select
+/// (Return an enabled one); Esc always closes. Hints give way from the
+/// first, Esc last, until the legend fits `cols` columns.
+pub fn command_palette_legend(palette: &CommandPaletteSnapshot, cols: usize) -> String {
+    let entries = palette
+        .rows
+        .iter()
+        .any(|row| matches!(row, PaletteRow::Entry { .. }));
+    let runnable = matches!(
+        palette.rows.get(palette.selected),
+        Some(PaletteRow::Entry { enabled: true, .. })
+    );
+    let hints = [
+        entries.then(|| "\u{2191}\u{2193} Select".to_string()),
+        runnable.then(|| format!("{PALETTE_ENTER_KEY} Run")),
+        Some("Esc Close".to_string()),
+    ];
+    let mut shown: Vec<String> = hints.into_iter().flatten().collect();
+    while shown.len() > 1 && text_cols(&shown.join("   ")) > cols {
+        shown.remove(0);
+    }
+    shown.join("   ")
+}
 /// "▏" left one-eighth block: the query row's thin caret (same glyph as the
 /// search prompt's).
 const PALETTE_CARET: char = '\u{258F}';
@@ -574,6 +689,8 @@ pub struct PaletteLayout {
     pub inner: u16,
     /// Whether the empty-result label occupies the single list row.
     pub show_empty: bool,
+    /// Whether the key legend occupies the block's last row.
+    pub show_legend: bool,
 }
 
 /// Compute the palette block geometry for a `cols`x`grid_rows` grid, or `None`
@@ -591,8 +708,13 @@ pub fn command_palette_layout(
         return None;
     }
 
+    // The key legend takes the bottom row when the grid has room for it
+    // and at least one list row (PAL-7).
+    let show_legend = grid_rows >= 3;
     // Window the list to at most 12 rows (A), further clamped to the grid.
-    let capacity = grid_rows.saturating_sub(1).min(12);
+    let capacity = grid_rows
+        .saturating_sub(1 + usize::from(show_legend))
+        .min(12);
     let (offset, shown) = palette_scroll_window(palette.rows.len(), palette.selected, capacity);
     let visible = &palette.rows[offset..offset + shown];
     let show_empty = palette.rows.is_empty() && capacity > 0;
@@ -635,7 +757,7 @@ pub fn command_palette_layout(
     // clamp reproduces exactly the outer `inner`.
     let inner = content_w.max(query_w).max(PALETTE_MIN_INNER).min(cols - 2);
     let block_w = inner + 2;
-    let height = 1 + shown + usize::from(show_empty);
+    let height = 1 + shown + usize::from(show_empty) + usize::from(show_legend);
     let x0 = (cols - block_w) / 2;
     // Anchor near the top (~20% down), clamped so the block fits the grid (A).
     let y0 = (grid_rows / 5).min(grid_rows.saturating_sub(height));
@@ -649,6 +771,7 @@ pub fn command_palette_layout(
         shown,
         inner: inner as u16,
         show_empty,
+        show_legend,
     })
 }
 
@@ -699,10 +822,11 @@ pub fn command_palette_layout(
 /// `selected_row_wash_reproduces_the_old_srgb_lerp_after_gpu_blend` in
 /// `renderer/tests/overlay.rs` for the measured error in both cases.
 ///
-/// Skipped when the target ISN'T sRGB: there `surface_output_rgba` is a
-/// passthrough, so the GPU blends the stored values directly and a plain
-/// accent quad already reproduces the old sRGB-space math with no
-/// compensation needed.
+/// When the target ISN'T sRGB, `surface_output_rgba` is a passthrough and
+/// the GPU blends the stored values directly, so the same solve runs on the
+/// stored values without the transfer function. (A plain accent quad no
+/// longer does: `selected_bg` can be tinted less than the wash alpha, and
+/// the accent is raised against the band after the band is derived.)
 pub(super) fn selected_row_wash_color(
     style: &OverlayStyle,
     target_format_is_srgb: bool,
@@ -721,8 +845,16 @@ pub(super) fn selected_row_wash_color(
             a,
         ])
     } else {
-        let [ar, ag, ab, _] = style.accent();
-        to_u8_color(surface_output_rgba([ar, ag, ab, a], target_format_is_srgb))
+        let [tr, tg, tb, _] = style.selected_bg();
+        let [sr, sg, sb, _] = style.surface_bg();
+        let compensate =
+            |target: f32, surface: f32| ((target - (1.0 - a) * surface) / a).clamp(0.0, 1.0);
+        to_u8_color([
+            compensate(tr, sr),
+            compensate(tg, sg),
+            compensate(tb, sb),
+            a,
+        ])
     }
 }
 
@@ -847,26 +979,97 @@ pub(super) fn append_confirm_dialog_instances(
     ));
     let muted_fg = to_u8_color(surface_output_rgba(style.muted_fg(), target_format_is_srgb));
 
-    // Both rows are the block's own surface color (the dialog has no
-    // selected/differing row) — `None` so neither draws a background quad;
+    // Every row is the block's own surface color (the dialog has no
+    // selected/differing row) — `None` so none draws a background quad;
     // the scratch's clear already carries `overlay_surface_alpha()`
     // (glassmorphism fix 1), and a same-color quad on top would just
     // double-apply it, as the whole card used to before this fix.
     let inner = layout.inner as usize;
-    let rows = [
-        OverlayRow::uniform(palette_line(&dialog.message, None, inner), None, surface_fg),
-        OverlayRow::uniform(palette_line(&dialog.hint, None, inner), None, muted_fg),
-    ];
-    for (i, row) in rows.iter().enumerate() {
+    let rows = confirm_dialog_rows(dialog, layout)
+        .into_iter()
+        .map(|(text, hint)| {
+            let fg = if hint { muted_fg } else { surface_fg };
+            OverlayRow::uniform(confirm_line(&text, inner), None, fg)
+        });
+    for (i, row) in rows.enumerate() {
         append_overlay_row(
             instances,
             font,
             metrics,
             layout.x0,
             layout.y0 + i as u16,
-            row,
+            &row,
         );
     }
+}
+
+/// The display width of `text` in terminal columns.
+pub(super) fn text_cols(text: &str) -> usize {
+    text.chars().map(display_width).sum()
+}
+
+/// `text` word-wrapped into lines of at most `width` columns; a word wider
+/// than a line is broken between characters.
+fn wrap_to_cols(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let line = lines.last_mut().expect("lines starts non-empty");
+        let gap = usize::from(!line.is_empty());
+        if text_cols(line) + gap + text_cols(word) <= width {
+            if gap == 1 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(String::new());
+        }
+        for ch in word.chars() {
+            let line = lines.last_mut().expect("lines starts non-empty");
+            if !line.is_empty() && text_cols(line) + display_width(ch) > width {
+                lines.push(String::new());
+            }
+            lines.last_mut().expect("lines starts non-empty").push(ch);
+        }
+    }
+    lines
+}
+
+/// One confirm-dialog row padded to `inner` display columns, with the
+/// block's one-column margin either side.
+fn confirm_line(text: &str, inner: usize) -> String {
+    let pad = inner.saturating_sub(text_cols(text));
+    format!(" {text}{} ", " ".repeat(pad))
+}
+
+/// The dialog's rows in `layout`, top to bottom: the message wrapped to the
+/// block's width, consequences first as the message puts them, then the key
+/// hint (`true`), last. When the grid cannot hold every message row, the
+/// last one shown ends in `…` and the hint keeps its place.
+pub(super) fn confirm_dialog_rows(
+    dialog: &ConfirmDialogSnapshot,
+    layout: ConfirmDialogLayout,
+) -> Vec<(String, bool)> {
+    let inner = layout.inner as usize;
+    let mut message = wrap_to_cols(&dialog.message, inner);
+    let hint = wrap_to_cols(&dialog.hint, inner);
+    let room = (layout.block_rows as usize)
+        .saturating_sub(hint.len())
+        .max(1);
+    if message.len() > room {
+        message.truncate(room);
+        let last = message.last_mut().expect("room is at least one row");
+        while !last.is_empty() && text_cols(last) + 1 > inner {
+            last.pop();
+        }
+        last.push('\u{2026}');
+    }
+    let rows = message
+        .into_iter()
+        .map(|line| (line, false))
+        .chain(hint.into_iter().map(|line| (line, true)));
+    rows.take(layout.block_rows as usize).collect()
 }
 
 /// The resolved geometry of the confirm-dialog block for a given grid: where
@@ -881,7 +1084,7 @@ pub struct ConfirmDialogLayout {
     /// Block origin in grid cells (top-left), within the pane.
     pub x0: u16,
     pub y0: u16,
-    /// Block size in grid cells (message row + hint row).
+    /// Block size in grid cells (the wrapped message rows + hint rows).
     pub block_cols: u16,
     pub block_rows: u16,
     /// Inner content width in columns (block is `inner + 2` wide).
@@ -889,7 +1092,10 @@ pub struct ConfirmDialogLayout {
 }
 
 /// Compute the dialog block geometry for a `cols`x`grid_rows` grid, or `None`
-/// when the grid is too small to host the two text rows.
+/// when the grid is too small to host two text rows. The message wraps to
+/// the block's width instead of being cut at the right, so what a close
+/// loses is never hidden; the block is as tall as the wrapped rows need, up
+/// to the grid.
 pub fn confirm_dialog_layout(
     dialog: &ConfirmDialogSnapshot,
     cols: u16,
@@ -900,14 +1106,13 @@ pub fn confirm_dialog_layout(
     if cols < 3 || grid_rows < 2 {
         return None;
     }
-    let inner = dialog
-        .message
-        .chars()
-        .count()
-        .max(dialog.hint.chars().count())
+    let inner = text_cols(&dialog.message)
+        .max(text_cols(&dialog.hint))
         .min(cols - 2);
     let block_w = inner + 2;
-    let height = 2usize;
+    let height = (wrap_to_cols(&dialog.message, inner).len()
+        + wrap_to_cols(&dialog.hint, inner).len())
+    .min(grid_rows);
     let x0 = (cols - block_w) / 2;
     let y0 = (grid_rows - height) / 2;
     Some(ConfirmDialogLayout {
@@ -1150,13 +1355,13 @@ fn search_prompt_has_no_matches(buffer: &str, search: &SearchState) -> bool {
 }
 
 /// The trailing status suffix of the search prompt. While the typed text
-/// differs from the last searched query (the search is still running) it is
-/// ` …`, so the previous query's count is never shown as this one's
-/// (SRCH-2). A searched query with no hits gets a readable state instead of
-/// an ambiguous `0/0`; otherwise the suffix is the 1-based active index /
-/// total match count.
+/// differs from the last searched query (the search is still running, the
+/// first one included) it is ` …`, so no count is shown before this query
+/// has one (SRCH-2, R-12). A searched query with no hits gets a readable
+/// state instead of an ambiguous `0/0`; otherwise the suffix is the 1-based
+/// active index / total match count (`0/0` for the empty prompt).
 pub(super) fn search_prompt_suffix(buffer: &str, search: &SearchState) -> String {
-    if !search.query().is_empty() && buffer != search.query() {
+    if buffer != search.query() {
         return " \u{2026}".to_string();
     }
     if search_prompt_has_no_matches(buffer, search) {

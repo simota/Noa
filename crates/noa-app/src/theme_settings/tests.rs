@@ -13,7 +13,7 @@ const FONT_SIZE_MIN: f32 = 6.0;
 /// `Section::SettingsRows` — a session's section is fixed for its whole
 /// lifetime now (DEC-2), so there is no longer a `toggle_section` call that
 /// can move a Theme-mode session onto the rows.
-fn init() -> ThemeSettingsInit {
+pub(crate) fn init() -> ThemeSettingsInit {
     ThemeSettingsInit {
         mode: ThemeSettingsMode::Theme,
         current_theme: "3024 Day".to_string(),
@@ -198,7 +198,7 @@ fn agent_workflow_guide_opens_without_changing_pending_settings() {
     assert!(!settings.rows()[row_index(SettingsRowKind::AgentWorkflowGuide)].touched);
 }
 
-fn settings_init() -> ThemeSettingsInit {
+pub(crate) fn settings_init() -> ThemeSettingsInit {
     ThemeSettingsInit {
         mode: ThemeSettingsMode::Settings,
         ..init()
@@ -5083,4 +5083,21 @@ fn an_empty_theme_list_cannot_save_and_drops_the_save_hint() {
     );
     assert!(!footer.contains(" Save"), "{footer}");
     assert!(footer.contains("Esc Cancel"), "{footer}");
+}
+
+// R-13: edits to opacity and blur made before glassmorphism took the two
+// rows over are still written by Save and thrown away by Esc, so the unsaved
+// count names them too: three edits, not one.
+#[test]
+fn unsaved_count_includes_rows_glassmorphism_stashed() {
+    let now = Instant::now();
+    let mut settings = ThemeSettings::open(transparent_init());
+    move_to_row(&mut settings, SettingsRowKind::BackgroundOpacity);
+    settings.adjust(-1, now);
+    move_to_row(&mut settings, SettingsRowKind::BackgroundBlurRadius);
+    settings.adjust(1, now);
+    assert_eq!(settings.unsaved_count(), 2);
+    move_to_row(&mut settings, SettingsRowKind::Glassmorphism);
+    settings.adjust(1, now);
+    assert_eq!(settings.unsaved_count(), 3);
 }

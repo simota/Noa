@@ -424,9 +424,11 @@ mod tests {
         assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 5), 2);
         assert_eq!(search_prompt_ime_caret_col("needle", "", "", &search, 5), 0);
         assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 0), 0);
+        // A fresh pane's first query is pending too (R-12): composing text
+        // there is drawn with " …", not "0/0", and the caret follows it.
         assert_eq!(
             search_prompt_ime_caret_col("", "日本", "", &noa_grid::SearchState::default(), 80),
-            75
+            77
         );
     }
 }

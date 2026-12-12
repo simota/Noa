@@ -1341,30 +1341,62 @@ fn close_confirm_message_names_scope_and_count() {
 // a card cut at its right edge still shows them.
 #[test]
 fn close_tab_confirm_message_names_tab_and_programs_first() {
-    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let names = |list: &[&str]| list.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>();
     assert_eq!(
-        close_tab_confirm_message("api-refactor", 1, &names(&["claude"])),
+        close_tab_confirm_message("api-refactor", &names(&["claude"])),
         "Stops claude. Close tab \u{201C}api-refactor\u{201D}?"
     );
     assert_eq!(
-        close_tab_confirm_message("api", 2, &names(&["claude", "cargo"])),
+        close_tab_confirm_message("api", &names(&["claude", "cargo"])),
         "Stops claude and cargo. Close tab \u{201C}api\u{201D}?"
     );
     assert_eq!(
-        close_tab_confirm_message("api", 3, &names(&["claude", "claude"])),
+        close_tab_confirm_message("api", &[names(&["claude", "claude"]), vec![None]].concat()),
         "Stops claude and 2 more. Close tab \u{201C}api\u{201D}?"
     );
     assert_eq!(
-        close_tab_confirm_message("api", 4, &names(&["claude", "cargo", "vim"])),
+        close_tab_confirm_message(
+            "api",
+            &[names(&["claude", "cargo", "vim"]), vec![None]].concat()
+        ),
         "Stops claude, cargo and 2 more. Close tab \u{201C}api\u{201D}?"
     );
     assert_eq!(
-        close_tab_confirm_message("", 2, &[]),
+        close_tab_confirm_message("", &[None, None]),
         "Stops 2 running programs. Close this tab?"
     );
-    let long = close_tab_confirm_message(&"x".repeat(60), 1, &names(&["zsh"]));
+    assert_eq!(
+        close_tab_confirm_message("api", &[]),
+        "Close tab \u{201C}api\u{201D}?"
+    );
+    let long = close_tab_confirm_message(&"x".repeat(60), &names(&["zsh"]));
     assert!(long.starts_with("Stops zsh. "), "{long}");
     assert!(long.contains('\u{2026}'), "{long}");
+}
+
+// R-2: a window float carried to another tab survives the close, so it is
+// neither counted nor named; a float that closes with the tab is both. The
+// count and the names come from the one set, so they cannot disagree.
+#[test]
+fn a_carried_float_is_not_named_in_the_close_tab_confirmation() {
+    let split = PaneId::new(1);
+    let carried = PaneId::new(2);
+    let tab_float = PaneId::new(3);
+    let panes = [(split, false), (carried, true), (tab_float, true)];
+    assert_eq!(
+        panes_closing_with_tab(panes, &[tab_float]),
+        vec![split, tab_float]
+    );
+    let closing = panes_closing_with_tab([(split, false), (carried, true)], &[]);
+    assert_eq!(closing, vec![split]);
+    let programs: Vec<Option<String>> = closing
+        .iter()
+        .map(|pane| (*pane == split).then(|| "cargo".to_string()))
+        .collect();
+    assert_eq!(
+        close_tab_confirm_message("api", &programs),
+        "Stops cargo. Close tab \u{201C}api\u{201D}?"
+    );
 }
 
 #[test]
@@ -2591,4 +2623,13 @@ fn palette_preedit_is_shown_at_the_field_caret_and_advances_it() {
     insert_palette_preedit(&mut idle, "");
     assert_eq!(idle.query, "abc");
     assert_eq!(idle.query_caret, Some(1));
+}
+
+// R-14: with a float focused in an unsplit tab, ⌘W closes the float, so the
+// menu says Close Pane; the label and the command decide alike.
+#[test]
+fn close_targets_the_focused_float_before_the_tab() {
+    assert!(close_targets_pane(true, 1));
+    assert!(close_targets_pane(false, 2));
+    assert!(!close_targets_pane(false, 1));
 }

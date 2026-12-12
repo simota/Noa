@@ -171,6 +171,10 @@ impl App {
 
     pub(in crate::app) fn hide_tab_overview(&mut self) {
         self.overview_visible = false;
+        #[cfg(target_os = "macos")]
+        if let Some(host) = self.overview_host() {
+            self.sync_overview_ax_tiles(host, Vec::new());
+        }
         self.overview_visible_gate.store(false, Ordering::Relaxed);
         // Release the overlay's GPU resources (full-window scratch texture +
         // per-tab tile textures — tens of MB at Retina, linear in tab count)

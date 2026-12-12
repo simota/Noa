@@ -230,9 +230,9 @@ impl App {
         }
     }
 
-    /// Titles of `tab`'s siblings plus the index of `tab` among them, for the
-    /// tab bar `tab` paints; `None` while there is no bar.
-    pub(super) fn tab_bar_model(&self, tab: WindowId) -> Option<(Vec<String>, usize)> {
+    /// `tab`'s siblings as the tab bar `tab` paints them, plus the index of
+    /// `tab` among them; `None` while there is no bar.
+    pub(super) fn tab_bar_model(&self, tab: WindowId) -> Option<(Vec<BarTab>, usize)> {
         let siblings = self.tab_siblings(tab);
         if cfg!(target_os = "macos") || siblings.len() < 2 {
             return None;
@@ -247,7 +247,11 @@ impl App {
                     .filter(|title| !title.is_empty())
                     .unwrap_or("Noa");
                 let zoomed = state.is_some_and(|state| state.zoomed.is_some());
-                tab_label(title, zoomed, self.tab_waits_on_person(*id)).into_owned()
+                let waiting = self.tab_waits_on_person(*id);
+                BarTab {
+                    title: tab_label(title, zoomed, waiting).into_owned(),
+                    waiting,
+                }
             })
             .collect();
         Some((titles, active))
@@ -295,8 +299,18 @@ pub(super) fn tab_bar_cols(width_px: u32, pad_x: u32, cell_w: f32) -> u16 {
 /// Narrowest segment a tab gets before the bar scrolls: room for a couple of
 /// title characters, the ellipsis and the close mark.
 const MIN_SEGMENT_COLS: u16 = 10;
-/// Columns of an overflow marker (`‹ 12` / `12 ›`) at a scrolled bar's edge.
-const OVERFLOW_MARKER_COLS: u16 = 5;
+/// Columns of an overflow marker (`‹ 12` / `12 ›`) at a scrolled bar's edge,
+/// with room for the `!` that says a tab scrolled off that way waits.
+const OVERFLOW_MARKER_COLS: u16 = 6;
+
+/// One tab as the bar shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BarTab {
+    /// The label, `! ` in front while the tab waits on the person.
+    pub(super) title: String,
+    /// An agent in the tab waits on the person (approval, reply, error).
+    pub(super) waiting: bool,
+}
 
 /// Where each tab and overflow marker of a bar sits, in columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,41 +456,57 @@ fn segment_label(title: &str, width: u16) -> String {
 /// One piece of a tab bar row, in order across the bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TabBarPiece {
-    /// A tab's label; `true` for the tab in front.
-    Tab(String, bool),
+    /// A tab's label; `front` for the tab in front, `waiting` while it
+    /// waits on the person.
+    Tab {
+        label: String,
+        front: bool,
+        waiting: bool,
+    },
     /// The one-column line between two tabs.
     Separator,
-    /// The count of tabs scrolled off at an edge, with its arrow.
-    Overflow(String),
+    /// The count of tabs scrolled off at an edge, with its arrow, and `!`
+    /// while one of them waits on the person.
+    Overflow { label: String, waiting: bool },
 }
 
-/// The pieces of a `cols`-wide bar for `titles` with `active` in front,
+/// The pieces of a `cols`-wide bar for `tabs` with `active` in front,
 /// left to right, exactly `cols` columns together.
-pub(super) fn tab_bar_pieces(titles: &[String], active: usize, cols: u16) -> Vec<TabBarPiece> {
-    let layout = tab_bar_layout(titles.len(), active, cols);
+pub(super) fn tab_bar_pieces(tabs: &[BarTab], active: usize, cols: u16) -> Vec<TabBarPiece> {
+    let layout = tab_bar_layout(tabs.len(), active, cols);
     let mut pieces = Vec::new();
     if layout.hidden_before > 0 {
-        let marker = format!("\u{2039} {}", layout.hidden_before);
-        pieces.push(TabBarPiece::Overflow(centered_label(
-            &marker,
-            OVERFLOW_MARKER_COLS,
-        )));
+        let waiting = tabs[..layout.hidden_before].iter().any(|tab| tab.waiting);
+        let mark = if waiting { "!" } else { "" };
+        let marker = format!("{mark}\u{2039} {}", layout.hidden_before);
+        pieces.push(TabBarPiece::Overflow {
+            label: centered_label(&marker, OVERFLOW_MARKER_COLS),
+            waiting,
+        });
     }
     let last = layout.segments.len().saturating_sub(1);
     for (visible_index, &(index, _, width)) in layout.segments.iter().enumerate() {
         let separated = visible_index < last;
-        let label = segment_label(&titles[index], width - u16::from(separated));
-        pieces.push(TabBarPiece::Tab(label, index == active));
+        let label = segment_label(&tabs[index].title, width - u16::from(separated));
+        pieces.push(TabBarPiece::Tab {
+            label,
+            front: index == active,
+            waiting: tabs[index].waiting,
+        });
         if separated {
             pieces.push(TabBarPiece::Separator);
         }
     }
     if layout.hidden_after > 0 {
-        let marker = format!("{} \u{203A}", layout.hidden_after);
-        pieces.push(TabBarPiece::Overflow(centered_label(
-            &marker,
-            OVERFLOW_MARKER_COLS,
-        )));
+        let waiting = tabs[tabs.len() - layout.hidden_after..]
+            .iter()
+            .any(|tab| tab.waiting);
+        let mark = if waiting { "!" } else { "" };
+        let marker = format!("{} \u{203A}{mark}", layout.hidden_after);
+        pieces.push(TabBarPiece::Overflow {
+            label: centered_label(&marker, OVERFLOW_MARKER_COLS),
+            waiting,
+        });
     }
     pieces
 }
@@ -492,19 +522,29 @@ pub(super) struct TabBarTones {
     /// The front tab's underline, the cue that does not rest on the small
     /// ground step alone.
     pub(super) active_mark: noa_core::Rgb,
+    /// A tab behind the front one, or an edge's hidden tabs, that waits on
+    /// the person: drawn bold behind its `!` in this tone on the bar.
+    pub(super) waiting: noa_core::Rgb,
 }
 
 impl TabBarTones {
     /// Tones for a bar on `bar_bg` with the front tab on `active_bg`: text at
-    /// 4.5:1, the separator and underline at 3:1.
+    /// 4.5:1, the separator and underline at 3:1; `danger` is the tone of a
+    /// tab that waits on the person.
     pub(super) fn new(
         muted: noa_core::Rgb,
         fg: noa_core::Rgb,
         accent: noa_core::Rgb,
+        danger: noa_core::Rgb,
         bar_bg: noa_core::Rgb,
         active_bg: noa_core::Rgb,
     ) -> Self {
         Self {
+            waiting: crate::chrome::readable_on(
+                danger,
+                &[bar_bg],
+                crate::chrome::TEXT_MIN_CONTRAST,
+            ),
             muted: crate::chrome::readable_on(muted, &[bar_bg], crate::chrome::TEXT_MIN_CONTRAST),
             active_fg: crate::chrome::readable_on(
                 fg,
@@ -522,9 +562,10 @@ impl TabBarTones {
 }
 
 /// The ANSI row the bar's one-row terminal is fed: autowrap off, the front
-/// tab bold and underlined on its own ground, the rest in the muted tone.
+/// tab bold and underlined on its own ground, a waiting tab or edge bold in
+/// the waiting tone, the rest in the muted tone.
 pub(super) fn tab_bar_row_ansi(
-    titles: &[String],
+    tabs: &[BarTab],
     active: usize,
     cols: u16,
     tones: &TabBarTones,
@@ -532,10 +573,13 @@ pub(super) fn tab_bar_row_ansi(
     use std::fmt::Write as _;
     let sgr_fg = |c: noa_core::Rgb| format!("38;2;{};{};{}", c.r, c.g, c.b);
     let muted = sgr_fg(tones.muted);
+    let waiting = sgr_fg(tones.waiting);
     let mut text = String::from("\x1b[?7l");
-    for piece in tab_bar_pieces(titles, active, cols) {
+    for piece in tab_bar_pieces(tabs, active, cols) {
         match piece {
-            TabBarPiece::Tab(label, true) => {
+            TabBarPiece::Tab {
+                label, front: true, ..
+            } => {
                 let (bg, mark) = (tones.active_bg, tones.active_mark);
                 let _ = write!(
                     text,
@@ -549,7 +593,18 @@ pub(super) fn tab_bar_row_ansi(
                     mark.b,
                 );
             }
-            TabBarPiece::Tab(label, false) | TabBarPiece::Overflow(label) => {
+            TabBarPiece::Tab {
+                label,
+                waiting: true,
+                ..
+            }
+            | TabBarPiece::Overflow {
+                label,
+                waiting: true,
+            } => {
+                let _ = write!(text, "\x1b[1;{waiting}m{label}\x1b[0m");
+            }
+            TabBarPiece::Tab { label, .. } | TabBarPiece::Overflow { label, .. } => {
                 let _ = write!(text, "\x1b[{muted}m{label}\x1b[0m");
             }
             TabBarPiece::Separator => {
@@ -575,9 +630,75 @@ mod tests {
 
     fn piece_text(piece: &TabBarPiece) -> String {
         match piece {
-            TabBarPiece::Tab(label, _) | TabBarPiece::Overflow(label) => label.clone(),
+            TabBarPiece::Tab { label, .. } | TabBarPiece::Overflow { label, .. } => label.clone(),
             TabBarPiece::Separator => "\u{2502}".to_string(),
         }
+    }
+
+    fn bar_tabs(titles: &[&str]) -> Vec<BarTab> {
+        titles
+            .iter()
+            .map(|title| BarTab {
+                title: title.to_string(),
+                waiting: false,
+            })
+            .collect()
+    }
+
+    // R-10: a tab scrolled off the bar that waits on the person puts a `!`
+    // on its edge's marker, drawn bold in the waiting tone; the other edge
+    // stays plain, and the bar still fills exactly.
+    #[test]
+    fn an_edge_hiding_a_waiting_tab_says_so() {
+        let names: Vec<String> = (0..20).map(|i| format!("tab{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut tabs = bar_tabs(&names);
+        tabs[19].waiting = true;
+        let pieces = tab_bar_pieces(&tabs, 0, 40);
+        let Some(TabBarPiece::Overflow { label, waiting }) = pieces.last() else {
+            panic!("{pieces:?}");
+        };
+        assert!(*waiting && label.contains('!'), "{label:?}");
+        let text: String = pieces.iter().map(piece_text).collect();
+        assert_eq!(text.width(), 40, "{text:?}");
+
+        let plain = tab_bar_pieces(&bar_tabs(&names), 0, 40);
+        let Some(TabBarPiece::Overflow { label, waiting }) = plain.last() else {
+            panic!("{plain:?}");
+        };
+        assert!(!*waiting && !label.contains('!'), "{label:?}");
+
+        tabs[19].waiting = false;
+        tabs[0].waiting = true;
+        let from_end = tab_bar_pieces(&tabs, 19, 40);
+        assert!(matches!(
+            from_end.first(),
+            Some(TabBarPiece::Overflow { waiting: true, .. })
+        ));
+        let theme = noa_render::Theme::new();
+        let style = noa_render::OverlayStyle::from_theme(&theme);
+        let rgb = |c: [f32; 4]| {
+            noa_core::Rgb::new(
+                (c[0] * 255.0).round() as u8,
+                (c[1] * 255.0).round() as u8,
+                (c[2] * 255.0).round() as u8,
+            )
+        };
+        let tones = TabBarTones::new(
+            rgb(style.muted_fg()),
+            rgb(style.surface_fg()),
+            rgb(style.accent()),
+            crate::chrome::overlay_danger(&theme, &style),
+            rgb(style.surface_bg()),
+            theme.default_bg,
+        );
+        let waiting = tones.waiting;
+        let ansi = tab_bar_row_ansi(&tabs, 19, 40, &tones);
+        let bold_waiting = format!("\x1b[1;38;2;{};{};{}m", waiting.r, waiting.g, waiting.b);
+        assert!(
+            ansi.contains(&format!("{bold_waiting}!\u{2039}")),
+            "{ansi:?}"
+        );
     }
 
     #[test]
@@ -623,14 +744,15 @@ mod tests {
 
     #[test]
     fn pieces_fill_the_bar_exactly_with_separators() {
-        let titles = vec!["zsh".to_string(), "日本語のとても長いタイトル".to_string()];
+        let titles = bar_tabs(&["zsh", "日本語のとても長いタイトル"]);
         let pieces = tab_bar_pieces(&titles, 0, 31);
         let text: String = pieces.iter().map(piece_text).collect();
         assert_eq!(text.width(), 31);
         assert_eq!(pieces[1], TabBarPiece::Separator);
         assert!(piece_text(&pieces[0]).ends_with(" × "));
         assert!(piece_text(&pieces[2]).contains('…'));
-        let many: Vec<String> = (0..20).map(|i| format!("tab{i}")).collect();
+        let names: Vec<String> = (0..20).map(|i| format!("tab{i}")).collect();
+        let many = bar_tabs(&names.iter().map(String::as_str).collect::<Vec<_>>());
         for cols in [40u16, 80, 120] {
             let text: String = tab_bar_pieces(&many, 7, cols)
                 .iter()
@@ -659,10 +781,12 @@ mod tests {
                 rgb(style.muted_fg()),
                 rgb(style.surface_fg()),
                 rgb(style.accent()),
+                crate::chrome::overlay_danger(&theme, &style),
                 bar,
                 theme.default_bg,
             );
             let ratio = noa_render::contrast_ratio;
+            assert!(ratio(tones.waiting, bar) >= 4.5, "{name}");
             assert!(ratio(tones.muted, bar) >= 4.5, "{name}");
             assert!(ratio(tones.active_fg, tones.active_bg) >= 4.5, "{name}");
             assert!(ratio(tones.active_mark, tones.active_bg) >= 3.0, "{name}");
@@ -692,7 +816,11 @@ mod tests {
     #[test]
     fn narrow_segment_has_no_close_mark() {
         assert_eq!(segment_label("abc", 5), " abc ");
-        assert_eq!(tab_bar_hit_at(2, 0, 10, 4), Some(SegmentHit::Select(0)));
+        // Two tabs in 10 columns scroll: a 4-column segment, then the
+        // 6-column marker for the hidden one. The segment's last column
+        // selects, as it has no close zone.
+        assert_eq!(tab_bar_hit_at(2, 0, 10, 3), Some(SegmentHit::Select(0)));
+        assert_eq!(tab_bar_hit_at(2, 0, 10, 4), Some(SegmentHit::Select(1)));
     }
 
     #[test]

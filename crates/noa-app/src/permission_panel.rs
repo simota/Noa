@@ -30,8 +30,30 @@ pub(crate) struct PermissionCard {
     pub dialog: Vec<String>,
     /// Every dialog row, uncut, for the tooltip and the accessibility value.
     pub full_dialog: String,
-    /// A dialog Approve answers is on screen.
-    pub approvable: bool,
+    /// The dialog Approve answers, as the identity of its screen region
+    /// (`MatchedPrompt::region_hash`) when the card was built; `None` when
+    /// no such dialog is on screen.
+    pub question: Option<u64>,
+}
+
+/// What 許可する on a card drawn for the dialog `drawn` does, given the
+/// dialog the pane shows when the press arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PressedApprove {
+    /// The same dialog is still there: answer it.
+    Answer,
+    /// Another dialog took its place: send nothing and show the new one.
+    Redraw,
+    /// No dialog is left to answer: show the pane.
+    Jump,
+}
+
+pub(crate) fn pressed_approve(drawn: u64, now: Option<u64>) -> PressedApprove {
+    match now {
+        Some(now) if now == drawn => PressedApprove::Answer,
+        Some(_) => PressedApprove::Redraw,
+        None => PressedApprove::Jump,
+    }
 }
 
 /// The dialog rows a card shows: trailing blanks trimmed, blank rows at

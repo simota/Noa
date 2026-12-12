@@ -192,6 +192,12 @@ impl App {
         let Some((matched, _)) = self.person_prompt(id) else {
             return false;
         };
+        self.approve_prompt(id, &matched)
+    }
+
+    /// Answers `matched`, the dialog just read from `id`'s screen, with its
+    /// first choice.
+    pub(super) fn approve_prompt(&mut self, id: SessionCardId, matched: &MatchedPrompt) -> bool {
         let window_id = WindowId::from(id.window_id.0);
         let mut approvals = std::mem::take(&mut self.person_approvals);
         let approval = approvals.approve(id, matched.region_hash, Instant::now(), || {
@@ -259,18 +265,21 @@ impl App {
     #[cfg(not(target_os = "macos"))]
     pub(in crate::app) fn sync_macos_auto_approve_menu_state(&self, _window_id: WindowId) {}
 
-    /// Name what ⌘W closes in the native menus: the focused pane while the
-    /// focused tab is split, else the tab (`CloseTab` is `close_surface`).
+    /// Name what ⌘W closes in the native menus, judged as `CloseTab` judges
+    /// it (`close_targets_pane`): a focused float, else the focused pane
+    /// while the tab is split, else the tab.
     #[cfg(target_os = "macos")]
     pub(in crate::app) fn sync_macos_close_menu_label(&self) {
         let Some(menu) = self.macos_menu.as_ref() else {
             return;
         };
-        let split = self
+        let pane = self
             .focused
             .and_then(|window_id| self.windows.get(&window_id))
-            .is_some_and(|state| state.pane_count() > 1);
-        menu.set_close_targets_pane(split);
+            .is_some_and(|state| {
+                close_targets_pane(state.is_float(state.focused_pane), state.pane_count())
+            });
+        menu.set_close_targets_pane(pane);
     }
 
     pub(in crate::app) fn mark_focused_pane_user_input(&mut self, window_id: WindowId) {

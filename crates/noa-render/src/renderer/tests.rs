@@ -122,6 +122,7 @@ fn baseline_snapshot(chars: [char; 3]) -> FrameSnapshot {
         hover_link: None,
         search_prompt: None,
         search_prompt_caret_tail: 0,
+        zoom_badge: None,
         command_palette: None,
         confirm_dialog: None,
         preedit: None,

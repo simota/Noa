@@ -204,6 +204,14 @@ fn kitty_snapshot(terminal: &Terminal) -> (Vec<ImagePlacementSnapshot>, Vec<Snap
 /// independently editable display state for the queued frame. Rows and image
 /// pixels are immutable and shared, so holding/reusing a frame never clones
 /// its cell storage.
+/// What a zoomed pane's badge says: how many split panes the zoom hides
+/// and how many of them (their floats included) wait on the person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZoomBadge {
+    pub hidden: u16,
+    pub waiting: u16,
+}
+
 #[derive(Clone)]
 pub struct FrameSnapshot {
     pub rows: Arc<Vec<Row>>,
@@ -273,6 +281,10 @@ pub struct FrameSnapshot {
     /// How many of `search_prompt`'s chars sit after its caret (`0` = at the
     /// end).
     pub search_prompt_caret_tail: usize,
+    /// While this pane is zoomed over its tab's other split panes: how many
+    /// the zoom hides and how many of those wait on the person (PANE-3).
+    /// `None` draws no zoom badge; set by the caller on the zoomed pane.
+    pub zoom_badge: Option<ZoomBadge>,
     /// The open command-palette overlay (`cmd+shift+p`) for this pane, if
     /// any. `None` draws no palette. Set by the caller only on the palette's
     /// focused pane so it draws once, not once per split; `from_terminal`
@@ -580,6 +592,7 @@ impl FrameSnapshot {
             hover_link: None,
             search_prompt: None,
             search_prompt_caret_tail: 0,
+            zoom_badge: None,
             command_palette: None,
             confirm_dialog: None,
             preedit: None,
@@ -660,6 +673,7 @@ impl FrameSnapshot {
             hover_link: None,
             search_prompt: None,
             search_prompt_caret_tail: 0,
+            zoom_badge: None,
             command_palette: None,
             confirm_dialog: None,
             preedit: None,

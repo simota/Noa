@@ -4,15 +4,16 @@ use super::*;
 fn search_prompt_display_text_keeps_the_tail_of_a_buffer_too_long_to_fit() {
     let search = SearchState::default();
 
-    // cols=20, fixed chars ("Find: " + "▏" + " 0/0") = 11, so 9 chars of
-    // buffer fit; the last 9 of "0123456789" is "123456789".
-    let text = search_prompt_display_text("0123456789", 0, &search, 20);
-    assert_eq!(text, "Find: 123456789\u{258F} 0/0");
-    assert_eq!(text.chars().count(), 20);
+    // cols=18, fixed chars ("Find: " + "▏" + " …", the query not searched
+    // yet) = 9, so 9 chars of buffer fit; the last 9 of "0123456789" is
+    // "123456789".
+    let text = search_prompt_display_text("0123456789", 0, &search, 18);
+    assert_eq!(text, "Find: 123456789\u{258F} \u{2026}");
+    assert_eq!(text.chars().count(), 18);
 
-    let short = search_prompt_display_text("hi", 0, &search, 20);
+    let short = search_prompt_display_text("hi", 0, &search, 18);
     assert_eq!(
-        short, "Find: hi\u{258F} 0/0",
+        short, "Find: hi\u{258F} \u{2026}",
         "a short buffer is shown in full"
     );
 }
@@ -23,11 +24,11 @@ fn search_prompt_display_text_draws_the_caret_inside_the_query() {
 
     assert_eq!(
         search_prompt_display_text("hello", 2, &search, 30),
-        "Find: hel\u{258F}lo 0/0"
+        "Find: hel\u{258F}lo \u{2026}"
     );
     assert_eq!(
         search_prompt_display_text("hello", 5, &search, 30),
-        "Find: \u{258F}hello 0/0"
+        "Find: \u{258F}hello \u{2026}"
     );
 }
 
@@ -35,15 +36,15 @@ fn search_prompt_display_text_draws_the_caret_inside_the_query() {
 fn search_prompt_display_text_keeps_the_caret_visible_in_a_long_query() {
     let search = SearchState::default();
 
-    // cols=20 leaves 9 columns of query, as above.
+    // cols=18 leaves 9 columns of query, as above.
     assert_eq!(
-        search_prompt_display_text("0123456789", 10, &search, 20),
-        "Find: \u{258F}012345678 0/0",
+        search_prompt_display_text("0123456789", 10, &search, 18),
+        "Find: \u{258F}012345678 \u{2026}",
         "at the start the text after the caret takes all the room"
     );
     assert_eq!(
-        search_prompt_display_text("0123456789", 5, &search, 20),
-        "Find: 1234\u{258F}56789 0/0",
+        search_prompt_display_text("0123456789", 5, &search, 18),
+        "Find: 1234\u{258F}56789 \u{2026}",
         "in the middle both sides show"
     );
 }
@@ -79,6 +80,21 @@ fn search_prompt_shows_pending_instead_of_a_stale_count() {
     assert_eq!(
         search_prompt_display_text("need", 0, &search, 30),
         "Find: need\u{258F} no matches"
+    );
+}
+
+// R-12: the first search of a fresh pane is pending too, not `0/0` as if it
+// had found nothing; the empty prompt has nothing to wait for.
+#[test]
+fn the_first_search_is_pending_and_the_empty_prompt_is_not() {
+    let fresh = SearchState::default();
+    assert_eq!(
+        search_prompt_display_text("foo", 0, &fresh, 30),
+        "Find: foo\u{258F} \u{2026}"
+    );
+    assert_eq!(
+        search_prompt_display_text("", 0, &fresh, 30),
+        "Find: \u{258F} 0/0"
     );
 }
 
@@ -870,4 +886,165 @@ fn overlay_boundary_stays_correct_after_a_per_row_patched_rebuild_fm16() {
                  (divider/focus) quad, not leftover or corrupted cell data"
         );
     }
+}
+
+// The confirm card wraps instead of cutting at its right edge: every word of
+// a long close confirmation is on a row, the consequences come first and the
+// key hint last, CJK is measured by its display width, and no row is wider
+// than the block.
+#[test]
+fn a_long_confirmation_wraps_with_the_keys_last() {
+    let dialog = crate::ConfirmDialogSnapshot {
+        message: "Stops claude, cargo and 2 more. Close tab \u{201C}api-refactor 日本語のタイトル\u{201D}?"
+            .to_string(),
+        hint: "Enter / Y to close · Esc / N to cancel".to_string(),
+    };
+    for cols in [40u16, 30] {
+        let layout = confirm_dialog_layout(&dialog, cols, 24).expect("fits");
+        let rows = confirm_dialog_rows(&dialog, layout);
+        assert_eq!(rows.len(), layout.block_rows as usize, "{rows:?}");
+        assert!(rows.len() > 2, "{rows:?}");
+        let message: Vec<&str> = rows
+            .iter()
+            .filter(|(_, hint)| !hint)
+            .map(|(text, _)| text.as_str())
+            .collect();
+        assert_eq!(message.join(" "), dialog.message, "{rows:?}");
+        assert!(rows.last().is_some_and(|(_, hint)| *hint), "{rows:?}");
+        assert!(rows[0].0.starts_with("Stops claude"), "{rows:?}");
+        for (text, _) in &rows {
+            assert!(text_cols(text) <= layout.inner as usize, "{text:?}");
+        }
+    }
+    // A grid too short for every message row: the last one shown says so,
+    // and the keys keep their row.
+    let layout = confirm_dialog_layout(&dialog, 30, 4).expect("fits");
+    let rows = confirm_dialog_rows(&dialog, layout);
+    assert_eq!(rows.len(), 4);
+    let last_message = rows.iter().rfind(|(_, hint)| !hint).expect("a message row");
+    assert!(last_message.0.ends_with('\u{2026}'), "{rows:?}");
+    assert!(rows[3].1, "{rows:?}");
+}
+
+fn palette_with(rows: Vec<PaletteRow>, selected: usize) -> crate::CommandPaletteSnapshot {
+    crate::CommandPaletteSnapshot {
+        query: String::new(),
+        total_entries: rows.len(),
+        rows,
+        selected,
+        query_caret: None,
+    }
+}
+
+fn entry(title: &str, enabled: bool) -> PaletteRow {
+    PaletteRow::Entry {
+        title: title.to_string(),
+        hint: None,
+        match_positions: Vec::new(),
+        enabled,
+    }
+}
+
+// PAL-7: the palette names its keys in the footer hints' format, only the
+// ones that act now, and keeps Esc when room runs out.
+#[test]
+fn the_palette_legend_names_only_keys_that_act() {
+    let full = command_palette_legend(&palette_with(vec![entry("Split Right", true)], 0), 80);
+    assert!(full.starts_with("\u{2191}\u{2193} Select   "), "{full}");
+    assert!(full.contains(" Run   "), "{full}");
+    assert!(full.ends_with("Esc Close"), "{full}");
+    let disabled = command_palette_legend(&palette_with(vec![entry("Paste", false)], 0), 80);
+    assert!(!disabled.contains("Run"), "{disabled}");
+    assert!(disabled.contains("Select"), "{disabled}");
+    let empty = command_palette_legend(&palette_with(Vec::new(), 0), 80);
+    assert_eq!(empty, "Esc Close");
+    let narrow = command_palette_legend(&palette_with(vec![entry("Split Right", true)], 0), 18);
+    assert!(
+        !narrow.contains("Select") && narrow.ends_with("Esc Close"),
+        "{narrow}"
+    );
+}
+
+#[test]
+fn the_palette_block_keeps_its_last_row_for_the_legend() {
+    let palette = palette_with(
+        vec![entry("Split Right", true), entry("Split Down", true)],
+        0,
+    );
+    let layout = command_palette_layout(&palette, 80, 24).expect("fits");
+    assert!(layout.show_legend);
+    assert_eq!(layout.block_rows as usize, 1 + layout.shown + 1);
+    let cramped = command_palette_layout(&palette, 80, 2).expect("fits");
+    assert!(!cramped.show_legend);
+}
+
+// PANE-3: the zoom badge says how many panes the zoom hides and, never
+// cut, how many of them wait; the words give way at narrow widths.
+#[test]
+fn the_zoom_badge_counts_hidden_and_waiting_panes() {
+    let quiet = ZoomBadge {
+        hidden: 3,
+        waiting: 0,
+    };
+    assert_eq!(
+        zoom_badge_text(quiet, 80),
+        (" \u{2922} Zoomed \u{00B7} 3 hidden ".to_string(), None)
+    );
+    let waiting = ZoomBadge {
+        hidden: 3,
+        waiting: 1,
+    };
+    let (wide, span) = zoom_badge_text(waiting, 80);
+    assert_eq!(
+        wide,
+        " \u{2922} Zoomed \u{00B7} 3 hidden \u{00B7} ! 1 waiting "
+    );
+    let (start, len) = span.expect("a waiting span");
+    let chars: Vec<char> = wide.chars().collect();
+    assert_eq!(
+        chars[start..start + len].iter().collect::<String>(),
+        "! 1 waiting"
+    );
+    for cols in [24u16, 18] {
+        let (narrow, span) = zoom_badge_text(waiting, cols);
+        assert!(narrow.contains("! 1 waiting"), "{cols}: {narrow:?}");
+        assert!(
+            text_cols(&narrow) <= usize::from(cols),
+            "{cols}: {narrow:?}"
+        );
+        assert!(span.is_some());
+    }
+}
+
+#[test]
+fn the_zoom_badge_draws_only_on_a_zoomed_pane_without_search_or_copy() {
+    let Some(mut font) = font_with_rasterized_m() else {
+        return;
+    };
+    let theme = Theme::new();
+    let mut terminal = Terminal::new(GridSize::new(40, 6));
+    let mut snap = FrameSnapshot::from_terminal(&mut terminal);
+    let mut plain = Vec::new();
+    rebuild_cell_instances(&mut plain, &snap, &mut font, &theme, false);
+    snap.zoom_badge = Some(ZoomBadge {
+        hidden: 2,
+        waiting: 1,
+    });
+    let mut zoomed = Vec::new();
+    rebuild_cell_instances(&mut zoomed, &snap, &mut font, &theme, false);
+    assert!(zoomed.len() > plain.len());
+    snap.search_prompt = Some(String::new());
+    let mut searching = Vec::new();
+    rebuild_cell_instances(&mut searching, &snap, &mut font, &theme, false);
+    let mut search_only_snap = FrameSnapshot::from_terminal(&mut terminal);
+    search_only_snap.search_prompt = Some(String::new());
+    let mut search_only = Vec::new();
+    rebuild_cell_instances(
+        &mut search_only,
+        &search_only_snap,
+        &mut font,
+        &theme,
+        false,
+    );
+    assert_eq!(searching.len(), search_only.len());
 }

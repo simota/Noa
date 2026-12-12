@@ -284,6 +284,34 @@ pub fn text_on(fg: Rgb, grounds: &[Rgb]) -> Rgb {
     }
 }
 
+/// The highlighted row's ground: `surface_bg` tinted 20% toward `accent`,
+/// or, where some ink could then not clear [`OVERLAY_TEXT_MIN_CONTRAST`] on
+/// both the band and the card face (a mid-tone accent on a mid-tone card),
+/// the strongest lighter tint at which black or white still does. Every
+/// single ground has an ink at 4.5:1, so the untinted face always ends it.
+fn selected_band(surface_bg: Rgb, accent: Rgb) -> Rgb {
+    const TINT_PERCENT: [u8; 11] = [20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0];
+    let black = Rgb::new(0, 0, 0);
+    let white = Rgb::new(255, 255, 255);
+    let reachable = |band: Rgb| {
+        [black, white].into_iter().any(|ink| {
+            contrast_ratio(ink, band) >= OVERLAY_TEXT_MIN_CONTRAST
+                && contrast_ratio(ink, surface_bg) >= OVERLAY_TEXT_MIN_CONTRAST
+        })
+    };
+    TINT_PERCENT
+        .into_iter()
+        .map(|percent| blend(surface_bg, accent, f32::from(percent) / 100.0))
+        .find(|&band| reachable(band))
+        .unwrap_or(surface_bg)
+}
+
+/// The divider colour [`OverlayStyle::border`] gives for `theme`, without
+/// deriving the rest of the style: the renderer reads it every frame.
+pub(crate) fn overlay_border(theme: &Theme) -> [f32; 4] {
+    rgba(blend(theme.default_fg, theme.default_bg, 0.70))
+}
+
 pub(crate) fn rgba(rgb: Rgb) -> [f32; 4] {
     [
         rgb.r as f32 / 255.0,
@@ -458,10 +486,17 @@ impl OverlayStyle {
     /// Derive the overlay palette from `theme`:
     /// - `surface_bg` = 8% of the way from the terminal bg toward its fg — an
     ///   "elevated" surface just distinct from the terminal background;
-    /// - `surface_fg` = the theme's default foreground;
-    /// - `muted_fg` = 45% from fg toward bg — dimmed text for hints/counters —
-    ///   raised to [`OVERLAY_TEXT_MIN_CONTRAST`] against both `surface_bg`
-    ///   and `selected_bg`, the two grounds it is drawn on;
+    /// - `selected_bg` = `surface_bg` tinted 20% toward the accent, less on
+    ///   the few themes where that leaves no ink able to clear
+    ///   [`OVERLAY_TEXT_MIN_CONTRAST`] on both grounds (see
+    ///   `selected_band`);
+    /// - `surface_fg` = the theme's default foreground, and `muted_fg` = 45%
+    ///   from fg toward bg (hints, counters), each raised to
+    ///   [`OVERLAY_TEXT_MIN_CONTRAST`] against both `surface_bg` and
+    ///   `selected_bg`, the two grounds overlay text is drawn on (the search
+    ///   prompt and copy-mode band sit on `selected_bg`);
+    /// - `accent` = the theme's UI accent at [`UI_ACCENT_MIN_CONTRAST`] on
+    ///   both grounds, as the band's underline is drawn on `selected_bg`;
     /// - `border` = 70% from fg toward bg — a low-contrast (~30% fg) outline;
     /// - `accent_bg`/`accent_fg` = the theme's selection colors (selected row).
     pub fn from_theme(theme: &Theme) -> Self {
@@ -474,10 +509,11 @@ impl OverlayStyle {
         // The highlighted row: the elevated surface tinted toward the
         // accent so the selection reads as an accent-family highlight
         // (with the 2px bar) without the heavy full-accent fill (D).
-        let selected_bg = blend(surface_bg, accent, 0.20);
+        let selected_bg = selected_band(surface_bg, accent);
+        let accent = accent_on(accent, &[surface_bg, selected_bg]);
         OverlayStyle {
             surface_bg,
-            surface_fg: fg,
+            surface_fg: text_on(fg, &[surface_bg, selected_bg]),
             muted_fg: text_on(blend(fg, bg, 0.45), &[surface_bg, selected_bg]),
             border: blend(fg, bg, 0.70),
             accent_bg: theme.selection_bg,

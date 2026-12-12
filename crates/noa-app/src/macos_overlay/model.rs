@@ -219,6 +219,8 @@ pub(crate) const CARD_PAD_H: f64 = 16.0;
 pub(crate) const ENTRY_ROW_H: f64 = 26.0;
 pub(crate) const HEADER_ROW_H: f64 = 24.0;
 pub(crate) const LIST_PAD_V: f64 = 6.0;
+/// The palette's key legend row under the list (PAL-7).
+pub(crate) const PALETTE_FOOTER_H: f64 = 26.0;
 /// Maximum visible list rows, including headers.
 const PALETTE_CAPACITY: usize = 12;
 pub(crate) const TITLE_PROMPT_WIDTH: f64 = 420.0;
@@ -252,8 +254,8 @@ pub(crate) struct PaletteCardLayout {
 
 impl PaletteCardLayout {
     pub(crate) fn new(pane: PaneRectPt, snapshot: &CommandPaletteSnapshot) -> Self {
-        let capacity = (((pane.h - 24.0 - QUERY_ROW_H - 1.0 - LIST_PAD_V * 2.0) / ENTRY_ROW_H)
-            as usize)
+        let capacity = (((pane.h - 24.0 - QUERY_ROW_H - 1.0 - LIST_PAD_V * 2.0 - PALETTE_FOOTER_H)
+            / ENTRY_ROW_H) as usize)
             .clamp(3, PALETTE_CAPACITY);
         let (offset, shown) =
             overlay_scroll_window(snapshot.rows.len(), snapshot.selected, capacity);
@@ -276,7 +278,7 @@ impl PaletteCardLayout {
             .min(pane.w - 32.0)
             .max(280.0)
             .min((pane.w - 16.0).max(0.0));
-        let card_h = (QUERY_ROW_H + 1.0 + list_h).min(pane.h - 24.0);
+        let card_h = (QUERY_ROW_H + 1.0 + list_h + PALETTE_FOOTER_H).min(pane.h - 24.0);
         Self {
             card_w,
             card_h,
@@ -1050,8 +1052,104 @@ pub(crate) fn process_monitor_view_model(
     }
 }
 
+/// Narrowest a process monitor column is still drawn at.
+const PROCESS_MONITOR_MIN_COLUMN_W: f64 = 40.0;
+
+/// The width a process monitor column at `x`, `w` wide, is drawn at on a
+/// card with `available` points of row: cut to what is left, or `None` when
+/// less than [`PROCESS_MONITOR_MIN_COLUMN_W`] is, so no column runs past
+/// the card.
+pub(crate) fn process_monitor_column_width(x: f64, w: f64, available: f64) -> Option<f64> {
+    let room = available - x;
+    (room >= PROCESS_MONITOR_MIN_COLUMN_W.min(w)).then(|| w.min(room))
+}
+
+/// Where the confirm card's wrapped message and key hint sit (points, from
+/// the card's top) and how tall the card is: the message on as many lines
+/// as it needs, the hint below it, the card growing to hold both — up to
+/// what the pane leaves, where the message gives way first and the hint
+/// keeps its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ConfirmCardGeometry {
+    pub(crate) card_h: f64,
+    pub(crate) message_top: f64,
+    pub(crate) message_h: f64,
+    pub(crate) hint_top: f64,
+    pub(crate) hint_h: f64,
+}
+
+impl ConfirmCardGeometry {
+    const TOP: f64 = 18.0;
+    const GAP: f64 = 12.0;
+    const BOTTOM: f64 = 21.0;
+    const MESSAGE_LINE: f64 = 18.0;
+    const HINT_LINE: f64 = 15.0;
+
+    /// For a message `message_h` and a hint `hint_h` points tall once
+    /// wrapped, in a pane `pane_h` points tall (the card keeps 16pt clear
+    /// above and below). One line of each gives the 84pt card it always was.
+    pub(crate) fn new(message_h: f64, hint_h: f64, pane_h: f64) -> Self {
+        let hint_h = hint_h.max(Self::HINT_LINE);
+        let chrome = Self::TOP + Self::GAP + hint_h + Self::BOTTOM;
+        let room = (pane_h - 32.0 - chrome).max(Self::MESSAGE_LINE);
+        let message_h = message_h.max(Self::MESSAGE_LINE).min(room);
+        let hint_top = Self::TOP + message_h + Self::GAP;
+        Self {
+            card_h: hint_top + hint_h + Self::BOTTOM,
+            message_top: Self::TOP,
+            message_h,
+            hint_top,
+            hint_h,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // A 360pt pane leaves the process monitor card 296pt of row: the
+    // columns past it are dropped, the one it cuts into is narrowed, and no
+    // column ends past the card.
+    #[test]
+    fn process_monitor_columns_stay_inside_a_narrow_card() {
+        let available = 328.0 - 32.0;
+        let columns = [
+            (0.0, 150.0),
+            (150.0, 60.0),
+            (210.0, 80.0),
+            (290.0, 40.0),
+            (330.0, 80.0),
+            (410.0, 180.0),
+        ];
+        let shown: Vec<(f64, f64)> = columns
+            .iter()
+            .filter_map(|&(x, w)| {
+                super::process_monitor_column_width(x, w, available).map(|w| (x, w))
+            })
+            .collect();
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert!(shown.iter().all(|(x, w)| x + w <= available), "{shown:?}");
+        assert_eq!(
+            super::process_monitor_column_width(410.0, 180.0, 800.0 - 32.0),
+            Some(180.0)
+        );
+    }
+
+    // The confirm card grows with its wrapped message instead of cutting
+    // it at the right; one line each keeps the 84pt card; a pane too short
+    // for every line squeezes the message, never the key hint.
+    #[test]
+    fn the_confirm_card_grows_with_a_wrapped_message() {
+        let one = super::ConfirmCardGeometry::new(17.0, 15.0, 600.0);
+        assert_eq!(one.card_h, 84.0);
+        assert_eq!((one.message_top, one.hint_top), (18.0, 48.0));
+        let three = super::ConfirmCardGeometry::new(54.0, 15.0, 600.0);
+        assert_eq!(three.card_h, 84.0 + 36.0);
+        assert!(three.hint_top >= three.message_top + 54.0);
+        let squeezed = super::ConfirmCardGeometry::new(400.0, 30.0, 200.0);
+        assert!(squeezed.card_h <= 200.0 - 32.0, "{squeezed:?}");
+        assert_eq!(squeezed.hint_h, 30.0);
+    }
+
     use super::*;
 
     // R-10: the selected-row background/foreground pair stays legible (WCAG

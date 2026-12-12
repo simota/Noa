@@ -45,7 +45,8 @@ pub use tab_tiles::{
     tab_tile_content_rect, tab_tile_pane_at_point, tab_tile_pane_rects,
 };
 pub use text::{
-    OVERVIEW_SEARCH_PLACEHOLDER, OverviewTileLabel, TITLE_BAR_CLOSE_GLYPH, center_label,
+    OVERVIEW_SEARCH_NO_MATCHES, OVERVIEW_SEARCH_PLACEHOLDER, OverviewTileLabel,
+    TITLE_BAR_CLOSE_GLYPH, TileStatus, TitleMark, center_label, ellipsize_to_cols,
     overview_hint_bar_row, overview_hint_bar_text, overview_hint_bar_text_ascii,
     overview_hint_bar_text_compact, overview_placeholder_source_ids, overview_search_field_row,
     overview_search_field_text, overview_tile_labels, sanitize_placeholder_label,
@@ -817,10 +818,32 @@ mod tests {
 
     #[test]
     fn overview_search_field_row_adds_search_affordance_and_clips() {
-        assert_eq!(overview_search_field_row("", 20), "  ⌕  Search sessions");
-        assert_eq!(overview_search_field_row("build", 20), "  ⌕  build");
-        assert_eq!(overview_search_field_row("abcdef", 6), "  ⌕  a");
-        assert_eq!(overview_search_field_row("build", 0), "");
+        let dim = noa_core::Rgb::new(0x8a, 0x90, 0x9c);
+        let placeholder = overview_search_field_row("", 20, false, dim);
+        assert_eq!(strip_sgr(&placeholder), "  ⌕  Search sessions");
+        // OVW-4: the placeholder is drawn dim, the typed query is not.
+        assert!(
+            placeholder.contains("\x1b[38;2;138;144;156mSearch"),
+            "{placeholder:?}"
+        );
+        let typed = overview_search_field_row("build", 20, false, dim);
+        assert_eq!(typed, "  ⌕  build▏");
+        assert_eq!(overview_search_field_row("abcdef", 6, false, dim), "  ⌕  ▏");
+        assert_eq!(overview_search_field_row("build", 0, false, dim), "");
+    }
+
+    // OVW-4: a query that leaves no tab says so, after the caret; a long query
+    // keeps the tail that was just typed.
+    #[test]
+    fn overview_search_field_row_shows_no_matches_and_keeps_the_typed_tail() {
+        let dim = noa_core::Rgb::new(0x8a, 0x90, 0x9c);
+        let none = overview_search_field_row("zzz", 60, true, dim);
+        assert!(none.starts_with("  ⌕  zzz▏"), "{none:?}");
+        assert!(none.contains(OVERVIEW_SEARCH_NO_MATCHES), "{none:?}");
+        assert!(text_cell_width(&none) <= 60);
+        let long = overview_search_field_row("abcdefghijklmnop", 12, false, dim);
+        assert_eq!(long, "  ⌕  …lmnop▏");
+        assert_eq!(text_cell_width(&long), 12);
     }
 
     #[test]
@@ -889,10 +912,15 @@ mod tests {
         assert!(visible.contains("3 build"), "{visible:?}");
         assert_eq!(visible.chars().count(), 14);
 
-        // Dot: the `● ` needs-user prefix picks up the caller's color.
-        let red = noa_core::Rgb::new(0xe8, 0x5d, 0x5d);
-        let dotted = title_bar_row_ansi("● build", 14, None, Some(red), "");
-        assert!(dotted.contains("\x1b[38;2;232;93;93m●"), "{dotted:?}");
+        // Mark: the state glyph picks up the caller's color.
+        let blue = noa_core::Rgb::new(0x4c, 0x9a, 0xff);
+        let busy = TitleMark {
+            status: TileStatus::Busy,
+            word: None,
+            color: blue,
+        };
+        let dotted = title_bar_row_ansi("build", 14, None, Some(busy), "");
+        assert!(dotted.contains("\x1b[38;2;76;154;255m● "), "{dotted:?}");
 
         // Query: the first case-insensitive match is bold+accented.
         let hit = title_bar_row_ansi("Build Log", 20, None, None, "log");
@@ -908,6 +936,67 @@ mod tests {
             title_bar_row_ansi("build", 1, Some(1), None, "b"),
             TITLE_BAR_CLOSE_GLYPH.to_string()
         );
+    }
+
+    // OVW-1: a CJK title wider than the band is cut by cell width with `…`,
+    // so the row never wraps the single-row band and the ✕ stays in the last
+    // column.
+    #[test]
+    fn title_bar_row_cuts_wide_titles_by_cell_width() {
+        let title = "日本語のとても長いタブのタイトルです";
+        for cols in [8u16, 12, 20, 31] {
+            let plain = title_bar_row_with_close(title, cols);
+            assert_eq!(text_cell_width(&plain), cols as usize, "{plain:?}");
+            assert!(plain.ends_with(TITLE_BAR_CLOSE_GLYPH));
+            let ansi = strip_sgr(&title_bar_row_ansi(title, cols, Some(2), None, ""));
+            assert_eq!(text_cell_width(&ansi), cols as usize, "{ansi:?}");
+            assert!(ansi.ends_with(TITLE_BAR_CLOSE_GLYPH));
+            assert!(ansi.contains('…'), "{ansi:?}");
+        }
+        assert_eq!(
+            sanitize_placeholder_label("日本語\x07タブ", 5),
+            "日本",
+            "control characters dropped, clamped to 5 cells"
+        );
+    }
+
+    // OVW-3: each state has its own glyph, a tab waiting on the person is bold
+    // and carries the agent's word, and the word gives way before the title.
+    #[test]
+    fn title_bar_marks_state_by_shape_and_word_not_hue() {
+        let glyphs =
+            [TileStatus::Busy, TileStatus::Bell, TileStatus::Attention].map(TileStatus::glyph);
+        assert_eq!(
+            glyphs.len(),
+            glyphs
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
+        assert!(TileStatus::Attention > TileStatus::Bell);
+        assert!(TileStatus::Bell > TileStatus::Busy);
+        let red = noa_core::Rgb::new(0xe0, 0x31, 0x31);
+        let waiting = TitleMark {
+            status: TileStatus::Attention,
+            word: Some("approval needed"),
+            color: red,
+        };
+        let wide = title_bar_row_ansi("api-refactor", 48, Some(1), Some(waiting), "");
+        assert!(wide.contains("\x1b[1m"), "{wide:?}");
+        assert!(
+            strip_sgr(&wide).contains("1 ! approval needed · api-refactor"),
+            "{wide:?}"
+        );
+        let narrow = strip_sgr(&title_bar_row_ansi(
+            "api-refactor",
+            20,
+            Some(1),
+            Some(waiting),
+            "",
+        ));
+        assert!(narrow.contains("! api-refactor"), "{narrow:?}");
+        assert!(!narrow.contains("approval"), "{narrow:?}");
+        assert_eq!(text_cell_width(&narrow), 20);
     }
 
     // Tab-zoom rect: scaled up from the tile, clamped to the grid bounds, and
@@ -1186,7 +1275,15 @@ mod tests {
     fn overview_search_field_row_clips_by_cell_width_not_chars() {
         // The "  ⌕  " affordance is 5 cells; each CJK char is 2 cells, so 8
         // columns hold exactly one query char without wrapping the row.
-        assert_eq!(overview_search_field_row("日本語", 8), "  ⌕  日");
+        let dim = noa_core::Rgb::new(0x8a, 0x90, 0x9c);
+        assert_eq!(
+            overview_search_field_row("日本語", 9, false, dim),
+            "  ⌕  …語▏"
+        );
+        assert_eq!(
+            text_cell_width(&overview_search_field_row("日本語", 8, false, dim)),
+            7
+        );
     }
 
     #[test]

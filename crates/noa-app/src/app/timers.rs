@@ -662,7 +662,7 @@ impl App {
             if !state.title.is_empty() {
                 crate::macos_window::set_native_tab_title(
                     &state.window,
-                    &zoom_tab_title(&state.title, state.title_zoom_mark),
+                    &tab_label(&state.title, state.title_zoom_mark, state.title_wait_mark),
                 );
             }
         }

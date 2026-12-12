@@ -9,8 +9,13 @@ use winit::{dpi::PhysicalPosition, event_loop::EventLoopProxy, window::Window};
 
 use crate::{AppCommand, FontSizeAction, SearchAction, TerminalAction, UserEvent, ViewportScroll};
 
-const AUTO_APPROVE_MENU_LABEL_OFF: &str = "Auto Approve: Off";
-const AUTO_APPROVE_MENU_LABEL_ON: &str = "Auto Approve: On";
+/// One label whatever the state: the checkmark says on or off, and the
+/// label says the toggle acts on the focused tab only.
+const AUTO_APPROVE_MENU_LABEL: &str = "Auto Approve for This Tab";
+/// `CloseTab` (⌘W) closes the focused pane while the tab is split and the
+/// tab otherwise; the File and app menu items name what it will close.
+const CLOSE_PANE_MENU_LABEL: &str = "Close Pane";
+const CLOSE_TAB_MENU_LABEL: &str = "Close Tab";
 
 const SPLIT_CONTEXT_MENU_ITEMS: &[(AppCommand, &str)] = &[
     (AppCommand::NewSplitLeft, "Add Pane Left"),
@@ -19,7 +24,7 @@ const SPLIT_CONTEXT_MENU_ITEMS: &[(AppCommand, &str)] = &[
     (AppCommand::NewSplitDown, "Add Pane Down"),
     (AppCommand::EqualizeSplits, "Equalize Splits"),
     (AppCommand::ToggleSplitZoom, "Toggle Split Zoom"),
-    (AppCommand::ToggleAutoApprove, AUTO_APPROVE_MENU_LABEL_OFF),
+    (AppCommand::ToggleAutoApprove, AUTO_APPROVE_MENU_LABEL),
     (AppCommand::SendSelectionToPane, "Send Selection to Pane"),
     (AppCommand::SetTabTitle, "Set Tab Title\u{2026}"),
 ];
@@ -34,11 +39,11 @@ const TOGGLE_AUTO_APPROVE_ITEM: usize = 6;
 const SEND_SELECTION_TO_PANE_ITEM: usize = 7;
 const SET_TAB_TITLE_ITEM: usize = 8;
 
-fn auto_approve_menu_label(enabled: bool) -> &'static str {
-    if enabled {
-        AUTO_APPROVE_MENU_LABEL_ON
+fn close_menu_label(split: bool) -> &'static str {
+    if split {
+        CLOSE_PANE_MENU_LABEL
     } else {
-        AUTO_APPROVE_MENU_LABEL_OFF
+        CLOSE_TAB_MENU_LABEL
     }
 }
 
@@ -66,6 +71,11 @@ pub(crate) struct MacosMenu {
     sidebar: MenuItem,
     /// "Ember in Menu Bar", checked while Ember's status item is shown.
     ember: CheckMenuItem,
+    /// The ⌘W items (app menu and File menu), relabelled by
+    /// [`MacosMenu::set_close_targets_pane`].
+    close_items: [MenuItem; 2],
+    /// Whether the ⌘W items say "Close Pane" now.
+    close_targets_pane: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,7 +170,7 @@ impl MacosMenu {
         );
         let auto_approve = CheckMenuItem::with_id(
             AppCommand::ToggleAutoApprove.menu_id(),
-            auto_approve_menu_label(false),
+            AUTO_APPROVE_MENU_LABEL,
             true,
             false,
             None,
@@ -174,7 +184,7 @@ impl MacosMenu {
         );
         let close_tab = MenuItem::with_id(
             AppCommand::CloseTab.menu_id(),
-            "Close Tab",
+            CLOSE_TAB_MENU_LABEL,
             true,
             Some(cmd_accelerator(Code::KeyW)),
         );
@@ -214,7 +224,7 @@ impl MacosMenu {
         );
         let file_close_tab = MenuItem::with_id(
             AppCommand::CloseTab.menu_id(),
-            "Close Tab",
+            CLOSE_TAB_MENU_LABEL,
             true,
             Some(cmd_accelerator(Code::KeyW)),
         );
@@ -446,8 +456,8 @@ impl MacosMenu {
             "Window",
             true,
             &[
-                &disabled_item("noa.window.minimize", "Minimize"),
-                &disabled_item("noa.window.zoom", "Zoom"),
+                &PredefinedMenuItem::minimize(Some("Minimize")),
+                &PredefinedMenuItem::maximize(Some("Zoom")),
                 &PredefinedMenuItem::separator(),
                 &MenuItem::with_id(
                     AppCommand::PrevTab.menu_id(),
@@ -528,7 +538,20 @@ impl MacosMenu {
             scratch_terminal,
             sidebar,
             ember,
+            close_items: [close_tab, file_close_tab],
+            close_targets_pane: std::cell::Cell::new(false),
         })
+    }
+
+    /// Name what ⌘W closes: "Close Pane" while the focused tab is split,
+    /// else "Close Tab". Cheap to call every pass: relabels only on change.
+    pub(crate) fn set_close_targets_pane(&self, split: bool) {
+        if self.close_targets_pane.replace(split) == split {
+            return;
+        }
+        for item in &self.close_items {
+            item.set_text(close_menu_label(split));
+        }
     }
 
     /// Reflect the current Secure Keyboard Entry state in the menu checkmark.
@@ -545,11 +568,8 @@ impl MacosMenu {
     /// pane context menu so the toggle is discoverable without opening the
     /// sidebar.
     pub(crate) fn set_auto_approve_checked(&self, checked: bool) {
-        let label = auto_approve_menu_label(checked);
         self.auto_approve.set_checked(checked);
-        self.auto_approve.set_text(label);
         self.split_context_auto_approve.set_checked(checked);
-        self.split_context_auto_approve.set_text(label);
     }
 
     /// Reflect the configured system-wide Quick Terminal hotkey in the native
@@ -714,7 +734,7 @@ fn preferences_menu_item_spec() -> (AppCommand, &'static str, bool, Accelerator)
 fn edit_config_file_menu_item_spec() -> (AppCommand, &'static str, bool, Option<Accelerator>) {
     (
         AppCommand::EditConfigFile,
-        "Edit Config File...",
+        "Edit Config File\u{2026}",
         true,
         None,
     )
@@ -725,7 +745,7 @@ fn edit_config_file_menu_item_spec() -> (AppCommand, &'static str, bool, Option<
 fn open_theme_picker_menu_item_spec() -> (AppCommand, &'static str, bool, Accelerator) {
     (
         AppCommand::OpenThemePicker,
-        "Open Theme...",
+        "Open Theme\u{2026}",
         true,
         cmd_shift_accelerator(Code::Comma),
     )
@@ -742,10 +762,9 @@ fn fullscreen_menu_item_spec() -> (AppCommand, &'static str, bool, Accelerator) 
 
 /// R-2: the View-menu "Open Settings…" item — label matches the existing
 /// command-palette entry (`command_palette.rs`), deliberately unbound (no
-/// accelerator) so it can't be confused with the existing ⌘,
-/// (`AppCommand::Preferences`, unchanged, opens the config file in an
-/// external editor) — that decision is locked (`theme-settings-ui.md` R-1)
-/// and this item does not touch it.
+/// accelerator). Since R-22 the app menu's ⌘, (`AppCommand::Preferences`)
+/// opens the same Settings card; the config file opens from "Edit Config
+/// File…" (R-23).
 fn open_settings_menu_item_spec() -> (AppCommand, &'static str) {
     (AppCommand::OpenSettings, "Open Settings\u{2026}")
 }
@@ -883,6 +902,14 @@ fn shift_accelerator(code: Code) -> Accelerator {
 mod tests {
     use super::*;
 
+    // MENU-3: ⌘W is `close_surface`; its menu label names the pane while
+    // the tab is split and the tab otherwise.
+    #[test]
+    fn close_menu_label_names_what_command_w_closes() {
+        assert_eq!(close_menu_label(true), "Close Pane");
+        assert_eq!(close_menu_label(false), "Close Tab");
+    }
+
     #[test]
     fn split_context_menu_items_use_app_commands() {
         assert_eq!(
@@ -894,7 +921,7 @@ mod tests {
                 (AppCommand::NewSplitDown, "Add Pane Down"),
                 (AppCommand::EqualizeSplits, "Equalize Splits"),
                 (AppCommand::ToggleSplitZoom, "Toggle Split Zoom"),
-                (AppCommand::ToggleAutoApprove, "Auto Approve: Off"),
+                (AppCommand::ToggleAutoApprove, "Auto Approve for This Tab"),
                 (AppCommand::SendSelectionToPane, "Send Selection to Pane"),
                 (AppCommand::SetTabTitle, "Set Tab Title\u{2026}"),
             ]
@@ -972,7 +999,7 @@ mod tests {
 
         assert_eq!(command, AppCommand::EditConfigFile);
         assert_eq!(AppCommand::from_menu_id(command.menu_id()), Some(command));
-        assert_eq!(label, "Edit Config File...");
+        assert_eq!(label, "Edit Config File\u{2026}");
         assert!(enabled);
         assert_eq!(accelerator, None);
     }
@@ -985,7 +1012,7 @@ mod tests {
 
         assert_eq!(command, AppCommand::OpenThemePicker);
         assert_eq!(AppCommand::from_menu_id(command.menu_id()), Some(command));
-        assert_eq!(label, "Open Theme...");
+        assert_eq!(label, "Open Theme\u{2026}");
         assert!(enabled);
         assert_eq!(accelerator, cmd_shift_accelerator(Code::Comma));
     }

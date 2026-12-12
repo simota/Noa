@@ -36,11 +36,13 @@ pub use renderer::{
     confirm_dialog_layout, paint_startup_frame, renderer_construction_count,
     search_prompt_caret_col,
 };
+pub use renderer::{copy_mode_badge_inks, copy_mode_badge_text};
 pub use shared::{GlyphAtlasCache, PipelineCache, SharedGlyphAtlases, SharedPipelines};
 pub use snapshot::{
     CommandPaletteSnapshot, ConfirmDialogSnapshot, FrameSnapshot, FrameSnapshotRecycle, HoverLink,
     ImagePlacementSnapshot, PaletteRow, Preedit, SnapshotImage,
 };
+pub use theme::ensure_minimum_contrast;
 pub use theme::{
     BRAND_ACCENT, OVERLAY_TEXT_MIN_CONTRAST, OverlayStyle, Theme, UI_ACCENT_MIN_CONTRAST,
     accent_on, blend, contrast_ratio, overlay_surface_alpha, set_overlay_surface_alpha, text_on,

@@ -1,14 +1,15 @@
 //! The AppKit side: one non-activating `NSPanel`, its cards rebuilt from
 //! frames on every change.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, NSObject, Sel};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use super::PermissionCard;
+use super::{PermissionCard, wrapped_rows};
 use crate::UserEvent;
 use crate::session_store::SessionCardId;
 
@@ -37,15 +38,32 @@ const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 8);
 const BEZEL_ROUNDED: usize = 1;
 /// `NSLineBreakByTruncatingTail`.
 const TRUNCATE_TAIL: usize = 4;
+/// `NSLineBreakByCharWrapping`.
+const CHAR_WRAPPING: usize = 1;
+/// Cells of the 11pt monospaced dialog font across a card, counted at a
+/// slightly wide advance so a wrapped row is never undercounted.
+const DIALOG_COLS: usize = ((WIDTH - PAD * 2.0) / 6.7) as usize;
+/// Cells of the 11pt proportional notice across a card: a CJK character
+/// (two cells) is about 11pt wide.
+const NOTICE_COLS: usize = ((WIDTH - PAD * 2.0) / 5.5) as usize;
+/// How long after the cards moved a press on 許可する is ignored, so a click
+/// aimed before a re-layout cannot land on the card that moved under it.
+const SETTLE_AFTER_LAYOUT: Duration = Duration::from_millis(300);
 
+const PANEL_TITLE: &str = "承認待ち";
 const APPROVE_TITLE: &str = "許可する";
 const JUMP_TITLE: &str = "ペインへ移動";
-const NO_DIALOG: &str = "許可ダイアログが画面に見えません";
+const NO_DIALOG: &str = "承認ダイアログが画面に見えません。ペインへ移動して確認してください";
 
 struct Ivars {
     send: Post,
     /// The pane behind each card as last built; a button's tag indexes it.
     panes: RefCell<Vec<SessionCardId>>,
+    /// Each card's pane and height as last laid out, to tell a re-layout
+    /// that moved cards from a rebuild that left them in place.
+    layout: RefCell<Vec<(SessionCardId, u64)>>,
+    /// Until when 許可する presses are ignored after the cards moved.
+    settle_until: Cell<Option<Instant>>,
 }
 
 define_class!(
@@ -60,6 +78,14 @@ define_class!(
     impl Delegate {
         #[unsafe(method(approve:))]
         fn approve(&self, sender: &AnyObject) {
+            let settling = self
+                .ivars()
+                .settle_until
+                .get()
+                .is_some_and(|until| Instant::now() < until);
+            if settling {
+                return;
+            }
             if let Some(pane) = self.tagged_pane(sender) {
                 (self.ivars().send)(UserEvent::PermissionPanelApprove(pane));
             }
@@ -84,6 +110,8 @@ impl Delegate {
         let allocated = Delegate::alloc().set_ivars(Ivars {
             send,
             panes: RefCell::new(Vec::new()),
+            layout: RefCell::new(Vec::new()),
+            settle_until: Cell::new(None),
         });
         unsafe { msg_send![super(allocated), init] }
     }
@@ -112,8 +140,29 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
 }
 
+/// Rows the dialog label takes once each dialog row wraps at [`DIALOG_COLS`];
+/// the no-dialog notice wraps at [`NOTICE_COLS`].
+fn dialog_rows(card: &PermissionCard) -> usize {
+    if card.dialog.is_empty() {
+        return wrapped_rows(NO_DIALOG, NOTICE_COLS);
+    }
+    card.dialog
+        .iter()
+        .map(|line| wrapped_rows(line, DIALOG_COLS))
+        .sum()
+}
+
 fn dialog_height(card: &PermissionCard) -> f64 {
-    card.dialog.len().max(1) as f64 * DIALOG_LINE_HEIGHT + 4.0
+    dialog_rows(card).max(1) as f64 * DIALOG_LINE_HEIGHT + 4.0
+}
+
+/// Each card's pane and height, in order: equal signatures mean the cards
+/// sit where the last layout put them.
+fn layout_signature(cards: &[PermissionCard]) -> Vec<(SessionCardId, u64)> {
+    cards
+        .iter()
+        .map(|card| (card.id, card_height(card).to_bits()))
+        .collect()
 }
 
 fn card_height(card: &PermissionCard) -> f64 {
@@ -166,13 +215,21 @@ impl PermissionPanel {
     /// Show `cards`, rebuilt, in the top-right corner of the main screen,
     /// without making the panel key or activating Noa.
     pub(crate) fn show(&self, cards: &[PermissionCard]) {
-        self.delegate
-            .ivars()
+        let ivars = self.delegate.ivars();
+        ivars
             .panes
             .replace(cards.iter().map(|card| card.id).collect());
+        let signature = layout_signature(cards);
+        let previous = ivars.layout.replace(signature.clone());
+        if !previous.is_empty() && previous != signature {
+            ivars
+                .settle_until
+                .set(Some(Instant::now() + SETTLE_AFTER_LAYOUT));
+        }
         let document_height = content_height(cards);
         unsafe {
-            let title = format!("許可待ち · {}", cards.len());
+            let from_top = self.scrolled_from_top();
+            let title = format!("{PANEL_TITLE} · {}", cards.len());
             let _: () = msg_send![&*self.window, setTitle: &*ns(&title)];
             let screen: *mut AnyObject = msg_send![class(c"NSScreen"), mainScreen];
             let visible: Option<NSRect> =
@@ -203,7 +260,10 @@ impl PermissionPanel {
                 top = self.add_card(Retained::as_ptr(&document).cast_mut(), card, index, top) - GAP;
             }
             let _: () = msg_send![&*scroll, setDocumentView: &*document];
-            let _: () = msg_send![&*document, scrollPoint: NSPoint::new(0.0, document_height)];
+            // Where the reader had scrolled to, measured from the top, so a
+            // rebuild does not throw them back to the first card.
+            let keep = (document_height - height - from_top).max(0.0);
+            let _: () = msg_send![&*document, scrollPoint: NSPoint::new(0.0, keep + height)];
             let _: () = msg_send![&*self.window, setContentView: &*scroll];
 
             let frame: NSRect = msg_send![
@@ -223,6 +283,29 @@ impl PermissionPanel {
                 display: true
             ];
             let _: () = msg_send![&*self.window, orderFrontRegardless];
+        }
+    }
+
+    /// How far the current cards are scrolled down from their top; `0.0`
+    /// before the first build.
+    unsafe fn scrolled_from_top(&self) -> f64 {
+        unsafe {
+            let scroll: *mut AnyObject = msg_send![&*self.window, contentView];
+            if scroll.is_null() {
+                return 0.0;
+            }
+            let is_scroll: bool = msg_send![scroll, isKindOfClass: class(c"NSScrollView")];
+            if !is_scroll {
+                return 0.0;
+            }
+            let document: *mut AnyObject = msg_send![scroll, documentView];
+            let clip: *mut AnyObject = msg_send![scroll, contentView];
+            if document.is_null() || clip.is_null() {
+                return 0.0;
+            }
+            let frame: NSRect = msg_send![document, frame];
+            let visible: NSRect = msg_send![clip, bounds];
+            (frame.size.height - visible.origin.y - visible.size.height).max(0.0)
         }
     }
 
@@ -275,29 +358,38 @@ impl PermissionPanel {
             y -= 6.0 + dialog_height;
             let frame = rect(PAD, y, width, dialog_height);
             if card.dialog.is_empty() {
-                add_label(content, NO_DIALOG, frame, small, Some(dim));
+                let label = add_label(content, NO_DIALOG, frame, small, Some(dim));
+                let _: () = msg_send![label, setLineBreakMode: CHAR_WRAPPING];
             } else {
-                add_label(content, &card.dialog.join("\n"), frame, mono, None);
+                let label = add_label(content, &card.dialog.join("\n"), frame, mono, None);
+                let _: () = msg_send![label, setLineBreakMode: CHAR_WRAPPING];
+                // The full dialog, the rows cut from the middle included.
+                let full = ns(&card.full_dialog);
+                let _: () = msg_send![label, setToolTip: &*full];
+                let _: () = msg_send![label, setAccessibilityLabel: &*full];
             }
             y -= 8.0 + BUTTON_HEIGHT;
-            let mut x = PAD;
+            let mut at = NSPoint::new(PAD, y);
+            let pane = card.title.as_str();
             if card.approvable {
-                x += self.add_button(content, APPROVE_TITLE, sel!(approve:), index, x, y) + 8.0;
+                at.x += self.add_button(content, (APPROVE_TITLE, pane), sel!(approve:), index, at)
+                    + 8.0;
             }
-            self.add_button(content, JUMP_TITLE, sel!(jump:), index, x, y);
+            self.add_button(content, (JUMP_TITLE, pane), sel!(jump:), index, at);
             y
         }
     }
 
-    /// Adds a button at (`x`, `y`) and returns its width.
+    /// Adds a button at `at` and returns its width. `(title, pane)` puts the
+    /// card's pane in the button's accessibility label and tooltip, so the
+    /// cards' identical buttons can be told apart.
     unsafe fn add_button(
         &self,
         content: *mut AnyObject,
-        title: &str,
+        (title, pane): (&str, &str),
         action: Sel,
         index: usize,
-        x: f64,
-        y: f64,
+        at: NSPoint,
     ) -> f64 {
         unsafe {
             let button: *mut AnyObject = msg_send![
@@ -308,24 +400,28 @@ impl PermissionPanel {
             ];
             let _: () = msg_send![button, setBezelStyle: BEZEL_ROUNDED];
             let _: () = msg_send![button, setTag: index as isize];
+            let named = ns(&format!("{title} \u{2014} {pane}"));
+            let _: () = msg_send![button, setAccessibilityLabel: &*named];
+            let _: () = msg_send![button, setToolTip: &*named];
             let _: () = msg_send![button, sizeToFit];
             let size: NSRect = msg_send![button, frame];
             let width = size.size.width.max(110.0);
-            let _: () = msg_send![button, setFrame: rect(x, y, width, BUTTON_HEIGHT)];
+            let _: () = msg_send![button, setFrame: rect(at.x, at.y, width, BUTTON_HEIGHT)];
             let _: () = msg_send![content, addSubview: button];
             width
         }
     }
 }
 
-/// Adds a non-editable label; text past the frame's lines is truncated.
+/// Adds a non-editable label and returns it; text past the frame's lines is
+/// truncated unless the caller changes its line break mode.
 unsafe fn add_label(
     content: *mut AnyObject,
     text: &str,
     frame: NSRect,
     font: *mut AnyObject,
     color: Option<*mut AnyObject>,
-) {
+) -> *mut AnyObject {
     unsafe {
         let label: *mut AnyObject = msg_send![class(c"NSTextField"), labelWithString: &*ns(text)];
         let _: () = msg_send![label, setFont: font];
@@ -335,6 +431,7 @@ unsafe fn add_label(
         let _: () = msg_send![label, setLineBreakMode: TRUNCATE_TAIL];
         let _: () = msg_send![label, setFrame: frame];
         let _: () = msg_send![content, addSubview: label];
+        label
     }
 }
 
@@ -360,6 +457,7 @@ mod tests {
             title: "api · claude".to_string(),
             detail: "main · ~/src/api".to_string(),
             dialog: vec![" Bash command".to_string(), " ❯ 1. Yes".to_string()],
+            full_dialog: " Bash command\n ❯ 1. Yes".to_string(),
             approvable: true,
         }
     }
@@ -454,6 +552,30 @@ mod tests {
             card_height(&long) - card_height(&card(3)),
             3.0 * DIALOG_LINE_HEIGHT
         );
+    }
+
+    // PERM-1: a command longer than a row wraps instead of losing its tail
+    // (a target path, `--force`, `| sh`), and the card grows to hold it.
+    #[test]
+    fn a_long_command_row_wraps_and_the_card_grows() {
+        let mut long = card(1);
+        long.dialog = vec![format!(" rm -rf {} --force", "/very/long/path".repeat(10))];
+        let rows = wrapped_rows(&long.dialog[0], DIALOG_COLS);
+        assert!(rows >= 3, "{rows}");
+        assert_eq!(dialog_height(&long), rows as f64 * DIALOG_LINE_HEIGHT + 4.0);
+    }
+
+    // PERM-2: the cards moving (a new card, a taller dialog) changes the
+    // layout signature that arms the settle delay; a rebuild that leaves
+    // every card in place does not.
+    #[test]
+    fn only_a_layout_that_moves_cards_changes_the_signature() {
+        let same = layout_signature(&[card(1), card(2)]);
+        assert_eq!(same, layout_signature(&[card(1), card(2)]));
+        assert_ne!(same, layout_signature(&[card(1), card(3), card(2)]));
+        let mut taller = card(1);
+        taller.dialog.push("another row".to_string());
+        assert_ne!(same, layout_signature(&[taller, card(2)]));
     }
 
     #[test]

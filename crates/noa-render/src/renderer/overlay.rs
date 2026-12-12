@@ -62,7 +62,30 @@ pub(super) fn append_search_prompt_instances(
         cell.color = suffix_color;
     }
     let x_start = cols - cells.len() as u16;
+    append_top_right_band(
+        instances,
+        &cells,
+        x_start,
+        &style,
+        font,
+        target_format_is_srgb,
+        metrics,
+    );
+}
 
+/// Draw `cells` as a one-row band starting at column `x_start` of row 0: the
+/// accent-tinted surface (the palette's selected-row tone), a vivid accent
+/// bar along its bottom edge, and the glyphs. Shared by the search prompt
+/// and the copy-mode badge, the two pane modes that change what keys do.
+fn append_top_right_band(
+    instances: &mut Vec<CellInstance>,
+    cells: &[SegmentCell],
+    x_start: u16,
+    style: &OverlayStyle,
+    font: &mut FontGrid,
+    target_format_is_srgb: bool,
+    metrics: Metrics,
+) {
     // Accent-tinted surface (the palette's selected-row tone) rather than the
     // plain elevated surface: while the prompt is open it owns the keyboard,
     // so it must read as "active input field", not passive chrome.
@@ -103,11 +126,93 @@ pub(super) fn append_search_prompt_instances(
         });
     }
 
-    for mut run in segment_row(font, &cells) {
+    for mut run in segment_row(font, cells) {
         run.start_col += x_start;
         let shaped = font.shape_run(&run.cells);
         emit_run_glyph_instances(instances, font, &run, &shaped, 0, metrics);
     }
+}
+
+/// The copy-mode badge's text for a `cols`-wide pane: the mode, that the
+/// view no longer follows output, then the keys that act right now (Enter
+/// copies only with a selection; Esc clears a selection before it exits).
+/// Key hints give way from the end first; the mode and the held output never
+/// do, short of the pane being narrower than the mode's own name.
+pub fn copy_mode_badge_text(has_selection: bool, cols: u16) -> String {
+    let mut segments = vec!["Copy mode", "output held"];
+    if has_selection {
+        segments.extend(["Enter copy", "Esc clear"]);
+    } else {
+        segments.push("Esc exit");
+    }
+    let width = |segments: &[&str]| {
+        segments
+            .iter()
+            .map(|segment| segment.chars().count())
+            .sum::<usize>()
+            + 3 * segments.len().saturating_sub(1)
+            + 2
+    };
+    while segments.len() > 2 && width(&segments) > usize::from(cols) {
+        segments.pop();
+    }
+    let text = format!(" {} ", segments.join(" \u{00B7} "));
+    text.chars().take(usize::from(cols)).collect()
+}
+
+/// The copy-mode badge's text and key-hint inks on its band, held at 4.5:1
+/// against the band in every theme.
+pub fn copy_mode_badge_inks(theme: &Theme) -> (noa_core::Rgb, noa_core::Rgb, noa_core::Rgb) {
+    let style = OverlayStyle::from_theme(theme);
+    let rgb = |c: [f32; 4]| {
+        noa_core::Rgb::new(
+            (c[0] * 255.0).round() as u8,
+            (c[1] * 255.0).round() as u8,
+            (c[2] * 255.0).round() as u8,
+        )
+    };
+    let band = rgb(style.selected_bg());
+    let text = crate::theme::ensure_minimum_contrast(rgb(style.surface_fg()), band, 4.5);
+    let muted = crate::theme::ensure_minimum_contrast(rgb(style.muted_fg()), band, 4.5);
+    (text, muted, band)
+}
+
+/// Append the copy-mode badge at the pane's top right while copy mode is on
+/// (`snap.copy_cursor`): copy mode pins the view against output and changes
+/// what the arrow keys, Enter and Esc do, and its hollow cursor alone reads
+/// as a frozen pane. Copy mode and the search prompt never coexist (an
+/// overlay ends copy mode, spec copy-mode FR-17), so they share the corner.
+pub(super) fn append_copy_mode_badge_instances(
+    instances: &mut Vec<CellInstance>,
+    snap: &FrameSnapshot,
+    font: &mut FontGrid,
+    theme: &Theme,
+    target_format_is_srgb: bool,
+    metrics: Metrics,
+) {
+    if snap.copy_cursor.is_none() || snap.search_prompt.is_some() || snap.cols == 0 {
+        return;
+    }
+    let style = OverlayStyle::from_theme(theme);
+    let (text_ink, muted_ink, _) = copy_mode_badge_inks(theme);
+    let ink = |c: noa_core::Rgb| to_u8_color(surface_output_rgba(rgba(c), target_format_is_srgb));
+    let text = copy_mode_badge_text(snap.selection.is_some(), snap.cols);
+    let mut cells = search_prompt_segment_cells(&text, ink(muted_ink));
+    let mode_cols = " Copy mode".chars().count().min(cells.len());
+    for cell in &mut cells[..mode_cols] {
+        cell.color = ink(text_ink);
+        cell.bold = true;
+    }
+    let x_start = snap.cols - cells.len() as u16;
+    append_top_right_band(
+        instances,
+        &cells,
+        x_start,
+        &style,
+        font,
+        target_format_is_srgb,
+        metrics,
+    );
 }
 
 /// Append the inline IME pre-edit (composition) run, if any, to `instances`.

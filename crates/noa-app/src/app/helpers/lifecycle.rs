@@ -52,3 +52,42 @@ pub(crate) fn close_confirm_plural(running_programs: usize, scope: &str, questio
         format!("{running_programs} programs are still running in {scope}. {question}")
     }
 }
+
+/// The close-tab confirmation: what stops first, then which tab, so a card
+/// cut at its right edge still shows what will be lost. `programs` are the
+/// names of the running programs known by name (a pane whose process name is
+/// not resolved yet still counts in `running_programs`).
+pub(crate) fn close_tab_confirm_message(
+    title: &str,
+    running_programs: usize,
+    programs: &[String],
+) -> String {
+    const TITLE_CHARS: usize = 32;
+    let mut shown: String = title.chars().take(TITLE_CHARS).collect();
+    if title.chars().nth(TITLE_CHARS).is_some() {
+        shown.push('\u{2026}');
+    }
+    let tab = if shown.trim().is_empty() {
+        "this tab".to_string()
+    } else {
+        format!("tab \u{201C}{shown}\u{201D}")
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for name in programs {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    let stops = match (running_programs, names.as_slice()) {
+        (0, _) => return format!("Close {tab}?"),
+        (1, [name]) => format!("Stops {name}."),
+        (count, [one]) if count > 1 => format!("Stops {one} and {} more.", count - 1),
+        (2, [first, second]) => format!("Stops {first} and {second}."),
+        (count, [first, second, ..]) => {
+            format!("Stops {first}, {second} and {} more.", count - 2)
+        }
+        (1, _) => "Stops 1 running program.".to_string(),
+        (count, _) => format!("Stops {count} running programs."),
+    };
+    format!("{stops} Close {tab}?")
+}

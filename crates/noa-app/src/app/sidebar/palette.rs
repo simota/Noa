@@ -747,23 +747,14 @@ pub(in crate::app) fn draw_tab_bar(
     let theme = active_theme(&gpu.theme, &gpu.preview_theme);
     let style = OverlayStyle::from_theme(theme);
     {
-        let active_fg = rgb_from_rgba(style.surface_fg());
-        let active_bg = theme.default_bg;
-        let mut text = String::from("\x1b[?7l");
-        for (index, label) in super::super::linux_tabs::tab_bar_labels(titles, cols)
-            .iter()
-            .enumerate()
-        {
-            if index == active {
-                let _ = write!(
-                    text,
-                    "\x1b[1;38;2;{};{};{};48;2;{};{};{}m{label}\x1b[0m",
-                    active_fg.r, active_fg.g, active_fg.b, active_bg.r, active_bg.g, active_bg.b,
-                );
-            } else {
-                text.push_str(label);
-            }
-        }
+        let tones = super::super::linux_tabs::TabBarTones::new(
+            rgb_from_rgba(style.muted_fg()),
+            rgb_from_rgba(style.surface_fg()),
+            rgb_from_rgba(style.accent()),
+            rgb_from_rgba(style.surface_bg()),
+            theme.default_bg,
+        );
+        let text = super::super::linux_tabs::tab_bar_row_ansi(titles, active, cols, &tones);
         let fg = rgb_from_rgba(style.muted_fg());
         let bg = rgb_from_rgba(style.surface_bg());
         let mut term = Terminal::new(GridSize::new(cols, 1));
@@ -2231,9 +2222,11 @@ pub(in crate::app) fn draw_scrollbar_thumbs(
         return;
     }
     ensure_card_pipeline(gpu, surface_format);
-    let style = OverlayStyle::from_theme(active_theme(&gpu.theme, &gpu.preview_theme));
+    let theme = active_theme(&gpu.theme, &gpu.preview_theme);
+    let style = OverlayStyle::from_theme(theme);
+    let (tint, least_opacity) =
+        scrollbar::thumb_ink(rgb_from_rgba(style.muted_fg()), theme.default_bg);
     {
-        let tint = rgb_from_rgba(style.muted_fg());
         let GpuState {
             device,
             queue,
@@ -2292,7 +2285,7 @@ pub(in crate::app) fn draw_scrollbar_thumbs(
             draw_pill(track, opacity);
         }
         if let Some(rect) = scrollbar::thumb(thumb.pane, thumb.scroll, scale, thumb.emphasis) {
-            draw_pill(rect, thumb.emphasis.thumb_opacity());
+            draw_pill(rect, thumb.emphasis.thumb_opacity().max(least_opacity));
         }
     }
 }
@@ -2308,6 +2301,9 @@ pub(in crate::app) fn draw_bell_flash(
     area: PaneRectApp,
 ) {
     ensure_card_pipeline(gpu, surface_format);
+    // A wash of the theme's own foreground: a fixed white one vanished on
+    // light themes (1.00:1 on GitHub Light).
+    let wash = active_theme(&gpu.theme, &gpu.preview_theme).default_fg;
     {
         let GpuState {
             device,
@@ -2320,7 +2316,7 @@ pub(in crate::app) fn draw_bell_flash(
             queue,
             &mut chrome_textures.bell_flash_tex,
             "noa-bell-flash",
-            [255, 255, 255, 56], // ~22% white wash
+            [wash.r, wash.g, wash.b, 56], // ~22% foreground wash
         ) {
             #[cfg(debug_assertions)]
             chrome_textures.record_rebuild();

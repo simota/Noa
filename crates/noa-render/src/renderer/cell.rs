@@ -71,6 +71,7 @@ pub(super) fn rebuild_cell_instances(
     flatten_row_segments(instances, &bg_rows, &glyph_rows, &deco_rows);
     append_preedit_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
     append_search_prompt_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
+    append_copy_mode_badge_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
     append_command_palette_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
     append_confirm_dialog_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
 
@@ -822,6 +823,14 @@ pub(super) fn update_pane_cache(
         let instances = &mut cache.overlays;
         append_preedit_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
         append_search_prompt_instances(
+            instances,
+            snap,
+            font,
+            theme,
+            target_format_is_srgb,
+            metrics,
+        );
+        append_copy_mode_badge_instances(
             instances,
             snap,
             font,

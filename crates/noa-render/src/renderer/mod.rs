@@ -1850,3 +1850,4 @@ pub use overlay::{
     ConfirmDialogLayout, PaletteLayout, command_palette_layout, confirm_dialog_layout,
     search_prompt_caret_col,
 };
+pub use overlay::{copy_mode_badge_inks, copy_mode_badge_text};

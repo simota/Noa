@@ -415,6 +415,11 @@ pub const fn rgba(color: Rgb) -> [f32; 4] {
     ]
 }
 
+/// WCAG floor for chrome text (state words, labels) on its own ground.
+pub const TEXT_MIN_CONTRAST: f32 = 4.5;
+/// WCAG floor for chrome marks that are not text (scrollbar thumb, rings).
+pub const MARK_MIN_CONTRAST: f32 = 3.0;
+
 /// `fg` moved toward black or white until it reaches `minimum` (a WCAG
 /// contrast ratio) against every one of `grounds`; returned unchanged when
 /// it already does. For chrome ink drawn on theme-derived grounds, whose

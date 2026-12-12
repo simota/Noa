@@ -619,6 +619,8 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         self.install_macos_menu_if_needed();
+        #[cfg(target_os = "macos")]
+        self.sync_macos_close_menu_label();
         self.install_global_hotkey_if_needed();
         // Keep the AppleScript snapshot fresh for synchronous property reads
         // (a no-op when the bridge was never installed).

@@ -11980,6 +11980,35 @@ mod tests {
         );
     }
 
+    // Reviewed at 80 columns: the narrow flow scrolled to the selection and
+    // hid the workers needing someone above it without a word.
+    #[test]
+    fn a_scrolled_flow_says_how_many_hidden_workers_need_someone() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(
+            vec![
+                worker(2, 1, "ui", Some("permission"), 1),
+                worker(3, 1, "ask", Some("input"), 1),
+                worker(4, 1, "api", Some("running"), 1),
+                worker(5, 1, "db", Some("running"), 1),
+                worker(6, 1, "web", Some("running"), 1),
+            ],
+            now,
+        );
+        board.key(Key::Char('v'));
+        board.selected = Some(6);
+        let all = rendered(&board, 80, 20, now);
+        assert!(line_with(&all, "↑ あと").contains("うち要対応 2"), "{all}");
+        board.selected = Some(2);
+        let all = rendered(&board, 80, 20, now);
+        assert!(all.contains("↓ あと 3 件"), "{all}");
+        assert!(!all.contains('↑'), "{all}");
+        for line in board.render(80, 20, now) {
+            assert_eq!(visible(&line).width(), 80);
+        }
+    }
+
     // BD-9: an agent that has not reported yet was drawn grey, as an
     // exited one, under the "● 作業中" heading.
     #[test]

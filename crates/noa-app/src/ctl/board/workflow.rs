@@ -196,6 +196,9 @@ struct Card {
 #[derive(Default)]
 struct Laid {
     body: Vec<String>,
+    /// Where each worker's lines start in `body`, and its group, where the
+    /// layout knows them: what a scrolled flow hides is said from these.
+    spans: Vec<(usize, Group)>,
     selected_line: Option<usize>,
     selected_start: usize,
     selected_end: usize,
@@ -313,25 +316,59 @@ impl Board {
         }
         let Laid {
             body,
+            spans,
             selected_line,
             selected_start,
             selected_end,
             shows_top_while_selection_fits,
         } = laid;
         let anchor = selected_line.unwrap_or(0);
-        let offset = if body.len() <= available
-            || (shows_top_while_selection_fits && selected_end <= available)
-        {
-            0
-        } else if selected_end.saturating_sub(selected_start) <= available {
-            selected_start.min(body.len().saturating_sub(available))
-        } else {
-            anchor.min(body.len().saturating_sub(available))
+        let offset_in = |available: usize| {
+            if body.len() <= available
+                || (shows_top_while_selection_fits && selected_end <= available)
+            {
+                0
+            } else if selected_end.saturating_sub(selected_start) <= available {
+                selected_start.min(body.len().saturating_sub(available))
+            } else {
+                anchor.min(body.len().saturating_sub(available))
+            }
         };
-        let drawn = body.len().saturating_sub(offset).min(available);
-        lines.extend(body.into_iter().skip(offset).take(available));
+        // A scrolled flow says what it hides above and below, and how many
+        // of those need someone, as the list does: a worker waiting on a
+        // person is never out of view unsaid.
+        let marks = !spans.is_empty() && available >= 6;
+        let (mut above, mut below) = (false, false);
+        let mut offset = offset_in(available);
+        for _ in 0..3 {
+            let room = available - above as usize - below as usize;
+            offset = offset_in(room);
+            let now_above = marks && offset > 0;
+            let now_below = marks && offset + room < body.len();
+            if (now_above, now_below) == (above, below) {
+                break;
+            }
+            (above, below) = (now_above, now_below);
+        }
+        let room = available - above as usize - below as usize;
+        let hidden = |keep: &dyn Fn(usize) -> bool| {
+            let hid: Vec<_> = spans.iter().filter(|span| keep(span.0)).collect();
+            let needs = hid.iter().filter(|span| span.1 == Group::Needs).count();
+            (hid.len(), needs)
+        };
+        if above {
+            let up = hidden(&|line| line < offset);
+            lines.push(more_line("↑", up, 0, cols, self.lang));
+        }
+        let drawn = body.len().saturating_sub(offset).min(room);
+        let body_len = body.len();
+        lines.extend(body.into_iter().skip(offset).take(room));
+        if below {
+            let down = hidden(&|line| line >= offset + room && line < body_len);
+            lines.push(more_line("↓", down, 0, cols, self.lang));
+        }
         if fans_out && offset == 0 {
-            lines.extend(self.log_strip(&nodes, cols, available - drawn, now));
+            lines.extend(self.log_strip(&nodes, cols, room - drawn, now));
         }
         lines
     }
@@ -424,11 +461,13 @@ impl Board {
             if self.selected == Some(lead.pane_id.0) {
                 laid.mark_selected(0, 2);
             }
+            laid.spans.push((0, Status::of(lead).group()));
         }
         for node in nodes {
             let cards = self.flow_path(node, now);
             let selected = Some(node.panel.pane_id.0) == self.selected;
             let start = laid.body.len();
+            laid.spans.push((start, Status::of(node.panel).group()));
             let line = if cols >= FLOW_COLUMNS {
                 let card_cols = (cols - FLOW_GAP * (cards.len() - 1)) / cards.len();
                 let drawn: Vec<Vec<String>> = cards

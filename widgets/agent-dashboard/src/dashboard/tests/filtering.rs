@@ -382,7 +382,12 @@ fn the_shown_state_words_and_their_old_aliases_find_the_same_workers() {
     // And each word is the one a row shows for those workers.
     let canned = fleet::canned();
     use crate::fleet::Status;
-    for status in [Status::Approval, Status::Input, Status::Failed, Status::Running] {
+    for status in [
+        Status::Approval,
+        Status::Input,
+        Status::Failed,
+        Status::Running,
+    ] {
         let query = format!("state:{}", status.title());
         let found = matching(&query);
         let shown: BTreeSet<u64> = canned

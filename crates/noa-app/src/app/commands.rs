@@ -284,7 +284,10 @@ impl App {
         {
             self.command_palette = Some(CommandPaletteSession {
                 window_id,
-                palette: CommandPalette::open(self.palette_entries.clone()),
+                palette: CommandPalette::open_with_sessions(
+                    self.palette_entries_with_state(window_id),
+                    self.palette_sessions(window_id),
+                ),
                 opened_at: Instant::now(),
             });
         }

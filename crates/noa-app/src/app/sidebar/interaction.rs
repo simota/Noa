@@ -263,6 +263,59 @@ impl App {
         matches!(event.logical_key, Key::Named(NamedKey::Escape))
     }
 
+    /// The palette's entries for `window_id` with the toggles it shows a
+    /// state for titled by that state (PAL-1).
+    pub(in crate::app) fn palette_entries_with_state(
+        &self,
+        window_id: WindowId,
+    ) -> Vec<crate::command_palette::PaletteEntry> {
+        let auto_approve = self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| state.auto_approve_enabled.load(Ordering::Relaxed));
+        crate::command_palette::with_toggle_states(
+            self.palette_entries.clone(),
+            &[
+                (AppCommand::ToggleAutoApprove, auto_approve),
+                (
+                    AppCommand::ToggleSidebar,
+                    self.window_sidebar_visible(window_id),
+                ),
+            ],
+        )
+    }
+
+    /// Every session the palette can go to from `window_id` (SB-7), in the
+    /// sidebar's order — the most urgent wait first — across every window,
+    /// leaving out the pane already in front.
+    pub(in crate::app) fn palette_sessions(
+        &self,
+        window_id: WindowId,
+    ) -> Vec<crate::command_palette::PaletteSession> {
+        let current = self
+            .windows
+            .get(&window_id)
+            .map(|state| Self::session_card_id(window_id, state.focused_pane));
+        let now = crate::localtime::wall_clock_now();
+        let home = std::env::var("HOME").ok();
+        self.session_store
+            .ordered_ids()
+            .into_iter()
+            .filter(|id| Some(*id) != current)
+            .filter(|id| self.windows.contains_key(&WindowId::from(id.window_id.0)))
+            .filter_map(|id| {
+                let card = self.session_store.get(&id)?;
+                let tab_title = self.tab_title_override_for_card(&id);
+                let lines = card_lines(card, now, home.as_deref(), tab_title.as_deref());
+                Some(crate::command_palette::PaletteSession {
+                    card: id,
+                    title: palette_session_title(card, &lines),
+                    keywords: palette_session_keywords(card, &lines),
+                })
+            })
+            .collect()
+    }
+
     /// Whether the recency re-sort must wait: the person is aiming at a card
     /// (hovering one, pressing or dragging one, its menu is open, or a
     /// rename is being typed). Re-sorting then would move the card from
@@ -340,7 +393,7 @@ impl App {
     /// Switch focus to the window/pane a clicked card belongs to (FR-3,
     /// A-flavor: focus only, never an active-swap). Converts the card's
     /// GUI-agnostic window id back to the winit `WindowId`.
-    fn focus_session_card(&mut self, card: SessionCardId) {
+    pub(in crate::app) fn focus_session_card(&mut self, card: SessionCardId) {
         let window_id = WindowId::from(card.window_id.0);
         if !self.windows.contains_key(&window_id) {
             return;
@@ -433,6 +486,54 @@ impl App {
         let idx = metrics.drop_index(vp, ids.len(), state.sidebar_scroll, py);
         ids.get(idx).copied()
     }
+}
+
+/// A session's palette title: a state that waits on the person leads it
+/// (`approval needed — noa (Claude Code)`), so a query for the state finds
+/// it first and a narrow palette keeps it; any other state follows the
+/// program (`noa (Codex · running)`). The words are the sidebar's.
+fn palette_session_title(card: &SessionCard, lines: &CardLines) -> String {
+    let program = match card.agent.kind {
+        AgentKind::Generic => lines.process.as_str(),
+        kind => agent_display_name(kind, &lines.process),
+    };
+    let state = card
+        .agent_status
+        .as_ref()
+        .map(|status| status.state.label())
+        .or(card.attention.then_some(ATTENTION_LABEL));
+    match state {
+        Some(state) if card.waiting_rank().is_some() => {
+            format!("{state} \u{2014} {} ({program})", lines.name)
+        }
+        Some(state) => format!("{} ({program} \u{b7} {state})", lines.name),
+        None => format!("{} ({program})", lines.name),
+    }
+}
+
+/// The further words a session is found by: its state in English and in
+/// the Japanese the agent dashboard uses, "waiting" words while it waits,
+/// and its branch and cwd.
+fn palette_session_keywords(card: &SessionCard, lines: &CardLines) -> String {
+    use noa_grid::AgentState;
+    let state = match card.agent_status.as_ref().map(|status| status.state) {
+        Some(AgentState::Permission) => "承認待ち 承認 許可 approve approval permission",
+        Some(AgentState::Input) => "入力待ち 質問 返答 reply question input",
+        Some(AgentState::Error) => "失敗 エラー failed failure",
+        Some(AgentState::Finished) => "終了 ended finished",
+        Some(AgentState::Running) => "実行中 作業中",
+        None if card.attention => "通知あり 通知",
+        None => "",
+    };
+    let waiting = if card.waiting_rank().is_some() {
+        "waiting 待ち 要対応"
+    } else {
+        ""
+    };
+    format!(
+        "session セッション 移動 {state} {waiting} {} {}",
+        lines.branch, lines.cwd
+    )
 }
 
 /// Strip control characters from a chunk of rename input (typed keys and

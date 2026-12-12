@@ -2209,12 +2209,12 @@ fn command_palette_snapshot_reflects_query_selection_and_keybinds() {
         snapshot.total_entries,
         command_palette::command_palette_entries().len()
     );
-    // The empty-query view is grouped: the first row is the Application
-    // heading, and the highlight lands on the first entry just below it.
+    // The empty-query view is grouped: the first row is the Agents heading
+    // (PAL-6), and the highlight lands on the first entry just below it.
     assert_eq!(
         snapshot.rows[0],
         PaletteRow::Header {
-            label: "Application".to_string()
+            label: "Agents".to_string()
         }
     );
     assert!(matches!(

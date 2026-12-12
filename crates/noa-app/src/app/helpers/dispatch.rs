@@ -465,6 +465,14 @@ pub(crate) fn command_palette_snapshot(
                 match_positions: positions.clone(),
                 enabled: command_enabled(*command),
             },
+            PaletteItem::Session {
+                title, positions, ..
+            } => PaletteRow::Entry {
+                title: title.clone(),
+                hint: None,
+                match_positions: positions.clone(),
+                enabled: true,
+            },
         })
         .collect();
     CommandPaletteSnapshot {

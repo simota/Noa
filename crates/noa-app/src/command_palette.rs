@@ -18,6 +18,7 @@ use crate::commands::{
     TerminalAction, ViewportScroll,
 };
 use crate::search_prompt::{CaretMotion, Deletion, SearchPrompt};
+use crate::session_store::SessionCardId;
 use crate::split_tree::Direction;
 
 /// Human-readable title for **every** `AppCommand` variant.
@@ -149,7 +150,7 @@ pub(crate) fn command_palette_title(command: AppCommand) -> &'static str {
         AppCommand::OpenThemePicker => "Open Theme\u{2026}",
         AppCommand::OpenSettings => "Open Settings\u{2026}",
         AppCommand::ToggleProcessMonitor => "Open Process Monitor",
-        AppCommand::NextNotification => "Go to Next Unread Notification",
+        AppCommand::NextNotification => "Go to Next Waiting or Unread Session",
         AppCommand::ComposePrompt => "Compose Prompt",
         AppCommand::ReadOutput => "Read Output Snapshot",
         AppCommand::Spawn(_) => "Run Command",
@@ -314,10 +315,116 @@ pub(crate) fn command_palette_description(command: AppCommand) -> &'static str {
         }
         AppCommand::OpenThemePicker => "Choose a color theme.",
         AppCommand::ToggleProcessMonitor => "Show the processes running in each terminal.",
-        AppCommand::NextNotification => "Go to the next session with an unread notification.",
+        AppCommand::NextNotification => {
+            "Go to the session that waits on you (approval, question, failure, notification), most urgent first, then to an unread bell."
+        }
         AppCommand::ComposePrompt => "Write a prompt for the current pane in an editor.",
         AppCommand::ReadOutput => "Read the selection or the latest output in a separate view.",
         AppCommand::Spawn(_) => "Run a command in the background.",
+    }
+}
+
+/// Japanese words `command` is also found by (PAL-2): the palette's titles
+/// and descriptions are English, so without these a Japanese query found
+/// only the widgets. Exhaustive like [`command_palette_title`], so a new
+/// command fails to compile until it has its words.
+pub(crate) fn command_palette_keywords_ja(command: AppCommand) -> &'static str {
+    match command {
+        AppCommand::About => "バージョン 情報 について",
+        AppCommand::Preferences | AppCommand::OpenSettings => "設定 環境設定 オプション",
+        AppCommand::EditConfigFile => "設定ファイル 編集 コンフィグ",
+        AppCommand::EditConfigFileInNewWindow => "設定ファイル 編集 新しいウィンドウ エディタ",
+        AppCommand::ReloadConfig => "設定 再読み込み リロード",
+        AppCommand::Copy => "コピー クリップボード",
+        AppCommand::Paste => "貼り付け ペースト クリップボード",
+        AppCommand::AttachRemote => "リモート 接続 アタッチ",
+        AppCommand::SendSelectionToPane => "選択 送る 送信 ペイン",
+        AppCommand::ExportScrollback => "スクロールバック 書き出し 保存 履歴",
+        AppCommand::DiscardRestoredHistory => "復元 履歴 破棄",
+        AppCommand::CheckpointScrollback => "スクロールバック 保存 チェックポイント",
+        AppCommand::PipeScrollbackToPager => "スクロールバック ページャ 履歴",
+        AppCommand::Terminal(TerminalAction::Clear) => "画面 消去 クリア",
+        AppCommand::Terminal(TerminalAction::ClearScrollback) => "スクロールバック 消去 クリア 履歴",
+        AppCommand::Terminal(TerminalAction::SelectAll) => "すべて選択 全選択",
+        AppCommand::FontSize(FontSizeAction::Increase) => "文字 拡大 フォント 大きく",
+        AppCommand::FontSize(FontSizeAction::Decrease) => "文字 縮小 フォント 小さく",
+        AppCommand::FontSize(FontSizeAction::Reset) => "文字 サイズ フォント 元に戻す",
+        AppCommand::Search(SearchAction::Find) => "検索 探す",
+        AppCommand::Search(SearchAction::FindNext) => "検索 次",
+        AppCommand::Search(SearchAction::FindPrevious) => "検索 前",
+        AppCommand::Search(SearchAction::Clear) => "検索 終了 クリア",
+        AppCommand::ScrollViewport(ViewportScroll::LineUp) => "スクロール 上 1行",
+        AppCommand::ScrollViewport(ViewportScroll::LineDown) => "スクロール 下 1行",
+        AppCommand::ScrollViewport(ViewportScroll::PageUp) => "スクロール 上 ページ",
+        AppCommand::ScrollViewport(ViewportScroll::PageDown) => "スクロール 下 ページ",
+        AppCommand::ScrollViewport(ViewportScroll::Top) => "スクロール 先頭",
+        AppCommand::ScrollViewport(ViewportScroll::Bottom) => "スクロール 末尾 最新",
+        AppCommand::ScrollViewport(ViewportScroll::PrevPrompt) => "プロンプト 前 移動",
+        AppCommand::ScrollViewport(ViewportScroll::NextPrompt) => "プロンプト 次 移動",
+        AppCommand::CopyMode(CopyModeAction::CursorOnly) => "コピーモード 選択 キーボード",
+        AppCommand::CopyMode(CopyModeAction::Extend(_)) => "コピーモード 選択 広げる",
+        AppCommand::NewTab => "タブ 新規 新しいタブ",
+        AppCommand::NewWindow => "ウィンドウ 新規 新しいウィンドウ",
+        AppCommand::NewSplitLeft => "分割 ペイン 左",
+        AppCommand::NewSplitRight => "分割 ペイン 右",
+        AppCommand::NewSplitUp => "分割 ペイン 上",
+        AppCommand::NewSplitDown => "分割 ペイン 下",
+        AppCommand::FocusDirection(Direction::Left) => "分割 ペイン 移動 左",
+        AppCommand::FocusDirection(Direction::Right) => "分割 ペイン 移動 右",
+        AppCommand::FocusDirection(Direction::Up) => "分割 ペイン 移動 上",
+        AppCommand::FocusDirection(Direction::Down) => "分割 ペイン 移動 下",
+        AppCommand::ResizeSplit(Direction::Left) => "分割 サイズ 変更 左",
+        AppCommand::ResizeSplit(Direction::Right) => "分割 サイズ 変更 右",
+        AppCommand::ResizeSplit(Direction::Up) => "分割 サイズ 変更 上",
+        AppCommand::ResizeSplit(Direction::Down) => "分割 サイズ 変更 下",
+        AppCommand::EqualizeSplits => "分割 均等 揃える",
+        AppCommand::ToggleSplitZoom => "分割 ズーム 最大化",
+        AppCommand::ToggleTabOverview => "一覧 オーバービュー セッション",
+        AppCommand::ToggleFullscreen => "フルスクリーン 全画面",
+        AppCommand::CloseTab => "タブ 閉じる ペイン",
+        AppCommand::SelectTab(_) => "タブ 移動 切り替え",
+        AppCommand::NextTab => "タブ 次 切り替え",
+        AppCommand::PrevTab => "タブ 前 切り替え",
+        AppCommand::MoveTabToNewWindow => "タブ 新しいウィンドウ 移動",
+        AppCommand::MoveTab(amount) if amount < 0 => "タブ 移動 左",
+        AppCommand::MoveTab(_) => "タブ 移動 右",
+        AppCommand::SetTabTitle => "タブ 名前 タイトル 変更",
+        AppCommand::CloseWindow => "ウィンドウ 閉じる",
+        AppCommand::Quit => "終了 アプリ",
+        AppCommand::ToggleCommandPalette => "コマンドパレット",
+        AppCommand::ToggleQuickTerminal => "クイックターミナル",
+        AppCommand::ToggleScratchTerminal => "スクラッチ 使い捨て ターミナル",
+        AppCommand::Float(FloatAction::New) => "フローティング 浮動 ペイン 新規",
+        AppCommand::Float(FloatAction::ToggleFocus) => "フローティング 浮動 ペイン 移動",
+        AppCommand::Float(FloatAction::FocusNext) => "フローティング 浮動 ペイン 次",
+        AppCommand::Float(FloatAction::FocusPrevious) => "フローティング 浮動 ペイン 前",
+        AppCommand::Float(FloatAction::ToggleCollapse) => "フローティング 浮動 ペイン 折りたたみ",
+        AppCommand::Float(FloatAction::ToggleMaximize) => "フローティング 浮動 ペイン 最大化",
+        AppCommand::Float(FloatAction::CycleAnchor) => "フローティング 浮動 ペイン 固定先",
+        AppCommand::ToggleSecureKeyboardEntry => "セキュア 入力 キーボード",
+        AppCommand::ToggleBackgroundOpacity => "背景 透明 不透明度",
+        AppCommand::ToggleSidebar => "サイドバー セッション 一覧",
+        AppCommand::ToggleAutoApprove => "自動承認 承認 許可 オートアプルーブ",
+        AppCommand::ToggleEmber => "エンバー メニューバー",
+        AppCommand::OpenAgentDashboard => "エージェント ダッシュボード 状況",
+        AppCommand::OpenRepoBrowser => "リポジトリ ブランチ 変更",
+        AppCommand::OpenDiscussion => "議論 相談",
+        AppCommand::OpenCompetition => "比較 コンペ",
+        AppCommand::OpenReview => "レビュー",
+        AppCommand::OpenVerify => "検証 動作確認",
+        AppCommand::OpenTasks => "タスク 課題",
+        AppCommand::OpenScaffold => "準備 開発環境",
+        AppCommand::OpenWorkflow => "ワークフロー",
+        AppCommand::OpenEmber => "エンバー マイエージェント",
+        AppCommand::OpenAgentUsage => "使用量 制限",
+        AppCommand::OpenWidgetSettings => "ウィジェット 表示設定",
+        AppCommand::OpenWidgetHost => "ウィジェット カタログ",
+        AppCommand::OpenThemePicker => "テーマ 配色 色",
+        AppCommand::ToggleProcessMonitor => "プロセス モニタ 実行中",
+        AppCommand::NextNotification => "承認待ち 入力待ち 失敗 通知 待ち 要対応 移動",
+        AppCommand::ComposePrompt => "プロンプト 作成 入力 エージェント",
+        AppCommand::ReadOutput => "出力 読む 表示",
+        AppCommand::Spawn(_) => "コマンド 実行 バックグラウンド",
     }
 }
 
@@ -443,6 +550,9 @@ pub(crate) struct PaletteEntry {
     pub command: AppCommand,
     pub title: Cow<'static, str>,
     pub description: Cow<'static, str>,
+    /// Further words the entry is found by, below title matches like the
+    /// description: the registry's Japanese words for a default entry.
+    pub keywords: Cow<'static, str>,
 }
 
 impl PaletteEntry {
@@ -451,8 +561,53 @@ impl PaletteEntry {
             command,
             title: Cow::Borrowed(command_palette_title(command)),
             description: Cow::Borrowed(command_palette_description(command)),
+            keywords: Cow::Borrowed(command_palette_keywords_ja(command)),
         }
     }
+}
+
+/// The title a toggle carries while its state is `on`, so the row says what
+/// Enter will change from (PAL-1). `None` for a command without one.
+pub(crate) fn toggle_state_title(command: AppCommand, on: bool) -> Option<&'static str> {
+    match (command, on) {
+        (AppCommand::ToggleAutoApprove, false) => Some("Toggle Auto Approve for This Tab (now off)"),
+        (AppCommand::ToggleAutoApprove, true) => Some("Toggle Auto Approve for This Tab (now on)"),
+        (AppCommand::ToggleSidebar, false) => Some("Toggle Sidebar (now hidden)"),
+        (AppCommand::ToggleSidebar, true) => Some("Toggle Sidebar (now shown)"),
+        _ => None,
+    }
+}
+
+/// `entries` with each listed toggle's registry title replaced by its
+/// [`toggle_state_title`]. An entry the config titled itself keeps its
+/// title.
+pub(crate) fn with_toggle_states(
+    mut entries: Vec<PaletteEntry>,
+    states: &[(AppCommand, bool)],
+) -> Vec<PaletteEntry> {
+    for entry in &mut entries {
+        if entry.title != command_palette_title(entry.command) {
+            continue;
+        }
+        if let Some(title) = states
+            .iter()
+            .find(|(command, _)| *command == entry.command)
+            .and_then(|&(command, on)| toggle_state_title(command, on))
+        {
+            entry.title = Cow::Borrowed(title);
+        }
+    }
+    entries
+}
+
+/// A session the palette can go to (SB-7): its card, the title it is listed
+/// under (its name, agent and state, a waiting state first), and further
+/// words it is found by (state words in English and Japanese, branch, cwd).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PaletteSession {
+    pub card: SessionCardId,
+    pub title: String,
+    pub keywords: String,
 }
 
 /// The palette's entries when the config has no `command-palette-entry`.
@@ -485,6 +640,7 @@ pub(crate) fn resolve_palette_entries(
                     command,
                     title: Cow::Owned(title.clone()),
                     description: Cow::Owned(description.clone()),
+                    keywords: Cow::Borrowed(""),
                 }),
                 None => diagnostics.push(format!(
                     "command-palette-entry `{title}`: unsupported action `{action}`; entry ignored"
@@ -527,7 +683,9 @@ pub(crate) fn command_palette_matches(entries: &[PaletteEntry], query: &str) -> 
                 };
                 return Some((true, found));
             }
-            description_matches(query, &entry.description).then(|| {
+            (description_matches(query, &entry.description)
+                || keywords_match(query, &entry.keywords))
+            .then(|| {
                 let found = PaletteMatch {
                     command: entry.command,
                     title: entry.title.clone(),
@@ -542,6 +700,11 @@ pub(crate) fn command_palette_matches(entries: &[PaletteEntry], query: &str) -> 
     // collected in.
     matches.sort_by_key(|(by_title, found)| std::cmp::Reverse((*by_title, found.score)));
     matches.into_iter().map(|(_, found)| found).collect()
+}
+
+/// Whether `keywords` holds `query`, case-insensitively.
+fn keywords_match(query: &str, keywords: &str) -> bool {
+    !query.is_empty() && keywords.to_lowercase().contains(&query.to_lowercase())
 }
 
 /// Whether `description` matches `query` the way Ghostty 1.4.0 matches it
@@ -669,6 +832,10 @@ pub(crate) fn command_palette_keybind(
 /// view under muted headings; a non-empty query renders a flat ranked list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommandCategory {
+    /// The sessions the palette can go to; not a command section.
+    Sessions,
+    /// The primary flow: what waits on you, agent windows, auto approve.
+    Agents,
     Application,
     Clipboard,
     View,
@@ -684,6 +851,8 @@ impl CommandCategory {
     /// The heading text shown above the category's entries.
     pub(crate) fn label(self) -> &'static str {
         match self {
+            CommandCategory::Sessions => "Sessions",
+            CommandCategory::Agents => "Agents",
             CommandCategory::Application => "Application",
             CommandCategory::Clipboard => "Clipboard",
             CommandCategory::View => "View",
@@ -696,8 +865,10 @@ impl CommandCategory {
         }
     }
 
-    /// Category display order for the grouped (empty-query) view.
-    pub(crate) const ORDER: [CommandCategory; 9] = [
+    /// Command-section display order for the grouped (empty-query) view;
+    /// the sessions, when there are any, come before all of them.
+    pub(crate) const ORDER: [CommandCategory; 10] = [
+        CommandCategory::Agents,
         CommandCategory::Application,
         CommandCategory::Clipboard,
         CommandCategory::View,
@@ -726,7 +897,6 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::Spawn(_)
         | AppCommand::Quit => CommandCategory::Application,
         AppCommand::Copy
-        | AppCommand::ComposePrompt
         | AppCommand::Paste
         | AppCommand::SendSelectionToPane
         | AppCommand::Terminal(TerminalAction::SelectAll) => CommandCategory::Clipboard,
@@ -740,8 +910,13 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::FontSize(_)
         | AppCommand::ToggleFullscreen
         | AppCommand::ToggleProcessMonitor
-        | AppCommand::OpenAgentDashboard
         | AppCommand::OpenRepoBrowser
+        | AppCommand::OpenWidgetHost
+        | AppCommand::OpenWidgetSettings => CommandCategory::View,
+        AppCommand::NextNotification
+        | AppCommand::ComposePrompt
+        | AppCommand::ToggleAutoApprove
+        | AppCommand::OpenAgentDashboard
         | AppCommand::OpenDiscussion
         | AppCommand::OpenCompetition
         | AppCommand::OpenReview
@@ -750,9 +925,7 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::OpenScaffold
         | AppCommand::OpenWorkflow
         | AppCommand::OpenEmber
-        | AppCommand::OpenWidgetHost
-        | AppCommand::OpenWidgetSettings
-        | AppCommand::OpenAgentUsage => CommandCategory::View,
+        | AppCommand::OpenAgentUsage => CommandCategory::Agents,
         AppCommand::Search(_) => CommandCategory::Search,
         AppCommand::ScrollViewport(_) => CommandCategory::Scroll,
         AppCommand::CopyMode(_) => CommandCategory::Clipboard,
@@ -773,8 +946,7 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::MoveTabToNewWindow
         | AppCommand::MoveTab(_)
         | AppCommand::SelectTab(_)
-        | AppCommand::ToggleTabOverview
-        | AppCommand::NextNotification => CommandCategory::Tabs,
+        | AppCommand::ToggleTabOverview => CommandCategory::Tabs,
         AppCommand::NewWindow | AppCommand::CloseWindow => CommandCategory::Window,
         AppCommand::ToggleCommandPalette
         | AppCommand::ToggleQuickTerminal
@@ -782,7 +954,6 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::ToggleSecureKeyboardEntry
         | AppCommand::ToggleBackgroundOpacity
         | AppCommand::ToggleSidebar
-        | AppCommand::ToggleAutoApprove
         | AppCommand::ToggleEmber => CommandCategory::Toggles,
     }
 }
@@ -880,11 +1051,17 @@ pub(crate) enum PaletteItem {
         title: Cow<'static, str>,
         positions: Vec<usize>,
     },
+    /// A session Enter goes to (SB-7).
+    Session {
+        card: SessionCardId,
+        title: String,
+        positions: Vec<usize>,
+    },
 }
 
 impl PaletteItem {
     fn is_entry(&self) -> bool {
-        matches!(self, PaletteItem::Entry { .. })
+        !matches!(self, PaletteItem::Header(_))
     }
 }
 
@@ -895,6 +1072,8 @@ impl PaletteItem {
 /// without a display — mirroring [`crate::search_prompt::SearchPrompt`].
 pub(crate) struct CommandPalette {
     entries: Vec<PaletteEntry>,
+    /// The sessions listed above the commands, most urgent first.
+    sessions: Vec<PaletteSession>,
     /// The query field: the same single-line editor as the search prompt,
     /// so caret movement and the Emacs-style chords behave identically in
     /// both overlays.
@@ -909,8 +1088,19 @@ impl CommandPalette {
     /// Open over `entries` with an empty query, every entry shown grouped by
     /// category, and the first entry highlighted.
     pub(crate) fn open(entries: Vec<PaletteEntry>) -> Self {
+        Self::open_with_sessions(entries, Vec::new())
+    }
+
+    /// Open over `entries` with `sessions` listed first: the empty query
+    /// shows them under their own heading above the commands, and a query
+    /// ranks them together with the commands.
+    pub(crate) fn open_with_sessions(
+        entries: Vec<PaletteEntry>,
+        sessions: Vec<PaletteSession>,
+    ) -> Self {
         let mut palette = CommandPalette {
             entries,
+            sessions,
             query: SearchPrompt::open(String::new()),
             items: Vec::new(),
             selected: 0,
@@ -951,6 +1141,15 @@ impl CommandPalette {
     /// The highlighted row's index into [`Self::items`].
     pub(crate) fn selected(&self) -> usize {
         self.selected
+    }
+
+    /// The highlighted session, or `None` when the highlight is on a command
+    /// or nothing.
+    pub(crate) fn selected_session(&self) -> Option<SessionCardId> {
+        match self.items.get(self.selected) {
+            Some(PaletteItem::Session { card, .. }) => Some(*card),
+            _ => None,
+        }
     }
 
     /// The number of selectable entries (excludes headers) — backs the palette's
@@ -1013,16 +1212,34 @@ impl CommandPalette {
     fn refilter(&mut self) {
         let query = self.query.buffer();
         self.items = if query.is_empty() {
-            build_grouped_items(&self.entries)
+            let mut items = Vec::new();
+            if !self.sessions.is_empty() {
+                items.push(PaletteItem::Header(CommandCategory::Sessions));
+                items.extend(self.sessions.iter().map(|session| PaletteItem::Session {
+                    card: session.card,
+                    title: session.title.clone(),
+                    positions: Vec::new(),
+                }));
+            }
+            items.extend(build_grouped_items(&self.entries));
+            items
         } else {
-            command_palette_matches(&self.entries, query)
+            let sessions = session_matches(&self.sessions, query);
+            let commands = command_palette_matches(&self.entries, query)
                 .into_iter()
-                .map(|m| PaletteItem::Entry {
-                    command: m.command,
-                    title: m.title,
-                    positions: m.positions,
-                })
-                .collect()
+                .map(|m| {
+                    let rank = (!m.positions.is_empty(), m.score);
+                    let item = PaletteItem::Entry {
+                        command: m.command,
+                        title: m.title,
+                        positions: m.positions,
+                    };
+                    (rank, item)
+                });
+            let mut ranked: Vec<_> = sessions.into_iter().chain(commands).collect();
+            // Stable: a session stays above a command it ties with.
+            ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+            ranked.into_iter().map(|(_, item)| item).collect()
         };
         self.selected = self
             .items
@@ -1030,6 +1247,28 @@ impl CommandPalette {
             .position(PaletteItem::is_entry)
             .unwrap_or(0);
     }
+}
+
+/// Every session `query` finds, with its rank: a title match by its fuzzy
+/// score, then a keyword match below every title match (as a command's
+/// description is).
+fn session_matches(sessions: &[PaletteSession], query: &str) -> Vec<((bool, i32), PaletteItem)> {
+    sessions
+        .iter()
+        .filter_map(|session| {
+            let (rank, positions) = match fuzzy_match(query, &session.title) {
+                Some((score, positions)) => ((true, score), positions),
+                None if keywords_match(query, &session.keywords) => ((false, 0), Vec::new()),
+                None => return None,
+            };
+            let item = PaletteItem::Session {
+                card: session.card,
+                title: session.title.clone(),
+                positions,
+            };
+            Some((rank, item))
+        })
+        .collect()
 }
 
 /// Build the grouped empty-query display list: each non-empty category's
@@ -1476,11 +1715,12 @@ mod tests {
             command_category(AppCommand::NewWindow),
             CommandCategory::Window
         );
-        // Grouped view: headers appear in ORDER and precede their entries.
+        // Grouped view: headers appear in ORDER and precede their entries;
+        // the agent commands lead (PAL-6).
         let items = build_grouped_items(&default_palette_entries());
         assert!(matches!(
             items.first(),
-            Some(PaletteItem::Header(CommandCategory::Application))
+            Some(PaletteItem::Header(CommandCategory::Agents))
         ));
     }
 
@@ -1624,6 +1864,7 @@ mod tests {
                 command: AppCommand::NewSplitRight,
                 title: "Split Right".into(),
                 description: "Side by side.".into(),
+                keywords: "".into(),
             })
         );
 
@@ -1694,6 +1935,142 @@ mod tests {
         assert_eq!(entries, default_palette_entries());
         assert_eq!(diagnostics.len(), 1);
         assert!(diagnostics[0].contains("csi:0m"), "{diagnostics:?}");
+    }
+}
+
+#[cfg(test)]
+mod session_and_state_tests {
+    use super::*;
+    use crate::session_store::SessionWindowId;
+    use crate::split_tree::PaneId;
+
+    fn session(pane: u64, title: &str, keywords: &str) -> PaletteSession {
+        PaletteSession {
+            card: SessionCardId::new(SessionWindowId(1), PaneId::new(pane)),
+            title: title.to_string(),
+            keywords: keywords.to_string(),
+        }
+    }
+
+    // PAL-1/SB-7: a query for the waiting state finds the waiting session
+    // above the auto-approve toggle, and Enter on it names the session.
+    #[test]
+    fn approve_finds_the_waiting_session_before_the_auto_approve_toggle() {
+        let entries = with_toggle_states(
+            default_palette_entries(),
+            &[(AppCommand::ToggleAutoApprove, false)],
+        );
+        let waiting = session(
+            7,
+            "approval needed \u{2014} noa (Claude Code)",
+            "承認待ち approve",
+        );
+        let mut palette = CommandPalette::open_with_sessions(entries, vec![waiting.clone()]);
+        palette.push_text("approve");
+        assert_eq!(palette.selected_session(), Some(waiting.card));
+        assert_eq!(palette.selected_command(), None);
+        palette.move_down();
+        assert!(palette.items().iter().any(|item| matches!(
+            item,
+            PaletteItem::Entry { command: AppCommand::ToggleAutoApprove, title, .. }
+                if title == "Toggle Auto Approve for This Tab (now off)"
+        )));
+    }
+
+    #[test]
+    fn a_japanese_state_word_finds_the_session() {
+        let mut palette = CommandPalette::open_with_sessions(
+            default_palette_entries(),
+            vec![session(3, "reply needed \u{2014} api (Codex)", "入力待ち 質問")],
+        );
+        palette.push_text("入力待ち");
+        assert_eq!(palette.selected_session(), Some(session(3, "", "").card));
+    }
+
+    // SB-7: the empty query lists the sessions first, under their own
+    // heading, then the agent commands (PAL-6).
+    #[test]
+    fn the_empty_query_lists_sessions_then_agent_commands() {
+        let palette = CommandPalette::open_with_sessions(
+            default_palette_entries(),
+            vec![session(1, "a", ""), session(2, "b", "")],
+        );
+        let items = palette.items();
+        assert!(matches!(items[0], PaletteItem::Header(CommandCategory::Sessions)));
+        assert!(matches!(items[1], PaletteItem::Session { .. }));
+        assert!(matches!(items[2], PaletteItem::Session { .. }));
+        assert!(matches!(items[3], PaletteItem::Header(CommandCategory::Agents)));
+        assert!(matches!(
+            items[4],
+            PaletteItem::Entry { command: AppCommand::NextNotification, .. }
+        ));
+        assert_eq!(palette.selected(), 1);
+    }
+
+    #[test]
+    fn toggle_titles_say_the_current_state_and_custom_titles_stay() {
+        let entries = with_toggle_states(
+            default_palette_entries(),
+            &[
+                (AppCommand::ToggleAutoApprove, true),
+                (AppCommand::ToggleSidebar, false),
+            ],
+        );
+        let title = |command| {
+            entries
+                .iter()
+                .find(|entry| entry.command == command)
+                .map(|entry| entry.title.to_string())
+        };
+        assert_eq!(
+            title(AppCommand::ToggleAutoApprove).as_deref(),
+            Some("Toggle Auto Approve for This Tab (now on)")
+        );
+        assert_eq!(
+            title(AppCommand::ToggleSidebar).as_deref(),
+            Some("Toggle Sidebar (now hidden)")
+        );
+        let custom = PaletteEntry {
+            command: AppCommand::ToggleSidebar,
+            title: "Sessions".into(),
+            description: "".into(),
+            keywords: "".into(),
+        };
+        let kept = with_toggle_states(vec![custom], &[(AppCommand::ToggleSidebar, true)]);
+        assert_eq!(kept[0].title, "Sessions");
+    }
+
+    // PAL-2: every listed command can be found in Japanese.
+    #[test]
+    fn every_command_has_japanese_words_that_find_it() {
+        let entries = default_palette_entries();
+        for entry in &entries {
+            let first = entry.keywords.split_whitespace().next();
+            let Some(word) = first else {
+                panic!("{} has no Japanese words", entry.title);
+            };
+            assert!(
+                command_palette_matches(&entries, word)
+                    .iter()
+                    .any(|found| found.command == entry.command),
+                "{word} does not find {}",
+                entry.title
+            );
+        }
+        for (query, expected) in [
+            ("タブ", AppCommand::NewTab),
+            ("分割", AppCommand::NewSplitRight),
+            ("検索", AppCommand::Search(SearchAction::Find)),
+            ("サイドバー", AppCommand::ToggleSidebar),
+            ("承認待ち", AppCommand::NextNotification),
+        ] {
+            assert!(
+                command_palette_matches(&entries, query)
+                    .iter()
+                    .any(|found| found.command == expected),
+                "{query}"
+            );
+        }
     }
 }
 

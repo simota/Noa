@@ -328,6 +328,16 @@ impl App {
                 return;
             }
             Key::Named(NamedKey::Enter) => {
+                if let Some(card) = self
+                    .command_palette
+                    .as_ref()
+                    .and_then(|session| session.palette.selected_session())
+                {
+                    self.command_palette = None;
+                    self.request_window_redraw(window_id);
+                    self.focus_session_card(card);
+                    return;
+                }
                 let command = self
                     .command_palette
                     .as_ref()

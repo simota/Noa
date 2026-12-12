@@ -312,11 +312,24 @@ impl App {
                 )))
             }
             ModalImeTarget::ThemeSettings => {
+                // The card sits in the window's pane area, not the focused
+                // split (SET-1) — anchor the caret in the same frame.
                 let session = self.theme_settings.as_ref()?;
-                Some(caret_px(crate::macos_overlay::theme_settings_caret(
-                    pane,
-                    &session.state,
-                )))
+                let area = self.window_pane_bounds(window_id);
+                let area = crate::macos_overlay::PaneRectPt::from_px(
+                    area.x, area.y, area.w, area.h, scale,
+                );
+                let caret = crate::macos_overlay::theme_settings_caret(area, &session.state);
+                Some((
+                    PhysicalPosition::new(
+                        ((area.x + caret.x) * scale).round().max(0.0) as i32,
+                        ((area.y + caret.y) * scale).round().max(0.0) as i32,
+                    ),
+                    PhysicalSize::new(
+                        (caret.w * scale).ceil().max(1.0) as u32,
+                        (caret.h * scale).ceil().max(1.0) as u32,
+                    ),
+                ))
             }
             ModalImeTarget::SidebarRename => {
                 // The renamed card's name row, from the same layout the

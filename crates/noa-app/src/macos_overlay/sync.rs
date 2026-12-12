@@ -150,7 +150,11 @@ pub(super) fn theme_settings_sync_decision(
                 crate::theme_settings::ThemeSettingsMode::Theme => "Theme",
                 crate::theme_settings::ThemeSettingsMode::Settings => "Settings",
             };
-            match cache.theme_settings_ax.replace((vm.mode, selected.clone())) {
+            let previous =
+                cache
+                    .theme_settings_ax
+                    .replace((vm.mode, selected.clone(), vm.error.clone()));
+            let mut actions = match previous {
                 None => {
                     let body = match &selected {
                         Some(item) => format!("{mode_title}. {item}"),
@@ -159,10 +163,13 @@ pub(super) fn theme_settings_sync_decision(
                     ModalAxActions {
                         focus_modal: true,
                         layout_changed: true,
-                        announcement: Some((format_dialog_announcement(&body, &vm.footer.0), true)),
+                        announcement: Some((
+                            format_dialog_announcement(&body, &vm.footer_line()),
+                            true,
+                        )),
                     }
                 }
-                Some((prev_mode, _)) if prev_mode != vm.mode => {
+                Some((prev_mode, _, _)) if prev_mode != vm.mode => {
                     let body = match &selected {
                         Some(item) => format!("{mode_title}. {item}"),
                         None => mode_title.to_string(),
@@ -170,10 +177,13 @@ pub(super) fn theme_settings_sync_decision(
                     ModalAxActions {
                         focus_modal: true,
                         layout_changed: true,
-                        announcement: Some((format_dialog_announcement(&body, &vm.footer.0), true)),
+                        announcement: Some((
+                            format_dialog_announcement(&body, &vm.footer_line()),
+                            true,
+                        )),
                     }
                 }
-                Some((_, prev_selected)) if prev_selected != selected => ModalAxActions {
+                Some((_, ref prev_selected, _)) if *prev_selected != selected => ModalAxActions {
                     focus_modal: false,
                     layout_changed: false,
                     announcement: Some((
@@ -182,7 +192,17 @@ pub(super) fn theme_settings_sync_decision(
                     )),
                 },
                 Some(_) => ModalAxActions::default(),
+            };
+            // SET-6: a save error that just appeared (or changed) is spoken
+            // at once, ahead of any selection echo — it is the reason the
+            // card is still open.
+            let prev_error = previous.and_then(|(_, _, error)| error);
+            if let Some(error) = &vm.error
+                && prev_error.as_ref() != Some(error)
+            {
+                actions.announcement = Some((error.clone(), true));
             }
+            actions
         }
         None => {
             let was_open = cache.theme_settings_ax.take().is_some();

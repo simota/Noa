@@ -178,8 +178,10 @@ selection, layout or filter takes the first press back.
 Tasks accepts a 720 × 640 window. Below 1120 pixels, the sidebar's smart
 lists become a menu at the start of the count line, **その他 → サイドバー**
 (⌘B) shows the sidebar in place of the tasks, and selecting a task opens a
-full-width detail panel. **一覧へ戻る** (Esc) returns to the current task
-view with the focus on the task's row. When the filter line is too narrow
+full-width detail panel. On the board, the detail also takes the window's
+width when, beside it, the four columns would be too narrow for their
+cards' words at the current text size. **一覧へ戻る** (Esc) returns to the
+current task view with the focus on the task's row. When the filter line is too narrow
 for its text size, **取得元** and the label filter fold into one
 **絞り込み** menu whose title names what is filtered. The header keeps
 **Noaに計画を依頼**, **新規**, **再取得** and **その他** (the command

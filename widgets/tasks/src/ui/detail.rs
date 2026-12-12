@@ -707,7 +707,10 @@ fn insert_close(
             run.run
         ),
     );
-    tree.insert(Some(row), Text::Note.label("Esc または他の操作でも取り消し"));
+    tree.insert(
+        Some(row),
+        Text::Note.label("Esc または他の操作でも取り消し"),
+    );
     Some(cancel)
 }
 
@@ -1051,7 +1054,10 @@ mod tests {
         click(&mut screen, &mut text, "エージェントを終了");
         assert!(screen.armed_close.is_some());
         key(&mut screen, &mut text, Key::Char('v'));
-        assert!(screen.armed_close.is_none(), "the layout change kept it armed");
+        assert!(
+            screen.armed_close.is_none(),
+            "the layout change kept it armed"
+        );
     }
 
     /// The demo view, with an older second run on t-3 whose report is cut.

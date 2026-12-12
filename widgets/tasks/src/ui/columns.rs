@@ -112,6 +112,12 @@ fn insert_card(
     now: Millis,
 ) -> WidgetId {
     let task = card.task;
+    // What waits on a person, as the list says it: an agent asking for
+    // permission or input, a run that failed or ended without a report.
+    let waiting = super::organizer::run_status(card.last)
+        .filter(|(_, tone)| matches!(tone, Tone::Warning | Tone::Critical));
+    let agent = card.last.map_or("", |run| run.run.agent.command());
+    let waits = waiting.map_or_else(String::new, |(status, _)| format!(" · {agent} {status}"));
     let frame = tree.insert(
         Some(parent),
         Container::new(Style {
@@ -132,7 +138,7 @@ fn insert_card(
         Some(frame),
         RowSurface::new(style::card_style())
             .label(format!(
-                "{} {} · {}",
+                "{} {} · {}{waits}",
                 task.r#ref.badge(),
                 task.title,
                 tasks::model::column::column(task, card.last).label()
@@ -185,24 +191,15 @@ fn insert_card(
             tree.insert(Some(labels), Tag::new(label.clone()));
         }
     }
-    // What waits on a person, as the list says it: a broken file, then an
-    // agent asking for permission or input, a run that failed or ended
-    // without a report.
+    // A broken file, then the agent's state when it waits on a person: the
+    // state word alone, whole on the narrowest card (the agent is named on
+    // the card's first line, and with the state in its accessible name).
     if let Some(problem) = &task.problem {
         super::organizer::problem_text(tree, pressed, problem);
     }
-    let mut looks = Vec::new();
-    if let Some((status, tone)) = super::organizer::run_status(card.last)
-        && matches!(tone, Tone::Warning | Tone::Critical)
-    {
-        let agent = card.last.map_or("", |run| run.run.agent.command());
-        looks.push(Look::new(tone, format!("{agent} · {status}")));
-    }
-    if !looks.is_empty() {
+    if let Some((status, tone)) = waiting {
         let marks = tree.insert(Some(pressed), Container::wrapping_row(4.0, 4.0));
-        for look in looks {
-            state_mark(tree, marks, look);
-        }
+        state_mark(tree, marks, Look::new(tone, status));
     }
     pressed
 }

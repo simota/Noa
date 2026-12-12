@@ -1613,7 +1613,11 @@ mod tests {
                 matches_query(&view.query, &task, Some(&run), &meta),
                 "{word} no longer finds a {liveness:?} run"
             );
-            let other = run_view(&task.r#ref, Liveness::Alive { agent: None }, ResultFact::Missing);
+            let other = run_view(
+                &task.r#ref,
+                Liveness::Alive { agent: None },
+                ResultFact::Missing,
+            );
             assert!(
                 !matches_query(&view.query, &task, Some(&other), &meta),
                 "{word} finds a running agent"

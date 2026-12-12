@@ -234,6 +234,15 @@ fn source_word(source: Option<Source>) -> &'static str {
 /// folds 取得元 and the label filter into one menu.
 const COMPACT_BELOW: f32 = 560.0;
 
+/// Below this width the sidebar becomes a menu and the detail takes the
+/// window's width.
+const NARROW_BELOW: f32 = 1120.0;
+
+/// A board column narrower than this (at 100 % text, scaled with it) does
+/// not hold its cards' words (「報告なしで終了」 is the longest state): with
+/// the detail beside it, the detail takes the window's width instead.
+const COLUMN_MIN: f32 = 125.0;
+
 /// The label filter's first choice.
 const ALL_LABELS: &str = "すべてのラベル";
 const LABEL_FILTER: &str = "ラベルで絞り込み";
@@ -944,6 +953,25 @@ impl Tasks {
         }
         let label = (width * 0.34).min(crate::appearance::font(240.0));
         views::axis_step(width - label - 8.0)
+    }
+
+    /// Whether the board's columns, beside the open detail in a window
+    /// `width` wide, are narrower than their cards' words need
+    /// ([`COLUMN_MIN`]).
+    fn squeezed(&self, width: f32) -> bool {
+        let detail = self.detail.as_ref().is_some_and(|r| self.task(r).is_some())
+            || self.form.is_some()
+            || self.planning.form_open();
+        if self.layout != Layout::Board || !detail {
+            return false;
+        }
+        let space = crate::appearance::space;
+        let mut columns = width - 2.0 * GUTTER - DETAIL_WIDTH - space(GUTTER);
+        if !self.planning.sidebar_hidden {
+            columns -= crate::appearance::font(180.0) + space(GUTTER);
+        }
+        let column = (columns - 3.0 * space(12.0)) / Column::ALL.len() as f32;
+        column < crate::appearance::font(COLUMN_MIN)
     }
 
     /// The screen's own notice, else the feed's.
@@ -1675,7 +1703,12 @@ impl Screen for Tasks {
             self.compact = compact;
             self.deferred_rebuild = true;
         }
-        let narrow = viewport.width < 1120.0;
+        let narrow = viewport.width < NARROW_BELOW || self.squeezed(viewport.width);
+        let to_narrow = narrow && !self.narrow;
+        let on_card = self
+            .tree
+            .focused()
+            .is_some_and(|id| self.cards.iter().any(|(card, _)| *card == id));
         if narrow != self.narrow {
             self.narrow = narrow;
             self.narrow_sidebar_open = false;
@@ -1686,6 +1719,11 @@ impl Screen for Tasks {
         if self.deferred_rebuild && !self.in_overlay() {
             self.deferred_rebuild = false;
             self.rebuild(text);
+        }
+        // The columns gave way to the detail: the focus leaves their
+        // hidden card for the detail's 一覧へ戻る.
+        if to_narrow && on_card && self.tree.is_hidden(self.columns_host) {
+            self.tree.set_focus(Some(self.back_button));
         }
         let mut laid = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {

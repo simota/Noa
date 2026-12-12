@@ -456,9 +456,9 @@ fn theme_caret_uses_filtered_rows_short_panes_and_settings_search_layout() {
     settings.push_text("no-such-setting-999999999", std::time::Instant::now());
     assert!(settings.settings_search_active());
     assert_eq!(settings.settings_filtered_len(), 0);
-    // Settings reserve the description line, yielding 142pt; the search
-    // input reuses the 46pt search-hint line rather than adding one.
-    assert_eq!(theme_settings_caret(pane, &settings).y, 375.0);
+    // Settings reserve two description lines (SET-8), yielding 157pt; the
+    // search input reuses the 46pt search-hint line rather than adding one.
+    assert_eq!(theme_settings_caret(pane, &settings).y, 367.5);
 }
 
 #[test]
@@ -828,23 +828,20 @@ fn view_model_drops_headings_while_a_query_is_typed() {
 #[test]
 fn settings_footer_hints_follow_the_search_state() {
     let mut state = ThemeSettings::open(settings_init());
-    let footer = theme_settings_view_model(&state).footer;
+    let vm = theme_settings_view_model(&state);
     assert_eq!(
-        footer,
-        (
-            crate::theme_settings::footer_text(ThemeSettingsMode::Settings, false, None).0,
-            super::model::Tone::Muted
-        )
+        vm.footer_line(),
+        crate::theme_settings::footer_text(ThemeSettingsMode::Settings, false, 0, true)
     );
-    assert!(footer.0.contains(" Reset"), "{}", footer.0);
+    assert!(vm.footer_line().contains(" Reset"), "{}", vm.footer_line());
     state.toggle_settings_search();
-    let footer = theme_settings_view_model(&state).footer;
+    let vm = theme_settings_view_model(&state);
     assert_eq!(
-        footer.0,
-        crate::theme_settings::footer_text(ThemeSettingsMode::Settings, true, None).0
+        vm.footer_line(),
+        crate::theme_settings::footer_text(ThemeSettingsMode::Settings, true, 0, true)
     );
-    assert!(footer.0.contains(" Go to setting"), "{}", footer.0);
-    assert!(footer.0.contains(" Show all"), "{}", footer.0);
+    assert!(vm.footer_line().contains(" Go to setting"));
+    assert!(vm.footer_line().contains(" Show all"));
 }
 
 #[test]
@@ -853,7 +850,7 @@ fn short_settings_card_marks_the_lines_it_cuts_off() {
     use crate::theme_settings::{SettingsListItem, SettingsRowKind, settings_list_window};
     let mut state = ThemeSettings::open(settings_init());
     let items = state.settings_list().len();
-    let layout = ThemeSettingsLayout::new(500.0, ThemeSettingsMode::Settings, 0, items);
+    let layout = ThemeSettingsLayout::new(500.0, ThemeSettingsMode::Settings, 0, items, false);
     assert!(layout.settings_rows < items);
     let list = state.settings_list();
     let first = settings_list_window(
@@ -938,6 +935,27 @@ fn settings_search_line_takes_the_hint_line_instead_of_adding_one() {
         ThemeSettingsMode::Settings,
         0,
         state.settings_list().len(),
+        false,
     );
     assert_eq!(search_caret.y, (pane.h - layout.card_h) / 2.0 + 46.0);
+}
+
+// PAL-5: in a pane narrower than the palette's 280pt floor the card stays
+// inside the pane instead of overlapping its neighbours or the window edge.
+#[test]
+fn the_palette_card_stays_inside_a_narrow_pane() {
+    let pane = PaneRectPt {
+        x: 0.0,
+        y: 0.0,
+        w: 240.0,
+        h: 600.0,
+    };
+    let layout = super::model::PaletteCardLayout::new(pane, &palette_snapshot(0));
+    assert!(layout.card_x >= 0.0, "{}", layout.card_x);
+    assert!(layout.card_x + layout.card_w <= pane.w, "{}", layout.card_w);
+    let wide = super::model::PaletteCardLayout::new(
+        PaneRectPt { w: 1200.0, ..pane },
+        &palette_snapshot(0),
+    );
+    assert_eq!(wide.card_w, PALETTE_WIDTH);
 }

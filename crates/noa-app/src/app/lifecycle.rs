@@ -703,6 +703,7 @@ impl App {
                 background_tab: false,
                 title: "Noa".to_string(),
                 title_zoom_mark: false,
+                title_wait_mark: false,
                 proxy_icon_cwd: None,
                 last_touchpad_stage: 0,
                 auto_approve_enabled,
@@ -1727,14 +1728,30 @@ impl App {
             {
                 self.focus_tab(window_id);
             }
-            self.open_confirm_dialog(
-                window_id,
-                close_confirm_message(CloseConfirmTarget::Session, count),
-                ConfirmAction::CloseTab { window_id },
-            );
+            let message = self.close_tab_confirm_text(window_id, count);
+            self.open_confirm_dialog(window_id, message, ConfirmAction::CloseTab { window_id });
             return;
         }
         self.close_tab(event_loop, window_id);
+    }
+
+    /// [`close_tab_confirm_message`] for `window_id`: its title and the
+    /// names of the programs running in its panes.
+    fn close_tab_confirm_text(&self, window_id: WindowId, count: usize) -> String {
+        let Some(state) = self.windows.get(&window_id) else {
+            return close_confirm_message(CloseConfirmTarget::Session, count);
+        };
+        let programs: Vec<String> = state
+            .surfaces
+            .iter()
+            .filter(|(_, surface)| surface_has_running_program(surface))
+            .filter_map(|(pane_id, _)| {
+                self.session_store
+                    .get(&Self::session_card_id(window_id, *pane_id))
+                    .and_then(|card| card.process.clone())
+            })
+            .collect();
+        close_tab_confirm_message(&state.title, count, &programs)
     }
 
     pub(super) fn close_tab(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {

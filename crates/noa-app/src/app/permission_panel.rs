@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::ember::{self, Pane};
-use crate::permission_panel::{Dismissed, PermissionCard, PermissionPanel, dialog_lines};
+use crate::permission_panel::{
+    Dismissed, PermissionCard, PermissionPanel, dialog_lines, full_dialog_text, stable_order,
+};
 
 /// How often waiting panes' screens are read again while any waits: the
 /// dialog is drawn after the report that the agent waits.
@@ -62,6 +64,10 @@ impl App {
                 .as_ref()
                 .map(|(matched, rows)| dialog_lines(&rows[matched.region.clone()]))
                 .unwrap_or_default(),
+            full_dialog: prompt
+                .as_ref()
+                .map(|(matched, rows)| full_dialog_text(&rows[matched.region.clone()]))
+                .unwrap_or_default(),
             approvable: prompt.is_some(),
         })
     }
@@ -89,7 +95,8 @@ impl App {
             return Some(next);
         }
         let home = dirs::home_dir().map(|home| home.to_string_lossy().into_owned());
-        let cards: Vec<PermissionCard> = waiting
+        let shown: Vec<SessionCardId> = state.shown.iter().map(|card| card.id).collect();
+        let cards: Vec<PermissionCard> = stable_order(&shown, &waiting)
             .iter()
             .filter_map(|id| self.permission_card(*id, home.as_deref()))
             .collect();
@@ -114,8 +121,13 @@ impl App {
         self.permission_panel.close();
     }
 
+    /// 許可する on a card. With no dialog left on the pane's screen to answer
+    /// (it was answered or moved on), the pane is shown instead, as Ember
+    /// does, so the press is never silently lost.
     pub(super) fn permission_panel_approve(&mut self, id: SessionCardId) {
-        self.approve_pane(id);
+        if !self.approve_pane(id) {
+            self.jump_to_pane(id);
+        }
         self.permission_panel.next_scan = None;
     }
 }
@@ -131,6 +143,7 @@ mod tests {
             title: String::new(),
             detail: String::new(),
             dialog: Vec::new(),
+            full_dialog: String::new(),
             approvable: false,
         }
     }

@@ -1337,6 +1337,36 @@ fn close_confirm_message_names_scope_and_count() {
     );
 }
 
+// OVW-2: closing a tab names the tab and what stops, consequences first so
+// a card cut at its right edge still shows them.
+#[test]
+fn close_tab_confirm_message_names_tab_and_programs_first() {
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        close_tab_confirm_message("api-refactor", 1, &names(&["claude"])),
+        "Stops claude. Close tab \u{201C}api-refactor\u{201D}?"
+    );
+    assert_eq!(
+        close_tab_confirm_message("api", 2, &names(&["claude", "cargo"])),
+        "Stops claude and cargo. Close tab \u{201C}api\u{201D}?"
+    );
+    assert_eq!(
+        close_tab_confirm_message("api", 3, &names(&["claude", "claude"])),
+        "Stops claude and 2 more. Close tab \u{201C}api\u{201D}?"
+    );
+    assert_eq!(
+        close_tab_confirm_message("api", 4, &names(&["claude", "cargo", "vim"])),
+        "Stops claude, cargo and 2 more. Close tab \u{201C}api\u{201D}?"
+    );
+    assert_eq!(
+        close_tab_confirm_message("", 2, &[]),
+        "Stops 2 running programs. Close this tab?"
+    );
+    let long = close_tab_confirm_message(&"x".repeat(60), 1, &names(&["zsh"]));
+    assert!(long.starts_with("Stops zsh. "), "{long}");
+    assert!(long.contains('\u{2026}'), "{long}");
+}
+
 #[test]
 fn spawn_group_choice_routes_new_tab_and_new_window() {
     // New Tab joins the focused window's group; with no focus (startup) it
@@ -2209,12 +2239,12 @@ fn command_palette_snapshot_reflects_query_selection_and_keybinds() {
         snapshot.total_entries,
         command_palette::command_palette_entries().len()
     );
-    // The empty-query view is grouped: the first row is the Application
-    // heading, and the highlight lands on the first entry just below it.
+    // The empty-query view is grouped: the first row is the Agents heading
+    // (PAL-6), and the highlight lands on the first entry just below it.
     assert_eq!(
         snapshot.rows[0],
         PaletteRow::Header {
-            label: "Application".to_string()
+            label: "Agents".to_string()
         }
     );
     assert!(matches!(
@@ -2253,7 +2283,7 @@ fn command_palette_snapshot_marks_unavailable_commands_disabled() {
     });
 
     assert!(snapshot.rows.contains(&PaletteRow::Entry {
-        title: "Add Pane Right".to_string(),
+        title: "Add Pane Right (unavailable here)".to_string(),
         hint: Some("\u{2318}D".to_string()),
         match_positions: (0..14).collect(),
         enabled: false,
@@ -2503,6 +2533,18 @@ fn zoom_tab_title_never_doubles_the_mark() {
     assert_eq!(zoom_tab_title(&marked, true), marked.as_str());
     // Unzoomed, a title is passed through untouched, mark or not.
     assert_eq!(zoom_tab_title(&marked, false), marked.as_str());
+}
+
+// TAB-1: a tab with a pane that waits on the person says so in its label,
+// in front of the zoom mark, and never twice.
+#[test]
+fn tab_label_marks_a_waiting_tab_before_the_zoom_mark() {
+    assert_eq!(tab_label("api", false, true), "! api");
+    assert_eq!(tab_label("api", true, true), "! \u{2922} api");
+    assert_eq!(tab_label("api", true, false), "\u{2922} api");
+    assert_eq!(tab_label("api", false, false), "api");
+    let marked = tab_label("api", false, true).into_owned();
+    assert_eq!(tab_label(&marked, false, true), marked.as_str());
 }
 
 #[test]

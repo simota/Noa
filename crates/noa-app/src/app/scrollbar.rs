@@ -53,6 +53,24 @@ impl Emphasis {
     }
 }
 
+/// The thumb's tint and its least opacity on `ground` (the terminal
+/// background it is laid over): the resting thumb is the only cue that the
+/// pane is scrolled back, so it must reach the non-text floor (3:1) there.
+/// The tint is first held at 3:1 itself, then the least opacity at or above
+/// [`Emphasis::Resting`]'s whose wash reaches the floor is found.
+pub(super) fn thumb_ink(tint: noa_core::Rgb, ground: noa_core::Rgb) -> (noa_core::Rgb, f32) {
+    let floor = crate::chrome::MARK_MIN_CONTRAST;
+    let tint = noa_render::ensure_minimum_contrast(tint, ground, floor);
+    let resting = Emphasis::Resting.thumb_opacity();
+    let opacity = (0..=20)
+        .map(|step| resting + (1.0 - resting) * step as f32 / 20.0)
+        .find(|&alpha| {
+            noa_render::contrast_ratio(noa_render::blend(ground, tint, alpha), ground) >= floor
+        })
+        .unwrap_or(1.0);
+    (tint, opacity)
+}
+
 /// A thumb held by the left button.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Drag {
@@ -248,6 +266,35 @@ pub(super) fn offset_for_pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SCR-1: the resting thumb (the only scrolled-back cue) reaches 3:1 on
+    // the terminal background in every bundled theme, and hover/drag never
+    // draw it fainter than rest.
+    #[test]
+    fn resting_thumb_clears_the_mark_floor_in_every_theme() {
+        let rgb = |c: [f32; 4]| {
+            noa_core::Rgb::new(
+                (c[0] * 255.0).round() as u8,
+                (c[1] * 255.0).round() as u8,
+                (c[2] * 255.0).round() as u8,
+            )
+        };
+        for (name, _) in noa_theme::THEMES {
+            let theme = crate::theme::resolve_theme(Some(name));
+            let muted = rgb(noa_render::OverlayStyle::from_theme(&theme).muted_fg());
+            let ground = theme.default_bg;
+            let (tint, least) = thumb_ink(muted, ground);
+            for emphasis in [Emphasis::Resting, Emphasis::Hovered, Emphasis::Dragged] {
+                let alpha = emphasis.thumb_opacity().max(least);
+                let ratio =
+                    noa_render::contrast_ratio(noa_render::blend(ground, tint, alpha), ground);
+                assert!(
+                    ratio >= crate::chrome::MARK_MIN_CONTRAST,
+                    "{name} {emphasis:?}: {ratio}"
+                );
+            }
+        }
+    }
 
     const PANE: Rect = Rect::new(100, 50, 800, 606);
     const PANE_ID: PaneId = PaneId::new(3);

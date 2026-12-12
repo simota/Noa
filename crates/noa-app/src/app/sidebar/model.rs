@@ -100,6 +100,34 @@ impl App {
         let theme = active_theme(&gpu.theme, &gpu.preview_theme);
         let palette = &theme.palette;
         let panel_bg = theme.default_bg;
+        let ink = SidebarInk::on(panel_bg);
+        // Sessions that wait on the person but are scrolled out of view are
+        // counted in the toolbar, which never scrolls (SB-11).
+        let (above, below) =
+            layout_metrics.waiting_out_of_view(bounds, &ids, state.sidebar_scroll, |id| {
+                self.session_store
+                    .get(id)
+                    .is_some_and(|card| card.waiting_rank().is_some())
+            });
+        if above + below > 0 {
+            let toolbar = layout_metrics.bands(bounds).toolbar;
+            let pad = (12.0 * scale).round() as u32;
+            let mut cue = String::new();
+            if above > 0 {
+                cue.push_str(&format!("\u{2191} {above} "));
+            }
+            if below > 0 {
+                cue.push_str(&format!("\u{2193} {below} "));
+            }
+            cue.push_str("waiting");
+            let rect = SidebarRect::new(
+                toolbar.x + pad,
+                toolbar.y + toolbar.h.saturating_sub(cell_h as u32) / 2,
+                layout.new_button.x.saturating_sub(toolbar.x + 2 * pad),
+                toolbar.h,
+            );
+            runs.extend(window_run(&band_cell, rect, cue, ink.red, true));
+        }
         let mut cards: Vec<SidebarCardDraw> = Vec::new();
         // The card texture uses the same width as the laid-out row. The margin
         // is currently zero for a seamless list, but stays in the metric so the
@@ -142,7 +170,7 @@ impl App {
             let menu_hint =
                 hovered_id == Some(card_rects.id) || state.sidebar_menu == Some(card_rects.id);
             let full = card_rects.bounds.h == layout_metrics.card_h;
-            let progress_bar = card_progress_bar(card);
+            let progress_bar = card_progress_bar(&ink, card);
             let clipped_at_top = !full && card_rects.bounds.y == layout.viewport.y;
             let via_overlay =
                 sidebar_card_uses_overlay(full, clipped_at_top, progress_bar.is_some());
@@ -150,7 +178,8 @@ impl App {
             // (non-promoted) partial card writes its text straight to the band.
             if !via_overlay {
                 emit_card_text(
-                    &mut runs, card_rects, card, &lines, &band_cell, palette, renaming, menu_hint,
+                    &mut runs, card_rects, card, &lines, &band_cell, palette, &ink, renaming,
+                    menu_hint,
                 );
             }
 
@@ -178,6 +207,7 @@ impl App {
                     &lines,
                     &card_cell,
                     palette,
+                    &ink,
                     renaming,
                     menu_hint,
                 );
@@ -204,6 +234,7 @@ impl App {
                     ]
                 };
                 let selected_bg = sidebar_selected_card_bg(panel_bg);
+                let hovered = hovered_id == Some(card_rects.id);
                 let flash_fill = auto_flash || attention_flash || progress_flash.is_some();
                 cards.push(SidebarCardDraw {
                     rect: card_rects.bounds,
@@ -216,15 +247,15 @@ impl App {
                         sidebar_progress_flash_card_bg(panel_bg, selected, kind)
                     } else if selected {
                         selected_bg
-                    } else if hovered_id == Some(card_rects.id) {
+                    } else if hovered {
                         sidebar_hover_card_bg(panel_bg)
                     } else {
                         sidebar_card_bg(panel_bg)
                     },
-                    flash_fill,
+                    filled: flash_fill || selected || hovered,
                     selected,
                     attention: card.attention,
-                    status_rail: card_status_rail(card),
+                    status_rail: card_status_rail(&ink, card),
                     progress_bar,
                     runs: card_runs,
                     src_uv,
@@ -233,14 +264,16 @@ impl App {
         }
 
         // Card `…` menu popup (FR-7): its own overlay, composited above the cards
-        // so a card row can never hide it. Skipped when the open card has
-        // scrolled out of view or the popup would spill past the window bottom.
+        // so a card row can never hide it. Opens upward near the window bottom;
+        // skipped when the open card has scrolled out of view or the window is
+        // shorter than the popup.
         let menu = state.sidebar_menu.and_then(|open| {
             let card_rects = layout.cards.iter().find(|c| c.id == open)?;
             let popup = layout_metrics.card_menu_popup_rect(
                 card_rects.menu_button,
                 CARD_MENU_ITEMS.len(),
                 inset,
+                height,
             );
             if popup.w == 0 || popup.h == 0 || popup.bottom() > height {
                 return None;
@@ -290,6 +323,7 @@ impl App {
                     &lines,
                     &card_cell,
                     palette,
+                    &ink,
                     None,
                     false,
                 );
@@ -305,11 +339,11 @@ impl App {
                     ),
                     grid: card_grid,
                     bg: sidebar_selected_card_bg(panel_bg),
-                    flash_fill: false,
+                    filled: false,
                     selected: true,
                     attention: false,
                     status_rail: None,
-                    progress_bar: card_progress_bar(card),
+                    progress_bar: card_progress_bar(&ink, card),
                     runs: card_runs,
                     src_uv: [0.0, 0.0, 1.0, 1.0],
                 };
@@ -411,23 +445,7 @@ fn window_run(
 /// run spills past its rect: into the updated-time, or off the card where
 /// the grid wraps the rest onto the next row.
 fn clip_run_text(text: &str, max_cols: usize) -> String {
-    let visible: usize = {
-        let mut cols = 0;
-        let mut chars = text.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\x1b' {
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-                continue;
-            }
-            cols += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        }
-        cols
-    };
-    if visible <= max_cols {
+    if visible_width(text) <= max_cols {
         return text.to_string();
     }
     let budget = max_cols.saturating_sub(1);
@@ -490,9 +508,9 @@ fn sgr_fg(color: Rgb) -> String {
 /// the theme palette for indexed colors, the raw value for truecolor, and the
 /// sidebar's dim fg for the default (so uncolored output reads as secondary
 /// text on the card).
-fn resolve_preview_color(color: noa_core::Color, palette: &[Rgb; 256]) -> Rgb {
+fn resolve_preview_color(color: noa_core::Color, palette: &[Rgb; 256], ink: &SidebarInk) -> Rgb {
     match color {
-        noa_core::Color::Default => chrome().dim_fg,
+        noa_core::Color::Default => ink.dim,
         noa_core::Color::Palette(index) => palette[index as usize],
         noa_core::Color::Rgb(rgb) => rgb,
     }
@@ -528,13 +546,18 @@ fn right_aligned_run(
 }
 
 /// Emit one card's text runs (status indicator, project icon, bold name with the
-/// right-aligned updated-time, the meta row `process · ⎇ branch · cwd`, and
-/// the configured preview rows) through `to_cell`. Shared by the flat backdrop
-/// (window coords) and each card overlay (card-local coords) so both agree on
-/// layout. `renaming` carries the live rename buffer when this card's
-/// inline rename is open — it replaces the name run with the buffer + caret in
-/// the accent color. `menu_hint` surfaces the `…` glyph over its (always-live)
-/// hit region — on for the hovered card and while the card's menu is open.
+/// right-aligned updated-time, the meta row, and the configured preview rows)
+/// through `to_cell`. Shared by the flat backdrop (window coords) and each
+/// card overlay (card-local coords) so both agree on layout. `renaming`
+/// carries the live rename buffer when this card's inline rename is open — it
+/// replaces the name run with the buffer + caret in the accent color.
+/// `menu_hint` surfaces the `…` glyph over its (always-live) hit region — on
+/// for the hovered card and while the card's menu is open.
+///
+/// The meta row reads `process · ⎇ branch · cwd`, except that a state that
+/// waits on the person leads it in bold (`approval needed · …`): the row is
+/// cut from the right, so whatever leads it survives a narrow sidebar or a
+/// large sidebar font.
 #[allow(clippy::too_many_arguments)]
 fn emit_card_text(
     out: &mut Vec<SidebarTextRun>,
@@ -543,12 +566,13 @@ fn emit_card_text(
     lines: &CardLines,
     to_cell: &impl Fn(u32, u32) -> (u16, u16),
     palette: &[Rgb; 256],
+    ink: &SidebarInk,
     renaming: Option<&str>,
     menu_hint: bool,
 ) {
     // Keep every status shape in the same one-cell Nerd Font slot so changing
     // state never shifts the project name horizontally.
-    let (status_glyph, status_fg) = status_indicator(status_dot(card));
+    let (status_glyph, status_fg) = status_indicator(ink, status_dot(card));
     out.extend(window_run(
         to_cell,
         rects.dot,
@@ -560,28 +584,33 @@ fn emit_card_text(
         to_cell,
         rects.icon,
         icon_glyph(card.icon).to_string(),
-        icon_color(card.icon),
+        icon_color(ink, card.icon),
         false,
     ));
     let (name_text, name_fg) = match renaming {
         // Inline rename (FR-7): the buffer plus a caret, in the accent color.
-        Some(buffer) => (format!("{buffer}▏"), chrome().accent),
-        None => (lines.name.clone(), chrome().fg),
+        Some(buffer) => (format!("{buffer}▏"), ink.accent),
+        None => (lines.name.clone(), ink.fg),
     };
     // Updated-time, right-aligned on the name row; the name stops a column
     // short of it (and of the `…` menu glyph), ellipsized, so the two never
-    // run together.
-    let updated = right_aligned_run(
-        to_cell,
-        rects.updated,
-        lines.updated.clone(),
-        chrome().dim_fg,
-    );
+    // run together. With no time shown, the name takes its column.
+    let updated = right_aligned_run(to_cell, rects.updated, lines.updated.clone(), ink.dim);
+    let name_rect = if updated.is_some() || rects.updated.w == 0 {
+        rects.name_line
+    } else {
+        SidebarRect::new(
+            rects.name_line.x,
+            rects.name_line.y,
+            rects.updated.right().saturating_sub(rects.name_line.x),
+            rects.name_line.h,
+        )
+    };
     // Fit the name before it becomes a run, so the generic right-clip in
     // `window_run` never sees an over-long rename buffer (it would drop the
     // buffer's tail and caret, which a later left-clip cannot recover).
-    let (name_col, _) = to_cell(rects.name_line.x, rects.name_line.y);
-    let mut end = to_cell(rects.name_line.x + rects.name_line.w, rects.name_line.y).0;
+    let (name_col, _) = to_cell(name_rect.x, name_rect.y);
+    let mut end = to_cell(name_rect.x + name_rect.w, name_rect.y).0;
     if let Some(time) = updated.as_ref() {
         end = end.min(time.col.saturating_sub(1));
     }
@@ -599,7 +628,7 @@ fn emit_card_text(
     } else {
         clip_run_text(&name_text, room)
     };
-    let name_run = window_run(to_cell, rects.name_line, name_text, name_fg, true);
+    let name_run = window_run(to_cell, name_rect, name_text, name_fg, true);
     out.extend(name_run);
     out.extend(updated);
     // The `…` menu affordance (its hit region is always live; the glyph shows
@@ -610,69 +639,23 @@ fn emit_card_text(
             to_cell,
             rects.menu_button,
             "⋯".to_string(),
-            chrome().dim_fg,
+            ink.dim,
             false,
         ));
     }
 
-    // Meta row: a recognized AI agent gets its brand glyph/color/name (busy or
-    // idle); any other process shows green `✳` while running, dim `❯` while
-    // idle. The git branch and the dim cwd follow on the same row. A pending
-    // interaction request (FR-16) overrides the badge with the attention color
-    // and appends an accurate notification label. The indicator and label stay
-    // steady; arrival is emphasized once by the card background/ring.
-    if rects.meta.w > 0 && rects.meta.h > 0 {
-        let (badge, badge_fg) = if lines.remote_unsupported {
-            ("PROCESS N/A".to_string(), chrome().dim_fg)
-        } else {
-            process_badge(card.agent.kind, &lines.process, card.busy)
-        };
-        let (badge, badge_fg) = if let Some(status) = &card.agent_status {
-            let detail = if status.detail.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", status.detail)
-            };
-            let fg = if status.state.needs_attention() {
-                chrome().dot_red
-            } else {
-                badge_fg
-            };
-            (format!("{badge} · {}{detail}", status.state.label()), fg)
-        } else if card.attention {
-            (format!("{badge} · {ATTENTION_LABEL}"), chrome().dot_red)
-        } else {
-            (badge, badge_fg)
-        };
-        let mut text = String::new();
-        let run_fg = if lines.remote_unsupported {
-            text.push_str("AUTO N/A");
-            text.push_str(&sgr_fg(chrome().dim_fg));
-            text.push_str(" · ");
-            text.push_str(&badge);
-            chrome().dim_fg
-        } else if card.auto_approve_enabled {
-            text.push_str("AUTO ON");
-            text.push_str(&sgr_fg(chrome().dim_fg));
-            text.push_str(" · ");
-            text.push_str(&sgr_fg(badge_fg));
-            text.push_str(&badge);
-            chrome().accent
-        } else {
-            text.push_str(&badge);
-            badge_fg
-        };
-        // The dim suffix (branch + cwd) is recolored inline; the run fg colors
-        // the badge portion.
-        if !lines.branch.is_empty() {
-            text.push_str(&sgr_fg(chrome().dim_fg));
-            text.push_str(&format!(" · ⎇ {}", lines.branch));
-        }
-        if !lines.cwd.is_empty() {
-            text.push_str(&sgr_fg(chrome().dim_fg));
-            text.push_str(&format!(" · {}", lines.cwd));
-        }
-        out.extend(window_run(to_cell, rects.meta, text, run_fg, false));
+    // An open rename shows its keys where the meta row was, in the tab
+    // title prompt's wording.
+    if renaming.is_some() {
+        out.extend(window_run(
+            to_cell,
+            rects.meta,
+            crate::macos_overlay::TITLE_PROMPT_HINT.to_string(),
+            ink.dim,
+            false,
+        ));
+    } else if rects.meta.w > 0 && rects.meta.h > 0 {
+        emit_meta_row(out, rects.meta, card, lines, to_cell, ink);
     }
 
     // The first preview row carries the auto-approve audit summary when
@@ -691,13 +674,7 @@ fn emit_card_text(
         if row_index == 0
             && let Some(audit) = audit.as_ref()
         {
-            out.extend(window_run(
-                to_cell,
-                *rect,
-                audit.clone(),
-                chrome().accent,
-                false,
-            ));
+            out.extend(window_run(to_cell, *rect, audit.clone(), ink.accent, false));
             continue;
         }
         let Some(line) = card.preview.get(preview_index) else {
@@ -706,15 +683,160 @@ fn emit_card_text(
         preview_index += 1;
         let mut text = String::new();
         for span in line {
-            text.push_str(&sgr_fg(resolve_preview_color(span.fg, palette)));
+            text.push_str(&sgr_fg(resolve_preview_color(span.fg, palette, ink)));
             text.push_str(&span.text);
         }
         let fg = line
             .first()
-            .map(|span| resolve_preview_color(span.fg, palette))
-            .unwrap_or(chrome().dim_fg);
+            .map(|span| resolve_preview_color(span.fg, palette, ink))
+            .unwrap_or(ink.dim);
         out.extend(window_run(to_cell, *rect, text, fg, false));
     }
+}
+
+/// The state word that leads a card's meta row: set only while the card
+/// waits on the person — an agent's reported approval, question or failure,
+/// or an unread notification. The tone is the attention red; the caller
+/// draws it bold, so the state never rests on colour alone.
+fn waiting_lead(card: &SessionCard) -> Option<&'static str> {
+    match &card.agent_status {
+        Some(status) if status.state.needs_attention() => Some(status.state.label()),
+        _ if card.attention => Some(ATTENTION_LABEL),
+        _ => None,
+    }
+}
+
+/// The meta row: `[lead · ][AUTO ON · ]badge[ · state][ · detail][ · ⎇ branch][ · cwd]`.
+/// The lead is its own bold run; everything after it is one run recoloured
+/// inline. The cwd is fitted to the columns left after the rest, keeping its
+/// root and tail (middle-truncated) instead of losing the tail to the row's
+/// right-edge cut.
+fn emit_meta_row(
+    out: &mut Vec<SidebarTextRun>,
+    meta: SidebarRect,
+    card: &SessionCard,
+    lines: &CardLines,
+    to_cell: &impl Fn(u32, u32) -> (u16, u16),
+    ink: &SidebarInk,
+) {
+    let (left_col, row) = to_cell(meta.x, meta.y);
+    let right_col = to_cell(meta.x + meta.w, meta.y).0;
+    let mut cols = right_col.saturating_sub(left_col) as usize;
+    let mut col = left_col;
+    let lead = waiting_lead(card);
+    if let Some(lead) = lead {
+        let text = clip_run_text(lead, cols);
+        let width = unicode_width::UnicodeWidthStr::width(text.as_str());
+        out.push(SidebarTextRun {
+            col,
+            row,
+            text,
+            fg: ink.red,
+            bg: None,
+            bold: true,
+        });
+        col = col.saturating_add(width as u16);
+        cols = cols.saturating_sub(width);
+    }
+    if cols == 0 {
+        return;
+    }
+
+    let (badge, badge_fg) = if lines.remote_unsupported {
+        ("PROCESS N/A".to_string(), ink.dim)
+    } else {
+        process_badge(ink, card.agent.kind, &lines.process, card.busy)
+    };
+    let mut text = String::new();
+    let mut run_fg = badge_fg;
+    if lead.is_some() {
+        text.push_str(&sgr_fg(ink.dim));
+        text.push_str(" · ");
+        run_fg = ink.dim;
+    }
+    if lines.remote_unsupported {
+        text.push_str(&sgr_fg(ink.dim));
+        text.push_str("AUTO N/A · ");
+    } else if card.auto_approve_enabled {
+        text.push_str(&sgr_fg(ink.accent));
+        text.push_str("AUTO ON");
+        text.push_str(&sgr_fg(ink.dim));
+        text.push_str(" · ");
+        if lead.is_none() {
+            run_fg = ink.accent;
+        }
+    }
+    text.push_str(&sgr_fg(badge_fg));
+    text.push_str(&badge);
+    // A state that does not wait on the person follows the badge in a quiet
+    // tone: `running` in the badge's own colour, an ended turn neutral.
+    if let Some(status) = card
+        .agent_status
+        .as_ref()
+        .filter(|status| !status.state.needs_attention())
+    {
+        let tone = if status.state == noa_grid::AgentState::Finished {
+            ink.dim
+        } else {
+            badge_fg
+        };
+        text.push_str(&sgr_fg(tone));
+        text.push_str(" · ");
+        text.push_str(status.state.label());
+    }
+    if let Some(status) = card
+        .agent_status
+        .as_ref()
+        .filter(|status| !status.detail.is_empty())
+    {
+        text.push_str(&sgr_fg(ink.dim));
+        text.push_str(" · ");
+        text.push_str(&status.detail);
+    }
+    if !lines.branch.is_empty() {
+        text.push_str(&sgr_fg(ink.dim));
+        text.push_str(" · ⎇ ");
+        text.push_str(&lines.branch);
+    }
+    if !lines.cwd.is_empty() {
+        let used = visible_width(&text);
+        let room = cols.saturating_sub(used + 3);
+        if room >= CWD_MIN_COLS {
+            text.push_str(&sgr_fg(ink.dim));
+            text.push_str(" · ");
+            text.push_str(&crate::sidebar::format_cwd(&lines.cwd, None, room));
+        }
+    }
+    out.push(SidebarTextRun {
+        col,
+        row,
+        text: clip_run_text(&text, cols),
+        fg: run_fg,
+        bg: None,
+        bold: false,
+    });
+}
+
+/// Below this many columns a cwd is left off the meta row rather than shown
+/// as a bare `~/…`.
+const CWD_MIN_COLS: usize = 6;
+
+/// The display width of `text`, skipping inline SGR escapes.
+fn visible_width(text: &str) -> usize {
+    let mut cols = 0;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        cols += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+    cols
 }
 
 #[cfg(test)]
@@ -958,16 +1080,17 @@ mod tests {
     fn resolve_preview_color_maps_each_color_kind() {
         let mut palette = [Rgb::new(0, 0, 0); 256];
         palette[5] = Rgb::new(50, 60, 70);
+        let ink = test_ink();
         assert_eq!(
-            resolve_preview_color(Color::Default, &palette),
-            chrome().dim_fg
+            resolve_preview_color(Color::Default, &palette, &ink),
+            ink.dim
         );
         assert_eq!(
-            resolve_preview_color(Color::Palette(5), &palette),
+            resolve_preview_color(Color::Palette(5), &palette, &ink),
             Rgb::new(50, 60, 70)
         );
         assert_eq!(
-            resolve_preview_color(Color::Rgb(Rgb::new(1, 2, 3)), &palette),
+            resolve_preview_color(Color::Rgb(Rgb::new(1, 2, 3)), &palette, &ink),
             Rgb::new(1, 2, 3)
         );
     }
@@ -1001,14 +1124,16 @@ mod tests {
 
     #[test]
     fn status_indicator_uses_distinct_shapes_and_colors() {
+        let ink = test_ink();
         let cases = [
-            (StatusDot::Blue, "\u{f04b}", chrome().dot_blue),
-            (StatusDot::Green, "\u{f10c}", chrome().dot_green),
-            (StatusDot::Yellow, "\u{f0f3}", chrome().dot_yellow),
-            (StatusDot::Red, "\u{f12a}", chrome().dot_red),
+            (StatusDot::Blue, "\u{f04b}", ink.blue),
+            (StatusDot::Green, "\u{f10c}", ink.green),
+            (StatusDot::Yellow, "\u{f0f3}", ink.yellow),
+            (StatusDot::Red, "\u{f12a}", ink.red),
+            (StatusDot::Ended, "\u{f04d}", ink.dim),
         ];
         for (status, expected_glyph, expected_color) in cases {
-            let (glyph, color) = status_indicator(status);
+            let (glyph, color) = status_indicator(&ink, status);
             assert_eq!(glyph, expected_glyph);
             assert_eq!(color, expected_color);
         }
@@ -1017,23 +1142,29 @@ mod tests {
     #[test]
     fn status_rail_is_categorical_and_follows_attention_precedence() {
         let mut card = store_card(false, "cargo");
-        assert_eq!(card_status_rail(&card), None);
+        assert_eq!(card_status_rail(&test_ink(), &card), None);
 
         card.busy = true;
         assert_eq!(
-            card_status_rail(&card).map(|rail| rail.kind),
+            card_status_rail(&test_ink(), &card).map(|rail| rail.kind),
             Some(StatusRailKind::Activity)
         );
         card.unread_bell = true;
         assert_eq!(
-            card_status_rail(&card).map(|rail| rail.kind),
+            card_status_rail(&test_ink(), &card).map(|rail| rail.kind),
             Some(StatusRailKind::UnreadBell)
         );
         card.attention = true;
         assert_eq!(
-            card_status_rail(&card).map(|rail| rail.kind),
+            card_status_rail(&test_ink(), &card).map(|rail| rail.kind),
             Some(StatusRailKind::Attention)
         );
+    }
+
+    /// The inks over a black terminal background under the dark chrome,
+    /// independent of whichever palette another test installed.
+    fn test_ink() -> SidebarInk {
+        SidebarInk::derive(Rgb::new(0, 0, 0), crate::chrome::CHROME_DARK)
     }
 
     /// Non-zero sub-rects so every run region emits; one preview row.
@@ -1067,6 +1198,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             None,
             false,
         );
@@ -1100,6 +1232,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             Some(buffer),
             false,
         );
@@ -1135,13 +1268,14 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             None,
             false,
         );
 
         let name = out.iter().find(|r| r.text == "build").expect("name run");
         assert!(name.bold, "the card name renders bold");
-        assert_eq!(name.fg, chrome().fg);
+        assert_eq!(name.fg, test_ink().fg);
     }
 
     #[test]
@@ -1162,6 +1296,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             None,
             false,
         );
@@ -1186,6 +1321,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             None,
             false,
         );
@@ -1211,6 +1347,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             None,
             false,
         );
@@ -1233,6 +1370,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             Some("foo"),
             false,
         );
@@ -1242,7 +1380,7 @@ mod tests {
             .find(|r| r.text.starts_with("foo"))
             .expect("rename run");
         assert!(rename.text.contains('▏'), "the rename buffer shows a caret");
-        assert_eq!(rename.fg, chrome().accent);
+        assert_eq!(rename.fg, test_ink().accent);
         assert!(
             out.iter().all(|r| r.text != "build"),
             "the original name is replaced"
@@ -1264,6 +1402,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             None,
             true,
         );
@@ -1280,6 +1419,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             None,
             false,
         );
@@ -1304,6 +1444,7 @@ mod tests {
             &lines,
             &to_cell,
             &palette,
+            &test_ink(),
             None,
             false,
         );
@@ -1311,6 +1452,139 @@ mod tests {
         assert!(
             out.iter()
                 .any(|run| { run.text.contains("AUTO N/A") && run.text.contains("PROCESS N/A") })
+        );
+    }
+
+    fn report(card: &mut SessionCard, state: noa_grid::AgentState, detail: &str) {
+        card.agent_status = Some(noa_grid::AgentStatus {
+            state,
+            detail: detail.to_string(),
+            blocked: None,
+            app: None,
+        });
+    }
+
+    fn meta_runs(card: &SessionCard, meta_px: u32) -> Vec<SidebarTextRun> {
+        let mut lines = card_lines(card, wall(10, 3), None, None);
+        lines.branch = "feature/a-long-branch".to_string();
+        let mut rects = card_rects();
+        rects.meta = SidebarRect::new(10, 40, meta_px, 20);
+        let mut out = Vec::new();
+        emit_card_text(
+            &mut out,
+            &rects,
+            card,
+            &lines,
+            &cell_at(),
+            &[Rgb::new(0, 0, 0); 256],
+            &test_ink(),
+            None,
+            false,
+        );
+        out.retain(|run| run.row == 2);
+        out
+    }
+
+    // SB-3: the state that waits on the person leads the meta row in bold,
+    // so a narrow sidebar or a large sidebar font cuts the detail, the
+    // branch and the cwd first — never the state.
+    #[test]
+    fn a_waiting_state_leads_the_meta_row_in_bold_and_survives_a_narrow_card() {
+        let mut card = store_card(false, "claude");
+        card.auto_approve_enabled = true;
+        report(
+            &mut card,
+            noa_grid::AgentState::Permission,
+            "Bash: cargo test --workspace",
+        );
+        let runs = meta_runs(&card, 160);
+        let lead = &runs[0];
+        assert_eq!(lead.text, "approval needed");
+        assert!(lead.bold);
+        assert_eq!(lead.fg, test_ink().red);
+        let rest = &runs[1];
+        assert_eq!(rest.col, lead.col + 15);
+        assert!(rest.text.ends_with('\u{2026}'), "{:?}", rest.text);
+        let wide = meta_runs(&card, 2000);
+        let all: String = wide.iter().map(|run| run.text.as_str()).collect();
+        for part in [
+            "AUTO ON",
+            "Claude Code",
+            "Bash: cargo test",
+            "feature/a-long-branch",
+        ] {
+            assert!(all.contains(part), "{part} missing from {all:?}");
+        }
+    }
+
+    // SB-2: a finished turn is neither urgent nor a success: no bold lead,
+    // no red, and the word is in the neutral dim tone.
+    #[test]
+    fn a_finished_turn_is_neutral() {
+        let mut card = store_card(false, "claude");
+        report(&mut card, noa_grid::AgentState::Finished, "");
+        let ink = test_ink();
+        let runs = meta_runs(&card, 2000);
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].bold);
+        let neutral = format!("{} · response ended", sgr_fg(ink.dim));
+        assert!(runs[0].text.contains(&neutral), "{:?}", runs[0].text);
+        assert!(!runs[0].text.contains(&sgr_fg(ink.red)));
+        assert_eq!(status_indicator(&ink, status_dot(&card)).1, ink.dim);
+    }
+
+    // SB-10: the cwd is fitted by display width to the room the row has
+    // left, keeping its root and its last segment.
+    #[test]
+    fn the_cwd_keeps_its_tail_in_the_room_the_meta_row_leaves() {
+        let mut card = store_card(false, "zsh");
+        card.cwd = "/Users/dev/リポジトリ/プロジェクト/ノア".to_string();
+        let mut lines = card_lines(&card, wall(10, 3), Some("/Users/dev"), None);
+        lines.branch.clear();
+        let mut rects = card_rects();
+        rects.meta = SidebarRect::new(10, 40, 260, 20);
+        let mut out = Vec::new();
+        emit_card_text(
+            &mut out,
+            &rects,
+            &card,
+            &lines,
+            &cell_at(),
+            &[Rgb::new(0, 0, 0); 256],
+            &test_ink(),
+            None,
+            false,
+        );
+        let meta = out.iter().find(|run| run.row == 2).expect("meta run");
+        assert!(meta.text.ends_with("/ノア"), "{:?}", meta.text);
+        assert!(meta.text.contains("~/…/"), "{:?}", meta.text);
+        assert!(visible_width(&meta.text) <= 26, "{:?}", meta.text);
+    }
+
+    // SB-10: a name may use the time column when no time is shown.
+    #[test]
+    fn a_busy_card_name_uses_the_empty_time_column() {
+        let card = store_card(true, "cargo");
+        let mut lines = card_lines(&card, wall(10, 3), None, None);
+        assert!(lines.updated.is_empty());
+        lines.name = "a name exactly long enough to need the time col".to_string();
+        let mut out = Vec::new();
+        emit_card_text(
+            &mut out,
+            &card_rects(),
+            &card,
+            &lines,
+            &cell_at(),
+            &[Rgb::new(0, 0, 0); 256],
+            &test_ink(),
+            None,
+            false,
+        );
+        let name = out.iter().find(|run| run.bold).expect("name run");
+        assert!(
+            name.col as usize + visible_width(&name.text) > 32,
+            "{:?}",
+            name.text
         );
     }
 

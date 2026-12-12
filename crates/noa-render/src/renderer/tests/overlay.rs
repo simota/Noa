@@ -62,6 +62,26 @@ fn search_prompt_display_text_reports_no_matches_for_non_empty_query() {
     assert_eq!(text, "Find: needle\u{258F} no matches");
 }
 
+// SRCH-2: while the typed text has not been searched yet, the previous
+// query's count is replaced by a pending mark.
+#[test]
+fn search_prompt_shows_pending_instead_of_a_stale_count() {
+    let mut search = SearchState::default();
+    search.set_query(
+        "need".to_string(),
+        Vec::new(),
+        noa_grid::SearchAnchor::Backward(SelectionPoint::new(0, 0)),
+    );
+    assert_eq!(
+        search_prompt_display_text("needle", 0, &search, 30),
+        "Find: needle\u{258F} \u{2026}"
+    );
+    assert_eq!(
+        search_prompt_display_text("need", 0, &search, 30),
+        "Find: need\u{258F} no matches"
+    );
+}
+
 #[test]
 fn search_prompt_caret_matches_rendered_cells_after_truncation() {
     let mut no_matches = SearchState::default();
@@ -211,6 +231,60 @@ fn search_prompt_overlay_emits_top_right_bg_and_glyph_instances_and_tracks_the_b
             && i.flags & CellInstance::FLAG_CURSOR == 0),
         "closing the prompt removes the accent bar too"
     );
+}
+
+// COPY-1: copy mode shows a top-right badge (the mode, that output is held,
+// the keys that act now) and removes it on exit; the hollow cursor alone
+// read as a frozen pane.
+#[test]
+fn copy_mode_badge_appears_top_right_while_copy_mode_is_on() {
+    let Some(mut font) = font_with_rasterized_m() else {
+        return;
+    };
+    let mut terminal = Terminal::new(GridSize::new(60, 3));
+    let theme = Theme::new();
+    let mut snap = FrameSnapshot::from_terminal(&mut terminal);
+    let row0_bg = |instances: &[CellInstance]| {
+        instances
+            .iter()
+            .filter(|i| i.grid_pos[1] == 0 && i.flags == 0)
+            .count()
+    };
+    let mut off = Vec::new();
+    rebuild_cell_instances(&mut off, &snap, &mut font, &theme, false);
+
+    snap.copy_cursor = Some(noa_grid::SelectionPoint::new(0, 1));
+    let mut on = Vec::new();
+    rebuild_cell_instances(&mut on, &snap, &mut font, &theme, false);
+    let badge_cols = copy_mode_badge_text(false, 60).chars().count();
+    assert_eq!(row0_bg(&on), row0_bg(&off) + badge_cols);
+    assert!(
+        on.iter()
+            .filter(|i| i.grid_pos[1] == 0 && i.flags == 0)
+            .skip(row0_bg(&off))
+            .all(|i| i.grid_pos[0] >= 60 - badge_cols as u16),
+        "the badge is right-aligned"
+    );
+
+    snap.copy_cursor = None;
+    let mut exited = Vec::new();
+    rebuild_cell_instances(&mut exited, &snap, &mut font, &theme, false);
+    assert_eq!(row0_bg(&exited), row0_bg(&off));
+}
+
+#[test]
+fn copy_mode_badge_text_keeps_the_mode_and_drops_key_hints_first() {
+    assert_eq!(
+        copy_mode_badge_text(true, 80),
+        " Copy mode \u{00B7} output held \u{00B7} Enter copy \u{00B7} Esc clear "
+    );
+    assert_eq!(
+        copy_mode_badge_text(false, 80),
+        " Copy mode \u{00B7} output held \u{00B7} Esc exit "
+    );
+    let narrow = copy_mode_badge_text(true, 30);
+    assert_eq!(narrow, " Copy mode \u{00B7} output held ");
+    assert!(copy_mode_badge_text(true, 8).chars().count() <= 8);
 }
 
 #[test]

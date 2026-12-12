@@ -47,18 +47,32 @@ pub(crate) const CONFIG_TEMPLATE: &str = "\
 /// Show the standard macOS About panel for Noa, seeded with the app name and
 /// the crate version (a plain `cargo run` has no Info.plist to read them
 /// from). Elsewhere (no native About panel without a GTK dependency) the
-/// same version string is shown as a desktop notification.
+/// same version string is shown as a desktop notification and copied to the
+/// clipboard, since a notification cannot be read again or copied from.
 pub(crate) fn show_about() {
     #[cfg(target_os = "macos")]
     show_about_macos();
     #[cfg(not(target_os = "macos"))]
-    crate::notification::post_notification(
-        Some("About Noa"),
-        &format!(
-            "Noa {}\nThe terminal for running coding agents in parallel",
-            version_string()
-        ),
-    );
+    {
+        let version = format!("Noa {}", version_string());
+        let copied = crate::clipboard::SystemClipboard::new()
+            .set_text(&version)
+            .inspect_err(|err| log::warn!("could not copy the About version: {err}"))
+            .is_ok();
+        crate::notification::post_notification(Some("About Noa"), &about_notice(&version, copied));
+    }
+}
+
+/// The About notification's text off macOS: the version, what Noa is, and
+/// whether the version went to the clipboard.
+#[cfg(any(not(target_os = "macos"), test))]
+fn about_notice(version: &str, copied: bool) -> String {
+    let clipboard = if copied {
+        "Version copied to the clipboard."
+    } else {
+        "The version could not be copied to the clipboard."
+    };
+    format!("{version}\nThe terminal for running coding agents in parallel\n{clipboard}")
 }
 
 /// The About panel's version string: `CARGO_PKG_VERSION` extended with the
@@ -408,6 +422,18 @@ fn pager_command_from_env_value(value: Option<&str>) -> PagerCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ABOUT-1: off macOS the About notice says whether the version is on the
+    // clipboard, so it can be read again; a failed copy is not reported as
+    // done.
+    #[test]
+    fn about_notice_says_whether_the_version_was_copied() {
+        let done = about_notice("Noa 1.2.3", true);
+        assert!(done.starts_with("Noa 1.2.3\n"));
+        assert!(done.ends_with("Version copied to the clipboard."));
+        let failed = about_notice("Noa 1.2.3", false);
+        assert!(failed.ends_with("could not be copied to the clipboard."));
+    }
 
     #[test]
     fn config_template_is_comment_only_so_it_changes_no_defaults() {

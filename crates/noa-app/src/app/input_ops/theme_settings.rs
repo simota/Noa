@@ -27,25 +27,32 @@ use crate::theme_settings::{
 /// pure-state-level `confirm_settings_search_never_touches_commit_state`
 /// test could only approximate: this proves the *router* picks the right
 /// branch, not just that the state method itself is commit-safe).
+/// `can_save` is [`ThemeSettings::can_save`]: with no theme highlighted
+/// (the filter matches nothing) there is nothing to save, so Enter keeps the
+/// card open (SET-5) instead of closing it under a false "Theme set" toast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThemeSettingsEnterAction {
     ConfirmSearch,
     Commit,
+    Nothing,
 }
 
-fn theme_settings_enter_action(search_active: bool) -> ThemeSettingsEnterAction {
+fn theme_settings_enter_action(search_active: bool, can_save: bool) -> ThemeSettingsEnterAction {
     if search_active {
         ThemeSettingsEnterAction::ConfirmSearch
-    } else {
+    } else if can_save {
         ThemeSettingsEnterAction::Commit
+    } else {
+        ThemeSettingsEnterAction::Nothing
     }
 }
 
 /// Tab's routing decision, reconciling the feature streams that claimed the
-/// key: in Settings mode it toggles row search (R-5); in Theme mode a bare
-/// Tab cycles the All/Dark/Light attribute filter (same as `⌃D`) and only
-/// Shift+Tab keeps R-25's hop to the Settings rows — the picker's most
-/// frequent Tab press is the filter switch, not the mode change.
+/// key: in Settings mode a bare Tab toggles row search (R-5); in Theme mode
+/// a bare Tab cycles the All/Dark/Light attribute filter (same as `⌃D`) —
+/// the picker's most frequent Tab press is the filter switch. Shift+Tab is
+/// R-25's hop to the other mode from both sides, so Theme → Settings →
+/// Theme round-trips (SET-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThemeSettingsTabAction {
     ToggleSearch,
@@ -55,8 +62,8 @@ enum ThemeSettingsTabAction {
 
 fn theme_settings_tab_action(mode: ThemeSettingsMode, shift: bool) -> ThemeSettingsTabAction {
     match mode {
+        _ if shift => ThemeSettingsTabAction::ReopenOtherMode,
         ThemeSettingsMode::Settings => ThemeSettingsTabAction::ToggleSearch,
-        ThemeSettingsMode::Theme if shift => ThemeSettingsTabAction::ReopenOtherMode,
         ThemeSettingsMode::Theme => ThemeSettingsTabAction::CycleAttribute,
     }
 }
@@ -287,11 +294,15 @@ impl App {
                 return;
             }
             Key::Named(NamedKey::Enter) => {
-                let search_active = self
-                    .theme_settings
-                    .as_ref()
-                    .is_some_and(|session| session.state.settings_search_active());
-                match theme_settings_enter_action(search_active) {
+                let Some((search_active, can_save)) = self.theme_settings.as_ref().map(|session| {
+                    (
+                        session.state.settings_search_active(),
+                        session.state.can_save(),
+                    )
+                }) else {
+                    return;
+                };
+                match theme_settings_enter_action(search_active, can_save) {
                     ThemeSettingsEnterAction::ConfirmSearch => {
                         if let Some(session) = self.theme_settings.as_mut() {
                             std::sync::Arc::make_mut(&mut session.state).confirm_settings_search();
@@ -299,6 +310,7 @@ impl App {
                         self.request_window_redraw(window_id);
                     }
                     ThemeSettingsEnterAction::Commit => self.commit_theme_settings(),
+                    ThemeSettingsEnterAction::Nothing => {}
                 }
                 return;
             }
@@ -767,6 +779,15 @@ impl App {
         };
         let window_id = session.window_id;
 
+        // SET-4: a value Save would silently drop blocks the save instead,
+        // saying which row and how to fix it.
+        if let Some(message) = session.state.validation_error() {
+            std::sync::Arc::make_mut(&mut session.state).set_commit_error(message);
+            self.theme_settings = Some(session);
+            self.request_window_redraw(window_id);
+            return;
+        }
+
         let Some(config_path) = noa_config::default_config_path() else {
             std::sync::Arc::make_mut(&mut session.state)
                 .set_commit_error("could not resolve the config file path".to_string());
@@ -790,10 +811,12 @@ impl App {
         };
 
         let mut undo_toast_text = match session.state.mode() {
-            ThemeSettingsMode::Theme => {
-                let name = session.state.highlighted_theme_name().unwrap_or("");
-                format!("Theme set to \"{name}\" \u{b7} {UNDO_CHORD_LABEL} to undo")
-            }
+            ThemeSettingsMode::Theme => match session.state.highlighted_theme_name() {
+                Some(name) => {
+                    format!("Theme set to \"{name}\" \u{b7} {UNDO_CHORD_LABEL} to undo")
+                }
+                None => format!("Settings saved \u{b7} {UNDO_CHORD_LABEL} to undo"),
+            },
             ThemeSettingsMode::Settings => {
                 format!("Settings saved \u{b7} {UNDO_CHORD_LABEL} to undo")
             }
@@ -854,7 +877,7 @@ impl App {
 
         if let Err(err) = payload.restore() {
             log::warn!("failed to undo theme-settings commit: {err}");
-            self.show_notice_toast(format!("Could not undo settings: {err}"));
+            self.show_error_toast(format!("Could not undo settings: {err}"));
             return true;
         }
         self.reload_config_from_disk();
@@ -1086,27 +1109,37 @@ mod theme_settings_key_action_tests {
     #[test]
     fn enter_confirms_search_when_active_and_commits_otherwise() {
         assert_eq!(
-            theme_settings_enter_action(true),
+            theme_settings_enter_action(true, true),
             ThemeSettingsEnterAction::ConfirmSearch
         );
         assert_eq!(
-            theme_settings_enter_action(false),
+            theme_settings_enter_action(false, true),
             ThemeSettingsEnterAction::Commit
         );
     }
 
-    // Reconciled Tab routing: Settings mode toggles search (R-5, with or
-    // without Shift); Theme mode's bare Tab cycles the attribute filter and
-    // Shift+Tab keeps R-25's hop to the other mode.
+    // SET-5: an empty theme list has nothing to save — Enter must neither
+    // close the card nor announce a theme.
     #[test]
-    fn tab_toggles_search_in_settings_cycles_filter_and_shift_reopens_in_theme_mode() {
+    fn enter_does_nothing_when_there_is_nothing_to_save() {
+        assert_eq!(
+            theme_settings_enter_action(false, false),
+            ThemeSettingsEnterAction::Nothing
+        );
+    }
+
+    // Reconciled Tab routing: Settings mode's bare Tab toggles search (R-5);
+    // Theme mode's bare Tab cycles the attribute filter; Shift+Tab is
+    // R-25's hop to the other mode from either side (SET-3).
+    #[test]
+    fn tab_toggles_search_or_filter_and_shift_tab_reopens_the_other_mode() {
         assert_eq!(
             theme_settings_tab_action(ThemeSettingsMode::Settings, false),
             ThemeSettingsTabAction::ToggleSearch
         );
         assert_eq!(
             theme_settings_tab_action(ThemeSettingsMode::Settings, true),
-            ThemeSettingsTabAction::ToggleSearch
+            ThemeSettingsTabAction::ReopenOtherMode
         );
         assert_eq!(
             theme_settings_tab_action(ThemeSettingsMode::Theme, false),

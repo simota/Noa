@@ -201,6 +201,18 @@ impl SearchPrompt {
 mod tests {
     use super::*;
 
+    // COPY-1: the copy-mode badge shares the search prompt's band; its text
+    // and key hints clear 4.5:1 on that band in every bundled theme.
+    #[test]
+    fn copy_mode_badge_inks_clear_the_text_floor_in_every_theme() {
+        for (name, _) in noa_theme::THEMES {
+            let theme = crate::theme::resolve_theme(Some(name));
+            let (text, muted, band) = noa_render::copy_mode_badge_inks(&theme);
+            assert!(noa_render::contrast_ratio(text, band) >= 4.5, "{name}");
+            assert!(noa_render::contrast_ratio(muted, band) >= 4.5, "{name}");
+        }
+    }
+
     #[test]
     fn a_replaced_buffer_is_selected_until_the_next_edit() {
         let mut prompt = SearchPrompt::open(String::new());

@@ -22,7 +22,7 @@ const BAR_COLS: (usize, usize) = (8, 40);
 const LOG_NAME_COLS: usize = 16;
 
 /// One styled run of text: in its colour, or bold when it has none.
-type Piece = (Option<Rgb>, String);
+type Piece = (Option<Ink>, String);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Edge {
@@ -57,7 +57,7 @@ impl Edge {
 /// right, and whose borders can carry a joint where a connector meets them.
 struct Frame {
     edge: Edge,
-    border: Rgb,
+    border: Ink,
     label: Vec<Piece>,
     tag: Vec<Piece>,
     top: Option<(usize, char)>,
@@ -66,7 +66,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(edge: Edge, border: Rgb) -> Self {
+    fn new(edge: Edge, border: Ink) -> Self {
         Self {
             edge,
             border,
@@ -189,13 +189,16 @@ struct Card {
     detail: String,
     facts: String,
     context: String,
-    color: Rgb,
-    state_color: Rgb,
+    color: Ink,
+    state_color: Ink,
 }
 
 #[derive(Default)]
 struct Laid {
     body: Vec<String>,
+    /// Where each worker's lines start in `body`, and its group, where the
+    /// layout knows them: what a scrolled flow hides is said from these.
+    spans: Vec<(usize, Group)>,
     selected_line: Option<usize>,
     selected_start: usize,
     selected_end: usize,
@@ -258,7 +261,7 @@ impl Board {
     }
 
     pub(super) fn render_workflow(&self, cols: usize, rows: usize, now: Instant) -> Vec<String> {
-        let mut lines = self.header(cols, now);
+        let mut lines = self.header(cols, rows, now);
         let room = rows.saturating_sub(lines.len() + 1);
         let nodes = self.tree();
         if nodes.is_empty() && self.lead().is_none() {
@@ -313,25 +316,59 @@ impl Board {
         }
         let Laid {
             body,
+            spans,
             selected_line,
             selected_start,
             selected_end,
             shows_top_while_selection_fits,
         } = laid;
         let anchor = selected_line.unwrap_or(0);
-        let offset = if body.len() <= available
-            || (shows_top_while_selection_fits && selected_end <= available)
-        {
-            0
-        } else if selected_end.saturating_sub(selected_start) <= available {
-            selected_start.min(body.len().saturating_sub(available))
-        } else {
-            anchor.min(body.len().saturating_sub(available))
+        let offset_in = |available: usize| {
+            if body.len() <= available
+                || (shows_top_while_selection_fits && selected_end <= available)
+            {
+                0
+            } else if selected_end.saturating_sub(selected_start) <= available {
+                selected_start.min(body.len().saturating_sub(available))
+            } else {
+                anchor.min(body.len().saturating_sub(available))
+            }
         };
-        let drawn = body.len().saturating_sub(offset).min(available);
-        lines.extend(body.into_iter().skip(offset).take(available));
+        // A scrolled flow says what it hides above and below, and how many
+        // of those need someone, as the list does: a worker waiting on a
+        // person is never out of view unsaid.
+        let marks = !spans.is_empty() && available >= 6;
+        let (mut above, mut below) = (false, false);
+        let mut offset = offset_in(available);
+        for _ in 0..3 {
+            let room = available - above as usize - below as usize;
+            offset = offset_in(room);
+            let now_above = marks && offset > 0;
+            let now_below = marks && offset + room < body.len();
+            if (now_above, now_below) == (above, below) {
+                break;
+            }
+            (above, below) = (now_above, now_below);
+        }
+        let room = available - above as usize - below as usize;
+        let hidden = |keep: &dyn Fn(usize) -> bool| {
+            let hid: Vec<_> = spans.iter().filter(|span| keep(span.0)).collect();
+            let needs = hid.iter().filter(|span| span.1 == Group::Needs).count();
+            (hid.len(), needs)
+        };
+        if above {
+            let up = hidden(&|line| line < offset);
+            lines.push(more_line("↑", up, 0, cols, self.lang));
+        }
+        let drawn = body.len().saturating_sub(offset).min(room);
+        let body_len = body.len();
+        lines.extend(body.into_iter().skip(offset).take(room));
+        if below {
+            let down = hidden(&|line| line >= offset + room && line < body_len);
+            lines.push(more_line("↓", down, 0, cols, self.lang));
+        }
         if fans_out && offset == 0 {
-            lines.extend(self.log_strip(&nodes, cols, available - drawn, now));
+            lines.extend(self.log_strip(&nodes, cols, room - drawn, now));
         }
         lines
     }
@@ -395,10 +432,7 @@ impl Board {
             self.lang.pick("最近の報告", "Latest reports").to_string(),
         )];
         if self.offline.is_none() {
-            frame.tag = vec![(
-                Some(GREEN),
-                self.lang.pick("● 受信中", "● live").to_string(),
-            )];
+            frame.tag = vec![(Some(BLUE), self.lang.pick("● 受信中", "● live").to_string())];
         }
         frame.draw(&body, cols, body.len())
     }
@@ -427,11 +461,13 @@ impl Board {
             if self.selected == Some(lead.pane_id.0) {
                 laid.mark_selected(0, 2);
             }
+            laid.spans.push((0, Status::of(lead).group()));
         }
         for node in nodes {
             let cards = self.flow_path(node, now);
             let selected = Some(node.panel.pane_id.0) == self.selected;
             let start = laid.body.len();
+            laid.spans.push((start, Status::of(node.panel).group()));
             let line = if cols >= FLOW_COLUMNS {
                 let card_cols = (cols - FLOW_GAP * (cards.len() - 1)) / cards.len();
                 let drawn: Vec<Vec<String>> = cards
@@ -617,7 +653,7 @@ impl Board {
         laid.body.push(line.finish(cols));
     }
 
-    fn ink(&self, color: Rgb) -> Rgb {
+    fn ink(&self, color: Ink) -> Ink {
         if self.offline.is_some() { DIM } else { color }
     }
 
@@ -746,13 +782,15 @@ impl Board {
         let done = nodes.iter().filter(|node| settled_worker(node)).count();
         let total = nodes.len();
         let lead_name = &lead.name;
+        // Workers that stopped are no verified success: the bar stays
+        // neutral, and says it in words once every one has.
         let (border, color, text) = if done == total {
             (
-                GREEN,
-                GREEN,
+                DIM,
+                DIM,
                 self.lang.pick(
-                    format!("全員完了 → {lead_name} へ戻る"),
-                    format!("all done → back to {lead_name}"),
+                    format!("全員終了 → {lead_name} へ戻る"),
+                    format!("all ended → back to {lead_name}"),
                 ),
             )
         } else {
@@ -760,8 +798,8 @@ impl Board {
                 lead.color,
                 DIM,
                 self.lang.pick(
-                    format!("完了 {done}/{total} → {lead_name}"),
-                    format!("done {done}/{total} → {lead_name}"),
+                    format!("終了 {done}/{total} → {lead_name}"),
+                    format!("ended {done}/{total} → {lead_name}"),
                 ),
             )
         };
@@ -831,7 +869,7 @@ impl Board {
                 pane,
                 role,
                 name: if panel.name.trim().is_empty() {
-                    format!("pane {}", panel.pane_id.0)
+                    pane_word(panel.pane_id.0, self.lang)
                 } else {
                     clean(&panel.name)
                 },
@@ -855,7 +893,7 @@ impl Board {
             } else {
                 pane.map_or_else(
                     || self.lang.pick("不明", "unknown").to_string(),
-                    |pane| format!("pane {pane}"),
+                    |pane| pane_word(pane, self.lang),
                 )
             },
             state: if own {
@@ -1289,7 +1327,7 @@ mod tests {
     }
 
     fn fan_rows_threshold(board: &Board, cols: usize) -> usize {
-        board.header(cols, Instant::now()).len() + 1 + FAN_ROWS
+        board.header(cols, 60, Instant::now()).len() + 1 + FAN_ROWS
     }
 
     #[test]
@@ -1311,16 +1349,16 @@ mod tests {
         assert!(text.contains("approval"), "{text}");
         assert!(text.contains("▶ api-tests"), "{text}");
         assert!(text.contains("!1 ●1 ✓1"), "{text}");
-        assert!(text.contains("done 1/3 → lead"), "{text}");
+        assert!(text.contains("ended 1/3 → lead"), "{text}");
         assert!(
             text.lines()
-                .any(|line| line.trim_end() == "   3 ✓ docs · done"),
+                .any(|line| line.trim_end() == "   3 ✓ docs · turn ended"),
             "{text}"
         );
         assert!(!text.contains("│ docs"), "{text}");
         assert!(!text.contains("other-board"));
         assert!(!text.contains(" → api"), "path arrows drawn: {text}");
-        let Rgb(r, g, b) = DIM;
+        let Rgb { r, g, b } = ink_rgb(DIM);
         let connector = board
             .render(140, 40, Instant::now())
             .into_iter()
@@ -1424,10 +1462,10 @@ mod tests {
         );
         board.open_workflow();
         let text = screen_text(&board, 140, 40);
-        assert!(text.contains("all done → back to lead"), "{text}");
+        assert!(text.contains("all ended → back to lead"), "{text}");
         assert!(!text.contains('▼'), "{text}");
-        assert!(text.contains("✓ api · done"), "{text}");
-        assert!(text.contains("✓ docs · done"), "{text}");
+        assert!(text.contains("✓ api · turn ended"), "{text}");
+        assert!(text.contains("✓ docs · turn ended"), "{text}");
     }
 
     #[test]
@@ -1500,7 +1538,7 @@ mod tests {
             .collect();
         let settled = screen
             .iter()
-            .position(|line| line.contains("✓ docs · done"))
+            .position(|line| line.contains("✓ docs · turn ended"))
             .unwrap();
         let rule = screen
             .iter()
@@ -1595,7 +1633,7 @@ mod tests {
         assert!(screen[branch - 1].starts_with('│'), "{screen:#?}");
         let done = screen
             .iter()
-            .position(|line| line.contains("done 0/5 → lead"))
+            .position(|line| line.contains("ended 0/5 → lead"))
             .unwrap();
         let hub = screen
             .iter()

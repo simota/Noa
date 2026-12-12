@@ -3,7 +3,7 @@ use super::super::*;
 // `use crate::session_overview::{...}` block) to keep this file's diff
 // self-contained.
 use crate::session_overview::{
-    clamp_overview_page, overview_page_count, overview_page_slice_range,
+    TileStatus, TitleMark, clamp_overview_page, overview_page_count, overview_page_slice_range,
 };
 
 fn progress_label(progress: noa_grid::TerminalProgress) -> String {
@@ -132,10 +132,10 @@ impl App {
             .collect()
     }
 
-    /// A tab tile's title (Overview U1): the window's title, prefixed with a
-    /// `●` needs-a-look marker when any pane in the tab wants attention (the
-    /// band renderer colors it by [`Self::overview_tab_dot_color`]'s aggregate
-    /// dot semantics). `None` for a window that no longer exists.
+    /// A tab tile's title (Overview U1): the window's title, after the
+    /// progress label when one is set. The state mark is not part of it (see
+    /// [`Self::overview_tab_mark`]), so the search filter matches the title
+    /// alone. `None` for a window that no longer exists.
     pub(in crate::app) fn overview_tab_label(&self, window_id: WindowId) -> Option<String> {
         let state = self.windows.get(&window_id)?;
         let id = Self::session_card_id(window_id, state.split_focus());
@@ -144,51 +144,53 @@ impl App {
             .get(&id)
             .and_then(|card| card.progress)
             .map(progress_label);
-        let title = if self.overview_tab_dot_color(window_id).is_some() {
-            format!("● {}", state.title)
-        } else {
-            state.title.clone()
-        };
+        let title = state.title.clone();
         Some(progress.map_or(title.clone(), |progress| format!("{progress} {title}")))
     }
 
-    /// The aggregate status-dot color for a tab tile's title band (Overview
-    /// U1): the highest-priority dot across all the tab's panes — red (a pane
-    /// in its attention blink) outranks yellow (an unread bell) outranks blue
-    /// (a busy program); `None` when every pane is idle. Mirrors the per-pane
-    /// [`Self::overview_tile_dot_color`] semantics, rolled up to the tab so the
-    /// one tab tile reflects any pane that needs a look (FR-11/FR-16).
-    pub(in crate::app) fn overview_tab_dot_color(
+    /// The strongest state across a tab's panes (Overview U1): attention
+    /// outranks an unread bell outranks a busy program; `None` when every
+    /// pane is idle. The first pane that waits on the person supplies the
+    /// state word.
+    pub(in crate::app) fn overview_tab_status(
         &self,
         window_id: WindowId,
-    ) -> Option<noa_core::Rgb> {
-        let palette = crate::chrome::palette();
-        let mut best: Option<noa_core::Rgb> = None;
-        // Priority order: red > yellow > blue. Walk the tab's panes and keep
-        // the strongest dot seen; short-circuit once red (the strongest) is
-        // found.
+    ) -> Option<(TileStatus, Option<&'static str>)> {
+        let mut best: Option<(TileStatus, Option<&'static str>)> = None;
         for pane_id in self.overview_pane_ids_for_window(window_id) {
-            let Some(color) = self.overview_tile_dot_color(OverviewTileId::new(window_id, pane_id))
+            let Some(status) = self.overview_tile_status(OverviewTileId::new(window_id, pane_id))
             else {
                 continue;
             };
-            if color == palette.dot_red {
-                return Some(color);
-            }
-            let rank = |c: noa_core::Rgb| {
-                if c == palette.dot_yellow {
-                    2
-                } else if c == palette.dot_blue {
-                    1
-                } else {
-                    0
-                }
-            };
-            if best.is_none_or(|current| rank(color) > rank(current)) {
-                best = Some(color);
+            let stronger = best.is_none_or(|(current, word)| {
+                status.0 > current || (status.0 == current && word.is_none() && status.1.is_some())
+            });
+            if stronger {
+                best = Some(status);
             }
         }
         best
+    }
+
+    /// The title-band mark for a tab tile: its state's glyph, word and tone,
+    /// the tone held at text contrast against the band it is drawn on.
+    pub(in crate::app) fn overview_tab_mark(&self, window_id: WindowId) -> Option<TitleMark> {
+        let (status, word) = self.overview_tab_status(window_id)?;
+        let palette = crate::chrome::palette();
+        let tone = match status {
+            TileStatus::Attention => palette.dot_red,
+            TileStatus::Bell => palette.dot_yellow,
+            TileStatus::Busy => palette.dot_blue,
+        };
+        Some(TitleMark {
+            status,
+            word,
+            color: crate::chrome::readable_on(
+                tone,
+                &[palette.band],
+                crate::chrome::TEXT_MIN_CONTRAST,
+            ),
+        })
     }
 
     /// The Overview window's search / grid / hint bands (REQ-OV-11/16/17).

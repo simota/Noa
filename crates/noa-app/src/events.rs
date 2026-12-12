@@ -143,6 +143,9 @@ pub enum UserEvent {
     },
     /// A pane was picked in Ember's menu bar list.
     EmberJump(SessionCardId),
+    /// A session row of the sidebar was pressed through the accessibility
+    /// tree (VoiceOver).
+    SidebarFocusCard(SessionCardId),
     /// Approve was picked under a pane in Ember's menu bar list.
     EmberApprove(SessionCardId),
     /// Approve was pressed on a pane's card in the permission panel.

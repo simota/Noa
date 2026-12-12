@@ -284,7 +284,10 @@ impl App {
         {
             self.command_palette = Some(CommandPaletteSession {
                 window_id,
-                palette: CommandPalette::open(self.palette_entries.clone()),
+                palette: CommandPalette::open_with_sessions(
+                    self.palette_entries_with_state(window_id),
+                    self.palette_sessions(window_id),
+                ),
                 opened_at: Instant::now(),
             });
         }
@@ -418,12 +421,13 @@ impl App {
             let _ = proxy.send_event(UserEvent::HelperProgramFailed(message));
         });
         if let Err(message) = started {
-            self.show_notice_toast(message);
+            self.show_error_toast(message);
         }
     }
 
-    /// A transient message in the focused window (else any window).
-    pub(super) fn show_notice_toast(&mut self, text: String) {
+    /// A failure message in the focused window (else any window), in the
+    /// danger tone and announced (OVL-1).
+    pub(super) fn show_error_toast(&mut self, text: String) {
         let window_id = self
             .focused
             .filter(|id| self.windows.contains_key(id))
@@ -434,13 +438,13 @@ impl App {
         state.resize_overlay = Some(Toast {
             text,
             until: Instant::now() + NOTICE_TOAST_DURATION,
-            kind: ToastKind::Resize,
+            kind: ToastKind::Error,
         });
         state.window.request_redraw();
     }
 }
 
-/// How long [`App::show_notice_toast`] stays up: long enough to read a
+/// How long [`App::show_error_toast`] stays up: long enough to read a
 /// sentence.
 const NOTICE_TOAST_DURATION: Duration = Duration::from_secs(5);
 

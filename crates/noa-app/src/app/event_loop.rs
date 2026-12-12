@@ -486,7 +486,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RemoteRequestCompleted { request_id } => {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
-            UserEvent::HelperProgramFailed(message) => self.show_notice_toast(message),
+            UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
                 // No dialog left on the screen to answer: show the pane.
                 if !self.approve_pane(id) {
@@ -511,6 +511,7 @@ impl ApplicationHandler<UserEvent> for App {
                 #[cfg(target_os = "macos")]
                 self.permission_panel_closed()
             }
+            UserEvent::SidebarFocusCard(id) => self.focus_session_card(id),
             UserEvent::EmberJump(id) => {
                 #[cfg(target_os = "macos")]
                 self.ember_jump(id);
@@ -618,6 +619,8 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         self.install_macos_menu_if_needed();
+        #[cfg(target_os = "macos")]
+        self.sync_macos_close_menu_label();
         self.install_global_hotkey_if_needed();
         // Keep the AppleScript snapshot fresh for synchronous property reads
         // (a no-op when the bridge was never installed).
@@ -630,6 +633,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Keep each tab's accessibility elements on its pane layout (a
         // lock-free no-op unless a split, close, focus or resize moved it).
         self.sync_accessibility();
+        self.sync_sidebar_accessibility();
         // Keep the noa-ipc read snapshot fresh (a no-op when the server was
         // never started).
         self.sync_ipc_snapshot();
@@ -1291,6 +1295,9 @@ impl App {
                     if pressed {
                         self.handle_sidebar_rename_key(&event);
                     }
+                    return;
+                }
+                if pressed && self.handle_sidebar_menu_key(window_id, &event) {
                     return;
                 }
                 if pressed

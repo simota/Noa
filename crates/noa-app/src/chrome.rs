@@ -385,6 +385,24 @@ pub fn palette() -> ChromePalette {
     ACTIVE_PALETTE.read().unwrap_or(CHROME_DARK)
 }
 
+/// The overlay cards' danger ink (a failed save, a low-contrast warning) in
+/// `theme`, the theme the card is drawn in — a previewed one included, not
+/// the committed chrome palette: its ANSI red raised to the text floor on
+/// both grounds such text sits on, the card face and the selected-row band.
+pub fn overlay_danger(theme: &noa_render::Theme, style: &noa_render::OverlayStyle) -> Rgb {
+    let opaque = |[r, g, b, _]: [f32; 4]| {
+        Rgb::new(
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+        )
+    };
+    noa_render::text_on(
+        theme.palette[1],
+        &[opaque(style.surface_bg()), opaque(style.selected_bg())],
+    )
+}
+
 /// Convert a chrome `Rgb` to straight display-space RGBA. The overview and
 /// sidebar surfaces use non-sRGB formats (`Bgra8Unorm`), so the components
 /// are a plain `/255` with no gamma re-encode.
@@ -395,6 +413,49 @@ pub const fn rgba(color: Rgb) -> [f32; 4] {
         color.b as f32 / 255.0,
         1.0,
     ]
+}
+
+/// WCAG floor for chrome text (state words, labels) on its own ground.
+pub const TEXT_MIN_CONTRAST: f32 = 4.5;
+/// WCAG floor for chrome marks that are not text (scrollbar thumb, rings).
+pub const MARK_MIN_CONTRAST: f32 = 3.0;
+
+/// `fg` moved toward black or white until it reaches `minimum` (a WCAG
+/// contrast ratio) against every one of `grounds`; returned unchanged when
+/// it already does. For chrome ink drawn on theme-derived grounds, whose
+/// colour is only known once the terminal theme is. When no blend reaches
+/// the floor, the better of black and white is returned.
+pub fn readable_on(fg: Rgb, grounds: &[Rgb], minimum: f32) -> Rgb {
+    let worst = |color: Rgb| {
+        grounds
+            .iter()
+            .map(|&ground| noa_render::contrast_ratio(color, ground))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if worst(fg) >= minimum {
+        return fg;
+    }
+    let black = Rgb::new(0, 0, 0);
+    let white = Rgb::new(0xff, 0xff, 0xff);
+    let pole = if worst(black) >= worst(white) {
+        black
+    } else {
+        white
+    };
+    if worst(pole) < minimum {
+        return pole;
+    }
+    // `hi` always passes; narrow toward the least change from `fg`.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if worst(noa_render::blend(fg, pole, mid)) >= minimum {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    noa_render::blend(fg, pole, hi)
 }
 
 #[cfg(test)]
@@ -496,6 +557,55 @@ mod tests {
             let ratio = noa_render::contrast_ratio(focus, theme.default_bg);
             assert!(ratio >= floor, "{name}: focus ring {ratio}");
         }
+    }
+
+    // X-1/SET-7: across the whole bundled catalog, the overlay cards' muted
+    // text and danger ink clear the 4.5:1 text floor on both grounds they
+    // are drawn on (card face and selected-row band), light and dark themes
+    // alike — and the danger ink follows the theme it is drawn in.
+    #[test]
+    fn every_bundled_theme_overlay_text_clears_the_text_floor() {
+        let floor = noa_render::OVERLAY_TEXT_MIN_CONTRAST;
+        let opaque = |[r, g, b, _]: [f32; 4]| {
+            Rgb::new(
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+            )
+        };
+        let (mut light_seen, mut dark_seen, mut capped) = (false, false, Vec::new());
+        for (name, _) in noa_theme::THEMES {
+            let theme = crate::theme::resolve_theme(Some(name));
+            light_seen |= theme.is_light();
+            dark_seen |= !theme.is_light();
+            let style = noa_render::OverlayStyle::from_theme(&theme);
+            let grounds = [opaque(style.surface_bg()), opaque(style.selected_bg())];
+            // A mid-tone ground pair can cap what any ink reaches: then the
+            // floor is the best black or white manages on both grounds.
+            let worst = |ink: Rgb| {
+                grounds
+                    .iter()
+                    .map(|&ground| noa_render::contrast_ratio(ink, ground))
+                    .fold(f32::MAX, f32::min)
+            };
+            let achievable = worst(Rgb::new(0, 0, 0)).max(worst(Rgb::new(255, 255, 255)));
+            if achievable < floor {
+                capped.push(*name);
+            }
+            let required = floor.min(achievable);
+            let muted = worst(opaque(style.muted_fg()));
+            assert!(muted >= required, "{name}: muted text {muted}");
+            let danger = worst(overlay_danger(&theme, &style));
+            assert!(danger >= required, "{name}: danger text {danger}");
+        }
+        assert!(light_seen && dark_seen);
+        assert!(capped.len() <= 5, "grounds no ink can clear: {capped:?}");
+        let light = crate::theme::resolve_theme(Some("GitHub Light Default"));
+        let dark = crate::theme::resolve_theme(Some("iTerm2 Solarized Dark"));
+        assert_ne!(
+            overlay_danger(&light, &noa_render::OverlayStyle::from_theme(&light)),
+            overlay_danger(&dark, &noa_render::OverlayStyle::from_theme(&dark)),
+        );
     }
 
     #[test]

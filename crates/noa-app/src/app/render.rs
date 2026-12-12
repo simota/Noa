@@ -330,23 +330,27 @@ impl App {
         }) else {
             return;
         };
+        let waiting = self.tab_waits_on_person(window_id);
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
         // The zoom mark is a label decoration: `state.title` keeps the raw
         // resolved title, `title_zoom_mark` mirrors what was pushed.
         let zoomed = state.zoomed.is_some();
-        if title_push_needed(&state.title, &title, state.title_zoom_mark, zoomed) {
+        if title_push_needed(&state.title, &title, state.title_zoom_mark, zoomed)
+            || state.title_wait_mark != waiting
+        {
             // A tab behind another in a shared OS window (`linux_tabs`) owns
             // only its tab bar label, which the front tab paints (from the
             // raw title and `zoomed`, so only the mirrors move here).
             if state.background_tab {
                 state.title = title;
                 state.title_zoom_mark = zoomed;
+                state.title_wait_mark = waiting;
                 state.window.request_redraw();
                 return;
             }
-            let label = zoom_tab_title(&title, zoomed);
+            let label = tab_label(&title, zoomed, waiting);
             state.window.set_title(&label);
             // `set_title` alone updates the titlebar but not an already-laid-out
             // native tab button (AppKit caches its label at layout time), so
@@ -356,7 +360,20 @@ impl App {
             crate::macos_window::set_native_tab_title(&state.window, &label);
             state.title = title;
             state.title_zoom_mark = zoomed;
+            state.title_wait_mark = waiting;
         }
+    }
+
+    /// Whether any pane of `window_id` (its floats included) runs an agent
+    /// that waits on the person: approval, a reply, or an error.
+    pub(super) fn tab_waits_on_person(&self, window_id: WindowId) -> bool {
+        self.windows.get(&window_id).is_some_and(|state| {
+            state.surfaces.keys().any(|pane_id| {
+                self.session_store
+                    .get(&Self::session_card_id(window_id, *pane_id))
+                    .is_some_and(|card| card.agent_needs_attention())
+            })
+        })
     }
 
     /// The title `window_id`'s tab shows with `title_override`, or, with
@@ -468,6 +485,12 @@ impl App {
             .as_ref()
             .filter(|session| session.window_id == window_id)
             .map(|session| (std::sync::Arc::clone(&session.state), session.opened_at));
+        // SET-1: the theme/settings card is laid out in the window's whole
+        // pane area (beside the sidebar), not the focused split, so a
+        // narrow split never squeezes its values into "…".
+        let theme_settings_area = theme_settings_card
+            .as_ref()
+            .map(|_| self.window_pane_bounds(window_id));
         // Same for the process-monitor overlay (panel-metrics-view), mutually
         // exclusive with the palette/theme-settings (R-3). Not `Arc`-shared
         // like theme-settings' state — the row list is small (pane count),
@@ -1092,9 +1115,11 @@ impl App {
         // R2's accent ring alone still identifies the popup there).
         #[cfg(target_os = "macos")]
         {
+            let overlay_theme = active_theme(&gpu.theme, &gpu.preview_theme);
+            let overlay_style = noa_render::OverlayStyle::from_theme(overlay_theme);
             let colors = crate::macos_overlay::OverlayColors::from_style(
-                &noa_render::OverlayStyle::from_theme(active_theme(&gpu.theme, &gpu.preview_theme)),
-                crate::chrome::palette().dot_red,
+                &overlay_style,
+                crate::chrome::overlay_danger(overlay_theme, &overlay_style),
             );
             let scale = state.window.scale_factor();
             let focused_rect = snapshots
@@ -1131,7 +1156,17 @@ impl App {
                 &mut state.native_overlays,
                 theme_settings_card
                     .as_ref()
-                    .and_then(|(ts, _)| focused_rect.map(|r| (ts.as_ref(), r))),
+                    .zip(theme_settings_area)
+                    .and_then(|((ts, _), area)| {
+                        focused_rect.map(|_| {
+                            (
+                                ts.as_ref(),
+                                crate::macos_overlay::PaneRectPt::from_px(
+                                    area.x, area.y, area.w, area.h, scale,
+                                ),
+                            )
+                        })
+                    }),
                 &colors,
             );
             crate::macos_overlay::sync_process_monitor(
@@ -1158,15 +1193,15 @@ impl App {
                 state.ax.restore_focus_after_modal();
             }
             let toast_now = Instant::now();
-            let toast_text = state
+            let toast = state
                 .resize_overlay
                 .as_ref()
                 .filter(|toast| toast_now < toast.until)
-                .map(|toast| toast.text.clone());
+                .map(|toast| (toast.text.clone(), toast.kind.tone()));
             crate::macos_overlay::sync_toast(
                 &state.window,
                 &mut state.native_overlays,
-                toast_text.as_deref(),
+                toast.as_ref().map(|(text, tone)| (text.as_str(), *tone)),
                 &colors,
             );
             // scratch-terminal kaizen cycle 2: a persistent identity badge
@@ -1295,9 +1330,10 @@ impl App {
         // palette (mutually exclusive with it, R-3) — same fade-in.
         #[cfg(not(target_os = "macos"))]
         if let Some((theme_settings, opened_at)) = theme_settings_card.as_ref()
-            && let Some((_, rect, snapshot)) = snapshots
+            && let Some(area) = theme_settings_area
+            && snapshots
                 .iter()
-                .find(|(pane_id, _, _)| *pane_id == state.focused_pane)
+                .any(|(pane_id, _, _)| *pane_id == state.focused_pane)
         {
             let surface_size = PixelSize {
                 w: state.surface_config.width,
@@ -1312,9 +1348,7 @@ impl App {
                 &view,
                 surface_size,
                 theme_settings,
-                render_pane_rect(*rect),
-                snapshot.cols,
-                snapshot.rows_n,
+                render_pane_rect(area),
                 padding,
                 state.window.scale_factor() as f32,
                 fade.progress(now),
@@ -1469,6 +1503,7 @@ impl App {
                 surface_size,
                 window_card_area(surface_size, overlay_panel),
                 &toast.text,
+                toast.kind.tone(),
                 state.window.scale_factor() as f32,
             );
         }

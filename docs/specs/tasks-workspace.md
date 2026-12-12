@@ -294,7 +294,10 @@ Search is case-insensitive. Whitespace-separated terms are ANDed; double
 quotes preserve a phrase, and `-` negates one term. Unqualified text
 searches task titles, identifiers, available bodies, task labels, local
 comments, assignee, project, cycle, due date, effective work state, latest
-run report and agent-state text.
+run report and agent-state text. The agent-state text is the word every view
+shows (承認待ち, 入力待ち, 失敗, 実行中, the words Agent Dashboard uses) plus
+the words earlier versions showed for the same state (許可待ち, エラー,
+ペイン終了), so a saved search written with one still matches.
 
 GitHub bodies and comments are included only after their detail has been
 loaded. Typing a search does not fetch every issue's detail.

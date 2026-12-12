@@ -347,6 +347,30 @@ pub(super) fn axis_step(track_width: f32) -> usize {
         .unwrap_or(TIMELINE_DAYS)
 }
 
+/// How the axis names its days in a track about `track_width` wide at
+/// `now`: [`axis_step`] days apart, today's date ending at the track's
+/// right edge (today began less than a date's width before it, early in
+/// the day), and the date before it left out when the two would touch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Axis {
+    pub step: usize,
+    pub crowded: bool,
+}
+
+pub(super) fn axis(track_width: f32, now: Millis) -> Axis {
+    let step = axis_step(track_width);
+    let days = dates::last_days(now, TIMELINE_DAYS);
+    let (from, to) = (days[0], now.max(days[0] + 1));
+    // A date ("12/31") is at most two and a half of its ems wide, and two
+    // dates start at least four apart, as `axis_step` spaces them.
+    let em = crate::appearance::font(12.0);
+    let crowded = days.len().checked_sub(1 + step).is_some_and(|before| {
+        let starts = fraction(days[before], from, to) * track_width;
+        starts + 4.0 * em > track_width - 2.5 * em
+    });
+    Axis { step, crowded }
+}
+
 /// The days the axis names, `step` apart counted back from today, so the
 /// last one (today) is always named and never crowded by the one before.
 fn axis_days(days: usize, step: usize) -> impl Iterator<Item = usize> {
@@ -364,7 +388,7 @@ pub(super) fn timeline(
     cards: &[Card<'_>],
     runs: &[RunView],
     selected: Option<&TaskRef>,
-    (now, step): (Millis, usize),
+    (now, axis): (Millis, Axis),
 ) -> Built {
     let days = dates::last_days(now, TIMELINE_DAYS);
     let (from, to) = (days[0], now.max(days[0] + 1));
@@ -404,9 +428,9 @@ pub(super) fn timeline(
         }),
     );
     tree.insert(Some(head), Container::new(label_column()));
-    let axis = tree.insert(Some(head), Container::new(grow()));
-    let axis = tree.insert(
-        Some(axis),
+    let axis_host = tree.insert(Some(head), Container::new(grow()));
+    let axis_host = tree.insert(
+        Some(axis_host),
         Container::new(Style {
             position: Position::Relative,
             size: LayoutSize {
@@ -416,16 +440,19 @@ pub(super) fn timeline(
             ..Default::default()
         }),
     );
+    let Axis { step, crowded } = axis;
+    let today = days.len() - 1;
     for i in axis_days(days.len(), step) {
-        let at = tree.insert(
-            Some(axis),
-            Container::new(placed(
-                fraction(days[i], from, to),
-                0.0,
-                auto(),
-                Text::Note.size() * 1.4,
-            )),
-        );
+        if crowded && i + step == today {
+            continue;
+        }
+        let height = Text::Note.size() * 1.4;
+        let mut at = placed(fraction(days[i], from, to), 0.0, auto(), height);
+        if i == today {
+            at.inset.left = auto();
+            at.inset.right = length(0.0);
+        }
+        let at = tree.insert(Some(axis_host), Container::new(at));
         tree.insert(Some(at), Text::Note.label(dates::month_day(days[i])));
     }
 

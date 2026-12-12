@@ -234,6 +234,15 @@ fn source_word(source: Option<Source>) -> &'static str {
 /// folds 取得元 and the label filter into one menu.
 const COMPACT_BELOW: f32 = 560.0;
 
+/// Below this width the sidebar becomes a menu and the detail takes the
+/// window's width.
+const NARROW_BELOW: f32 = 1120.0;
+
+/// A board column narrower than this (at 100 % text, scaled with it) does
+/// not hold its cards' words (「報告なしで終了」 is the longest state): with
+/// the detail beside it, the detail takes the window's width instead.
+const COLUMN_MIN: f32 = 125.0;
+
 /// The label filter's first choice.
 const ALL_LABELS: &str = "すべてのラベル";
 const LABEL_FILTER: &str = "ラベルで絞り込み";
@@ -312,8 +321,11 @@ pub struct Tasks {
     cards: Vec<(WidgetId, TaskRef)>,
     detail_actions: Vec<(WidgetId, Intent)>,
     /// The run whose 「エージェントを終了」/「ペインを閉じる」 was pressed once:
-    /// the next press on it closes the pane, anything else disarms it.
+    /// the next press on it closes the pane (and is consumed), anything
+    /// else disarms it.
     armed_close: Option<RunId>,
+    /// Its 「取り消す」, which has the focus once it is armed.
+    close_cancel: Option<WidgetId>,
     layout: Layout,
     layout_control: WidgetId,
     /// The calendar's month, from this one.
@@ -329,7 +341,7 @@ pub struct Tasks {
     calendar_undated: bool,
     undated_button: Option<WidgetId>,
     /// The window's width at the last layout: the timeline spaces its
-    /// dates by it ([`views::axis_step`]).
+    /// dates by it ([`views::axis`]).
     viewport_width: f32,
     /// What to scroll into view once it is laid out (today's week).
     reveal: Option<WidgetId>,
@@ -582,6 +594,7 @@ impl Tasks {
             cards: Vec::new(),
             detail_actions: Vec::new(),
             armed_close: None,
+            close_cancel: None,
             layout: Layout::Board,
             layout_control,
             month: 0,
@@ -792,7 +805,7 @@ impl Tasks {
             })
             .collect();
         let now = self.view.now;
-        let step = self.timeline_step();
+        let axis = self.timeline_axis();
         let built = match self.layout {
             Layout::List => {
                 let graph = tasks::readiness::TaskGraph::new(
@@ -840,7 +853,7 @@ impl Tasks {
                 &cards,
                 &self.view.runs,
                 self.selected.as_ref().or(self.offscreen.as_ref()),
-                (now, step),
+                (now, axis),
             ),
             Layout::Calendar | Layout::Board => {
                 let tasks: Vec<&Task> = cards.iter().map(|c| c.task).collect();
@@ -927,10 +940,9 @@ impl Tasks {
         self.tree.set_hidden(self.selection_note, task.is_none());
     }
 
-    /// How many days apart the timeline names its dates in this window:
-    /// its track is what the label column, the sidebar and the detail
-    /// leave of the window.
-    fn timeline_step(&self) -> usize {
+    /// How the timeline names its dates in this window: its track is what
+    /// the label column, the sidebar and the detail leave of the window.
+    fn timeline_axis(&self) -> views::Axis {
         let mut width = self.viewport_width - 2.0 * GUTTER - 20.0;
         if !self.tree.is_hidden(self.planning.nav_host) && !self.narrow {
             width -= crate::appearance::font(180.0) + GUTTER;
@@ -939,7 +951,26 @@ impl Tasks {
             width -= DETAIL_WIDTH + GUTTER;
         }
         let label = (width * 0.34).min(crate::appearance::font(240.0));
-        views::axis_step(width - label - 8.0)
+        views::axis(width - label - 8.0, self.view.now)
+    }
+
+    /// Whether the board's columns, beside the open detail in a window
+    /// `width` wide, are narrower than their cards' words need
+    /// ([`COLUMN_MIN`]).
+    fn squeezed(&self, width: f32) -> bool {
+        let detail = self.detail.as_ref().is_some_and(|r| self.task(r).is_some())
+            || self.form.is_some()
+            || self.planning.form_open();
+        if self.layout != Layout::Board || !detail {
+            return false;
+        }
+        let space = crate::appearance::space;
+        let mut columns = width - 2.0 * GUTTER - DETAIL_WIDTH - space(GUTTER);
+        if !self.planning.sidebar_hidden {
+            columns -= crate::appearance::font(180.0) + space(GUTTER);
+        }
+        let column = (columns - 3.0 * space(12.0)) / Column::ALL.len() as f32;
+        column < crate::appearance::font(COLUMN_MIN)
     }
 
     /// The screen's own notice, else the feed's.
@@ -1087,6 +1118,7 @@ impl Tasks {
             .map(|(_, id)| scroll_position(&self.tree, id));
         clear(&mut self.tree, self.detail_host, text);
         self.detail_actions.clear();
+        self.close_cancel = None;
         self.planning.relation_controls = organizer::Controls::default();
         let shown = self.form.is_none()
             && !self.planning.form_open()
@@ -1098,6 +1130,14 @@ impl Tasks {
                 let mut runs: Vec<&RunView> =
                     self.view.runs.iter().filter(|v| v.run.task == r).collect();
                 runs.sort_by(|a, b| b.run.started.cmp(&a.run.started));
+                // Armed only while its run can still be closed from here.
+                if self.armed_close.as_ref().is_some_and(|armed| {
+                    !runs
+                        .iter()
+                        .any(|v| &v.run.run == armed && v.run.closed.is_none())
+                }) {
+                    self.armed_close = None;
+                }
                 let loaded = match &r {
                     TaskRef::GitHub { number, .. } => self.view.github.details.get(number),
                     TaskRef::Local(_) | TaskRef::Code { .. } => None,
@@ -1117,6 +1157,7 @@ impl Tasks {
                 );
                 self.detail_actions = built.actions;
                 self.planning.relation_controls = built.relations;
+                self.close_cancel = built.cancel_close;
                 if let Some(&scroll) = self.tree.children(self.detail_host).first() {
                     if let Some(at) = kept {
                         set_scroll_position(&mut self.tree, scroll, at);
@@ -1527,8 +1568,7 @@ impl Tasks {
     /// Escape: closes the form, else leaves the filter, else closes the
     /// detail.
     fn escape(&mut self, text: &mut TextStore) -> bool {
-        if self.armed_close.take().is_some() {
-            self.rebuild(text);
+        if self.cancel_close(text) {
             return true;
         }
         if self.planning.form_open() {
@@ -1652,9 +1692,9 @@ impl Screen for Tasks {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
-        let step = self.timeline_step();
+        let axis = self.timeline_axis();
         self.viewport_width = viewport.width;
-        if self.layout == Layout::Timeline && self.timeline_step() != step {
+        if self.layout == Layout::Timeline && self.timeline_axis() != axis {
             self.deferred_rebuild = true;
         }
         let compact = viewport.width < crate::appearance::font(COMPACT_BELOW);
@@ -1662,7 +1702,12 @@ impl Screen for Tasks {
             self.compact = compact;
             self.deferred_rebuild = true;
         }
-        let narrow = viewport.width < 1120.0;
+        let narrow = viewport.width < NARROW_BELOW || self.squeezed(viewport.width);
+        let to_narrow = narrow && !self.narrow;
+        let on_card = self
+            .tree
+            .focused()
+            .is_some_and(|id| self.cards.iter().any(|(card, _)| *card == id));
         if narrow != self.narrow {
             self.narrow = narrow;
             self.narrow_sidebar_open = false;
@@ -1673,6 +1718,11 @@ impl Screen for Tasks {
         if self.deferred_rebuild && !self.in_overlay() {
             self.deferred_rebuild = false;
             self.rebuild(text);
+        }
+        // The columns gave way to the detail: the focus leaves their
+        // hidden card for the detail's 一覧へ戻る.
+        if to_narrow && on_card && self.tree.is_hidden(self.columns_host) {
+            self.tree.set_focus(Some(self.back_button));
         }
         let mut laid = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
@@ -1781,6 +1831,7 @@ impl Screen for Tasks {
                     && !modifiers.alt
                     && self.planning_command_key(key, text) =>
             {
+                self.disarm_close(text);
                 return;
             }
             Event::KeyDown {
@@ -1798,6 +1849,7 @@ impl Screen for Tasks {
                     .is_none_or(|id| self.cards.iter().any(|(card, _)| *card == id));
                 let letter = matches!(key, Key::Char(_));
                 if (letter || free) && self.press(key, text) {
+                    self.disarm_close(text);
                     if let Key::Char(c) = key {
                         self.swallow = Some(*c);
                     }
@@ -1818,6 +1870,14 @@ impl Screen for Tasks {
                 *id == message.source && *intent == Intent::ClosePane(run.clone())
             })
         });
+        // 「取り消す」: disarmed, and the focus goes back to the button it
+        // came from.
+        if self.close_cancel == Some(message.source)
+            && message.downcast_ref::<ButtonClicked>().is_some()
+        {
+            self.cancel_close(text);
+            return;
+        }
         // Disarmed by any other control; redrawn after it acts, so its own
         // widget is still the one the message names.
         if !confirming && self.armed_close.take().is_some() {
@@ -2133,6 +2193,33 @@ impl Tasks {
         self.tree.set_focus(id);
     }
 
+    /// 「取り消す」 or Escape while a close is armed: disarmed, and the focus
+    /// goes back to the button it came from; whether one was armed.
+    fn cancel_close(&mut self, text: &mut TextStore) -> bool {
+        let Some(run) = self.armed_close.take() else {
+            return false;
+        };
+        self.rebuild(text);
+        let close = Intent::ClosePane(run);
+        let back = self
+            .detail_actions
+            .iter()
+            .find(|(_, intent)| *intent == close)
+            .map(|(id, _)| *id);
+        if back.is_some() {
+            self.tree.set_focus(back);
+        }
+        true
+    }
+
+    /// A shortcut moved the selection, the layout or the filter (or did
+    /// anything else): an armed close is dropped with it.
+    fn disarm_close(&mut self, text: &mut TextStore) {
+        if self.armed_close.take().is_some() {
+            self.rebuild(text);
+        }
+    }
+
     /// A detail button: 編集, 実行 and 関連を追加 open their form, the rest
     /// are sent.
     fn detail_action(&mut self, intent: Intent, text: &mut TextStore) {
@@ -2148,9 +2235,21 @@ impl Tasks {
                     self.run_form(&task, text);
                 }
             }
-            Intent::ClosePane(run) if self.armed_close.as_ref() != Some(&run) => {
+            // The second press: sent once, and the armed state is spent
+            // with it.
+            Intent::ClosePane(run) if self.armed_close.as_ref() == Some(&run) => {
+                self.armed_close = None;
+                self.act(Intent::ClosePane(run));
+                self.rebuild(text);
+            }
+            // The first press arms it and moves the focus to 「取り消す」:
+            // the next Space of a held key cancels instead of confirming.
+            Intent::ClosePane(run) => {
                 self.armed_close = Some(run);
                 self.rebuild(text);
+                if self.close_cancel.is_some() {
+                    self.tree.set_focus(self.close_cancel);
+                }
             }
             other => self.act(other),
         }

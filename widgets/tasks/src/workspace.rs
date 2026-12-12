@@ -618,7 +618,9 @@ pub fn needs_attention(last: Option<&RunView>) -> bool {
 }
 
 /// What the last run's agent is doing, in the one word every view shows
-/// for it (and searches), separate from the person's workflow.
+/// for it (and searches), separate from the person's workflow. The words
+/// Agent Dashboard uses for the same states: 承認待ち, 入力待ち, 失敗,
+/// 実行中.
 pub fn agent_status(last: Option<&RunView>) -> &'static str {
     let Some(run) = last else {
         return "未実行";
@@ -627,19 +629,36 @@ pub fn agent_status(last: Option<&RunView>) -> &'static str {
         Liveness::Starting => "起動中",
         Liveness::Alive {
             agent: Some(AgentState::Permission),
-        } => "許可待ち",
+        } => "承認待ち",
         Liveness::Alive {
             agent: Some(AgentState::Input),
         } => "入力待ち",
         Liveness::Alive {
             agent: Some(AgentState::Error),
-        } => "エラー",
+        } => "失敗",
         Liveness::Alive {
             agent: Some(AgentState::Finished),
         } => "実行終了",
         Liveness::Alive { .. } => "実行中",
         Liveness::Gone if matches!(run.result, ResultFact::Missing) => "報告なしで終了",
         Liveness::Gone => "報告ありで終了",
+    }
+}
+
+/// The words earlier versions showed for [`agent_status`]'s state, kept
+/// searchable so that a saved search written with one still finds it:
+/// 許可待ち and エラー (before the Dashboard's words), ペイン終了 (an ended
+/// agent, before its report was told apart).
+pub fn agent_status_aliases(last: Option<&RunView>) -> &'static str {
+    match last.map(|run| &run.liveness) {
+        Some(Liveness::Alive {
+            agent: Some(AgentState::Permission),
+        }) => "許可待ち",
+        Some(Liveness::Alive {
+            agent: Some(AgentState::Error),
+        }) => "エラー",
+        Some(Liveness::Gone) => "ペイン終了",
+        _ => "",
     }
 }
 
@@ -722,7 +741,7 @@ pub fn matches_query_in(
         Source::Code => "code todo コード",
     };
     let plain = format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         task.title,
         id,
         task.body.as_deref().unwrap_or_default(),
@@ -741,6 +760,7 @@ pub fn matches_query_in(
         last.and_then(|run| run.report.as_ref())
             .map_or("", |report| report.text.as_str()),
         agent_status(last),
+        agent_status_aliases(last),
     )
     .to_lowercase();
     tokens(query).into_iter().all(|raw| {
@@ -1522,6 +1542,89 @@ mod tests {
         );
     }
 
+    /// A view saved with a state word an earlier version showed (ペイン終了,
+    /// 許可待ち, エラー) still finds the tasks in that state after it is
+    /// loaded again, as do the words shown now; neither is in the task's
+    /// own text.
+    #[test]
+    fn a_saved_view_with_an_old_state_word_still_finds_its_tasks() {
+        let temp = TempDir::new("old-state-words");
+        let path = temp.path().join("repo").join(FILE_NAME);
+        let words = [
+            ("ペイン終了", Liveness::Gone, ResultFact::Missing),
+            (
+                "ペイン終了",
+                Liveness::Gone,
+                ResultFact::Written {
+                    bytes: 1,
+                    modified: 0,
+                },
+            ),
+            (
+                "許可待ち",
+                Liveness::Alive {
+                    agent: Some(AgentState::Permission),
+                },
+                ResultFact::Missing,
+            ),
+            (
+                "承認待ち",
+                Liveness::Alive {
+                    agent: Some(AgentState::Permission),
+                },
+                ResultFact::Missing,
+            ),
+            (
+                "エラー",
+                Liveness::Alive {
+                    agent: Some(AgentState::Error),
+                },
+                ResultFact::Missing,
+            ),
+            (
+                "失敗",
+                Liveness::Alive {
+                    agent: Some(AgentState::Error),
+                },
+                ResultFact::Missing,
+            ),
+        ];
+        let mut workspace = Workspace::open(path.clone()).unwrap();
+        for (at, (word, ..)) in words.iter().enumerate() {
+            workspace
+                .save_view(SavedView {
+                    id: format!("v{at}"),
+                    name: (*word).into(),
+                    query: (*word).into(),
+                    section: "all".into(),
+                    layout: "list".into(),
+                    ..SavedView::default()
+                })
+                .unwrap();
+        }
+        let loaded = Workspace::open(path).unwrap();
+        let task = local("t-1", "Plain title");
+        let meta = TaskMeta::default();
+        for (at, (word, liveness, result)) in words.into_iter().enumerate() {
+            let view = &loaded.data().views[at];
+            assert_eq!(view.query, word);
+            let run = run_view(&task.r#ref, liveness.clone(), result);
+            assert!(
+                matches_query(&view.query, &task, Some(&run), &meta),
+                "{word} no longer finds a {liveness:?} run"
+            );
+            let other = run_view(
+                &task.r#ref,
+                Liveness::Alive { agent: None },
+                ResultFact::Missing,
+            );
+            assert!(
+                !matches_query(&view.query, &task, Some(&other), &meta),
+                "{word} finds a running agent"
+            );
+        }
+    }
+
     #[test]
     fn human_workflow_and_agent_attention_are_independent() {
         let task = local("t-1", "Waiting for a person");
@@ -1541,7 +1644,7 @@ mod tests {
             Workflow::InReview
         );
         assert!(needs_attention(Some(&run)));
-        assert_eq!(agent_status(Some(&run)), "許可待ち");
+        assert_eq!(agent_status(Some(&run)), "承認待ち");
         assert!(matches_query(
             "state:in_review attention:true",
             &task,

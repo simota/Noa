@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.39] - 2026-12-13
+
+The cursor takes Ghostty's colour, opacity and size keys, and three of
+noa's own for unfocused panes and a gliding cursor.
+
+### Added
+
+- `cursor-text`, `cursor-opacity`, `adjust-cursor-thickness` and
+  `adjust-cursor-height`, as in Ghostty; `cursor-color` and `cursor-text`
+  also take `cell-foreground` and `cell-background`. (#368)
+- `cursor-style-unfocused` and `cursor-color-unfocused` set the cursor of a
+  pane without the keyboard; `none` hides it. (#368)
+- `cursor-animation = smooth` glides a focused cursor between cells over
+  100ms. (#368)
+- Settings › Cursor has a row for each new key. (#368)
+
+### Fixed
+
+- `cursor-color` colours the cursor again; it had been read but not drawn.
+  (#368)
 ## [0.9.38] - 2026-12-12
 
 The board gains ten views, and the board, the app's surfaces and every

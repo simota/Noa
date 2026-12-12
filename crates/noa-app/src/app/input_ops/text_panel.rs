@@ -28,9 +28,13 @@ impl App {
                 pane_id,
                 None,
                 self.proxy.clone(),
+                self.config.font_size,
             ) {
                 Ok(panel) => self.text_panel = Some(panel),
-                Err(err) => log::warn!("could not open agent workflow guide: {err}"),
+                Err(err) => {
+                    log::warn!("could not open agent workflow guide: {err}");
+                    self.show_error_toast(format!("Could not open Agent Workflows: {err}"));
+                }
             }
         }
     }
@@ -131,9 +135,13 @@ impl App {
                 pane_id,
                 None,
                 self.proxy.clone(),
+                self.config.font_size,
             ) {
                 Ok(panel) => self.text_panel = Some(panel),
-                Err(err) => log::warn!("could not open file preview: {err}"),
+                Err(err) => {
+                    log::warn!("could not open file preview: {err}");
+                    self.show_error_toast(format!("Could not open the file preview: {err}"));
+                }
             }
         }
     }
@@ -278,9 +286,13 @@ impl App {
             pane_id,
             process,
             self.proxy.clone(),
+            self.config.font_size,
         ) {
             Ok(panel) => self.text_panel = Some(panel),
-            Err(err) => log::warn!("could not open text panel: {err}"),
+            Err(err) => {
+                log::warn!("could not open text panel: {err}");
+                self.show_error_toast(format!("Could not open the text panel: {err}"));
+            }
         }
     }
 
@@ -307,8 +319,9 @@ impl App {
         if process != current_process {
             #[cfg(target_os = "macos")]
             if let Some(panel) = &self.text_panel {
-                panel.set_title(
-                    "Destination process changed — close and reopen Compose Prompt to review",
+                panel.show_error(
+                    "The pane now runs a different program, so nothing was pasted. \
+                     Close and reopen Compose Prompt to review the destination.",
                 );
             }
             return;

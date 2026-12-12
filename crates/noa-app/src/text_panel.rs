@@ -10,6 +10,21 @@ pub(crate) enum TextPanelMode {
     Guide,
 }
 
+/// The panel's `(code, prose, heading)` point sizes for the terminal's
+/// configured `font_size` (OVL-3): the same 14 / 15 / 18 proportions the
+/// panel had at the default 14pt, scaled with the person's setting.
+pub(crate) fn panel_font_sizes(font_size: f32) -> (f64, f64, f64) {
+    let code = f64::from(font_size.clamp(9.0, 48.0));
+    (code, code * 15.0 / 14.0, code * 18.0 / 14.0)
+}
+
+/// The Compose Prompt's send button title, with its key (OVL-2).
+pub(crate) const PASTE_BUTTON_TITLE: &str = "Paste to Pane  \u{2318}\u{21a9}";
+
+/// Shown in the panel's status line when a draft is over [`TEXT_LIMIT`].
+pub(crate) const TEXT_LIMIT_ERROR: &str =
+    "Prompt exceeds 1 MiB \u{2014} shorten it before pasting or closing";
+
 pub(crate) fn bounded_text(text: &str) -> String {
     let mut end = text.len().min(TEXT_LIMIT);
     while !text.is_char_boundary(end) {
@@ -79,6 +94,9 @@ mod native {
         mode: super::TextPanelMode,
         blocks: Vec<std::ops::Range<usize>>,
         block_index: Cell<usize>,
+        /// One line beside the buttons for what went wrong (OVL-2) — the
+        /// window title stays the panel's name.
+        status: Retained<AnyObject>,
     }
 
     define_class!(
@@ -140,13 +158,30 @@ mod native {
 
         fn check_length(&self) -> bool {
             if self.ivars().editable && self.text().len() > super::TEXT_LIMIT {
-                unsafe {
-                    let window: *mut AnyObject = msg_send![&*self.ivars().text_view, window];
-                    let _: () = msg_send![window, setTitle: &*NSString::from_str("Prompt exceeds 1 MiB — shorten it before pasting or closing")];
-                }
+                self.show_error(super::TEXT_LIMIT_ERROR);
                 return false;
             }
+            self.show_error("");
             true
+        }
+
+        /// Show `message` in the status line in the system's error red,
+        /// behind a "⚠" so it is not colour alone, and speak it; an empty
+        /// message clears the line.
+        fn show_error(&self, message: &str) {
+            let status = &*self.ivars().status;
+            let text = if message.is_empty() {
+                String::new()
+            } else {
+                format!("\u{26a0} {message}")
+            };
+            // SAFETY: main-thread AppKit calls on a retained NSTextField.
+            unsafe {
+                let _: () = msg_send![status, setStringValue: &*NSString::from_str(&text)];
+            }
+            if !text.is_empty() {
+                announce(&text);
+            }
         }
 
         fn send(&self, paste: bool) {
@@ -164,6 +199,50 @@ mod native {
                 text: self.text(),
                 paste,
             });
+        }
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSAccessibilityAnnouncementRequestedNotification: *const AnyObject;
+        static NSAccessibilityAnnouncementKey: *const AnyObject;
+        static NSAccessibilityPriorityKey: *const AnyObject;
+        fn NSAccessibilityPostNotificationWithUserInfo(
+            element: *mut AnyObject,
+            notification: *const AnyObject,
+            user_info: *mut AnyObject,
+        );
+    }
+
+    /// Ask VoiceOver to speak `text` at high priority
+    /// (`NSAccessibilityPriorityHigh`), posted on `NSApp`.
+    fn announce(text: &str) {
+        const AX_PRIORITY_HIGH: isize = 90;
+        // SAFETY: main-thread AppKit calls; the dictionary and number are
+        // autoreleased, and every pointer is checked before use.
+        unsafe {
+            let (Some(dict_class), Some(num_class), Some(app_class)) = (
+                AnyClass::get(c"NSMutableDictionary"),
+                AnyClass::get(c"NSNumber"),
+                AnyClass::get(c"NSApplication"),
+            ) else {
+                return;
+            };
+            let dict: *mut AnyObject = msg_send![dict_class, dictionary];
+            let priority: *mut AnyObject =
+                msg_send![num_class, numberWithInteger: AX_PRIORITY_HIGH];
+            let app: *mut AnyObject = msg_send![app_class, sharedApplication];
+            if dict.is_null() || priority.is_null() || app.is_null() {
+                return;
+            }
+            let text = NSString::from_str(text);
+            let _: () = msg_send![dict, setObject: &*text, forKey: NSAccessibilityAnnouncementKey];
+            let _: () = msg_send![dict, setObject: priority, forKey: NSAccessibilityPriorityKey];
+            NSAccessibilityPostNotificationWithUserInfo(
+                app,
+                NSAccessibilityAnnouncementRequestedNotification,
+                dict,
+            );
         }
     }
 
@@ -189,7 +268,9 @@ mod native {
             pane_id: PaneId,
             process: Option<String>,
             proxy: EventLoopProxy<UserEvent>,
+            font_size: f32,
         ) -> io::Result<Self> {
+            let (code_pt, prose_pt, heading_pt) = super::panel_font_sizes(font_size);
             let editable = mode == super::TextPanelMode::Compose;
             let class = |name| {
                 AnyClass::get(name)
@@ -200,6 +281,8 @@ mod native {
             let text_class = class(c"NSTextView")?;
             let button_class = class(c"NSButton")?;
             let font_class = class(c"NSFont")?;
+            let label_class = class(c"NSTextField")?;
+            let color_class = class(c"NSColor")?;
             let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
             let text = super::bounded_text(text);
 
@@ -242,7 +325,7 @@ mod native {
                 let _: () = msg_send![container, setWidthTracksTextView: true];
                 let _: () = msg_send![container, setContainerSize: NSSize::new(708.0, f64::MAX)];
                 let font: *mut AnyObject =
-                    msg_send![font_class, monospacedSystemFontOfSize: 14.0_f64, weight: 0.0_f64];
+                    msg_send![font_class, monospacedSystemFontOfSize: code_pt, weight: 0.0_f64];
                 let _: () = msg_send![&*text_view, setFont: font];
                 let _: () = msg_send![&*text_view, setString: &*NSString::from_str(&text)];
                 let _: () = msg_send![&*scroll, setDocumentView: &*text_view];
@@ -256,7 +339,7 @@ mod native {
                     mode,
                     super::TextPanelMode::Output | super::TextPanelMode::Guide
                 ) {
-                    let prose: *mut AnyObject = msg_send![font_class, systemFontOfSize: 15.0_f64];
+                    let prose: *mut AnyObject = msg_send![font_class, systemFontOfSize: prose_pt];
                     let _: () = msg_send![&*text_view, setFont: prose];
                     for block in &blocks {
                         let _: () = msg_send![&*text_view, setFont: font, range: NSRange::new(block.start, block.end - block.start)];
@@ -270,12 +353,33 @@ mod native {
                             && !blocks.iter().any(|block| block.contains(&offset))
                         {
                             let heading: *mut AnyObject =
-                                msg_send![font_class, boldSystemFontOfSize: 18.0_f64];
+                                msg_send![font_class, boldSystemFontOfSize: heading_pt];
                             let _: () = msg_send![&*text_view, setFont: heading, range: NSRange::new(offset, length)];
                         }
                         offset += length;
                     }
                 }
+                // The status line between the left buttons and the action
+                // button: empty until something fails (OVL-2).
+                let status_x = if !editable && mode != super::TextPanelMode::Guide {
+                    295.0
+                } else {
+                    125.0
+                };
+                let status: Retained<AnyObject> = Retained::retain(msg_send![
+                    label_class,
+                    wrappingLabelWithString: &*NSString::from_str("")
+                ])
+                .ok_or_else(|| io::Error::other("could not create the status line"))?;
+                let _: () =
+                    msg_send![&*status, setFrame: rect(status_x, 10.0, 482.0 - status_x, 36.0)];
+                let _: () = msg_send![&*status, setAutoresizingMask: 2_usize];
+                let _: () = msg_send![&*status, setMaximumNumberOfLines: 2_isize];
+                let red: *mut AnyObject = msg_send![color_class, systemRedColor];
+                let _: () = msg_send![&*status, setTextColor: red];
+                let small: *mut AnyObject = msg_send![font_class, systemFontOfSize: 12.0_f64];
+                let _: () = msg_send![&*status, setFont: small];
+                let _: () = msg_send![content, addSubview: &*status];
                 let allocated = Delegate::alloc().set_ivars(Ivars {
                     proxy,
                     window_id,
@@ -286,6 +390,7 @@ mod native {
                     mode,
                     blocks,
                     block_index: Cell::new(0),
+                    status,
                 });
                 let delegate: Retained<Delegate> = msg_send![super(allocated), init];
                 let _: () = msg_send![&*window, setDelegate: &*delegate];
@@ -316,7 +421,13 @@ mod native {
                 let action =
                     owned(msg_send![allocated, initWithFrame: rect(490.0, 14.0, 250.0, 30.0)])?;
                 let _: () = msg_send![&*action, setAutoresizingMask: 1_usize];
-                let _: () = msg_send![&*action, setTitle: &*NSString::from_str(if editable { "Paste to Pane" } else if mode == super::TextPanelMode::File { "Copy File" } else { "Copy Next Code Block" })];
+                let _: () = msg_send![&*action, setTitle: &*NSString::from_str(if editable { super::PASTE_BUTTON_TITLE } else if mode == super::TextPanelMode::File { "Copy File" } else { "Copy Next Code Block" })];
+                if editable {
+                    // OVL-2: ⌘↩ sends without the mouse (Tab inserts a tab
+                    // in the editor, so the button is not reachable by Tab).
+                    let _: () = msg_send![&*action, setKeyEquivalent: &*NSString::from_str("\r")];
+                    let _: () = msg_send![&*action, setKeyEquivalentModifierMask: 1_usize << 20];
+                }
                 let _: () = msg_send![&*action, setBezelStyle: 1_usize];
                 let _: () = msg_send![&*action, setEnabled: editable || !delegate.ivars().blocks.is_empty()];
                 let _: () = msg_send![&*action, setTarget: &*delegate];
@@ -354,6 +465,11 @@ mod native {
             unsafe {
                 let _: () = msg_send![&*self.window, close];
             }
+        }
+
+        /// Show why the last action failed in the status line (OVL-2).
+        pub(crate) fn show_error(&self, message: &str) {
+            self.delegate.show_error(message);
         }
 
         pub(crate) fn set_title(&self, title: &str) {
@@ -431,6 +547,16 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // OVL-3: the panel follows the terminal's font size, keeping its
+    // 14 / 15 / 18 proportions at the default.
+    #[test]
+    fn panel_fonts_follow_the_terminal_font_size() {
+        assert_eq!(panel_font_sizes(14.0), (14.0, 15.0, 18.0));
+        let (code, prose, heading) = panel_font_sizes(21.0);
+        assert_eq!(code, 21.0);
+        assert!(prose > code && heading > prose);
+    }
 
     #[test]
     fn bounded_drafts_keep_utf8_intact() {

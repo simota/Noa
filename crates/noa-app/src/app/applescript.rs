@@ -366,6 +366,11 @@ impl App {
     /// (agent-automation REQ-015). Only the visible panes are listed: a
     /// zoomed tab shows just its zoomed pane.
     pub(super) fn sync_accessibility(&mut self) {
+        // The elements are native AppKit objects; elsewhere there is nothing
+        // to keep in line.
+        if !cfg!(target_os = "macos") {
+            return;
+        }
         let confirm_win = self.confirm_dialog.as_ref().map(|s| s.window_id);
         let title_win = self.tab_title_prompt.as_ref().map(|s| s.window_id);
         let palette_win = self.command_palette.as_ref().map(|s| s.window_id);
@@ -373,12 +378,6 @@ impl App {
         let remote_win = self.remote_ui.as_ref().map(|s| s.window_id);
         let theme_win = self.theme_settings.as_ref().map(|s| s.window_id);
         let monitor_win = self.process_monitor.as_ref().map(|s| s.window_id);
-        let shown_floats: Vec<(WindowId, Vec<PaneId>)> = self
-            .windows
-            .iter()
-            .filter(|(_, state)| !state.floats.is_empty())
-            .map(|(&window_id, _)| (window_id, self.expanded_visible_floats(window_id)))
-            .collect();
         let copy_pane = self
             .copy_mode
             .as_ref()
@@ -416,9 +415,7 @@ impl App {
                 .iter()
                 .filter(|(pane, _)| {
                     if state.is_float(**pane) {
-                        shown_floats
-                            .iter()
-                            .any(|(id, floats)| *id == window_id && floats.contains(pane))
+                        state.floats.laid_out(**pane)
                     } else {
                         state.zoomed.is_none_or(|zoomed| zoomed == **pane)
                     }

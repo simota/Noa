@@ -193,6 +193,9 @@ impl App {
         state.sync_return_pane();
         let float_targets =
             crate::app::floating::float_layout_targets(state, bounds, metrics, padding);
+        state
+            .floats
+            .set_laid_out(float_targets.iter().map(|(pane_id, _, _)| *pane_id));
         apply_pane_layout_live(state, &float_targets, metrics, padding);
         targets.extend(float_targets);
         // Throttled half: the scrollback-walking grid reflow + pty winsize.

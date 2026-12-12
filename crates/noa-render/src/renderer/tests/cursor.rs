@@ -580,6 +580,11 @@ fn a_shorter_block_cursor_draws_a_band_under_the_glyph() {
         .expect("cursor band");
     assert!(band < first_glyph, "the band is drawn before the glyph");
     assert_eq!(
+        rgb_from_instance(&instances[first_glyph]),
+        CELL_FG,
+        "the glyph keeps its own color: it reaches outside the band"
+    );
+    assert_eq!(
         instances[band].glyph_size[1],
         (cell_h as f32 * 0.5).round() as u16
     );
@@ -614,9 +619,13 @@ fn a_gliding_cursor_is_drawn_at_the_glide_position_not_in_its_cell() {
         .iter()
         .filter(|i| i.flags & CellInstance::FLAG_CURSOR != 0)
         .collect();
-    assert_eq!(cursor.len(), 1, "only the gliding shape, no cell fill");
+    assert_eq!(
+        cursor.len(),
+        4,
+        "a gliding block is its outline, so the text it passes stays readable; no cell fill"
+    );
     let cell_w = font.metrics().cell_w;
-    assert_eq!(cursor[0].grid_pos, [2, 0]);
+    assert!(cursor.iter().all(|i| i.grid_pos == [2, 0]));
     assert_eq!(
         cursor[0].bearing,
         [(-1.5 * cell_w).round() as i16, 0],

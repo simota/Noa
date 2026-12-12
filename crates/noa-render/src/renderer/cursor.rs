@@ -225,7 +225,8 @@ impl CursorShapeMetrics {
 
 /// `cursor-animation = smooth`: the focused cursor's shape drawn at the
 /// glide position, on top of the pane's text, while the cell under the
-/// cursor draws no cursor (see [`cursor_visual_for`]).
+/// cursor draws no cursor (see [`cursor_visual_for`]). A block glides as
+/// its outline so the text it passes over stays readable.
 pub(super) fn push_cursor_glide(
     instances: &mut Vec<CellInstance>,
     snap: &FrameSnapshot,
@@ -240,10 +241,12 @@ pub(super) fn push_cursor_glide(
         return;
     }
     let visual = match snap.cursor.style {
-        CursorStyle::BlinkingBlock | CursorStyle::SteadyBlock => CursorVisual::Block,
         CursorStyle::BlinkingUnderline | CursorStyle::SteadyUnderline => CursorVisual::Underline,
         CursorStyle::BlinkingBar | CursorStyle::SteadyBar => CursorVisual::Bar,
-        CursorStyle::BlinkingBlockHollow | CursorStyle::SteadyBlockHollow => CursorVisual::Hollow,
+        CursorStyle::BlinkingBlock
+        | CursorStyle::SteadyBlock
+        | CursorStyle::BlinkingBlockHollow
+        | CursorStyle::SteadyBlockHollow => CursorVisual::Hollow,
     };
     let (x, y) = (snap.cursor.x, snap.cursor.y);
     let Some(cell) = snap

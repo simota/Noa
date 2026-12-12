@@ -241,8 +241,7 @@ pub(super) fn rebuild_row_instances(
             cursor_block_fill.then(|| cursor_colors(theme, snap, cell_text_rgb, cell_bg_rgb));
         let (bg_rgb, text_base_rgb) = match block_colors {
             Some(colors) if cursor_block_full_cell => (colors.fill, colors.text),
-            Some(colors) => (under_bg_rgb, colors.text),
-            None => (under_bg_rgb, under_text_rgb),
+            _ => (under_bg_rgb, under_text_rgb),
         };
 
         // Background quad: skip when it's the plain default bg (the
@@ -416,7 +415,7 @@ pub(super) fn rebuild_row_instances(
             selected,
             active_search,
             search_match,
-            cursor: cursor_block_fill,
+            cursor: full_cell_cursor,
             color: to_u8_color(text_color),
         });
     }

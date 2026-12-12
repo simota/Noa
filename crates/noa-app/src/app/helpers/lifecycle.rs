@@ -53,15 +53,27 @@ pub(crate) fn close_confirm_plural(running_programs: usize, scope: &str, questio
     }
 }
 
+/// A tab's own panes that close with it, from its panes (`true` for a
+/// float) and `closing_floats`, the floats that close along: every split
+/// pane, and only those floats (a window float carried to another tab is
+/// not lost).
+pub(crate) fn panes_closing_with_tab(
+    panes: impl IntoIterator<Item = (PaneId, bool)>,
+    closing_floats: &[PaneId],
+) -> Vec<PaneId> {
+    panes
+        .into_iter()
+        .filter(|(pane, float)| !float || closing_floats.contains(pane))
+        .map(|(pane, _)| pane)
+        .collect()
+}
+
 /// The close-tab confirmation: what stops first, then which tab, so a card
-/// cut at its right edge still shows what will be lost. `programs` are the
-/// names of the running programs known by name (a pane whose process name is
-/// not resolved yet still counts in `running_programs`).
-pub(crate) fn close_tab_confirm_message(
-    title: &str,
-    running_programs: usize,
-    programs: &[String],
-) -> String {
+/// cut at its right edge still shows what will be lost. `programs` has one
+/// entry per running program that ends, its name when known (a pane whose
+/// process name is not resolved yet is `None` and still counts).
+pub(crate) fn close_tab_confirm_message(title: &str, programs: &[Option<String>]) -> String {
+    let running_programs = programs.len();
     const TITLE_CHARS: usize = 32;
     let mut shown: String = title.chars().take(TITLE_CHARS).collect();
     if title.chars().nth(TITLE_CHARS).is_some() {
@@ -73,7 +85,7 @@ pub(crate) fn close_tab_confirm_message(
         format!("tab \u{201C}{shown}\u{201D}")
     };
     let mut names: Vec<&str> = Vec::new();
-    for name in programs {
+    for name in programs.iter().flatten() {
         if !names.contains(&name.as_str()) {
             names.push(name);
         }

@@ -1159,13 +1159,13 @@ fn search_prompt_has_no_matches(buffer: &str, search: &SearchState) -> bool {
 }
 
 /// The trailing status suffix of the search prompt. While the typed text
-/// differs from the last searched query (the search is still running) it is
-/// ` …`, so the previous query's count is never shown as this one's
-/// (SRCH-2). A searched query with no hits gets a readable state instead of
-/// an ambiguous `0/0`; otherwise the suffix is the 1-based active index /
-/// total match count.
+/// differs from the last searched query (the search is still running, the
+/// first one included) it is ` …`, so no count is shown before this query
+/// has one (SRCH-2, R-12). A searched query with no hits gets a readable
+/// state instead of an ambiguous `0/0`; otherwise the suffix is the 1-based
+/// active index / total match count (`0/0` for the empty prompt).
 pub(super) fn search_prompt_suffix(buffer: &str, search: &SearchState) -> String {
-    if !search.query().is_empty() && buffer != search.query() {
+    if buffer != search.query() {
         return " \u{2026}".to_string();
     }
     if search_prompt_has_no_matches(buffer, search) {

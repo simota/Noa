@@ -131,7 +131,10 @@ fn the_help_names_the_scopes_the_attention_filter_and_the_tabs() {
         filter.contains("state:要対応 = 承認・入力・失敗"),
         "{filter}"
     );
-    assert!(filter.contains("need:any = 通知・静止も含む"), "{filter}");
+    assert!(
+        filter.contains("need:any = 通知・出力なしも含む"),
+        "{filter}"
+    );
     assert_eq!(
         title_of("T"),
         "タブを切り替え（一覧 / 統計 / マップ / タイムライン）"

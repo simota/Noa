@@ -83,7 +83,7 @@ fn match_qualified(worker: &Worker, term: &str) -> Option<bool> {
             }
             "finished" | "done" | "完了" | "終了" => worker.state == State::Finished,
             "error" | "fail" | "failure" | "失敗" => worker.state == State::Error,
-            "quiet" | "静止" => worker.quiet,
+            "quiet" | "静止" | "出力なし" => worker.quiet,
             "closed" | "閉じた" => worker.is_closed(),
             "waiting" | "要対応" => worker.needs_attention(),
             _ => false,
@@ -93,7 +93,7 @@ fn match_qualified(worker: &Worker, term: &str) -> Option<bool> {
             "question" | "質問" => worker.need() == Some(Need::Question),
             "failure" | "失敗" => worker.need() == Some(Need::Failure),
             "notice" | "通知" => worker.need() == Some(Need::Notice),
-            "quiet" | "静止" => worker.need() == Some(Need::Quiet),
+            "quiet" | "静止" | "出力なし" => worker.need() == Some(Need::Quiet),
             "decision" | "判断待ち" => worker
                 .need()
                 .is_some_and(|n| n.tier() == crate::fleet::Tier::Decision),

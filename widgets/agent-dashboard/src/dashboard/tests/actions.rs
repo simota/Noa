@@ -31,6 +31,7 @@ fn structured_filter_supports_qualifiers_and_negation() {
     assert_eq!(matching("state:input"), set(&[16]));
     assert_eq!(matching("state:error"), set(&[19]));
     assert_eq!(matching("state:quiet"), set(&[13]));
+    assert_eq!(matching("state:出力なし"), set(&[13]), "the word the rows say");
     assert_eq!(matching("state:waiting"), set(&[14, 15, 16, 19]));
 
     assert_eq!(matching("need:approval"), set(&[14, 15]));

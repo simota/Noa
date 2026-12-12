@@ -1369,11 +1369,32 @@ pub(crate) fn wants_help(args: &[String]) -> bool {
     )
 }
 
+/// `board --help`: the board takes no free text, so a help flag anywhere
+/// after it asks for the board's part of [`USAGE`].
+fn wants_board_help(args: &[String]) -> bool {
+    args.first().is_some_and(|name| name == "board")
+        && args[1..].iter().any(|arg| arg == "--help" || arg == "-h")
+}
+
+/// The `board` lines of [`USAGE`].
+fn board_usage() -> String {
+    USAGE
+        .lines()
+        .skip_while(|line| !line.starts_with("  board "))
+        .take_while(|line| !line.starts_with("  timeline "))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 /// Run `Noa +ctl` with the arguments after `+ctl`; returns the exit status.
 pub(crate) fn run(args: &[String]) -> i32 {
     if args.is_empty() || wants_help(args) {
         print!("{USAGE}");
         return if args.is_empty() { EXIT_ERROR } else { EXIT_OK };
+    }
+    if wants_board_help(args) {
+        print!("{}", board_usage());
+        return EXIT_OK;
     }
     let command = match parse_args(args) {
         Ok(command) => command,
@@ -8325,6 +8346,21 @@ mod tests {
         assert!(wants_help(&args(&["help"])));
         assert!(!wants_help(&args(&["spawn", "--", "claude", "--help"])));
         assert!(!wants_help(&args(&["send", "8", "-h"])));
+    }
+
+    // BD-6: `+ctl board --help` printed `unknown option`.
+    #[test]
+    fn board_help_prints_the_board_usage() {
+        assert!(wants_board_help(&args(&["board", "--help"])));
+        assert!(wants_board_help(&args(&["board", "--open", "-h"])));
+        assert!(!wants_board_help(&args(&["send", "8", "--help"])));
+        let usage = board_usage();
+        assert!(
+            usage.trim_start().starts_with("board [--of PANE|self]"),
+            "{usage}"
+        );
+        assert!(usage.contains("board --open"), "{usage}");
+        assert!(!usage.contains("timeline context"), "{usage}");
     }
 
     #[test]

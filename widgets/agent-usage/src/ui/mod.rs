@@ -335,6 +335,9 @@ pub struct AgentUsage {
     built_states: Vec<Option<SourceState>>,
     /// The statistics tables' sideways scroll views, kept across rebuilds.
     stats_scrolls: stats::Scrolls,
+    /// A key just ran a shortcut: the text the platform sends after the key
+    /// is not typed (`/` would land in the project search it opened).
+    swallow_text: bool,
 }
 
 impl AgentUsage {
@@ -468,6 +471,7 @@ impl AgentUsage {
             built_minute: None,
             built_states: Vec::new(),
             stats_scrolls: Vec::new(),
+            swallow_text: false,
         };
         // Nothing is laid out yet: any store serves the first build.
         screen.poll(true, &mut TextStore::new(Default::default()));
@@ -898,6 +902,11 @@ impl Screen for AgentUsage {
     }
 
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        match &event {
+            Event::Text(_) if std::mem::take(&mut self.swallow_text) => return,
+            Event::ModifiersChanged(_) => {}
+            _ => self.swallow_text = false,
+        }
         if let Event::KeyDown {
             key: Key::Escape, ..
         } = &event
@@ -927,6 +936,7 @@ impl Screen for AgentUsage {
             && self.tree.focused() != Some(self.explorer.search)
             && self.press(typed(*c, modifiers.shift), text)
         {
+            self.swallow_text = true;
             return;
         }
         // Buttons in the pinned toolkit activate with Space. Also accept

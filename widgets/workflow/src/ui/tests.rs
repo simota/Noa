@@ -2217,3 +2217,25 @@ fn return_sends_nothing_while_the_stop_confirmation_asks() {
     assert!(action_id(&screen, |a| matches!(a, Action::Resume)).is_some());
     return_while_asking_to_stop(&mut screen, &mut text, Size::new(1280.0, 800.0));
 }
+
+#[test]
+fn a_detail_built_after_typing_offers_only_decisions_that_can_be_taken() {
+    let (mut screen, mut text) = question_screen();
+    let answer =
+        |screen: &WorkflowScreen| action_id(screen, |a| matches!(a, Action::Answer(_))).unwrap();
+    assert!(
+        !screen.tree.is_enabled(answer(&screen)),
+        "a demo never answers"
+    );
+    let field = answer_field(&screen);
+    screen.tree.set_focus(Some(field));
+    screen.dispatch(Event::Text("入力中".into()), &mut text);
+    let mut view = screen.view.clone();
+    view.run.as_mut().unwrap().updated_at += 1;
+    screen.receive(view, &mut text);
+    assert!(screen.deferred_inspector, "the detail waits for the typing");
+    screen.tree.set_focus(None);
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    assert!(!screen.deferred_inspector);
+    assert!(!screen.tree.is_enabled(answer(&screen)));
+}

@@ -3848,6 +3848,8 @@ impl Screen for WorkflowScreen {
         }
         if self.deferred_inspector && !self.text_focused() {
             self.build_inspector(text);
+            // The decisions just built are enabled only when they can be taken.
+            self.status();
         }
         let mut changed = self.tree.prepare(viewport, text).is_some();
         let refit = header::fit(&mut self.tree, &self.header.band);

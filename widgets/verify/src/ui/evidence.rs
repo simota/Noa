@@ -480,6 +480,7 @@ pub(super) fn insert(
     can_attach: bool,
     preview: &super::preview::Offer,
     images: &super::images::Cache,
+    folded: Option<bool>,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let list = scroll_column(tree, host, 8.0);
@@ -576,7 +577,9 @@ pub(super) fn insert(
         );
         actions.push((attach, Action::AttachEvidence));
     }
-    if focus.is_none() {
+    if focus.is_none()
+        && super::filter_fold(tree, list, folded, *filters != Filters::default(), actions)
+    {
         filter_bar(tree, list, session, filters, gallery, actions);
     }
     if session.evidence.is_empty() {

@@ -1485,7 +1485,7 @@ fn at_150_percent_the_smallest_window_shows_the_criteria_to_confirm() {
     let mut text = TextStore::new(Default::default());
     lay_out_with_text(&mut screen, SMALLEST, &mut text);
     // The composer gives its room to the criteria, its draft kept.
-    assert!(screen.composer_short);
+    assert!(screen.pane_short);
     assert!(!screen.tree.is_hidden(screen.composer.unfold));
     let center = screen.tree.window_rect(screen.center_host).unwrap();
     assert!(center.height >= 160.0, "{center:?}");
@@ -1568,10 +1568,46 @@ fn a_statement_wraps_across_its_card_and_return_breaks_no_line() {
 }
 
 #[test]
+fn at_150_percent_the_smallest_window_folds_the_defect_filters_over_the_list() {
+    if !at_large_text(
+        "ui::tests::at_150_percent_the_smallest_window_folds_the_defect_filters_over_the_list",
+    ) {
+        return;
+    }
+    let mut screen = Verify::demo().with_view(Some(CenterTab::Defects), None);
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert!(screen.pane_short);
+    assert!(
+        !acts(&screen)
+            .iter()
+            .any(|a| matches!(a, Action::ToggleSeverity(_)))
+    );
+    let center = screen.tree.window_rect(screen.center_host).unwrap();
+    let first = widget_for(&screen, &Action::SelectDefect(Some("D1".into()))).unwrap();
+    let card = screen.tree.window_rect(first).unwrap();
+    assert!(
+        card.y + 40.0 < center.bottom(),
+        "D1 at {card:?} under {center:?}"
+    );
+    press_button_with_text(&mut screen, &Action::OpenFilters(true), &mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert!(
+        acts(&screen)
+            .iter()
+            .any(|a| matches!(a, Action::ToggleSeverity(_)))
+    );
+    assert_eq!(
+        screen.tree.focused(),
+        widget_for(&screen, &Action::OpenFilters(false))
+    );
+}
+
+#[test]
 fn a_tall_pane_keeps_the_whole_composer() {
     let mut screen = Verify::demo_held();
     lay_out(&mut screen, SMALLEST);
-    assert!(!screen.composer_short);
+    assert!(!screen.pane_short);
     assert!(!screen.tree.is_hidden(screen.composer.area));
     assert!(screen.tree.is_hidden(screen.composer.fold));
 }

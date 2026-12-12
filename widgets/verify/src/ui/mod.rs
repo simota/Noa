@@ -110,6 +110,8 @@ pub enum Action {
     ShowPast,
     /// Opens the folded composer (追加指示を書く…) or folds it (畳む).
     OpenComposer(bool),
+    /// Opens or folds the filters of a short evidence or defects tab.
+    OpenFilters(bool),
     /// Fills the start view to verify again what the verification shown
     /// (`None`) or the one stored in the folder verified, as it was set up.
     VerifyAgain(Option<PathBuf>),
@@ -387,8 +389,11 @@ pub struct Verify {
     attach: evidence::AttachParts,
     right_host: WidgetId,
     composer: composer::Parts,
-    /// The center pane is too short for the whole composer.
-    composer_short: bool,
+    /// The center pane is too short for the whole composer and the filter
+    /// panels: they fold to one line each.
+    pane_short: bool,
+    /// The person opened the folded filters of the evidence or defects tab.
+    filters_open: bool,
     /// The criteria × verifier grid fits the center pane (else each
     /// criterion lists its results under it).
     matrix_grid: bool,
@@ -719,7 +724,8 @@ impl Verify {
             attach,
             right_host,
             composer,
-            composer_short: false,
+            pane_short: false,
+            filters_open: false,
             matrix_grid: true,
             composer_open: false,
             status,
@@ -1200,6 +1206,7 @@ impl Verify {
                     can_attach,
                     &preview_offer,
                     &self.thumbnails,
+                    self.pane_short.then_some(self.filters_open),
                     &mut self.actions,
                 );
             }
@@ -1209,6 +1216,7 @@ impl Verify {
                 &session,
                 &self.defect_filters,
                 selected_defect,
+                self.pane_short.then_some(self.filters_open),
                 &mut self.actions,
             ),
             CenterTab::Report => report::insert(
@@ -1392,7 +1400,7 @@ impl Verify {
         composer::show(
             &mut self.tree,
             &self.composer,
-            self.composer_short,
+            self.pane_short,
             self.composer_open,
         );
     }
@@ -1418,21 +1426,21 @@ impl Verify {
         self.tab == CenterTab::Criteria && !session.rounds.is_empty()
     }
 
-    /// Folds or unfolds the composer for the center pane's height: once the
-    /// pane is laid out, and only while it is shown. `true` when it changed.
-    fn fit_composer(&mut self) -> bool {
+    /// Whether the center pane is short, once laid out and while shown: the
+    /// composer and the filter panels fold then. `true` when it changed.
+    fn fit_pane_height(&mut self) -> bool {
         let center = self.pane_roots[1];
-        if self.tree.is_hidden(center) || self.tree.is_hidden(self.composer.root) {
+        if self.tree.is_hidden(center) {
             return false;
         }
         let Some(height) = self.tree.layout(center).map(|l| l.rect.height) else {
             return false;
         };
         let short = height < crate::appearance::font(COMPOSER_ROOM);
-        if short == self.composer_short {
+        if short == self.pane_short {
             return false;
         }
-        self.composer_short = short;
+        self.pane_short = short;
         let typing = self.tree.focused().is_some_and(|id| {
             [
                 self.composer.area,
@@ -1448,7 +1456,7 @@ impl Verify {
         composer::show(
             &mut self.tree,
             &self.composer,
-            self.composer_short,
+            self.pane_short,
             self.composer_open,
         );
         true
@@ -2029,9 +2037,14 @@ impl Verify {
                 _ => self.open(Open::File(dir)),
             },
             Action::ShowPast => start::show_past(&mut self.tree, &self.start),
+            Action::OpenFilters(open) => {
+                self.filters_open = open;
+                self.rebuild(text);
+                self.focus_action(&Action::OpenFilters(!open), 0);
+            }
             Action::OpenComposer(open) => {
                 self.composer_open = open;
-                composer::show(&mut self.tree, &self.composer, self.composer_short, open);
+                composer::show(&mut self.tree, &self.composer, self.pane_short, open);
                 self.tree.set_focus(Some(if open {
                     self.composer.area
                 } else {
@@ -2663,7 +2676,8 @@ impl Screen for Verify {
         if chrome::header::fit(&mut self.tree, &self.header) {
             changed |= self.tree.prepare(viewport, text).is_some();
         }
-        if self.fit_composer() {
+        if self.fit_pane_height() {
+            self.rebuild(text);
             changed |= self.tree.prepare(viewport, text).is_some();
         }
         if self.fit_matrix() {
@@ -2944,6 +2958,40 @@ pub(super) fn severity_tag(tree: &mut UiTree, parent: WidgetId, severity: Severi
     };
     let id = tree.insert(Some(parent), Tag::new(text).tone(severity_tone(severity)));
     tree.set_accessible_label(id, format!("重大度: {}", severity.label()));
+}
+
+/// The fold of a filter panel in a short pane (`folded` is `Some(open)`):
+/// one button that opens or folds it, and whether conditions apply. `true`
+/// when the panel is to be drawn.
+pub(super) fn filter_fold(
+    tree: &mut UiTree,
+    list: WidgetId,
+    folded: Option<bool>,
+    applied: bool,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> bool {
+    let Some(open) = folded else {
+        return true;
+    };
+    let row = tree.insert(
+        Some(list),
+        Container::wrapping_row(8.0, 4.0).align_items(noa_gpui_core::style::AlignItems::CENTER),
+    );
+    let toggle = tree.insert(
+        Some(row),
+        noa_gpui_core::widgets::Button::new(if open {
+            "絞り込み条件を閉じる"
+        } else {
+            "絞り込み条件を開く"
+        })
+        .control_size(ControlSize::Small)
+        .selected(open),
+    );
+    actions.push((toggle, Action::OpenFilters(!open)));
+    if applied {
+        state(tree, row, "条件を適用中", Tone::Warning);
+    }
+    open
 }
 
 pub(super) fn severity_tone(severity: Severity) -> Tone {

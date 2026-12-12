@@ -190,10 +190,24 @@ pub(super) fn insert(
     session: &Session,
     filters: &Filters,
     selected: Option<&str>,
+    folded: Option<bool>,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let list = scroll_column(tree, host, 8.0);
     keep_scroll(tree, list, session, "defects");
+    if super::filter_fold(tree, list, folded, *filters != Filters::default(), actions) {
+        filter_panel(tree, list, session, filters, actions);
+    }
+    defect_list(tree, list, session, filters, selected, actions);
+}
+
+fn filter_panel(
+    tree: &mut UiTree,
+    list: WidgetId,
+    session: &Session,
+    filters: &Filters,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
     let bar = tree.insert(
         Some(list),
         Container::column()
@@ -279,7 +293,16 @@ pub(super) fn insert(
             actions,
         );
     }
+}
 
+fn defect_list(
+    tree: &mut UiTree,
+    list: WidgetId,
+    session: &Session,
+    filters: &Filters,
+    selected: Option<&str>,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
     let shown = shown(session, filters);
     if session.defects.is_empty() {
         note(

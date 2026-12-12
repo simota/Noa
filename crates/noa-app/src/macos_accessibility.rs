@@ -76,6 +76,12 @@ pub(crate) fn search_ax_summary(
     }
 }
 
+/// Whether `summary` ([`search_ax_summary`]) reports a result rather than a
+/// search still running or an empty prompt.
+pub(crate) fn search_settled(summary: &str) -> bool {
+    summary.contains(": ") && !summary.ends_with(": searching")
+}
+
 /// A pane's accessibility title: its name, then its state, then the search,
 /// each after an em dash, so VoiceOver reads who waits before the search.
 pub(crate) fn pane_ax_title(name: &str, status: Option<&str>, search: Option<&str>) -> String {
@@ -126,6 +132,8 @@ pub(crate) struct WindowAx {
     elements: Vec<(u64, objc2::rc::Retained<imp::TerminalAxElement>)>,
     #[cfg(target_os = "macos")]
     container: Option<objc2::rc::Retained<imp::TerminalAxContainer>>,
+    /// The tab overview's tiles while it is up over this window (PANE-1).
+    pub(crate) overview: crate::macos_overview_ax::OverviewAx,
 }
 
 impl WindowAx {
@@ -237,7 +245,9 @@ mod imp {
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    use super::{AxPane, WindowAx, cursor_viewport_row, pane_ax_title, pane_is_focused};
+    use super::{
+        AxPane, WindowAx, cursor_viewport_row, pane_ax_title, pane_is_focused, search_settled,
+    };
     use crate::macos_applescript::{terminal_contents, terminal_selection};
 
     #[link(name = "AppKit", kind = "framework")]
@@ -523,9 +533,16 @@ mod imp {
                 .map(|(_, element)| element.clone());
             let element = match existing {
                 Some(element) => {
-                    let retitled = {
+                    let (retitled, settled_search) = {
                         let state = element.ivars().borrow();
-                        state.status != pane.status || state.search != pane.search
+                        let settled = (state.search != pane.search)
+                            .then(|| pane.search.as_deref().filter(|s| search_settled(s)))
+                            .flatten()
+                            .map(str::to_string);
+                        (
+                            state.status != pane.status || state.search != pane.search,
+                            settled,
+                        )
                     };
                     {
                         let mut state = element.ivars().borrow_mut();
@@ -539,6 +556,12 @@ mod imp {
                     if retitled {
                         // SAFETY: reading AppKit's static notification name.
                         post(&element, unsafe { NSAccessibilityTitleChangedNotification });
+                    }
+                    // The keyboard stays on the pane while the prompt is
+                    // typed into, so a new result is spoken, not only
+                    // retitled; "searching" steps are not.
+                    if let Some(summary) = settled_search {
+                        crate::macos_sidebar_ax::announce(&summary);
                     }
                     element
                 }
@@ -670,6 +693,9 @@ mod tests {
         );
         let typing = search_ax_summary("food", "foo", 12, Some(1));
         assert_eq!(typing, "find \u{201C}food\u{201D}: searching");
+        assert!(!search_settled(&typing));
+        assert!(search_settled(&second));
+        assert!(!search_settled(&search_ax_summary("", "", 0, None)));
         assert_ne!(
             ax_layout(&[searching(&second)]),
             ax_layout(&[searching(&typing)])

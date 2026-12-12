@@ -135,6 +135,62 @@ impl App {
         }
     }
 
+    /// A tile pressed through the accessibility tree: go to its tab, as
+    /// Return on the selected tile does. Ignored once the Overview is gone.
+    pub(in crate::app) fn press_overview_tile(&mut self, tab: WindowId) {
+        if self.overview_visible {
+            self.focus_tile_from_overview(tab, None);
+        }
+    }
+
+    /// Bring the host window's accessibility tiles in line with the page
+    /// drawn (`slice`, laid out at `rects`): each tile named by its number,
+    /// its tab's title and its state word, the selected one selected.
+    pub(in crate::app) fn sync_overview_accessibility(
+        &mut self,
+        slice: &[WindowId],
+        rects: &[split_tree::Rect],
+    ) {
+        let Some(host) = self.overview_host() else {
+            return;
+        };
+        let selected = self
+            .overview_window
+            .as_ref()
+            .map_or(0, |overview| overview.selected);
+        let tiles: Vec<crate::macos_overview_ax::AxTile> = slice
+            .iter()
+            .zip(rects)
+            .enumerate()
+            .map(|(index, (&tab, &rect))| {
+                let title = self.overview_tab_label(tab).unwrap_or_default();
+                let state = self
+                    .overview_tab_status(tab)
+                    .map(|(status, word)| overview_state_word(status, word));
+                crate::macos_overview_ax::AxTile {
+                    tab,
+                    label: crate::macos_overview_ax::tile_label(index + 1, &title, state),
+                    selected: index == selected,
+                    rect,
+                }
+            })
+            .collect();
+        self.sync_overview_ax_tiles(host, tiles);
+    }
+
+    /// Show `tiles` as `host`'s overview elements; none clears them.
+    pub(in crate::app) fn sync_overview_ax_tiles(
+        &mut self,
+        host: WindowId,
+        tiles: Vec<crate::macos_overview_ax::AxTile>,
+    ) {
+        let proxy = self.proxy.clone();
+        if let Some(state) = self.windows.get_mut(&host) {
+            let scale = state.window.scale_factor();
+            state.ax.overview.sync(&state.window, scale, tiles, &proxy);
+        }
+    }
+
     /// Close a tile's tab from the Overview (REQ-OV-13). With nothing
     /// running the tab closes at once and the Overview stays open, its tile
     /// removed and the grid relaid out (the REQ-OV-9 path). With programs
@@ -497,6 +553,17 @@ impl App {
     }
 }
 
+/// The word a tile's state is read out with: the agent's own word for what
+/// it waits on, else the tile mark's meaning.
+fn overview_state_word(status: TileStatus, word: Option<&'static str>) -> &'static str {
+    match (status, word) {
+        (_, Some(word)) => word,
+        (TileStatus::Attention, None) => "needs attention",
+        (TileStatus::Bell, None) => "bell",
+        (TileStatus::Busy, None) => "running",
+    }
+}
+
 /// Whether a held key may run `command` again in the Overview: closing a
 /// tab may not, or the tile that moves into the selected slot would close
 /// on the next repeat.
@@ -532,6 +599,17 @@ pub(in crate::app) fn overview_command_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PANE-1: a tile with no agent word still reads its mark's meaning.
+    #[test]
+    fn a_tile_state_reads_the_agent_word_or_the_marks_meaning() {
+        assert_eq!(
+            overview_state_word(TileStatus::Attention, Some("approval needed")),
+            "approval needed"
+        );
+        assert_eq!(overview_state_word(TileStatus::Bell, None), "bell");
+        assert_eq!(overview_state_word(TileStatus::Busy, None), "running");
+    }
 
     // R-3: holding the close-tab chord closes one tab, not the next tile
     // that slides into the selected slot on each repeat.

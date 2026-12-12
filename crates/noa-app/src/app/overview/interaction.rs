@@ -118,8 +118,37 @@ impl App {
             return;
         }
         if let Some(command) = self.keybinds.resolve(&event.logical_key, self.modifiers) {
+            // The close-tab chord closes the selected tile's tab, the same
+            // as its ✕ (REQ-OV-13), so closing has a keyboard path.
+            if command == AppCommand::CloseTab {
+                let page_view = self.overview_page_view();
+                if let Some(&target) = page_view.slice.get(page_view.selected_in_page) {
+                    self.close_tab_from_overview(event_loop, target);
+                }
+                return;
+            }
             self.handle_app_command(event_loop, command, CommandOrigin::OverviewWindow);
         }
+    }
+
+    /// Close a tile's tab from the Overview (REQ-OV-13). With nothing
+    /// running the tab closes at once and the Overview stays open, its tile
+    /// removed and the grid relaid out (the REQ-OV-9 path). With programs
+    /// running, the confirmation is drawn in the tab itself, so the Overview
+    /// steps aside and brings that tab forward first; the confirmation names
+    /// the tab and what stops.
+    pub(in crate::app) fn close_tab_from_overview(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+    ) {
+        if self.tab_running_program_count(window_id) == 0 {
+            self.close_tab(event_loop, window_id);
+            return;
+        }
+        self.hide_tab_overview();
+        self.focus_tab(window_id);
+        self.request_close_tab(event_loop, window_id);
     }
 
     /// Escape while the Overview is focused (REQ-OV-16): a non-empty search
@@ -419,26 +448,13 @@ impl App {
                     match *state {
                         ElementState::Pressed => {
                             // REQ-OV-13: the close-button corner wins over the
-                            // tile body. Close the targeted pane (`close_pane`
-                            // falls back to closing the tab when it was the last
-                            // pane); otherwise arm a pending pane drag from the
-                            // tile under the press. A below-threshold release
+                            // tile body and closes that tile's tab; otherwise
+                            // arm a pending pane drag from the tile under the
+                            // press. A below-threshold release
                             // resolves that drag back to the old plain-click
                             // tile focus (`finish_overview_pane_drag`).
                             if let Some(target_tab) = self.overview_close_target_at_last_cursor() {
-                                // Overview U1: the tab tile's close button closes
-                                // the tab's focused pane (`close_pane` falls back
-                                // to closing the whole tab when it was the last
-                                // pane).
-                                let focused_pane = self
-                                    .windows
-                                    .get(&target_tab)
-                                    .map(|state| state.split_focus());
-                                self.hide_tab_overview();
-                                self.focus_tab(target_tab);
-                                if let Some(pane) = focused_pane {
-                                    self.request_close_pane(event_loop, target_tab, pane);
-                                }
+                                self.close_tab_from_overview(event_loop, target_tab);
                             } else {
                                 self.arm_overview_pane_drag();
                             }

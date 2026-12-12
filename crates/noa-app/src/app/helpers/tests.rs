@@ -1337,6 +1337,36 @@ fn close_confirm_message_names_scope_and_count() {
     );
 }
 
+// OVW-2: closing a tab names the tab and what stops, consequences first so
+// a card cut at its right edge still shows them.
+#[test]
+fn close_tab_confirm_message_names_tab_and_programs_first() {
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        close_tab_confirm_message("api-refactor", 1, &names(&["claude"])),
+        "Stops claude. Close tab \u{201C}api-refactor\u{201D}?"
+    );
+    assert_eq!(
+        close_tab_confirm_message("api", 2, &names(&["claude", "cargo"])),
+        "Stops claude and cargo. Close tab \u{201C}api\u{201D}?"
+    );
+    assert_eq!(
+        close_tab_confirm_message("api", 3, &names(&["claude", "claude"])),
+        "Stops claude and 2 more. Close tab \u{201C}api\u{201D}?"
+    );
+    assert_eq!(
+        close_tab_confirm_message("api", 4, &names(&["claude", "cargo", "vim"])),
+        "Stops claude, cargo and 2 more. Close tab \u{201C}api\u{201D}?"
+    );
+    assert_eq!(
+        close_tab_confirm_message("", 2, &[]),
+        "Stops 2 running programs. Close this tab?"
+    );
+    let long = close_tab_confirm_message(&"x".repeat(60), 1, &names(&["zsh"]));
+    assert!(long.starts_with("Stops zsh. "), "{long}");
+    assert!(long.contains('\u{2026}'), "{long}");
+}
+
 #[test]
 fn spawn_group_choice_routes_new_tab_and_new_window() {
     // New Tab joins the focused window's group; with no focus (startup) it

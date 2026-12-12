@@ -276,6 +276,9 @@ pub struct Discussion {
     /// The confirmation dialog asking to close every pane, and the
     /// discussion it asks about: an answer for another one closes nothing.
     close_panes_alert: Option<(WidgetId, SessionId)>,
+    /// The system appearance changed: colours fixed when the panes were
+    /// built (speaker names, the destructive button) are built again.
+    restyle: bool,
     header: Header,
     stored_running: bool,
     center_tabs: Option<WidgetId>,
@@ -430,6 +433,7 @@ impl Discussion {
             tools_host,
             tools_open: false,
             close_panes_alert: None,
+            restyle: false,
             header,
             center_tabs: None,
             status,
@@ -1347,7 +1351,13 @@ impl Discussion {
 
 impl Screen for Discussion {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        // Speaker inks and the destructive look are made for a theme: drawn
+        // again for the new one at the next frame.
+        if self.tree.theme().appearance != before {
+            self.restyle = true;
+        }
     }
     fn tree(&self) -> &UiTree {
         &self.tree
@@ -1386,7 +1396,7 @@ impl Screen for Discussion {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.poll_live(text);
         self.poll_tasks(text);
-        if self.adapt_layout(viewport.width) {
+        if self.adapt_layout(viewport.width) | std::mem::take(&mut self.restyle) {
             self.rebuild(text);
         }
         let mut changed = self.tree.prepare(viewport, text).is_some();

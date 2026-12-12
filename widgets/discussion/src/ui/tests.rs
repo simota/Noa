@@ -1663,6 +1663,70 @@ fn the_tools_open_from_the_keyboard_and_keep_the_draft_and_focus_on_refresh() {
     assert!(h.screen.tree.is_hidden(h.screen.tools_host));
 }
 
+/// The look the destructive button has when built for `theme`.
+fn destructive_look(theme: &noa_gpui_core::Theme) -> noa_gpui_core::styling::StylePatch {
+    let mut tree = UiTree::new();
+    tree.set_theme(theme.clone());
+    let root = tree.insert(None, Container::row());
+    let id = tree.insert(Some(root), crate::chrome::destructive::button("x"));
+    crate::chrome::destructive::set_armed(&mut tree, id, false);
+    tree.computed_style(id).unwrap().clone()
+}
+
+#[test]
+fn a_system_appearance_change_redraws_fixed_colours_and_keeps_the_view() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    let mut session = crate::demo::held();
+    h.deliver(Some(session.clone()));
+    h.set_text(h.screen.composer.area, "下書きの介入");
+    let issue = i("B");
+    let filter = widget_for(&h.screen, &Action::Filter(issue.clone()));
+    click(&mut h.screen, &mut h.text, filter);
+    session.closed = true;
+    session.rev += 1;
+    h.deliver(Some(session));
+    open_tools(&mut h.screen, &mut h.text);
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    h.screen.tree.set_focus(Some(close));
+    let dark = h.screen.tree.theme().clone();
+    assert_eq!(dark.appearance, noa_gpui_core::Appearance::Dark);
+    let speaker = |screen: &Discussion| {
+        subtree_of(&screen.tree, screen.center_host)
+            .into_iter()
+            .find(|&id| {
+                screen
+                    .tree
+                    .get::<Label>(id)
+                    .is_some_and(|l| l.text() == "claude")
+            })
+            .expect("a speaker's name in the chat")
+    };
+    let name = speaker(&h.screen);
+
+    h.screen
+        .set_system_appearance(noa_gpui_core::Appearance::Light);
+    h.screen.prepare(window(), &mut h.text);
+    let light = h.screen.tree.theme().clone();
+    assert_eq!(light.appearance, noa_gpui_core::Appearance::Light);
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    let shown = h.screen.tree.computed_style(close).unwrap();
+    let want = destructive_look(&light);
+    assert_ne!(want.color, destructive_look(&dark).color);
+    assert_eq!(shown.color, want.color);
+    assert_eq!(shown.border_color, want.border_color);
+    assert_ne!(speaker(&h.screen), name, "the speaker inks are built again");
+    // Nothing the person set up goes.
+    assert_eq!(h.screen.filter, Some(issue));
+    assert!(h.screen.tools_open);
+    assert_eq!(h.screen.tree.focused(), Some(close));
+    assert_eq!(
+        composer::text(&h.screen.tree, &h.screen.composer),
+        "下書きの介入"
+    );
+    assert!(h.drain().is_empty());
+}
+
 #[test]
 fn focus_on_repeated_issue_links_stays_in_its_pane_and_position() {
     let (channel, feed) = test_channel();

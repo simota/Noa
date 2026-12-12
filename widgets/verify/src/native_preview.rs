@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, length, percent};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ImageScaling, Label, ScrollView, image_rect,
+    Button, ButtonClicked, Container, ImageScaling, ScrollView, image_rect,
 };
 use noa_gpui_core::{
     Appearance, Event, Key, PaintCx, Role, Style, Theme, UiTree, Widget, WidgetId,
@@ -16,6 +16,8 @@ use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 
 use verify::model::types::{EvidenceBody, EvidenceKey};
+
+use crate::chrome::text::Text;
 use verify::sibling::Launcher;
 
 pub fn launch(session: &Path, key: &EvidenceKey) -> Result<(), String> {
@@ -151,18 +153,17 @@ impl Preview {
         let original = image.map_or(Size::new(0.0, 0.0), |(_, size)| size);
         tree.insert(
             Some(bar),
-            Label::new(if image.is_some() {
-                format!(
-                    "{key} · 元画像 {}×{} px",
-                    original.width as u32, original.height as u32
-                )
-            } else {
-                key.to_string()
-            })
-            .font_size(crate::appearance::font(13.0))
-            .wrap(true)
-            .max_lines(2)
-            .weight(600),
+            Text::Heading
+                .label(if image.is_some() {
+                    format!(
+                        "{key} · 元画像 {}×{} px",
+                        original.width as u32, original.height as u32
+                    )
+                } else {
+                    key.to_string()
+                })
+                .wrap(true)
+                .max_lines(2),
         );
         let fit = tree.insert(Some(bar), Button::new("全体を表示").selected(true));
         let actual = tree.insert(Some(bar), Button::new("100% / 原寸"));
@@ -170,14 +171,16 @@ impl Preview {
         if !caption.is_empty() {
             tree.insert(
                 Some(root),
-                Label::new(caption)
-                    .font_size(crate::appearance::font(13.0))
-                    .wrap(true)
-                    .max_lines(3),
+                Text::Body.label(caption).wrap(true).max_lines(3),
             );
         }
         if image.is_some() {
-            tree.insert(Some(root), Label::new("保存時のサイズ・ハッシュを確認した元画像です。100% 表示ではスクロールして確認できます。").font_size(crate::appearance::font(11.0)).wrap(true).color(Role::Muted));
+            tree.insert(
+                Some(root),
+                Text::Note
+                    .label("保存時のサイズ・ハッシュを確認した元画像です。100% 表示ではスクロールして確認できます。")
+                    .wrap(true),
+            );
         }
         let scroll = tree.insert(
             Some(root),
@@ -206,12 +209,7 @@ impl Preview {
             )
         });
         if let Some(why) = error {
-            tree.insert(
-                Some(scroll),
-                Label::new(why)
-                    .font_size(crate::appearance::font(14.0))
-                    .wrap(true),
-            );
+            tree.insert(Some(scroll), Text::Body.label(why).wrap(true));
             tree.set_hidden(fit, true);
             tree.set_hidden(actual, true);
         }

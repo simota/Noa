@@ -1562,6 +1562,55 @@ fn at_150_percent_the_image_comparison_and_why_it_is_off_stay_whole_in_every_wid
     }
 }
 
+/// The labels under `root` drawn on one line wider than their box: their
+/// text runs past what holds them. Measured at the note size, the smallest
+/// a label has, so a label named here is past its box at any size; one
+/// that ends in … (truncated) is not.
+fn overflowing_labels(screen: &Verify, root: WidgetId) -> Vec<String> {
+    let natural = |label: &str| {
+        let mut tree = UiTree::new();
+        let row = tree.insert(None, Container::row());
+        let id = tree.insert(Some(row), crate::chrome::text::Text::Note.label(label));
+        tree.prepare(
+            noa_gpui_scene::Size::new(100_000.0, 200.0),
+            &mut TextStore::new(Default::default()),
+        );
+        tree.window_rect(id).unwrap().width
+    };
+    let one_line = crate::chrome::text::Text::Note.size() * 1.9;
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if screen.tree.is_hidden(id) {
+            continue;
+        }
+        stack.extend_from_slice(screen.tree.children(id));
+        if let (Some(label), Some(rect)) =
+            (screen.tree.get::<Label>(id), screen.tree.window_rect(id))
+            && label.shown_text() == label.text()
+            && rect.height < one_line
+            && natural(label.text()) > rect.width + 1.0
+        {
+            out.push(format!("{} {rect:?}", label.text()));
+        }
+    }
+    out
+}
+
+#[test]
+fn at_150_percent_the_start_view_stays_inside_the_smallest_window() {
+    if !at_large_text("ui::tests::at_150_percent_the_start_view_stays_inside_the_smallest_window") {
+        return;
+    }
+    let mut screen = Verify::demo_start();
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert_eq!(
+        overflowing_labels(&screen, screen.start.root),
+        Vec::<String>::new()
+    );
+}
+
 /// Runs the test `name` again in a child process whose saved text scale is
 /// 150 % (the scale is read once per process); `true` in that child.
 fn at_large_text(name: &str) -> bool {

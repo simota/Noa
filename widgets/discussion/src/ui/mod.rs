@@ -11,6 +11,7 @@ mod chat;
 mod composer;
 mod controls;
 mod debate;
+mod layout;
 mod map;
 mod minutes;
 mod reuse;
@@ -31,7 +32,7 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Toggled, Tone,
+    SegmentedControl, SelectionChanged, Switch, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -56,15 +57,14 @@ use crate::live::{Channel, Command, Link, Snapshot};
 pub use debate::{DebateTarget, DebateView};
 
 const TREE_WIDTH: f32 = 300.0;
+const TREE_MIN: f32 = 220.0;
 const MINUTES_WIDTH: f32 = 330.0;
-/// The chat pane never gets narrower than this.
+const MINUTES_MIN: f32 = 240.0;
+/// The chat pane never gets narrower than this beside the side panes; a
+/// narrower window shows one pane at a time ([`layout`]).
 const CENTER_MIN: f32 = 480.0;
-/// The smallest window the widget is laid out for. The side panes keep
-/// their width, so a narrower window would cut off the minutes pane.
-pub(crate) const MIN_WINDOW: (f64, f64) = (
-    (TREE_WIDTH + CENTER_MIN + MINUTES_WIDTH + 2.0 * noa_gpui_core::widgets::DIVIDER) as f64,
-    600.0,
-);
+/// The smallest window the widget is laid out for, as for every widget.
+pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
 /// What a clickable widget does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,12 +128,21 @@ pub enum Action {
     Continue,
     /// Give the discussion this many more rounds.
     Extend(RoundNo),
-    /// Close every participant's pane of the ended discussion in Noa.
+    /// Close every participant's pane of the ended discussion in Noa: the
+    /// first press arms the button, the second one closes them.
     ClosePanes,
+    DisarmClosePanes,
     /// Show or hide result tools and less frequent session controls.
     ToggleTools,
     /// Reveal why a timeline post cannot proceed.
     ShowTimelineDetails,
+    /// Put a stored discussion's folder path on the clipboard (a log that
+    /// cannot be read is looked into there).
+    CopyPath(PathBuf),
+    /// Show this pane of a narrow window ([`layout::PANE_NAMES`]).
+    CompactPane(usize),
+    /// Show the minutes pane of a narrow window.
+    ShowMinutes,
 }
 
 const SCREEN_NAME: &str = "Discussion";
@@ -214,6 +223,7 @@ enum FocusArea {
     Composer,
     Tools,
     StatusTrailing,
+    Navigation,
 }
 
 pub struct Discussion {
@@ -250,12 +260,15 @@ pub struct Discussion {
     start: start::Parts,
     auto: auto::Auto,
     meeting: WidgetId,
+    layout: layout::Layout,
     tree_host: WidgetId,
     center_host: WidgetId,
     minutes_host: WidgetId,
     composer: composer::Parts,
     tools_host: WidgetId,
     tools_open: bool,
+    /// "ペインをすべて終了" was pressed once and waits for its confirming press.
+    close_panes_armed: bool,
     header: Header,
     stored_running: bool,
     center_tabs: Option<WidgetId>,
@@ -360,18 +373,10 @@ impl Discussion {
         let auto = auto::Auto::new(&mut tree, start.auto_controls);
 
         let meeting = tree.insert(Some(body), Container::new(fill()));
-        let split = tree.insert(
-            Some(meeting),
-            SplitView::horizontal()
-                .pane(SplitPane::fixed(TREE_WIDTH).min(220.0))
-                .pane(SplitPane::flexible().min(CENTER_MIN))
-                .pane(SplitPane::fixed(MINUTES_WIDTH).min(240.0)),
-        );
-        let tree_host = tree.insert(Some(split), pane_column(Role::Surface));
-        let center_col = tree.insert(Some(split), pane_column(Role::Background));
+        let (layout, tree_host, center_col, minutes_host) =
+            layout::Layout::insert(&mut tree, meeting);
         let center_host = tree.insert(Some(center_col), Container::new(fill()));
         let composer = composer::insert(&mut tree, center_col);
-        let minutes_host = tree.insert(Some(split), pane_column(Role::Surface));
 
         let tools_host = tree.insert(
             Some(root),
@@ -410,12 +415,14 @@ impl Discussion {
             auto,
             start,
             meeting,
+            layout,
             tree_host,
             center_host,
             minutes_host,
             composer,
             tools_host,
             tools_open: false,
+            close_panes_armed: false,
             header,
             center_tabs: None,
             status,
@@ -502,6 +509,11 @@ impl Discussion {
         }
         self.rebuild_tools(text);
         self.rebuild_status(text);
+        for (_, action) in layout::NAVIGATION {
+            self.actions.push((self.layout.switch, action));
+        }
+        self.rebuild_attention(text);
+        self.adapt_layout(self.layout.width);
         if self.read_only() {
             self.strip_controls();
         }
@@ -540,6 +552,7 @@ impl Discussion {
             (self.composer.root, FocusArea::Composer),
             (self.tools_host, FocusArea::Tools),
             (self.status_trailing, FocusArea::StatusTrailing),
+            (self.layout.bar, FocusArea::Navigation),
         ];
         let mut ancestor = Some(id);
         while let Some(id) = ancestor {
@@ -649,6 +662,24 @@ impl Discussion {
         };
         self.center_tabs = None;
         match &self.center {
+            // A narrow window takes the choice in its pane bar.
+            Center::Chat | Center::Map if self.layout.compact => {
+                let body = self
+                    .tree
+                    .insert(Some(self.center_host), Container::new(fill()));
+                if self.center == Center::Map {
+                    self.map_nodes = map::insert(&mut self.tree, body, session, &mut self.actions);
+                } else {
+                    chat::insert(
+                        &mut self.tree,
+                        body,
+                        session,
+                        self.filter.as_ref(),
+                        live,
+                        &mut self.actions,
+                    );
+                }
+            }
             Center::Chat | Center::Map => {
                 let tabs = self.tree.insert(
                     Some(self.center_host),
@@ -865,6 +896,7 @@ impl Discussion {
         self.auto.reset();
         self.filter = None;
         self.tools_open = false;
+        self.close_panes_armed = false;
         self.center = Center::Chat;
         self.shown_debates.clear();
         self.pending_intervention = None;
@@ -897,8 +929,14 @@ impl Discussion {
     }
 
     fn run(&mut self, action: Action, text: &mut TextStore) {
+        if !matches!(action, Action::ClosePanes | Action::DisarmClosePanes) {
+            self.close_panes_armed = false;
+        }
         match action {
-            Action::PreviewTask(index) => self.preview_task(index, text),
+            Action::PreviewTask(index) => {
+                self.preview_task(index, text);
+                self.show_pane(layout::MINUTES_PANE, text);
+            }
             Action::SaveTask => self.save_task(text),
             Action::OpenTask => self.open_task(text),
             Action::CancelTask => self.cancel_task(text),
@@ -922,10 +960,19 @@ impl Discussion {
                 self.tools_open = true;
                 self.rebuild(text);
             }
+            Action::CompactPane(pane) => self.show_pane(pane, text),
+            Action::CopyPath(dir) => {
+                self.tree.clipboard().write_text(&dir.display().to_string());
+                self.toast(format!("場所をコピーしました: {}", dir.display()));
+            }
+            Action::ShowMinutes => self.show_pane(layout::MINUTES_PANE, text),
             Action::Filter(issue) => {
                 self.filter = (self.filter.as_ref() != Some(&issue)).then_some(issue);
                 self.center = Center::Chat;
                 self.rebuild(text);
+                if self.filter.is_some() {
+                    self.show_pane(layout::CHAT_PANE, text);
+                }
             }
             Action::ClearFilter => {
                 self.filter = None;
@@ -934,10 +981,12 @@ impl Discussion {
             Action::DraftDebate(issue) => {
                 self.center = Center::Debate(DebateView::draft(issue));
                 self.rebuild(text);
+                self.show_pane(layout::CHAT_PANE, text);
             }
             Action::ShowDebate(id) => {
                 self.center = Center::Debate(DebateView::of(id));
                 self.rebuild(text);
+                self.show_pane(layout::CHAT_PANE, text);
             }
             Action::SwapSides => {
                 if let Center::Debate(view) = &mut self.center {
@@ -950,10 +999,12 @@ impl Discussion {
             Action::BackToChat | Action::ShowChat => {
                 self.center = Center::Chat;
                 self.rebuild(text);
+                self.show_pane(layout::CHAT_PANE, text);
             }
             Action::ShowMap => {
                 self.center = Center::Map;
                 self.rebuild(text);
+                self.show_pane(layout::CHAT_PANE, text);
             }
             Action::ExportMap => {
                 if let Some(session) = &self.session {
@@ -1038,7 +1089,20 @@ impl Discussion {
                 Command::Focus { part: part.clone() },
                 format!("{} のペインを表示します", part_name(&part)),
             ),
-            Action::ClosePanes => self.send(Command::ClosePanes, "ペインをすべて閉じます"),
+            Action::ClosePanes if self.close_panes_armed => {
+                self.close_panes_armed = false;
+                self.send(Command::ClosePanes, "ペインをすべて閉じます");
+                self.rebuild(text);
+            }
+            Action::ClosePanes => {
+                self.close_panes_armed = true;
+                self.rebuild(text);
+            }
+            Action::DisarmClosePanes => {
+                self.close_panes_armed = false;
+                self.rebuild(text);
+                self.restore_focus(FocusArea::Tools, &Action::ClosePanes, 0);
+            }
         }
     }
 
@@ -1195,6 +1259,19 @@ impl Discussion {
                 self.render_auto(text);
             }
         }
+        if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>()
+            && message.source == self.layout.switch
+        {
+            match layout::NAVIGATION.get(*index) {
+                // Back to the pane, not out of a debate shown there.
+                Some((_, Action::ShowChat)) if matches!(self.center, Center::Debate(_)) => {
+                    self.run(Action::CompactPane(layout::CHAT_PANE), text);
+                }
+                Some((_, action)) => self.run(action.clone(), text),
+                None => {}
+            }
+            return;
+        }
         if let (Some(SelectionChanged(index)), Some(tabs)) =
             (message.downcast_ref::<SelectionChanged>(), self.center_tabs)
             && message.source == tabs
@@ -1270,6 +1347,9 @@ impl Screen for Discussion {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.poll_live(text);
         self.poll_tasks(text);
+        if self.adapt_layout(viewport.width) {
+            self.rebuild(text);
+        }
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
             changed |= self.tree.prepare(viewport, text).is_some();
@@ -1298,7 +1378,7 @@ pub(crate) fn state_tag(state: IssueState) -> (&'static str, Tone) {
         IssueState::Open => ("未決", Tone::Neutral),
         IssueState::Contested => ("対立", Tone::Warning),
         IssueState::Agreed => ("合意", Tone::Success),
-        IssueState::Conditional => ("条件付き", Tone::Neutral),
+        IssueState::Conditional => ("条件付き合意", Tone::Neutral),
         IssueState::Deferred => ("保留", Tone::Neutral),
     }
 }

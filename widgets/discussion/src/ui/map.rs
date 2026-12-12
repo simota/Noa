@@ -59,7 +59,7 @@ impl Widget for Edges {
     }
 }
 
-/// How an issue's state moved: "R1 未決 → R2 対立 → R4 条件付き".
+/// How an issue's state moved: "R1 未決 → R2 対立 → R4 条件付き合意".
 pub(crate) fn trail(history: &[(u32, IssueState)]) -> String {
     history
         .iter()
@@ -158,7 +158,7 @@ pub(super) fn insert(
                 tree.insert(
                     Some(body),
                     Label::new(session.topic.clone())
-                        .font_size(crate::appearance::font(12.5))
+                        .font_size(crate::appearance::font(13.0))
                         .weight(600)
                         .wrap(true)
                         .max_lines(3),
@@ -178,7 +178,7 @@ pub(super) fn insert(
                         "ラウンド {}{limit} · {state}",
                         session.rounds.len()
                     ))
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(crate::appearance::font(12.0))
                     .color(Role::Muted),
                 );
                 outer
@@ -190,7 +190,7 @@ pub(super) fn insert(
                 let outer = tree.insert(
                     Some(canvas),
                     Pressable::new(absolute(node))
-                        .label(format!("{} {}", issue.id, issue.title))
+                        .label(super::tree::issue_label(session, issue, false))
                         .radius(8.0),
                 );
                 actions.push((outer, Action::Filter(id.clone())));
@@ -213,7 +213,7 @@ pub(super) fn insert(
                 tree.insert(
                     Some(body),
                     Label::new(trail(&issue.history))
-                        .font_size(crate::appearance::font(10.5))
+                        .font_size(crate::appearance::font(12.0))
                         .color(Role::Muted)
                         .truncation(Truncation::Tail),
                 );
@@ -237,7 +237,7 @@ pub(super) fn insert(
                 tree.insert(
                     Some(row),
                     Label::new(text.clone())
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::appearance::font(12.0))
                         .wrap(true)
                         .max_lines(2),
                 );
@@ -316,7 +316,7 @@ mod tests {
                 (2, IssueState::Contested),
                 (4, IssueState::Conditional)
             ]),
-            "R1 未決 → R2 対立 → R4 条件付き"
+            "R1 未決 → R2 対立 → R4 条件付き合意"
         );
         assert_eq!(trail(&[]), "");
     }

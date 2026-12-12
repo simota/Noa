@@ -9,6 +9,7 @@ use super::{
     Action, Discussion, EXTEND_BY, Link, Source, caption, clear_children, note, phase_label,
 };
 use crate::chrome::controls::control_size;
+use crate::chrome::destructive;
 use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::link;
 use crate::chrome::look::{Look, state_mark};
@@ -105,12 +106,38 @@ impl Discussion {
         }
         if !read_only {
             if session.closed {
+                let armed = self.close_panes_armed;
                 let close = self.tree.insert(
                     Some(controls),
-                    small("ペインをすべて閉じる")
-                        .tooltip("司会とパネリストのペインを Noa でまとめて閉じます"),
+                    destructive::button(if armed {
+                        "もう一度押して終了"
+                    } else {
+                        "ペインをすべて終了"
+                    })
+                    .control_size(ControlSize::Small)
+                    .tooltip("司会とパネリストのペインを Noa でまとめて閉じます。中のエージェントも終了し、元に戻せません"),
+                );
+                destructive::set_armed(&mut self.tree, close, armed);
+                self.tree.set_accessible_label(
+                    close,
+                    if armed {
+                        "もう一度押すと、司会とパネリストのペインをすべて終了します"
+                    } else {
+                        "司会とパネリストのペインをすべて終了（確認あり）"
+                    },
                 );
                 self.actions.push((close, Action::ClosePanes));
+                if armed {
+                    caption(
+                        &mut self.tree,
+                        controls,
+                        "ペインの中のエージェントも終了し、元に戻せません",
+                    );
+                    let keep = self.tree.insert(Some(controls), small("取り消し"));
+                    self.tree
+                        .set_accessible_label(keep, "ペインの終了を取り消す");
+                    self.actions.push((keep, Action::DisarmClosePanes));
+                }
             } else {
                 let end = self.tree.insert(Some(controls), small("議論を終える"));
                 self.actions.push((end, Action::Close));
@@ -266,7 +293,12 @@ impl Discussion {
                 self.actions.push((go, Action::Continue));
             }
         }
-        if let (false, Link::Stored(dir), true) = (session.closed, &self.link, self.navigates()) {
+        if let (false, Link::Stored(dir), true, false) = (
+            session.closed,
+            &self.link,
+            self.navigates(),
+            self.stored_running,
+        ) {
             let resume = self.tree.insert(
                 Some(self.status_trailing),
                 button("再開", Emphasis::Primary)
@@ -288,10 +320,18 @@ impl Discussion {
         }
         let tools = self.tree.insert(
             Some(self.status_trailing),
-            button("操作", Emphasis::Normal)
-                .selected(self.tools_open)
-                .control_size(ControlSize::Small)
-                .tooltip("結果のコピー・書き出し、実装の依頼、ラウンドの追加など"),
+            // Open or not is said in words: a selected look would read as a
+            // second accent-filled action beside the next step.
+            button(
+                if self.tools_open {
+                    "操作を閉じる"
+                } else {
+                    "操作"
+                },
+                Emphasis::Normal,
+            )
+            .control_size(ControlSize::Small)
+            .tooltip("結果のコピー・書き出し、実装の依頼、ラウンドの追加など"),
         );
         self.tree.set_accessible_label(
             tools,

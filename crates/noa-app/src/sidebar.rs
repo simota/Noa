@@ -10,6 +10,7 @@
 //! (NFR-1/AC-17) — it only reads already-published card state.
 
 pub use crate::split_tree::{Point, Rect as SidebarRect};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::session_store::{
     AgentKind, IconKind, SessionCard, SessionCardId, WallClock, format_relative_time,
@@ -272,6 +273,34 @@ impl SidebarMetrics {
         (card_count as u32).saturating_mul(self.card_stride)
     }
 
+    /// How many of the cards `waiting` picks have their state row out of
+    /// view, `(above, below)` the viewport after `scroll_offset` (SB-11): a
+    /// session that waits on the person must not sit unseen below the fold.
+    pub fn waiting_out_of_view(
+        &self,
+        bounds: SidebarRect,
+        ids: &[SessionCardId],
+        scroll_offset: u32,
+        waiting: impl Fn(&SessionCardId) -> bool,
+    ) -> (usize, usize) {
+        let vp = self.bands(bounds).viewport;
+        let scroll = clamp_scroll(scroll_offset, self.content_height(ids.len()), vp.h);
+        let state_row_bottom = self.s(CARD_META_Y + CARD_LINE_H) as i64;
+        let mut counts = (0, 0);
+        for (index, id) in ids.iter().enumerate() {
+            if !waiting(id) {
+                continue;
+            }
+            let top = vp.y as i64 + index as i64 * self.card_stride as i64 - scroll as i64;
+            if top < vp.y as i64 {
+                counts.0 += 1;
+            } else if top + state_row_bottom > vp.bottom() as i64 {
+                counts.1 += 1;
+            }
+        }
+        counts
+    }
+
     /// Lay out the sidebar: header/toolbar chrome plus every card at least
     /// partially visible after applying `scroll_offset` (clamped). Cards fully
     /// scrolled out are omitted; partly-visible cards are clipped to the
@@ -459,7 +488,7 @@ impl SidebarMetrics {
                 .saturating_sub(self.s(CARD_MENU_W));
         let menu = SidebarRect::new(
             menu_x,
-            card_top + self.s(6),
+            card_top + self.s(CARD_NAME_Y),
             self.s(CARD_MENU_W),
             self.s(CARD_NAME_H),
         );
@@ -523,6 +552,7 @@ impl SidebarMetrics {
         anchor: SidebarRect,
         item_count: usize,
         sidebar_w: u32,
+        window_h: u32,
     ) -> SidebarRect {
         let w = self.menu_w.min(sidebar_w);
         let h = self.menu_item_h.saturating_mul(item_count as u32);
@@ -530,7 +560,14 @@ impl SidebarMetrics {
             .right()
             .saturating_sub(w)
             .min(sidebar_w.saturating_sub(w));
-        SidebarRect::new(x, anchor.bottom(), w, h)
+        let y = if anchor.bottom().saturating_add(h) <= window_h {
+            anchor.bottom()
+        } else if anchor.y >= h {
+            anchor.y - h
+        } else {
+            window_h.saturating_sub(h)
+        };
+        SidebarRect::new(x, y, w, h)
     }
 
     /// The rect of item `index` within a popup laid out by
@@ -755,20 +792,30 @@ pub fn agent_display_name(kind: AgentKind, process: &str) -> &str {
     }
 }
 
-/// Truncate `s` tail-first to at most `max` characters, prefixing an ellipsis
-/// so the most-specific (rightmost) path segment stays visible (FR-2).
+/// Truncate `s` tail-first to at most `max` display columns, prefixing an
+/// ellipsis so the most-specific (rightmost) path segment stays visible
+/// (FR-2). Wide (CJK) characters count two columns.
 fn truncate_tail(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
+    if UnicodeWidthStr::width(s) <= max {
         return s.to_string();
     }
-    let keep = max.saturating_sub(1);
-    let tail: String = s.chars().skip(count - keep).collect();
+    let budget = max.saturating_sub(1);
+    let mut kept = Vec::new();
+    let mut cols = 0;
+    for ch in s.chars().rev() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cols + width > budget {
+            break;
+        }
+        kept.push(ch);
+        cols += width;
+    }
+    let tail: String = kept.into_iter().rev().collect();
     format!("…{tail}")
 }
 
 /// Format a cwd for the card's cwd row: abbreviate `home` to `~`, then — if the
-/// result still exceeds `max` characters — drop *middle* path segments
+/// result still exceeds `max` display columns — drop *middle* path segments
 /// (`~/repos/…/noa`) so both the root and the identifying tail segments stay
 /// visible. A tail-first cut (`…hub.com/example/noa`) would hide the owner of
 /// the repository, which is usually the disambiguating part. A single overlong
@@ -783,7 +830,7 @@ pub fn format_cwd(cwd: &str, home: Option<&str>, max: usize) -> String {
         }
         _ => cwd.to_string(),
     };
-    if abbreviated.chars().count() <= max {
+    if UnicodeWidthStr::width(abbreviated.as_str()) <= max {
         return abbreviated;
     }
 
@@ -791,11 +838,11 @@ pub fn format_cwd(cwd: &str, home: Option<&str>, max: usize) -> String {
     if segments.len() >= 3 {
         let head = segments[0];
         // Keep the head plus as many tail segments as fit alongside `…`.
-        let head_len = head.chars().count();
+        let head_len = UnicodeWidthStr::width(head);
         let mut kept: Vec<&str> = Vec::new();
         let mut used = head_len + 2; // head + "/…"
         for segment in segments.iter().rev() {
-            let extra = segment.chars().count() + 1; // "/segment"
+            let extra = UnicodeWidthStr::width(*segment) + 1; // "/segment"
             if used + extra > max || kept.len() + 2 >= segments.len() {
                 break;
             }
@@ -844,6 +891,16 @@ pub fn is_sidebar_eligible(is_quick_terminal: bool) -> bool {
 /// only; `pane_bounds_for_size` itself stays untouched (Omen P1).
 pub fn sidebar_inset(visible: bool, eligible: bool, width_px: f32) -> f32 {
     if visible && eligible { width_px } else { 0.0 }
+}
+
+/// The largest share of a window's width the sidebar takes (SB-11): at the
+/// default 360 points a 720-point window would otherwise give it half.
+pub const SIDEBAR_MAX_WINDOW_SHARE: f32 = 0.4;
+
+/// The configured sidebar width `width_px` held to
+/// [`SIDEBAR_MAX_WINDOW_SHARE`] of a window `window_w_px` wide.
+pub fn sidebar_width_for_window(width_px: f32, window_w_px: u32) -> f32 {
+    width_px.min(window_w_px as f32 * SIDEBAR_MAX_WINDOW_SHARE)
 }
 
 #[cfg(test)]
@@ -1168,12 +1225,34 @@ mod tests {
         );
     }
 
+    // SB-11: waiting cards whose state row is scrolled out of view are
+    // counted on the side they went.
+    #[test]
+    fn waiting_cards_out_of_view_are_counted_by_side() {
+        let (bounds, ids) = six_id_bounds();
+        let m = m1();
+        let waiting = |id: &SessionCardId| [ids[0], ids[5]].contains(id);
+        assert_eq!(m.waiting_out_of_view(bounds, &ids, 0, waiting), (0, 1));
+        let bottom = m.content_height(ids.len());
+        assert_eq!(m.waiting_out_of_view(bounds, &ids, bottom, waiting), (1, 0));
+        assert_eq!(m.waiting_out_of_view(bounds, &ids[..1], 0, waiting), (0, 0));
+    }
+
+    // SB-11: the sidebar keeps its configured width in a wide window and
+    // takes at most 40% of a narrow one.
+    #[test]
+    fn the_sidebar_takes_at_most_two_fifths_of_the_window() {
+        assert_eq!(sidebar_width_for_window(360.0, 2000), 360.0);
+        assert_eq!(sidebar_width_for_window(360.0, 720), 288.0);
+        assert_eq!(sidebar_width_for_window(720.0, 1440), 576.0);
+    }
+
     // FR-7: the card `…` menu popup lays out below its anchor, resolves an item
     // click, clamps within the sidebar, and treats an outside click as a miss.
     #[test]
     fn card_menu_popup_layout_and_hit_test() {
         let anchor = SidebarRect::new(300, 40, CARD_MENU_W_ANCHOR, 20);
-        let popup = m1().card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), 360);
+        let popup = m1().card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), 360, 800);
 
         // Sits directly under the anchor and never spills past the sidebar edge.
         assert_eq!(popup.y, anchor.bottom());
@@ -1196,19 +1275,40 @@ mod tests {
     // The anchor's own width (CARD_MENU_W) is private; alias it for the test.
     const CARD_MENU_W_ANCHOR: u32 = CARD_MENU_W;
 
-    // FR-7 clip guard: a `…` anchored near the sidebar's bottom edge produces a
-    // popup that spills past the window bottom. The draw path skips rendering it
-    // (`popup.bottom() > height`), and `handle_sidebar_press` mirrors that guard
-    // so a click in the invisible region can't fire an item.
+    // SB-6: a `…` anchored near the window's bottom edge opens its popup
+    // upward instead of spilling past the bottom (where it was never drawn,
+    // so the click looked dead), and it always stays inside the window.
     #[test]
-    fn card_menu_popup_can_overflow_the_sidebar_bottom() {
-        let sidebar_h = 380;
-        // Anchor flush with the bottom edge (as a bottom-most card's `…` would).
-        let anchor = SidebarRect::new(300, sidebar_h, CARD_MENU_W_ANCHOR, CARD_NAME_H);
-        let popup = m1().card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), 360);
-        assert!(
-            popup.bottom() > sidebar_h,
-            "a bottom-anchored popup overflows the window and is not drawn"
+    fn card_menu_popup_opens_upward_at_the_window_bottom() {
+        let window_h = 380;
+        let anchor = SidebarRect::new(300, window_h - CARD_NAME_H, CARD_MENU_W_ANCHOR, CARD_NAME_H);
+        let popup = m1().card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), 360, window_h);
+        assert_eq!(popup.bottom(), anchor.y);
+        let tiny = m1().card_menu_popup_rect(
+            SidebarRect::new(300, 4, CARD_MENU_W_ANCHOR, CARD_NAME_H),
+            CARD_MENU_ITEMS.len(),
+            360,
+            30,
+        );
+        assert!(tiny.bottom() <= 30 || tiny.y == 0, "{tiny:?}");
+    }
+
+    // SB-6: the `…` click area is the button where it is drawn.
+    #[test]
+    fn card_menu_hit_area_matches_the_drawn_button() {
+        let (bounds, ids) = six_id_bounds();
+        let m = m1();
+        let layout = m.layout(bounds, &ids, 0);
+        let button = layout.cards[0].menu_button;
+        let bottom_edge = Point::new(button.x + 2, button.bottom() - 1);
+        assert_eq!(
+            m.hit_test(bounds, &ids, 0, bottom_edge),
+            Some(SidebarHit::CardMenu(ids[0]))
+        );
+        let above = Point::new(button.x + 2, button.y - 1);
+        assert_eq!(
+            m.hit_test(bounds, &ids, 0, above),
+            Some(SidebarHit::Card(ids[0]))
         );
     }
 

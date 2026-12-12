@@ -941,3 +941,23 @@ fn settings_search_line_takes_the_hint_line_instead_of_adding_one() {
     );
     assert_eq!(search_caret.y, (pane.h - layout.card_h) / 2.0 + 46.0);
 }
+
+// PAL-5: in a pane narrower than the palette's 280pt floor the card stays
+// inside the pane instead of overlapping its neighbours or the window edge.
+#[test]
+fn the_palette_card_stays_inside_a_narrow_pane() {
+    let pane = PaneRectPt {
+        x: 0.0,
+        y: 0.0,
+        w: 240.0,
+        h: 600.0,
+    };
+    let layout = super::model::PaletteCardLayout::new(pane, &palette_snapshot(0));
+    assert!(layout.card_x >= 0.0, "{}", layout.card_x);
+    assert!(layout.card_x + layout.card_w <= pane.w, "{}", layout.card_w);
+    let wide = super::model::PaletteCardLayout::new(
+        PaneRectPt { w: 1200.0, ..pane },
+        &palette_snapshot(0),
+    );
+    assert_eq!(wide.card_w, PALETTE_WIDTH);
+}

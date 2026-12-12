@@ -397,6 +397,44 @@ pub const fn rgba(color: Rgb) -> [f32; 4] {
     ]
 }
 
+/// `fg` moved toward black or white until it reaches `minimum` (a WCAG
+/// contrast ratio) against every one of `grounds`; returned unchanged when
+/// it already does. For chrome ink drawn on theme-derived grounds, whose
+/// colour is only known once the terminal theme is. When no blend reaches
+/// the floor, the better of black and white is returned.
+pub fn readable_on(fg: Rgb, grounds: &[Rgb], minimum: f32) -> Rgb {
+    let worst = |color: Rgb| {
+        grounds
+            .iter()
+            .map(|&ground| noa_render::contrast_ratio(color, ground))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if worst(fg) >= minimum {
+        return fg;
+    }
+    let black = Rgb::new(0, 0, 0);
+    let white = Rgb::new(0xff, 0xff, 0xff);
+    let pole = if worst(black) >= worst(white) {
+        black
+    } else {
+        white
+    };
+    if worst(pole) < minimum {
+        return pole;
+    }
+    // `hi` always passes; narrow toward the least change from `fg`.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if worst(noa_render::blend(fg, pole, mid)) >= minimum {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    noa_render::blend(fg, pole, hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

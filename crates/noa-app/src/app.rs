@@ -233,6 +233,8 @@ pub struct App {
     /// Ember's menu bar pane list, while shown.
     #[cfg(target_os = "macos")]
     ember: Option<ember::EmberState>,
+    /// Each window's session sidebar in the accessibility tree (SB-8).
+    sidebar_ax: HashMap<WindowId, crate::macos_sidebar_ax::SidebarAx>,
     /// The `permission-panel` panel and what it last showed.
     #[cfg(target_os = "macos")]
     permission_panel: permission_panel::PermissionPanelState,
@@ -912,6 +914,7 @@ impl App {
             macos_menu: None,
             #[cfg(target_os = "macos")]
             ember: None,
+            sidebar_ax: HashMap::new(),
             #[cfg(target_os = "macos")]
             permission_panel: Default::default(),
             modifiers: ModifiersState::empty(),

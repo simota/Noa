@@ -95,32 +95,118 @@ const AGENT_CLAUDE_FG: Rgb = Rgb::new(0xd9, 0x77, 0x57); // Anthropic clay
 const AGENT_CODEX_FG: Rgb = Rgb::new(0x10, 0xa3, 0x7f); // OpenAI teal
 const AGENT_AGY_FG: Rgb = Rgb::new(0x42, 0x85, 0xf4); // Google blue
 
+/// Text contrast floor for every sidebar ink (WCAG AA body text). The
+/// status glyphs and rails reuse the same inks, so they clear the 3:1
+/// non-text floor with room to spare.
+const SIDEBAR_TEXT_MIN_CONTRAST: f32 = 4.5;
+
+/// Every colour the sidebar draws text, glyphs and markers in, each clamped
+/// to [`SIDEBAR_TEXT_MIN_CONTRAST`] against every ground a card can show
+/// (the terminal background the static rows sit on, and the resting,
+/// hovered and selected fills). The palette's and the brands' fixed hues
+/// stay as they are wherever they already read; only the ones a theme makes
+/// illegible move toward black or white. `ring` is the selected card's
+/// outline: the theme accent at the 3:1 non-text floor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SidebarInk {
+    fg: Rgb,
+    dim: Rgb,
+    accent: Rgb,
+    ring: Rgb,
+    blue: Rgb,
+    green: Rgb,
+    yellow: Rgb,
+    red: Rgb,
+    claude: Rgb,
+    codex: Rgb,
+    agy: Rgb,
+    rust: Rgb,
+    node: Rgb,
+    terraform: Rgb,
+    go: Rgb,
+    python: Rgb,
+    git: Rgb,
+}
+
+impl SidebarInk {
+    fn derive(panel_bg: Rgb, chrome: crate::chrome::ChromePalette) -> Self {
+        let grounds = sidebar_card_grounds(panel_bg, chrome);
+        let ink = |color| crate::chrome::readable_on(color, &grounds, SIDEBAR_TEXT_MIN_CONTRAST);
+        Self {
+            fg: ink(chrome.fg),
+            dim: ink(chrome.dim_fg),
+            accent: ink(chrome.accent),
+            ring: noa_render::accent_on(chrome.accent, &grounds),
+            blue: ink(chrome.dot_blue),
+            green: ink(chrome.dot_green),
+            yellow: ink(chrome.dot_yellow),
+            red: ink(chrome.dot_red),
+            claude: ink(AGENT_CLAUDE_FG),
+            codex: ink(AGENT_CODEX_FG),
+            agy: ink(AGENT_AGY_FG),
+            rust: ink(Rgb::new(0xd9, 0x82, 0x5a)),
+            node: ink(Rgb::new(0x6c, 0xc2, 0x4a)),
+            terraform: ink(Rgb::new(0x84, 0x4f, 0xba)),
+            go: ink(Rgb::new(0x4c, 0xb9, 0xd4)),
+            python: ink(Rgb::new(0x5a, 0x9f, 0xd4)),
+            git: ink(Rgb::new(0xe0, 0x6c, 0x4e)),
+        }
+    }
+
+    /// The inks for cards over `panel_bg` under the active chrome palette.
+    /// Memoized on both: the sidebar redraws often and its theme rarely
+    /// changes, so the contrast search runs once per theme.
+    pub(super) fn on(panel_bg: Rgb) -> Self {
+        thread_local! {
+            static MEMO: std::cell::Cell<Option<(Rgb, crate::chrome::ChromePalette, SidebarInk)>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let chrome = chrome();
+        MEMO.with(|memo| match memo.get() {
+            Some((bg, palette, ink)) if bg == panel_bg && palette == chrome => ink,
+            _ => {
+                let ink = Self::derive(panel_bg, chrome);
+                memo.set(Some((panel_bg, chrome, ink)));
+                ink
+            }
+        })
+    }
+}
+
+/// Every ground a card's text can sit on: the terminal background behind a
+/// static row, and the resting, hovered and selected card fills.
+fn sidebar_card_grounds(panel_bg: Rgb, chrome: crate::chrome::ChromePalette) -> [Rgb; 4] {
+    let card = mix_rgb(panel_bg, chrome.card, SIDEBAR_CARD_PANEL_BG_MIX);
+    [
+        panel_bg,
+        card,
+        mix_rgb(card, chrome.card_selected, SIDEBAR_CARD_SELECTED_BG_MIX),
+        mix_rgb(card, chrome.card_selected, SIDEBAR_CARD_HOVER_BG_MIX),
+    ]
+}
+
 /// The glyph + accent color + display label for a card's running process. A
 /// recognized agent gets its brand glyph/color/name regardless of busy; a
 /// generic process keeps the busy/idle dot semantics (green `✳` while running,
 /// dim `❯` while idle). Glyphs: `✳` (proven), `◆` for Codex (a hexagon risks
 /// tofu), `✦` for agy (a distinct four-point star; `★` is the safe fallback).
-fn process_badge(kind: AgentKind, process: &str, busy: bool) -> (String, Rgb) {
+fn process_badge(ink: &SidebarInk, kind: AgentKind, process: &str, busy: bool) -> (String, Rgb) {
     match kind {
         AgentKind::ClaudeCode => (
             format!("✳ {}", agent_display_name(AgentKind::ClaudeCode, process)),
-            AGENT_CLAUDE_FG,
+            ink.claude,
         ),
         AgentKind::Codex => (
             format!("◆ {}", agent_display_name(AgentKind::Codex, process)),
-            AGENT_CODEX_FG,
+            ink.codex,
         ),
         AgentKind::Agy => (
             format!("✦ {}", agent_display_name(AgentKind::Agy, process)),
-            AGENT_AGY_FG,
+            ink.agy,
         ),
         AgentKind::Generic => {
             let glyph = if busy { "✳" } else { "❯" };
-            let fg = if busy {
-                chrome().dot_green
-            } else {
-                chrome().dim_fg
-            };
+            let fg = if busy { ink.green } else { ink.dim };
             (format!("{glyph} {process}"), fg)
         }
     }
@@ -128,16 +214,16 @@ fn process_badge(kind: AgentKind, process: &str, busy: bool) -> (String, Rgb) {
 
 /// A project icon's tint (FR-9 mockup parity), so the icon column carries a
 /// little color rather than flat gray.
-fn icon_color(icon: crate::session_store::IconKind) -> Rgb {
+fn icon_color(ink: &SidebarInk, icon: crate::session_store::IconKind) -> Rgb {
     use crate::session_store::IconKind;
     match icon {
-        IconKind::Rust => Rgb::new(0xd9, 0x82, 0x5a),
-        IconKind::Node => Rgb::new(0x6c, 0xc2, 0x4a),
-        IconKind::Terraform => Rgb::new(0x84, 0x4f, 0xba),
-        IconKind::Go => Rgb::new(0x4c, 0xb9, 0xd4),
-        IconKind::Python => Rgb::new(0x5a, 0x9f, 0xd4),
-        IconKind::Git => Rgb::new(0xe0, 0x6c, 0x4e),
-        IconKind::Folder => chrome().dim_fg,
+        IconKind::Rust => ink.rust,
+        IconKind::Node => ink.node,
+        IconKind::Terraform => ink.terraform,
+        IconKind::Go => ink.go,
+        IconKind::Python => ink.python,
+        IconKind::Git => ink.git,
+        IconKind::Folder => ink.dim,
     }
 }
 
@@ -169,25 +255,23 @@ struct ProgressBar {
     color: Rgb,
 }
 
-fn card_progress_bar(card: &SessionCard) -> Option<ProgressBar> {
+fn card_progress_bar(ink: &SidebarInk, card: &SessionCard) -> Option<ProgressBar> {
     use noa_grid::TerminalProgress;
     let progress = card.progress?;
     let (kind, color) = match progress {
-        TerminalProgress::Normal(value) => {
-            (ProgressBarKind::Determinate(value.get()), chrome().dot_blue)
-        }
+        TerminalProgress::Normal(value) => (ProgressBarKind::Determinate(value.get()), ink.blue),
         TerminalProgress::Error(value) => (
             value.map_or(ProgressBarKind::Indeterminate, |value| {
                 ProgressBarKind::Determinate(value.get())
             }),
-            chrome().dot_red,
+            ink.red,
         ),
-        TerminalProgress::Indeterminate => (ProgressBarKind::Indeterminate, chrome().dot_blue),
+        TerminalProgress::Indeterminate => (ProgressBarKind::Indeterminate, ink.blue),
         TerminalProgress::Paused(value) => (
             value.map_or(ProgressBarKind::Indeterminate, |value| {
                 ProgressBarKind::Determinate(value.get())
             }),
-            chrome().dot_yellow,
+            ink.yellow,
         ),
     };
     Some(ProgressBar { kind, color })
@@ -195,23 +279,23 @@ fn card_progress_bar(card: &SessionCard) -> Option<ProgressBar> {
 
 /// The status rail along a card's left edge. Precedence mirrors
 /// [`status_dot`]: attention > bell > busy > idle.
-fn card_status_rail(card: &SessionCard) -> Option<StatusRail> {
+fn card_status_rail(ink: &SidebarInk, card: &SessionCard) -> Option<StatusRail> {
     if card.attention || card.agent_needs_attention() {
         return Some(StatusRail {
             kind: StatusRailKind::Attention,
-            color: chrome().dot_red,
+            color: ink.red,
         });
     }
     if card.unread_bell {
         return Some(StatusRail {
             kind: StatusRailKind::UnreadBell,
-            color: chrome().dot_yellow,
+            color: ink.yellow,
         });
     }
     if card.is_running() {
         return Some(StatusRail {
             kind: StatusRailKind::Activity,
-            color: chrome().dot_blue,
+            color: ink.blue,
         });
     }
     None
@@ -277,13 +361,45 @@ fn sidebar_progress_flash_card_bg(panel_bg: Rgb, selected: bool, kind: ProgressF
 
 /// A fixed-slot status indicator with shape and color redundancy. The Nerd Font
 /// fallback already bundled by `noa-font` covers these Font Awesome codepoints.
-fn status_indicator(dot: StatusDot) -> (&'static str, Rgb) {
+fn status_indicator(ink: &SidebarInk, dot: StatusDot) -> (&'static str, Rgb) {
     match dot {
-        StatusDot::Blue => ("\u{f04b}", chrome().dot_blue), // play
-        StatusDot::Green => ("\u{f10c}", chrome().dot_green), // circle-o
-        StatusDot::Yellow => ("\u{f0f3}", chrome().dot_yellow), // bell
-        StatusDot::Red => ("\u{f12a}", chrome().dot_red),   // exclamation
+        StatusDot::Blue => ("\u{f04b}", ink.blue),     // play
+        StatusDot::Green => ("\u{f10c}", ink.green),   // circle-o
+        StatusDot::Yellow => ("\u{f0f3}", ink.yellow), // bell
+        StatusDot::Red => ("\u{f12a}", ink.red),       // exclamation
+        StatusDot::Ended => ("\u{f04d}", ink.dim),     // stop
     }
+}
+
+/// A card's spoken label (SB-8): the words the card shows, in full.
+fn sidebar_card_ax_label(card: &SessionCard, lines: &CardLines) -> String {
+    let program = match card.agent.kind {
+        AgentKind::Generic => lines.process.as_str(),
+        kind => agent_display_name(kind, &lines.process),
+    };
+    let state = card
+        .agent_status
+        .as_ref()
+        .map(|status| status.state.label())
+        .or(card.attention.then_some(ATTENTION_LABEL))
+        .or(card.unread_bell.then_some("unread bell"));
+    let detail = card
+        .agent_status
+        .as_ref()
+        .map_or("", |status| status.detail.as_str());
+    let program = if card.auto_approve_enabled {
+        format!("{program}, auto approve on")
+    } else {
+        program.to_string()
+    };
+    crate::macos_sidebar_ax::card_label(
+        &lines.name,
+        state,
+        &program,
+        detail,
+        &lines.branch,
+        &lines.cwd,
+    )
 }
 
 /// OSC 9/777 means a notification exists, not necessarily that a program is
@@ -337,10 +453,10 @@ struct SidebarCardDraw {
     rect: SidebarRect,
     grid: GridSize,
     bg: Rgb,
-    /// The selected `bg` is normally text-only over the seamless band. A
-    /// bounded arrival/progress cue sets this so the color becomes an actual
-    /// card-surface fill for the lifetime of the flash.
-    flash_fill: bool,
+    /// Whether `bg` is painted as the card's surface. A resting card is
+    /// text-only over the seamless band; the current card, the hovered card
+    /// and a card in a bounded arrival/progress cue are filled.
+    filled: bool,
     selected: bool,
     /// A pending interaction request (FR-16): non-focused cards get a red ring
     /// and glow, while the focused card keeps its blue focus ring and uses the

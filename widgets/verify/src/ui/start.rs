@@ -828,7 +828,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Button::new("選択…").control_size(ControlSize::Small),
     );
     tree.set_accessible_label(pick_spec, "仕様ファイルを選択");
-    caption(
+    super::note(
         tree,
         spec_col,
         "判定役が受け入れ基準を作るときの主な拠り所になります（テキスト・1 MiB まで）",
@@ -859,7 +859,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(criteria_col),
         Checkbox::new("基準を確認してから検証").checked(true),
     );
-    caption(
+    super::note(
         tree,
         criteria_col,
         "書いた行はそのままの文言で基準になります。オンにすると、判定役の基準を確かめて直してから検証を始めます",

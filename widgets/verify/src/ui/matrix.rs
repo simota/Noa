@@ -22,9 +22,13 @@ use crate::chrome::text::{STRONG, Text};
 use super::{Action, caption, keep_scroll, note, ruling_tone, scroll_column, state, tag};
 
 /// A verifier column's width at 100 % text when there is room; the columns
-/// narrow no further than [`CELL_MIN`].
-const CELL: f32 = 92.0;
-const CELL_MIN: f32 = 72.0;
+/// narrow no further than [`CELL_MIN`], which holds a cell's widest line
+/// (「⇄✓ 追試で再現」) unbroken.
+const CELL: f32 = 96.0;
+const CELL_MIN: f32 = 88.0;
+/// The space between neighbouring columns, so one cell's lines never run
+/// into the next one's.
+const COLUMN_GAP: f32 = 8.0;
 const RULING: f32 = 80.0;
 const NAME: f32 = 140.0;
 /// The criterion column's least width at 100 % text in the grid.
@@ -36,8 +40,11 @@ const CELL_SHRINK: f32 = 8.0;
 /// criterion lists its verifiers' results under it instead.
 pub(super) fn grid_fits(width: f32, verifiers: usize) -> bool {
     let need = NAME_MIN + CELL_MIN * verifiers as f32 + RULING;
-    // The list's and the grid's padding, and the cells' gaps.
-    width >= crate::appearance::font(need) + 48.0 + 2.0 * (verifiers as f32 + 1.0)
+    // The list's and the grid's padding, and the columns' gaps.
+    width
+        >= crate::appearance::font(need)
+            + 48.0
+            + crate::appearance::space(COLUMN_GAP) * (verifiers as f32 + 1.0)
 }
 
 /// A question a person can ask of the latest results and rulings.
@@ -461,7 +468,7 @@ pub(super) fn insert(
     let header = tree.insert(
         Some(grid),
         Container::row()
-            .gap(crate::appearance::space(2.0))
+            .gap(crate::appearance::space(COLUMN_GAP))
             .align_items(AlignItems::CENTER),
     );
     let h = name_box(tree, header);
@@ -509,7 +516,7 @@ pub(super) fn insert(
         let row = tree.insert(
             Some(press),
             Container::row()
-                .gap(crate::appearance::space(2.0))
+                .gap(crate::appearance::space(COLUMN_GAP))
                 .align_items(AlignItems::CENTER)
                 .background(if is_selected {
                     Role::SurfaceAlt
@@ -881,7 +888,10 @@ mod tests {
     fn the_grid_gives_way_to_the_list_when_its_columns_do_not_fit() {
         assert!(grid_fits(600.0, 3));
         assert!(!grid_fits(400.0, 3));
-        assert!(grid_fits(720.0, 6));
+        // Six columns that each hold a cell's widest line need more than
+        // the smallest window's width.
+        assert!(grid_fits(840.0, 6));
+        assert!(!grid_fits(720.0, 6));
         assert!(!grid_fits(600.0, 6));
     }
 

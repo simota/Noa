@@ -7,6 +7,7 @@
 
 use crate::chrome::text::Text;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use noa_gpui_core::style::AlignItems;
 use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, PopUpButton, TextArea, Tone};
@@ -61,6 +62,16 @@ pub(super) struct Editor {
     /// Statement, how and priority chosen in the add row.
     add_draft: AddDraft,
     pending_label: Option<WidgetId>,
+}
+
+/// The editor field the person is in (a criterion's, or the add row's when
+/// `row` is `None`) and what is selected in it, to be found again in the
+/// field a rebuild puts in its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FieldAnchor {
+    row: Option<String>,
+    how: bool,
+    selection: Range<usize>,
 }
 
 pub(super) struct ConfirmationError {
@@ -183,6 +194,59 @@ impl Editor {
             };
             tree.update::<Label, _>(label, |label, cx| label.set_text(cx, message));
         }
+    }
+
+    /// The field with keyboard focus, when it is one of the editor's.
+    pub(super) fn anchor(&self, tree: &UiTree) -> Option<FieldAnchor> {
+        let focused = tree.focused()?;
+        let (row, how) = self
+            .rows
+            .iter()
+            .find_map(|r| {
+                (focused == r.statement || focused == r.how)
+                    .then(|| (Some(r.id.clone()), focused == r.how))
+            })
+            .or_else(|| {
+                let add = self.add.as_ref()?;
+                (focused == add.statement || focused == add.how).then(|| (None, focused == add.how))
+            })?;
+        let selection = tree.get::<TextArea>(focused)?.selection();
+        Some(FieldAnchor {
+            row,
+            how,
+            selection,
+        })
+    }
+
+    /// Focuses the field that took `anchor`'s place, with the same
+    /// selection while its text still has it. `false` when it is gone.
+    pub(super) fn restore(&self, tree: &mut UiTree, anchor: &FieldAnchor) -> bool {
+        let field = match &anchor.row {
+            Some(id) => self
+                .rows
+                .iter()
+                .find(|r| &r.id == id)
+                .map(|r| if anchor.how { r.how } else { r.statement }),
+            None => self
+                .add
+                .as_ref()
+                .map(|a| if anchor.how { a.how } else { a.statement }),
+        };
+        let Some(field) = field else {
+            return false;
+        };
+        tree.set_focus(Some(field));
+        let fits = tree.get::<TextArea>(field).is_some_and(|area| {
+            let text = area.text();
+            [anchor.selection.start, anchor.selection.end]
+                .iter()
+                .all(|&at| at <= text.len() && text.is_char_boundary(at))
+        });
+        if fits {
+            let selection = anchor.selection.clone();
+            tree.update::<TextArea, _>(field, |area, cx| area.select(cx, selection));
+        }
+        tree.focused() == Some(field)
     }
 
     /// Whether `id` is a statement field, where Return adds no line break.

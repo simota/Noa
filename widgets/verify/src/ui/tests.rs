@@ -1447,6 +1447,170 @@ fn every_column_of_six_verifiers_fits_at_150_percent_in_every_width() {
     }
 }
 
+/// Where the grid's verifier cells crowd each other at `width`: a cell's
+/// lines within a visible gap of the next column's, or a line broken
+/// inside a word. Empty in the stacked form.
+fn crowded_cells(screen: &mut Verify, width: f32, text: &mut TextStore) -> Vec<String> {
+    lay_out_with_text(screen, (width, 800.0), text);
+    if !screen.matrix_grid {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let one_line = crate::appearance::font(12.0) * 2.4;
+    let gap = crate::appearance::space(6.0);
+    let mut rows: std::collections::BTreeMap<String, Vec<noa_gpui_scene::Rect>> =
+        Default::default();
+    for (id, action) in &screen.actions {
+        let Action::ShowResultEvidence(part, criterion) = action else {
+            continue;
+        };
+        let Some(rect) = screen.tree.window_rect(*id) else {
+            continue;
+        };
+        rows.entry(criterion.clone()).or_default().push(rect);
+        for line in screen.tree.children(*id) {
+            if let Some(label) = screen.tree.get::<Label>(*line)
+                && screen.tree.window_rect(*line).unwrap().height > one_line
+            {
+                out.push(format!(
+                    "{width}: {criterion} {part} wraps {}",
+                    label.text()
+                ));
+            }
+        }
+    }
+    for (criterion, mut cells) in rows {
+        cells.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for pair in cells.windows(2) {
+            if pair[1].x - pair[0].right() < gap {
+                out.push(format!(
+                    "{width}: {criterion} {:?} touches {:?}",
+                    pair[0], pair[1]
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn neighbouring_verifier_columns_keep_a_gap_or_stack() {
+    let (mut screen, _link) = live_with(crate::demo::session());
+    let mut text = TextStore::new(Default::default());
+    for width in (SMALLEST.0 as u32..=1440).step_by(20) {
+        assert_eq!(
+            crowded_cells(&mut screen, width as f32, &mut text),
+            Vec::<String>::new()
+        );
+    }
+}
+
+#[test]
+fn at_150_percent_neighbouring_verifier_columns_keep_a_gap_or_stack() {
+    if !at_large_text("ui::tests::at_150_percent_neighbouring_verifier_columns_keep_a_gap_or_stack")
+    {
+        return;
+    }
+    let (mut screen, _link) = live_with(crate::demo::session());
+    let mut text = TextStore::new(Default::default());
+    let mut grids = 0;
+    for width in (SMALLEST.0 as u32..=1600).step_by(20) {
+        assert_eq!(
+            crowded_cells(&mut screen, width as f32, &mut text),
+            Vec::<String>::new()
+        );
+        grids += usize::from(screen.matrix_grid);
+    }
+    // Wide enough, it is still a grid.
+    assert!(grids > 0);
+}
+
+#[test]
+fn at_150_percent_the_image_comparison_and_why_it_is_off_stay_whole_in_every_width() {
+    if !at_large_text(
+        "ui::tests::at_150_percent_the_image_comparison_and_why_it_is_off_stay_whole_in_every_width",
+    ) {
+        return;
+    }
+    let mut screen = Verify::demo().with_view(Some(CenterTab::Evidence), None);
+    let mut text = TextStore::new(Default::default());
+    for width in (SMALLEST.0 as u32..=1440).step_by(20) {
+        lay_out_with_text(&mut screen, (width as f32, 800.0), &mut text);
+        let pane = screen.tree.window_rect(screen.center_host).unwrap();
+        let compare = widget_for(&screen, &Action::PreviewImages).unwrap();
+        let button = screen.tree.window_rect(compare).unwrap();
+        assert!(
+            button.x >= pane.x - 0.5 && button.right() <= pane.right() + 0.5,
+            "{width} px: {button:?} in {pane:?}"
+        );
+        let cut: Vec<String> = cut_off(&screen, screen.center_host)
+            .into_iter()
+            .map(|id| {
+                let rect = screen.tree.window_rect(id).unwrap();
+                let what = labels_under(&screen.tree, id).join(" ");
+                format!("{what} {rect:?} past {}", pane.right())
+            })
+            .collect();
+        assert_eq!(cut, Vec::<String>::new(), "{width} px");
+        let shown = labels_under(&screen.tree, screen.center_host);
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.starts_with("保存済みの検証でのみ比較できます")),
+            "{width} px: {shown:?}"
+        );
+    }
+}
+
+/// The labels under `root` drawn on one line wider than their box: their
+/// text runs past what holds them. Measured at the note size, the smallest
+/// a label has, so a label named here is past its box at any size; one
+/// that ends in … (truncated) is not.
+fn overflowing_labels(screen: &Verify, root: WidgetId) -> Vec<String> {
+    let natural = |label: &str| {
+        let mut tree = UiTree::new();
+        let row = tree.insert(None, Container::row());
+        let id = tree.insert(Some(row), crate::chrome::text::Text::Note.label(label));
+        tree.prepare(
+            noa_gpui_scene::Size::new(100_000.0, 200.0),
+            &mut TextStore::new(Default::default()),
+        );
+        tree.window_rect(id).unwrap().width
+    };
+    let one_line = crate::chrome::text::Text::Note.size() * 1.9;
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if screen.tree.is_hidden(id) {
+            continue;
+        }
+        stack.extend_from_slice(screen.tree.children(id));
+        if let (Some(label), Some(rect)) =
+            (screen.tree.get::<Label>(id), screen.tree.window_rect(id))
+            && label.shown_text() == label.text()
+            && rect.height < one_line
+            && natural(label.text()) > rect.width + 1.0
+        {
+            out.push(format!("{} {rect:?}", label.text()));
+        }
+    }
+    out
+}
+
+#[test]
+fn at_150_percent_the_start_view_stays_inside_the_smallest_window() {
+    if !at_large_text("ui::tests::at_150_percent_the_start_view_stays_inside_the_smallest_window") {
+        return;
+    }
+    let mut screen = Verify::demo_start();
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert_eq!(
+        overflowing_labels(&screen, screen.start.root),
+        Vec::<String>::new()
+    );
+}
+
 /// Runs the test `name` again in a child process whose saved text scale is
 /// 150 % (the scale is read once per process); `true` in that child.
 fn at_large_text(name: &str) -> bool {
@@ -1601,6 +1765,30 @@ fn at_150_percent_the_smallest_window_folds_the_defect_filters_over_the_list() {
         screen.tree.focused(),
         widget_for(&screen, &Action::OpenFilters(false))
     );
+}
+
+#[test]
+fn a_folded_filter_panel_is_named_with_what_it_filters() {
+    let mut text = TextStore::new(Default::default());
+    for (tab, subject) in [
+        (CenterTab::Evidence, "証跡"),
+        (CenterTab::Defects, "不具合"),
+    ] {
+        let mut screen = Verify::demo().with_view(Some(tab), None);
+        lay_out_with_text(&mut screen, (720.0, 420.0), &mut text);
+        assert!(screen.pane_short);
+        let open = widget_for(&screen, &Action::OpenFilters(true)).unwrap();
+        assert_eq!(
+            screen.tree.accessible_label(open),
+            Some(format!("{subject}の絞り込み条件を開く").as_str())
+        );
+        press_button_with_text(&mut screen, &Action::OpenFilters(true), &mut text);
+        let close = widget_for(&screen, &Action::OpenFilters(false)).unwrap();
+        assert_eq!(
+            screen.tree.accessible_label(close),
+            Some(format!("{subject}の絞り込み条件を閉じる").as_str())
+        );
+    }
 }
 
 #[test]
@@ -2673,6 +2861,203 @@ fn ending_a_verification_asks_first_and_return_keeps_it_running() {
     press(&mut screen, noa_gpui_core::Key::Space);
     assert!(screen.close_alert.is_none());
     assert_eq!(commands(&link), vec![Command::Close]);
+}
+
+/// The alert `id` opened with its cancelling button focused, and which
+/// button that is.
+fn asks_with_cancel_focused(screen: &Verify, id: Option<WidgetId>) -> Vec<String> {
+    let id = id.expect("a confirmation shows");
+    assert_eq!(screen.tree.focused(), Some(id));
+    let alert = screen.tree.get::<Alert>(id).unwrap();
+    assert_eq!(alert.focused_control(), 0);
+    assert_eq!(alert.buttons()[0], "キャンセル");
+    alert.buttons().to_vec()
+}
+
+#[test]
+fn return_sends_nothing_at_all_while_a_confirmation_shows() {
+    // Held before its next round, with a draft: Return alone is
+    // 次のラウンドへ, so the window does have a Return default.
+    let held = crate::demo::held();
+    assert!(held.waits_to_continue());
+    let (mut probe, probe_link) = live_with(held.clone());
+    press(&mut probe, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&probe_link), [Command::Continue]);
+
+    let (mut screen, link) = live_with(held);
+    type_draft(&mut screen, "AC-2 も見て");
+    act(&mut screen, Action::Close);
+    let buttons = asks_with_cancel_focused(&screen, screen.close_alert);
+    assert_eq!(buttons, ["キャンセル", "検証を終了"]);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), []);
+    assert!(screen.close_alert.is_none());
+    assert_eq!(draft(&screen), "AC-2 も見て");
+
+    // Finished: ペインをすべて閉じる… asks, and Return sends nothing.
+    let (mut screen, link) = live_with(crate::demo::session());
+    type_draft(&mut screen, "AC-2 も見て");
+    act(&mut screen, Action::ClosePanes);
+    let buttons = asks_with_cancel_focused(&screen, screen.panes_alert);
+    assert_eq!(buttons, ["キャンセル", "ペインを閉じる"]);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), []);
+    assert!(screen.panes_alert.is_none());
+
+    // A stored interrupted one: ワークツリーを削除… asks the same way.
+    let root = temp("worktrees-return");
+    let dir = stored_unfinished(&root);
+    let (channel, link) = Channel::fake();
+    let mut screen = stored_ready(channel, &dir);
+    let _ = commands(&link);
+    act(&mut screen, Action::RemoveWorktrees);
+    let buttons = asks_with_cancel_focused(&screen, screen.worktrees_alert);
+    assert_eq!(buttons, ["キャンセル", "ワークツリーを削除"]);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), []);
+    assert!(screen.worktrees_alert.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn closing_the_panes_is_a_critical_confirmation_that_says_the_agents_end() {
+    let (mut screen, _link) = live_with(crate::demo::session());
+    let button = widget_for(&screen, &Action::ClosePanes).unwrap();
+    assert_eq!(
+        screen.tree.get::<Button>(button).unwrap().label(),
+        "ペインをすべて閉じる…"
+    );
+    act(&mut screen, Action::ClosePanes);
+    let alert = screen
+        .tree
+        .get::<Alert>(screen.panes_alert.unwrap())
+        .unwrap();
+    // The toolkit reads neither back but in its debug form.
+    let shown = format!("{alert:?}");
+    assert!(shown.contains("style: Critical"), "{shown}");
+    assert!(shown.contains("エージェントは終了します"), "{shown}");
+    assert!(shown.contains("元に戻せず"), "{shown}");
+}
+
+#[test]
+fn an_ending_verification_takes_its_end_confirmation_away() {
+    let (mut screen, link) = live_with(crate::demo::held());
+    act(&mut screen, Action::Close);
+    assert!(screen.close_alert.is_some());
+    // The runner ends it on its own (its last round ruled) meanwhile.
+    let mut ended = crate::demo::held();
+    ended.closed = true;
+    ended.rev += 1;
+    link.snapshots.send(snapshot(ended, None, 0)).unwrap();
+    screen.poll_live(&mut TextStore::new(Default::default()));
+    assert!(screen.close_alert.is_none());
+    assert!(
+        screen
+            .tree
+            .overlays()
+            .next()
+            .is_none_or(|top| { screen.tree.get::<Alert>(top).is_none() })
+    );
+    assert_eq!(commands(&link), []);
+}
+
+/// The first scroll view under `host`.
+fn scroll_under(screen: &Verify, host: WidgetId) -> WidgetId {
+    let mut stack = vec![host];
+    while let Some(id) = stack.pop() {
+        if screen.tree.get::<ScrollView>(id).is_some() {
+            return id;
+        }
+        stack.extend(screen.tree.children(id).iter().rev());
+    }
+    panic!("no scroll view")
+}
+
+#[test]
+fn a_new_system_appearance_draws_fixed_colours_again_and_keeps_what_the_person_did() {
+    let mut text = TextStore::new(Default::default());
+    let (mut screen, _link) = live_with(crate::demo::session());
+    act(&mut screen, Action::SelectCriterion(Some("AC-1".into())));
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let list = scroll_under(&screen, screen.center_host);
+    screen
+        .tree
+        .update::<ScrollView, _>(list, |s, cx| s.set_offset(cx, 80.0));
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert_eq!(screen.tree.get::<ScrollView>(list).unwrap().offset(), 80.0);
+    let close = widget_for(&screen, &Action::ClosePanes).unwrap();
+    screen.tree.set_focus(Some(close));
+    let ink = |screen: &Verify, id: WidgetId| screen.tree.computed_style(id).unwrap().color;
+    let critical = |screen: &Verify| {
+        Some(crate::chrome::look::tone_ink(screen.tree.theme(), Tone::Critical).into())
+    };
+    assert_eq!(ink(&screen, close), critical(&screen));
+    let before = screen.tree.theme().appearance;
+    let other = match before {
+        noa_gpui_core::Appearance::Dark => noa_gpui_core::Appearance::Light,
+        _ => noa_gpui_core::Appearance::Dark,
+    };
+    Screen::set_system_appearance(&mut screen, other);
+    assert_eq!(screen.tree.theme().appearance, other);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    // The button is built again in the new appearance's ink...
+    let now = widget_for(&screen, &Action::ClosePanes).unwrap();
+    assert_ne!(now, close);
+    assert_eq!(ink(&screen, now), critical(&screen));
+    assert_ne!(ink(&screen, now), ink_of(before));
+    // ...with the focus, the selection and the scroll where they were.
+    assert_eq!(screen.tree.focused(), Some(now));
+    assert_eq!(screen.selected, Some(Selected::Criterion("AC-1".into())));
+    let list = scroll_under(&screen, screen.center_host);
+    assert_eq!(screen.tree.get::<ScrollView>(list).unwrap().offset(), 80.0);
+
+    // A criterion being edited keeps its draft, its field and its caret.
+    let (mut screen, _link) = live_with(crate::demo::criteria_held());
+    lay_out_with_text(&mut screen, (1280.0, 800.0), &mut text);
+    let field = screen.editor.rows[1].how;
+    screen.tree.set_focus(Some(field));
+    screen.tree.update::<TextArea, _>(field, |a, cx| {
+        a.set_text(cx, "cargo test -p noa-app");
+        a.select(cx, 5..5);
+    });
+    Screen::set_system_appearance(&mut screen, other);
+    lay_out_with_text(&mut screen, (1280.0, 800.0), &mut text);
+    let now = screen.editor.rows[1].how;
+    assert_ne!(now, field);
+    assert_eq!(screen.tree.focused(), Some(now));
+    let area = screen.tree.get::<TextArea>(now).unwrap();
+    assert_eq!(area.text(), "cargo test -p noa-app");
+    assert_eq!(area.selection(), 5..5);
+}
+
+/// The critical ink a destructive button has at rest in `appearance`.
+fn ink_of(appearance: noa_gpui_core::Appearance) -> Option<noa_gpui_core::Paint> {
+    let theme = noa_gpui_core::Theme::dark().with_appearance(appearance);
+    Some(crate::chrome::look::tone_ink(&theme, Tone::Critical).into())
+}
+
+#[test]
+fn a_rebuild_while_the_person_types_a_criterion_keeps_the_field_and_its_caret() {
+    let mut text = TextStore::new(Default::default());
+    let (mut screen, _link) = live_with(crate::demo::criteria_held());
+    lay_out_with_text(&mut screen, (720.0, 1000.0), &mut text);
+    assert!(!screen.pane_short);
+    let field = screen.editor.rows[0].statement;
+    screen.tree.set_focus(Some(field));
+    screen.tree.update::<TextArea, _>(field, |a, cx| {
+        a.set_text(cx, "新しいタブは作業ディレクトリを継ぐ");
+        a.select(cx, 6..12);
+    });
+    // The window gets shorter under the typing: the pane folds its
+    // composer and is built again.
+    lay_out_with_text(&mut screen, (720.0, 420.0), &mut text);
+    assert!(screen.pane_short);
+    let now = screen.editor.rows[0].statement;
+    assert_ne!(now, field);
+    assert_eq!(screen.tree.focused(), Some(now));
+    let area = screen.tree.get::<TextArea>(now).unwrap();
+    assert_eq!(area.text(), "新しいタブは作業ディレクトリを継ぐ");
+    assert_eq!(area.selection(), 6..12);
 }
 
 #[test]
@@ -3775,7 +4160,19 @@ fn worktrees_of_a_stored_interrupted_verification_are_removed_on_demand() {
     let mut screen = stored_ready(channel, &dir);
     let _ = commands(&link);
     assert!(acts(&screen).contains(&Action::RemoveWorktrees));
+    // It cannot be taken back: it asks first, and Return and Escape keep
+    // them.
     act(&mut screen, Action::RemoveWorktrees);
+    assert_eq!(commands(&link), []);
+    press(&mut screen, noa_gpui_core::Key::Escape);
+    assert!(screen.worktrees_alert.is_none());
+    act(&mut screen, Action::RemoveWorktrees);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), []);
+    // Chosen on purpose, they go.
+    act(&mut screen, Action::RemoveWorktrees);
+    press(&mut screen, noa_gpui_core::Key::Tab);
+    press(&mut screen, noa_gpui_core::Key::Space);
     assert_eq!(commands(&link), [Command::RemoveWorktrees { dir }]);
     // The finished demo removed its own; the running one has its runner.
     let done = stored_demo(&root);

@@ -335,6 +335,8 @@ pub struct Verify {
     close_alert: Option<WidgetId>,
     /// The open alert that asks before every agent pane is closed.
     panes_alert: Option<WidgetId>,
+    /// The open alert that asks before the verifiers' worktrees are removed.
+    worktrees_alert: Option<WidgetId>,
     /// How many panes Noa says the stored verification on screen still has
     /// open (its folder, the count), once asked.
     stored_panes: Option<(PathBuf, usize)>,
@@ -399,6 +401,10 @@ pub struct Verify {
     matrix_grid: bool,
     /// The person opened the composer while the pane is short.
     composer_open: bool,
+    /// The system appearance changed: what fixed its colours when it was
+    /// built (destructive buttons, warning lines) is built again at the
+    /// next layout.
+    restyle: bool,
     status: chrome::status::StatusBar,
     status_leading: WidgetId,
     status_trailing: WidgetId,
@@ -684,6 +690,7 @@ impl Verify {
             refusal: None,
             close_alert: None,
             panes_alert: None,
+            worktrees_alert: None,
             stored_panes: None,
             origin: None,
             start_origin: None,
@@ -728,6 +735,7 @@ impl Verify {
             filters_open: false,
             matrix_grid: true,
             composer_open: false,
+            restyle: false,
             status,
             status_leading,
             status_trailing,
@@ -755,12 +763,16 @@ impl Verify {
         self.thumbnails.begin_build();
         // Rebuilding replaces the widgets, and focus would go with them: it
         // goes back to the widget that takes the focused one's place.
+        // A criterion's field is no action: it is found by its row.
         let focused = self.focused_action();
+        let field = self.editor.anchor(&self.tree);
         self.rebuild_widgets(text);
-        if self.tree.focused().is_none()
-            && let Some((action, scope, nth)) = focused
-        {
-            self.focus_action_in(&action, Some(scope), nth);
+        if self.tree.focused().is_none() {
+            if let Some(field) = field {
+                self.editor.restore(&mut self.tree, &field);
+            } else if let Some((action, scope, nth)) = focused {
+                self.focus_action_in(&action, Some(scope), nth);
+            }
         }
     }
 
@@ -967,9 +979,23 @@ impl Verify {
     /// different verification, even when its reply arrives after a switch.
     fn invalidate_view_actions(&mut self, text: &mut TextStore) {
         self.view_generation += 1;
-        for alert in [self.close_alert.take(), self.panes_alert.take()]
-            .into_iter()
-            .flatten()
+        for alert in [
+            self.close_alert.take(),
+            self.panes_alert.take(),
+            self.worktrees_alert.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.tree.close_overlay(alert, text);
+        }
+    }
+
+    /// A confirmation that no longer applies goes: 検証を終了 once the
+    /// verification has ended without it.
+    fn drop_stale_confirmations(&mut self, text: &mut TextStore) {
+        if self.session.as_ref().is_none_or(|s| s.closed)
+            && let Some(alert) = self.close_alert.take()
         {
             self.tree.close_overlay(alert, text);
         }
@@ -1680,6 +1706,7 @@ impl Verify {
                 self.reference_selection = false;
             }
             self.session = snapshot.session;
+            self.drop_stale_confirmations(text);
             self.drop_hidden_selection();
             if snapshot.reply_root.is_some() {
                 self.reply_root = snapshot.reply_root;
@@ -2411,15 +2438,17 @@ impl Verify {
                         .open(&mut self.tree),
                 );
             }
+            // Closing the panes ends the agents in them, so it is asked
+            // first; Return and Escape keep them.
             Action::ClosePanes => {
                 self.panes_alert = Some(
-                    Alert::new("エージェントのペインをすべて閉じますか？")
+                    Alert::new("判定役と検証者のペインを閉じますか？")
                         .informative_text(
-                            "判定役と検証者のペインを Noa でまとめて閉じます（修正依頼のタブは残します）。閉じたペインは元に戻せません。",
+                            "判定役と検証者のペインを Noa でまとめて閉じ、エージェントは終了します。閉じたペインは元に戻せず、そのエージェントとの会話も続けられません。修正依頼のタブは残ります。",
                         )
-                        .style(AlertStyle::Warning)
+                        .style(AlertStyle::Critical)
                         .button("キャンセル")
-                        .button("ペインをすべて閉じる")
+                        .button("ペインを閉じる")
                         .cancel_button(0)
                         .open(&mut self.tree),
                 );
@@ -2490,10 +2519,20 @@ impl Verify {
                 self.stored_free = !store::is_busy(&dir);
                 self.rebuild(text);
             }
+            // Removing them drops what is in them for good, so it is asked
+            // first; Return and Escape keep them.
             Action::RemoveWorktrees => {
-                if let Some(dir) = self.stored_dir.clone() {
-                    self.send_cmd(Command::RemoveWorktrees { dir });
-                }
+                self.worktrees_alert = Some(
+                    Alert::new("検証者のワークツリーを削除しますか？")
+                        .informative_text(
+                            "この検証が作った検証者の worktree を削除します。中のコミットしていない変更は元に戻せません。中断した検証は、再開するときに作り直します。",
+                        )
+                        .style(AlertStyle::Critical)
+                        .button("キャンセル")
+                        .button("ワークツリーを削除")
+                        .cancel_button(0)
+                        .open(&mut self.tree),
+                );
             }
             Action::RequestFix { agent, scope } => {
                 let Some(session) = self.session.clone() else {
@@ -2668,9 +2707,18 @@ fn rerun_log(rerun: &Rerun) -> Option<&Stored> {
 
 impl Screen for Verify {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        if self.tree.theme().appearance != before {
+            self.restyle = true;
+        }
     }
+
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        // Drafts, selection, scroll and focus survive a rebuild.
+        if std::mem::take(&mut self.restyle) {
+            self.rebuild(text);
+        }
         self.adapt_layout(viewport.width);
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if chrome::header::fit(&mut self.tree, &self.header) {
@@ -2771,6 +2819,15 @@ impl Screen for Verify {
                         }
                         _ => self.send_cmd(Command::ClosePanes),
                     }
+                }
+                return;
+            }
+            if self.worktrees_alert == Some(message.source) {
+                self.worktrees_alert = None;
+                if answer.button == 1
+                    && let Some(dir) = self.stored_dir.clone()
+                {
+                    self.send_cmd(Command::RemoveWorktrees { dir });
                 }
                 return;
             }
@@ -2961,11 +3018,13 @@ pub(super) fn severity_tag(tree: &mut UiTree, parent: WidgetId, severity: Severi
 }
 
 /// The fold of a filter panel in a short pane (`folded` is `Some(open)`):
-/// one button that opens or folds it, and whether conditions apply. `true`
-/// when the panel is to be drawn.
+/// one button that opens or folds it, named with what it filters
+/// (`subject`: 証跡, 不具合), and whether conditions apply. `true` when the
+/// panel is to be drawn.
 pub(super) fn filter_fold(
     tree: &mut UiTree,
     list: WidgetId,
+    subject: &str,
     folded: Option<bool>,
     applied: bool,
     actions: &mut Vec<(WidgetId, Action)>,
@@ -2977,16 +3036,18 @@ pub(super) fn filter_fold(
         Some(list),
         Container::wrapping_row(8.0, 4.0).align_items(noa_gpui_core::style::AlignItems::CENTER),
     );
+    let label = if open {
+        "絞り込み条件を閉じる"
+    } else {
+        "絞り込み条件を開く"
+    };
     let toggle = tree.insert(
         Some(row),
-        noa_gpui_core::widgets::Button::new(if open {
-            "絞り込み条件を閉じる"
-        } else {
-            "絞り込み条件を開く"
-        })
-        .control_size(ControlSize::Small)
-        .selected(open),
+        noa_gpui_core::widgets::Button::new(label)
+            .control_size(ControlSize::Small)
+            .selected(open),
     );
+    tree.set_accessible_label(toggle, format!("{subject}の{label}"));
     actions.push((toggle, Action::OpenFilters(!open)));
     if applied {
         state(tree, row, "条件を適用中", Tone::Warning);

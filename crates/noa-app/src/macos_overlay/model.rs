@@ -530,6 +530,35 @@ impl OverlayColors {
     }
 }
 
+/// How a transient toast is drawn and spoken (OVL-1).
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum ToastTone {
+    /// The live `cols × rows` resize readout: neutral, never announced
+    /// (it changes every drag frame).
+    Readout,
+    /// A confirmation such as the post-save Undo toast: neutral, announced.
+    Notice,
+    /// A failure: danger ink behind a "⚠", announced at high priority.
+    Error,
+}
+
+impl ToastTone {
+    /// The text as drawn and spoken — a failure leads with "⚠" so it is not
+    /// told apart by colour alone.
+    pub(crate) fn display_text(self, text: &str) -> String {
+        match self {
+            ToastTone::Error => format!("\u{26a0} {text}"),
+            ToastTone::Readout | ToastTone::Notice => text.to_string(),
+        }
+    }
+}
+
+/// The widest a toast may be inside a `bounds_w`-point window: 16pt clear of
+/// each edge, so a long message wraps instead of running off-window.
+pub(crate) fn toast_max_width(bounds_w: f64) -> f64 {
+    (bounds_w - 32.0).max(72.0)
+}
+
 /// Windowing shared with the wgpu path's policy: show up to `capacity` rows,
 /// keeping `selected` centered once the list overflows. Returns
 /// `(offset, shown)`.
@@ -1169,6 +1198,17 @@ mod tests {
                 assert_eq!(error.card_h, needed, "{mode:?} {area_h}");
             }
         }
+    }
+
+    // OVL-1: a failure toast leads with a glyph (not colour alone) and no
+    // toast is wider than the window less a 16pt margin each side.
+    #[test]
+    fn error_toasts_carry_a_glyph_and_toasts_fit_the_window() {
+        assert_eq!(ToastTone::Error.display_text("boom"), "\u{26a0} boom");
+        assert_eq!(ToastTone::Notice.display_text("saved"), "saved");
+        assert_eq!(ToastTone::Readout.display_text("80 × 24"), "80 × 24");
+        assert_eq!(toast_max_width(720.0), 688.0);
+        assert!(toast_max_width(40.0) >= 72.0);
     }
 
     #[test]

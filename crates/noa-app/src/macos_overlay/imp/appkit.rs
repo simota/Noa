@@ -2494,21 +2494,31 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
 
 pub(in crate::macos_overlay) fn rebuild_toast(
     window: &Window,
-    text: Option<&str>,
+    toast: Option<(&str, crate::macos_overlay::ToastTone)>,
     colors: &OverlayColors,
 ) {
+    use crate::macos_overlay::ToastTone;
     let view = content_view(window);
     if view.is_null() {
         return;
     }
     unsafe {
-        let Some(text) = text else {
+        let Some((text, tone)) = toast else {
             remove_subview(view, ID_TOAST);
             return;
         };
+        let text = tone.display_text(text);
+        let text = text.as_str();
         let bounds: NSRect = msg_send![view, bounds];
-        let pill_w = (text.chars().count() as f64 * 8.5 + 36.0).max(72.0);
-        let pill_h = 34.0;
+        // OVL-1: sized from the measured text (CJK included), never wider
+        // than the window; a message that does not fit wraps onto a second
+        // line instead of running past both edges.
+        let font = mono_digit_font(13.0);
+        let max_w = crate::macos_overlay::model::toast_max_width(bounds.size.width);
+        let text_w = label_width(text, font);
+        let two_lines = text_w + 36.0 > max_w;
+        let pill_w = (text_w + 36.0).clamp(72.0, max_w);
+        let pill_h = if two_lines { 52.0 } else { 34.0 };
         let pane = PaneRectPt {
             x: (bounds.size.width - pill_w) / 2.0,
             y: (bounds.size.height - pill_h) / 2.0,
@@ -2534,18 +2544,41 @@ pub(in crate::macos_overlay) fn rebuild_toast(
             return;
         }
 
-        let label = make_label(
-            text,
-            mono_digit_font(13.0),
-            ns_color(colors.surface_fg, 1.0),
-            NSRect::new(
-                NSPoint::new(8.0, from_top(pill_h, 9.0, 16.0)),
-                NSSize::new(pill_w - 16.0, 16.0),
-            ),
-        );
+        let ink = match tone {
+            ToastTone::Error => colors.danger,
+            ToastTone::Readout | ToastTone::Notice => colors.surface_fg,
+        };
+        let label = if two_lines {
+            make_wrapping_label(
+                text,
+                font,
+                ns_color(ink, 1.0),
+                NSRect::new(
+                    NSPoint::new(12.0, from_top(pill_h, 9.0, 34.0)),
+                    NSSize::new(pill_w - 24.0, 34.0),
+                ),
+                2,
+            )
+        } else {
+            make_label(
+                text,
+                font,
+                ns_color(ink, 1.0),
+                NSRect::new(
+                    NSPoint::new(8.0, from_top(pill_h, 9.0, 16.0)),
+                    NSSize::new(pill_w - 16.0, 16.0),
+                ),
+            )
+        };
         if !label.is_null() {
             set_alignment(label, ALIGN_CENTER);
             let _: () = msg_send![effect, addSubview: label];
+        }
+        // Spoken once per new message; the resize readout stays silent.
+        match tone {
+            ToastTone::Error => post_ax_announcement(root, text, true),
+            ToastTone::Notice => post_ax_announcement(root, text, false),
+            ToastTone::Readout => {}
         }
     }
 }

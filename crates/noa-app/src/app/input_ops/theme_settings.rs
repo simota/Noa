@@ -877,7 +877,7 @@ impl App {
 
         if let Err(err) = payload.restore() {
             log::warn!("failed to undo theme-settings commit: {err}");
-            self.show_notice_toast(format!("Could not undo settings: {err}"));
+            self.show_error_toast(format!("Could not undo settings: {err}"));
             return true;
         }
         self.reload_config_from_disk();

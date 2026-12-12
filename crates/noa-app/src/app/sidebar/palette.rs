@@ -558,12 +558,23 @@ pub(in crate::app) fn draw_toast_card(
     // Where in the surface the toast is centered; see `window_card_area`.
     area: PaneRectApp,
     text: &str,
+    tone: crate::macos_overlay::ToastTone,
     scale: f32,
 ) {
-    // The toast text is digits, spaces, and `×` — all one column per char.
-    let cols = (text.chars().count().max(1)).min(u16::MAX as usize) as u16;
+    // OVL-1: measured in display columns (CJK is two), at most the window
+    // less a margin, wrapping onto a second row instead of running off it.
     let metrics = gpu.fonts.get(font_px).metrics();
-    let (interior, block_px) = modal_block_geometry(metrics, cols, 1);
+    let max_cols = ((area.w as f32 / metrics.cell_w.max(1.0)) as usize).saturating_sub(4);
+    let text = tone.display_text(text);
+    let lines = toast_lines(&text, max_cols.max(8));
+    let cols = lines
+        .iter()
+        .map(|line| text_cols(line))
+        .max()
+        .unwrap_or(1)
+        .max(1) as u16;
+    let rows = lines.len().max(1) as u16;
+    let (interior, block_px) = modal_block_geometry(metrics, cols, rows);
     ensure_overlay_card_gpu(gpu, surface_format, interior, font_px);
     ensure_shadow_source(gpu);
     if ensure_scratch(
@@ -588,7 +599,18 @@ pub(in crate::app) fn draw_toast_card(
     {
         let fg = rgb_from_rgba(style.surface_fg());
         let bg = rgb_from_rgba(style.surface_bg());
-        let mut term = Terminal::new(GridSize::new(cols, 1));
+        let mut body = String::new();
+        if tone == crate::macos_overlay::ToastTone::Error {
+            sgr_fg(
+                &mut body,
+                crate::chrome::overlay_danger(active_theme(&gpu.theme, &gpu.preview_theme), &style),
+            );
+        }
+        for (row, line) in lines.iter().enumerate() {
+            cup(&mut body, row as u16, 0);
+            body.push_str(line);
+        }
+        let mut term = Terminal::new(GridSize::new(cols, rows));
         term.set_base_colors(
             fg,
             bg,
@@ -597,7 +619,7 @@ pub(in crate::app) fn draw_toast_card(
         );
         let mut stream = Stream::new();
         stream.feed(b"\x1b[?7l", &mut term);
-        stream.feed(text.as_bytes(), &mut term);
+        stream.feed(body.as_bytes(), &mut term);
         let mut snapshot = FrameSnapshot::from_terminal(&mut term);
         snapshot.cursor.visible = false;
         let scratch_view = &gpu.chrome_textures.palette_scratch.as_ref().unwrap().2;
@@ -1361,6 +1383,12 @@ fn fit_cols(text: &str, width: usize) -> String {
     }
     out.push('\u{2026}');
     out
+}
+
+/// A toast's text as at most two rows of `max_cols` display columns,
+/// word-wrapped; only a message longer than that is cut, with "…".
+fn toast_lines(text: &str, max_cols: usize) -> Vec<String> {
+    wrap_cols(text, max_cols, 2)
 }
 
 /// `text` cut from its start to at most `width` columns, beginning with `…`
@@ -2329,4 +2357,3 @@ pub(in crate::app) fn draw_bell_flash(
         }],
     );
 }
-

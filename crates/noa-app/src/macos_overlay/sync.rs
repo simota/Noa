@@ -441,12 +441,13 @@ pub(crate) fn sync_title_prompt(
 pub(crate) fn sync_toast(
     window: &Window,
     cache: &mut NativeOverlayCache,
-    text: Option<&str>,
+    toast: Option<(&str, super::ToastTone)>,
     colors: &OverlayColors,
 ) {
-    let hash = text.map(|t| {
+    let hash = toast.map(|(t, tone)| {
         hash_u64(|h| {
             t.hash(h);
+            tone.hash(h);
             colors.hash_into(h);
         })
     });
@@ -454,7 +455,7 @@ pub(crate) fn sync_toast(
         return;
     }
     cache.toast = hash;
-    imp::rebuild_toast(window, text, colors);
+    imp::rebuild_toast(window, toast, colors);
 }
 
 /// Sync the scratch terminal popup's persistent identity badge (kaizen

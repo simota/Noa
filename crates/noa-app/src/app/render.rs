@@ -1176,15 +1176,15 @@ impl App {
                 state.ax.restore_focus_after_modal();
             }
             let toast_now = Instant::now();
-            let toast_text = state
+            let toast = state
                 .resize_overlay
                 .as_ref()
                 .filter(|toast| toast_now < toast.until)
-                .map(|toast| toast.text.clone());
+                .map(|toast| (toast.text.clone(), toast.kind.tone()));
             crate::macos_overlay::sync_toast(
                 &state.window,
                 &mut state.native_overlays,
-                toast_text.as_deref(),
+                toast.as_ref().map(|(text, tone)| (text.as_str(), *tone)),
                 &colors,
             );
             // scratch-terminal kaizen cycle 2: a persistent identity badge
@@ -1486,6 +1486,7 @@ impl App {
                 surface_size,
                 window_card_area(surface_size, overlay_panel),
                 &toast.text,
+                toast.kind.tone(),
                 state.window.scale_factor() as f32,
             );
         }

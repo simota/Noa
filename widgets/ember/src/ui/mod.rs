@@ -19,7 +19,7 @@ use ember::model::{
 use ember::reuse::{PreparedReuse, ReuseMode};
 use noa_gpui_core::widgets::{
     ButtonClicked, CheckState, Checkbox, CheckboxChanged, Container, Label, PopUpButton,
-    SelectionChanged, TextArea, TextField, TextView,
+    ScrollView, SelectionChanged, TextArea, TextField, TextView,
 };
 use noa_gpui_core::{Event, Key, Message, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
@@ -111,6 +111,10 @@ enum Suggestion {
 enum Action {
     Page(Page),
     FilterActivity(ActivityFilter),
+    /// Opens the search row of the conversation or the activity page (⌘F).
+    OpenSearch(Page),
+    NewRequest,
+    CloseRequestForm,
     SearchHistory,
     ClearHistorySearch,
     OlderHistory,
@@ -216,18 +220,17 @@ struct Ids {
     shell: WidgetId,
     navigation: WidgetId,
     navigation_buttons: [WidgetId; 4],
-    profile: WidgetId,
     pages: [WidgetId; 4],
     status: WidgetId,
-    notice_container: WidgetId,
-    status_badge: WidgetId,
-    notice: WidgetId,
+    status_bar: crate::chrome::status::StatusBar,
     retry: WidgetId,
     scope: WidgetId,
     scope_label: WidgetId,
     history: WidgetId,
     history_scroll: WidgetId,
     history_search: WidgetId,
+    history_search_row: WidgetId,
+    history_search_toggle: WidgetId,
     history_summary: WidgetId,
     history_older: WidgetId,
     history_newer: WidgetId,
@@ -237,8 +240,13 @@ struct Ids {
     stop: WidgetId,
     request_list: WidgetId,
     request_scroll: WidgetId,
+    request_form: WidgetId,
+    new_request: WidgetId,
+    close_request: WidgetId,
     objective: WidgetId,
     activity_search: WidgetId,
+    activity_search_row: WidgetId,
+    activity_search_toggle: WidgetId,
     reuse_panels: [WidgetId; 2],
     reuse_labels: [WidgetId; 2],
     kind: WidgetId,
@@ -264,12 +272,15 @@ struct Ids {
     attachment_summary: WidgetId,
     preview_file: WidgetId,
     preview_page: WidgetId,
+    preview_back: WidgetId,
     preview_title: WidgetId,
     preview_body: WidgetId,
     preview_note: WidgetId,
     preview_share: WidgetId,
     preview_open: WidgetId,
     preview_confirm: WidgetId,
+    /// Every text editor with its own inline look.
+    editors: Vec<(WidgetId, noa_gpui_core::StylePatch)>,
 }
 
 pub(crate) struct EmberScreen {
@@ -313,6 +324,21 @@ pub(crate) struct EmberScreen {
     refresh_needed: bool,
     narrow: Option<bool>,
     explanations: std::collections::HashMap<WidgetId, WidgetId>,
+    /// The search rows a person opened (conversation, activity). A row with a
+    /// query stays open whatever this says.
+    search_open: [bool; 2],
+    /// Whether the new-request form was opened. It also stays open while it holds
+    /// a draft, and when there is nothing in the list to show instead.
+    request_form_open: bool,
+    /// The settings were saved and not changed since: the save button says so.
+    settings_saved: bool,
+    /// The history showed the welcome (no messages) when it was last built.
+    welcome_shown: bool,
+    /// The action whose control had focus when a preview opened; focus goes back
+    /// to it when the preview closes.
+    preview_return: Option<Action>,
+    /// The editor drawn with the focus ring's edge.
+    ringed_editor: Option<WidgetId>,
 }
 
 impl EmberScreen {
@@ -346,6 +372,7 @@ impl EmberScreen {
     fn new(view: View, feed: Option<Feed>, demo: bool, avatar: Option<Avatar>) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, style::theme());
+        tree.set_theme(style::readable_roles(tree.theme().clone()));
         let (ids, actions) = views::build(&mut tree, avatar);
         let mut screen = Self {
             tree,
@@ -387,6 +414,12 @@ impl EmberScreen {
             refresh_needed: true,
             narrow: None,
             explanations: std::collections::HashMap::new(),
+            search_open: [false; 2],
+            request_form_open: false,
+            settings_saved: false,
+            welcome_shown: false,
+            preview_return: None,
+            ringed_editor: None,
         };
         screen.sync_settings();
         screen.sync_chrome();
@@ -545,6 +578,46 @@ impl EmberScreen {
     }
 
     fn act(&mut self, action: Action, text: &mut TextStore) -> Result<(), String> {
+        let had_preview = self.preview.is_some();
+        let result = self.perform(action, text);
+        self.moved_preview(had_preview);
+        result
+    }
+
+    /// Focus enters a preview on its 「戻る」 when it opens, and goes back to the
+    /// control that opened it when it closes.
+    fn moved_preview(&mut self, had_preview: bool) {
+        match (had_preview, self.preview.is_some()) {
+            (false, true) => {
+                self.sync_chrome();
+                self.tree.set_focus(Some(self.ids.preview_back));
+            }
+            (true, false) => self.return_from_preview(),
+            _ => {}
+        }
+    }
+
+    /// Focus goes back to the control that opened the preview, or to the page's
+    /// tab when that control is gone (a deleted run's card).
+    fn return_from_preview(&mut self) {
+        let opener = self.preview_return.take().and_then(|action| {
+            self.actions
+                .iter()
+                .find(|(id, candidate)| *candidate == action && !self.hidden(*id))
+                .map(|(id, _)| *id)
+        });
+        let id = opener.unwrap_or(self.ids.navigation_buttons[self.page.index()]);
+        self.tree.set_focus(Some(id));
+    }
+
+    /// Whether `id` or a container around it is hidden.
+    fn hidden(&self, id: WidgetId) -> bool {
+        std::iter::once(id)
+            .chain(self.tree.ancestors(id))
+            .any(|id| self.tree.is_hidden(id))
+    }
+
+    fn perform(&mut self, action: Action, text: &mut TextStore) -> Result<(), String> {
         self.refresh_git();
         if matches!(
             action,
@@ -578,13 +651,51 @@ impl EmberScreen {
                 self.activity_filter = filter;
                 self.refresh_needed = true;
             }
+            Action::OpenSearch(page) => {
+                let field = if page == Page::Conversation {
+                    self.ids.history_search
+                } else {
+                    self.ids.activity_search
+                };
+                self.search_open[reuse::index(page)] = true;
+                self.page = page;
+                self.preview = None;
+                self.sync_chrome();
+                self.tree.set_focus(Some(field));
+            }
+            Action::NewRequest => {
+                self.request_form_open = true;
+                self.sync_chrome();
+                self.tree
+                    .update::<ScrollView, _>(self.ids.request_scroll, |scroll, cx| {
+                        scroll.set_offset(cx, 0.0)
+                    });
+                self.tree.set_focus(Some(self.ids.objective));
+            }
+            Action::CloseRequestForm => {
+                self.request_form_open = false;
+                self.sync_chrome();
+                self.tree.set_focus(Some(self.ids.new_request));
+            }
             Action::SearchHistory
             | Action::ClearHistorySearch
             | Action::OlderHistory
             | Action::NewerHistory
             | Action::LatestHistory
             | Action::SearchActivity
-            | Action::ClearActivitySearch => self.discover(&action)?,
+            | Action::ClearActivitySearch => {
+                self.discover(&action)?;
+                let closed = match action {
+                    Action::ClearHistorySearch => Some((0, self.ids.history_search_toggle)),
+                    Action::ClearActivitySearch => Some((1, self.ids.activity_search_toggle)),
+                    _ => None,
+                };
+                if let Some((index, toggle)) = closed {
+                    self.search_open[index] = false;
+                    self.sync_chrome();
+                    self.tree.set_focus(Some(toggle));
+                }
+            }
             Action::PrepareReuse(run_id, mode) => self.prepare_reuse(run_id, mode)?,
             Action::ReviewReuse(page) => self.review_reuse(page)?,
             Action::ClearReuse(page) => {
@@ -620,6 +731,7 @@ impl EmberScreen {
                 }
                 self.agent_choice = kind;
                 self.settings_dirty = true;
+                self.settings_saved = false;
             }
             Action::ResolveChange(run_id) => {
                 self.command(Command::ResolveChange { run_id }, Completion::Resolved)?
@@ -676,6 +788,7 @@ impl EmberScreen {
                 self.preview = None;
                 if page == Page::Requests {
                     self.activity_filter = ActivityFilter::All;
+                    self.request_form_open = true;
                 }
                 self.sync_chrome();
                 self.tree.set_focus(Some(editor));
@@ -849,21 +962,27 @@ impl EmberScreen {
                 self.set_area(self.ids.memory_text, String::new());
             }
             Action::DeleteMemory(id) => {
-                let expected_revision = self
+                let memory = self
                     .view
                     .state
                     .memories
                     .iter()
                     .find(|memory| memory.id == id)
                     .ok_or("記憶が見つかりません")?
-                    .revision;
-                self.command(
-                    Command::DeleteMemory {
-                        id,
-                        expected_revision,
-                    },
-                    Completion::Other,
-                )?;
+                    .clone();
+                self.open_text(
+                    "記憶を削除".into(),
+                    format!(
+                        "{}\n\n使う範囲: {}",
+                        memory.text,
+                        scope_description(&memory.scope)
+                    ),
+                    "この記憶を削除し、今後の応答で使わないようにします。必要な内容は先にコピーしてください。",
+                );
+                self.preview = Some(Preview::Confirm(Command::DeleteMemory {
+                    id,
+                    expected_revision: memory.revision,
+                }));
             }
             Action::SaveSettings => {
                 let settings = Settings {
@@ -1026,6 +1145,14 @@ impl EmberScreen {
     }
 
     fn open_text(&mut self, title: String, body: String, note: &str) {
+        if self.preview.is_none() {
+            self.preview_return = self.tree.focused().and_then(|focused| {
+                self.actions
+                    .iter()
+                    .find(|(id, _)| *id == focused)
+                    .map(|(_, action)| action.clone())
+            });
+        }
         self.invalidate_previews();
         self.label(self.ids.preview_title, visible(&title));
         self.label(self.ids.preview_note, note);
@@ -1075,6 +1202,9 @@ impl EmberScreen {
                 }
                 if same_target && self.attachment_paths() == paths {
                     self.attachments.clear();
+                }
+                if self.area(self.ids.objective).is_empty() {
+                    self.request_form_open = false;
                 }
                 self.notice =
                     "依頼を受け付けました。アクティビティで進み具合を確認できます。".into();
@@ -1149,6 +1279,7 @@ impl EmberScreen {
                         .get::<Checkbox>(self.ids.notifications)
                         .is_some_and(|checkbox| checkbox.state() == CheckState::On)
                         != settings.notifications;
+                self.settings_saved = !self.settings_dirty;
                 self.notice = "設定を保存しました".into();
             }
             Completion::Resolved => {
@@ -1170,6 +1301,12 @@ impl EmberScreen {
     }
 
     fn receive(&mut self, update: Update) {
+        let had_preview = self.preview.is_some();
+        self.accept(update);
+        self.moved_preview(had_preview);
+    }
+
+    fn accept(&mut self, update: Update) {
         match update {
             Update::Connected(view) => {
                 self.notice.clear();
@@ -1362,6 +1499,63 @@ impl EmberScreen {
         })
     }
 
+    /// ⌘F opens the page's search; Esc closes a preview (focus returns to what
+    /// opened it) or a search row (clearing its query). Menus and IME text keep
+    /// their own keys.
+    fn shortcut(&self, event: &Event) -> Option<Action> {
+        let Event::KeyDown { key, modifiers } = event else {
+            return None;
+        };
+        if self.in_overlay() {
+            return None;
+        }
+        match key {
+            Key::Char('f') if modifiers.command && self.preview.is_none() => {
+                matches!(self.page, Page::Conversation | Page::Requests)
+                    .then_some(Action::OpenSearch(self.page))
+            }
+            Key::Escape if !modifiers.command => {
+                if self.preview.is_some() {
+                    return Some(Action::ClosePreview);
+                }
+                let focused = self.tree.focused()?;
+                if focused == self.ids.history_search
+                    && !self.field_composing(self.ids.history_search)
+                {
+                    Some(Action::ClearHistorySearch)
+                } else if focused == self.ids.activity_search
+                    && !self.field_composing(self.ids.activity_search)
+                {
+                    Some(Action::ClearActivitySearch)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn ring_focused_editor(&mut self) {
+        let focused = self.tree.focused();
+        let ringed = self
+            .ids
+            .editors
+            .iter()
+            .any(|(id, _)| Some(*id) == focused)
+            .then_some(focused)
+            .flatten();
+        if ringed == self.ringed_editor {
+            return;
+        }
+        for (id, base) in &self.ids.editors {
+            if Some(*id) == ringed || Some(*id) == self.ringed_editor {
+                self.tree
+                    .set_inline_style(*id, style::editor_patch(base, Some(*id) == ringed));
+            }
+        }
+        self.ringed_editor = ringed;
+    }
+
     fn composing(&self, id: WidgetId) -> bool {
         self.tree
             .get::<TextArea>(id)
@@ -1378,6 +1572,10 @@ impl Screen for EmberScreen {
     }
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
+        let theme = style::readable_roles(self.tree.theme().clone());
+        if *self.tree.theme() != theme {
+            self.tree.set_theme(theme);
+        }
     }
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         let narrow = viewport.width < 940.0;
@@ -1397,6 +1595,7 @@ impl Screen for EmberScreen {
         }
         self.sync_settings();
         self.sync_chrome();
+        self.ring_focused_editor();
         self.tree.prepare(viewport, text).is_some()
     }
     fn woken(&mut self, text: &mut TextStore) {
@@ -1409,6 +1608,13 @@ impl Screen for EmberScreen {
         }
     }
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        if let Some(action) = self.shortcut(&event) {
+            if let Err(error) = self.act(action, text) {
+                self.notice = error;
+                self.sync_chrome();
+            }
+            return;
+        }
         if let Event::KeyDown {
             key: Key::Enter,
             modifiers,
@@ -1515,6 +1721,7 @@ impl Screen for EmberScreen {
             && message.source == self.ids.notifications
         {
             self.settings_dirty = true;
+            self.settings_saved = false;
         }
         self.sync_chrome();
     }

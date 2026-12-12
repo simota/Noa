@@ -7,7 +7,10 @@ mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod controls;
+    pub mod destructive;
     pub mod emphasis;
+    pub mod look;
+    pub mod status;
     pub mod tag;
     pub mod text;
 }

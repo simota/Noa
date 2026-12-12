@@ -366,6 +366,9 @@ fn all_editors_fit_the_minimum_width_without_rebuilding() {
         (Page::Settings, screen.ids.project_path),
     ] {
         screen.act(Action::Page(page), &mut text).unwrap();
+        if page == Page::Requests {
+            screen.act(Action::NewRequest, &mut text).unwrap();
+        }
         for size in [Size::new(720.0, 640.0), Size::new(1120.0, 780.0)] {
             screen.prepare(size, &mut text);
             let bounds = bounds(&screen, id);
@@ -506,19 +509,36 @@ fn long_bubbles_stay_in_the_reading_column_above_a_fixed_composer() {
 }
 
 #[test]
-fn profile_opens_activity_without_discarding_the_conversation_draft() {
+fn the_header_names_ember_and_only_the_tab_marks_the_page() {
     let (mut screen, mut text) = prepared("conversation");
     let composer = screen.ids.composer;
     screen.set_area(composer, "戻ってから続きを書く".into());
+    let tab = screen.ids.navigation_buttons[Page::Requests.index()];
     let action = screen
         .actions
         .iter()
-        .find(|(id, _)| *id == screen.ids.profile)
-        .expect("the profile is an interactive entry to activity")
+        .find(|(id, _)| *id == tab)
+        .expect("the activity tab is the way to activity")
         .1
         .clone();
     screen.act(action, &mut text).unwrap();
     assert_eq!(screen.page, Page::Requests);
+    let selected: Vec<_> = screen
+        .actions
+        .iter()
+        .filter(|(id, _)| {
+            screen
+                .tree
+                .get::<Button>(*id)
+                .is_some_and(|button| button.is_selected())
+                && matches!(
+                    screen.actions.iter().find(|(a, _)| a == id),
+                    Some((_, Action::Page(_)))
+                )
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(selected, [tab], "one place says where the person is");
     screen
         .act(Action::Page(Page::Conversation), &mut text)
         .unwrap();
@@ -634,6 +654,9 @@ fn a_suggestion_preserves_uncommitted_ime_text_in_an_empty_editor() {
     ] {
         let (mut screen, mut text) = prepared("conversation");
         screen.act(Action::Page(page), &mut text).unwrap();
+        if page == Page::Requests {
+            screen.act(Action::NewRequest, &mut text).unwrap();
+        }
         screen.prepare(Size::new(720.0, 640.0), &mut text);
         let editor = if page == Page::Conversation {
             screen.ids.composer
@@ -1018,6 +1041,7 @@ fn activity_reuse_keeps_focus_after_conversation_history_refreshes() {
 fn live_activity_changes_leave_the_request_draft_and_ime_in_place() {
     let (mut screen, mut text) = prepared("requests");
     let objective = screen.ids.objective;
+    screen.act(Action::NewRequest, &mut text).unwrap();
     screen.set_area(objective, "次に任せる依頼".into());
     screen.tree.set_focus(Some(objective));
     screen.dispatch(
@@ -1300,14 +1324,14 @@ fn the_service_refusal_reason_reaches_the_notice_and_keeps_the_draft() {
     assert!(screen.pending.is_none());
     assert_eq!(screen.notice, reason);
     assert_eq!(screen.area(screen.ids.objective), "変更したい");
-    assert!(label_text(&screen, screen.ids.notice).contains(reason));
+    assert!(label_text(&screen, screen.ids.status_bar.notice).contains(reason));
 }
 
 #[test]
 fn a_completed_change_shows_its_worktree_diff_and_handoff() {
     let (mut screen, mut text) = prepared("change");
     let cards = visible_text(&screen, screen.ids.request_list);
-    assert!(cards.contains("完了 · 変更"), "{cards}");
+    assert!(cards.contains("完了\n変更"), "{cards}");
     assert!(cards.contains("claude · opus · high"), "{cards}");
     assert!(
         cards.contains("専用の worktree で作業 · …/ember/worktrees/3f9a1c/run-demo-change"),
@@ -1408,7 +1432,9 @@ fn a_refused_focus_shows_the_error_text() {
         screen.notice,
         "ペインを開けません: ペインはもう開いていません"
     );
-    assert!(label_text(&screen, screen.ids.notice).contains("ペインはもう開いていません"));
+    assert!(
+        label_text(&screen, screen.ids.status_bar.notice).contains("ペインはもう開いていません")
+    );
     screen.receive(Update::Focus(Ok(())));
     assert_eq!(screen.notice, "ペインを前面に出しました");
 }
@@ -1611,7 +1637,10 @@ fn a_service_refusal_for_a_held_run_is_readable() {
             outcome_unknown: false,
         }),
     });
-    assert!(label_text(&screen, screen.ids.notice).contains("確認済みにしてから操作してください"));
+    assert!(
+        label_text(&screen, screen.ids.status_bar.notice)
+            .contains("確認済みにしてから操作してください")
+    );
 }
 
 // ---- saved work discovery and explicit reuse ----
@@ -1948,6 +1977,7 @@ fn a_prepared_reply_never_overwrites_text_ime_or_newly_selected_sources() {
         match changed {
             "text" => screen.set_area(screen.ids.objective, "準備中に書いた目的".into()),
             "ime" => {
+                screen.act(Action::NewRequest, &mut text).unwrap();
                 screen.tree.set_focus(Some(screen.ids.objective));
                 screen.dispatch(
                     Event::Composition {
@@ -3003,23 +3033,23 @@ fn runs_that_need_a_person_carry_a_tag_and_the_footer_names_the_link() {
     }
     let mut found = Vec::new();
     tags(&screen, screen.ids.request_list, &mut found);
-    let failed = screen
+    let waiting: Vec<String> = screen
         .view
         .state
         .runs
         .iter()
+        .rev()
         .filter(|run| matches!(run.status, RunStatus::Failed | RunStatus::Uncertain))
-        .count();
-    assert!(failed > 0);
-    assert_eq!(found.iter().filter(|t| *t == "要確認").count(), failed);
+        .map(|run| run.status.label().to_owned())
+        .collect();
+    assert!(!waiting.is_empty());
+    assert_eq!(found, waiting, "the tag names the state itself");
 
     let badge = |screen: &EmberScreen| {
-        (!screen.tree.is_hidden(screen.ids.status_badge)
-            && !screen.tree.is_hidden(screen.ids.notice_container))
-        .then(|| {
+        (!screen.tree.is_hidden(screen.ids.status_bar.badge)).then(|| {
             screen
                 .tree
-                .get::<crate::chrome::tag::Tag>(screen.ids.status_badge)
+                .get::<crate::chrome::tag::Tag>(screen.ids.status_bar.badge)
                 .unwrap()
                 .text()
                 .to_owned()
@@ -3031,8 +3061,8 @@ fn runs_that_need_a_person_carry_a_tag_and_the_footer_names_the_link() {
     screen.connected = false;
     screen.view.notice = None;
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
-    assert_eq!(badge(&screen).as_deref(), Some("サービス未接続"));
-    let notice = label_text(&screen, screen.ids.notice);
+    assert_eq!(badge(&screen).as_deref(), Some("未接続"));
+    let notice = label_text(&screen, screen.ids.status_bar.notice);
     assert!(notice.contains("エンバーのサービス"), "{notice}");
     assert!(notice.contains("再接続"), "{notice}");
     screen.connected = true;
@@ -3075,4 +3105,258 @@ fn prepare_settles_when_nothing_changes() {
             }
         }
     }
+}
+
+/// Whether all of `id` is drawn inside the window and every scroll view around it.
+fn wholly_visible(screen: &EmberScreen, id: WidgetId) -> bool {
+    let (Some(drawn), Some(whole)) = (screen.tree.visible_rect(id), screen.tree.window_rect(id))
+    else {
+        return false;
+    };
+    (drawn.width - whole.width).abs() < 0.5 && (drawn.height - whole.height).abs() < 0.5
+}
+
+#[test]
+fn a_run_that_waits_on_a_person_shows_its_state_and_next_step_in_the_smallest_window() {
+    let size = Size::new(720.0, 640.0);
+    for kind in ["attention", "error"] {
+        let (mut screen, mut text) = prepared(kind);
+        screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+        screen.prepare(size, &mut text);
+        let run = screen
+            .view
+            .state
+            .runs
+            .iter()
+            .rev()
+            .find(|run| {
+                screen.activity_run_matches(run, ActivityFilter::All)
+                    && matches!(run.status, RunStatus::Failed | RunStatus::Uncertain)
+            })
+            .expect("the demo has a run that needs a person")
+            .clone();
+        let mut tags = Vec::new();
+        fn find_tags(screen: &EmberScreen, id: WidgetId, out: &mut Vec<WidgetId>) {
+            if screen.tree.get::<crate::chrome::tag::Tag>(id).is_some() {
+                out.push(id);
+            }
+            for child in screen.tree.children(id) {
+                find_tags(screen, *child, out);
+            }
+        }
+        find_tags(&screen, screen.ids.request_list, &mut tags);
+        let tag = tags[0];
+        assert_eq!(
+            screen
+                .tree
+                .get::<crate::chrome::tag::Tag>(tag)
+                .unwrap()
+                .text(),
+            run.status.label()
+        );
+        assert!(wholly_visible(&screen, tag), "{kind}: the state tag");
+        let next = screen
+            .actions
+            .iter()
+            .find(|(id, action)| {
+                !screen.hidden(*id)
+                    && matches!(action,
+                        Action::ResolveChange(id) | Action::FocusRun(id)
+                        | Action::PrepareReuse(id, _) if *id == run.id)
+            })
+            .map(|(id, _)| *id)
+            .expect("the run offers its next step");
+        assert!(wholly_visible(&screen, next), "{kind}: its next step");
+        assert!(
+            screen.tree.accessible_label(next).is_some_and(|name| {
+                let subject = run
+                    .artifact
+                    .as_ref()
+                    .map_or(run.objective.as_str(), |artifact| artifact.title.as_str());
+                name.contains(&subject.chars().take(20).collect::<String>())
+            }),
+            "{kind}: the button names its run"
+        );
+        assert_laid_out(&screen, screen.ids.shell, size, kind);
+    }
+}
+
+#[test]
+fn the_request_form_opens_on_request_keeps_a_draft_and_closes_after_sending() {
+    let (mut screen, mut text) = prepared("requests");
+    screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+    assert!(
+        screen.hidden(screen.ids.objective),
+        "closed while the list has runs"
+    );
+    assert!(!screen.hidden(screen.ids.new_request));
+    screen.act(Action::NewRequest, &mut text).unwrap();
+    assert!(!screen.hidden(screen.ids.objective));
+    assert_eq!(screen.tree.focused(), Some(screen.ids.objective));
+    screen.set_area(screen.ids.objective, "下書き".into());
+    screen.act(Action::CloseRequestForm, &mut text).unwrap();
+    assert!(
+        !screen.hidden(screen.ids.objective),
+        "a draft keeps the form open"
+    );
+    assert!(screen.hidden(screen.ids.close_request));
+    screen.demo = false;
+    screen.connected = true;
+    screen.pending = Some(Pending {
+        id: "start-1".into(),
+        command: Command::StartRun {
+            kind: screen.selected_kind(),
+            objective: "下書き".into(),
+            scope: screen.scope.clone(),
+            attachments: vec![],
+        },
+        completion: Completion::Objective("下書き".into(), vec![]),
+        in_flight: true,
+    });
+    let view = screen.view.clone();
+    screen.receive(Update::Command {
+        request_id: "start-1".into(),
+        result: Ok(view),
+    });
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(
+        screen.hidden(screen.ids.objective),
+        "sent: the list shows again"
+    );
+
+    let (mut screen, mut text) = prepared("welcome");
+    screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+    assert!(
+        !screen.hidden(screen.ids.objective),
+        "with nothing to list, the form is the page"
+    );
+}
+
+#[test]
+fn deleting_a_memory_is_confirmed_and_escape_returns_to_its_button() {
+    let (mut screen, mut text) = prepared("memory");
+    screen.demo = false;
+    screen.connected = true;
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    let memory = screen.view.state.memories[0].clone();
+    let delete = screen
+        .actions
+        .iter()
+        .find(|(_, action)| *action == Action::DeleteMemory(memory.id.clone()))
+        .map(|(id, _)| *id)
+        .unwrap();
+    assert!(
+        screen
+            .tree
+            .accessible_label(delete)
+            .is_some_and(|name| name.contains(&memory.text))
+    );
+    screen.tree.set_focus(Some(delete));
+    screen
+        .act(Action::DeleteMemory(memory.id.clone()), &mut text)
+        .unwrap();
+    assert!(
+        screen.pending.is_none(),
+        "nothing is deleted before the confirmation"
+    );
+    assert!(matches!(
+        screen.preview,
+        Some(Preview::Confirm(Command::DeleteMemory { .. }))
+    ));
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    use noa_gpui_core::Widget;
+    let confirm = screen
+        .tree
+        .get::<Button>(screen.ids.preview_confirm)
+        .unwrap();
+    assert_eq!(confirm.label(), "記憶を削除");
+    assert!(confirm.key_equivalent().is_none(), "never bound to Return");
+    assert_eq!(screen.tree.focused(), Some(screen.ids.preview_back));
+    screen.dispatch(
+        Event::KeyDown {
+            key: Key::Escape,
+            modifiers: Modifiers::default(),
+        },
+        &mut text,
+    );
+    assert!(screen.preview.is_none());
+    assert_eq!(screen.tree.focused(), Some(delete));
+    assert!(screen.pending.is_none());
+}
+
+#[test]
+fn command_f_opens_the_search_and_escape_clears_and_closes_it() {
+    let (mut screen, mut text) = prepared("requests");
+    screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+    assert!(screen.hidden(screen.ids.activity_search));
+    let key = |key, command| Event::KeyDown {
+        key,
+        modifiers: Modifiers {
+            command,
+            ..Default::default()
+        },
+    };
+    screen.dispatch(key(Key::Char('f'), true), &mut text);
+    assert!(!screen.hidden(screen.ids.activity_search));
+    assert_eq!(screen.tree.focused(), Some(screen.ids.activity_search));
+    screen.set_field(screen.ids.activity_search, "設計".into());
+    screen.dispatch(key(Key::Enter, false), &mut text);
+    assert_eq!(screen.activity_query, "設計");
+    screen.dispatch(key(Key::Escape, false), &mut text);
+    assert!(screen.activity_query.is_empty());
+    assert!(screen.hidden(screen.ids.activity_search));
+    assert_eq!(
+        screen.tree.focused(),
+        Some(screen.ids.activity_search_toggle)
+    );
+}
+
+#[test]
+fn the_settings_save_says_why_it_cannot_be_pressed() {
+    let (mut screen, mut text) = prepared("settings");
+    screen.demo = false;
+    screen.connected = true;
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(!screen.tree.is_enabled(screen.ids.settings_save));
+    assert!(row_note(&screen, screen.ids.settings_save).contains("変更はありません"));
+    pick_agent(&mut screen, AgentKind::Codex);
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(screen.tree.is_enabled(screen.ids.settings_save));
+    assert!(row_note(&screen, screen.ids.settings_save).is_empty());
+    let mut saved = screen.view.state.settings.clone();
+    saved.agent = AgentKind::Codex;
+    screen.pending = Some(Pending {
+        id: "settings-1".into(),
+        command: Command::UpdateSettings {
+            settings: saved.clone(),
+        },
+        completion: Completion::Settings(saved.clone()),
+        in_flight: true,
+    });
+    let mut view = screen.view.clone();
+    view.state.settings = saved;
+    screen.receive(Update::Command {
+        request_id: "settings-1".into(),
+        result: Ok(view),
+    });
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    assert!(row_note(&screen, screen.ids.settings_save).contains("保存しました"));
+}
+
+#[test]
+fn the_welcome_is_read_from_its_top_in_a_short_window() {
+    let (mut screen, mut text) = prepared("welcome");
+    let size = Size::new(720.0, 640.0);
+    while screen.prepare(size, &mut text) {}
+    let greeting = label_with_text(&screen, screen.ids.history, "今日は、何を進めましょう。")
+        .expect("the welcome greets");
+    assert!(wholly_visible(&screen, greeting));
+    assert_eq!(
+        screen
+            .tree
+            .get::<ScrollView>(screen.ids.history_scroll)
+            .unwrap()
+            .offset(),
+        0.0
+    );
 }

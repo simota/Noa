@@ -153,7 +153,7 @@ fn main() -> Result<(), String> {
     let options = AppOptions {
         title: "Noa · Workflow".into(),
         size: (args.size.0 as f64, args.size.1 as f64),
-        min_size: Some((720.0, 600.0)),
+        min_size: Some((720.0, 640.0)),
         ..AppOptions::new("Noa Workflow")
     };
     if let Some(demo) = args.demo {

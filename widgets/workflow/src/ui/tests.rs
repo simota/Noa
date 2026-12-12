@@ -1938,3 +1938,81 @@ fn review_and_verification_come_before_what_will_be_published() {
         assert!(at(stage).unwrap() < publication, "{stage}: {texts:?}");
     }
 }
+
+#[test]
+fn a_narrow_canvas_keeps_the_waiting_decision_one_click_away() {
+    let size = Size::new(720.0, 640.0);
+    for (kind, node) in [("approval", "approval"), ("failed", "verify")] {
+        let mut screen = WorkflowScreen::demo(kind);
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(size, &mut text);
+        assert!(screen.narrow && !screen.detail_only);
+        let open = screen
+            .actions
+            .iter()
+            .find(|(id, a)| {
+                matches!(a, Action::Select(selected) if selected == node)
+                    && screen.tree.get::<Button>(*id).is_some()
+            })
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("{kind}: no way to the decision"));
+        let bounds = screen.bounds(open).unwrap();
+        assert!(
+            bounds.y >= 0.0 && bounds.y + bounds.height <= size.height,
+            "{kind}: {bounds:?}"
+        );
+        click(
+            &mut screen,
+            &mut text,
+            Point::new(bounds.x + 4.0, bounds.y + bounds.height / 2.0),
+        );
+        screen.prepare(size, &mut text);
+        assert!(screen.detail_only, "{kind}");
+        let decision = action_id(&screen, |a| {
+            matches!(a, Action::Approve(..) | Action::Retry(_))
+        })
+        .unwrap();
+        let decision = screen.bounds(decision).unwrap();
+        assert!(
+            decision.y + decision.height <= size.height,
+            "{kind}: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn a_narrow_window_switches_panes_beside_the_view_tabs() {
+    let size = Size::new(720.0, 640.0);
+    let mut screen = WorkflowScreen::demo("editor");
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(size, &mut text);
+    let tabs = screen.bounds(screen.views.unwrap()).unwrap();
+    let panes = screen.bounds(screen.pane_switch.unwrap()).unwrap();
+    assert!((tabs.y + tabs.height / 2.0 - panes.y - panes.height / 2.0).abs() < 2.0);
+    assert!(panes.x + panes.width <= size.width);
+    assert!(!screen.tree.is_hidden(screen.header.band.title));
+    click(
+        &mut screen,
+        &mut text,
+        Point::new(panes.x + panes.width - 8.0, panes.y + panes.height / 2.0),
+    );
+    screen.prepare(size, &mut text);
+    assert!(screen.detail_only);
+    screen.prepare(Size::new(1280.0, 800.0), &mut text);
+    assert!(!screen.narrow && screen.pane_switch.is_none());
+}
+
+#[test]
+fn opening_a_waiting_stage_from_the_narrow_canvas_moves_focus_into_its_detail() {
+    let size = Size::new(720.0, 640.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(size, &mut text);
+    screen
+        .act(Action::Select("approval".into()), &mut text)
+        .unwrap();
+    screen.prepare(size, &mut text);
+    let focused = screen.tree.focused().expect("focus moved into the detail");
+    let pane = screen.tree.parent(screen.inspector.unwrap()).unwrap();
+    let pane = screen.tree.parent(pane).unwrap();
+    assert!(descends(&screen, focused, pane));
+}

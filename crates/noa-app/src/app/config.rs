@@ -80,7 +80,18 @@ pub struct AppConfig {
     /// `selection-foreground`, `selection-background`).
     pub background: Option<noa_core::Rgb>,
     pub foreground: Option<noa_core::Rgb>,
-    pub cursor_color: Option<noa_core::Rgb>,
+    pub cursor_color: Option<noa_core::TerminalColor>,
+    /// `cursor-text`, `cursor-opacity`, `adjust-cursor-*` and the
+    /// `cursor-*-unfocused` keys, read by the renderer through
+    /// [`AppConfig::cursor_appearance`].
+    pub cursor_text: Option<noa_core::TerminalColor>,
+    pub cursor_opacity: f32,
+    pub adjust_cursor_thickness: Option<noa_core::MetricModifier>,
+    pub adjust_cursor_height: Option<noa_core::MetricModifier>,
+    pub cursor_style_unfocused: noa_core::UnfocusedCursorStyle,
+    pub cursor_color_unfocused: Option<noa_core::TerminalColor>,
+    /// `cursor-animation`.
+    pub cursor_animation: noa_core::CursorAnimation,
     pub selection_foreground: Option<noa_core::Rgb>,
     pub selection_background: Option<noa_core::Rgb>,
     /// `minimum-contrast`: WCAG contrast-ratio floor for rendered text/cursor
@@ -319,6 +330,18 @@ impl std::fmt::Debug for AppConfig {
 }
 
 impl AppConfig {
+    pub(crate) fn cursor_appearance(&self) -> noa_render::CursorAppearance {
+        noa_render::CursorAppearance {
+            color: self.cursor_color,
+            text: self.cursor_text,
+            opacity: self.cursor_opacity,
+            thickness: self.adjust_cursor_thickness,
+            height: self.adjust_cursor_height,
+            unfocused_style: self.cursor_style_unfocused,
+            unfocused_color: self.cursor_color_unfocused,
+        }
+    }
+
     pub(super) fn apply_default_cursor_style(&self, terminal: &mut noa_grid::Terminal) {
         let style =
             resolve_cursor_style(self.cursor_style, self.cursor_style_blink).unwrap_or_default();
@@ -363,6 +386,13 @@ impl AppConfig {
             background: config.background,
             foreground: config.foreground,
             cursor_color: config.cursor_color,
+            cursor_text: config.cursor_text,
+            cursor_opacity: config.cursor_opacity,
+            adjust_cursor_thickness: config.adjust_cursor_thickness,
+            adjust_cursor_height: config.adjust_cursor_height,
+            cursor_style_unfocused: config.cursor_style_unfocused,
+            cursor_color_unfocused: config.cursor_color_unfocused,
+            cursor_animation: config.cursor_animation,
             selection_foreground: config.selection_foreground,
             selection_background: config.selection_background,
             minimum_contrast: config.minimum_contrast,

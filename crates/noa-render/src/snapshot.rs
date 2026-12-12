@@ -270,6 +270,10 @@ pub struct FrameSnapshot {
     /// styles and for an unfocused pane's hollow outline (which never
     /// blinks). Set by the caller; `from_terminal` defaults to `true`.
     pub cursor_blink_visible: bool,
+    /// `cursor-animation = smooth`: where the gliding cursor is drawn this
+    /// frame, in fractional cells. `None` draws it at `cursor`. Set by the
+    /// caller; `from_terminal` defaults to `None`.
+    pub cursor_glide: Option<(f32, f32)>,
     /// The Cmd+hover underline target, if any. `None` draws no hover
     /// underline at all.
     pub hover_link: Option<HoverLink>,
@@ -589,6 +593,7 @@ impl FrameSnapshot {
             rows_n,
             focused: true,
             cursor_blink_visible: true,
+            cursor_glide: None,
             hover_link: None,
             search_prompt: None,
             search_prompt_caret_tail: 0,
@@ -670,6 +675,7 @@ impl FrameSnapshot {
             rows_n,
             focused: true,
             cursor_blink_visible: true,
+            cursor_glide: None,
             hover_link: None,
             search_prompt: None,
             search_prompt_caret_tail: 0,
@@ -718,6 +724,7 @@ impl FrameSnapshot {
         snapshot.rows_n = rows_n;
         snapshot.focused = true;
         snapshot.cursor_blink_visible = true;
+        snapshot.cursor_glide = None;
         snapshot.hover_link = None;
         snapshot.search_prompt = None;
         snapshot.command_palette = None;

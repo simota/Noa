@@ -679,6 +679,7 @@ impl App {
         // Closing this deterministically costs one extra (normal,
         // incremental) redraw rather than an unbounded wait.
         let mut consumed_pending_reveal_snapshot = false;
+        let mut cursor_gliding = false;
         // The focused pane's raw OSC 7 cwd diff-cache result, computed under
         // the same terminal lock the snapshot read already takes (no extra
         // lock later) — feeds the titlebar proxy icon diff-apply below
@@ -875,6 +876,16 @@ impl App {
                     && snapshot.search_prompt.is_none();
             snapshot.cursor_blink_visible = self.cursor_blink_visible;
             patch_copy_mode_cursor(&mut snapshot, pane_copy_cursor);
+            snapshot.cursor_glide = surface.cursor_glide.step(
+                (snapshot.cursor.x, snapshot.cursor.y),
+                self.config.cursor_animation == noa_core::CursorAnimation::Smooth
+                    && snapshot.focused
+                    && snapshot.cursor.visible
+                    && snapshot.viewport_offset == 0
+                    && snapshot.copy_cursor.is_none(),
+                now,
+            );
+            cursor_gliding |= snapshot.cursor_glide.is_some();
             snapshot.hover_link = surface.hover_link;
             // Restored history is marked, but only while those session-absolute
             // indices still name the rows they were computed for: a reflow or a
@@ -1583,6 +1594,9 @@ impl App {
         // request one more (now normal, no stash left, so a real terminal
         // read) redraw to pick it up deterministically.
         if consumed_pending_reveal_snapshot {
+            state.window.request_redraw();
+        }
+        if cursor_gliding {
             state.window.request_redraw();
         }
         // A running split zoom transition draws frame after frame; once it

@@ -111,6 +111,7 @@ fn fresh_snapshot(term: &Terminal) -> FrameSnapshot {
         rows_n,
         focused: true,
         cursor_blink_visible: true,
+        cursor_glide: None,
         hover_link: None,
         search_prompt: None,
         search_prompt_caret_tail: 0,

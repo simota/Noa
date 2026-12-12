@@ -53,6 +53,12 @@ pub(crate) fn init() -> ThemeSettingsInit {
         ],
         scrollback_limit: noa_config::DEFAULT_SCROLLBACK_LIMIT,
         cursor_style_blink: None,
+        cursor_color: String::new(),
+        cursor_text: String::new(),
+        cursor_opacity: 1.0,
+        cursor_style_unfocused: noa_core::UnfocusedCursorStyle::BlockHollow,
+        cursor_color_unfocused: String::new(),
+        cursor_animation: noa_core::CursorAnimation::None,
         minimum_contrast: noa_config::DEFAULT_MINIMUM_CONTRAST,
         macos_option_as_alt: noa_config::MacosOptionAsAlt::None,
         server_enable: false,
@@ -2033,6 +2039,7 @@ fn preview_resolution_path_is_well_under_one_frame_budget() {
         selection_fg: None,
         selection_bg: None,
         minimum_contrast: 1.0,
+        cursor_appearance: noa_render::CursorAppearance::default(),
     };
 
     let iterations = 100;
@@ -2693,10 +2700,12 @@ fn default_for_maps_every_row_kind_to_its_documented_startup_default() {
 // App QR action brings it to 30 (+1), the `glassmorphism` row brings it to
 // 33 (+1 on top of the scratch-terminal rows), and the `scrollback-persist`
 // row brings it to 34. File Link Editor and Agent Workflows add two rows.
+// The six cursor appearance rows (color, text color, opacity, unfocused
+// shape, unfocused color, animation) bring it to 43.
 #[test]
 fn settings_row_kind_count_includes_remote_app_qr_action() {
-    assert_eq!(SettingsRowKind::COUNT, 37);
-    assert_eq!(SettingsRowKind::ALL.len(), 37);
+    assert_eq!(SettingsRowKind::COUNT, 43);
+    assert_eq!(SettingsRowKind::ALL.len(), 43);
     assert_eq!(
         row_index(SettingsRowKind::EmberIdleAfter),
         row_index(SettingsRowKind::SendSelectionSendEnter) + 1
@@ -3977,7 +3986,9 @@ fn every_mutator_that_changes_state_changes_the_fingerprint() {
             SettingsRowKind::BackgroundImage | SettingsRowKind::ScratchTerminalKey => {
                 settings.push_text("x", now);
             }
-            SettingsRowKind::BackgroundOpacity | SettingsRowKind::BackgroundImageOpacity => {
+            SettingsRowKind::BackgroundOpacity
+            | SettingsRowKind::BackgroundImageOpacity
+            | SettingsRowKind::CursorOpacity => {
                 settings.adjust(-1, now);
             }
             // `adjust` alone never changes this row's draft (see its doc
@@ -5100,4 +5111,118 @@ fn unsaved_count_includes_rows_glassmorphism_stashed() {
     move_to_row(&mut settings, SettingsRowKind::Glassmorphism);
     settings.adjust(1, now);
     assert_eq!(settings.unsaved_count(), 3);
+}
+
+#[test]
+fn cursor_color_rows_take_typed_colors_and_cycle_the_cell_keywords() {
+    let now = Instant::now();
+    let mut settings = ThemeSettings::open(settings_init());
+    move_to_row(&mut settings, SettingsRowKind::CursorColor);
+    settings.push_text("#ff8800", now);
+    move_to_row(&mut settings, SettingsRowKind::CursorText);
+    settings.adjust(1, now);
+    move_to_row(&mut settings, SettingsRowKind::CursorColorUnfocused);
+    settings.adjust(-1, now);
+
+    for kind in [
+        SettingsRowKind::CursorColor,
+        SettingsRowKind::CursorText,
+        SettingsRowKind::CursorColorUnfocused,
+    ] {
+        assert_eq!(settings.liveness(kind), Liveness::OnSave, "{kind:?}");
+        assert!(!settings.restart_note(kind), "{kind:?}");
+    }
+    let updates = settings.commit_updates();
+    for (key, value) in [
+        ("cursor-color", "#ff8800"),
+        ("cursor-text", "cell-foreground"),
+        ("cursor-color-unfocused", "cell-background"),
+    ] {
+        assert!(
+            updates.contains(&(key.to_string(), value.to_string())),
+            "{key}: {updates:?}"
+        );
+    }
+}
+
+#[test]
+fn a_color_row_backspaces_its_typed_text_back_to_the_default() {
+    let now = Instant::now();
+    let mut settings = ThemeSettings::open(settings_init());
+    move_to_row(&mut settings, SettingsRowKind::CursorColor);
+    settings.push_text("red", now);
+    for _ in 0.."red".len() {
+        settings.backspace(now);
+    }
+    assert_eq!(
+        settings.rows()[row_index(SettingsRowKind::CursorColor)].draft,
+        RowDraft::CursorColor(String::new())
+    );
+    assert!(
+        settings
+            .commit_updates()
+            .contains(&("cursor-color".to_string(), String::new()))
+    );
+}
+
+#[test]
+fn an_invalid_cursor_color_blocks_the_save_and_says_why() {
+    let now = Instant::now();
+    let mut settings = ThemeSettings::open(settings_init());
+    move_to_row(&mut settings, SettingsRowKind::CursorText);
+    settings.push_text("#12", now);
+    assert!(settings.row_is_invalid(SettingsRowKind::CursorText));
+    let message = settings
+        .validation_error()
+        .expect("an unreadable color blocks the save");
+    assert!(message.contains("Cursor Text Color"), "{message}");
+    assert!(message.contains("is not a color"), "{message}");
+    assert!(
+        !settings
+            .commit_updates()
+            .iter()
+            .any(|(key, _)| key == "cursor-text")
+    );
+}
+
+#[test]
+fn cursor_opacity_shape_and_animation_rows_commit_their_keywords() {
+    let now = Instant::now();
+    let mut settings = ThemeSettings::open(settings_init());
+    move_to_row(&mut settings, SettingsRowKind::CursorOpacity);
+    settings.adjust(-1, now);
+    settings.adjust(-1, now);
+    move_to_row(&mut settings, SettingsRowKind::CursorStyleUnfocused);
+    settings.adjust(-1, now);
+    move_to_row(&mut settings, SettingsRowKind::CursorAnimation);
+    settings.adjust(1, now);
+
+    let updates = settings.commit_updates();
+    for (key, value) in [
+        ("cursor-opacity", "0.90"),
+        ("cursor-style-unfocused", "none"),
+        ("cursor-animation", "smooth"),
+    ] {
+        assert!(
+            updates.contains(&(key.to_string(), value.to_string())),
+            "{key}: {updates:?}"
+        );
+    }
+    let config = noa_config::parse_overrides(
+        std::path::Path::new("settings"),
+        &updates
+            .iter()
+            .map(|(key, value)| format!("{key} = {value}\n"))
+            .collect::<String>(),
+    );
+    assert!(config.1.is_empty(), "{:?}", config.1);
+    assert_eq!(config.0.cursor_opacity, Some(0.9));
+    assert_eq!(
+        config.0.cursor_style_unfocused,
+        Some(noa_core::UnfocusedCursorStyle::Hidden)
+    );
+    assert_eq!(
+        config.0.cursor_animation,
+        Some(noa_core::CursorAnimation::Smooth)
+    );
 }

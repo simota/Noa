@@ -18,6 +18,7 @@ pub struct ThemeOverrides {
     pub selection_fg: Option<Rgb>,
     pub selection_bg: Option<Rgb>,
     pub minimum_contrast: f32,
+    pub cursor_appearance: noa_render::CursorAppearance,
 }
 
 impl Default for ThemeOverrides {
@@ -29,6 +30,7 @@ impl Default for ThemeOverrides {
             selection_fg: None,
             selection_bg: None,
             minimum_contrast: Theme::default().minimum_contrast,
+            cursor_appearance: noa_render::CursorAppearance::default(),
         }
     }
 }
@@ -66,6 +68,7 @@ pub fn resolve_theme_with_overrides(name: Option<&str>, overrides: &ThemeOverrid
         theme.selection_bg = selection_bg;
     }
     theme.minimum_contrast = overrides.minimum_contrast;
+    theme.cursor_appearance = overrides.cursor_appearance;
     theme
 }
 
@@ -89,6 +92,7 @@ fn theme_from_definition(definition: &noa_theme::ThemeDef) -> Theme {
         active_search_bg,
         minimum_contrast: Theme::default().minimum_contrast,
         palette: definition.palette,
+        cursor_appearance: Default::default(),
     }
 }
 
@@ -240,6 +244,25 @@ mod tests {
             contrast_fg(Rgb::new(0x80, 0x80, 0x80)),
             Rgb::new(0xff, 0xff, 0xff)
         );
+    }
+
+    #[test]
+    fn overrides_carry_the_cursor_appearance_to_the_renderer() {
+        let appearance = noa_render::CursorAppearance {
+            color: Some(noa_core::TerminalColor::CellBackground),
+            opacity: 0.4,
+            unfocused_style: noa_core::UnfocusedCursorStyle::Bar,
+            ..Default::default()
+        };
+        let overrides = ThemeOverrides {
+            cursor_appearance: appearance,
+            ..Default::default()
+        };
+
+        let theme = resolve_theme_with_overrides(Some("3024 Day"), &overrides);
+
+        assert_eq!(theme.cursor_appearance, appearance);
+        assert_eq!(theme.cursor, resolve_theme(Some("3024 Day")).cursor);
     }
 
     #[test]

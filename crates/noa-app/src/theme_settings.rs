@@ -31,7 +31,7 @@ pub(crate) use rich::{footer_text, settings_footer_hints};
 pub(crate) use rows::{
     Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section, SettingsListItem,
     SettingsRow, SettingsRowKind, ThemePairContext, ThemeSettingsCarryover, ThemeSettingsInit,
-    ThemeSettingsMode, TokenCopyStatus, format_server_status, settings_list_window,
+    ThemeSettingsMode, TokenCopyStatus, color_text, format_server_status, settings_list_window,
     settings_row_display_value,
 };
 pub(crate) use sample::{Swatch, sample_swatches};

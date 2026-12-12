@@ -9,6 +9,7 @@ pub use diagnostics::Diagnostic;
 pub use directives::{Directive, parse_directives};
 pub(crate) use includes::included_file_paths;
 pub use overrides::parse_overrides;
+pub use values::terminal_color_from_str;
 
 #[cfg(test)]
 mod tests;

@@ -338,6 +338,7 @@ struct CursorCacheKey {
     shell_style: CursorStyle,
     focused: bool,
     blink_visible: bool,
+    gliding: bool,
     copy_mode_active: bool,
     copy_cursor: Option<(u16, u16)>,
 }

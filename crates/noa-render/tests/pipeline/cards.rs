@@ -627,6 +627,7 @@ fn command_palette_card_composites_without_validation_error() {
         rows_n: layout.block_rows,
         focused: true,
         cursor_blink_visible: false,
+        cursor_glide: None,
         hover_link: None,
         search_prompt: None,
         search_prompt_caret_tail: 0,

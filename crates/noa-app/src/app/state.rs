@@ -866,6 +866,12 @@ mod theme_settings_session_tests {
             available_font_families: Vec::new(),
             scrollback_limit: noa_config::DEFAULT_SCROLLBACK_LIMIT,
             cursor_style_blink: None,
+            cursor_color: String::new(),
+            cursor_text: String::new(),
+            cursor_opacity: 1.0,
+            cursor_style_unfocused: noa_core::UnfocusedCursorStyle::BlockHollow,
+            cursor_color_unfocused: String::new(),
+            cursor_animation: noa_core::CursorAnimation::None,
             minimum_contrast: noa_config::DEFAULT_MINIMUM_CONTRAST,
             macos_option_as_alt: noa_config::MacosOptionAsAlt::None,
             server_enable: false,
@@ -1272,6 +1278,7 @@ pub(super) struct Surface {
     /// itself driven by a pty write or user action that already requests a
     /// redraw, so the cache catches up on the very next frame.
     pub(super) cursor_blink_state: CursorBlinkState,
+    pub(super) cursor_glide: super::cursor_glide::CursorGlide,
     /// This pane's last real (non-suppressed) `FrameSnapshot`, kept so
     /// `redraw` can keep presenting it while synchronized output (DECSET
     /// 2026) holds the terminal mid-update instead of reading a torn one.
@@ -1542,6 +1549,7 @@ impl Surface {
             snapshot_recycle: noa_render::FrameSnapshotRecycle::default(),
             kitty_animation_flag,
             cursor_blink_state: CursorBlinkState::default(),
+            cursor_glide: Default::default(),
             held_snapshot: None,
             pending_reveal_snapshot: None,
             child_pid: None,

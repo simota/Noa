@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use noa_core::Rgb;
+use noa_core::{MetricModifier, Rgb, TerminalColor};
 
 use crate::{
     FontFeature, FontVariation, GlassLevel, MAX_SIDEBAR_FONT_SIZE, MAX_SIDEBAR_PREVIEW_LINES,
@@ -701,6 +701,49 @@ pub(super) fn parse_color(
             None
         }
     }
+}
+
+pub(super) fn parse_terminal_color(
+    path: &Path,
+    directive: &Directive,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<TerminalColor> {
+    let value = directive.value.as_deref()?;
+    let color = terminal_color_from_str(value);
+    if color.is_none() {
+        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
+    }
+    color
+}
+
+/// A `cursor-color`-style value: a color as for `background`, or Ghostty's
+/// `cell-foreground` / `cell-background`.
+pub fn terminal_color_from_str(value: &str) -> Option<TerminalColor> {
+    match value {
+        "cell-foreground" => Some(TerminalColor::CellForeground),
+        "cell-background" => Some(TerminalColor::CellBackground),
+        _ => color_from_str(value).map(TerminalColor::Rgb),
+    }
+}
+
+pub(super) fn parse_metric_modifier(
+    path: &Path,
+    directive: &Directive,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<MetricModifier> {
+    let value = directive.value.as_deref()?;
+    let modifier = match value.strip_suffix('%') {
+        Some(percent) => percent
+            .parse::<f32>()
+            .ok()
+            .filter(|percent| percent.is_finite())
+            .map(MetricModifier::Percent),
+        None => value.parse::<i32>().ok().map(MetricModifier::Absolute),
+    };
+    if modifier.is_none() {
+        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
+    }
+    modifier
 }
 
 /// Parse one `palette = N=#rrggbb` directive (index `0..=255`, hex color)

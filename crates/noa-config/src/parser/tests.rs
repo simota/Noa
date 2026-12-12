@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use noa_core::Rgb;
+use noa_core::{CursorAnimation, MetricModifier, Rgb, TerminalColor, UnfocusedCursorStyle};
 
 use crate::{
     AlphaBlendingMode, BackgroundImageFit, BackgroundImagePosition, ClipboardAccess,
@@ -719,12 +719,94 @@ fn colors_parse_both_hex_forms_case_insensitively() {
     assert!(diagnostics.is_empty());
     assert_eq!(overrides.background, Some(Rgb::new(0x1a, 0x2b, 0x3c)));
     assert_eq!(overrides.foreground, Some(Rgb::new(0xff, 0xee, 0xdd)));
-    assert_eq!(overrides.cursor_color, Some(Rgb::new(0x00, 0xff, 0x00)));
+    assert_eq!(
+        overrides.cursor_color,
+        Some(TerminalColor::Rgb(Rgb::new(0x00, 0xff, 0x00)))
+    );
     assert_eq!(overrides.selection_foreground, Some(Rgb::new(1, 2, 3)));
     assert_eq!(
         overrides.selection_background,
         Some(Rgb::new(0xab, 0xcd, 0xef))
     );
+}
+
+#[test]
+fn cursor_colors_accept_ghostty_cell_keywords() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "cursor-color = cell-foreground\n\
+             cursor-text = cell-background\n\
+             cursor-color-unfocused = DarkSlateGray",
+    );
+
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(overrides.cursor_color, Some(TerminalColor::CellForeground));
+    assert_eq!(overrides.cursor_text, Some(TerminalColor::CellBackground));
+    assert_eq!(
+        overrides.cursor_color_unfocused,
+        Some(TerminalColor::Rgb(Rgb::new(47, 79, 79)))
+    );
+
+    let (overrides, diagnostics) = parse_overrides(path(), "cursor-text = cell-fg");
+    assert_eq!(overrides.cursor_text, None);
+    assert_eq!(diagnostics.len(), 1);
+}
+
+#[test]
+fn cursor_opacity_clamps_like_ghostty() {
+    for (value, expected) in [("0.4", 0.4), ("-1", 0.0), ("3", 1.0)] {
+        let (overrides, diagnostics) =
+            parse_overrides(path(), &format!("cursor-opacity = {value}"));
+        assert!(diagnostics.is_empty(), "{value}: {diagnostics:?}");
+        assert_eq!(overrides.cursor_opacity, Some(expected));
+    }
+    let (overrides, diagnostics) = parse_overrides(path(), "cursor-opacity = half");
+    assert_eq!(overrides.cursor_opacity, None);
+    assert_eq!(diagnostics.len(), 1);
+}
+
+#[test]
+fn adjust_cursor_metrics_parse_percent_and_pixels() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "adjust-cursor-thickness = 3\n\
+             adjust-cursor-height = -25%",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(
+        overrides.adjust_cursor_thickness,
+        Some(MetricModifier::Absolute(3))
+    );
+    assert_eq!(
+        overrides.adjust_cursor_height,
+        Some(MetricModifier::Percent(-25.0))
+    );
+
+    for bad in ["1.5", "thick", "%", "inf%"] {
+        let (overrides, diagnostics) =
+            parse_overrides(path(), &format!("adjust-cursor-height = {bad}"));
+        assert_eq!(overrides.adjust_cursor_height, None, "{bad}");
+        assert_eq!(diagnostics.len(), 1, "{bad}");
+    }
+}
+
+#[test]
+fn unfocused_cursor_style_and_animation_parse_keywords() {
+    let (overrides, diagnostics) = parse_overrides(
+        path(),
+        "cursor-style-unfocused = none\n\
+             cursor-animation = smooth",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(
+        overrides.cursor_style_unfocused,
+        Some(UnfocusedCursorStyle::Hidden)
+    );
+    assert_eq!(overrides.cursor_animation, Some(CursorAnimation::Smooth));
+
+    let (overrides, diagnostics) = parse_overrides(path(), "cursor-animation = bounce");
+    assert_eq!(overrides.cursor_animation, None);
+    assert_eq!(diagnostics.len(), 1);
 }
 
 #[test]
@@ -2734,7 +2816,10 @@ fn colors_take_short_hex_and_x11_names() {
     assert_eq!(diagnostics, vec![]);
     assert_eq!(overrides.background, Some(Rgb::new(0, 0, 0)));
     assert_eq!(overrides.foreground, Some(Rgb::new(0xff, 0xff, 0xff)));
-    assert_eq!(overrides.cursor_color, Some(Rgb::new(47, 79, 79)));
+    assert_eq!(
+        overrides.cursor_color,
+        Some(TerminalColor::Rgb(Rgb::new(47, 79, 79)))
+    );
     assert_eq!(overrides.palette[0].color, Rgb::new(255, 0, 0));
     assert_eq!(overrides.palette[1].color, Rgb::new(0x11, 0x22, 0x33));
 }

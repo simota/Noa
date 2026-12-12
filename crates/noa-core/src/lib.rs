@@ -7,12 +7,14 @@
 
 pub mod attrs;
 pub mod color;
+pub mod cursor;
 pub mod geometry;
 pub mod palette;
 pub mod x11_colors;
 
 pub use attrs::CellAttrs;
 pub use color::{Color, Rgb};
+pub use cursor::{CursorAnimation, MetricModifier, TerminalColor, UnfocusedCursorStyle};
 pub use geometry::{
     CellSize, DEFAULT_GRID_PADDING, GridPadding, GridSize, PaddingBalance, PixelSize, Point,
 };

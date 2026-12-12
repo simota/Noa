@@ -6,6 +6,7 @@ use noa_config::{
     BackgroundImageFit, BackgroundImagePosition, CursorShape, GlassLevel, MacosOptionAsAlt,
     MacosTitlebarStyle, ScrollbackPersist,
 };
+use noa_core::{CursorAnimation, UnfocusedCursorStyle};
 
 /// Which half of the (now-split) overlay owns ↑↓/←→ navigation. A session's
 /// section is fixed for its whole lifetime by [`ThemeSettingsMode`] — see
@@ -97,6 +98,21 @@ pub(crate) enum SettingsRowKind {
     /// R-9: `cursor-style-blink`. Same reload-exempt classification as
     /// `ScrollbackLimit`.
     CursorStyleBlink,
+    /// `cursor-color`, `cursor-text` and `cursor-color-unfocused`: typed
+    /// colors, with ←→ cycling the keywords that need no typing. Same
+    /// reload-exempt classification as `CursorStyleBlink`
+    /// (`theme_inputs_changed` picks them up).
+    CursorColor,
+    CursorText,
+    /// `cursor-opacity`. Same reload-exempt classification as `CursorColor`.
+    CursorOpacity,
+    /// `cursor-style-unfocused`. Same reload-exempt classification as
+    /// `CursorColor`.
+    CursorStyleUnfocused,
+    CursorColorUnfocused,
+    /// `cursor-animation`: `App::redraw` reads it from `self.config` every
+    /// frame, so `ConfigWatcher`'s reload is all it needs.
+    CursorAnimation,
     /// R-9: `minimum-contrast`. Same reload-exempt classification as
     /// `ScrollbackLimit`.
     MinimumContrast,
@@ -184,13 +200,19 @@ pub(crate) enum SettingsRowKind {
 }
 
 impl SettingsRowKind {
-    pub(crate) const COUNT: usize = 37;
+    pub(crate) const COUNT: usize = 43;
     pub(crate) const ALL: [SettingsRowKind; Self::COUNT] = [
         Self::FontSize,
         Self::FontFamily,
         Self::MinimumContrast,
         Self::CursorStyle,
         Self::CursorStyleBlink,
+        Self::CursorColor,
+        Self::CursorText,
+        Self::CursorOpacity,
+        Self::CursorStyleUnfocused,
+        Self::CursorColorUnfocused,
+        Self::CursorAnimation,
         Self::BackgroundOpacity,
         Self::BackgroundBlurRadius,
         Self::Glassmorphism,
@@ -228,7 +250,14 @@ impl SettingsRowKind {
     pub(crate) fn section(self) -> SettingsSection {
         match self {
             Self::FontSize | Self::FontFamily | Self::MinimumContrast => SettingsSection::Text,
-            Self::CursorStyle | Self::CursorStyleBlink => SettingsSection::Cursor,
+            Self::CursorStyle
+            | Self::CursorStyleBlink
+            | Self::CursorColor
+            | Self::CursorText
+            | Self::CursorOpacity
+            | Self::CursorStyleUnfocused
+            | Self::CursorColorUnfocused
+            | Self::CursorAnimation => SettingsSection::Cursor,
             Self::BackgroundOpacity
             | Self::BackgroundBlurRadius
             | Self::Glassmorphism
@@ -327,6 +356,12 @@ impl SettingsRowKind {
             Self::EmberIdleAfter => "Idle Ember",
             Self::ScrollbackLimit => "Scrollback Limit",
             Self::CursorStyleBlink => "Cursor Blink",
+            Self::CursorColor => "Cursor Color",
+            Self::CursorText => "Cursor Text Color",
+            Self::CursorOpacity => "Cursor Opacity",
+            Self::CursorStyleUnfocused => "Unfocused Cursor Shape",
+            Self::CursorColorUnfocused => "Unfocused Cursor Color",
+            Self::CursorAnimation => "Cursor Animation",
             Self::MinimumContrast => "Minimum Contrast",
             Self::MacosOptionAsAlt => "Option as Alt",
             Self::ServerEnable => "Server",
@@ -387,6 +422,24 @@ impl SettingsRowKind {
                 "Total scrollback storage retained per pane, in bytes. Applies on save."
             }
             Self::CursorStyleBlink => "Whether the terminal cursor blinks. Applies on save.",
+            Self::CursorColor => {
+                "Cursor fill: type #RRGGBB or a color name, or use \u{2190}\u{2192} for the cell's colors. Empty = the text color. Applies on save."
+            }
+            Self::CursorText => {
+                "Glyph color under a block cursor: type #RRGGBB or a color name, or use \u{2190}\u{2192} for the cell's colors. Empty = the cell background. Applies on save."
+            }
+            Self::CursorOpacity => {
+                "Focused cursor opacity, from 0 (invisible) to 1 (solid). Applies on save."
+            }
+            Self::CursorStyleUnfocused => {
+                "Cursor shape in panes without keyboard focus. Applies on save."
+            }
+            Self::CursorColorUnfocused => {
+                "Cursor fill in panes without keyboard focus. Empty = Cursor Color. Applies on save."
+            }
+            Self::CursorAnimation => {
+                "Smooth glides the focused cursor between cells. Applies on save."
+            }
             Self::MinimumContrast => {
                 "WCAG contrast-ratio floor for text against its background. Applies on save."
             }
@@ -617,6 +670,15 @@ pub(crate) enum RowDraft {
     /// can display/adjust — the same `None -> true` fallback
     /// `App::apply_live_cursor_style` already uses.
     CursorStyleBlink(bool),
+    /// A `cursor-color`-style value as typed; empty is the unset default.
+    /// Validated at Save (`ThemeSettings::row_is_invalid`), like
+    /// `ScratchTerminalKey`.
+    CursorColor(String),
+    CursorText(String),
+    CursorOpacity(f32),
+    CursorStyleUnfocused(UnfocusedCursorStyle),
+    CursorColorUnfocused(String),
+    CursorAnimation(CursorAnimation),
     MinimumContrast(f32),
     MacosOptionAsAlt(MacosOptionAsAlt),
     ServerEnable(bool),
@@ -749,6 +811,29 @@ impl RowDraft {
                     "Off".to_string()
                 }
             }
+            RowDraft::CursorColor(color)
+            | RowDraft::CursorText(color)
+            | RowDraft::CursorColorUnfocused(color) => {
+                if color.is_empty() {
+                    "Default".to_string()
+                } else {
+                    color.clone()
+                }
+            }
+            RowDraft::CursorOpacity(v) => format!("{v:.2}"),
+            RowDraft::CursorStyleUnfocused(style) => match style {
+                UnfocusedCursorStyle::BlockHollow => "Hollow Block",
+                UnfocusedCursorStyle::Block => "Block",
+                UnfocusedCursorStyle::Bar => "Bar",
+                UnfocusedCursorStyle::Underline => "Underline",
+                UnfocusedCursorStyle::Hidden => "Hidden",
+            }
+            .to_string(),
+            RowDraft::CursorAnimation(animation) => match animation {
+                CursorAnimation::None => "Off",
+                CursorAnimation::Smooth => "Smooth",
+            }
+            .to_string(),
             RowDraft::MinimumContrast(v) => format!("{v:.1}"),
             RowDraft::MacosOptionAsAlt(mode) => format!("{mode:?}"),
             RowDraft::ServerEnable(enabled) => {
@@ -863,6 +948,16 @@ impl RowDraft {
             SettingsRowKind::CursorStyleBlink => {
                 RowDraft::CursorStyleBlink(d.cursor_style_blink.unwrap_or(true))
             }
+            SettingsRowKind::CursorColor => RowDraft::CursorColor(color_text(d.cursor_color)),
+            SettingsRowKind::CursorText => RowDraft::CursorText(color_text(d.cursor_text)),
+            SettingsRowKind::CursorOpacity => RowDraft::CursorOpacity(d.cursor_opacity),
+            SettingsRowKind::CursorStyleUnfocused => {
+                RowDraft::CursorStyleUnfocused(d.cursor_style_unfocused)
+            }
+            SettingsRowKind::CursorColorUnfocused => {
+                RowDraft::CursorColorUnfocused(color_text(d.cursor_color_unfocused))
+            }
+            SettingsRowKind::CursorAnimation => RowDraft::CursorAnimation(d.cursor_animation),
             SettingsRowKind::MinimumContrast => RowDraft::MinimumContrast(d.minimum_contrast),
             SettingsRowKind::MacosOptionAsAlt => RowDraft::MacosOptionAsAlt(d.macos_option_as_alt),
             SettingsRowKind::ServerEnable => RowDraft::ServerEnable(d.server_enable),
@@ -893,6 +988,41 @@ impl RowDraft {
     }
 }
 
+/// A `cursor-color`-style config value as a color row's draft text.
+pub(crate) fn color_text(color: Option<noa_core::TerminalColor>) -> String {
+    color
+        .map(noa_config::terminal_color_config_value)
+        .unwrap_or_default()
+}
+
+/// Whether a color row's text is something Save can write: empty (unset) or
+/// a value `noa-config` reads.
+pub(crate) fn color_text_is_valid(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty() || noa_config::terminal_color_from_str(text).is_some()
+}
+
+/// The typed text of a color row's draft (`CursorColor`, `CursorText`,
+/// `CursorColorUnfocused`).
+pub(crate) fn color_row_text(draft: &RowDraft) -> Option<&str> {
+    match draft {
+        RowDraft::CursorColor(text)
+        | RowDraft::CursorText(text)
+        | RowDraft::CursorColorUnfocused(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// `draft` with its color text replaced; any other draft is returned as is.
+pub(crate) fn with_color_row_text(draft: &RowDraft, text: String) -> RowDraft {
+    match draft {
+        RowDraft::CursorColor(_) => RowDraft::CursorColor(text),
+        RowDraft::CursorText(_) => RowDraft::CursorText(text),
+        RowDraft::CursorColorUnfocused(_) => RowDraft::CursorColorUnfocused(text),
+        other => other.clone(),
+    }
+}
+
 pub(crate) fn settings_row_display_value(
     kind: SettingsRowKind,
     draft: &RowDraft,
@@ -909,6 +1039,9 @@ pub(crate) fn settings_row_display_value(
             return "|".to_string();
         }
         return format!("{path}|");
+    }
+    if editing && let Some(text) = color_row_text(draft) {
+        return format!("{text}|");
     }
     if editing
         && kind == SettingsRowKind::ScratchTerminalKey
@@ -1103,6 +1236,14 @@ pub(crate) struct ThemeSettingsInit {
     /// R-9.
     pub(crate) scrollback_limit: usize,
     pub(crate) cursor_style_blink: Option<bool>,
+    /// `cursor-color`, `cursor-text` and `cursor-color-unfocused` as config
+    /// text ([`color_text`]), empty when unset.
+    pub(crate) cursor_color: String,
+    pub(crate) cursor_text: String,
+    pub(crate) cursor_opacity: f32,
+    pub(crate) cursor_style_unfocused: UnfocusedCursorStyle,
+    pub(crate) cursor_color_unfocused: String,
+    pub(crate) cursor_animation: CursorAnimation,
     pub(crate) minimum_contrast: f32,
     pub(crate) macos_option_as_alt: MacosOptionAsAlt,
     pub(crate) server_enable: bool,

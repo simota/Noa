@@ -10,7 +10,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use noa_core::{Color, DEFAULT_BG, DEFAULT_CURSOR, DEFAULT_FG, Rgb, xterm_palette};
+use noa_core::{
+    Color, DEFAULT_BG, DEFAULT_CURSOR, DEFAULT_FG, MetricModifier, Rgb, TerminalColor,
+    UnfocusedCursorStyle, xterm_palette,
+};
 use noa_grid::TerminalColors;
 
 pub const DEFAULT_MINIMUM_CONTRAST: f32 = 1.0;
@@ -50,6 +53,33 @@ pub struct Theme {
     pub minimum_contrast: f32,
     /// Index 0..=255: 16 ANSI + 6x6x6 color cube (16..=231) + grayscale ramp (232..=255).
     pub palette: [Rgb; 256],
+    pub cursor_appearance: CursorAppearance,
+}
+
+/// The `cursor-*` and `adjust-cursor-*` config keys the renderer reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorAppearance {
+    pub color: Option<TerminalColor>,
+    pub text: Option<TerminalColor>,
+    pub opacity: f32,
+    pub thickness: Option<MetricModifier>,
+    pub height: Option<MetricModifier>,
+    pub unfocused_style: UnfocusedCursorStyle,
+    pub unfocused_color: Option<TerminalColor>,
+}
+
+impl Default for CursorAppearance {
+    fn default() -> Self {
+        Self {
+            color: None,
+            text: None,
+            opacity: 1.0,
+            thickness: None,
+            height: None,
+            unfocused_style: UnfocusedCursorStyle::BlockHollow,
+            unfocused_color: None,
+        }
+    }
 }
 
 impl Default for Theme {
@@ -72,6 +102,7 @@ impl Theme {
             active_search_bg: Rgb::new(0x00, 0x87, 0xaf),
             minimum_contrast: DEFAULT_MINIMUM_CONTRAST,
             palette: xterm_palette(),
+            cursor_appearance: CursorAppearance::default(),
         }
     }
 

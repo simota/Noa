@@ -190,6 +190,8 @@ pub(super) struct Built {
     pub days: Vec<(WidgetId, Millis)>,
     /// The calendar's 期限なし button, which shows or hides those tasks.
     pub undated: Option<WidgetId>,
+    /// Today's cell, when the calendar shows this month.
+    pub today: Option<WidgetId>,
 }
 
 fn scroll(tree: &mut UiTree, host: WidgetId, gap_px: f32) -> WidgetId {
@@ -523,6 +525,7 @@ pub(super) fn timeline(
         calendar_mode: None,
         days: Vec::new(),
         undated: None,
+        today: None,
     }
 }
 
@@ -651,6 +654,7 @@ pub(super) fn calendar(
     let scroll = scroll(tree, host, 6.0);
     let mut rows = Vec::new();
     let mut days = Vec::new();
+    let mut today_cell = None;
     let title_of = |r: &TaskRef| {
         tasks
             .iter()
@@ -736,6 +740,9 @@ pub(super) fn calendar(
                 .radius(6.0)
                 .clip(true),
             );
+            if today {
+                today_cell = Some(cell);
+            }
             tree.insert(
                 Some(cell),
                 Label::new(dates::day_of(day).day.to_string())
@@ -831,6 +838,7 @@ pub(super) fn calendar(
         calendar_mode: Some(mode_control),
         days,
         undated: undated_button,
+        today: today_cell,
     }
 }
 

@@ -331,6 +331,8 @@ pub struct Tasks {
     /// The window's width at the last layout: the timeline spaces its
     /// dates by it ([`views::axis_step`]).
     viewport_width: f32,
+    /// What to scroll into view once it is laid out (today's week).
+    reveal: Option<WidgetId>,
     /// The list's, timeline's or calendar's scroll view and which it is
     /// (the calendar's month with it): its position is kept across a
     /// rebuild of the same one.
@@ -415,27 +417,8 @@ impl Tasks {
         tree.set_accessible_label(label_popup, LABEL_FILTER);
         let filter_menu_host = tree.insert(Some(filters), Container::new(style::row(0.0)));
         tree.set_hidden(filter_menu_host, true);
-        // The field narrows with the window, down to a third of its width,
-        // and shares a line with the count before it takes one of its own.
-        let text_host = tree.insert(
-            Some(filters),
-            Container::new(Style {
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                flex_basis: length(crate::appearance::font(160.0)),
-                max_size: noa_gpui_core::style::Size {
-                    width: length(crate::appearance::font(240.0)),
-                    height: noa_gpui_core::style::auto(),
-                },
-                min_size: noa_gpui_core::style::Size {
-                    width: length(crate::appearance::font(80.0)),
-                    height: noa_gpui_core::style::auto(),
-                },
-                ..Default::default()
-            }),
-        );
         let text = tree.insert(
-            Some(text_host),
+            Some(filters),
             TextField::new("タイトル・本文・属性を検索", crate::appearance::font(240.0)),
         );
         tree.set_accessible_label(text, "タスクを検索 (/)");
@@ -511,6 +494,7 @@ impl Tasks {
                     height: noa_gpui_core::style::percent(1.0),
                 },
                 padding: LayoutRect::length(crate::appearance::space(12.0)),
+                gap: gap(8.0),
                 ..Default::default()
             })
             .background(Role::Surface)
@@ -609,6 +593,7 @@ impl Tasks {
             calendar_undated: false,
             undated_button: None,
             viewport_width: 1280.0,
+            reveal: None,
             layout_scroll: None,
             auto_hooks,
             task_plan_hooks,
@@ -846,6 +831,7 @@ impl Tasks {
                     calendar_mode: None,
                     days: Vec::new(),
                     undated: None,
+                    today: None,
                 }
             }
             Layout::Timeline => views::timeline(
@@ -876,6 +862,11 @@ impl Tasks {
             }
         };
         self.undated_button = built.undated;
+        // A month shown afresh opens on today's week (also when it is
+        // built again before its first layout).
+        if kept.is_none() || self.reveal.is_some() {
+            self.reveal = built.today;
+        }
         if let Some(at) = kept {
             set_scroll_position(&mut self.tree, built.scroll, at);
         }
@@ -1188,6 +1179,14 @@ impl Tasks {
         if let Some(col) = self.column_refs().iter().position(|l| l.contains(r)) {
             self.sel_col = col;
             self.selected = Some(r.clone());
+        }
+    }
+
+    /// Puts the focus back on task `r`'s row or card, where a closed
+    /// detail was opened from.
+    fn focus_row(&mut self, r: &TaskRef) {
+        if let Some((id, _)) = self.cards.iter().find(|(_, x)| x == r) {
+            self.tree.set_focus(Some(*id));
         }
     }
 
@@ -1542,8 +1541,9 @@ impl Tasks {
             self.tree.set_focus(None);
         } else if self.detail.is_some() && !self.planning.relation_trail.is_empty() {
             self.back_to_related_task(text);
-        } else if self.detail.take().is_some() {
+        } else if let Some(closed) = self.detail.take() {
             self.rebuild(text);
+            self.focus_row(&closed);
         } else {
             return false;
         }
@@ -1674,9 +1674,26 @@ impl Screen for Tasks {
             self.deferred_rebuild = false;
             self.rebuild(text);
         }
-        let laid = self.tree.prepare(viewport, text).is_some();
+        let mut laid = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
-            return self.tree.prepare(viewport, text).is_some() || laid;
+            laid |= self.tree.prepare(viewport, text).is_some();
+        }
+        if let Some(id) = self.reveal.take()
+            && let Some((_, scroll)) = self.layout_scroll
+            && let (Some(cell), Some(view)) =
+                (self.tree.window_rect(id), self.tree.window_rect(scroll))
+        {
+            // Its week at the top, unless that is already in view.
+            let at = scroll_position(&self.tree, scroll);
+            if cell.y + cell.height > view.y + view.height {
+                let top = at.y + cell.y - view.y;
+                set_scroll_position(
+                    &mut self.tree,
+                    scroll,
+                    noa_gpui_scene::Point::new(at.x, top),
+                );
+                laid |= self.tree.prepare(viewport, text).is_some();
+            }
         }
         laid
     }
@@ -1916,9 +1933,12 @@ impl Screen for Tasks {
                 }
                 self.form = None;
                 self.close_planning_form(text);
-                self.detail = None;
+                let closed = self.detail.take();
                 clear(&mut self.tree, self.form_host, text);
-                self.rebuild_detail(text);
+                self.rebuild(text);
+                if let Some(closed) = closed {
+                    self.focus_row(&closed);
+                }
             } else if Some(source) == self.undated_button {
                 self.calendar_undated = !self.calendar_undated;
                 self.rebuild(text);
@@ -2041,6 +2061,7 @@ impl Tasks {
                         height: noa_gpui_core::style::percent(1.0),
                     },
                     padding: LayoutRect::length(crate::appearance::space(12.0)),
+                    gap: gap(8.0),
                     ..Default::default()
                 },
             )

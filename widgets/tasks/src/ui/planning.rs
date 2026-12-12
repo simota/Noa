@@ -487,7 +487,8 @@ impl Tasks {
         }
         let total = self.planning_cards(false).len();
         let section = (!self.narrow).then_some(label);
-        let (count, reason) = count_line(section, total, visible.len(), self.layout);
+        let hidden = total.saturating_sub(visible.len());
+        let (count, reason) = count_line(section, total, visible.len(), self.left_out(hidden));
         // The smart lists' menu says the count already.
         let said = self.narrow
             && reason.is_none()
@@ -618,6 +619,26 @@ impl Tasks {
             self.planning.properties_host,
             !shown || self.detail.is_none(),
         );
+    }
+
+    /// Which tasks the current layout shows of those the filters let
+    /// through, when it leaves `hidden` of them out.
+    fn left_out(&self, hidden: usize) -> String {
+        match self.layout {
+            Layout::Board => format!(
+                "{} 日より前の完了 {hidden} 件はリストで表示",
+                super::DONE_DAYS
+            ),
+            Layout::Timeline => format!(
+                "直近 {} 日に実行・完了したもの",
+                super::views::TIMELINE_DAYS
+            ),
+            Layout::Calendar if self.calendar_undated => {
+                "この月の予定・実績と、期限のない未完了".to_owned()
+            }
+            Layout::Calendar => "この月の予定・実績（期限なしは見出しのボタンから）".to_owned(),
+            Layout::List => "表示中の行".to_owned(),
+        }
     }
 
     pub(super) fn mark_preferences_dirty(&mut self) {
@@ -1455,25 +1476,12 @@ fn count_line(
     section: Option<&str>,
     total: usize,
     shown: usize,
-    layout: Layout,
+    reason: String,
 ) -> (String, Option<String>) {
     let section = section.map_or_else(String::new, |s| format!("{s} · "));
     if shown >= total {
         return (format!("{section}{total} 件"), None);
     }
-    let reason = match layout {
-        Layout::Board => format!(
-            "{} 日より前の完了 {} 件はリストで表示",
-            super::DONE_DAYS,
-            total - shown
-        ),
-        Layout::Timeline => format!(
-            "直近 {} 日に実行・完了したもの",
-            super::views::TIMELINE_DAYS
-        ),
-        Layout::Calendar => "この月の予定・実績と、期限のない未完了".to_owned(),
-        Layout::List => "表示中の行".to_owned(),
-    };
     (
         format!("{section}{total} 件中 {shown} 件を表示"),
         Some(reason),

@@ -1517,10 +1517,7 @@ impl Scaffold {
                 return;
             }
             Press::CloseDetail => {
-                self.detail_open = false;
-                self.brief_open = false;
-                self.close_form(text);
-                self.rebuild(text);
+                self.close_detail(text);
                 return;
             }
             _ => {}
@@ -1670,12 +1667,29 @@ impl Scaffold {
             return true;
         }
         if self.detail_open {
-            self.detail_open = false;
-            self.brief_open = false;
-            self.rebuild(text);
+            self.close_detail(text);
             return true;
         }
         false
+    }
+
+    /// Closes the detail, by Esc or its button, and gives the focus back to
+    /// the selected row: the one it was opened from, which a narrow window
+    /// shows again in its place. The list goes on from there with Tab.
+    fn close_detail(&mut self, text: &mut TextStore) {
+        self.detail_open = false;
+        self.brief_open = false;
+        self.close_form(text);
+        self.rebuild(text);
+        let row = self.selection().and_then(|selection| {
+            self.rows
+                .iter()
+                .find(|(_, item)| *item == selection)
+                .map(|(id, _)| *id)
+        });
+        if row.is_some() {
+            self.tree.set_focus(row);
+        }
     }
 
     /// Whether keys go to a text input: one has focus, or a form is open.

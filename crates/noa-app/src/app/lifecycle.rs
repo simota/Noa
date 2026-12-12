@@ -2082,18 +2082,12 @@ impl App {
         let Some(state) = self.windows.get(&window_id) else {
             return;
         };
-        // floating-panes REQ-012: a focused float closes alone.
-        if state.is_float(state.focused_pane) {
-            let pane_id = state.focused_pane;
-            self.request_close_pane(event_loop, window_id, pane_id);
-            return;
-        }
-        if state.pane_count() <= 1 {
-            self.request_close_tab(event_loop, window_id);
-            return;
-        }
         let pane_id = state.focused_pane;
-        self.request_close_pane(event_loop, window_id, pane_id);
+        if close_targets_pane(state.is_float(pane_id), state.pane_count()) {
+            self.request_close_pane(event_loop, window_id, pane_id);
+        } else {
+            self.request_close_tab(event_loop, window_id);
+        }
     }
 
     pub(super) fn close_pane_after_pty_exit(

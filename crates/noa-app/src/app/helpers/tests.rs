@@ -2624,3 +2624,12 @@ fn palette_preedit_is_shown_at_the_field_caret_and_advances_it() {
     assert_eq!(idle.query, "abc");
     assert_eq!(idle.query_caret, Some(1));
 }
+
+// R-14: with a float focused in an unsplit tab, ⌘W closes the float, so the
+// menu says Close Pane; the label and the command decide alike.
+#[test]
+fn close_targets_the_focused_float_before_the_tab() {
+    assert!(close_targets_pane(true, 1));
+    assert!(close_targets_pane(false, 2));
+    assert!(!close_targets_pane(false, 1));
+}

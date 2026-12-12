@@ -233,7 +233,10 @@ fn main() -> Result<(), String> {
             return Err(format!("unknown option {arg:?}\n{USAGE}"));
         }
     }
-    script.needs_snapshot(snapshot_path.is_some())?;
+    script.needs_snapshot(keys::Shot {
+        snapshot: snapshot_path.is_some(),
+        demo,
+    })?;
     // A snapshot leaves the person's saved view alone unless given a file.
     let prefs_path = match prefs_path {
         Some(path) => Some(path),

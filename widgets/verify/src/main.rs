@@ -275,7 +275,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         return Err("a task handoff requires --origin-repo, --origin-task, --origin-run, --base and --revision".into());
     }
     out.script
-        .needs_snapshot(out.snapshot.is_some())
+        .needs_snapshot(keys::Shot {
+            snapshot: out.snapshot.is_some(),
+            demo: out.demo || out.demo_start || out.demo_held || out.demo_criteria,
+        })
         .map_err(|e| format!("{e}\n{USAGE}"))?;
     Ok(out)
 }
@@ -558,5 +561,23 @@ mod task_handoff_args_tests {
         let mut args = handoff();
         args.push("--demo".into());
         assert!(parse_args(args).is_err());
+    }
+
+    #[test]
+    fn scripted_input_needs_demo_data() {
+        // A live or stored screen could act on a running Noa or the
+        // person's files: --keys and --click are refused there.
+        let args = |list: &[&str]| parse_args(list.iter().map(|s| s.to_string()));
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [&[][..], &["--session=/x"], &["--repo=/r"]] {
+                let mut list = live.to_vec();
+                list.extend(["--snapshot=x.png", script]);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            assert!(
+                args(&["--demo-criteria", "--snapshot=x.png", script]).is_ok(),
+                "{script}"
+            );
+        }
     }
 }

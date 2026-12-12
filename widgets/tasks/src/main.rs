@@ -152,7 +152,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         return Err(format!("--size goes with --snapshot\n{USAGE}"));
     }
     a.script
-        .needs_snapshot(a.snapshot.is_some())
+        .needs_snapshot(keys::Shot {
+            snapshot: a.snapshot.is_some(),
+            demo: a.demo,
+        })
         .map_err(|e| format!("{e}\n{USAGE}"))?;
     Ok(a)
 }
@@ -397,5 +400,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn scripted_input_needs_demo_data() {
+        // A live or stored screen could act on a running Noa or the
+        // person's files: --keys and --click are refused there.
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [&[][..], &["--repo=/r"]] {
+                let mut list = live.to_vec();
+                list.extend(["--snapshot=x.png", script]);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            assert!(
+                args(&["--demo", "--snapshot=x.png", script]).is_ok(),
+                "{script}"
+            );
+        }
     }
 }

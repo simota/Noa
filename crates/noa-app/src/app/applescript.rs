@@ -383,10 +383,24 @@ impl App {
             .copy_mode
             .as_ref()
             .map(|session| (session.window_id, session.pane_id));
-        let search_pane = self
-            .search_prompt
-            .as_ref()
-            .map(|session| (session.window_id, session.pane_id));
+        // The search prompt's pane and what its title reads: the query as
+        // typed and, once searched, where the result stands (R-11).
+        let search = self.search_prompt.as_ref().and_then(|session| {
+            let surface = self
+                .windows
+                .get(&session.window_id)?
+                .surfaces
+                .get(&session.pane_id)?;
+            let terminal = surface.terminal.lock();
+            let search = &terminal.active().search;
+            let summary = crate::macos_accessibility::search_ax_summary(
+                session.prompt.buffer(),
+                search.query(),
+                search.matches().len(),
+                search.active_index(),
+            );
+            Some(((session.window_id, session.pane_id), summary))
+        });
         for (&window_id, state) in &mut self.windows {
             let modal_open = window_modal_overlay_open(
                 confirm_win == Some(window_id),
@@ -423,7 +437,10 @@ impl App {
                         focused: state.focused_pane == *pane,
                         terminal: Some(surface.terminal.clone()),
                         status: crate::macos_accessibility::ax_status(agent, copy_mode),
-                        searching: search_pane == Some((window_id, *pane)),
+                        search: search
+                            .as_ref()
+                            .filter(|(at, _)| *at == (window_id, *pane))
+                            .map(|(_, summary)| summary.clone()),
                     }
                 })
                 .collect();

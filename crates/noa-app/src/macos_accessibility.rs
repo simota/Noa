@@ -30,9 +30,9 @@ pub(crate) struct AxPane {
     /// The pane's state words for its accessibility title: the agent's state
     /// and copy mode ([`ax_status`]).
     pub(crate) status: Option<std::borrow::Cow<'static, str>>,
-    /// The search prompt is open on this pane; the title then carries the
-    /// query and its match count, read live from the terminal.
-    pub(crate) searching: bool,
+    /// While the search prompt is open on this pane, what it shows: the
+    /// typed query and its result ([`search_ax_summary`]), for the title.
+    pub(crate) search: Option<String>,
 }
 
 /// What copy mode adds to a pane's accessibility title: the mode and that
@@ -54,14 +54,25 @@ pub(crate) fn ax_status(
 
 /// The search prompt as the pane's title says it: the query and where the
 /// active match stands, or that nothing matches.
-pub(crate) fn search_ax_summary(query: &str, total: usize, active: Option<usize>) -> String {
-    if query.is_empty() {
+/// The search prompt as its pane's accessibility title reads it: the query
+/// typed (`typed`) and, once it has been searched (`searched` is the query
+/// the results are for), where the result stands.
+pub(crate) fn search_ax_summary(
+    typed: &str,
+    searched: &str,
+    total: usize,
+    active: Option<usize>,
+) -> String {
+    if typed.is_empty() {
         return "find".to_string();
     }
+    if typed != searched {
+        return format!("find \u{201C}{typed}\u{201D}: searching");
+    }
     match (total, active) {
-        (0, _) => format!("find \u{201C}{query}\u{201D}: no matches"),
-        (total, Some(index)) => format!("find \u{201C}{query}\u{201D}: {} of {total}", index + 1),
-        (total, None) => format!("find \u{201C}{query}\u{201D}: {total} matches"),
+        (0, _) => format!("find \u{201C}{typed}\u{201D}: no matches"),
+        (total, Some(index)) => format!("find \u{201C}{typed}\u{201D}: {} of {total}", index + 1),
+        (total, None) => format!("find \u{201C}{typed}\u{201D}: {total} matches"),
     }
 }
 
@@ -81,13 +92,30 @@ type AxLayout = (
     Rect,
     bool,
     Option<std::borrow::Cow<'static, str>>,
-    bool,
+    Option<String>,
 );
+
+/// `panes` as the layout [`WindowAx::sync`] compares: a change in any of it
+/// (the search the title reads included) re-syncs the elements.
+fn ax_layout(panes: &[AxPane]) -> Vec<AxLayout> {
+    panes
+        .iter()
+        .map(|pane| {
+            (
+                pane.id,
+                pane.rect,
+                pane.focused,
+                pane.status.clone(),
+                pane.search.clone(),
+            )
+        })
+        .collect()
+}
 
 /// The accessibility elements of one tab (native window).
 #[derive(Default)]
 pub(crate) struct WindowAx {
-    /// The `(id, rect, focused, status, searching)` layout the elements
+    /// The `(id, rect, focused, status, search)` layout the elements
     /// were last synced to.
     layout: Vec<AxLayout>,
     scale_factor: f64,
@@ -111,18 +139,7 @@ impl WindowAx {
         panes: &[AxPane],
         modal_open: bool,
     ) {
-        let layout: Vec<AxLayout> = panes
-            .iter()
-            .map(|pane| {
-                (
-                    pane.id,
-                    pane.rect,
-                    pane.focused,
-                    pane.status.clone(),
-                    pane.searching,
-                )
-            })
-            .collect();
+        let layout = ax_layout(panes);
         if layout == self.layout
             && scale_factor == self.scale_factor
             && modal_open == self.modal_open
@@ -220,9 +237,7 @@ mod imp {
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    use super::{
-        AxPane, WindowAx, cursor_viewport_row, pane_ax_title, pane_is_focused, search_ax_summary,
-    };
+    use super::{AxPane, WindowAx, cursor_viewport_row, pane_ax_title, pane_is_focused};
     use crate::macos_applescript::{terminal_contents, terminal_selection};
 
     #[link(name = "AppKit", kind = "framework")]
@@ -246,7 +261,7 @@ mod imp {
         /// keep that pane's terminal and scrollback alive.
         terminal: Option<ArcWeak<parking_lot::Mutex<noa_grid::Terminal>>>,
         status: Option<std::borrow::Cow<'static, str>>,
-        searching: bool,
+        search: Option<String>,
     }
 
     define_class!(
@@ -346,25 +361,18 @@ mod imp {
 
             #[unsafe(method_id(accessibilityTitle))]
             fn title(&self) -> Retained<NSString> {
-                let searching = self.ivars().borrow().searching;
-                let (name, search) = self
+                let name = self
                     .with_terminal(|terminal| {
-                        let name = crate::macos_applescript::terminal_name(
+                        crate::macos_applescript::terminal_name(
                             &terminal.title,
                             terminal.cwd.as_deref(),
-                        );
-                        let search = searching.then(|| {
-                            let search = &terminal.active().search;
-                            search_ax_summary(
-                                search.query(),
-                                search.matches().len(),
-                                search.active_index(),
-                            )
-                        });
-                        (name, search)
+                        )
                     })
                     .unwrap_or_default();
-                let status = self.ivars().borrow().status.clone();
+                let (status, search) = {
+                    let state = self.ivars().borrow();
+                    (state.status.clone(), state.search.clone())
+                };
                 NSString::from_str(&pane_ax_title(&name, status.as_deref(), search.as_deref()))
             }
 
@@ -517,7 +525,7 @@ mod imp {
                 Some(element) => {
                     let retitled = {
                         let state = element.ivars().borrow();
-                        state.status != pane.status || state.searching != pane.searching
+                        state.status != pane.status || state.search != pane.search
                     };
                     {
                         let mut state = element.ivars().borrow_mut();
@@ -526,7 +534,7 @@ mod imp {
                         state.modal_open = modal_open;
                         state.terminal = terminal(pane);
                         state.status = pane.status.clone();
-                        state.searching = pane.searching;
+                        state.search = pane.search.clone();
                     }
                     if retitled {
                         // SAFETY: reading AppKit's static notification name.
@@ -544,7 +552,7 @@ mod imp {
                         container: Weak::new(container_object),
                         terminal: terminal(pane),
                         status: pane.status.clone(),
-                        searching: pane.searching,
+                        search: pane.search.clone(),
                     },
                 ),
             };
@@ -622,20 +630,50 @@ mod tests {
         );
         assert_eq!(ax_status(None, None), None);
         assert_eq!(
-            search_ax_summary("foo", 12, Some(2)),
+            search_ax_summary("foo", "foo", 12, Some(2)),
             "find \u{201C}foo\u{201D}: 3 of 12"
         );
         assert_eq!(
-            search_ax_summary("foo", 0, None),
+            search_ax_summary("foo", "foo", 0, None),
             "find \u{201C}foo\u{201D}: no matches"
         );
-        assert_eq!(search_ax_summary("", 0, None), "find");
+        assert_eq!(search_ax_summary("", "", 0, None), "find");
         assert_eq!(
             pane_ax_title("claude", Some("approval needed"), Some("find")),
             "claude \u{2014} approval needed \u{2014} find"
         );
         assert_eq!(pane_ax_title("", Some("error"), None), "error");
         assert_eq!(pane_ax_title("zsh", None, None), "zsh");
+    }
+
+    fn searching(summary: &str) -> AxPane {
+        AxPane {
+            id: 1,
+            rect: Rect::new(0, 0, 10, 10),
+            focused: true,
+            terminal: None,
+            status: None,
+            search: Some(summary.to_string()),
+        }
+    }
+
+    // R-11: a new query or a step from 1 of 12 to 2 of 12 changes the layout
+    // the elements are synced against (so the title is re-posted), and the
+    // summary follows the typed query, saying when it is not searched yet.
+    #[test]
+    fn a_search_step_or_a_new_query_resyncs_the_title() {
+        let first = search_ax_summary("foo", "foo", 12, Some(0));
+        let second = search_ax_summary("foo", "foo", 12, Some(1));
+        assert_ne!(
+            ax_layout(&[searching(&first)]),
+            ax_layout(&[searching(&second)])
+        );
+        let typing = search_ax_summary("food", "foo", 12, Some(1));
+        assert_eq!(typing, "find \u{201C}food\u{201D}: searching");
+        assert_ne!(
+            ax_layout(&[searching(&second)]),
+            ax_layout(&[searching(&typing)])
+        );
     }
 
     #[test]

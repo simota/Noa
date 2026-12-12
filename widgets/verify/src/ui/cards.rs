@@ -90,7 +90,7 @@ pub(super) fn insert(
             m.head_ref.as_deref().unwrap_or("作業ツリー"),
             short_id(head_sha, 8)
         );
-        caption(
+        note(
             tree,
             target,
             match &m.base_sha {
@@ -107,9 +107,9 @@ pub(super) fn insert(
     if m.additions() > 0 || m.deletions() > 0 {
         stat.push_str(&format!("  +{} −{}", m.additions(), m.deletions()));
     }
-    caption(tree, target, stat);
+    note(tree, target, stat);
     if let Some(spec) = &session.spec {
-        caption(tree, target, format!("仕様: {}", spec.path));
+        note(tree, target, format!("仕様: {}", spec.path));
     }
 
     let round = session.current_round();
@@ -163,6 +163,7 @@ pub(super) fn insert(
         let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
         if live {
             let open = tree.insert(Some(buttons), small("ペインを開く"));
+            tree.set_accessible_label(open, format!("{} のペインを開く", part.id));
             actions.push((open, Action::FocusPane(part.id.clone())));
         }
         if worktree.is_some_and(|w| w.state == WorktreeState::Made) {
@@ -199,6 +200,7 @@ pub(super) fn insert(
             Some(judge),
             Button::new("ペインを開く").control_size(ControlSize::Small),
         );
+        tree.set_accessible_label(open, "判定役のペインを開く");
         actions.push((open, Action::FocusPane(session.judge.id.clone())));
     }
     target

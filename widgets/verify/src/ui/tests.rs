@@ -3868,8 +3868,42 @@ fn the_verdict_offers_a_fix_of_its_failed_criteria_and_defects_by_every_agent() 
         }
     }
     let text = all_text(&screen);
-    assert!(text.contains("不合格の基準 1 件:"), "{text}");
-    assert!(text.contains("不具合 2 件:"), "{text}");
+    assert!(text.contains("不合格の基準 1 件の修正:"), "{text}");
+    assert!(text.contains("不具合 2 件の修正:"), "{text}");
+    // Each button says who is asked, and its name says for what.
+    assert!(text.contains("codex に依頼"), "{text}");
+    let button = screen
+        .actions
+        .iter()
+        .find(|(_, a)| {
+            *a == Action::RequestFix {
+                agent: AgentKind::Codex,
+                scope: FixScope::Defects,
+            }
+        })
+        .unwrap()
+        .0;
+    assert_eq!(
+        screen.tree.accessible_label(button),
+        Some("codex に依頼: 不具合 2 件の修正")
+    );
+}
+
+#[test]
+fn a_narrow_window_names_the_third_pane_by_what_it_shows() {
+    let mut screen = Verify::demo_held();
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let names = labels_under(&screen.tree, screen.navigation);
+    assert!(names.contains(&"判定・修正依頼".to_owned()), "{names:?}");
+    screen.handle_action(Action::SelectCriterion(Some("AC-2".into())), &mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let names = labels_under(&screen.tree, screen.navigation);
+    assert!(names.contains(&"基準 AC-2".to_owned()), "{names:?}");
+    assert_eq!(screen.compact_pane, 2);
+    // Asked for on the command line, the criterion opens its pane.
+    let asked = Verify::demo().with_view(None, Some("AC-2".into()));
+    assert_eq!(asked.compact_pane, 2);
 }
 
 #[test]

@@ -366,6 +366,8 @@ pub struct Verify {
     split: WidgetId,
     navigation: WidgetId,
     navigation_switch: WidgetId,
+    /// What the pane switch's segments read now.
+    pane_labels: [String; 3],
     pane_roots: [WidgetId; 3],
     compact: bool,
     compact_pane: usize,
@@ -544,6 +546,8 @@ impl Verify {
         }
         if let Some(id) = criterion {
             self.selected = Some(Selected::Criterion(id));
+            // A narrow window opens on what was asked for, as choosing it would.
+            self.compact_pane = 2;
         }
         self.rebuild(&mut TextStore::new(Default::default()));
         self
@@ -693,6 +697,7 @@ impl Verify {
             split,
             navigation,
             navigation_switch,
+            pane_labels: COMPACT_PANES.map(str::to_owned),
             pane_roots: [left_host, center_col, right_col],
             compact: false,
             compact_pane: 1,
@@ -872,6 +877,9 @@ impl Verify {
         }
         self.rebuild_header(text);
         self.rebuild_status(text);
+        if started {
+            self.name_panes(text);
+        }
         self.adapt_layout(self.viewport_width);
     }
 

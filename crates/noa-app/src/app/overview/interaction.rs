@@ -2,7 +2,7 @@ use super::super::*;
 // v3 paging pure fns: imported locally (rather than through app.rs's shared
 // `use crate::session_overview::{...}` block) to keep this file's diff
 // self-contained.
-use crate::session_overview::{WHEEL_PAGE_THRESHOLD, page_after_wheel, page_step};
+use crate::session_overview::{TileStatus, WHEEL_PAGE_THRESHOLD, page_after_wheel, page_step};
 
 impl App {
     pub(in crate::app) fn focus_overview_tile_at_last_cursor(&mut self) {
@@ -328,21 +328,27 @@ impl App {
         }
     }
 
-    /// The status-dot color for a tile's title band, mirroring the sidebar's
-    /// precedence (FR-11/FR-16): red for attention, else yellow for an unread
-    /// bell, blue for a busy program, and `None` for idle.
-    pub(in crate::app) fn overview_tile_dot_color(
+    /// A tile's state for its title band, mirroring the sidebar's precedence
+    /// (FR-11/FR-16): attention (with the agent's state word when it reported
+    /// one), else an unread bell, else a busy program, and `None` for idle.
+    pub(in crate::app) fn overview_tile_status(
         &self,
         tile_id: OverviewTileId,
-    ) -> Option<noa_core::Rgb> {
+    ) -> Option<(TileStatus, Option<&'static str>)> {
         let card_id = Self::session_card_id(tile_id.window_id, tile_id.pane_id);
         let card = self.session_store.get(&card_id)?;
-        if card.attention || card.agent_needs_attention() {
-            Some(crate::chrome::palette().dot_red)
+        if card.agent_needs_attention() {
+            let word = card
+                .agent_status
+                .as_ref()
+                .map(|status| status.state.label());
+            Some((TileStatus::Attention, word))
+        } else if card.attention {
+            Some((TileStatus::Attention, None))
         } else if card.unread_bell {
-            Some(crate::chrome::palette().dot_yellow)
+            Some((TileStatus::Bell, None))
         } else if card.is_running() {
-            Some(crate::chrome::palette().dot_blue)
+            Some((TileStatus::Busy, None))
         } else {
             None
         }

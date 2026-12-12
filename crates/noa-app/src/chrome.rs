@@ -397,6 +397,17 @@ pub const fn rgba(color: Rgb) -> [f32; 4] {
     ]
 }
 
+/// WCAG floor for chrome text (state words, labels) on its own ground.
+pub const TEXT_MIN_CONTRAST: f32 = 4.5;
+/// WCAG floor for chrome marks that are not text (scrollbar thumb, rings).
+pub const MARK_MIN_CONTRAST: f32 = 3.0;
+
+/// `fg` moved toward black or white until it reads as text on `ground`
+/// ([`TEXT_MIN_CONTRAST`]); unchanged when it already does.
+pub fn readable_on(fg: Rgb, ground: Rgb) -> Rgb {
+    noa_render::ensure_minimum_contrast(fg, ground, TEXT_MIN_CONTRAST)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

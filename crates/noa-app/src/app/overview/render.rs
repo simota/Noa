@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::session_overview::TitleMark;
 
 impl App {
     /// Returns whether the tile textures were (re)allocated, which the caller
@@ -315,7 +316,7 @@ impl App {
         // Each live tab tile band carries its `⌘n` switch badge (REQ-OV-15c,
         // only the 1..=9 the keymap reaches), its aggregate status-dot color,
         // and the live search query for match highlighting (REQ-OV-16).
-        let jobs: Vec<(usize, String, Option<usize>, Option<noa_core::Rgb>)> = labels
+        let jobs: Vec<(usize, String, Option<usize>, Option<TitleMark>)> = labels
             .iter()
             .enumerate()
             .filter(|(index, _)| due_tab_ids.contains(&live_ids[*index]))
@@ -324,12 +325,12 @@ impl App {
                     index,
                     label.label.clone(),
                     (index < 9).then_some(index + 1),
-                    self.overview_tab_dot_color(live_ids[index]),
+                    self.overview_tab_mark(live_ids[index]),
                 )
             })
             .collect();
-        for (tile_index, title, badge, dot) in jobs {
-            self.render_tile_title_band(tile_index, &title, badge, dot, &query);
+        for (tile_index, title, badge, mark) in jobs {
+            self.render_tile_title_band(tile_index, &title, badge, mark, &query);
         }
     }
 
@@ -356,7 +357,7 @@ impl App {
             .as_ref()
             .map_or(String::new(), |overview| overview.search_query.clone());
 
-        let jobs: Vec<(usize, String, Option<noa_core::Rgb>)> = labels
+        let jobs: Vec<(usize, String, Option<TitleMark>)> = labels
             .iter()
             .enumerate()
             .map(|(index, label)| {
@@ -364,17 +365,17 @@ impl App {
                 (
                     live_count + index,
                     label.label.clone(),
-                    self.overview_tab_dot_color(window_id),
+                    self.overview_tab_mark(window_id),
                 )
             })
             .collect();
-        for (tile_index, title, dot) in jobs {
+        for (tile_index, title, mark) in jobs {
             if let (Some(gpu), Some(overview)) = (self.gpu.as_ref(), self.overview_window.as_ref())
                 && let Some(thumbnails) = overview.thumbnails.as_ref()
             {
                 thumbnails.clear_tile(&gpu.device, &gpu.queue, tile_index);
             }
-            self.render_tile_title_band(tile_index, &title, None, dot, &query);
+            self.render_tile_title_band(tile_index, &title, None, mark, &query);
         }
     }
 
@@ -428,7 +429,11 @@ impl App {
         let label_renderer = overview.label_renderer.as_mut()?;
 
         let mut term = Terminal::new(GridSize::new(cols, 1));
-        Stream::new().feed(text.as_bytes(), &mut term);
+        // Autowrap off (DECAWM): a row that still overruns the band is cut
+        // at the last column instead of wrapping and scrolling its start away.
+        let mut stream = Stream::new();
+        stream.feed(b"\x1b[?7l", &mut term);
+        stream.feed(text.as_bytes(), &mut term);
         let mut snapshot = FrameSnapshot::from_terminal(&mut term);
         snapshot.cursor.visible = false;
 
@@ -462,7 +467,7 @@ impl App {
         tile_index: usize,
         title: &str,
         badge: Option<usize>,
-        dot: Option<noa_core::Rgb>,
+        mark: Option<TitleMark>,
         query: &str,
     ) {
         let Some((band_size, view)) = self.overview_window.as_ref().and_then(|overview| {
@@ -487,7 +492,7 @@ impl App {
         let sanitized = sanitize_placeholder_label(title, grid_size.cols);
         // REQ-OV-13: the centered title plus a close glyph in the last column,
         // with inline SGR styling (badge / dot / search highlight).
-        let text = title_bar_row_ansi(&sanitized, grid_size.cols, badge, dot, query);
+        let text = title_bar_row_ansi(&sanitized, grid_size.cols, badge, mark, query);
         if self
             .draw_overview_label(
                 band_size,
@@ -557,7 +562,10 @@ impl App {
             h: rect.h.max(1),
         };
         let (padding, grid_size) = self.overview_label_grid(band_size)?;
-        let text = overview_search_field_row(&query, grid_size.cols);
+        let no_matches = !query.is_empty() && live_tile_count == 0;
+        let palette = crate::chrome::palette();
+        let dim = crate::chrome::readable_on(palette.dim_fg, palette.pill);
+        let text = overview_search_field_row(&query, grid_size.cols, no_matches, dim);
 
         let texture = self
             .gpu

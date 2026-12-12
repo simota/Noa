@@ -41,6 +41,7 @@ pub use snapshot::{
     CommandPaletteSnapshot, ConfirmDialogSnapshot, FrameSnapshot, FrameSnapshotRecycle, HoverLink,
     ImagePlacementSnapshot, PaletteRow, Preedit, SnapshotImage,
 };
+pub use theme::ensure_minimum_contrast;
 pub use theme::{
     BRAND_ACCENT, OverlayStyle, Theme, UI_ACCENT_MIN_CONTRAST, accent_on, blend, contrast_ratio,
     overlay_surface_alpha, set_overlay_surface_alpha,

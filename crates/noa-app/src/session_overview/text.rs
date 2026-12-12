@@ -22,19 +22,57 @@ pub fn overview_search_field_text(query: &str) -> String {
     }
 }
 
-/// Compose the single terminal row rendered into the rounded search field.
-/// The leading search glyph is a visual affordance only; if the font cannot
-/// render it, the row still degrades to readable placeholder/query text.
-pub fn overview_search_field_row(query: &str, cols: u16) -> String {
+/// What the search field says after the query when the filter leaves no tab.
+pub const OVERVIEW_SEARCH_NO_MATCHES: &str = "No matching tabs \u{00B7} Esc clears";
+
+/// The caret drawn after the typed query, so the field reads as editable.
+const OVERVIEW_SEARCH_CARET: char = '\u{258F}';
+
+/// Compose the single terminal row rendered into the rounded search field:
+/// the placeholder in the dim tone while the query is empty, otherwise the
+/// query in the normal tone followed by a caret and, when `no_matches`, the
+/// empty-result notice. The leading search glyph is a visual affordance
+/// only; if the font cannot render it, the row still degrades to readable
+/// placeholder/query text. `dim` is the placeholder colour, already clamped
+/// against the pill by the caller.
+pub fn overview_search_field_row(
+    query: &str,
+    cols: u16,
+    no_matches: bool,
+    dim: noa_core::Rgb,
+) -> String {
     let cols = cols as usize;
     if cols == 0 {
         return String::new();
     }
-    let text = overview_search_field_text(query);
-    let row = format!("  ⌕  {text}");
+    const RESET_FG: &str = "\x1b[39m";
+    let prefix = "  \u{2315}  ";
+    let room = cols.saturating_sub(text_cell_width(prefix));
+    if query.is_empty() {
+        let (text, _) = ellipsize_to_cols(&overview_search_field_text(query), room);
+        return format!("{prefix}{}{text}{RESET_FG}", ansi_fg(dim));
+    }
     // Cell-width clip (not char count): a wide char in the typed query must
-    // not push the row past `cols`, or the single-row `Terminal` wraps.
-    clip_to_cols(&row, cols)
+    // not push the row past `cols`, or the single-row `Terminal` wraps. The
+    // tail of a long query is what was just typed, so the head gives way.
+    let query_room = room.saturating_sub(1);
+    let query_text = if text_cell_width(query) <= query_room {
+        query.to_string()
+    } else {
+        let reversed: String = query.chars().rev().collect();
+        let (tail, _) = ellipsize_to_cols(&reversed, query_room);
+        tail.chars().rev().collect()
+    };
+    let mut row = format!("{prefix}{query_text}{OVERVIEW_SEARCH_CARET}");
+    if no_matches {
+        let notice_room = room.saturating_sub(text_cell_width(&query_text) + 1 + 3);
+        if notice_room >= 8 {
+            let (notice, _) = ellipsize_to_cols(OVERVIEW_SEARCH_NO_MATCHES, notice_room);
+            row.push_str("   ");
+            row.push_str(&notice);
+        }
+    }
+    row
 }
 
 /// The close glyph pinned to a title bar's final column (REQ-OV-13).
@@ -56,15 +94,15 @@ pub fn title_bar_row_with_close(label: &str, cols: u16) -> String {
         // Too narrow for both a label and the glyph — show the glyph alone.
         return TITLE_BAR_CLOSE_GLYPH.to_string();
     }
-    // Reserve the last column for the close glyph; center the label in the rest.
+    // Reserve the last column for the close glyph; center the label in the
+    // rest, cut by cell width a column short of the glyph.
     let label_field = cols - 1;
-    let centered = center_label(label, label_field as u16);
-    let mut row: Vec<char> = centered.chars().take(label_field).collect();
-    while row.len() < label_field {
-        row.push(' ');
-    }
+    let (label, _) = ellipsize_to_cols(label, label_field - 1);
+    let mut row = center_label(&label, label_field as u16);
+    let width = text_cell_width(&row);
+    row.extend(std::iter::repeat_n(' ', label_field.saturating_sub(width)));
     row.push(TITLE_BAR_CLOSE_GLYPH);
-    row.into_iter().collect()
+    row
 }
 
 /// A truecolor SGR foreground prefix for the ANSI title-bar composer.
@@ -72,19 +110,82 @@ fn ansi_fg(color: noa_core::Rgb) -> String {
     format!("\x1b[38;2;{};{};{}m", color.r, color.g, color.b)
 }
 
+/// What a tab tile's title band reports about the tab's panes, weakest
+/// first so `Ord` picks the one to show when several panes differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TileStatus {
+    /// A program is busy.
+    Busy,
+    /// An unread bell.
+    Bell,
+    /// A pane waits on the person (approval, a reply, an error, or an
+    /// attention request).
+    Attention,
+}
+
+impl TileStatus {
+    /// Each state has its own shape, so the band never says it by hue alone.
+    pub const fn glyph(self) -> char {
+        match self {
+            Self::Busy => '\u{25CF}',
+            Self::Bell => '\u{25C6}',
+            Self::Attention => '!',
+        }
+    }
+}
+
+/// The state mark drawn before a tile's title: the state's glyph, the
+/// agent's own state word when it reported one, and the colour both are
+/// drawn in (already clamped against the band by the caller).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleMark {
+    pub status: TileStatus,
+    pub word: Option<&'static str>,
+    pub color: noa_core::Rgb,
+}
+
+/// `text` clipped to at most `cols` grid cells, ending in `…` when it was
+/// cut; returns the clipped text and its cell width. Control characters are
+/// dropped: every caller feeds the result through a VT stream.
+pub fn ellipsize_to_cols(text: &str, cols: usize) -> (String, usize) {
+    let full = text_cell_width(text);
+    let clean = || text.chars().filter(|c| !c.is_control());
+    if full <= cols {
+        let out: String = clean().collect();
+        let width = text_cell_width(&out);
+        return (out, width);
+    }
+    if cols == 0 {
+        return (String::new(), 0);
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in clean() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > cols - 1 {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push('\u{2026}');
+    (out, used + 1)
+}
+
 /// Compose one title-bar row with inline SGR styling, visually identical in
 /// layout to [`title_bar_row_with_close`] but adding: an optional dim `⌘n`
-/// switch badge before the label (REQ-OV-15c affordance), a colored status dot
-/// when the label carries the `● ` needs-user prefix (red attention / yellow
-/// bell / blue busy — the caller picks the color from card state), and an
-/// accent-bold highlight of the first case-insensitive `query` match inside
-/// the label (REQ-OV-16). The escapes occupy no cells, so the visible layout
-/// (centering, clipping, trailing close glyph) matches the plain composer.
+/// switch badge before the label (REQ-OV-15c affordance), the tile's state
+/// mark ([`TitleMark`]: a per-state glyph, bold with the agent's state word
+/// when the tab waits on the person), and an accent-bold highlight of the
+/// first case-insensitive `query` match inside the label (REQ-OV-16).
+/// Every width is measured in grid cells, so a CJK title is cut with `…`
+/// before the close glyph instead of wrapping the single-row band. The
+/// state word gives way before the title does; the glyph never does.
 pub fn title_bar_row_ansi(
     label: &str,
     cols: u16,
     badge: Option<usize>,
-    dot_color: Option<noa_core::Rgb>,
+    mark: Option<TitleMark>,
     query: &str,
 ) -> String {
     let cols = cols as usize;
@@ -97,22 +198,21 @@ pub fn title_bar_row_ansi(
     let field = cols - 1;
 
     let badge_text = badge.map(|n| format!("{n} ")).unwrap_or_default();
-    let badge_len = badge_text.chars().count();
-    // Clip the label to the space left of the badge so the glyph never moves,
-    // a column short of the close glyph, ending in `…` when cut so a long
-    // title neither runs into the ✕ nor reads as complete.
-    let room = field.saturating_sub(badge_len);
-    let label: String = if label.chars().count() > room.saturating_sub(1) {
-        let mut cut: String = label.chars().take(room.saturating_sub(2)).collect();
-        if room >= 2 {
-            cut.push('\u{2026}');
-        }
-        cut
-    } else {
-        label.to_string()
-    };
-    let vis_len = badge_len + label.chars().count();
-    let pad = (field.saturating_sub(vis_len)) / 2;
+    let badge_len = text_cell_width(&badge_text);
+    let glyph_text = mark.map(|mark| format!("{} ", mark.status.glyph()));
+    let glyph_len = glyph_text.as_deref().map_or(0, text_cell_width);
+    // A column short of the close glyph so a cut title never touches the ✕.
+    let room = field.saturating_sub(1);
+    let label_width = text_cell_width(label);
+    let word_text = mark
+        .and_then(|mark| mark.word)
+        .map(|word| format!("{word} \u{00B7} "))
+        .filter(|word| badge_len + glyph_len + text_cell_width(word) + label_width.min(8) <= room);
+    let word_len = word_text.as_deref().map_or(0, text_cell_width);
+    let label_room = room.saturating_sub(badge_len + glyph_len + word_len);
+    let (label, label_len) = ellipsize_to_cols(label, label_room);
+    let vis_len = badge_len + glyph_len + word_len + label_len;
+    let pad = field.saturating_sub(vis_len) / 2;
 
     const RESET_FG: &str = "\x1b[39m";
     let dim = ansi_fg(crate::chrome::palette().dim_fg);
@@ -125,20 +225,22 @@ pub fn title_bar_row_ansi(
         out.push_str(&badge_text);
         out.push_str(RESET_FG);
     }
-
-    // Split the label into an optional colored dot prefix and the rest.
-    let (dot_seg, rest) = match dot_color {
-        Some(_) if label.starts_with("● ") => label.split_at("● ".len()),
-        _ => ("", label.as_str()),
-    };
-    if !dot_seg.is_empty() {
-        // `dot_color` is Some by construction of `dot_seg`.
-        out.push_str(&ansi_fg(
-            dot_color.unwrap_or(crate::chrome::palette().dot_red),
-        ));
-        out.push_str(dot_seg);
+    if let (Some(mark), Some(glyph_text)) = (mark, glyph_text.as_deref()) {
+        let urgent = mark.status == TileStatus::Attention;
+        if urgent {
+            out.push_str("\x1b[1m");
+        }
+        out.push_str(&ansi_fg(mark.color));
+        out.push_str(glyph_text);
+        if let Some(word_text) = word_text.as_deref() {
+            out.push_str(word_text);
+        }
         out.push_str(RESET_FG);
+        if urgent {
+            out.push_str("\x1b[22m");
+        }
     }
+    let rest = label.as_str();
 
     // First case-insensitive match of `query` within the rest of the label.
     // `to_ascii_lowercase` preserves byte offsets, so the byte range found in
@@ -202,13 +304,11 @@ pub fn overview_placeholder_source_ids<Id: Copy>(
 /// Sanitize a tab title for display in a single-row placeholder tile: tab
 /// titles arrive via OSC 0/2 with no control-character filtering, and a
 /// placeholder tile has no live mirror to clip an overlong string visually,
-/// so this strips control characters and clamps to `max_cols` characters.
+/// so this strips control characters and clamps to `max_cols` grid cells
+/// (a wide CJK character counts two).
 pub fn sanitize_placeholder_label(label: &str, max_cols: u16) -> String {
-    label
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(max_cols as usize)
-        .collect()
+    let clean: String = label.chars().filter(|c| !c.is_control()).collect();
+    clip_to_cols(&clean, max_cols as usize)
 }
 
 /// The "Page p/N" segment appended to the hint bar when the Overview spans

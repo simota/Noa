@@ -3735,7 +3735,18 @@ impl Board {
                 lines.push(format!("{list}{bar}{side}"));
             }
         } else if preview && cols >= STACKED_COLS && rows >= STACKED_ROWS {
-            let height = (room / 3).clamp(3, 8);
+            // What a waiting worker asks (an approval's command, a
+            // question's choices) is at the bottom of its screen: give it
+            // half the room (BD-11).
+            let asks = self
+                .selected
+                .and_then(|pane| self.panel(pane))
+                .is_some_and(|panel| Status::of(panel).group() == Group::Needs);
+            let height = if asks {
+                (room / 2).max(3)
+            } else {
+                (room / 3).clamp(3, 8)
+            };
             lines.extend(self.list_lines(cols, room - height, now));
             lines.extend(self.preview_lines(cols, height, now));
         } else {
@@ -11820,6 +11831,31 @@ mod tests {
             assert!(footer.contains(key), "{footer}");
         }
         assert!(!footer.contains("x 閉じる"), "{footer}");
+    }
+
+    // BD-11: at 80×24 the stacked preview was 4 lines, too few for the
+    // command an approval asks about.
+    #[test]
+    fn a_stacked_preview_of_a_waiting_worker_gets_half_the_room() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        let screen: String = (1..=12).map(|n| format!("command line {n}\n")).collect();
+        board.set_screen_at(3, &screen, now);
+        board.set_screen_at(2, &screen, now);
+        let all = rendered(&board, 80, 24, now);
+        let shown = (1..=12)
+            .filter(|n| all.contains(&format!("command line {n} ")))
+            .count();
+        assert!(shown >= 8, "{shown}: {all}");
+        // A worker at work keeps the smaller preview.
+        board.key(Key::Char('j'));
+        assert_eq!(board.selected(), Some(2));
+        let all = rendered(&board, 80, 24, now);
+        let shown = (1..=12)
+            .filter(|n| all.contains(&format!("command line {n} ")))
+            .count();
+        assert!(shown <= 4, "{shown}: {all}");
     }
 
     // BD-9: an agent that has not reported yet was drawn grey, as an

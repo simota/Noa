@@ -397,17 +397,26 @@ mod tests {
             Vec::new(),
             noa_grid::SearchAnchor::Backward(noa_grid::SelectionPoint::new(0, 0)),
         );
+        // The searched query drawn with " no matches" (11 columns).
+        assert_eq!(search_prompt_ime_caret_col("needle", "", "", &search, 80), 68);
+        assert_eq!(search_prompt_ime_caret_col("nee", "", "dle", &search, 80), 65);
+        // Typed text not searched yet is drawn with the " …" pending mark
+        // (2 columns, SRCH-2).
         assert_eq!(
             search_prompt_ime_caret_col(&"a".repeat(30), &"b".repeat(10), "", &search, 80),
-            68
+            77
         );
-        assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 80), 68);
-        assert_eq!(search_prompt_ime_caret_col("a", "", "bcd", &search, 80), 65);
+        assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 80), 77);
+        assert_eq!(search_prompt_ime_caret_col("a", "", "bcd", &search, 80), 74);
         assert_eq!(
             search_prompt_ime_caret_col(&"日".repeat(100), "本", "", &search, 80),
-            68
+            77
         );
-        assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 5), 0);
+        // Five columns still show the caret beside the short pending mark
+        // (": ▏ …" after the front-drop clamp); too narrow for the caret is
+        // the left edge.
+        assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 5), 2);
+        assert_eq!(search_prompt_ime_caret_col("needle", "", "", &search, 5), 0);
         assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 0), 0);
         assert_eq!(
             search_prompt_ime_caret_col("", "日本", "", &noa_grid::SearchState::default(), 80),

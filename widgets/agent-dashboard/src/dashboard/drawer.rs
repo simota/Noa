@@ -15,15 +15,17 @@ use noa_gpui_core::style::{AlignItems, Rect as LayoutRect, Size as LayoutSize, a
 use noa_gpui_core::text_edit::TextEditor;
 use noa_gpui_core::widget::{MeasureCx, PaintCx, Widget};
 use noa_gpui_core::widgets::{
-    Button, Container, ControlSize, DisclosureGroup, Label, ScrollView, Tag, TagStyle, TextArea,
-    TextField, Tone, Truncation,
+    Container, ControlSize, DisclosureGroup, Label, ScrollView, TagStyle, TextArea, TextField,
+    Tone, Truncation,
 };
 use noa_gpui_core::{Key, MeasureInput, Modifiers, Role, Style, UiTree, WidgetId, accesskit};
 use noa_gpui_scene::{Point, Size};
 use noa_gpui_text::TextStore;
 
+use crate::chrome::destructive;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::state_mark;
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 use crate::fleet::{Phase, State, Worker, minutes_text};
 
@@ -380,7 +382,7 @@ impl FitTag {
     }
 
     fn make(&self, text: &str) -> Tag {
-        Tag::new(text).tone(self.tone).style(self.look)
+        Tag::styled(text, self.look).tone(self.tone)
     }
 
     /// How wide `text` is as this tag.
@@ -600,12 +602,12 @@ fn small_button(tree: &mut UiTree, parent: WidgetId, label: &str, emphasis: Emph
 }
 
 fn arming_button(tree: &mut UiTree, parent: WidgetId, label: &str, armed: bool) -> WidgetId {
-    tree.insert(
+    let button = tree.insert(
         Some(parent),
-        Button::new(label)
-            .control_size(ControlSize::Small)
-            .selected(armed),
-    )
+        destructive::button(label).control_size(ControlSize::Small),
+    );
+    destructive::set_armed(tree, button, armed);
+    button
 }
 
 /// A collapsible part of the drawer: a box like a section's holding a

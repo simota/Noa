@@ -206,7 +206,17 @@ fn the_drawers_button_closes_them_after_a_second_click() {
     let (button, _) = dashboard.close_ended_button.unwrap();
     let armed = dashboard.tree.get::<Button>(button).unwrap();
     assert_eq!(armed.label(), "本当にまとめて閉じる（3 件）");
-    assert!(armed.is_selected());
+    assert!(
+        !armed.is_selected(),
+        "armed reads as a warning, not a selection"
+    );
+    let critical = dashboard.tree.theme().critical.into();
+    let fill = dashboard
+        .tree
+        .computed_style(button)
+        .unwrap()
+        .background_color;
+    assert_eq!(fill, Some(critical));
     let pos = center(&dashboard.tree, button);
     click(&mut dashboard, &mut text, pos);
     assert_eq!(closed_many(&commands), [vec![17, 18, 19]]);

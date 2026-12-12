@@ -520,7 +520,7 @@ fn palette_session_keywords(card: &SessionCard, lines: &CardLines) -> String {
         Some(AgentState::Permission) => "承認待ち 承認 許可 approve approval permission",
         Some(AgentState::Input) => "入力待ち 質問 返答 reply question input",
         Some(AgentState::Error) => "失敗 エラー failed failure",
-        Some(AgentState::Finished) => "終了 ended finished",
+        Some(AgentState::Finished) => "応答終了 終了 response ended finished",
         Some(AgentState::Running) => "実行中 作業中",
         None if card.attention => "通知あり 通知",
         None => "",

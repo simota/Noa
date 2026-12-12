@@ -243,7 +243,7 @@ impl Status {
             Self::Error => lang.pick("エラー", "error").to_string(),
             Self::Attention => lang.pick("通知あり", "notified").to_string(),
             Self::Running => lang.pick("作業中", "working").to_string(),
-            Self::Finished => lang.pick("応答終了", "turn ended").to_string(),
+            Self::Finished => lang.pick("応答終了", "response ended").to_string(),
             Self::Exited(Some(code)) if code != 0 => {
                 format!("{} {code}", lang.pick("失敗", "failed"))
             }
@@ -289,7 +289,7 @@ impl Status {
             Self::Running => lang.pick("作業中に閉じた", "closed at work"),
             Self::Quiet => lang.pick("報告がないまま閉じた", "closed before it reported"),
             Self::Command => lang.pick("実行中に閉じた", "closed while running"),
-            Self::Finished => lang.pick("応答終了後に閉じた", "closed after its turn ended"),
+            Self::Finished => lang.pick("応答終了後に閉じた", "closed after its response ended"),
             Self::Exited(Some(code)) => {
                 return lang.pick(
                     format!("終了コード {code} で閉じた"),
@@ -351,7 +351,7 @@ impl Group {
         match self {
             Self::Needs => lang.pick("要対応", "needs you"),
             Self::Working => lang.pick("作業中", "working"),
-            Self::Done => lang.pick("応答終了", "turn ended"),
+            Self::Done => lang.pick("応答終了", "response ended"),
             Self::Exited => lang.pick("終了", "exited"),
         }
     }
@@ -4126,7 +4126,7 @@ impl Board {
                 let exited = count(Group::Exited);
                 title.push((
                     Some(DIM),
-                    format!("✓ {} {done}", l("応答終了", "turn ended")),
+                    format!("✓ {} {done}", l("応答終了", "response ended")),
                 ));
                 title.push((Some(GREY), format!("   · {} {exited}", l("終了", "exited"))));
                 if !self.gone.is_empty() {
@@ -11727,7 +11727,7 @@ mod tests {
         for lang in [Lang::Ja, Lang::En] {
             board.lang = lang;
             let lines = board.render(80, 24, now);
-            let word = lang.pick("応答終了", "turn ended");
+            let word = lang.pick("応答終了", "response ended");
             let row = lines
                 .iter()
                 .find(|line| visible(line).contains("docs") && visible(line).contains(word))
@@ -11750,9 +11750,47 @@ mod tests {
         let flow = board.render(120, 40, now);
         let bar = flow
             .iter()
-            .find(|line| visible(line).contains("全員終了"))
+            .find(|line| visible(line).contains("全員 応答終了 1"))
             .unwrap_or_else(|| panic!("no return bar in {flow:#?}"));
-        assert_ne!(style_of(bar, "全員終了").0, green, "{bar:?}");
+        assert_ne!(style_of(bar, "全員 応答終了").0, green, "{bar:?}");
+    }
+
+    // R-5: 終了 means an exited worker on the board; the flow's return bar
+    // counts ended responses as 応答終了, apart from the exited.
+    #[test]
+    fn the_flow_bar_keeps_ended_responses_apart_from_exited_workers() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        let mut gone = worker(5, 1, "api", Some("finished"), 2);
+        gone.exit = serde_json::from_value(serde_json::json!({ "code": 0 })).unwrap();
+        board.update(vec![worker(4, 1, "docs", Some("finished"), 2), gone], now);
+        board.lang = Lang::Ja;
+        board.key(Key::Char('v'));
+        let flow: Vec<String> = board
+            .render(120, 40, now)
+            .iter()
+            .map(|l| visible(l))
+            .collect();
+        assert!(
+            flow.iter()
+                .any(|line| line.contains("全員 応答終了 1 · 終了 1 → ")),
+            "{flow:#?}"
+        );
+        assert!(
+            !flow.iter().any(|line| line.contains("全員終了")),
+            "{flow:#?}"
+        );
+        board.lang = Lang::En;
+        let flow: Vec<String> = board
+            .render(120, 40, now)
+            .iter()
+            .map(|l| visible(l))
+            .collect();
+        assert!(
+            flow.iter()
+                .any(|line| line.contains("all: response ended 1 · exited 1 → ")),
+            "{flow:#?}"
+        );
     }
 
     // BD-2: what a waiting worker asks was dim, the least visible text on

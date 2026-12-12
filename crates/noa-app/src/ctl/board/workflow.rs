@@ -779,9 +779,29 @@ impl Board {
         cols: usize,
         top: (usize, char),
     ) -> Vec<String> {
-        let done = nodes.iter().filter(|node| settled_worker(node)).count();
+        let group = |group| {
+            nodes
+                .iter()
+                .filter(|node| Status::of(node.panel).group() == group)
+                .count()
+        };
+        let (ended, exited) = (group(Group::Done), group(Group::Exited));
+        let done = ended + exited;
         let total = nodes.len();
         let lead_name = &lead.name;
+        // An ended response and an exited worker are told apart with the
+        // words the board's header uses for them, each counted on its own.
+        let mut counts = Vec::new();
+        if ended > 0 || exited == 0 {
+            counts.push(format!(
+                "{} {ended}",
+                self.lang.pick("応答終了", "response ended")
+            ));
+        }
+        if exited > 0 {
+            counts.push(format!("{} {exited}", self.lang.pick("終了", "exited")));
+        }
+        let counts = counts.join(" · ");
         // Workers that stopped are no verified success: the bar stays
         // neutral, and says it in words once every one has.
         let (border, color, text) = if done == total {
@@ -789,8 +809,8 @@ impl Board {
                 DIM,
                 DIM,
                 self.lang.pick(
-                    format!("全員終了 → {lead_name} へ戻る"),
-                    format!("all ended → back to {lead_name}"),
+                    format!("全員 {counts} → {lead_name} へ戻る"),
+                    format!("all: {counts} → back to {lead_name}"),
                 ),
             )
         } else {
@@ -798,8 +818,8 @@ impl Board {
                 lead.color,
                 DIM,
                 self.lang.pick(
-                    format!("終了 {done}/{total} → {lead_name}"),
-                    format!("ended {done}/{total} → {lead_name}"),
+                    format!("{counts} / {total} → {lead_name}"),
+                    format!("{counts} of {total} → {lead_name}"),
                 ),
             )
         };
@@ -1349,10 +1369,10 @@ mod tests {
         assert!(text.contains("approval"), "{text}");
         assert!(text.contains("▶ api-tests"), "{text}");
         assert!(text.contains("!1 ●1 ✓1"), "{text}");
-        assert!(text.contains("ended 1/3 → lead"), "{text}");
+        assert!(text.contains("response ended 1 of 3 → lead"), "{text}");
         assert!(
             text.lines()
-                .any(|line| line.trim_end() == "   3 ✓ docs · turn ended"),
+                .any(|line| line.trim_end() == "   3 ✓ docs · response ended"),
             "{text}"
         );
         assert!(!text.contains("│ docs"), "{text}");
@@ -1462,10 +1482,13 @@ mod tests {
         );
         board.open_workflow();
         let text = screen_text(&board, 140, 40);
-        assert!(text.contains("all ended → back to lead"), "{text}");
+        assert!(
+            text.contains("all: response ended 2 → back to lead"),
+            "{text}"
+        );
         assert!(!text.contains('▼'), "{text}");
-        assert!(text.contains("✓ api · turn ended"), "{text}");
-        assert!(text.contains("✓ docs · turn ended"), "{text}");
+        assert!(text.contains("✓ api · response ended"), "{text}");
+        assert!(text.contains("✓ docs · response ended"), "{text}");
     }
 
     #[test]
@@ -1538,7 +1561,7 @@ mod tests {
             .collect();
         let settled = screen
             .iter()
-            .position(|line| line.contains("✓ docs · turn ended"))
+            .position(|line| line.contains("✓ docs · response ended"))
             .unwrap();
         let rule = screen
             .iter()
@@ -1633,7 +1656,7 @@ mod tests {
         assert!(screen[branch - 1].starts_with('│'), "{screen:#?}");
         let done = screen
             .iter()
-            .position(|line| line.contains("ended 0/5 → lead"))
+            .position(|line| line.contains("response ended 0 of 5 → lead"))
             .unwrap();
         let hub = screen
             .iter()

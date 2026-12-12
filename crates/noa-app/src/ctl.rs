@@ -8,6 +8,7 @@
 //! unit-testable without a server; [`run`] is the thin I/O shell around them.
 
 mod board;
+pub(crate) use board::Lang;
 mod events;
 mod journal;
 mod prompt;

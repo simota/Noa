@@ -126,8 +126,39 @@ mod tests {
             "--preview-id=example",
             "--snapshot=x",
             "--size=800x600",
+            "--keys=<Tab><Space>",
+            "--click=10,10",
         ] {
             assert!(args(&["--bridge-stdio", extra]).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn scripted_input_drives_only_offline_previews() {
+        // Only the live pipe holds a channel to Noa, and it takes no script.
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [
+                &["--bridge-stdio"][..],
+                &["--bridge-stdio", "--snapshot=x.png"],
+                &["--repo=/project"],
+                &["--repo=/project", "--snapshot=x.png"],
+            ] {
+                let mut list = live.to_vec();
+                list.push(script);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            for preview in [
+                &["--manifest=widget.json", "--snapshot=x.png"][..],
+                &[
+                    "--repo=/project",
+                    "--preview-id=example",
+                    "--snapshot=x.png",
+                ],
+            ] {
+                let mut list = preview.to_vec();
+                list.push(script);
+                assert!(args(&list).is_ok(), "{list:?}");
+            }
         }
     }
 

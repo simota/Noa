@@ -131,7 +131,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     {
         return Err("--repo cannot be empty".into());
     }
-    parsed.script.needs_snapshot(parsed.snapshot.is_some())?;
+    parsed.script.needs_snapshot(keys::Shot {
+        snapshot: parsed.snapshot.is_some(),
+        demo: parsed.demo.is_some(),
+    })?;
     if parsed.snapshot.is_some() && parsed.demo.is_none() {
         return Err(
             "--snapshot requires --demo; live repositories are never executed for a screenshot"
@@ -284,5 +287,22 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn scripted_input_needs_demo_data() {
+        // A live or stored screen could act on a running Noa or the
+        // person's files: --keys and --click are refused there.
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [&["--repo=."][..]] {
+                let mut list = live.to_vec();
+                list.extend(["--snapshot=x.png", script]);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            assert!(
+                args(&["--demo", "--snapshot=x.png", script]).is_ok(),
+                "{script}"
+            );
+        }
     }
 }

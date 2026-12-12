@@ -121,7 +121,10 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if parsed.snapshot.is_some() && parsed.demo.is_none() {
         return Err("--snapshot requires --demo".into());
     }
-    parsed.script.needs_snapshot(parsed.snapshot.is_some())?;
+    parsed.script.needs_snapshot(keys::Shot {
+        snapshot: parsed.snapshot.is_some(),
+        demo: parsed.demo.is_some(),
+    })?;
     if size_set && parsed.demo.is_none() {
         return Err("--size requires --demo".into());
     }
@@ -239,5 +242,22 @@ mod tests {
         assert!(args(&["--service", "--data-dir=relative"]).is_err());
         assert!(args(&["--service", "--data-dir=/data", "--repo=/work"]).is_err());
         assert!(args(&["--service", "--data-dir=/data", "--snapshot=x.png"]).is_err());
+    }
+
+    #[test]
+    fn scripted_input_needs_demo_data() {
+        // A live or stored screen could act on a running Noa or the
+        // person's files: --keys and --click are refused there.
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [&[][..], &["--repo=/work"]] {
+                let mut list = live.to_vec();
+                list.extend(["--snapshot=x.png", script]);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            assert!(
+                args(&["--demo", "--snapshot=x.png", script]).is_ok(),
+                "{script}"
+            );
+        }
     }
 }

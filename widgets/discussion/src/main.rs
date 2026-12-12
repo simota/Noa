@@ -214,7 +214,10 @@ fn main() -> Result<(), String> {
     };
 
     script
-        .needs_snapshot(snapshot_path.is_some())
+        .needs_snapshot(keys::Shot {
+            snapshot: snapshot_path.is_some(),
+            demo: demo || demo_start || demo_held,
+        })
         .map_err(|e| format!("{e}\n{USAGE}"))?;
     if let Some(path) = snapshot_path {
         let mut screen = if demo {

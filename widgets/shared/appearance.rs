@@ -422,6 +422,8 @@ impl SettingsScreen {
                 label.set_font(cx, None, role.points() * scale, role.weight(), false);
             });
         }
+        self.tree
+            .update::<Tag, _>(self.problem, |tag, cx| tag.set_scale(cx, scale));
         let choices: [(WidgetId, &[&str]); 3] = [
             (self.mode, &MODES),
             (self.font, &SCALES),
@@ -664,6 +666,28 @@ mod tests {
             screen.tree.accessible_label(screen.save),
             Some("表示設定を保存")
         );
+    }
+
+    #[test]
+    fn the_failure_tag_follows_the_previewed_scale() {
+        let mut screen =
+            SettingsScreen::from_settings(Settings::default(), Some("壊れています".to_owned()));
+        let mut text = TextStore::new(Default::default());
+        let size = Size::new(520.0, 480.0);
+        let mut height = |screen: &mut SettingsScreen| {
+            screen.prepare(size, &mut text);
+            screen.tree.layout(screen.problem).unwrap().rect.height
+        };
+        let standard = height(&mut screen);
+        // 150% chosen, not saved yet, then saving fails: the tag names the
+        // failure at the scale the rest of the window previews.
+        screen.choose(screen.font, 3);
+        screen.problem("保存できません", "書き込めません".to_owned());
+        let large = height(&mut screen);
+        assert!(large >= standard * 1.5 - 0.5, "{standard} -> {large}");
+        screen.choose(screen.font, 0);
+        screen.problem("保存できません", "書き込めません".to_owned());
+        assert_eq!(height(&mut screen), standard, "measured again at 100%");
     }
 
     #[test]

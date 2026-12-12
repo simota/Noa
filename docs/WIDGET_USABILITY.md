@@ -190,12 +190,19 @@ parser is `widgets/shared/keys.rs`.
 - `--keys=SEQ` and `--click=X,Y` (logical px) go with `--snapshot`; both may
   repeat and run in command-line order. `--click` sends a pointer move, press
   and release of the primary button.
+- Scripted input needs demo data: a widget's `--demo` flags, or widget-host's
+  offline `--manifest` / `--preview-id` preview. A snapshot of live or stored
+  data (no demo flag, `--session=DIR`, `--repo=DIR`) refuses `--keys` and
+  `--click` at startup, because a click there could reach a running Noa, an
+  agent or your files.
 - Plain characters are typed (`?` and capitals with Shift, as the platform
   reports them). Named keys: `<Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down>
   <Left> <Right> <Backspace> <Delete> <Home> <End> <PageUp> <PageDown>`.
   Chords are modifiers (`Cmd`, `Ctrl`, `Alt`, `S` or `Shift`) and a key:
-  `<Cmd-K> <Cmd-L> <Cmd-F> <Cmd-Enter> <Cmd-S-Z> <Alt-Left>`. Any other `<`
-  is typed, so `Vec<T>` types those characters. Control characters are an error.
+  `<Cmd-K> <Cmd-L> <Cmd-F> <Cmd-Enter> <Cmd-S-Z> <Alt-Left>`. A character with
+  Shift types its shifted symbol, as the keyboard does (`<S-1>` types `!`).
+  Any other `<` is typed, so `Vec<T>` types those characters. A control
+  character anywhere, inside `<...>` included, is an error.
 
 ```sh
 # Tab twice: the focus ring lands on "Noaに計画を依頼"

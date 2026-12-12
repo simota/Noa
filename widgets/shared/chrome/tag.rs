@@ -19,6 +19,8 @@ pub struct Tag {
     text: String,
     tone: Tone,
     look: TagStyle,
+    /// The text scale it is drawn at; `None` follows the saved preference.
+    scale: Option<f32>,
     shaped: Option<(TextLayoutId, f32, String)>,
 }
 
@@ -35,7 +37,27 @@ impl Tag {
             text: text.into(),
             tone: Tone::Neutral,
             look: style,
+            scale: None,
             shaped: None,
+        }
+    }
+
+    /// Draws it at text scale `scale` (1.0 is 100 %) instead of the saved
+    /// preference, as a preview of a scale not saved yet; measured again
+    /// when it changes.
+    pub fn set_scale(&mut self, cx: &mut UpdateCx, scale: f32) {
+        if self.scale != Some(scale) {
+            self.scale = Some(scale);
+            cx.request_layout();
+            cx.request_paint();
+        }
+    }
+
+    /// `points` at the scale it is drawn at.
+    fn font(&self, points: f32) -> f32 {
+        match self.scale {
+            Some(scale) => points * scale,
+            None => font(points),
         }
     }
 
@@ -69,7 +91,7 @@ impl Tag {
     }
 
     fn shape(&mut self, store: &mut TextStore) -> Size {
-        let size = font(TEXT);
+        let size = self.font(TEXT);
         if let Some((id, shaped, text)) = &self.shaped
             && *shaped == size
             && *text == self.text
@@ -100,8 +122,8 @@ impl Widget for Tag {
     fn measure(&mut self, cx: &mut MeasureCx, _input: MeasureInput) -> Size {
         let text = self.shape(cx.text);
         Size::new(
-            text.width + 2.0 * font(PAD),
-            font(HEIGHT).max(text.height + 4.0),
+            text.width + 2.0 * self.font(PAD),
+            self.font(HEIGHT).max(text.height + 4.0),
         )
     }
 
@@ -146,7 +168,7 @@ impl Widget for Tag {
         if let Some((layout, _, _)) = self.shaped {
             let size = cx.text_store().size(layout);
             let rect = Rect::new(
-                font(PAD),
+                self.font(PAD),
                 (bounds.height - size.height) / 2.0,
                 size.width,
                 size.height,

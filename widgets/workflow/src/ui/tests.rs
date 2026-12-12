@@ -1617,8 +1617,9 @@ fn the_decision_stays_visible_below_scrolling_evidence() {
             bounds.y >= 0.0 && bounds.y + bounds.height <= size.height,
             "{size:?}: {bounds:?}"
         );
-        let evidence = screen.bounds(screen.inspector.unwrap()).unwrap();
-        assert!(evidence.y < bounds.y);
+        // What will be published is read before the decision to publish it.
+        let publication = action_id(&screen, |a| matches!(a, Action::PreviewText(..))).unwrap();
+        assert!(screen.bounds(publication).unwrap().y < bounds.y, "{size:?}");
     }
     let (screen, _) = prepared("editor");
     assert!(screen.tree.is_hidden(screen.decision_dock.unwrap().0));
@@ -2032,4 +2033,334 @@ fn flow_settings_leave_no_stage_drawn_as_selected() {
             card.label_text()
         );
     }
+}
+
+fn press(screen: &mut WorkflowScreen, text: &mut TextStore, keys: &[Key]) {
+    for key in keys {
+        screen.dispatch(
+            Event::KeyDown {
+                key: *key,
+                modifiers: Modifiers::default(),
+            },
+            text,
+        );
+    }
+}
+
+#[test]
+fn switching_panes_from_the_keyboard_keeps_focus_on_the_switch() {
+    let size = Size::new(720.0, 640.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(size, &mut text);
+    assert!(screen.narrow && !screen.detail_only);
+    screen.tree.set_focus(screen.pane_switch);
+    press(&mut screen, &mut text, &[Key::ArrowRight, Key::Space]);
+    screen.prepare(size, &mut text);
+    assert!(screen.detail_only);
+    assert!(screen.pane_switch.is_some());
+    assert_eq!(screen.tree.focused(), screen.pane_switch);
+    press(&mut screen, &mut text, &[Key::ArrowLeft, Key::Space]);
+    screen.prepare(size, &mut text);
+    assert!(!screen.detail_only);
+    assert_eq!(screen.tree.focused(), screen.pane_switch);
+}
+
+#[test]
+fn choosing_a_zoom_keeps_focus_on_the_zoom_control() {
+    let narrow = Size::new(720.0, 640.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(narrow, &mut text);
+    let menu = screen.menus[0].0;
+    screen.tree.set_focus(Some(menu));
+    let before = screen.zoom;
+    press(
+        &mut screen,
+        &mut text,
+        &[Key::Space, Key::ArrowDown, Key::ArrowDown, Key::Enter],
+    );
+    screen.prepare(narrow, &mut text);
+    assert_ne!(screen.zoom, before, "a zoom was chosen");
+    let menu = screen.menus[0].0;
+    assert_eq!(screen.tree.focused(), Some(menu));
+
+    let wide = Size::new(1280.0, 800.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(wide, &mut text);
+    let larger = action_id(&screen, |a| *a == Action::Zoom(0.1)).unwrap();
+    screen.tree.set_focus(Some(larger));
+    press(&mut screen, &mut text, &[Key::Space]);
+    screen.prepare(wide, &mut text);
+    assert!((screen.zoom - 1.0).abs() < 0.001);
+    let larger = action_id(&screen, |a| *a == Action::Zoom(0.1)).unwrap();
+    assert_eq!(screen.tree.focused(), Some(larger));
+}
+
+fn asks_to_stop(screen: &WorkflowScreen) -> bool {
+    action_id(screen, |a| matches!(a, Action::ConfirmCancel)).is_some()
+}
+
+#[test]
+fn moving_to_another_stage_or_pane_drops_the_stop_confirmation() {
+    let narrow = Size::new(720.0, 640.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(narrow, &mut text);
+    screen.act(Action::Cancel, &mut text).unwrap();
+    screen.prepare(narrow, &mut text);
+    assert!(asks_to_stop(&screen) && screen.detail_only);
+    // Back to the canvas, then the strip's way to the waiting approval: the
+    // button goes where it says, not to the confirmation left behind.
+    screen.act(Action::Details, &mut text).unwrap();
+    screen.prepare(narrow, &mut text);
+    assert!(!screen.confirm_cancel);
+    screen
+        .act(Action::Select("approval".into()), &mut text)
+        .unwrap();
+    screen.prepare(narrow, &mut text);
+    assert!(!asks_to_stop(&screen));
+    assert!(action_id(&screen, |a| matches!(a, Action::Approve(..))).is_some());
+
+    let wide = Size::new(1280.0, 800.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(wide, &mut text);
+    screen.act(Action::Cancel, &mut text).unwrap();
+    assert!(asks_to_stop(&screen));
+    screen
+        .act(Action::Select("review".into()), &mut text)
+        .unwrap();
+    assert!(!asks_to_stop(&screen));
+    assert_eq!(screen.selected_run.as_deref(), Some("review"));
+}
+
+#[test]
+fn the_stop_confirmation_goes_once_the_run_ends_or_is_already_stopping() {
+    for change in ["stopping", "canceled", "succeeded", "replaced"] {
+        let (mut screen, mut text) = prepared("approval");
+        screen.act(Action::Cancel, &mut text).unwrap();
+        assert!(asks_to_stop(&screen));
+        let mut view = screen.view.clone();
+        let run = view.run.as_mut().unwrap();
+        match change {
+            "stopping" => run.cancel_requested = true,
+            "canceled" => run.state = NodeState::Canceled,
+            "succeeded" => run.state = NodeState::Succeeded,
+            "replaced" => run.id = "another-run".into(),
+            _ => unreachable!(),
+        }
+        screen.receive(view, &mut text);
+        assert!(!asks_to_stop(&screen), "{change}");
+    }
+}
+
+/// Opens the stop confirmation the way a person does and presses Return.
+fn return_while_asking_to_stop(screen: &mut WorkflowScreen, text: &mut TextStore, size: Size) {
+    screen.prepare(size, text);
+    let stop = action_id(screen, |a| matches!(a, Action::Cancel)).unwrap();
+    screen.tree.set_focus(Some(stop));
+    press(screen, text, &[Key::Space]);
+    screen.prepare(size, text);
+    assert!(asks_to_stop(screen));
+    let keep = action_id(screen, |a| matches!(a, Action::KeepRunning)).unwrap();
+    assert_eq!(screen.tree.focused(), Some(keep), "the cancel has focus");
+    for (id, _) in &screen.actions {
+        if let Some(button) = screen.tree.get::<Button>(*id) {
+            assert!(
+                button.key_equivalent().is_none(),
+                "{} answers a key while the confirmation asks",
+                button.label()
+            );
+        }
+    }
+    press(screen, text, &[Key::Enter]);
+    screen.prepare(size, text);
+    assert!(screen.sent.is_empty(), "{:?}", screen.sent);
+    assert!(screen.problem.is_none());
+}
+
+#[test]
+fn return_sends_nothing_while_the_stop_confirmation_asks() {
+    for size in [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)] {
+        let (mut screen, mut text) = prepared("approval");
+        return_while_asking_to_stop(&mut screen, &mut text, size);
+        // Space on the focused cancel is what answers; it stops nothing.
+        let keep = action_id(&screen, |a| matches!(a, Action::KeepRunning));
+        if keep.is_some() {
+            screen.tree.set_focus(keep);
+            press(&mut screen, &mut text, &[Key::Space]);
+        }
+        assert!(!screen.confirm_cancel);
+        assert!(screen.sent.is_empty(), "{:?}", screen.sent);
+        let stop = action_id(&screen, |a| matches!(a, Action::Cancel)).unwrap();
+        assert_eq!(screen.tree.focused(), Some(stop), "{size:?}");
+    }
+
+    // With an answer drafted for a waiting question.
+    let (mut screen, mut text) = question_screen();
+    let field = answer_field(&screen);
+    screen.tree.set_focus(Some(field));
+    screen.dispatch(Event::Text("送らない下書き".into()), &mut text);
+    return_while_asking_to_stop(&mut screen, &mut text, Size::new(1280.0, 800.0));
+    screen.act(Action::KeepRunning, &mut text).unwrap();
+    assert_eq!(
+        screen
+            .tree
+            .get::<TextArea>(answer_field(&screen))
+            .unwrap()
+            .text(),
+        "送らない下書き"
+    );
+
+    // While the run is paused, with 再開 in the toolbar.
+    let (mut screen, mut text) = prepared("approval");
+    let run = screen.view.run.as_mut().unwrap();
+    run.state = NodeState::Paused;
+    run.pause_requested = true;
+    screen.build_body(&mut text);
+    assert!(action_id(&screen, |a| matches!(a, Action::Resume)).is_some());
+    return_while_asking_to_stop(&mut screen, &mut text, Size::new(1280.0, 800.0));
+}
+
+#[test]
+fn a_detail_built_after_typing_offers_only_decisions_that_can_be_taken() {
+    let (mut screen, mut text) = question_screen();
+    let answer =
+        |screen: &WorkflowScreen| action_id(screen, |a| matches!(a, Action::Answer(_))).unwrap();
+    assert!(
+        !screen.tree.is_enabled(answer(&screen)),
+        "a demo never answers"
+    );
+    let field = answer_field(&screen);
+    screen.tree.set_focus(Some(field));
+    screen.dispatch(Event::Text("入力中".into()), &mut text);
+    let mut view = screen.view.clone();
+    view.run.as_mut().unwrap().updated_at += 1;
+    screen.receive(view, &mut text);
+    assert!(screen.deferred_inspector, "the detail waits for the typing");
+    screen.tree.set_focus(None);
+    screen.prepare(Size::new(1280.0, 860.0), &mut text);
+    assert!(!screen.deferred_inspector);
+    assert!(!screen.tree.is_enabled(answer(&screen)));
+}
+
+/// Every text a person reads in the window: labels, tags and button titles.
+fn shown_words(screen: &WorkflowScreen) -> Vec<String> {
+    let mut words = label_texts(screen, screen.tree.root().unwrap());
+    let mut stack = vec![screen.tree.root().unwrap()];
+    while let Some(id) = stack.pop() {
+        if let Some(button) = screen.tree.get::<Button>(id) {
+            words.push(button.label().to_string());
+        }
+        if let Some(tag) = screen.tree.get::<Tag>(id) {
+            words.push(tag.text().to_string());
+        }
+        stack.extend(screen.tree.children(id).iter().copied());
+    }
+    words
+}
+
+#[test]
+fn a_canceled_and_a_failed_run_are_each_named_with_one_word() {
+    // 中断 is the state of a canceled run (and 一時停止 a paused one): asking
+    // to cancel, refusing after it and its history all say 中断.
+    let (mut screen, mut text) = prepared("approval");
+    screen.act(Action::Cancel, &mut text).unwrap();
+    let mut words = shown_words(&screen);
+    screen.act(Action::KeepRunning, &mut text).unwrap();
+    screen.view.run.as_mut().unwrap().cancel_requested = true;
+    screen.build_body(&mut text);
+    words.extend(shown_words(&screen));
+    screen.act(Action::Tab(Tab::History), &mut text).unwrap();
+    words.extend(shown_words(&screen));
+    assert!(words.iter().any(|w| w.contains("中断")));
+    for word in &words {
+        assert!(!word.replace("一時停止", "").contains("停止"), "{word}");
+    }
+    // A failed stage is 問題あり wherever the window names it.
+    let (mut screen, mut text) = prepared("failed");
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    let mut words = shown_words(&screen);
+    screen.act(Action::Tab(Tab::History), &mut text).unwrap();
+    words.extend(shown_words(&screen));
+    assert!(words.iter().any(|w| w.contains("問題")));
+    assert!(!words.iter().any(|w| w.contains("失敗")), "{words:?}");
+}
+
+/// Switches the window to the other appearance, as the system would.
+fn flip_appearance(screen: &mut WorkflowScreen) {
+    use noa_gpui_core::Appearance;
+    let next = match screen.tree.theme().appearance {
+        Appearance::Light => Appearance::Dark,
+        Appearance::Dark => Appearance::Light,
+    };
+    let theme = screen.tree.theme().clone().with_appearance(next);
+    screen.tree.set_theme(theme);
+}
+
+#[test]
+fn a_change_of_appearance_redraws_fixed_colours_and_keeps_the_person_s_place() {
+    let size = Size::new(1280.0, 800.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen
+        .act(Action::Select("approval".into()), &mut text)
+        .unwrap();
+    screen.prepare(size, &mut text);
+    let scroll = screen.tree.parent(screen.inspector.unwrap()).unwrap();
+    screen.tree.update::<ScrollView, _>(scroll, |s, cx| {
+        s.set_scroll_position(cx, Point::new(0.0, 80.0))
+    });
+    screen.prepare(size, &mut text);
+    let scrolled = screen
+        .tree
+        .get::<ScrollView>(scroll)
+        .unwrap()
+        .scroll_position();
+    assert!(scrolled.y > 0.0);
+    let decline = action_id(&screen, |a| matches!(a, Action::Decline)).unwrap();
+    screen.tree.set_focus(Some(decline));
+    let ink = |screen: &WorkflowScreen, id| screen.tree.computed_style(id).unwrap().color.clone();
+    let before = ink(&screen, decline);
+
+    flip_appearance(&mut screen);
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+
+    let critical = crate::chrome::look::tone_ink(screen.tree.theme(), Tone::Critical);
+    for wanted in [Action::Decline, Action::Cancel] {
+        let id = action_id(&screen, |a| *a == wanted).unwrap();
+        assert_eq!(ink(&screen, id), Some(critical.into()));
+    }
+    assert_ne!(
+        ink(
+            &screen,
+            action_id(&screen, |a| matches!(a, Action::Decline)).unwrap()
+        ),
+        before
+    );
+    let decline = action_id(&screen, |a| matches!(a, Action::Decline)).unwrap();
+    assert_eq!(screen.tree.focused(), Some(decline));
+    assert_eq!(screen.selected_run.as_deref(), Some("approval"));
+    let scroll = screen.tree.parent(screen.inspector.unwrap()).unwrap();
+    assert_eq!(
+        screen
+            .tree
+            .get::<ScrollView>(scroll)
+            .unwrap()
+            .scroll_position(),
+        scrolled
+    );
+
+    // A drafted answer keeps its text, its focus and what was selected in it.
+    let (mut screen, mut text) = question_screen();
+    let field = answer_field(&screen);
+    screen.tree.set_focus(Some(field));
+    screen.dispatch(Event::Text("draft answer".into()), &mut text);
+    screen
+        .tree
+        .update::<TextArea, _>(field, |f, cx| f.select(cx, 0..5));
+    flip_appearance(&mut screen);
+    screen.prepare(size, &mut text);
+    let field = answer_field(&screen);
+    assert_eq!(screen.tree.focused(), Some(field));
+    let area = screen.tree.get::<TextArea>(field).unwrap();
+    assert_eq!(area.text(), "draft answer");
+    assert_eq!(area.selection(), 0..5);
 }

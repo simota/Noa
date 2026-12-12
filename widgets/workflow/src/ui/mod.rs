@@ -185,7 +185,7 @@ struct AnswerTarget {
     input_sequence: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Field {
     Title,
     Instruction,
@@ -218,6 +218,19 @@ struct Form {
     cost: String,
     agent: AgentChoice,
     dirty: bool,
+}
+
+/// The control that had keyboard focus, named by what it stands for rather
+/// than by its widget, so the same control can take focus back once the part
+/// of the window it lives in is built again.
+#[derive(Clone, PartialEq)]
+enum Focused {
+    Views,
+    Panes,
+    /// The `n`th control, in build order, that triggers the action.
+    Action(Action, usize),
+    Menu(Vec<Action>),
+    Field(Field, std::ops::Range<usize>),
 }
 
 struct Drag {
@@ -278,6 +291,10 @@ pub(crate) struct WorkflowScreen {
     show_palette: bool,
     viewport: Size,
     built: bool,
+    /// The appearance the window was last built for. The destructive buttons
+    /// and the canvas's attention bars take fixed colours from the theme, so a
+    /// change of appearance builds the window again.
+    drawn_for: noa_gpui_core::Appearance,
     deferred_inspector: bool,
     drag: Option<Drag>,
     connecting: bool,
@@ -285,6 +302,9 @@ pub(crate) struct WorkflowScreen {
     /// The control that opened the stop confirmation; focus returns to it.
     confirm_return: Option<(Action, bool)>,
     evidence_preview: Option<(String, String)>,
+    /// Every command handed towards the runner, so a test can tell none was.
+    #[cfg(test)]
+    sent: Vec<Intent>,
 }
 
 /// Below this window width the canvas and the detail take turns: the canvas
@@ -318,7 +338,7 @@ fn event_label(kind: &str) -> &str {
         "started" => "開始",
         "observed" => "観測",
         "succeeded" => "完了",
-        "failed" => "失敗",
+        "failed" => "問題あり",
         "timeout" => "時間切れ",
         "retry" | "retry_scheduled" => "再試行",
         "retry_target" => "再試行の対象",
@@ -326,8 +346,8 @@ fn event_label(kind: &str) -> &str {
         "paused" => "一時停止",
         "resumed" => "再開",
         "reconciling" => "照合",
-        "cancel_requested" => "停止を要求",
-        "canceled" => "停止",
+        "cancel_requested" => "中断を要求",
+        "canceled" => "中断",
         "approval_waiting" => "承認待ち",
         "approved" => "承認",
         "approval_invalidated" | "invalidated" => "無効化",
@@ -337,6 +357,25 @@ fn event_label(kind: &str) -> &str {
         "cost_unknown" => "費用不明",
         other => other,
     }
+}
+
+/// Moving to another stage, pane, view or document drops the stop
+/// confirmation: it is asked about what was on screen, and is not carried
+/// to where the person went (where a button named for that place must act).
+fn leaves_confirmation(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Select(_)
+            | Action::Details
+            | Action::Tab(_)
+            | Action::Prepare
+            | Action::SavedRun
+            | Action::Settings
+            | Action::Validate
+            | Action::Evidence(..)
+            | Action::PreviewText(..)
+            | Action::PreviewPlanning(_)
+    )
 }
 
 fn same_question(previous: &View, current: &View, node_id: &str) -> bool {
@@ -492,6 +531,7 @@ impl WorkflowScreen {
     fn new(view: View, channel: Option<Channel>, demo: bool) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, style::theme());
+        let drawn_for = tree.theme().appearance;
         let root = tree.insert(
             None,
             Container::new(style::root()).background(Role::Background),
@@ -582,12 +622,15 @@ impl WorkflowScreen {
             show_palette: false,
             viewport: Size::new(1280.0, 860.0),
             built: false,
+            drawn_for,
             deferred_inspector: false,
             drag: None,
             connecting: false,
             confirm_cancel: false,
             confirm_return: None,
             evidence_preview: None,
+            #[cfg(test)]
+            sent: Vec::new(),
         }
     }
 
@@ -1133,7 +1176,90 @@ impl WorkflowScreen {
         format!("{}%", (self.zoom * 100.0).round() as u32)
     }
 
+    /// What has keyboard focus now, if it is a control this screen builds.
+    fn focused_control(&self) -> Option<Focused> {
+        let id = self.tree.focused()?;
+        if Some(id) == self.views {
+            return Some(Focused::Views);
+        }
+        if Some(id) == self.pane_switch {
+            return Some(Focused::Panes);
+        }
+        if let Some(index) = self.actions.iter().position(|(widget, _)| *widget == id) {
+            let action = &self.actions[index].1;
+            let nth = self.actions[..index]
+                .iter()
+                .filter(|(_, other)| other == action)
+                .count();
+            return Some(Focused::Action(action.clone(), nth));
+        }
+        if let Some((_, actions)) = self.menus.iter().find(|(widget, _)| *widget == id) {
+            return Some(Focused::Menu(actions.clone()));
+        }
+        let (_, field) = self.fields.iter().find(|(widget, _)| *widget == id)?;
+        let selection = self
+            .tree
+            .get::<TextField>(id)
+            .map(TextField::selection)
+            .or_else(|| self.tree.get::<TextArea>(id).map(TextArea::selection))
+            .unwrap_or(0..0);
+        Some(Focused::Field(field.clone(), selection))
+    }
+
+    /// Gives focus back to the control that had it, when building lost it.
+    /// Focus a build placed on purpose (a confirmation's cancel) is kept.
+    fn refocus(&mut self, before: Option<Focused>) {
+        if self.tree.focused().is_some() {
+            return;
+        }
+        let id = match before {
+            None => None,
+            Some(Focused::Views) => self.views,
+            Some(Focused::Panes) => self.pane_switch,
+            Some(Focused::Action(action, nth)) => self
+                .actions
+                .iter()
+                .filter(|(_, other)| *other == action)
+                .nth(nth)
+                .map(|(id, _)| *id),
+            Some(Focused::Menu(actions)) => self
+                .menus
+                .iter()
+                .find(|(_, other)| *other == actions)
+                .map(|(id, _)| *id),
+            Some(Focused::Field(field, selection)) => {
+                let id = self
+                    .fields
+                    .iter()
+                    .find(|(_, other)| *other == field)
+                    .map(|(id, _)| *id);
+                if let Some(id) = id {
+                    if self.tree.get::<TextField>(id).is_some() {
+                        self.tree
+                            .update::<TextField, _>(id, |f, cx| f.select(cx, selection));
+                    } else if self.tree.get::<TextArea>(id).is_some() {
+                        self.tree
+                            .update::<TextArea, _>(id, |f, cx| f.select(cx, selection));
+                    }
+                }
+                id
+            }
+        };
+        if let Some(id) = id {
+            self.tree.set_focus(Some(id));
+        }
+    }
+
+    /// Builds the view bar's tools and the body again. The control that had
+    /// focus keeps it: the pane switch after switching panes, the zoom after
+    /// choosing a zoom.
     fn build_body(&mut self, text: &mut TextStore) {
+        let focused = self.focused_control();
+        self.build_body_parts(text);
+        self.refocus(focused);
+    }
+
+    fn build_body_parts(&mut self, text: &mut TextStore) {
         self.sync_views(text);
         self.clear(self.header.toolbar, text);
         self.clear(self.header.panes, text);
@@ -1249,11 +1375,11 @@ impl WorkflowScreen {
                 {
                     let stop = self.tree.insert(
                         Some(toolbar),
-                        destructive::button("実行を停止…").control_size(ControlSize::Small),
+                        destructive::button("実行を中断…").control_size(ControlSize::Small),
                     );
                     destructive::set_armed(&mut self.tree, stop, false);
                     self.tree
-                        .set_accessible_label(stop, "この実行を停止する（確認があります）");
+                        .set_accessible_label(stop, "この実行を中断する（確認があります）");
                     self.actions.push((stop, Action::Cancel));
                 }
             }
@@ -1393,7 +1519,7 @@ impl WorkflowScreen {
             _ if self.is_saved_run() => "工程の詳細と根拠を見る",
             (NodeState::Waiting, NodeKind::Approval) => "根拠を確認して承認へ",
             (NodeState::Waiting, _) => "質問を読んで回答へ",
-            (NodeState::Failed, _) => "失敗の内容と再試行へ",
+            (NodeState::Failed, _) => "問題の内容と再試行へ",
             _ => "外部処理の状態を確認へ",
         };
         let strip = self.tree.insert(
@@ -1953,13 +2079,13 @@ impl WorkflowScreen {
         let refused = |reason: &str| Some(reason.to_owned());
         match action {
             Action::Approve(..) if run.cancel_requested => {
-                refused("停止を要求した実行は承認できません。")
+                refused("中断を要求した実行は承認できません。")
             }
             Action::Approve(..) if run.pause_requested => {
                 refused("一時停止中は承認できません。再開してから承認してください。")
             }
             Action::Retry(_) | Action::Repair if run.cancel_requested => {
-                refused("停止を要求した実行は再試行・修正できません。")
+                refused("中断を要求した実行は再試行・修正できません。")
             }
             // A retry waits until no other worker can still report.
             Action::Retry(_)
@@ -1996,7 +2122,7 @@ impl WorkflowScreen {
                 .run
                 .as_ref()
                 .is_some_and(|run| run.cancel_requested)
-                .then(|| "停止を要求済みです。外部処理の終了を待っています。".into());
+                .then(|| "中断を要求済みです。外部処理の終了を待っています。".into());
         }
         if self.demo {
             return Some(
@@ -2163,9 +2289,9 @@ impl WorkflowScreen {
 
     fn build_run_inspector(&mut self, host: WidgetId) {
         if self.confirm_cancel {
-            self.section(host, "停止の確認");
-            self.label(host, "この実行を停止しますか？", Words::Title);
-            self.label(host,"停止した実行は再開できません。動作中の工程には中断を要求し、外部処理の終了を確認するまで停止済みとは扱いません。成果物と履歴は残ります。",Words::Note);
+            self.section(host, "中断の確認");
+            self.label(host, "この実行を中断しますか？", Words::Title);
+            self.label(host,"中断した実行は再開できません。動作中の工程には中断を要求し、外部処理の終了を確認するまで中断済みとは扱いません。成果物と履歴は残ります。",Words::Note);
             if let Some(run) = &self.view.run
                 && run.nodes.values().any(|node| {
                     node.state == NodeState::Waiting
@@ -2182,7 +2308,7 @@ impl WorkflowScreen {
             let row = self.decision_row(host);
             let stop = self
                 .tree
-                .insert(Some(row), destructive::button("この実行を停止"));
+                .insert(Some(row), destructive::button("この実行を中断"));
             destructive::set_armed(&mut self.tree, stop, true);
             self.actions.push((stop, Action::ConfirmCancel));
             let keep = self.button(row, "実行に戻る", Action::KeepRunning);
@@ -2569,7 +2695,7 @@ impl WorkflowScreen {
             .set_accessible_label(field, "承認対象のダイジェスト（コピー可能）");
         self.label(
             host,
-            "承認しない場合は、実行を停止して依頼や工程を見直し、新しい実行を準備します。承認するまでPRは作成されません。",
+            "承認しない場合は、実行を中断して依頼や工程を見直し、新しい実行を準備します。承認するまでPRは作成されません。",
             Words::Note,
         );
         let Some(approval_digest) = run
@@ -2597,13 +2723,13 @@ impl WorkflowScreen {
         );
         let decline = self.tree.insert(
             Some(row),
-            destructive::button("承認せず実行を停止…").control_size(ControlSize::Small),
+            destructive::button("承認せず実行を中断…").control_size(ControlSize::Small),
         );
         destructive::set_armed(&mut self.tree, decline, false);
         self.tree.set_accessible_label(
             decline,
             format!(
-                "{} を承認せず、この実行を停止する（確認があります）",
+                "{} を承認せず、この実行を中断する（確認があります）",
                 run.id
             ),
         );
@@ -2659,6 +2785,8 @@ impl WorkflowScreen {
             Some(self.body),
             ScrollView::new(style::fill()).vertical(true),
         );
+        // Like the other panes, the record keeps its place when built again.
+        self.tree.set_autosave_name(scroll, "workflow/history");
         let content = self
             .tree
             .insert(Some(scroll), Container::new(style::pane(24.0, 12.0)));
@@ -2835,6 +2963,8 @@ impl WorkflowScreen {
     }
 
     fn send(&mut self, intent: Intent) -> Result<(), String> {
+        #[cfg(test)]
+        self.sent.push(intent.clone());
         if !self.view.can_control && !matches!(intent, Intent::Refresh) {
             return Err(
                 "別の実行サービスを監視中です。操作権が移るまで変更操作はできません。".into(),
@@ -2968,6 +3098,9 @@ impl WorkflowScreen {
         }
         self.notice.clear();
         self.problem = None;
+        if leaves_confirmation(&action) {
+            self.drop_confirmation();
+        }
         match action {
             Action::Prepare => {
                 if self.is_saved_run() || !self.can_start_run() && !self.planning_busy() {
@@ -2978,8 +3111,6 @@ impl WorkflowScreen {
                     self.preparing_run = true;
                 }
                 self.selected_run = None;
-                self.confirm_cancel = false;
-                self.confirm_return = None;
                 self.evidence_preview = None;
                 self.build_body(text);
             }
@@ -3044,8 +3175,6 @@ impl WorkflowScreen {
                     self.preparing_run = false;
                     self.selected_run = None;
                 }
-                self.confirm_cancel = false;
-                self.confirm_return = None;
                 self.build_body(text);
             }
             Action::SavedRun => {
@@ -3360,6 +3489,13 @@ impl WorkflowScreen {
         }
     }
 
+    /// Forgets the stop confirmation without building anything: the caller
+    /// shows what the person moved to.
+    fn drop_confirmation(&mut self) {
+        self.confirm_cancel = false;
+        self.confirm_return = None;
+    }
+
     fn close_confirmation(&mut self, text: &mut TextStore) {
         self.confirm_cancel = false;
         let origin = self.confirm_return.take();
@@ -3440,10 +3576,17 @@ impl WorkflowScreen {
         let presets_changed = self.view.presets != view.presets;
         let run_replaced =
             view.run.as_ref().map(|run| &run.id) != self.view.run.as_ref().map(|run| &run.id);
+        // The stop confirmation asks about the run on screen: it goes when that
+        // run is replaced, has ended, or is already being stopped.
+        let stoppable = view.run.as_ref().is_some_and(|run| {
+            !run.cancel_requested
+                && !matches!(run.state, NodeState::Succeeded | NodeState::Canceled)
+        });
+        if run_replaced || !stoppable {
+            self.drop_confirmation();
+        }
         if run_replaced {
             self.selected_run = None;
-            self.confirm_cancel = false;
-            self.confirm_return = None;
         }
         if self.start_pending {
             if run_replaced {
@@ -3537,6 +3680,21 @@ impl WorkflowScreen {
             self.tree.get::<TextField>(id).is_some() || self.tree.get::<TextArea>(id).is_some()
         })
     }
+
+    /// Whether the focused field holds text an input method is still composing,
+    /// which building the field again would lose.
+    fn composing(&self) -> bool {
+        self.tree.focused().is_some_and(|id| {
+            self.tree
+                .get::<TextField>(id)
+                .is_some_and(|f| !f.composition().is_empty())
+                || self
+                    .tree
+                    .get::<TextArea>(id)
+                    .is_some_and(|f| !f.composition().is_empty())
+        })
+    }
+
     fn bounds(&self, id: WidgetId) -> Option<Rect> {
         let origin = self.tree.window_origin(id)?;
         let layout = self.tree.layout(id)?;
@@ -3694,6 +3852,7 @@ impl WorkflowScreen {
 }
 
 impl Screen for WorkflowScreen {
+    /// A changed appearance is drawn on the next [`Screen::prepare`].
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
     }
@@ -3706,13 +3865,28 @@ impl Screen for WorkflowScreen {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.viewport = viewport;
         let narrow = viewport.width < narrow_below();
+        let appearance = self.tree.theme().appearance;
         if !self.built || self.narrow != narrow {
             self.narrow = narrow;
             self.built = true;
+            self.drawn_for = appearance;
             self.build_body(text);
+        } else if appearance != self.drawn_for && !self.composing() {
+            // Colours fixed for the old appearance are drawn again. The
+            // selection, drafts and scroll positions live outside the widgets,
+            // and the focused control takes focus back.
+            self.drawn_for = appearance;
+            if self.evidence_preview.is_some() {
+                // Nothing in the reader has a fixed colour; it keeps its place.
+                self.status();
+            } else {
+                self.build_body(text);
+            }
         }
         if self.deferred_inspector && !self.text_focused() {
             self.build_inspector(text);
+            // The decisions just built are enabled only when they can be taken.
+            self.status();
         }
         let mut changed = self.tree.prepare(viewport, text).is_some();
         let refit = header::fit(&mut self.tree, &self.header.band);

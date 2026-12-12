@@ -1550,9 +1550,11 @@ pub(super) fn toggle_settings(tree: &mut UiTree, parts: &mut Parts) {
 
 /// Brings the past list into view and focuses the newest 再開 there.
 pub(super) fn show_past(tree: &mut UiTree, parts: &Parts) {
-    if let Some(size) = tree.layout(parts.past_heading).map(|l| l.rect) {
+    // The newest 再開 itself comes into view (the heading is just above it).
+    let target = parts.first_resume.unwrap_or(parts.past_heading);
+    if let Some(size) = tree.layout(target).map(|l| l.rect) {
         tree.reveal(
-            parts.past_heading,
+            target,
             noa_gpui_scene::Rect::new(0.0, 0.0, size.width, size.height),
         );
     }

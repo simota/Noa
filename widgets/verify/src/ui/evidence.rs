@@ -561,7 +561,8 @@ pub(super) fn insert(
     };
     caption(tree, top, format!("表示 {} / 全 {all}", shown.len()));
     super::preview::control(tree, top, preview, actions);
-    if focus.is_none() {
+    // Offered while some condition applies: with none, it would do nothing.
+    if focus.is_none() && *filters != Filters::default() {
         let clear = tree.insert(
             Some(top),
             Button::new("条件をすべて解除").control_size(ControlSize::Small),

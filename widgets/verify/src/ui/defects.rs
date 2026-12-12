@@ -195,7 +195,14 @@ pub(super) fn insert(
 ) {
     let list = scroll_column(tree, host, 8.0);
     keep_scroll(tree, list, session, "defects");
-    if super::filter_fold(tree, list, folded, *filters != Filters::default(), actions) {
+    if super::filter_fold(
+        tree,
+        list,
+        "不具合",
+        folded,
+        *filters != Filters::default(),
+        actions,
+    ) {
         filter_panel(tree, list, session, filters, actions);
     }
     defect_list(tree, list, session, filters, selected, actions);

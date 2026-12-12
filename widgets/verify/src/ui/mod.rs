@@ -3018,11 +3018,13 @@ pub(super) fn severity_tag(tree: &mut UiTree, parent: WidgetId, severity: Severi
 }
 
 /// The fold of a filter panel in a short pane (`folded` is `Some(open)`):
-/// one button that opens or folds it, and whether conditions apply. `true`
-/// when the panel is to be drawn.
+/// one button that opens or folds it, named with what it filters
+/// (`subject`: 証跡, 不具合), and whether conditions apply. `true` when the
+/// panel is to be drawn.
 pub(super) fn filter_fold(
     tree: &mut UiTree,
     list: WidgetId,
+    subject: &str,
     folded: Option<bool>,
     applied: bool,
     actions: &mut Vec<(WidgetId, Action)>,
@@ -3034,16 +3036,18 @@ pub(super) fn filter_fold(
         Some(list),
         Container::wrapping_row(8.0, 4.0).align_items(noa_gpui_core::style::AlignItems::CENTER),
     );
+    let label = if open {
+        "絞り込み条件を閉じる"
+    } else {
+        "絞り込み条件を開く"
+    };
     let toggle = tree.insert(
         Some(row),
-        noa_gpui_core::widgets::Button::new(if open {
-            "絞り込み条件を閉じる"
-        } else {
-            "絞り込み条件を開く"
-        })
-        .control_size(ControlSize::Small)
-        .selected(open),
+        noa_gpui_core::widgets::Button::new(label)
+            .control_size(ControlSize::Small)
+            .selected(open),
     );
+    tree.set_accessible_label(toggle, format!("{subject}の{label}"));
     actions.push((toggle, Action::OpenFilters(!open)));
     if applied {
         state(tree, row, "条件を適用中", Tone::Warning);

@@ -585,7 +585,14 @@ pub(super) fn insert(
         note(tree, list, why);
     }
     if focus.is_none()
-        && super::filter_fold(tree, list, folded, *filters != Filters::default(), actions)
+        && super::filter_fold(
+            tree,
+            list,
+            "証跡",
+            folded,
+            *filters != Filters::default(),
+            actions,
+        )
     {
         filter_bar(tree, list, session, filters, gallery, actions);
     }

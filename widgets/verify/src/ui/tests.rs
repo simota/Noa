@@ -1768,6 +1768,30 @@ fn at_150_percent_the_smallest_window_folds_the_defect_filters_over_the_list() {
 }
 
 #[test]
+fn a_folded_filter_panel_is_named_with_what_it_filters() {
+    let mut text = TextStore::new(Default::default());
+    for (tab, subject) in [
+        (CenterTab::Evidence, "証跡"),
+        (CenterTab::Defects, "不具合"),
+    ] {
+        let mut screen = Verify::demo().with_view(Some(tab), None);
+        lay_out_with_text(&mut screen, (720.0, 420.0), &mut text);
+        assert!(screen.pane_short);
+        let open = widget_for(&screen, &Action::OpenFilters(true)).unwrap();
+        assert_eq!(
+            screen.tree.accessible_label(open),
+            Some(format!("{subject}の絞り込み条件を開く").as_str())
+        );
+        press_button_with_text(&mut screen, &Action::OpenFilters(true), &mut text);
+        let close = widget_for(&screen, &Action::OpenFilters(false)).unwrap();
+        assert_eq!(
+            screen.tree.accessible_label(close),
+            Some(format!("{subject}の絞り込み条件を閉じる").as_str())
+        );
+    }
+}
+
+#[test]
 fn a_tall_pane_keeps_the_whole_composer() {
     let mut screen = Verify::demo_held();
     lay_out(&mut screen, SMALLEST);

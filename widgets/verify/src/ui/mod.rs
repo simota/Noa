@@ -2934,6 +2934,18 @@ fn system_now() -> Millis {
         .map_or(0, |d| d.as_millis() as Millis)
 }
 
+/// A severity tag. 致命的 and 高 share the critical colour, so each also
+/// carries its own mark (‼ and !): the colour is never the only cue.
+pub(super) fn severity_tag(tree: &mut UiTree, parent: WidgetId, severity: Severity) {
+    let text = match severity {
+        Severity::Critical => format!("‼ {}", severity.label()),
+        Severity::High => format!("! {}", severity.label()),
+        _ => severity.label().to_owned(),
+    };
+    let id = tree.insert(Some(parent), Tag::new(text).tone(severity_tone(severity)));
+    tree.set_accessible_label(id, format!("重大度: {}", severity.label()));
+}
+
 pub(super) fn severity_tone(severity: Severity) -> Tone {
     match severity {
         Severity::Critical | Severity::High => Tone::Critical,

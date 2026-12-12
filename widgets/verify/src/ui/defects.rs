@@ -12,9 +12,7 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use verify::model::types::{Agreement, Defect, DefectStatus, PartId, Session, Severity};
 
-use super::{
-    Action, caption, keep_scroll, note, scroll_column, severity_tone, state, status_tone, tag,
-};
+use super::{Action, caption, keep_scroll, note, scroll_column, state, status_tone, tag};
 
 /// What the board shows. An empty set means every value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,7 +344,7 @@ pub(super) fn insert(
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         tree.insert(Some(top), Text::Heading.label(d.id.clone()));
-        tag(tree, top, d.severity.label(), severity_tone(d.severity));
+        super::severity_tag(tree, top, d.severity);
         tag(
             tree,
             top,
@@ -426,7 +424,7 @@ fn unplaced(tree: &mut UiTree, list: WidgetId, session: &Session) {
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         tag(tree, top, raw.key.to_string(), Tone::Neutral);
-        tag(tree, top, raw.severity.label(), severity_tone(raw.severity));
+        super::severity_tag(tree, top, raw.severity);
         caption(tree, top, format!("R{}", raw.round));
         tree.insert(
             Some(row),

@@ -20,7 +20,7 @@ use super::evidence::{self, Kind};
 use super::fix::{self, FixOffer};
 use super::{
     Action, body, caption, card, decision_tone, heading, keep_scroll, note, ruling_tone,
-    scroll_column, severity_tone, state, status_tone, tag,
+    scroll_column, state, status_tone, tag,
 };
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::text::{STRONG, Text};
@@ -388,7 +388,7 @@ fn defect(
         Some(list),
         Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
-    tag(tree, head, d.severity.label(), severity_tone(d.severity));
+    super::severity_tag(tree, head, d.severity);
     tag(
         tree,
         head,
@@ -447,7 +447,7 @@ fn defect(
                 .color(Role::Text),
         );
         caption(tree, top, format!("R{}", raw.round));
-        tag(tree, top, raw.severity.label(), severity_tone(raw.severity));
+        super::severity_tag(tree, top, raw.severity);
         body(tree, c, raw.claim.clone());
         caption(tree, c, format!("再現手順: {}", raw.repro));
         cited(tree, c, session, &raw.evidence, None, cx, actions);

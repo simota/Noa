@@ -1,7 +1,7 @@
 //! The AppKit side: one non-activating `NSPanel`, its cards rebuilt from
 //! frames on every change.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Allocated, Retained};
@@ -46,8 +46,9 @@ const DIALOG_COLS: usize = ((WIDTH - PAD * 2.0) / 6.7) as usize;
 /// Cells of the 11pt proportional notice across a card: a CJK character
 /// (two cells) is about 11pt wide.
 const NOTICE_COLS: usize = ((WIDTH - PAD * 2.0) / 5.5) as usize;
-/// How long after the cards moved a press on 許可する is ignored, so a click
-/// aimed before a re-layout cannot land on the card that moved under it.
+/// How long after a re-layout put another card's 許可する where a press
+/// could have been aimed a press on it is ignored, so a click aimed before
+/// the re-layout cannot land on the card that moved under it.
 const SETTLE_AFTER_LAYOUT: Duration = Duration::from_millis(300);
 
 const PANEL_TITLE: &str = "承認待ち";
@@ -55,15 +56,29 @@ const APPROVE_TITLE: &str = "許可する";
 const JUMP_TITLE: &str = "ペインへ移動";
 const NO_DIALOG: &str = "承認ダイアログが画面に見えません。ペインへ移動して確認してください";
 
+/// A card's buttons as laid out: what they act on and where they sit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Placed {
+    pane: SessionCardId,
+    /// The dialog 許可する answers (`PermissionCard::question`).
+    question: Option<u64>,
+    /// The buttons' row: the card's bottom edge below the panel's top, as
+    /// `f64` bits, the scroll offset taken off.
+    at: u64,
+}
+
+/// One card's buttons: their target, and until when a press on 許可する
+/// is ignored because the card moved under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Target {
+    placed: Placed,
+    settle_until: Option<Instant>,
+}
+
 struct Ivars {
     send: Post,
-    /// The pane behind each card as last built; a button's tag indexes it.
-    panes: RefCell<Vec<SessionCardId>>,
-    /// Each card's pane and height as last laid out, to tell a re-layout
-    /// that moved cards from a rebuild that left them in place.
-    layout: RefCell<Vec<(SessionCardId, u64)>>,
-    /// Until when 許可する presses are ignored after the cards moved.
-    settle_until: Cell<Option<Instant>>,
+    /// Each card's buttons as last built; a button's tag indexes it.
+    targets: RefCell<Vec<Target>>,
 }
 
 define_class!(
@@ -78,23 +93,24 @@ define_class!(
     impl Delegate {
         #[unsafe(method(approve:))]
         fn approve(&self, sender: &AnyObject) {
-            let settling = self
-                .ivars()
-                .settle_until
-                .get()
-                .is_some_and(|until| Instant::now() < until);
-            if settling {
+            let Some(target) = self.tagged(sender) else {
+                return;
+            };
+            if target.settle_until.is_some_and(|until| Instant::now() < until) {
                 return;
             }
-            if let Some(pane) = self.tagged_pane(sender) {
-                (self.ivars().send)(UserEvent::PermissionPanelApprove(pane));
+            if let Some(question) = target.placed.question {
+                (self.ivars().send)(UserEvent::PermissionPanelApprove(
+                    target.placed.pane,
+                    question,
+                ));
             }
         }
 
         #[unsafe(method(jump:))]
         fn jump(&self, sender: &AnyObject) {
-            if let Some(pane) = self.tagged_pane(sender) {
-                (self.ivars().send)(UserEvent::PermissionPanelJump(pane));
+            if let Some(target) = self.tagged(sender) {
+                (self.ivars().send)(UserEvent::PermissionPanelJump(target.placed.pane));
             }
         }
 
@@ -109,18 +125,42 @@ impl Delegate {
     fn new(send: Post) -> Retained<Self> {
         let allocated = Delegate::alloc().set_ivars(Ivars {
             send,
-            panes: RefCell::new(Vec::new()),
-            layout: RefCell::new(Vec::new()),
-            settle_until: Cell::new(None),
+            targets: RefCell::new(Vec::new()),
         });
         unsafe { msg_send![super(allocated), init] }
     }
 
-    fn tagged_pane(&self, item: &AnyObject) -> Option<SessionCardId> {
+    fn tagged(&self, item: &AnyObject) -> Option<Target> {
         let tag: isize = unsafe { msg_send![item, tag] };
         usize::try_from(tag)
             .ok()
-            .and_then(|index| self.ivars().panes.borrow().get(index).copied())
+            .and_then(|index| self.ivars().targets.borrow().get(index).copied())
+    }
+
+    /// Lays out `placed` as the cards' buttons. A button whose target,
+    /// dialog and row are the ones a button had before keeps working (and
+    /// keeps any wait it had left); any other is ignored for
+    /// [`SETTLE_AFTER_LAYOUT`], except on the first build, when nothing
+    /// was there to aim at.
+    fn place(&self, placed: Vec<Placed>, now: Instant) {
+        let mut targets = self.ivars().targets.borrow_mut();
+        let first = targets.is_empty();
+        let next = placed
+            .into_iter()
+            .map(|placed| {
+                let kept = targets.iter().find(|target| target.placed == placed);
+                let settle_until = match kept {
+                    Some(target) => target.settle_until,
+                    None if first => None,
+                    None => Some(now + SETTLE_AFTER_LAYOUT),
+                };
+                Target {
+                    placed,
+                    settle_until,
+                }
+            })
+            .collect();
+        *targets = next;
     }
 }
 
@@ -156,13 +196,28 @@ fn dialog_height(card: &PermissionCard) -> f64 {
     dialog_rows(card).max(1) as f64 * DIALOG_LINE_HEIGHT + 4.0
 }
 
-/// Each card's pane and height, in order: equal signatures mean the cards
-/// sit where the last layout put them.
-fn layout_signature(cards: &[PermissionCard]) -> Vec<(SessionCardId, u64)> {
+/// Each card's buttons with the row they sit on, measured down from the
+/// panel's top with the document scrolled `from_top` down.
+fn placed_buttons(cards: &[PermissionCard], from_top: f64) -> Vec<Placed> {
+    let mut top = PAD;
     cards
         .iter()
-        .map(|card| (card.id, card_height(card).to_bits()))
+        .map(|card| {
+            let bottom = top + card_height(card);
+            top = bottom + GAP;
+            Placed {
+                pane: card.id,
+                question: card.question,
+                at: (bottom - from_top).to_bits(),
+            }
+        })
         .collect()
+}
+
+/// How far down a document `document_height` tall, shown `shown_height`
+/// tall, can be scrolled to keep the reader `from_top` below its top.
+fn kept_from_top(from_top: f64, document_height: f64, shown_height: f64) -> f64 {
+    from_top.min((document_height - shown_height).max(0.0))
 }
 
 fn card_height(card: &PermissionCard) -> f64 {
@@ -215,20 +270,9 @@ impl PermissionPanel {
     /// Show `cards`, rebuilt, in the top-right corner of the main screen,
     /// without making the panel key or activating Noa.
     pub(crate) fn show(&self, cards: &[PermissionCard]) {
-        let ivars = self.delegate.ivars();
-        ivars
-            .panes
-            .replace(cards.iter().map(|card| card.id).collect());
-        let signature = layout_signature(cards);
-        let previous = ivars.layout.replace(signature.clone());
-        if !previous.is_empty() && previous != signature {
-            ivars
-                .settle_until
-                .set(Some(Instant::now() + SETTLE_AFTER_LAYOUT));
-        }
         let document_height = content_height(cards);
         unsafe {
-            let from_top = self.scrolled_from_top();
+            let from_top = scrolled_from_top(msg_send![&*self.window, contentView]);
             let title = format!("{PANEL_TITLE} · {}", cards.len());
             let _: () = msg_send![&*self.window, setTitle: &*ns(&title)];
             let screen: *mut AnyObject = msg_send![class(c"NSScreen"), mainScreen];
@@ -244,6 +288,9 @@ impl PermissionPanel {
                 }
                 None => document_height,
             };
+            let from_top = kept_from_top(from_top, document_height, height);
+            self.delegate
+                .place(placed_buttons(cards, from_top), Instant::now());
 
             let scroll: Retained<AnyObject> = msg_send![
                 alloc(c"NSScrollView"),
@@ -260,10 +307,9 @@ impl PermissionPanel {
                 top = self.add_card(Retained::as_ptr(&document).cast_mut(), card, index, top) - GAP;
             }
             let _: () = msg_send![&*scroll, setDocumentView: &*document];
-            // Where the reader had scrolled to, measured from the top, so a
-            // rebuild does not throw them back to the first card.
-            let keep = (document_height - height - from_top).max(0.0);
-            let _: () = msg_send![&*document, scrollPoint: NSPoint::new(0.0, keep + height)];
+            // Where the reader had scrolled to, so a rebuild does not throw
+            // them back to the first card.
+            scroll_to_from_top(&document, document_height, height, from_top);
             let _: () = msg_send![&*self.window, setContentView: &*scroll];
 
             let frame: NSRect = msg_send![
@@ -283,29 +329,6 @@ impl PermissionPanel {
                 display: true
             ];
             let _: () = msg_send![&*self.window, orderFrontRegardless];
-        }
-    }
-
-    /// How far the current cards are scrolled down from their top; `0.0`
-    /// before the first build.
-    unsafe fn scrolled_from_top(&self) -> f64 {
-        unsafe {
-            let scroll: *mut AnyObject = msg_send![&*self.window, contentView];
-            if scroll.is_null() {
-                return 0.0;
-            }
-            let is_scroll: bool = msg_send![scroll, isKindOfClass: class(c"NSScrollView")];
-            if !is_scroll {
-                return 0.0;
-            }
-            let document: *mut AnyObject = msg_send![scroll, documentView];
-            let clip: *mut AnyObject = msg_send![scroll, contentView];
-            if document.is_null() || clip.is_null() {
-                return 0.0;
-            }
-            let frame: NSRect = msg_send![document, frame];
-            let visible: NSRect = msg_send![clip, bounds];
-            (frame.size.height - visible.origin.y - visible.size.height).max(0.0)
         }
     }
 
@@ -371,7 +394,7 @@ impl PermissionPanel {
             y -= 8.0 + BUTTON_HEIGHT;
             let mut at = NSPoint::new(PAD, y);
             let pane = card.title.as_str();
-            if card.approvable {
+            if card.question.is_some() {
                 at.x += self.add_button(content, (APPROVE_TITLE, pane), sel!(approve:), index, at)
                     + 8.0;
             }
@@ -410,6 +433,43 @@ impl PermissionPanel {
             let _: () = msg_send![content, addSubview: button];
             width
         }
+    }
+}
+
+/// How far the cards in `scroll` (the panel's content view) are scrolled
+/// down from their top; `0.0` before the first build.
+unsafe fn scrolled_from_top(scroll: *mut AnyObject) -> f64 {
+    unsafe {
+        if scroll.is_null() {
+            return 0.0;
+        }
+        let is_scroll: bool = msg_send![scroll, isKindOfClass: class(c"NSScrollView")];
+        if !is_scroll {
+            return 0.0;
+        }
+        let document: *mut AnyObject = msg_send![scroll, documentView];
+        let clip: *mut AnyObject = msg_send![scroll, contentView];
+        if document.is_null() || clip.is_null() {
+            return 0.0;
+        }
+        let frame: NSRect = msg_send![document, frame];
+        let visible: NSRect = msg_send![clip, bounds];
+        (frame.size.height - visible.origin.y - visible.size.height).max(0.0)
+    }
+}
+
+/// Scrolls `document` (unflipped, `document_height` tall, shown
+/// `shown_height` tall) so its visible part starts `from_top` below its
+/// top. `scrollPoint:` takes the clip's new bottom-left corner.
+unsafe fn scroll_to_from_top(
+    document: &AnyObject,
+    document_height: f64,
+    shown_height: f64,
+    from_top: f64,
+) {
+    let bottom = (document_height - shown_height - from_top).max(0.0);
+    unsafe {
+        let _: () = msg_send![document, scrollPoint: NSPoint::new(0.0, bottom)];
     }
 }
 
@@ -458,7 +518,7 @@ mod tests {
             detail: "main · ~/src/api".to_string(),
             dialog: vec![" Bash command".to_string(), " ❯ 1. Yes".to_string()],
             full_dialog: " Bash command\n ❯ 1. Yes".to_string(),
-            approvable: true,
+            question: Some(7),
         }
     }
 
@@ -565,17 +625,122 @@ mod tests {
         assert_eq!(dialog_height(&long), rows as f64 * DIALOG_LINE_HEIGHT + 4.0);
     }
 
-    // PERM-2: the cards moving (a new card, a taller dialog) changes the
-    // layout signature that arms the settle delay; a rebuild that leaves
-    // every card in place does not.
+    fn delegate() -> (Retained<Delegate>, std::rc::Rc<RefCell<Vec<UserEvent>>>) {
+        let posted = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let sink = posted.clone();
+        let delegate = Delegate::new(Box::new(move |event| sink.borrow_mut().push(event)));
+        (delegate, posted)
+    }
+
+    /// The cards' 許可する buttons, made before a test reads the clock:
+    /// AppKit's first button can take longer than the settle delay.
+    fn buttons() -> [Retained<AnyObject>; 2] {
+        [0isize, 1].map(|index| unsafe {
+            let button: Retained<AnyObject> = msg_send![alloc(c"NSButton"), init];
+            let _: () = msg_send![&*button, setTag: index];
+            button
+        })
+    }
+
+    fn press(delegate: &Delegate, button: &AnyObject) {
+        unsafe {
+            let _: () = msg_send![delegate, approve: button];
+        }
+    }
+
+    fn approvals(posted: &RefCell<Vec<UserEvent>>) -> Vec<(SessionCardId, u64)> {
+        posted
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                UserEvent::PermissionPanelApprove(pane, question) => Some((*pane, *question)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn asking(pane: u64, question: u64) -> PermissionCard {
+        PermissionCard {
+            question: Some(question),
+            ..card(pane)
+        }
+    }
+
+    // R-1: 許可する names the dialog its card was drawn for, so the app can
+    // refuse to answer a different dialog that took its place.
     #[test]
-    fn only_a_layout_that_moves_cards_changes_the_signature() {
-        let same = layout_signature(&[card(1), card(2)]);
-        assert_eq!(same, layout_signature(&[card(1), card(2)]));
-        assert_ne!(same, layout_signature(&[card(1), card(3), card(2)]));
-        let mut taller = card(1);
-        taller.dialog.push("another row".to_string());
-        assert_ne!(same, layout_signature(&[taller, card(2)]));
+    fn approve_carries_the_dialog_the_card_was_drawn_for() {
+        let (delegate, posted) = delegate();
+        let [first, _] = buttons();
+        delegate.place(placed_buttons(&[asking(1, 41)], 0.0), Instant::now());
+        press(&delegate, &first);
+        assert_eq!(approvals(&posted), vec![(card(1).id, 41)]);
+    }
+
+    #[test]
+    fn only_the_dialog_the_card_was_drawn_for_is_answered() {
+        use super::super::{PressedApprove, pressed_approve};
+        assert_eq!(pressed_approve(41, Some(41)), PressedApprove::Answer);
+        assert_eq!(pressed_approve(41, Some(42)), PressedApprove::Redraw);
+        assert_eq!(pressed_approve(41, None), PressedApprove::Jump);
+    }
+
+    // R-5: a card added below an unmoved one leaves the unmoved card's
+    // 許可する working; the new card's button waits out the settle delay.
+    #[test]
+    fn a_relayout_disarms_only_buttons_that_moved_or_changed_target() {
+        let (delegate, posted) = delegate();
+        let [first, second] = buttons();
+        let now = Instant::now();
+        delegate.place(placed_buttons(&[asking(1, 41)], 0.0), now);
+        delegate.place(placed_buttons(&[asking(1, 41), asking(2, 52)], 0.0), now);
+        press(&delegate, &first);
+        press(&delegate, &second);
+        assert_eq!(approvals(&posted), vec![(card(1).id, 41)]);
+    }
+
+    #[test]
+    fn a_button_whose_dialog_or_row_changed_is_disarmed() {
+        let (delegate, posted) = delegate();
+        let [first, _] = buttons();
+        let now = Instant::now();
+        delegate.place(placed_buttons(&[asking(1, 41), asking(2, 52)], 0.0), now);
+        // Pane 1 now asks something else; then pane 2 moves up into its row.
+        delegate.place(placed_buttons(&[asking(1, 43)], 0.0), now);
+        press(&delegate, &first);
+        delegate.place(placed_buttons(&[asking(2, 52)], 0.0), now);
+        press(&delegate, &first);
+        assert!(approvals(&posted).is_empty());
+    }
+
+    /// Builds the panel's scroll view around a document `document_height`
+    /// tall shown `shown_height` tall, scrolls it to `from_top` the way a
+    /// rebuild does, and reads the offset back.
+    fn scrolled_back(document_height: f64, shown_height: f64, from_top: f64) -> f64 {
+        unsafe {
+            let scroll: Retained<AnyObject> = msg_send![
+                alloc(c"NSScrollView"),
+                initWithFrame: rect(0.0, 0.0, WIDTH, shown_height)
+            ];
+            let document: Retained<AnyObject> = msg_send![
+                alloc(c"NSView"),
+                initWithFrame: rect(0.0, 0.0, WIDTH, document_height)
+            ];
+            let _: () = msg_send![&*scroll, setDocumentView: &*document];
+            let from_top = kept_from_top(from_top, document_height, shown_height);
+            scroll_to_from_top(&document, document_height, shown_height, from_top);
+            scrolled_from_top(Retained::as_ptr(&scroll).cast_mut())
+        }
+    }
+
+    // R-4: a rebuild restores the reader's place exactly, at the top, in
+    // the middle and at the bottom (it used to add the shown height again).
+    #[test]
+    fn a_rebuild_keeps_the_scroll_offset_exactly() {
+        assert_eq!(scrolled_back(1400.0, 400.0, 0.0), 0.0);
+        assert_eq!(scrolled_back(1400.0, 400.0, 300.0), 300.0);
+        assert_eq!(scrolled_back(1400.0, 400.0, 1000.0), 1000.0);
+        assert_eq!(scrolled_back(1000.0, 400.0, 1000.0), 600.0);
     }
 
     #[test]

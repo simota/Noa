@@ -192,6 +192,12 @@ impl App {
         let Some((matched, _)) = self.person_prompt(id) else {
             return false;
         };
+        self.approve_prompt(id, &matched)
+    }
+
+    /// Answers `matched`, the dialog just read from `id`'s screen, with its
+    /// first choice.
+    pub(super) fn approve_prompt(&mut self, id: SessionCardId, matched: &MatchedPrompt) -> bool {
         let window_id = WindowId::from(id.window_id.0);
         let mut approvals = std::mem::take(&mut self.person_approvals);
         let approval = approvals.approve(id, matched.region_hash, Instant::now(), || {

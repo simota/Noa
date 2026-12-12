@@ -4,7 +4,8 @@
 use super::*;
 use crate::ember::{self, Pane};
 use crate::permission_panel::{
-    Dismissed, PermissionCard, PermissionPanel, dialog_lines, full_dialog_text, stable_order,
+    Dismissed, PermissionCard, PermissionPanel, PressedApprove, dialog_lines, full_dialog_text,
+    pressed_approve, stable_order,
 };
 
 /// How often waiting panes' screens are read again while any waits: the
@@ -68,7 +69,7 @@ impl App {
                 .as_ref()
                 .map(|(matched, rows)| full_dialog_text(&rows[matched.region.clone()]))
                 .unwrap_or_default(),
-            approvable: prompt.is_some(),
+            question: prompt.as_ref().map(|(matched, _)| matched.region_hash),
         })
     }
 
@@ -121,11 +122,22 @@ impl App {
         self.permission_panel.close();
     }
 
-    /// 許可する on a card. With no dialog left on the pane's screen to answer
-    /// (it was answered or moved on), the pane is shown instead, as Ember
-    /// does, so the press is never silently lost.
-    pub(super) fn permission_panel_approve(&mut self, id: SessionCardId) {
-        if !self.approve_pane(id) {
+    /// 許可する on a card drawn for the dialog `question`. Only that dialog
+    /// is answered: when another one has taken its place since the card was
+    /// drawn, nothing is sent and the panel shows the new one. With no
+    /// dialog left on the pane's screen to answer (it was answered or moved
+    /// on), the pane is shown instead, as Ember does, so the press is never
+    /// silently lost.
+    pub(super) fn permission_panel_approve(&mut self, id: SessionCardId, question: u64) {
+        let prompt = self.person_prompt(id).map(|(matched, _)| matched);
+        let shown = match pressed_approve(question, prompt.as_ref().map(|m| m.region_hash)) {
+            PressedApprove::Answer => {
+                prompt.is_some_and(|matched| self.approve_prompt(id, &matched))
+            }
+            PressedApprove::Redraw => true,
+            PressedApprove::Jump => false,
+        };
+        if !shown {
             self.jump_to_pane(id);
         }
         self.permission_panel.next_scan = None;
@@ -144,7 +156,7 @@ mod tests {
             detail: String::new(),
             dialog: Vec::new(),
             full_dialog: String::new(),
-            approvable: false,
+            question: None,
         }
     }
 

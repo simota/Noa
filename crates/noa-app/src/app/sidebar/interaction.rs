@@ -28,13 +28,16 @@ impl App {
         window_id: WindowId,
         point: split_tree::Point,
     ) -> bool {
+        // Any click while an inline rename is open cancels it, in the band or
+        // in a terminal (mirrors the `…` popup's click-anywhere dismissal);
+        // the click still routes. Left open, the rename would keep taking
+        // the keys the user now means for the shell.
+        self.cancel_sidebar_rename();
         let inset = self.window_sidebar_inset_px(window_id);
         if inset == 0 || point.x >= inset {
+            self.close_sidebar_menu(window_id);
             return false;
         }
-        // Any sidebar click while an inline rename is open cancels it (mirrors
-        // the `…` popup's click-anywhere dismissal); the click still routes.
-        self.cancel_sidebar_rename();
         let metrics = self.sidebar_metrics(window_id);
 
         // An open card `…` menu takes the click first: an item hit runs the
@@ -45,18 +48,14 @@ impl App {
         let mut dismissed_menu: Option<SessionCardId> = None;
         if let Some(open) = self.windows.get(&window_id).and_then(|s| s.sidebar_menu) {
             if let Some(anchor) = self.card_menu_anchor(window_id, open) {
-                let popup = metrics.card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), inset);
-                // Mirror the draw-side guard (`sidebar_draw_model` skips a popup
-                // whose `bottom() > height`): a popup that would spill past the
-                // window bottom is never rendered, so a click in its invisible
-                // region must not fire an item — fall through to dismiss instead.
                 let height = self
                     .windows
                     .get(&window_id)
                     .map_or(0, |s| s.window.inner_size().height);
-                if popup.bottom() <= height
-                    && let Some(item) = metrics.card_menu_hit_test(popup, point)
-                {
+                // The same placement the drawer uses (upward near the bottom).
+                let popup =
+                    metrics.card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), inset, height);
+                if let Some(item) = metrics.card_menu_hit_test(popup, point) {
                     self.close_sidebar_menu(window_id);
                     self.activate_card_menu_item(event_loop, window_id, open, item);
                     return true;
@@ -243,6 +242,40 @@ impl App {
             };
             state.window.request_redraw();
         }
+    }
+
+    /// A key press while `window_id`'s card `…` menu is open: Escape closes
+    /// it and is consumed; any other key closes it and goes on to its usual
+    /// handler, the way a click elsewhere does. Returns whether the key was
+    /// consumed.
+    pub(in crate::app) fn handle_sidebar_menu_key(
+        &mut self,
+        window_id: WindowId,
+        event: &KeyEvent,
+    ) -> bool {
+        if self
+            .windows
+            .get(&window_id)
+            .is_none_or(|state| state.sidebar_menu.is_none())
+        {
+            return false;
+        }
+        self.close_sidebar_menu(window_id);
+        matches!(event.logical_key, Key::Named(NamedKey::Escape))
+    }
+
+    /// Whether the recency re-sort must wait: the person is aiming at a card
+    /// (hovering one, pressing or dragging one, its menu is open, or a
+    /// rename is being typed). Re-sorting then would move the card from
+    /// under the pointer, so a click or menu item would land on another
+    /// session.
+    pub(in crate::app) fn sidebar_order_is_held(&self) -> bool {
+        self.sidebar_rename.is_some()
+            || self.windows.values().any(|state| {
+                state.sidebar_drag.is_some()
+                    || state.sidebar_menu.is_some()
+                    || state.sidebar_card_hover.is_some()
+            })
     }
 
     /// Close any open card `…` menu in `window_id`.

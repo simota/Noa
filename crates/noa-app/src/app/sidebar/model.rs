@@ -237,14 +237,16 @@ impl App {
         }
 
         // Card `…` menu popup (FR-7): its own overlay, composited above the cards
-        // so a card row can never hide it. Skipped when the open card has
-        // scrolled out of view or the popup would spill past the window bottom.
+        // so a card row can never hide it. Opens upward near the window bottom;
+        // skipped when the open card has scrolled out of view or the window is
+        // shorter than the popup.
         let menu = state.sidebar_menu.and_then(|open| {
             let card_rects = layout.cards.iter().find(|c| c.id == open)?;
             let popup = layout_metrics.card_menu_popup_rect(
                 card_rects.menu_button,
                 CARD_MENU_ITEMS.len(),
                 inset,
+                height,
             );
             if popup.w == 0 || popup.h == 0 || popup.bottom() > height {
                 return None;

@@ -460,7 +460,7 @@ impl SidebarMetrics {
                 .saturating_sub(self.s(CARD_MENU_W));
         let menu = SidebarRect::new(
             menu_x,
-            card_top + self.s(6),
+            card_top + self.s(CARD_NAME_Y),
             self.s(CARD_MENU_W),
             self.s(CARD_NAME_H),
         );
@@ -524,6 +524,7 @@ impl SidebarMetrics {
         anchor: SidebarRect,
         item_count: usize,
         sidebar_w: u32,
+        window_h: u32,
     ) -> SidebarRect {
         let w = self.menu_w.min(sidebar_w);
         let h = self.menu_item_h.saturating_mul(item_count as u32);
@@ -531,7 +532,14 @@ impl SidebarMetrics {
             .right()
             .saturating_sub(w)
             .min(sidebar_w.saturating_sub(w));
-        SidebarRect::new(x, anchor.bottom(), w, h)
+        let y = if anchor.bottom().saturating_add(h) <= window_h {
+            anchor.bottom()
+        } else if anchor.y >= h {
+            anchor.y - h
+        } else {
+            window_h.saturating_sub(h)
+        };
+        SidebarRect::new(x, y, w, h)
     }
 
     /// The rect of item `index` within a popup laid out by
@@ -1184,7 +1192,7 @@ mod tests {
     #[test]
     fn card_menu_popup_layout_and_hit_test() {
         let anchor = SidebarRect::new(300, 40, CARD_MENU_W_ANCHOR, 20);
-        let popup = m1().card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), 360);
+        let popup = m1().card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), 360, 800);
 
         // Sits directly under the anchor and never spills past the sidebar edge.
         assert_eq!(popup.y, anchor.bottom());
@@ -1207,19 +1215,40 @@ mod tests {
     // The anchor's own width (CARD_MENU_W) is private; alias it for the test.
     const CARD_MENU_W_ANCHOR: u32 = CARD_MENU_W;
 
-    // FR-7 clip guard: a `…` anchored near the sidebar's bottom edge produces a
-    // popup that spills past the window bottom. The draw path skips rendering it
-    // (`popup.bottom() > height`), and `handle_sidebar_press` mirrors that guard
-    // so a click in the invisible region can't fire an item.
+    // SB-6: a `…` anchored near the window's bottom edge opens its popup
+    // upward instead of spilling past the bottom (where it was never drawn,
+    // so the click looked dead), and it always stays inside the window.
     #[test]
-    fn card_menu_popup_can_overflow_the_sidebar_bottom() {
-        let sidebar_h = 380;
-        // Anchor flush with the bottom edge (as a bottom-most card's `…` would).
-        let anchor = SidebarRect::new(300, sidebar_h, CARD_MENU_W_ANCHOR, CARD_NAME_H);
-        let popup = m1().card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), 360);
-        assert!(
-            popup.bottom() > sidebar_h,
-            "a bottom-anchored popup overflows the window and is not drawn"
+    fn card_menu_popup_opens_upward_at_the_window_bottom() {
+        let window_h = 380;
+        let anchor = SidebarRect::new(300, window_h - CARD_NAME_H, CARD_MENU_W_ANCHOR, CARD_NAME_H);
+        let popup = m1().card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), 360, window_h);
+        assert_eq!(popup.bottom(), anchor.y);
+        let tiny = m1().card_menu_popup_rect(
+            SidebarRect::new(300, 4, CARD_MENU_W_ANCHOR, CARD_NAME_H),
+            CARD_MENU_ITEMS.len(),
+            360,
+            30,
+        );
+        assert!(tiny.bottom() <= 30 || tiny.y == 0, "{tiny:?}");
+    }
+
+    // SB-6: the `…` click area is the button where it is drawn.
+    #[test]
+    fn card_menu_hit_area_matches_the_drawn_button() {
+        let (bounds, ids) = six_id_bounds();
+        let m = m1();
+        let layout = m.layout(bounds, &ids, 0);
+        let button = layout.cards[0].menu_button;
+        let bottom_edge = Point::new(button.x + 2, button.bottom() - 1);
+        assert_eq!(
+            m.hit_test(bounds, &ids, 0, bottom_edge),
+            Some(SidebarHit::CardMenu(ids[0]))
+        );
+        let above = Point::new(button.x + 2, button.y - 1);
+        assert_eq!(
+            m.hit_test(bounds, &ids, 0, above),
+            Some(SidebarHit::Card(ids[0]))
         );
     }
 

@@ -1293,6 +1293,9 @@ impl App {
                     }
                     return;
                 }
+                if pressed && self.handle_sidebar_menu_key(window_id, &event) {
+                    return;
+                }
                 if pressed
                     && self.copy_mode.is_some()
                     && self.handle_copy_mode_key(event_loop, window_id, &event)

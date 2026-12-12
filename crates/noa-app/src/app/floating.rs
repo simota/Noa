@@ -657,6 +657,24 @@ impl App {
         ))
     }
 
+    /// The floats of `window_id` drawn with a content area (shown and not
+    /// collapsed), the ones the accessibility tree lists as terminals.
+    pub(super) fn expanded_visible_floats(&self, window_id: WindowId) -> Vec<PaneId> {
+        let (Some(state), Some(geometry)) = (
+            self.windows.get(&window_id),
+            self.window_float_geometry(window_id),
+        ) else {
+            return Vec::new();
+        };
+        state
+            .floats
+            .draw_order(&geometry.layout(), geometry.metrics)
+            .into_iter()
+            .filter(|placed| placed.content.is_some())
+            .map(|placed| placed.id)
+            .collect()
+    }
+
     /// `None` for a split pane, else whether float `id` can take the
     /// keyboard as it is.
     pub(super) fn float_accepts_focus(&self, window_id: WindowId, id: PaneId) -> Option<bool> {

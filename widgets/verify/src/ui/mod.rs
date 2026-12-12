@@ -401,6 +401,10 @@ pub struct Verify {
     matrix_grid: bool,
     /// The person opened the composer while the pane is short.
     composer_open: bool,
+    /// The system appearance changed: what fixed its colours when it was
+    /// built (destructive buttons, warning lines) is built again at the
+    /// next layout.
+    restyle: bool,
     status: chrome::status::StatusBar,
     status_leading: WidgetId,
     status_trailing: WidgetId,
@@ -731,6 +735,7 @@ impl Verify {
             filters_open: false,
             matrix_grid: true,
             composer_open: false,
+            restyle: false,
             status,
             status_leading,
             status_trailing,
@@ -758,12 +763,16 @@ impl Verify {
         self.thumbnails.begin_build();
         // Rebuilding replaces the widgets, and focus would go with them: it
         // goes back to the widget that takes the focused one's place.
+        // A criterion's field is no action: it is found by its row.
         let focused = self.focused_action();
+        let field = self.editor.anchor(&self.tree);
         self.rebuild_widgets(text);
-        if self.tree.focused().is_none()
-            && let Some((action, scope, nth)) = focused
-        {
-            self.focus_action_in(&action, Some(scope), nth);
+        if self.tree.focused().is_none() {
+            if let Some(field) = field {
+                self.editor.restore(&mut self.tree, &field);
+            } else if let Some((action, scope, nth)) = focused {
+                self.focus_action_in(&action, Some(scope), nth);
+            }
         }
     }
 
@@ -2698,9 +2707,18 @@ fn rerun_log(rerun: &Rerun) -> Option<&Stored> {
 
 impl Screen for Verify {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        if self.tree.theme().appearance != before {
+            self.restyle = true;
+        }
     }
+
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        // Drafts, selection, scroll and focus survive a rebuild.
+        if std::mem::take(&mut self.restyle) {
+            self.rebuild(text);
+        }
         self.adapt_layout(viewport.width);
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if chrome::header::fit(&mut self.tree, &self.header) {

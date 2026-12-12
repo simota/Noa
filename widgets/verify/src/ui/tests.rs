@@ -2773,6 +2773,105 @@ fn an_ending_verification_takes_its_end_confirmation_away() {
     assert_eq!(commands(&link), []);
 }
 
+/// The first scroll view under `host`.
+fn scroll_under(screen: &Verify, host: WidgetId) -> WidgetId {
+    let mut stack = vec![host];
+    while let Some(id) = stack.pop() {
+        if screen.tree.get::<ScrollView>(id).is_some() {
+            return id;
+        }
+        stack.extend(screen.tree.children(id).iter().rev());
+    }
+    panic!("no scroll view")
+}
+
+#[test]
+fn a_new_system_appearance_draws_fixed_colours_again_and_keeps_what_the_person_did() {
+    let mut text = TextStore::new(Default::default());
+    let (mut screen, _link) = live_with(crate::demo::session());
+    act(&mut screen, Action::SelectCriterion(Some("AC-1".into())));
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let list = scroll_under(&screen, screen.center_host);
+    screen
+        .tree
+        .update::<ScrollView, _>(list, |s, cx| s.set_offset(cx, 80.0));
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert_eq!(screen.tree.get::<ScrollView>(list).unwrap().offset(), 80.0);
+    let close = widget_for(&screen, &Action::ClosePanes).unwrap();
+    screen.tree.set_focus(Some(close));
+    let ink = |screen: &Verify, id: WidgetId| screen.tree.computed_style(id).unwrap().color;
+    let critical = |screen: &Verify| {
+        Some(crate::chrome::look::tone_ink(screen.tree.theme(), Tone::Critical).into())
+    };
+    assert_eq!(ink(&screen, close), critical(&screen));
+    let before = screen.tree.theme().appearance;
+    let other = match before {
+        noa_gpui_core::Appearance::Dark => noa_gpui_core::Appearance::Light,
+        _ => noa_gpui_core::Appearance::Dark,
+    };
+    Screen::set_system_appearance(&mut screen, other);
+    assert_eq!(screen.tree.theme().appearance, other);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    // The button is built again in the new appearance's ink...
+    let now = widget_for(&screen, &Action::ClosePanes).unwrap();
+    assert_ne!(now, close);
+    assert_eq!(ink(&screen, now), critical(&screen));
+    assert_ne!(ink(&screen, now), ink_of(before));
+    // ...with the focus, the selection and the scroll where they were.
+    assert_eq!(screen.tree.focused(), Some(now));
+    assert_eq!(screen.selected, Some(Selected::Criterion("AC-1".into())));
+    let list = scroll_under(&screen, screen.center_host);
+    assert_eq!(screen.tree.get::<ScrollView>(list).unwrap().offset(), 80.0);
+
+    // A criterion being edited keeps its draft, its field and its caret.
+    let (mut screen, _link) = live_with(crate::demo::criteria_held());
+    lay_out_with_text(&mut screen, (1280.0, 800.0), &mut text);
+    let field = screen.editor.rows[1].how;
+    screen.tree.set_focus(Some(field));
+    screen.tree.update::<TextArea, _>(field, |a, cx| {
+        a.set_text(cx, "cargo test -p noa-app");
+        a.select(cx, 5..5);
+    });
+    Screen::set_system_appearance(&mut screen, other);
+    lay_out_with_text(&mut screen, (1280.0, 800.0), &mut text);
+    let now = screen.editor.rows[1].how;
+    assert_ne!(now, field);
+    assert_eq!(screen.tree.focused(), Some(now));
+    let area = screen.tree.get::<TextArea>(now).unwrap();
+    assert_eq!(area.text(), "cargo test -p noa-app");
+    assert_eq!(area.selection(), 5..5);
+}
+
+/// The critical ink a destructive button has at rest in `appearance`.
+fn ink_of(appearance: noa_gpui_core::Appearance) -> Option<noa_gpui_core::Paint> {
+    let theme = noa_gpui_core::Theme::dark().with_appearance(appearance);
+    Some(crate::chrome::look::tone_ink(&theme, Tone::Critical).into())
+}
+
+#[test]
+fn a_rebuild_while_the_person_types_a_criterion_keeps_the_field_and_its_caret() {
+    let mut text = TextStore::new(Default::default());
+    let (mut screen, _link) = live_with(crate::demo::criteria_held());
+    lay_out_with_text(&mut screen, (720.0, 1000.0), &mut text);
+    assert!(!screen.pane_short);
+    let field = screen.editor.rows[0].statement;
+    screen.tree.set_focus(Some(field));
+    screen.tree.update::<TextArea, _>(field, |a, cx| {
+        a.set_text(cx, "新しいタブは作業ディレクトリを継ぐ");
+        a.select(cx, 6..12);
+    });
+    // The window gets shorter under the typing: the pane folds its
+    // composer and is built again.
+    lay_out_with_text(&mut screen, (720.0, 420.0), &mut text);
+    assert!(screen.pane_short);
+    let now = screen.editor.rows[0].statement;
+    assert_ne!(now, field);
+    assert_eq!(screen.tree.focused(), Some(now));
+    let area = screen.tree.get::<TextArea>(now).unwrap();
+    assert_eq!(area.text(), "新しいタブは作業ディレクトリを継ぐ");
+    assert_eq!(area.selection(), 6..12);
+}
+
 #[test]
 fn the_shown_tab_is_a_selected_segment_and_the_filters_on_are_selected_buttons() {
     let mut screen = Verify::demo().with_view(Some(CenterTab::Defects), None);

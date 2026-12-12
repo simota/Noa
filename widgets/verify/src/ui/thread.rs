@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Tone};
 use noa_gpui_core::{Role, UiTree, WidgetId};
 
 use verify::model::types::{
@@ -20,7 +20,7 @@ use super::evidence::{self, Kind};
 use super::fix::{self, FixOffer};
 use super::{
     Action, body, caption, card, decision_tone, heading, keep_scroll, note, ruling_tone,
-    scroll_column, severity_tone, state, status_tone, tag,
+    scroll_column, state, status_tone, tag,
 };
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::text::{STRONG, Text};
@@ -169,10 +169,11 @@ fn cited(
         };
         tree.insert(
             Some(line),
-            Label::new(text)
-                .font_size(crate::appearance::font(11.5))
+            Text::Note
+                .label(text)
                 .wrap(true)
-                .selectable(true),
+                .selectable(true)
+                .color(Role::Text),
         );
         evidence::rerun_details(tree, line, item);
         if matches!(item.body, EvidenceBody::Observation { .. }) {
@@ -278,9 +279,10 @@ fn criterion(
             );
             tree.insert(
                 Some(top),
-                Label::new(part.id.to_string())
-                    .font_size(crate::appearance::font(12.0))
-                    .weight(600),
+                Text::Note
+                    .label(part.id.to_string())
+                    .weight(600)
+                    .color(Role::Text),
             );
             caption(tree, top, format!("R{}", r.round));
             state(
@@ -345,9 +347,10 @@ fn criterion(
         );
         tree.insert(
             Some(top),
-            Label::new(format!("{} → {}", ch.by, ch.subject))
-                .font_size(crate::appearance::font(12.0))
-                .weight(600),
+            Text::Note
+                .label(format!("{} → {}", ch.by, ch.subject))
+                .weight(600)
+                .color(Role::Text),
         );
         caption(tree, top, format!("R{}", ch.round));
         state(
@@ -385,7 +388,7 @@ fn defect(
         Some(list),
         Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
-    tag(tree, head, d.severity.label(), severity_tone(d.severity));
+    super::severity_tag(tree, head, d.severity);
     tag(
         tree,
         head,
@@ -394,13 +397,7 @@ fn defect(
     );
     state(tree, head, d.status.label(), status_tone(d.status));
     caption(tree, head, d.confidence.label());
-    tree.insert(
-        Some(list),
-        Label::new(d.claim.clone())
-            .font_size(crate::appearance::font(13.5))
-            .weight(600)
-            .wrap(true),
-    );
+    tree.insert(Some(list), Text::Heading.label(d.claim.clone()).wrap(true));
     let tally = session.tally(d);
     caption(
         tree,
@@ -444,12 +441,13 @@ fn defect(
         );
         tree.insert(
             Some(top),
-            Label::new(key.to_string())
-                .font_size(crate::appearance::font(12.0))
-                .weight(600),
+            Text::Note
+                .label(key.to_string())
+                .weight(600)
+                .color(Role::Text),
         );
         caption(tree, top, format!("R{}", raw.round));
-        tag(tree, top, raw.severity.label(), severity_tone(raw.severity));
+        super::severity_tag(tree, top, raw.severity);
         body(tree, c, raw.claim.clone());
         caption(tree, c, format!("再現手順: {}", raw.repro));
         cited(tree, c, session, &raw.evidence, None, cx, actions);
@@ -471,9 +469,10 @@ fn defect(
         );
         tree.insert(
             Some(top),
-            Label::new(ch.by.to_string())
-                .font_size(crate::appearance::font(12.0))
-                .weight(600),
+            Text::Note
+                .label(ch.by.to_string())
+                .weight(600)
+                .color(Role::Text),
         );
         caption(tree, top, format!("R{}", ch.round));
         state(
@@ -588,8 +587,8 @@ fn overview(
             let names: Vec<String> = subjects.iter().map(|s| s.to_string()).collect();
             tree.insert(
                 Some(c),
-                Label::new(format!("→ {part} に追試: {}", names.join(", ")))
-                    .font_size(crate::appearance::font(11.5))
+                Text::Note
+                    .label(format!("→ {part} に追試: {}", names.join(", ")))
                     .color(Role::Muted)
                     .wrap(true),
             );

@@ -5,12 +5,11 @@
 //! edit and freezes the criteria together. What is typed and not yet saved
 //! survives the rebuilds a new state of the verification makes.
 
+use crate::chrome::text::Text;
 use std::collections::BTreeMap;
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{
-    Button, Container, ControlSize, Label, PopUpButton, TextArea, TextField, Tone,
-};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, PopUpButton, TextArea, Tone};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use verify::model::types::{
@@ -88,12 +87,6 @@ impl Default for AddDraft {
     }
 }
 
-fn field_text(tree: &UiTree, id: WidgetId) -> String {
-    tree.get::<TextField>(id)
-        .map(|f| f.text().to_owned())
-        .unwrap_or_default()
-}
-
 fn area_text(tree: &UiTree, id: WidgetId) -> String {
     tree.get::<TextArea>(id)
         .map(|a| a.text().to_owned())
@@ -110,14 +103,14 @@ impl Editor {
     /// Keeps what is typed in the fields about to be rebuilt.
     pub(super) fn harvest(&mut self, tree: &UiTree) {
         for row in &self.rows {
-            let now = (field_text(tree, row.statement), area_text(tree, row.how));
+            let now = (area_text(tree, row.statement), area_text(tree, row.how));
             // A save may still be in flight when the person reverts to
             // the old snapshot's text. Preserve that latest intent too.
             self.drafts.insert(row.id.clone(), now);
         }
         if let Some(add) = &self.add {
             self.add_draft = AddDraft {
-                statement: field_text(tree, add.statement),
+                statement: area_text(tree, add.statement),
                 how: area_text(tree, add.how),
                 priority: priority_of(tree, add.priority),
             };
@@ -148,7 +141,7 @@ impl Editor {
 
     fn values(&self, tree: &UiTree, criterion: &Criterion) -> (String, String) {
         if let Some(row) = self.rows.iter().find(|row| row.id == criterion.id) {
-            return (field_text(tree, row.statement), area_text(tree, row.how));
+            return (area_text(tree, row.statement), area_text(tree, row.how));
         }
         self.drafts
             .get(&criterion.id)
@@ -160,7 +153,7 @@ impl Editor {
         self.add.as_ref().map_or_else(
             || self.add_draft.clone(),
             |add| AddDraft {
-                statement: field_text(tree, add.statement),
+                statement: area_text(tree, add.statement),
                 how: area_text(tree, add.how),
                 priority: priority_of(tree, add.priority),
             },
@@ -190,6 +183,12 @@ impl Editor {
             };
             tree.update::<Label, _>(label, |label, cx| label.set_text(cx, message));
         }
+    }
+
+    /// Whether `id` is a statement field, where Return adds no line break.
+    pub(super) fn statement_field(&self, id: WidgetId) -> bool {
+        self.rows.iter().any(|row| row.statement == id)
+            || self.add.as_ref().is_some_and(|add| add.statement == id)
     }
 
     pub(super) fn edits_field(&self, source: WidgetId) -> bool {
@@ -288,7 +287,7 @@ impl Editor {
         let c = session
             .criterion(id)
             .ok_or_else(|| format!("{id} という基準はありません"))?;
-        let statement = field_text(tree, row.statement).trim().to_owned();
+        let statement = area_text(tree, row.statement).trim().to_owned();
         let how = area_text(tree, row.how).trim().to_owned();
         check(&statement, &how)?;
         let statement = (statement != c.statement).then_some(statement);
@@ -314,7 +313,7 @@ impl Editor {
         if session.criteria.len() >= MAX_CRITERIA {
             return Err(format!("基準は{MAX_CRITERIA}件までです"));
         }
-        let statement = field_text(tree, add.statement).trim().to_owned();
+        let statement = area_text(tree, add.statement).trim().to_owned();
         let how = area_text(tree, add.how).trim().to_owned();
         check(&statement, &how)?;
         Ok(CriteriaEdit::Add {
@@ -329,7 +328,7 @@ impl Editor {
     pub(super) fn clear_addition(&mut self, tree: &mut UiTree) {
         self.add_draft = AddDraft::default();
         if let Some(add) = &self.add {
-            tree.update::<TextField, _>(add.statement, |f, cx| f.set_text(cx, ""));
+            tree.update::<TextArea, _>(add.statement, |f, cx| f.set_text(cx, ""));
             tree.update::<TextArea, _>(add.how, |a, cx| a.set_text(cx, ""));
         }
     }
@@ -358,6 +357,13 @@ fn check(statement: &str, how: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A criterion's statement: one line of text, wrapped to the card's width so
+/// the whole of it can be read (Return does not break it, see
+/// [`Editor::statement_field`]).
+fn statement_field() -> TextArea {
+    TextArea::new("基準の文（1行・改行なし）").min_lines(1)
+}
+
 fn priority_menu(tree: &mut UiTree, parent: WidgetId, priority: Priority) -> WidgetId {
     tree.insert(
         Some(parent),
@@ -384,27 +390,44 @@ pub(super) fn insert(
 ) {
     let list = scroll_column(tree, host, 10.0);
     keep_scroll(tree, list, session, "criteria");
-    tree.insert(
+    // The heading and where the edits stand share a line, so the criteria
+    // start higher in a short pane.
+    let head = tree.insert(
         Some(list),
-        Label::new("受け入れ基準の確認")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(12.0)),
     );
+    tree.insert(Some(head), Text::Heading.label("受け入れ基準の確認"));
+    if editable {
+        let pending = tree.insert(
+            Some(head),
+            Container::new(noa_gpui_core::Style {
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: noa_gpui_core::style::length(0.0),
+                min_size: noa_gpui_core::style::Size {
+                    width: noa_gpui_core::style::length(0.0),
+                    height: noa_gpui_core::style::auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        editor.pending_label = Some(
+            tree.insert(
+                Some(pending),
+                Text::Note
+                    .label("")
+                    .wrap(true)
+                    .color(noa_gpui_core::Role::Text),
+            ),
+        );
+    }
     note(
         tree,
         list,
         "判定役の基準を確かめ、必要なら直してから検証を始めます。未保存の変更と追加欄の基準も、開始時にまとめて保存します。変更はレポートの「基準の変更」に記録され、検証が始まると基準は固定されます。",
     );
-    if editable {
-        editor.pending_label = Some(
-            tree.insert(
-                Some(list),
-                Label::new("")
-                    .font_size(crate::appearance::font(12.0))
-                    .wrap(true),
-            ),
-        );
-    }
     if !session.criteria_summary.is_empty() {
         let c = card(tree, list, true);
         caption(tree, c, "判定役のまとめ");
@@ -426,12 +449,7 @@ pub(super) fn insert(
             Some(box_),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tree.insert(
-            Some(top),
-            Label::new(c.id.clone())
-                .font_size(crate::appearance::font(12.5))
-                .weight(crate::chrome::text::STRONG),
-        );
+        tree.insert(Some(top), Text::Heading.label(c.id.clone()));
         tag(
             tree,
             top,
@@ -479,6 +497,10 @@ pub(super) fn insert(
         let remove = tree.insert(Some(top), small("削除").tooltip(why));
         tree.set_accessible_label(remove, format!("{} を削除", c.id));
         tree.set_enabled(remove, can_remove);
+        if !can_remove {
+            // Why it is off, in the card: a disabled button's tooltip may never show.
+            note(tree, box_, why);
+        }
         actions.push((remove, Action::RemoveCriterion(c.id.clone())));
         let (statement_text, how_text) = editor
             .drafts
@@ -486,8 +508,8 @@ pub(super) fn insert(
             .cloned()
             .unwrap_or_else(|| (c.statement.clone(), c.how.clone()));
         caption(tree, box_, "基準");
-        let statement = tree.insert(Some(box_), TextField::new("基準の文（1行）", 420.0));
-        tree.update::<TextField, _>(statement, |f, cx| f.set_text(cx, statement_text));
+        let statement = tree.insert(Some(box_), statement_field());
+        tree.update::<TextArea, _>(statement, |f, cx| f.set_text(cx, statement_text));
         tree.set_accessible_label(statement, format!("{} の文", c.id));
         caption(tree, box_, "確かめ方");
         let how = tree.insert(
@@ -523,13 +545,13 @@ pub(super) fn insert(
     }
     let add = card(tree, list, false);
     caption(tree, add, "基準を追加（出典: あなた）");
-    let statement = tree.insert(Some(add), TextField::new("基準の文（1行）", 420.0));
+    let statement = tree.insert(Some(add), statement_field());
     let AddDraft {
         statement: draft_statement,
         how: draft_how,
         priority: draft_priority,
     } = editor.add_draft.clone();
-    tree.update::<TextField, _>(statement, |f, cx| f.set_text(cx, draft_statement));
+    tree.update::<TextArea, _>(statement, |f, cx| f.set_text(cx, draft_statement));
     tree.set_accessible_label(statement, "追加する基準の文");
     let how = tree.insert(
         Some(add),

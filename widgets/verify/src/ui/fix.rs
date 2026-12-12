@@ -92,10 +92,16 @@ pub(super) fn insert(
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         let label = scope.label(*n);
-        caption(tree, row, format!("{label}:"));
+        caption(tree, row, format!("{label}の修正:"));
         for &agent in kinds {
-            let button = tree.insert(Some(row), small(agent.command()));
-            tree.set_accessible_label(button, format!("{} に{label}の修正を依頼", agent.command()));
+            let who = agent.command();
+            let button = tree.insert(
+                Some(row),
+                small(&format!("{who} に依頼")).tooltip(format!(
+                    "新しいタブで {who} が{label}の修正を始めます（自動承認なし）"
+                )),
+            );
+            tree.set_accessible_label(button, format!("{who} に依頼: {label}の修正"));
             actions.push((
                 button,
                 Action::RequestFix {

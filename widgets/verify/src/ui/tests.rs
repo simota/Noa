@@ -420,6 +420,105 @@ fn the_start_view_offers_the_target_criteria_panel_isolation_and_past_verificati
     assert!(text.contains("不合格"), "{text}");
 }
 
+/// Every widget under `root` that Return would press.
+fn return_bound(tree: &UiTree, root: WidgetId) -> Vec<WidgetId> {
+    use noa_gpui_core::Widget as _;
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree
+            .get::<Button>(id)
+            .is_some_and(|b| b.key_equivalent().is_some())
+        {
+            out.push(id);
+        }
+        stack.extend_from_slice(tree.children(id));
+    }
+    out
+}
+
+#[test]
+fn only_the_start_button_takes_return_in_the_start_view() {
+    let mut screen = Verify::demo_start();
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert_eq!(
+        return_bound(&screen.tree, screen.start.root),
+        vec![screen.start.start_button]
+    );
+    // Not startable: Return still never reaches a past row's 再開.
+    screen.detection = start::Detection::Pending;
+    screen.rebuild(&mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert!(!screen.tree.is_enabled(screen.start.start_button));
+    Screen::dispatch(
+        &mut screen,
+        UiEvent::KeyDown {
+            key: noa_gpui_core::Key::Enter,
+            modifiers: Default::default(),
+        },
+        &mut text,
+    );
+    assert!(
+        screen.session.is_none(),
+        "Return resumed a past verification"
+    );
+}
+
+#[test]
+fn the_start_button_and_why_it_waits_stay_in_view_in_the_smallest_window() {
+    let mut screen = Verify::demo_start();
+    let mut text = TextStore::new(Default::default());
+    screen.detection = start::Detection::Pending;
+    screen.rebuild(&mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let window = noa_gpui_scene::Rect::new(0.0, 0.0, SMALLEST.0, SMALLEST.1);
+    let button = screen.tree.window_rect(screen.start.start_button).unwrap();
+    assert!(
+        button.y >= 0.0 && button.bottom() <= window.bottom() + 0.5,
+        "{button:?}"
+    );
+    let shown = labels_under(&screen.tree, screen.start.note).join("\n");
+    assert!(!shown.is_empty(), "the reason it cannot start is shown");
+    for id in screen.tree.children(screen.start.note) {
+        let at = screen.tree.window_rect(*id).unwrap();
+        assert!(at.bottom() <= window.bottom() + 0.5, "{at:?}");
+    }
+}
+
+#[test]
+fn a_stacked_start_view_says_a_verification_waits_to_be_resumed() {
+    let mut screen = Verify::demo_start();
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, (1280.0, 800.0), &mut text);
+    assert!(screen.tree.is_hidden(screen.start.resume_hint));
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert!(!screen.tree.is_hidden(screen.start.resume_hint));
+    assert!(
+        labels_under(&screen.tree, screen.start.resume_hint)
+            .contains(&"中断した検証が 1 件あります".to_owned())
+    );
+    press_button_with_text(&mut screen, &Action::ShowPast, &mut text);
+    let resume = screen.tree.focused().unwrap();
+    assert!(matches!(
+        screen.actions.iter().find(|(id, _)| *id == resume),
+        Some((_, Action::ResumePast(_)))
+    ));
+}
+
+#[test]
+fn a_damaged_past_record_says_so_and_offers_its_folder() {
+    let screen = Verify::demo_start();
+    let text = labels_under(&screen.tree, screen.start.root).join("\n");
+    assert!(text.contains("記録を読めません"), "{text}");
+    assert!(text.contains("3 行目が壊れています"), "{text}");
+    assert!(
+        acts(&screen)
+            .iter()
+            .any(|a| matches!(a, Action::RevealPast(dir) if dir.ends_with("ver-broken")))
+    );
+}
+
 #[test]
 fn panel_rows_stop_at_six_and_at_two() {
     let mut screen = Verify::demo_start();
@@ -1101,10 +1200,10 @@ fn round_hold_is_a_labelled_switch_that_sends_its_new_state() {
     let (mut screen, link) = live_with(crate::demo::held());
     let id = widget_for(&screen, &Action::SetHold(false)).expect("the hold switch");
     assert!(screen.tree.get::<Switch>(id).expect("a switch").is_on());
-    let status = labels_under(&screen.tree, screen.status_trailing);
+    let strip = labels_under(&screen.tree, screen.progress_host);
     assert!(
-        status.contains(&"ラウンドごとに停止".to_owned()),
-        "{status:?}"
+        strip.contains(&"ラウンドごとに停止".to_owned()),
+        "{strip:?}"
     );
     assert!(
         screen
@@ -1348,6 +1447,171 @@ fn every_column_of_six_verifiers_fits_at_150_percent_in_every_width() {
     }
 }
 
+/// Runs the test `name` again in a child process whose saved text scale is
+/// 150 % (the scale is read once per process); `true` in that child.
+fn at_large_text(name: &str) -> bool {
+    if std::env::var_os(LARGE_TEXT_CHILD).is_some() {
+        assert_eq!(crate::appearance::font(1.0), 1.5);
+        return true;
+    }
+    let settings = temp(&format!("large-{}", name.len())).join("appearance.json");
+    std::fs::write(
+        &settings,
+        r#"{"schema_version":1,"appearance":"dark","font_scale":1.5,"density":"standard"}"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(LARGE_TEXT_CHILD, "1")
+        .env("NOA_WIDGET_APPEARANCE_FILE", &settings)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+#[test]
+fn at_150_percent_the_smallest_window_shows_the_criteria_to_confirm() {
+    if !at_large_text("ui::tests::at_150_percent_the_smallest_window_shows_the_criteria_to_confirm")
+    {
+        return;
+    }
+    let (mut screen, _link) = live_with(crate::demo::criteria_held());
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    // The composer gives its room to the criteria, its draft kept.
+    assert!(screen.pane_short);
+    assert!(!screen.tree.is_hidden(screen.composer.unfold));
+    let center = screen.tree.window_rect(screen.center_host).unwrap();
+    assert!(center.height >= 160.0, "{center:?}");
+    let first = screen.tree.parent(screen.editor.rows[0].statement).unwrap();
+    let card = screen.tree.window_rect(first).unwrap();
+    assert!(
+        card.y + 40.0 < center.bottom(),
+        "AC-1 starts at {card:?}, under the pane {center:?}"
+    );
+    // One line of status, the start of the verification on it.
+    let start = screen
+        .actions
+        .iter()
+        .find(|(id, a)| {
+            *a == Action::StartVerify && screen.focus_scope(*id) == screen.status_trailing
+        })
+        .map(|(id, _)| *id)
+        .expect("検証を開始 in the status bar");
+    let bar = screen.tree.parent(screen.status_trailing).unwrap();
+    let bar = screen.tree.window_rect(bar).unwrap();
+    let button = screen.tree.window_rect(start).unwrap();
+    assert!(
+        button.y >= bar.y - 0.5 && button.bottom() <= bar.bottom() + 0.5,
+        "{button:?} in {bar:?}"
+    );
+    assert!(bar.bottom() <= SMALLEST.1 + 0.5);
+    // Unfolding focuses the field; folding keeps the draft and says so.
+    press_button_with_text(&mut screen, &Action::OpenComposer(true), &mut text);
+    assert_eq!(screen.tree.focused(), Some(screen.composer.area));
+    screen
+        .tree
+        .update::<TextArea, _>(screen.composer.area, |a, cx| {
+            a.set_text(cx, "AC-2 は Linux でも")
+        });
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    press_button_with_text(&mut screen, &Action::OpenComposer(false), &mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert_eq!(screen.tree.focused(), Some(screen.composer.unfold));
+    assert_eq!(
+        composer::text(&screen.tree, &screen.composer),
+        "AC-2 は Linux でも"
+    );
+    let folded = labels_under(&screen.tree, screen.composer.root);
+    assert!(
+        folded.contains(&"下書きがあります".to_owned()),
+        "{folded:?}"
+    );
+}
+
+#[test]
+fn a_statement_wraps_across_its_card_and_return_breaks_no_line() {
+    let (mut screen, _link) = live_with(crate::demo::criteria_held());
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let statement = screen.editor.rows[0].statement;
+    let card = screen.tree.parent(statement).unwrap();
+    let (field, card) = (
+        screen.tree.window_rect(statement).unwrap(),
+        screen.tree.window_rect(card).unwrap(),
+    );
+    assert!(field.width > card.width - 40.0, "{field:?} in {card:?}");
+    let before = screen
+        .tree
+        .get::<TextArea>(statement)
+        .unwrap()
+        .text()
+        .to_owned();
+    screen.tree.set_focus(Some(statement));
+    Screen::dispatch(
+        &mut screen,
+        UiEvent::KeyDown {
+            key: noa_gpui_core::Key::Enter,
+            modifiers: Default::default(),
+        },
+        &mut text,
+    );
+    let after = screen.tree.get::<TextArea>(statement).unwrap().text();
+    assert_eq!(after, before);
+    assert!(screen.session.as_ref().unwrap().rounds.is_empty());
+}
+
+#[test]
+fn at_150_percent_the_smallest_window_folds_the_defect_filters_over_the_list() {
+    if !at_large_text(
+        "ui::tests::at_150_percent_the_smallest_window_folds_the_defect_filters_over_the_list",
+    ) {
+        return;
+    }
+    let mut screen = Verify::demo().with_view(Some(CenterTab::Defects), None);
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert!(screen.pane_short);
+    assert!(
+        !acts(&screen)
+            .iter()
+            .any(|a| matches!(a, Action::ToggleSeverity(_)))
+    );
+    let center = screen.tree.window_rect(screen.center_host).unwrap();
+    let first = widget_for(&screen, &Action::SelectDefect(Some("D1".into()))).unwrap();
+    let card = screen.tree.window_rect(first).unwrap();
+    assert!(
+        card.y + 40.0 < center.bottom(),
+        "D1 at {card:?} under {center:?}"
+    );
+    press_button_with_text(&mut screen, &Action::OpenFilters(true), &mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert!(
+        acts(&screen)
+            .iter()
+            .any(|a| matches!(a, Action::ToggleSeverity(_)))
+    );
+    assert_eq!(
+        screen.tree.focused(),
+        widget_for(&screen, &Action::OpenFilters(false))
+    );
+}
+
+#[test]
+fn a_tall_pane_keeps_the_whole_composer() {
+    let mut screen = Verify::demo_held();
+    lay_out(&mut screen, SMALLEST);
+    assert!(!screen.pane_short);
+    assert!(!screen.tree.is_hidden(screen.composer.area));
+    assert!(screen.tree.is_hidden(screen.composer.fold));
+}
+
 fn ids_past_their_column(screen: &Verify) -> Vec<String> {
     let ids: Vec<&str> = screen
         .session
@@ -1445,7 +1709,7 @@ fn compact_panes_keep_drafts_and_restore_the_wide_layout() {
     let mut text = TextStore::new(Default::default());
     lay_out_with_text(&mut screen, (1440.0, 900.0), &mut text);
     let statement = row(&screen, "AC-1").statement;
-    screen.tree.update::<TextField, _>(statement, |field, cx| {
+    screen.tree.update::<TextArea, _>(statement, |field, cx| {
         field.set_text(cx, "画面幅を変えても残る基準")
     });
     screen.tree.set_focus(Some(statement));
@@ -1464,7 +1728,7 @@ fn compact_panes_keep_drafts_and_restore_the_wide_layout() {
             "pane changes must not rebuild the editor"
         );
         assert_eq!(
-            screen.tree.get::<TextField>(statement).unwrap().text(),
+            screen.tree.get::<TextArea>(statement).unwrap().text(),
             "画面幅を変えても残る基準"
         );
     }
@@ -1657,7 +1921,7 @@ fn collapsed_progress_keeps_failures_rejections_and_resume_visible() {
         "worker disconnected",
         "missing evidence",
         "停止中",
-        "再実行相違",
+        "再実行の警告 3",
     ] {
         assert!(strip.contains(warning), "{warning}: {strip}");
     }
@@ -1780,12 +2044,12 @@ fn ac23_the_evidence_tab_filters_by_verifier_round_kind_criterion_and_rerun_outc
     // Each chip says how many choosing it would show.
     let labels = labels_under(&screen.tree, screen.center_host);
     for expected in [
-        "claude 7",
-        "あなた 1",
-        "R2 4",
-        "動画 1",
-        "≠ 終了コード相違 2",
-        "AC-1 7",
+        "claude · 7",
+        "あなた · 1",
+        "R2 · 4",
+        "動画 · 1",
+        "≠ 終了コード相違 · 2",
+        "AC-1 · 7",
     ] {
         assert!(
             labels.iter().any(|l| l == expected),
@@ -2058,8 +2322,9 @@ fn the_progress_strip_names_the_round_steps_and_re_runs() {
         "ラウンド 1 / 2 · 独立検証",
         "✓ 基準策定",
         "✓ 判定",
-        "再実行 9 / 9",
-        "停止中（次のラウンドへ で再開）",
+        "再実行 9/9",
+        "停止中",
+        "再実行相違 1",
     ] {
         assert!(strip.iter().any(|l| l == expected), "{expected}: {strip:?}");
     }
@@ -2867,7 +3132,7 @@ fn ac06_each_criteria_change_is_sent_as_one_edit() {
     act(&mut screen, Action::RemoveCriterion("AC-3".into()));
     // A statement edited and saved: only what changed is sent.
     let statement = row(&screen, "AC-3").statement;
-    screen.tree.update::<TextField, _>(statement, |f, cx| {
+    screen.tree.update::<TextArea, _>(statement, |f, cx| {
         f.set_text(cx, "OSC 7 がなくてもホームで開く")
     });
     act(&mut screen, Action::SaveCriterion("AC-3".into()));
@@ -2877,7 +3142,7 @@ fn ac06_each_criteria_change_is_sent_as_one_edit() {
     // A new criterion.
     let add = screen.editor.add.as_ref().unwrap();
     let (s, h) = (add.statement, add.how);
-    screen.tree.update::<TextField, _>(s, |f, cx| {
+    screen.tree.update::<TextArea, _>(s, |f, cx| {
         f.set_text(cx, "タブを閉じても他のタブの cwd は変わらない")
     });
     screen
@@ -2928,7 +3193,7 @@ fn starting_collects_unsaved_criteria_and_the_addition_after_switching_tabs() {
     let how = row(&screen, "AC-2").how;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "新しい基準の文"));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "新しい基準の文"));
     screen
         .tree
         .update::<TextArea, _>(how, |a, cx| a.set_text(cx, "新しい確かめ方"));
@@ -2936,7 +3201,7 @@ fn starting_collects_unsaved_criteria_and_the_addition_after_switching_tabs() {
     let (s, h) = (add.statement, add.how);
     screen
         .tree
-        .update::<TextField, _>(s, |f, cx| f.set_text(cx, "追加欄の基準"));
+        .update::<TextArea, _>(s, |f, cx| f.set_text(cx, "追加欄の基準"));
     screen
         .tree
         .update::<TextArea, _>(h, |a, cx| a.set_text(cx, "追加欄の確かめ方"));
@@ -2982,7 +3247,7 @@ fn invalid_unsaved_criteria_return_to_the_field_without_sending_any_edit() {
     let how = row(&screen, "AC-2").how;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "保存を待つ文"));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "保存を待つ文"));
     screen
         .tree
         .update::<TextArea, _>(how, |a, cx| a.set_text(cx, ""));
@@ -2994,7 +3259,7 @@ fn invalid_unsaved_criteria_return_to_the_field_without_sending_any_edit() {
     assert_eq!(
         screen
             .tree
-            .get::<TextField>(row(&screen, "AC-1").statement)
+            .get::<TextArea>(row(&screen, "AC-1").statement)
             .unwrap()
             .text(),
         "保存を待つ文"
@@ -3016,7 +3281,7 @@ fn an_unfinished_addition_blocks_start_and_keeps_what_was_written() {
         let (s, h) = (add.statement, add.how);
         screen
             .tree
-            .update::<TextField, _>(s, |f, cx| f.set_text(cx, statement));
+            .update::<TextArea, _>(s, |f, cx| f.set_text(cx, statement));
         screen
             .tree
             .update::<TextArea, _>(h, |a, cx| a.set_text(cx, how));
@@ -3033,7 +3298,7 @@ fn an_unfinished_addition_blocks_start_and_keeps_what_was_written() {
             })
         );
         assert_eq!(
-            screen.tree.get::<TextField>(add.statement).unwrap().text(),
+            screen.tree.get::<TextArea>(add.statement).unwrap().text(),
             statement
         );
         assert_eq!(screen.tree.get::<TextArea>(add.how).unwrap().text(), how);
@@ -3053,13 +3318,13 @@ fn reverting_a_draft_then_leaving_the_tab_does_not_save_the_abandoned_text() {
     let statement = row(&screen, "AC-1").statement;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "取り消す編集"));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "取り消す編集"));
     act(&mut screen, Action::ShowTab(CenterTab::Evidence));
     act(&mut screen, Action::ShowTab(CenterTab::Criteria));
     let statement = row(&screen, "AC-1").statement;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, original.clone()));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, original.clone()));
     act(&mut screen, Action::ShowTab(CenterTab::Evidence));
     act(&mut screen, Action::StartVerify);
     let sent = commands(&link);
@@ -3096,7 +3361,7 @@ fn starting_keeps_a_revert_made_while_an_individual_save_snapshot_is_in_flight()
         let how = row(&screen, "AC-1").how;
         screen
             .tree
-            .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "先に保存した文"));
+            .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "先に保存した文"));
         screen
             .tree
             .update::<TextArea, _>(how, |a, cx| a.set_text(cx, "先に保存した確かめ方"));
@@ -3122,7 +3387,7 @@ fn starting_keeps_a_revert_made_while_an_individual_save_snapshot_is_in_flight()
         }
         // The runner has accepted both saves, but the fields still refer
         // to the earlier snapshot. Reverting is a new edit, not a no-op.
-        screen.tree.update::<TextField, _>(statement, |f, cx| {
+        screen.tree.update::<TextArea, _>(statement, |f, cx| {
             f.set_text(cx, original.statement.clone())
         });
         screen
@@ -3135,7 +3400,7 @@ fn starting_keeps_a_revert_made_while_an_individual_save_snapshot_is_in_flight()
             screen.poll_live(&mut TextStore::new(Default::default()));
             let statement = row(&screen, "AC-1").statement;
             assert_eq!(
-                screen.tree.get::<TextField>(statement).unwrap().text(),
+                screen.tree.get::<TextArea>(statement).unwrap().text(),
                 original.statement
             );
         }
@@ -3209,7 +3474,7 @@ fn a_criterion_being_typed_survives_a_new_state_until_the_log_has_it() {
     let statement = row(&screen, "AC-5").statement;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "書きかけの基準"));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "書きかけの基準"));
     // Another edit lands meanwhile: the screen is rebuilt.
     let mut next = crate::demo::criteria_held();
     next.rev += 1;
@@ -3219,7 +3484,7 @@ fn a_criterion_being_typed_survives_a_new_state_until_the_log_has_it() {
     screen.poll_live(&mut TextStore::new(Default::default()));
     let statement = row(&screen, "AC-5").statement;
     assert_eq!(
-        screen.tree.get::<TextField>(statement).unwrap().text(),
+        screen.tree.get::<TextArea>(statement).unwrap().text(),
         "書きかけの基準"
     );
     // Saved and logged: the field shows the log's text, the draft gone.
@@ -3242,7 +3507,7 @@ fn the_add_row_keeps_the_priority_chosen_across_a_tab_change() {
     let (s, h, p) = (add.statement, add.how, add.priority);
     screen
         .tree
-        .update::<TextField, _>(s, |f, cx| f.set_text(cx, "閉じたタブは復元できる"));
+        .update::<TextArea, _>(s, |f, cx| f.set_text(cx, "閉じたタブは復元できる"));
     screen
         .tree
         .update::<TextArea, _>(h, |a, cx| a.set_text(cx, "⇧⌘T で戻す"));
@@ -3484,6 +3749,13 @@ fn an_unfinished_verification_is_resumed_from_its_read_only_view_and_goes_live()
     link.snapshots.send(snapshot(session, None, 1)).unwrap();
     screen.poll_live(&mut TextStore::new(Default::default()));
     assert!(!screen.read_only);
+    // Live again: ending it is offered, under 操作 with the other supplements.
+    assert!(
+        acts(&screen)
+            .iter()
+            .any(|a| matches!(a, Action::SetHold(_)))
+    );
+    act(&mut screen, Action::ToggleActions);
     assert!(acts(&screen).contains(&Action::Close));
     let done = stored_demo(&root);
     let (channel, _link) = Channel::fake();
@@ -3632,8 +3904,42 @@ fn the_verdict_offers_a_fix_of_its_failed_criteria_and_defects_by_every_agent() 
         }
     }
     let text = all_text(&screen);
-    assert!(text.contains("不合格の基準 1 件:"), "{text}");
-    assert!(text.contains("不具合 2 件:"), "{text}");
+    assert!(text.contains("不合格の基準 1 件の修正:"), "{text}");
+    assert!(text.contains("不具合 2 件の修正:"), "{text}");
+    // Each button says who is asked, and its name says for what.
+    assert!(text.contains("codex に依頼"), "{text}");
+    let button = screen
+        .actions
+        .iter()
+        .find(|(_, a)| {
+            *a == Action::RequestFix {
+                agent: AgentKind::Codex,
+                scope: FixScope::Defects,
+            }
+        })
+        .unwrap()
+        .0;
+    assert_eq!(
+        screen.tree.accessible_label(button),
+        Some("codex に依頼: 不具合 2 件の修正")
+    );
+}
+
+#[test]
+fn a_narrow_window_names_the_third_pane_by_what_it_shows() {
+    let mut screen = Verify::demo_held();
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let names = labels_under(&screen.tree, screen.navigation);
+    assert!(names.contains(&"判定・修正依頼".to_owned()), "{names:?}");
+    screen.handle_action(Action::SelectCriterion(Some("AC-2".into())), &mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let names = labels_under(&screen.tree, screen.navigation);
+    assert!(names.contains(&"基準 AC-2".to_owned()), "{names:?}");
+    assert_eq!(screen.compact_pane, 2);
+    // Asked for on the command line, the criterion opens its pane.
+    let asked = Verify::demo().with_view(None, Some("AC-2".into()));
+    assert_eq!(asked.compact_pane, 2);
 }
 
 #[test]
@@ -4072,7 +4378,7 @@ fn the_start_view_scrolls_back_to_the_top_when_filled_again() {
     let mut screen = Verify::demo_start();
     screen
         .tree
-        .update::<ScrollView, _>(screen.start.root, |s, cx| s.set_offset(cx, 2000.0));
+        .update::<ScrollView, _>(screen.start.scroll, |s, cx| s.set_offset(cx, 2000.0));
     let again = acts(&screen)
         .into_iter()
         .find(|a| matches!(a, Action::VerifyAgain(Some(_))))
@@ -4080,7 +4386,7 @@ fn the_start_view_scrolls_back_to_the_top_when_filled_again() {
     press_button(&mut screen, &again);
     let offset = screen
         .tree
-        .get::<ScrollView>(screen.start.root)
+        .get::<ScrollView>(screen.start.scroll)
         .unwrap()
         .offset();
     assert_eq!(offset, 0.0);

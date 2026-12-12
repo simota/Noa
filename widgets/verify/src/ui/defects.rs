@@ -3,17 +3,16 @@
 //! and verifier, then one row per defect in rank order with its repro
 //! steps.
 
+use crate::chrome::text::Text;
 use std::collections::BTreeSet;
 
 use noa_gpui_core::style::{AlignItems, Size as LayoutSize, auto, percent};
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Pressable, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use verify::model::types::{Agreement, Defect, DefectStatus, PartId, Session, Severity};
 
-use super::{
-    Action, caption, keep_scroll, note, scroll_column, severity_tone, state, status_tone, tag,
-};
+use super::{Action, caption, keep_scroll, note, scroll_column, state, status_tone, tag};
 
 /// What the board shows. An empty set means every value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,9 +142,7 @@ pub(super) fn filter_row(tree: &mut UiTree, parent: WidgetId, title: &str) -> Wi
     );
     tree.insert(
         Some(row),
-        Label::new(title.to_owned())
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
+        Text::Note.label(title.to_owned()).color(Role::Muted),
     );
     row
 }
@@ -193,10 +190,24 @@ pub(super) fn insert(
     session: &Session,
     filters: &Filters,
     selected: Option<&str>,
+    folded: Option<bool>,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let list = scroll_column(tree, host, 8.0);
     keep_scroll(tree, list, session, "defects");
+    if super::filter_fold(tree, list, folded, *filters != Filters::default(), actions) {
+        filter_panel(tree, list, session, filters, actions);
+    }
+    defect_list(tree, list, session, filters, selected, actions);
+}
+
+fn filter_panel(
+    tree: &mut UiTree,
+    list: WidgetId,
+    session: &Session,
+    filters: &Filters,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
     let bar = tree.insert(
         Some(list),
         Container::column()
@@ -218,7 +229,7 @@ pub(super) fn insert(
         chip(
             tree,
             row,
-            format!("{} {n}", s.label()),
+            format!("{} · {n}", s.label()),
             filters.severities.contains(&s),
             Action::ToggleSeverity(s),
             actions,
@@ -252,7 +263,7 @@ pub(super) fn insert(
         chip(
             tree,
             row,
-            format!("{} {n}", s.label()),
+            format!("{} · {n}", s.label()),
             filters.statuses.contains(&status_key(s)),
             Action::ToggleStatus(s),
             actions,
@@ -264,7 +275,7 @@ pub(super) fn insert(
         chip(
             tree,
             row,
-            format!("{} {n}", a.label()),
+            format!("{} · {n}", a.label()),
             filters.agreements.contains(&agreement_key(a)),
             Action::ToggleAgreement(a),
             actions,
@@ -282,7 +293,16 @@ pub(super) fn insert(
             actions,
         );
     }
+}
 
+fn defect_list(
+    tree: &mut UiTree,
+    list: WidgetId,
+    session: &Session,
+    filters: &Filters,
+    selected: Option<&str>,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
     let shown = shown(session, filters);
     if session.defects.is_empty() {
         note(
@@ -346,13 +366,8 @@ pub(super) fn insert(
             Some(c),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tree.insert(
-            Some(top),
-            Label::new(d.id.clone())
-                .font_size(crate::appearance::font(12.5))
-                .weight(crate::chrome::text::STRONG),
-        );
-        tag(tree, top, d.severity.label(), severity_tone(d.severity));
+        tree.insert(Some(top), Text::Heading.label(d.id.clone()));
+        super::severity_tag(tree, top, d.severity);
         tag(
             tree,
             top,
@@ -368,16 +383,16 @@ pub(super) fn insert(
         );
         tree.insert(
             Some(c),
-            Label::new(d.claim.clone())
-                .font_size(crate::appearance::font(12.5))
+            Text::Body
+                .label(d.claim.clone())
                 .wrap(true)
                 .max_lines(2)
                 .truncation(Truncation::Tail),
         );
         tree.insert(
             Some(c),
-            Label::new(format!("再現手順: {}", d.repro))
-                .font_size(crate::appearance::font(11.5))
+            Text::Note
+                .label(format!("再現手順: {}", d.repro))
                 .color(Role::Muted)
                 .wrap(true)
                 .max_lines(2)
@@ -432,12 +447,12 @@ fn unplaced(tree: &mut UiTree, list: WidgetId, session: &Session) {
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         tag(tree, top, raw.key.to_string(), Tone::Neutral);
-        tag(tree, top, raw.severity.label(), severity_tone(raw.severity));
+        super::severity_tag(tree, top, raw.severity);
         caption(tree, top, format!("R{}", raw.round));
         tree.insert(
             Some(row),
-            Label::new(raw.claim.clone())
-                .font_size(crate::appearance::font(12.5))
+            Text::Body
+                .label(raw.claim.clone())
                 .wrap(true)
                 .max_lines(2)
                 .truncation(Truncation::Tail),

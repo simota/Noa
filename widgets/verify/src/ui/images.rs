@@ -1,5 +1,6 @@
 //! One bounded decoder worker and a small cache for the visible evidence scope.
 
+use crate::chrome::text::Text;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use noa_gpui_core::style::{Size as LayoutSize, length, percent};
-use noa_gpui_core::widgets::{ImageScaling, Label, image_rect};
+use noa_gpui_core::widgets::{ImageScaling, image_rect};
 use noa_gpui_core::{PaintCx, Role, Style, UiTree, Widget, WidgetId};
 use noa_gpui_scene::{Color, Size};
 
@@ -265,40 +266,43 @@ impl Cache {
                 );
                 tree.insert(
                     Some(host),
-                    Label::new(format!(
-                        "{} · {}×{} · 縮小表示",
-                        media.name(),
-                        sample.original.0,
-                        sample.original.1
-                    ))
-                    .font_size(crate::appearance::font(10.0))
-                    .wrap(true)
-                    .max_lines(2)
-                    .color(Role::Muted),
+                    Text::Note
+                        .label(format!(
+                            "{} · {}×{} · 縮小表示",
+                            media.name(),
+                            sample.original.0,
+                            sample.original.1
+                        ))
+                        .wrap(true)
+                        .max_lines(2)
+                        .color(Role::Muted),
                 );
             }
             Some(Ok(_)) => {
                 tree.insert(
                     Some(host),
-                    Label::new("表示上限 · 拡大で確認")
-                        .font_size(crate::appearance::font(11.0))
-                        .wrap(true),
+                    Text::Note
+                        .label("表示上限 · 拡大で確認")
+                        .wrap(true)
+                        .color(Role::Text),
                 );
             }
             Some(Err(error)) => {
                 tree.insert(
                     Some(host),
-                    Label::new(format!("{} · プレビュー不可\n{error}", media.name()))
-                        .font_size(crate::appearance::font(10.0))
+                    Text::Note
+                        .label(format!("{} · プレビュー不可\n{error}", media.name()))
                         .wrap(true)
-                        .max_lines(4),
+                        .max_lines(4)
+                        .color(Role::Text),
                 );
             }
             None => {
                 tree.insert(
                     Some(host),
-                    Label::new(format!("{} · 画像を読み込み中…", media.name()))
-                        .font_size(crate::appearance::font(11.0)),
+                    Text::Note
+                        .label(format!("{} · 画像を読み込み中…", media.name()))
+                        .color(Role::Text),
                 );
             }
         }

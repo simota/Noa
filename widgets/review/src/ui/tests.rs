@@ -4266,11 +4266,11 @@ fn return_on_a_finished_review_that_needs_fixes_asks_no_agent_and_the_primary_bu
     screen.tree.set_focus(None);
     press(&mut screen, noa_gpui_core::Key::Enter);
     assert_eq!(commands(&link), vec![]);
-    // The press says what will start and waits; the confirming press,
-    // focused for it, takes no key either.
+    // The press says what will start and waits, focused on やめる (a
+    // second press cancels); the confirming press takes no key either.
     press_button(&mut screen, &primary);
     assert_eq!(commands(&link), vec![]);
-    assert_eq!(focused_action(&screen), Some(confirm.clone()));
+    assert_eq!(focused_action(&screen), Some(Action::CancelFix));
     let id = widget_for(&screen, &confirm).unwrap();
     assert!(
         noa_gpui_core::Widget::key_equivalent(screen.tree.get::<Button>(id).unwrap()).is_none()
@@ -4603,4 +4603,128 @@ fn the_third_narrow_pane_is_named_by_what_it_shows() {
     let headless = Review::stored(&stored_demo(&root)).unwrap();
     assert_eq!(headless.pane_names[2], "取りまとめ");
     let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- A fix waiting for its confirming press ----
+
+/// `session` live, with `draft` in the composer and the first fix the card
+/// offers asked for (its confirmation showing).
+fn asking_fix(session: Session, draft: &str) -> (Review, crate::live::FakeLink, Action) {
+    let (mut screen, link) = live_with_dirs(session);
+    type_draft(&mut screen, draft);
+    let (agent, scope) = fix_actions(&screen)[0].clone();
+    let ask = Action::AskFix { agent, scope };
+    press_button(&mut screen, &ask);
+    assert!(screen.fix_asking.is_some());
+    assert!(widget_for(&screen, &Action::CancelFix).is_some());
+    (screen, link, ask)
+}
+
+fn running_held_demo() -> Session {
+    let mut running = crate::demo::held();
+    running.hold = false;
+    running
+}
+
+#[test]
+fn return_sends_nothing_while_a_fix_waits_for_its_confirming_press() {
+    let cases = [
+        ("paused", crate::demo::held(), ""),
+        ("paused, with a draft", crate::demo::held(), "認可も見てください"),
+        ("running, with a draft", running_held_demo(), "認可も見てください"),
+    ];
+    for (name, session, draft) in cases {
+        let (mut screen, link, _) = asking_fix(session, draft);
+        // The confirmation opens on its cancelling button.
+        assert_eq!(focused_action(&screen), Some(Action::CancelFix), "{name}");
+        // Return, wherever the focus is, sends nothing at all and leaves
+        // the confirmation and the draft as they were.
+        for focus in [screen.tree.focused(), None] {
+            screen.tree.set_focus(focus);
+            press(&mut screen, noa_gpui_core::Key::Enter);
+            assert_eq!(commands(&link), vec![], "{name}, focus {focus:?}");
+            assert!(screen.fix_asking.is_some(), "{name}");
+            assert_eq!(draft_text(&screen), draft, "{name}");
+        }
+        // Cancelled, Return is the screen's default again: the next round
+        // while paused, the draft while running.
+        press_button(&mut screen, &Action::CancelFix);
+        press(&mut screen, noa_gpui_core::Key::Enter);
+        let sent = commands(&link);
+        if screen.session.as_ref().unwrap().waits_to_continue() {
+            assert_eq!(sent, vec![Command::Continue], "{name}");
+        } else {
+            assert!(
+                matches!(sent.as_slice(), [Command::Intervene { body, .. }] if body == draft),
+                "{name}: {sent:?}"
+            );
+        }
+    }
+}
+
+fn draft_text(screen: &Review) -> String {
+    composer::text(&screen.tree, &screen.composer)
+}
+
+#[test]
+fn a_second_space_on_a_fix_cancels_it_instead_of_starting_the_agent() {
+    let (mut screen, link, ask) = asking_fix(crate::demo::held(), "");
+    // The key held down, or pressed twice: the second press lands on やめる.
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert!(screen.fix_asking.is_none());
+    assert_eq!(commands(&link), vec![]);
+    assert_eq!(focused_action(&screen), Some(ask));
+}
+
+#[test]
+fn the_button_a_fix_was_asked_from_is_not_drawn_selected_beside_the_confirming_one() {
+    let (screen, _link, ask) = asking_fix(crate::demo::session(), "");
+    assert!(!is_selected(&screen, &ask));
+}
+
+#[test]
+fn a_fix_confirmation_goes_when_the_view_the_filters_or_the_round_change() {
+    let changes = [
+        Action::ShowTab(CenterTab::Matrix),
+        Action::CompactPane(1),
+        Action::ToggleSeverity(Severity::Critical),
+        Action::ClearFilters,
+        Action::SelectFinding(Some("F2".into())),
+        Action::RevealFinding("F2".into()),
+        Action::Continue,
+    ];
+    for change in changes {
+        let (mut screen, _link, _) = asking_fix(crate::demo::held(), "");
+        act(&mut screen, change.clone());
+        assert!(screen.fix_asking.is_none(), "{change:?}");
+        // Back to what it was asked about, no confirmation reappears.
+        act(&mut screen, Action::SelectFinding(None));
+        act(&mut screen, Action::ShowTab(CenterTab::Findings));
+        assert!(
+            widget_for(&screen, &Action::CancelFix).is_none(),
+            "{change:?}"
+        );
+    }
+    // Typed into the search (open before the fix was asked for).
+    let (mut screen, _link) = live_with_dirs(crate::demo::held());
+    act(&mut screen, Action::ToggleSearch);
+    let (agent, scope) = fix_actions(&screen)[0].clone();
+    press_button(&mut screen, &Action::AskFix { agent, scope });
+    assert!(screen.fix_asking.is_some());
+    type_search(&mut screen, "F1", &mut TextStore::new(Default::default()));
+    assert!(screen.fix_asking.is_none());
+    // The runner moved to another state of the review: the next round.
+    let (mut screen, link, _) = asking_fix(crate::demo::held(), "");
+    link.snapshots
+        .send(Snapshot {
+            link: Link::Live,
+            session: Some(Arc::new(crate::demo::session())),
+            reply_root: Some(PathBuf::from("/w/.noa/reviews/rev-demo")),
+            session_dir: Some(PathBuf::from("/data/noa/reviews/rev-demo")),
+            generation: 0,
+        })
+        .unwrap();
+    screen.poll_live(&mut TextStore::new(Default::default()));
+    assert!(screen.fix_asking.is_none());
+    assert!(widget_for(&screen, &Action::CancelFix).is_none());
 }

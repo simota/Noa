@@ -515,6 +515,34 @@ pub enum Action {
     },
 }
 
+impl Action {
+    /// Whether taking this action lets a fix waiting for its confirming
+    /// press go: it changes what the screen shows (tab, pane, filters,
+    /// selection) or where the review stands (a round, another review), so
+    /// the confirmation would no longer stand by what it asked about. Only
+    /// the fix's own buttons and actions that leave both alone keep it.
+    fn ends_fix_ask(&self) -> bool {
+        !matches!(
+            self,
+            Action::AskFix { .. }
+                | Action::CancelFix
+                | Action::RequestFix { .. }
+                | Action::OpenComposer(_)
+                | Action::ToggleSessionTools
+                | Action::ToggleProgressDetails
+                | Action::ToggleFilterDetails
+                | Action::OpenSnapshot(_)
+                | Action::OpenSnapshotDiff
+                | Action::CopyReport
+                | Action::SaveReport
+                | Action::Send
+                | Action::FocusPane(_)
+                | Action::SetHold(_)
+                | Action::OpenOriginalTask
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CenterTab {
     Findings,
@@ -1655,7 +1683,7 @@ impl Review {
         composer::set_send_default(
             &mut self.tree,
             &mut self.composer,
-            !session.waits_to_continue(),
+            !session.waits_to_continue() && self.fix_asking.is_none(),
             text,
         );
         if let Some(pending) = &self.pending_intervention
@@ -1708,11 +1736,18 @@ impl Review {
         let waits = session.waits_to_continue();
         if !self.read_only && !session.closed {
             if waits {
+                // The Return default, except while a fix waits for its
+                // confirming press: Return then acts nowhere (it stays the
+                // bar's filled button, without the key).
+                let go = emphasis::button("次のラウンドへ", Emphasis::Primary)
+                    .control_size(ControlSize::Small);
                 let go = self.tree.insert(
                     Some(self.status_trailing),
-                    emphasis::button("次のラウンドへ", Emphasis::Primary)
-                        .control_size(ControlSize::Small)
-                        .default_button(true),
+                    if self.fix_asking.is_none() {
+                        go.default_button(true)
+                    } else {
+                        go
+                    },
                 );
                 self.actions.push((go, Action::Continue));
             }
@@ -2058,6 +2093,14 @@ impl Review {
                 self.auto.reset();
                 self.starting = false;
             }
+            // Another review, or the next round of this one: a fix asked
+            // about before is asked again on what shows now.
+            let stands = |s: Option<&Arc<Session>>| {
+                s.map(|s| (s.id.clone(), s.current_round().map(|r| r.no)))
+            };
+            if stands(self.session.as_ref()) != stands(snapshot.session.as_ref()) {
+                self.fix_asking = None;
+            }
             self.session = snapshot.session;
             if self.origin != snapshot.origin {
                 self.origin = snapshot.origin;
@@ -2117,6 +2160,9 @@ impl Review {
     /// hide is let go, so the thread and 修正を依頼 follow what is shown.
     fn refilter(&mut self, text: &mut TextStore) {
         self.drop_hidden_selection();
+        // The filters decide what a fix takes: a confirmation asked for
+        // under the old ones no longer says what would start.
+        self.fix_asking = None;
         self.rebuild(text);
     }
 
@@ -2210,6 +2256,9 @@ impl Review {
     }
 
     fn handle_action(&mut self, action: Action, text: &mut TextStore) {
+        if action.ends_fix_ask() {
+            self.fix_asking = None;
+        }
         match action {
             Action::AutoAssign(i) => self.begin_auto(i, text),
             Action::CancelAuto => {
@@ -2649,10 +2698,13 @@ impl Review {
                     self.toast("このレビューには保存済みの差分がありません");
                 }
             }
+            // The confirmation opens on やめる: a second Space (or a held
+            // key) cancels it, and only a deliberate move and press starts
+            // the agent. No button takes Return while it shows.
             Action::AskFix { agent, scope } => {
-                self.fix_asking = Some((agent, scope.clone()));
+                self.fix_asking = Some((agent, scope));
                 self.rebuild(text);
-                self.focus_action(&Action::RequestFix { agent, scope }, 0);
+                self.focus_action(&Action::CancelFix, 0);
             }
             Action::CancelFix => {
                 if let Some((agent, scope)) = self.fix_asking.take() {

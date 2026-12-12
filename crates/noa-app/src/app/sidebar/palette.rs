@@ -985,6 +985,17 @@ pub(in crate::app) fn draw_context_menu(
 const THEME_SETTINGS_MAX_COLS: u16 = 84;
 const THEME_SETTINGS_MAX_ROWS: u16 = 32;
 
+/// The settings card's text grid for a pane area `pane_cols` × `pane_rows`.
+fn theme_settings_card_grid(pane_cols: u16, pane_rows: u16) -> (u16, u16) {
+    let cols = THEME_SETTINGS_MAX_COLS
+        .min(pane_cols.saturating_sub(8))
+        .max(30);
+    let rows = THEME_SETTINGS_MAX_ROWS
+        .min(pane_rows.saturating_sub(4))
+        .max(12);
+    (cols, rows)
+}
+
 /// Composite the open theme-settings overlay as a rounded modal card
 /// (theme-settings-ui R-2/R-5/R-7), mirroring
 /// [`draw_command_palette_card`]'s texture-raster-then-composite structure.
@@ -1014,12 +1025,7 @@ pub(in crate::app) fn draw_theme_settings_card(
     let cell = gpu.fonts.get(font_px).metrics();
     let pane_cols = (pane_rect.w as f32 / cell.cell_w.max(1.0)) as u16;
     let pane_rows = (pane_rect.h as f32 / cell.cell_h.max(1.0)) as u16;
-    let cols = THEME_SETTINGS_MAX_COLS
-        .min(pane_cols.saturating_sub(8))
-        .max(30);
-    let rows = THEME_SETTINGS_MAX_ROWS
-        .min(pane_rows.saturating_sub(4))
-        .max(12);
+    let (cols, rows) = theme_settings_card_grid(pane_cols, pane_rows);
     let metrics = gpu.fonts.get(font_px).metrics();
     let (interior, block_px) = modal_block_geometry(metrics, cols, rows);
     ensure_overlay_card_gpu(gpu, surface_format, interior, font_px);
@@ -1435,10 +1441,42 @@ fn wrap_cols(text: &str, width: usize, lines: usize) -> Vec<String> {
     out.into_iter().map(|line| fit_cols(&line, width)).collect()
 }
 
-/// Key hints for a footer of `width` columns, as `key action` pairs. Pairs
-/// marked optional are dropped, first to last, until the rest fit; the
-/// required ones (how to commit and how to leave) always stay.
-fn footer_hints(hints: &[(&str, &str, bool)], width: usize) -> String {
+/// Most rows the footer's key hints take.
+const FOOTER_MAX_ROWS: usize = 2;
+
+/// Key hints for a footer of `width` columns, as `key action` pairs, on one
+/// row or, when the required ones cannot share one, on up to
+/// [`FOOTER_MAX_ROWS`]. Pairs marked optional are dropped, first to last,
+/// until the rest fit; the required ones (how to change, how to commit and
+/// what Esc discards) always stay, each whole on its row.
+fn footer_lines(hints: &[(&str, &str, bool)], width: usize) -> Vec<String> {
+    let line = footer_hint_row(hints, width);
+    let required: Vec<String> = hints
+        .iter()
+        .filter(|(_, _, optional)| !optional)
+        .map(|(key, action, _)| format!("{key} {action}"))
+        .collect();
+    if text_cols(&line) <= width || required.len() < 2 {
+        return vec![fit_cols(&line, width)];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for hint in required {
+        let full = lines.len() == FOOTER_MAX_ROWS;
+        match lines.last_mut() {
+            Some(last) if full || text_cols(last) + 2 + text_cols(&hint) <= width => {
+                last.push_str("  ");
+                last.push_str(&hint);
+            }
+            _ => lines.push(hint),
+        }
+    }
+    lines.iter().map(|line| fit_cols(line, width)).collect()
+}
+
+/// Key hints for a footer of `width` columns on one row, as `key action`
+/// pairs: optional pairs dropped, first to last, until the rest fit, the
+/// required ones closed up; wider than `width` when even they do not fit.
+fn footer_hint_row(hints: &[(&str, &str, bool)], width: usize) -> String {
     let join = |keep: &[bool]| {
         hints
             .iter()
@@ -1464,7 +1502,7 @@ fn footer_hints(hints: &[(&str, &str, bool)], width: usize) -> String {
     if text_cols(&line) > width {
         line = line.replace("   ", "  ");
     }
-    fit_cols(&line, width)
+    line
 }
 
 /// A hairline rule across the card's full width at `row`.
@@ -1534,16 +1572,8 @@ fn write_error_band(out: &mut String, bottom: u16, cols: u16, error: &str, color
     sgr_reset(out);
 }
 
-/// The footer row: the key hints, kept even while a save error shows (the
-/// error has its own band above, [`write_error_band`]), so Enter's retry
-/// and Esc's discard stay named beside it.
-fn write_card_footer(
-    out: &mut String,
-    row: u16,
-    state: &ThemeSettings,
-    cols: u16,
-    colors: CardColors,
-) {
+/// The footer's key hint rows for `state` on a card `cols` wide.
+fn card_footer_lines(state: &ThemeSettings, cols: u16) -> Vec<String> {
     let hints = footer_hint_list(
         state.mode(),
         state.settings_search_active(),
@@ -1554,9 +1584,18 @@ fn write_card_footer(
         .iter()
         .map(|hint| (hint.key, hint.action.as_str(), hint.optional))
         .collect::<Vec<_>>();
-    cup(out, row, 0);
+    footer_lines(&hints, cols as usize)
+}
+
+/// The footer from `row` down: the key hints, kept even while a save error
+/// shows (the error has its own band above, [`write_error_band`]), so
+/// Enter's retry and Esc's discard stay named beside it.
+fn write_card_footer(out: &mut String, row: u16, lines: &[String], colors: CardColors) {
     sgr_fg(out, colors.muted);
-    out.push_str(&footer_hints(&hints, cols as usize));
+    for (i, line) in lines.iter().enumerate() {
+        cup(out, row + i as u16, 0);
+        out.push_str(line);
+    }
     sgr_reset(out);
 }
 
@@ -1666,7 +1705,8 @@ fn theme_picker_overlay_text(
 
     // Rows 4..: the list, as tall as the card allows — less the error band
     // while a save error shows.
-    let footer_row = rows.saturating_sub(1);
+    let footer = card_footer_lines(state, cols);
+    let footer_row = rows.saturating_sub(footer.len() as u16);
     let error_rows = if state.commit_error().is_some() {
         ERROR_BAND_ROWS
     } else {
@@ -1799,7 +1839,7 @@ fn theme_picker_overlay_text(
     if let Some(error) = state.commit_error() {
         write_error_band(&mut out, footer_row.saturating_sub(1), cols, error, colors);
     }
-    write_card_footer(&mut out, footer_row, state, cols, colors);
+    write_card_footer(&mut out, footer_row, &footer, colors);
     out
 }
 
@@ -1956,7 +1996,8 @@ fn settings_rows_overlay_text(
 
     // Bottom: a rule, two description lines, the error band while a save
     // error shows, the footer.
-    let footer_row = rows.saturating_sub(1);
+    let footer = card_footer_lines(state, cols);
+    let footer_row = rows.saturating_sub(footer.len() as u16);
     let error_rows = if state.commit_error().is_some() {
         ERROR_BAND_ROWS
     } else {
@@ -2058,7 +2099,7 @@ fn settings_rows_overlay_text(
     if let Some(error) = state.commit_error() {
         write_error_band(&mut out, footer_row.saturating_sub(1), cols, error, colors);
     }
-    write_card_footer(&mut out, footer_row, state, cols, colors);
+    write_card_footer(&mut out, footer_row, &footer, colors);
     out
 }
 
@@ -2352,4 +2393,68 @@ pub(in crate::app) fn draw_bell_flash(
             selected: false,
         }],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme_settings::tests::settings_init;
+
+    /// The rows `text` draws on a `cols` × `rows` card, as plain text.
+    fn screen(text: &str, cols: u16, rows: u16) -> Vec<String> {
+        let mut term = Terminal::new(GridSize::new(cols, rows));
+        Stream::new().feed(text.as_bytes(), &mut term);
+        FrameSnapshot::from_terminal(&mut term)
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .filter(|cell| !cell.attrs.contains(noa_core::CellAttrs::WIDE_SPACER))
+                    .map(|cell| cell.ch)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    // R-9: in a 40-column pane the card is 32 columns, too narrow for the
+    // required hints on one row; they wrap whole instead of cutting what
+    // Esc discards.
+    #[test]
+    fn a_40_column_pane_keeps_what_esc_discards_readable() {
+        for pane_cols in [40, 38] {
+            let (cols, rows) = theme_settings_card_grid(pane_cols, 24);
+            let mut state = ThemeSettings::open(settings_init());
+            state.adjust(1, std::time::Instant::now());
+            let text = theme_settings_overlay_text(&state, cols, rows, card_colors(&Theme::new()));
+            let lines = screen(&text, cols, rows);
+            let footer = &lines[lines.len() - 2..];
+            assert!(
+                footer
+                    .iter()
+                    .any(|line| line.contains("Esc Discard 1 change")),
+                "{footer:?}"
+            );
+            assert!(
+                footer.iter().any(|line| line.contains("Save")),
+                "{footer:?}"
+            );
+            assert!(
+                footer.iter().all(|line| !line.contains('\u{2026}')),
+                "{footer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hints_that_fit_stay_on_one_row() {
+        let hints = [("Enter", "Save", false), ("Esc", "Cancel", false)];
+        assert_eq!(footer_lines(&hints, 40), vec!["Enter Save   Esc Cancel"]);
+        assert_eq!(
+            footer_lines(&hints, 12),
+            vec!["Enter Save".to_string(), "Esc Cancel".to_string()]
+        );
+    }
 }

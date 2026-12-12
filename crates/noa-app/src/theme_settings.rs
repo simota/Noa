@@ -40,4 +40,4 @@ pub(crate) use state::take_scan_count;
 pub(crate) use state::{ThemeSettings, WHEEL_ROW_THRESHOLD};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

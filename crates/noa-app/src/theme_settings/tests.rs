@@ -13,7 +13,7 @@ const FONT_SIZE_MIN: f32 = 6.0;
 /// `Section::SettingsRows` — a session's section is fixed for its whole
 /// lifetime now (DEC-2), so there is no longer a `toggle_section` call that
 /// can move a Theme-mode session onto the rows.
-fn init() -> ThemeSettingsInit {
+pub(crate) fn init() -> ThemeSettingsInit {
     ThemeSettingsInit {
         mode: ThemeSettingsMode::Theme,
         current_theme: "3024 Day".to_string(),
@@ -198,7 +198,7 @@ fn agent_workflow_guide_opens_without_changing_pending_settings() {
     assert!(!settings.rows()[row_index(SettingsRowKind::AgentWorkflowGuide)].touched);
 }
 
-fn settings_init() -> ThemeSettingsInit {
+pub(crate) fn settings_init() -> ThemeSettingsInit {
     ThemeSettingsInit {
         mode: ThemeSettingsMode::Settings,
         ..init()

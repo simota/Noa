@@ -5,10 +5,11 @@ use noa_gpui_core::widgets::Tone;
 
 use crate::chrome::look::Look;
 use noa_gpui_core::{Appearance, Style, Theme};
-use noa_gpui_scene::Color;
 use workflow::model::NodeState;
 
 pub(super) const MIN_CONNECTION_TARGET: f32 = 32.0;
+/// A text field's width is the most it takes; this lets it fill its column.
+pub(super) const FILL_WIDTH: f32 = 4096.0;
 
 pub(super) fn fill() -> Style {
     Style {
@@ -30,6 +31,30 @@ pub(super) fn column() -> Style {
             height: length(crate::appearance::space(8.0)),
         },
         ..fill()
+    }
+}
+/// A scrolling pane's column: as wide as its pane, so text wraps and fields
+/// fill it instead of widening the pane.
+pub(super) fn pane(padding: f32, gap: f32) -> Style {
+    let padding = length(crate::appearance::space(padding));
+    let gap = length(crate::appearance::space(gap));
+    Style {
+        flex_direction: FlexDirection::Column,
+        size: LayoutSize {
+            width: percent(1.0),
+            height: auto(),
+        },
+        padding: LayoutRect {
+            left: padding,
+            right: padding,
+            top: padding,
+            bottom: padding,
+        },
+        gap: LayoutSize {
+            width: gap,
+            height: gap,
+        },
+        ..Default::default()
     }
 }
 pub(super) fn root() -> Style {
@@ -71,12 +96,5 @@ pub(super) fn state_look(state: NodeState) -> Look {
         NodeState::Paused => Look::new(Tone::Warning, "Ⅱ 一時停止"),
         NodeState::Canceled => Look::new(Tone::Neutral, "× 中断"),
         NodeState::Pending => Look::new(Tone::Neutral, "○ 未開始"),
-    }
-}
-pub(super) fn tone_color(theme: &Theme, tone: Tone) -> Option<Color> {
-    match tone {
-        Tone::Warning => Some(theme.warning),
-        Tone::Critical => Some(theme.critical),
-        Tone::Success | Tone::Neutral | Tone::Accent => None,
     }
 }

@@ -11,8 +11,9 @@ use std::path::PathBuf;
 
 use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, TextView, Tone,
+    Button, ButtonClicked, Container, ControlSize, Label, MenuChosen, MenuItem, PopUpButton,
+    PullDownButton, ScrollView, SegmentMode, SegmentedControl, SelectionChanged, TextArea,
+    TextChanged, TextField, TextView, Tone,
 };
 use noa_gpui_core::{
     Event, Key, Length, Message, PointerButton, Role, Style, StylePatch, UiTree, WidgetId,
@@ -28,6 +29,7 @@ use editor::Editor;
 
 use crate::chrome::alert::{self, Alert};
 use crate::chrome::controls::control_size;
+use crate::chrome::destructive;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::header::{self, Header};
 use crate::chrome::link;
@@ -44,10 +46,11 @@ struct Chrome {
     state_tag: WidgetId,
     state_word: WidgetId,
     prepare: WidgetId,
-    validate: WidgetId,
     save: WidgetId,
     nav: WidgetId,
     views: WidgetId,
+    /// Beside the view tabs: the canvas / detail switch of a narrow window.
+    panes: WidgetId,
     toolbar: WidgetId,
 }
 
@@ -58,11 +61,10 @@ fn insert_chrome(tree: &mut UiTree, root: WidgetId) -> Chrome {
     let action =
         |label: &str| emphasis::button(label, Emphasis::Normal).control_size(ControlSize::Small);
     let prepare = tree.insert(Some(band.actions), action("新しい実行を準備"));
-    let validate = tree.insert(
+    let save = tree.insert(
         Some(band.actions),
-        action("フローを検査").tooltip("型・接続・到達性・承認条件・上限を確認します"),
+        action("フローを保存").tooltip("編集したフローを保存します（⌘/Ctrl S）"),
     );
-    let save = tree.insert(Some(band.actions), action("保存"));
     let nav = tree.insert(
         Some(root),
         Container::wrapping_row(14.0, 6.0)
@@ -70,7 +72,14 @@ fn insert_chrome(tree: &mut UiTree, root: WidgetId) -> Chrome {
             .align_items(AlignItems::CENTER)
             .background(Role::Surface),
     );
-    let views = tree.insert(Some(nav), Container::row());
+    let line = tree.insert(
+        Some(nav),
+        Container::row()
+            .gap(crate::appearance::space(8.0))
+            .align_items(AlignItems::CENTER),
+    );
+    let views = tree.insert(Some(line), Container::row());
+    let panes = tree.insert(Some(line), Container::row());
     let toolbar = tree.insert(
         Some(nav),
         Container::wrapping_row(6.0, 6.0).align_items(AlignItems::CENTER),
@@ -80,12 +89,21 @@ fn insert_chrome(tree: &mut UiTree, root: WidgetId) -> Chrome {
         state_tag,
         state_word,
         prepare,
-        validate,
         save,
         nav,
         views,
+        panes,
         toolbar,
     }
+}
+
+/// The type role of a line of text: Screen, Body, Body in muted ink, or Note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Words {
+    Title,
+    Body,
+    Explain,
+    Note,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +157,8 @@ enum Action {
     Pause,
     Resume,
     Cancel,
+    Decline,
+    KeepRunning,
     ConfirmCancel,
     Approve(String, String),
     Retry(String),
@@ -215,6 +235,9 @@ pub(crate) struct WorkflowScreen {
     problem: Option<(Look, String)>,
     view_tabs: Vec<Tab>,
     views: Option<WidgetId>,
+    pane_switch: Option<WidgetId>,
+    /// Pull-down menus and the action of each of their items.
+    menus: Vec<(WidgetId, Vec<Action>)>,
     body: WidgetId,
     palette: WidgetId,
     canvas_host: Option<WidgetId>,
@@ -237,6 +260,9 @@ pub(crate) struct WorkflowScreen {
     saved_sample: bool,
     tab: Tab,
     selected_run: Option<String>,
+    /// The selection was made for the person (the stage that needs them), so a
+    /// newer wait may replace it; their own choice is never replaced.
+    selection_followed: bool,
     preparing_run: bool,
     start_pending: bool,
     generation_pending: bool,
@@ -256,7 +282,15 @@ pub(crate) struct WorkflowScreen {
     drag: Option<Drag>,
     connecting: bool,
     confirm_cancel: bool,
+    /// The control that opened the stop confirmation; focus returns to it.
+    confirm_return: Option<(Action, bool)>,
     evidence_preview: Option<(String, String)>,
+}
+
+/// Below this window width the canvas and the detail take turns: the canvas
+/// keeps at least 732 points beside the detail pane, which grows with the text.
+fn narrow_below() -> f32 {
+    732.0 + crate::appearance::font(308.0)
 }
 
 fn now() -> u64 {
@@ -474,7 +508,6 @@ impl WorkflowScreen {
         let (status_bar, _) = status::status_bar(&mut tree, root, STATUS_WIDTH);
         let mut actions = vec![
             (header.save, Action::Save),
-            (header.validate, Action::Validate),
             (header.prepare, Action::Prepare),
         ];
         for kind in NodeKind::ALL {
@@ -509,6 +542,8 @@ impl WorkflowScreen {
             problem: None,
             view_tabs: Vec::new(),
             views: None,
+            pane_switch: None,
+            menus: Vec::new(),
             body,
             palette,
             canvas_host: None,
@@ -531,6 +566,7 @@ impl WorkflowScreen {
             saved_sample: false,
             tab,
             selected_run: None,
+            selection_followed: false,
             preparing_run,
             start_pending: false,
             generation_pending: false,
@@ -550,24 +586,19 @@ impl WorkflowScreen {
             drag: None,
             connecting: false,
             confirm_cancel: false,
+            confirm_return: None,
             evidence_preview: None,
         }
     }
 
-    fn label(
-        &mut self,
-        parent: WidgetId,
-        text: impl Into<String>,
-        size: f32,
-        muted: bool,
-    ) -> WidgetId {
-        self.tree.insert(
-            Some(parent),
-            Label::new(text)
-                .font_size(crate::appearance::font(size))
-                .color(if muted { Role::Muted } else { Role::Text })
-                .wrap(true),
-        )
+    fn label(&mut self, parent: WidgetId, text: impl Into<String>, words: Words) -> WidgetId {
+        let label = match words {
+            Words::Title => Text::Screen.label(text),
+            Words::Body => Text::Body.label(text),
+            Words::Explain => Text::Body.label(text).color(Role::Muted),
+            Words::Note => Text::Note.label(text),
+        };
+        self.tree.insert(Some(parent), label.wrap(true))
     }
     fn button(&mut self, parent: WidgetId, title: impl Into<String>, action: Action) -> WidgetId {
         let id = self.tree.insert(
@@ -614,7 +645,7 @@ impl WorkflowScreen {
             &artifact.path,
             artifact.data.get("report_sha256").and_then(|v| v.as_str()),
         ) {
-            self.button(
+            let read = self.button(
                 host,
                 "構造化された報告を読む",
                 Action::Evidence(
@@ -624,6 +655,10 @@ impl WorkflowScreen {
                         .map_or_else(|| "報告書".into(), |context| format!("{context} · 報告書")),
                 ),
             );
+            if let Some(context) = context {
+                self.tree
+                    .set_accessible_label(read, format!("{context} の構造化された報告を読む"));
+            }
         }
         if let Some(files) = artifact.data.get("evidence").and_then(|v| v.as_array()) {
             for file in files {
@@ -654,11 +689,10 @@ impl WorkflowScreen {
                     self.label(
                         host,
                         format!("終了コード {exit} · {}", clipped(&label, 80)),
-                        11.0,
-                        true,
+                        Words::Note,
                     );
                 }
-                self.button(
+                let read = self.button(
                     host,
                     format!("根拠を読む · {}", clipped(&label, 22)),
                     Action::Evidence(
@@ -670,12 +704,21 @@ impl WorkflowScreen {
                         ),
                     ),
                 );
+                self.tree.set_accessible_label(
+                    read,
+                    context.map_or_else(
+                        || format!("根拠を読む: {label}"),
+                        |context| format!("{context} の根拠を読む: {label}"),
+                    ),
+                );
             }
         }
     }
     fn input(&mut self, parent: WidgetId, label: &str, value: String, field: Field) -> WidgetId {
-        self.label(parent, label, 11.0, true);
-        let id = self.tree.insert(Some(parent), TextField::new(label, 260.0));
+        self.label(parent, label, Words::Note);
+        let id = self
+            .tree
+            .insert(Some(parent), TextField::new(label, style::FILL_WIDTH));
         self.tree
             .update::<TextField, _>(id, |f, cx| f.set_text(cx, value));
         self.tree.set_accessible_label(id, label);
@@ -683,7 +726,7 @@ impl WorkflowScreen {
         id
     }
     fn short_input(&mut self, parent: WidgetId, label: &str, value: String, field: Field) {
-        self.label(parent, label, 11.0, true);
+        self.label(parent, label, Words::Note);
         let id = self.tree.insert(
             Some(parent),
             TextField::new(label, crate::appearance::font(125.0)),
@@ -701,14 +744,10 @@ impl WorkflowScreen {
         field: Field,
         lines: u32,
     ) -> WidgetId {
-        self.label(parent, label, 11.0, true);
-        let area = TextArea::new(label).min_lines(lines);
-        let area = if self.tab == Tab::Plan && matches!(&field, Field::Objective) {
-            area
-        } else {
-            area.width(260.0)
-        };
-        let id = self.tree.insert(Some(parent), area);
+        self.label(parent, label, Words::Note);
+        let id = self
+            .tree
+            .insert(Some(parent), TextArea::new(label).min_lines(lines));
         self.tree
             .update::<TextArea, _>(id, |f, cx| f.set_text(cx, value));
         self.tree.set_accessible_label(id, label);
@@ -721,6 +760,7 @@ impl WorkflowScreen {
         }
         self.actions.retain(|(id, _)| self.tree.contains(*id));
         self.fields.retain(|(id, _)| self.tree.contains(*id));
+        self.menus.retain(|(id, _)| self.tree.contains(*id));
     }
 
     fn presence(&self) -> Presence {
@@ -892,10 +932,11 @@ impl WorkflowScreen {
                 && self.editor.pending_save.is_none(),
         );
         let cannot_open = self.cannot_open();
+        // Saving has a subject only while the flow has unsaved edits; the
+        // context names that state ("未保存の変更あり") beside the title.
+        let saving = changed || self.editor.pending_save.is_some();
         self.tree
-            .set_hidden(self.header.save, read_only || cannot_open);
-        self.tree
-            .set_hidden(self.header.validate, read_only || cannot_open);
+            .set_hidden(self.header.save, read_only || cannot_open || !saving);
         self.tree.set_hidden(self.header.nav, cannot_open);
         let opens_run = self.prepare_opens_run();
         self.tree
@@ -983,20 +1024,14 @@ impl WorkflowScreen {
                 ),
                 Action::Pause
                 | Action::Cancel
+                | Action::Decline
                 | Action::ConfirmCancel
                 | Action::Approve(..)
                 | Action::Retry(_)
                 | Action::Repair
                 | Action::Reconcile(_)
                 | Action::Focus(_)
-                | Action::Answer(_) => self.tree.set_enabled(
-                    *id,
-                    !self.demo
-                        && self.channel.is_some()
-                        && self.view.can_control
-                        && !self.view.deferred
-                        && self.run_accepts(action),
-                ),
+                | Action::Answer(_) => self.tree.set_enabled(*id, self.refusal(action).is_none()),
                 _ => {}
             }
         }
@@ -1045,9 +1080,64 @@ impl WorkflowScreen {
         id
     }
 
+    fn zoom_buttons(&mut self, toolbar: WidgetId) {
+        for (title, action, name) in [
+            ("−", Action::Zoom(-0.1), "縮小"),
+            ("＋", Action::Zoom(0.1), "拡大"),
+            ("全体", Action::Fit, "全体を表示"),
+        ] {
+            let id = self.tree.insert(
+                Some(toolbar),
+                emphasis::button(title, Emphasis::Quiet)
+                    .control_size(ControlSize::Small)
+                    .tooltip(format!("キャンバスを{name}")),
+            );
+            self.tree
+                .set_accessible_label(id, format!("キャンバスを{name}"));
+            self.actions.push((id, action));
+            if name == "縮小" {
+                let percent = self
+                    .tree
+                    .insert(Some(toolbar), Text::Note.label(self.zoom_text()));
+                self.tree
+                    .set_accessible_label(percent, format!("表示倍率 {}", self.zoom_text()));
+            }
+        }
+    }
+
+    /// A narrow window's zoom: one menu titled with the current zoom.
+    fn zoom_menu(&mut self, toolbar: WidgetId) {
+        let items = vec![
+            (
+                MenuItem::new("縮小").enabled(self.zoom > 0.5),
+                Action::Zoom(-0.1),
+            ),
+            (
+                MenuItem::new("拡大").enabled(self.zoom < 1.5),
+                Action::Zoom(0.1),
+            ),
+            (MenuItem::new("全体を表示"), Action::Fit),
+        ];
+        let (items, actions): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        let menu = self.tree.insert(
+            Some(toolbar),
+            PullDownButton::new(format!("表示 {}", self.zoom_text()), items)
+                .control_size(control_size(ControlSize::Small)),
+        );
+        self.tree
+            .set_accessible_label(menu, format!("キャンバスの表示倍率 {}", self.zoom_text()));
+        self.menus.push((menu, actions));
+    }
+
+    fn zoom_text(&self) -> String {
+        format!("{}%", (self.zoom * 100.0).round() as u32)
+    }
+
     fn build_body(&mut self, text: &mut TextStore) {
         self.sync_views(text);
         self.clear(self.header.toolbar, text);
+        self.clear(self.header.panes, text);
+        self.pane_switch = None;
         self.clear(self.body, text);
         self.canvas_host = None;
         self.canvas = None;
@@ -1062,7 +1152,7 @@ impl WorkflowScreen {
                     .align_items(AlignItems::CENTER),
             );
             self.button(bar, "← ワークフローへ戻る", Action::ClosePreview);
-            self.label(bar, title, 17.0, false);
+            self.label(bar, title, Words::Title);
             let pane = self.tree.insert(
                 Some(self.body),
                 Container::new(style::column()).padding(crate::appearance::space(20.0)),
@@ -1070,8 +1160,7 @@ impl WorkflowScreen {
             self.label(
                 pane,
                 "読み取り専用 · 内容を選択してコピーできます",
-                11.0,
-                true,
+                Words::Note,
             );
             let view = self.tree.insert(
                 Some(pane),
@@ -1091,17 +1180,16 @@ impl WorkflowScreen {
                     .padding(crate::appearance::space(32.0))
                     .gap(crate::appearance::space(16.0)),
             );
-            self.label(content, "ワークフローを開けませんでした", 24.0, false);
+            self.label(content, "ワークフローを開けませんでした", Words::Title);
             self.label(
                 content,
                 self.view
                     .notice
                     .clone()
                     .unwrap_or_else(|| "実行サービスに接続できません".into()),
-                14.0,
-                true,
+                Words::Explain,
             );
-            self.label(content,"保存済みのデータは上書きしていません。原因を解消して、NoaからOpen Workflowをもう一度開いてください。",13.0,true);
+            self.label(content,"保存済みのデータは上書きしていません。原因を解消して、NoaからOpen Workflowをもう一度開いてください。",Words::Explain);
             self.status();
             return;
         }
@@ -1116,12 +1204,9 @@ impl WorkflowScreen {
                 ScrollView::new(style::fill()).vertical(true),
             );
             self.tree.set_autosave_name(scroll, "workflow/planning");
-            let content = self.tree.insert(
-                Some(scroll),
-                Container::column()
-                    .padding(crate::appearance::space(24.0))
-                    .gap(crate::appearance::space(12.0)),
-            );
+            let content = self
+                .tree
+                .insert(Some(scroll), Container::new(style::pane(24.0, 12.0)));
             self.inspector = Some(content);
             self.build_inspector(text);
             self.status();
@@ -1135,6 +1220,13 @@ impl WorkflowScreen {
             self.button(toolbar, "元に戻す", Action::Undo);
             self.button(toolbar, "やり直す", Action::Redo);
             self.button(toolbar, "整列", Action::Arrange);
+            let validate = self.tree.insert(
+                Some(toolbar),
+                emphasis::button("フローを検査", Emphasis::Normal)
+                    .control_size(ControlSize::Small)
+                    .tooltip("型・接続・到達性・承認条件・上限を確認します"),
+            );
+            self.actions.push((validate, Action::Validate));
             self.divider(toolbar);
         } else if !self.is_saved_run() {
             self.button(toolbar, "再接続", Action::Refresh);
@@ -1155,32 +1247,34 @@ impl WorkflowScreen {
                 if !self.view.deferred
                     && !matches!(state, NodeState::Succeeded | NodeState::Canceled)
                 {
-                    self.button(toolbar, "停止", Action::Cancel);
+                    let stop = self.tree.insert(
+                        Some(toolbar),
+                        destructive::button("実行を停止…").control_size(ControlSize::Small),
+                    );
+                    destructive::set_armed(&mut self.tree, stop, false);
+                    self.tree
+                        .set_accessible_label(stop, "この実行を停止する（確認があります）");
+                    self.actions.push((stop, Action::Cancel));
                 }
             }
             self.divider(toolbar);
         } else {
             self.divider(toolbar);
         }
-        self.quiet_button(toolbar, "−", Action::Zoom(-0.1));
-        self.label(
-            toolbar,
-            format!("{}%", (self.zoom * 100.0).round() as u32),
-            11.0,
-            true,
-        );
-        self.quiet_button(toolbar, "＋", Action::Zoom(0.1));
-        self.quiet_button(toolbar, "全体", Action::Fit);
         if self.narrow {
-            self.button(
-                toolbar,
-                if self.detail_only {
-                    "キャンバス"
-                } else {
-                    "詳細"
-                },
-                Action::Details,
+            let panes = self.tree.insert(
+                Some(self.header.panes),
+                SegmentedControl::new(["キャンバス", "詳細"], SegmentMode::SelectOne)
+                    .control_size(control_size(ControlSize::Regular))
+                    .with_selected(&[usize::from(self.detail_only)]),
             );
+            self.tree.set_accessible_label(panes, "表示する領域");
+            self.pane_switch = Some(panes);
+        }
+        if !self.narrow {
+            self.zoom_buttons(toolbar);
+        } else if !self.detail_only {
+            self.zoom_menu(toolbar);
         }
         let row = self.tree.insert(
             Some(self.body),
@@ -1210,13 +1304,16 @@ impl WorkflowScreen {
             self.tree.set_autosave_name(host, "workflow/canvas");
             self.canvas_host = Some(host);
             self.build_canvas(text);
+            if self.narrow {
+                self.decision_strip(column);
+            }
             let legend = self.legend();
             if !legend.is_empty() {
                 let line = self.tree.insert(
                     Some(column),
                     Container::row().padding(crate::appearance::space(8.0)),
                 );
-                self.label(line, legend, 11.0, true);
+                self.label(line, legend, Words::Note);
             }
         }
         if !self.narrow || self.detail_only {
@@ -1225,7 +1322,12 @@ impl WorkflowScreen {
                 Container::new(Style {
                     flex_direction: FlexDirection::Column,
                     flex_grow: if self.narrow { 1.0 } else { 0.0 },
-                    flex_shrink: 0.0,
+                    flex_shrink: if self.narrow { 1.0 } else { 0.0 },
+                    flex_basis: if self.narrow {
+                        length(0.0)
+                    } else {
+                        noa_gpui_core::style::auto()
+                    },
                     size: LayoutSize {
                         width: if self.narrow {
                             noa_gpui_core::style::auto()
@@ -1246,12 +1348,9 @@ impl WorkflowScreen {
                 .tree
                 .insert(Some(pane), ScrollView::new(style::fill()).vertical(true));
             self.tree.set_autosave_name(scroll, "workflow/inspector");
-            let content = self.tree.insert(
-                Some(scroll),
-                Container::column()
-                    .padding(crate::appearance::space(18.0))
-                    .gap(crate::appearance::space(10.0)),
-            );
+            let content = self
+                .tree
+                .insert(Some(scroll), Container::new(style::pane(18.0, 10.0)));
             let dock = self.tree.insert(Some(pane), Container::column());
             self.divider_line(dock);
             let decision = self.tree.insert(
@@ -1272,6 +1371,46 @@ impl WorkflowScreen {
         self.status();
     }
 
+    /// A narrow window shows the canvas or the detail. While the canvas is
+    /// shown, the stage waiting on the person and the way to its decision stay
+    /// in one line below it.
+    fn decision_strip(&mut self, column: WidgetId) {
+        if self.tab != Tab::Run || self.preparing_run {
+            return;
+        }
+        let Some(id) = self.attention_node() else {
+            return;
+        };
+        let Some(run) = self.view.run.as_ref() else {
+            return;
+        };
+        let (Some(node), Some(state)) = (run.definition.node(&id), run.nodes.get(&id)) else {
+            return;
+        };
+        let title = node.title.clone();
+        let look = style::state_look(state.state);
+        let next = match (state.state, node.kind) {
+            _ if self.is_saved_run() => "工程の詳細と根拠を見る",
+            (NodeState::Waiting, NodeKind::Approval) => "根拠を確認して承認へ",
+            (NodeState::Waiting, _) => "質問を読んで回答へ",
+            (NodeState::Failed, _) => "失敗の内容と再試行へ",
+            _ => "外部処理の状態を確認へ",
+        };
+        let strip = self.tree.insert(
+            Some(column),
+            Container::wrapping_row(10.0, 6.0)
+                .padding(crate::appearance::space(10.0))
+                .align_items(AlignItems::CENTER)
+                .background(Role::Surface),
+        );
+        state_mark(&mut self.tree, strip, look);
+        self.tree
+            .insert(Some(strip), Text::Body.label(title.clone()));
+        let open = self.primary_button(strip, format!("{next} →"), Action::Select(id));
+        self.tree
+            .set_accessible_label(open, format!("{title}: {next}（詳細を開きます）"));
+    }
+
     fn shown_definition(&self) -> &WorkflowDefinition {
         if self.tab == Tab::Build || self.preparing_run {
             &self.editor.definition
@@ -1288,7 +1427,7 @@ impl WorkflowScreen {
         if self.tab == Tab::Build {
             parts.push("● 出力 → ○ 入力 でつなぐ");
         } else if self.view.run.is_some() && !self.preparing_run {
-            parts.push("濃い線: 受け渡し済み");
+            parts.push("実線: 受け渡し済み  ·  点線: 未着手");
         }
         let definition = self.shown_definition();
         if definition
@@ -1301,7 +1440,23 @@ impl WorkflowScreen {
         parts.join("  ·  ")
     }
 
+    /// Selects the stage that needs a person when nothing is selected, so the
+    /// canvas and the detail always show the same stage as selected.
+    fn adopt_attention(&mut self) {
+        if self.tab != Tab::Run || self.preparing_run {
+            return;
+        }
+        if self.selected_run.is_some() && !self.selection_followed {
+            return;
+        }
+        if let Some(id) = self.attention_node() {
+            self.selected_run = Some(id);
+            self.selection_followed = true;
+        }
+    }
+
     fn build_canvas(&mut self, text: &mut TextStore) {
+        self.adopt_attention();
         let Some(host) = self.canvas_host else {
             return;
         };
@@ -1345,6 +1500,7 @@ impl WorkflowScreen {
                 selected,
                 source: self.editor.source.as_deref(),
                 zoom: self.zoom,
+                text_scale: crate::appearance::font(1.0),
                 editable: self.tab == Tab::Build,
                 flagged: &if self.tab == Tab::Build {
                     definition
@@ -1447,14 +1603,15 @@ impl WorkflowScreen {
             return false;
         };
         let (w, h) = canvas::extent(&run.definition);
+        let scale = self.canvas_scale();
         let card = Rect::new(
-            node.position.x * self.zoom,
-            node.position.y * self.zoom,
-            canvas::CARD_W * self.zoom,
-            canvas::CARD_H * self.zoom,
+            node.position.x * scale,
+            node.position.y * scale,
+            canvas::CARD_W * scale,
+            canvas::CARD_H * scale,
         );
-        let max_x = (w * self.zoom - view.width).max(0.0);
-        let max_y = (h * self.zoom - view.height).max(0.0);
+        let max_x = (w * scale - view.width).max(0.0);
+        let max_y = (h * scale - view.height).max(0.0);
         let mut target = current;
         if card.x < current.x || card.x + card.width > current.x + view.width {
             target.x = (card.x - 24.0).clamp(0.0, max_x);
@@ -1469,6 +1626,11 @@ impl WorkflowScreen {
         self.tree
             .update::<ScrollView, _>(host, |scroll, cx| scroll.set_scroll_position(cx, target));
         true
+    }
+
+    /// Canvas units to window points: the person's zoom times the text scale.
+    fn canvas_scale(&self) -> f32 {
+        self.zoom * crate::appearance::font(1.0)
     }
 
     fn decision_host(&self, fallback: WidgetId) -> WidgetId {
@@ -1500,8 +1662,8 @@ impl WorkflowScreen {
             .cloned();
         if let Some(node) = node {
             self.section(host, "工程設定");
-            self.label(host, node.kind.label(), 17.0, false);
-            self.label(host, node.kind.description(), 12.0, true);
+            self.label(host, node.kind.label(), Words::Title);
+            self.label(host, node.kind.description(), Words::Note);
             if !self.form.dirty || self.form.node.as_deref() != Some(&node.id) {
                 self.form = Form {
                     node: Some(node.id.clone()),
@@ -1515,7 +1677,7 @@ impl WorkflowScreen {
             }
             self.input(host, "名前", self.form.title.clone(), Field::Title);
             if node.kind.uses_agent() {
-                self.label(host, "担当エージェント", 11.0, true);
+                self.label(host, "担当エージェント", Words::Note);
                 let selected = AgentChoice::PROVIDERS
                     .iter()
                     .position(|p| *p == self.form.agent.provider)
@@ -1536,7 +1698,7 @@ impl WorkflowScreen {
                     self.form.agent.model.clone().unwrap_or_default(),
                     Field::Model,
                 );
-                self.label(host, "推論の強さ（effort）", 11.0, true);
+                self.label(host, "推論の強さ（effort）", Words::Note);
                 let levels = AgentChoice::efforts(&self.form.agent.provider);
                 let selected = self
                     .form
@@ -1555,7 +1717,7 @@ impl WorkflowScreen {
                 );
                 self.tree.set_accessible_label(effort, "推論の強さ");
                 self.fields.push((effort, Field::Effort));
-                self.label(host, "autoは開始時に一度だけ検出します。開始後の担当・モデル・effortは再試行でも固定されます。", 11.0, true);
+                self.label(host, "autoは開始時に一度だけ検出します。開始後の担当・モデル・effortは再試行でも固定されます。", Words::Note);
             }
             self.area(
                 host,
@@ -1592,33 +1754,36 @@ impl WorkflowScreen {
                 .cloned()
                 .collect();
             if edges.is_empty() {
-                self.label(host, "接続がありません", 12.0, true);
+                self.label(host, "接続がありません", Words::Note);
             }
             for edge in edges {
                 let from = self
                     .editor
                     .definition
                     .node(&edge.from)
-                    .map_or(edge.from.as_str(), |n| n.title.as_str());
+                    .map_or_else(|| edge.from.clone(), |n| n.title.clone());
                 let to = self
                     .editor
                     .definition
                     .node(&edge.to)
-                    .map_or(edge.to.as_str(), |n| n.title.as_str());
+                    .map_or_else(|| edge.to.clone(), |n| n.title.clone());
                 self.label(
                     host,
-                    format!("{from} → {to}\n{}", edge.artifact.label()),
-                    11.0,
-                    true,
+                    format!("{from} → {to}\n受け渡し: {}", edge.artifact.label()),
+                    Words::Note,
                 );
-                self.button(
+                let disconnect = self.button(
                     host,
                     "この接続を解除",
-                    Action::Disconnect(edge.from, edge.to),
+                    Action::Disconnect(edge.from.clone(), edge.to.clone()),
                 );
+                self.tree
+                    .set_accessible_label(disconnect, format!("{from} → {to} の接続を解除"));
             }
             if node.kind != NodeKind::PullRequest {
-                self.button(host, "この工程から接続", Action::Source(node.id.clone()));
+                let source = self.button(host, "この工程から接続", Action::Source(node.id.clone()));
+                self.tree
+                    .set_accessible_label(source, format!("{} から接続を始める", node.title));
             }
             if let Some(source) = self.editor.source.clone()
                 && source != node.id
@@ -1629,10 +1794,14 @@ impl WorkflowScreen {
                     Action::Connect(node.id.clone()),
                 );
             }
-            self.button(host, "工程を削除", Action::Delete(node.id));
+            let delete = self.button(host, "工程を削除", Action::Delete(node.id));
+            self.tree.set_accessible_label(
+                delete,
+                format!("{} を削除（元に戻すで復元できます）", node.title),
+            );
         } else {
             self.section(host, "実行ポリシー");
-            self.label(host, "自律性に境界を", 17.0, false);
+            self.label(host, "自律性に境界を", Words::Title);
             let d = &self.editor.definition;
             if !self.form.dirty || self.form.node.is_some() {
                 self.form = Form {
@@ -1672,7 +1841,7 @@ impl WorkflowScreen {
                 self.form.cost.clone(),
                 Field::Cost,
             );
-            self.label(host,"費用が取得できないエージェントでは上限を保証できません。上限を設定すると、費用不明の状態では開始を保留します。",11.0,true);
+            self.label(host,"費用が取得できないエージェントでは上限を保証できません。上限を設定すると、費用不明の状態では開始を保留します。",Words::Note);
             self.button(host, "設定を適用", Action::Apply);
             self.section(host, "検査結果");
             let issues = self.editor.definition.validate();
@@ -1702,7 +1871,7 @@ impl WorkflowScreen {
                             .map_or(id.clone(), |node| node.title.clone())
                     },
                 );
-                self.label(host, format!("{subject}: {}", issue.message), 12.0, false);
+                self.label(host, format!("{subject}: {}", issue.message), Words::Body);
             }
             if self.editor.conflict {
                 self.button(host, "保存済みの内容に戻す", Action::Reload);
@@ -1722,12 +1891,11 @@ impl WorkflowScreen {
                     Action::ApplyPreset(index),
                 );
             }
-            self.label(host, "計画・実装・レビュー・検証の担当設定だけを保存します。読み込み後はフローを保存して適用してください。", 11.0, true);
+            self.label(host, "計画・実装・レビュー・検証の担当設定だけを保存します。読み込み後はフローを保存して適用してください。", Words::Note);
             self.label(
                 host,
                 "編集内容は保存後の新しい実行に使われます。実行中の定義と承認対象は固定されます。",
-                11.0,
-                true,
+                Words::Note,
             );
         }
     }
@@ -1749,41 +1917,110 @@ impl WorkflowScreen {
                 .is_some_and(|plan| plan.active())
     }
 
+    /// Why the request cannot be handed to Noa now (an empty request aside), or
+    /// None when it can.
+    fn generate_refusal(&self) -> Option<&'static str> {
+        if self.demo {
+            Some("デモではエージェントを起動しないため、工程の作成と実行の開始はできません。")
+        } else if self.channel.is_none() {
+            Some("実行サービスに接続していないため、工程の作成を依頼できません。")
+        } else if !self.view.can_control {
+            Some("別の実行サービスを監視中です。操作権が移るまで依頼できません。")
+        } else if self.planning_busy() {
+            Some("Noaが工程を作成しています。完了または中止を待ってください。")
+        } else if !self.can_start_run() {
+            Some("以前の実行が終わっていないため、新しい工程の作成は依頼できません。")
+        } else if self.start_pending {
+            Some("実行の開始を確定しています。")
+        } else if self.editor.conflict || self.editor.pending_save.is_some() {
+            Some("保存の確定と保存競合の解消を待っています。")
+        } else {
+            None
+        }
+    }
+
+    /// The request field is read as it is typed; the rest only change with a rebuild.
     fn can_generate(&self) -> bool {
-        !self.demo
-            && self.channel.is_some()
-            && self.view.can_control
-            && self.can_start_run()
-            && !self.start_pending
-            && !self.editor.conflict
-            && self.editor.pending_save.is_none()
-            && !self.objective.trim().is_empty()
+        self.generate_refusal().is_none() && !self.objective.trim().is_empty()
     }
 
     /// The engine refuses these on a paused or canceling run, and a repair
-    /// once its budget is spent. Disable them rather than offer a refusal.
-    fn run_accepts(&self, action: &Action) -> bool {
-        let Some(run) = self.view.run.as_ref() else {
-            return true;
-        };
+    /// once its budget is spent: disable them, and say why, rather than offer
+    /// a refusal.
+    fn run_refusal(&self, action: &Action) -> Option<String> {
+        let run = self.view.run.as_ref()?;
+        let kind = |id: &str| run.definition.node(id).map(|node| node.kind);
+        let refused = |reason: &str| Some(reason.to_owned());
         match action {
-            Action::Approve(..) => !run.pause_requested && !run.cancel_requested,
-            Action::Retry(id) => {
-                let kind = |id: &str| run.definition.node(id).map(|node| node.kind);
-                !run.cancel_requested
-                    // A retry waits until no other worker can still report.
-                    && !run.nodes.values().any(|node| {
-                        node.state.active() && kind(&node.node_id) != Some(NodeKind::Approval)
-                    })
-                    && (kind(id) != Some(NodeKind::PullRequest)
-                        || run.nodes.get(id).is_some_and(|node| node.retryable))
+            Action::Approve(..) if run.cancel_requested => {
+                refused("停止を要求した実行は承認できません。")
             }
-            Action::Repair => {
-                !run.cancel_requested
-                    && run.repair_attempts < run.definition.limits.max_repair_attempts
+            Action::Approve(..) if run.pause_requested => {
+                refused("一時停止中は承認できません。再開してから承認してください。")
             }
-            _ => true,
+            Action::Retry(_) | Action::Repair if run.cancel_requested => {
+                refused("停止を要求した実行は再試行・修正できません。")
+            }
+            // A retry waits until no other worker can still report.
+            Action::Retry(_)
+                if run.nodes.values().any(|node| {
+                    node.state.active() && kind(&node.node_id) != Some(NodeKind::Approval)
+                }) =>
+            {
+                refused("動作中の工程があります。終了または照合を待ってから再試行してください。")
+            }
+            Action::Retry(id)
+                if kind(id) == Some(NodeKind::PullRequest)
+                    && !run.nodes.get(id).is_some_and(|node| node.retryable) =>
+            {
+                refused(
+                    "PR操作が始まっていた可能性があります。未実行を確認してから再試行してください。",
+                )
+            }
+            Action::Repair if run.repair_attempts >= run.definition.limits.max_repair_attempts => {
+                Some(format!(
+                    "修正の上限（{}回）に達しました。成果と未解決事項を確認してください。",
+                    run.definition.limits.max_repair_attempts
+                ))
+            }
+            _ => None,
         }
+    }
+
+    /// Why `action` on the run cannot be taken now, or None when it can.
+    fn refusal(&self, action: &Action) -> Option<String> {
+        if matches!(action, Action::Cancel | Action::Decline) {
+            // These only open the confirmation, which names any refusal of the stop.
+            return self
+                .view
+                .run
+                .as_ref()
+                .is_some_and(|run| run.cancel_requested)
+                .then(|| "停止を要求済みです。外部処理の終了を待っています。".into());
+        }
+        if self.demo {
+            return Some(
+                match action {
+                    Action::Approve(..) => "デモでは承認・PR作成を行いません。",
+                    Action::Retry(_) | Action::Repair => "デモでは再試行・修正を行いません。",
+                    Action::Answer(_) => "デモでは回答を送りません。",
+                    _ => "デモでは実行を操作しません。",
+                }
+                .into(),
+            );
+        }
+        if self.channel.is_none() {
+            return Some("実行サービスに接続していないため操作できません。".into());
+        }
+        if !self.view.can_control {
+            return Some("別の実行サービスを監視中です。操作権が移るまで操作できません。".into());
+        }
+        if self.view.deferred {
+            return Some(
+                "保存済みの実行を閲覧中です。「以前の実行を再開」で再開すると操作できます。".into(),
+            );
+        }
+        self.run_refusal(action)
     }
 
     fn can_start_run(&self) -> bool {
@@ -1798,7 +2035,7 @@ impl WorkflowScreen {
 
     fn build_planning_status(&mut self, host: WidgetId, apply_primary: bool) {
         if self.generation_pending {
-            self.label(host, "Noaに計画の作成を依頼しています…", 14.0, false);
+            self.label(host, "Noaに計画の作成を依頼しています…", Words::Body);
         }
         let Some(plan) = self.view.planning.clone() else {
             return;
@@ -1813,8 +2050,8 @@ impl WorkflowScreen {
             NodeState::Paused => "計画作成を一時停止しています",
             NodeState::Canceled => "計画作成を中止しました",
         };
-        self.label(host, state, 17.0, false);
-        self.label(host, &plan.message, 13.0, true);
+        self.label(host, state, Words::Title);
+        self.label(host, &plan.message, Words::Explain);
         if self.objective != plan.objective {
             self.label(
                 host,
@@ -1827,8 +2064,7 @@ impl WorkflowScreen {
                     },
                     clipped(&plan.objective, 240),
                 ),
-                13.0,
-                false,
+                Words::Body,
             );
         }
         if plan.active() {
@@ -1845,8 +2081,7 @@ impl WorkflowScreen {
                     definition.nodes.len(),
                     definition.edges.len(),
                 ),
-                15.0,
-                false,
+                Words::Body,
             );
             self.button(
                 host,
@@ -1858,30 +2093,26 @@ impl WorkflowScreen {
                 self.label(
                     host,
                     "生成した計画を確認して、現在の工程に適用できます。適用前の工程は「元に戻す」で復元できます。",
-                    12.0,
-                    true,
+                    Words::Note,
                 );
                 if self.objective != plan.objective {
                     self.label(
                         host,
                         "依頼は生成時から変更されています。適用しても編集した依頼を保ちます。生成時の依頼と比較し、必要な工程を調整してください。",
-                        12.0,
-                        true,
+                        Words::Note,
                     );
                 }
             } else if self.editor.matches(definition) && !self.form.dirty {
                 self.label(
                     host,
                     "計画を工程に反映しました。各工程の指示や担当、接続を編集し、必要な工程を追加できます。",
-                    12.0,
-                    true,
+                    Words::Note,
                 );
             } else {
                 self.label(
                     host,
                     "現在の工程には生成結果からの変更があります。生成した計画をもう一度適用することもできます。",
-                    12.0,
-                    true,
+                    Words::Note,
                 );
             }
             let title = if applied {
@@ -1907,10 +2138,9 @@ impl WorkflowScreen {
         self.label(
             host,
             format!("{} · {}", previous.id, previous.state.label()),
-            12.0,
-            false,
+            Words::Body,
         );
-        self.label(host, clipped(&previous.objective, 240), 11.0, true);
+        self.label(host, clipped(&previous.objective, 240), Words::Note);
         self.label(
                 host,
                 if can_start {
@@ -1922,8 +2152,7 @@ impl WorkflowScreen {
                 } else {
                     "このタスクは未開始です。以前の実行に動作中・判断待ちの工程があるため、新しい実行は開始できません。"
                 },
-                11.0,
-                true,
+                Words::Note,
             );
         if can_start {
             self.button(host, "以前の実行を表示", Action::SavedRun);
@@ -1935,10 +2164,30 @@ impl WorkflowScreen {
     fn build_run_inspector(&mut self, host: WidgetId) {
         if self.confirm_cancel {
             self.section(host, "停止の確認");
-            self.label(host, "この実行を停止しますか？", 20.0, false);
-            self.label(host,"動作中の工程には中断を要求します。外部処理の終了を確認するまで停止済みとは扱いません。成果物と履歴は残ります。",12.0,true);
-            self.button(host, "停止を要求する", Action::ConfirmCancel);
-            self.button(host, "実行に戻る", Action::Cancel);
+            self.label(host, "この実行を停止しますか？", Words::Title);
+            self.label(host,"停止した実行は再開できません。動作中の工程には中断を要求し、外部処理の終了を確認するまで停止済みとは扱いません。成果物と履歴は残ります。",Words::Note);
+            if let Some(run) = &self.view.run
+                && run.nodes.values().any(|node| {
+                    node.state == NodeState::Waiting
+                        && run.definition.node(&node.node_id).map(|n| n.kind)
+                            == Some(NodeKind::Approval)
+                })
+            {
+                self.label(
+                    host,
+                    "判断待ちの承認は行われず、PRは作成されません。",
+                    Words::Note,
+                );
+            }
+            let row = self.decision_row(host);
+            let stop = self
+                .tree
+                .insert(Some(row), destructive::button("この実行を停止"));
+            destructive::set_armed(&mut self.tree, stop, true);
+            self.actions.push((stop, Action::ConfirmCancel));
+            let keep = self.button(row, "実行に戻る", Action::KeepRunning);
+            self.tree.set_focus(Some(keep));
+            self.refusals(host, &[Action::ConfirmCancel]);
             return;
         }
         let run = self.view.run.clone();
@@ -1968,17 +2217,16 @@ impl WorkflowScreen {
                 );
                 self.build_previous_run(host, previous, can_start);
             }
-            self.label(host, "依頼から工程を作成", 20.0, false);
+            self.label(host, "依頼から工程を作成", Words::Title);
             if let Some(origin) = self.origin_task.clone() {
                 self.label(
                     host,
                     format!("元タスク: {} · {}", origin.task, origin.title),
-                    13.0,
-                    false,
+                    Words::Body,
                 );
                 self.button(host, "Tasksで元タスクを開く", Action::OpenTask);
             }
-            self.label(host,"達成したいことを伝えると、Noaのオーケストレーターが必要な工程、各工程の指示、接続をまとめて作成します。生成後も細かな変更や工程の追加ができます。",14.0,true);
+            self.label(host,"達成したいことを伝えると、Noaのオーケストレーターが必要な工程、各工程の指示、接続をまとめて作成します。生成後も細かな変更や工程の追加ができます。",Words::Explain);
             self.area(
                 host,
                 "達成したいこと・完了条件",
@@ -1986,24 +2234,20 @@ impl WorkflowScreen {
                 Field::Objective,
                 7,
             );
-            if start_ready || candidate || blocked {
+            let refusal = self.generate_refusal();
+            if start_ready || candidate || blocked || refusal.is_some() {
                 self.button(host, "Noaに工程を作成してもらう", Action::Generate);
             } else {
                 self.primary_button(host, "Noaに工程を作成してもらう", Action::Generate);
             }
-            if self.demo {
-                self.label(
-                    host,
-                    "デモではエージェントを起動しないため、工程の作成と実行の開始はできません。",
-                    11.0,
-                    true,
-                );
+            if let Some(reason) = refusal {
+                self.label(host, reason, Words::Note);
             }
-            self.label(host, "ここでは計画を作成します。工程を確認して保存し、「このフローで開始」を押すと実行が始まります。", 12.0, true);
+            self.label(host, "ここでは計画を作成します。工程を確認して保存し、「このフローで開始」を押すと実行が始まります。", Words::Note);
             self.build_planning_status(host, !start_ready);
             self.section(host, "工程の確認と実行");
             self.button(host, "工程を確認・編集", Action::Tab(Tab::Build));
-            self.label(host, "手動で工程を調整して開始することもできます。実行時は独立した作業領域で作業し、PR作成の前に変更と検証結果を確認できます。", 12.0, true);
+            self.label(host, "手動で工程を調整して開始することもできます。実行時は独立した作業領域で作業し、PR作成の前に変更と検証結果を確認できます。", Words::Note);
             let start = if start_ready {
                 self.primary_button(host, "このフローで開始", Action::Start)
             } else {
@@ -2011,13 +2255,13 @@ impl WorkflowScreen {
             };
             self.tree.set_enabled(start, start_ready);
             if self.editor.dirty() || self.form.dirty {
-                self.label(host, "先に編集内容を保存してください。", 12.0, true);
+                self.label(host, "先に編集内容を保存してください。", Words::Note);
             }
             if !blocked && let Some(previous) = &run {
                 self.build_previous_run(host, previous, can_start);
             }
             if let Connection::Disconnected(message) = &self.view.connection {
-                self.label(host, message.clone(), 11.0, true);
+                self.label(host, message.clone(), Words::Note);
             }
             return;
         }
@@ -2026,10 +2270,10 @@ impl WorkflowScreen {
         };
         if let Some(reason) = &run.limit_reason {
             self.state_row(host, None, Look::new(Tone::Critical, "! 上限に達しました"));
-            self.label(host, reason, 12.0, false);
+            self.label(host, reason, Words::Body);
         }
         if self.view.deferred {
-            self.label(host, "保存済みの実行を閲覧しています。このウィンドウからは自動再開しません。「以前の実行を再開」を押すと、この保存済みの工程が動作します。", 12.0, true);
+            self.label(host, "保存済みの実行を閲覧しています。このウィンドウからは自動再開しません。「以前の実行を再開」を押すと、この保存済みの工程が動作します。", Words::Note);
         }
         if self.origin_task.is_some() || self.has_ember_draft {
             self.button(
@@ -2046,36 +2290,21 @@ impl WorkflowScreen {
             self.label(
                 host,
                 format!("元タスク: {} · {}", origin.task, origin.title),
-                12.0,
-                false,
+                Words::Body,
             );
             self.button(host, "Tasksで元タスクを開く", Action::OpenTask);
         }
-        let id = self.selected_run.clone().or_else(|| {
-            run.nodes
-                .values()
-                .find(|n| {
-                    matches!(
-                        n.state,
-                        NodeState::Waiting | NodeState::Failed | NodeState::Uncertain
-                    )
-                })
-                .map(|n| n.node_id.clone())
-        });
-        match id {
+        self.adopt_attention();
+        match self.selected_run.clone() {
             Some(id) => self.build_node_detail(host, &run, id),
             None => {
-                self.label(host, &run.objective, 12.0, true);
+                self.label(host, &run.objective, Words::Note);
                 self.label(
                     host,
                     "工程を選ぶと、進行状況と成果物を確認できます。",
-                    12.0,
-                    true,
+                    Words::Note,
                 );
             }
-        }
-        if can_start {
-            self.button(host, "次の実行を準備", Action::Select(String::new()));
         }
         self.section(host, "実行の詳細");
         self.label(
@@ -2086,8 +2315,7 @@ impl WorkflowScreen {
                 short(&run.target.head_sha),
                 run.definition.revision
             ),
-            11.0,
-            true,
+            Words::Note,
         );
         self.label(
             host,
@@ -2100,20 +2328,18 @@ impl WorkflowScreen {
                     |c| format!("${:.3}", c as f64 / 1_000_000.0)
                 )
             ),
-            11.0,
-            true,
+            Words::Note,
         );
         for node in &run.definition.nodes {
             if node.kind.uses_agent() {
                 self.label(
                     host,
                     format!("{}: {}", node.title, node.agent.label()),
-                    11.0,
-                    true,
+                    Words::Note,
                 );
             }
         }
-        self.label(host, "結果の出所: Workflow の構造化エージェント報告。Review/Verify ウィジェットのセッションとは別の実行です。", 11.0, true);
+        self.label(host, "結果の出所: Workflow の構造化エージェント報告。Review/Verify ウィジェットのセッションとは別の実行です。", Words::Note);
     }
 
     fn build_node_detail(&mut self, host: WidgetId, run: &workflow::model::Run, id: String) {
@@ -2121,7 +2347,7 @@ impl WorkflowScreen {
             return;
         };
         self.section(host, "選択中の工程");
-        self.label(host, &node.title, 17.0, false);
+        self.label(host, &node.title, Words::Title);
         let look = style::state_look(state.state);
         self.state_row(
             host,
@@ -2131,117 +2357,16 @@ impl WorkflowScreen {
                 format!("{} · 試行 {}", look.label, state.attempt),
             ),
         );
-        self.label(host, &state.message, 12.0, true);
+        self.label(host, &state.message, Words::Note);
         if node.kind == NodeKind::Approval && state.state == NodeState::Waiting {
-            self.section(host, "この変更の根拠");
-            for candidate in &run.definition.nodes {
-                if matches!(
-                    candidate.kind,
-                    NodeKind::Implement | NodeKind::Review | NodeKind::Verify
-                ) && let Some(result) = run.nodes.get(&candidate.id)
-                {
-                    self.state_row(
-                        host,
-                        Some(candidate.title.clone()),
-                        style::state_look(result.state),
-                    );
-                    for output in &result.outputs {
-                        self.label(host, clipped(&output.summary, 700), 11.0, true);
-                        self.evidence_buttons(host, output, None);
-                        if let Some(publication) = output.data.get("publication") {
-                            self.section(host, "公開内容");
-                            self.label(
-                                host,
-                                publication
-                                    .get("title")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("PRタイトル未確定"),
-                                13.0,
-                                false,
-                            );
-                            self.label(
-                                host,
-                                format!(
-                                    "公開先: {}\n{} → {}",
-                                    publication
-                                        .get("repository")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("未確定"),
-                                    publication
-                                        .get("branch")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("未確定"),
-                                    publication
-                                        .get("base")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("未確定")
-                                ),
-                                11.0,
-                                true,
-                            );
-                            self.label(
-                                host,
-                                clipped(
-                                    publication
-                                        .get("body")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("PR本文未確定"),
-                                    400,
-                                ),
-                                11.0,
-                                true,
-                            );
-                            if let Some(body) = publication.get("body").and_then(|v| v.as_str()) {
-                                self.button(
-                                    host,
-                                    "公開するPR本文を読む",
-                                    Action::PreviewText("公開するPR本文".into(), body.into()),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            let dock = self.decision_host(host);
-            self.section(dock, "承認");
-            self.label(
-                dock,
-                format!("承認対象: {}", run.target.digest()),
-                10.0,
-                true,
-            );
-            let publishes = run
-                .definition
-                .nodes
-                .iter()
-                .any(|n| n.kind == NodeKind::PullRequest);
-            self.label(dock,if publishes {"承認後、この対象版からブランチを公開してPRを作成します。変更が加わった場合、この承認は利用できません。"}else{"この対象版と検証結果を承認します。変更が加わった場合、この承認は利用できません。"},12.0,true);
-            if let Some(digest) = &state.approval_digest
-                && !self.is_saved_run()
-            {
-                let approve = self.primary_button(
-                    dock,
-                    if publishes {
-                        "この変更を承認してPR作成"
-                    } else {
-                        "この変更を承認"
-                    },
-                    Action::Approve(id.clone(), digest.clone()),
-                );
-                self.tree
-                    .set_enabled(approve, !self.demo && self.channel.is_some());
-                if self.demo {
-                    self.label(dock, "デモでは承認・PR作成を行いません。", 11.0, true);
-                }
-            }
+            self.build_approval(host, run, &id);
         } else if state.state == NodeState::Waiting && !self.is_saved_run() {
             if let Some(input_sequence) = state.input_sequence {
                 let dock = self.decision_host(host);
                 self.label(
                     dock,
                     format!("回答先: {} · 試行 {}", node.title, state.attempt),
-                    11.0,
-                    true,
+                    Words::Note,
                 );
                 self.area(
                     dock,
@@ -2250,23 +2375,21 @@ impl WorkflowScreen {
                     Field::Answer(id.clone()),
                     4,
                 );
-                self.primary_button(
-                    dock,
-                    "回答を送る",
-                    Action::Answer(AnswerTarget {
-                        run_id: run.id.clone(),
-                        node_id: id.clone(),
-                        attempt: state.attempt,
-                        request_id: state.request_id.clone(),
-                        input_sequence,
-                    }),
-                );
+                let answer = Action::Answer(AnswerTarget {
+                    run_id: run.id.clone(),
+                    node_id: id.clone(),
+                    attempt: state.attempt,
+                    request_id: state.request_id.clone(),
+                    input_sequence,
+                });
+                let row = self.decision_row(dock);
+                self.decision_button(row, "回答を送る", answer.clone(), true);
+                self.refusals(dock, &[answer]);
             } else {
                 self.label(
                     host,
                     "回答する前に、外部処理の状態を照合して最新の入力要求を確認してください。",
-                    12.0,
-                    true,
+                    Words::Note,
                 );
             }
         }
@@ -2275,16 +2398,17 @@ impl WorkflowScreen {
             self.label(
                 dock,
                 format!("対象: {} · 試行 {}", node.title, state.attempt),
-                11.0,
-                true,
+                Words::Note,
             );
-            self.primary_button(dock, "この工程を再試行", Action::Retry(id.clone()));
+            let row = self.decision_row(dock);
+            let retry = Action::Retry(id.clone());
+            self.decision_button(row, "この工程を再試行", retry.clone(), true);
+            let mut offered = vec![retry];
             if matches!(node.kind, NodeKind::Review | NodeKind::Verify) {
-                self.button(dock, "根拠を渡して修正", Action::Repair);
+                self.decision_button(row, "根拠を渡して修正", Action::Repair, false);
+                offered.push(Action::Repair);
             }
-            if self.demo {
-                self.label(dock, "デモでは再試行・修正を行いません。", 11.0, true);
-            }
+            self.refusals(dock, &offered);
         }
         if !self.is_saved_run()
             && node.kind != NodeKind::Approval
@@ -2301,13 +2425,13 @@ impl WorkflowScreen {
         if !state.outputs.is_empty() {
             self.section(host, "成果物");
             for artifact in &state.outputs {
-                self.label(host, artifact.kind.label(), 12.0, false);
-                self.label(host, clipped(&artifact.summary, 3000), 12.0, true);
-                self.evidence_buttons(host, artifact, None);
+                self.label(host, artifact.kind.label(), Words::Body);
+                self.label(host, clipped(&artifact.summary, 3000), Words::Note);
+                self.evidence_buttons(host, artifact, Some(&node.title));
                 if let Some(path) = &artifact.path {
                     let field = self.tree.insert(
                         Some(host),
-                        TextField::new("成果物パス", 260.0).read_only(true),
+                        TextField::new("成果物パス", style::FILL_WIDTH).read_only(true),
                     );
                     self.tree.update::<TextField, _>(field, |f, cx| {
                         f.set_text(cx, path.display().to_string())
@@ -2322,8 +2446,7 @@ impl WorkflowScreen {
                             &serde_json::to_string_pretty(&artifact.data).unwrap_or_default(),
                             5000,
                         ),
-                        11.0,
-                        true,
+                        Words::Note,
                     );
                 }
             }
@@ -2343,20 +2466,191 @@ impl WorkflowScreen {
                         previous.state.label(),
                         previous.message
                     ),
-                    11.0,
-                    true,
+                    Words::Note,
                 );
                 for artifact in &previous.outputs {
                     self.label(
                         host,
                         format!("過去の成果物 · {}", artifact.kind.label()),
-                        12.0,
-                        true,
+                        Words::Note,
                     );
-                    self.label(host, clipped(&artifact.summary, 3000), 12.0, true);
+                    self.label(host, clipped(&artifact.summary, 3000), Words::Note);
                     self.evidence_buttons(host, artifact, Some(&context));
                 }
             }
+        }
+    }
+
+    /// The approval: the evidence first (implementation, review, verification),
+    /// then what will be published and the exact version approved; the decision
+    /// itself stays in the dock below.
+    fn build_approval(&mut self, host: WidgetId, run: &workflow::model::Run, id: &str) {
+        self.section(host, "この変更の根拠");
+        let mut publications = Vec::new();
+        for candidate in &run.definition.nodes {
+            if !matches!(
+                candidate.kind,
+                NodeKind::Implement | NodeKind::Review | NodeKind::Verify
+            ) {
+                continue;
+            }
+            let Some(result) = run.nodes.get(&candidate.id) else {
+                continue;
+            };
+            self.state_row(
+                host,
+                Some(candidate.title.clone()),
+                style::state_look(result.state),
+            );
+            for output in &result.outputs {
+                self.label(host, clipped(&output.summary, 700), Words::Note);
+                self.evidence_buttons(host, output, Some(&candidate.title));
+                if let Some(publication) = output.data.get("publication") {
+                    publications.push(publication.clone());
+                }
+            }
+        }
+        for publication in publications {
+            let text = |key: &str, missing: &'static str| {
+                publication
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(missing)
+                    .to_owned()
+            };
+            self.section(host, "公開内容");
+            self.label(host, text("title", "PRタイトル未確定"), Words::Body);
+            self.label(
+                host,
+                format!(
+                    "公開先: {}\n{} → {}",
+                    text("repository", "未確定"),
+                    text("branch", "未確定"),
+                    text("base", "未確定")
+                ),
+                Words::Note,
+            );
+            self.label(
+                host,
+                clipped(&text("body", "PR本文未確定"), 400),
+                Words::Note,
+            );
+            if let Some(body) = publication.get("body").and_then(|v| v.as_str()) {
+                self.button(
+                    host,
+                    "公開するPR本文を読む",
+                    Action::PreviewText("公開するPR本文".into(), body.into()),
+                );
+            }
+        }
+        let publishes = run
+            .definition
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::PullRequest);
+        let digest = run.target.digest();
+        self.section(host, "承認対象");
+        self.label(
+            host,
+            if publishes {
+                "承認後、この対象版からブランチを公開してPRを作成します。変更が加わった場合、この承認は利用できません。"
+            } else {
+                "この対象版と検証結果を承認します。変更が加わった場合、この承認は利用できません。"
+            },
+            Words::Note,
+        );
+        let field = self.tree.insert(
+            Some(host),
+            TextField::new("承認対象", style::FILL_WIDTH).read_only(true),
+        );
+        self.tree
+            .update::<TextField, _>(field, |f, cx| f.set_text(cx, digest.clone()));
+        self.tree
+            .set_accessible_label(field, "承認対象のダイジェスト（コピー可能）");
+        self.label(
+            host,
+            "承認しない場合は、実行を停止して依頼や工程を見直し、新しい実行を準備します。承認するまでPRは作成されません。",
+            Words::Note,
+        );
+        let Some(approval_digest) = run
+            .nodes
+            .get(id)
+            .and_then(|state| state.approval_digest.clone())
+            .filter(|_| !self.is_saved_run())
+        else {
+            return;
+        };
+        let dock = self.decision_host(host);
+        self.section(dock, "承認の判断");
+        self.label(dock, format!("対象版 {}", short(&digest)), Words::Note);
+        let row = self.decision_row(dock);
+        let approve = Action::Approve(id.to_owned(), approval_digest);
+        self.decision_button(
+            row,
+            if publishes {
+                "この変更を承認してPR作成"
+            } else {
+                "この変更を承認"
+            },
+            approve.clone(),
+            true,
+        );
+        let decline = self.tree.insert(
+            Some(row),
+            destructive::button("承認せず実行を停止…").control_size(ControlSize::Small),
+        );
+        destructive::set_armed(&mut self.tree, decline, false);
+        self.tree.set_accessible_label(
+            decline,
+            format!(
+                "{} を承認せず、この実行を停止する（確認があります）",
+                run.id
+            ),
+        );
+        self.actions.push((decline, Action::Decline));
+        self.refusals(dock, &[approve, Action::Decline]);
+    }
+
+    fn decision_row(&mut self, dock: WidgetId) -> WidgetId {
+        self.tree.insert(
+            Some(dock),
+            Container::wrapping_row(8.0, 8.0).align_items(AlignItems::CENTER),
+        )
+    }
+
+    /// A decision's button: filled only when it is the region's primary action
+    /// and can be taken now, so a refused decision never looks pressable.
+    fn decision_button(
+        &mut self,
+        row: WidgetId,
+        title: &str,
+        action: Action,
+        primary: bool,
+    ) -> WidgetId {
+        let emphasis = if primary && self.refusal(&action).is_none() {
+            Emphasis::Primary
+        } else {
+            Emphasis::Normal
+        };
+        let id = self
+            .tree
+            .insert(Some(row), emphasis::button(title, emphasis));
+        self.actions.push((id, action));
+        id
+    }
+
+    /// Why each refused decision cannot be taken now, beside the decision.
+    fn refusals(&mut self, dock: WidgetId, actions: &[Action]) {
+        let mut reasons: Vec<String> = Vec::new();
+        for action in actions {
+            if let Some(reason) = self.refusal(action)
+                && !reasons.contains(&reason)
+            {
+                reasons.push(reason);
+            }
+        }
+        for reason in reasons {
+            self.label(dock, reason, Words::Note);
         }
     }
 
@@ -2365,23 +2659,19 @@ impl WorkflowScreen {
             Some(self.body),
             ScrollView::new(style::fill()).vertical(true),
         );
-        let content = self.tree.insert(
-            Some(scroll),
-            Container::column()
-                .padding(crate::appearance::space(24.0))
-                .gap(crate::appearance::space(12.0)),
-        );
+        let content = self
+            .tree
+            .insert(Some(scroll), Container::new(style::pane(24.0, 12.0)));
         self.section(content, "この実行の記録");
         let Some(run) = self.view.run.clone() else {
             self.label(
                 content,
                 "実行すると、判断・成果物・復旧の経緯がここに残ります。",
-                15.0,
-                true,
+                Words::Explain,
             );
             return;
         };
-        self.label(content, &run.objective, 21.0, false);
+        self.label(content, &run.objective, Words::Title);
         self.label(
             content,
             format!(
@@ -2390,8 +2680,7 @@ impl WorkflowScreen {
                 short(&run.definition_digest),
                 short(&run.target.digest())
             ),
-            12.0,
-            true,
+            Words::Note,
         );
         for event in run.events.iter().rev().take(500) {
             let row = self.tree.insert(
@@ -2418,21 +2707,21 @@ impl WorkflowScreen {
                     node,
                     event_label(&event.kind)
                 ),
-                11.0,
-                true,
+                Words::Note,
             );
-            self.label(row, &event.message, 13.0, false);
+            self.label(row, &event.message, Words::Body);
             if let Some(id) = &event.node_id {
                 let line = self.tree.insert(Some(row), Container::row());
-                self.quiet_button(line, "工程を見る →", Action::Select(id.clone()));
+                let open = self.quiet_button(line, "工程を見る →", Action::Select(id.clone()));
+                self.tree
+                    .set_accessible_label(open, format!("#{:03} {node} の工程を見る", event.seq));
             }
         }
         if run.events.len() > 500 {
             self.label(
                 content,
                 "最新500件を表示しています。全記録は保存済みの実行データに保持されています。",
-                11.0,
-                true,
+                Words::Note,
             );
         }
     }
@@ -2657,6 +2946,8 @@ impl WorkflowScreen {
                 | Action::Fit
                 | Action::Refresh
                 | Action::Cancel
+                | Action::Decline
+                | Action::KeepRunning
                 | Action::ConfirmCancel
                 | Action::Approve(..)
                 | Action::Retry(_)
@@ -2688,6 +2979,7 @@ impl WorkflowScreen {
                 }
                 self.selected_run = None;
                 self.confirm_cancel = false;
+                self.confirm_return = None;
                 self.evidence_preview = None;
                 self.build_body(text);
             }
@@ -2753,6 +3045,7 @@ impl WorkflowScreen {
                     self.selected_run = None;
                 }
                 self.confirm_cancel = false;
+                self.confirm_return = None;
                 self.build_body(text);
             }
             Action::SavedRun => {
@@ -2773,6 +3066,7 @@ impl WorkflowScreen {
                 } else {
                     self.preparing_run = id.is_empty();
                     self.selected_run = if id.is_empty() { None } else { Some(id) };
+                    self.selection_followed = false;
                     if self.preparing_run {
                         self.tab = Tab::Plan;
                         self.build_body(text);
@@ -2783,8 +3077,12 @@ impl WorkflowScreen {
                     }
                 }
                 if self.narrow {
+                    let opening = !self.detail_only;
                     self.detail_only = true;
                     self.build_body(text);
+                    if opening {
+                        self.focus_detail();
+                    }
                 } else {
                     self.build_canvas(text);
                     self.build_inspector(text);
@@ -2796,6 +3094,7 @@ impl WorkflowScreen {
                     self.detail_only = true;
                     self.build_body(text);
                 } else {
+                    self.build_canvas(text);
                     self.build_inspector(text);
                 }
             }
@@ -2875,8 +3174,9 @@ impl WorkflowScreen {
                     Size::new(self.viewport.width, self.viewport.height - 150.0),
                     |rect| Size::new(rect.width, rect.height),
                 );
-                self.zoom = ((area.width - 24.0) / w)
-                    .min((area.height - 24.0) / h)
+                let text_scale = crate::appearance::font(1.0);
+                self.zoom = ((area.width - 24.0) / (w * text_scale))
+                    .min((area.height - 24.0) / (h * text_scale))
                     .clamp(0.5, 1.5);
                 self.build_body(text);
                 if let Some(host) = self.canvas_host {
@@ -2980,8 +3280,11 @@ impl WorkflowScreen {
             Action::ReconcilePlanning => self.send(Intent::ReconcilePlanning)?,
             Action::Pause => self.send(Intent::Pause)?,
             Action::Resume => self.send(Intent::Resume)?,
-            Action::Cancel => {
-                self.confirm_cancel = !self.confirm_cancel;
+            Action::Cancel | Action::Decline => {
+                if !self.confirm_cancel {
+                    self.confirm_return = Some((action, self.detail_only));
+                }
+                self.confirm_cancel = true;
                 if self.narrow {
                     self.detail_only = true;
                     self.build_body(text);
@@ -2989,10 +3292,10 @@ impl WorkflowScreen {
                     self.build_inspector(text);
                 }
             }
+            Action::KeepRunning => self.close_confirmation(text),
             Action::ConfirmCancel => {
                 self.send(Intent::Cancel)?;
-                self.confirm_cancel = false;
-                self.build_inspector(text);
+                self.close_confirmation(text);
             }
             Action::Approve(node_id, digest) => self.send(Intent::Approve { node_id, digest })?,
             Action::Retry(node_id) => self.send(Intent::Retry { node_id })?,
@@ -3038,6 +3341,44 @@ impl WorkflowScreen {
         }
         self.status();
         Ok(())
+    }
+
+    /// Puts focus where reading the detail starts: its first control, then the
+    /// decision below it.
+    fn focus_detail(&mut self) {
+        let roots = [
+            self.inspector,
+            self.decision_dock.map(|(_, decision)| decision),
+        ];
+        let mut pending: Vec<WidgetId> = roots.into_iter().flatten().rev().collect();
+        while let Some(id) = pending.pop() {
+            if self.actions.iter().any(|(action, _)| *action == id) && self.tree.is_enabled(id) {
+                self.tree.set_focus(Some(id));
+                return;
+            }
+            pending.extend(self.tree.children(id).iter().rev().copied());
+        }
+    }
+
+    fn close_confirmation(&mut self, text: &mut TextStore) {
+        self.confirm_cancel = false;
+        let origin = self.confirm_return.take();
+        if self.narrow {
+            if let Some((_, detail_only)) = &origin {
+                self.detail_only = *detail_only;
+            }
+            self.build_body(text);
+        } else {
+            self.build_inspector(text);
+        }
+        if let Some(id) = origin.and_then(|(origin, _)| {
+            self.actions
+                .iter()
+                .find(|(_, action)| *action == origin)
+                .map(|(id, _)| *id)
+        }) {
+            self.tree.set_focus(Some(id));
+        }
     }
 
     fn do_action(&mut self, action: Action, text: &mut TextStore) {
@@ -3102,6 +3443,7 @@ impl WorkflowScreen {
         if run_replaced {
             self.selected_run = None;
             self.confirm_cancel = false;
+            self.confirm_return = None;
         }
         if self.start_pending {
             if run_replaced {
@@ -3283,9 +3625,10 @@ impl WorkflowScreen {
             }
             Event::PointerMove { pos } => {
                 if let Some(drag) = &self.drag {
+                    let scale = self.canvas_scale();
                     let delta = Point::new(
-                        (pos.x - drag.pointer.x) / self.zoom,
-                        (pos.y - drag.pointer.y) / self.zoom,
+                        (pos.x - drag.pointer.x) / scale,
+                        (pos.y - drag.pointer.y) / scale,
                     );
                     if let Some(node) = self
                         .editor
@@ -3362,7 +3705,7 @@ impl Screen for WorkflowScreen {
     }
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.viewport = viewport;
-        let narrow = viewport.width < 1040.0;
+        let narrow = viewport.width < narrow_below();
         if !self.built || self.narrow != narrow {
             self.narrow = narrow;
             self.built = true;
@@ -3406,8 +3749,7 @@ impl Screen for WorkflowScreen {
                 self.editor.source = None;
                 self.connecting = false;
                 if self.confirm_cancel {
-                    self.confirm_cancel = false;
-                    self.build_inspector(text);
+                    self.close_confirmation(text);
                 }
                 self.build_canvas(text);
                 self.status();
@@ -3472,7 +3814,22 @@ impl Screen for WorkflowScreen {
         }
     }
     fn handle(&mut self, message: Message, text: &mut TextStore) {
-        if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>()
+        if let Some(MenuChosen(index)) = message.downcast_ref::<MenuChosen>() {
+            if let Some(action) = self
+                .menus
+                .iter()
+                .find(|(id, _)| *id == message.source)
+                .and_then(|(_, actions)| actions.get(*index).cloned())
+            {
+                self.do_action(action, text);
+            }
+        } else if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>()
+            && Some(message.source) == self.pane_switch
+        {
+            if (*index == 1) != self.detail_only {
+                self.do_action(Action::Details, text);
+            }
+        } else if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>()
             && Some(message.source) == self.views
         {
             if let Some(tab) = self.view_tabs.get(*index).copied() {

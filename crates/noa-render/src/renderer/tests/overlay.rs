@@ -887,3 +887,41 @@ fn overlay_boundary_stays_correct_after_a_per_row_patched_rebuild_fm16() {
         );
     }
 }
+
+// The confirm card wraps instead of cutting at its right edge: every word of
+// a long close confirmation is on a row, the consequences come first and the
+// key hint last, CJK is measured by its display width, and no row is wider
+// than the block.
+#[test]
+fn a_long_confirmation_wraps_with_the_keys_last() {
+    let dialog = crate::ConfirmDialogSnapshot {
+        message: "Stops claude, cargo and 2 more. Close tab \u{201C}api-refactor 日本語のタイトル\u{201D}?"
+            .to_string(),
+        hint: "Enter / Y to close · Esc / N to cancel".to_string(),
+    };
+    for cols in [40u16, 30] {
+        let layout = confirm_dialog_layout(&dialog, cols, 24).expect("fits");
+        let rows = confirm_dialog_rows(&dialog, layout);
+        assert_eq!(rows.len(), layout.block_rows as usize, "{rows:?}");
+        assert!(rows.len() > 2, "{rows:?}");
+        let message: Vec<&str> = rows
+            .iter()
+            .filter(|(_, hint)| !hint)
+            .map(|(text, _)| text.as_str())
+            .collect();
+        assert_eq!(message.join(" "), dialog.message, "{rows:?}");
+        assert!(rows.last().is_some_and(|(_, hint)| *hint), "{rows:?}");
+        assert!(rows[0].0.starts_with("Stops claude"), "{rows:?}");
+        for (text, _) in &rows {
+            assert!(text_cols(text) <= layout.inner as usize, "{text:?}");
+        }
+    }
+    // A grid too short for every message row: the last one shown says so,
+    // and the keys keep their row.
+    let layout = confirm_dialog_layout(&dialog, 30, 4).expect("fits");
+    let rows = confirm_dialog_rows(&dialog, layout);
+    assert_eq!(rows.len(), 4);
+    let last_message = rows.iter().rfind(|(_, hint)| !hint).expect("a message row");
+    assert!(last_message.0.ends_with('\u{2026}'), "{rows:?}");
+    assert!(rows[3].1, "{rows:?}");
+}

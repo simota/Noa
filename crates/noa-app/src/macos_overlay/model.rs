@@ -1050,8 +1050,64 @@ pub(crate) fn process_monitor_view_model(
     }
 }
 
+/// Where the confirm card's wrapped message and key hint sit (points, from
+/// the card's top) and how tall the card is: the message on as many lines
+/// as it needs, the hint below it, the card growing to hold both — up to
+/// what the pane leaves, where the message gives way first and the hint
+/// keeps its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ConfirmCardGeometry {
+    pub(crate) card_h: f64,
+    pub(crate) message_top: f64,
+    pub(crate) message_h: f64,
+    pub(crate) hint_top: f64,
+    pub(crate) hint_h: f64,
+}
+
+impl ConfirmCardGeometry {
+    const TOP: f64 = 18.0;
+    const GAP: f64 = 12.0;
+    const BOTTOM: f64 = 21.0;
+    const MESSAGE_LINE: f64 = 18.0;
+    const HINT_LINE: f64 = 15.0;
+
+    /// For a message `message_h` and a hint `hint_h` points tall once
+    /// wrapped, in a pane `pane_h` points tall (the card keeps 16pt clear
+    /// above and below). One line of each gives the 84pt card it always was.
+    pub(crate) fn new(message_h: f64, hint_h: f64, pane_h: f64) -> Self {
+        let hint_h = hint_h.max(Self::HINT_LINE);
+        let chrome = Self::TOP + Self::GAP + hint_h + Self::BOTTOM;
+        let room = (pane_h - 32.0 - chrome).max(Self::MESSAGE_LINE);
+        let message_h = message_h.max(Self::MESSAGE_LINE).min(room);
+        let hint_top = Self::TOP + message_h + Self::GAP;
+        Self {
+            card_h: hint_top + hint_h + Self::BOTTOM,
+            message_top: Self::TOP,
+            message_h,
+            hint_top,
+            hint_h,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // The confirm card grows with its wrapped message instead of cutting
+    // it at the right; one line each keeps the 84pt card; a pane too short
+    // for every line squeezes the message, never the key hint.
+    #[test]
+    fn the_confirm_card_grows_with_a_wrapped_message() {
+        let one = super::ConfirmCardGeometry::new(17.0, 15.0, 600.0);
+        assert_eq!(one.card_h, 84.0);
+        assert_eq!((one.message_top, one.hint_top), (18.0, 48.0));
+        let three = super::ConfirmCardGeometry::new(54.0, 15.0, 600.0);
+        assert_eq!(three.card_h, 84.0 + 36.0);
+        assert!(three.hint_top >= three.message_top + 54.0);
+        let squeezed = super::ConfirmCardGeometry::new(400.0, 30.0, 200.0);
+        assert!(squeezed.card_h <= 200.0 - 32.0, "{squeezed:?}");
+        assert_eq!(squeezed.hint_h, 30.0);
+    }
+
     use super::*;
 
     // R-10: the selected-row background/foreground pair stays legible (WCAG

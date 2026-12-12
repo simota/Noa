@@ -856,26 +856,97 @@ pub(super) fn append_confirm_dialog_instances(
     ));
     let muted_fg = to_u8_color(surface_output_rgba(style.muted_fg(), target_format_is_srgb));
 
-    // Both rows are the block's own surface color (the dialog has no
-    // selected/differing row) — `None` so neither draws a background quad;
+    // Every row is the block's own surface color (the dialog has no
+    // selected/differing row) — `None` so none draws a background quad;
     // the scratch's clear already carries `overlay_surface_alpha()`
     // (glassmorphism fix 1), and a same-color quad on top would just
     // double-apply it, as the whole card used to before this fix.
     let inner = layout.inner as usize;
-    let rows = [
-        OverlayRow::uniform(palette_line(&dialog.message, None, inner), None, surface_fg),
-        OverlayRow::uniform(palette_line(&dialog.hint, None, inner), None, muted_fg),
-    ];
-    for (i, row) in rows.iter().enumerate() {
+    let rows = confirm_dialog_rows(dialog, layout)
+        .into_iter()
+        .map(|(text, hint)| {
+            let fg = if hint { muted_fg } else { surface_fg };
+            OverlayRow::uniform(confirm_line(&text, inner), None, fg)
+        });
+    for (i, row) in rows.enumerate() {
         append_overlay_row(
             instances,
             font,
             metrics,
             layout.x0,
             layout.y0 + i as u16,
-            row,
+            &row,
         );
     }
+}
+
+/// The display width of `text` in terminal columns.
+pub(super) fn text_cols(text: &str) -> usize {
+    text.chars().map(display_width).sum()
+}
+
+/// `text` word-wrapped into lines of at most `width` columns; a word wider
+/// than a line is broken between characters.
+fn wrap_to_cols(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let line = lines.last_mut().expect("lines starts non-empty");
+        let gap = usize::from(!line.is_empty());
+        if text_cols(line) + gap + text_cols(word) <= width {
+            if gap == 1 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(String::new());
+        }
+        for ch in word.chars() {
+            let line = lines.last_mut().expect("lines starts non-empty");
+            if !line.is_empty() && text_cols(line) + display_width(ch) > width {
+                lines.push(String::new());
+            }
+            lines.last_mut().expect("lines starts non-empty").push(ch);
+        }
+    }
+    lines
+}
+
+/// One confirm-dialog row padded to `inner` display columns, with the
+/// block's one-column margin either side.
+fn confirm_line(text: &str, inner: usize) -> String {
+    let pad = inner.saturating_sub(text_cols(text));
+    format!(" {text}{} ", " ".repeat(pad))
+}
+
+/// The dialog's rows in `layout`, top to bottom: the message wrapped to the
+/// block's width, consequences first as the message puts them, then the key
+/// hint (`true`), last. When the grid cannot hold every message row, the
+/// last one shown ends in `…` and the hint keeps its place.
+pub(super) fn confirm_dialog_rows(
+    dialog: &ConfirmDialogSnapshot,
+    layout: ConfirmDialogLayout,
+) -> Vec<(String, bool)> {
+    let inner = layout.inner as usize;
+    let mut message = wrap_to_cols(&dialog.message, inner);
+    let hint = wrap_to_cols(&dialog.hint, inner);
+    let room = (layout.block_rows as usize)
+        .saturating_sub(hint.len())
+        .max(1);
+    if message.len() > room {
+        message.truncate(room);
+        let last = message.last_mut().expect("room is at least one row");
+        while !last.is_empty() && text_cols(last) + 1 > inner {
+            last.pop();
+        }
+        last.push('\u{2026}');
+    }
+    let rows = message
+        .into_iter()
+        .map(|line| (line, false))
+        .chain(hint.into_iter().map(|line| (line, true)));
+    rows.take(layout.block_rows as usize).collect()
 }
 
 /// The resolved geometry of the confirm-dialog block for a given grid: where
@@ -890,7 +961,7 @@ pub struct ConfirmDialogLayout {
     /// Block origin in grid cells (top-left), within the pane.
     pub x0: u16,
     pub y0: u16,
-    /// Block size in grid cells (message row + hint row).
+    /// Block size in grid cells (the wrapped message rows + hint rows).
     pub block_cols: u16,
     pub block_rows: u16,
     /// Inner content width in columns (block is `inner + 2` wide).
@@ -898,7 +969,10 @@ pub struct ConfirmDialogLayout {
 }
 
 /// Compute the dialog block geometry for a `cols`x`grid_rows` grid, or `None`
-/// when the grid is too small to host the two text rows.
+/// when the grid is too small to host two text rows. The message wraps to
+/// the block's width instead of being cut at the right, so what a close
+/// loses is never hidden; the block is as tall as the wrapped rows need, up
+/// to the grid.
 pub fn confirm_dialog_layout(
     dialog: &ConfirmDialogSnapshot,
     cols: u16,
@@ -909,14 +983,13 @@ pub fn confirm_dialog_layout(
     if cols < 3 || grid_rows < 2 {
         return None;
     }
-    let inner = dialog
-        .message
-        .chars()
-        .count()
-        .max(dialog.hint.chars().count())
+    let inner = text_cols(&dialog.message)
+        .max(text_cols(&dialog.hint))
         .min(cols - 2);
     let block_w = inner + 2;
-    let height = 2usize;
+    let height = (wrap_to_cols(&dialog.message, inner).len()
+        + wrap_to_cols(&dialog.hint, inner).len())
+    .min(grid_rows);
     let x0 = (cols - block_w) / 2;
     let y0 = (grid_rows - height) / 2;
     Some(ConfirmDialogLayout {

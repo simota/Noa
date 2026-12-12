@@ -25,10 +25,11 @@ host. Every widget also accepts `--widget-settings` by itself, before backend or
 repository initialization.
 
 The preferences offer system, light and dark appearance, body and input text at
-100%, 115%, 130% or 150%, and standard or compact spacing. **本文・入力の文字サイズ**
-scales labels, buttons and editable text. Auxiliary menus, segmented controls and
-tags retain GPUI's default size; their current public API does not support an
-arbitrary text scale. Compact spacing changes whitespace
+100%, 115%, 130% or 150%, and standard or compact spacing. **文字サイズ**
+scales labels, buttons, editable text and tags (state, severity, verdict, counts and
+the デモ badge). Menus, segmented controls and steppers grow in the toolkit's
+control-size steps, which stop at 115%; number inputs keep their default size,
+because the toolkit offers no size for them. Compact spacing changes whitespace
 without reducing the text scale or the minimum pointer targets. Save, then
 reopen an already open widget to apply the saved settings. The settings window
 previews the selected appearance and text size before saving.
@@ -39,6 +40,50 @@ reproducible display. Demo and snapshot runs use their default appearance unless
 this override is supplied, so a user's preferences do not silently change
 reference screenshots. A damaged settings file does not prevent opening a
 widget; the settings window reports the problem and can replace it on Save.
+
+## UI rules
+
+Every widget and the settings window follow these rules.
+
+1. A state that waits on a person (approval, question, failure, conflict, an
+   unresolved required item) and its next action are visible, or one obvious click
+   away, at the minimum window of 720 × 640 and at 150% text.
+2. One primary (accent-filled) action per region, on the subject it acts on.
+   Irreversible actions use the destructive emphasis, name their consequence in the
+   label, need an explicit confirmation and are never bound to Return. At most one
+   Return default per screen, never on a history row.
+3. One word per state across a screen and across widgets. States that need a
+   person are tags in warning or critical tone; other states are muted text. Colour
+   is never the only cue.
+4. Type roles come from `chrome::text` (Screen 16, Body 14, Heading 13 strong,
+   Note 12 muted). Nothing is smaller than 12 at 100%, and everything a person
+   reads follows the text scale.
+5. Colours come from theme roles, `chrome::look::tone_ink` or the shared series
+   colours; no fixed colour for text or marks. Text reaches 4.5:1 and marks 3:1 in
+   light and dark.
+6. Layout runs header band → view bar → content → status bar. When space runs out,
+   the chrome compresses and panes switch before content is clipped; nothing is
+   drawn outside the window or over other text.
+7. An action's result shows where it was taken; counts and selection agree
+   between views; the selected item is drawn as selected.
+8. Every control has an accessible name that includes its subject; focus is
+   visible (3:1) and returns where it came from when a dialog or menu closes.
+
+The shared chrome (`widgets/shared/chrome`) carries these rules:
+
+- `header`: the context gives way first, then the title; the actions and tags wrap
+  onto further lines instead of leaving the window, so each stays a real button.
+- `status`: one line. The presence sentence shrinks to its floor (normally 0)
+  before the notice, which carries the current state, is cut; the whole sentence
+  stays in the badge's accessible name.
+- `tag::Tag`: the toolkit tag's look per tone, sized by the text scale. Use it for
+  any tag a person reads; `look::state_mark` and the status badge use it.
+- `controls::control_size`: the control size for menus, segments and steppers at
+  the saved scale.
+- `destructive`: the irreversible-action button, critical at rest and filled while
+  armed for its confirming press.
+- `series`: distinguishable colours for chart series and agent names, readable on
+  every ground; `series::of_agent` gives each agent the same colour everywhere.
 
 ## Follow a task through its next step
 

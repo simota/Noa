@@ -65,7 +65,7 @@ pub(super) struct Parts {
     /// failure, why it cannot run). Kept apart so the note's rebuild and
     /// this one's leave each other alone.
     pub(super) auto_note: WidgetId,
-    note: WidgetId,
+    pub(super) note: WidgetId,
     /// Holds the list of past competitions.
     past: WidgetId,
     /// Holds the form card and the past card, side by side or stacked.
@@ -1078,20 +1078,26 @@ fn read_setup(tree: &UiTree, parts: &SetupParts, kind: AgentKind) -> AgentSetup 
     AgentSetup { model, effort }
 }
 
-/// What the form still lacks before it can start, in form order.
-pub(super) fn problems(form: &Form) -> Vec<String> {
+/// The word for a field left empty.
+pub(super) const MISSING: &str = "未入力";
+/// The word for a field filled with something the start refuses.
+pub(super) const INVALID: &str = "要修正";
+
+/// What the form still lacks before it can start, in form order: the word
+/// for the kind of problem ([`MISSING`] or [`INVALID`]) and what to do.
+pub(super) fn problems(form: &Form) -> Vec<(&'static str, String)> {
     let mut problems = Vec::new();
     if form.request.is_empty() {
-        problems.push("依頼内容を入力してください".to_owned());
+        problems.push((MISSING, "依頼内容を入力してください".to_owned()));
     }
     if let Err(why) = workdir(&form.workdir) {
-        problems.push(why);
+        problems.push((INVALID, why));
     }
     if form.panel.len() < 2 {
-        problems.push("参加パネルを2体以上選んでください".to_owned());
+        problems.push((INVALID, "参加パネルを2体以上選んでください".to_owned()));
     }
     if form.panel.len() > MAX_PANEL {
-        problems.push(format!("参加パネルは{MAX_PANEL}体までです"));
+        problems.push((INVALID, format!("参加パネルは{MAX_PANEL}体までです")));
     }
     problems
 }
@@ -1118,12 +1124,12 @@ pub(super) fn rebuild_note(
     for note in notes.into_iter().flatten() {
         super::note(tree, parts.note, note);
     }
-    for problem in problems(&read(tree, parts)) {
+    for (word, problem) in problems(&read(tree, parts)) {
         let row = tree.insert(
             Some(parts.note),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tag(tree, row, "未入力", Tone::Warning);
+        tag(tree, row, word, Tone::Warning);
         tree.insert(Some(row), Text::Body.label(problem).wrap(true));
     }
 }

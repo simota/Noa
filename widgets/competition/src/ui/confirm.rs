@@ -1,6 +1,11 @@
 //! The confirmation an irreversible action waits on, drawn where the action
 //! was pressed: what will happen, that it cannot be undone, the destructive
-//! button that does it and a cancel (Escape). Neither takes Return.
+//! button that does it and a cancel (Escape). Neither takes Return, and
+//! while it shows no other button of the window does either: only Space on
+//! the focused confirm button (or a click) confirms.
+//!
+//! Closing every pane asks in a Critical alert instead, as every window
+//! asks it (see `Competition::ask_close_panes`).
 
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, percent,
@@ -8,7 +13,7 @@ use noa_gpui_core::style::{
 use noa_gpui_core::widgets::{Button, Container, ControlSize, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
-use competition::model::types::{PartId, Session};
+use competition::model::types::{PartId, Session, SessionId};
 
 use super::{Action, gap};
 use crate::chrome::destructive;
@@ -21,8 +26,16 @@ pub(super) enum Armed {
     Winner(PartId),
     /// Ending the competition before its round limit.
     Close,
-    /// Closing every judge's and contestant's pane in Noa.
-    ClosePanes,
+}
+
+/// A confirmation on screen: what it asks, the action whose button asked
+/// (focus returns there), and the competition it was asked in (it is
+/// dropped when another one is shown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Asking {
+    pub(super) armed: Armed,
+    pub(super) from: Action,
+    pub(super) session: SessionId,
 }
 
 /// What is left undone when the running competition ends now.
@@ -50,10 +63,6 @@ pub(super) fn sentence(armed: &Armed, session: &Session) -> String {
             "優勝を決めずにコンペを終了します。{}。終了後はラウンドを追加できません。",
             rounds_left(session)
         ),
-        Armed::ClosePanes => format!(
-            "審判と参加者のペイン {} 個を Noa で閉じます。ペインのエージェントは終了します。",
-            session.judges().count() + session.contestants.len()
-        ),
     }
 }
 
@@ -62,7 +71,6 @@ pub(super) fn confirm_label(armed: &Armed) -> String {
     match armed {
         Armed::Winner(_) => "優勝に確定して終了".to_owned(),
         Armed::Close => "優勝なしで終了".to_owned(),
-        Armed::ClosePanes => "ペインをすべて閉じる".to_owned(),
     }
 }
 
@@ -71,7 +79,6 @@ pub(super) fn confirm_action(armed: &Armed) -> Action {
     match armed {
         Armed::Winner(part) => Action::ConfirmWinner(part.clone()),
         Armed::Close => Action::ConfirmClose,
-        Armed::ClosePanes => Action::ConfirmClosePanes,
     }
 }
 
@@ -122,7 +129,7 @@ pub(super) fn insert(
     destructive::set_armed(tree, confirm, true);
     let subject = match armed {
         Armed::Winner(part) => format!("{part} を"),
-        Armed::Close | Armed::ClosePanes => String::new(),
+        Armed::Close => String::new(),
     };
     tree.set_accessible_label(confirm, format!("{subject}{label}（取り消せません）"));
     actions.push((confirm, confirm_action(armed)));
@@ -132,9 +139,19 @@ pub(super) fn insert(
             .cancel_button(true)
             .control_size(ControlSize::Small),
     );
-    tree.set_accessible_label(cancel, format!("{label}をやめる"));
+    tree.set_accessible_label(cancel, cancel_name(armed));
     actions.push((cancel, Action::Disarm));
     cancel
+}
+
+/// The cancel button's accessible name: what it keeps from happening,
+/// with the entry it is about, as the confirm button names it.
+fn cancel_name(armed: &Armed) -> String {
+    let label = confirm_label(armed);
+    match armed {
+        Armed::Winner(part) => format!("{part} を{label}をやめる"),
+        Armed::Close => format!("{label}をやめる"),
+    }
 }
 
 #[cfg(test)]
@@ -151,5 +168,12 @@ mod tests {
         );
         assert!(text.contains("残り 4 ラウンドは実行しません"), "{text}");
         assert!(sentence(&Armed::Close, &session).contains("優勝を決めずに"));
+    }
+
+    #[test]
+    fn the_cancel_names_the_entry_its_confirmation_is_about() {
+        let claude = Armed::Winner(PartId::new("claude"));
+        assert_eq!(cancel_name(&claude), "claude を優勝に確定して終了をやめる");
+        assert_eq!(cancel_name(&Armed::Close), "優勝なしで終了をやめる");
     }
 }

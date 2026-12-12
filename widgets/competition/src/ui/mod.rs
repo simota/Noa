@@ -25,8 +25,9 @@ use noa_gpui_core::style::{
     Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, MenuChosen, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, TextChanged, Toggled, Tone,
+    Alert as Dialog, AlertResponse, AlertStyle, Button, ButtonClicked, Container, ControlSize,
+    Label, MenuChosen, ScrollView, SegmentMode, SegmentedControl, SelectionChanged, SplitPane,
+    SplitView, Switch, TextChanged, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -36,7 +37,7 @@ use noa_gpui_text::TextStore;
 
 use competition::model::export;
 use competition::model::types::{
-    AgentChoice, AgentKind, AgentSetup, Millis, PartId, RoundNo, Session,
+    AgentChoice, AgentKind, AgentSetup, Millis, PartId, RoundNo, Session, SessionId,
 };
 use competition::store;
 
@@ -101,8 +102,6 @@ pub enum Action {
     ConfirmWinner(PartId),
     /// Ends the competition without a winner, once confirmed.
     ConfirmClose,
-    /// Closes every pane of the ended competition, once confirmed.
-    ConfirmClosePanes,
     /// Drops the confirmation on screen, nothing done.
     Disarm,
     CopyResult,
@@ -146,8 +145,8 @@ pub enum Action {
     /// Gives the stored competition in the directory more rounds and goes
     /// on with it.
     ExtendPast(PathBuf, RoundNo),
-    /// Closes every judge's and contestant's pane of the ended competition
-    /// in Noa.
+    /// Asks, in a Critical alert, to close every judge's and contestant's
+    /// pane of the ended competition in Noa.
     ClosePanes,
 }
 
@@ -192,9 +191,14 @@ pub struct Competition {
     tools_expanded: bool,
     judge_details: BTreeSet<RoundNo>,
     entry_details: BTreeSet<PartId>,
-    /// The irreversible action waiting for its confirmation, and the
-    /// action whose button asked for it (focus returns there).
-    armed: Option<(confirm::Armed, Action)>,
+    /// The irreversible action waiting for its confirmation on screen.
+    armed: Option<confirm::Asking>,
+    /// The alert asking to close every pane, and the competition it asks
+    /// about.
+    close_panes_alert: Option<(WidgetId, SessionId)>,
+    /// The system appearance changed: the colours fixed when the board
+    /// was built are made again before the next frame.
+    restyle: bool,
     pending_intervention: Option<String>,
     file_dialogs: Vec<FileDialogRequest>,
     /// The session on screen was read from its log: no runner drives it,
@@ -439,6 +443,8 @@ impl Competition {
             judge_details: BTreeSet::new(),
             entry_details: BTreeSet::new(),
             armed: None,
+            close_panes_alert: None,
+            restyle: false,
             pending_intervention: None,
             file_dialogs: Vec::new(),
             read_only: false,
@@ -505,12 +511,12 @@ impl Competition {
         let tabs_focused = self.center_tabs.is_some() && self.tree.focused() == self.center_tabs;
         self.actions.clear();
 
-        if let Some((armed, _)) = &self.armed {
+        if let Some(asking) = &self.armed {
             let stale = self.read_only
-                || self.session.as_ref().is_none_or(|session| match armed {
-                    confirm::Armed::Winner(_) | confirm::Armed::Close => session.closed,
-                    confirm::Armed::ClosePanes => !session.closed,
-                });
+                || self
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| session.closed || session.id != asking.session);
             if stale {
                 self.armed = None;
             }
@@ -766,7 +772,7 @@ impl Competition {
                 self.filter_part.as_ref(),
                 !self.read_only,
                 &self.entry_details,
-                self.armed.as_ref().map(|(armed, _)| armed),
+                self.armed.as_ref().map(|asking| &asking.armed),
                 &mut self.actions,
             ),
             CenterTab::Timeline => timeline::insert(
@@ -808,7 +814,13 @@ impl Competition {
         let Some(session) = &self.session else {
             return;
         };
-        composer::sync(&mut self.tree, &mut self.composer, session, text);
+        composer::sync(
+            &mut self.tree,
+            &mut self.composer,
+            session,
+            self.armed.is_none(),
+            text,
+        );
         if hide {
             return;
         }
@@ -942,8 +954,9 @@ impl Competition {
                 if waits {
                     let go = self.tree.insert(
                         Some(self.status_trailing),
+                        // A confirmation on screen keeps Return to itself.
                         button("次のラウンドへ", Emphasis::Primary)
-                            .default_button(true)
+                            .default_button(self.armed.is_none())
                             .control_size(ControlSize::Small),
                     );
                     self.actions.push((go, Action::Continue));
@@ -989,19 +1002,17 @@ impl Competition {
             if let Some(tools) = self.tools_host
                 && !self.read_only
             {
-                let (label, tooltip, action, armed) = if session.closed {
+                let (label, tooltip, action) = if session.closed {
                     (
                         "ペインをすべて閉じる…",
-                        "審判と参加者のペインを Noa でまとめて閉じます（確認があります）",
+                        "審判と参加者のペインを Noa でまとめて閉じ、エージェントを終了します（確認が出ます）",
                         Action::ClosePanes,
-                        confirm::Armed::ClosePanes,
                     )
                 } else {
                     (
                         "優勝なしで終了…",
                         "優勝を決めずにコンペを終了します（確認があります）",
                         Action::Close,
-                        confirm::Armed::Close,
                     )
                 };
                 let close = self.tree.insert(
@@ -1012,10 +1023,17 @@ impl Competition {
                 );
                 crate::chrome::destructive::set_armed(&mut self.tree, close, false);
                 self.actions.push((close, action));
-                if self.armed.as_ref().is_some_and(|(a, _)| *a == armed)
+                if let Some(asking) = &self.armed
+                    && asking.armed == confirm::Armed::Close
                     && let Some(group) = self.tree.parent(tools)
                 {
-                    confirm::insert(&mut self.tree, group, &armed, &session, &mut self.actions);
+                    confirm::insert(
+                        &mut self.tree,
+                        group,
+                        &asking.armed,
+                        &session,
+                        &mut self.actions,
+                    );
                 }
             }
         }
@@ -1211,7 +1229,24 @@ impl Competition {
         }
     }
 
+    /// Runs `action`. Anything but the confirmation's own buttons, the
+    /// irreversible actions that ask again, and what changes nothing on
+    /// screen drops the confirmation showing: it is not left to come back
+    /// over another round, view, filter or pane.
     fn handle_action(&mut self, action: Action, text: &mut TextStore) {
+        let dropped = self.armed.is_some() && !keeps_confirmation(&action);
+        if dropped {
+            self.armed = None;
+            self.built = None;
+        }
+        self.run(action, text);
+        if dropped {
+            // Rebuilt by the action already, or now.
+            self.rebuild_if_changed(text);
+        }
+    }
+
+    fn run(&mut self, action: Action, text: &mut TextStore) {
         match action {
             Action::Start => {
                 // TextField passes Return on to the default button: Return
@@ -1225,7 +1260,7 @@ impl Competition {
                 }
                 let form = start::read(&self.tree, &self.start);
                 // The note beside the button keeps showing what is missing.
-                if let Some(problem) = start::problems(&form).into_iter().next() {
+                if let Some((_, problem)) = start::problems(&form).into_iter().next() {
                     self.toast(problem);
                     return;
                 }
@@ -1335,27 +1370,14 @@ impl Competition {
                 }
             }
             Action::ConfirmWinner(winner) => {
-                self.armed = None;
+                self.disarm(text);
                 self.send_cmd(Command::SelectWinner { winner });
-                self.rebuild(text);
             }
             Action::ConfirmClose => {
-                self.armed = None;
+                self.disarm(text);
                 self.send_cmd(Command::Close);
-                self.rebuild(text);
             }
-            Action::ConfirmClosePanes => {
-                self.armed = None;
-                self.send_cmd(Command::ClosePanes);
-                self.rebuild(text);
-            }
-            Action::Disarm => {
-                let from = self.armed.take().map(|(_, from)| from);
-                self.rebuild(text);
-                if let Some(id) = from.and_then(|from| self.widget_of(&from)) {
-                    self.tree.set_focus(Some(id));
-                }
-            }
+            Action::Disarm => self.disarm(text),
             Action::CopyResult => {
                 if let Some(session) = &self.session {
                     let md = export::result_markdown(session);
@@ -1491,17 +1513,79 @@ impl Competition {
                 _ => self.send_cmd(Command::Extend { by }),
             },
             Action::ExtendPast(dir, by) => self.extend_stored(dir, by, text),
-            Action::ClosePanes => self.arm(confirm::Armed::ClosePanes, Action::ClosePanes, text),
+            Action::ClosePanes => self.ask_close_panes(),
         }
     }
 
     /// Shows the confirmation of `armed` where `from` was pressed, with
     /// focus on its cancel.
     fn arm(&mut self, armed: confirm::Armed, from: Action, text: &mut TextStore) {
-        self.armed = Some((armed, from));
+        let Some(session) = self.session.as_ref().map(|s| s.id.clone()) else {
+            return;
+        };
+        self.armed = Some(confirm::Asking {
+            armed,
+            from,
+            session,
+        });
         self.rebuild(text);
         if let Some(cancel) = self.widget_of(&Action::Disarm) {
             self.tree.set_focus(Some(cancel));
+        }
+    }
+
+    /// Takes the confirmation off the screen, focus back on the button that
+    /// asked for it (on the view switch when that button is gone).
+    fn disarm(&mut self, text: &mut TextStore) {
+        let from = self.armed.take().map(|asking| asking.from);
+        self.rebuild(text);
+        let back = from
+            .and_then(|from| self.widget_of(&from))
+            .or(self.center_tabs);
+        if back.is_some() {
+            self.tree.set_focus(back);
+        }
+    }
+
+    /// Asks before closing every pane of the ended competition, as every
+    /// window asks it: a Critical alert whose Return and Escape keep the
+    /// panes, and whose confirm button says what it does.
+    fn ask_close_panes(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if self.read_only || !session.closed || self.close_panes_alert.is_some() {
+            return;
+        }
+        let panes = session.judges().count() + session.contestants.len();
+        let alert = Dialog::new("審判と参加者のペインを閉じますか？")
+            .informative_text(format!(
+                "審判と参加者のペイン {panes} 個とボードタブを Noa でまとめて閉じ、エージェントは終了します。閉じたエージェントには追加指示もペインへの移動もできません。採用のタブは残ります。ラウンドを追加すると、エージェントを新しく起動します。"
+            ))
+            .style(AlertStyle::Critical)
+            .button("キャンセル")
+            .button("ペインを閉じる")
+            .cancel_button(0)
+            .open(&mut self.tree);
+        self.close_panes_alert = Some((alert, session.id.clone()));
+    }
+
+    /// The answer to the close-panes alert: the panes close only when it
+    /// was confirmed for the competition still on screen. Focus goes back
+    /// to the button that asked.
+    fn close_panes_answered(&mut self, answer: AlertResponse) {
+        let Some((_, asked_for)) = self.close_panes_alert.take() else {
+            return;
+        };
+        let same = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.closed && s.id == asked_for && !self.read_only);
+        if answer.button == 1 && same {
+            self.send_cmd(Command::ClosePanes);
+        }
+        if let Some(id) = self.widget_of(&Action::ClosePanes).or(self.center_tabs) {
+            self.tree.set_focus(Some(id));
         }
     }
 
@@ -1586,7 +1670,13 @@ mod timeline_header_tests {
 
 impl Screen for Competition {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        // The destructive buttons' colours are fixed for the theme they were
+        // built in: made again for the new one.
+        if self.tree.theme().appearance != before {
+            self.restyle = true;
+        }
     }
     fn tree(&self) -> &UiTree {
         &self.tree
@@ -1597,6 +1687,9 @@ impl Screen for Competition {
     }
 
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        if std::mem::take(&mut self.restyle) {
+            self.rebuild(text);
+        }
         self.adapt_layout(viewport.width);
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
@@ -1614,6 +1707,14 @@ impl Screen for Competition {
     }
 
     fn handle(&mut self, message: UiMessage, text: &mut TextStore) {
+        if let Some(answer) = message.downcast_ref::<AlertResponse>()
+            && self
+                .close_panes_alert
+                .as_ref()
+                .is_some_and(|(id, _)| *id == message.source)
+        {
+            return self.close_panes_answered(*answer);
+        }
         if let (Some(SelectionChanged(index)), Some(tabs)) =
             (message.downcast_ref::<SelectionChanged>(), self.center_tabs)
             && message.source == tabs
@@ -1631,6 +1732,10 @@ impl Screen for Competition {
         if message.source == self.navigation_switch
             && let Some(SelectionChanged(index)) = message.downcast_ref()
         {
+            // Another pane: a confirmation of the one left goes with it.
+            if *index != self.compact_pane && self.armed.take().is_some() {
+                self.rebuild(text);
+            }
             self.show_pane(*index);
             return;
         }
@@ -1739,6 +1844,29 @@ fn viewer_page(
             Ok(path)
         }
     }
+}
+
+/// Whether `action` leaves a confirmation on screen: its own buttons, an
+/// irreversible action asking again (it replaces it), and what neither
+/// changes the competition nor what the window shows of it.
+fn keeps_confirmation(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Disarm
+            | Action::ConfirmWinner(_)
+            | Action::ConfirmClose
+            | Action::SelectWinner(_)
+            | Action::Close
+            | Action::ToggleProgressDetails
+            | Action::ToggleScoreDetails
+            | Action::ToggleJudgeDetails(_)
+            | Action::ToggleEntryDetails(_)
+            | Action::OpenViewer
+            | Action::OpenArtifact { .. }
+            | Action::CopyResult
+            | Action::ExportReport
+            | Action::FocusPane(_)
+    )
 }
 
 type BuiltKey = (Option<(String, u64)>, Link, Option<Millis>);
@@ -1966,19 +2094,274 @@ mod tests {
     }
 
     fn live_running() -> (Competition, crate::live::FakeLink, TextStore) {
+        live_with(crate::demo::session())
+    }
+
+    /// The live screen driven by a runner that sent `session`.
+    fn live_with(session: Session) -> (Competition, crate::live::FakeLink, TextStore) {
         let (channel, link) = Channel::fake();
         let mut screen = Competition::live(channel, installed_all());
         let mut text = TextStore::new(Default::default());
         link.snapshots
             .send(Snapshot {
                 link: Link::Live,
-                session: Some(Arc::new(crate::demo::session())),
+                session: Some(Arc::new(session)),
                 artifact_root: None,
                 generation: 0,
             })
             .unwrap();
         screen.poll_live(&mut text);
         (screen, link, text)
+    }
+
+    /// The window's root: the header, the board, the bars.
+    fn window_root(screen: &Competition) -> WidgetId {
+        let mut id = screen.board;
+        while let Some(parent) = screen.tree.parent(id) {
+            id = parent;
+        }
+        id
+    }
+
+    fn set_draft(screen: &mut Competition, draft: &str) {
+        screen
+            .tree
+            .update::<noa_gpui_core::widgets::TextArea, _>(screen.composer.area, |a, cx| {
+                a.set_text(cx, draft)
+            });
+    }
+
+    #[test]
+    fn return_sends_nothing_while_a_confirmation_shows() {
+        let claude = PartId::new("claude");
+        for (held, draft) in [
+            (true, ""),
+            (false, "配色を見直してください"),
+            (true, "配色を見直してください"),
+        ] {
+            let mut session = crate::demo::session();
+            session.hold = held;
+            let (mut screen, link, mut text) = live_with(session);
+            set_draft(&mut screen, draft);
+            let root = window_root(&screen);
+            let defaults = return_defaults(&screen.tree, root);
+            assert_eq!(defaults.len(), 1, "{defaults:?}");
+            for (ask, confirm) in [
+                (
+                    Action::SelectWinner(claude.clone()),
+                    Action::ConfirmWinner(claude.clone()),
+                ),
+                (Action::Close, Action::ConfirmClose),
+            ] {
+                let at = format!("held {held}, draft {draft:?}, {ask:?}");
+                open_tools(&mut screen, &mut text);
+                let asker = widget_for(&screen, &ask).unwrap();
+                click(&mut screen, asker, &mut text);
+                let cancel = widget_for(&screen, &Action::Disarm).expect("the confirmation");
+                let confirm = widget_for(&screen, &confirm).unwrap();
+                assert_eq!(screen.tree.focused(), Some(cancel), "{at}");
+                assert!(
+                    return_defaults(&screen.tree, root).is_empty(),
+                    "{at}: {:?}",
+                    return_defaults(&screen.tree, root)
+                );
+                for focus in [
+                    Some(cancel),
+                    Some(confirm),
+                    Some(screen.composer.area),
+                    None,
+                ] {
+                    screen.tree.set_focus(focus);
+                    key(&mut screen, noa_gpui_core::Key::Enter, &mut text);
+                }
+                assert_eq!(commands(&link), [], "{at}: Return sends nothing");
+                assert_eq!(
+                    composer::text(&screen.tree, &screen.composer),
+                    draft,
+                    "{at}"
+                );
+                assert!(widget_for(&screen, &Action::Disarm).is_some(), "{at}");
+
+                // Escape cancels; Return is the window's again.
+                screen.tree.set_focus(Some(cancel));
+                key(&mut screen, noa_gpui_core::Key::Escape, &mut text);
+                assert!(widget_for(&screen, &Action::Disarm).is_none(), "{at}");
+                assert_eq!(screen.tree.focused(), widget_for(&screen, &ask), "{at}");
+                assert_eq!(return_defaults(&screen.tree, root), defaults, "{at}");
+            }
+
+            // Space on the focused confirm button is what confirms.
+            let choose = widget_for(&screen, &Action::SelectWinner(claude.clone())).unwrap();
+            click(&mut screen, choose, &mut text);
+            let confirm = widget_for(&screen, &Action::ConfirmWinner(claude.clone())).unwrap();
+            screen.tree.set_focus(Some(confirm));
+            key(&mut screen, noa_gpui_core::Key::Space, &mut text);
+            assert!(
+                matches!(commands(&link).as_slice(),
+                    [Command::SelectWinner { winner }] if *winner == claude),
+                "held {held}"
+            );
+            assert_eq!(
+                screen.tree.focused(),
+                widget_for(&screen, &Action::SelectWinner(claude.clone())),
+                "focus returns to the button that asked"
+            );
+        }
+    }
+
+    #[test]
+    fn confirming_the_end_puts_focus_back_on_the_button_that_asked() {
+        let (mut screen, link, mut text) = live_running();
+        open_tools(&mut screen, &mut text);
+        let close = widget_for(&screen, &Action::Close).unwrap();
+        click(&mut screen, close, &mut text);
+        let confirm = widget_for(&screen, &Action::ConfirmClose).unwrap();
+        screen.tree.set_focus(Some(confirm));
+        key(&mut screen, noa_gpui_core::Key::Space, &mut text);
+        assert_eq!(commands(&link), [Command::Close]);
+        assert!(widget_for(&screen, &Action::Disarm).is_none());
+        assert_eq!(screen.tree.focused(), widget_for(&screen, &Action::Close));
+    }
+
+    #[test]
+    fn a_confirmation_goes_when_the_round_view_filter_pane_or_competition_changes() {
+        let claude = PartId::new("claude");
+        let first = crate::demo::session().rounds[0].no;
+        let changes: [(&str, Box<dyn Fn(&mut Competition, &mut TextStore)>); 7] = [
+            (
+                "round",
+                Box::new(move |s, t| s.handle_action(Action::SelectRound(first), t)),
+            ),
+            (
+                "view",
+                Box::new(|s, t| s.handle_action(Action::ShowTimeline, t)),
+            ),
+            (
+                "filter",
+                Box::new(|s, t| s.handle_action(Action::FilterPart(PartId::new("codex")), t)),
+            ),
+            (
+                "tools",
+                Box::new(|s, t| s.handle_action(Action::ToggleTools, t)),
+            ),
+            (
+                "judge pane",
+                Box::new(move |s, t| s.handle_action(Action::ShowJudgeDetails(first), t)),
+            ),
+            (
+                "pane",
+                Box::new(|s, t| {
+                    let narrow = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+                    s.prepare(narrow, t);
+                    s.tree.set_focus(Some(s.navigation_switch));
+                    for pressed in [noa_gpui_core::Key::ArrowRight, noa_gpui_core::Key::Space] {
+                        key(s, pressed, t);
+                    }
+                    s.prepare(narrow, t);
+                    assert_eq!(s.compact_pane, layout::RIGHT_PANE);
+                }),
+            ),
+            (
+                "competition",
+                Box::new(|s, t| {
+                    let mut other = crate::demo::session();
+                    other.id = SessionId::new("comp-other");
+                    s.session = Some(Arc::new(other));
+                    s.rebuild(t);
+                }),
+            ),
+        ];
+        for (what, change) in changes {
+            let (mut screen, link, mut text) = live_running();
+            open_tools(&mut screen, &mut text);
+            let choose = widget_for(&screen, &Action::SelectWinner(claude.clone())).unwrap();
+            click(&mut screen, choose, &mut text);
+            assert!(widget_for(&screen, &Action::Disarm).is_some(), "{what}");
+            change(&mut screen, &mut text);
+            assert!(screen.armed.is_none(), "{what}");
+            assert!(widget_for(&screen, &Action::Disarm).is_none(), "{what}");
+            // Coming back does not bring it back.
+            screen.handle_action(Action::ShowCompare, &mut text);
+            screen.handle_action(Action::ClearPartFilter, &mut text);
+            screen.show_pane(layout::CENTER_PANE);
+            screen.prepare(VIEW, &mut text);
+            assert!(widget_for(&screen, &Action::Disarm).is_none(), "{what}");
+            assert_eq!(commands(&link), [], "{what}");
+        }
+    }
+
+    #[test]
+    fn the_destructive_colours_follow_the_system_appearance_and_keep_the_screen() {
+        let (mut screen, _link, mut text) = live_running();
+        let ink =
+            |screen: &Competition, id: WidgetId| screen.tree.computed_style(id).unwrap().clone();
+        open_tools(&mut screen, &mut text);
+        set_draft(&mut screen, "配色を見直してください");
+        let round = crate::demo::session().rounds[0].no;
+        screen.handle_action(Action::SelectRound(round), &mut text);
+        let claude = PartId::new("claude");
+        let choose = widget_for(&screen, &Action::SelectWinner(claude.clone())).unwrap();
+        click(&mut screen, choose, &mut text);
+        let cancel = widget_for(&screen, &Action::Disarm).unwrap();
+        assert_eq!(screen.tree.focused(), Some(cancel));
+        assert_eq!(
+            screen.tree.theme().appearance,
+            noa_gpui_core::Appearance::Dark
+        );
+        let close = widget_for(&screen, &Action::Close).unwrap();
+        let dark_rest = ink(&screen, close).color;
+
+        screen.set_system_appearance(noa_gpui_core::Appearance::Light);
+        screen.prepare(VIEW, &mut text);
+        let theme = screen.tree.theme().clone();
+        assert_eq!(theme.appearance, noa_gpui_core::Appearance::Light);
+        let rest = Some(noa_gpui_core::Paint::Fixed(crate::chrome::look::tone_ink(
+            &theme,
+            Tone::Critical,
+        )));
+        let close = widget_for(&screen, &Action::Close).unwrap();
+        assert_eq!(ink(&screen, close).color, rest);
+        assert_ne!(dark_rest, rest);
+        let winner = widget_for(&screen, &Action::SelectWinner(PartId::new("codex"))).unwrap();
+        assert_eq!(ink(&screen, winner).color, rest);
+        let confirm = widget_for(&screen, &Action::ConfirmWinner(claude)).unwrap();
+        assert_eq!(
+            ink(&screen, confirm).background_color,
+            Some(noa_gpui_core::Paint::Fixed(theme.critical))
+        );
+        // The rebuild keeps what the person had: the draft, the round, the
+        // confirmation and where focus was.
+        assert_eq!(
+            composer::text(&screen.tree, &screen.composer),
+            "配色を見直してください"
+        );
+        assert_eq!(screen.selected_round, Some(round));
+        assert_eq!(screen.tree.focused(), widget_for(&screen, &Action::Disarm));
+
+        // A scrolled pane stays where it was.
+        let narrow = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        let mut panel = Competition::demo_panel();
+        panel.show_pane(layout::RIGHT_PANE);
+        panel.prepare(narrow, &mut text);
+        let judge_scroll = |screen: &Competition| {
+            screen
+                .tree
+                .children(screen.right_host)
+                .iter()
+                .copied()
+                .find(|&id| screen.tree.get::<ScrollView>(id).is_some())
+                .unwrap()
+        };
+        let scroll = judge_scroll(&panel);
+        panel
+            .tree
+            .update::<ScrollView, _>(scroll, |view, cx| view.set_offset(cx, 300.0));
+        panel.prepare(narrow, &mut text);
+        panel.set_system_appearance(noa_gpui_core::Appearance::Light);
+        panel.prepare(narrow, &mut text);
+        panel.prepare(narrow, &mut text);
+        let scroll = judge_scroll(&panel);
+        assert!(panel.tree.get::<ScrollView>(scroll).unwrap().offset() > 0.0);
     }
 
     fn key(screen: &mut Competition, key: noa_gpui_core::Key, text: &mut TextStore) {
@@ -3068,7 +3451,9 @@ mod tests {
                 continue;
             }
             if let Some(button) = tree.get::<Button>(id)
-                && button.key_equivalent().is_some()
+                && button
+                    .key_equivalent()
+                    .is_some_and(|shortcut| shortcut.key == noa_gpui_core::Key::Enter)
             {
                 found.push(button.label().to_owned());
             }
@@ -3615,12 +4000,66 @@ mod tests {
                 origin.x
             );
         }
-        let close = widget_for(&screen, &Action::ClosePanes).expect("ペインをすべて閉じる");
+        let close = widget_for(&screen, &Action::ClosePanes).expect("ペインをすべて閉じる…");
+        assert_eq!(
+            screen.tree.get::<Button>(close).unwrap().label(),
+            "ペインをすべて閉じる…"
+        );
+        assert!(
+            screen
+                .tree
+                .get::<Button>(close)
+                .unwrap()
+                .key_equivalent()
+                .is_none()
+        );
         click(&mut screen, close, &mut text);
         assert!(commands(&link).is_empty(), "closing the panes asks first");
-        let confirm = widget_for(&screen, &Action::ConfirmClosePanes).expect("確認");
-        click(&mut screen, confirm, &mut text);
+        // A Critical alert like every window's: it says the agents end and
+        // what cannot be done afterwards; Return and Escape keep the panes.
+        let (alert, _) = screen.close_panes_alert.clone().expect("the alert");
+        assert_eq!(screen.tree.focused(), Some(alert));
+        let dialog = screen.tree.get::<Dialog>(alert).unwrap();
+        assert_eq!(dialog.buttons(), ["キャンセル", "ペインを閉じる"]);
+        let said = format!("{:?}", dialog);
+        assert!(said.contains("Critical"), "{said}");
+        assert!(said.contains("エージェントは終了します"), "{said}");
+        assert!(
+            said.contains("追加指示もペインへの移動もできません"),
+            "{said}"
+        );
+        key(&mut screen, noa_gpui_core::Key::Enter, &mut text);
+        assert!(commands(&link).is_empty(), "Return keeps the panes");
+        assert!(screen.close_panes_alert.is_none());
+        assert_eq!(
+            screen.tree.focused(),
+            widget_for(&screen, &Action::ClosePanes),
+            "focus returns to the button that asked"
+        );
+
+        // The answered alert fades out over the board for a few frames, so
+        // it is asked again through the action, not a click through it.
+        screen.handle_action(Action::ClosePanes, &mut text);
+        assert!(screen.close_panes_alert.is_some());
+        key(&mut screen, noa_gpui_core::Key::Escape, &mut text);
+        assert!(commands(&link).is_empty(), "Escape keeps the panes");
+        assert!(screen.close_panes_alert.is_none());
+
+        screen.handle_action(Action::ClosePanes, &mut text);
+        let (alert, _) = screen.close_panes_alert.clone().expect("asked again");
+        assert_eq!(screen.tree.focused(), Some(alert));
+        key(&mut screen, noa_gpui_core::Key::Tab, &mut text);
+        assert_eq!(screen.tree.focused(), Some(alert));
+        assert_eq!(
+            screen.tree.get::<Dialog>(alert).unwrap().focused_control(),
+            1
+        );
+        key(&mut screen, noa_gpui_core::Key::Space, &mut text);
         assert_eq!(commands(&link), [Command::ClosePanes]);
+        assert_eq!(
+            screen.tree.focused(),
+            widget_for(&screen, &Action::ClosePanes)
+        );
     }
 
     fn hold_switch(screen: &Competition) -> (WidgetId, bool) {
@@ -4357,9 +4796,9 @@ mod tests {
             "審判2",
             "差",
             "審判間の差 20",
-            "審判 2 (codex) の総評",
+            "審判 2 · codex の総評",
             "R6: codex の見立て: 操作性と情報設計を重く見ました。",
-            "審判 3 (agy) の総評",
+            "審判 3 · agy の総評",
             "採点は完了。リード審判 · claude の最終講評を待っています",
         ] {
             assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
@@ -5212,6 +5651,31 @@ mod tests {
         }
         let form = start::read(&screen.tree, &screen.start);
         assert_eq!(form.workdir, typed);
+    }
+
+    #[test]
+    fn the_start_note_tells_an_empty_field_from_a_wrong_one() {
+        let mut screen = Competition::demo_start();
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(VIEW, &mut text);
+        let workdir = screen.start.workdir;
+        retype(&mut screen, workdir, "relative/dir", &mut text);
+        set_request(&mut screen, "", &mut text);
+        let note = texts_under(&screen.tree, screen.start.note);
+        let at = |line: &str| {
+            note.iter()
+                .position(|t| t == line)
+                .unwrap_or_else(|| panic!("{line:?} in {note:?}"))
+        };
+        let request = at("依頼内容を入力してください");
+        let workdir = at("relative/dir は絶対パスではありません");
+        assert_eq!(note[request - 1], start::MISSING, "{note:?}");
+        assert_eq!(note[workdir - 1], start::INVALID, "{note:?}");
+        assert_eq!(
+            note.iter().filter(|t| *t == start::MISSING).count(),
+            1,
+            "{note:?}"
+        );
     }
 
     /// Whether the pull-down is on, and the auto note.

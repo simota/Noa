@@ -566,6 +566,10 @@ impl PaletteEntry {
     }
 }
 
+/// Appended to the title of a command that cannot run in the current
+/// window, so Enter doing nothing is explained (PAL-3).
+pub(crate) const UNAVAILABLE_SUFFIX: &str = " (unavailable here)";
+
 /// The title a toggle carries while its state is `on`, so the row says what
 /// Enter will change from (PAL-1). `None` for a command without one.
 pub(crate) fn toggle_state_title(command: AppCommand, on: bool) -> Option<&'static str> {

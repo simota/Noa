@@ -457,14 +457,24 @@ pub(crate) fn command_palette_snapshot(
                 command,
                 title,
                 positions,
-            } => PaletteRow::Entry {
-                title: title.to_string(),
-                // Resolve the chord to macOS key symbols for display (E).
-                hint: command_palette::command_palette_keybind(keybinds, *command)
-                    .map(|chord| command_palette::keybind_symbols(&chord)),
-                match_positions: positions.clone(),
-                enabled: command_enabled(*command),
-            },
+            } => {
+                let enabled = command_enabled(*command);
+                PaletteRow::Entry {
+                    // A command that cannot run here says so in words, on
+                    // screen and to VoiceOver, not by its muted colour alone
+                    // (PAL-3); the suffix leaves the match positions valid.
+                    title: if enabled {
+                        title.to_string()
+                    } else {
+                        format!("{title}{}", command_palette::UNAVAILABLE_SUFFIX)
+                    },
+                    // Resolve the chord to macOS key symbols for display (E).
+                    hint: command_palette::command_palette_keybind(keybinds, *command)
+                        .map(|chord| command_palette::keybind_symbols(&chord)),
+                    match_positions: positions.clone(),
+                    enabled,
+                }
+            }
             PaletteItem::Session {
                 title, positions, ..
             } => PaletteRow::Entry {

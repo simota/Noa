@@ -2253,7 +2253,7 @@ fn command_palette_snapshot_marks_unavailable_commands_disabled() {
     });
 
     assert!(snapshot.rows.contains(&PaletteRow::Entry {
-        title: "Add Pane Right".to_string(),
+        title: "Add Pane Right (unavailable here)".to_string(),
         hint: Some("\u{2318}D".to_string()),
         match_positions: (0..14).collect(),
         enabled: false,

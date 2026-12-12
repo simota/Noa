@@ -247,12 +247,17 @@ impl PaletteCardLayout {
                 .sum::<f64>()
                 + LIST_PAD_V * 2.0
         };
-        let card_w = PALETTE_WIDTH.min(pane.w - 32.0).max(280.0);
+        // Never wider than the pane less an 8pt margin each side, so a
+        // narrow pane does not push the card over its neighbours (PAL-5).
+        let card_w = PALETTE_WIDTH
+            .min(pane.w - 32.0)
+            .max(280.0)
+            .min((pane.w - 16.0).max(0.0));
         let card_h = (QUERY_ROW_H + 1.0 + list_h).min(pane.h - 24.0);
         Self {
             card_w,
             card_h,
-            card_x: (pane.w - card_w) / 2.0,
+            card_x: ((pane.w - card_w) / 2.0).max(0.0),
             card_top: (pane.h * 0.14).min(pane.h - card_h).max(8.0),
             offset,
             shown,

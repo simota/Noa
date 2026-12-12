@@ -1757,8 +1757,9 @@ impl RepoBrowser {
 
     /// The arrow keys and Return on a focused browser row, as noa-gpui's
     /// `BrowserView` took them: ↑/↓ choose the row above or below in its
-    /// column, → the first row of the next column, ← the row it hangs from;
-    /// the focus follows the choice. Return chooses the row as Space does.
+    /// column (Home/End and PageUp/PageDown as in every list), → the first
+    /// row of the next column, ← the row it hangs from; the focus follows the
+    /// choice. Return chooses the row as Space does.
     /// False when the focus is not on a browser row or the key is another.
     fn browser_key(&mut self, key: noa_gpui_core::Key, text: &mut TextStore) -> bool {
         use noa_gpui_core::Key;
@@ -1770,12 +1771,6 @@ impl RepoBrowser {
         else {
             return false;
         };
-        let rows: Vec<NodeKind> = self.columns[column]
-            .shown()
-            .iter()
-            .map(|row| row.kind.clone())
-            .collect();
-        let at = rows.iter().position(|k| *k == kind).unwrap_or(0);
         let has_worktree = |ri: usize| {
             self.filtered
                 .repos
@@ -1790,10 +1785,9 @@ impl RepoBrowser {
                 .is_some_and(|w| !w.files.is_empty())
         };
         let target = match key {
-            Key::ArrowUp => rows.get(at.saturating_sub(1)).cloned(),
-            Key::ArrowDown => rows
-                .get((at + 1).min(rows.len().saturating_sub(1)))
-                .cloned(),
+            Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown => {
+                self.columns[column].step(&self.tree, key)
+            }
             Key::ArrowRight => match kind {
                 NodeKind::Repo(ri) if has_worktree(ri) => Some(NodeKind::Worktree(ri, 0)),
                 NodeKind::Worktree(ri, wi) if has_file(ri, wi) => Some(NodeKind::File(ri, wi, 0)),
@@ -1819,6 +1813,32 @@ impl RepoBrowser {
             }
             self.choose_browser_row(target.clone(), false, text);
             self.focus_browser_row(&target);
+        }
+        true
+    }
+
+    /// The move keys and Return on a focused commit row, as the table the
+    /// list replaced took them: ↑↓, Home/End and PageUp/PageDown show the
+    /// commit they move to, and the focus follows; Return shows it and, in a
+    /// narrow window, its diff, as Space does. False when the focus is not on
+    /// a commit row or the key is another.
+    fn commit_key(&mut self, key: noa_gpui_core::Key, text: &mut TextStore) -> bool {
+        use noa_gpui_core::Key;
+        let Some(focused) = self.commit_list.focused(&self.tree).cloned() else {
+            return false;
+        };
+        let (sha, open) = match key {
+            Key::Enter => (focused, true),
+            _ => match self.commit_list.step(&self.tree, key) {
+                Some(sha) => (sha, false),
+                None => return false,
+            },
+        };
+        self.select_commit(sha.clone(), text);
+        if open {
+            self.show_compact_pane(Pane::Diff);
+        } else if let Some(row) = self.commit_list.row_of(&sha) {
+            self.tree.set_focus(Some(row));
         }
         true
     }
@@ -3758,7 +3778,7 @@ impl Screen for RepoBrowser {
         if let noa_gpui_core::Event::KeyDown { key, modifiers } = &event
             && !(modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.meta)
             && !modifiers.shift
-            && self.browser_key(*key, text)
+            && (self.browser_key(*key, text) || self.commit_key(*key, text))
         {
             self.after_input();
             return;
@@ -5662,6 +5682,84 @@ mod tests {
         }
         assert_eq!(screen.pane, Pane::Diff);
         assert_eq!(screen.sel_file, 1);
+    }
+
+    #[test]
+    fn the_commit_list_takes_the_arrow_home_end_and_page_keys_and_the_diff_follows() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        let wide = Size::new(1280.0, 800.0);
+        screen.prepare(wide, &mut text);
+        show_side_tab(&mut screen, COMMIT_TAB);
+        screen.prepare(wide, &mut text);
+        let shas: Vec<String> = screen
+            .current_worktree()
+            .unwrap()
+            .commits
+            .iter()
+            .map(|c| c.sha.clone())
+            .collect();
+        assert_eq!(shas.len(), 3);
+        let press = |screen: &mut RepoBrowser, text: &mut TextStore, keys: &str| {
+            for event in crate::keys::parse_keys(keys).unwrap() {
+                screen.dispatch(event, text);
+            }
+            screen.prepare(wide, text);
+        };
+        let focused = |screen: &RepoBrowser| screen.commit_list.focused(screen.tree()).cloned();
+        let shown = |screen: &RepoBrowser| screen.current_commit().map(|c| c.sha.clone());
+        let diff_has = |screen: &RepoBrowser, sha: &str| {
+            let commit = screen
+                .current_worktree()
+                .unwrap()
+                .commits
+                .iter()
+                .find(|c| c.sha == sha)
+                .unwrap()
+                .clone();
+            screen.diff_lines_text().contains(&commit.subject)
+        };
+
+        let first = screen.commit_list.row_of(&shas[0]).unwrap();
+        screen.tree.set_focus(Some(first));
+        press(&mut screen, &mut text, "<Space>");
+        assert_eq!(shown(&screen).as_ref(), Some(&shas[0]));
+
+        for (keys, at) in [
+            ("<Down>", 1),
+            ("<Down>", 2),
+            ("<Down>", 2),
+            ("<Home>", 0),
+            ("<Up>", 0),
+            ("<End>", 2),
+            ("<PageUp>", 0),
+            ("<PageDown>", 2),
+            ("<Up>", 1),
+        ] {
+            press(&mut screen, &mut text, keys);
+            assert_eq!(focused(&screen).as_ref(), Some(&shas[at]), "{keys} focus");
+            assert_eq!(shown(&screen).as_ref(), Some(&shas[at]), "{keys} selection");
+            assert_eq!(selected_commits(&screen), vec![at], "{keys} drawn selected");
+            assert!(diff_has(&screen, &shas[at]), "{keys} diff follows");
+        }
+
+        // In a narrow window stepping keeps the panel; Return opens the diff.
+        let narrow = Size::new(720.0, 640.0);
+        screen.show_compact_pane(Pane::Panel);
+        screen.prepare(narrow, &mut text);
+        let row = screen.commit_list.row_of(&shas[1]).unwrap();
+        screen.tree.set_focus(Some(row));
+        for event in crate::keys::parse_keys("<Down>").unwrap() {
+            screen.dispatch(event, &mut text);
+        }
+        screen.prepare(narrow, &mut text);
+        assert_eq!(screen.pane, Pane::Panel);
+        assert_eq!(shown(&screen).as_ref(), Some(&shas[2]));
+        for event in crate::keys::parse_keys("<Enter>").unwrap() {
+            screen.dispatch(event, &mut text);
+        }
+        assert_eq!(screen.pane, Pane::Diff);
+        assert_eq!(shown(&screen).as_ref(), Some(&shas[2]));
     }
 
     #[test]

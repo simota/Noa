@@ -513,7 +513,19 @@ impl ThemeSettings {
             && self
                 .highlighted_theme_name()
                 .is_some_and(|name| name != self.snapshot.theme_name);
-        self.rows.iter().filter(|row| row.touched).count() + usize::from(theme_changed)
+        self.saved_rows().filter(|row| row.touched).count() + usize::from(theme_changed)
+    }
+
+    /// The rows Save writes from (each when touched): the live rows, and the
+    /// opacity and blur rows `glassmorphism` took over mid-session, stashed
+    /// with whatever the user had typed into them. The live rows swapped in
+    /// for those hold derived values and are untouched.
+    fn saved_rows(&self) -> impl Iterator<Item = &SettingsRow> {
+        let stashed = self
+            .pre_glass_rows
+            .iter()
+            .flat_map(|(opacity, blur)| [opacity, blur]);
+        self.rows.iter().chain(stashed)
     }
 
     /// Whether `kind`'s draft is a value Save refuses to write — today only
@@ -2092,14 +2104,9 @@ impl ThemeSettings {
         // the toggle on they are the *fallback* appearance — what the window
         // returns to the moment glassmorphism is turned back off — so
         // dropping them would silently discard a deliberate setting. The
-        // stashed rows commit exactly like any other touched row; the live
-        // rows they were swapped out for hold derived values and are
-        // untouched, so they contribute nothing here.
-        let stashed = self
-            .pre_glass_rows
-            .iter()
-            .flat_map(|(opacity, blur)| [opacity, blur]);
-        for row in self.rows.iter().chain(stashed) {
+        // stashed rows commit exactly like any other touched row
+        // (`saved_rows`), and count among the unsaved edits the same way.
+        for row in self.saved_rows() {
             if !row.touched {
                 continue;
             }

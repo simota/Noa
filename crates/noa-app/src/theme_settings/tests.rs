@@ -5084,3 +5084,20 @@ fn an_empty_theme_list_cannot_save_and_drops_the_save_hint() {
     assert!(!footer.contains(" Save"), "{footer}");
     assert!(footer.contains("Esc Cancel"), "{footer}");
 }
+
+// R-13: edits to opacity and blur made before glassmorphism took the two
+// rows over are still written by Save and thrown away by Esc, so the unsaved
+// count names them too: three edits, not one.
+#[test]
+fn unsaved_count_includes_rows_glassmorphism_stashed() {
+    let now = Instant::now();
+    let mut settings = ThemeSettings::open(transparent_init());
+    move_to_row(&mut settings, SettingsRowKind::BackgroundOpacity);
+    settings.adjust(-1, now);
+    move_to_row(&mut settings, SettingsRowKind::BackgroundBlurRadius);
+    settings.adjust(1, now);
+    assert_eq!(settings.unsaved_count(), 2);
+    move_to_row(&mut settings, SettingsRowKind::Glassmorphism);
+    settings.adjust(1, now);
+    assert_eq!(settings.unsaved_count(), 3);
+}

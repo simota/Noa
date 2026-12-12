@@ -370,6 +370,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn severity_fills_and_ink_read_on_every_ground_in_both_appearances() {
+        use noa_gpui_core::Appearance;
+        use noa_gpui_core::theme::{Design, TEXT_CONTRAST, contrast};
+        for design in Design::ALL {
+            for appearance in [Appearance::Light, Appearance::Dark] {
+                let theme = Theme::new(design, appearance);
+                let marks: Vec<Color> = [Severity::Caution, Severity::Warning, Severity::Critical]
+                    .into_iter()
+                    .map(|s| severity_mark(&theme, s))
+                    .collect();
+                for (mark, ground) in marks.iter().flat_map(|m| grounds(&theme).map(|g| (*m, g))) {
+                    let ratio = contrast(mark, ground);
+                    assert!(
+                        ratio >= MARK_CONTRAST,
+                        "{design:?} {appearance:?}: {ratio:.2}"
+                    );
+                }
+                assert!(marks[0] != marks[1] && marks[1] != marks[2], "{marks:?}");
+                for severity in [Severity::Caution, Severity::Critical] {
+                    let ink = severity_ink(&theme, severity);
+                    for ground in grounds(&theme) {
+                        assert!(contrast(ink, ground) >= TEXT_CONTRAST);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marks_sharing_a_chart_take_distinct_hues() {
+        // Claude, Codex, then two more agy windows: agy keeps its hue for the
+        // first, the second takes a hue no other owner uses.
+        let claude = series::of_agent("claude");
+        let codex = series::of_agent("codex");
+        let agy = series::of_agent("agy");
+        let hues = distinct_hues(&[claude, codex, agy, agy]);
+        assert_eq!(&hues[..3], &[claude, codex, agy]);
+        assert!(![claude, codex, agy].contains(&hues[3]), "{hues:?}");
+    }
+
+    #[test]
     fn numbers_format_for_reading() {
         assert_eq!(count(1_234_567), "1,234,567");
         assert_eq!(count(999), "999");

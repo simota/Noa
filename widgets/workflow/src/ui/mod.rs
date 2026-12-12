@@ -3094,6 +3094,7 @@ impl WorkflowScreen {
                     self.detail_only = true;
                     self.build_body(text);
                 } else {
+                    self.build_canvas(text);
                     self.build_inspector(text);
                 }
             }

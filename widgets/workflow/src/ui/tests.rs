@@ -2016,3 +2016,20 @@ fn opening_a_waiting_stage_from_the_narrow_canvas_moves_focus_into_its_detail() 
     let pane = screen.tree.parent(pane).unwrap();
     assert!(descends(&screen, focused, pane));
 }
+
+#[test]
+fn flow_settings_leave_no_stage_drawn_as_selected() {
+    let (mut screen, mut text) = prepared("editor");
+    screen.act(Action::Settings, &mut text).unwrap();
+    for card in &screen.canvas.as_ref().unwrap().cards {
+        let card = screen
+            .tree
+            .get::<noa_gpui_core::widgets::Pressable>(card.widget)
+            .unwrap();
+        assert!(
+            !card.label_text().ends_with("選択中"),
+            "{}",
+            card.label_text()
+        );
+    }
+}

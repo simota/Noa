@@ -8,11 +8,11 @@ use std::collections::BTreeSet;
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use competition::model::aggregate::SPREAD_WARN;
-use competition::model::types::{AgentKind, JUDGE_ID, Round, RoundKind, RoundNo, Session};
+use competition::model::types::{AgentKind, Round, RoundKind, RoundNo, Session};
 
 use super::{
     Action, caption, disclosure, gap, heading, keep_scroll, note, scroll_column, spacer, tag,
@@ -167,13 +167,13 @@ pub(super) fn insert(
                 let sc = if panel {
                     session
                         .score_label(round.no, p)
-                        .map(|mean| format!("({mean})"))
+                        .map(|mean| format!(" {}", super::score_text(mean)))
                         .unwrap_or_default()
                 } else {
                     outcome
                         .evaluations
                         .get(p)
-                        .map(|e| format!("({})", e.score))
+                        .map(|e| format!(" {}", super::score_text(e.score)))
                         .unwrap_or_default()
                 };
                 format!("#{} {p}{sc}", i + 1)
@@ -213,7 +213,7 @@ pub(super) fn insert(
                 }
             }
             if awaits_verdict(session, round) {
-                note(tree, card, format!("最終講評を待っています（{JUDGE_ID}）"));
+                note(tree, card, super::progress::verdict_wait(session));
             }
         }
         // A verdict that is no longer the result (the competition went on,
@@ -235,7 +235,7 @@ pub(super) fn insert(
 }
 
 const NAME_WIDTH: f32 = 58.0;
-const SCORE_WIDTH: f32 = 40.0;
+const SCORE_WIDTH: f32 = 44.0;
 
 /// One cell of the scores table: `text` in a box `width` wide.
 fn cell(tree: &mut UiTree, row: WidgetId, text: impl Into<String>, width: f32, strong: bool) {
@@ -244,17 +244,17 @@ fn cell(tree: &mut UiTree, row: WidgetId, text: impl Into<String>, width: f32, s
         Container::new(Style {
             flex_shrink: 0.0,
             size: LayoutSize {
-                width: length(width),
+                width: length(crate::appearance::font(width)),
                 height: auto(),
             },
             ..Default::default()
         }),
     );
-    let label = Label::new(text.into()).font_size(crate::appearance::font(12.0));
+    let label = Text::Note.label(text.into());
     let label = if strong {
-        label.weight(600)
+        label.weight(600).color(Role::Text)
     } else {
-        label.color(Role::Muted)
+        label
     };
     tree.insert(Some(host), label);
 }
@@ -277,8 +277,14 @@ fn panel_details(tree: &mut UiTree, card: WidgetId, session: &Session, round: &R
         Container::row().align_items(AlignItems::CENTER),
     );
     cell(tree, head, "", NAME_WIDTH, false);
-    for judge in session.judges() {
-        cell(tree, head, judge.id.as_str(), SCORE_WIDTH, false);
+    for seat in 0..session.judges().count() {
+        cell(
+            tree,
+            head,
+            super::leaderboard::seat_short(seat),
+            SCORE_WIDTH,
+            false,
+        );
     }
     cell(tree, head, "差", SCORE_WIDTH, false);
     for part in &outcome.ranking {

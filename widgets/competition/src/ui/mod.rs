@@ -35,7 +35,7 @@ use noa_gpui_text::TextStore;
 
 use competition::model::export;
 use competition::model::types::{
-    AgentChoice, AgentKind, AgentSetup, MAX_PANEL, Millis, PartId, Phase, RoundNo, Session,
+    AgentChoice, AgentKind, AgentSetup, MAX_PANEL, Millis, PartId, RoundNo, Session,
 };
 use competition::store;
 
@@ -808,13 +808,7 @@ impl Competition {
             let phase_text = if session.closed {
                 "終了".to_owned()
             } else if let Some(r) = session.current_round() {
-                let phase = match r.phase {
-                    Phase::Briefing => "ブリーフ配信中",
-                    Phase::Competing => "制作中",
-                    Phase::Judging => "審判採点中",
-                    Phase::Closed => "完了",
-                };
-                format!("R{} · {phase}", r.no)
+                format!("R{} · {}", r.no, progress::phase_word(&session, r))
             } else {
                 "準備中".to_owned()
             };
@@ -1772,6 +1766,11 @@ pub(super) fn note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>)
     );
 }
 
+/// A score as every pane writes it: `93 pt`, a panel's mean `93.7 pt`.
+pub(super) fn score_text(score: impl std::fmt::Display) -> String {
+    format!("{score} pt")
+}
+
 pub(super) fn tag(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>, tone: Tone) {
     tree.insert(Some(parent), Tag::new(text.into()).tone(tone));
 }
@@ -1837,6 +1836,7 @@ pub(super) fn clear_children(tree: &mut UiTree, parent: WidgetId, text: &mut Tex
 #[cfg(test)]
 mod tests {
     use super::*;
+    use competition::model::types::Phase;
     use noa_gpui_core::Widget;
 
     #[test]
@@ -2065,17 +2065,24 @@ mod tests {
     fn compact_views_keep_decisions_and_alerts_visible() {
         let screen = Competition::demo_panel();
         let progress = texts_under(&screen.tree, screen.progress_host);
-        assert!(progress.iter().any(|t| t == "採点 3/3"));
-        assert!(progress.iter().any(|t| t == "採点完了"));
-        assert!(progress.iter().any(|t| t == "最終講評を待っています"));
-        assert!(!progress.iter().any(|t| t == "審判 (judge-2)"));
+        assert!(progress.iter().any(|t| t == "最終講評待ち"));
+        assert!(
+            progress
+                .iter()
+                .any(|t| t == "採点は完了。リード審判 · claude の最終講評を待っています")
+        );
+        assert!(!progress.iter().any(|t| t == "審判 2 · codex"));
         let scores = texts_under(&screen.tree, screen.left_host);
         assert!(scores.iter().any(|t| t == "93.7 pt"));
         assert!(scores.iter().any(|t| t == "審判間の差 20"));
         assert!(!scores.iter().any(|t| t.starts_with("R1:")));
         let judge = texts_under(&screen.tree, screen.right_host);
         assert!(judge.iter().any(|t| t == "codex · 審判間の差 20"));
-        assert!(judge.iter().any(|t| t == "最終講評を待っています（judge）"));
+        assert!(
+            judge
+                .iter()
+                .any(|t| t == "採点は完了。リード審判 · claude の最終講評を待っています")
+        );
         assert!(!judge.iter().any(|t| t == "審判別スコア"));
 
         let mut session = crate::demo::panel_session();
@@ -2091,12 +2098,16 @@ mod tests {
         round.co_judge_briefs[1].receipt.rejected = Some("根拠が必要です".into());
         let screen = Competition::build(Source::Demo, Link::Live, Some(Arc::new(session)), None);
         let progress = texts_under(&screen.tree, screen.progress_host);
-        assert!(progress.iter().any(|t| t == "採点 1/3"));
-        assert!(progress.iter().any(|t| t == "✗ judge-2: 返答がありません"));
+        assert!(progress.iter().any(|t| t == "採点中 1/3"));
         assert!(
             progress
                 .iter()
-                .any(|t| t == "↻ judge-3: 修正依頼中 — 根拠が必要です")
+                .any(|t| t == "✗ 審判 2 · codex: 返答がありません")
+        );
+        assert!(
+            progress
+                .iter()
+                .any(|t| t == "↻ 審判 3 · agy: 修正依頼中 — 根拠が必要です")
         );
         assert!(actions(&screen).contains(&Action::Retry));
         assert!(!actions(&screen).contains(&Action::Close));
@@ -2179,7 +2190,7 @@ mod tests {
         assert!(
             texts_under(&screen.tree, screen.progress_host)
                 .iter()
-                .any(|t| t == "講評 (judge)")
+                .any(|t| t == "リード審判 · claude の講評")
         );
         assert!(
             texts_under(&screen.tree, screen.right_host)
@@ -4066,9 +4077,9 @@ mod tests {
         for want in [
             "93.7 pt",
             "R1:72.3 → R2:78.3 → R3:82.3 → R4:85.3 → R5:88.3 → R6:93.7",
-            "judge 93 · judge-2 96 · judge-3 92 · 差 4",
+            "リード 93 · 審判2 96 · 審判3 92 · 差 4",
             // codex's spread of 20 is flagged.
-            "judge 91 · judge-2 95 · judge-3 75",
+            "リード 91 · 審判2 95 · 審判3 75",
             "審判間の差 20",
             "リード審判 · claude (opus)",
             "審判 2 · codex (gpt-6.2-sol)",
@@ -4097,22 +4108,22 @@ mod tests {
         screen.handle_action(Action::ToggleJudgeDetails(6), &mut text);
         let texts = texts_under(&screen.tree, screen.right_host);
         for want in [
-            "#1 claude(93.7) · #2 agy(88.7) · #3 codex(87.0)",
+            "#1 claude 93.7 pt · #2 agy 88.7 pt · #3 codex 87.0 pt",
             "審判別スコア",
-            "judge-2",
+            "審判2",
             "差",
             "審判間の差 20",
             "審判 2 (codex) の総評",
             "R6: codex の見立て: 操作性と情報設計を重く見ました。",
             "審判 3 (agy) の総評",
-            "最終講評を待っています（judge）",
+            "採点は完了。リード審判 · claude の最終講評を待っています",
         ] {
             assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
         }
         // Only the round still waiting says so.
         let waiting = texts
             .iter()
-            .filter(|t| t.starts_with("最終講評を待って"))
+            .filter(|t| t.ends_with("の最終講評を待っています"))
             .count();
         assert_eq!(waiting, 1);
         let single = Competition::demo();
@@ -4120,7 +4131,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t == "#1 claude(93) · #2 codex(91) · #3 agy(89)")
+                .any(|t| t == "#1 claude 93 pt · #2 codex 91 pt · #3 agy 89 pt")
         );
         assert!(!texts.iter().any(|t| t == "審判別スコア"));
     }
@@ -4133,10 +4144,10 @@ mod tests {
         let texts = texts_under(&screen.tree, screen.progress_host);
         for want in [
             "● 採点 3/3",
-            "審判 (judge)",
-            "審判 (judge-2)",
-            "審判 (judge-3)",
-            "講評 (judge)",
+            "リード審判 · claude",
+            "審判 2 · codex",
+            "審判 3 · agy",
+            "リード審判 · claude の講評",
         ] {
             assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
         }
@@ -4157,18 +4168,18 @@ mod tests {
             Competition::build(Source::Demo, Link::Live, Some(Arc::new(session)), None);
         screen.handle_action(Action::ToggleProgressDetails, &mut text);
         let texts = texts_under(&screen.tree, screen.progress_host);
-        for want in ["● 採点 1/3", "✗ judge-2: 返答がありません"] {
+        for want in ["● 採点 1/3", "✗ 審判 2 · codex: 返答がありません"] {
             assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
         }
-        assert!(!texts.iter().any(|t| t == "講評 (judge)"));
+        assert!(!texts.iter().any(|t| t == "リード審判 · claude の講評"));
         // The retry button is offered for the failed judge.
         assert!(actions(&screen).contains(&Action::Retry));
 
         let mut single = Competition::demo();
         single.handle_action(Action::ToggleProgressDetails, &mut text);
         let texts = texts_under(&single.tree, single.progress_host);
-        let judges: Vec<&String> = texts.iter().filter(|t| t.contains("(judge")).collect();
-        assert_eq!(judges, ["審判 (judge)"]);
+        let judges: Vec<&String> = texts.iter().filter(|t| t.starts_with("審判")).collect();
+        assert_eq!(judges, ["審判 · claude"]);
     }
 
     #[test]
@@ -4236,7 +4247,9 @@ mod tests {
                 Competition::build(Source::Demo, Link::Live, Some(Arc::new(session)), None);
             let right = texts_under(&screen.tree, screen.right_host);
             assert!(
-                !right.iter().any(|t| t.starts_with("最終講評を待って")),
+                !right
+                    .iter()
+                    .any(|t| t.ends_with("の最終講評を待っています")),
                 "{how}: {right:?}"
             );
             // The lead's card shows its scorecard, not the verdict it
@@ -4246,7 +4259,7 @@ mod tests {
             assert!(!left.iter().any(|t| t == "R6 待機中"), "{how}: {left:?}");
             let progress = texts_under(&screen.tree, screen.progress_host);
             assert!(
-                !progress.iter().any(|t| t == "講評 (judge)"),
+                !progress.iter().any(|t| t == "リード審判 · claude の講評"),
                 "{how}: {progress:?}"
             );
         }

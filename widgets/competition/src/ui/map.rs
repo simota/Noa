@@ -103,8 +103,12 @@ pub(super) fn score_label(history: &[(RoundNo, u8)], round: RoundNo) -> Option<S
     let at = history.iter().position(|(no, _)| *no == round)?;
     let score = history[at].1;
     Some(match at.checked_sub(1).map(|prev| history[prev].1) {
-        Some(prev) => format!("{score} pt ({:+})", i32::from(score) - i32::from(prev)),
-        None => format!("{score} pt"),
+        Some(prev) => format!(
+            "{} ({:+})",
+            super::score_text(score),
+            i32::from(score) - i32::from(prev)
+        ),
+        None => super::score_text(score),
     })
 }
 
@@ -212,7 +216,7 @@ pub(super) fn insert(
                         .gap(crate::appearance::space(6.0)),
                 );
                 match session.latest_score(part) {
-                    Some(score) => tag(tree, row, format!("{score} pt"), Tone::Neutral),
+                    Some(score) => tag(tree, row, super::score_text(score), Tone::Neutral),
                     None => super::state(tree, row, "未採点", Tone::Neutral),
                 }
                 let count = session

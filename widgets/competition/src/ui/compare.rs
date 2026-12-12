@@ -173,7 +173,7 @@ pub(super) fn insert(
         }
         spacer(tree, head);
         if let Some(score) = session.score_label(round.no, part) {
-            tag(tree, head, format!("{score}/100"), Tone::Neutral);
+            tag(tree, head, super::score_text(score), Tone::Neutral);
         }
         // In the header, not after the report: a long report or artifact
         // list must not push the choice out of reach.

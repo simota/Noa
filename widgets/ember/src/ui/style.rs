@@ -1,7 +1,7 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, JustifyContent, Size as LayoutSize, length, percent,
 };
-use noa_gpui_core::theme::{MARK_CONTRAST, TEXT_CONTRAST, readable};
+use noa_gpui_core::theme::{MARK_CONTRAST, TEXT_CONTRAST, over, readable};
 use noa_gpui_core::widgets::{Container, Image, ImageScaling, Label};
 use noa_gpui_core::{Appearance, Length, Role, Style, StylePatch, Theme, UiTree, WidgetId};
 use noa_gpui_scene::{Color, Size};
@@ -40,11 +40,27 @@ pub(super) fn root() -> Style {
 }
 
 pub(super) fn wide(tree: &mut UiTree, id: WidgetId) {
+    tree.set_inline_style(id, wide_patch());
+}
+
+pub(super) fn wide_patch() -> StylePatch {
     let mut patch = StylePatch::default();
     patch.width = Some(Length::Percent(1.0));
     patch.min_width = Some(Length::Px(0.0));
     patch.max_width = Some(Length::Percent(1.0));
-    tree.set_inline_style(id, patch);
+    patch
+}
+
+/// An editor's own look, with the focus ring's colour as its edge while it has
+/// focus: the toolkit draws a focused field's edge in the accent, which on Ember's
+/// light grounds is under 3:1.
+pub(super) fn editor_patch(base: &StylePatch, focused: bool) -> StylePatch {
+    let mut patch = base.clone();
+    if focused {
+        patch.border_color = Some(Role::FocusRing.into());
+        patch.border_width = Some(2.0);
+    }
+    patch
 }
 
 pub(super) fn reading_width(tree: &mut UiTree, id: WidgetId, max: f32) {
@@ -119,12 +135,58 @@ pub(super) fn theme() -> Theme {
     theme.separator = Color::hex(0xe3e0d9);
     theme.outline = Color::hex(0xb8b4ac);
     theme.selection = Color::hex(0xf6dfbe);
-    // Ember's warm greys and amber, carried to the contrast the rules ask: muted
-    // text 4.5:1 and the focus ring 3:1 on every ground a control sits on. The
-    // ring is the accent's darker kin, so it stays apart from the amber fill that
-    // marks a selected tab or filter.
-    let grounds = [theme.background, theme.surface, theme.surface_alt];
+    theme.focus_ring = theme.accent_pressed;
+    readable_roles(theme)
+}
+
+/// Ember's muted text and focus ring, carried to 4.5:1 and 3:1 on every ground a
+/// control sits on (the toolkit's own ring is checked on two of the three). The
+/// ring stays the accent's darker kin, apart from the amber fill of a selection.
+/// Applied again whenever the appearance changes the palette.
+pub(super) fn readable_roles(mut theme: Theme) -> Theme {
+    let grounds = [
+        theme.background,
+        over(theme.surface, theme.background),
+        over(theme.surface_alt, theme.background),
+    ];
     theme.muted = readable(theme.muted, theme.text, &grounds, TEXT_CONTRAST);
-    theme.focus_ring = readable(theme.accent_pressed, theme.text, &grounds, MARK_CONTRAST);
+    theme.focus_ring = readable(theme.focus_ring, theme.text, &grounds, MARK_CONTRAST);
     theme
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noa_gpui_core::theme::contrast;
+
+    #[test]
+    fn muted_text_and_the_focus_ring_read_on_every_ground_in_both_appearances() {
+        for theme in [
+            theme(),
+            readable_roles(theme().with_appearance(Appearance::Dark)),
+        ] {
+            let grounds = [theme.background, theme.surface, theme.surface_alt];
+            for ground in grounds {
+                let ground = over(ground, theme.background);
+                let muted = contrast(over(theme.muted, ground), ground);
+                let ring = contrast(over(theme.focus_ring, ground), ground);
+                assert!(
+                    muted >= TEXT_CONTRAST,
+                    "{:?} muted {muted:.2}",
+                    theme.appearance
+                );
+                assert!(
+                    ring >= MARK_CONTRAST,
+                    "{:?} ring {ring:.2}",
+                    theme.appearance
+                );
+            }
+            if theme.appearance == Appearance::Light {
+                assert_ne!(
+                    theme.focus_ring, theme.accent,
+                    "focus differs from the selected fill"
+                );
+            }
+        }
+    }
 }

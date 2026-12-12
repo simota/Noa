@@ -251,6 +251,14 @@ fn input(tree: &mut UiTree, parent: WidgetId, name: &str) -> WidgetId {
     id
 }
 
+fn search_patch() -> StylePatch {
+    let mut patch = StylePatch::default();
+    patch.flex_grow = Some(1.0);
+    patch.min_width = Some(Length::Px(180.0));
+    patch.max_width = Some(Length::Percent(1.0));
+    patch
+}
+
 /// The search row a toggle opens: the field, then search and clear.
 fn search_controls(
     tree: &mut UiTree,
@@ -262,11 +270,7 @@ fn search_controls(
 ) -> (WidgetId, WidgetId) {
     let controls = row(tree, parent);
     let field = tree.insert(Some(controls), TextField::new(name, 220.0));
-    let mut patch = StylePatch::default();
-    patch.flex_grow = Some(1.0);
-    patch.min_width = Some(Length::Px(180.0));
-    patch.max_width = Some(Length::Percent(1.0));
-    tree.set_inline_style(field, patch);
+    tree.set_inline_style(field, search_patch());
     tree.set_accessible_label(field, name);
     let go = button(tree, controls, "検索", search, actions);
     tree.set_accessible_label(go, format!("{name} (Return)"));
@@ -476,7 +480,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     composer_style.border_width = Some(0.0);
     composer_style.background_color = Some(Role::Surface.into());
     composer_style.border_radius = Some(12.0);
-    tree.set_inline_style(composer, composer_style);
+    tree.set_inline_style(composer, composer_style.clone());
     let compose_actions = row(tree, compose_card);
     button(
         tree,
@@ -870,6 +874,15 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Text::Note,
     );
     let attachment_summary = label(tree, root, "", Text::Note);
+    let editors = vec![
+        (composer, composer_style),
+        (objective, style::wide_patch()),
+        (memory_text, style::wide_patch()),
+        (project_path, style::wide_patch()),
+        (attachment_path, style::wide_patch()),
+        (history_search, search_patch()),
+        (activity_search, search_patch()),
+    ];
     let (status_bar, trailing) = status::status_bar(tree, root, (0.0, 360.0));
     let retry = button(
         tree,
@@ -942,6 +955,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             preview_share,
             preview_open,
             preview_confirm,
+            editors,
         },
         actions,
     )

@@ -279,6 +279,8 @@ struct Ids {
     preview_share: WidgetId,
     preview_open: WidgetId,
     preview_confirm: WidgetId,
+    /// Every text editor with its own inline look.
+    editors: Vec<(WidgetId, noa_gpui_core::StylePatch)>,
 }
 
 pub(crate) struct EmberScreen {
@@ -335,6 +337,8 @@ pub(crate) struct EmberScreen {
     /// The action whose control had focus when a preview opened; focus goes back
     /// to it when the preview closes.
     preview_return: Option<Action>,
+    /// The editor drawn with the focus ring's edge.
+    ringed_editor: Option<WidgetId>,
 }
 
 impl EmberScreen {
@@ -368,6 +372,7 @@ impl EmberScreen {
     fn new(view: View, feed: Option<Feed>, demo: bool, avatar: Option<Avatar>) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, style::theme());
+        tree.set_theme(style::readable_roles(tree.theme().clone()));
         let (ids, actions) = views::build(&mut tree, avatar);
         let mut screen = Self {
             tree,
@@ -414,6 +419,7 @@ impl EmberScreen {
             settings_saved: false,
             welcome_shown: false,
             preview_return: None,
+            ringed_editor: None,
         };
         screen.sync_settings();
         screen.sync_chrome();
@@ -1529,6 +1535,27 @@ impl EmberScreen {
         }
     }
 
+    fn ring_focused_editor(&mut self) {
+        let focused = self.tree.focused();
+        let ringed = self
+            .ids
+            .editors
+            .iter()
+            .any(|(id, _)| Some(*id) == focused)
+            .then_some(focused)
+            .flatten();
+        if ringed == self.ringed_editor {
+            return;
+        }
+        for (id, base) in &self.ids.editors {
+            if Some(*id) == ringed || Some(*id) == self.ringed_editor {
+                self.tree
+                    .set_inline_style(*id, style::editor_patch(base, Some(*id) == ringed));
+            }
+        }
+        self.ringed_editor = ringed;
+    }
+
     fn composing(&self, id: WidgetId) -> bool {
         self.tree
             .get::<TextArea>(id)
@@ -1545,6 +1572,10 @@ impl Screen for EmberScreen {
     }
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
+        let theme = style::readable_roles(self.tree.theme().clone());
+        if *self.tree.theme() != theme {
+            self.tree.set_theme(theme);
+        }
     }
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         let narrow = viewport.width < 940.0;
@@ -1564,6 +1595,7 @@ impl Screen for EmberScreen {
         }
         self.sync_settings();
         self.sync_chrome();
+        self.ring_focused_editor();
         self.tree.prepare(viewport, text).is_some()
     }
     fn woken(&mut self, text: &mut TextStore) {

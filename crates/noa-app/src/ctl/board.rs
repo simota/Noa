@@ -773,7 +773,7 @@ impl Board {
             .map(|panel| {
                 let gone = Gone {
                     number: self.numbers.get(&panel.pane_id.0).copied(),
-                    name: worker_name(panel),
+                    name: worker_name(panel, self.lang),
                     status: Status::of(panel),
                     detail: self.last_word(panel),
                     at: now,
@@ -1515,8 +1515,8 @@ impl Board {
                 .to_string();
         }
         self.panel(pane)
-            .map(worker_name)
-            .unwrap_or_else(|| format!("pane {pane}"))
+            .map(|panel| worker_name(panel, self.lang))
+            .unwrap_or_else(|| pane_word(pane, self.lang))
     }
 
     fn move_selection(&mut self, step: isize) {
@@ -2065,13 +2065,18 @@ pub(crate) fn content_lines(lines: &[String]) -> &[String] {
     &lines[..first]
 }
 
-fn worker_name(panel: &Panel) -> String {
+fn worker_name(panel: &Panel, lang: Lang) -> String {
     panel
         .label
         .as_deref()
         .map(clean)
         .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| format!("pane {}", panel.pane_id.0))
+        .unwrap_or_else(|| pane_word(panel.pane_id.0, lang))
+}
+
+/// "ペイン 5" ("pane 5"): a pane known only by its id.
+fn pane_word(pane: u64, lang: Lang) -> String {
+    lang.pick(format!("ペイン {pane}"), format!("pane {pane}"))
 }
 
 /// `panel`'s git branch, if it has one.
@@ -3403,8 +3408,8 @@ impl Board {
             (
                 "o",
                 l(
-                    "オーケストレーターのペインへ移動",
-                    "go to the orchestrator's pane",
+                    "指揮(オーケストレーター)のペインへ移動",
+                    "go to the lead (the orchestrator's pane)",
                 ),
             ),
             ("", ""),
@@ -3528,9 +3533,9 @@ impl Board {
         );
         // A narrow pane gets the short title before the count is cut.
         let long = if self.view == View::Workflow {
-            "NOA / WORKFLOW"
+            self.lang.pick("NOA / フロー", "NOA / WORKFLOW")
         } else {
-            "NOA / CONTROL"
+            self.lang.pick("NOA / ボード", "NOA / CONTROL")
         };
         const SCOPE_ROOM: usize = 8;
         let name = if 1 + long.width() + 2 + SCOPE_ROOM + count.width() <= cols {
@@ -3565,7 +3570,7 @@ impl Board {
                 let name = panel
                     .map(|panel| clean(&panel.name))
                     .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| format!("pane {of}"));
+                    .unwrap_or_else(|| pane_word(of, self.lang));
                 match panel.map(worker_kind).filter(|kind| !kind.is_empty()) {
                     Some(kind) => format!("{name} · {kind}"),
                     None => name,
@@ -3764,11 +3769,13 @@ impl Board {
         let note = if !self.started || (self.foreign_board() && !self.timeline.context_known()) {
             self.lang.pick("読み込み中…", "Loading…")
         } else if self.foreign_board() && self.timeline.archived() {
-            self.lang
-                .pick("アーカイブ: ライブworkerなし", "archive: no live worker")
+            self.lang.pick(
+                "アーカイブ: ライブのワーカーなし",
+                "archive: no live worker",
+            )
         } else if self.foreign_board() {
             self.lang.pick(
-                "このボードのライブworkerはここにいません",
+                "このボードのライブのワーカーはここにいません",
                 "none of this board's live workers is here",
             )
         } else if self.orchestrates_itself() {
@@ -4496,7 +4503,7 @@ impl Board {
                     self.lang.pick("← 一覧 (Esc)  /  ", "← list (Esc)  /  ")
                 },
             )
-            .bold(&fit(&worker_name(panel), cols / 3));
+            .bold(&fit(&worker_name(panel, self.lang), cols / 3));
         let kind = worker_kind(panel);
         if !kind.is_empty() {
             head.plain("  ").fg(DIM, &kind);
@@ -4509,11 +4516,12 @@ impl Board {
         }
         let right = match &panel.agent {
             Some(agent) => format!(
-                "pane {pane} · {} {} ",
+                "{} · {} {} ",
+                pane_word(pane, self.lang),
                 self.lang.pick("報告", "report"),
                 agent.seq
             ),
-            None => format!("pane {pane} "),
+            None => format!("{} ", pane_word(pane, self.lang)),
         };
         if head.width + right.width() < cols {
             let pad = cols - head.width - right.width();
@@ -7335,7 +7343,7 @@ mod tests {
         assert_eq!(board.title(), "ボード · 要対応 1");
         let all = rendered(&board, 120, 30, Instant::now());
         assert!(
-            line_with(&all, "NOA / CONTROL").contains("このボード"),
+            line_with(&all, "NOA / ボード").contains("このボード"),
             "{all}"
         );
         assert!(!all.contains("オーケストレーター"), "{all}");
@@ -8292,7 +8300,7 @@ mod tests {
         board.update(panels, Instant::now());
         let all = rendered(&board, 80, 30, Instant::now());
         assert!(
-            line_with(&all, "NOA / CONTROL").contains("ワーカー 4"),
+            line_with(&all, "NOA / ボード").contains("ワーカー 4"),
             "{all}"
         );
         assert!(all.contains("! 要対応 1  ● 作業中 3"), "{all}");
@@ -10066,7 +10074,7 @@ mod tests {
         board.key(Key::Right);
         let all = rendered(&board, 120, 24, Instant::now());
         assert!(all.contains("[ 種類: 節目 ]"), "{all}");
-        assert!(all.contains("worker: api"), "{all}");
+        assert!(all.contains("ワーカー: api"), "{all}");
         board.key(Key::Tab);
         board.key(Key::Left);
         assert!(rendered(&board, 120, 24, Instant::now()).contains("[ 結果: 結果不明 ]"));
@@ -10376,7 +10384,7 @@ mod tests {
         let ctx = tl_context(vec![tl_worker(2, "s-2", true)], true);
         board.timeline.on_context(&ctx, &board.panels, true);
         let all = rendered(&board, 80, 24, Instant::now());
-        assert!(all.contains("アーカイブ: ライブworkerなし"), "{all}");
+        assert!(all.contains("アーカイブ: ライブのワーカーなし"), "{all}");
         for key in ['g', 'w'] {
             assert_eq!(board.key(Key::Char(key)), None);
             assert_eq!(board.view, View::Timeline);
@@ -10769,7 +10777,7 @@ mod tests {
         board.key(Key::Char('t'));
         assert_eq!(board.view, View::List);
         let all = rendered(&board, 80, 24, now);
-        assert!(all.contains("アーカイブ: ライブworkerなし"), "{all}");
+        assert!(all.contains("アーカイブ: ライブのワーカーなし"), "{all}");
         assert!(all.contains("release"), "{all}");
         assert!(!all.contains("api"), "{all}");
         assert!(board.workers().is_empty());
@@ -11043,7 +11051,7 @@ mod tests {
         let ctx = tl_context(vec![tl_worker(2, "s-2", true), alpha], false);
         board.timeline.on_context(&ctx, &board.panels, true);
         let all = rendered(&board, 120, 24, Instant::now());
-        assert!(all.contains("[ worker: api ]"), "{all}");
+        assert!(all.contains("[ ワーカー: api ]"), "{all}");
         board.key(Key::Enter);
         let io = board.take_timeline_io();
         let [TlAction::Page(list)] = &io[..] else {
@@ -11071,7 +11079,7 @@ mod tests {
         let all = rendered(&tl_board(1), 24, 6, now);
         assert!(all.contains("Enter で全文"), "{all}");
         board.key(Key::Char('f'));
-        for (tabs, shown) in [(0, "worker: すべて"), (3, "結果: すべて")] {
+        for (tabs, shown) in [(0, "ワーカー: すべて"), (3, "結果: すべて")] {
             for _ in 0..tabs {
                 board.key(Key::Tab);
             }
@@ -11317,7 +11325,7 @@ mod tests {
         assert!(board.workers().is_empty());
         let all = rendered(&board, 80, 24, now);
         assert!(
-            all.contains("このボードのライブworkerはここにいません"),
+            all.contains("このボードのライブのワーカーはここにいません"),
             "{all}"
         );
         // Worker 2 registers on the board. No post is read meanwhile (no

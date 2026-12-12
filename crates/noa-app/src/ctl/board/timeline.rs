@@ -1145,7 +1145,7 @@ impl Timeline {
             status.push((
                 GREY,
                 l(
-                    "アーカイブ: ライブworkerなし".to_string(),
+                    "アーカイブ: ライブのワーカーなし".to_string(),
                     "archive: no live worker".to_string(),
                 ),
             ));
@@ -1888,8 +1888,8 @@ fn filter_of(options: &[Vec<(String, String)>], picks: [usize; 4]) -> Filter {
 
 fn field_name(field: usize, lang: Lang) -> &'static str {
     match field {
-        0 => "worker",
-        1 => lang.pick("agent", "agent"),
+        0 => lang.pick("ワーカー", "worker"),
+        1 => lang.pick("エージェント", "agent"),
         2 => lang.pick("種類", "kind"),
         _ => lang.pick("結果", "outcome"),
     }

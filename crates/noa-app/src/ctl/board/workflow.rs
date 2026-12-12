@@ -830,7 +830,7 @@ impl Board {
                 pane,
                 role,
                 name: if panel.name.trim().is_empty() {
-                    format!("pane {}", panel.pane_id.0)
+                    pane_word(panel.pane_id.0, self.lang)
                 } else {
                     clean(&panel.name)
                 },
@@ -854,7 +854,7 @@ impl Board {
             } else {
                 pane.map_or_else(
                     || self.lang.pick("不明", "unknown").to_string(),
-                    |pane| format!("pane {pane}"),
+                    |pane| pane_word(pane, self.lang),
                 )
             },
             state: if own {

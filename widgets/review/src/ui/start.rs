@@ -3,6 +3,7 @@
 //! model, effort and lens), the round limit, and the list of past reviews to
 //! open or resume.
 
+use crate::chrome::text::Text;
 use std::path::{Path, PathBuf};
 
 use noa_gpui_core::style::{
@@ -10,8 +11,8 @@ use noa_gpui_core::style::{
     Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ComboBox, Container, ControlSize, Label, NumberInput, PopUpButton, ScrollView,
-    SegmentMode, SegmentedControl, TextArea, TextField, Tone,
+    Button, ComboBox, Container, ControlSize, NumberInput, PopUpButton, ScrollView, SegmentMode,
+    SegmentedControl, TextArea, TextField, Tone,
 };
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
@@ -698,12 +699,7 @@ fn section(tree: &mut UiTree, parent: WidgetId, title: &str) -> WidgetId {
         Some(parent),
         Container::column().gap(crate::appearance::space(6.0)),
     );
-    tree.insert(
-        Some(col),
-        Label::new(title)
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(col), Text::Heading.label(title));
     col
 }
 
@@ -767,30 +763,17 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         }),
     );
     let card = tree.insert(Some(cards), card_container());
-    let handoff = tree.insert(
-        Some(card),
-        Label::new("")
-            .font_size(crate::appearance::font(12.0))
-            .color(Role::Muted)
-            .wrap(true),
-    );
+    let handoff = tree.insert(Some(card), Text::Note.label("").wrap(true));
     tree.set_hidden(handoff, true);
     let follow_up = tree.insert(Some(card), Container::column().gap(6.0));
     tree.set_hidden(follow_up, true);
+    tree.insert(Some(card), Text::Screen.label("新しいレビュー"));
     tree.insert(
         Some(card),
-        Label::new("新しいレビュー")
-            .font_size(crate::appearance::font(17.0))
-            .weight(600),
-    );
-    tree.insert(
-        Some(card),
-        Label::new(
+        Text::Note.label(
             "観点の違うレビュアーが同じ対象を独立にレビューし、次のラウンドで互いの指摘を\
              検証します。リードが毎ラウンド指摘を統合し、最終ラウンドで総合判定とレポートを出します。",
         )
-        .font_size(crate::appearance::font(12.0))
-        .color(Role::Muted)
         .wrap(true),
     );
 
@@ -884,11 +867,9 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
     tree.insert(
         Some(target),
-        Label::new(
+        Text::Note.label(
             "開始時に対象をスナップショットとして保存し、全員が同じ内容をレビューします（作業ディレクトリ内の .noa/reviews/ に置かれ、git には載りません）。",
         )
-        .font_size(crate::appearance::font(11.0))
-        .color(Role::Muted)
         .wrap(true),
     );
 
@@ -943,9 +924,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
     tree.insert(
         Some(panel_foot),
-        Label::new("同じエージェントの2体目以降は claude-2 … として参加します")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
+        Text::Note.label("同じエージェントの2体目以降は claude-2 … として参加します"),
     );
 
     let rounds_col = section(tree, card, "ラウンド上限");
@@ -1470,12 +1449,7 @@ pub(super) fn show_refusal(tree: &mut UiTree, parts: &Parts, why: &str, text: &m
             .gap(crate::appearance::space(6.0)),
     );
     tag(tree, row, "開始できません", Tone::Critical);
-    tree.insert(
-        Some(row),
-        Label::new(why.to_owned())
-            .font_size(crate::appearance::font(11.5))
-            .wrap(true),
-    );
+    tree.insert(Some(row), Text::Body.label(why).wrap(true));
 }
 
 pub(super) fn read(tree: &UiTree, parts: &Parts) -> Form {
@@ -1593,12 +1567,7 @@ pub(super) fn rebuild_past(
         let summary = match &listed.summary {
             Ok(summary) => summary,
             Err(why) => {
-                tree.insert(
-                    Some(info),
-                    Label::new(dir_name(&listed.dir))
-                        .font_size(crate::appearance::font(12.5))
-                        .weight(600),
-                );
+                tree.insert(Some(info), Text::Heading.label(dir_name(&listed.dir)));
                 let tags = tree.insert(
                     Some(info),
                     Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
@@ -1618,19 +1587,16 @@ pub(super) fn rebuild_past(
         };
         tree.insert(
             Some(info),
-            Label::new(summary.label.clone())
-                .font_size(crate::appearance::font(12.5))
-                .weight(600)
-                .wrap(true),
+            Text::Heading.label(summary.label.clone()).wrap(true),
         );
         let tags = tree.insert(
             Some(info),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         let (status, tone) = match (summary.closed, summary.busy) {
-            (true, _) => ("完了", Tone::Neutral),
-            (false, true) => ("他のウィンドウで実行中", Tone::Neutral),
-            (false, false) => ("中断", Tone::Warning),
+            (true, _) => (super::STATE_CLOSED, Tone::Neutral),
+            (false, true) => (super::STATE_ELSEWHERE, Tone::Neutral),
+            (false, false) => (super::STATE_INTERRUPTED, Tone::Warning),
         };
         state_mark(tree, tags, Look::new(tone, status));
         tag(tree, tags, summary.kind.label(), Tone::Neutral);

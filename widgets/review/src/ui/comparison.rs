@@ -1,14 +1,15 @@
 //! The previous findings and the evidence from this run. A missing reply is
 //! visible as unverified; finding ids are never matched by name or location.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Tone};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::recheck::{self, Outcome};
 use review::model::types::{FileStatus, Session};
 
-use super::{Action, caption, card, keep_scroll, note, scroll_column, tag};
+use super::{Action, CardLook, caption, card, keep_scroll, note, scroll_column, tag};
 use crate::chrome::look::{Look, state_mark};
 
 fn tone(outcome: Outcome) -> Tone {
@@ -117,7 +118,7 @@ pub(super) fn insert(
         }
         shown += 1;
         let previous = entry.previous;
-        let item = card(tree, list, false);
+        let item = card(tree, list, CardLook::Plain);
         let row = tree.insert(
             Some(item),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
@@ -129,11 +130,10 @@ pub(super) fn insert(
         }
         tree.insert(
             Some(item),
-            Label::new(previous.claim.clone())
+            Text::Heading
+                .label(previous.claim.clone())
                 .wrap(true)
-                .selectable(true)
-                .font_size(crate::appearance::font(13.0))
-                .weight(600),
+                .selectable(true),
         );
         if let Some(location) = &previous.location {
             note(tree, item, format!("前回の場所: {location}"));

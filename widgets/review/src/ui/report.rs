@@ -1,13 +1,16 @@
 //! The レポート tab: the Markdown report as it stands, drawn as text
-//! (headings larger, list items as lines).
+//! (headings larger, list items as lines, nested items indented under
+//! their parent).
 
-use noa_gpui_core::widgets::Label;
-use noa_gpui_core::{Role, UiTree, WidgetId};
+use noa_gpui_core::style::{Rect as LayoutRect, length};
+use noa_gpui_core::widgets::Container;
+use noa_gpui_core::{Style, UiTree, WidgetId};
 
 use review::model::export;
 use review::model::types::Session;
 
 use super::{keep_scroll, scroll_column};
+use crate::chrome::text::Text;
 
 /// One report line as shown, as Markdown renders its inline marks: a code
 /// span (a run of backticks closed by a run of the same length) loses its
@@ -97,42 +100,61 @@ pub(super) fn insert(tree: &mut UiTree, host: WidgetId, session: &Session) {
     let md = export::report_markdown(session);
     for line in md.lines() {
         let label = if let Some(rest) = line.strip_prefix("# ") {
-            Label::new(plain(rest))
-                .font_size(crate::appearance::font(17.0))
-                .weight(crate::chrome::text::STRONG)
+            Text::Screen.label(plain(rest)).wrap(true)
         } else if let Some(rest) = line.strip_prefix("## ") {
             // A little air above each section.
             tree.insert(
                 Some(list),
-                noa_gpui_core::widgets::Container::column().padding(crate::appearance::space(4.0)),
+                Container::column().padding(crate::appearance::space(4.0)),
             );
-            Label::new(plain(rest))
-                .font_size(crate::appearance::font(15.0))
-                .weight(600)
+            Text::Screen.label(plain(rest)).wrap(true)
         } else if let Some(rest) = line.strip_prefix("### ") {
-            Label::new(plain(rest))
-                .font_size(crate::appearance::font(13.0))
-                .weight(600)
-                .wrap(true)
+            Text::Heading.label(plain(rest)).wrap(true)
         } else if line.trim().is_empty() {
             continue;
-        } else if line.starts_with("  ") {
-            Label::new(plain(line.trim_start()))
-                .font_size(crate::appearance::font(12.0))
-                .color(Role::Muted)
-                .wrap(true)
         } else {
-            Label::new(plain(line))
-                .font_size(crate::appearance::font(12.5))
-                .wrap(true)
+            let item = Text::Body.label(plain(line.trim_start())).wrap(true);
+            let depth = indent(line);
+            if depth == 0 {
+                item
+            } else {
+                // A nested item keeps its place under its parent item.
+                let nested = tree.insert(
+                    Some(list),
+                    Container::new(Style {
+                        padding: LayoutRect {
+                            left: length(crate::appearance::space(16.0) * depth as f32),
+                            right: length(0.0),
+                            top: length(0.0),
+                            bottom: length(0.0),
+                        },
+                        ..Default::default()
+                    }),
+                );
+                tree.insert(Some(nested), item.selectable(true));
+                continue;
+            }
         };
         tree.insert(Some(list), label.selectable(true));
     }
 }
 
+/// How deep a Markdown list line is nested: one level per two leading
+/// spaces.
+fn indent(line: &str) -> usize {
+    (line.len() - line.trim_start_matches(' ').len()) / 2
+}
+
 #[cfg(test)]
 mod tests {
-    use super::plain;
+    use super::{indent, plain};
+
+    #[test]
+    fn a_nested_list_item_keeps_its_depth() {
+        assert_eq!(indent("- パネル:"), 0);
+        assert_eq!(indent("  - claude → 正確性"), 1);
+        assert_eq!(indent("    - 根拠"), 2);
+    }
 
     #[test]
     fn the_report_view_drops_only_the_marks_markdown_renders() {

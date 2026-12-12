@@ -1,15 +1,16 @@
 //! The findings board: filters by severity, lens, status, agreement and
 //! reviewer, then one row per finding in rank order.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::{AlignItems, Size as LayoutSize, auto, percent};
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Pressable, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use crate::chrome::look::{Look, state_mark};
 use review::model::types::{Agreement, Finding, FindingStatus, Session, Severity};
 
 use super::{
-    Action, Filters, agreement_key, caption, keep_scroll, note, scroll_column, severity_tone,
+    Action, Filters, agreement_key, caption, keep_scroll, note, scroll_column, severity_tag,
     status_key, status_tone, tag,
 };
 
@@ -150,12 +151,7 @@ fn filter_row(tree: &mut UiTree, parent: WidgetId, title: &str) -> WidgetId {
         Some(parent),
         Container::wrapping_row(4.0, 4.0).align_items(AlignItems::CENTER),
     );
-    tree.insert(
-        Some(row),
-        Label::new(title.to_owned())
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    );
+    tree.insert(Some(row), Text::Note.label(title.to_owned()));
     row
 }
 
@@ -322,7 +318,7 @@ pub(super) fn insert(
     if !expanded {
         let summary = detail_summary(session, filters);
         if !summary.is_empty() {
-            note(tree, bar, summary);
+            note(tree, controls, summary);
         }
     }
     if expanded {
@@ -436,7 +432,7 @@ pub(super) fn insert(
             Some(c),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tag(tree, top, f.severity.label(), severity_tone(f.severity));
+        severity_tag(tree, top, f.severity);
         caption(tree, top, f.id.clone());
         super::spacer(tree, top);
         state_mark(
@@ -446,8 +442,8 @@ pub(super) fn insert(
         );
         tree.insert(
             Some(c),
-            Label::new(f.claim.clone())
-                .font_size(crate::appearance::font(14.0))
+            Text::Body
+                .label(f.claim.clone())
                 .weight(500)
                 .wrap(true)
                 .max_lines(2)
@@ -460,12 +456,7 @@ pub(super) fn insert(
         match &f.location {
             Some(loc) => {
                 let location = loc.to_string();
-                let label = tree.insert(
-                    Some(bottom),
-                    Label::new(short_path(&location))
-                        .font_size(crate::appearance::font(12.0))
-                        .color(Role::Muted),
-                );
+                let label = tree.insert(Some(bottom), Text::Note.label(short_path(&location)));
                 tree.set_accessible_label(label, location);
             }
             None => caption(tree, bottom, "対象全体"),
@@ -527,12 +518,12 @@ fn unplaced(tree: &mut UiTree, list: WidgetId, session: &Session) {
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         tag(tree, top, raw.key.to_string(), Tone::Neutral);
-        tag(tree, top, raw.severity.label(), severity_tone(raw.severity));
+        severity_tag(tree, top, raw.severity);
         caption(tree, top, format!("R{}", raw.round));
         tree.insert(
             Some(row),
-            Label::new(raw.claim.clone())
-                .font_size(crate::appearance::font(12.5))
+            Text::Body
+                .label(raw.claim.clone())
                 .wrap(true)
                 .max_lines(2)
                 .truncation(Truncation::Tail),

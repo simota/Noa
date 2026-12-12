@@ -3,16 +3,17 @@
 //! round, and how its status moved), or the lead's latest summary and the
 //! verdict when nothing is selected.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone};
-use noa_gpui_core::{Role, UiTree, WidgetId};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Tone};
+use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::types::{FindingStatus, Session, StanceKind};
 
 use super::fix::{self, FixOffer};
 use super::{
-    Action, body, caption, card, decision_tone, heading, keep_scroll, note, scroll_column,
-    severity_tone, status_tone, tag,
+    Action, CardLook, body, caption, card, decision_tone, heading, keep_scroll, note,
+    scroll_column, severity_tag, status_tone, tag,
 };
 use crate::chrome::look::{Look, state_mark};
 
@@ -45,7 +46,7 @@ pub(super) fn insert(
         Some(list),
         Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
-    tag(tree, head, f.severity.label(), severity_tone(f.severity));
+    severity_tag(tree, head, f.severity);
     tag(
         tree,
         head,
@@ -60,9 +61,9 @@ pub(super) fn insert(
     caption(tree, head, f.confidence.label());
     tree.insert(
         Some(list),
-        Label::new(f.claim.clone())
-            .font_size(crate::appearance::font(13.5))
-            .weight(600)
+        Text::Body
+            .label(f.claim.clone())
+            .weight(crate::chrome::text::STRONG)
             .wrap(true),
     );
     let tally = session.tally(f);
@@ -104,7 +105,7 @@ pub(super) fn insert(
         );
         actions.push((go, Action::RevealFinding(into.clone())));
     }
-    let lead = card(tree, list, true);
+    let lead = card(tree, list, CardLook::Raised);
     caption(tree, lead, "リードの判断");
     body(tree, lead, f.rationale.clone());
     if let Some(fix) = &f.fix {
@@ -120,19 +121,14 @@ pub(super) fn insert(
         let Some(raw) = session.raw_finding(key) else {
             continue;
         };
-        let c = card(tree, list, false);
+        let c = card(tree, list, CardLook::Plain);
         let top = tree.insert(
             Some(c),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tree.insert(
-            Some(top),
-            Label::new(key.to_string())
-                .font_size(crate::appearance::font(12.0))
-                .weight(600),
-        );
+        tree.insert(Some(top), Text::Heading.label(key.to_string()));
         caption(tree, top, format!("R{}", raw.round));
-        tag(tree, top, raw.severity.label(), severity_tone(raw.severity));
+        severity_tag(tree, top, raw.severity);
         caption(tree, top, raw.confidence.label());
         body(tree, c, raw.claim.clone());
         caption(tree, c, "根拠");
@@ -153,17 +149,12 @@ pub(super) fn insert(
     }
     for (part, stances) in &f.stances {
         for s in stances {
-            let c = card(tree, list, false);
+            let c = card(tree, list, CardLook::Plain);
             let top = tree.insert(
                 Some(c),
                 Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
             );
-            tree.insert(
-                Some(top),
-                Label::new(part.to_string())
-                    .font_size(crate::appearance::font(12.0))
-                    .weight(600),
-            );
+            tree.insert(Some(top), Text::Heading.label(part.to_string()));
             caption(tree, top, format!("R{}", s.round));
             state_mark(tree, top, Look::new(stance_tone(s.kind), s.kind.label()));
             if let Some(sev) = s.severity {
@@ -206,7 +197,7 @@ fn overview(
     keep_scroll(tree, list, session, "overview");
     match session.verdict() {
         Some(v) => {
-            let c = card(tree, list, false);
+            let c = card(tree, list, CardLook::Plain);
             let top = tree.insert(
                 Some(c),
                 Container::row()
@@ -242,17 +233,14 @@ fn overview(
         note(tree, list, "リードの取りまとめはまだありません");
     }
     for (no, kind, outcome) in summaries {
-        let c = card(tree, list, false);
+        let c = card(tree, list, CardLook::Plain);
         caption(tree, c, format!("R{no}（{}）のまとめ", kind.label()));
         body(tree, c, outcome.summary.clone());
         if !outcome.questions.is_empty() {
             for (part, q) in &outcome.questions {
                 tree.insert(
                     Some(c),
-                    Label::new(format!("→ {part}: {q}"))
-                        .font_size(crate::appearance::font(11.5))
-                        .color(Role::Muted)
-                        .wrap(true),
+                    Text::Note.label(format!("→ {part}: {q}")).wrap(true),
                 );
             }
         }

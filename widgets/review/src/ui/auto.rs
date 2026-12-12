@@ -1,5 +1,6 @@
 //! The review start form's adapter to the shared assignment planner.
 
+use crate::chrome::text::Text;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
 
 use noa_gpui_core::widgets::{Button, ControlSize, Label, MenuItem, PullDownButton};
-use noa_gpui_core::{Role, UiTree, WidgetId};
+use noa_gpui_core::{UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use review::auto_assign::{
     self, Assignment, AutoRecord, Candidate, Job, Pick, PlanError, Planner, Planning, Request, Slot,
@@ -111,12 +112,7 @@ impl Auto {
         Self {
             spawn: Box::new(|job, wake| auto_assign::spawn(job, "review-assign", move || wake())),
             menu: tree.insert(Some(host), planner_menu(&[])),
-            status: tree.insert(
-                Some(host),
-                Label::new("")
-                    .font_size(crate::appearance::font(11.0))
-                    .color(Role::Muted),
-            ),
+            status: tree.insert(Some(host), Text::Note.label("")),
             cancel: tree.insert(
                 Some(host),
                 Button::new("中止").control_size(ControlSize::Small),

@@ -1228,8 +1228,17 @@ fn tag_texts(screen: &Review, host: WidgetId) -> Vec<String> {
 #[test]
 fn a_held_review_does_not_read_as_finished() {
     let mut screen = Review::demo_held();
-    let summary = tag_texts(&screen, screen.progress_host);
-    assert!(summary.contains(&"一時停止中".to_owned()), "{summary:?}");
+    // One word for the review's state, in the header; the strip and the
+    // status bar say where the round is, never that the review ended.
+    let header = tag_texts(&screen, screen.header.tags);
+    assert!(header.contains(&"停止中".to_owned()), "{header:?}");
+    let strip = labels_under(&screen.tree, screen.progress_host);
+    assert!(strip.contains(&"ラウンド完了".to_owned()), "{strip:?}");
+    for word in ["停止中", "一時停止中", "終了", "完了"] {
+        assert!(!strip.contains(&word.to_owned()), "{word}: {strip:?}");
+    }
+    let notice = screen.tree.get::<Label>(screen.status.notice).unwrap().text();
+    assert_eq!(notice, "R1 独立レビュー · ラウンド完了");
     act(&mut screen, Action::ToggleProgressDetails);
     let marks = labels_under(&screen.tree, screen.progress_host);
     assert!(marks.contains(&"✓ ラウンド完了".to_owned()), "{marks:?}");
@@ -1800,11 +1809,12 @@ fn all_text(screen: &Review) -> String {
     labels_under(&screen.tree, screen.right_host).join("\n")
 }
 
+/// The fix requests the card offers: one 修正… button per agent and scope.
 fn fix_actions(screen: &Review) -> Vec<(AgentKind, FixScope)> {
     acts(screen)
         .into_iter()
         .filter_map(|a| match a {
-            Action::RequestFix { agent, scope } => Some((agent, scope)),
+            Action::AskFix { agent, scope } => Some((agent, scope)),
             _ => None,
         })
         .collect()
@@ -1823,17 +1833,21 @@ fn the_verdict_offers_a_fix_of_its_must_fix_and_of_the_shown_findings_by_every_a
         }
     }
     assert_eq!(offered.len(), 2 * AgentKind::ALL.len());
-    // Each button says what it does to a screen reader.
+    // Each button says what it does, on screen and to a screen reader.
     let codex = widget_for(
         &screen,
-        &Action::RequestFix {
+        &Action::AskFix {
             agent: AgentKind::Codex,
             scope: FixScope::MustFix,
         },
     )
     .unwrap();
+    assert_eq!(
+        screen.tree.get::<Button>(codex).unwrap().label(),
+        "codex で修正…"
+    );
     let label = screen.tree.accessible_label(codex).unwrap_or_default();
-    assert!(label.starts_with("codex に要修正"), "{label}");
+    assert!(label.starts_with("codex で要修正"), "{label}");
 }
 
 #[test]
@@ -2851,6 +2865,13 @@ fn command_f(screen: &mut Review) {
 #[test]
 fn the_fix_and_review_again_buttons_are_pressable_from_the_keyboard() {
     let (mut screen, link) = live_with_dirs(crate::demo::session());
+    press_button(
+        &mut screen,
+        &Action::AskFix {
+            agent: AgentKind::Codex,
+            scope: FixScope::MustFix,
+        },
+    );
     press_button(
         &mut screen,
         &Action::RequestFix {
@@ -4045,7 +4066,7 @@ fn collapsed_progress_keeps_failures_and_rejected_replies_visible() {
     let shown = labels_under(&screen.tree, screen.progress_host).join("\n");
     assert!(shown.contains("エージェントに接続できません"));
     assert!(shown.contains("根拠を補ってください"));
-    assert!(shown.contains("一時停止中"));
+    assert!(tag_texts(&screen, screen.header.tags).contains(&"停止中".to_owned()));
     assert!(widget_for(&screen, &Action::Continue).is_some());
 }
 
@@ -4192,7 +4213,11 @@ fn return_on_a_finished_review_that_needs_fixes_asks_no_agent_and_the_primary_bu
     let must_fix = session.verdict().unwrap().must_fix.clone();
     let (mut screen, link) = live_with_dirs(session);
     let (first, _) = fix_actions(&screen)[0].clone();
-    let primary = Action::RequestFix {
+    let primary = Action::AskFix {
+        agent: first,
+        scope: FixScope::MustFix,
+    };
+    let confirm = Action::RequestFix {
         agent: first,
         scope: FixScope::MustFix,
     };
@@ -4204,7 +4229,22 @@ fn return_on_a_finished_review_that_needs_fixes_asks_no_agent_and_the_primary_bu
     screen.tree.set_focus(None);
     press(&mut screen, noa_gpui_core::Key::Enter);
     assert_eq!(commands(&link), vec![]);
+    // The press says what will start and waits; the confirming press,
+    // focused for it, takes no key either.
     press_button(&mut screen, &primary);
+    assert_eq!(commands(&link), vec![]);
+    assert_eq!(focused_action(&screen), Some(confirm.clone()));
+    let id = widget_for(&screen, &confirm).unwrap();
+    assert!(
+        noa_gpui_core::Widget::key_equivalent(screen.tree.get::<Button>(id).unwrap()).is_none()
+    );
+    assert!(all_text(&screen).contains("作業ツリーが書き換わります"));
+    press_button(&mut screen, &confirm);
+    assert_eq!(
+        focused_action(&screen),
+        Some(primary),
+        "focus returns to the button the request came from"
+    );
     let sent = commands(&link);
     let [Command::RequestFix(req)] = sent.as_slice() else {
         panic!("{sent:?}");

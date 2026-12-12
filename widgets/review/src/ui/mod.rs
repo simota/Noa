@@ -376,8 +376,7 @@ use noa_gpui_text::TextStore;
 
 use review::model::export;
 use review::model::types::{
-    AgentKind, Agreement, Decision, FindingStatus, Millis, PartId, Phase, RoundNo, Session,
-    Severity,
+    AgentKind, Agreement, Decision, FindingStatus, Millis, PartId, RoundNo, Session, Severity,
 };
 use review::store::{self, Listed};
 use review::task_links::{self, Origin, SessionKind};
@@ -401,17 +400,28 @@ pub(crate) use start::Form as StartForm;
 const SCREEN_NAME: &str = "Review";
 const STATUS_SENTENCE: (f32, f32) = (0.0, 360.0);
 
-const PANE_NAMES: [&str; 3] = ["対象・パネル", "指摘・結果", "選択の詳細"];
+/// The review's states in the words the header and the past list share.
+pub(super) const STATE_CLOSED: &str = "終了";
+pub(super) const STATE_INTERRUPTED: &str = "中断";
+pub(super) const STATE_ELSEWHERE: &str = "他のウィンドウで実行中";
+
+/// The panes a narrow window switches between; the third is named by
+/// what it shows ([`Review::pane_names`]).
+const PANE_NAMES: [&str; 3] = ["対象・パネル", "指摘・結果", "取りまとめ"];
 
 const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
-pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 600.0);
+pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
 /// The shortest time between two looks at a stored review on screen (its
 /// log and its lock). The look is taken when the window wakes: on input,
 /// on a redraw, and at least every `live::CLOCK_TICK` (10 s) when idle.
 const BUSY_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Below this window height (at 100 % text, scaled with it) the composer
+/// folds to one line, so the findings keep their room.
+const COMPOSER_ROOM: f32 = 720.0;
 
 /// The rounds the "+N" buttons add.
 const EXTEND_BY: [RoundNo; 2] = [1, 3];
@@ -444,6 +454,8 @@ pub enum Action {
     ToggleProgressDetails,
     ToggleFilterDetails,
     ToggleSessionTools,
+    /// Opens the folded composer, or folds it again.
+    OpenComposer(bool),
     ClearFilters,
     /// A matrix cell: the board filtered to one lens (and severity).
     ShowCell(String, Option<Severity>),
@@ -485,6 +497,13 @@ pub enum Action {
     FilterComparison(Option<review::model::recheck::Outcome>),
     /// Lists more of the past reviews.
     MorePast,
+    /// Asks to start `agent` on fixing the findings of `scope`: shows what
+    /// will start and waits for [`Action::RequestFix`] or [`Action::CancelFix`].
+    AskFix {
+        agent: AgentKind,
+        scope: FixScope,
+    },
+    CancelFix,
     /// Starts `agent` on fixing the findings of `scope` in a new tab.
     RequestFix {
         agent: AgentKind,
@@ -602,6 +621,8 @@ pub struct Review {
     filter_details: bool,
     session_tools: bool,
     selected: Option<String>,
+    /// The fix asked for and waiting for its confirming press.
+    fix_asking: Option<(AgentKind, FixScope)>,
     /// An intervention sent and not yet seen in the log.
     pending_intervention: Option<PendingIntervention>,
     file_dialogs: Vec<FileDialogRequest>,
@@ -651,6 +672,8 @@ pub struct Review {
     split: WidgetId,
     navigation: WidgetId,
     navigation_switch: WidgetId,
+    /// The names the pane switch shows.
+    pane_names: [String; 3],
     pane_roots: [WidgetId; 3],
     compact: bool,
     compact_pane: usize,
@@ -832,6 +855,7 @@ impl Review {
             Container::wrapping_row(6.0, 4.0).padding(crate::appearance::space(8.0)),
         );
         let navigation_switch = view_switch(&mut tree, navigation, PANE_NAMES, 1);
+        tree.set_accessible_label(navigation_switch, "表示するペイン");
         tree.set_hidden(navigation, true);
         let split = tree.insert(
             Some(board),
@@ -890,6 +914,7 @@ impl Review {
             filter_details: false,
             session_tools: false,
             selected: None,
+            fix_asking: None,
             pending_intervention: None,
             file_dialogs: Vec::new(),
             read_only: false,
@@ -915,6 +940,7 @@ impl Review {
             split,
             navigation,
             navigation_switch,
+            pane_names: PANE_NAMES.map(str::to_owned),
             pane_roots: [left_host, center_col, right_host],
             compact: false,
             compact_pane: 1,
@@ -1055,6 +1081,7 @@ impl Review {
                 "現在の対象を新しく取得します。前回の結果・カバレッジは書き換えません。対象を確認して開始してください。",
             );
         }
+        self.sync_pane_names(text);
         for index in 0..PANE_NAMES.len() {
             self.actions
                 .push((self.navigation_switch, Action::CompactPane(index)));
@@ -1093,6 +1120,46 @@ impl Review {
             );
         }
         self.rebuild_status(text);
+    }
+
+    /// The pane names for what the panes show now: the third names the
+    /// selected finding, or the lead's summary and, when one can be asked
+    /// for, the fix request it holds, so neither hides behind a generic name.
+    fn pane_names(&self) -> [String; 3] {
+        let [targets, findings, _] = PANE_NAMES.map(str::to_owned);
+        let third = match (self.shown_selection(), &self.session) {
+            (Some(id), _) => format!("指摘 {id} の詳細"),
+            (None, Some(session))
+                if matches!(
+                    self.fix_offer(session),
+                    Some(fix::FixOffer::Offered { ref scopes, .. }) if !scopes.is_empty()
+                ) =>
+            {
+                "取りまとめ・修正依頼".to_owned()
+            }
+            _ => PANE_NAMES[2].to_owned(),
+        };
+        [targets, findings, third]
+    }
+
+    /// Puts the pane names in the pane switch, made again (keeping its
+    /// selection and focus) when they changed.
+    fn sync_pane_names(&mut self, text: &mut TextStore) {
+        let names = self.pane_names();
+        if names == self.pane_names {
+            return;
+        }
+        let focused = self.tree.focused() == Some(self.navigation_switch);
+        let selected = self.applied_pane.unwrap_or(self.compact_pane).min(2);
+        self.tree.remove(self.navigation_switch, text);
+        self.navigation_switch =
+            view_switch(&mut self.tree, self.navigation, names.clone(), selected);
+        self.tree
+            .set_accessible_label(self.navigation_switch, "表示するペイン");
+        self.pane_names = names;
+        if focused {
+            self.tree.set_focus(Some(self.navigation_switch));
+        }
     }
 
     fn refresh_past(&mut self) {
@@ -1147,6 +1214,7 @@ impl Review {
         self.session_tools = false;
         self.search_open = false;
         self.selected = None;
+        self.fix_asking = None;
         self.pending_intervention = None;
         composer::reset(&mut self.tree, &mut self.composer);
         self.refresh_past();
@@ -1242,13 +1310,7 @@ impl Review {
         } else if session.ended_by_user() {
             state_mark(&mut self.tree, tags, Look::new(Tone::Neutral, "判定なし"));
         }
-        let state = if session.closed {
-            Look::new(Tone::Neutral, "完了")
-        } else if session.waits_to_continue() {
-            Look::new(Tone::Warning, "停止中")
-        } else {
-            Look::new(Tone::Neutral, "進行中")
-        };
+        let state = self.session_state(&session);
         state_mark(&mut self.tree, tags, state);
         tag(
             &mut self.tree,
@@ -1282,12 +1344,8 @@ impl Review {
             if !matches!(self.timeline, Status::Published { .. })
                 && let Some(detail) = self.timeline.detail()
             {
-                self.tree.insert(
-                    Some(row),
-                    Label::new(detail)
-                        .font_size(crate::appearance::font(12.0))
-                        .wrap(true),
-                );
+                self.tree
+                    .insert(Some(row), Text::Note.label(detail).wrap(true));
             }
             // A running review's runner sends what is pending; a stored one
             // has none, so 再試行 is what sends it.
@@ -1320,25 +1378,36 @@ impl Review {
     }
 
     fn rebuild_progress(&mut self, text: &mut TextStore) {
+        let in_strip =
+            |action: &Action| matches!(action, Action::ToggleProgressDetails | Action::SetHold(_));
         let restore_focus = self
             .focused_action()
-            .is_some_and(|(action, _)| action == Action::ToggleProgressDetails);
-        self.actions
-            .retain(|(_, action)| *action != Action::ToggleProgressDetails);
+            .filter(|(action, _)| in_strip(action))
+            .map(|(action, _)| action);
+        self.actions.retain(|(_, action)| !in_strip(action));
         clear_children(&mut self.tree, self.progress_host, text);
         let Some(session) = &self.session else {
             return;
         };
-        let toggle = progress::insert(
+        let hold = (!self.read_only && !session.closed).then_some(session.hold);
+        let (toggle, switch) = progress::insert(
             &mut self.tree,
             self.progress_host,
             session,
             system_now(),
             self.progress_details,
+            hold,
         );
         self.actions.push((toggle, Action::ToggleProgressDetails));
-        if restore_focus {
-            self.tree.set_focus(Some(toggle));
+        if let Some(switch) = switch {
+            self.tree
+                .set_accessible_label(switch, hold_label(session.hold));
+            self.actions.push((switch, Action::SetHold(!session.hold)));
+        }
+        match restore_focus {
+            Some(Action::ToggleProgressDetails) => self.tree.set_focus(Some(toggle)),
+            Some(_) => self.tree.set_focus(switch),
+            None => {}
         }
     }
 
@@ -1521,11 +1590,23 @@ impl Review {
         let running = !session.closed
             && (!self.read_only || (self.stored_dir.is_some() && !self.stored_free));
         let primary = self.read_only || session.closed;
+        let asking = self
+            .fix_asking
+            .as_ref()
+            .filter(|(agent, scope)| {
+                kinds.contains(agent) && scopes.iter().any(|(offered, _)| offered == scope)
+            })
+            .map(|(agent, scope)| fix::Asking {
+                agent: *agent,
+                scope: scope.clone(),
+                ids: self.fix_ids(session, scope),
+            });
         Some(fix::FixOffer::Offered {
             kinds,
             scopes,
             running,
             primary,
+            asking,
         })
     }
 
@@ -1585,6 +1666,10 @@ impl Review {
             self.pending_intervention = None;
         }
         self.actions.push((self.composer.send, Action::Send));
+        self.actions
+            .push((self.composer.open, Action::OpenComposer(true)));
+        self.actions
+            .push((self.composer.fold, Action::OpenComposer(false)));
     }
 
     fn rebuild_status(&mut self, text: &mut TextStore) {
@@ -1600,36 +1685,21 @@ impl Review {
             return;
         };
         let phase_text = if session.closed {
-            "終了".to_owned()
+            STATE_CLOSED.to_owned()
         } else if let Some(r) = session.current_round() {
-            let phase = match r.phase {
-                Phase::Briefing => "ブリーフ配信中",
-                Phase::Reviewing => "レビュー中",
-                Phase::Consolidating => "リードが取りまとめ中",
-                Phase::Closed => "完了",
-            };
-            format!("R{} ({}) · {phase}", r.no, r.kind.label())
+            format!(
+                "R{} {} · {}",
+                r.no,
+                r.kind.label(),
+                progress::phase_word(r.phase)
+            )
         } else {
-            "準備中".to_owned()
+            "開始準備中".to_owned()
         };
         status::show_status(&mut self.tree, &self.status, Some(&presence), &phase_text);
         let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
         let waits = session.waits_to_continue();
         if !self.read_only && !session.closed {
-            let hold = self.tree.insert(
-                Some(self.status_trailing),
-                Container::row()
-                    .align_items(AlignItems::CENTER)
-                    .gap(crate::appearance::space(6.0)),
-            );
-            caption(&mut self.tree, hold, "ラウンドごとに停止");
-            let switch = self.tree.insert(
-                Some(hold),
-                Switch::new(session.hold).control_size(ControlSize::Small),
-            );
-            self.tree
-                .set_accessible_label(switch, hold_label(session.hold));
-            self.actions.push((switch, Action::SetHold(!session.hold)));
             if waits {
                 let go = self.tree.insert(
                     Some(self.status_trailing),
@@ -1771,6 +1841,24 @@ impl Review {
             && let Some(detail) = self.timeline.detail()
         {
             note(&mut self.tree, tools, detail);
+        }
+    }
+
+    /// The review's state, in the one word every view of it uses (the
+    /// past list too): 終了, 停止中 and 中断 wait on the person.
+    fn session_state(&self, session: &Session) -> Look {
+        if session.closed {
+            Look::new(Tone::Neutral, STATE_CLOSED)
+        } else if self.read_only && self.stored_dir.is_some() && !self.extending {
+            if self.stored_free {
+                Look::new(Tone::Warning, STATE_INTERRUPTED)
+            } else {
+                Look::new(Tone::Neutral, STATE_ELSEWHERE)
+            }
+        } else if session.waits_to_continue() {
+            Look::new(Tone::Warning, "停止中")
+        } else {
+            Look::new(Tone::Neutral, "進行中")
         }
     }
 
@@ -2220,6 +2308,9 @@ impl Review {
                 self.filter_details = !self.filter_details;
                 self.rebuild(text);
             }
+            Action::OpenComposer(open) => {
+                composer::set_open(&mut self.tree, &mut self.composer, open);
+            }
             Action::ToggleSessionTools => {
                 self.session_tools = !self.session_tools;
                 self.rebuild(text);
@@ -2520,10 +2611,31 @@ impl Review {
                     self.toast("このレビューには保存済みの差分がありません");
                 }
             }
+            Action::AskFix { agent, scope } => {
+                self.fix_asking = Some((agent, scope.clone()));
+                self.rebuild(text);
+                self.focus_action(&Action::RequestFix { agent, scope }, 0);
+            }
+            Action::CancelFix => {
+                if let Some((agent, scope)) = self.fix_asking.take() {
+                    self.rebuild(text);
+                    self.focus_action(&Action::AskFix { agent, scope }, 0);
+                }
+            }
             Action::RequestFix { agent, scope } => {
                 let Some(session) = self.session.clone() else {
                     return;
                 };
+                if self.fix_asking.take().is_some() {
+                    self.rebuild(text);
+                    self.focus_action(
+                        &Action::AskFix {
+                            agent,
+                            scope: scope.clone(),
+                        },
+                        0,
+                    );
+                }
                 let ids = self.fix_ids(&session, &scope);
                 if ids.is_empty() {
                     self.toast("修正を依頼する指摘が表示されていません");
@@ -2579,6 +2691,11 @@ impl Screen for Review {
     }
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
         self.adapt_layout(viewport.width);
+        composer::fit(
+            &mut self.tree,
+            &mut self.composer,
+            viewport.height < crate::appearance::font(COMPOSER_ROOM),
+        );
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
             changed |= self.tree.prepare(viewport, text).is_some();
@@ -2883,22 +3000,25 @@ pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
 }
 
 pub(super) fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
-    tree.insert(
-        Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    );
+    tree.insert(Some(parent), Text::Note.label(text.into()));
 }
 
 pub(super) fn note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
+    tree.insert(Some(parent), Text::Note.label(text.into()).wrap(true));
+}
+
+/// A finding's severity as a tag: 致命的 takes the strong outline, so it
+/// differs from 高 by shape as well as by word.
+pub(super) fn severity_tag(tree: &mut UiTree, parent: WidgetId, severity: Severity) -> WidgetId {
+    let style = if severity == Severity::Critical {
+        noa_gpui_core::widgets::TagStyle::StrongOutlined
+    } else {
+        noa_gpui_core::widgets::TagStyle::Pill
+    };
     tree.insert(
         Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(11.5))
-            .color(Role::Muted)
-            .wrap(true),
-    );
+        Tag::styled(severity.label(), style).tone(severity_tone(severity)),
+    )
 }
 
 pub(super) fn body(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
@@ -2961,22 +3081,30 @@ pub(super) fn clear_children(tree: &mut UiTree, parent: WidgetId, text: &mut Tex
     }
 }
 
+/// How a card stands out: the accent edge is the selection's alone (and the
+/// focus ring's); a card that only carries weight, such as the lead's
+/// decision, takes the raised surface instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardLook {
+    Plain,
+    Raised,
+    Selected,
+}
+
 /// A card: a bordered surface column.
-pub(super) fn card(tree: &mut UiTree, parent: WidgetId, accent: bool) -> WidgetId {
+pub(super) fn card(tree: &mut UiTree, parent: WidgetId, look: CardLook) -> WidgetId {
+    let (background, edge) = match look {
+        CardLook::Plain => (Role::Background, Role::Separator),
+        CardLook::Raised => (Role::SurfaceAlt, Role::Separator),
+        CardLook::Selected => (Role::SurfaceAlt, Role::Accent),
+    };
     tree.insert(
         Some(parent),
         Container::column()
             .gap(crate::appearance::space(6.0))
             .padding(crate::appearance::space(10.0))
-            .background(Role::Background)
-            .border(
-                1.0,
-                if accent {
-                    Role::Accent
-                } else {
-                    Role::Separator
-                },
-            )
+            .background(background)
+            .border(1.0, edge)
             .radius(8.0),
     )
 }

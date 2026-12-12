@@ -970,3 +970,58 @@ Built as designed (AC10's 分析, help and docs), with these choices:
 
 Not verified (needs a person at a window): the analysis row at 1100 px
 next to the マップ's and タイムライン's own controls.
+
+## Review fixes (W-R1, W-R8, W-R10)
+
+- W-R1, the bulk close: it acted on every finished or failed worker the
+  filter showed, so from the 終了 list it also closed a failed pane that
+  list does not show (it is in 現在 and 要対応), and the confirmation named
+  three panes over a list of two. Its targets are now one list,
+  `Dashboard::bulk_targets`: the 終了 list's rows under the filter whose
+  panes are open (`list::rows(…, Scope::Ended, …)`), in the list's order.
+  The button's count, the names in the confirmation, the button's
+  accessible name and the panes sent all come from it. The set chosen is
+  the list's, not the spec's earlier "finished or failed": no wording here
+  required closing a pane shown under another tab, and a failed pane needs
+  a person to look at it (it is 要対応), so it is closed one by one with X.
+  ⇧X pressed in another view or tab first shows the 終了 list, so every
+  pane it names is on screen with the button that confirms it. Its label
+  is 完了したペインを終了（N 件）.
+- Every in-window confirmation of a close (the bulk close, a row's and the
+  drawer's ペインを終了): arming moves the focus to a 取消 beside the armed
+  button (the bulk close and the drawer gained one), so a Space or Return
+  that follows takes it back; 取消 returns the focus to the button that
+  armed it. Return never confirms (on an armed button it says so on the
+  notice line). The armed state is consumed when the close is sent and
+  dropped by any other action, a changed filter (even one naming the same
+  panes), a selection, scope, tab or drawer change, Esc, 取消 or 8 s. A
+  held key never confirms: ⇧X needs Shift let go in between (as before),
+  and since the platform reports neither key releases nor repeats, a
+  second X no longer confirms a single close — only 本当にペインを終了
+  does (a click, or Space with the focus moved onto it).
+- W-R10: the help mode swallowed every key, so where the window is too
+  short for the help (720×640 at 150 %) its lower half could not be read
+  from the keyboard. ↑/↓ move its list a row, PageUp/PageDown a screen and
+  Home/End to either end (`Action::ScrollHelp`), clamped to its content;
+  the help lists these keys in its ヘルプ section.
+- W-R8 (the dashboard's half): the list's state words stay 承認待ち,
+  入力待ち, 失敗, 実行中, 出力なし. `state:` and `need:` also take the older
+  and Tasks' words (許可待ち, エラー, 作業中, 静止, 質問, 実行終了) as aliases,
+  so a saved filter keeps finding the same workers.
+- Tests: `bulk_close::{two_shift_x_close_the_ended_lists_open_rows_and_never_a_failed_pane,
+  the_count_the_names_and_the_panes_sent_are_the_rows_the_list_shows,
+  holding_space_on_the_button_closes_nothing,
+  return_on_the_armed_button_closes_nothing, shift_x_puts_the_focus_on_cancel,
+  a_change_of_filter_selection_or_pane_drops_the_armed_close}`,
+  `actions::{holding_x_down_closes_nothing,
+  space_held_on_the_drawers_close_closes_nothing}`,
+  `help_overlay::{the_keys_scroll_the_help_in_a_short_window,
+  the_help_lists_its_scrolling_keys}`,
+  `filtering::the_shown_state_words_and_their_old_aliases_find_the_same_workers`,
+  `saved_view::a_saved_filter_with_an_old_state_word_finds_the_same_workers`.
+  Rewritten to the corrected behaviour: the bulk close tests that expected
+  panes 17, 18 and 19 (19 is the failed e2e-smoke, shown in 現在) now
+  expect 17 and 18; `actions::close_pane_requires_two_step_confirmation_and_supports_cancel`
+  confirms with the armed button instead of a second X;
+  `actions::a_switch_takes_back_a_waiting_close` checks that ⇧X in an
+  analysis tab shows the 終了 list.

@@ -115,8 +115,9 @@ fn grid(
         .position(|worker| worker.selected())
         .map(|index| index / per_row);
     let window = Window::around(rows.len(), at, room, CARD_ROWS);
+    let (above, below) = window.marks(rows.len(), room, CARD_ROWS);
     let mut out = Vec::new();
-    if window.start > 0 {
+    if above {
         let hidden = &workers[..window.start * per_row];
         out.push(hidden_line(board, "↑", hidden, cols));
     }
@@ -127,7 +128,7 @@ fn grid(
             .collect();
         out.extend(beside(&drawn, &vec![card_cols; row.len()], CARD_GAP, cols));
     }
-    if window.end < rows.len() {
+    if below {
         let hidden = &workers[(window.end * per_row).min(workers.len())..];
         out.push(hidden_line(board, "↓", hidden, cols));
     }
@@ -184,6 +185,24 @@ mod tests {
     #[test]
     fn renders_every_line_at_the_pane_width() {
         assert_renders(Lens::Mission);
+    }
+
+    #[test]
+    fn a_room_of_one_card_row_draws_the_selected_card_whole() {
+        let mut board = board(20);
+        board.open_overview(View::Lens(Lens::Mission));
+        let per_row = columns(80);
+        let last = urgent_workers(&board).last().unwrap().pane();
+        board.select(last);
+        let workers = urgent_workers(&board);
+        assert!(workers.len() > per_row);
+        for room in CARD_ROWS..CARD_ROWS + 2 {
+            let drawn = grid(&board, &workers, 80, room, Instant::now());
+            assert!(drawn.len() <= room, "{room}: {} lines", drawn.len());
+            let text: Vec<String> = drawn.iter().map(|line| plain(line)).collect();
+            assert!(text.iter().any(|line| line.contains('┏')), "{text:#?}");
+            assert!(text.iter().any(|line| line.contains('┗')), "{text:#?}");
+        }
     }
 
     #[test]

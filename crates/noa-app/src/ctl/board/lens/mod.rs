@@ -526,6 +526,17 @@ impl Window {
     }
 }
 
+impl Window {
+    /// Whether the line saying what is hidden above, and the one below, fit
+    /// `room` beside the window's blocks; the blocks come first.
+    pub(super) fn marks(self, len: usize, room: usize, height: usize) -> (bool, bool) {
+        let spare = room.saturating_sub((self.end - self.start) * height);
+        let above = self.start > 0 && spare > 0;
+        let below = self.end < len && spare > usize::from(above);
+        (above, below)
+    }
+}
+
 /// "↑ あと 3 件 · うち要対応 1": what a window leaves out of `hidden`.
 pub(super) fn hidden_line(
     board: &Board,
@@ -553,14 +564,15 @@ pub(super) fn scrolled(
 ) -> Vec<String> {
     let at = workers.iter().position(|worker| worker.selected());
     let window = Window::around(workers.len(), at, room, height);
+    let (above, below) = window.marks(workers.len(), room, height);
     let mut out = Vec::new();
-    if window.start > 0 {
+    if above {
         out.push(hidden_line(board, "↑", &workers[..window.start], cols));
     }
     for worker in &workers[window.start..window.end] {
         out.extend(blocks(*worker));
     }
-    if window.end < workers.len() {
+    if below {
         out.push(hidden_line(board, "↓", &workers[window.end..], cols));
     }
     out.truncate(room);
@@ -932,6 +944,33 @@ mod tests {
                         let marks = usize::from(window.start > 0) + usize::from(window.end < len);
                         let lines = (window.end - window.start) * height + marks;
                         assert!(lines <= room, "{len} {at} {room} {height}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_room_too_low_for_the_hidden_lines_keeps_the_selected_block_whole() {
+        let mut board = board(20);
+        board.open_overview(View::Lens(Lens::Signal));
+        let panes = panes(&tree_workers(&board));
+        for height in [3, 4, 6] {
+            for room in height..height + 2 {
+                for &pane in &panes {
+                    board.select(pane);
+                    let workers = tree_workers(&board);
+                    let block = |worker: Worker<'_>| -> Vec<String> {
+                        (0..height)
+                            .map(|row| format!("<{}:{row}>", worker.pane()))
+                            .collect()
+                    };
+                    let drawn = scrolled(&board, &workers, block, height, 80, room).join("");
+                    for row in 0..height {
+                        assert!(
+                            drawn.contains(&format!("<{pane}:{row}>")),
+                            "pane {pane} row {row} of {height} in {room}: {drawn}"
+                        );
                     }
                 }
             }

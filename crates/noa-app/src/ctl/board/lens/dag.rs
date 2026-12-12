@@ -93,13 +93,11 @@ fn graph(board: &Board) -> Vec<Vertex<'_>> {
             .worker
             .and_then(|worker| worker.panel.parent_pane_id)
             .and_then(|parent| other(parent.0));
-        vertex.retry_of = match board.insight.task(vertex.pane) {
-            Some(Task::Sent {
-                retry_of: Some(old),
-                ..
-            }) => other(*old),
-            _ => None,
-        };
+        vertex.retry_of = board
+            .insight
+            .traffic(vertex.pane)
+            .and_then(|traffic| traffic.retry_of)
+            .and_then(other);
     }
     layer(&mut vertices);
     slot(&mut vertices);
@@ -655,6 +653,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_retry_whose_task_is_not_sent_yet_links_to_its_original() {
+        let dir = temp_dir("unsent");
+        let mut board = retry_board(&dir);
+        let journal = noa_config::ctl_journal_path_in(&dir, "orch");
+        let events = [
+            serde_json::json!({"ev": "spawn", "ts": 1, "pane": 4, "label": "w4"}),
+            serde_json::json!({"ev": "spawn", "ts": 2, "pane": 5, "label": "w5", "retryOf": "4"}),
+        ];
+        let text: String = events.iter().map(|event| format!("{event}\n")).collect();
+        std::fs::write(&journal, text).unwrap();
+        board.refresh_files(Instant::now() + Duration::from_secs(60));
+        assert_eq!(board.insight.task(5), Some(&Task::NotSent));
+        let vertices = graph(&board);
+        assert_eq!(
+            vertex(&vertices, 5).retry_of,
+            Some(vertices.iter().position(|v| v.pane == 4).unwrap())
+        );
+        assert_eq!(vertex(&vertices, 5).layer, 2);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn vertex<'a>(vertices: &'a [Vertex<'a>], pane: u64) -> &'a Vertex<'a> {

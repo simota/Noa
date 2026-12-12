@@ -29,10 +29,12 @@ struct Stop<'a> {
 fn branches_off(worker: Worker<'_>, listed: &[u64]) -> (Option<u64>, bool) {
     let pane = worker.pane();
     let earlier = |from: &u64| *from < pane && listed.contains(from);
-    let retried = match worker.board.insight.task(pane) {
-        Some(Task::Sent { retry_of, .. }) => retry_of.filter(earlier),
-        _ => None,
-    };
+    let retried = worker
+        .board
+        .insight
+        .traffic(pane)
+        .and_then(|traffic| traffic.retry_of)
+        .filter(earlier);
     if retried.is_some() {
         return (retried, true);
     }
@@ -282,7 +284,8 @@ fn render(board: &Board, cols: usize, rows: usize, now: Instant) -> Vec<String> 
     let stops = stops(board);
     let track = Track::of(&stops, cols);
     if cols < 3 + track.gutter + track.number + track.name + 16 {
-        return roster(board, &tree_workers(board), cols, rows, now);
+        let workers: Vec<Worker<'_>> = stops.iter().map(|stop| stop.worker).collect();
+        return roster(board, &workers, cols, rows, now);
     }
     // Detail under every line when all of them fit, else under the
     // selected one.
@@ -462,6 +465,60 @@ mod tests {
         let text = screen(&board, 120, 20);
         assert!(line_of(&text, "w4").contains("╰↻"), "{text}");
         assert!(!line_of(&text, "w3").contains('↻'), "{text}");
+    }
+
+    /// Workers 2–4 of orchestrator 1, whose journal says `events`.
+    fn journaled(name: &str, events: &str) -> Board {
+        let root = std::env::temp_dir().join(format!("noa-metro-{name}-{}", std::process::id()));
+        let journal = noa_config::ctl_journal_path_in(&root, "0x1");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(&journal, events).unwrap();
+        let mut board = watched(&[vec![
+            reported(2, 1, "error", 1),
+            reported(3, 1, "running", 1),
+            reported(4, 1, "running", 1),
+        ]]);
+        board.insight.root = Some(root.clone());
+        board.refresh_files(Instant::now());
+        std::fs::remove_dir_all(&root).unwrap();
+        board
+    }
+
+    const RETRY_SPAWN: &str = concat!(
+        r#"{"ev":"spawn","pane":4,"retryOf":"2","argv":["claude"]}"#,
+        "\n"
+    );
+
+    #[test]
+    fn a_retry_whose_task_is_not_sent_yet_branches_off_its_original() {
+        let board = journaled("unsent", RETRY_SPAWN);
+        assert_eq!(board.insight.task(4), Some(&Task::NotSent));
+        assert_eq!(order(&board), [2, 4, 3]);
+        let text = screen(&board, 120, 20);
+        assert!(line_of(&text, "w4").contains("╰↻"), "{text}");
+    }
+
+    #[test]
+    fn the_narrow_list_is_in_the_order_the_selection_moves() {
+        let board = journaled("narrow", RETRY_SPAWN);
+        let drawn: String = render(&board, 20, 10, Instant::now())
+            .iter()
+            .map(|line| plain(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!drawn.contains('─'), "the list, not the lines: {drawn}");
+        let at = |name: &str| {
+            drawn
+                .find(name)
+                .unwrap_or_else(|| panic!("{name}: {drawn}"))
+        };
+        let mut names = ["w2", "w3", "w4"];
+        names.sort_by_key(|name| at(name));
+        let by_pane: Vec<u64> = names
+            .iter()
+            .map(|name| name[1..].parse().unwrap())
+            .collect();
+        assert_eq!(by_pane, order(&board), "{drawn}");
     }
 
     #[test]

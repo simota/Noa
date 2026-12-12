@@ -114,8 +114,8 @@ fn scan(inputs: &Inputs, deadline: Instant) -> Scan {
 }
 
 /// The files the checkout at `top` changed: committed on its branch since
-/// it forked from the orchestrator's HEAD, changed and not committed, and
-/// untracked (ignored files aside).
+/// it forked from the orchestrator's HEAD (when the board has one), staged,
+/// changed in the working tree, and untracked (ignored files aside).
 fn changed_files(
     top: &str,
     base: Option<&Result<(String, String), String>>,
@@ -124,7 +124,6 @@ fn changed_files(
     let dir = Path::new(top);
     let mut files = BTreeSet::new();
     match base {
-        None => return Err("no orchestrator checkout".to_string()),
         Some(Err(why)) => return Err(format!("orchestrator: {why}")),
         Some(Ok((base_top, head))) if base_top != top => {
             let fork = git(dir, &["merge-base", "HEAD", head], deadline)?;
@@ -139,10 +138,20 @@ fn changed_files(
             ];
             files.extend(names(&git(dir, &range, deadline)?));
         }
-        Some(Ok(_)) => {}
+        Some(Ok(_)) | None => {}
     }
-    let diff = ["diff", "--name-only", "-z", "--no-renames", "HEAD", "--"];
-    files.extend(names(&git(dir, &diff, deadline)?));
+    let staged = [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--cached",
+        "HEAD",
+        "--",
+    ];
+    files.extend(names(&git(dir, &staged, deadline)?));
+    let unstaged = ["diff", "--name-only", "-z", "--no-renames", "--"];
+    files.extend(names(&git(dir, &unstaged, deadline)?));
     let untracked = ["ls-files", "-z", "--others", "--exclude-standard"];
     files.extend(names(&git(dir, &untracked, deadline)?));
     Ok(files)
@@ -247,7 +256,7 @@ impl Board {
                 Err(mpsc::TryRecvError::Disconnected) => self.worktrees.running = None,
             }
         }
-        let shown = *self.current_overview() == View::Lens(Lens::Matrix);
+        let shown = self.view == View::Lens(Lens::Matrix);
         let due = self
             .worktrees
             .asked
@@ -561,7 +570,7 @@ fn warnings(
             let names: Vec<String> = owners.iter().map(|&at| columns[at].name()).collect();
             let mut line = Line::default();
             line.plain(" ").fg(RED, &format!("! {word}: ")).plain(&fit(
-                &format!("{} / {file}", names.join(" ↔ ")),
+                &format!("{} / {}", names.join(" ↔ "), clean(file)),
                 cols.saturating_sub(word.width() + 5),
             ));
             line.finish(cols)
@@ -638,7 +647,7 @@ fn grid(
     for row in &rows[..shown] {
         let mut line = Line::default();
         line.plain(" ")
-            .plain(&pad(&fit_tail(row, path_cols), path_cols))
+            .plain(&pad(&fit_tail(&clean(row), path_cols), path_cols))
             .plain(" ");
         for column in columns {
             let selected = column.selected(board);
@@ -1115,6 +1124,83 @@ mod tests {
         );
         assert!(board.worktrees.running.is_none());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_file_name_with_control_characters_is_drawn_without_them() {
+        let base = repo("control", &["one", "two"]);
+        let one = base.join("repo-wt/one");
+        let two = base.join("repo-wt/two");
+        let name = "src/\u{1b}[2Jevil.rs";
+        write(&one.join(name), "untracked\n");
+        write(&two.join(name), "untracked\n");
+        let board = looked_at(
+            &base,
+            vec![
+                worker(2, &one, Some("orch/one")),
+                worker(3, &two, Some("orch/two")),
+            ],
+        );
+        assert!(files(&board, &one).contains(name));
+        for (cols, rows) in [(120, 40), (30, 12)] {
+            let drawn = render(&board, cols, rows, Instant::now()).join("\n");
+            assert!(!drawn.contains("\u{1b}[2J"), "{cols}x{rows}: {drawn:?}");
+        }
+        let all = text(&board, 120, 40);
+        assert!(all.contains("src/[2Jevil.rs"), "{all}");
+        assert!(
+            all.contains("OVERLAP: orch/one ↔ orch/two / src/[2Jevil.rs"),
+            "{all}"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_change_staged_then_undone_in_the_working_tree_is_counted() {
+        let base = repo("staged", &["one"]);
+        let one = base.join("repo-wt/one");
+        write(&one.join("src/a.rs"), "staged\n");
+        run_git(&one, &["add", "src/a.rs"]);
+        write(&one.join("src/a.rs"), "one\n");
+        let board = looked_at(&base, vec![worker(2, &one, Some("orch/one"))]);
+        assert_eq!(
+            files(&board, &one),
+            BTreeSet::from(["src/a.rs".to_string()])
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn without_an_orchestrator_what_is_not_committed_is_still_listed() {
+        let base = repo("nolead", &["one"]);
+        let one = base.join("repo-wt/one");
+        write(&one.join("src/a.rs"), "one changed\n");
+        write(&one.join("src/new.rs"), "untracked\n");
+        let mut panel = fixture::panel(2, Some(7), "w2", "running");
+        panel.cwd = one.to_string_lossy().into_owned();
+        let mut board = Board::new(None, Some(99));
+        board.update(vec![panel], Instant::now());
+        board.lang = Lang::En;
+        board.open_overview(View::Lens(Lens::Matrix));
+        board.worktrees.scan = Some(scan(&inputs(&board), Instant::now() + SCAN_LIMIT));
+        assert_eq!(
+            files(&board, &one),
+            BTreeSet::from(["src/a.rs".to_string(), "src/new.rs".to_string()])
+        );
+        let all = text(&board, 120, 40);
+        assert!(!all.contains("git:"), "{all}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn no_look_starts_while_a_detail_or_the_timeline_covers_the_matrix() {
+        let mut board = fixture::board(2);
+        board.open_overview(View::Lens(Lens::Matrix));
+        for covering in [View::Detail(2), View::Timeline] {
+            board.view = covering.clone();
+            board.refresh_worktrees(Instant::now());
+            assert!(board.worktrees.running.is_none(), "{covering:?}");
+        }
     }
 
     #[test]

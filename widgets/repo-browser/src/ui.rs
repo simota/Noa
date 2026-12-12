@@ -2237,6 +2237,7 @@ impl RepoBrowser {
                         let (title, detail) = (c.title(), c.detail(now));
                         columns::Row {
                             kind: c.sha.clone(),
+                            id: format!("{}\0{}", wt.cwd, c.sha),
                             title: format!("{title} · {detail}"),
                             name: title,
                             states: Vec::new(),
@@ -3894,6 +3895,7 @@ fn repo_row(ri: usize, repo: &Repo, selected: bool) -> columns::Row<NodeKind> {
     let conflicts = repo.conflict_count();
     columns::Row {
         kind: NodeKind::Repo(ri),
+        id: repo.root.clone(),
         name: repo.name.clone(),
         states: (conflicts > 0)
             .then(|| Look::new(Tone::Warning, format!("同時編集 {conflicts}")))
@@ -3962,6 +3964,7 @@ fn worktree_row_title(wt: &Worktree) -> String {
 fn worktree_row(ri: usize, wi: usize, wt: &Worktree, selected: bool) -> columns::Row<NodeKind> {
     columns::Row {
         kind: NodeKind::Worktree(ri, wi),
+        id: wt.cwd.clone(),
         name: wt.branch.clone(),
         states: worktree_states(wt),
         note: worktree_note(wt),
@@ -4010,6 +4013,7 @@ fn file_row(
 ) -> columns::Row<NodeKind> {
     columns::Row {
         kind: NodeKind::File(ri, wi, fi),
+        id: format!("{}\0{}", wt.cwd, file.path),
         name: file.path.clone(),
         states: file_states(wt, file),
         note: file_note(file),
@@ -5658,6 +5662,41 @@ mod tests {
         }
         assert_eq!(screen.pane, Pane::Diff);
         assert_eq!(screen.sel_file, 1);
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_keyboard_on_the_worktree_and_file_it_was_on() {
+        use noa_gpui_core::Key;
+        let focused_kind = |h: &LiveHarness| h.screen.browser_row_kind(h.screen.tree().focused()?);
+
+        // The file: b.rs alone, focused; a.rs then appears before it.
+        let mut h = LiveHarness::new();
+        let mut snap = snapshot(DiffMode::Unstaged, Some(("b.rs", "+b")));
+        snap.data.repos[0].worktrees[0].files.remove(0);
+        h.deliver(snap);
+        assert_eq!(h.screen.current_file().unwrap().path, "b.rs");
+        h.screen.focus_browser_row(&NodeKind::File(0, 0, 0));
+        h.deliver(snapshot(DiffMode::Unstaged, Some(("b.rs", "+b"))));
+        assert_eq!(h.screen.current_file().unwrap().path, "b.rs");
+        assert_eq!(focused_kind(&h), Some(NodeKind::File(0, 0, 1)));
+        h.screen.dispatch(key(Key::Enter), &mut h.text);
+        assert_eq!(
+            h.screen.current_file().unwrap().path,
+            "b.rs",
+            "Return opens the file the keyboard is on"
+        );
+
+        // The worktree: an earlier one appears before the focused one.
+        let mut h = LiveHarness::new();
+        h.screen.focus_browser_row(&NodeKind::Worktree(0, 0));
+        let mut snap = snapshot(DiffMode::Unstaged, None);
+        let mut other = snap.data.repos[0].worktrees[0].clone();
+        other.cwd = "/repo-wt-aaa".into();
+        other.branch = "aaa".into();
+        snap.data.repos[0].worktrees.insert(0, other);
+        h.deliver(snap);
+        assert_eq!(h.screen.current_worktree().unwrap().cwd, CWD);
+        assert_eq!(focused_kind(&h), Some(NodeKind::Worktree(0, 1)));
     }
 
     #[test]

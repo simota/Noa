@@ -23,6 +23,11 @@ use crate::chrome::text::Text;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Row<K> {
     pub kind: K,
+    /// What the row stands for whatever its place: a repository's root, a
+    /// worktree's cwd, a file's cwd and path, a commit's cwd and SHA. A list
+    /// rebuilt after a refresh gives the focus back to the row with the same
+    /// identity, not to whatever row now has the old one's place.
+    pub id: String,
     pub name: String,
     pub states: Vec<Look>,
     pub note: String,
@@ -109,7 +114,7 @@ impl<K: Clone + PartialEq> List<K> {
             .focused()
             .and_then(|f| self.rows.iter().position(|&id| id == f))
             .and_then(|at| self.shown.get(at))
-            .map(|row| row.kind.clone());
+            .map(|row| row.id.clone());
         for child in tree.children(self.list).to_vec() {
             tree.remove(child, text);
         }
@@ -122,7 +127,7 @@ impl<K: Clone + PartialEq> List<K> {
         }
         for row in &rows {
             let id = insert_row(tree, self.list, row);
-            if focused.as_ref() == Some(&row.kind) {
+            if focused.as_ref() == Some(&row.id) {
                 tree.set_focus(Some(id));
             }
             self.rows.push(id);

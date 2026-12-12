@@ -1522,6 +1522,9 @@ fn the_status_bar_marks_the_demo_and_a_failed_save() {
     assert!(sentence.contains("保存できません"), "{sentence}");
 }
 
+/// Makes a screen with the given view, and the text store it is laid out with.
+type MakeScreen = dyn Fn(Prefs) -> (AgentUsage, TextStore);
+
 #[test]
 fn prepare_settles_when_nothing_changes() {
     let sizes = [window(), MIN_WINDOW, Size::new(1280.0, 1300.0)];
@@ -1543,8 +1546,7 @@ fn prepare_settles_when_nothing_changes() {
             TextStore::new(Default::default()),
         )
     };
-    let screens: [(&str, &dyn Fn(Prefs) -> (AgentUsage, TextStore)); 2] =
-        [("demo", &demo), ("fetching", &live)];
+    let screens: [(&str, &MakeScreen); 2] = [("demo", &demo), ("fetching", &live)];
     for (state, make) in screens {
         for (view, tab, keys) in views {
             for size in sizes {

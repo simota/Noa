@@ -313,9 +313,7 @@ impl Explorer {
             }
             return None;
         }
-        if message.downcast_ref::<ButtonClicked>().is_none() {
-            return None;
-        }
+        message.downcast_ref::<ButtonClicked>()?;
         let source = message.source;
         if source == self.toggle {
             self.set_open(tree, !self.open);

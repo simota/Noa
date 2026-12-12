@@ -616,6 +616,12 @@ fn lines(text: &str) -> Vec<String> {
 impl Form {
     /// The target the form describes, with typed paths checked.
     pub(crate) fn target(&self) -> Result<Target, String> {
+        self.target_with(is_dir)
+    }
+
+    /// [`Form::target`], with `is_dir` telling which typed paths are
+    /// folders.
+    pub(crate) fn target_with(&self, is_dir: IsDir) -> Result<Target, String> {
         let blank = Target {
             kind: self.kind,
             path: None,
@@ -627,7 +633,7 @@ impl Form {
         };
         Ok(match self.kind {
             TargetKind::Git => Target {
-                path: Some(dir_path(&self.repo, "リポジトリ")?),
+                path: Some(dir_path(&self.repo, "リポジトリ", is_dir)?),
                 base: Some(self.base.trim().to_owned()).filter(|b| !b.is_empty()),
                 head: match self.head.trim() {
                     "" => Head::Worktree,
@@ -637,7 +643,7 @@ impl Form {
                 ..blank
             },
             TargetKind::Files => Target {
-                path: Some(dir_path(&self.root, "ルートのフォルダ")?),
+                path: Some(dir_path(&self.root, "ルートのフォルダ", is_dir)?),
                 paths: self.selected_paths(&self.paths),
                 ..blank
             },
@@ -656,7 +662,11 @@ impl Form {
                 }
                 let workdir = match self.document_workdir.trim() {
                     "" => None,
-                    _ => Some(dir_path(&self.document_workdir, "作業ディレクトリ")?),
+                    _ => Some(dir_path(
+                        &self.document_workdir,
+                        "作業ディレクトリ",
+                        is_dir,
+                    )?),
                 };
                 Target {
                     path,
@@ -1580,7 +1590,7 @@ pub(super) fn rebuild_note(
 /// What is wrong with each typed path of the form's target, by field. An
 /// empty required field is not wrong yet: the start button says it is
 /// needed ([`show_blocker`]).
-pub(super) fn problems(form: &Form) -> Vec<(Slot, String)> {
+pub(super) fn problems(form: &Form, is_dir: IsDir) -> Vec<(Slot, String)> {
     let typed = |value: &str| !value.trim().is_empty();
     let mut out = Vec::new();
     let mut check = |slot, result: Result<PathBuf, String>| {
@@ -1590,10 +1600,10 @@ pub(super) fn problems(form: &Form) -> Vec<(Slot, String)> {
     };
     match form.kind {
         TargetKind::Git if typed(&form.repo) => {
-            check(Slot::Repo, dir_path(&form.repo, "リポジトリ"))
+            check(Slot::Repo, dir_path(&form.repo, "リポジトリ", is_dir))
         }
         TargetKind::Files if typed(&form.root) => {
-            check(Slot::Root, dir_path(&form.root, "ルートのフォルダ"))
+            check(Slot::Root, dir_path(&form.root, "ルートのフォルダ", is_dir))
         }
         TargetKind::Document => {
             if !typed(&form.text) && typed(&form.document_file) {
@@ -1602,7 +1612,7 @@ pub(super) fn problems(form: &Form) -> Vec<(Slot, String)> {
             if typed(&form.document_workdir) {
                 check(
                     Slot::Workdir,
-                    dir_path(&form.document_workdir, "作業ディレクトリ"),
+                    dir_path(&form.document_workdir, "作業ディレクトリ", is_dir),
                 );
             }
         }
@@ -1613,8 +1623,8 @@ pub(super) fn problems(form: &Form) -> Vec<(Slot, String)> {
 
 /// Shows under each path field what is wrong with it, and names it in the
 /// field's accessible name too.
-pub(super) fn show_checks(tree: &mut UiTree, parts: &Parts, form: &Form) {
-    let found = problems(form);
+pub(super) fn show_checks(tree: &mut UiTree, parts: &Parts, form: &Form, is_dir: IsDir) {
+    let found = problems(form, is_dir);
     for check in parts.checks {
         let why = found
             .iter()
@@ -1927,13 +1937,21 @@ fn expand(typed: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// How the form tells whether a typed path is a folder.
+pub(crate) type IsDir = fn(&Path) -> bool;
+
+/// A folder on this machine: what every real form goes by.
+pub(crate) fn is_dir(path: &Path) -> bool {
+    path.is_dir()
+}
+
 /// A typed directory, which must exist.
-fn dir_path(typed: &str, what: &str) -> Result<PathBuf, String> {
+fn dir_path(typed: &str, what: &str, is_dir: IsDir) -> Result<PathBuf, String> {
     if typed.trim().is_empty() {
         return Err(format!("{what}を指定してください"));
     }
     let path = expand(typed)?;
-    if !path.is_dir() {
+    if !is_dir(&path) {
         return Err(format!("{} はフォルダではありません", path.display()));
     }
     Ok(path)

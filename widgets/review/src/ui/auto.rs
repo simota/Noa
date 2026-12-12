@@ -156,9 +156,15 @@ impl Review {
         let tree = &mut self.tree;
         let parts = &self.start;
         let form = start::read(tree, parts);
+        let is_dir = match self.source {
+            // The demo's form names its made-up repository: taken as a
+            // folder (only it), so the canned form shows startable.
+            Source::Demo => crate::demo::is_dir,
+            Source::Live(_) | Source::Snapshot => start::is_dir,
+        };
         start::name_controls(tree, parts);
-        start::show_checks(tree, parts, &form);
-        let target = form.target();
+        start::show_checks(tree, parts, &form, is_dir);
+        let target = form.target_with(is_dir);
         start::show_blocker(tree, parts, target.as_ref().err().map(String::as_str), text);
         tree.set_enabled(
             parts.start_button,
@@ -197,7 +203,7 @@ impl Review {
                 // The field and the start button already say what is wrong.
                 Some("自動で割り当てるには、先にレビュー対象を正しく指定してください".to_owned())
             } else {
-                plan_target(&form).err()
+                target.clone().and_then(plannable).err()
             };
             tree.set_enabled(
                 auto.menu,
@@ -380,7 +386,12 @@ fn slots(panel: &[ReviewerChoice]) -> Vec<Slot> {
 }
 
 fn plan_target(form: &Form) -> Result<Target, String> {
-    let target = form.target()?;
+    plannable(form.target()?)
+}
+
+/// `target`, when a planner can be given it (a document review's file must
+/// be a regular file it can read).
+fn plannable(target: Target) -> Result<Target, String> {
     if target.kind == TargetKind::Document
         && let Some(path) = &target.path
     {

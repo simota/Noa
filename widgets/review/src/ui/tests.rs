@@ -399,17 +399,22 @@ fn reviewing_again_from_history_cancels_a_pending_start() {
     act(&mut screen, Action::ReviewAgain(Some(dir)));
     assert_eq!(commands(&link), [Command::Leave]);
     assert!(!screen.starting);
-    // No longer waiting: the button follows only whether the target is valid.
-    let target = start::read(&screen.tree, &screen.start).target();
-    assert_eq!(
-        screen.tree.is_enabled(screen.start.start_button),
-        target.is_ok(),
-        "{target:?}"
-    );
     let mut expected = start::Form::from_session(&stored);
     expected.request = start::without_again_note(&expected.request);
     assert_eq!(start::read(&screen.tree, &screen.start), expected);
     assert_eq!(screen.start_recheck.as_ref().unwrap().parent, stored.id);
+    // No longer waiting: once the target is one that exists here, the
+    // button is back on and starts.
+    start::fill(
+        &mut screen.tree,
+        &mut screen.start,
+        &document_form(),
+        &mut text,
+    );
+    screen.rebuild(&mut text);
+    assert!(screen.tree.is_enabled(screen.start.start_button));
+    act(&mut screen, Action::Start);
+    assert!(matches!(&commands(&link)[..], [Command::Start { .. }]));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -4799,4 +4804,25 @@ fn a_new_review_folds_the_composer_and_says_it_is_empty() {
     assert!(screen.session.is_some());
     assert!(!composer::is_open(&screen.composer));
     assert!(screen.tree.is_hidden(screen.composer.area));
+}
+
+// ---- The demo's start view ----
+
+#[test]
+fn the_demo_start_view_shows_a_form_that_can_start() {
+    let screen = Review::demo_start();
+    assert!(screen.tree.is_enabled(screen.start.start_button));
+    assert_eq!(
+        screen.tree.accessible_label(screen.start.repo).as_deref(),
+        Some("リポジトリ")
+    );
+    assert!(
+        labels_under(&screen.tree, screen.start.blocker).is_empty(),
+        "{:?}",
+        labels_under(&screen.tree, screen.start.blocker)
+    );
+    // Only the demo's own repository is taken on trust: the same path in a
+    // live window is checked against the disk.
+    let form = start::read(&screen.tree, &screen.start);
+    assert!(form.target().is_err());
 }

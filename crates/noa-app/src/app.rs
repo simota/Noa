@@ -234,7 +234,12 @@ pub struct App {
     #[cfg(target_os = "macos")]
     ember: Option<ember::EmberState>,
     /// Each window's session sidebar in the accessibility tree (SB-8).
+    #[cfg(target_os = "macos")]
     sidebar_ax: HashMap<WindowId, crate::macos_sidebar_ax::SidebarAx>,
+    /// Something the sidebar's accessibility rows show may have changed
+    /// since they were last synced.
+    #[cfg(target_os = "macos")]
+    sidebar_ax_dirty: bool,
     /// The `permission-panel` panel and what it last showed.
     #[cfg(target_os = "macos")]
     permission_panel: permission_panel::PermissionPanelState,
@@ -914,7 +919,10 @@ impl App {
             macos_menu: None,
             #[cfg(target_os = "macos")]
             ember: None,
+            #[cfg(target_os = "macos")]
             sidebar_ax: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            sidebar_ax_dirty: true,
             #[cfg(target_os = "macos")]
             permission_panel: Default::default(),
             modifiers: ModifiersState::empty(),

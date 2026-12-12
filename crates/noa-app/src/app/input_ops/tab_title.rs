@@ -46,6 +46,8 @@ impl App {
                 // Manual titles persist across relaunch (REQ-TTL-10).
                 self.persist_session();
                 self.request_overview_redraw();
+                // The sidebar's cards show the tab title too.
+                self.request_sidebar_redraw();
             }
             Key::Named(NamedKey::Backspace) => {
                 if let Some(session) = self.tab_title_prompt.as_mut() {

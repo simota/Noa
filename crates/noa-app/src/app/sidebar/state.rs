@@ -185,6 +185,18 @@ impl App {
             _ => None,
         };
         let pane_id = delta.id().pane_id;
+        let ended_turn = match &delta {
+            SessionDelta::AgentStatus {
+                id,
+                status: Some(status),
+                ..
+            } if status.state == noa_grid::AgentState::Finished => self
+                .session_store
+                .get(id)
+                .filter(|card| !card.agent_ended())
+                .map(|_| *id),
+            _ => None,
+        };
         let agent_notification = match &delta {
             SessionDelta::AgentStatus {
                 id,
@@ -201,6 +213,25 @@ impl App {
         // process-monitor overlay's rows (checked before `apply` moves the
         // delta) — a no-op when the overlay is closed.
         let is_metrics_delta = matches!(delta, SessionDelta::Metrics { .. });
+        // Output ticks redraw the sidebar but rarely change what its
+        // accessibility rows say; only a new name, cwd or busy state does.
+        let changes_ax_rows = match &delta {
+            SessionDelta::Upsert {
+                id,
+                name,
+                cwd,
+                busy,
+                ..
+            } => self
+                .session_store
+                .get(id)
+                .is_none_or(|card| &card.name != name || &card.cwd != cwd || card.busy != *busy),
+            SessionDelta::Progress { .. }
+            | SessionDelta::ProgressComplete { .. }
+            | SessionDelta::ProgressError { .. }
+            | SessionDelta::Metrics { .. } => false,
+            _ => true,
+        };
         // Checked before `apply` moves the delta; drives the tab-title repaint
         // below (a process change is otherwise invisible to the render path,
         // which reads the store, not the delta stream).
@@ -235,6 +266,11 @@ impl App {
             }
             self.apply_session_delta(SessionDelta::Attention { id });
         }
+        if let Some(id) = ended_turn
+            && !self.session_card_is_focused(id)
+        {
+            self.session_store.mark_turn_unseen(id);
+        }
         if is_metrics_delta {
             self.refresh_process_monitor();
         }
@@ -246,7 +282,10 @@ impl App {
                 state.auto_approve_enabled.load(Ordering::Relaxed),
             );
         }
-        self.request_sidebar_redraw();
+        if changes_ax_rows {
+            self.mark_sidebar_ax_dirty();
+        }
+        self.redraw_sidebars();
         // A foreground-process change also feeds the dynamic tab-title fallback
         // (geometry::resolved_tab_title), so repaint the affected window even
         // when its sidebar is closed. cwd (OSC 7) and OSC 0/2 title changes
@@ -287,8 +326,9 @@ impl App {
     /// Keep each window's session sidebar in the accessibility tree (SB-8):
     /// one row per visible card, labelled with what the card shows (and what
     /// it has to cut), the current card selected, plus the `+` button.
-    /// Hashes what the rows are built from first, so an unchanged sidebar
-    /// formats no label.
+    /// Runs only after something marked the rows dirty, and hashes what the
+    /// rows are built from first, so an unchanged sidebar formats no label.
+    #[cfg(target_os = "macos")]
     pub(in crate::app) fn sync_sidebar_accessibility(&mut self) {
         use std::hash::{Hash, Hasher};
         let window_ids: Vec<WindowId> = self.windows.keys().copied().collect();
@@ -407,7 +447,23 @@ impl App {
 
     /// Request a redraw of every window currently showing its sidebar. Cheap:
     /// the sidebar is off by default and rarely on more than one window.
-    pub(in crate::app) fn request_sidebar_redraw(&self) {
+    /// What the sidebar shows changed, so its accessibility rows are synced
+    /// again too.
+    pub(in crate::app) fn request_sidebar_redraw(&mut self) {
+        self.mark_sidebar_ax_dirty();
+        self.redraw_sidebars();
+    }
+
+    /// Have the next event-loop pass bring the sidebar's accessibility rows
+    /// up to date. A no-op off macOS, which has no such rows.
+    pub(in crate::app) fn mark_sidebar_ax_dirty(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.sidebar_ax_dirty = true;
+        }
+    }
+
+    fn redraw_sidebars(&self) {
         for (window_id, state) in self.windows.iter() {
             if self.window_sidebar_visible(*window_id) && self.window_sidebar_eligible(*window_id) {
                 state.window.request_redraw();
@@ -723,6 +779,7 @@ impl App {
         }
 
         self.refresh_sidebar_visible_gate();
+        self.mark_sidebar_ax_dirty();
         // Grid-first for every tab of the group: `relayout_and_resize_window`
         // applies the inset then routes through `pane_resize_batch_plan` (grid
         // resize before pty winsize).

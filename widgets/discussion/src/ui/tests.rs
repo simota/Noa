@@ -5,7 +5,7 @@ use noa_gpui_core::{Event, PointerButton};
 use noa_gpui_scene::Point;
 
 use discussion::model::types::{
-    AgentChoice, AgentSetup, Debate, DebateStatus, MAX_PANEL, MinuteSection,
+    AgentChoice, AgentSetup, Debate, DebateStatus, MAX_PANEL, MinuteSection, RoundKind,
 };
 
 use super::*;
@@ -102,6 +102,15 @@ fn press(screen: &mut Discussion, text: &mut TextStore, key: noa_gpui_core::Key)
         },
         text,
     );
+    screen.prepare(window(), text);
+}
+
+/// Runs every animation to its end, as the frames of the next second do: a
+/// dialog that was answered is gone after it.
+fn settle(screen: &mut Discussion, text: &mut TextStore) {
+    let later = screen.tree.now() + 5.0;
+    screen.tree.set_now(later);
+    screen.animate(later, text);
     screen.prepare(window(), text);
 }
 
@@ -475,6 +484,49 @@ fn an_ended_debate_shows_sides_moderator_and_verdict() {
 
     screen.run(Action::BackToChat, &mut text);
     assert_eq!(screen.center, Center::Chat);
+}
+
+#[test]
+fn the_brief_of_an_ended_debates_round_says_the_debate_has_ended() {
+    let mut screen = Discussion::demo_held();
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(window(), &mut text);
+    let session = screen.session.clone().unwrap();
+    let round = session.current_round().unwrap();
+    let RoundKind::Debate(id) = &round.kind else {
+        panic!("the held demo stops after a debate's round");
+    };
+    assert_eq!(session.debate(id).unwrap().status, DebateStatus::Closed);
+    let shown = labels_under(&screen.tree, screen.center_host);
+    let at = shown
+        .iter()
+        .position(|l| l == "論点 B の討論:")
+        .unwrap_or_else(|| panic!("{shown:?}"));
+    assert_eq!(shown[at + 1], "終了", "{shown:?}");
+    assert!(!shown.iter().any(|l| l.contains("討論中")), "{shown:?}");
+}
+
+#[test]
+fn a_running_debate_is_named_with_one_word_in_the_banner_and_its_view() {
+    let mut session = crate::demo::session();
+    session.debates[0].status = DebateStatus::Active;
+    let id = session.debates[0].id.clone();
+    let mut screen = Discussion::of_snapshot(Snapshot {
+        link: Link::Live,
+        session: Some(Arc::new(session)),
+    });
+    let mut text = TextStore::new(Default::default());
+    screen.run(Action::ShowChat, &mut text);
+    screen.prepare(window(), &mut text);
+    let banner = labels_under(&screen.tree, screen.center_host);
+    assert!(banner.iter().any(|l| l == "進行中"), "{banner:?}");
+    screen.run(Action::ShowDebate(id), &mut text);
+    screen.prepare(window(), &mut text);
+    let view = labels_under(&screen.tree, screen.center_host);
+    assert!(view.iter().any(|l| l == "進行中"), "{view:?}");
+    for shown in [banner, view] {
+        assert!(!shown.iter().any(|l| l.contains("討論中")), "{shown:?}");
+    }
 }
 
 // ── Composer ────────────────────────────────────────────────────────────────
@@ -1482,6 +1534,49 @@ fn a_stored_discussion_another_window_runs_does_not_say_nothing_runs_it() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+fn status_shown_whole(screen: &Discussion) -> bool {
+    [screen.status.notice, screen.status.sentence]
+        .into_iter()
+        .map(|id| screen.tree.get::<Label>(id).unwrap())
+        .all(|label| label.shown_text() == label.text())
+}
+
+#[test]
+fn a_short_status_bar_moves_the_hold_switch_to_the_tools_and_takes_it_back() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver(Some(crate::demo::held()));
+    let in_bar = |screen: &Discussion| {
+        let (switch, _) = hold_switch(screen);
+        screen.within(switch, screen.status_trailing)
+    };
+    assert!(in_bar(&h.screen));
+    assert!(status_shown_whole(&h.screen));
+    // Too short for the round's state, the switch and the next step: the
+    // setting gives way, the state and the next round stay in the bar.
+    let short = Size::new(400.0, 640.0);
+    h.screen.prepare(short, &mut h.text);
+    assert!(status_shown_whole(&h.screen), "the state is shown whole");
+    assert!(has_widget_for(&h.screen, &Action::Continue));
+    let next = widget_for(&h.screen, &Action::Continue);
+    assert!(h.screen.within(next, h.screen.status_trailing));
+    let (switch, on) = hold_switch(&h.screen);
+    assert!(on);
+    assert!(h.screen.within(switch, h.screen.tools_host));
+    // Still there, and working, under 操作.
+    h.screen.tools_open = true;
+    h.screen.rebuild(&mut h.text);
+    h.screen.prepare(short, &mut h.text);
+    let (switch, _) = hold_switch(&h.screen);
+    assert!(!h.screen.tree.is_hidden(h.screen.tools_host));
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: false }]);
+    // A wide window has room for it again.
+    h.screen.prepare(window(), &mut h.text);
+    assert!(in_bar(&h.screen));
+    assert!(status_shown_whole(&h.screen));
+}
+
 #[test]
 fn a_held_discussion_offers_the_next_round_and_says_it_waits() {
     let (channel, feed) = test_channel();
@@ -1609,6 +1704,70 @@ fn the_tools_open_from_the_keyboard_and_keep_the_draft_and_focus_on_refresh() {
     h.deliver(None);
     assert!(!h.screen.tools_open);
     assert!(h.screen.tree.is_hidden(h.screen.tools_host));
+}
+
+/// The look the destructive button has when built for `theme`.
+fn destructive_look(theme: &noa_gpui_core::Theme) -> noa_gpui_core::styling::StylePatch {
+    let mut tree = UiTree::new();
+    tree.set_theme(theme.clone());
+    let root = tree.insert(None, Container::row());
+    let id = tree.insert(Some(root), crate::chrome::destructive::button("x"));
+    crate::chrome::destructive::set_armed(&mut tree, id, false);
+    tree.computed_style(id).unwrap().clone()
+}
+
+#[test]
+fn a_system_appearance_change_redraws_fixed_colours_and_keeps_the_view() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    let mut session = crate::demo::held();
+    h.deliver(Some(session.clone()));
+    h.set_text(h.screen.composer.area, "下書きの介入");
+    let issue = i("B");
+    let filter = widget_for(&h.screen, &Action::Filter(issue.clone()));
+    click(&mut h.screen, &mut h.text, filter);
+    session.closed = true;
+    session.rev += 1;
+    h.deliver(Some(session));
+    open_tools(&mut h.screen, &mut h.text);
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    h.screen.tree.set_focus(Some(close));
+    let dark = h.screen.tree.theme().clone();
+    assert_eq!(dark.appearance, noa_gpui_core::Appearance::Dark);
+    let speaker = |screen: &Discussion| {
+        subtree_of(&screen.tree, screen.center_host)
+            .into_iter()
+            .find(|&id| {
+                screen
+                    .tree
+                    .get::<Label>(id)
+                    .is_some_and(|l| l.text() == "claude")
+            })
+            .expect("a speaker's name in the chat")
+    };
+    let name = speaker(&h.screen);
+
+    h.screen
+        .set_system_appearance(noa_gpui_core::Appearance::Light);
+    h.screen.prepare(window(), &mut h.text);
+    let light = h.screen.tree.theme().clone();
+    assert_eq!(light.appearance, noa_gpui_core::Appearance::Light);
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    let shown = h.screen.tree.computed_style(close).unwrap();
+    let want = destructive_look(&light);
+    assert_ne!(want.color, destructive_look(&dark).color);
+    assert_eq!(shown.color, want.color);
+    assert_eq!(shown.border_color, want.border_color);
+    assert_ne!(speaker(&h.screen), name, "the speaker inks are built again");
+    // Nothing the person set up goes.
+    assert_eq!(h.screen.filter, Some(issue));
+    assert!(h.screen.tools_open);
+    assert_eq!(h.screen.tree.focused(), Some(close));
+    assert_eq!(
+        composer::text(&h.screen.tree, &h.screen.composer),
+        "下書きの介入"
+    );
+    assert!(h.drain().is_empty());
 }
 
 #[test]
@@ -2135,15 +2294,109 @@ fn the_panes_close_together_once_the_discussion_has_ended() {
     h.deliver(Some(session.clone()));
     open_tools(&mut h.screen, &mut h.text);
     let close = widget_for(&h.screen, &Action::ClosePanes);
+    let button = h.screen.tree.get::<Button>(close).unwrap();
+    assert_eq!(button.label(), CLOSE_PANES_LABEL);
+    assert!(
+        noa_gpui_core::Widget::key_equivalent(button).is_none(),
+        "never on Return"
+    );
+    // Irreversible: a press only asks, in a Critical dialog.
     click(&mut h.screen, &mut h.text, close);
-    // Irreversible: the first press only arms the button.
     assert_eq!(h.drain(), vec![]);
-    let close = widget_for(&h.screen, &Action::ClosePanes);
+    let (alert, _) = h.screen.close_panes_alert.clone().expect("asked first");
+    let asked = h.screen.tree.get::<Alert>(alert).unwrap();
+    assert_eq!(asked.buttons()[0], "キャンセル");
+    assert_eq!(asked.buttons()[1], CLOSE_PANES_CONFIRM);
+    // A double click is no confirmation: the second press meets the dialog.
     click(&mut h.screen, &mut h.text, close);
+    assert_eq!(h.drain(), vec![]);
+    // Escape keeps the panes and gives the focus back to the button.
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Escape);
+    assert!(h.screen.close_panes_alert.is_none());
+    assert_eq!(h.drain(), vec![]);
+    settle(&mut h.screen, &mut h.text);
+    assert_eq!(h.screen.tree.overlays().count(), 0);
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    assert_eq!(h.screen.tree.focused(), Some(close));
+    // Only the button named for the consequence closes them.
+    click(&mut h.screen, &mut h.text, close);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Tab);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Space);
     assert_eq!(h.drain(), vec![Command::ClosePanes]);
+    assert!(h.screen.close_panes_alert.is_none());
+    assert_eq!(
+        h.screen.tree.focused(),
+        Some(widget_for(&h.screen, &Action::ClosePanes))
+    );
     // A stored discussion has no runner and no panes of its own.
     h.deliver_with(Link::Stored(demo_dir("disc-demo-1")), Some(session));
     assert!(!has_widget_for(&h.screen, &Action::ClosePanes));
+}
+
+/// An ended discussion that was held after its rounds, with a draft left in
+/// the composer and the dialog asking to close its panes up.
+fn asking_to_close_panes() -> Harness {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    let mut session = crate::demo::held();
+    assert!(session.hold, "paused after each round");
+    session.closed = true;
+    h.deliver(Some(session));
+    h.set_text(h.screen.composer.area, "下書きの介入");
+    open_tools(&mut h.screen, &mut h.text);
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    click(&mut h.screen, &mut h.text, close);
+    assert!(h.screen.close_panes_alert.is_some());
+    h
+}
+
+#[test]
+fn return_sends_nothing_at_all_while_closing_the_panes_is_asked() {
+    let mut h = asking_to_close_panes();
+    // Return is bound in the window (the next discussion) and the draft is
+    // there to send: while the dialog shows, Return answers it with Cancel.
+    assert!(has_widget_for(&h.screen, &Action::NewDiscussion));
+    let (alert, _) = h.screen.close_panes_alert.clone().unwrap();
+    assert_eq!(
+        h.screen.tree.get::<Alert>(alert).unwrap().focused_control(),
+        0,
+        "the focus starts on Cancel"
+    );
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Enter);
+    assert_eq!(h.drain(), vec![]);
+    assert!(h.screen.close_panes_alert.is_none());
+    assert_eq!(
+        composer::text(&h.screen.tree, &h.screen.composer),
+        "下書きの介入"
+    );
+    settle(&mut h.screen, &mut h.text);
+    // Space on the button focused first cancels too.
+    let close = widget_for(&h.screen, &Action::ClosePanes);
+    click(&mut h.screen, &mut h.text, close);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Space);
+    assert_eq!(h.drain(), vec![]);
+    assert!(h.screen.close_panes_alert.is_none());
+    settle(&mut h.screen, &mut h.text);
+    // Without the dialog, the same Return does reach the window's default.
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Enter);
+    assert_eq!(h.drain(), vec![Command::NewDiscussion]);
+}
+
+#[test]
+fn the_question_about_the_panes_goes_when_the_discussion_does() {
+    let mut h = asking_to_close_panes();
+    let mut same = (*h.screen.session.clone().unwrap()).clone();
+    same.rev += 1;
+    h.deliver(Some(same.clone()));
+    assert!(h.screen.close_panes_alert.is_some(), "an update keeps it");
+    let mut other = same;
+    other.id = discussion::model::types::SessionId::new("disc-other");
+    h.deliver(Some(other));
+    assert!(h.screen.close_panes_alert.is_none());
+    assert_eq!(h.screen.tree.overlays().count(), 0);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Tab);
+    press(&mut h.screen, &mut h.text, noa_gpui_core::Key::Space);
+    assert!(!h.drain().contains(&Command::ClosePanes));
 }
 
 #[test]
@@ -3118,8 +3371,28 @@ fn shown(screen: &Discussion, id: WidgetId) -> bool {
 }
 
 #[test]
-fn the_smallest_window_is_the_one_every_widget_shares() {
-    assert_eq!(MIN_WINDOW, (720.0, 640.0));
+fn the_smallest_window_is_the_documented_one_and_shows_one_pane_at_a_time() {
+    let (w, h) = MIN_WINDOW;
+    // The size the guide promises for this window (and every widget's).
+    let guide = include_str!("../../../../docs/workflow-widgets-ui.md");
+    let promised = format!("ディスカッションの最小ウィンドウは{w}×{h}");
+    assert!(guide.contains(&promised), "{promised}");
+    // It is narrower than the three panes: the narrow layout is what makes
+    // it usable, with the state and the next step inside the window.
+    let size = Size::new(w as f32, h as f32);
+    assert!(size.width < layout::SPLIT_WIDTH);
+    let mut screen = Discussion::demo_held();
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(size, &mut text);
+    assert!(screen.layout.compact);
+    assert!(shown(&screen, screen.layout.bar));
+    let next = widget_for(&screen, &Action::Continue);
+    for id in [next, screen.status.notice, screen.header.tags] {
+        let [x, y, cw, ch] = rect(&screen.tree, id);
+        assert!(x >= 0.0 && x + cw <= size.width + 0.5, "{x}+{cw}");
+        assert!(y >= 0.0 && y + ch <= size.height + 0.5, "{y}+{ch}");
+    }
+    assert!(status_shown_whole(&screen));
 }
 
 #[test]

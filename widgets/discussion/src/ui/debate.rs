@@ -172,17 +172,6 @@ pub(crate) fn columns<'a>(session: &'a Session, view: &DebateView) -> [Vec<&'a M
     out
 }
 
-fn status_label(status: Option<DebateStatus>) -> (&'static str, Tone) {
-    match status {
-        None => ("下書き", Tone::Neutral),
-        Some(DebateStatus::Proposed) => ("提案中", Tone::Warning),
-        Some(DebateStatus::Approved) => ("承認済み", Tone::Neutral),
-        Some(DebateStatus::Active) => ("進行中", Tone::Neutral),
-        Some(DebateStatus::Closed) => ("終了", Tone::Success),
-        Some(DebateStatus::Declined) => ("却下", Tone::Neutral),
-    }
-}
-
 pub(super) fn insert(
     tree: &mut UiTree,
     host: WidgetId,
@@ -242,7 +231,7 @@ pub(super) fn insert(
                 .truncation(Truncation::Tail),
         );
     }
-    let (status, tone) = status_label(debate.map(|d| d.status));
+    let (status, tone) = super::debate_status(debate.map(|d| d.status));
     super::state(tree, head, status, tone);
     if let Some(d) = debate {
         let exchanges = session

@@ -116,9 +116,15 @@ fn brief_bar(
             .weight(600),
     );
     if let RoundKind::Debate(id) = &round.kind {
+        // The debate this round belongs to, and the state it is in now: an
+        // ended one is not shown as going on above its verdict.
         let label = debate_label(session, id);
-        let shown = super::state(tree, row, &label, Tone::Neutral);
-        tree.set_accessible_label(shown, format!("{label}（討論 {id}）"));
+        caption(tree, row, format!("{label}:"));
+        if let Some(debate) = session.debate(id) {
+            let (state, tone) = super::debate_status(Some(debate.status));
+            let shown = super::state(tree, row, state, tone);
+            tree.set_accessible_label(shown, format!("{label}: {state}（討論 {id}）"));
+        }
     }
     caption(tree, row, phase_label(round.phase));
     if session.waits_to_continue() {
@@ -192,16 +198,14 @@ fn debate_banner(
         )
     } else {
         (
-            format!("論点 {} の討論が進行中: {title}", debate.issue),
+            format!("論点 {} の討論: {title}", debate.issue),
             "討論を表示",
             Emphasis::Normal,
         )
     };
-    if proposed {
-        tag(tree, row, "討論の提案", Tone::Warning);
-    } else {
-        super::state(tree, row, "討論中", Tone::Neutral);
-    }
+    // The state in the same word as the debate view's.
+    let (state, tone) = super::debate_status(Some(debate.status));
+    super::state(tree, row, state, tone);
     tree.insert(
         Some(row),
         Label::new(text.clone())
@@ -375,8 +379,8 @@ pub(super) fn message_card(
 /// How a debate is named where a person reads it: by the issue it is on.
 pub(crate) fn debate_label(session: &Session, id: &discussion::model::types::DebateId) -> String {
     match session.debate(id) {
-        Some(debate) => format!("討論中（論点 {}）", debate.issue),
-        None => "討論中".to_owned(),
+        Some(debate) => format!("論点 {} の討論", debate.issue),
+        None => format!("討論 {id}"),
     }
 }
 

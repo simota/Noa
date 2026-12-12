@@ -152,13 +152,34 @@ pub(super) fn build(
 
     let metrics = compute_metrics(workers);
 
-    // Row 1: 4 KPI cards, two or one to a line where the window is narrow.
+    // Row 1: 4 KPI cards in two pairs: four to a line, two and two where
+    // the window is narrow, one to a line where it is narrower still.
     let kpi_row = card_row(tree, scroll);
+    let pair_style = || Style {
+        flex_direction: FlexDirection::Row,
+        flex_wrap: FlexWrap::Wrap,
+        align_items: AlignItems::STRETCH,
+        gap: gap(12.0),
+        flex_grow: 1.0,
+        flex_shrink: 1.0,
+        flex_basis: length(
+            2.0 * crate::appearance::font(KPI_BASIS) + crate::appearance::space(12.0),
+        ),
+        min_size: LayoutSize {
+            width: length(0.0),
+            height: auto(),
+        },
+        ..Default::default()
+    };
+    let pairs = [
+        tree.insert(Some(kpi_row), Container::new(pair_style())),
+        tree.insert(Some(kpi_row), Container::new(pair_style())),
+    ];
     let failed = (metrics.error > 0).then_some(Tone::Critical);
     let waiting = (metrics.waiting > 0).then_some(Tone::Warning);
     kpi_card(
         tree,
-        kpi_row,
+        pairs[0],
         Kpi {
             title: "フリート稼働状況",
             value: format!("{} 体", metrics.total),
@@ -180,7 +201,7 @@ pub(super) fn build(
     };
     kpi_card(
         tree,
-        kpi_row,
+        pairs[0],
         Kpi {
             title: "人待ち率（ボトルネック指標）",
             value: format!("{:.1}%", metrics.wait_ratio_pct),
@@ -201,7 +222,7 @@ pub(super) fn build(
         .unwrap_or_else(|| "—".to_owned());
     kpi_card(
         tree,
-        kpi_row,
+        pairs[1],
         Kpi {
             title: "平均完了時間",
             value: avg_text,
@@ -218,7 +239,7 @@ pub(super) fn build(
     let recent_out: f64 = metrics.throughput.iter().copied().sum();
     kpi_card(
         tree,
-        kpi_row,
+        pairs[1],
         Kpi {
             title: "直近出力アクティビティ",
             value: format!("{recent_out:.0}"),

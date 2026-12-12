@@ -9,7 +9,9 @@ was recorded. This guide covers exploring and reusing those statistics.
 
 The headline names the window that runs out first. It judges by current
 values only: when a source's values are old it says so, and names an old
-window that would run out sooner at its last pace. Each card lists its
+window that would run out sooner at its last pace. A forecast is worked out
+from the time its value was read, so an old value's forecast stays put; once
+that time has passed it says so ("…に上限に達した見込み"). Each card lists its
 windows with how much is used (**使用**) and when they reset (**リセット**:
 "3時間08分後" or a date). The ▼ on a bar is how far the window has run; a bar
 past its ▼ is ahead of pace. A source that failed or is not set up carries a

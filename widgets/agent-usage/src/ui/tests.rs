@@ -252,7 +252,8 @@ fn pace_tick_and_over_pace_line_appear_when_ahead() {
     // 5h and 7d both have a length and a reset: both carry the tick.
     assert_eq!(gauges.len(), 2);
     let tick = gauges[1].1.unwrap();
-    assert!((tick - codex.elapsed_fraction(now).unwrap()).abs() < 1e-9);
+    let observed = sources[1].observed_at(now);
+    assert!((tick - codex.elapsed_fraction(observed).unwrap()).abs() < 1e-9);
     assert!((tick - 0.4).abs() < 0.01);
     let labels = card_labels(&screen, Agent::Codex);
     let line = labels
@@ -373,10 +374,11 @@ fn summary_names_the_binding_window() {
     let tz = demo::tz();
     let screen = demo_screen();
     let summary = summary_of(&screen);
-    let codex = &demo::sources(now)[1].windows[1];
+    let sources = demo::sources(now);
+    let codex = &sources[1].windows[1];
     let expected = format!(
         "Codex 7d 56% · {}",
-        format::exhaustion(codex, now, &tz).unwrap()
+        format::exhaustion(codex, sources[1].observed_at(now), now, &tz).unwrap()
     );
     assert_eq!(summary, expected);
     assert!(summary.starts_with("Codex 7d 56% · このペースだと"));
@@ -405,11 +407,13 @@ fn the_headline_says_it_judges_by_current_values_and_names_an_older_sooner_one()
     let parts = summary_parts(&screen);
     assert_eq!(parts[0], limits::RUNS_OUT_FIRST);
     // Antigravity's values are old; at their pace Gemini 5h runs out before
-    // Codex 7d, the headline's window.
+    // Codex 7d, the headline's window. Read 12 min ago 2 h 48 min into its
+    // 5 h at 72 %, it is full 3 h 53 min in: 53 min from now (not the 1 h 10
+    // min a re-projection from now would give).
     assert!(
         has(
             &parts,
-            "取得できた値のみで判定。古い値の Antigravity Gemini 5h は、このペースだと1時間10分後に上限"
+            "取得できた値のみで判定。古い値の Antigravity Gemini 5h は、このペースだと53分後に上限"
         ),
         "{parts:?}"
     );

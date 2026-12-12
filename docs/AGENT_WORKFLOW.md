@@ -413,11 +413,24 @@ folds them again. Closing a worker closes the workers it started. The board pane
 
 ### Following the delegation flow
 
-Press `v` on the board to switch between the worker list and a workflow view.
-`Noa +ctl board --workflow` starts in this view directly; `--of PANE` or
-`--of self` chooses the orchestrator as it does for the list. `--workflow`
-runs in the current terminal and cannot be combined with `--open`,
-`--timeline` or `--board-id`.
+Press `v` on the board for the next view and `V` for the previous one, in
+this order, wrapping: list, fan-out (workflow), mission, kanban, swimlane,
+orbit, heatmap, matrix, signal, treemap, metro, dag. The views after fan-out
+show a strip naming every view, the current one in brackets.
+`Noa +ctl board --view NAME` starts in view `NAME` (one of those names;
+`workflow` is an alias of `fan-out`), and `--workflow` is `--view fan-out`;
+`--of PANE` or `--of self` chooses the orchestrator as it does for the list.
+`--view` and `--workflow` run in the current terminal and cannot be combined
+with `--open`, `--timeline` or `--board-id`, nor with each other unless they
+name the same view.
+
+| View | Keys of its own | Source |
+|---|---|---|
+| `mission` | — | `crates/noa-app/src/ctl/board/lens/mission.rs` |
+| `kanban` | `[` / `]` previous / next non-empty column | `crates/noa-app/src/ctl/board/lens/kanban.rs` |
+| `swimlane` … `dag` | — | `crates/noa-app/src/ctl/board/lens/<name>.rs` |
+
+The rest of this section is about the fan-out view.
 The workflow follows the real delegation relationship: the orchestrator,
 the workers it started, and any workers they started. These connections show
 who delegated the work; they do not imply task dependencies or an execution

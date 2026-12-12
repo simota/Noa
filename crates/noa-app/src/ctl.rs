@@ -250,15 +250,18 @@ Commands:
                                 start of needs --task-file.
   report STATE [[--] DETAIL]    Write an agent-state report (running, permission,
                                 input, finished, error, clear) to this terminal.
-  board [--of PANE|self] [--timeline [--board-id B] | --workflow]
+  board [--of PANE|self] [--timeline [--board-id B] | --view NAME | --workflow]
                                 Show an orchestrator's workers in this pane
                                 (default: this pane's own orchestrator, else
                                 every worker; self: this pane's own, for a
                                 board that is its own orchestrator). Keys are
                                 listed at the bottom. --timeline starts in its
                                 timeline (t switches), or board B's.
-                                --workflow starts in the delegation flow;
-                                v switches between the flow and worker list.
+                                --view starts in view NAME: list, fan-out
+                                (alias workflow), mission, kanban, swimlane,
+                                orbit, heatmap, matrix, signal, treemap,
+                                metro or dag; --workflow is --view fan-out.
+                                v / V step to the next / previous view.
   board --open [--split right|down | --tab]
                                 Open a board on this pane's workers next to it
                                 (an open one is printed with \"existing\":true).
@@ -330,9 +333,11 @@ pub(crate) enum Command {
         of: Option<BoardOf>,
         board_id: Option<String>,
     },
-    /// `board --workflow [--of PANE|self]`: start in the live delegation view.
-    BoardWorkflow {
+    /// `board --view NAME [--of PANE|self]` (`--workflow`: `--view
+    /// fan-out`): start in that overview.
+    BoardView {
         of: Option<BoardOf>,
+        view: board::View,
     },
     /// `status [--answers]`: this pane's workers with what the journal
     /// knows of them, or every answered prompt.
@@ -624,6 +629,17 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
             let opening = rest.flag("--open");
             let timeline = rest.flag("--timeline");
             let workflow = rest.flag("--workflow");
+            let view = rest
+                .value("--view")?
+                .map(|name| {
+                    board::View::from_cli(&name).ok_or_else(|| {
+                        format!(
+                            "--view {name:?} is not a view; the views are {}",
+                            board::View::cli_names()
+                        )
+                    })
+                })
+                .transpose()?;
             let board_id = rest.value("--board-id")?;
             let placement = parse_placement(&mut rest)?;
             let of = rest
@@ -644,13 +660,24 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
                     "--timeline runs the board here; it does not go with --open".to_string()
                 );
             }
-            if workflow && timeline {
-                return Err("--workflow and --timeline are mutually exclusive".to_string());
+            let view = match view {
+                Some(view) if workflow && view != board::View::Workflow => {
+                    return Err(
+                        "--workflow is --view fan-out; it does not go with another --view"
+                            .to_string(),
+                    );
+                }
+                None if workflow => Some(board::View::Workflow),
+                view => view,
+            };
+            let view_flag = if workflow { "--workflow" } else { "--view" };
+            if view.is_some() && timeline {
+                return Err(format!("{view_flag} and --timeline are mutually exclusive"));
             }
-            if opening && workflow {
-                return Err(
-                    "--workflow runs the board here; it does not go with --open".to_string()
-                );
+            if opening && view.is_some() {
+                return Err(format!(
+                    "{view_flag} runs the board here; it does not go with --open"
+                ));
             }
             if let Some(board) = &board_id {
                 if !timeline {
@@ -662,8 +689,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
                     ));
                 }
             }
-            if workflow {
-                Command::BoardWorkflow { of }
+            if let Some(view) = view {
+                Command::BoardView { of, view }
             } else if timeline {
                 Command::BoardTimeline { of, board_id }
             } else {
@@ -2235,9 +2262,9 @@ impl Session {
                 };
                 return self.board(of, None, view);
             }
-            Command::BoardWorkflow { of } => {
+            Command::BoardView { of, view } => {
                 let view = board::Open {
-                    workflow: true,
+                    view,
                     ..Default::default()
                 };
                 return self.board(of, None, view);
@@ -5599,7 +5626,10 @@ mod tests {
         ] {
             assert_eq!(
                 parse_args(&args(&options)),
-                Ok(Command::BoardWorkflow { of })
+                Ok(Command::BoardView {
+                    of,
+                    view: board::View::Workflow
+                })
             );
         }
         for options in [
@@ -5607,6 +5637,58 @@ mod tests {
             vec!["board", "--workflow", "--open"],
             vec!["board", "--workflow", "--split", "down"],
             vec!["board", "--workflow", "--board-id", "bd-0123456789abcdef"],
+        ] {
+            assert!(parse_args(&args(&options)).is_err(), "{options:?}");
+        }
+    }
+
+    #[test]
+    fn board_view_names_a_starting_view_and_conflicts_are_refused() {
+        let view = |name: &str| {
+            parse_args(&args(&["board", "--view", name, "--of", "7"])).map(
+                |command| match command {
+                    Command::BoardView { of, view } => {
+                        assert_eq!(of, Some(BoardOf::Pane(7)));
+                        view
+                    }
+                    other => panic!("{other:?}"),
+                },
+            )
+        };
+        assert_eq!(view("list"), Ok(board::View::List));
+        assert_eq!(view("fan-out"), Ok(board::View::Workflow));
+        assert_eq!(view("workflow"), Ok(board::View::Workflow));
+        for lens in board::Lens::ALL {
+            assert_eq!(view(lens.cli()), Ok(board::View::Lens(lens)));
+        }
+        let unknown = view("radar").unwrap_err();
+        assert!(unknown.contains("\"radar\""), "{unknown}");
+        assert!(
+            unknown.contains("list, fan-out (workflow), mission, kanban"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("metro, dag"), "{unknown}");
+        assert!(parse_args(&args(&["board", "--view"])).is_err());
+        assert_eq!(
+            parse_args(&args(&["board", "--view", "fan-out", "--workflow"])),
+            Ok(Command::BoardView {
+                of: None,
+                view: board::View::Workflow
+            })
+        );
+        for options in [
+            vec!["board", "--view", "mission", "--workflow"],
+            vec!["board", "--view", "list", "--workflow"],
+            vec!["board", "--view", "kanban", "--timeline"],
+            vec!["board", "--view", "kanban", "--open"],
+            vec!["board", "--view", "kanban", "--split", "down"],
+            vec![
+                "board",
+                "--view",
+                "kanban",
+                "--board-id",
+                "bd-0123456789abcdef",
+            ],
         ] {
             assert!(parse_args(&args(&options)).is_err(), "{options:?}");
         }

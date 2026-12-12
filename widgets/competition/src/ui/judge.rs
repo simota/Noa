@@ -352,10 +352,14 @@ fn panel_details(tree: &mut UiTree, card: WidgetId, session: &Session, round: &R
         let Some(card_out) = round.scorecards.get(&judge.id) else {
             continue;
         };
+        // The lead is seat 0: the co-judges follow it.
         caption(
             tree,
             card,
-            format!("審判 {} ({}) の総評", seat + 2, judge.kind.command()),
+            format!(
+                "{} の総評",
+                super::leaderboard::seat_name(session, seat + 1)
+            ),
         );
         tree.insert(
             Some(card),

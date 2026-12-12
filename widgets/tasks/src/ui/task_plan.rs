@@ -908,7 +908,7 @@ mod tests {
         h.activate(empty_action);
         assert!(h.screen.form.is_some());
         h.key(Key::Escape);
-        h.activate(h.screen.planning.palette_button);
+        h.screen.open_commands(None);
         h.screen
             .dispatch(Event::Text("Noaに計画".into()), &mut h.text);
         h.key(Key::Enter);

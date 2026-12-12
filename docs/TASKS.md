@@ -135,16 +135,52 @@ or canceled does not become overdue. Editing a due date does not change any
 recorded run or completion time.
 
 Select an item to open its task. **+N 件を表示** opens the full list for a
-crowded day above the grid; selecting it again closes that list. Planned and
-combined modes also show unfinished tasks without due dates under
-**期限なし**. Existing source, text, label, and saved-view filters still apply.
+crowded day above the grid; selecting it again closes that list. In planned
+and combined modes, **期限なし N 件** in the heading lists the unfinished
+tasks without a due date above the month; pressing it again hides them. A
+month shown afresh opens on today's week when the window cannot show the
+whole month. Marks name what they are (▶ agent, ✓, 期限, 期限超過) in
+theme inks, and the selected task's items are drawn selected. Existing
+source, text, label, and saved-view filters still apply.
+
+## Counts, states and selection across layouts
+
+The filter line counts the tasks the sidebar destination and the filters
+let through, the same number in every layout. A layout that shows fewer
+says **N 件中 M 件を表示** and which it shows: the board leaves source-closed
+tasks older than seven days to the list (its 完了 column says how many), the
+timeline shows the last fourteen days' runs and closes, the calendar the
+month. A selected task that the layout leaves out is named under the
+filters with **リストで表示**, and the next layout that shows it selects it
+again; no shortcut acts on it meanwhile.
+
+One word names a state everywhere: the board's columns use the work-state
+words (未着手 / 進行中 / レビュー中 / 完了), and an agent's state (実行中,
+許可待ち, 入力待ち, エラー, 実行終了, 報告ありで終了, 報告なしで終了) is the
+same on a list row, a timeline row, the detail and in search. A local task
+shows its `t-…` id wherever an issue shows `#N`. The timeline draws a run
+still going as a filled accent bar, one that ended with a report as a filled
+warning bar, one without as an outlined bar, and a close as a dot; each row
+also says its last run's state and its accessible name lists every run.
+
+A run card's **エージェントを終了** (or **ペインを閉じる** once the agent
+ended) closes the agent's pane in Noa: it sits apart from the buttons that
+open things and acts on a second press; Escape or any other control takes
+the first press back.
 
 ## Use a smaller window without losing the current view
 
-Tasks accepts a 720-pixel-wide window. Below 1120 pixels, **ビュー** switches
-to the navigation sidebar, and selecting a task opens a full-width detail
-panel. **一覧へ戻る (Esc)** returns to the current task view. Resizing keeps
-the chosen board, list, timeline, or calendar layout.
+Tasks accepts a 720 × 640 window. Below 1120 pixels, the sidebar's smart
+lists become a menu at the start of the count line, **その他 → サイドバー**
+(⌘B) shows the sidebar in place of the tasks, and selecting a task opens a
+full-width detail panel. **一覧へ戻る** (Esc) returns to the current task
+view with the focus on the task's row. When the filter line is too narrow
+for its text size, **取得元** and the label filter fold into one
+**絞り込み** menu whose title names what is filtered. The header keeps
+**Noaに計画を依頼**, **新規**, **再取得** and **その他** (the command
+palette, the sidebar and the keys' help) on one line; keys are in their
+tooltips and accessible names. Resizing keeps the chosen board, list,
+timeline, or calendar layout.
 
 Clock-only updates replace age labels in place. Content updates preserve
 keyboard focus on the same task or action when it still exists. Open menus

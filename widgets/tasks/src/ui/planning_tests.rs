@@ -809,7 +809,7 @@ fn narrow_window_switches_between_navigation_list_and_detail_without_changing_la
     assert!(h.screen.narrow);
     assert!(h.screen.tree.is_hidden(h.screen.planning.nav_host));
     assert!(!h.screen.tree.is_hidden(h.screen.columns_host));
-    h.screen.toggle_sidebar();
+    h.screen.toggle_sidebar(&mut h.text);
     h.screen.prepare(size, &mut h.text);
     assert!(!h.screen.tree.is_hidden(h.screen.planning.nav_host));
     assert!(h.screen.tree.is_hidden(h.screen.columns_host));

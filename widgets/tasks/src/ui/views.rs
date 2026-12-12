@@ -11,9 +11,9 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, Container, ControlSize, Label, Pressable, ScrollView, SegmentMode, SegmentedControl,
+    Tone, Truncation,
 };
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
-use noa_gpui_scene::Color;
 
 use tasks::model::types::{AgentState, Liveness, Millis, ResultFact, RunView, Task, TaskRef};
 use tasks::workspace::Workspace;
@@ -22,24 +22,83 @@ use super::columns::Card;
 use super::dates::{self, Happened};
 use super::style::{self, gap};
 use super::surface::RowSurface;
+use crate::chrome::look::tone_ink;
 use crate::chrome::tag::Tag;
+use crate::chrome::text::Text;
 
 /// The days the timeline spans, ending today.
 pub(super) const TIMELINE_DAYS: usize = 14;
-/// The width of a timeline row's task label.
+/// The widest a timeline row's task label is, at 100 % text; it takes
+/// [`LABEL_SHARE`] of a narrower row.
 const LABEL_WIDTH: f32 = 240.0;
+const LABEL_SHARE: f32 = 0.34;
 /// The most items a calendar day lists before 「+N 件」.
 const DAY_ITEMS: usize = 3;
-const DONE: Color = Color::hex(0x30d158);
-pub(super) const TIMELINE_LEGEND: [(&str, Color, bool); 4] = [
-    ("実行中", RUNNING, false),
-    ("報告ありで終了", REVIEW, false),
-    ("報告なしで終了", ENDED, false),
-    ("完了", DONE, true),
-];
-const REVIEW: Color = Color::hex(0xff9f0a);
-const RUNNING: Color = Color::hex(0x0a84ff);
-const ENDED: Color = Color::hex(0x8e8e93);
+
+/// How the timeline draws a run or a close: a word (in the legend, on the
+/// row and in its accessible name) and a shape, so colour is never the
+/// only cue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    /// A filled bar in the accent.
+    Running,
+    /// A filled bar in the warning ink: the report waits to be read.
+    Reported,
+    /// An outlined bar: it ended and left nothing to read.
+    Unreported,
+    /// A dot in the success ink.
+    Done,
+}
+
+impl Mark {
+    pub const ALL: [Mark; 4] = [Mark::Running, Mark::Reported, Mark::Unreported, Mark::Done];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Mark::Running => "実行中",
+            Mark::Reported => "報告ありで終了",
+            Mark::Unreported => "報告なしで終了",
+            Mark::Done => "完了",
+        }
+    }
+
+    /// A run's mark: running while its agent works, else by its report.
+    fn of(view: &RunView) -> Mark {
+        let working = match view.liveness {
+            Liveness::Starting => true,
+            Liveness::Alive { agent } => {
+                !matches!(agent, Some(AgentState::Finished | AgentState::Error))
+            }
+            Liveness::Gone => false,
+        };
+        if working {
+            Mark::Running
+        } else if matches!(view.result, ResultFact::Written { .. }) {
+            Mark::Reported
+        } else {
+            Mark::Unreported
+        }
+    }
+
+    /// The mark itself, laid out by `style` (a dot ignores its width).
+    fn insert(self, tree: &mut UiTree, parent: WidgetId, mut style: Style) -> WidgetId {
+        let theme = tree.theme().clone();
+        if self == Mark::Done {
+            style.size = LayoutSize {
+                width: length(10.0),
+                height: length(10.0),
+            };
+        }
+        let mark = match self {
+            Mark::Running => Container::new(style).background(Role::Accent),
+            Mark::Reported => Container::new(style).background(tone_ink(&theme, Tone::Warning)),
+            Mark::Unreported => Container::new(style).border(1.5, Role::Muted),
+            Mark::Done => Container::new(style).background(tone_ink(&theme, Tone::Success)),
+        };
+        let radius = if self == Mark::Done { 5.0 } else { 3.0 };
+        tree.insert(Some(parent), mark.radius(radius))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum CalendarMode {
@@ -129,6 +188,10 @@ pub(super) struct Built {
     pub months: Option<[WidgetId; 3]>,
     pub calendar_mode: Option<WidgetId>,
     pub days: Vec<(WidgetId, Millis)>,
+    /// The calendar's 期限なし button, which shows or hides those tasks.
+    pub undated: Option<WidgetId>,
+    /// Today's cell, when the calendar shows this month.
+    pub today: Option<WidgetId>,
 }
 
 fn scroll(tree: &mut UiTree, host: WidgetId, gap_px: f32) -> WidgetId {
@@ -174,7 +237,7 @@ fn row_frame(tree: &mut UiTree, parent: WidgetId, selected: bool) -> WidgetId {
     )
 }
 
-fn pressable_row(tree: &mut UiTree, frame: WidgetId, task: &Task, selected: bool) -> WidgetId {
+fn pressable_row(tree: &mut UiTree, frame: WidgetId, name: &str, selected: bool) -> WidgetId {
     tree.insert(
         Some(frame),
         RowSurface::new(Style {
@@ -190,7 +253,8 @@ fn pressable_row(tree: &mut UiTree, frame: WidgetId, task: &Task, selected: bool
             },
             ..style::row(8.0)
         })
-        .label(task.title.clone())
+        .label(name)
+        .tooltip(name)
         .selected(selected)
         .radius(6.0),
     )
@@ -211,25 +275,6 @@ fn title(tree: &mut UiTree, parent: WidgetId, task: &Task, size: f32) {
             .font_size(crate::appearance::font(size))
             .max_lines(1),
     );
-}
-
-/// A bar's colour: blue while the agent works, orange once it ended with
-/// a report, grey for one that ended without.
-fn bar_color(view: &RunView) -> Color {
-    let working = match view.liveness {
-        Liveness::Starting => true,
-        Liveness::Alive { agent } => {
-            !matches!(agent, Some(AgentState::Finished | AgentState::Error))
-        }
-        Liveness::Gone => false,
-    };
-    if working {
-        RUNNING
-    } else if matches!(view.result, ResultFact::Written { .. }) {
-        REVIEW
-    } else {
-        ENDED
-    }
 }
 
 /// The narrowest a bar is drawn, of the track's width: a run of minutes
@@ -270,57 +315,95 @@ fn placed(left: f32, top: f32, width: Dimension, height: f32) -> Style {
     }
 }
 
+/// The label column of a timeline row and of the axis above the rows:
+/// [`LABEL_SHARE`] of the row, at most [`LABEL_WIDTH`] (scaled).
+fn label_column() -> Style {
+    Style {
+        flex_direction: FlexDirection::Column,
+        gap: gap(2.0),
+        flex_grow: 0.0,
+        flex_shrink: 0.0,
+        flex_basis: percent(LABEL_SHARE),
+        max_size: LayoutSize {
+            width: length(crate::appearance::font(LABEL_WIDTH)),
+            height: auto(),
+        },
+        min_size: LayoutSize {
+            width: length(0.0),
+            height: auto(),
+        },
+        ..Default::default()
+    }
+}
+
+/// How many days apart the axis dates are so none touches the next in a
+/// track about `track_width` wide.
+pub(super) fn axis_step(track_width: f32) -> usize {
+    let per_day = track_width / (TIMELINE_DAYS - 1) as f32;
+    let label = crate::appearance::font(12.0) * 4.0;
+    [1, 2, 3, 4, 7]
+        .into_iter()
+        .find(|step| per_day * *step as f32 >= label)
+        .unwrap_or(TIMELINE_DAYS)
+}
+
+/// The days the axis names, `step` apart counted back from today, so the
+/// last one (today) is always named and never crowded by the one before.
+fn axis_days(days: usize, step: usize) -> impl Iterator<Item = usize> {
+    (0..days).filter(move |i| (days - 1 - i) % step.max(1) == 0)
+}
+
 /// タイムライン: the last [`TIMELINE_DAYS`] days. A row per task that ran
 /// or was closed in them, newest activity first: each run a bar from its
 /// start to its end (now while it runs; a run that left no end, a short
-/// mark), and a dot where the task was closed.
+/// mark), and a dot where the task was closed. Each row also says its
+/// last run's state in words, and names every mark in its accessible name.
 pub(super) fn timeline(
     tree: &mut UiTree,
     host: WidgetId,
     cards: &[Card<'_>],
     runs: &[RunView],
     selected: Option<&TaskRef>,
-    now: Millis,
+    (now, step): (Millis, usize),
 ) -> Built {
     let days = dates::last_days(now, TIMELINE_DAYS);
     let (from, to) = (days[0], now.max(days[0] + 1));
 
     let legend = tree.insert(Some(host), Container::wrapping_row(12.0, 4.0));
-    for (word, color, dot) in TIMELINE_LEGEND {
+    for mark in Mark::ALL {
         let item = tree.insert(Some(legend), Container::new(style::row(4.0)));
-        tree.insert(
-            Some(item),
-            Container::new(Style {
+        mark.insert(
+            tree,
+            item,
+            Style {
                 size: LayoutSize {
-                    width: length(if dot { 10.0 } else { 16.0 }),
+                    width: length(16.0),
                     height: length(10.0),
                 },
                 flex_shrink: 0.0,
                 ..Default::default()
-            })
-            .background(color)
-            .radius(if dot { 5.0 } else { 3.0 }),
+            },
         );
-        tree.insert(
-            Some(item),
-            Label::new(word)
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted),
-        );
+        tree.insert(Some(item), Text::Note.label(mark.word()));
     }
 
-    let head = tree.insert(Some(host), Container::new(style::row(0.0)));
-    tree.insert(
-        Some(head),
+    let head = tree.insert(
+        Some(host),
         Container::new(Style {
-            flex_shrink: 0.0,
+            padding: LayoutRect {
+                left: length(10.0),
+                right: length(10.0),
+                top: length(0.0),
+                bottom: length(0.0),
+            },
             size: LayoutSize {
-                width: length(LABEL_WIDTH + 20.0),
+                width: percent(1.0),
                 height: auto(),
             },
-            ..Default::default()
+            ..style::row(8.0)
         }),
     );
+    tree.insert(Some(head), Container::new(label_column()));
     let axis = tree.insert(Some(head), Container::new(grow()));
     let axis = tree.insert(
         Some(axis),
@@ -328,25 +411,22 @@ pub(super) fn timeline(
             position: Position::Relative,
             size: LayoutSize {
                 width: percent(1.0),
-                height: length(16.0),
+                height: length(Text::Note.size() * 1.4),
             },
             ..Default::default()
         }),
     );
-    for (i, day) in days.iter().enumerate() {
-        // Every other day, so the dates never crowd.
-        if i % 2 == 0 || i + 1 == days.len() {
-            let at = tree.insert(
-                Some(axis),
-                Container::new(placed(fraction(*day, from, to), 0.0, auto(), 16.0)),
-            );
-            tree.insert(
-                Some(at),
-                Label::new(dates::month_day(*day))
-                    .font_size(crate::appearance::font(10.0))
-                    .color(Role::Muted),
-            );
-        }
+    for i in axis_days(days.len(), step) {
+        let at = tree.insert(
+            Some(axis),
+            Container::new(placed(
+                fraction(days[i], from, to),
+                0.0,
+                auto(),
+                Text::Note.size() * 1.4,
+            )),
+        );
+        tree.insert(Some(at), Text::Note.label(dates::month_day(days[i])));
     }
 
     let scroll = scroll(tree, host, 4.0);
@@ -366,22 +446,42 @@ pub(super) fn timeline(
             continue;
         }
         shown += 1;
+        let mut said: Vec<String> = task_runs
+            .iter()
+            .map(|v| {
+                format!(
+                    "{} {} 開始 · {}",
+                    v.run.agent.command(),
+                    dates::month_day_time(v.run.started),
+                    tasks::workspace::agent_status(Some(v))
+                )
+            })
+            .collect();
+        if let Some(at) = closed {
+            said.push(format!("{} {}", dates::month_day(at), Mark::Done.word()));
+        }
+        let name = format!("{} {}: {}", task.r#ref.badge(), task.title, said.join("、"));
         let is_selected = selected == Some(&task.r#ref);
         let frame = row_frame(tree, scroll, is_selected);
-        let row = pressable_row(tree, frame, task, is_selected);
-        let label = tree.insert(
-            Some(row),
-            Container::new(Style {
-                flex_shrink: 0.0,
-                size: LayoutSize {
-                    width: length(LABEL_WIDTH),
-                    height: auto(),
-                },
-                ..style::row(6.0)
-            }),
+        let row = pressable_row(tree, frame, &name, is_selected);
+        let label = tree.insert(Some(row), Container::new(label_column()));
+        let line = tree.insert(Some(label), Container::new(style::row(6.0)));
+        badge(tree, line, task);
+        title(tree, line, task, 12.0);
+        let last = task_runs.iter().max_by_key(|v| v.run.started);
+        let state = match (last, closed) {
+            (Some(v), _) => format!(
+                "{} · {}",
+                v.run.agent.command(),
+                tasks::workspace::agent_status(Some(v))
+            ),
+            (None, Some(at)) => format!("{} {}", dates::month_day(at), Mark::Done.word()),
+            (None, None) => String::new(),
+        };
+        tree.insert(
+            Some(label),
+            Text::Note.label(state).truncation(Truncation::Tail),
         );
-        badge(tree, label, task);
-        title(tree, label, task, 12.0);
         let lane = tree.insert(Some(row), Container::new(grow()));
         let track = tree.insert(
             Some(lane),
@@ -400,19 +500,13 @@ pub(super) fn timeline(
             let start = fraction(v.run.started, from, to);
             let end = dates::run_end(v, now).map_or(start, |e| fraction(e, from, to));
             let (left, width) = bar(start, end);
-            tree.insert(
-                Some(track),
-                Container::new(placed(left, 3.0, percent(width), 10.0))
-                    .background(bar_color(v))
-                    .radius(3.0),
-            );
+            Mark::of(v).insert(tree, track, placed(left, 3.0, percent(width), 10.0));
         }
         if let Some(at) = closed {
-            tree.insert(
-                Some(track),
-                Container::new(placed(fraction(at, from, to), 3.0, length(10.0), 10.0))
-                    .background(DONE)
-                    .radius(5.0),
+            Mark::Done.insert(
+                tree,
+                track,
+                placed(fraction(at, from, to), 3.0, length(10.0), 10.0),
             );
         }
         rows.push((row, task.r#ref.clone()));
@@ -430,7 +524,21 @@ pub(super) fn timeline(
         months: None,
         calendar_mode: None,
         days: Vec::new(),
+        undated: None,
+        today: None,
     }
+}
+
+/// What of the calendar is shown: the month (from this one), its mode,
+/// the day opened in full, whether the undated tasks are listed, and the
+/// selected task.
+pub(super) struct Shown<'a> {
+    pub month: i32,
+    pub now: Millis,
+    pub mode: CalendarMode,
+    pub expanded: Option<Millis>,
+    pub undated_open: bool,
+    pub selected: Option<&'a TaskRef>,
 }
 
 const WEEKDAYS: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
@@ -438,17 +546,24 @@ const WEEKDAYS: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
 /// カレンダー: the month `month` months from this one, six weeks from
 /// Sunday; deadlines and actual activity can be shown separately or together.
 /// Days show at most [`DAY_ITEMS`], with a control to open the whole day's list.
+/// The open tasks with no due date are one button in the heading, listed
+/// above the month while [`Shown::undated_open`].
 pub(super) fn calendar(
     tree: &mut UiTree,
     host: WidgetId,
     tasks: &[&Task],
     runs: &[RunView],
-    month: i32,
-    now: Millis,
     workspace: &Workspace,
-    mode: CalendarMode,
-    expanded: Option<Millis>,
+    shown: Shown<'_>,
 ) -> Built {
+    let Shown {
+        month,
+        now,
+        mode,
+        expanded,
+        undated_open,
+        selected,
+    } = shown;
     let (year, m) = dates::month_from(now, month);
     let grid = dates::month_grid(year, m);
     let mut happened = if mode == CalendarMode::Planned {
@@ -499,39 +614,69 @@ pub(super) fn calendar(
             .position(|m| *m == mode)
             .unwrap_or(2)]),
     );
-    let prev = tree.insert(
-        Some(head),
-        Button::new("◀ 前の月 ([)").control_size(ControlSize::Small),
-    );
-    let this = tree.insert(
-        Some(head),
-        Button::new("今月").control_size(ControlSize::Small),
-    );
-    let next = tree.insert(
-        Some(head),
-        Button::new("次の月 (]) ▶").control_size(ControlSize::Small),
-    );
+    tree.set_accessible_label(mode_control, "カレンダーに表示するもの");
+    let undated_button = (!undated.is_empty()).then(|| {
+        let label = format!("期限なし {} 件", undated.len());
+        let id = tree.insert(
+            Some(head),
+            Button::new(&label)
+                .control_size(ControlSize::Small)
+                .selected(undated_open)
+                .tooltip("期限のない未完了のタスクを月の上に表示します"),
+        );
+        let action = if undated_open { "隠す" } else { "表示" };
+        tree.set_accessible_label(
+            id,
+            format!("期限のない未完了のタスク {} 件を{action}", undated.len()),
+        );
+        id
+    });
+    let month_button = |tree: &mut UiTree, label: &str, name: &str| {
+        let id = tree.insert(
+            Some(head),
+            Button::new(label)
+                .control_size(ControlSize::Small)
+                .tooltip(name),
+        );
+        tree.set_accessible_label(id, name);
+        id
+    };
+    let prev = month_button(tree, "◀ 前の月", "前の月 ([)");
+    let this = month_button(tree, "今月", "今月");
+    let next = month_button(tree, "次の月 ▶", "次の月 (])");
 
     let names = tree.insert(Some(host), Container::new(style::row(6.0)));
     for name in WEEKDAYS {
         let cell = tree.insert(Some(names), Container::new(grow()));
-        tree.insert(
-            Some(cell),
-            Label::new(name)
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted),
-        );
+        tree.insert(Some(cell), Text::Note.label(name));
     }
 
     let scroll = scroll(tree, host, 6.0);
     let mut rows = Vec::new();
     let mut days = Vec::new();
+    let mut today_cell = None;
     let title_of = |r: &TaskRef| {
         tasks
             .iter()
             .find(|t| &t.r#ref == r)
             .map_or_else(|| r.badge(), |t| t.title.clone())
     };
+    if undated_open {
+        tree.insert(
+            Some(scroll),
+            Text::Heading.label(format!("期限なし · {} 件", undated.len())),
+        );
+        let list = tree.insert(Some(scroll), Container::wrapping_row(6.0, 6.0));
+        for task in &undated {
+            let button = tree.insert(
+                Some(list),
+                Button::new(format!("{} {}", task.r#ref.badge(), task.title))
+                    .control_size(ControlSize::Small)
+                    .selected(selected == Some(&task.r#ref)),
+            );
+            rows.push((button, task.r#ref.clone()));
+        }
+    }
     if let Some(day) = expanded.filter(|d| grid.contains(d)) {
         tree.insert(
             Some(scroll),
@@ -552,7 +697,8 @@ pub(super) fn calendar(
             let button = tree.insert(
                 Some(scroll),
                 Button::new(format!("{prefix} · {}", title_of(item.task())))
-                    .control_size(ControlSize::Small),
+                    .control_size(ControlSize::Small)
+                    .selected(selected == Some(item.task())),
             );
             rows.push((button, item.task().clone()));
         }
@@ -594,10 +740,13 @@ pub(super) fn calendar(
                 .radius(6.0)
                 .clip(true),
             );
+            if today {
+                today_cell = Some(cell);
+            }
             tree.insert(
                 Some(cell),
                 Label::new(dates::day_of(day).day.to_string())
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(crate::appearance::font(12.0))
                     .weight(if today {
                         crate::chrome::text::STRONG
                     } else {
@@ -610,22 +759,34 @@ pub(super) fn calendar(
                 .filter(|(at, _)| (day..next_day).contains(at))
                 .collect();
             for (_, item) in items.iter().take(DAY_ITEMS) {
-                let (mark, color) = match item {
-                    Happened::RunStarted { agent, .. } => (format!("▶ {agent}"), RUNNING),
-                    Happened::Closed { .. } => ("✓".to_owned(), DONE),
-                    Happened::Due { overdue, .. } => (
-                        if *overdue {
-                            "期限超過".to_owned()
-                        } else {
-                            "期限".to_owned()
-                        },
-                        if *overdue {
-                            Color::hex(0xff453a)
-                        } else {
-                            REVIEW
-                        },
+                let theme = tree.theme().clone();
+                let (mark, said, color) = match item {
+                    Happened::RunStarted { agent, .. } => (
+                        format!("▶ {agent}"),
+                        format!("{agent} が実行"),
+                        tone_ink(&theme, Tone::Accent),
+                    ),
+                    Happened::Closed { .. } => (
+                        "✓".to_owned(),
+                        "完了".to_owned(),
+                        tone_ink(&theme, Tone::Success),
+                    ),
+                    Happened::Due { overdue: true, .. } => (
+                        "期限超過".to_owned(),
+                        "期限超過".to_owned(),
+                        tone_ink(&theme, Tone::Critical),
+                    ),
+                    Happened::Due { .. } => (
+                        "期限".to_owned(),
+                        "期限".to_owned(),
+                        tone_ink(&theme, Tone::Warning),
                     ),
                 };
+                let name = format!(
+                    "{} {said}: {}",
+                    dates::month_day(day),
+                    title_of(item.task())
+                );
                 let pressed = tree.insert(
                     Some(cell),
                     Pressable::new(Style {
@@ -635,47 +796,39 @@ pub(super) fn calendar(
                         },
                         ..style::row(4.0)
                     })
-                    .label(title_of(item.task()))
+                    .label(&name)
+                    .tooltip(&name)
+                    .selected(selected == Some(item.task()))
                     .radius(4.0),
                 );
                 tree.insert(
                     Some(pressed),
-                    Label::new(mark)
-                        .font_size(crate::appearance::font(10.0))
+                    Text::Note
+                        .label(mark)
+                        .weight(crate::chrome::text::STRONG)
                         .color(color),
                 );
                 let host = tree.insert(Some(pressed), Container::new(grow()));
                 tree.insert(
                     Some(host),
                     Label::new(title_of(item.task()))
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::appearance::font(12.0))
                         .max_lines(1),
                 );
                 rows.push((pressed, item.task().clone()));
             }
             if items.len() > DAY_ITEMS {
+                let rest = items.len() - DAY_ITEMS;
                 let more = tree.insert(
                     Some(cell),
-                    Button::new(format!("+{} 件を表示", items.len() - DAY_ITEMS))
-                        .control_size(ControlSize::Small),
+                    Button::new(format!("+{rest} 件を表示")).control_size(ControlSize::Small),
+                );
+                tree.set_accessible_label(
+                    more,
+                    format!("{} の残り {rest} 件を表示", dates::month_day(day)),
                 );
                 days.push((more, day));
             }
-        }
-    }
-    if !undated.is_empty() {
-        tree.insert(
-            Some(scroll),
-            Label::new(format!("期限なし · {} 件", undated.len()))
-                .font_size(crate::appearance::font(13.0))
-                .weight(crate::chrome::text::STRONG),
-        );
-        for task in undated {
-            let button = tree.insert(
-                Some(scroll),
-                Button::new(&task.title).control_size(ControlSize::Small),
-            );
-            rows.push((button, task.r#ref.clone()));
         }
     }
     Built {
@@ -684,6 +837,8 @@ pub(super) fn calendar(
         months: Some([prev, this, next]),
         calendar_mode: Some(mode_control),
         days,
+        undated: undated_button,
+        today: today_cell,
     }
 }
 

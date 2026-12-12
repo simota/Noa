@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use noa_core::{PaddingBalance, Rgb};
+use noa_core::{
+    CursorAnimation, MetricModifier, PaddingBalance, Rgb, TerminalColor, UnfocusedCursorStyle,
+};
 
 mod ghostty;
 mod import;
@@ -26,8 +28,10 @@ pub use launch::{
     DEFAULT_TERM, EnvEdit, LaunchCommand, LaunchConfig, LaunchOverrides, ShellIntegrationSetting,
     WorkingDirectory, resolve_env,
 };
-pub use parser::{Diagnostic, Directive, parse_directives, parse_overrides};
-pub use show::{scrollback_limit_config_value, show_config};
+pub use parser::{
+    Diagnostic, Directive, parse_directives, parse_overrides, terminal_color_from_str,
+};
+pub use show::{scrollback_limit_config_value, show_config, terminal_color_config_value};
 pub use writer::{
     ConfigUndo, apply_updates, resolve_symlinks as resolve_config_symlinks, write_config_updates,
     write_config_updates_with_undo,
@@ -994,8 +998,23 @@ pub struct StartupConfig {
     /// keeps the resolved theme's value.
     pub background: Option<Rgb>,
     pub foreground: Option<Rgb>,
-    /// `cursor-color`: theme cursor color override.
-    pub cursor_color: Option<Rgb>,
+    /// `cursor-color` / `cursor-text`: the cursor's fill and the color of
+    /// the glyph under a block cursor. `None` keeps noa's default (the cell's
+    /// text color fills, its background inks the glyph).
+    pub cursor_color: Option<TerminalColor>,
+    pub cursor_text: Option<TerminalColor>,
+    /// `cursor-opacity`: 0.0..=1.0, clamped; applies to a focused pane's
+    /// cursor only, as in Ghostty.
+    pub cursor_opacity: f32,
+    /// `adjust-cursor-thickness` / `adjust-cursor-height`.
+    pub adjust_cursor_thickness: Option<MetricModifier>,
+    pub adjust_cursor_height: Option<MetricModifier>,
+    /// `cursor-style-unfocused` / `cursor-color-unfocused`: the cursor of a
+    /// pane that does not own the keyboard. noa-specific keys.
+    pub cursor_style_unfocused: UnfocusedCursorStyle,
+    pub cursor_color_unfocused: Option<TerminalColor>,
+    /// `cursor-animation`: noa-specific key.
+    pub cursor_animation: CursorAnimation,
     /// `selection-foreground` / `selection-background`: theme selection color
     /// overrides.
     pub selection_foreground: Option<Rgb>,
@@ -1310,6 +1329,13 @@ impl Default for StartupConfig {
             background: None,
             foreground: None,
             cursor_color: None,
+            cursor_text: None,
+            cursor_opacity: 1.0,
+            adjust_cursor_thickness: None,
+            adjust_cursor_height: None,
+            cursor_style_unfocused: UnfocusedCursorStyle::BlockHollow,
+            cursor_color_unfocused: None,
+            cursor_animation: CursorAnimation::None,
             selection_foreground: None,
             selection_background: None,
             minimum_contrast: DEFAULT_MINIMUM_CONTRAST,
@@ -1428,7 +1454,14 @@ pub struct ConfigOverrides {
     pub window_padding_balance: Option<PaddingBalance>,
     pub background: Option<Rgb>,
     pub foreground: Option<Rgb>,
-    pub cursor_color: Option<Rgb>,
+    pub cursor_color: Option<TerminalColor>,
+    pub cursor_text: Option<TerminalColor>,
+    pub cursor_opacity: Option<f32>,
+    pub adjust_cursor_thickness: Option<MetricModifier>,
+    pub adjust_cursor_height: Option<MetricModifier>,
+    pub cursor_style_unfocused: Option<UnfocusedCursorStyle>,
+    pub cursor_color_unfocused: Option<TerminalColor>,
+    pub cursor_animation: Option<CursorAnimation>,
     pub selection_foreground: Option<Rgb>,
     pub selection_background: Option<Rgb>,
     pub minimum_contrast: Option<f32>,
@@ -1539,6 +1572,13 @@ macro_rules! impl_redacted_config_debug {
                     .field("background", &self.background)
                     .field("foreground", &self.foreground)
                     .field("cursor_color", &self.cursor_color)
+                    .field("cursor_text", &self.cursor_text)
+                    .field("cursor_opacity", &self.cursor_opacity)
+                    .field("adjust_cursor_thickness", &self.adjust_cursor_thickness)
+                    .field("adjust_cursor_height", &self.adjust_cursor_height)
+                    .field("cursor_style_unfocused", &self.cursor_style_unfocused)
+                    .field("cursor_color_unfocused", &self.cursor_color_unfocused)
+                    .field("cursor_animation", &self.cursor_animation)
                     .field("selection_foreground", &self.selection_foreground)
                     .field("selection_background", &self.selection_background)
                     .field("minimum_contrast", &self.minimum_contrast)
@@ -1702,6 +1742,21 @@ impl ConfigOverrides {
             background: higher_priority.background.or(self.background),
             foreground: higher_priority.foreground.or(self.foreground),
             cursor_color: higher_priority.cursor_color.or(self.cursor_color),
+            cursor_text: higher_priority.cursor_text.or(self.cursor_text),
+            cursor_opacity: higher_priority.cursor_opacity.or(self.cursor_opacity),
+            adjust_cursor_thickness: higher_priority
+                .adjust_cursor_thickness
+                .or(self.adjust_cursor_thickness),
+            adjust_cursor_height: higher_priority
+                .adjust_cursor_height
+                .or(self.adjust_cursor_height),
+            cursor_style_unfocused: higher_priority
+                .cursor_style_unfocused
+                .or(self.cursor_style_unfocused),
+            cursor_color_unfocused: higher_priority
+                .cursor_color_unfocused
+                .or(self.cursor_color_unfocused),
+            cursor_animation: higher_priority.cursor_animation.or(self.cursor_animation),
             selection_foreground: higher_priority
                 .selection_foreground
                 .or(self.selection_foreground),
@@ -1912,6 +1967,17 @@ impl ConfigOverrides {
             background: self.background.or(base.background),
             foreground: self.foreground.or(base.foreground),
             cursor_color: self.cursor_color.or(base.cursor_color),
+            cursor_text: self.cursor_text.or(base.cursor_text),
+            cursor_opacity: self.cursor_opacity.unwrap_or(base.cursor_opacity),
+            adjust_cursor_thickness: self
+                .adjust_cursor_thickness
+                .or(base.adjust_cursor_thickness),
+            adjust_cursor_height: self.adjust_cursor_height.or(base.adjust_cursor_height),
+            cursor_style_unfocused: self
+                .cursor_style_unfocused
+                .unwrap_or(base.cursor_style_unfocused),
+            cursor_color_unfocused: self.cursor_color_unfocused.or(base.cursor_color_unfocused),
+            cursor_animation: self.cursor_animation.unwrap_or(base.cursor_animation),
             selection_foreground: self.selection_foreground.or(base.selection_foreground),
             selection_background: self.selection_background.or(base.selection_background),
             minimum_contrast: self.minimum_contrast.unwrap_or(base.minimum_contrast),
@@ -2494,6 +2560,13 @@ mod tests {
                 background: None,
                 foreground: None,
                 cursor_color: None,
+                cursor_text: None,
+                cursor_opacity: 1.0,
+                adjust_cursor_thickness: None,
+                adjust_cursor_height: None,
+                cursor_style_unfocused: UnfocusedCursorStyle::BlockHollow,
+                cursor_color_unfocused: None,
+                cursor_animation: CursorAnimation::None,
                 selection_foreground: None,
                 selection_background: None,
                 minimum_contrast: DEFAULT_MINIMUM_CONTRAST,

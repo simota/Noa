@@ -14,7 +14,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use noa_core::Rgb;
+use noa_core::{MetricModifier, Rgb, TerminalColor};
 
 use crate::keyword::ConfigKeyword;
 use crate::{
@@ -67,6 +67,13 @@ pub fn show_config(config: &StartupConfig) -> String {
         background,
         foreground,
         cursor_color,
+        cursor_text,
+        cursor_opacity,
+        adjust_cursor_thickness,
+        adjust_cursor_height,
+        cursor_style_unfocused,
+        cursor_color_unfocused,
+        cursor_animation,
         selection_foreground,
         selection_background,
         minimum_contrast,
@@ -180,7 +187,23 @@ pub fn show_config(config: &StartupConfig) -> String {
     out.line("window-padding-balance", window_padding_balance.keyword());
     out.line("background", color_value(*background));
     out.line("foreground", color_value(*foreground));
-    out.line("cursor-color", color_value(*cursor_color));
+    out.line("cursor-color", terminal_color_value(*cursor_color));
+    out.line("cursor-text", terminal_color_value(*cursor_text));
+    out.line("cursor-opacity", cursor_opacity);
+    out.line(
+        "adjust-cursor-thickness",
+        metric_modifier_value(*adjust_cursor_thickness),
+    );
+    out.line(
+        "adjust-cursor-height",
+        metric_modifier_value(*adjust_cursor_height),
+    );
+    out.line("cursor-style-unfocused", cursor_style_unfocused.keyword());
+    out.line(
+        "cursor-color-unfocused",
+        terminal_color_value(*cursor_color_unfocused),
+    );
+    out.line("cursor-animation", cursor_animation.keyword());
     out.line("selection-foreground", color_value(*selection_foreground));
     out.line("selection-background", color_value(*selection_background));
     out.repeated(
@@ -455,6 +478,28 @@ fn color_value(color: Option<Rgb>) -> String {
     color.map(color_hex).unwrap_or_default()
 }
 
+fn terminal_color_value(color: Option<TerminalColor>) -> String {
+    color.map(terminal_color_config_value).unwrap_or_default()
+}
+
+/// A `cursor-color`-style value as the config spells it; the inverse of
+/// [`crate::terminal_color_from_str`].
+pub fn terminal_color_config_value(color: TerminalColor) -> String {
+    match color {
+        TerminalColor::Rgb(rgb) => color_hex(rgb),
+        TerminalColor::CellForeground => "cell-foreground".to_string(),
+        TerminalColor::CellBackground => "cell-background".to_string(),
+    }
+}
+
+fn metric_modifier_value(modifier: Option<MetricModifier>) -> String {
+    match modifier {
+        None => String::new(),
+        Some(MetricModifier::Percent(percent)) => format!("{percent}%"),
+        Some(MetricModifier::Absolute(delta)) => delta.to_string(),
+    }
+}
+
 fn redacted(secret: Option<&str>) -> &'static str {
     if secret.is_some() { REDACTED } else { "" }
 }
@@ -503,6 +548,8 @@ mod tests {
     /// text. `window-width` and `window-height` are only read as a pair.
     const SAMPLES: &[(&str, &str)] = &[
         ("abnormal-command-exit-runtime", "500"),
+        ("adjust-cursor-height", "-20%"),
+        ("adjust-cursor-thickness", "2"),
         ("alpha-blending", "linear-corrected"),
         ("audible-bell", "true"),
         ("audible-bell-dock-bounce", "true"),
@@ -532,11 +579,16 @@ mod tests {
         ("config-file", "?/nonexistent/noa-sample-include"),
         ("confirm-quit", "false"),
         ("copy-on-select", "both"),
+        ("cursor-animation", "smooth"),
         ("cursor-click-to-move", "false"),
         ("cursor-color", "#abcdef"),
+        ("cursor-color-unfocused", "cell-foreground"),
+        ("cursor-opacity", "0.5"),
         ("cursor-stop-blinking-after", "3"),
         ("cursor-style", "block_hollow"),
         ("cursor-style-blink", "false"),
+        ("cursor-style-unfocused", "bar"),
+        ("cursor-text", "cell-background"),
         ("ember", "true"),
         ("ember-idle-after", "60"),
         ("env", "A=1 2"),

@@ -77,6 +77,7 @@ mod commands;
 mod config;
 mod config_reload;
 mod context_menu;
+mod cursor_glide;
 #[cfg(target_os = "macos")]
 mod ember;
 mod event_loop;
@@ -1060,7 +1061,11 @@ impl App {
         crate::theme::ThemeOverrides {
             background: self.config.background,
             foreground: self.config.foreground,
-            cursor: self.config.cursor_color,
+            cursor: self
+                .config
+                .cursor_color
+                .and_then(noa_core::TerminalColor::rgb),
+            cursor_appearance: self.config.cursor_appearance(),
             selection_fg: self.config.selection_foreground,
             selection_bg: self.config.selection_background,
             minimum_contrast: self.config.minimum_contrast,

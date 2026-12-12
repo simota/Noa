@@ -10,6 +10,7 @@ use noa_config::{
     BackgroundImageFit, BackgroundImagePosition, CursorShape, GlassLevel, MacosOptionAsAlt,
     MacosTitlebarStyle, ScrollbackPersist,
 };
+use noa_core::{CursorAnimation, UnfocusedCursorStyle};
 
 use crate::command_palette::fuzzy_match;
 use crate::debounce::Debouncer;
@@ -17,8 +18,13 @@ use crate::debounce::Debouncer;
 use super::{
     Attribute, Liveness, RestartReason, RevertValues, RowDraft, RowEffect, Section,
     SettingsListItem, SettingsRow, SettingsRowKind, ThemePairContext, ThemeSettingsCarryover,
-    ThemeSettingsInit, ThemeSettingsMode, TokenCopyStatus, attribute_of, rows::settings_list_items,
+    ThemeSettingsInit, ThemeSettingsMode, TokenCopyStatus, attribute_of,
+    rows::{color_row_text, color_text_is_valid, settings_list_items, with_color_row_text},
 };
+
+/// The color-row values ←→ steps through: unset, then Ghostty's two cell
+/// keywords. A typed color sits outside the cycle until ←→ moves it on.
+const CURSOR_COLOR_PRESETS: [&str; 3] = ["", "cell-foreground", "cell-background"];
 
 /// The injectable config-writer seam [`ThemeSettings::commit`] takes
 /// (R-12/AC-8/AC-23): production passes a thin closure over
@@ -210,6 +216,10 @@ pub(crate) struct ThemeSettings {
     /// Text-entry buffer for `scratch-terminal-key` (kaizen item 3) — same
     /// append-only shape as `background_image_text`.
     scratch_terminal_key_text: Option<String>,
+    /// Text-entry buffer for the color rows (`CursorColor`, `CursorText`,
+    /// `CursorColorUnfocused`) — same append-only shape as
+    /// `background_image_text`; only the selected row is ever being typed.
+    cursor_color_text: Option<String>,
     /// R-11 gate: set once at open from the opacity at that moment. A
     /// window can't transition opaque<->transparent at runtime, so this
     /// never changes for the life of one overlay session.
@@ -347,6 +357,7 @@ impl ThemeSettings {
             background_image_text: None,
             font_family_query: None,
             scratch_terminal_key_text: None,
+            cursor_color_text: None,
             opaque_at_startup,
             available_font_families: Arc::new(init.available_font_families),
             commit_error: None,
@@ -536,7 +547,7 @@ impl ThemeSettings {
                 let normalized = normalize_scratch_terminal_key(chord);
                 !normalized.is_empty() && !crate::commands::is_valid_keybind_chord(&normalized)
             }
-            _ => false,
+            draft => color_row_text(draft).is_some_and(|text| !color_text_is_valid(text)),
         }
     }
 
@@ -548,9 +559,15 @@ impl ThemeSettings {
             .iter()
             .find(|kind| self.row_touched(**kind) && self.row_is_invalid(**kind))
             .map(|kind| {
-                let value = self.rows[row_index(*kind)].draft.display_value();
+                let draft = &self.rows[row_index(*kind)].draft;
+                let value = draft.display_value();
+                let what = if color_row_text(draft).is_some() {
+                    "a color"
+                } else {
+                    "a valid key chord"
+                };
                 format!(
-                    "Not saved: {} \u{201c}{value}\u{201d} is not a valid key chord. \
+                    "Not saved: {} \u{201c}{value}\u{201d} is not {what}. \
                      Fix it, or press {} on the row to reset it.",
                     kind.label(),
                     super::rich::FOOTER_KEY_RESET,
@@ -882,6 +899,9 @@ impl ThemeSettings {
                     SettingsRowKind::ScratchTerminalKey => {
                         self.push_scratch_terminal_key_text(text)
                     }
+                    SettingsRowKind::CursorColor
+                    | SettingsRowKind::CursorText
+                    | SettingsRowKind::CursorColorUnfocused => self.push_cursor_color_text(text),
                     _ => {}
                 }
             }
@@ -950,6 +970,21 @@ impl ThemeSettings {
                         };
                         self.set_scratch_terminal_key_text(next);
                     }
+                    SettingsRowKind::CursorColor
+                    | SettingsRowKind::CursorText
+                    | SettingsRowKind::CursorColorUnfocused => {
+                        let idx = self.selected_row;
+                        let next = {
+                            let text = self.cursor_color_text.get_or_insert_with(|| {
+                                color_row_text(&self.rows[idx].draft)
+                                    .unwrap_or_default()
+                                    .to_string()
+                            });
+                            text.pop();
+                            text.clone()
+                        };
+                        self.set_cursor_color_text(next);
+                    }
                     _ => {}
                 }
             }
@@ -961,6 +996,7 @@ impl ThemeSettings {
         self.background_image_text = None;
         self.font_family_query = None;
         self.scratch_terminal_key_text = None;
+        self.cursor_color_text = None;
     }
 
     fn push_font_size_digits(&mut self, text: &str, now: Instant) {
@@ -1061,6 +1097,28 @@ impl ThemeSettings {
             self.rows[idx].draft = RowDraft::ScratchTerminalKey(value);
             self.rows[idx].touched = true;
         }
+    }
+
+    fn push_cursor_color_text(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let next = {
+            let text = self.cursor_color_text.get_or_insert_with(String::new);
+            text.push_str(&filtered);
+            text.clone()
+        };
+        self.set_cursor_color_text(next);
+    }
+
+    fn set_cursor_color_text(&mut self, value: String) {
+        let idx = self.selected_row;
+        if color_row_text(&self.rows[idx].draft).is_none_or(|current| current == value) {
+            return;
+        }
+        self.rows[idx].draft = with_color_row_text(&self.rows[idx].draft, value);
+        self.rows[idx].touched = true;
     }
 
     fn set_font_size(&mut self, value: f32, now: Instant) {
@@ -1418,6 +1476,65 @@ impl ThemeSettings {
                 };
                 let new = !current;
                 self.rows[idx].draft = RowDraft::CursorStyleBlink(new);
+                self.rows[idx].touched = true;
+                RowEffect::None
+            }
+            SettingsRowKind::CursorColor
+            | SettingsRowKind::CursorText
+            | SettingsRowKind::CursorColorUnfocused => {
+                let Some(current) = color_row_text(&self.rows[idx].draft) else {
+                    return RowEffect::None;
+                };
+                let new = cycle(&CURSOR_COLOR_PRESETS, current, delta);
+                if new != current {
+                    self.rows[idx].draft =
+                        with_color_row_text(&self.rows[idx].draft, new.to_string());
+                    self.rows[idx].touched = true;
+                }
+                self.cursor_color_text = None;
+                RowEffect::None
+            }
+            SettingsRowKind::CursorOpacity => {
+                let RowDraft::CursorOpacity(current) = self.rows[idx].draft else {
+                    return RowEffect::None;
+                };
+                let new = (current + delta as f32 * OPACITY_STEP).clamp(0.0, 1.0);
+                if (new - current).abs() > f32::EPSILON {
+                    self.rows[idx].draft = RowDraft::CursorOpacity(new);
+                    self.rows[idx].touched = true;
+                }
+                RowEffect::None
+            }
+            SettingsRowKind::CursorStyleUnfocused => {
+                let RowDraft::CursorStyleUnfocused(current) = self.rows[idx].draft else {
+                    return RowEffect::None;
+                };
+                let new = cycle(
+                    &[
+                        UnfocusedCursorStyle::BlockHollow,
+                        UnfocusedCursorStyle::Block,
+                        UnfocusedCursorStyle::Bar,
+                        UnfocusedCursorStyle::Underline,
+                        UnfocusedCursorStyle::Hidden,
+                    ],
+                    current,
+                    delta,
+                );
+                if new != current {
+                    self.rows[idx].draft = RowDraft::CursorStyleUnfocused(new);
+                    self.rows[idx].touched = true;
+                }
+                RowEffect::None
+            }
+            SettingsRowKind::CursorAnimation => {
+                let RowDraft::CursorAnimation(current) = self.rows[idx].draft else {
+                    return RowEffect::None;
+                };
+                let new = match current {
+                    CursorAnimation::None => CursorAnimation::Smooth,
+                    CursorAnimation::Smooth => CursorAnimation::None,
+                };
+                self.rows[idx].draft = RowDraft::CursorAnimation(new);
                 self.rows[idx].touched = true;
                 RowEffect::None
             }
@@ -2207,6 +2324,39 @@ impl ThemeSettings {
                 RowDraft::CursorStyleBlink(blink) => {
                     updates.push(("cursor-style-blink".to_string(), blink.to_string()));
                 }
+                RowDraft::CursorColor(text) => {
+                    if color_text_is_valid(text) {
+                        updates.push(("cursor-color".to_string(), text.trim().to_string()));
+                    }
+                }
+                RowDraft::CursorText(text) => {
+                    if color_text_is_valid(text) {
+                        updates.push(("cursor-text".to_string(), text.trim().to_string()));
+                    }
+                }
+                RowDraft::CursorOpacity(v) => {
+                    updates.push(("cursor-opacity".to_string(), format!("{v:.2}")));
+                }
+                RowDraft::CursorStyleUnfocused(style) => {
+                    updates.push((
+                        "cursor-style-unfocused".to_string(),
+                        style.keyword().to_string(),
+                    ));
+                }
+                RowDraft::CursorColorUnfocused(text) => {
+                    if color_text_is_valid(text) {
+                        updates.push((
+                            "cursor-color-unfocused".to_string(),
+                            text.trim().to_string(),
+                        ));
+                    }
+                }
+                RowDraft::CursorAnimation(animation) => {
+                    updates.push((
+                        "cursor-animation".to_string(),
+                        animation.keyword().to_string(),
+                    ));
+                }
                 RowDraft::MinimumContrast(v) => {
                     updates.push(("minimum-contrast".to_string(), format!("{v}")));
                 }
@@ -2430,6 +2580,16 @@ fn initial_row_draft(kind: SettingsRowKind, init: &ThemeSettingsInit) -> RowDraf
         SettingsRowKind::CursorStyleBlink => {
             RowDraft::CursorStyleBlink(init.cursor_style_blink.unwrap_or(true))
         }
+        SettingsRowKind::CursorColor => RowDraft::CursorColor(init.cursor_color.clone()),
+        SettingsRowKind::CursorText => RowDraft::CursorText(init.cursor_text.clone()),
+        SettingsRowKind::CursorOpacity => RowDraft::CursorOpacity(init.cursor_opacity),
+        SettingsRowKind::CursorStyleUnfocused => {
+            RowDraft::CursorStyleUnfocused(init.cursor_style_unfocused)
+        }
+        SettingsRowKind::CursorColorUnfocused => {
+            RowDraft::CursorColorUnfocused(init.cursor_color_unfocused.clone())
+        }
+        SettingsRowKind::CursorAnimation => RowDraft::CursorAnimation(init.cursor_animation),
         SettingsRowKind::MinimumContrast => RowDraft::MinimumContrast(init.minimum_contrast),
         SettingsRowKind::MacosOptionAsAlt => RowDraft::MacosOptionAsAlt(init.macos_option_as_alt),
         SettingsRowKind::ServerEnable => RowDraft::ServerEnable(init.server_enable),
@@ -2486,6 +2646,15 @@ fn is_reload_exempt(row: SettingsRowKind) -> bool {
             | SettingsRowKind::ScrollbackLimit
             | SettingsRowKind::CursorStyleBlink
             | SettingsRowKind::MinimumContrast
+            // The cursor appearance rows: `theme_inputs_changed` re-resolves
+            // the theme the renderer reads them from, and `App::redraw`
+            // reads `cursor-animation` from the reloaded config each frame.
+            | SettingsRowKind::CursorColor
+            | SettingsRowKind::CursorText
+            | SettingsRowKind::CursorOpacity
+            | SettingsRowKind::CursorStyleUnfocused
+            | SettingsRowKind::CursorColorUnfocused
+            | SettingsRowKind::CursorAnimation
             // `server-enable`/`server-port`/`server-scopes`: same
             // `ConfigWatcher`-picked-up shape as the three above —
             // `app/config_reload.rs`'s `decide_server_restart` diffs the
@@ -2552,7 +2721,12 @@ fn hash_row_draft_value(draft: &RowDraft, hasher: &mut impl Hasher) {
         RowDraft::SidebarPreviewLines(v) => v.hash(hasher),
         RowDraft::ScrollbackLimit(v) => v.hash(hasher),
         RowDraft::CursorStyleBlink(v) => v.hash(hasher),
-        RowDraft::MinimumContrast(v) => v.to_bits().hash(hasher),
+        RowDraft::MinimumContrast(v) | RowDraft::CursorOpacity(v) => v.to_bits().hash(hasher),
+        RowDraft::CursorColor(s) | RowDraft::CursorText(s) | RowDraft::CursorColorUnfocused(s) => {
+            s.hash(hasher)
+        }
+        RowDraft::CursorStyleUnfocused(style) => style.keyword().hash(hasher),
+        RowDraft::CursorAnimation(animation) => animation.keyword().hash(hasher),
         RowDraft::MacosOptionAsAlt(mode) => mode.keyword().hash(hasher),
         RowDraft::ServerEnable(v) => v.hash(hasher),
         RowDraft::ServerStatus(s) | RowDraft::ServerScopes(s) | RowDraft::ServerBind(s) => {

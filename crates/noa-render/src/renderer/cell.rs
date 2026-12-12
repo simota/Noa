@@ -73,6 +73,7 @@ pub(super) fn rebuild_cell_instances(
     append_search_prompt_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
     append_copy_mode_badge_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
     append_zoom_badge_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
+    push_cursor_glide(instances, snap, theme, metrics, target_format_is_srgb);
     append_command_palette_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
     append_confirm_dialog_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
 
@@ -157,8 +158,10 @@ pub(super) fn rebuild_row_instances(
     let cursor_visual = if snap.copy_cursor.is_some() {
         CursorVisual::None
     } else {
-        cursor_visual_for(snap)
+        cursor_visual_for(snap, theme)
     };
+    let cursor_shape = CursorShapeMetrics::new(theme, metrics, 1);
+    let cursor_block_full_cell = cursor_shape.is_full_cell(metrics);
     let row_highlights = RowHighlights::new(snap, y, row.cells.len(), highlights);
     // Restored-record gutter (`scrollback-persist` spec §5): this row's
     // session-absolute index falls inside a persisted-snapshot range the
@@ -225,12 +228,7 @@ pub(super) fn rebuild_row_instances(
         } else {
             (normal_bg_rgb, normal_fg_rgb)
         };
-        let (bg_rgb, text_base_rgb) = if cursor_block_fill {
-            (
-                cursor_fill_rgb(theme, snap, cell_text_rgb, cell_bg_rgb),
-                cell_bg_rgb,
-            )
-        } else if selected {
+        let (under_bg_rgb, under_text_rgb) = if selected {
             (theme.selection_bg, theme.selection_fg)
         } else if active_search {
             (theme.active_search_bg, theme.active_search_fg)
@@ -239,11 +237,19 @@ pub(super) fn rebuild_row_instances(
         } else {
             (cell_bg_rgb, cell_text_rgb)
         };
+        let block_colors =
+            cursor_block_fill.then(|| cursor_colors(theme, snap, cell_text_rgb, cell_bg_rgb));
+        let (bg_rgb, text_base_rgb) = match block_colors {
+            Some(colors) if cursor_block_full_cell => (colors.fill, colors.text),
+            Some(colors) => (under_bg_rgb, colors.text),
+            None => (under_bg_rgb, under_text_rgb),
+        };
 
         // Background quad: skip when it's the plain default bg (the
         // clear color already fills that), unless inverted.
         let bg_is_default = matches!(cell.bg, Color::Default) && !inverse;
-        if cursor_block_fill || selected || active_search || search_match || !bg_is_default {
+        let full_cell_cursor = cursor_block_fill && cursor_block_full_cell;
+        if full_cell_cursor || selected || active_search || search_match || !bg_is_default {
             let bg = surface_output_rgb(bg_rgb, target_format_is_srgb);
             bg_instances.push(CellInstance {
                 glyph_pos: [0, 0],
@@ -251,12 +257,24 @@ pub(super) fn rebuild_row_instances(
                 bearing: [0, 0],
                 grid_pos: [x, y],
                 color: to_u8_color(bg),
-                flags: if cursor_block_fill {
+                flags: if full_cell_cursor {
                     CellInstance::FLAG_CURSOR
                 } else {
                     0
                 },
             });
+        }
+        if let Some(colors) = block_colors.filter(|_| !cursor_block_full_cell) {
+            push_cursor_decorations(
+                bg_instances,
+                DecorationCell {
+                    grid_x: x,
+                    grid_y: y,
+                    color: to_u8_color(surface_output_rgb(colors.fill, target_format_is_srgb)),
+                },
+                CursorVisual::Block,
+                cursor_shape,
+            );
         }
 
         // Restored-record gutter: one extra opaque quad at column 0, layered
@@ -342,33 +360,30 @@ pub(super) fn rebuild_row_instances(
         // (independent of the cell's own INVISIBLE/WIDE_SPACER attrs —
         // the cursor is a UI overlay, not part of the cell's own ink).
         if cursor_here && cursor_visual != CursorVisual::Block {
-            let cursor_rgba = surface_output_rgb(
-                cursor_fill_rgb(theme, snap, text_base_rgb, bg_rgb),
-                target_format_is_srgb,
-            );
+            let fill = cursor_colors(theme, snap, text_base_rgb, bg_rgb).fill;
             push_cursor_decorations(
                 decoration_instances,
-                x,
-                y,
+                DecorationCell {
+                    grid_x: x,
+                    grid_y: y,
+                    color: to_u8_color(surface_output_rgb(fill, target_format_is_srgb)),
+                },
                 cursor_visual,
-                to_u8_color(cursor_rgba),
-                metrics,
-                deco_span,
+                CursorShapeMetrics::new(theme, metrics, deco_span),
             );
         }
         if copy_cursor_here {
-            let cursor_rgba = surface_output_rgb(
-                cursor_fill_rgb(theme, snap, text_base_rgb, bg_rgb),
-                target_format_is_srgb,
-            );
+            let fill =
+                theme.contrast_adjusted_fg(snap.colors.cursor().unwrap_or(text_base_rgb), bg_rgb);
             push_cursor_decorations(
                 decoration_instances,
-                x,
-                y,
+                DecorationCell {
+                    grid_x: x,
+                    grid_y: y,
+                    color: to_u8_color(surface_output_rgb(fill, target_format_is_srgb)),
+                },
                 CursorVisual::Hollow,
-                to_u8_color(cursor_rgba),
-                metrics,
-                deco_span,
+                CursorShapeMetrics::copy_mode(metrics, deco_span),
             );
         }
 
@@ -626,6 +641,7 @@ pub(super) fn update_pane_cache(
         shell_style: snap.cursor.style,
         focused: snap.focused,
         blink_visible: snap.cursor_blink_visible,
+        gliding: snap.cursor_glide.is_some(),
         copy_mode_active: snap.copy_cursor.is_some(),
         copy_cursor: projected_copy_cursor(snap, rows),
     };
@@ -840,6 +856,7 @@ pub(super) fn update_pane_cache(
             metrics,
         );
         append_zoom_badge_instances(instances, snap, font, theme, target_format_is_srgb, metrics);
+        push_cursor_glide(instances, snap, theme, metrics, target_format_is_srgb);
         append_command_palette_instances(
             instances,
             snap,

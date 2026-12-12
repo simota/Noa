@@ -44,6 +44,7 @@ pub use snapshot::{
 };
 pub use theme::ensure_minimum_contrast;
 pub use theme::{
-    BRAND_ACCENT, OVERLAY_TEXT_MIN_CONTRAST, OverlayStyle, Theme, UI_ACCENT_MIN_CONTRAST,
-    accent_on, blend, contrast_ratio, overlay_surface_alpha, set_overlay_surface_alpha, text_on,
+    BRAND_ACCENT, CursorAppearance, OVERLAY_TEXT_MIN_CONTRAST, OverlayStyle, Theme,
+    UI_ACCENT_MIN_CONTRAST, accent_on, blend, contrast_ratio, overlay_surface_alpha,
+    set_overlay_surface_alpha, text_on,
 };

@@ -13,7 +13,7 @@
 //! booleans). `keyword` is an exhaustive `match`, so a new variant without a
 //! spelling does not compile.
 
-use noa_core::PaddingBalance;
+use noa_core::{CursorAnimation, PaddingBalance, UnfocusedCursorStyle};
 
 use crate::{
     AlphaBlendingMode, BackgroundImageFit, BackgroundImagePosition, ClipboardAccess, CursorShape,
@@ -135,6 +135,19 @@ keywords!(CursorShape {
     BlockHollow => "block_hollow",
 });
 
+keywords!(UnfocusedCursorStyle {
+    BlockHollow => "block_hollow",
+    Block => "block",
+    Bar => "bar",
+    Underline => "underline",
+    Hidden => "none",
+});
+
+keywords!(CursorAnimation {
+    None => "none",
+    Smooth => "smooth",
+});
+
 keywords!(BackgroundImagePosition {
     TopLeft => "top-left",
     TopCenter => "top-center",
@@ -241,6 +254,8 @@ mod tests {
         round_trips::<AlphaBlendingMode>();
         round_trips::<PaddingBalance>();
         round_trips::<CursorShape>();
+        round_trips::<UnfocusedCursorStyle>();
+        round_trips::<CursorAnimation>();
         round_trips::<BackgroundImagePosition>();
         round_trips::<BackgroundImageFit>();
         round_trips::<WindowSaveState>();

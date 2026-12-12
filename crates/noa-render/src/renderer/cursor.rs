@@ -1,7 +1,10 @@
 //! Split out of the former monolithic `renderer.rs` — cursor visuals and cell decorations (underline/strikethrough/patterns).
 //! Shares the parent module namespace via `use super::*`.
 
+use noa_core::UnfocusedCursorStyle;
+
 use super::*;
+use crate::theme::blend;
 
 /// How the cursor renders at its current cell, resolved once per row from
 /// pane-wide [`FrameSnapshot`] state (position, DECSCUSR style, focus, blink
@@ -17,17 +20,29 @@ pub(super) enum CursorVisual {
     Bar,
     /// Thin horizontal strip at the cell's bottom; glyph keeps its own colors.
     Underline,
-    /// Unfocused pane: a hollow rectangle outline regardless of DECSCUSR
-    /// style. Never blinks.
+    /// Hollow rectangle outline: DECSCUSR's hollow block, or an unfocused
+    /// pane under the default `cursor-style-unfocused`.
     Hollow,
 }
 
-pub(super) fn cursor_visual_for(snap: &FrameSnapshot) -> CursorVisual {
+/// The shape a pane's cursor takes this frame. An unfocused pane draws
+/// `cursor-style-unfocused` and never blinks; a gliding cursor
+/// (`cursor-animation`) is drawn by [`push_cursor_glide`] instead of here.
+pub(super) fn cursor_visual_for(snap: &FrameSnapshot, theme: &Theme) -> CursorVisual {
     if !snap.cursor.visible {
         return CursorVisual::None;
     }
     if !snap.focused {
-        return CursorVisual::Hollow;
+        return match theme.cursor_appearance.unfocused_style {
+            UnfocusedCursorStyle::BlockHollow => CursorVisual::Hollow,
+            UnfocusedCursorStyle::Block => CursorVisual::Block,
+            UnfocusedCursorStyle::Bar => CursorVisual::Bar,
+            UnfocusedCursorStyle::Underline => CursorVisual::Underline,
+            UnfocusedCursorStyle::Hidden => CursorVisual::None,
+        };
+    }
+    if snap.cursor_glide.is_some() {
+        return CursorVisual::None;
     }
     let is_blinking_style = matches!(
         snap.cursor.style,
@@ -47,18 +62,70 @@ pub(super) fn cursor_visual_for(snap: &FrameSnapshot) -> CursorVisual {
     }
 }
 
-/// The cursor's own color: an explicit OSC 12 override if set, else the
-/// effective cell foreground (so an unstyled cursor tracks the text it sits on).
-/// The returned color is contrast-adjusted against the effective cell
-/// background so the cursor stays visible even on low-contrast themes.
-pub(super) fn cursor_fill_rgb(
+/// A cursor's fill, and the ink of the glyph a block cursor covers, over a
+/// cell whose effective (post-inverse) colors are `cell_text` / `cell_bg`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct CursorColors {
+    pub(super) fill: noa_core::Rgb,
+    pub(super) text: noa_core::Rgb,
+}
+
+/// Fill precedence: `cursor-color-unfocused` on an unfocused pane, then a
+/// program's OSC 12, then `cursor-color`, then the cell's text color. The
+/// fill is contrast-adjusted against `cell_bg` so the cursor stays visible
+/// on low-contrast themes. `cursor-opacity` fades a focused cursor toward
+/// the cell's own colors; Ghostty keeps an unfocused cursor opaque.
+pub(super) fn cursor_colors(
     theme: &Theme,
     snap: &FrameSnapshot,
-    text_rgb: noa_core::Rgb,
-    bg_rgb: noa_core::Rgb,
-) -> noa_core::Rgb {
-    let base = snap.colors.cursor().unwrap_or(text_rgb);
-    theme.contrast_adjusted_fg(base, bg_rgb)
+    cell_text: noa_core::Rgb,
+    cell_bg: noa_core::Rgb,
+) -> CursorColors {
+    let appearance = &theme.cursor_appearance;
+    let unfocused = (!snap.focused)
+        .then_some(appearance.unfocused_color)
+        .flatten();
+    let base = unfocused
+        .map(|color| color.resolve(cell_text, cell_bg))
+        .or_else(|| snap.colors.cursor())
+        .or_else(|| {
+            appearance
+                .color
+                .map(|color| color.resolve(cell_text, cell_bg))
+        })
+        .unwrap_or(cell_text);
+    let fill = theme.contrast_adjusted_fg(base, cell_bg);
+    let text = appearance
+        .text
+        .map_or(cell_bg, |color| color.resolve(cell_text, cell_bg));
+    if !snap.focused || appearance.opacity >= 1.0 {
+        return CursorColors { fill, text };
+    }
+    CursorColors {
+        fill: blend(cell_bg, fill, appearance.opacity),
+        text: blend(cell_text, text, appearance.opacity),
+    }
+}
+
+/// `adjust-cursor-thickness` over the underline-derived default stroke, at
+/// least 1px and never wider than the cursor's own box.
+pub(super) fn cursor_thickness(theme: &Theme, metrics: Metrics, width: u16, height: u16) -> u16 {
+    let base = decoration_thickness(metrics);
+    let Some(modifier) = theme.cursor_appearance.thickness else {
+        return base;
+    };
+    (modifier.apply(f32::from(base)) as u16).clamp(1, width.min(height).max(1))
+}
+
+/// `adjust-cursor-height` as a `(top, height)` band of the cell: Ghostty
+/// centers a resized cursor vertically. noa clamps it to the cell.
+pub(super) fn cursor_band(theme: &Theme, metrics: Metrics) -> (i16, u16) {
+    let cell_h = metrics.cell_h.round().max(1.0) as u16;
+    let Some(modifier) = theme.cursor_appearance.height else {
+        return (0, cell_h);
+    };
+    let height = (modifier.apply(f32::from(cell_h)) as u16).clamp(1, cell_h);
+    (((cell_h - height) / 2) as i16, height)
 }
 
 pub(super) fn surface_output_rgb(rgb: noa_core::Rgb, target_format_is_srgb: bool) -> [f32; 4] {
@@ -70,64 +137,150 @@ pub(super) fn surface_output_rgb(rgb: noa_core::Rgb, target_format_is_srgb: bool
 /// handled by the background-quad path (block) or emit nothing (none).
 pub(super) fn push_cursor_decorations(
     instances: &mut Vec<CellInstance>,
-    x: u16,
-    y: u16,
+    cell: DecorationCell,
     visual: CursorVisual,
-    color: [u8; 4],
-    metrics: Metrics,
-    span: u16,
+    shape: CursorShapeMetrics,
 ) {
-    let cell = DecorationCell {
-        grid_x: x,
-        grid_y: y,
-        color,
+    let CursorShapeMetrics {
+        offset: [dx, dy],
+        width,
+        top,
+        height,
+        thickness,
+        underline_y,
+    } = shape;
+    let rect = |x: i16, y: i16, w: u16, h: u16| {
+        DecorationRect::new(dx.saturating_add(x), dy.saturating_add(y), w, h)
     };
-    let thickness = decoration_thickness(metrics);
-    let width = decoration_width(metrics, span);
-    let height = metrics.cell_h.round().max(1.0) as u16;
-
     match visual {
         CursorVisual::Bar => {
-            push_cursor_decoration_rect(
-                instances,
-                cell,
-                DecorationRect::new(0, 0, thickness, height),
-            );
+            push_cursor_decoration_rect(instances, cell, rect(0, top, thickness, height));
         }
         CursorVisual::Underline => {
-            let base_y = underline_y(metrics, thickness, 0.0);
-            push_cursor_decoration_rect(
-                instances,
-                cell,
-                DecorationRect::new(0, base_y, width, thickness),
-            );
+            push_cursor_decoration_rect(instances, cell, rect(0, underline_y, width, thickness));
         }
         CursorVisual::Hollow => {
             let right = width.saturating_sub(thickness) as i16;
-            let bottom = height.saturating_sub(thickness) as i16;
-            push_cursor_decoration_rect(
-                instances,
-                cell,
-                DecorationRect::new(0, 0, width, thickness),
-            ); // top
-            push_cursor_decoration_rect(
-                instances,
-                cell,
-                DecorationRect::new(0, bottom, width, thickness),
-            ); // bottom
-            push_cursor_decoration_rect(
-                instances,
-                cell,
-                DecorationRect::new(0, 0, thickness, height),
-            ); // left
-            push_cursor_decoration_rect(
-                instances,
-                cell,
-                DecorationRect::new(right, 0, thickness, height),
-            ); // right
+            let bottom = top + height.saturating_sub(thickness) as i16;
+            for edge in [
+                rect(0, top, width, thickness),
+                rect(0, bottom, width, thickness),
+                rect(0, top, thickness, height),
+                rect(right, top, thickness, height),
+            ] {
+                push_cursor_decoration_rect(instances, cell, edge);
+            }
         }
-        CursorVisual::Block | CursorVisual::None => {}
+        CursorVisual::Block => {
+            push_cursor_decoration_rect(instances, cell, rect(0, top, width, height));
+        }
+        CursorVisual::None => {}
     }
+}
+
+/// Pixel geometry of a cursor shape over `span` cells, `offset` pixels away
+/// from its anchor cell.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CursorShapeMetrics {
+    pub(super) offset: [i16; 2],
+    pub(super) width: u16,
+    pub(super) top: i16,
+    pub(super) height: u16,
+    pub(super) thickness: u16,
+    pub(super) underline_y: i16,
+}
+
+impl CursorShapeMetrics {
+    pub(super) fn new(theme: &Theme, metrics: Metrics, span: u16) -> Self {
+        let width = decoration_width(metrics, span);
+        let (top, height) = cursor_band(theme, metrics);
+        let thickness = cursor_thickness(theme, metrics, width, height);
+        Self {
+            offset: [0, 0],
+            width,
+            top,
+            height,
+            thickness,
+            underline_y: underline_y(metrics, thickness, 0.0),
+        }
+    }
+
+    /// Copy mode's own cursor ignores the `adjust-cursor-*` keys.
+    pub(super) fn copy_mode(metrics: Metrics, span: u16) -> Self {
+        let thickness = decoration_thickness(metrics);
+        Self {
+            offset: [0, 0],
+            width: decoration_width(metrics, span),
+            top: 0,
+            height: metrics.cell_h.round().max(1.0) as u16,
+            thickness,
+            underline_y: underline_y(metrics, thickness, 0.0),
+        }
+    }
+
+    pub(super) fn is_full_cell(self, metrics: Metrics) -> bool {
+        self.top == 0 && self.height == metrics.cell_h.round().max(1.0) as u16
+    }
+}
+
+/// `cursor-animation = smooth`: the focused cursor's shape drawn at the
+/// glide position, on top of the pane's text, while the cell under the
+/// cursor draws no cursor (see [`cursor_visual_for`]).
+pub(super) fn push_cursor_glide(
+    instances: &mut Vec<CellInstance>,
+    snap: &FrameSnapshot,
+    theme: &Theme,
+    metrics: Metrics,
+    target_format_is_srgb: bool,
+) {
+    let Some((glide_x, glide_y)) = snap.cursor_glide else {
+        return;
+    };
+    if !snap.cursor.visible || !snap.focused {
+        return;
+    }
+    let visual = match snap.cursor.style {
+        CursorStyle::BlinkingBlock | CursorStyle::SteadyBlock => CursorVisual::Block,
+        CursorStyle::BlinkingUnderline | CursorStyle::SteadyUnderline => CursorVisual::Underline,
+        CursorStyle::BlinkingBar | CursorStyle::SteadyBar => CursorVisual::Bar,
+        CursorStyle::BlinkingBlockHollow | CursorStyle::SteadyBlockHollow => CursorVisual::Hollow,
+    };
+    let (x, y) = (snap.cursor.x, snap.cursor.y);
+    let Some(cell) = snap
+        .rows
+        .get(usize::from(y))
+        .and_then(|row| row.cells.get(usize::from(x)))
+    else {
+        return;
+    };
+    let fg = theme.resolve_rgb_with_colors(cell.fg, true, &snap.colors);
+    let bg = theme.resolve_rgb_with_colors(cell.bg, false, &snap.colors);
+    let (cell_text, cell_bg) = if cell.attrs.contains(CellAttrs::INVERSE) {
+        (bg, fg)
+    } else {
+        (fg, bg)
+    };
+    let fill = cursor_colors(theme, snap, cell_text, cell_bg).fill;
+    let span = if cell.attrs.contains(CellAttrs::WIDE) {
+        2
+    } else {
+        1
+    };
+    let mut shape = CursorShapeMetrics::new(theme, metrics, span);
+    shape.offset = [
+        clamp_to_i16(((glide_x - f32::from(x)) * metrics.cell_w).round() as i32),
+        clamp_to_i16(((glide_y - f32::from(y)) * metrics.cell_h).round() as i32),
+    ];
+    push_cursor_decorations(
+        instances,
+        DecorationCell {
+            grid_x: x,
+            grid_y: y,
+            color: to_u8_color(surface_output_rgb(fill, target_format_is_srgb)),
+        },
+        visual,
+        shape,
+    );
 }
 
 /// Like [`push_decoration_rect`], but also tags the instance `FLAG_CURSOR`

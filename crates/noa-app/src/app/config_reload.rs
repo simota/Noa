@@ -793,7 +793,7 @@ fn theme_inputs_changed(previous: &AppConfig, next: &AppConfig) -> bool {
         || previous.palette != next.palette
         || previous.background != next.background
         || previous.foreground != next.foreground
-        || previous.cursor_color != next.cursor_color
+        || previous.cursor_appearance() != next.cursor_appearance()
         || previous.selection_foreground != next.selection_foreground
         || previous.selection_background != next.selection_background
         || previous.minimum_contrast != next.minimum_contrast
@@ -863,7 +863,8 @@ fn theme_overrides_for_config(config: &AppConfig) -> crate::theme::ThemeOverride
     crate::theme::ThemeOverrides {
         background: config.background,
         foreground: config.foreground,
-        cursor: config.cursor_color,
+        cursor: config.cursor_color.and_then(noa_core::TerminalColor::rgb),
+        cursor_appearance: config.cursor_appearance(),
         selection_fg: config.selection_foreground,
         selection_bg: config.selection_background,
         minimum_contrast: config.minimum_contrast,
@@ -1066,8 +1067,26 @@ mod tests {
             noa_config::ConfigOverrides::default(),
         );
         let mut themed = base.clone();
-        themed.cursor_color = Some(noa_core::Rgb::new(1, 2, 3));
+        themed.cursor_color = Some(noa_core::TerminalColor::Rgb(noa_core::Rgb::new(1, 2, 3)));
         assert!(theme_inputs_changed(&base, &themed));
+        for change in [
+            |c: &mut AppConfig| c.cursor_text = Some(noa_core::TerminalColor::CellForeground),
+            |c: &mut AppConfig| c.cursor_opacity = 0.5,
+            |c: &mut AppConfig| {
+                c.adjust_cursor_thickness = Some(noa_core::MetricModifier::Absolute(1))
+            },
+            |c: &mut AppConfig| {
+                c.adjust_cursor_height = Some(noa_core::MetricModifier::Percent(10.0))
+            },
+            |c: &mut AppConfig| c.cursor_style_unfocused = noa_core::UnfocusedCursorStyle::Hidden,
+            |c: &mut AppConfig| {
+                c.cursor_color_unfocused = Some(noa_core::TerminalColor::CellBackground)
+            },
+        ] {
+            let mut cursor = base.clone();
+            change(&mut cursor);
+            assert!(theme_inputs_changed(&base, &cursor), "{cursor:?}");
+        }
         assert!(!background_image_inputs_changed(&base, &themed));
 
         let mut image = base.clone();

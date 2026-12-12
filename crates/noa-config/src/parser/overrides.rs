@@ -54,6 +54,13 @@ pub(crate) fn build_overrides(
     let mut background = None;
     let mut foreground = None;
     let mut cursor_color = None;
+    let mut cursor_text = None;
+    let mut cursor_opacity = None;
+    let mut adjust_cursor_thickness = None;
+    let mut adjust_cursor_height = None;
+    let mut cursor_style_unfocused = None;
+    let mut cursor_color_unfocused = None;
+    let mut cursor_animation = None;
     let mut selection_foreground = None;
     let mut selection_background = None;
     let mut minimum_contrast = None;
@@ -391,7 +398,28 @@ pub(crate) fn build_overrides(
                 foreground = parse_color(path, directive, &mut diagnostics);
             }
             "cursor-color" => {
-                cursor_color = parse_color(path, directive, &mut diagnostics);
+                cursor_color = parse_terminal_color(path, directive, &mut diagnostics);
+            }
+            "cursor-text" => {
+                cursor_text = parse_terminal_color(path, directive, &mut diagnostics);
+            }
+            "cursor-opacity" => {
+                cursor_opacity = parse_opacity(path, directive, &mut diagnostics);
+            }
+            "adjust-cursor-thickness" => {
+                adjust_cursor_thickness = parse_metric_modifier(path, directive, &mut diagnostics);
+            }
+            "adjust-cursor-height" => {
+                adjust_cursor_height = parse_metric_modifier(path, directive, &mut diagnostics);
+            }
+            "cursor-style-unfocused" => {
+                cursor_style_unfocused = parse_keyword(path, directive, &mut diagnostics);
+            }
+            "cursor-color-unfocused" => {
+                cursor_color_unfocused = parse_terminal_color(path, directive, &mut diagnostics);
+            }
+            "cursor-animation" => {
+                cursor_animation = parse_keyword(path, directive, &mut diagnostics);
             }
             "selection-foreground" => {
                 selection_foreground = parse_color(path, directive, &mut diagnostics);
@@ -688,6 +716,13 @@ pub(crate) fn build_overrides(
             background,
             foreground,
             cursor_color,
+            cursor_text,
+            cursor_opacity,
+            adjust_cursor_thickness,
+            adjust_cursor_height,
+            cursor_style_unfocused,
+            cursor_color_unfocused,
+            cursor_animation,
             selection_foreground,
             selection_background,
             minimum_contrast,

@@ -165,8 +165,11 @@ also says its last run's state and its accessible name lists every run.
 
 A run card's **エージェントを終了** (or **ペインを閉じる** once the agent
 ended) closes the agent's pane in Noa: it sits apart from the buttons that
-open things and acts on a second press; Escape or any other control takes
-the first press back.
+open things and acts on a second press. The first press moves the focus to
+**取り消す** beside it, so a held Space cancels instead of confirming, and
+Return never confirms; the second press is spent when the close is sent.
+**取り消す**, Escape, any other control or a shortcut that changes the
+selection, layout or filter takes the first press back.
 
 ## Use a smaller window without losing the current view
 

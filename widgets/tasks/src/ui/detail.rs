@@ -44,6 +44,8 @@ pub(super) struct DetailLinks<'a> {
 pub(super) struct DetailBuilt {
     pub actions: Vec<(WidgetId, Intent)>,
     pub relations: Controls,
+    /// The armed run's 「取り消す」, which takes the focus when it is armed.
+    pub cancel_close: Option<WidgetId>,
 }
 
 /// Fills `host` with `task`'s detail; `runs` are the task's, newest first;
@@ -226,14 +228,20 @@ pub(super) fn insert(
     if runs.is_empty() {
         muted(tree, pane, "まだ実行していません");
     }
+    let mut cancel_close = None;
     for (at, run) in runs.iter().enumerate() {
         let share = shares.map(|all| all.get(&run.run.run));
         let lead = !runnable && at == 0;
         let close = armed == Some(&run.run.run);
-        insert_run(tree, pane, (run, lead, close), share, now, &mut actions);
+        let cancel = insert_run(tree, pane, (run, lead, close), share, now, &mut actions);
+        cancel_close = cancel_close.or(cancel);
     }
     name_actions(tree, &actions, task, runs);
-    DetailBuilt { actions, relations }
+    DetailBuilt {
+        actions,
+        relations,
+        cancel_close,
+    }
 }
 
 /// The key that does what `intent`'s button does, where there is one.
@@ -545,7 +553,8 @@ pub(super) type Shares<'a> = Option<&'a BTreeMap<RunId, Status>>;
 /// its report. `share`: where its timeline share stands (`Some(None)`:
 /// never shared; `None`: the feed cannot share). Closing its pane, last
 /// and apart from the buttons that open things, ends the agent's session:
-/// it takes a second press while `armed` says so.
+/// it takes a second press while `armed` says so. Returns its 「取り消す」
+/// while armed.
 fn insert_run(
     tree: &mut UiTree,
     parent: WidgetId,
@@ -553,7 +562,7 @@ fn insert_run(
     share: Option<Option<&Status>>,
     now: Millis,
     actions: &mut Vec<(WidgetId, Intent)>,
-) {
+) -> Option<WidgetId> {
     let run = &view.run;
     let frame = tree.insert(
         Some(parent),
@@ -634,20 +643,23 @@ fn insert_run(
     // Until the run is closed: an ended agent's float stays open on the
     // board until it is.
     if run.closed.is_none() {
-        insert_close(tree, frame, view, armed, actions);
+        return insert_close(tree, frame, view, armed, actions);
     }
+    None
 }
 
 /// 「エージェントを終了」 (the agent still works in its pane) or 「ペインを
 /// 閉じる」 (it ended): a destructive button on its own line, which asks
-/// for a second press while `armed`.
+/// for a second press while `armed`. Armed, it is followed by 「取り消す」,
+/// returned so that the screen moves the focus to it: a held Space never
+/// reaches the press that confirms.
 fn insert_close(
     tree: &mut UiTree,
     frame: WidgetId,
     view: &RunView,
     armed: bool,
     actions: &mut Vec<(WidgetId, Intent)>,
-) {
+) -> Option<WidgetId> {
     let run = &view.run;
     let working = !matches!(view.liveness, Liveness::Gone);
     let (label, consequence) = if working {
@@ -679,10 +691,24 @@ fn insert_close(
             run.run
         ),
     );
-    if armed {
-        tree.insert(Some(row), Text::Note.label("Esc または他の操作で取り消し"));
-    }
     actions.push((id, Intent::ClosePane(run.run.clone())));
+    if !armed {
+        return None;
+    }
+    let cancel = tree.insert(
+        Some(row),
+        emphasis::button("取り消す", Emphasis::Normal).control_size(ControlSize::Small),
+    );
+    tree.set_accessible_label(
+        cancel,
+        format!(
+            "取り消す: {label}をやめる。{} の実行 {}",
+            run.agent.command(),
+            run.run
+        ),
+    );
+    tree.insert(Some(row), Text::Note.label("Esc または他の操作でも取り消し"));
+    Some(cancel)
 }
 
 /// The run's 共有 to its board's timeline: the two ways to share a written
@@ -901,6 +927,18 @@ mod tests {
         screen.prepare(window(), text);
     }
 
+    /// `key` to whatever has the focus, as a held key repeats it.
+    fn key(screen: &mut Tasks, text: &mut TextStore, key: Key) {
+        screen.dispatch(
+            Event::KeyDown {
+                key,
+                modifiers: Modifiers::default(),
+            },
+            text,
+        );
+        screen.prepare(window(), text);
+    }
+
     fn sent(log: &Rc<RefCell<Vec<Intent>>>) -> Vec<Intent> {
         std::mem::take(&mut *log.borrow_mut())
     }
@@ -944,17 +982,16 @@ mod tests {
         assert!(shown.key_equivalent().is_none() && !shown.is_selected());
         click(&mut screen, &mut text, "エージェントを終了");
         assert!(sent(&log).is_empty());
-        let armed = button(&screen, "エージェントを終了（もう一度押して確定）");
-        assert_eq!(screen.tree.focused(), Some(armed), "the focus stays on it");
-        screen.dispatch(
-            Event::KeyDown {
-                key: Key::Escape,
-                modifiers: Modifiers::default(),
-            },
-            &mut text,
+        button(&screen, "エージェントを終了（もう一度押して確定）");
+        assert_eq!(
+            screen.tree.focused(),
+            screen.close_cancel,
+            "arming moves the focus to 取り消す"
         );
-        screen.prepare(window(), &mut text);
+        key(&mut screen, &mut text, Key::Escape);
         assert!(screen.detail.is_some(), "Escape disarmed, the detail stays");
+        let end = button(&screen, "エージェントを終了");
+        assert_eq!(screen.tree.focused(), Some(end), "the focus comes back");
         click(&mut screen, &mut text, "エージェントを終了");
         click(&mut screen, &mut text, "worktree の場所を開く");
         click(&mut screen, &mut text, "エージェントを終了");
@@ -968,6 +1005,53 @@ mod tests {
             "エージェントを終了（もう一度押して確定）",
         );
         assert!(matches!(sent(&log)[..], [Intent::ClosePane(_)]));
+    }
+
+    /// A held Space (the key repeats without a key-up) on 「エージェントを
+    /// 終了」 never confirms it: arming hands the focus to 「取り消す」, whose
+    /// next Space disarms. Return never confirms; the confirming press is
+    /// spent when it is sent; a shortcut drops the armed state.
+    #[test]
+    fn a_held_key_or_return_never_ends_an_agent_and_the_confirmation_is_spent() {
+        let (mut screen, log, mut text) = screen_on(view());
+        assert!(screen.select("t-2", &mut text));
+        let end = button(&screen, "エージェントを終了");
+        screen.tree.set_focus(Some(end));
+        for _ in 0..25 {
+            key(&mut screen, &mut text, Key::Space);
+        }
+        assert!(
+            !sent(&log).iter().any(|i| matches!(i, Intent::ClosePane(_))),
+            "a held Space ended the agent"
+        );
+
+        // Armed, Return on the armed button does nothing.
+        screen.armed_close = None;
+        screen.rebuild(&mut text);
+        click(&mut screen, &mut text, "エージェントを終了");
+        let armed = button(&screen, "エージェントを終了（もう一度押して確定）");
+        screen.tree.set_focus(Some(armed));
+        key(&mut screen, &mut text, Key::Enter);
+        assert!(sent(&log).is_empty(), "Return confirmed it");
+
+        // The explicit second press sends it once, then it is at rest: the
+        // same key held on goes to arming again, never to a second send.
+        screen.tree.set_focus(Some(armed));
+        key(&mut screen, &mut text, Key::Space);
+        assert_eq!(sent(&log).len(), 1);
+        assert!(screen.armed_close.is_none(), "the confirmation is spent");
+        for _ in 0..25 {
+            key(&mut screen, &mut text, Key::Space);
+        }
+        assert!(sent(&log).is_empty(), "the spent confirmation fired again");
+
+        // A shortcut that switches the layout drops it.
+        screen.armed_close = None;
+        screen.rebuild(&mut text);
+        click(&mut screen, &mut text, "エージェントを終了");
+        assert!(screen.armed_close.is_some());
+        key(&mut screen, &mut text, Key::Char('v'));
+        assert!(screen.armed_close.is_none(), "the layout change kept it armed");
     }
 
     /// The demo view, with an older second run on t-3 whose report is cut.

@@ -312,8 +312,11 @@ pub struct Tasks {
     cards: Vec<(WidgetId, TaskRef)>,
     detail_actions: Vec<(WidgetId, Intent)>,
     /// The run whose 「エージェントを終了」/「ペインを閉じる」 was pressed once:
-    /// the next press on it closes the pane, anything else disarms it.
+    /// the next press on it closes the pane (and is consumed), anything
+    /// else disarms it.
     armed_close: Option<RunId>,
+    /// Its 「取り消す」, which has the focus once it is armed.
+    close_cancel: Option<WidgetId>,
     layout: Layout,
     layout_control: WidgetId,
     /// The calendar's month, from this one.
@@ -582,6 +585,7 @@ impl Tasks {
             cards: Vec::new(),
             detail_actions: Vec::new(),
             armed_close: None,
+            close_cancel: None,
             layout: Layout::Board,
             layout_control,
             month: 0,
@@ -1087,6 +1091,7 @@ impl Tasks {
             .map(|(_, id)| scroll_position(&self.tree, id));
         clear(&mut self.tree, self.detail_host, text);
         self.detail_actions.clear();
+        self.close_cancel = None;
         self.planning.relation_controls = organizer::Controls::default();
         let shown = self.form.is_none()
             && !self.planning.form_open()
@@ -1098,6 +1103,14 @@ impl Tasks {
                 let mut runs: Vec<&RunView> =
                     self.view.runs.iter().filter(|v| v.run.task == r).collect();
                 runs.sort_by(|a, b| b.run.started.cmp(&a.run.started));
+                // Armed only while its run can still be closed from here.
+                if self.armed_close.as_ref().is_some_and(|armed| {
+                    !runs
+                        .iter()
+                        .any(|v| &v.run.run == armed && v.run.closed.is_none())
+                }) {
+                    self.armed_close = None;
+                }
                 let loaded = match &r {
                     TaskRef::GitHub { number, .. } => self.view.github.details.get(number),
                     TaskRef::Local(_) | TaskRef::Code { .. } => None,
@@ -1117,6 +1130,7 @@ impl Tasks {
                 );
                 self.detail_actions = built.actions;
                 self.planning.relation_controls = built.relations;
+                self.close_cancel = built.cancel_close;
                 if let Some(&scroll) = self.tree.children(self.detail_host).first() {
                     if let Some(at) = kept {
                         set_scroll_position(&mut self.tree, scroll, at);
@@ -1527,8 +1541,7 @@ impl Tasks {
     /// Escape: closes the form, else leaves the filter, else closes the
     /// detail.
     fn escape(&mut self, text: &mut TextStore) -> bool {
-        if self.armed_close.take().is_some() {
-            self.rebuild(text);
+        if self.cancel_close(text) {
             return true;
         }
         if self.planning.form_open() {
@@ -1781,6 +1794,7 @@ impl Screen for Tasks {
                     && !modifiers.alt
                     && self.planning_command_key(key, text) =>
             {
+                self.disarm_close(text);
                 return;
             }
             Event::KeyDown {
@@ -1798,6 +1812,7 @@ impl Screen for Tasks {
                     .is_none_or(|id| self.cards.iter().any(|(card, _)| *card == id));
                 let letter = matches!(key, Key::Char(_));
                 if (letter || free) && self.press(key, text) {
+                    self.disarm_close(text);
                     if let Key::Char(c) = key {
                         self.swallow = Some(*c);
                     }
@@ -1818,6 +1833,14 @@ impl Screen for Tasks {
                 *id == message.source && *intent == Intent::ClosePane(run.clone())
             })
         });
+        // 「取り消す」: disarmed, and the focus goes back to the button it
+        // came from.
+        if self.close_cancel == Some(message.source)
+            && message.downcast_ref::<ButtonClicked>().is_some()
+        {
+            self.cancel_close(text);
+            return;
+        }
         // Disarmed by any other control; redrawn after it acts, so its own
         // widget is still the one the message names.
         if !confirming && self.armed_close.take().is_some() {
@@ -2133,6 +2156,33 @@ impl Tasks {
         self.tree.set_focus(id);
     }
 
+    /// 「取り消す」 or Escape while a close is armed: disarmed, and the focus
+    /// goes back to the button it came from; whether one was armed.
+    fn cancel_close(&mut self, text: &mut TextStore) -> bool {
+        let Some(run) = self.armed_close.take() else {
+            return false;
+        };
+        self.rebuild(text);
+        let close = Intent::ClosePane(run);
+        let back = self
+            .detail_actions
+            .iter()
+            .find(|(_, intent)| *intent == close)
+            .map(|(id, _)| *id);
+        if back.is_some() {
+            self.tree.set_focus(back);
+        }
+        true
+    }
+
+    /// A shortcut moved the selection, the layout or the filter (or did
+    /// anything else): an armed close is dropped with it.
+    fn disarm_close(&mut self, text: &mut TextStore) {
+        if self.armed_close.take().is_some() {
+            self.rebuild(text);
+        }
+    }
+
     /// A detail button: 編集, 実行 and 関連を追加 open their form, the rest
     /// are sent.
     fn detail_action(&mut self, intent: Intent, text: &mut TextStore) {
@@ -2148,9 +2198,21 @@ impl Tasks {
                     self.run_form(&task, text);
                 }
             }
-            Intent::ClosePane(run) if self.armed_close.as_ref() != Some(&run) => {
+            // The second press: sent once, and the armed state is spent
+            // with it.
+            Intent::ClosePane(run) if self.armed_close.as_ref() == Some(&run) => {
+                self.armed_close = None;
+                self.act(Intent::ClosePane(run));
+                self.rebuild(text);
+            }
+            // The first press arms it and moves the focus to 「取り消す」:
+            // the next Space of a held key cancels instead of confirming.
+            Intent::ClosePane(run) => {
                 self.armed_close = Some(run);
                 self.rebuild(text);
+                if self.close_cancel.is_some() {
+                    self.tree.set_focus(self.close_cancel);
+                }
             }
             other => self.act(other),
         }

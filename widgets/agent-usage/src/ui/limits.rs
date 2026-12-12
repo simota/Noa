@@ -3,7 +3,7 @@
 //! limit history chart.
 
 use noa_gpui_core::style::{Rect as LayoutRect, length};
-use noa_gpui_core::widgets::{Chart, ChartSeries, Container, Tone};
+use noa_gpui_core::widgets::{Container, Tone};
 use noa_gpui_core::{Paint, Role, Style, Theme, UiTree, WidgetId};
 
 use agent_usage::history::Series;
@@ -15,6 +15,7 @@ use agent_usage::stats::types::{AgentFilter, Period};
 use agent_usage::time::{Tz, local};
 
 use super::charts::{Dot, Gauge, bin_series, history_bins};
+use super::history_chart::{HistoryChart, HistorySeries};
 use super::style::{
     self, agent_series, caption, cell, gap, heading, note, severity_ink, severity_tone,
 };
@@ -819,19 +820,16 @@ fn history_card(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Vec<Widge
             }),
         );
         heading(tree, column, kind_title(kind));
-        let mut chart = Chart::line(labels.clone())
-            .range(0.0, 100.0)
-            .format(|v| format!("{v:.0}%"))
-            .height(HISTORY_MIN_HEIGHT);
-        for (s, hue) in of_kind.iter().zip(hues) {
-            chart = chart.series(
-                ChartSeries::new(
-                    s.label.clone(),
-                    bin_series(s, &bins, input.range.1, super::MAX_GAP),
-                )
-                .color(series::mark(&theme, hue)),
-            );
-        }
+        let lines = of_kind
+            .iter()
+            .zip(hues)
+            .map(|(s, hue)| HistorySeries {
+                name: s.label.clone(),
+                values: bin_series(s, &bins, input.range.1, super::MAX_GAP),
+                color: series::mark(&theme, hue),
+            })
+            .collect();
+        let chart = HistoryChart::new(labels.clone(), lines, HISTORY_MIN_HEIGHT);
         let id = tree.insert(Some(column), chart);
         tree.set_accessible_label(id, format!("制限の推移 {}", kind_title(kind)));
         charts.push(id);

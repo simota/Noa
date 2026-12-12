@@ -10,6 +10,7 @@
 
 pub mod charts;
 pub mod explore;
+pub mod history_chart;
 pub mod limits;
 pub mod prefs;
 pub mod stats;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Chart, Container, ControlSize, Label, ScrollView, SegmentMode,
+    Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
     SegmentedControl, SelectionChanged, TextField, Tone,
 };
 use noa_gpui_core::{
@@ -690,11 +691,11 @@ impl AgentUsage {
             if (wanted - height).abs() < 1.0 {
                 continue;
             }
-            self.tree.update::<Chart, _>(chart, |chart, cx| {
-                let sized = std::mem::replace(chart, Chart::line(Vec::new())).height(wanted);
-                *chart = sized;
-                cx.request_layout();
-            });
+            self.tree
+                .update::<history_chart::HistoryChart, _>(chart, |chart, cx| {
+                    chart.set_height(wanted);
+                    cx.request_layout();
+                });
             changed = true;
         }
         changed

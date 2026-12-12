@@ -8,12 +8,13 @@ use noa_gpui_core::style::{
     length, percent,
 };
 use noa_gpui_core::widgets::{
-    Chart, ChartSeries, Container, Label, ScrollView, Tag, TagStyle, Tone, Truncation,
+    Chart, ChartSeries, Container, Label, ScrollView, TagStyle, Tone, Truncation,
 };
 use noa_gpui_core::{Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
 use crate::chrome::look::{Look, tone_ink};
+use crate::chrome::tag::Tag;
 use crate::fleet::{Phase, State, Worker, minutes_text, one_line};
 
 use super::graph::mark;
@@ -479,7 +480,7 @@ fn agent_comparison_card(tree: &mut UiTree, parent: WidgetId, workers: &[&Worker
         );
         tree.insert(
             Some(top),
-            Tag::new(format!("{count} 体")).style(TagStyle::Outlined),
+            Tag::styled(format!("{count} 体"), TagStyle::Outlined),
         );
         if done > 0 {
             tree.insert(

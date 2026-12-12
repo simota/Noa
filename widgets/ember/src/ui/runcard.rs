@@ -3,11 +3,12 @@
 
 use ember::model::{Message, Role as MessageRole, Run, RunKind, RunStatus};
 use ember::reuse::ReuseMode;
-use noa_gpui_core::widgets::{Tag, Tone};
+use noa_gpui_core::widgets::Tone;
 use noa_gpui_core::{UiTree, WidgetId};
 
 use super::views::{button, label, row};
 use super::{Action, excerpt};
+use crate::chrome::tag::Tag;
 
 pub(super) fn heading(tree: &mut UiTree, card: WidgetId, run: &Run, text: String, size: f32) {
     let line = row(tree, card);

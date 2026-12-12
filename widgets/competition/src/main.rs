@@ -15,6 +15,7 @@ mod chrome {
     pub mod look;
     pub mod readonly;
     pub mod status;
+    pub mod tag;
     pub mod text;
     pub mod toast;
 }

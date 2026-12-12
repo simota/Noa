@@ -3,8 +3,9 @@
 //! checked before sending, and typed text survives live data snapshots.
 
 use super::*;
+use crate::chrome::tag::Tag;
 use noa_gpui_core::Modifiers;
-use noa_gpui_core::widgets::{Tag, TextArea, TextField};
+use noa_gpui_core::widgets::{TextArea, TextField};
 use serde_json::json;
 
 fn document() -> Value {

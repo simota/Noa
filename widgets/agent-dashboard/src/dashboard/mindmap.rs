@@ -8,13 +8,14 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length,
 };
 use noa_gpui_core::widgets::{
-    Badge, Container, ControlSize, Label, ScrollView, SegmentMode, SegmentedControl, Tag, TagStyle,
+    Badge, Container, ControlSize, Label, ScrollView, SegmentMode, SegmentedControl, TagStyle,
     Tone, Truncation,
 };
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
 use crate::chrome::controls::control_size;
+use crate::chrome::tag::Tag;
 use crate::fleet::{Fleet, State, Tier, Worker, one_line};
 
 use super::filter::Filter;
@@ -460,7 +461,7 @@ fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg
     if !worker.branch.is_empty() {
         tree.insert(
             Some(meta),
-            Tag::new(one_line(&worker.branch)).style(TagStyle::Outlined),
+            Tag::styled(one_line(&worker.branch), TagStyle::Outlined),
         );
     }
     if !worker.since.is_empty() {

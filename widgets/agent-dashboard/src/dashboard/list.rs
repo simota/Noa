@@ -12,13 +12,14 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length,
 };
 use noa_gpui_core::widgets::{
-    Container, ControlSize, EmptyState, Label, SegmentMode, SegmentedControl, Tag, Tone, Truncation,
+    Container, ControlSize, EmptyState, Label, SegmentMode, SegmentedControl, Tone, Truncation,
 };
 use noa_gpui_core::{Role, Style, Theme, UiTree, WidgetId};
 
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::Look;
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 use crate::fleet::{Fleet, Scope, Status, Worker, minutes_text, one_line};
 

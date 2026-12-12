@@ -2994,7 +2994,7 @@ fn runs_that_need_a_person_carry_a_tag_and_the_footer_names_the_link() {
     screen.act(Action::Page(Page::Requests), &mut text).unwrap();
     screen.prepare(Size::new(1120.0, 780.0), &mut text);
     fn tags(screen: &EmberScreen, id: WidgetId, out: &mut Vec<String>) {
-        if let Some(tag) = screen.tree.get::<noa_gpui_core::widgets::Tag>(id) {
+        if let Some(tag) = screen.tree.get::<crate::chrome::tag::Tag>(id) {
             out.push(tag.text().to_owned());
         }
         for child in screen.tree.children(id) {
@@ -3019,7 +3019,7 @@ fn runs_that_need_a_person_carry_a_tag_and_the_footer_names_the_link() {
         .then(|| {
             screen
                 .tree
-                .get::<noa_gpui_core::widgets::Tag>(screen.ids.status_badge)
+                .get::<crate::chrome::tag::Tag>(screen.ids.status_badge)
                 .unwrap()
                 .text()
                 .to_owned()

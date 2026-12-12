@@ -68,7 +68,7 @@ impl Catalog {
             Some(scroll),
             Container::new(style::wide(style::column(12.0))).padding(space(20.0)),
         );
-        let (bar, _) = status::status_bar(&mut tree, root, (160.0, 420.0));
+        let (bar, _) = status::status_bar(&mut tree, root, (0.0, 420.0));
         status::show_status(&mut tree, &bar, Some(&viewing()), "");
         let mut catalog = Self {
             tree,
@@ -299,7 +299,7 @@ impl Screen for Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noa_gpui_core::widgets::Tag;
+    use crate::chrome::tag::Tag;
 
     #[test]
     fn reload_recovers_a_repaired_definition_and_keeps_valid_entries_visible() {

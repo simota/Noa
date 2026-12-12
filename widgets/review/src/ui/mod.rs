@@ -35,7 +35,7 @@ mod timeline {
         let mut out = Vec::new();
         let mut stack = vec![screen.header_host];
         while let Some(id) = stack.pop() {
-            if let Some(tag) = screen.tree.get::<noa_gpui_core::widgets::Tag>(id) {
+            if let Some(tag) = screen.tree.get::<crate::chrome::tag::Tag>(id) {
                 out.push(tag.text().to_owned());
             } else if let Some(label) = screen.tree.get::<Label>(id) {
                 out.push(label.text().to_owned());
@@ -368,7 +368,7 @@ use noa_gpui_core::style::{
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Button, ButtonClicked, Container, ControlSize, Label,
     MenuChosen, ScrollView, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
-    Switch, Tag, TextChanged, TextField, Toggled, Tone,
+    Switch, TextChanged, TextField, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Shortcut, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -389,6 +389,7 @@ use crate::chrome::header::{self, Header};
 use crate::chrome::link;
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::status::{self, Presence};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::{Channel, Command, Link, Snapshot};
@@ -398,7 +399,7 @@ pub(crate) use fix::FixScope;
 pub(crate) use start::Form as StartForm;
 
 const SCREEN_NAME: &str = "Review";
-const STATUS_SENTENCE: (f32, f32) = (140.0, 360.0);
+const STATUS_SENTENCE: (f32, f32) = (0.0, 360.0);
 
 const PANE_NAMES: [&str; 3] = ["対象・パネル", "指摘・結果", "選択の詳細"];
 

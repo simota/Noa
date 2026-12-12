@@ -13,6 +13,7 @@ mod chrome {
     pub mod header;
     pub mod look;
     pub mod status;
+    pub mod tag;
     pub mod text;
 }
 mod demo;

@@ -731,7 +731,7 @@ impl RepoBrowser {
                     .map(|a| MenuItem::new(format!("{} を起動して送信", a.command())))
                     .collect(),
             )
-            .control_size(ControlSize::Small),
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
         );
         let prompt_scroll = tree.insert(
             Some(composer_page),
@@ -801,7 +801,7 @@ impl RepoBrowser {
             .height(commit_table_height(0)),
         );
 
-        let (status, status_trailing) = status_bar(&mut tree, root, (140.0, 320.0));
+        let (status, status_trailing) = status_bar(&mut tree, root, (0.0, 320.0));
         let status_attention = tree.insert(Some(status_trailing), status_row(8.0));
         let status_hints = tree.insert(Some(status_trailing), status_row(4.0));
         for (shortcut, what) in KEY_HINTS {
@@ -1196,7 +1196,9 @@ impl RepoBrowser {
                     self.tree.insert(
                         Some(self.comparison_host),
                         PullDownButton::new(format!("比較元: {}", self.comparison_name()), items)
-                            .control_size(ControlSize::Small),
+                            .control_size(crate::chrome::controls::control_size(
+                                ControlSize::Small,
+                            )),
                     ),
                 );
             }
@@ -1553,7 +1555,7 @@ impl RepoBrowser {
             let selected = panes.iter().position(|p| p.pane_id == pane.pane_id);
             let labels = panes.iter().map(|p| format!("#{} {}", p.pane_id, p.name));
             let seg = SegmentedControl::new(labels, SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                 .with_selected(&selected.into_iter().collect::<Vec<_>>());
             self.target_seg = Some(self.tree.insert(Some(self.target_host), seg));
         }
@@ -4456,8 +4458,8 @@ mod tests {
 
     // ── Live-mode regression tests driven through a fake channel ─────────────
 
+    use crate::chrome::tag::Tag;
     use crate::live::{Snapshot, TestFeed, test_channel};
-    use noa_gpui_core::widgets::Tag;
 
     const CWD: &str = "/repo";
 

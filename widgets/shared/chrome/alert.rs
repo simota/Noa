@@ -2,10 +2,11 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, LengthPercentage, Rect as LayoutRect, Size as LayoutSize, auto,
     length, percent,
 };
-use noa_gpui_core::widgets::{Container, Label, ScrollView, Tag};
+use noa_gpui_core::widgets::{Container, Label, ScrollView};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use super::look::Look;
+use super::tag::Tag;
 use super::text::Text;
 
 const MOST_LINES: f32 = 4.0;

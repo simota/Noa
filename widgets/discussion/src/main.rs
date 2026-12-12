@@ -13,7 +13,9 @@ mod chrome {
     pub mod link;
     pub mod look;
     pub mod readonly;
+    pub mod series;
     pub mod status;
+    pub mod tag;
     pub mod text;
     pub mod toast;
 }

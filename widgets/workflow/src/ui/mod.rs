@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, Tag, TextArea, TextChanged, TextField, TextView, Tone,
+    SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, TextView, Tone,
 };
 use noa_gpui_core::{
     Event, Key, Length, Message, PointerButton, Role, Style, StylePatch, UiTree, WidgetId,
@@ -33,10 +33,11 @@ use crate::chrome::header::{self, Header};
 use crate::chrome::link;
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::status::{self, Presence, StatusBar};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 
 const SCREEN_NAME: &str = "Workflow";
-const STATUS_WIDTH: (f32, f32) = (140.0, 360.0);
+const STATUS_WIDTH: (f32, f32) = (0.0, 360.0);
 
 struct Chrome {
     band: Header,
@@ -1521,7 +1522,11 @@ impl WorkflowScreen {
                     .unwrap_or(0);
                 let provider = self.tree.insert(
                     Some(host),
-                    PopUpButton::new(AgentChoice::PROVIDERS).selected_index(selected),
+                    PopUpButton::new(AgentChoice::PROVIDERS)
+                        .control_size(crate::chrome::controls::control_size(
+                            noa_gpui_core::widgets::ControlSize::Regular,
+                        ))
+                        .selected_index(selected),
                 );
                 self.tree.set_accessible_label(provider, "担当エージェント");
                 self.fields.push((provider, Field::Provider));
@@ -1543,6 +1548,9 @@ impl WorkflowScreen {
                 let effort = self.tree.insert(
                     Some(host),
                     PopUpButton::new(std::iter::once("CLIの既定").chain(levels.iter().copied()))
+                        .control_size(crate::chrome::controls::control_size(
+                            noa_gpui_core::widgets::ControlSize::Regular,
+                        ))
                         .selected_index(selected),
                 );
                 self.tree.set_accessible_label(effort, "推論の強さ");

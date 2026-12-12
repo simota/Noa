@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use noa_gpui_core::widgets::{Label, Tag};
+use noa_gpui_core::widgets::Label;
 use noa_gpui_core::{Event, Key, Modifiers};
 use noa_gpui_scene::Size;
 
@@ -10,6 +10,7 @@ use agent_usage::model::{Agent, format};
 use super::charts::{Dot, Gauge};
 use super::style::CellText;
 use super::*;
+use crate::chrome::tag::Tag;
 use crate::demo;
 
 /// The demo's data, with the sources (and the report) a test wants,

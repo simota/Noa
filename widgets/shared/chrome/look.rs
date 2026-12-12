@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 
-use noa_gpui_core::theme::{TEXT_CONTRAST, mix, over, readable};
-use noa_gpui_core::widgets::{Label, Tag, Tone};
+use noa_gpui_core::widgets::{Label, Tone};
 use noa_gpui_core::{Paint, Role, Theme, UiTree, WidgetId};
-use noa_gpui_scene::Color;
 
+use super::tag::Tag;
+pub use super::tag::tone_ink;
 use super::text::{STRONG, Text};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,29 +52,12 @@ pub fn state_mark(tree: &mut UiTree, parent: WidgetId, look: Look) -> WidgetId {
     }
 }
 
-pub fn tone_ink(theme: &Theme, tone: Tone) -> Color {
-    let (base, toward_text) = match tone {
-        Tone::Neutral => return theme.text,
-        Tone::Accent => (theme.accent, 0.15),
-        Tone::Warning => (theme.warning, 0.6),
-        Tone::Success => (theme.success, 0.3),
-        Tone::Critical => (theme.critical, 0.3),
-    };
-    let surface = over(theme.surface, theme.background);
-    let grounds = [theme.background, surface, over(theme.surface_alt, surface)];
-    readable(
-        mix(base, theme.text, toward_text),
-        theme.text,
-        &grounds,
-        TEXT_CONTRAST,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chrome::tag::grounds;
     use noa_gpui_core::Appearance;
-    use noa_gpui_core::theme::{Design, contrast};
+    use noa_gpui_core::theme::{Design, TEXT_CONTRAST, contrast};
     use noa_gpui_core::widgets::Container;
 
     #[test]
@@ -82,11 +65,9 @@ mod tests {
         for design in Design::ALL {
             for appearance in [Appearance::Light, Appearance::Dark] {
                 let theme = Theme::new(design, appearance);
-                let surface = over(theme.surface, theme.background);
-                let grounds = [theme.background, surface, over(theme.surface_alt, surface)];
                 for tone in [Tone::Accent, Tone::Success, Tone::Warning, Tone::Critical] {
                     let ink = tone_ink(&theme, tone);
-                    for ground in grounds {
+                    for ground in grounds(&theme) {
                         let ratio = contrast(ink, ground);
                         assert!(
                             ratio >= TEXT_CONTRAST,

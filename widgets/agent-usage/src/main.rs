@@ -11,6 +11,7 @@ mod chrome {
     pub mod controls;
     pub mod header;
     pub mod status;
+    pub mod tag;
     pub mod text;
 }
 

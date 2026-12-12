@@ -77,7 +77,8 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     caption(tree, recipients_host, "宛先");
     let recipients = tree.insert(
         Some(recipients_host),
-        PopUpButton::new(["全員"]).control_size(ControlSize::Small),
+        PopUpButton::new(["全員"])
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
     let field = tree.insert(Some(row), Container::new(fill()));
     let area = tree.insert(
@@ -139,7 +140,8 @@ pub(super) fn sync(tree: &mut UiTree, parts: &mut Parts, session: &Session, text
     let labels: Vec<String> = choices(session).into_iter().map(|(l, _)| l).collect();
     parts.recipients = tree.insert(
         Some(parts.recipients_host),
-        PopUpButton::new(labels).control_size(ControlSize::Small),
+        PopUpButton::new(labels)
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
 }
 

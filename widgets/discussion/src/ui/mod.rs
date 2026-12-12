@@ -31,11 +31,11 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, Toggled, Tone,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
-use noa_gpui_scene::{Color, Size};
+use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
 use discussion::model::types::{
@@ -48,6 +48,7 @@ use discussion::store::Summary;
 use crate::chrome::controls::control_size;
 use crate::chrome::header::{self, Header};
 use crate::chrome::status::{self, StatusBar};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::{Channel, Command, Link, Snapshot};
@@ -137,7 +138,7 @@ pub enum Action {
 
 const SCREEN_NAME: &str = "Discussion";
 
-const STATUS_SENTENCE_WIDTH: (f32, f32) = (140.0, 320.0);
+const STATUS_SENTENCE_WIDTH: (f32, f32) = (0.0, 320.0);
 
 fn hold_label(on: bool) -> &'static str {
     if on {
@@ -1374,18 +1375,22 @@ pub(crate) fn author_name(author: &Author) -> String {
     }
 }
 
-pub(crate) fn author_color(session: &Session, author: &Author) -> noa_gpui_core::Paint {
-    let color = match author {
+pub(crate) fn author_color(
+    theme: &noa_gpui_core::Theme,
+    session: &Session,
+    author: &Author,
+) -> noa_gpui_core::Paint {
+    let agent = match author {
         Author::User => return Role::Text.into(),
-        Author::Part(part) if part.as_str() == MODERATOR_ID => Color::hex(0x64d2ff),
+        Author::Part(part) if part.as_str() == MODERATOR_ID => "noa",
         Author::Part(part) => match session.participant(part).map(|p| p.kind) {
-            Some(AgentKind::Claude) => Color::hex(0xe8936b),
-            Some(AgentKind::Codex) => Color::hex(0x5fd4a8),
-            Some(AgentKind::Agy) => Color::hex(0x8ab4f8),
-            None => Color::hex(0x8e8e93),
+            Some(AgentKind::Claude) => "claude",
+            Some(AgentKind::Codex) => "codex",
+            Some(AgentKind::Agy) => "agy",
+            None => return Role::Muted.into(),
         },
     };
-    color.into()
+    crate::chrome::series::ink(theme, crate::chrome::series::of_agent(agent)).into()
 }
 
 /// Every issue at or below `root`.

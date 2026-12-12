@@ -1,11 +1,18 @@
 use noa_gpui_core::style::{
-    AlignItems, FlexDirection, FlexWrap, LengthPercentage, Rect as LayoutRect, Size as LayoutSize,
-    auto, length, percent,
+    AlignItems, FlexDirection, LengthPercentage, Rect as LayoutRect, Size as LayoutSize, auto,
+    length, percent,
 };
-use noa_gpui_core::widgets::{Container, Label, Tag, Tone, Truncation};
+use noa_gpui_core::widgets::{Container, Label, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
+use super::tag::Tag;
 use super::text::Text;
+
+/// What gives way first when the bar is short: the presence sentence shrinks to its
+/// floor before the notice (the current processing state) is cut. The later factor
+/// stays 1: below 1, flexbox hands a lone shrinking item only part of the overflow.
+const SENTENCE_GIVES_WAY: f32 = 1000.0;
+const NOTICE_GIVES_WAY: f32 = 1.0;
 
 const DEMO: &str = "デモ";
 const FOCUS_RING: f32 = 3.0;
@@ -38,11 +45,16 @@ pub struct StatusBar {
     pub notice: WidgetId,
 }
 
+/// One line: presence word and sentence, notice, then the trailing slot (returned)
+/// for controls. `sentence` is (floor, max) at 100 % text: the presence sentence
+/// keeps `floor` even when the notice must be cut (0 when the notice carries the
+/// current state) and takes at most `max`.
 pub fn status_bar(
     tree: &mut UiTree,
     parent: WidgetId,
-    sentence_width: (f32, f32),
+    sentence: (f32, f32),
 ) -> (StatusBar, WidgetId) {
+    let (floor, max) = sentence;
     let bar = tree.insert(
         Some(parent),
         Container::new(Style {
@@ -73,7 +85,6 @@ pub fn status_bar(
         Some(bar),
         Container::new(Style {
             flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
             align_items: AlignItems::CENTER,
             gap: gap(10.0),
             flex_grow: 1.0,
@@ -87,13 +98,12 @@ pub fn status_bar(
         }),
     );
     let badge = tree.insert(Some(leading), Tag::new(DEMO).tone(Tone::Neutral));
-    let (min, max) = sentence_width;
     let sentence_slot = tree.insert(
         Some(leading),
         Container::new(Style {
-            flex_shrink: 1.0,
+            flex_shrink: SENTENCE_GIVES_WAY,
             min_size: LayoutSize {
-                width: length(crate::appearance::font(min)),
+                width: length(crate::appearance::font(floor)),
                 height: auto(),
             },
             max_size: LayoutSize {
@@ -101,7 +111,8 @@ pub fn status_bar(
                 height: auto(),
             },
             ..Default::default()
-        }),
+        })
+        .clip(true),
     );
     let sentence = tree.insert(
         Some(sentence_slot),
@@ -111,8 +122,7 @@ pub fn status_bar(
         Some(leading),
         Container::new(Style {
             flex_grow: 1.0,
-            flex_shrink: 1.0,
-            flex_basis: length(0.0),
+            flex_shrink: NOTICE_GIVES_WAY,
             min_size: LayoutSize {
                 width: length(0.0),
                 height: auto(),
@@ -264,6 +274,51 @@ mod tests {
     }
 
     #[test]
+    fn the_notice_keeps_its_words_and_nothing_is_drawn_over_another() {
+        let (mut tree, root) = window();
+        let (bar, trailing) = status_bar(&mut tree, root, (0.0, 360.0));
+        let demo = Presence::demo("組み込みのデータです。実エージェントは起動しません");
+        let notice = "R1 (独立レビュー) · 完了";
+        show_status(&mut tree, &bar, Some(&demo), notice);
+        tree.insert(Some(trailing), Button::new("ラウンドごとに停止"));
+        tree.insert(Some(trailing), Button::new("終了"));
+        let mut text = TextStore::new(Default::default());
+        for width in [720.0, 600.0, 480.0] {
+            tree.prepare(Size::new(width, 300.0), &mut text);
+            let shown = tree
+                .get::<Label>(bar.notice)
+                .unwrap()
+                .shown_text()
+                .to_owned();
+            assert_eq!(shown, notice, "at {width}");
+            let rect = |id| tree.window_rect(id).unwrap();
+            let line = tree.parent(trailing).unwrap();
+            let height = tree.layout(line).unwrap().rect.height;
+            let (badge, sentence, notice, trailing) = (
+                rect(bar.badge),
+                rect(tree.parent(bar.sentence).unwrap()),
+                rect(tree.parent(bar.notice).unwrap()),
+                rect(trailing),
+            );
+            assert!(badge.x + badge.width <= sentence.x + 0.5, "at {width}");
+            assert!(sentence.x + sentence.width <= notice.x + 0.5, "at {width}");
+            assert!(notice.x + notice.width <= trailing.x + 0.5, "at {width}");
+            assert!(trailing.x + trailing.width <= width + 0.5, "at {width}");
+            if let Some(drawn) = tree.visible_rect(bar.sentence) {
+                assert!(
+                    drawn.x + drawn.width <= notice.x + 0.5,
+                    "at {width}: {drawn:?}"
+                );
+            }
+            for part in [badge, sentence, notice, trailing] {
+                assert!(part.height <= height, "one line at {width}: {part:?}");
+            }
+        }
+        let sentence = tree.get::<Label>(bar.sentence).unwrap();
+        assert_ne!(sentence.shown_text(), sentence.text());
+    }
+
+    #[test]
     fn the_trailing_actions_stay_in_a_narrow_window() {
         let (mut tree, root) = window();
         let (bar, trailing) = status_bar(&mut tree, root, (140.0, 360.0));
@@ -282,5 +337,24 @@ mod tests {
         assert!(notice.text().starts_with("通知"));
         let sentence = tree.get::<Label>(bar.sentence).unwrap();
         assert!(sentence.shown_text().starts_with("理由"));
+    }
+
+    #[test]
+    fn a_kept_sentence_holds_its_floor_and_draws_over_nothing() {
+        let (mut tree, root) = window();
+        let (bar, trailing) = status_bar(&mut tree, root, (140.0, 360.0));
+        let presence = Presence::new("未接続", Tone::Critical, "理由".repeat(60));
+        show_status(&mut tree, &bar, Some(&presence), &"通知".repeat(80));
+        tree.insert(Some(trailing), Button::new("再接続"));
+        let mut text = TextStore::new(Default::default());
+        tree.prepare(Size::new(560.0, 300.0), &mut text);
+        let sentence = tree
+            .window_rect(tree.parent(bar.sentence).unwrap())
+            .unwrap();
+        let notice = tree.window_rect(tree.parent(bar.notice).unwrap()).unwrap();
+        let trailing = tree.window_rect(trailing).unwrap();
+        assert!(sentence.width >= 140.0 - 0.5, "{sentence:?}");
+        assert!(sentence.x + sentence.width <= notice.x + 0.5);
+        assert!(notice.x + notice.width <= trailing.x + 0.5);
     }
 }

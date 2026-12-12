@@ -17,14 +17,14 @@ use std::process::Command as OsCommand;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use crate::chrome::tag::Tag;
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, LengthPercentage, Overflow, Point as LayoutPoint,
     Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, MenuChosen, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag, TextChanged, Toggled,
-    Tone,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, TextChanged, Toggled, Tone,
 };
 use noa_gpui_core::{Message as UiMessage, Role, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
@@ -137,7 +137,7 @@ pub enum Action {
 
 const SCREEN_NAME: &str = "Competition";
 
-const STATUS_SENTENCE_WIDTH: (f32, f32) = (140.0, 320.0);
+const STATUS_SENTENCE_WIDTH: (f32, f32) = (0.0, 320.0);
 
 const CENTER_VIEWS: [(&str, CenterTab); 3] = [
     ("成果物を比較", CenterTab::Compare),

@@ -6,7 +6,10 @@ mod appearance;
 mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
+    pub mod controls;
     pub mod emphasis;
+    pub mod tag;
+    pub mod text;
 }
 mod demo;
 mod ui;

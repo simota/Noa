@@ -14,7 +14,7 @@ mod style;
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Kbd, Label, Pressable, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, Tag, TextArea, TextChanged, TextField, TextSubmitted, Tone,
+    SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, TextSubmitted, Tone,
 };
 use noa_gpui_core::{
     Appearance, Event, Key, Message, Modifiers, Paint, Role, Style, Theme, UiTree, Widget as _,
@@ -37,6 +37,7 @@ use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::header::Header;
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::status::{Presence, StatusBar, show_status, status_bar};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 pub use backend::{Action, Backend, Live, State};
 use form::{Form, Kind as FormKind, Outcome};

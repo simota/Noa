@@ -1224,7 +1224,10 @@ pub(crate) mod tests {
             let made = made(&top, &store, "run-1");
             git_in(&made.path, &["update-index", flag, "tracked.txt"]);
             std::fs::write(made.path.join("tracked.txt"), "hidden edit").unwrap();
-            assert!(summarize(&made).error.is_some(), "{flag} hid a change summary");
+            assert!(
+                summarize(&made).error.is_some(),
+                "{flag} hid a change summary"
+            );
         }
     }
 

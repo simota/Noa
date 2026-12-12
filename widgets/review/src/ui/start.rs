@@ -24,7 +24,7 @@ use review::model::types::{
 };
 use review::store::Listed;
 
-use super::{Action, caption, clear_children, gap, spacer, tag};
+use super::{Action, caption, clear_children, gap, note, spacer, tag};
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::{Look, state_mark};
 use crate::installed::Installed;
@@ -1013,9 +1013,13 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(panel_foot),
         Button::new("＋ レビュアーを追加").control_size(ControlSize::Small),
     );
-    tree.insert(
-        Some(panel_foot),
-        Text::Note.label("同じエージェントの2体目以降は claude-2 … として参加します"),
+    // The note takes the width the button leaves and wraps in it (at a
+    // large text size it would run past the card on one line).
+    let numbering = tree.insert(Some(panel_foot), Container::new(super::fill()));
+    note(
+        tree,
+        numbering,
+        "同じエージェントの2体目以降は claude-2 … として参加します",
     );
 
     let rounds_col = section(tree, card, "ラウンド上限");
@@ -1029,9 +1033,10 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(rounds_row),
         rounds_input(MAX_MAX_ROUNDS, DEFAULT_MAX_ROUNDS),
     );
-    caption(
+    let rounds_note = tree.insert(Some(rounds_row), Container::new(super::fill()));
+    note(
         tree,
-        rounds_row,
+        rounds_note,
         "R1 は独立レビュー、R2 以降は相互検証。最終ラウンドでリードが総合判定を出します",
     );
 
@@ -1276,11 +1281,12 @@ fn insert_row(
         Some(top),
         Button::new("削除").control_size(ControlSize::Small),
     );
+    // Wraps: at a large text size the free text goes under the menu
+    // rather than past the card.
     let bottom = tree.insert(
         Some(host),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(6.0)),
+        Container::wrapping_row(crate::appearance::space(6.0), crate::appearance::space(6.0))
+            .align_items(AlignItems::CENTER),
     );
     caption(tree, bottom, "観点");
     let (lens_index, custom_text) = match &choice.lens {

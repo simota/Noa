@@ -19,7 +19,7 @@ use noa_gpui_core::{Role, Style, Theme, UiTree, WidgetId};
 use crate::chrome::controls::control_size;
 use crate::chrome::destructive;
 use crate::chrome::emphasis::{self, Emphasis};
-use crate::chrome::look::Look;
+use crate::chrome::look::{Look, state_mark};
 use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 use crate::fleet::{Fleet, Scope, Status, Worker, one_line};
@@ -40,7 +40,7 @@ const STATUS_WIDTH: f32 = 112.0;
 const META_WIDTH: f32 = 168.0;
 const ACTION_WIDTH: f32 = 104.0;
 const TASK_MIN_WIDTH: f32 = 280.0;
-const FOLDED_STATUS_WIDTH: f32 = 64.0;
+const FOLDED_STATUS_WIDTH: f32 = 76.0;
 const FOLDED_ACTION_WIDTH: f32 = 88.0;
 const PANEL_PADDING: f32 = 10.0;
 
@@ -542,12 +542,7 @@ fn columns(
     let pane = worker.pane;
     let status = worker.status();
     let state = column(tree, row, STATUS_WIDTH);
-    tree.insert(
-        Some(state),
-        status_look(status)
-            .text(theme, Text::Body)
-            .truncation(Truncation::Tail),
-    );
+    status_mark(tree, state, theme, status);
     let qualifiers = qualifiers(worker);
     if !qualifiers.is_empty() {
         tree.insert(Some(state), line(qualifiers, Text::Note));
@@ -600,12 +595,7 @@ fn folded_columns(
         Some(first),
         Container::new(fixed_width(crate::appearance::font(FOLDED_STATUS_WIDTH))),
     );
-    tree.insert(
-        Some(status),
-        status_look(worker.status())
-            .text(theme, Text::Body)
-            .truncation(Truncation::Tail),
-    );
+    status_mark(tree, status, theme, worker.status());
     let task = tree.insert(Some(first), Container::new(fill_remaining()));
     tree.insert(Some(task), task_line(worker));
     let second = tree.insert(Some(work), line_row());
@@ -614,6 +604,21 @@ fn folded_columns(
     let rest = tree.insert(Some(second), Container::new(fill_remaining()));
     let id = tree.insert(Some(rest), line(folded_text(fleet, worker), Text::Note));
     reg.pulses.push((id, Pulse::RowFolded(pane)));
+}
+
+/// A row's state: a tag in the warning or critical tone for one that waits
+/// on a person, else the muted word (`state_mark`).
+fn status_mark(tree: &mut UiTree, parent: WidgetId, theme: &Theme, status: Status) {
+    let look = status_look(status);
+    if look.needs_attention() {
+        let slot = tree.insert(Some(parent), Container::row());
+        state_mark(tree, slot, look);
+    } else {
+        tree.insert(
+            Some(parent),
+            look.text(theme, Text::Body).truncation(Truncation::Tail),
+        );
+    }
 }
 
 fn work_column(tree: &mut UiTree, row: WidgetId) -> WidgetId {

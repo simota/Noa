@@ -119,7 +119,8 @@ fn hub_waiting(tree: &UiTree, id: WidgetId, title: &str) -> Option<usize> {
         if is_hub {
             let waiting = children
                 .iter()
-                .filter_map(|c| tree.get::<Tag>(*c))
+                .flat_map(|c| std::iter::once(*c).chain(tree.children(*c).iter().copied()))
+                .filter_map(|c| tree.get::<Tag>(c))
                 .find_map(|t| t.text().strip_prefix("要対応 ")?.parse().ok());
             return Some(waiting.unwrap_or(0));
         }

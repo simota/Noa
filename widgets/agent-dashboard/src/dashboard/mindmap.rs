@@ -336,14 +336,20 @@ fn root_hub(tree: &mut UiTree, row: WidgetId, info: HubInfo<'_>) -> WidgetId {
         Text::Heading.label(title).truncation(Truncation::Tail),
     );
     caption(tree, hub, count);
-    if waiting > 0 {
-        tree.insert(
+    if waiting > 0 || warning.is_some() {
+        let tags = tree.insert(
             Some(hub),
-            Tag::new(format!("要対応 {waiting}")).tone(Tone::Warning),
+            Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-    }
-    if let Some(warning) = warning {
-        tree.insert(Some(hub), Tag::new(warning).tone(Tone::Warning));
+        if waiting > 0 {
+            tree.insert(
+                Some(tags),
+                Tag::new(format!("要対応 {waiting}")).tone(Tone::Warning),
+            );
+        }
+        if let Some(warning) = warning {
+            tree.insert(Some(tags), Tag::new(warning).tone(Tone::Warning));
+        }
     }
     hub
 }

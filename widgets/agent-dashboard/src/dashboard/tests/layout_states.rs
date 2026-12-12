@@ -16,8 +16,11 @@ fn shown_rows(dashboard: &Dashboard) -> Vec<(WidgetId, u64)> {
         .collect()
 }
 
+/// The label or tag under `id` that says `wanted`.
 fn label_under(tree: &UiTree, id: WidgetId, wanted: &str) -> Option<WidgetId> {
-    if tree.get::<Label>(id).is_some_and(|l| l.text() == wanted) {
+    if tree.get::<Label>(id).is_some_and(|l| l.text() == wanted)
+        || tree.get::<Tag>(id).is_some_and(|t| t.text() == wanted)
+    {
         return Some(id);
     }
     tree.children(id)
@@ -25,8 +28,9 @@ fn label_under(tree: &UiTree, id: WidgetId, wanted: &str) -> Option<WidgetId> {
         .find_map(|child| label_under(tree, *child, wanted))
 }
 
+/// The colour of the text drawn inside `id` (a label, or a tag's word).
 fn drawn_text_color(dashboard: &Dashboard, id: WidgetId) -> Color {
-    let [x, y, _, h] = rect(&dashboard.tree, id);
+    let [x, y, w, h] = rect(&dashboard.tree, id);
     dashboard
         .display_list()
         .commands()
@@ -34,7 +38,7 @@ fn drawn_text_color(dashboard: &Dashboard, id: WidgetId) -> Color {
         .rev()
         .find_map(|command| match command {
             DrawCommand::Text { rect, color, .. }
-                if (rect.x - x).abs() <= 0.5 && rect.y >= y - 0.5 && rect.y <= y + h =>
+                if rect.x >= x - 0.5 && rect.x <= x + w && rect.y >= y - 0.5 && rect.y <= y + h =>
             {
                 Some(*color)
             }
@@ -43,16 +47,17 @@ fn drawn_text_color(dashboard: &Dashboard, id: WidgetId) -> Color {
         .expect("the label is drawn")
 }
 
+/// The narrowest window the drawer still lies beside the list in (at 720
+/// px it takes the list's place: `details::a_narrow_window_shows_the_drawer_in_place_of_the_list`).
 #[test]
 fn a_narrow_window_with_the_drawer_keeps_each_rows_status_and_button_in_the_row() {
-    let small = Size::new(720.0, 640.0);
+    let small = Size::new(1100.0, 700.0);
     let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
     assert!(
         !dashboard.view.folded,
         "1440 px lays the rows out in columns"
     );
     dashboard.prepare(small, &mut text);
-    assert!(dashboard.view.folded, "720 px folds the rows");
     let first = rows_of(&dashboard)[0];
     dashboard.select(Some(first), &mut text);
     let space = Event::KeyDown {
@@ -62,6 +67,7 @@ fn a_narrow_window_with_the_drawer_keeps_each_rows_status_and_button_in_the_row(
     dashboard.dispatch(space, &mut text);
     dashboard.prepare(small, &mut text);
     assert!(dashboard.registry.drawer.is_some(), "the drawer is open");
+    assert!(dashboard.view.folded, "beside the drawer the rows fold");
 
     let shown = shown_rows(&dashboard);
     assert!(!shown.is_empty());

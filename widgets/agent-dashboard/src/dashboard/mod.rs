@@ -49,7 +49,7 @@ mod timeline;
 use filter::Filter;
 use gantt::TimeScale;
 use header::{HeaderParts, match_text};
-use keymap::{Action, Mode, Route};
+use keymap::{Action, HelpScroll, Mode, Route};
 use list::RowAction;
 use mindmap::MapAxis;
 use pager::ListParts;
@@ -229,6 +229,9 @@ const DRAWER_WIDTH: f32 = 384.0;
 /// The accent edge of the selected row.
 const SELECTED_EDGE: f32 = 2.0;
 const HELP_WIDTH: f32 = 520.0;
+/// How far ↑ and ↓ move the help's list at 100 % text: about one of its
+/// rows.
+const HELP_LINE_STEP: f32 = 32.0;
 /// The room the help leaves to the window's edges, each side.
 const HELP_MARGIN: f32 = 16.0;
 /// Where `cancel_press` lets go of a press: outside the window, over no
@@ -459,6 +462,8 @@ pub struct Registry {
     scale_control: Option<WidgetId>,
     /// The help overlay and its 閉じる.
     help: Option<(WidgetId, WidgetId)>,
+    /// The help's list of keys, which scrolls.
+    help_scroll: Option<WidgetId>,
 }
 
 impl Registry {
@@ -1908,8 +1913,9 @@ impl Dashboard {
             Placement::Center,
             OverlayOptions::MODAL,
         );
-        let close = help::build(&mut self.tree, root);
+        let (scroll, close) = help::build(&mut self.tree, root);
         self.registry.help = Some((root, close));
+        self.registry.help_scroll = Some(scroll);
         // What lies under the help — the screen and the drawer — is
         // disabled while it is open. The modal overlay keeps pointer and
         // keys from it, but assistive technology acts on a widget directly
@@ -1935,9 +1941,40 @@ impl Dashboard {
         for root in std::mem::take(&mut self.shielded) {
             self.tree.set_enabled(root, true);
         }
+        self.registry.help_scroll = None;
         if let Some((root, _)) = self.registry.help.take() {
             self.tree.close_overlay(root, text);
         }
+    }
+
+    /// Moves the help's list of keys by `step`, within its content: the
+    /// keyboard reads all of it in a window too short to show it whole.
+    fn scroll_help(&mut self, step: HelpScroll, text: &mut TextStore) {
+        let Some(scroll) = self.registry.help_scroll else {
+            return;
+        };
+        let Some(layout) = self.tree.layout(scroll) else {
+            return;
+        };
+        let view = layout.rect.height;
+        let end = (layout.content_size.height - view).max(0.0);
+        let line = crate::appearance::font(HELP_LINE_STEP);
+        let page = (view - line).max(line);
+        let Some(now) = self.tree.get::<ScrollView>(scroll).map(ScrollView::offset) else {
+            return;
+        };
+        let to = match step {
+            HelpScroll::LineUp => now - line,
+            HelpScroll::LineDown => now + line,
+            HelpScroll::PageUp => now - page,
+            HelpScroll::PageDown => now + page,
+            HelpScroll::Start => 0.0,
+            HelpScroll::End => end,
+        }
+        .clamp(0.0, end);
+        self.tree
+            .update::<ScrollView, _>(scroll, |s, cx| s.set_offset(cx, to));
+        self.lay_out_again(text);
     }
 
     /// Asks the feed for the screen tail of the drawer's worker, when it
@@ -2652,6 +2689,7 @@ impl Dashboard {
             Action::ClearFilter => self.clear_filter(text),
             Action::CommitFilter => {}
             Action::CloseHelp => self.close_help(text),
+            Action::ScrollHelp(step) => self.scroll_help(step, text),
         }
     }
 

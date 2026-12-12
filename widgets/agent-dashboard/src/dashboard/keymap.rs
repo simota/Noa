@@ -51,6 +51,20 @@ pub(super) enum Action {
     ClearFilter,
     CommitFilter,
     CloseHelp,
+    /// Moves the help's list of keys (it scrolls when the window is too
+    /// short for it).
+    ScrollHelp(HelpScroll),
+}
+
+/// How far a key moves the help's list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HelpScroll {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Start,
+    End,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +110,9 @@ const NEXT: &str = "次のワーカーを選ぶ";
 const PREV: &str = "前のワーカーを選ぶ";
 const MOVE: &str = "入力したまま選択を動かす";
 const CLOSE_HELP: &str = "ヘルプを閉じる";
+const HELP_LINE: &str = "ヘルプを 1 行ずつ送る";
+const HELP_PAGE: &str = "ヘルプを 1 画面ずつ送る";
+const HELP_ENDS: &str = "ヘルプの先頭・末尾へ";
 /// The three scope keys share one help row (one keycap, 1–3), so every row
 /// fits the smallest window. 4 and 5 are bound to nothing.
 const SCOPES: &str = "表示の切替（現在・要対応・終了）";
@@ -224,6 +241,48 @@ pub(super) const BINDINGS: &[Binding] = &[
     bind(Filter, K(Key::ArrowUp), &["↑"], Prev, MOVE),
     bind(Help, K(Key::Escape), &["Esc"], CloseHelp, CLOSE_HELP),
     bind(Help, T("?"), &["?"], CloseHelp, CLOSE_HELP),
+    bind(
+        Help,
+        K(Key::ArrowUp),
+        &["↑"],
+        ScrollHelp(HelpScroll::LineUp),
+        HELP_LINE,
+    ),
+    bind(
+        Help,
+        K(Key::ArrowDown),
+        &["↓"],
+        ScrollHelp(HelpScroll::LineDown),
+        HELP_LINE,
+    ),
+    bind(
+        Help,
+        K(Key::PageUp),
+        &["PgUp"],
+        ScrollHelp(HelpScroll::PageUp),
+        HELP_PAGE,
+    ),
+    bind(
+        Help,
+        K(Key::PageDown),
+        &["PgDn"],
+        ScrollHelp(HelpScroll::PageDown),
+        HELP_PAGE,
+    ),
+    bind(
+        Help,
+        K(Key::Home),
+        &["Home"],
+        ScrollHelp(HelpScroll::Start),
+        HELP_ENDS,
+    ),
+    bind(
+        Help,
+        K(Key::End),
+        &["End"],
+        ScrollHelp(HelpScroll::End),
+        HELP_ENDS,
+    ),
 ];
 
 /// No modifier held: `Modifiers::default()` and `Modifiers::on_apple()` both

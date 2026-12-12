@@ -11,8 +11,8 @@ use noa_gpui_text::TextStore;
 
 use super::avatar::Avatar;
 use super::{
-    Action, ActivityFilter, EmberScreen, Ids, NOT_GIT, Page, Preview, Suggestion, excerpt, runcard,
-    scope_description, style, visible,
+    Action, ActivityFilter, EmberScreen, Ids, NOT_GIT, Page, Preview, Suggestion, artifact_title,
+    excerpt, runcard, scope_description, style, visible,
 };
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::status::{self, Presence};
@@ -1235,16 +1235,19 @@ impl EmberScreen {
         self.tree.set_hidden(self.ids.request_form, !form);
         self.tree.set_hidden(self.ids.new_request, form);
         self.tree.set_hidden(self.ids.close_request, draft || empty);
-        if let Some(Preview::Confirm(command)) = &self.preview {
+        if let Some(Preview::Confirm(command, name)) = &self.preview {
             let title = match command {
                 ember::model::Command::DeleteRun { .. } => "依頼と成果物を削除",
                 ember::model::Command::DeleteMemory { .. } => "記憶を削除",
                 _ => "会話と依頼を削除",
             };
+            let accessible = format!("{title}: {name}");
             self.tree
                 .update::<Button, _>(self.ids.preview_confirm, |button, cx| {
                     button.set_label(cx, title)
                 });
+            self.tree
+                .set_accessible_label(self.ids.preview_confirm, accessible);
         }
         for page in Page::ALL {
             self.tree.set_hidden(
@@ -1278,7 +1281,7 @@ impl EmberScreen {
         );
         self.tree.set_hidden(
             self.ids.preview_confirm,
-            !matches!(self.preview, Some(Preview::Confirm(_))),
+            !matches!(self.preview, Some(Preview::Confirm(..))),
         );
         self.tree.set_hidden(
             self.ids.share_panel,
@@ -1646,11 +1649,7 @@ impl EmberScreen {
                     if run.archived { " · 保管済み" } else { "" }
                 ),
             );
-            let title = run
-                .artifact
-                .as_ref()
-                .map(|artifact| artifact.title.as_str())
-                .filter(|title| !title.trim().is_empty());
+            let title = artifact_title(&run);
             label(
                 &mut self.tree,
                 card,

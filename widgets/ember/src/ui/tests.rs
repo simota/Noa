@@ -2528,7 +2528,7 @@ fn delayed_previews_do_not_replace_navigation_or_a_newer_preview() {
                 "{kind}: {changed}"
             );
             if changed == "confirmation" {
-                assert!(matches!(screen.preview, Some(Preview::Confirm(_))));
+                assert!(matches!(screen.preview, Some(Preview::Confirm(..))));
             } else if changed == "preview" {
                 assert!(matches!(screen.preview, Some(Preview::Text)));
             } else {
@@ -2604,7 +2604,7 @@ fn clearing_conversation_confirms_all_removed_data_in_the_selected_scope() {
     assert!(body.contains("記憶"));
     assert!(matches!(
         screen.preview,
-        Some(Preview::Confirm(Command::ClearConversation { .. }))
+        Some(Preview::Confirm(Command::ClearConversation { .. }, _))
     ));
 }
 
@@ -3261,7 +3261,7 @@ fn deleting_a_memory_is_confirmed_and_escape_returns_to_its_button() {
     );
     assert!(matches!(
         screen.preview,
-        Some(Preview::Confirm(Command::DeleteMemory { .. }))
+        Some(Preview::Confirm(Command::DeleteMemory { .. }, _))
     ));
     screen.prepare(Size::new(720.0, 640.0), &mut text);
     use noa_gpui_core::Widget;
@@ -3433,5 +3433,177 @@ fn a_search_does_not_hide_the_attention_count_and_one_press_shows_what_it_hides(
         screen.tree.focused(),
         Some(screen.ids.activity_filters[3]),
         "focus lands on the 要確認 filter it switched to"
+    );
+}
+
+fn preview_text(screen: &EmberScreen) -> String {
+    screen
+        .tree
+        .get::<TextView>(screen.ids.preview_body)
+        .unwrap()
+        .text()
+        .to_owned()
+}
+
+fn confirm_name(screen: &EmberScreen) -> String {
+    screen
+        .tree
+        .accessible_label(screen.ids.preview_confirm)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn a_delete_confirmation_names_what_it_deletes_in_its_body_and_its_button() {
+    let (mut screen, mut text, _jobs) = preview_fixture();
+    let size = Size::new(720.0, 640.0);
+    let mut twin = screen.view.state.runs.last().unwrap().clone();
+    twin.id = "preview-twin".into();
+    screen.view.state.runs.push(twin);
+
+    // Two runs read 「保存された文書」: the short id tells them apart.
+    screen
+        .act(Action::DeleteRun("preview-source".into()), &mut text)
+        .unwrap();
+    screen.prepare(size, &mut text);
+    let body = preview_text(&screen);
+    assert!(
+        body.contains("「保存された文書」(preview-source)"),
+        "{body}"
+    );
+    assert!(!body.contains("preview-twin"), "{body}");
+    let name = confirm_name(&screen);
+    assert!(name.starts_with("依頼と成果物を削除"), "{name}");
+    assert!(
+        name.contains("「保存された文書」(preview-source)"),
+        "{name}"
+    );
+    screen.act(Action::ClosePreview, &mut text).unwrap();
+
+    // A title of its own needs no id.
+    screen
+        .view
+        .state
+        .runs
+        .retain(|run| run.id != "preview-twin");
+    screen
+        .act(Action::DeleteRun("preview-source".into()), &mut text)
+        .unwrap();
+    screen.prepare(size, &mut text);
+    assert!(preview_text(&screen).contains("対象: 「保存された文書」\n"));
+    assert_eq!(
+        confirm_name(&screen),
+        "依頼と成果物を削除: 「保存された文書」"
+    );
+    screen.act(Action::ClosePreview, &mut text).unwrap();
+
+    let memory = screen.view.state.memories[0].clone();
+    screen
+        .act(Action::DeleteMemory(memory.id.clone()), &mut text)
+        .unwrap();
+    screen.prepare(size, &mut text);
+    let name = confirm_name(&screen);
+    assert!(name.starts_with("記憶を削除: 「"), "{name}");
+    assert!(name.contains(&memory.text), "{name}");
+    assert!(
+        !name.contains(&memory.id),
+        "a memory of its own needs no id"
+    );
+    screen.act(Action::ClosePreview, &mut text).unwrap();
+
+    screen.act(Action::ClearConversation, &mut text).unwrap();
+    screen.prepare(size, &mut text);
+    assert_eq!(
+        confirm_name(&screen),
+        format!("会話と依頼を削除: {}", scope_description(&screen.scope))
+    );
+}
+
+#[test]
+fn a_held_space_or_return_never_confirms_and_leaving_drops_the_confirmation() {
+    let (mut screen, mut text, jobs) = preview_fixture();
+    let size = Size::new(720.0, 640.0);
+    screen.refresh_needed = true;
+    screen.prepare(size, &mut text);
+    let key = |key| Event::KeyDown {
+        key,
+        modifiers: Modifiers::default(),
+    };
+    let delete = screen
+        .actions
+        .iter()
+        .find(|(_, action)| *action == Action::DeleteRun("preview-source".into()))
+        .map(|(id, _)| *id)
+        .unwrap();
+    screen.tree.set_focus(Some(delete));
+    // Space held down repeats its key-down: it arms, then cancels, never confirms.
+    for press in 0..9 {
+        screen.dispatch(key(Key::Space), &mut text);
+        screen.prepare(size, &mut text);
+        if press % 2 == 0 {
+            assert!(matches!(screen.preview, Some(Preview::Confirm(..))));
+            assert_eq!(screen.tree.focused(), Some(screen.ids.preview_back));
+        } else {
+            assert!(screen.preview.is_none());
+            assert_eq!(screen.tree.focused(), Some(delete));
+        }
+    }
+    assert!(jobs.try_recv().is_err(), "a held Space sends nothing");
+
+    // Return does not confirm, even on the confirming button.
+    screen.tree.set_focus(Some(screen.ids.preview_confirm));
+    screen.dispatch(key(Key::Enter), &mut text);
+    assert!(matches!(screen.preview, Some(Preview::Confirm(..))));
+    assert!(jobs.try_recv().is_err(), "Return sends nothing");
+
+    // Another tab, another scope, or a target that is gone drops it.
+    screen.act(Action::Page(Page::Memory), &mut text).unwrap();
+    assert!(screen.preview.is_none());
+    screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+    screen
+        .act(Action::DeleteRun("preview-source".into()), &mut text)
+        .unwrap();
+    screen.select_scope(0);
+    assert!(screen.preview.is_none(), "a scope change drops it");
+    screen.select_scope(1);
+    screen
+        .act(Action::DeleteRun("preview-source".into()), &mut text)
+        .unwrap();
+    let mut view = screen.view.clone();
+    view.state.runs.retain(|run| run.id != "preview-source");
+    screen.receive(Update::View(view.clone()));
+    assert!(screen.preview.is_none(), "the target went away");
+    assert!(jobs.try_recv().is_err());
+
+    // One press sends exactly the named run, and the confirmation is used up.
+    screen.receive(Update::View({
+        let mut view = view;
+        view.state.runs = screen.view.state.runs.clone();
+        view.state.runs.push(ember::model::Run {
+            id: "preview-source".into(),
+            kind: RunKind::Document,
+            scope: screen.scope.clone(),
+            status: RunStatus::Completed,
+            objective: "保存された文書".into(),
+            ..Default::default()
+        });
+        view
+    }));
+    screen
+        .act(Action::DeleteRun("preview-source".into()), &mut text)
+        .unwrap();
+    screen.act(Action::Confirm, &mut text).unwrap();
+    match jobs.try_recv() {
+        Ok(Job::Command {
+            intent: Command::DeleteRun { run_id },
+            ..
+        }) => assert_eq!(run_id, "preview-source"),
+        _ => panic!("the confirmed deletion is sent"),
+    }
+    assert!(screen.preview.is_none());
+    screen.act(Action::Confirm, &mut text).unwrap();
+    assert!(
+        jobs.try_recv().is_err(),
+        "a second press sends nothing more"
     );
 }

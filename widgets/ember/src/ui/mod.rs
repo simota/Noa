@@ -216,7 +216,9 @@ enum Preview {
         scope: Scope,
     },
     Handoff(PathBuf),
-    Confirm(Command),
+    /// A deletion waiting for its confirming press: the command that is sent
+    /// and the name of what it deletes, both taken from the same target.
+    Confirm(Command, String),
 }
 
 struct Ids {
@@ -586,21 +588,31 @@ impl EmberScreen {
     }
 
     fn act(&mut self, action: Action, text: &mut TextStore) -> Result<(), String> {
-        let had_preview = self.preview.is_some();
+        let had_preview = self.preview_kind();
         let result = self.perform(action, text);
         self.moved_preview(had_preview);
         result
     }
 
+    /// Whether a preview is open, and whether it is a deletion waiting for its
+    /// confirming press.
+    fn preview_kind(&self) -> Option<bool> {
+        self.preview
+            .as_ref()
+            .map(|preview| matches!(preview, Preview::Confirm(..)))
+    }
+
     /// Focus enters a preview on its 「戻る」 when it opens, and goes back to the
-    /// control that opened it when it closes.
-    fn moved_preview(&mut self, had_preview: bool) {
-        match (had_preview, self.preview.is_some()) {
-            (false, true) => {
+    /// control that opened it when it closes. A deletion that waits for its
+    /// confirming press always starts on 「戻る」, so the next Space (or the same
+    /// key held down) cancels it instead of confirming it.
+    fn moved_preview(&mut self, had_preview: Option<bool>) {
+        match (had_preview, self.preview_kind()) {
+            (None, Some(_)) | (Some(false), Some(true)) => {
                 self.sync_chrome();
                 self.tree.set_focus(Some(self.ids.preview_back));
             }
-            (true, false) => self.return_from_preview(),
+            (Some(_), None) => self.return_from_preview(),
             _ => {}
         }
     }
@@ -989,19 +1001,23 @@ impl EmberScreen {
                     .find(|memory| memory.id == id)
                     .ok_or("記憶が見つかりません")?
                     .clone();
+                let name = self.memory_name(&memory);
                 self.open_text(
                     "記憶を削除".into(),
                     format!(
-                        "{}\n\n使う範囲: {}",
+                        "対象: {name}\n\n{}\n\n使う範囲: {}",
                         memory.text,
                         scope_description(&memory.scope)
                     ),
                     "この記憶を削除し、今後の応答で使わないようにします。必要な内容は先にコピーしてください。",
                 );
-                self.preview = Some(Preview::Confirm(Command::DeleteMemory {
-                    id,
-                    expected_revision: memory.revision,
-                }));
+                self.preview = Some(Preview::Confirm(
+                    Command::DeleteMemory {
+                        id,
+                        expected_revision: memory.revision,
+                    },
+                    name,
+                ));
             }
             Action::SaveSettings => {
                 let settings = Settings {
@@ -1052,13 +1068,26 @@ impl EmberScreen {
                 self.refresh_needed = true;
             }
             Action::DeleteRun(run_id) => {
+                let run = self
+                    .view
+                    .state
+                    .runs
+                    .iter()
+                    .find(|run| run.id == run_id)
+                    .ok_or("削除する依頼が見つかりません")?;
+                let name = self.run_name(run);
+                let body = format!(
+                    "対象: {name}\n{} · {}{}\n\nこの依頼と保存した成果物を削除します。必要な内容は先にコピーしてください。",
+                    run.kind.label(),
+                    run.status.label(),
+                    if run.archived { " · 保管済み" } else { "" },
+                );
                 self.open_text(
                     "依頼を削除".into(),
-                    "この依頼と保存した成果物を削除します。必要な内容は先にコピーしてください。"
-                        .into(),
+                    body,
                     "削除する対象を確認してください。",
                 );
-                self.preview = Some(Preview::Confirm(Command::DeleteRun { run_id }));
+                self.preview = Some(Preview::Confirm(Command::DeleteRun { run_id }, name));
             }
             Action::ClearConversation => {
                 self.open_text(
@@ -1069,12 +1098,15 @@ impl EmberScreen {
                     ),
                     "実行中の依頼がある場合は、先に停止してください。",
                 );
-                self.preview = Some(Preview::Confirm(Command::ClearConversation {
-                    scope: self.scope.clone(),
-                }));
+                self.preview = Some(Preview::Confirm(
+                    Command::ClearConversation {
+                        scope: self.scope.clone(),
+                    },
+                    scope_description(&self.scope),
+                ));
             }
             Action::Confirm => {
-                let Some(Preview::Confirm(command)) = self.preview.take() else {
+                let Some(Preview::Confirm(command, _)) = self.preview.take() else {
                     return Ok(());
                 };
                 self.command(command, Completion::Other)?;
@@ -1314,13 +1346,33 @@ impl EmberScreen {
     fn receive_view(&mut self, view: View) {
         self.connected = true;
         self.view = view;
+        if let Some(Preview::Confirm(command, _)) = &self.preview {
+            let present = match command {
+                Command::DeleteRun { run_id } => {
+                    self.view.state.runs.iter().any(|run| run.id == *run_id)
+                }
+                Command::DeleteMemory { id, .. } => self
+                    .view
+                    .state
+                    .memories
+                    .iter()
+                    .any(|memory| memory.id == *id),
+                _ => true,
+            };
+            if !present {
+                // What the confirmation names is gone: never send it for
+                // something else.
+                self.preview = None;
+                self.notice = "削除の対象がなくなったため、確認を閉じました".into();
+            }
+        }
         self.refresh_search_results();
         self.sync_settings();
         self.refresh_needed = true;
     }
 
     fn receive(&mut self, update: Update) {
-        let had_preview = self.preview.is_some();
+        let had_preview = self.preview_kind();
         self.accept(update);
         self.moved_preview(had_preview);
     }
@@ -1488,6 +1540,36 @@ impl EmberScreen {
             }
         }
         self.sync_chrome();
+    }
+
+    /// The scope picker chose `selected` (0: personal, 1: the project). A
+    /// deletion waiting for its confirming press is dropped when the scope
+    /// changes; the focus stays on the picker the person is using.
+    fn select_scope(&mut self, selected: usize) {
+        self.scope_chosen = true;
+        let scope = if selected == 0 {
+            Some(Scope::Global)
+        } else {
+            self.project.clone()
+        };
+        let Some(scope) = scope else {
+            self.notice = "設定でプロジェクトのフォルダーを選んでください".into();
+            return;
+        };
+        if scope != self.scope {
+            self.attachments.clear();
+            self.notice = "参照範囲を切り替え、共有資料を外しました".into();
+            if self.preview_kind() == Some(true) {
+                self.preview = None;
+                self.preview_return = None;
+                self.notice = "参照範囲を切り替え、削除の確認と共有資料を外しました".into();
+            }
+            self.scope = scope;
+        }
+        self.refresh_needed = true;
+        if self.memory_edit.is_none() {
+            self.memory_scope = self.scope.clone();
+        }
     }
 
     fn picked_agent(&self) -> AgentKind {
@@ -1707,25 +1789,7 @@ impl Screen for EmberScreen {
                 .get::<PopUpButton>(message.source)
                 .map_or(0, PopUpButton::selected);
             if message.source == self.ids.scope {
-                self.scope_chosen = true;
-                let scope = if selected == 0 {
-                    Some(Scope::Global)
-                } else {
-                    self.project.clone()
-                };
-                if let Some(scope) = scope {
-                    if scope != self.scope {
-                        self.attachments.clear();
-                        self.notice = "参照範囲を切り替え、共有資料を外しました".into();
-                    }
-                    self.scope = scope;
-                    self.refresh_needed = true;
-                    if self.memory_edit.is_none() {
-                        self.memory_scope = self.scope.clone();
-                    }
-                } else {
-                    self.notice = "設定でプロジェクトのフォルダーを選んでください".into();
-                }
+                self.select_scope(selected);
             } else if message.source == self.ids.memory_scope {
                 if selected == 0 {
                     self.memory_scope = Scope::Global;
@@ -1752,6 +1816,64 @@ fn scope_description(scope: &Scope) -> String {
     match scope {
         Scope::Global => "すべての会話（個人）".into(),
         Scope::Project { root } => format!("このプロジェクト · {}", visible(root)),
+    }
+}
+
+/// A run's artifact title, when it has one worth showing.
+fn artifact_title(run: &ember::model::Run) -> Option<&str> {
+    run.artifact
+        .as_ref()
+        .map(|artifact| artifact.title.as_str())
+        .filter(|title| !title.trim().is_empty())
+}
+
+/// What a run's card is headed with: its artifact's title, else its objective.
+fn run_title(run: &ember::model::Run) -> &str {
+    artifact_title(run).unwrap_or(&run.objective)
+}
+
+/// `「title」`, with ` (id)` after it when another of `others` reads the same: how
+/// a confirmation names what it deletes.
+fn named<'a>(
+    title: &str,
+    id: &str,
+    others: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let line = |title: &str| excerpt(&title.split_whitespace().collect::<Vec<_>>().join(" "), 60);
+    let shown = line(title);
+    let shared = others
+        .into_iter()
+        .any(|(other_id, other)| other_id != id && line(other) == shown);
+    if shared {
+        format!("「{shown}」({})", excerpt(id, 24))
+    } else {
+        format!("「{shown}」")
+    }
+}
+
+impl EmberScreen {
+    fn run_name(&self, run: &ember::model::Run) -> String {
+        named(
+            run_title(run),
+            &run.id,
+            self.view
+                .state
+                .runs
+                .iter()
+                .map(|other| (other.id.as_str(), run_title(other))),
+        )
+    }
+
+    fn memory_name(&self, memory: &MemoryEntry) -> String {
+        named(
+            &memory.text,
+            &memory.id,
+            self.view
+                .state
+                .memories
+                .iter()
+                .map(|other| (other.id.as_str(), other.text.as_str())),
+        )
     }
 }
 

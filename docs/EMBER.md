@@ -252,9 +252,14 @@ after its title, before the details.
 **＋ 新しい依頼** opens the request form above the list; it opens by itself when
 the scope has no requests, and it stays open while it holds a draft. Memory
 keeps its form above the saved memories. Deleting a request, a memory or a
-scope's history first shows what will be removed; the red button names it
-(**依頼と成果物を削除**, **記憶を削除**, **会話と依頼を削除**), and **戻る** or Esc
-returns focus to the control that opened it.
+scope's history first shows what will be removed: the request's title (or the
+memory's text, or the scope), with its id when another one reads the same. The
+red button names the action (**依頼と成果物を削除**, **記憶を削除**,
+**会話と依頼を削除**) and, for assistive technology, the same target. The
+confirmation opens with the focus on **戻る**, so Space (or a key held down)
+cancels it; Return never confirms. Changing the page or the scope, or the target
+going away, closes it without deleting, and one press of the red button sends
+the deletion once. **戻る** or Esc returns focus to the control that opened it.
 
 Both Conversation and Activity have a search: **会話を検索** / **依頼を検索** (or
 ⌘F) opens a field with **検索** (Return) and **解除** (Esc), which clears the

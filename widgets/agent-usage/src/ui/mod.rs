@@ -289,6 +289,11 @@ impl Clock {
 }
 
 pub const PERIOD_LABELS: [&str; 4] = ["今日", "7日", "30日", "全期間"];
+
+/// The keys, shown under the view bar by キー操作 (?) or `?`.
+pub const KEY_HELP: &str = "キー操作: 1 制限 · 2 統計 · T タブを切替 · P 期間を順に切替 · \
+     A エージェントを順に切替 · R 更新 · / プロジェクトを選択（統計） · \
+     Esc 選択パネル・この表示を閉じる · ? この表示を開閉";
 pub const FILTER_LABELS: [&str; 4] = ["全体", "Claude", "Codex", "agy"];
 
 pub struct AgentUsage {
@@ -309,6 +314,9 @@ pub struct AgentUsage {
     period: WidgetId,
     agent: WidgetId,
     refresh: WidgetId,
+    /// キー操作 (?) and the line of keys it shows.
+    keys_button: WidgetId,
+    key_help: WidgetId,
     header: header::Header,
     status: StatusBar,
     coverage: WidgetId,
@@ -345,6 +353,10 @@ impl AgentUsage {
         );
         let header = header::header(&mut tree, root, TITLE);
         header::set_context(&mut tree, &header, CONTEXT);
+        let keys_button = tree.insert(
+            Some(header.actions),
+            Button::new("キー操作 (?)").tooltip("キーボードで使える操作を表示します"),
+        );
         let refresh = tree.insert(Some(header.actions), Button::new("更新 (R)"));
         let switches = tree.insert(
             Some(root),
@@ -378,6 +390,28 @@ impl AgentUsage {
                 .control_size(controls::control_size(ControlSize::Small))
                 .with_selected(&[filter_index(prefs.agent)]),
         );
+        tree.set_accessible_label(tabs, "表示 (1 制限 / 2 統計 / T 切替)");
+        tree.set_accessible_label(period, "期間 (P で順に切替)");
+        tree.set_accessible_label(
+            agent,
+            "エージェントの絞り込み、制限と統計の両方に効きます (A で順に切替)",
+        );
+        let key_help = tree.insert(
+            Some(root),
+            Container::new(Style {
+                padding: LayoutRect {
+                    left: length(GUTTER),
+                    right: length(GUTTER),
+                    top: length(0.0),
+                    bottom: length(crate::appearance::space(8.0)),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .background(Role::Surface),
+        );
+        tree.insert(Some(key_help), Text::Note.label(KEY_HELP).wrap(true));
+        tree.set_hidden(key_help, true);
         tree.insert(
             Some(root),
             Container::new(Style {
@@ -421,6 +455,8 @@ impl AgentUsage {
             period,
             agent,
             refresh,
+            keys_button,
+            key_help,
             header,
             status,
             coverage,
@@ -736,10 +772,23 @@ impl AgentUsage {
                 text,
             ),
             'r' => self.refresh_all(text),
+            '?' => self.show_keys(!self.keys_shown()),
             '/' if p.tab == Tab::Stats => self.explorer.set_open(&mut self.tree, true),
             _ => return false,
         }
         true
+    }
+
+    fn keys_shown(&self) -> bool {
+        !self.tree.is_hidden(self.key_help)
+    }
+
+    /// Shows or hides the line of keys; キー操作 (?) is drawn pressed while
+    /// it shows.
+    fn show_keys(&mut self, shown: bool) {
+        self.tree.set_hidden(self.key_help, !shown);
+        self.tree
+            .update::<Button, _>(self.keys_button, |b, cx| b.set_selected(cx, shown));
     }
 
     fn refresh_all(&mut self, text: &mut TextStore) {
@@ -787,6 +836,15 @@ fn series_matches(label: &str, filter: AgentFilter) -> bool {
             lower.starts_with(agent.id())
                 || lower.starts_with(&agent.display().to_ascii_lowercase())
         }
+    }
+}
+
+/// The character a key press types for the shortcuts: the platform reports
+/// the unshifted key, so ⇧/ is `?`; letters are taken in lower case.
+fn typed(key: char, shift: bool) -> char {
+    match key {
+        '/' if shift => '?',
+        c => c.to_ascii_lowercase(),
     }
 }
 
@@ -854,12 +912,20 @@ impl Screen for AgentUsage {
             return;
         }
         if let Event::KeyDown {
+            key: Key::Escape, ..
+        } = &event
+            && self.keys_shown()
+        {
+            self.show_keys(false);
+            return;
+        }
+        if let Event::KeyDown {
             key: Key::Char(c),
             modifiers,
         } = &event
             && !(modifiers.ctrl || modifiers.alt || modifiers.meta || modifiers.command)
             && self.tree.focused() != Some(self.explorer.search)
-            && self.press(c.to_ascii_lowercase(), text)
+            && self.press(typed(*c, modifiers.shift), text)
         {
             return;
         }
@@ -934,6 +1000,10 @@ impl Screen for AgentUsage {
             && message.downcast_ref::<ButtonClicked>().is_some()
         {
             self.refresh_all(text);
+        } else if message.source == self.keys_button
+            && message.downcast_ref::<ButtonClicked>().is_some()
+        {
+            self.show_keys(!self.keys_shown());
         }
     }
 }

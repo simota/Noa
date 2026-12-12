@@ -223,7 +223,9 @@ fn limits_view_shows_every_window_with_reset_and_percent() {
     assert!(pos("5h") < pos("7d") && pos("7d") < pos("Sonnet 7d"));
     assert!(pos("Sonnet 7d") < pos("クレジット"));
     let codex = card_labels(&screen, Agent::Codex);
-    assert!(has(&codex, "48分後") && has(&codex, "Pro") && has(&codex, "クレジット残高 42"));
+    assert!(
+        has(&codex, "48分後") && has(&codex, "Pro") && has(&codex, "クレジット残高 42 クレジット")
+    );
     // Each gauge names its agent, window, use and reset for assistive
     // technology.
     let names: Vec<String> = gauge_ids(&screen.tree, card_of(&screen, Agent::Claude))
@@ -1111,6 +1113,17 @@ fn long_names_are_cut_in_their_column_and_whole_on_hover() {
     for id in cell_texts(tree, screen.stats_host) {
         let cell = tree.get::<CellText>(id).unwrap();
         let column = window_rect(tree, tree.parent(id).unwrap());
+        // A column scrolled out of its table's view is not drawn; the
+        // sideways scroll test brings the last ones in.
+        let mut view = tree.parent(id);
+        while let Some(at) = view.filter(|at| tree.get::<ScrollView>(*at).is_none()) {
+            view = tree.parent(at);
+        }
+        if view.is_some_and(|v| {
+            v != screen.stats_host && column.right() > window_rect(tree, v).right()
+        }) {
+            continue;
+        }
         // The text drawn for a cell ends inside it, before the next column.
         let own: Vec<_> = drawn
             .iter()
@@ -1555,4 +1568,48 @@ fn prepare_settles_when_nothing_changes() {
             }
         }
     }
+}
+
+#[test]
+fn question_mark_shows_the_keys_and_escape_hides_them() {
+    let (mut screen, _, mut text) = screen_with(demo::sources(demo::now()), Prefs::default(), None);
+    let shown = |screen: &AgentUsage| {
+        let button = screen.tree.get::<Button>(screen.keys_button).unwrap();
+        (
+            !screen.tree.is_hidden(screen.key_help),
+            button.is_selected(),
+        )
+    };
+    assert_eq!(shown(&screen), (false, false));
+    // The platform reports ? as ⇧/.
+    let question = Event::KeyDown {
+        key: Key::Char('/'),
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    };
+    screen.dispatch(question.clone(), &mut text);
+    assert_eq!(shown(&screen), (true, true));
+    assert!(
+        labels_under(&screen.tree, screen.key_help)
+            .iter()
+            .any(|l| l == KEY_HELP)
+    );
+    screen.dispatch(
+        Event::KeyDown {
+            key: Key::Escape,
+            modifiers: Modifiers::default(),
+        },
+        &mut text,
+    );
+    assert_eq!(shown(&screen), (false, false));
+    // On the statistics tab, a plain / still opens the project panel and ?
+    // does not.
+    key(&mut screen, &mut text, '2');
+    screen.dispatch(question, &mut text);
+    assert_eq!(shown(&screen), (true, true));
+    assert!(!screen.explorer.open);
+    key(&mut screen, &mut text, '/');
+    assert!(screen.explorer.open);
 }

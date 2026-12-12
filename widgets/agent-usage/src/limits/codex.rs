@@ -244,7 +244,7 @@ fn notes(snap: &Snapshot, status: Status) -> Vec<String> {
         && let Some(balance) = &c.balance
         && balance.trim().parse::<f64>().is_ok_and(|b| b != 0.0)
     {
-        notes.push(format!("クレジット残高 {}", amount(balance)));
+        notes.push(format!("クレジット残高 {} クレジット", amount(balance)));
     }
     notes
 }
@@ -954,7 +954,7 @@ done
             [
                 "上限に到達しました",
                 "無料リセット 2回",
-                "クレジット残高 1,234.5"
+                "クレジット残高 1,234.5 クレジット"
             ]
         );
         let spend = s.spend.unwrap();

@@ -313,7 +313,11 @@ pub struct AgentUsage {
     status: StatusBar,
     coverage: WidgetId,
     limits_host: WidgetId,
-    history_chart: Option<WidgetId>,
+    /// The limit history's charts, one per window kind.
+    history_charts: Vec<WidgetId>,
+    /// The theme changed since the tab was built: its chart colours are
+    /// picked for the theme, so it is built again.
+    restyle: bool,
     stats_host: WidgetId,
     stats_shell: WidgetId,
     /// The minute the shown tab was built for (ages and "today" move).
@@ -421,7 +425,8 @@ impl AgentUsage {
             status,
             coverage,
             limits_host,
-            history_chart: None,
+            history_charts: Vec::new(),
+            restyle: false,
             stats_host,
             stats_shell,
             built_minute: None,
@@ -532,7 +537,7 @@ impl AgentUsage {
                     .into_iter()
                     .filter(|s| series_matches(&s.label, self.prefs.agent))
                     .collect();
-                self.history_chart = limits::build(
+                self.history_charts = limits::build(
                     &mut self.tree,
                     self.limits_host,
                     &limits::Input {
@@ -605,31 +610,54 @@ impl AgentUsage {
         }
     }
 
+    /// Grows the history charts into the height the limits tab leaves below
+    /// its last card: each chart by all of it when they share a line, by an
+    /// equal share when they are stacked; never under the minimum.
     fn fit_history(&mut self) -> bool {
-        let Some(chart) = self.history_chart.filter(|_| self.prefs.tab == Tab::Limits) else {
+        if self.prefs.tab != Tab::Limits || self.history_charts.is_empty() {
             return false;
-        };
+        }
         let last = self.tree.children(self.limits_host).last().copied();
-        let (Some(host), Some(drawn), Some(last)) = (
+        let (Some(host), Some(last)) = (
             self.tree.layout(self.limits_host),
-            self.tree.layout(chart),
             last.and_then(|id| self.tree.layout(id)),
         ) else {
             return false;
         };
-        let spare = host.rect.height - (last.rect.y + last.rect.height) - GUTTER;
-        let height = (drawn.rect.height + spare)
-            .max(limits::HISTORY_MIN_HEIGHT)
-            .floor();
-        if (height - drawn.rect.height).abs() < 1.0 {
+        let drawn: Option<Vec<(WidgetId, f32, f32)>> = self
+            .history_charts
+            .iter()
+            .map(|id| {
+                let y = self.tree.window_origin(*id)?.y;
+                Some((*id, y, self.tree.layout(*id)?.rect.height))
+            })
+            .collect();
+        let Some(drawn) = drawn else {
             return false;
+        };
+        let lines = {
+            let mut ys: Vec<f32> = drawn.iter().map(|(_, y, _)| *y).collect();
+            ys.sort_by(f32::total_cmp);
+            ys.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+            ys.len().max(1)
+        };
+        let spare = host.rect.height - (last.rect.y + last.rect.height) - GUTTER;
+        let mut changed = false;
+        for (chart, _, height) in drawn {
+            let wanted = (height + spare / lines as f32)
+                .max(limits::HISTORY_MIN_HEIGHT)
+                .floor();
+            if (wanted - height).abs() < 1.0 {
+                continue;
+            }
+            self.tree.update::<Chart, _>(chart, |chart, cx| {
+                let sized = std::mem::replace(chart, Chart::line(Vec::new())).height(wanted);
+                *chart = sized;
+                cx.request_layout();
+            });
+            changed = true;
         }
-        self.tree.update::<Chart, _>(chart, |chart, cx| {
-            let sized = std::mem::replace(chart, Chart::line(Vec::new())).height(height);
-            *chart = sized;
-            cx.request_layout();
-        });
-        true
+        changed
     }
 
     fn set_prefs(&mut self, prefs: Prefs, text: &mut TextStore) {
@@ -782,6 +810,9 @@ const CONTEXT: &str = "この端末のエージェント";
 
 impl Screen for AgentUsage {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        if std::mem::take(&mut self.restyle) {
+            self.rebuild(text);
+        }
         let drawn = self.tree.prepare(viewport, text).is_some();
         let refit = header::fit(&mut self.tree, &self.header);
         if self.fit_history() || refit {
@@ -792,7 +823,9 @@ impl Screen for AgentUsage {
     }
 
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        self.restyle |= self.tree.theme().appearance != before;
     }
     fn tree(&self) -> &UiTree {
         &self.tree

@@ -5,12 +5,16 @@
 //! can check it without a GPU.
 
 use noa_gpui_core::style::{Dimension, Size as LayoutSize, length, percent};
-use noa_gpui_core::{Paint, PaintCx, Role, Style, Widget};
+use noa_gpui_core::widgets::Tone;
+use noa_gpui_core::{PaintCx, Role, Style, Widget, accesskit};
 use noa_gpui_scene::{Border, Color, Direction, Point, Rect, TextLayoutId};
 use noa_gpui_text::{TextStore, TextStyle};
 
 use agent_usage::history::Series;
-use agent_usage::model::Unix;
+use agent_usage::model::{Severity, Unix};
+
+use super::style::severity_mark;
+use crate::chrome::tag::tone_ink;
 
 pub const GAUGE_HEIGHT: f32 = 16.0;
 /// Room above the bar for the pace tick's ▽.
@@ -22,10 +26,13 @@ pub struct Gauge {
     pub used: f64,
     /// 0..=1, `None` when the window length or reset is unknown.
     pub tick: Option<f64>,
-    pub color: Paint,
-    /// Stale: the fill and the tick are drawn in the muted colour (the row
-    /// around it is drawn at half opacity).
+    /// The fill's colour (see [`severity_mark`]).
+    pub severity: Severity,
+    /// Stale: the fill and the tick are drawn in the muted colour.
     pub dimmed: bool,
+    /// What assistive technology reads: the window, its use, its reset and
+    /// pace (`gauge_name` in `limits.rs`).
+    pub name: String,
 }
 
 /// Where the tick of `tick` (0..=1) falls along a bar.
@@ -84,7 +91,7 @@ impl Widget for Gauge {
         let fill = if self.dimmed {
             cx.color(Role::Muted)
         } else {
-            cx.color(self.color)
+            severity_mark(cx.theme(), self.severity)
         };
         // The fill keeps its true width: a sliver under the bar's height gets
         // smaller corners instead of growing to a circle.
@@ -109,11 +116,24 @@ impl Widget for Gauge {
             );
         }
     }
+
+    fn accessibility_role(&self) -> Option<accesskit::Role> {
+        Some(accesskit::Role::ProgressIndicator)
+    }
+
+    fn accessibility(&self, node: &mut accesskit::Node) {
+        node.set_label(self.name.clone());
+        node.set_min_numeric_value(0.0);
+        node.set_max_numeric_value(100.0);
+        node.set_numeric_value(self.used.clamp(0.0, 100.0));
+    }
 }
 
-/// A small status dot: filled when the value is current, an outline when not.
+/// A small state dot beside a card's name, in its state's tone (neutral:
+/// muted); filled when the value is current, an outline when not. The
+/// state's word is beside it.
 pub struct Dot {
-    pub color: Paint,
+    pub tone: Tone,
     pub filled: bool,
 }
 
@@ -130,7 +150,10 @@ impl Widget for Dot {
     }
 
     fn paint(&mut self, cx: &mut PaintCx) {
-        let color = cx.color(self.color);
+        let color = match self.tone {
+            Tone::Neutral => cx.color(Role::Muted),
+            tone => tone_ink(cx.theme(), tone),
+        };
         let rect = cx.bounds();
         if self.filled {
             cx.rounded_rect(rect, 5.0, color, Border::default());
@@ -491,8 +514,9 @@ mod tests {
             Gauge {
                 used: 30.0,
                 tick: Some(0.4),
-                color: Paint::Role(Role::Accent),
+                severity: Severity::Normal,
                 dimmed: false,
+                name: String::new(),
             },
         );
         let mut text = TextStore::new(Default::default());
@@ -650,10 +674,12 @@ mod tests {
             Gauge {
                 used: 12.0,
                 tick: None,
-                color: Paint::Fixed(Color::hex(0x0a84ff)),
+                severity: Severity::Normal,
                 dimmed: false,
+                name: String::new(),
             },
         );
+        let accent = tree.theme().accent;
         let mut text = TextStore::new(Default::default());
         let list = tree
             .prepare(noa_gpui_scene::Size::new(40.0, GAUGE_HEIGHT), &mut text)
@@ -667,7 +693,7 @@ mod tests {
                     radius,
                     color,
                     ..
-                } if *color == Color::hex(0x0a84ff) => Some((rect.width, radius[0])),
+                } if *color == accent => Some((rect.width, radius[0])),
                 _ => None,
             })
             .collect();

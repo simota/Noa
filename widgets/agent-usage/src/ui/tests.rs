@@ -142,10 +142,14 @@ fn card_of(screen: &AgentUsage, agent: Agent) -> WidgetId {
     cards(screen)[agent.index()]
 }
 
+/// The headline's label and text, then the lines and tags under it.
+fn summary_parts(screen: &AgentUsage) -> Vec<String> {
+    let summary = screen.tree.children(screen.limits_host)[0];
+    labels_under(&screen.tree, summary)
+}
+
 fn summary_of(screen: &AgentUsage) -> String {
-    let row = screen.tree.children(screen.limits_host)[0];
-    let label = screen.tree.children(row)[1];
-    screen.tree.get::<Label>(label).unwrap().text().to_owned()
+    summary_parts(screen)[1].clone()
 }
 
 fn card_labels(screen: &AgentUsage, agent: Agent) -> Vec<String> {
@@ -193,7 +197,10 @@ fn limits_view_shows_every_window_with_reset_and_percent() {
             assert!(has(&labels, &b.label), "{labels:?}");
         }
         if let Some(spend) = &source.spend {
-            assert!(has(&labels, &spend.label) && has(&labels, &spend.detail));
+            assert!(
+                has(&labels, &spend.label) && has(&labels, &format!("使用額 {}", spend.detail)),
+                "{labels:?}"
+            );
         }
     }
     let claude = card_labels(&screen, Agent::Claude);
@@ -202,7 +209,9 @@ fn limits_view_shows_every_window_with_reset_and_percent() {
         "5h",
         "7d",
         "34%",
-        "残り3時間08分",
+        "3時間08分後",
+        limits::USED_HEADING,
+        limits::RESET_HEADING,
         "Sonnet 7d",
         "22%",
         "40秒前に取得",
@@ -214,7 +223,18 @@ fn limits_view_shows_every_window_with_reset_and_percent() {
     assert!(pos("5h") < pos("7d") && pos("7d") < pos("Sonnet 7d"));
     assert!(pos("Sonnet 7d") < pos("クレジット"));
     let codex = card_labels(&screen, Agent::Codex);
-    assert!(has(&codex, "残り48分") && has(&codex, "Pro") && has(&codex, "クレジット残高 42"));
+    assert!(has(&codex, "48分後") && has(&codex, "Pro") && has(&codex, "クレジット残高 42"));
+    // Each gauge names its agent, window, use and reset for assistive
+    // technology.
+    let names: Vec<String> = gauge_ids(&screen.tree, card_of(&screen, Agent::Claude))
+        .iter()
+        .map(|id| screen.tree.get::<Gauge>(*id).unwrap().name.clone())
+        .collect();
+    assert_eq!(names[0], "Claude Code 5h 34% 使用、リセット 3時間08分後");
+    assert!(
+        names[1].starts_with("Claude Code 7d 61% 使用、リセット 11/27(金)、ペース超過 +7%"),
+        "{names:?}"
+    );
     // The account e-mail is never shown: no label holds an "@".
     let all = labels_under(&screen.tree, screen.tree.root().unwrap());
     assert!(all.iter().all(|l| !l.contains('@')));
@@ -375,6 +395,103 @@ fn summary_names_the_binding_window() {
         })
         .collect();
     assert_eq!(limits::summary_text(&stale, now, &tz), "現在値なし");
+}
+
+#[test]
+fn the_headline_says_it_judges_by_current_values_and_names_an_older_sooner_one() {
+    let screen = demo_screen();
+    let parts = summary_parts(&screen);
+    assert_eq!(parts[0], limits::RUNS_OUT_FIRST);
+    // Antigravity's values are old; at their pace Gemini 5h runs out before
+    // Codex 7d, the headline's window.
+    assert!(
+        has(
+            &parts,
+            "取得できた値のみで判定。古い値の Antigravity Gemini 5h は、このペースだと1時間10分後に上限"
+        ),
+        "{parts:?}"
+    );
+    // An old value that runs out later is still owned up to.
+    let now = demo::now();
+    let mut s = demo::sources(now);
+    for w in &mut s[2].windows {
+        w.used_percent = 1.0;
+    }
+    let (screen, _, _) = screen_with(s, Prefs::default(), None);
+    assert!(
+        has(
+            &summary_parts(&screen),
+            "取得できた値のみで判定（Antigravity は古い値）"
+        ),
+        "{:?}",
+        summary_parts(&screen)
+    );
+    // All current: no note.
+    let mut s = demo::sources(now);
+    s[2].last_updated = Some(now - 10);
+    s[2].state = SourceState::Ok;
+    let (screen, _, _) = screen_with(s, Prefs::default(), None);
+    assert_eq!(
+        summary_parts(&screen).len(),
+        2,
+        "{:?}",
+        summary_parts(&screen)
+    );
+}
+
+#[test]
+fn the_agent_filter_narrows_the_cards_and_the_headline() {
+    let prefs = Prefs {
+        agent: AgentFilter::One(Agent::Claude),
+        ..Prefs::default()
+    };
+    let (screen, _, _) = screen_with(demo::sources(demo::now()), prefs, None);
+    let shown = cards(&screen);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(labels_under(&screen.tree, shown[0])[0], "Claude Code");
+    let parts = summary_parts(&screen);
+    assert_eq!(parts[0], "最初に上限に達する枠（Claude Code）");
+    assert!(parts[1].starts_with("Claude Code 7d 61% · "), "{parts:?}");
+    // The window that runs out first overall is hidden: it is named.
+    assert!(
+        parts
+            .iter()
+            .any(|l| l.starts_with("絞り込み外の Codex 7d が先に上限に達します")),
+        "{parts:?}"
+    );
+    // agy only: the history and the card follow, the headline has no
+    // current value and says why.
+    let prefs = Prefs {
+        agent: AgentFilter::One(Agent::Agy),
+        ..Prefs::default()
+    };
+    let (screen, _, _) = screen_with(demo::sources(demo::now()), prefs, None);
+    assert_eq!(cards(&screen).len(), 1);
+    let parts = summary_parts(&screen);
+    assert_eq!(parts[1], "現在値なし");
+    assert!(
+        parts
+            .iter()
+            .any(|l| l.starts_with("取得できた値のみで判定。古い値の Antigravity")),
+        "{parts:?}"
+    );
+}
+
+#[test]
+fn a_source_without_values_that_needs_a_person_is_named_at_the_top() {
+    let now = demo::now();
+    let mut s = demo::sources(now);
+    s[1] = UsageSource {
+        state: SourceState::Error("codex not found in PATH".into()),
+        ..UsageSource::placeholder(Agent::Codex)
+    };
+    s[2] = UsageSource::placeholder(Agent::Agy);
+    let (screen, _, _) = screen_with(s, Prefs::default(), None);
+    let parts = summary_parts(&screen);
+    assert!(has(&parts, "Codex 取得失敗"), "{parts:?}");
+    assert!(has(&parts, "Antigravity 未設定"), "{parts:?}");
+    let codex = card_labels(&screen, Agent::Codex);
+    assert!(has(&codex, limits::FAILED), "{codex:?}");
 }
 
 #[test]
@@ -543,7 +660,7 @@ fn refresh_key_calls_every_source() {
 }
 
 /// The screen at the window's minimum size.
-const MIN_WINDOW: Size = Size::new(960.0, 640.0);
+const MIN_WINDOW: Size = Size::new(720.0, 640.0);
 
 fn screen_at(
     sources: Vec<UsageSource>,
@@ -891,22 +1008,61 @@ fn alphas_in(tree: &UiTree, rect: noa_gpui_scene::Rect) -> Vec<f32> {
 }
 
 #[test]
-fn stale_rows_and_gauges_are_drawn_at_half_opacity() {
+fn stale_rows_stay_readable_and_only_their_gauges_are_dimmed() {
     let (screen, _, _) = screen_at(demo::sources(demo::now()), Prefs::default(), window());
     let tree = &screen.tree;
+    let theme = tree.theme().clone();
     for (agent, stale) in [(Agent::Agy, true), (Agent::Claude, false)] {
         for gauge in gauge_ids(tree, card_of(&screen, agent)) {
-            // The gauge's row: label, gauge, percent and reset.
+            // The gauge's row: label, gauge, percent and reset, all opaque.
             let row = tree.parent(gauge).unwrap();
             let alphas = alphas_in(tree, window_rect(tree, row));
             assert!(alphas.len() >= 4, "{agent:?}: {alphas:?}");
+            assert!(alphas.iter().all(|a| *a > 0.99), "{agent:?}: {alphas:?}");
+            let percent = labels_under(tree, row)
+                .into_iter()
+                .find(|l| l.ends_with('%'))
+                .unwrap();
+            let ink = texts_in(tree, window_rect(tree, row))
+                .into_iter()
+                .find(|(text, _)| *text == percent)
+                .map(|(_, color)| color)
+                .unwrap();
             if stale {
-                assert!(alphas.iter().all(|a| *a <= 0.5 + 1e-3), "{alphas:?}");
+                assert_eq!(ink, theme.muted, "{agent:?} {percent}");
             } else {
-                assert!(alphas.iter().any(|a| *a > 0.99), "{alphas:?}");
+                assert_eq!(ink, theme.text, "{agent:?} {percent}");
             }
         }
     }
+}
+
+/// Each text drawn inside `rect` with its colour.
+fn texts_in(tree: &UiTree, rect: noa_gpui_scene::Rect) -> Vec<(String, noa_gpui_scene::Color)> {
+    use noa_gpui_scene::DrawCommand;
+    let shown: Vec<WidgetId> = cell_texts(tree, tree.root().unwrap());
+    tree.display_list()
+        .commands()
+        .iter()
+        .filter_map(|c| match c {
+            DrawCommand::Text { rect: r, color, .. }
+                if r.x >= rect.x - 0.5
+                    && r.right() <= rect.right() + 0.5
+                    && r.y >= rect.y - 0.5
+                    && r.bottom() <= rect.bottom() + 0.5 =>
+            {
+                Some(*r).zip(Some(*color))
+            }
+            _ => None,
+        })
+        .filter_map(|(r, color)| {
+            shown.iter().find_map(|id| {
+                let at = window_rect(tree, *id);
+                ((at.x - r.x).abs() < 1.0 && (at.y - r.y).abs() < 2.0)
+                    .then(|| (tree.get::<CellText>(*id).unwrap().text().to_owned(), color))
+            })
+        })
+        .collect()
 }
 
 /// The cells' texts under `id`, in order.
@@ -1265,9 +1421,19 @@ fn project_tokens_are_unknown_for_agy_only_and_partial_when_mixed() {
     );
 }
 
+/// The height of the history's charts, which grow alike.
 fn chart_height(screen: &AgentUsage) -> f32 {
-    let chart = screen.history_chart.expect("the demo has a history");
-    screen.tree.layout(chart).unwrap().rect.height
+    assert!(!screen.history_charts.is_empty(), "the demo has a history");
+    let heights: Vec<f32> = screen
+        .history_charts
+        .iter()
+        .map(|id| screen.tree.layout(*id).unwrap().rect.height)
+        .collect();
+    assert!(
+        heights.iter().all(|h| (h - heights[0]).abs() < 1.0),
+        "{heights:?}"
+    );
+    heights[0]
 }
 
 #[test]

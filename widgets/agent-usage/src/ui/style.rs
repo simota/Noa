@@ -4,44 +4,94 @@ use noa_gpui_core::style::{
     AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
     Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Container, Label, Truncation};
+use noa_gpui_core::theme::{MARK_CONTRAST, readable};
+use noa_gpui_core::widgets::{Container, Label, Tone, Truncation};
 use noa_gpui_core::{
-    MeasureCx, MeasureInput, Paint, PaintCx, Role, Style, UiTree, Widget, WidgetId, accesskit,
+    MeasureCx, MeasureInput, PaintCx, Role, Style, Theme, UiTree, Widget, WidgetId, accesskit,
 };
 use noa_gpui_scene::{Color, Point, Size};
 use noa_gpui_text::TextStore;
 
 use agent_usage::model::{Agent, Severity};
 
+use crate::chrome::series;
+use crate::chrome::tag::{grounds, tone_ink};
 use crate::chrome::text::Text;
-
-pub const CLAUDE: Color = Color::hex(0xd97757);
-pub const CODEX: Color = Color::hex(0x10a37f);
-pub const AGY: Color = Color::hex(0x4285f4);
-
-pub const YELLOW: Color = Color::hex(0xffcc00);
-pub const ORANGE: Color = Color::hex(0xff9f0a);
-pub const RED: Color = Color::hex(0xff453a);
-pub const GREEN: Color = Color::hex(0x34c759);
 
 pub const GUTTER: f32 = 16.0;
 
-pub fn agent_color(agent: Agent) -> Color {
-    match agent {
-        Agent::Claude => CLAUDE,
-        Agent::Codex => CODEX,
-        Agent::Agy => AGY,
+/// An agent's series index: the same hue for it in every chart and widget.
+pub fn agent_series(agent: Agent) -> usize {
+    series::of_agent(agent.id())
+}
+
+/// An agent's colour for chart lines, bars and swatches in `theme`.
+pub fn agent_mark(theme: &Theme, agent: Agent) -> Color {
+    series::mark(theme, agent_series(agent))
+}
+
+/// Series colour indices for marks that share one chart or bar, each given
+/// its owner's hue (an agent's, [`agent_series`]): the first mark of an owner
+/// takes the owner's hue, a further one the next hue that no owner and no
+/// earlier mark takes, so no two marks look alike while there are hues left.
+pub fn distinct_hues(owners: &[usize]) -> Vec<usize> {
+    let mut taken: Vec<usize> = Vec::new();
+    owners
+        .iter()
+        .map(|hue| {
+            let hue = if taken.contains(hue) {
+                (1..=series::COUNT)
+                    .map(|k| (hue + k) % series::COUNT)
+                    .find(|h| !taken.contains(h) && !owners.contains(h))
+                    .or_else(|| {
+                        (1..=series::COUNT)
+                            .map(|k| (hue + k) % series::COUNT)
+                            .find(|h| !taken.contains(h))
+                    })
+                    .unwrap_or(*hue)
+            } else {
+                *hue
+            };
+            taken.push(hue);
+            hue
+        })
+        .collect()
+}
+
+/// The state tone of a severity: caution and warning are both a warning.
+pub fn severity_tone(severity: Severity) -> Tone {
+    match severity {
+        Severity::Normal => Tone::Accent,
+        Severity::Caution | Severity::Warning => Tone::Warning,
+        Severity::Critical => Tone::Critical,
     }
 }
 
-/// Normal = the accent, caution yellow, warning orange, critical red.
-pub fn severity_paint(severity: Severity) -> Paint {
-    match severity {
-        Severity::Normal => Paint::Role(Role::Accent),
-        Severity::Caution => Paint::Fixed(YELLOW),
-        Severity::Warning => Paint::Fixed(ORANGE),
-        Severity::Critical => Paint::Fixed(RED),
-    }
+/// Text in a severity's colour, readable on every ground of `theme`.
+pub fn severity_ink(theme: &Theme, severity: Severity) -> Color {
+    tone_ink(theme, severity_tone(severity))
+}
+
+/// A gauge's fill for a severity: the accent, then the theme's warning, a
+/// warning half way to critical, and critical; each at least 3:1 on every
+/// ground of `theme`.
+pub fn severity_mark(theme: &Theme, severity: Severity) -> Color {
+    let base = match severity {
+        Severity::Normal => return theme.accent,
+        Severity::Caution => theme.warning,
+        Severity::Warning => mix(theme.warning, theme.critical, 0.5),
+        Severity::Critical => theme.critical,
+    };
+    readable(base, theme.text, &grounds(theme), MARK_CONTRAST)
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::rgba(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    )
 }
 
 pub fn gap(px: f32) -> LayoutSize<LengthPercentage> {
@@ -118,28 +168,6 @@ pub fn wrap_item(basis: f32, grow: f32) -> Style {
         ..Default::default()
     }
 }
-
-/// A layout box drawn at `opacity` with everything in it: the 50 % of the
-/// rows of a stale card (L1-2.4).
-pub struct Faded {
-    pub style: Style,
-    pub opacity: f32,
-}
-
-impl Widget for Faded {
-    fn style(&self) -> Style {
-        self.style.clone()
-    }
-
-    fn paint(&mut self, _cx: &mut PaintCx) {}
-
-    fn opacity(&self) -> f32 {
-        self.opacity
-    }
-}
-
-/// The opacity of a stale card's rows.
-pub const STALE_OPACITY: f32 = 0.5;
 
 /// A rounded card on the surface colour.
 pub fn card(tree: &mut UiTree, parent: WidgetId, style: Style) -> WidgetId {
@@ -257,13 +285,14 @@ pub fn heading(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) -> 
     tree.insert(Some(parent), Text::Heading.label(text))
 }
 
+/// A note: [`Text::Note`], muted.
 pub fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) -> WidgetId {
-    tree.insert(
-        Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    )
+    tree.insert(Some(parent), Text::Note.label(text))
+}
+
+/// A note that wraps onto further lines in the width it is given.
+pub fn note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) -> WidgetId {
+    tree.insert(Some(parent), Text::Note.label(text).wrap(true))
 }
 
 pub fn spacer(tree: &mut UiTree, parent: WidgetId) {

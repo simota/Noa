@@ -19,13 +19,13 @@ use agent_usage::time::Tz;
 use super::charts::{Heatmap, ShareBar, Swatch, WEEKDAYS_JA, fold_shares, heat_max};
 use super::limits::{filter_label, period_label};
 use super::style::{
-    self, agent_color, caption, card, cell, count, cut_cell, duration, gap, heading, tokens, usd,
+    self, agent_mark, agent_series, caption, card, cell, count, cut_cell, duration, gap, heading,
+    tokens, usd,
 };
 use super::style::{wrap_item, wrap_row};
 
 pub const DASH: &str = "—";
 const PROJECTS_SHOWN: usize = 15;
-const HEAT_COLOR: Color = Color::hex(0x0a84ff);
 const LEGEND_NAME: f32 = 190.0;
 const LEGEND_TOKENS: f32 = 80.0;
 const LEGEND_PERCENT: f32 = 56.0;
@@ -394,6 +394,7 @@ fn kpi_row(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
 }
 
 fn token_series(
+    theme: &noa_gpui_core::Theme,
     rows: &[(String, [u64; 3])],
     filter: AgentFilter,
     report: &StatsReport,
@@ -412,7 +413,7 @@ fn token_series(
                 a.display(),
                 rows.iter().map(|(_, v)| v[a.index()] as f64).collect(),
             )
-            .color(agent_color(a))
+            .color(agent_mark(theme, a))
         })
         .collect();
     (labels, series)
@@ -452,7 +453,7 @@ fn daily_card(
     if no_tokens(tree, c, report) {
         return;
     }
-    let (labels, series) = token_series(&report.days, filter, report);
+    let (labels, series) = token_series(&tree.theme().clone(), &report.days, filter, report);
     let mut chart = Chart::bar(labels)
         .stacked(true)
         .format(token_axis)
@@ -470,7 +471,7 @@ fn cumulative_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, fi
     if no_tokens(tree, c, report) {
         return;
     }
-    let (labels, series) = token_series(&report.cumulative, filter, report);
+    let (labels, series) = token_series(&tree.theme().clone(), &report.cumulative, filter, report);
     let mut chart = Chart::line(labels).format(token_axis).height(220.0);
     for s in series {
         chart = chart.series(s);
@@ -494,18 +495,6 @@ fn token_note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
             .color(Role::Muted)
             .wrap(true),
     );
-}
-
-/// Colours of the models, shades of their agent's colour by rank.
-fn model_color(agent: Agent, rank: usize) -> Color {
-    let base = agent_color(agent);
-    let f = [0.0, 0.35, 0.6, 0.75][rank.min(3)];
-    Color::rgba(
-        base.r + (1.0 - base.r) * f,
-        base.g + (1.0 - base.g) * f,
-        base.b + (1.0 - base.b) * f,
-        1.0,
-    )
 }
 
 fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
@@ -536,17 +525,21 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         return;
     }
     let total: u64 = folded.iter().map(|(_, t)| t).sum();
-    let mut ranks = [0usize; 3];
+    // Each model its own hue, its agent's first; "その他" muted.
+    let agents: Vec<Option<Agent>> = folded
+        .iter()
+        .map(|(name, _)| rows.iter().find(|(m, _, _)| m == name).map(|r| r.2))
+        .collect();
+    let owned: Vec<usize> = agents.iter().flatten().map(|a| agent_series(*a)).collect();
+    let mut hues = style::distinct_hues(&owned).into_iter();
+    let theme = tree.theme().clone();
     let parts: Vec<(String, u64, Color)> = folded
         .iter()
-        .map(|(name, t)| {
-            let color = match rows.iter().find(|(m, _, _)| m == name) {
-                Some((_, _, agent)) => {
-                    let r = ranks[agent.index()];
-                    ranks[agent.index()] += 1;
-                    model_color(*agent, r)
-                }
-                None => Color::hex(0x8e8e93),
+        .zip(&agents)
+        .map(|((name, t), agent)| {
+            let color = match agent {
+                Some(_) => crate::chrome::series::mark(&theme, hues.next().unwrap_or(0)),
+                None => theme.muted,
             };
             (name.clone(), *t, color)
         })
@@ -617,7 +610,7 @@ fn heatmap_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         None => "ターン+メッセージ · 記録なし".to_owned(),
     };
     caption(tree, head, text);
-    tree.insert(Some(c), Heatmap::new(report.heatmap, HEAT_COLOR));
+    tree.insert(Some(c), Heatmap::new(report.heatmap, tree.theme().accent));
 }
 
 /// The style of a card holding a table of `columns` in a wrapping row.

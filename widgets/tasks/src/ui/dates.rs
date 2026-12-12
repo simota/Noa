@@ -218,6 +218,18 @@ pub(super) fn month_day(at: Millis) -> String {
     format!("{}/{}", d.month, d.day)
 }
 
+/// `at` as `M/D HH:MM` in local time.
+pub(super) fn month_day_time(at: Millis) -> String {
+    let tm = tm_of(at);
+    format!(
+        "{}/{} {:02}:{:02}",
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
 /// Whether `a` and `b` fall on the same local day.
 pub(super) fn same_day(a: Millis, b: Millis) -> bool {
     let (a, b) = (day_of(a), day_of(b));

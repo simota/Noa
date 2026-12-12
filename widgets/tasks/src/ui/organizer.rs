@@ -341,12 +341,14 @@ fn priority_menu(tree: &mut UiTree, host: WidgetId, meta: &TaskMeta) -> WidgetId
 
 /// Dense rows with sibling controls: clicking a property never also
 /// opens the issue, which would steal focus from the property menu.
+/// `stacked` (the detail takes part of the width): every row's controls
+/// go under its title, so the rows line up whatever their titles.
 pub(super) fn list(
     tree: &mut UiTree,
     host: WidgetId,
     cards: &[Row<'_>],
-    selected: Option<&TaskRef>,
-    checked: &BTreeSet<TaskRef>,
+    (selected, checked): (Option<&TaskRef>, &BTreeSet<TaskRef>),
+    stacked: bool,
     now: Millis,
 ) -> ListBuilt {
     let scroll = tree.insert(
@@ -399,7 +401,7 @@ pub(super) fn list(
                 padding: LayoutRect::length(crate::appearance::space(4.0)),
                 ..Default::default()
             })
-            .label(task.title.clone())
+            .label(format!("{} {}", task.r#ref.badge(), task.title))
             .tooltip(task.title.clone())
             .selected(is_selected),
         );
@@ -445,7 +447,11 @@ pub(super) fn list(
                 flex_shrink: 1.0,
                 flex_basis: length(0.0),
                 min_size: LayoutSize {
-                    width: length(crate::appearance::font(260.0)),
+                    width: if stacked {
+                        percent(0.8)
+                    } else {
+                        length(crate::appearance::font(260.0))
+                    },
                     height: auto(),
                 },
                 padding: LayoutRect {
@@ -503,8 +509,10 @@ pub(super) fn list(
         let tools = tree.insert(Some(row), Container::new(style::row(6.0)));
         let row = tools;
         let workflow = workflow_menu(tree, row, task, card.last, &card.meta);
+        tree.set_accessible_label(workflow, format!("{} の状態", task.title));
         controls.workflows.push((workflow, task.r#ref.clone()));
         let priority = priority_menu(tree, row, &card.meta);
+        tree.set_accessible_label(priority, format!("{} の優先度", task.title));
         controls.priorities.push((priority, task.r#ref.clone()));
         let edit = tree.insert(
             Some(row),

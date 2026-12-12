@@ -7,11 +7,12 @@
 use noa_gpui_core::style::{FlexDirection, FlexWrap, Size as LayoutSize, auto, length, percent};
 use noa_gpui_core::widgets::{Container, Label, ScrollView};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
-use tasks::model::types::{Column, Millis, RunView, Task, TaskRef};
+use tasks::model::types::{Column, DONE_DAYS, Millis, RunView, Task, TaskRef};
 
 use super::style::{self, COLUMN_BASIS, gap};
 use super::surface::RowSurface;
 use crate::chrome::tag::Tag;
+use crate::chrome::text::Text;
 
 /// One card to show: the task and its last run.
 pub(super) struct Card<'a> {
@@ -29,12 +30,14 @@ pub(super) struct Built {
 }
 
 /// Builds the four columns under `host` (a row), the cards of each in
-/// `lists` (in [`Column::ALL`] order), `selected` drawn as such.
+/// `lists` (in [`Column::ALL`] order), `selected` drawn as such; 完了 says
+/// how many `older_done` tasks it leaves to the list.
 pub(super) fn build(
     tree: &mut UiTree,
     host: WidgetId,
     lists: &[Vec<Card<'_>>; 4],
     selected: Option<&TaskRef>,
+    older_done: usize,
     now: Millis,
 ) -> Built {
     let mut cards = Vec::new();
@@ -80,6 +83,16 @@ pub(super) fn build(
             let pressed = insert_card(tree, scroll, card, is_selected, now);
             cards.push((pressed, card.task.r#ref.clone()));
         }
+        if column == Column::Done && older_done > 0 {
+            tree.insert(
+                Some(scroll),
+                Text::Note
+                    .label(format!(
+                        "{DONE_DAYS} 日より前の完了 {older_done} 件はリストで表示"
+                    ))
+                    .wrap(true),
+            );
+        }
         scrolls[column as usize] = scroll;
         id
     });
@@ -117,7 +130,12 @@ fn insert_card(
     let pressed = tree.insert(
         Some(frame),
         RowSurface::new(style::card_style())
-            .label(task.title.clone())
+            .label(format!(
+                "{} {} · {}",
+                task.r#ref.badge(),
+                task.title,
+                tasks::model::column::column(task, card.last).label()
+            ))
             .selected(selected)
             .radius(8.0),
     );

@@ -30,6 +30,7 @@ use super::columns::age;
 use super::organizer::Controls;
 use super::relations::{self, Summary};
 use super::style::{self, gap};
+use crate::chrome::destructive;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::tone_ink;
 use crate::chrome::tag::Tag;
@@ -55,12 +56,12 @@ pub(super) fn insert(
     tree: &mut UiTree,
     host: WidgetId,
     task: &Task,
-    runs: (&[&RunView], Shares<'_>),
+    runs: (&[&RunView], Shares<'_>, Option<&RunId>),
     detail: Option<&Result<IssueDetail, GhFailure>>,
     links: DetailLinks<'_>,
     now: Millis,
 ) -> DetailBuilt {
-    let (runs, shares) = runs;
+    let (runs, shares, armed) = runs;
     let mut actions = Vec::new();
     let pane = tree.insert(
         Some(host),
@@ -94,7 +95,9 @@ pub(super) fn insert(
     if runnable {
         let id = tree.insert(
             Some(buttons),
-            emphasis::button("実行 (X)", Emphasis::Primary).control_size(ControlSize::Small),
+            emphasis::button("実行", Emphasis::Primary)
+                .control_size(ControlSize::Small)
+                .tooltip("エージェントで実行 (X)"),
         );
         actions.push((
             id,
@@ -110,7 +113,12 @@ pub(super) fn insert(
     let mut button = |tree: &mut UiTree, parent, label: &str, intent: Intent| {
         let id = tree.insert(
             Some(parent),
-            Button::new(label).control_size(ControlSize::Small),
+            Button::new(label)
+                .control_size(ControlSize::Small)
+                .tooltip(match key_of(&intent) {
+                    Some(key) => format!("{label} ({key})"),
+                    None => label.to_owned(),
+                }),
         );
         actions.push((id, intent));
     };
@@ -137,8 +145,8 @@ pub(super) fn insert(
                     },
                 );
                 let (label, state) = match task.state {
-                    State::Open => ("完了にする (D)", State::Closed),
-                    State::Closed => ("再開 (D)", State::Open),
+                    State::Open => ("完了にする", State::Closed),
+                    State::Closed => ("再開", State::Open),
                 };
                 button(
                     tree,
@@ -156,12 +164,7 @@ pub(super) fn insert(
         TaskRef::Code { .. } => {}
         TaskRef::GitHub { .. } => {
             if let Some(url) = &task.url {
-                button(
-                    tree,
-                    buttons,
-                    "GitHub で開く (O)",
-                    Intent::OpenUrl(url.clone()),
-                );
+                button(tree, buttons, "GitHub で開く", Intent::OpenUrl(url.clone()));
             }
         }
     }
@@ -226,9 +229,48 @@ pub(super) fn insert(
     for (at, run) in runs.iter().enumerate() {
         let share = shares.map(|all| all.get(&run.run.run));
         let lead = !runnable && at == 0;
-        insert_run(tree, pane, (run, lead), share, now, &mut actions);
+        let close = armed == Some(&run.run.run);
+        insert_run(tree, pane, (run, lead, close), share, now, &mut actions);
     }
+    name_actions(tree, &actions, task, runs);
     DetailBuilt { actions, relations }
+}
+
+/// The key that does what `intent`'s button does, where there is one.
+fn key_of(intent: &Intent) -> Option<&'static str> {
+    match intent {
+        Intent::Run { .. } => Some("X"),
+        Intent::SetState { .. } => Some("D"),
+        Intent::OpenUrl(_) => Some("O"),
+        Intent::AddLink { .. } => Some("A"),
+        _ => None,
+    }
+}
+
+/// Gives each button its subject in its accessible name: the run it acts
+/// on, else the task (two runs' 「ペインを開く」 are told apart).
+fn name_actions(tree: &mut UiTree, actions: &[(WidgetId, Intent)], task: &Task, runs: &[&RunView]) {
+    for (id, intent) in actions {
+        if tree.accessible_label(*id).is_some() {
+            continue;
+        }
+        let Some(label) = tree.get::<Button>(*id).map(|b| b.label().to_owned()) else {
+            continue;
+        };
+        let run = match intent {
+            Intent::OpenPane(run)
+            | Intent::ClosePane(run)
+            | Intent::OpenWorktree(run)
+            | Intent::Share { run, .. } => runs.iter().find(|v| &v.run.run == run),
+            _ => None,
+        };
+        let subject = match run {
+            Some(view) => format!("{} の実行 {}", view.run.agent.command(), view.run.run),
+            None => format!("{}「{}」", task.r#ref.badge(), task.title),
+        };
+        let key = key_of(intent).map_or_else(String::new, |key| format!(" ({key})"));
+        tree.set_accessible_label(*id, format!("{label}: {subject}{key}"));
+    }
 }
 
 /// One line of 関連成果: its text and its buttons.
@@ -458,6 +500,7 @@ fn insert_related(
             }),
         );
         for line in lines {
+            let subject = line.text.lines().next().unwrap_or_default().to_owned();
             tree.insert(
                 Some(items),
                 Label::new(line.text)
@@ -473,6 +516,7 @@ fn insert_related(
                     Some(buttons),
                     Button::new(label).control_size(ControlSize::Small),
                 );
+                tree.set_accessible_label(id, format!("{label}: {tag} {subject}"));
                 actions.push((id, intent));
             }
         }
@@ -480,7 +524,9 @@ fn insert_related(
     let add = tree.insert(Some(pane), Container::wrapping_row(6.0, 6.0));
     let id = tree.insert(
         Some(add),
-        Button::new("関連を追加 (A)").control_size(ControlSize::Small),
+        Button::new("関連を追加")
+            .control_size(ControlSize::Small)
+            .tooltip("関連を追加"),
     );
     actions.push((
         id,
@@ -497,11 +543,13 @@ pub(super) type Shares<'a> = Option<&'a BTreeMap<RunId, Status>>;
 
 /// One run: agent, age and state; its branch or work tree; its buttons;
 /// its report. `share`: where its timeline share stands (`Some(None)`:
-/// never shared; `None`: the feed cannot share).
+/// never shared; `None`: the feed cannot share). Closing its pane, last
+/// and apart from the buttons that open things, ends the agent's session:
+/// it takes a second press while `armed` says so.
 fn insert_run(
     tree: &mut UiTree,
     parent: WidgetId,
-    (view, lead): (&RunView, bool),
+    (view, lead, armed): (&RunView, bool, bool),
     share: Option<Option<&Status>>,
     now: Millis,
     actions: &mut Vec<(WidgetId, Intent)>,
@@ -565,11 +613,6 @@ fn insert_run(
         );
         actions.push((id, intent));
     };
-    // Until the run is closed: an ended agent's float stays open on the
-    // board until it is.
-    if run.closed.is_none() {
-        button(tree, "閉じる", Intent::ClosePane(run.run.clone()));
-    }
     button(
         tree,
         "worktree の場所を開く",
@@ -588,6 +631,58 @@ fn insert_run(
     if let Some(share) = share {
         insert_share(tree, frame, view, share, actions);
     }
+    // Until the run is closed: an ended agent's float stays open on the
+    // board until it is.
+    if run.closed.is_none() {
+        insert_close(tree, frame, view, armed, actions);
+    }
+}
+
+/// 「エージェントを終了」 (the agent still works in its pane) or 「ペインを
+/// 閉じる」 (it ended): a destructive button on its own line, which asks
+/// for a second press while `armed`.
+fn insert_close(
+    tree: &mut UiTree,
+    frame: WidgetId,
+    view: &RunView,
+    armed: bool,
+    actions: &mut Vec<(WidgetId, Intent)>,
+) {
+    let run = &view.run;
+    let working = !matches!(view.liveness, Liveness::Gone);
+    let (label, consequence) = if working {
+        (
+            "エージェントを終了",
+            "Noa のペインを閉じ、作業中のエージェントを終了します",
+        )
+    } else {
+        ("ペインを閉じる", "終了したエージェントのペインを閉じます")
+    };
+    let row = tree.insert(Some(frame), Container::wrapping_row(6.0, 6.0));
+    let shown = if armed {
+        format!("{label}（もう一度押して確定）")
+    } else {
+        label.to_owned()
+    };
+    let id = tree.insert(
+        Some(row),
+        destructive::button(shown.clone())
+            .control_size(ControlSize::Small)
+            .tooltip(consequence),
+    );
+    destructive::set_armed(tree, id, armed);
+    tree.set_accessible_label(
+        id,
+        format!(
+            "{shown}: {} の実行 {}。{consequence}",
+            run.agent.command(),
+            run.run
+        ),
+    );
+    if armed {
+        tree.insert(Some(row), Text::Note.label("Esc または他の操作で取り消し"));
+    }
+    actions.push((id, Intent::ClosePane(run.run.clone())));
 }
 
 /// The run's 共有 to its board's timeline: the two ways to share a written
@@ -707,7 +802,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use noa_gpui_core::{Event, Key, Modifiers};
+    use noa_gpui_core::{Event, Key, Modifiers, Widget as _};
     use noa_gpui_platform::Screen;
     use noa_gpui_scene::Size;
     use noa_gpui_text::TextStore;
@@ -810,8 +905,8 @@ mod tests {
         std::mem::take(&mut *log.borrow_mut())
     }
 
-    /// A run whose agent ended but was never closed still offers 閉じる:
-    /// its float may be open on the board.
+    /// A run whose agent ended but was never closed still offers ペインを
+    /// 閉じる: its float may be open on the board.
     #[test]
     fn a_run_ended_but_not_closed_still_offers_close() {
         let mut view = demo::view();
@@ -827,8 +922,52 @@ mod tests {
         screen.select_ref(&task);
         screen.open_detail(task, &mut text);
         screen.prepare(window(), &mut text);
-        click(&mut screen, &mut text, "閉じる");
+        click(&mut screen, &mut text, "ペインを閉じる");
+        assert!(sent(&log).is_empty(), "the first press only arms it");
+        click(
+            &mut screen,
+            &mut text,
+            "ペインを閉じる（もう一度押して確定）",
+        );
         assert!(sent(&log).contains(&Intent::ClosePane(run)));
+    }
+
+    /// Closing a working agent's pane ends its session: the button says
+    /// so, is never the Return default nor drawn selected, and closes only
+    /// on a second press; Escape or another control disarms it.
+    #[test]
+    fn ending_a_working_agent_takes_a_second_press_and_escape_disarms_it() {
+        let (mut screen, log, mut text) = screen_on(view());
+        assert!(screen.select("t-2", &mut text));
+        let end = button(&screen, "エージェントを終了");
+        let shown = screen.tree.get::<Button>(end).unwrap();
+        assert!(shown.key_equivalent().is_none() && !shown.is_selected());
+        click(&mut screen, &mut text, "エージェントを終了");
+        assert!(sent(&log).is_empty());
+        let armed = button(&screen, "エージェントを終了（もう一度押して確定）");
+        assert_eq!(screen.tree.focused(), Some(armed), "the focus stays on it");
+        screen.dispatch(
+            Event::KeyDown {
+                key: Key::Escape,
+                modifiers: Modifiers::default(),
+            },
+            &mut text,
+        );
+        screen.prepare(window(), &mut text);
+        assert!(screen.detail.is_some(), "Escape disarmed, the detail stays");
+        click(&mut screen, &mut text, "エージェントを終了");
+        click(&mut screen, &mut text, "worktree の場所を開く");
+        click(&mut screen, &mut text, "エージェントを終了");
+        assert!(
+            !sent(&log).iter().any(|i| matches!(i, Intent::ClosePane(_))),
+            "another control disarmed it"
+        );
+        click(
+            &mut screen,
+            &mut text,
+            "エージェントを終了（もう一度押して確定）",
+        );
+        assert!(matches!(sent(&log)[..], [Intent::ClosePane(_)]));
     }
 
     /// The demo view, with an older second run on t-3 whose report is cut.
@@ -926,11 +1065,16 @@ mod tests {
         );
         click(&mut screen, &mut text, "ペインを開く");
         assert_eq!(sent(&log), [Intent::OpenPane(run.clone())]);
-        click(&mut screen, &mut text, "閉じる");
+        click(&mut screen, &mut text, "エージェントを終了");
+        click(
+            &mut screen,
+            &mut text,
+            "エージェントを終了（もう一度押して確定）",
+        );
         assert_eq!(sent(&log), [Intent::ClosePane(run.clone())]);
         click(&mut screen, &mut text, "worktree の場所を開く");
         assert_eq!(sent(&log), [Intent::OpenWorktree(run)]);
-        click(&mut screen, &mut text, "完了にする (D)");
+        click(&mut screen, &mut text, "完了にする");
         assert_eq!(
             sent(&log),
             [Intent::SetState {
@@ -945,7 +1089,7 @@ mod tests {
         screen.close_form(&mut text);
 
         assert!(screen.select("t-1", &mut text));
-        click(&mut screen, &mut text, "実行 (X)");
+        click(&mut screen, &mut text, "実行");
         assert!(screen.form.is_some());
         assert!(sent(&log).is_empty());
         screen.close_form(&mut text);
@@ -959,7 +1103,7 @@ mod tests {
                 .any(|t| t == "編集" || t.starts_with("完了にする")),
             "{list:?}"
         );
-        click(&mut screen, &mut text, "GitHub で開く (O)");
+        click(&mut screen, &mut text, "GitHub で開く");
         assert_eq!(
             sent(&log),
             [Intent::OpenUrl(format!(
@@ -969,7 +1113,7 @@ mod tests {
         );
         // A closed local task is reopened.
         assert!(screen.select("t-4", &mut text));
-        click(&mut screen, &mut text, "再開 (D)");
+        click(&mut screen, &mut text, "再開");
         assert_eq!(
             sent(&log),
             [Intent::SetState {
@@ -1125,7 +1269,7 @@ mod tests {
             format!("{verify} · v1 · 合格"),
             "検証 v2 未登録".to_owned(),
             format!("#45 {}", pr.url),
-            "関連を追加 (A)".to_owned(),
+            "関連を追加".to_owned(),
         ];
         let mut last = heading;
         for row in &rows {
@@ -1189,7 +1333,7 @@ mod tests {
         let list = shown(&screen);
         let heading = exact(&list, "関連成果", 0);
         assert_eq!(list[heading + 1], "まだ関連する成果はありません");
-        assert_eq!(list[heading + 2], "関連を追加 (A)");
+        assert_eq!(list[heading + 2], "関連を追加");
 
         let mut view = demo::view();
         view.runs

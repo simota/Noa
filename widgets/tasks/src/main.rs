@@ -11,6 +11,7 @@ mod keys;
 mod chrome {
     pub mod alert;
     pub mod controls;
+    pub mod destructive;
     pub mod emphasis;
     pub mod header;
     pub mod look;

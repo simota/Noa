@@ -2,11 +2,12 @@
 //! badge per recipient, then every message of the log (or those about the
 //! filtered issue), with issue tags and reply links.
 
+use crate::chrome::series;
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
 use noa_gpui_core::widgets::Container;
-use noa_gpui_core::widgets::{Button, ControlSize, Label, Pressable, Tag, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, ControlSize, Label, Pressable, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use discussion::model::types::{Author, IssueId, Message, MsgKind, PartId, RoundKind, Session};
@@ -16,6 +17,7 @@ use super::{
     keep_scroll, kind_label, part_name, phase_label, spacer, subtree, tag, tail_column,
 };
 use crate::chrome::emphasis::Emphasis;
+use crate::chrome::tag::Tag;
 
 /// The messages the chat shows: all of them, or those about `filter` and
 /// its sub-issues.
@@ -269,7 +271,7 @@ pub(super) fn message_card(
             .border(1.0, Role::Separator),
         _ if emphasis => card
             .background(Role::Surface)
-            .border(1.0, noa_gpui_scene::Color::rgba(0.39, 0.82, 1.0, 0.45)),
+            .border(1.0, series::mark(tree.theme(), series::of_agent("noa"))),
         _ => card.background(Role::Surface),
     };
     let card = tree.insert(Some(parent), card);
@@ -281,7 +283,7 @@ pub(super) fn message_card(
     let author = Label::new(author_name(&message.author))
         .font_size(crate::appearance::font(13.0))
         .weight(600)
-        .color(author_color(session, &message.author));
+        .color(author_color(tree.theme(), session, &message.author));
     let link = match &message.author {
         Author::Part(part) => pane_link(tree, head, part, live, actions),
         Author::User => None,

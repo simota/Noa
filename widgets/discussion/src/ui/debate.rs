@@ -374,7 +374,11 @@ pub(super) fn insert(
                 Some(top),
                 Label::new(part_name(part))
                     .font_size(crate::appearance::font(12.0))
-                    .color(author_color(session, &Author::Part(part.clone()))),
+                    .color(author_color(
+                        tree.theme(),
+                        session,
+                        &Author::Part(part.clone()),
+                    )),
             );
         }
         let list = tail_column(tree, column, 8.0);

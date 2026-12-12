@@ -689,6 +689,9 @@ pub struct Review {
     /// The open alert that asks before the agents' panes are closed.
     close_panes_alert: Option<WidgetId>,
     built: Option<BuiltKey>,
+    /// The system appearance changed: what fixed its colours for the old
+    /// theme is built again at the next layout.
+    restyle: bool,
     /// Which agents are installed: unknown until the background check
     /// reports (always "all" in the demo and in stored views, which stay
     /// deterministic and run no shell).
@@ -966,6 +969,7 @@ impl Review {
             close_alert: None,
             close_panes_alert: None,
             built: None,
+            restyle: false,
             detection: start::Detection::all_installed(),
             installed: None,
             noa_version: None,
@@ -2777,9 +2781,21 @@ fn hold_label(on: bool) -> &'static str {
 
 impl Screen for Review {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        // Some colours are fixed for the theme they were built in (the
+        // destructive buttons, the start form's path errors): they are
+        // built again for the new one before the next frame.
+        if self.tree.theme().appearance != before {
+            self.restyle = true;
+        }
     }
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        if std::mem::take(&mut self.restyle) {
+            // Drafts, the search, selection and scroll live outside what
+            // is rebuilt (or are restored by it), and focus follows.
+            self.rebuild(text);
+        }
         self.adapt_layout(viewport.width);
         composer::fit(
             &mut self.tree,

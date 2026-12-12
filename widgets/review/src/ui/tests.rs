@@ -4826,3 +4826,58 @@ fn the_demo_start_view_shows_a_form_that_can_start() {
     let form = start::read(&screen.tree, &screen.start);
     assert!(form.target().is_err());
 }
+
+// ---- A new system appearance ----
+
+#[test]
+fn a_new_system_appearance_recolours_the_destructive_buttons_and_keeps_the_screen() {
+    use noa_gpui_core::Appearance;
+    let ink = |screen: &Review, action: &Action| {
+        let id = widget_for(screen, action).unwrap();
+        screen.tree.computed_style(id).unwrap().color.clone()
+    };
+    let expected = |screen: &Review| {
+        Some(
+            crate::chrome::look::tone_ink(
+                screen.tree.theme(),
+                noa_gpui_core::widgets::Tone::Critical,
+            )
+            .into(),
+        )
+    };
+    let (mut screen, _link) = live_with(running_held_demo());
+    let mut text = TextStore::new(Default::default());
+    type_draft(&mut screen, "認可も見てください");
+    screen.handle_action(Action::SelectFinding(Some("F2".into())), &mut text);
+    screen.handle_action(Action::ToggleSessionTools, &mut text);
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    assert_eq!(screen.tree.theme().appearance, Appearance::Dark);
+    let dark = ink(&screen, &Action::Close);
+    assert_eq!(dark, expected(&screen));
+    let close = widget_for(&screen, &Action::Close).unwrap();
+    screen.tree.set_focus(Some(close));
+
+    noa_gpui_platform::Screen::set_system_appearance(&mut screen, Appearance::Light);
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    assert_eq!(screen.tree.theme().appearance, Appearance::Light);
+    assert_ne!(ink(&screen, &Action::Close), dark);
+    assert_eq!(ink(&screen, &Action::Close), expected(&screen));
+    // The draft, the selection and the focus are where they were.
+    assert_eq!(draft_text(&screen), "認可も見てください");
+    assert_eq!(screen.selected.as_deref(), Some("F2"));
+    assert_eq!(focused_action(&screen), Some(Action::Close));
+
+    // The ended review's ペインをすべて閉じる… too.
+    let (mut screen, _link) = live_with(crate::demo::session());
+    let mut text = TextStore::new(Default::default());
+    screen.handle_action(Action::ToggleSessionTools, &mut text);
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    noa_gpui_platform::Screen::set_system_appearance(&mut screen, Appearance::Light);
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    assert_eq!(ink(&screen, &Action::ClosePanes), expected(&screen));
+    let id = widget_for(&screen, &Action::ClosePanes).unwrap();
+    assert_eq!(
+        screen.tree.get::<Button>(id).unwrap().label(),
+        "ペインをすべて閉じる…"
+    );
+}

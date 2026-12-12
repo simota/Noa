@@ -185,7 +185,6 @@ pub fn build_draw_plan_with_zoom_fx(
 /// [`DIVIDER_PT`], in whole physical pixels. A split pane beside floats
 /// keeps its ring though it is the only split pane, since focus can then be
 /// on it or on a float.
-#[allow(clippy::too_many_arguments)]
 pub fn build_draw_plan_at_scale(
     layout: &[(PaneId, PaneRect)],
     overlays: &[OverlayGroup],

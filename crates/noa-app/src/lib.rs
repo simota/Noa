@@ -45,9 +45,10 @@ mod localtime;
     allow(dead_code, unused_imports, unused_variables)
 )]
 mod macos_accessibility;
+#[cfg(target_os = "macos")]
+mod macos_overview_ax;
 // macOS-native integration: off macOS these compile to no-op shims whose
 // helpers/view models are intentionally unused.
-mod macos_overview_ax;
 #[cfg_attr(
     not(target_os = "macos"),
     allow(dead_code, unused_imports, unused_variables)

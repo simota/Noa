@@ -512,7 +512,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.permission_panel_closed()
             }
             UserEvent::SidebarFocusCard(id) => self.focus_session_card(id),
-            UserEvent::OverviewTilePressed(tab) => self.press_overview_tile(tab),
+            UserEvent::OverviewTilePressed(tab) => {
+                #[cfg(target_os = "macos")]
+                self.press_overview_tile(tab);
+                #[cfg(not(target_os = "macos"))]
+                let _ = tab;
+            }
             UserEvent::EmberJump(id) => {
                 #[cfg(target_os = "macos")]
                 self.ember_jump(id);

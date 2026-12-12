@@ -133,6 +133,7 @@ pub(crate) struct WindowAx {
     #[cfg(target_os = "macos")]
     container: Option<objc2::rc::Retained<imp::TerminalAxContainer>>,
     /// The tab overview's tiles while it is up over this window (PANE-1).
+    #[cfg(target_os = "macos")]
     pub(crate) overview: crate::macos_overview_ax::OverviewAx,
 }
 

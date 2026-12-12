@@ -1252,6 +1252,7 @@ impl App {
         );
 
         self.finish_overview_tile_renders(&due_tile_ids, now);
+        #[cfg(target_os = "macos")]
         self.sync_overview_accessibility(&page_view.slice, &layout.tiles);
 
         // OVERVIEW_MAX_RENDER_TILES_PER_FRAME caps how many tiles one frame

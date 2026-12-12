@@ -137,6 +137,7 @@ impl App {
 
     /// A tile pressed through the accessibility tree: go to its tab, as
     /// Return on the selected tile does. Ignored once the Overview is gone.
+    #[cfg(target_os = "macos")]
     pub(in crate::app) fn press_overview_tile(&mut self, tab: WindowId) {
         if self.overview_visible {
             self.focus_tile_from_overview(tab, None);
@@ -146,6 +147,7 @@ impl App {
     /// Bring the host window's accessibility tiles in line with the page
     /// drawn (`slice`, laid out at `rects`): each tile named by its number,
     /// its tab's title and its state word, the selected one selected.
+    #[cfg(target_os = "macos")]
     pub(in crate::app) fn sync_overview_accessibility(
         &mut self,
         slice: &[WindowId],
@@ -179,6 +181,7 @@ impl App {
     }
 
     /// Show `tiles` as `host`'s overview elements; none clears them.
+    #[cfg(target_os = "macos")]
     pub(in crate::app) fn sync_overview_ax_tiles(
         &mut self,
         host: WindowId,
@@ -555,6 +558,7 @@ impl App {
 
 /// The word a tile's state is read out with: the agent's own word for what
 /// it waits on, else the tile mark's meaning.
+#[cfg(target_os = "macos")]
 fn overview_state_word(status: TileStatus, word: Option<&'static str>) -> &'static str {
     match (status, word) {
         (_, Some(word)) => word,
@@ -601,6 +605,7 @@ mod tests {
     use super::*;
 
     // PANE-1: a tile with no agent word still reads its mark's meaning.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_tile_state_reads_the_agent_word_or_the_marks_meaning() {
         assert_eq!(

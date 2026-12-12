@@ -24,7 +24,6 @@ pub(crate) struct AxTile {
 pub(crate) struct OverviewAx {
     shown: Vec<AxTile>,
     scale_factor: f64,
-    #[cfg(target_os = "macos")]
     imp: Option<imp::Elements>,
 }
 
@@ -41,14 +40,7 @@ impl OverviewAx {
         if tiles == self.shown && scale_factor == self.scale_factor {
             return;
         }
-        #[cfg(target_os = "macos")]
-        let synced = imp::sync(&mut self.imp, window, scale_factor, &tiles, press);
-        #[cfg(not(target_os = "macos"))]
-        let synced = {
-            let _ = (window, press);
-            true
-        };
-        if synced {
+        if imp::sync(&mut self.imp, window, scale_factor, &tiles, press) {
             self.shown = tiles;
             self.scale_factor = scale_factor;
         }
@@ -69,7 +61,6 @@ pub(crate) fn tile_label(number: usize, title: &str, state: Option<&str>) -> Str
     }
 }
 
-#[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
 

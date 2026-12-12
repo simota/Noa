@@ -500,7 +500,7 @@ fn the_brief_of_an_ended_debates_round_says_the_debate_has_ended() {
     let shown = labels_under(&screen.tree, screen.center_host);
     let at = shown
         .iter()
-        .position(|l| l == "論点 B の討論")
+        .position(|l| l == "論点 B の討論:")
         .unwrap_or_else(|| panic!("{shown:?}"));
     assert_eq!(shown[at + 1], "終了", "{shown:?}");
     assert!(!shown.iter().any(|l| l.contains("討論中")), "{shown:?}");

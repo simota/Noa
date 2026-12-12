@@ -119,7 +119,7 @@ fn brief_bar(
         // The debate this round belongs to, and the state it is in now: an
         // ended one is not shown as going on above its verdict.
         let label = debate_label(session, id);
-        caption(tree, row, label.clone());
+        caption(tree, row, format!("{label}:"));
         if let Some(debate) = session.debate(id) {
             let (state, tone) = super::debate_status(Some(debate.status));
             let shown = super::state(tree, row, state, tone);

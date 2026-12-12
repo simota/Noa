@@ -145,6 +145,10 @@ mod imp {
         static NSAccessibilityAnnouncementRequestedNotification: *const AnyObject;
         static NSAccessibilityAnnouncementKey: *const AnyObject;
         static NSAccessibilityPriorityKey: *const AnyObject;
+        static NSAccessibilityTitleChangedNotification: *const AnyObject;
+        static NSAccessibilitySelectedChildrenChangedNotification: *const AnyObject;
+        static NSAccessibilityLayoutChangedNotification: *const AnyObject;
+        fn NSAccessibilityPostNotification(element: *mut AnyObject, notification: *const AnyObject);
         fn NSAccessibilityPostNotificationWithUserInfo(
             element: *mut AnyObject,
             notification: *const AnyObject,
@@ -155,8 +159,9 @@ mod imp {
     // `NSAccessibilityPriorityHigh` (NSAccessibilityConstants.h).
     const AX_PRIORITY_HIGH: isize = 90;
 
-    /// What a row or button does when pressed.
-    #[derive(Clone, Copy)]
+    /// What a row or button does when pressed; also the row's identity,
+    /// so a row that stays in the sidebar stays the same object.
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Press {
         Card(SessionCardId),
         NewSession,
@@ -180,6 +185,7 @@ mod imp {
         #[unsafe(super(NSView, NSResponder, NSObject))]
         #[thread_kind = MainThreadOnly]
         #[name = "NoaSidebarAxContainer"]
+        #[ivars = std::cell::Cell<NSRect>]
         pub(crate) struct SidebarAxContainer;
 
         impl SidebarAxContainer {
@@ -214,6 +220,13 @@ mod imp {
             fn identifier(&self) -> Retained<NSString> {
                 NSString::from_str("noa-sessions")
             }
+
+            /// The sidebar band, not the whole content view the container
+            /// spans: VoiceOver outlines the list where the cards are.
+            #[unsafe(method(accessibilityFrame))]
+            fn frame(&self) -> NSRect {
+                screen_frame(self, self.ivars().get())
+            }
         }
     );
 
@@ -223,7 +236,7 @@ mod imp {
             // SAFETY: main thread; `view` is winit's live content view.
             unsafe {
                 let bounds: NSRect = msg_send![view, bounds];
-                let this = Self::alloc(mtm).set_ivars(());
+                let this = Self::alloc(mtm).set_ivars(std::cell::Cell::new(NSRect::ZERO));
                 let this: Retained<Self> = msg_send![super(this), initWithFrame: bounds];
                 // NSViewWidthSizable | NSViewHeightSizable.
                 let _: () = msg_send![&*this, setAutoresizingMask: 2usize | 16usize];
@@ -282,20 +295,10 @@ mod imp {
             #[unsafe(method(accessibilityFrame))]
             fn frame(&self) -> NSRect {
                 let state = self.ivars().borrow();
-                let Some(view) = state.container.load() else {
-                    return NSRect::ZERO;
-                };
-                // SAFETY: the live container view (main thread); `window`
-                // may be nil, checked before use.
-                unsafe {
-                    let in_window: NSRect =
-                        msg_send![&*view, convertRect: state.frame, toView: std::ptr::null::<AnyObject>()];
-                    let window: *mut AnyObject = msg_send![&*view, window];
-                    if window.is_null() {
-                        return NSRect::ZERO;
-                    }
-                    msg_send![window, convertRectToScreen: in_window]
-                }
+                state
+                    .container
+                    .load()
+                    .map_or(NSRect::ZERO, |view| screen_frame(&view, state.frame))
             }
 
             #[unsafe(method_id(accessibilityParent))]
@@ -304,6 +307,21 @@ mod imp {
             }
         }
     );
+
+    /// `rect` (the container view's flipped point coordinates) on screen.
+    fn screen_frame(view: &AnyObject, rect: NSRect) -> NSRect {
+        // SAFETY: a live view on the main thread; `window` may be nil,
+        // checked before use.
+        unsafe {
+            let in_window: NSRect =
+                msg_send![view, convertRect: rect, toView: std::ptr::null::<AnyObject>()];
+            let window: *mut AnyObject = msg_send![view, window];
+            if window.is_null() {
+                return NSRect::ZERO;
+            }
+            msg_send![window, convertRectToScreen: in_window]
+        }
+    }
 
     impl SidebarAxRow {
         fn new(mtm: MainThreadMarker, state: RowState) -> Retained<Self> {
@@ -315,6 +333,19 @@ mod imp {
     pub(crate) struct Elements {
         container: Retained<SidebarAxContainer>,
         rows: Vec<Retained<SidebarAxRow>>,
+    }
+
+    /// Post `notification` for `element` (a no-op when AppKit lacks the
+    /// constant).
+    fn post(element: &AnyObject, notification: *const AnyObject) {
+        let ptr = (element as *const AnyObject).cast_mut();
+        // SAFETY: main thread; `element` is a live AX element and
+        // `notification` one of AppKit's static notification names.
+        unsafe {
+            if !notification.is_null() {
+                NSAccessibilityPostNotification(ptr, notification);
+            }
+        }
     }
 
     fn content_view(window: &winit::window::Window) -> Option<Retained<AnyObject>> {
@@ -333,8 +364,12 @@ mod imp {
         NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
     }
 
-    /// Rebuild the window's rows from `sidebar`. `false` when the window's
-    /// view could not be reached (the caller retries on its next pass).
+    /// Bring the window's rows in line with `sidebar`. A row whose card
+    /// (or the `+` button) is still listed stays the same object and is
+    /// updated in place, so the VoiceOver cursor resting on it stays put;
+    /// the list's children are replaced only when the set or order of rows
+    /// changed. `false` when the window's view could not be reached (the
+    /// caller retries on its next pass).
     pub(super) fn sync(
         elements: &mut Option<Elements>,
         window: &winit::window::Window,
@@ -353,24 +388,10 @@ mod imp {
             rows: Vec::new(),
         });
         let container_object: &AnyObject = &elements.container;
-        let row = |role, label: String, selected, rect, press| {
-            SidebarAxRow::new(
-                mtm,
-                RowState {
-                    role,
-                    label,
-                    selected,
-                    frame: frame(rect, scale_factor),
-                    press,
-                    container: Weak::new(container_object),
-                    proxy: proxy.clone(),
-                },
-            )
-        };
-        let mut rows = Vec::new();
+        let mut wanted = Vec::new();
         if sidebar.band.is_some() {
             if let Some(rect) = sidebar.new_button {
-                rows.push(row(
+                wanted.push((
                     "AXButton",
                     "New Session".to_string(),
                     false,
@@ -379,7 +400,7 @@ mod imp {
                 ));
             }
             for card in &sidebar.cards {
-                rows.push(row(
+                wanted.push((
                     "AXRow",
                     card.label.clone(),
                     card.selected,
@@ -388,17 +409,85 @@ mod imp {
                 ));
             }
         }
-        let children: Vec<&AnyObject> = rows.iter().map(|row| -> &AnyObject { row }).collect();
-        let array = NSArray::from_slice(&children);
-        // SAFETY: NSView's NSAccessibility setters, on the main thread; the
-        // array retains every element. A hidden sidebar leaves the list
-        // empty and out of the tree.
-        unsafe {
-            let _: () = msg_send![&*elements.container, setAccessibilityChildren: &*array];
-            let _: () = msg_send![
-                &*elements.container,
-                setAccessibilityElement: sidebar.band.is_some()
-            ];
+        let mut retitled = Vec::new();
+        let mut reselected = false;
+        let mut moved = false;
+        let rows: Vec<Retained<SidebarAxRow>> = wanted
+            .into_iter()
+            .map(|(role, label, selected, rect, press)| {
+                let frame = frame(rect, scale_factor);
+                let existing = elements
+                    .rows
+                    .iter()
+                    .find(|row| row.ivars().borrow().press == press)
+                    .cloned();
+                match existing {
+                    Some(row) => {
+                        {
+                            let mut state = row.ivars().borrow_mut();
+                            if state.label != label {
+                                state.label = label;
+                                retitled.push(row.clone());
+                            }
+                            reselected |= state.selected != selected;
+                            state.selected = selected;
+                            moved |= state.frame != frame;
+                            state.frame = frame;
+                        }
+                        row
+                    }
+                    None => SidebarAxRow::new(
+                        mtm,
+                        RowState {
+                            role,
+                            label,
+                            selected,
+                            frame,
+                            press,
+                            container: Weak::new(container_object),
+                            proxy: proxy.clone(),
+                        },
+                    ),
+                }
+            })
+            .collect();
+        let same_rows = rows.len() == elements.rows.len()
+            && rows
+                .iter()
+                .zip(&elements.rows)
+                .all(|(new, old)| Retained::as_ptr(new) == Retained::as_ptr(old));
+        let band = sidebar
+            .band
+            .map_or(NSRect::ZERO, |band| frame(band, scale_factor));
+        moved |= elements.container.ivars().get() != band;
+        elements.container.ivars().set(band);
+        if !same_rows {
+            let children: Vec<&AnyObject> = rows.iter().map(|row| -> &AnyObject { row }).collect();
+            let array = NSArray::from_slice(&children);
+            // SAFETY: NSView's NSAccessibility setters, on the main thread;
+            // the array retains every element. A hidden sidebar leaves the
+            // list empty and out of the tree.
+            unsafe {
+                let _: () = msg_send![&*elements.container, setAccessibilityChildren: &*array];
+                let _: () = msg_send![
+                    &*elements.container,
+                    setAccessibilityElement: sidebar.band.is_some()
+                ];
+            }
+        }
+        // SAFETY (each `post`): reading AppKit's static notification names.
+        for row in &retitled {
+            post(row, unsafe { NSAccessibilityTitleChangedNotification });
+        }
+        if reselected {
+            post(container_object, unsafe {
+                NSAccessibilitySelectedChildrenChangedNotification
+            });
+        }
+        if moved || !same_rows {
+            post(container_object, unsafe {
+                NSAccessibilityLayoutChangedNotification
+            });
         }
         elements.rows = rows;
         true

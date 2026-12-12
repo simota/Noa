@@ -352,6 +352,7 @@ impl RepoBrowser {
     ) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, Theme::dark());
+        keep_selection_readable(&mut tree);
         let root = tree.insert(
             None,
             Container::new(Style {
@@ -3668,6 +3669,7 @@ impl RepoBrowser {
 impl Screen for RepoBrowser {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
+        keep_selection_readable(&mut self.tree);
         if self.light_theme() != self.shown_light {
             self.appearance_changed = true;
         }
@@ -3748,6 +3750,20 @@ impl Screen for RepoBrowser {
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
         self.handle_message(&message, text);
+    }
+}
+
+/// How much accent tints a selected row: muted words keep 4.5:1 on it.
+const SELECTION_TINT: f32 = 0.09;
+
+/// A selected row keeps its state tags and muted words readable: it is
+/// tinted with the accent and edged with it, not filled (as Scaffold does).
+fn keep_selection_readable(tree: &mut UiTree) {
+    let mut theme = tree.theme().clone();
+    let tint = noa_gpui_core::theme::mix(theme.surface, theme.accent, SELECTION_TINT);
+    if theme.selection != tint {
+        theme.selection = tint;
+        tree.set_theme(theme);
     }
 }
 
@@ -5819,6 +5835,29 @@ mod tests {
         assert!(!screen.tree().is_hidden(screen.status_hints));
         screen.prepare(Size::new(720.0, 640.0), &mut text);
         assert!(screen.tree().is_hidden(screen.status_hints));
+    }
+
+    #[test]
+    fn a_selected_row_keeps_its_state_words_readable_in_both_appearances() {
+        use noa_gpui_core::theme::{TEXT_CONTRAST, contrast};
+        for appearance in [
+            noa_gpui_core::Appearance::Dark,
+            noa_gpui_core::Appearance::Light,
+        ] {
+            let mut screen = RepoBrowser::demo();
+            screen.set_system_appearance(appearance);
+            let theme = screen.tree().theme().clone();
+            for tone in [Tone::Warning, Tone::Critical] {
+                let ink = crate::chrome::look::tone_ink(&theme, tone);
+                let ratio = contrast(ink, theme.selection);
+                assert!(
+                    ratio >= TEXT_CONTRAST,
+                    "{appearance:?} {tone:?}: {ratio:.2}"
+                );
+            }
+            let muted = contrast(theme.muted, theme.selection);
+            assert!(muted >= TEXT_CONTRAST, "{appearance:?} muted: {muted:.2}");
+        }
     }
 
     #[test]

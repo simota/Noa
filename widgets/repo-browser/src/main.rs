@@ -208,7 +208,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         size: DEFAULT_SIZE,
         ..Args::default()
     };
-    let mut scripted = false;
     for arg in args {
         if let Some(path) = arg.strip_prefix("--snapshot=") {
             parsed.snapshot_path = Some(PathBuf::from(path));
@@ -217,7 +216,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             .arg(&arg)
             .map_err(|e| format!("{e}\n{USAGE}"))?
         {
-            scripted = true;
+            // A script step, kept for the snapshot.
         } else if let Some(raw) = arg.strip_prefix("--size=") {
             parsed.size = parse_size(raw)?;
         } else if let Some(path) = parse_worktree_arg(&arg) {
@@ -248,14 +247,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     }
     parsed
         .script
-        .needs_snapshot(parsed.snapshot_path.is_some())
+        .needs_snapshot(keys::Shot {
+            snapshot: parsed.snapshot_path.is_some(),
+            demo: parsed.demo,
+        })
         .map_err(|e| format!("{e}\n{USAGE}"))?;
-    if scripted && !parsed.demo {
-        return Err(format!(
-            "--keys and --click need --demo: a live snapshot is connected to the running Noa, \
-             which scripted input must never reach\n{USAGE}"
-        ));
-    }
     Ok(parsed)
 }
 
@@ -382,7 +378,7 @@ mod tests {
                 vec!["--snapshot=/tmp/x.png", "--commit", script, "--base=main"],
             ] {
                 let error = args(&live).unwrap_err();
-                assert!(error.contains("need --demo"), "{live:?}: {error}");
+                assert!(error.contains("need demo data"), "{live:?}: {error}");
             }
             assert!(args(&[script]).is_err(), "without --snapshot");
             let demo = args(&["--demo", "--snapshot=/tmp/x.png", script]).unwrap();

@@ -161,7 +161,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         K(Key::Char('x')),
         &["X"],
         ClosePane,
-        "選んだワーカーのペインを終了（2 回で確認）",
+        "選んだワーカーのペインを終了（「本当にペインを終了」で確定）",
     ),
     // On its text, as S is: Shift+X is the key `x` with Shift held, which
     // no `Key` binding takes, then the text "X".
@@ -170,7 +170,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         T("X"),
         &["⇧X"],
         CloseEnded,
-        "絞り込み中の完了・失敗のペインをまとめて終了（2 回で確認）",
+        "「終了」一覧の完了したペインをまとめて終了（2 回で確認）",
     ),
     bind(
         Browse,

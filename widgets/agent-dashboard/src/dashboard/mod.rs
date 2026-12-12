@@ -225,6 +225,9 @@ const NOTHING_SELECTED: &str = "ワーカーが選ばれていません（J / K 
 /// What the notice says when a waiting close is taken back (Esc, 取消).
 const PANE_KEPT: &str = "ペインの終了を取り消しました";
 const BULK_KEPT: &str = "まとめて終了を取り消しました";
+const RETURN_NEVER_CLOSES: &str =
+    "Return ではペインを終了しません。終了はボタンのクリックか Space で（Esc・取消で取り消し）";
+const BULK_NONE: &str = "「終了」一覧に、ペインを終了できる完了したワーカーはありません";
 const DRAWER_WIDTH: f32 = 384.0;
 /// The accent edge of the selected row.
 const SELECTED_EDGE: f32 = 2.0;
@@ -427,8 +430,13 @@ pub struct Registry {
     drawer: Option<(WidgetId, WidgetId)>,
     /// The drawer's ペインを終了 / 本当にペインを終了 button.
     close_pane_button: Option<(WidgetId, u64)>,
+    /// The drawer's 取消 beside it while it waits for its confirming press.
+    close_pane_cancel: Option<WidgetId>,
     /// The 終了 list's bulk close (⇧X), with the count it names.
     close_ended_button: Option<(WidgetId, usize)>,
+    /// Its 取消, shown beside it while it waits for the press that confirms
+    /// it, and focused then.
+    close_ended_cancel: Option<WidgetId>,
     /// Each open row's armed close and its 取消, shown in place of the row's
     /// button while X waits for the press that confirms it.
     row_confirms: Vec<RowConfirm>,
@@ -477,6 +485,7 @@ impl Registry {
         self.primary_fallback = None;
         self.row_confirms.clear();
         self.close_ended_button = None;
+        self.close_ended_cancel = None;
         self.scope_control = None;
         self.outside_note = None;
         self.clear_filter = None;
@@ -1612,12 +1621,25 @@ impl Dashboard {
             && let Some((count, armed)) = self.close_ended_offer()
         {
             let title = list::end_ended_title(count, armed);
-            let named = bulk_names(&self.feed.fleet, &self.ended_workers());
+            let named = bulk_names(&self.feed.fleet, &self.bulk_targets());
             self.tree
                 .set_accessible_label(id, format!("{title}: {named}"));
             self.tree
                 .update::<Button, _>(id, |b, cx| b.set_label(cx, title));
             crate::chrome::destructive::set_armed(&mut self.tree, id, armed);
+            if let Some(cancel) = self.registry.close_ended_cancel {
+                // Away from 取消 before it hides; to it from the button
+                // whose next Space would confirm.
+                if !armed && focused == Some(cancel) {
+                    self.tree.set_focus(Some(id));
+                }
+                self.tree.set_hidden(cancel, !armed);
+                self.tree
+                    .set_accessible_label(cancel, list::keep_ended_name(count));
+                if armed && focused == Some(id) {
+                    self.tree.set_focus(Some(cancel));
+                }
+            }
         }
         for &(id, pane, mark) in &self.registry.marks {
             let on = selected == Some(pane);
@@ -1778,6 +1800,7 @@ impl Dashboard {
             .open_buttons
             .extend(buttons.open.map(|id| (id, pane)));
         self.registry.close_pane_button = buttons.close_pane.map(|id| (id, pane));
+        self.registry.close_pane_cancel = buttons.keep_pane;
         self.registry.diff_button = buttons.diff.map(|id| (id, pane));
         self.registry.drawer = Some((root, buttons.close));
         self.registry.result_toggle = buttons.result;
@@ -1845,6 +1868,7 @@ impl Dashboard {
         self.drawer_fit = None;
         self.registry.open_buttons.clear();
         self.registry.close_pane_button = None;
+        self.registry.close_pane_cancel = None;
         self.registry.diff_button = None;
         self.registry.result_toggle = None;
         self.registry.result_reload = None;
@@ -2005,17 +2029,20 @@ impl Dashboard {
         self.view.anchor = None;
         self.view.first = 0;
         self.reselect(&old, Vanish::Neighbour);
-        // Other workers to close at once: a close armed for the old ones is
-        // taken back, and the drawer's button names the new count.
-        let ended = self.ended_workers();
-        let disarmed = self.close_ended.take_if(|armed| *armed != ended).is_some();
-        let stale = self
-            .registry
-            .close_ended_button
-            .map_or(!ended.is_empty(), |(_, count)| count != ended.len());
-        if self.view.detail != detail || (self.view.detail.is_some() && (disarmed || stale)) {
+        // A changed filter is not the press that confirms a close: one
+        // waiting for it is taken back, the single one too (the drawer's
+        // button says ペインを終了 again).
+        self.close_until = None;
+        let disarmed = self.view.confirm_close.take().is_some();
+        let bulk = self.close_ended.take().is_some();
+        if self.view.detail != detail || (self.view.detail.is_some() && disarmed) {
             self.close_drawer(text);
             self.open_drawer();
+        }
+        if bulk {
+            self.show_notice(BULK_KEPT.to_owned());
+        } else if disarmed {
+            self.show_notice(PANE_KEPT.to_owned());
         }
         // The count first: shown or hidden, it moves the field, and the
         // refill lays the screen out at once for input that comes before
@@ -2182,8 +2209,12 @@ impl Dashboard {
         self.lay_out_again(text);
     }
 
-    /// Two-step confirmation to close `pane` safely.
-    fn request_close_pane(&mut self, pane: u64, text: &mut TextStore) {
+    /// Two-step confirmation to close `pane` safely: the first press arms
+    /// it and puts the focus on its 取消; only a press of
+    /// 本当にペインを終了 (`confirming`) closes the pane. X never confirms:
+    /// the platform tells neither a key's release nor its repeat, so a
+    /// second X could be X held down.
+    fn request_close_pane(&mut self, pane: u64, confirming: bool, text: &mut TextStore) {
         let Some(worker) = self.feed.fleet.worker(pane) else {
             return;
         };
@@ -2191,23 +2222,33 @@ impl Dashboard {
             self.show_notice(drawer::CLOSED_PANE.to_owned());
             return;
         }
-        let label = worker.label.clone();
+        let label = fleet::one_line(&worker.label);
         self.close_ended = None;
+        if self.view.confirm_close == Some(pane) && !confirming {
+            self.close_until = Some(Instant::now() + NOTICE_FOR);
+            self.tree.set_focus(self.armed_cancel());
+            self.show_notice(format!(
+                "{label} のペインは「{}」で終了します（X を続けて押しても終了しません。Esc・取消で取り消し）",
+                list::END_PANE_ARMED
+            ));
+            return;
+        }
         if self.view.confirm_close != Some(pane) {
+            // Its confirming button on screen: the drawer, where neither
+            // the drawer nor the row is.
+            if !self.close_shown(pane) {
+                self.set_detail(Some(pane), text);
+            }
             self.view.confirm_close = Some(pane);
             self.close_until = Some(Instant::now() + NOTICE_FOR);
             if self.view.detail == Some(pane) {
                 self.reopen_drawer(text);
             }
             self.paint_selection();
-            let label = fleet::one_line(&label);
-            let press = if self.close_shown(pane) {
-                format!("もう一度 X または「{}」で終了", list::END_PANE_ARMED)
-            } else {
-                "もう一度 X で終了".to_owned()
-            };
+            self.tree.set_focus(self.armed_cancel());
             self.show_notice(format!(
-                "{label} のペインを終了しますか？ {press}（Esc で取消）"
+                "{label} のペインを終了しますか？「{}」で終了（Esc・取消で取り消し）",
+                list::END_PANE_ARMED
             ));
             return;
         }
@@ -2252,30 +2293,63 @@ impl Dashboard {
         }
     }
 
-    /// The workers ⇧X closes: those the filter shows that have ended
-    /// (finished or failed), in the fleet's order. One running or waiting
-    /// on a person is never among them.
-    fn ended_workers(&self) -> Vec<u64> {
-        self.feed
-            .fleet
-            .workers
-            .iter()
-            .filter(|w| w.can_close_unseen() && self.filter.matches(w))
+    /// The one list a bulk close (⇧X, the 終了 list's button) acts on: the
+    /// rows the 終了 list shows under the filter whose panes are still open,
+    /// in the list's order. Its count, the names its confirmation gives
+    /// and the panes it sends all come from this list. A failed worker
+    /// whose pane is open is in 現在 and 要対応, not 終了, so it is never
+    /// among them; nor is one running or waiting on a person.
+    fn bulk_targets(&self) -> Vec<u64> {
+        list::rows(&self.feed.fleet, Scope::Ended, &self.filter)
+            .into_iter()
+            .filter(|w| w.can_close_unseen())
             .map(|w| w.pane)
             .collect()
     }
 
-    /// What the 終了 list's bulk close offers: how many ended workers the
-    /// filter shows, and whether a first press armed their close (only for
-    /// the workers it named: for others the next press names them again);
-    /// `None` in any other view, or with none ended.
+    /// What the 終了 list's bulk close offers: how many of its rows it
+    /// closes (`bulk_targets`), and whether a first press armed their close
+    /// (only for the workers it named: for others the next press names them
+    /// again); `None` in any other view, or with none to close.
     fn close_ended_offer(&self) -> Option<(usize, bool)> {
         if self.view.tab != Tab::Operations || self.view.scope != Scope::Ended {
             return None;
         }
-        let ended = self.ended_workers();
-        let armed = self.close_ended.as_ref() == Some(&ended);
-        (!ended.is_empty()).then_some((ended.len(), armed))
+        let targets = self.bulk_targets();
+        let armed = self.close_ended.as_ref() == Some(&targets);
+        (!targets.is_empty()).then_some((targets.len(), armed))
+    }
+
+    /// Whether pressing `id` now would close panes: the bulk close or the
+    /// drawer's ペインを終了 while armed, or a row's 本当にペインを終了.
+    fn confirms_close(&self, id: WidgetId) -> bool {
+        let bulk = self
+            .registry
+            .close_ended_button
+            .is_some_and(|(b, _)| b == id)
+            && self.close_ended_offer().is_some_and(|(_, armed)| armed);
+        let drawer = self
+            .registry
+            .close_pane_button
+            .is_some_and(|(b, pane)| b == id && self.view.confirm_close == Some(pane));
+        let row = self.registry.row_confirms.iter().any(|c| c.confirm == id);
+        bulk || drawer || row
+    }
+
+    /// The 取消 of the close that waits for its confirming press: the bulk
+    /// close's, else the drawer's on its pane, else its row's.
+    fn armed_cancel(&self) -> Option<WidgetId> {
+        if self.close_ended_offer().is_some_and(|(_, armed)| armed) {
+            return self.registry.close_ended_cancel;
+        }
+        let pane = self.view.confirm_close?;
+        self.registry
+            .close_pane_cancel
+            .filter(|_| self.view.detail == Some(pane))
+            .or_else(|| {
+                let rows = self.registry.row_confirms.iter();
+                rows.into_iter().find(|c| c.pane == pane).map(|c| c.cancel)
+            })
     }
 
     /// Whether the press that confirms closing `pane` is on screen: the
@@ -2284,14 +2358,27 @@ impl Dashboard {
         self.view.detail == Some(pane) || self.registry.row_confirms.iter().any(|c| c.pane == pane)
     }
 
-    /// Two-step confirmation to close every ended worker the filter shows
-    /// (`ended_workers`). The first press names them; the second closes
+    /// Two-step confirmation to close the 終了 list's open rows
+    /// (`bulk_targets`). The first press names them; the second closes
     /// them when they are still the same, and else names the new ones.
+    /// Pressed in another view, ⇧X first shows the 終了 list, so every
+    /// pane it names is on screen with the button that confirms it.
     ///
     /// `pressed_again`: whether this is a second press, not ⇧X held down
     /// (`shift_up`); a click always is.
     fn request_close_ended(&mut self, pressed_again: bool, text: &mut TextStore) {
-        let ended = self.ended_workers();
+        if self.view.tab != Tab::Operations || self.view.scope != Scope::Ended {
+            self.close_ended = None;
+            let view = View {
+                tab: Tab::Operations,
+                scope: Scope::Ended,
+                first: 0,
+                anchor: None,
+                ..self.view
+            };
+            self.change_view(view, text);
+        }
+        let ended = self.bulk_targets();
         let single = self.view.confirm_close.take();
         if ended.is_empty() {
             self.close_ended = None;
@@ -2300,7 +2387,7 @@ impl Dashboard {
                 self.reopen_drawer(text);
             }
             self.paint_selection();
-            self.show_notice("終了できる完了・失敗のワーカーはありません".to_owned());
+            self.show_notice(BULK_NONE.to_owned());
             return;
         }
         if self.close_ended.as_ref() == Some(&ended) && !pressed_again {
@@ -2317,16 +2404,15 @@ impl Dashboard {
                 self.reopen_drawer(text);
             }
             self.paint_selection();
-            let press = if self.registry.close_ended_button.is_some() {
-                format!(
-                    "もう一度 ⇧X または「{}」で終了",
-                    list::end_ended_title(count, true)
-                )
-            } else {
-                "もう一度 ⇧X で終了".to_owned()
-            };
+            // The focus goes to 取消: a Space or Return that follows (a
+            // key held down, or pressed out of habit) takes the close back
+            // instead of confirming it.
+            if let Some(cancel) = self.registry.close_ended_cancel {
+                self.tree.set_focus(Some(cancel));
+            }
+            let armed = list::end_ended_title(count, true);
             self.show_notice(format!(
-                "完了・失敗の {count} 件のペインを終了しますか？ {names} — {press}（⇧X は Shift を離してから。Esc で取消）"
+                "表示中の完了した {count} 件のペインを終了しますか？ {names} — もう一度 ⇧X または「{armed}」で終了（⇧X は Shift を離してから。Esc・取消で取り消し）"
             ));
             return;
         }
@@ -2617,7 +2703,7 @@ impl Dashboard {
                 self.tree.set_focus(None);
             }
             Action::ClosePane => match self.view.selected {
-                Some(pane) => self.request_close_pane(pane, text),
+                Some(pane) => self.request_close_pane(pane, false, text),
                 None => self.show_notice(NOTHING_SELECTED.to_owned()),
             },
             Action::CloseEnded => self.request_close_ended(self.shift_up, text),
@@ -2864,7 +2950,24 @@ impl Screen for Dashboard {
             .focused()
             .is_some_and(|id| self.tree.get::<Button>(id).is_some())
             && matches!(&event, Event::KeyDown { key: Key::Enter | Key::Space, modifiers } if !(modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.meta || modifiers.shift));
-        let route = if button_key {
+        // Return never confirms a close: on a button that would, it only
+        // says what does.
+        let return_on_armed = button_key
+            && matches!(
+                &event,
+                Event::KeyDown {
+                    key: Key::Enter,
+                    ..
+                }
+            )
+            && self
+                .tree
+                .focused()
+                .is_some_and(|id| self.confirms_close(id));
+        let route = if return_on_armed {
+            self.show_notice(RETURN_NEVER_CLOSES.to_owned());
+            Route::Swallow
+        } else if button_key {
             Route::Tree
         } else {
             keymap::route(mode, self.composing(), &event)
@@ -2875,7 +2978,9 @@ impl Screen for Dashboard {
                 let typing_on = matches!(action, Action::StartFilter | Action::StartSend)
                     || (mode == Mode::Filter && matches!(action, Action::Next | Action::Prev));
                 if !typing_on {
-                    self.tree.set_focus(None);
+                    // A close that waits for its confirming press keeps
+                    // the focus on its 取消.
+                    self.tree.set_focus(self.armed_cancel());
                 }
             }
             Route::Swallow => {}
@@ -3174,11 +3279,13 @@ impl Screen for Dashboard {
             self.start_send(pane, text);
             return;
         }
-        let cancelled = self
+        let row_cancel = self
             .registry
             .row_confirms
             .iter()
-            .any(|c| c.cancel == source);
+            .find(|c| c.cancel == source)
+            .map(|c| c.pane);
+        let drawer_cancel = self.registry.close_pane_cancel == Some(source);
         self.click(source, text);
         if !in_row && relabels(self.view.detail) {
             self.reopen_drawer(text);
@@ -3186,7 +3293,17 @@ impl Screen for Dashboard {
         if disarmed.is_some() || bulk {
             self.paint_selection();
         }
-        if cancelled {
+        // The focus goes back to the button that armed the close.
+        if let Some(pane) = row_cancel {
+            let rows = self.registry.row_confirms.iter();
+            if let Some(row) = rows.into_iter().find(|c| c.pane == pane) {
+                self.tree.set_focus(Some(row.button));
+            }
+        }
+        if drawer_cancel && let Some((button, _)) = self.registry.close_pane_button {
+            self.tree.set_focus(Some(button));
+        }
+        if row_cancel.is_some() || drawer_cancel {
             self.show_notice(PANE_KEPT.to_owned());
         }
     }
@@ -3206,7 +3323,7 @@ impl Dashboard {
         if let Some(&(_, pane, action)) = row_action {
             self.row_action(pane, action, text);
         } else if let Some(pane) = row_confirm {
-            self.request_close_pane(pane, text);
+            self.request_close_pane(pane, true, text);
         } else if self.registry.clear_filter == Some(source) {
             self.clear_filter(text);
         } else if self.registry.analysis_button == Some(source) {
@@ -3255,13 +3372,20 @@ impl Dashboard {
             .close_pane_button
             .filter(|(id, _)| *id == source)
         {
-            self.request_close_pane(pane, text);
+            self.request_close_pane(pane, true, text);
         } else if self
             .registry
             .close_ended_button
             .is_some_and(|(id, _)| id == source)
         {
             self.request_close_ended(true, text);
+        } else if self.registry.close_ended_cancel == Some(source) {
+            // `handle` took the close back; the focus returns to the
+            // button that armed it.
+            self.show_notice(BULK_KEPT.to_owned());
+            if let Some((button, _)) = self.registry.close_ended_button {
+                self.tree.set_focus(Some(button));
+            }
         } else if let Some((_, pane)) = self.registry.diff_button.filter(|(id, _)| *id == source) {
             self.view_diff(pane);
         } else if self

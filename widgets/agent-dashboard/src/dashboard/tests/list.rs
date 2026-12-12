@@ -546,8 +546,11 @@ fn the_input_button_focuses_the_send_field_while_a_close_waits() {
         let (mut dashboard, mut text, _commands) = live_canned();
         let drawer_open = arm == "X with the drawer open";
         if arm == "⇧X" {
+            // ⇧X shows the 終了 list, where spec-review has no row: S on
+            // it as selected.
             super::bulk_close::shift_x(&mut dashboard, &mut text);
             assert!(dashboard.close_ended.is_some(), "{arm}");
+            dashboard.select(Some(16), &mut text);
         } else {
             dashboard.select(Some(16), &mut text);
             if drawer_open {
@@ -559,7 +562,7 @@ fn the_input_button_focuses_the_send_field_while_a_close_waits() {
         assert_eq!(dashboard.view.detail.is_some(), drawer_open, "{arm}");
 
         match arm {
-            "⇧X" => press_row_button(&mut dashboard, &mut text, 16),
+            "⇧X" => stroke(&mut dashboard, &mut text, 's'),
             "X" => {
                 let row = row_texts(&dashboard, 16);
                 assert!(row.contains(&"本当にペインを終了".to_owned()), "{row:?}");
@@ -657,6 +660,7 @@ fn the_row_shows_a_waiting_close_and_its_cancel() {
         .expect("the row's confirmation");
     assert!(dashboard.tree.is_hidden(confirm.button));
     assert!(!dashboard.tree.is_hidden(confirm.pair));
+    assert_eq!(dashboard.tree.focused(), Some(confirm.cancel), "on 取消");
     let armed = dashboard.tree.get::<Button>(confirm.confirm).unwrap();
     assert!(
         noa_gpui_core::Widget::key_equivalent(armed).is_none(),
@@ -673,6 +677,7 @@ fn the_row_shows_a_waiting_close_and_its_cancel() {
     assert_eq!(notice_of(&dashboard), "ペインの終了を取り消しました");
     assert!(!dashboard.tree.is_hidden(confirm.button));
     assert!(dashboard.tree.is_hidden(confirm.pair));
+    assert_eq!(dashboard.tree.focused(), Some(confirm.button), "back");
 
     key(&mut dashboard, &mut text, Key::Char('x'));
     let pos = center(&dashboard.tree, confirm.confirm);

@@ -89,14 +89,19 @@ pub(super) const END_PANE_ARMED: &str = "本当にペインを終了";
 /// What takes a waiting close back, beside the row's armed button.
 pub(super) const KEEP_PANE: &str = "取消";
 
-/// The bulk close's label (⇧X): how many ended panes it ends, at rest and
-/// waiting for its confirming press.
+/// The bulk close's label (⇧X): how many of the 終了 list's open panes it
+/// ends, at rest and waiting for its confirming press.
 pub(super) fn end_ended_title(count: usize, armed: bool) -> String {
     if armed {
         format!("本当に {count} 件のペインを終了")
     } else {
-        format!("完了・失敗のペインを終了（{count} 件）")
+        format!("完了したペインを終了（{count} 件）")
     }
+}
+
+/// The accessible name of the 取消 beside an armed bulk close.
+pub(super) fn keep_ended_name(count: usize) -> String {
+    format!("{count} 件のペインの終了を{KEEP_PANE}")
 }
 
 /// How the journal names a parent whose pane is gone (`live::journal`).
@@ -338,6 +343,13 @@ pub(super) fn build(
         );
         destructive::set_armed(tree, id, armed);
         reg.close_ended_button = Some((id, count));
+        let cancel = tree.insert(
+            Some(toolbar),
+            emphasis::button(KEEP_PANE, Emphasis::Quiet).control_size(ControlSize::Small),
+        );
+        tree.set_accessible_label(cancel, keep_ended_name(count));
+        tree.set_hidden(cancel, !armed);
+        reg.close_ended_cancel = Some(cancel);
     }
     let outside = outside_attention(fleet, filter);
     if filter.active() && outside > 0 {

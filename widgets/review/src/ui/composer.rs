@@ -148,17 +148,30 @@ const OPEN_EMPTY: &str = "追加指示を書く…";
 const OPEN_DRAFT: &str = "追加指示の下書きを開く…";
 
 /// Folds the composer in a `short` window, unless the person opened it or
-/// is typing in it.
+/// is working in it (the text, the recipients or the send button has the
+/// focus, which folding would drop).
 pub(super) fn fit(tree: &mut UiTree, parts: &mut Parts, short: bool) {
     if parts.short == short {
         return;
     }
-    let typing = tree.focused() == Some(parts.area);
+    let working = has_focus(tree, parts);
     parts.short = short;
-    if short && typing {
+    if short && working {
         parts.opened = true;
     }
     show(tree, parts);
+}
+
+/// Whether the keyboard focus is in the composer.
+fn has_focus(tree: &UiTree, parts: &Parts) -> bool {
+    let mut at = tree.focused();
+    while let Some(id) = at {
+        if id == parts.root {
+            return true;
+        }
+        at = tree.parent(id);
+    }
+    false
 }
 
 /// Opens the folded composer (focusing its text) or folds it again
@@ -251,10 +264,14 @@ pub(super) fn text(tree: &UiTree, parts: &Parts) -> String {
         .unwrap_or_default()
 }
 
-/// Empties the draft and has the recipients rebuilt for the next session.
+/// Empties the draft, folds the composer again in a short window (its
+/// opening line saying it is empty) and has the recipients rebuilt for the
+/// next session.
 pub(super) fn reset(tree: &mut UiTree, parts: &mut Parts) {
     clear(tree, parts);
+    parts.opened = false;
     parts.built_for = None;
+    show(tree, parts);
 }
 
 pub(super) fn clear(tree: &mut UiTree, parts: &Parts) {

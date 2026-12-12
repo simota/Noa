@@ -4728,3 +4728,75 @@ fn a_fix_confirmation_goes_when_the_view_the_filters_or_the_round_change() {
     assert!(screen.fix_asking.is_none());
     assert!(widget_for(&screen, &Action::CancelFix).is_none());
 }
+
+// ---- The composer ----
+
+/// Lays `screen` out in a window of `size` with `text`: once laid out, a
+/// screen keeps to one text store.
+fn lay_out_in(screen: &mut Review, size: (f32, f32), text: &mut TextStore) {
+    noa_gpui_platform::Screen::prepare(screen, noa_gpui_scene::Size::new(size.0, size.1), text);
+}
+
+#[test]
+fn a_short_window_keeps_the_composer_open_while_a_control_in_it_has_focus() {
+    for control in ["send", "recipients"] {
+        let (mut screen, _link) = live_with(running_held_demo());
+        let mut text = TextStore::new(Default::default());
+        type_draft(&mut screen, "認可も見てください");
+        lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+        let id = match control {
+            "send" => screen.composer.send,
+            _ => screen.composer.recipients,
+        };
+        screen.tree.set_focus(Some(id));
+        lay_out_in(&mut screen, SMALLEST, &mut text);
+        assert!(!screen.tree.is_hidden(id), "{control}");
+        assert_eq!(screen.tree.focused(), Some(id), "{control}");
+    }
+    // Focus elsewhere: it folds, as before.
+    let (mut screen, _link) = live_with(running_held_demo());
+    let mut text = TextStore::new(Default::default());
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    screen.tree.set_focus(None);
+    lay_out_in(&mut screen, SMALLEST, &mut text);
+    assert!(screen.tree.is_hidden(screen.composer.area));
+}
+
+#[test]
+fn a_new_review_folds_the_composer_and_says_it_is_empty() {
+    let (mut screen, link) = live_with(running_held_demo());
+    let mut text = TextStore::new(Default::default());
+    type_draft(&mut screen, "認可も見てください");
+    lay_out_in(&mut screen, SMALLEST, &mut text);
+    let open = screen.composer.open;
+    assert_eq!(
+        screen.tree.get::<Button>(open).unwrap().label(),
+        "追加指示の下書きを開く…"
+    );
+    screen.handle_action(Action::NewReview, &mut text);
+    assert_eq!(
+        screen.tree.get::<Button>(open).unwrap().label(),
+        "追加指示を書く…"
+    );
+    // Opened in the review left, it starts folded in the next one.
+    screen.handle_action(Action::OpenComposer(true), &mut text);
+    assert!(composer::is_open(&screen.composer));
+    screen.handle_action(Action::NewReview, &mut text);
+    link.snapshots
+        .send(Snapshot {
+            link: Link::Live,
+            session: Some(Arc::new(running_held_demo())),
+            reply_root: None,
+            session_dir: None,
+            generation: match &screen.source {
+                Source::Live(channel) => channel.generation(),
+                _ => unreachable!("a live screen"),
+            },
+        })
+        .unwrap();
+    screen.poll_live(&mut text);
+    lay_out_in(&mut screen, SMALLEST, &mut text);
+    assert!(screen.session.is_some());
+    assert!(!composer::is_open(&screen.composer));
+    assert!(screen.tree.is_hidden(screen.composer.area));
+}

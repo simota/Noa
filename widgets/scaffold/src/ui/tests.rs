@@ -726,7 +726,7 @@ fn t_hands_the_selected_candidate_off() {
 }
 
 fn header_notice(s: &Scaffold) -> Vec<String> {
-    labels_under(&s.tree, s.ids.notice)
+    labels_under(&s.tree, s.notice_alert.band)
 }
 
 #[test]
@@ -1389,4 +1389,24 @@ fn list_rows_announce_their_human_title_and_state() {
         s.tree.is_hidden(s.ids.detail),
         "a preview does not open an invisible checklist row"
     );
+}
+
+#[test]
+fn a_selected_row_keeps_its_muted_and_state_words_readable_in_both_appearances() {
+    use noa_gpui_core::theme::{TEXT_CONTRAST, contrast};
+    for appearance in [Appearance::Dark, Appearance::Light] {
+        let (mut s, _, _) = demo_screen();
+        s.set_system_appearance(appearance);
+        let theme = s.tree.theme().clone();
+        let muted = contrast(theme.muted, theme.selection);
+        assert!(muted >= TEXT_CONTRAST, "{appearance:?} muted: {muted:.2}");
+        for tone in [Tone::Warning, Tone::Critical] {
+            let ink = crate::chrome::look::tone_ink(&theme, tone);
+            let ratio = contrast(ink, theme.selection);
+            assert!(
+                ratio >= TEXT_CONTRAST,
+                "{appearance:?} {tone:?}: {ratio:.2}"
+            );
+        }
+    }
 }

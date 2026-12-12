@@ -129,6 +129,7 @@ fn options() -> AppOptions {
     AppOptions {
         title: window_title().into(),
         size: (1440.0, 900.0),
+        min_size: Some(ui::MIN_WINDOW),
         ..AppOptions::new("Noa Repo Browser")
     }
 }

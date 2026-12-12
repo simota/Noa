@@ -103,6 +103,7 @@ enum Press {
     ClearFilters,
     CloseDetail,
     ToggleBrief,
+    ToggleIntro,
     HandOff,
     OpenLink(LinkKind),
     Unlink(LinkKind, String),
@@ -119,12 +120,12 @@ struct Ids {
     score: WidgetId,
     rescan: WidgetId,
     tabs: WidgetId,
-    notice: WidgetId,
     search: WidgetId,
     filter: WidgetId,
     count: WidgetId,
     list: WidgetId,
     detail: WidgetId,
+    detail_scroll: WidgetId,
     info: WidgetId,
     form_host: WidgetId,
 }
@@ -142,9 +143,20 @@ pub struct Scaffold {
     setup_preview: Option<setup::Preview>,
     detail_open: bool,
     brief_open: bool,
+    /// Whether the person opened (or closed) the setup intro's explanations;
+    /// `None` leaves them to the window: closed in a short one.
+    intro_open: Option<bool>,
+    /// The window is too short to show the explanations and a check below.
+    short: bool,
+    /// The window is too narrow for the list and the detail side by side:
+    /// an open detail takes the list's place.
+    narrow: bool,
     form: Option<Form>,
-    /// The last action's notice, and whether it is a refusal.
-    notice: Option<(String, bool)>,
+    /// The last action's notice and how it ended.
+    notice: Option<(String, NoticeKind)>,
+    /// Where the notice and a scan problem are shown, under the view bar.
+    notice_alert: crate::chrome::alert::Alert,
+    appearance_changed: bool,
     /// The text a shortcut's key types is not typed anywhere.
     swallow: Option<char>,
     /// The selected row is scrolled into view after the next layout: the
@@ -159,10 +171,8 @@ pub struct Scaffold {
 impl Scaffold {
     pub fn new(backend: Box<dyn Backend>) -> Scaffold {
         let mut tree = UiTree::new();
-        let mut theme = Theme::for_appearance(Appearance::Dark);
-        // Keep secondary text and status colors readable on the selected row.
-        theme.selection = noa_gpui_core::theme::mix(theme.surface, theme.accent, 0.12);
-        crate::appearance::install(&mut tree, theme);
+        crate::appearance::install(&mut tree, Theme::for_appearance(Appearance::Dark));
+        keep_selection_readable(&mut tree);
         let root = tree.insert(
             None,
             Container::new(Style {
@@ -223,28 +233,11 @@ impl Scaffold {
         let count = tree.insert(
             Some(count_host),
             Label::new("")
-                .font_size(crate::appearance::font(11.5))
+                .font_size(Text::Note.size())
                 .color(Role::Muted)
                 .max_lines(1),
         );
-        let notice_host = tree.insert(
-            Some(root),
-            Container::new(Style {
-                padding: LayoutRect {
-                    left: length(GUTTER),
-                    right: length(GUTTER),
-                    top: length(0.0),
-                    bottom: length(0.0),
-                },
-                ..style::column(0.0)
-            }),
-        );
-        let notice = tree.insert(
-            Some(notice_host),
-            Label::new("")
-                .font_size(crate::appearance::font(12.0))
-                .wrap(true),
-        );
+        let (notice_alert, _) = crate::chrome::alert::alert(&mut tree, root);
         let body = tree.insert(
             Some(root),
             Container::new(Style {
@@ -262,21 +255,18 @@ impl Scaffold {
                 ..fill()
             }),
         );
-        let detail = tree.insert(
-            Some(body),
+        let detail = tree.insert(Some(body), Container::new(detail_style(false)));
+        let detail_scroll = tree.insert(
+            Some(detail),
             ScrollView::new(Style {
                 flex_direction: FlexDirection::Column,
                 gap: gap(10.0),
-                flex_shrink: 0.0,
-                size: LayoutSize {
-                    width: length(DETAIL_WIDTH),
-                    height: noa_gpui_core::style::percent(1.0),
-                },
+                size: full(),
                 ..Default::default()
             }),
         );
-        let info = tree.insert(Some(detail), Container::new(style::column(8.0)));
-        let form_host = tree.insert(Some(detail), Container::new(style::column(8.0)));
+        let info = tree.insert(Some(detail_scroll), Container::new(style::column(8.0)));
+        let form_host = tree.insert(Some(detail_scroll), Container::new(style::column(8.0)));
 
         let (status, inline_hints) = status_bar(&mut tree, root, (160.0, 380.0));
         let hint_row = tree.insert(
@@ -319,8 +309,13 @@ impl Scaffold {
             setup_preview: None,
             detail_open: false,
             brief_open: false,
+            intro_open: None,
+            short: false,
+            narrow: false,
             form: None,
             notice: None,
+            notice_alert,
+            appearance_changed: false,
             swallow: None,
             reveal: false,
             header,
@@ -333,12 +328,12 @@ impl Scaffold {
                 score,
                 rescan,
                 tabs,
-                notice,
                 search,
                 filter,
                 count,
                 list,
                 detail,
+                detail_scroll,
                 info,
                 form_host,
             },
@@ -707,6 +702,8 @@ impl Scaffold {
         }
         let show_detail = self.detail_open && selection.is_some();
         self.tree.set_hidden(self.ids.detail, !show_detail);
+        self.tree
+            .set_hidden(self.ids.list, show_detail && self.narrow);
         if show_detail && let Some(item) = &selection {
             self.build_detail(item);
         }
@@ -718,7 +715,15 @@ impl Scaffold {
                 .rows
                 .iter()
                 .find(|(_, row)| row == &item)
-                .map(|(id, _)| *id);
+                .map(|(id, _)| *id)
+                .filter(|&row| !self.tree.is_hidden(row));
+            // A row the open detail covers hands the focus to the detail's way back.
+            let next = next.or_else(|| {
+                self.presses
+                    .iter()
+                    .find(|(_, press)| matches!(press, Press::CloseDetail))
+                    .map(|(id, _)| *id)
+            });
             self.tree.set_focus(next);
         } else if let Some(press) = focused_press {
             let next = self
@@ -757,18 +762,12 @@ impl Scaffold {
                 s.set_selected(cx, &[tab]);
             }
         });
-        let (notice, color) = match (&self.notice, &self.state.problem) {
-            (Some((n, true)), _) => (n.clone(), Paint::Fixed(style::RED)),
-            (Some((n, false)), _) => (n.clone(), Paint::Role(Role::Accent)),
-            (None, Some(p)) => (p.clone(), Paint::Fixed(style::RED)),
-            (None, None) => (String::new(), Paint::Role(Role::Muted)),
+        let notice = match (&self.notice, &self.state.problem) {
+            (Some((n, outcome)), _) => Some((outcome.look(), n.as_str())),
+            (None, Some(p)) => Some((Look::new(Tone::Critical, SCAN_PROBLEM), p.as_str())),
+            (None, None) => None,
         };
-        let hidden = notice.is_empty();
-        tree.update::<Label, _>(self.ids.notice, |l, cx| {
-            l.set_text(cx, notice);
-            l.set_color(cx, color);
-        });
-        tree.set_hidden(self.ids.notice, hidden);
+        crate::chrome::alert::show_alert(tree, &self.notice_alert, notice);
     }
 
     /// A row frame; its pressable holds the row's labels.
@@ -965,7 +964,7 @@ impl Scaffold {
             self.tree.insert(
                 Some(host),
                 Label::new(format!("{} · {}", a.kind.label(), a.path))
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(Text::Note.size())
                     .max_lines(1)
                     .color(Role::Muted),
             );
@@ -1042,7 +1041,7 @@ impl Scaffold {
             self.tree.insert(
                 Some(r),
                 Label::new(format!("{}{evidence}", rule_label(&imp.rule)))
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(Text::Note.size())
                     .max_lines(1)
                     .color(Role::Muted),
             );
@@ -1090,6 +1089,11 @@ impl Scaffold {
             } else {
                 Look::new(Tone::Critical, "不明")
             };
+            let ink = if ok {
+                Paint::Role(Role::Muted)
+            } else {
+                look.ink(self.tree.theme())
+            };
             state_mark(&mut self.tree, top, look);
             self.tree.insert(
                 Some(r),
@@ -1098,13 +1102,9 @@ impl Scaffold {
                         .error
                         .unwrap_or_else(|| "スキャンの根拠として読み込みました".into()),
                 )
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .max_lines(2)
-                .color(if ok {
-                    Paint::Role(Role::Muted)
-                } else {
-                    Paint::Fixed(style::RED)
-                }),
+                .color(ink),
             );
         }
     }
@@ -1118,7 +1118,7 @@ impl Scaffold {
         self.tree.insert(
             Some(self.ids.info),
             Label::new(text)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .weight(600)
                 .color(Role::Muted),
         );
@@ -1348,7 +1348,7 @@ impl Scaffold {
             self.tree.insert(
                 Some(self.ids.info),
                 Label::new(brief)
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(Text::Note.size())
                     .wrap(true)
                     .selectable(true),
             );
@@ -1357,8 +1357,8 @@ impl Scaffold {
 
     fn set_notice(&mut self, notice: Result<String, String>) {
         self.notice = Some(match notice {
-            Ok(n) => (n, false),
-            Err(e) => (e, true),
+            Ok(n) => (n, NoticeKind::Done),
+            Err(e) => (e, NoticeKind::Refused),
         });
     }
 
@@ -1380,8 +1380,9 @@ impl Scaffold {
         self.detail_open = true;
         let status = self.improvement(&id).map(|i| self.status_of(i));
         if status == Some(ImprovementStatus::Resolved) {
-            self.set_notice(Ok(
+            self.notice = Some((
                 "この候補は解消済みです。作業と検証の記録を確認できます。".into(),
+                NoticeKind::Info,
             ));
             self.rebuild(text);
             return;
@@ -1412,7 +1413,7 @@ impl Scaffold {
             self.brief_open = false;
             self.close_form(text);
             self.tree
-                .update::<ScrollView, _>(self.ids.detail, |s, cx| s.set_offset(cx, 0.0));
+                .update::<ScrollView, _>(self.ids.detail_scroll, |s, cx| s.set_offset(cx, 0.0));
         }
         self.selected[self.tab.index()] = Some(item);
         self.rebuild(text);
@@ -1539,6 +1540,10 @@ impl Scaffold {
             | Press::CloseDetail => {}
             Press::ToggleBrief => {
                 self.brief_open = !self.brief_open;
+                self.rebuild(text);
+            }
+            Press::ToggleIntro => {
+                self.intro_open = Some(!self.intro_shown());
                 self.rebuild(text);
             }
             Press::HandOff => {
@@ -1693,6 +1698,61 @@ impl Scaffold {
 }
 
 const SCREEN_NAME: &str = "Scaffold";
+/// How much accent tints a selected row: muted words keep 4.5:1 on it.
+const SELECTION_TINT: f32 = 0.09;
+
+/// Keeps secondary text and status colours readable on the selected row, in
+/// either appearance: a new appearance's theme brings its own selection.
+fn keep_selection_readable(tree: &mut UiTree) {
+    let mut theme = tree.theme().clone();
+    let tint = noa_gpui_core::theme::mix(theme.surface, theme.accent, SELECTION_TINT);
+    if theme.selection != tint {
+        theme.selection = tint;
+        tree.set_theme(theme);
+    }
+}
+
+/// The list's narrowest width beside an open detail, at 100 % text.
+const LIST_MIN: f32 = 360.0;
+
+/// The detail pane: beside the list, or in its place in a narrow window.
+fn detail_style(narrow: bool) -> Style {
+    if narrow {
+        return fill();
+    }
+    Style {
+        flex_direction: FlexDirection::Column,
+        flex_shrink: 0.0,
+        size: LayoutSize {
+            width: length(DETAIL_WIDTH),
+            height: noa_gpui_core::style::percent(1.0),
+        },
+        ..Default::default()
+    }
+}
+
+/// Below this height (at 100 % text) the setup intro keeps its explanations
+/// closed, so the checks start within the window.
+const SHORT_WINDOW: f32 = 760.0;
+const SCAN_PROBLEM: &str = "スキャンの問題";
+
+/// How the action a notice reports ended; said in words, never by colour alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    Done,
+    Refused,
+    Info,
+}
+
+impl NoticeKind {
+    fn look(self) -> Look {
+        match self {
+            NoticeKind::Done => Look::new(Tone::Success, "完了"),
+            NoticeKind::Refused => Look::new(Tone::Critical, "実行できませんでした"),
+            NoticeKind::Info => Look::new(Tone::Neutral, "お知らせ"),
+        }
+    }
+}
 
 const SOURCE_READ: &str = "読込済み";
 
@@ -1738,7 +1798,11 @@ fn shortcut_modifiers(key: &Key, m: &Modifiers) -> bool {
 
 impl Screen for Scaffold {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        keep_selection_readable(&mut self.tree);
+        // State inks are picked for the theme they are drawn on.
+        self.appearance_changed |= self.tree.theme().appearance != before;
     }
 
     fn tree(&self) -> &UiTree {
@@ -1754,6 +1818,20 @@ impl Screen for Scaffold {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let short = viewport.height < crate::appearance::font(SHORT_WINDOW);
+        let narrow =
+            viewport.width < DETAIL_WIDTH + crate::appearance::font(LIST_MIN) + 3.0 * GUTTER;
+        let relaid = (short != self.short && self.intro_open.is_none()) || narrow != self.narrow;
+        if narrow != self.narrow {
+            self.tree.update::<Container, _>(self.ids.detail, |c, cx| {
+                c.set_style(cx, detail_style(narrow))
+            });
+        }
+        self.short = short;
+        self.narrow = narrow;
+        if std::mem::take(&mut self.appearance_changed) || relaid {
+            self.rebuild(text);
+        }
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if crate::chrome::header::fit(&mut self.tree, &self.header) {
             changed |= self.tree.prepare(viewport, text).is_some();

@@ -8,6 +8,7 @@ mod appearance;
 mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
+    pub mod alert;
     pub mod controls;
     pub mod emphasis;
     pub mod header;
@@ -99,7 +100,7 @@ fn options() -> AppOptions {
     AppOptions {
         title: window_title().into(),
         size: (DEFAULT_SIZE.0 as f64, DEFAULT_SIZE.1 as f64),
-        min_size: Some((960.0, 600.0)),
+        min_size: Some((720.0, 640.0)),
         ..AppOptions::new("Noa Scaffold")
     }
 }

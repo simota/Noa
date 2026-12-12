@@ -1036,6 +1036,9 @@ impl App {
                 content_origin: (frame.content.x, frame.content.y),
                 sibling_alpha: frame.sibling_alpha,
             }));
+        state
+            .renderer
+            .set_chrome_scale(state.window.scale_factor() as f32);
         state.renderer.draw_rebuilt_panes(
             &gpu.device,
             &gpu.queue,

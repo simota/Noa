@@ -148,28 +148,25 @@ impl App {
         Some(progress.map_or(title.clone(), |progress| format!("{progress} {title}")))
     }
 
-    /// The strongest state across a tab's panes (Overview U1): attention
-    /// outranks an unread bell outranks a busy program; `None` when every
-    /// pane is idle. The first pane that waits on the person supplies the
-    /// state word.
+    /// The strongest state across a tab's panes, its floats included as the
+    /// tab title's wait mark includes them (Overview U1): attention outranks
+    /// an unread bell outranks a busy program; `None` when every pane is
+    /// idle. The first pane that waits on the person supplies the state
+    /// word. The thumbnail's shape still comes from the split tree alone.
     pub(in crate::app) fn overview_tab_status(
         &self,
         window_id: WindowId,
     ) -> Option<(TileStatus, Option<&'static str>)> {
-        let mut best: Option<(TileStatus, Option<&'static str>)> = None;
-        for pane_id in self.overview_pane_ids_for_window(window_id) {
-            let Some(status) = self.overview_tile_status(OverviewTileId::new(window_id, pane_id))
-            else {
-                continue;
-            };
-            let stronger = best.is_none_or(|(current, word)| {
-                status.0 > current || (status.0 == current && word.is_none() && status.1.is_some())
-            });
-            if stronger {
-                best = Some(status);
-            }
-        }
-        best
+        let state = self.windows.get(&window_id)?;
+        let panes = tab_status_panes(
+            self.overview_pane_ids_for_window(window_id),
+            state.surfaces.keys().copied(),
+        );
+        strongest_tile_status(
+            panes
+                .into_iter()
+                .map(|pane_id| self.overview_tile_status(OverviewTileId::new(window_id, pane_id))),
+        )
     }
 
     /// The title-band mark for a tab tile: its state's glyph, word and tone,
@@ -307,8 +304,56 @@ fn overview_source_tile_ids_cache_hit<'a, T: PartialEq, F: PartialEq>(
         .then_some(cached_result)
 }
 
+/// The panes a tab's state is gathered from: its split panes in layout
+/// order, then every other pane it holds (its floats) by id.
+pub(in crate::app) fn tab_status_panes(
+    split: Vec<PaneId>,
+    all: impl IntoIterator<Item = PaneId>,
+) -> Vec<PaneId> {
+    let mut rest: Vec<PaneId> = all
+        .into_iter()
+        .filter(|pane| !split.contains(pane))
+        .collect();
+    rest.sort_unstable_by_key(|pane| pane.get());
+    split.into_iter().chain(rest).collect()
+}
+
+/// The strongest of `statuses`; between equals, the first with a word.
+pub(in crate::app) fn strongest_tile_status(
+    statuses: impl IntoIterator<Item = Option<(TileStatus, Option<&'static str>)>>,
+) -> Option<(TileStatus, Option<&'static str>)> {
+    let mut best: Option<(TileStatus, Option<&'static str>)> = None;
+    for status in statuses.into_iter().flatten() {
+        let stronger = best.is_none_or(|(current, word)| {
+            status.0 > current || (status.0 == current && word.is_none() && status.1.is_some())
+        });
+        if stronger {
+            best = Some(status);
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
+    // R-6: a float that waits on the person marks its tab's tile, as it
+    // marks the tab title, though the thumbnail shows the splits only.
+    #[test]
+    fn a_waiting_float_marks_its_tabs_tile() {
+        use super::{PaneId, TileStatus};
+        let split = PaneId::new(1);
+        let float = PaneId::new(7);
+        let panes = super::tab_status_panes(vec![split], [float, split]);
+        assert_eq!(panes, vec![split, float]);
+        let status = |pane: PaneId| {
+            (pane == float).then_some((TileStatus::Attention, Some("approval needed")))
+        };
+        assert_eq!(
+            super::strongest_tile_status(panes.into_iter().map(status)),
+            Some((TileStatus::Attention, Some("approval needed")))
+        );
+    }
+
     use super::{overview_source_tile_ids_cache_hit, progress_label};
 
     #[test]

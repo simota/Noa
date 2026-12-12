@@ -403,9 +403,10 @@ pub fn overlay_danger(theme: &noa_render::Theme, style: &noa_render::OverlayStyl
             (b * 255.0).round() as u8,
         )
     };
-    noa_render::text_on(
+    readable_on(
         theme.palette[1],
         &[opaque(style.surface_bg()), opaque(style.selected_bg())],
+        TEXT_MIN_CONTRAST,
     )
 }
 
@@ -426,11 +427,13 @@ pub const TEXT_MIN_CONTRAST: f32 = 4.5;
 /// WCAG floor for chrome marks that are not text (scrollbar thumb, rings).
 pub const MARK_MIN_CONTRAST: f32 = 3.0;
 
-/// `fg` moved toward black or white until it reaches `minimum` (a WCAG
-/// contrast ratio) against every one of `grounds`; returned unchanged when
-/// it already does. For chrome ink drawn on theme-derived grounds, whose
-/// colour is only known once the terminal theme is. When no blend reaches
-/// the floor, the better of black and white is returned.
+/// `fg` as it is when it reaches `minimum` (a WCAG contrast ratio) against
+/// every one of `grounds`, else moved toward black or white, whichever gets
+/// there with the smaller change; where neither does, the better of the
+/// two. The app's one contrast clamp for chrome ink drawn on theme-derived
+/// grounds, whose colour is only known once the terminal theme is: the
+/// sidebar, the overview, the overlay cards' danger ink and the board all
+/// take their floors from it.
 pub fn readable_on(fg: Rgb, grounds: &[Rgb], minimum: f32) -> Rgb {
     let worst = |color: Rgb| {
         grounds
@@ -441,27 +444,32 @@ pub fn readable_on(fg: Rgb, grounds: &[Rgb], minimum: f32) -> Rgb {
     if worst(fg) >= minimum {
         return fg;
     }
-    let black = Rgb::new(0, 0, 0);
-    let white = Rgb::new(0xff, 0xff, 0xff);
-    let pole = if worst(black) >= worst(white) {
-        black
-    } else {
-        white
-    };
-    if worst(pole) < minimum {
-        return pole;
-    }
-    // `hi` always passes; narrow toward the least change from `fg`.
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..12 {
-        let mid = (lo + hi) / 2.0;
-        if worst(noa_render::blend(fg, pole, mid)) >= minimum {
-            hi = mid;
-        } else {
-            lo = mid;
+    // The least blend toward `pole` that reaches the floor (`1.0`, the pole
+    // itself, when none does).
+    let toward = |pole: Rgb| {
+        if worst(pole) < minimum {
+            return (pole, 1.0);
         }
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..12 {
+            let mid = (lo + hi) / 2.0;
+            if worst(noa_render::blend(fg, pole, mid)) >= minimum {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        (noa_render::blend(fg, pole, hi), hi)
+    };
+    let (dark, dark_by) = toward(Rgb::new(0, 0, 0));
+    let (light, light_by) = toward(Rgb::new(0xff, 0xff, 0xff));
+    match (worst(dark) >= minimum, worst(light) >= minimum) {
+        (true, true) if dark_by <= light_by => dark,
+        (true, true) | (false, true) => light,
+        (true, false) => dark,
+        (false, false) if worst(dark) >= worst(light) => dark,
+        (false, false) => light,
     }
-    noa_render::blend(fg, pole, hi)
 }
 
 #[cfg(test)]

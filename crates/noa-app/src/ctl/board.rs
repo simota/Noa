@@ -2551,7 +2551,8 @@ impl Palette {
     /// keep their hue and move toward black or white until they read on
     /// `bg`; the greys are mixed from the theme's own two colours.
     pub(crate) fn on(fg: Rgb, bg: Rgb) -> Self {
-        let text = |color| readable(color, bg, TEXT_CONTRAST);
+        let readable = |color, floor| crate::chrome::readable_on(color, &[bg], floor);
+        let text = |color| readable(color, TEXT_CONTRAST);
         Self {
             orange: text(Rgb::new(240, 163, 94)),
             red: text(Rgb::new(255, 122, 122)),
@@ -2559,7 +2560,7 @@ impl Palette {
             green: text(Rgb::new(95, 196, 160)),
             grey: text(noa_render::blend(fg, bg, 0.42)),
             dim: text(noa_render::blend(fg, bg, 0.35)),
-            border: readable(noa_render::blend(fg, bg, 0.55), bg, MARK_CONTRAST),
+            border: readable(noa_render::blend(fg, bg, 0.55), MARK_CONTRAST),
         }
     }
 
@@ -2572,45 +2573,6 @@ impl Palette {
             Ink::Grey => self.grey,
             Ink::Dim => self.dim,
             Ink::Border => self.border,
-        }
-    }
-}
-
-/// `color` as it is when it reaches `floor` against `bg`, else moved
-/// toward black or white, whichever gets there with the smaller change
-/// (the better of the two where neither does).
-fn readable(color: Rgb, bg: Rgb, floor: f32) -> Rgb {
-    if noa_render::contrast_ratio(color, bg) >= floor {
-        return color;
-    }
-    let toward = |end: Rgb| {
-        if noa_render::contrast_ratio(end, bg) < floor {
-            return (end, 1.0);
-        }
-        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-        for _ in 0..12 {
-            let mid = (lo + hi) / 2.0;
-            if noa_render::contrast_ratio(noa_render::blend(color, end, mid), bg) >= floor {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        (noa_render::blend(color, end, hi), hi)
-    };
-    let (dark, dark_by) = toward(Rgb::new(0, 0, 0));
-    let (light, light_by) = toward(Rgb::new(255, 255, 255));
-    let reach = |rgb: Rgb| noa_render::contrast_ratio(rgb, bg) >= floor;
-    match (reach(dark), reach(light)) {
-        (true, true) if dark_by <= light_by => dark,
-        (true, true) | (false, true) => light,
-        (true, false) => dark,
-        (false, false) => {
-            if noa_render::contrast_ratio(dark, bg) >= noa_render::contrast_ratio(light, bg) {
-                dark
-            } else {
-                light
-            }
         }
     }
 }

@@ -224,6 +224,16 @@ impl App {
             flags_overview_tile = true;
         }
         if let Some(id) = agent_notification {
+            if !self.session_card_is_focused(id)
+                && let Some(card) = self.session_store.get(&id)
+                && let Some(status) = &card.agent_status
+            {
+                crate::macos_sidebar_ax::announce(&format!(
+                    "{}: {}",
+                    card.display_name(),
+                    status.state.label()
+                ));
+            }
             self.apply_session_delta(SessionDelta::Attention { id });
         }
         if is_metrics_delta {
@@ -273,6 +283,86 @@ impl App {
             self.request_window_attention(window_id);
         }
         SessionDelta::Attention { id }
+    }
+
+    /// Keep each window's session sidebar in the accessibility tree (SB-8):
+    /// one row per visible card, labelled with what the card shows (and what
+    /// it has to cut), the current card selected, plus the `+` button.
+    /// Hashes what the rows are built from first, so an unchanged sidebar
+    /// formats no label.
+    pub(in crate::app) fn sync_sidebar_accessibility(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let window_ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        self.sidebar_ax.retain(|id, _| window_ids.contains(id));
+        for window_id in window_ids {
+            let inset = self.window_sidebar_inset_px(window_id);
+            let Some(state) = self.windows.get(&window_id) else {
+                continue;
+            };
+            let ids = if inset == 0 {
+                Vec::new()
+            } else {
+                self.sidebar_card_ids(window_id)
+            };
+            let selected = Self::session_card_id(window_id, state.focused_pane);
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (inset, state.sidebar_scroll, state.window.inner_size().height).hash(&mut hasher);
+            (selected.window_id.0, selected.pane_id.get()).hash(&mut hasher);
+            for id in &ids {
+                (id.window_id.0, id.pane_id.get()).hash(&mut hasher);
+                if let Some(card) = self.session_store.get(id) {
+                    (card.display_name(), &card.cwd, &card.branch, &card.process).hash(&mut hasher);
+                    (card.attention, card.unread_bell, card.busy, card.auto_approve_enabled)
+                        .hash(&mut hasher);
+                    card.agent_status
+                        .as_ref()
+                        .map(|status| (status.state.label(), &status.detail))
+                        .hash(&mut hasher);
+                    self.tab_title_override_for_card(id).hash(&mut hasher);
+                }
+            }
+            let signature = hasher.finish();
+            let ax = self.sidebar_ax.entry(window_id).or_default();
+            if ax.is_current(signature) {
+                continue;
+            }
+            let sidebar = if inset == 0 {
+                crate::macos_sidebar_ax::AxSidebar::default()
+            } else {
+                let bounds = self.sidebar_layout_bounds(window_id, inset);
+                let layout = self
+                    .sidebar_metrics(window_id)
+                    .layout(bounds, &ids, state.sidebar_scroll);
+                let home = std::env::var("HOME").ok();
+                let now = crate::localtime::wall_clock_now();
+                let cards = layout
+                    .cards
+                    .iter()
+                    .filter(|rects| rects.bounds.h > 0)
+                    .filter_map(|rects| {
+                        let card = self.session_store.get(&rects.id)?;
+                        let tab_title = self.tab_title_override_for_card(&rects.id);
+                        let lines = card_lines(card, now, home.as_deref(), tab_title.as_deref());
+                        Some(crate::macos_sidebar_ax::AxCard {
+                            id: rects.id,
+                            label: sidebar_card_ax_label(card, &lines),
+                            selected: rects.id == selected,
+                            rect: rects.bounds,
+                        })
+                    })
+                    .collect();
+                crate::macos_sidebar_ax::AxSidebar {
+                    band: Some(PaneRectApp::new(0, 0, inset, state.window.inner_size().height)),
+                    new_button: Some(layout.new_button),
+                    cards,
+                }
+            };
+            let scale = state.window.scale_factor();
+            let window = state.window.clone();
+            if let Some(ax) = self.sidebar_ax.get_mut(&window_id) {
+                ax.sync(&window, scale, sidebar, &self.proxy);
+            }
+        }
     }
 
     /// Queue a branch/icon poll for a card whose cwd just changed (FR-8/FR-9).

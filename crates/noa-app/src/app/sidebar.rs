@@ -371,6 +371,37 @@ fn status_indicator(ink: &SidebarInk, dot: StatusDot) -> (&'static str, Rgb) {
     }
 }
 
+/// A card's spoken label (SB-8): the words the card shows, in full.
+fn sidebar_card_ax_label(card: &SessionCard, lines: &CardLines) -> String {
+    let program = match card.agent.kind {
+        AgentKind::Generic => lines.process.as_str(),
+        kind => agent_display_name(kind, &lines.process),
+    };
+    let state = card
+        .agent_status
+        .as_ref()
+        .map(|status| status.state.label())
+        .or(card.attention.then_some(ATTENTION_LABEL))
+        .or(card.unread_bell.then_some("unread bell"));
+    let detail = card
+        .agent_status
+        .as_ref()
+        .map_or("", |status| status.detail.as_str());
+    let program = if card.auto_approve_enabled {
+        format!("{program}, auto approve on")
+    } else {
+        program.to_string()
+    };
+    crate::macos_sidebar_ax::card_label(
+        &lines.name,
+        state,
+        &program,
+        detail,
+        &lines.branch,
+        &lines.cwd,
+    )
+}
+
 /// OSC 9/777 means a notification exists, not necessarily that a program is
 /// blocked on user input. Keep the label accurate until a dedicated
 /// response-required protocol exists.

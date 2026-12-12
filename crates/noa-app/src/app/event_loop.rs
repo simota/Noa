@@ -511,6 +511,7 @@ impl ApplicationHandler<UserEvent> for App {
                 #[cfg(target_os = "macos")]
                 self.permission_panel_closed()
             }
+            UserEvent::SidebarFocusCard(id) => self.focus_session_card(id),
             UserEvent::EmberJump(id) => {
                 #[cfg(target_os = "macos")]
                 self.ember_jump(id);
@@ -630,6 +631,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Keep each tab's accessibility elements on its pane layout (a
         // lock-free no-op unless a split, close, focus or resize moved it).
         self.sync_accessibility();
+        self.sync_sidebar_accessibility();
         // Keep the noa-ipc read snapshot fresh (a no-op when the server was
         // never started).
         self.sync_ipc_snapshot();

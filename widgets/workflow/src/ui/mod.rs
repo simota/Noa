@@ -298,6 +298,9 @@ pub(crate) struct WorkflowScreen {
     /// The control that opened the stop confirmation; focus returns to it.
     confirm_return: Option<(Action, bool)>,
     evidence_preview: Option<(String, String)>,
+    /// Every command handed towards the runner, so a test can tell none was.
+    #[cfg(test)]
+    sent: Vec<Intent>,
 }
 
 /// Below this window width the canvas and the detail take turns: the canvas
@@ -350,6 +353,25 @@ fn event_label(kind: &str) -> &str {
         "cost_unknown" => "費用不明",
         other => other,
     }
+}
+
+/// Moving to another stage, pane, view or document drops the stop
+/// confirmation: it is asked about what was on screen, and is not carried
+/// to where the person went (where a button named for that place must act).
+fn leaves_confirmation(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Select(_)
+            | Action::Details
+            | Action::Tab(_)
+            | Action::Prepare
+            | Action::SavedRun
+            | Action::Settings
+            | Action::Validate
+            | Action::Evidence(..)
+            | Action::PreviewText(..)
+            | Action::PreviewPlanning(_)
+    )
 }
 
 fn same_question(previous: &View, current: &View, node_id: &str) -> bool {
@@ -601,6 +623,8 @@ impl WorkflowScreen {
             confirm_cancel: false,
             confirm_return: None,
             evidence_preview: None,
+            #[cfg(test)]
+            sent: Vec::new(),
         }
     }
 
@@ -2931,6 +2955,8 @@ impl WorkflowScreen {
     }
 
     fn send(&mut self, intent: Intent) -> Result<(), String> {
+        #[cfg(test)]
+        self.sent.push(intent.clone());
         if !self.view.can_control && !matches!(intent, Intent::Refresh) {
             return Err(
                 "別の実行サービスを監視中です。操作権が移るまで変更操作はできません。".into(),
@@ -3064,6 +3090,9 @@ impl WorkflowScreen {
         }
         self.notice.clear();
         self.problem = None;
+        if leaves_confirmation(&action) {
+            self.drop_confirmation();
+        }
         match action {
             Action::Prepare => {
                 if self.is_saved_run() || !self.can_start_run() && !self.planning_busy() {
@@ -3074,8 +3103,6 @@ impl WorkflowScreen {
                     self.preparing_run = true;
                 }
                 self.selected_run = None;
-                self.confirm_cancel = false;
-                self.confirm_return = None;
                 self.evidence_preview = None;
                 self.build_body(text);
             }
@@ -3140,8 +3167,6 @@ impl WorkflowScreen {
                     self.preparing_run = false;
                     self.selected_run = None;
                 }
-                self.confirm_cancel = false;
-                self.confirm_return = None;
                 self.build_body(text);
             }
             Action::SavedRun => {
@@ -3456,6 +3481,13 @@ impl WorkflowScreen {
         }
     }
 
+    /// Forgets the stop confirmation without building anything: the caller
+    /// shows what the person moved to.
+    fn drop_confirmation(&mut self) {
+        self.confirm_cancel = false;
+        self.confirm_return = None;
+    }
+
     fn close_confirmation(&mut self, text: &mut TextStore) {
         self.confirm_cancel = false;
         let origin = self.confirm_return.take();
@@ -3536,10 +3568,17 @@ impl WorkflowScreen {
         let presets_changed = self.view.presets != view.presets;
         let run_replaced =
             view.run.as_ref().map(|run| &run.id) != self.view.run.as_ref().map(|run| &run.id);
+        // The stop confirmation asks about the run on screen: it goes when that
+        // run is replaced, has ended, or is already being stopped.
+        let stoppable = view.run.as_ref().is_some_and(|run| {
+            !run.cancel_requested
+                && !matches!(run.state, NodeState::Succeeded | NodeState::Canceled)
+        });
+        if run_replaced || !stoppable {
+            self.drop_confirmation();
+        }
         if run_replaced {
             self.selected_run = None;
-            self.confirm_cancel = false;
-            self.confirm_return = None;
         }
         if self.start_pending {
             if run_replaced {

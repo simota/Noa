@@ -1880,7 +1880,7 @@ impl Review {
         if !self.read_only && session.closed {
             let close = self.tree.insert(
                 Some(tools),
-                destructive::button("ペインをすべて閉じる")
+                destructive::button("ペインをすべて閉じる…")
                     .control_size(ControlSize::Small)
                     .tooltip("リードとレビュアーのペインとボードタブを Noa でまとめて閉じます（修正依頼のタブは残します）。確認が出ます"),
             );

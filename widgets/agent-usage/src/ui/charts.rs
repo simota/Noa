@@ -29,7 +29,7 @@ pub struct Gauge {
     pub tick: Option<f64>,
     /// The fill's colour (see [`severity_mark`]).
     pub severity: Severity,
-    /// Stale: the fill and the tick are drawn in the muted colour.
+    /// Stale: the fill is drawn in the muted colour.
     pub dimmed: bool,
     /// What assistive technology reads: the window, its use, its reset and
     /// pace (`gauge_name` in `limits.rs`).
@@ -103,7 +103,9 @@ impl Widget for Gauge {
         }
         if let Some(tick) = self.tick {
             let x = tick_x(bar, tick);
-            let mark = cx.color(if self.dimmed { Role::Muted } else { Role::Text });
+            // In the text colour even when dimmed: over a muted fill a muted
+            // tick would vanish.
+            let mark = cx.color(Role::Text);
             cx.line(
                 Point::new(x, bar.y - 1.0),
                 Point::new(x, bar.y + bar.height + 1.0),

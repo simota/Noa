@@ -560,7 +560,7 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
             row,
             column_width(LEGEND_NAME),
             false,
-            Label::new(name).font_size(crate::appearance::font(12.0)),
+            Label::new(name).font_size(Text::Note.size()),
         );
         cell(
             tree,
@@ -568,7 +568,7 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
             column_width(LEGEND_TOKENS),
             true,
             Label::new(tokens(t))
-                .font_size(crate::appearance::font(12.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted),
         );
         cell(
@@ -577,7 +577,7 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
             column_width(LEGEND_PERCENT),
             true,
             Label::new(format!("{:.1}%", t as f64 * 100.0 / total as f64))
-                .font_size(crate::appearance::font(12.0))
+                .font_size(Text::Note.size())
                 .weight(600),
         );
     }
@@ -709,7 +709,7 @@ fn table(
                 column_width(*w),
                 i >= left,
                 Label::new(text.clone())
-                    .font_size(crate::appearance::font(12.0))
+                    .font_size(Text::Note.size())
                     .weight(if i == 0 { 600 } else { 400 }),
                 if i < left { cut } else { Truncation::Tail },
             );

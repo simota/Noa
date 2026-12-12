@@ -97,10 +97,7 @@ impl Explorer {
         );
         let scope = tree.insert(
             Some(actions),
-            Label::new("対象: 全プロジェクト")
-                .font_size(crate::appearance::font(13.0))
-                .weight(600)
-                .wrap(true),
+            Text::Heading.label("対象: 全プロジェクト").wrap(true),
         );
         let toggle = tree.insert(Some(actions), Button::new("プロジェクトを選択 (/)"));
         let clear = tree.insert(Some(actions), Button::new("全プロジェクトに戻す"));
@@ -222,7 +219,7 @@ impl Explorer {
             tree.insert(
                 Some(name),
                 style::CellText::new(
-                    Label::new(project.key.clone()).font_size(crate::appearance::font(12.0)),
+                    Label::new(project.key.clone()).font_size(Text::Note.size()),
                     Truncation::Middle,
                 ),
             );

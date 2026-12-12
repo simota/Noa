@@ -17,6 +17,14 @@ use crate::ui::StartForm as Form;
 
 const T0: Millis = 1_764_000_000_000;
 const DIR: &str = "/demo/reviews";
+/// The demo's repository: made up, so it is a folder on no machine.
+const REPO: &str = "/Users/demo/repos/noa";
+
+/// How the demo's start form tells a folder: the made-up repository its
+/// form names is one, and every other path is checked as a real form's.
+pub fn is_dir(path: &Path) -> bool {
+    path == Path::new(REPO) || path.is_dir()
+}
 
 fn file(
     path: &str,
@@ -40,7 +48,7 @@ fn file(
 fn manifest() -> TargetManifest {
     TargetManifest {
         label: "feat/store-rewrite … main（6 ファイル）".into(),
-        repo: Some(PathBuf::from("/Users/demo/repos/noa")),
+        repo: Some(PathBuf::from(REPO)),
         base_ref: Some("main".into()),
         base_sha: Some("4f9c2a1e7b3d8c60".into()),
         head_ref: Some("feat/store-rewrite".into()),
@@ -92,7 +100,7 @@ fn manifest() -> TargetManifest {
 fn target() -> Target {
     Target {
         kind: TargetKind::Git,
-        path: Some(PathBuf::from("/Users/demo/repos/noa")),
+        path: Some(PathBuf::from(REPO)),
         base: Some("main".into()),
         head: Head::Ref("feat/store-rewrite".into()),
         paths: Vec::new(),
@@ -146,7 +154,7 @@ impl Driver {
                 target: target(),
                 manifest: manifest(),
                 // As a git review's: the repository's top level.
-                workdir: Some(PathBuf::from("/Users/demo/repos/noa")),
+                workdir: Some(PathBuf::from(REPO)),
                 max_rounds: 3,
                 round_cap: review::model::types::MAX_MAX_ROUNDS,
                 lead: AgentChoice {
@@ -598,7 +606,7 @@ pub fn held() -> Session {
 pub fn start_form() -> Form {
     Form {
         kind: TargetKind::Git,
-        repo: "~/repos/noa".into(),
+        repo: REPO.into(),
         base: "main".into(),
         head: "feat/store-rewrite".into(),
         filter: "src/".into(),

@@ -102,6 +102,8 @@ pub(super) fn insert(
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         for (index, &agent) in kinds.iter().enumerate() {
+            // While a request waits for its confirming press, that press is
+            // the card's one filled button: the one it came from stays plain.
             let lead = primary && asking.is_none() && index == 0 && *scope == FixScope::MustFix;
             let button = tree.insert(
                 Some(row),
@@ -114,7 +116,6 @@ pub(super) fn insert(
                     },
                 )
                 .control_size(ControlSize::Small)
-                .selected(asking.is_some_and(|a| a.agent == agent && a.scope == *scope))
                 .tooltip(format!(
                     "{} を新しいタブで起動して{label}を直します。押すと確認が出ます",
                     agent.command()

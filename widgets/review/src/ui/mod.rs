@@ -515,6 +515,34 @@ pub enum Action {
     },
 }
 
+impl Action {
+    /// Whether taking this action lets a fix waiting for its confirming
+    /// press go: it changes what the screen shows (tab, pane, filters,
+    /// selection) or where the review stands (a round, another review), so
+    /// the confirmation would no longer stand by what it asked about. Only
+    /// the fix's own buttons and actions that leave both alone keep it.
+    fn ends_fix_ask(&self) -> bool {
+        !matches!(
+            self,
+            Action::AskFix { .. }
+                | Action::CancelFix
+                | Action::RequestFix { .. }
+                | Action::OpenComposer(_)
+                | Action::ToggleSessionTools
+                | Action::ToggleProgressDetails
+                | Action::ToggleFilterDetails
+                | Action::OpenSnapshot(_)
+                | Action::OpenSnapshotDiff
+                | Action::CopyReport
+                | Action::SaveReport
+                | Action::Send
+                | Action::FocusPane(_)
+                | Action::SetHold(_)
+                | Action::OpenOriginalTask
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CenterTab {
     Findings,
@@ -661,6 +689,9 @@ pub struct Review {
     /// The open alert that asks before the agents' panes are closed.
     close_panes_alert: Option<WidgetId>,
     built: Option<BuiltKey>,
+    /// The system appearance changed: what fixed its colours for the old
+    /// theme is built again at the next layout.
+    restyle: bool,
     /// Which agents are installed: unknown until the background check
     /// reports (always "all" in the demo and in stored views, which stay
     /// deterministic and run no shell).
@@ -938,6 +969,7 @@ impl Review {
             close_alert: None,
             close_panes_alert: None,
             built: None,
+            restyle: false,
             detection: start::Detection::all_installed(),
             installed: None,
             noa_version: None,
@@ -1655,7 +1687,7 @@ impl Review {
         composer::set_send_default(
             &mut self.tree,
             &mut self.composer,
-            !session.waits_to_continue(),
+            !session.waits_to_continue() && self.fix_asking.is_none(),
             text,
         );
         if let Some(pending) = &self.pending_intervention
@@ -1708,11 +1740,18 @@ impl Review {
         let waits = session.waits_to_continue();
         if !self.read_only && !session.closed {
             if waits {
+                // The Return default, except while a fix waits for its
+                // confirming press: Return then acts nowhere (it stays the
+                // bar's filled button, without the key).
+                let go = emphasis::button("次のラウンドへ", Emphasis::Primary)
+                    .control_size(ControlSize::Small);
                 let go = self.tree.insert(
                     Some(self.status_trailing),
-                    emphasis::button("次のラウンドへ", Emphasis::Primary)
-                        .control_size(ControlSize::Small)
-                        .default_button(true),
+                    if self.fix_asking.is_none() {
+                        go.default_button(true)
+                    } else {
+                        go
+                    },
                 );
                 self.actions.push((go, Action::Continue));
             }
@@ -1845,7 +1884,7 @@ impl Review {
         if !self.read_only && session.closed {
             let close = self.tree.insert(
                 Some(tools),
-                destructive::button("ペインをすべて閉じる")
+                destructive::button("ペインをすべて閉じる…")
                     .control_size(ControlSize::Small)
                     .tooltip("リードとレビュアーのペインとボードタブを Noa でまとめて閉じます（修正依頼のタブは残します）。確認が出ます"),
             );
@@ -2058,6 +2097,14 @@ impl Review {
                 self.auto.reset();
                 self.starting = false;
             }
+            // Another review, or the next round of this one: a fix asked
+            // about before is asked again on what shows now.
+            let stands = |s: Option<&Arc<Session>>| {
+                s.map(|s| (s.id.clone(), s.current_round().map(|r| r.no)))
+            };
+            if stands(self.session.as_ref()) != stands(snapshot.session.as_ref()) {
+                self.fix_asking = None;
+            }
             self.session = snapshot.session;
             if self.origin != snapshot.origin {
                 self.origin = snapshot.origin;
@@ -2117,6 +2164,9 @@ impl Review {
     /// hide is let go, so the thread and 修正を依頼 follow what is shown.
     fn refilter(&mut self, text: &mut TextStore) {
         self.drop_hidden_selection();
+        // The filters decide what a fix takes: a confirmation asked for
+        // under the old ones no longer says what would start.
+        self.fix_asking = None;
         self.rebuild(text);
     }
 
@@ -2210,6 +2260,9 @@ impl Review {
     }
 
     fn handle_action(&mut self, action: Action, text: &mut TextStore) {
+        if action.ends_fix_ask() {
+            self.fix_asking = None;
+        }
         match action {
             Action::AutoAssign(i) => self.begin_auto(i, text),
             Action::CancelAuto => {
@@ -2649,10 +2702,13 @@ impl Review {
                     self.toast("このレビューには保存済みの差分がありません");
                 }
             }
+            // The confirmation opens on やめる: a second Space (or a held
+            // key) cancels it, and only a deliberate move and press starts
+            // the agent. No button takes Return while it shows.
             Action::AskFix { agent, scope } => {
-                self.fix_asking = Some((agent, scope.clone()));
+                self.fix_asking = Some((agent, scope));
                 self.rebuild(text);
-                self.focus_action(&Action::RequestFix { agent, scope }, 0);
+                self.focus_action(&Action::CancelFix, 0);
             }
             Action::CancelFix => {
                 if let Some((agent, scope)) = self.fix_asking.take() {
@@ -2725,9 +2781,21 @@ fn hold_label(on: bool) -> &'static str {
 
 impl Screen for Review {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        // Some colours are fixed for the theme they were built in (the
+        // destructive buttons, the start form's path errors): they are
+        // built again for the new one before the next frame.
+        if self.tree.theme().appearance != before {
+            self.restyle = true;
+        }
     }
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        if std::mem::take(&mut self.restyle) {
+            // Drafts, the search, selection and scroll live outside what
+            // is rebuilt (or are restored by it), and focus follows.
+            self.rebuild(text);
+        }
         self.adapt_layout(viewport.width);
         composer::fit(
             &mut self.tree,

@@ -82,7 +82,7 @@ pub(crate) fn close_tab_confirm_message(
         (0, _) => return format!("Close {tab}?"),
         (1, [name]) => format!("Stops {name}."),
         (count, [one]) if count > 1 => format!("Stops {one} and {} more.", count - 1),
-        (count, [first, second]) if count == 2 => format!("Stops {first} and {second}."),
+        (2, [first, second]) => format!("Stops {first} and {second}."),
         (count, [first, second, ..]) => {
             format!("Stops {first}, {second} and {} more.", count - 2)
         }

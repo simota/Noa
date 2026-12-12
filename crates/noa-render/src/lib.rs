@@ -33,8 +33,8 @@ pub use image_layer::{ImageBand, Z_BG_THRESHOLD, classify_band, resolve_image_qu
 pub use instance::{BlendMode, CellInstance, PaneUniformParams, Uniforms, populate_pane_uniform};
 pub use renderer::{
     ConfirmDialogLayout, PaletteLayout, PaneFrame, Renderer, command_palette_layout,
-    confirm_dialog_layout, paint_startup_frame, renderer_construction_count,
-    search_prompt_caret_col,
+    command_palette_legend, confirm_dialog_layout, paint_startup_frame,
+    renderer_construction_count, search_prompt_caret_col,
 };
 pub use renderer::{copy_mode_badge_inks, copy_mode_badge_text};
 pub use shared::{GlyphAtlasCache, PipelineCache, SharedGlyphAtlases, SharedPipelines};

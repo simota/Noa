@@ -219,6 +219,8 @@ pub(crate) const CARD_PAD_H: f64 = 16.0;
 pub(crate) const ENTRY_ROW_H: f64 = 26.0;
 pub(crate) const HEADER_ROW_H: f64 = 24.0;
 pub(crate) const LIST_PAD_V: f64 = 6.0;
+/// The palette's key legend row under the list (PAL-7).
+pub(crate) const PALETTE_FOOTER_H: f64 = 26.0;
 /// Maximum visible list rows, including headers.
 const PALETTE_CAPACITY: usize = 12;
 pub(crate) const TITLE_PROMPT_WIDTH: f64 = 420.0;
@@ -252,8 +254,8 @@ pub(crate) struct PaletteCardLayout {
 
 impl PaletteCardLayout {
     pub(crate) fn new(pane: PaneRectPt, snapshot: &CommandPaletteSnapshot) -> Self {
-        let capacity = (((pane.h - 24.0 - QUERY_ROW_H - 1.0 - LIST_PAD_V * 2.0) / ENTRY_ROW_H)
-            as usize)
+        let capacity = (((pane.h - 24.0 - QUERY_ROW_H - 1.0 - LIST_PAD_V * 2.0 - PALETTE_FOOTER_H)
+            / ENTRY_ROW_H) as usize)
             .clamp(3, PALETTE_CAPACITY);
         let (offset, shown) =
             overlay_scroll_window(snapshot.rows.len(), snapshot.selected, capacity);
@@ -276,7 +278,7 @@ impl PaletteCardLayout {
             .min(pane.w - 32.0)
             .max(280.0)
             .min((pane.w - 16.0).max(0.0));
-        let card_h = (QUERY_ROW_H + 1.0 + list_h).min(pane.h - 24.0);
+        let card_h = (QUERY_ROW_H + 1.0 + list_h + PALETTE_FOOTER_H).min(pane.h - 24.0);
         Self {
             card_w,
             card_h,

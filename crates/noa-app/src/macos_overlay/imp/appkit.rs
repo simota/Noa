@@ -5,7 +5,7 @@ use crate::macos_overlay::model::{
     format_ax_item, overlay_scroll_window, process_monitor_row_ax_label, theme_row_ax_label,
 };
 use crate::macos_overlay::model::{
-    SETTINGS_CUE_W, SETTINGS_ERROR_H, THEME_SETTINGS_NARROW_W, settings_columns,
+    PALETTE_FOOTER_H, SETTINGS_CUE_W, SETTINGS_ERROR_H, THEME_SETTINGS_NARROW_W, settings_columns,
     settings_row_ax_label, theme_settings_card_w,
 };
 use crate::theme_settings::{CURRENT_THEME_NOTE, GLASS_MANAGED_NOTE, INVALID_VALUE_NOTE};
@@ -1181,6 +1181,31 @@ pub(in crate::macos_overlay) fn rebuild_palette(
                     }
                 }
             }
+        }
+        // Key legend under the list (PAL-7), naming only keys that act now.
+        let footer_rule = make_view(NSRect::new(
+            NSPoint::new(0.0, from_top(card_h, card_h - PALETTE_FOOTER_H, 1.0)),
+            NSSize::new(card_w, 1.0),
+        ));
+        if !footer_rule.is_null() {
+            tint_layer(footer_rule, ns_color(colors.border, 0.5), 0.0);
+            let _: () = msg_send![effect, addSubview: footer_rule];
+            release_owned(footer_rule);
+        }
+        let legend = make_label(
+            &noa_render::command_palette_legend(snap, usize::MAX),
+            system_font(11.5, WEIGHT_REGULAR),
+            muted,
+            NSRect::new(
+                NSPoint::new(
+                    CARD_PAD_H,
+                    from_top(card_h, card_h - PALETTE_FOOTER_H + 6.0, 15.0),
+                ),
+                NSSize::new(card_w - CARD_PAD_H * 2.0, 15.0),
+            ),
+        );
+        if !legend.is_null() {
+            let _: () = msg_send![effect, addSubview: legend];
         }
         apply_modal_ax_actions(view, root, ax);
     }

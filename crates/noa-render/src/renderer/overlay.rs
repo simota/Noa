@@ -336,8 +336,9 @@ pub(super) fn append_command_palette_instances(
         offset,
         shown,
         show_empty,
+        show_legend,
         block_cols: block_w,
-        ..
+        block_rows,
     } = layout;
     let (inner, x0, y0) = (inner as usize, x0, y0);
     let visible = &palette.rows[offset..offset + shown];
@@ -507,6 +508,14 @@ pub(super) fn append_command_palette_instances(
             }
         }
     }
+    if show_legend {
+        let legend = command_palette_legend(palette, inner);
+        let text = confirm_line(&legend, inner);
+        let fg = vec![muted_fg; text.chars().count()];
+        let bold = vec![false; text.chars().count()];
+        let y = y0 + block_rows - 1;
+        emit_palette_row(instances, font, metrics, x0, y, None, &text, &fg, &bold);
+    }
     // No rectangular outline here: the palette's chrome (rounded corners,
     // border, drop shadow) is drawn by the rounded-card composite in `noa-app`
     // (H), which samples this block as a texture. The hairline rule and accent
@@ -539,6 +548,39 @@ fn palette_caret_chars(palette: &CommandPaletteSnapshot) -> usize {
 /// exactly the same strings.
 const PALETTE_PLACEHOLDER: &str = "Type a command\u{2026}";
 const PALETTE_EMPTY_LABEL: &str = "No matching commands. Backspace to edit, Esc to close.";
+
+/// The Return key as the product's key hints name it (the settings card's
+/// footer uses the same).
+const PALETTE_ENTER_KEY: &str = if cfg!(target_os = "macos") {
+    "\u{23ce}"
+} else {
+    "Enter"
+};
+
+/// The palette's key legend, in the footer hints' `key action` format,
+/// naming only keys that act now: ↑↓ and Return need an entry to select
+/// (Return an enabled one); Esc always closes. Hints give way from the
+/// first, Esc last, until the legend fits `cols` columns.
+pub fn command_palette_legend(palette: &CommandPaletteSnapshot, cols: usize) -> String {
+    let entries = palette
+        .rows
+        .iter()
+        .any(|row| matches!(row, PaletteRow::Entry { .. }));
+    let runnable = matches!(
+        palette.rows.get(palette.selected),
+        Some(PaletteRow::Entry { enabled: true, .. })
+    );
+    let hints = [
+        entries.then(|| "\u{2191}\u{2193} Select".to_string()),
+        runnable.then(|| format!("{PALETTE_ENTER_KEY} Run")),
+        Some("Esc Close".to_string()),
+    ];
+    let mut shown: Vec<String> = hints.into_iter().flatten().collect();
+    while shown.len() > 1 && text_cols(&shown.join("   ")) > cols {
+        shown.remove(0);
+    }
+    shown.join("   ")
+}
 /// "▏" left one-eighth block: the query row's thin caret (same glyph as the
 /// search prompt's).
 const PALETTE_CARET: char = '\u{258F}';
@@ -574,6 +616,8 @@ pub struct PaletteLayout {
     pub inner: u16,
     /// Whether the empty-result label occupies the single list row.
     pub show_empty: bool,
+    /// Whether the key legend occupies the block's last row.
+    pub show_legend: bool,
 }
 
 /// Compute the palette block geometry for a `cols`x`grid_rows` grid, or `None`
@@ -591,8 +635,13 @@ pub fn command_palette_layout(
         return None;
     }
 
+    // The key legend takes the bottom row when the grid has room for it
+    // and at least one list row (PAL-7).
+    let show_legend = grid_rows >= 3;
     // Window the list to at most 12 rows (A), further clamped to the grid.
-    let capacity = grid_rows.saturating_sub(1).min(12);
+    let capacity = grid_rows
+        .saturating_sub(1 + usize::from(show_legend))
+        .min(12);
     let (offset, shown) = palette_scroll_window(palette.rows.len(), palette.selected, capacity);
     let visible = &palette.rows[offset..offset + shown];
     let show_empty = palette.rows.is_empty() && capacity > 0;
@@ -635,7 +684,7 @@ pub fn command_palette_layout(
     // clamp reproduces exactly the outer `inner`.
     let inner = content_w.max(query_w).max(PALETTE_MIN_INNER).min(cols - 2);
     let block_w = inner + 2;
-    let height = 1 + shown + usize::from(show_empty);
+    let height = 1 + shown + usize::from(show_empty) + usize::from(show_legend);
     let x0 = (cols - block_w) / 2;
     // Anchor near the top (~20% down), clamped so the block fits the grid (A).
     let y0 = (grid_rows / 5).min(grid_rows.saturating_sub(height));
@@ -649,6 +698,7 @@ pub fn command_palette_layout(
         shown,
         inner: inner as u16,
         show_empty,
+        show_legend,
     })
 }
 

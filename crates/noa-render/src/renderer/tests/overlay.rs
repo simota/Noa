@@ -925,3 +925,55 @@ fn a_long_confirmation_wraps_with_the_keys_last() {
     assert!(last_message.0.ends_with('\u{2026}'), "{rows:?}");
     assert!(rows[3].1, "{rows:?}");
 }
+
+fn palette_with(rows: Vec<PaletteRow>, selected: usize) -> crate::CommandPaletteSnapshot {
+    crate::CommandPaletteSnapshot {
+        query: String::new(),
+        total_entries: rows.len(),
+        rows,
+        selected,
+        query_caret: None,
+    }
+}
+
+fn entry(title: &str, enabled: bool) -> PaletteRow {
+    PaletteRow::Entry {
+        title: title.to_string(),
+        hint: None,
+        match_positions: Vec::new(),
+        enabled,
+    }
+}
+
+// PAL-7: the palette names its keys in the footer hints' format, only the
+// ones that act now, and keeps Esc when room runs out.
+#[test]
+fn the_palette_legend_names_only_keys_that_act() {
+    let full = command_palette_legend(&palette_with(vec![entry("Split Right", true)], 0), 80);
+    assert!(full.starts_with("\u{2191}\u{2193} Select   "), "{full}");
+    assert!(full.contains(" Run   "), "{full}");
+    assert!(full.ends_with("Esc Close"), "{full}");
+    let disabled = command_palette_legend(&palette_with(vec![entry("Paste", false)], 0), 80);
+    assert!(!disabled.contains("Run"), "{disabled}");
+    assert!(disabled.contains("Select"), "{disabled}");
+    let empty = command_palette_legend(&palette_with(Vec::new(), 0), 80);
+    assert_eq!(empty, "Esc Close");
+    let narrow = command_palette_legend(&palette_with(vec![entry("Split Right", true)], 0), 18);
+    assert!(
+        !narrow.contains("Select") && narrow.ends_with("Esc Close"),
+        "{narrow}"
+    );
+}
+
+#[test]
+fn the_palette_block_keeps_its_last_row_for_the_legend() {
+    let palette = palette_with(
+        vec![entry("Split Right", true), entry("Split Down", true)],
+        0,
+    );
+    let layout = command_palette_layout(&palette, 80, 24).expect("fits");
+    assert!(layout.show_legend);
+    assert_eq!(layout.block_rows as usize, 1 + layout.shown + 1);
+    let cramped = command_palette_layout(&palette, 80, 2).expect("fits");
+    assert!(!cramped.show_legend);
+}

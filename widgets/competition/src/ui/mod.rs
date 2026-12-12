@@ -196,6 +196,9 @@ pub struct Competition {
     /// The alert asking to close every pane, and the competition it asks
     /// about.
     close_panes_alert: Option<(WidgetId, SessionId)>,
+    /// The system appearance changed: the colours fixed when the board
+    /// was built are made again before the next frame.
+    restyle: bool,
     pending_intervention: Option<String>,
     file_dialogs: Vec<FileDialogRequest>,
     /// The session on screen was read from its log: no runner drives it,
@@ -441,6 +444,7 @@ impl Competition {
             entry_details: BTreeSet::new(),
             armed: None,
             close_panes_alert: None,
+            restyle: false,
             pending_intervention: None,
             file_dialogs: Vec::new(),
             read_only: false,
@@ -1666,7 +1670,13 @@ mod timeline_header_tests {
 
 impl Screen for Competition {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        // The destructive buttons' colours are fixed for the theme they were
+        // built in: made again for the new one.
+        if self.tree.theme().appearance != before {
+            self.restyle = true;
+        }
     }
     fn tree(&self) -> &UiTree {
         &self.tree
@@ -1677,6 +1687,9 @@ impl Screen for Competition {
     }
 
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        if std::mem::take(&mut self.restyle) {
+            self.rebuild(text);
+        }
         self.adapt_layout(viewport.width);
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
@@ -2275,6 +2288,80 @@ mod tests {
             assert!(widget_for(&screen, &Action::Disarm).is_none(), "{what}");
             assert_eq!(commands(&link), [], "{what}");
         }
+    }
+
+    #[test]
+    fn the_destructive_colours_follow_the_system_appearance_and_keep_the_screen() {
+        let (mut screen, _link, mut text) = live_running();
+        let ink =
+            |screen: &Competition, id: WidgetId| screen.tree.computed_style(id).unwrap().clone();
+        open_tools(&mut screen, &mut text);
+        set_draft(&mut screen, "配色を見直してください");
+        let round = crate::demo::session().rounds[0].no;
+        screen.handle_action(Action::SelectRound(round), &mut text);
+        let claude = PartId::new("claude");
+        let choose = widget_for(&screen, &Action::SelectWinner(claude.clone())).unwrap();
+        click(&mut screen, choose, &mut text);
+        let cancel = widget_for(&screen, &Action::Disarm).unwrap();
+        assert_eq!(screen.tree.focused(), Some(cancel));
+        assert_eq!(
+            screen.tree.theme().appearance,
+            noa_gpui_core::Appearance::Dark
+        );
+        let close = widget_for(&screen, &Action::Close).unwrap();
+        let dark_rest = ink(&screen, close).color;
+
+        screen.set_system_appearance(noa_gpui_core::Appearance::Light);
+        screen.prepare(VIEW, &mut text);
+        let theme = screen.tree.theme().clone();
+        assert_eq!(theme.appearance, noa_gpui_core::Appearance::Light);
+        let rest = Some(noa_gpui_core::Paint::Fixed(crate::chrome::look::tone_ink(
+            &theme,
+            Tone::Critical,
+        )));
+        let close = widget_for(&screen, &Action::Close).unwrap();
+        assert_eq!(ink(&screen, close).color, rest);
+        assert_ne!(dark_rest, rest);
+        let winner = widget_for(&screen, &Action::SelectWinner(PartId::new("codex"))).unwrap();
+        assert_eq!(ink(&screen, winner).color, rest);
+        let confirm = widget_for(&screen, &Action::ConfirmWinner(claude)).unwrap();
+        assert_eq!(
+            ink(&screen, confirm).background_color,
+            Some(noa_gpui_core::Paint::Fixed(theme.critical))
+        );
+        // The rebuild keeps what the person had: the draft, the round, the
+        // confirmation and where focus was.
+        assert_eq!(
+            composer::text(&screen.tree, &screen.composer),
+            "配色を見直してください"
+        );
+        assert_eq!(screen.selected_round, Some(round));
+        assert_eq!(screen.tree.focused(), widget_for(&screen, &Action::Disarm));
+
+        // A scrolled pane stays where it was.
+        let narrow = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        let mut panel = Competition::demo_panel();
+        panel.show_pane(layout::RIGHT_PANE);
+        panel.prepare(narrow, &mut text);
+        let judge_scroll = |screen: &Competition| {
+            screen
+                .tree
+                .children(screen.right_host)
+                .iter()
+                .copied()
+                .find(|&id| screen.tree.get::<ScrollView>(id).is_some())
+                .unwrap()
+        };
+        let scroll = judge_scroll(&panel);
+        panel
+            .tree
+            .update::<ScrollView, _>(scroll, |view, cx| view.set_offset(cx, 300.0));
+        panel.prepare(narrow, &mut text);
+        panel.set_system_appearance(noa_gpui_core::Appearance::Light);
+        panel.prepare(narrow, &mut text);
+        panel.prepare(narrow, &mut text);
+        let scroll = judge_scroll(&panel);
+        assert!(panel.tree.get::<ScrollView>(scroll).unwrap().offset() > 0.0);
     }
 
     fn key(screen: &mut Competition, key: noa_gpui_core::Key, text: &mut TextStore) {

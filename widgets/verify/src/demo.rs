@@ -1448,7 +1448,7 @@ pub fn past() -> Vec<Listed> {
         row(DONE_ID, &session()),
         Listed {
             dir: Path::new(DIR).join("ver-broken"),
-            summary: Err("events.jsonl line 3 is damaged: expected value".into()),
+            summary: Err("events.jsonl の 3 行目が壊れています（expected value）".into()),
             stamp: None,
         },
     ]

@@ -35,10 +35,24 @@ use crate::live::Link;
 pub(super) const PAST_LIMIT: usize = 12;
 
 const CARD_WIDTH: f32 = 660.0;
-const FIELD_WIDTH: f32 = 612.0;
+/// A text field's most width: more than any card, so the field takes its
+/// parent's whole width (`TextField` caps its width at its parent's).
+const WIDE: f32 = 10_000.0;
 
 pub(super) struct Parts {
     pub(super) root: WidgetId,
+    pub(super) scroll: WidgetId,
+    /// 「中断した検証が n 件あります」 over a stacked form, while the past
+    /// list (below the form then) holds one to resume.
+    pub(super) resume_hint: WidgetId,
+    resume_hint_label: WidgetId,
+    to_past: WidgetId,
+    /// The newest listed verification's 再開, which 「過去の検証へ」 focuses.
+    first_resume: Option<WidgetId>,
+    /// Unfinished verifications listed that can be resumed.
+    resumable: usize,
+    /// The past list's heading, which 「過去の検証へ」 brings into view.
+    past_heading: WidgetId,
     pub(super) handoff: WidgetId,
     cards: WidgetId,
     settings: WidgetId,
@@ -84,7 +98,10 @@ pub(super) struct Parts {
     /// section header.
     pub(super) auto_host: WidgetId,
     pub(super) start_button: WidgetId,
-    note: WidgetId,
+    /// Why the form cannot start, beside 検証を開始.
+    pub(super) note: WidgetId,
+    /// 「自動で割り当て」's lines, under the settings it fills.
+    auto_note: WidgetId,
     past: WidgetId,
 }
 
@@ -93,9 +110,9 @@ impl Parts {
         &self.kinds
     }
 
-    /// The note under the form, which `ui::auto` adds its lines to.
+    /// The note under the settings, which `ui::auto` adds its lines to.
     pub(super) fn note(&self) -> WidgetId {
-        self.note
+        self.auto_note
     }
 
     /// Each verifier row's identity, in form order: its host widget, whose
@@ -598,9 +615,9 @@ fn card_container() -> Container {
 const PAST_WIDTH: f32 = 380.0;
 const PAST_HEIGHT: f32 = 600.0;
 
-/// The card beside the form that lists the past runs; returns the list's
-/// column.
-fn insert_past_card(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+/// The card beside the form that lists the past runs; returns its heading
+/// and the list's column.
+fn insert_past_card(tree: &mut UiTree, parent: WidgetId) -> (WidgetId, WidgetId) {
     let card = tree.insert(
         Some(parent),
         Container::new(Style {
@@ -625,7 +642,11 @@ fn insert_past_card(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
         .radius(10.0),
     );
     super::heading(tree, card, "過去の検証");
-    super::scroll_column(tree, card, 12.0)
+    let heading = *tree
+        .children(card)
+        .last()
+        .expect("the heading just inserted");
+    (heading, super::scroll_column(tree, card, 12.0))
 }
 
 fn section(tree: &mut UiTree, parent: WidgetId, title: &str) -> WidgetId {
@@ -637,14 +658,34 @@ fn section(tree: &mut UiTree, parent: WidgetId, title: &str) -> WidgetId {
     col
 }
 
+/// A captioned text field as wide as `parent`, named by its caption.
 fn field(tree: &mut UiTree, parent: WidgetId, label: &str, placeholder: &str) -> WidgetId {
     caption(tree, parent, label);
-    tree.insert(Some(parent), TextField::new(placeholder, FIELD_WIDTH))
+    let id = tree.insert(Some(parent), TextField::new(placeholder, WIDE));
+    tree.set_accessible_label(id, label);
+    id
+}
+
+/// A column that takes an equal share of its row, however narrow.
+fn share() -> Container {
+    Container::new(Style {
+        flex_direction: FlexDirection::Column,
+        flex_grow: 1.0,
+        flex_shrink: 1.0,
+        flex_basis: length(0.0),
+        min_size: LayoutSize {
+            width: length(0.0),
+            height: auto(),
+        },
+        gap: gap(crate::appearance::space(6.0)),
+        ..Default::default()
+    })
 }
 
 pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
-    let root = tree.insert(
-        Some(parent),
+    let root = tree.insert(Some(parent), Container::new(super::fill()));
+    let scroll = tree.insert(
+        Some(root),
         ScrollView::new(Style {
             overflow: LayoutPoint {
                 x: Overflow::Hidden,
@@ -654,7 +695,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         }),
     );
     let centered = tree.insert(
-        Some(root),
+        Some(scroll),
         Container::new(Style {
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::CENTER,
@@ -695,6 +736,22 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Text::Note.label("").color(Role::Muted).wrap(true),
     );
     tree.set_hidden(handoff, true);
+    let resume_hint = tree.insert(
+        Some(card),
+        Container::wrapping_row(8.0, 4.0)
+            .align_items(AlignItems::CENTER)
+            .padding(crate::appearance::space(8.0))
+            .background(Role::SurfaceAlt)
+            .radius(6.0),
+    );
+    let resume_hint_label = tree.insert(Some(resume_hint), Text::Body.label("").wrap(true));
+    let to_past = tree.insert(
+        Some(resume_hint),
+        Button::new("過去の検証へ")
+            .control_size(ControlSize::Small)
+            .tooltip("フォームの下の「過去の検証」へ移り、最新の中断した検証の「再開」を選びます"),
+    );
+    tree.set_hidden(resume_hint, true);
     tree.insert(Some(card), Text::Screen.label("新しい検証"));
     tree.insert(
         Some(card),
@@ -729,29 +786,21 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(target),
         Container::row().gap(crate::appearance::space(12.0)),
     );
-    let base_col = tree.insert(
-        Some(refs),
-        Container::column().gap(crate::appearance::space(6.0)),
-    );
-    caption(tree, base_col, "比較元");
-    let base = tree.insert(
-        Some(base_col),
-        TextField::new("自動（origin の既定ブランチ）", 300.0),
-    );
-    let head_col = tree.insert(
-        Some(refs),
-        Container::column().gap(crate::appearance::space(6.0)),
-    );
-    caption(tree, head_col, "検証する版");
-    let head = tree.insert(
-        Some(head_col),
-        TextField::new("作業ツリー（未コミットを含む）", 300.0),
+    let base_col = tree.insert(Some(refs), share());
+    let base = field(tree, base_col, "比較元", "自動（origin の既定ブランチ）");
+    let head_col = tree.insert(Some(refs), share());
+    let head = field(
+        tree,
+        head_col,
+        "検証する版",
+        "作業ツリー（未コミットを含む）",
     );
     caption(tree, target, "パスの絞り込み（任意・1行に1つ）");
     let filter = tree.insert(
         Some(target),
         TextArea::new("例: crates/noa-app\ndocs/release notes.md").min_lines(2),
     );
+    tree.set_accessible_label(filter, "パスの絞り込み（1行に1つ）");
     tree.insert(
         Some(target),
         Text::Note.label(
@@ -768,14 +817,17 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(6.0)),
     );
+    let spec_box = tree.insert(Some(spec_row), share());
     let spec = tree.insert(
-        Some(spec_row),
-        TextField::new("例: docs/specs/cwd-inherit.md（リポジトリ内）", 520.0),
+        Some(spec_box),
+        TextField::new("例: docs/specs/cwd-inherit.md（リポジトリ内）", WIDE),
     );
+    tree.set_accessible_label(spec, "仕様ファイル");
     let pick_spec = tree.insert(
         Some(spec_row),
         Button::new("選択…").control_size(ControlSize::Small),
     );
+    tree.set_accessible_label(pick_spec, "仕様ファイルを選択");
     caption(
         tree,
         spec_col,
@@ -790,12 +842,14 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         )
         .min_lines(2),
     );
+    tree.set_accessible_label(request, "依頼");
 
     let criteria_col = section(tree, card, "受け入れ基準（任意・1行に1つ）");
     let criteria = tree.insert(
         Some(criteria_col),
         TextArea::new("空欄なら判定役が依頼と仕様から作成").min_lines(3),
     );
+    tree.set_accessible_label(criteria, "受け入れ基準（1行に1つ）");
     let recheck_note = tree.insert(
         Some(criteria_col),
         Text::Note.label("").color(Role::Muted).wrap(true),
@@ -828,6 +882,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(settings_controls),
         Container::row().gap(crate::appearance::space(6.0)),
     );
+    let auto_note = tree.insert(Some(settings_head), Container::column());
     let settings = tree.insert(
         Some(card),
         Container::column().gap(crate::appearance::space(14.0)),
@@ -847,9 +902,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     spacer(tree, judge_head);
     let judge_row = tree.insert(
         Some(judge_col),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(6.0)),
+        Container::wrapping_row(6.0, 6.0).align_items(AlignItems::CENTER),
     );
     // Nothing is known of what is installed yet: every kind is offered
     // until the check reports ([`apply_kinds`]).
@@ -929,20 +982,59 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         "R1 は独立検証、R2 以降は追試。最終ラウンドで判定役が総合判定を出します",
     );
 
+    // Outside the scroll: what starts the verification, and why it cannot
+    // yet, stay in view however long the form is.
     let foot = tree.insert(
-        Some(card),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(8.0)),
+        Some(root),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: gap(crate::appearance::space(12.0)),
+            padding: LayoutRect {
+                left: length(crate::appearance::space(24.0)),
+                right: length(crate::appearance::space(24.0)),
+                top: length(crate::appearance::space(10.0)),
+                bottom: length(crate::appearance::space(10.0)),
+            },
+            size: LayoutSize {
+                width: percent(1.0),
+                height: auto(),
+            },
+            ..Default::default()
+        })
+        .background(Role::Surface)
+        .border(1.0, Role::Separator),
     );
-    let note = tree.insert(Some(foot), Container::column().grow(1.0));
+    let note = tree.insert(
+        Some(foot),
+        Container::new(Style {
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            flex_basis: length(0.0),
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: auto(),
+            },
+            gap: gap(crate::appearance::space(4.0)),
+            ..Default::default()
+        }),
+    );
     let start_button = tree.insert(
         Some(foot),
         emphasis::button("検証を開始", Emphasis::Primary).default_button(true),
     );
-    let past = insert_past_card(tree, cards);
+    let (past_heading, past) = insert_past_card(tree, cards);
     let mut parts = Parts {
         root,
+        scroll,
+        resume_hint,
+        resume_hint_label,
+        to_past,
+        first_resume: None,
+        resumable: 0,
+        past_heading,
         handoff,
         cards,
         settings,
@@ -978,6 +1070,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         auto_host,
         start_button,
         note,
+        auto_note,
         past,
     };
     show_kind(tree, &parts, TargetKind::Diff);
@@ -997,7 +1090,7 @@ fn rounds_input(cap: RoundNo, value: RoundNo) -> NumberInput {
 /// Brings the top of the filled form into view and focuses the
 /// repository field.
 pub(super) fn show_top(tree: &mut UiTree, parts: &Parts) {
-    tree.update::<ScrollView, _>(parts.root, |s, cx| s.set_offset(cx, 0.0));
+    tree.update::<ScrollView, _>(parts.scroll, |s, cx| s.set_offset(cx, 0.0));
     tree.set_focus(Some(parts.repo));
 }
 
@@ -1139,9 +1232,7 @@ fn insert_row(
     );
     let top = tree.insert(
         Some(host),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(6.0)),
+        Container::wrapping_row(6.0, 6.0).align_items(AlignItems::CENTER),
     );
     let kind = insert_kind_menu(tree, top, kinds, choice.agent.kind);
     let setup = insert_setup(tree, top, choice.agent.kind);
@@ -1153,9 +1244,7 @@ fn insert_row(
     );
     let bottom = tree.insert(
         Some(host),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(6.0)),
+        Container::wrapping_row(6.0, 6.0).align_items(AlignItems::CENTER),
     );
     caption(tree, bottom, "手法");
     let (index, custom_text) = match &choice.strategy {
@@ -1198,6 +1287,25 @@ fn sync_row_buttons(tree: &mut UiTree, parts: &mut Parts) {
         tree.set_enabled(row.remove, removable);
     }
     tree.set_enabled(parts.add_row, parts.panel.len() < MAX_PANEL);
+    name_agent_controls(tree, parts);
+}
+
+/// Names each agent control by the row it belongs to, so a screen reader
+/// tells 検証者 2 の種別 from 判定役の種別. Rows renumber as rows go.
+fn name_agent_controls(tree: &mut UiTree, parts: &Parts) {
+    let mut name = |id: WidgetId, label: String| tree.set_accessible_label(id, label);
+    name(parts.judge, "判定役のエージェント".into());
+    name(parts.judge_setup.model, "判定役のモデル".into());
+    name(parts.judge_setup.effort, "判定役のエフォート".into());
+    for (index, row) in parts.panel.iter().enumerate() {
+        let who = format!("検証者 {}", index + 1);
+        name(row.kind, format!("{who}のエージェント"));
+        name(row.setup.model, format!("{who}のモデル"));
+        name(row.setup.effort, format!("{who}のエフォート"));
+        name(row.strategy, format!("{who}の手法"));
+        name(row.custom, format!("{who}の手法（自由記述）"));
+        name(row.remove, format!("{who}を削除"));
+    }
 }
 
 /// Adds a row of the last row's kind on the first strategy nobody holds
@@ -1267,6 +1375,7 @@ pub(super) fn row_changed(
     let (model, effort) = insert_setup_controls(tree, row.setup.host, kind);
     row.setup.model = model;
     row.setup.effort = effort;
+    name_agent_controls(tree, parts);
     true
 }
 
@@ -1276,6 +1385,7 @@ pub(super) fn judge_kind_changed(tree: &mut UiTree, parts: &mut Parts, text: &mu
     let (model, effort) = insert_setup_controls(tree, parts.judge_setup.host, kind);
     parts.judge_setup.model = model;
     parts.judge_setup.effort = effort;
+    name_agent_controls(tree, parts);
 }
 
 /// Puts `judge` and `rows` (one per verifier row, in order) into the agent
@@ -1302,6 +1412,7 @@ pub(super) fn set_agents(
         row.setup.effort = effort;
         set_setup(tree, &row.setup, choice.kind, &choice.setup);
     }
+    name_agent_controls(tree, parts);
 }
 
 /// Puts `form` into the start view. Entries of a kind the menus do not
@@ -1413,6 +1524,7 @@ pub(super) fn set_spec_file(tree: &mut UiTree, parts: &Parts, path: &Path) {
 
 pub(super) fn actions(parts: &Parts, actions: &mut Vec<(WidgetId, Action)>) {
     actions.push((parts.start_button, Action::Start));
+    actions.push((parts.to_past, Action::ShowPast));
     actions.push((parts.settings_toggle, Action::ToggleStartSettings));
     actions.push((parts.add_row, Action::AddPanelRow));
     actions.push((parts.pick_spec, Action::PickSpec));
@@ -1436,6 +1548,32 @@ pub(super) fn toggle_settings(tree: &mut UiTree, parts: &mut Parts) {
     });
 }
 
+/// Brings the past list into view and focuses the newest 再開 there.
+pub(super) fn show_past(tree: &mut UiTree, parts: &Parts) {
+    if let Some(size) = tree.layout(parts.past_heading).map(|l| l.rect) {
+        tree.reveal(
+            parts.past_heading,
+            noa_gpui_scene::Rect::new(0.0, 0.0, size.width, size.height),
+        );
+    }
+    if let Some(resume) = parts.first_resume {
+        tree.set_focus(Some(resume));
+    }
+}
+
+fn show_resume_hint(tree: &mut UiTree, parts: &Parts) {
+    tree.set_hidden(parts.resume_hint, !parts.stacked || parts.resumable == 0);
+    let label = format!("中断した検証が {} 件あります", parts.resumable);
+    if tree
+        .get::<Label>(parts.resume_hint_label)
+        .is_some_and(|shown| shown.text() != label)
+    {
+        tree.update::<Label, _>(parts.resume_hint_label, |shown, cx| {
+            shown.set_text(cx, label)
+        });
+    }
+}
+
 /// Only visibility changes: the fields, their drafts and the planner's row ids stay.
 pub(super) fn adapt(tree: &mut UiTree, parts: &mut Parts, width: f32) {
     let stacked = width < CARD_WIDTH + PAST_WIDTH + 64.0;
@@ -1449,6 +1587,7 @@ pub(super) fn adapt(tree: &mut UiTree, parts: &mut Parts, width: f32) {
             };
             tree.update::<Container, _>(parts.cards, |cards, cx| cards.set_style(cx, style));
         }
+        show_resume_hint(tree, parts);
     }
     let form = read(tree, parts);
     let summary = format!(
@@ -1636,7 +1775,7 @@ pub(super) fn tally(rulings: &[usize; 5]) -> String {
 /// (finished, or running in another window), or resume (unfinished).
 pub(super) fn rebuild_past(
     tree: &mut UiTree,
-    parts: &Parts,
+    parts: &mut Parts,
     past: &[Listed],
     total: usize,
     now: Millis,
@@ -1644,6 +1783,17 @@ pub(super) fn rebuild_past(
     text: &mut TextStore,
 ) {
     clear_children(tree, parts.past, text);
+    parts.first_resume = None;
+    parts.resumable = past
+        .iter()
+        .filter(|listed| {
+            listed
+                .summary
+                .as_ref()
+                .is_ok_and(|summary| !summary.closed && !summary.busy)
+        })
+        .count();
+    show_resume_hint(tree, parts);
     if past.is_empty() {
         super::note(tree, parts.past, "まだ検証はありません");
         return;
@@ -1652,9 +1802,7 @@ pub(super) fn rebuild_past(
     for listed in past {
         let row = tree.insert(
             Some(parts.past),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(10.0)),
+            Container::column().gap(crate::appearance::space(6.0)),
         );
         let info = tree.insert(
             Some(row),
@@ -1673,8 +1821,23 @@ pub(super) fn rebuild_past(
         let summary = match &listed.summary {
             Ok(summary) => summary,
             Err(why) => {
-                tree.insert(Some(info), Text::Heading.label(dir_name(&listed.dir)));
-                super::note(tree, info, format!("読めません: {why}"));
+                let name = dir_name(&listed.dir);
+                tree.insert(Some(info), Text::Heading.label(name.clone()));
+                let tags = tree.insert(
+                    Some(info),
+                    Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+                );
+                tag(tree, tags, "記録を読めません", Tone::Critical);
+                super::note(tree, info, why.clone());
+                let buttons = tree.insert(Some(row), Container::wrapping_row(6.0, 4.0));
+                let reveal = tree.insert(
+                    Some(buttons),
+                    small("フォルダを開く").tooltip(
+                        "記録のフォルダを Finder で開きます（中身を確かめる・移す・消すため）",
+                    ),
+                );
+                tree.set_accessible_label(reveal, format!("{name} のフォルダを開く"));
+                actions.push((reveal, Action::RevealPast(listed.dir.clone())));
                 continue;
             }
         };
@@ -1709,28 +1872,26 @@ pub(super) fn rebuild_past(
         );
         caption(tree, tags, age(now, summary.created_at));
 
-        let buttons = tree.insert(
-            Some(row),
-            Container::row().gap(crate::appearance::space(6.0)),
-        );
+        let buttons = tree.insert(Some(row), Container::wrapping_row(6.0, 4.0));
         let dir: PathBuf = listed.dir.clone();
+        // A history row never takes Return: only 検証を開始 does.
         let open = if !summary.closed && !summary.busy {
             let resume = tree.insert(
                 Some(buttons),
-                emphasis::button("再開", Emphasis::Primary)
-                    .default_button(true)
-                    .control_size(ControlSize::Small),
+                small("再開").tooltip("この検証を続けます（エージェントが起動します）"),
             );
+            tree.set_accessible_label(resume, format!("{} を再開", summary.label));
+            parts.first_resume.get_or_insert(resume);
             (resume, Action::ResumePast(dir.clone()))
         } else {
-            (
-                tree.insert(Some(buttons), small("表示")),
-                Action::OpenPast(dir.clone()),
-            )
+            let view = tree.insert(Some(buttons), small("表示"));
+            tree.set_accessible_label(view, format!("{} を表示", summary.label));
+            (view, Action::OpenPast(dir.clone()))
         };
         actions.push(open);
         if !summary.closed && !summary.busy {
             let view = tree.insert(Some(buttons), small("表示"));
+            tree.set_accessible_label(view, format!("{} を表示", summary.label));
             actions.push((view, Action::OpenPast(dir.clone())));
         }
         let again = tree.insert(

@@ -420,6 +420,105 @@ fn the_start_view_offers_the_target_criteria_panel_isolation_and_past_verificati
     assert!(text.contains("不合格"), "{text}");
 }
 
+/// Every widget under `root` that Return would press.
+fn return_bound(tree: &UiTree, root: WidgetId) -> Vec<WidgetId> {
+    use noa_gpui_core::Widget as _;
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree
+            .get::<Button>(id)
+            .is_some_and(|b| b.key_equivalent().is_some())
+        {
+            out.push(id);
+        }
+        stack.extend_from_slice(tree.children(id));
+    }
+    out
+}
+
+#[test]
+fn only_the_start_button_takes_return_in_the_start_view() {
+    let mut screen = Verify::demo_start();
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert_eq!(
+        return_bound(&screen.tree, screen.start.root),
+        vec![screen.start.start_button]
+    );
+    // Not startable: Return still never reaches a past row's 再開.
+    screen.detection = start::Detection::Pending;
+    screen.rebuild(&mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert!(!screen.tree.is_enabled(screen.start.start_button));
+    Screen::dispatch(
+        &mut screen,
+        UiEvent::KeyDown {
+            key: noa_gpui_core::Key::Enter,
+            modifiers: Default::default(),
+        },
+        &mut text,
+    );
+    assert!(
+        screen.session.is_none(),
+        "Return resumed a past verification"
+    );
+}
+
+#[test]
+fn the_start_button_and_why_it_waits_stay_in_view_in_the_smallest_window() {
+    let mut screen = Verify::demo_start();
+    let mut text = TextStore::new(Default::default());
+    screen.detection = start::Detection::Pending;
+    screen.rebuild(&mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let window = noa_gpui_scene::Rect::new(0.0, 0.0, SMALLEST.0, SMALLEST.1);
+    let button = screen.tree.window_rect(screen.start.start_button).unwrap();
+    assert!(
+        button.y >= 0.0 && button.bottom() <= window.bottom() + 0.5,
+        "{button:?}"
+    );
+    let shown = labels_under(&screen.tree, screen.start.note).join("\n");
+    assert!(!shown.is_empty(), "the reason it cannot start is shown");
+    for id in screen.tree.children(screen.start.note) {
+        let at = screen.tree.window_rect(*id).unwrap();
+        assert!(at.bottom() <= window.bottom() + 0.5, "{at:?}");
+    }
+}
+
+#[test]
+fn a_stacked_start_view_says_a_verification_waits_to_be_resumed() {
+    let mut screen = Verify::demo_start();
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, (1280.0, 800.0), &mut text);
+    assert!(screen.tree.is_hidden(screen.start.resume_hint));
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert!(!screen.tree.is_hidden(screen.start.resume_hint));
+    assert!(
+        labels_under(&screen.tree, screen.start.resume_hint)
+            .contains(&"中断した検証が 1 件あります".to_owned())
+    );
+    press_button_with_text(&mut screen, &Action::ShowPast, &mut text);
+    let resume = screen.tree.focused().unwrap();
+    assert!(matches!(
+        screen.actions.iter().find(|(id, _)| *id == resume),
+        Some((_, Action::ResumePast(_)))
+    ));
+}
+
+#[test]
+fn a_damaged_past_record_says_so_and_offers_its_folder() {
+    let screen = Verify::demo_start();
+    let text = labels_under(&screen.tree, screen.start.root).join("\n");
+    assert!(text.contains("記録を読めません"), "{text}");
+    assert!(text.contains("3 行目が壊れています"), "{text}");
+    assert!(
+        acts(&screen)
+            .iter()
+            .any(|a| matches!(a, Action::RevealPast(dir) if dir.ends_with("ver-broken")))
+    );
+}
+
 #[test]
 fn panel_rows_stop_at_six_and_at_two() {
     let mut screen = Verify::demo_start();
@@ -4072,7 +4171,7 @@ fn the_start_view_scrolls_back_to_the_top_when_filled_again() {
     let mut screen = Verify::demo_start();
     screen
         .tree
-        .update::<ScrollView, _>(screen.start.root, |s, cx| s.set_offset(cx, 2000.0));
+        .update::<ScrollView, _>(screen.start.scroll, |s, cx| s.set_offset(cx, 2000.0));
     let again = acts(&screen)
         .into_iter()
         .find(|a| matches!(a, Action::VerifyAgain(Some(_))))
@@ -4080,7 +4179,7 @@ fn the_start_view_scrolls_back_to_the_top_when_filled_again() {
     press_button(&mut screen, &again);
     let offset = screen
         .tree
-        .get::<ScrollView>(screen.start.root)
+        .get::<ScrollView>(screen.start.scroll)
         .unwrap()
         .offset();
     assert_eq!(offset, 0.0);

@@ -101,6 +101,10 @@ pub enum Action {
     OpenPast(PathBuf),
     /// Continues a stored, unfinished verification.
     ResumePast(PathBuf),
+    /// Opens a past verification's folder (one whose log cannot be read).
+    RevealPast(PathBuf),
+    /// Brings the past list into view (a stacked start view).
+    ShowPast,
     /// Fills the start view to verify again what the verification shown
     /// (`None`) or the one stored in the folder verified, as it was set up.
     VerifyAgain(Option<PathBuf>),
@@ -847,7 +851,7 @@ impl Verify {
             self.auto.actions(&mut self.actions);
             start::rebuild_past(
                 &mut self.tree,
-                &self.start,
+                &mut self.start,
                 &self.past,
                 self.past_total,
                 system_now(),
@@ -1928,6 +1932,11 @@ impl Verify {
                     self.toast(why);
                 }
             }
+            Action::RevealPast(dir) => match self.source {
+                Source::Demo => self.toast("デモ表示には実体ファイルがありません"),
+                _ => self.open(Open::File(dir)),
+            },
+            Action::ShowPast => start::show_past(&mut self.tree, &self.start),
             Action::ResumePast(dir) => match self.load_stored(&dir) {
                 Ok(session) if session.closed => {
                     if let Err(why) = self.show_stored(&dir, text) {

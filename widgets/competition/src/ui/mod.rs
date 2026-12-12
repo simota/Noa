@@ -1168,6 +1168,11 @@ impl Competition {
     fn handle_action(&mut self, action: Action, text: &mut TextStore) {
         match action {
             Action::Start => {
+                // TextField passes Return on to the default button: Return
+                // in the directory field must not launch the agents.
+                if self.tree.focused() == Some(self.start.workdir) {
+                    return;
+                }
                 if !self.detection.startable() {
                     self.toast(self.detection.blocked_reason());
                     return;
@@ -2853,6 +2858,55 @@ mod tests {
 
     fn kinds_of(choices: &[AgentChoice]) -> Vec<AgentKind> {
         choices.iter().map(|c| c.kind).collect()
+    }
+
+    /// The shown buttons under `root` that Return presses.
+    fn return_defaults(tree: &UiTree, root: WidgetId) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if tree.is_hidden(id) {
+                continue;
+            }
+            if let Some(button) = tree.get::<Button>(id)
+                && button.key_equivalent().is_some()
+            {
+                found.push(button.label().to_owned());
+            }
+            stack.extend(tree.children(id).iter().copied());
+        }
+        found
+    }
+
+    #[test]
+    fn the_start_view_has_one_return_default_and_the_directory_field_does_not_start() {
+        let screen = Competition::demo_start();
+        assert!(
+            screen.past.iter().any(|listed| listed
+                .summary
+                .as_ref()
+                .is_ok_and(|s| !s.closed && !s.busy && !s.maybe_running)),
+            "the demo lists a competition to resume"
+        );
+        assert_eq!(
+            return_defaults(&screen.tree, screen.start.root),
+            ["コンペティションを開始"]
+        );
+
+        let (channel, link) = Channel::fake();
+        let mut screen = Competition::live(channel, installed_all());
+        let mut text = TextStore::new(Default::default());
+        screen.poll_live(&mut text);
+        set_request(&mut screen, "LP を作る", &mut text);
+        screen.tree.set_focus(Some(screen.start.workdir));
+        key(&mut screen, noa_gpui_core::Key::Enter, &mut text);
+        assert!(commands(&link).is_empty(), "Return in the directory field");
+        screen.tree.set_focus(None);
+        key(&mut screen, noa_gpui_core::Key::Enter, &mut text);
+        assert!(matches!(
+            commands(&link).as_slice(),
+            [Command::Start { .. }]
+        ));
     }
 
     #[test]

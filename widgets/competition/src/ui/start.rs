@@ -1112,7 +1112,14 @@ pub(super) fn rebuild_past(
         );
         let dir: PathBuf = listed.dir.clone();
         let open = if !summary.closed && !summary.busy && !summary.maybe_running {
-            let resume = tree.insert(Some(buttons), small("再開").default_button(true));
+            let resume = tree.insert(Some(buttons), small("再開"));
+            tree.set_accessible_label(
+                resume,
+                format!(
+                    "{} を再開（エージェントが起動します）",
+                    excerpt(&summary.request)
+                ),
+            );
             (resume, Action::ResumePast(dir.clone()))
         } else {
             let label = if summary.closed { "開く" } else { "閲覧" };

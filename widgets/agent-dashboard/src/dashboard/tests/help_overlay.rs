@@ -269,3 +269,58 @@ fn every_help_label_lies_inside_the_overlay() {
         assert!(labels >= 20, "{size:?}: {labels} labels");
     }
 }
+
+/// W-R10: where the window is too short for the help's keys, ↓ / ↑ move
+/// them a row, PageDown / PageUp a screen, and End / Home to the last and
+/// first, never past either end; the help stays open.
+#[test]
+fn the_keys_scroll_the_help_in_a_short_window() {
+    let size = Size::new(720.0, 480.0);
+    let mut dashboard = Dashboard::new(Grouping::Orchestrator);
+    let mut text = TextStore::new(Default::default());
+    dashboard.prepare(size, &mut text);
+    dashboard.dispatch(Event::Text("?".to_owned()), &mut text);
+    dashboard.prepare(size, &mut text);
+    let list = dashboard.tree.children(overlay(&dashboard))[1];
+    let layout = dashboard.tree.layout(list).unwrap();
+    let end = layout.content_size.height - layout.rect.height;
+    assert!(end > 0.0, "the help is taller than the window");
+    let offset = |d: &Dashboard| d.tree.get::<ScrollView>(list).unwrap().offset();
+    // Each key, then the frame at this window's size (`key` lays out at
+    // a larger one).
+    let mut press = |key: Key| {
+        let modifiers = Modifiers::default();
+        dashboard.dispatch(Event::KeyDown { key, modifiers }, &mut text);
+        dashboard.prepare(size, &mut text);
+        offset(&dashboard)
+    };
+
+    let line = press(Key::ArrowDown);
+    assert!(line > 0.0, "↓ moves a row");
+    assert_eq!(press(Key::ArrowUp), 0.0, "↑ moves it back");
+    assert_eq!(press(Key::ArrowUp), 0.0, "not above the first");
+    let page = press(Key::PageDown);
+    assert!(
+        page > line,
+        "PageDown moves more than a row: {page} > {line}"
+    );
+    assert_eq!(press(Key::End), end, "End reaches the last key");
+    assert_eq!(press(Key::PageDown), end, "not past the last");
+    assert_eq!(press(Key::ArrowDown), end);
+    assert!(press(Key::PageUp) < end);
+    assert_eq!(press(Key::Home), 0.0);
+    assert!(dashboard.view.help, "the keys leave the help open");
+}
+
+/// The help names the keys that move it.
+#[test]
+fn the_help_lists_its_scrolling_keys() {
+    let rows = expected_rows(Mode::Help);
+    for keys in [["↑", "↓"], ["PgUp", "PgDn"], ["Home", "End"]] {
+        let want: Vec<Vec<String>> = keys.iter().map(|k| vec![k.to_string()]).collect();
+        assert!(
+            rows.iter().any(|(caps, _)| *caps == want),
+            "{keys:?}: {rows:?}"
+        );
+    }
+}

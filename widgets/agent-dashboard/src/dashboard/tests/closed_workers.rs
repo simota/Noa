@@ -103,7 +103,8 @@ fn nothing_reaches_the_pane_of_a_closed_worker() {
         "{labels:?}"
     );
 
-    // A bulk close leaves them out: their panes are gone already.
+    // A bulk close leaves them out: their panes are gone already (and the
+    // failed e2e-smoke, open in 現在 and 要対応, is not the 終了 list's).
     key(&mut dashboard, &mut text, Key::Escape);
     for _ in 0..2 {
         // Shift up between the presses (review #2).
@@ -129,7 +130,7 @@ fn nothing_reaches_the_pane_of_a_closed_worker() {
             _ => None,
         })
         .collect();
-    assert_eq!(many, [vec![17, 18, 19]]);
+    assert_eq!(many, [vec![17, 18]]);
 }
 
 #[test]

@@ -355,3 +355,47 @@ fn a_query_of_blanks_says_the_empty_scope_has_no_match() {
     assert!(texts.contains(&"該当なし".to_owned()), "{texts:?}");
     assert_eq!(segment_count(&dashboard, Scope::Current), running);
 }
+
+/// W-R8: one word per state. Each `state:` and `need:` value the list shows
+/// (承認待ち, 入力待ち, 失敗, 実行中, 出力なし) finds its workers, and the
+/// words used before or by Tasks (許可待ち, エラー, 作業中, 静止, 質問,
+/// 実行終了) find the same ones, so a saved filter keeps working.
+#[test]
+fn the_shown_state_words_and_their_old_aliases_find_the_same_workers() {
+    for (shown, old) in [
+        ("state:承認待ち", "state:許可待ち"),
+        ("state:承認待ち", "state:approval"),
+        ("state:入力待ち", "state:質問"),
+        ("state:失敗", "state:エラー"),
+        ("state:失敗", "state:error"),
+        ("state:実行中", "state:作業中"),
+        ("state:出力なし", "state:静止"),
+        ("state:完了", "state:実行終了"),
+        ("need:承認待ち", "need:許可待ち"),
+        ("need:入力待ち", "need:質問"),
+        ("need:失敗", "need:エラー"),
+        ("need:出力なし", "need:静止"),
+    ] {
+        assert!(!matching(shown).is_empty(), "{shown} finds a worker");
+        assert_eq!(matching(shown), matching(old), "{shown} = {old}");
+    }
+    // And each word is the one a row shows for those workers.
+    let canned = fleet::canned();
+    use crate::fleet::Status;
+    for status in [
+        Status::Approval,
+        Status::Input,
+        Status::Failed,
+        Status::Running,
+    ] {
+        let query = format!("state:{}", status.title());
+        let found = matching(&query);
+        let shown: BTreeSet<u64> = canned
+            .workers
+            .iter()
+            .filter(|w| w.status() == status)
+            .map(|w| w.pane)
+            .collect();
+        assert_eq!(found, shown, "{query}");
+    }
+}

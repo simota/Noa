@@ -31,7 +31,7 @@ use crate::fleet::{Phase, State, Worker, minutes_text};
 
 use super::graph::mark;
 use super::list::{
-    END_PANE, END_PANE_ARMED, NO_TASK, RowAction, qualifiers, status_look, time_text,
+    END_PANE, END_PANE_ARMED, KEEP_PANE, NO_TASK, RowAction, qualifiers, status_look, time_text,
 };
 use super::style::{caption, fill_remaining, gap, phase_mark, set_label, spacer};
 use super::{Feed, Pulse, Registry};
@@ -120,6 +120,8 @@ pub(super) struct DrawerButtons {
     /// 入力する, for a worker waiting for input.
     pub(super) start_send: Option<WidgetId>,
     pub(super) close_pane: Option<WidgetId>,
+    /// 取消 beside ペインを終了 while it waits for the press that confirms it.
+    pub(super) keep_pane: Option<WidgetId>,
     /// 差分を見る, when the worker's cwd is known.
     pub(super) diff: Option<WidgetId>,
     pub(super) close: WidgetId,
@@ -747,6 +749,7 @@ pub(super) fn build(
     // ペインを終了.
     let actions = section(tree, scroll, "操作");
     let (mut open, mut start_send, mut close_pane) = (None, None, None);
+    let mut keep_pane = None;
     let mut multiline_button = None;
     if worker.is_closed() {
         muted_line(tree, actions, CLOSED_PANE, 2);
@@ -860,8 +863,14 @@ pub(super) fn build(
             END_PANE
         };
         let id = arming_button(tree, row, label, confirm_close);
-        tree.set_accessible_label(id, format!("{} の{label}", one_line(&worker.label)));
+        let name = one_line(&worker.label);
+        tree.set_accessible_label(id, format!("{name} の{label}"));
         close_pane = Some(id);
+        if confirm_close {
+            let keep = small_button(tree, row, KEEP_PANE, Emphasis::Quiet);
+            tree.set_accessible_label(keep, format!("{name} のペイン終了を{KEEP_PANE}"));
+            keep_pane = Some(keep);
+        }
     }
 
     // 3. 結果・差分: the result file and 差分を見る.
@@ -1057,6 +1066,7 @@ pub(super) fn build(
         open,
         start_send,
         close_pane,
+        keep_pane,
         diff,
         close,
         result,

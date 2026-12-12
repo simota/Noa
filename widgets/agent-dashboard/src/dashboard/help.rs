@@ -46,8 +46,9 @@ fn rows(mode: Mode) -> Vec<Row> {
 
 /// Fills the overlay `root`: the title, the bindings in a scroll view that
 /// gives way when the window is too short for them, and the footer with
-/// 閉じる, which stays in view. Returns 閉じる.
-pub(super) fn build(tree: &mut UiTree, root: WidgetId) -> WidgetId {
+/// 閉じる, which stays in view. Returns the scroll view (the keys move it,
+/// `Dashboard::scroll_help`) and 閉じる.
+pub(super) fn build(tree: &mut UiTree, root: WidgetId) -> (WidgetId, WidgetId) {
     tree.insert(Some(root), Text::Screen.label("キーボード操作"));
     let list = tree.insert(
         Some(root),
@@ -119,8 +120,9 @@ pub(super) fn build(tree: &mut UiTree, root: WidgetId) -> WidgetId {
             .label("マウス: 行のボタン・表示の切替・分析はクリックでも操作できます")
             .wrap(true),
     );
-    tree.insert(
+    let close = tree.insert(
         Some(footer),
         Button::new("閉じる").control_size(ControlSize::Small),
-    )
+    );
+    (list, close)
 }

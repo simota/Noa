@@ -1536,6 +1536,38 @@ fn at_150_percent_the_smallest_window_shows_the_criteria_to_confirm() {
 }
 
 #[test]
+fn a_statement_wraps_across_its_card_and_return_breaks_no_line() {
+    let (mut screen, _link) = live_with(crate::demo::criteria_held());
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    let statement = screen.editor.rows[0].statement;
+    let card = screen.tree.parent(statement).unwrap();
+    let (field, card) = (
+        screen.tree.window_rect(statement).unwrap(),
+        screen.tree.window_rect(card).unwrap(),
+    );
+    assert!(field.width > card.width - 40.0, "{field:?} in {card:?}");
+    let before = screen
+        .tree
+        .get::<TextArea>(statement)
+        .unwrap()
+        .text()
+        .to_owned();
+    screen.tree.set_focus(Some(statement));
+    Screen::dispatch(
+        &mut screen,
+        UiEvent::KeyDown {
+            key: noa_gpui_core::Key::Enter,
+            modifiers: Default::default(),
+        },
+        &mut text,
+    );
+    let after = screen.tree.get::<TextArea>(statement).unwrap().text();
+    assert_eq!(after, before);
+    assert!(screen.session.as_ref().unwrap().rounds.is_empty());
+}
+
+#[test]
 fn a_tall_pane_keeps_the_whole_composer() {
     let mut screen = Verify::demo_held();
     lay_out(&mut screen, SMALLEST);
@@ -1641,7 +1673,7 @@ fn compact_panes_keep_drafts_and_restore_the_wide_layout() {
     let mut text = TextStore::new(Default::default());
     lay_out_with_text(&mut screen, (1440.0, 900.0), &mut text);
     let statement = row(&screen, "AC-1").statement;
-    screen.tree.update::<TextField, _>(statement, |field, cx| {
+    screen.tree.update::<TextArea, _>(statement, |field, cx| {
         field.set_text(cx, "画面幅を変えても残る基準")
     });
     screen.tree.set_focus(Some(statement));
@@ -1660,7 +1692,7 @@ fn compact_panes_keep_drafts_and_restore_the_wide_layout() {
             "pane changes must not rebuild the editor"
         );
         assert_eq!(
-            screen.tree.get::<TextField>(statement).unwrap().text(),
+            screen.tree.get::<TextArea>(statement).unwrap().text(),
             "画面幅を変えても残る基準"
         );
     }
@@ -3064,7 +3096,7 @@ fn ac06_each_criteria_change_is_sent_as_one_edit() {
     act(&mut screen, Action::RemoveCriterion("AC-3".into()));
     // A statement edited and saved: only what changed is sent.
     let statement = row(&screen, "AC-3").statement;
-    screen.tree.update::<TextField, _>(statement, |f, cx| {
+    screen.tree.update::<TextArea, _>(statement, |f, cx| {
         f.set_text(cx, "OSC 7 がなくてもホームで開く")
     });
     act(&mut screen, Action::SaveCriterion("AC-3".into()));
@@ -3074,7 +3106,7 @@ fn ac06_each_criteria_change_is_sent_as_one_edit() {
     // A new criterion.
     let add = screen.editor.add.as_ref().unwrap();
     let (s, h) = (add.statement, add.how);
-    screen.tree.update::<TextField, _>(s, |f, cx| {
+    screen.tree.update::<TextArea, _>(s, |f, cx| {
         f.set_text(cx, "タブを閉じても他のタブの cwd は変わらない")
     });
     screen
@@ -3125,7 +3157,7 @@ fn starting_collects_unsaved_criteria_and_the_addition_after_switching_tabs() {
     let how = row(&screen, "AC-2").how;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "新しい基準の文"));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "新しい基準の文"));
     screen
         .tree
         .update::<TextArea, _>(how, |a, cx| a.set_text(cx, "新しい確かめ方"));
@@ -3133,7 +3165,7 @@ fn starting_collects_unsaved_criteria_and_the_addition_after_switching_tabs() {
     let (s, h) = (add.statement, add.how);
     screen
         .tree
-        .update::<TextField, _>(s, |f, cx| f.set_text(cx, "追加欄の基準"));
+        .update::<TextArea, _>(s, |f, cx| f.set_text(cx, "追加欄の基準"));
     screen
         .tree
         .update::<TextArea, _>(h, |a, cx| a.set_text(cx, "追加欄の確かめ方"));
@@ -3179,7 +3211,7 @@ fn invalid_unsaved_criteria_return_to_the_field_without_sending_any_edit() {
     let how = row(&screen, "AC-2").how;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "保存を待つ文"));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "保存を待つ文"));
     screen
         .tree
         .update::<TextArea, _>(how, |a, cx| a.set_text(cx, ""));
@@ -3191,7 +3223,7 @@ fn invalid_unsaved_criteria_return_to_the_field_without_sending_any_edit() {
     assert_eq!(
         screen
             .tree
-            .get::<TextField>(row(&screen, "AC-1").statement)
+            .get::<TextArea>(row(&screen, "AC-1").statement)
             .unwrap()
             .text(),
         "保存を待つ文"
@@ -3213,7 +3245,7 @@ fn an_unfinished_addition_blocks_start_and_keeps_what_was_written() {
         let (s, h) = (add.statement, add.how);
         screen
             .tree
-            .update::<TextField, _>(s, |f, cx| f.set_text(cx, statement));
+            .update::<TextArea, _>(s, |f, cx| f.set_text(cx, statement));
         screen
             .tree
             .update::<TextArea, _>(h, |a, cx| a.set_text(cx, how));
@@ -3230,7 +3262,7 @@ fn an_unfinished_addition_blocks_start_and_keeps_what_was_written() {
             })
         );
         assert_eq!(
-            screen.tree.get::<TextField>(add.statement).unwrap().text(),
+            screen.tree.get::<TextArea>(add.statement).unwrap().text(),
             statement
         );
         assert_eq!(screen.tree.get::<TextArea>(add.how).unwrap().text(), how);
@@ -3250,13 +3282,13 @@ fn reverting_a_draft_then_leaving_the_tab_does_not_save_the_abandoned_text() {
     let statement = row(&screen, "AC-1").statement;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "取り消す編集"));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "取り消す編集"));
     act(&mut screen, Action::ShowTab(CenterTab::Evidence));
     act(&mut screen, Action::ShowTab(CenterTab::Criteria));
     let statement = row(&screen, "AC-1").statement;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, original.clone()));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, original.clone()));
     act(&mut screen, Action::ShowTab(CenterTab::Evidence));
     act(&mut screen, Action::StartVerify);
     let sent = commands(&link);
@@ -3293,7 +3325,7 @@ fn starting_keeps_a_revert_made_while_an_individual_save_snapshot_is_in_flight()
         let how = row(&screen, "AC-1").how;
         screen
             .tree
-            .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "先に保存した文"));
+            .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "先に保存した文"));
         screen
             .tree
             .update::<TextArea, _>(how, |a, cx| a.set_text(cx, "先に保存した確かめ方"));
@@ -3319,7 +3351,7 @@ fn starting_keeps_a_revert_made_while_an_individual_save_snapshot_is_in_flight()
         }
         // The runner has accepted both saves, but the fields still refer
         // to the earlier snapshot. Reverting is a new edit, not a no-op.
-        screen.tree.update::<TextField, _>(statement, |f, cx| {
+        screen.tree.update::<TextArea, _>(statement, |f, cx| {
             f.set_text(cx, original.statement.clone())
         });
         screen
@@ -3332,7 +3364,7 @@ fn starting_keeps_a_revert_made_while_an_individual_save_snapshot_is_in_flight()
             screen.poll_live(&mut TextStore::new(Default::default()));
             let statement = row(&screen, "AC-1").statement;
             assert_eq!(
-                screen.tree.get::<TextField>(statement).unwrap().text(),
+                screen.tree.get::<TextArea>(statement).unwrap().text(),
                 original.statement
             );
         }
@@ -3406,7 +3438,7 @@ fn a_criterion_being_typed_survives_a_new_state_until_the_log_has_it() {
     let statement = row(&screen, "AC-5").statement;
     screen
         .tree
-        .update::<TextField, _>(statement, |f, cx| f.set_text(cx, "書きかけの基準"));
+        .update::<TextArea, _>(statement, |f, cx| f.set_text(cx, "書きかけの基準"));
     // Another edit lands meanwhile: the screen is rebuilt.
     let mut next = crate::demo::criteria_held();
     next.rev += 1;
@@ -3416,7 +3448,7 @@ fn a_criterion_being_typed_survives_a_new_state_until_the_log_has_it() {
     screen.poll_live(&mut TextStore::new(Default::default()));
     let statement = row(&screen, "AC-5").statement;
     assert_eq!(
-        screen.tree.get::<TextField>(statement).unwrap().text(),
+        screen.tree.get::<TextArea>(statement).unwrap().text(),
         "書きかけの基準"
     );
     // Saved and logged: the field shows the log's text, the draft gone.
@@ -3439,7 +3471,7 @@ fn the_add_row_keeps_the_priority_chosen_across_a_tab_change() {
     let (s, h, p) = (add.statement, add.how, add.priority);
     screen
         .tree
-        .update::<TextField, _>(s, |f, cx| f.set_text(cx, "閉じたタブは復元できる"));
+        .update::<TextArea, _>(s, |f, cx| f.set_text(cx, "閉じたタブは復元できる"));
     screen
         .tree
         .update::<TextArea, _>(h, |a, cx| a.set_text(cx, "⇧⌘T で戻す"));

@@ -2672,6 +2672,22 @@ impl Screen for Verify {
             self.queue_attachments(files, text);
             return;
         }
+        // A criterion's statement is one line: Return in it breaks nothing
+        // (while an input method composes, Return is the composition's).
+        if let UiEvent::KeyDown {
+            key: noa_gpui_core::Key::Enter,
+            modifiers,
+        } = &event
+            && *modifiers == Default::default()
+            && let Some(focused) = self.tree.focused()
+            && self.editor.statement_field(focused)
+            && self
+                .tree
+                .get::<noa_gpui_core::widgets::TextArea>(focused)
+                .is_some_and(|area| area.composition().is_empty())
+        {
+            return;
+        }
         self.tree.dispatch(event, text);
         for message in self.tree.take_messages() {
             self.handle(message, text);

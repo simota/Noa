@@ -9,9 +9,7 @@ use crate::chrome::text::Text;
 use std::collections::BTreeMap;
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{
-    Button, Container, ControlSize, Label, PopUpButton, TextArea, TextField, Tone,
-};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, PopUpButton, TextArea, Tone};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use verify::model::types::{
@@ -89,12 +87,6 @@ impl Default for AddDraft {
     }
 }
 
-fn field_text(tree: &UiTree, id: WidgetId) -> String {
-    tree.get::<TextField>(id)
-        .map(|f| f.text().to_owned())
-        .unwrap_or_default()
-}
-
 fn area_text(tree: &UiTree, id: WidgetId) -> String {
     tree.get::<TextArea>(id)
         .map(|a| a.text().to_owned())
@@ -111,14 +103,14 @@ impl Editor {
     /// Keeps what is typed in the fields about to be rebuilt.
     pub(super) fn harvest(&mut self, tree: &UiTree) {
         for row in &self.rows {
-            let now = (field_text(tree, row.statement), area_text(tree, row.how));
+            let now = (area_text(tree, row.statement), area_text(tree, row.how));
             // A save may still be in flight when the person reverts to
             // the old snapshot's text. Preserve that latest intent too.
             self.drafts.insert(row.id.clone(), now);
         }
         if let Some(add) = &self.add {
             self.add_draft = AddDraft {
-                statement: field_text(tree, add.statement),
+                statement: area_text(tree, add.statement),
                 how: area_text(tree, add.how),
                 priority: priority_of(tree, add.priority),
             };
@@ -149,7 +141,7 @@ impl Editor {
 
     fn values(&self, tree: &UiTree, criterion: &Criterion) -> (String, String) {
         if let Some(row) = self.rows.iter().find(|row| row.id == criterion.id) {
-            return (field_text(tree, row.statement), area_text(tree, row.how));
+            return (area_text(tree, row.statement), area_text(tree, row.how));
         }
         self.drafts
             .get(&criterion.id)
@@ -161,7 +153,7 @@ impl Editor {
         self.add.as_ref().map_or_else(
             || self.add_draft.clone(),
             |add| AddDraft {
-                statement: field_text(tree, add.statement),
+                statement: area_text(tree, add.statement),
                 how: area_text(tree, add.how),
                 priority: priority_of(tree, add.priority),
             },
@@ -191,6 +183,12 @@ impl Editor {
             };
             tree.update::<Label, _>(label, |label, cx| label.set_text(cx, message));
         }
+    }
+
+    /// Whether `id` is a statement field, where Return adds no line break.
+    pub(super) fn statement_field(&self, id: WidgetId) -> bool {
+        self.rows.iter().any(|row| row.statement == id)
+            || self.add.as_ref().is_some_and(|add| add.statement == id)
     }
 
     pub(super) fn edits_field(&self, source: WidgetId) -> bool {
@@ -289,7 +287,7 @@ impl Editor {
         let c = session
             .criterion(id)
             .ok_or_else(|| format!("{id} という基準はありません"))?;
-        let statement = field_text(tree, row.statement).trim().to_owned();
+        let statement = area_text(tree, row.statement).trim().to_owned();
         let how = area_text(tree, row.how).trim().to_owned();
         check(&statement, &how)?;
         let statement = (statement != c.statement).then_some(statement);
@@ -315,7 +313,7 @@ impl Editor {
         if session.criteria.len() >= MAX_CRITERIA {
             return Err(format!("基準は{MAX_CRITERIA}件までです"));
         }
-        let statement = field_text(tree, add.statement).trim().to_owned();
+        let statement = area_text(tree, add.statement).trim().to_owned();
         let how = area_text(tree, add.how).trim().to_owned();
         check(&statement, &how)?;
         Ok(CriteriaEdit::Add {
@@ -330,7 +328,7 @@ impl Editor {
     pub(super) fn clear_addition(&mut self, tree: &mut UiTree) {
         self.add_draft = AddDraft::default();
         if let Some(add) = &self.add {
-            tree.update::<TextField, _>(add.statement, |f, cx| f.set_text(cx, ""));
+            tree.update::<TextArea, _>(add.statement, |f, cx| f.set_text(cx, ""));
             tree.update::<TextArea, _>(add.how, |a, cx| a.set_text(cx, ""));
         }
     }
@@ -357,6 +355,13 @@ fn check(statement: &str, how: &str) -> Result<(), String> {
         return Err("確かめ方を入力してください".into());
     }
     Ok(())
+}
+
+/// A criterion's statement: one line of text, wrapped to the card's width so
+/// the whole of it can be read (Return does not break it, see
+/// [`Editor::statement_field`]).
+fn statement_field() -> TextArea {
+    TextArea::new("基準の文（1行・改行なし）").min_lines(1)
 }
 
 fn priority_menu(tree: &mut UiTree, parent: WidgetId, priority: Priority) -> WidgetId {
@@ -499,8 +504,8 @@ pub(super) fn insert(
             .cloned()
             .unwrap_or_else(|| (c.statement.clone(), c.how.clone()));
         caption(tree, box_, "基準");
-        let statement = tree.insert(Some(box_), TextField::new("基準の文（1行）", 420.0));
-        tree.update::<TextField, _>(statement, |f, cx| f.set_text(cx, statement_text));
+        let statement = tree.insert(Some(box_), statement_field());
+        tree.update::<TextArea, _>(statement, |f, cx| f.set_text(cx, statement_text));
         tree.set_accessible_label(statement, format!("{} の文", c.id));
         caption(tree, box_, "確かめ方");
         let how = tree.insert(
@@ -536,13 +541,13 @@ pub(super) fn insert(
     }
     let add = card(tree, list, false);
     caption(tree, add, "基準を追加（出典: あなた）");
-    let statement = tree.insert(Some(add), TextField::new("基準の文（1行）", 420.0));
+    let statement = tree.insert(Some(add), statement_field());
     let AddDraft {
         statement: draft_statement,
         how: draft_how,
         priority: draft_priority,
     } = editor.add_draft.clone();
-    tree.update::<TextField, _>(statement, |f, cx| f.set_text(cx, draft_statement));
+    tree.update::<TextArea, _>(statement, |f, cx| f.set_text(cx, draft_statement));
     tree.set_accessible_label(statement, "追加する基準の文");
     let how = tree.insert(
         Some(add),

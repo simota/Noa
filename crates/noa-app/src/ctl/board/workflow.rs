@@ -395,10 +395,7 @@ impl Board {
             self.lang.pick("最近の報告", "Latest reports").to_string(),
         )];
         if self.offline.is_none() {
-            frame.tag = vec![(
-                Some(GREEN),
-                self.lang.pick("● 受信中", "● live").to_string(),
-            )];
+            frame.tag = vec![(Some(BLUE), self.lang.pick("● 受信中", "● live").to_string())];
         }
         frame.draw(&body, cols, body.len())
     }
@@ -746,13 +743,15 @@ impl Board {
         let done = nodes.iter().filter(|node| settled_worker(node)).count();
         let total = nodes.len();
         let lead_name = &lead.name;
+        // Workers that stopped are no verified success: the bar stays
+        // neutral, and says it in words once every one has.
         let (border, color, text) = if done == total {
             (
-                GREEN,
-                GREEN,
+                DIM,
+                DIM,
                 self.lang.pick(
-                    format!("全員完了 → {lead_name} へ戻る"),
-                    format!("all done → back to {lead_name}"),
+                    format!("全員終了 → {lead_name} へ戻る"),
+                    format!("all ended → back to {lead_name}"),
                 ),
             )
         } else {
@@ -760,8 +759,8 @@ impl Board {
                 lead.color,
                 DIM,
                 self.lang.pick(
-                    format!("完了 {done}/{total} → {lead_name}"),
-                    format!("done {done}/{total} → {lead_name}"),
+                    format!("終了 {done}/{total} → {lead_name}"),
+                    format!("ended {done}/{total} → {lead_name}"),
                 ),
             )
         };
@@ -1311,10 +1310,10 @@ mod tests {
         assert!(text.contains("approval"), "{text}");
         assert!(text.contains("▶ api-tests"), "{text}");
         assert!(text.contains("!1 ●1 ✓1"), "{text}");
-        assert!(text.contains("done 1/3 → lead"), "{text}");
+        assert!(text.contains("ended 1/3 → lead"), "{text}");
         assert!(
             text.lines()
-                .any(|line| line.trim_end() == "   3 ✓ docs · done"),
+                .any(|line| line.trim_end() == "   3 ✓ docs · turn ended"),
             "{text}"
         );
         assert!(!text.contains("│ docs"), "{text}");
@@ -1424,10 +1423,10 @@ mod tests {
         );
         board.open_workflow();
         let text = screen_text(&board, 140, 40);
-        assert!(text.contains("all done → back to lead"), "{text}");
+        assert!(text.contains("all ended → back to lead"), "{text}");
         assert!(!text.contains('▼'), "{text}");
-        assert!(text.contains("✓ api · done"), "{text}");
-        assert!(text.contains("✓ docs · done"), "{text}");
+        assert!(text.contains("✓ api · turn ended"), "{text}");
+        assert!(text.contains("✓ docs · turn ended"), "{text}");
     }
 
     #[test]
@@ -1500,7 +1499,7 @@ mod tests {
             .collect();
         let settled = screen
             .iter()
-            .position(|line| line.contains("✓ docs · done"))
+            .position(|line| line.contains("✓ docs · turn ended"))
             .unwrap();
         let rule = screen
             .iter()
@@ -1595,7 +1594,7 @@ mod tests {
         assert!(screen[branch - 1].starts_with('│'), "{screen:#?}");
         let done = screen
             .iter()
-            .position(|line| line.contains("done 0/5 → lead"))
+            .position(|line| line.contains("ended 0/5 → lead"))
             .unwrap();
         let hub = screen
             .iter()

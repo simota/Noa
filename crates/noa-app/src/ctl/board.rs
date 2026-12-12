@@ -243,7 +243,7 @@ impl Status {
             Self::Error => lang.pick("エラー", "error").to_string(),
             Self::Attention => lang.pick("通知あり", "notified").to_string(),
             Self::Running => lang.pick("作業中", "working").to_string(),
-            Self::Finished => lang.pick("完了", "done").to_string(),
+            Self::Finished => lang.pick("応答終了", "turn ended").to_string(),
             Self::Exited(Some(code)) if code != 0 => {
                 format!("{} {code}", lang.pick("失敗", "failed"))
             }
@@ -289,7 +289,7 @@ impl Status {
             Self::Running => lang.pick("作業中に閉じた", "closed at work"),
             Self::Quiet => lang.pick("報告がないまま閉じた", "closed before it reported"),
             Self::Command => lang.pick("実行中に閉じた", "closed while running"),
-            Self::Finished => lang.pick("完了後に閉じた", "closed when done"),
+            Self::Finished => lang.pick("応答終了後に閉じた", "closed after its turn ended"),
             Self::Exited(Some(code)) => {
                 return lang.pick(
                     format!("終了コード {code} で閉じた"),
@@ -311,6 +311,7 @@ impl Status {
             Self::Attention => lang.pick("通知", "note").to_string(),
             Self::Error => lang.pick("エラー", "error").to_string(),
             status if status.failed() => lang.pick("失敗", "fail").to_string(),
+            Self::Finished => lang.pick("応答終了", "ended").to_string(),
             status => status.label(lang),
         }
     }
@@ -334,9 +335,11 @@ impl Status {
             Self::Permission | Self::Question | Self::Input | Self::Attention => ORANGE,
             Self::Error => RED,
             status if status.failed() => RED,
-            Self::Running | Self::Command => BLUE,
-            Self::Finished => GREEN,
-            Self::Exited(_) | Self::Quiet => GREY,
+            // Alive though it has not reported: at work, not exited.
+            Self::Running | Self::Command | Self::Quiet => BLUE,
+            // A turn that ended is no verified success: neutral.
+            Self::Finished => DIM,
+            Self::Exited(_) => GREY,
         }
     }
 }
@@ -348,7 +351,7 @@ impl Group {
         match self {
             Self::Needs => lang.pick("要対応", "needs you"),
             Self::Working => lang.pick("作業中", "working"),
-            Self::Done => lang.pick("完了", "done"),
+            Self::Done => lang.pick("応答終了", "turn ended"),
             Self::Exited => lang.pick("終了", "exited"),
         }
     }
@@ -366,7 +369,7 @@ impl Group {
         match self {
             Self::Needs => ORANGE,
             Self::Working => BLUE,
-            Self::Done => GREEN,
+            Self::Done => DIM,
             Self::Exited => GREY,
         }
     }
@@ -3290,8 +3293,8 @@ impl Board {
             (
                 "Space",
                 l(
-                    "作業中のワーカーの子をたたむ / 開く(それ以外では完了・終了を開く / たたむ)",
-                    "fold / open a subtree at work (elsewhere: list / fold done and exited)",
+                    "作業中のワーカーの子をたたむ / 開く(それ以外では応答終了・終了を開く / たたむ)",
+                    "fold / open a subtree at work (elsewhere: list / fold ended and exited)",
                 ),
             ),
             (
@@ -3587,7 +3590,7 @@ impl Board {
             } else {
                 chips.fg(group.color(), group.mark()).plain(&text);
             }
-            chips.plain("   ");
+            chips.plain("  ");
         }
         self.timeline_chip(&mut chips, cols);
         vec![
@@ -3977,12 +3980,15 @@ impl Board {
                     });
                 let mut title = Vec::new();
                 if hidden_selection {
-                    title.push((Some(GREEN), "▶ ".to_string()));
+                    title.push((Some(BLUE), "▶ ".to_string()));
                 }
                 let l = |ja, en| self.lang.pick(ja, en);
                 let done = count(Group::Done);
                 let exited = count(Group::Exited);
-                title.push((Some(GREEN), format!("✓ {} {done}", l("完了", "done"))));
+                title.push((
+                    Some(DIM),
+                    format!("✓ {} {done}", l("応答終了", "turn ended")),
+                ));
                 title.push((Some(GREY), format!("   · {} {exited}", l("終了", "exited"))));
                 if !self.gone.is_empty() {
                     let gone = self.gone.len();
@@ -4121,7 +4127,7 @@ impl Board {
         out
     }
 
-    /// The state column: "承認待ち 5 秒", "完了 3 分前", or shorter.
+    /// The state column: "承認待ち 5 秒", "応答終了 3 分前", or shorter.
     fn state_text(&self, pane: u64, status: Status, form: StateForm, now: Instant) -> String {
         match self.state_parts(pane, status, form, now) {
             (state, Some(quiet)) => format!("{state} {quiet}"),
@@ -4842,8 +4848,8 @@ impl Board {
                             let what = match (self.space_target().is_some(), folded) {
                                 (true, true) => l("開く", "open"),
                                 (true, false) => l("たたむ", "fold"),
-                                (false, true) => l("完了を開く", "open done"),
-                                (false, false) => l("完了をたたむ", "fold done"),
+                                (false, true) => l("終了を開く", "open ended"),
+                                (false, false) => l("終了をたたむ", "fold ended"),
                             };
                             keys.push(("Space", what, what));
                         }
@@ -6172,7 +6178,7 @@ mod tests {
         // The selected worker's screen is previewed under the list (D15).
         assert!(all.contains("› 1. Yes   2. No"));
         // Finished and exited workers are counted until opened.
-        assert!(all.contains("✓ 完了 1   · 終了 1"), "{all}");
+        assert!(all.contains("✓ 応答終了 1   · 終了 1"), "{all}");
         assert!(!all.contains("終了 0"), "{all}");
         board.key(Key::Char(' '));
         let all = rendered(&board, 80, 40, Instant::now());
@@ -6791,7 +6797,7 @@ mod tests {
         quiet.update(panels, start);
         quiet.key(Key::Char(' '));
         let all = rendered(&quiet, 80, 40, start);
-        assert!(all.contains("✓ docs   完了  "), "{all}");
+        assert!(all.contains("✓ docs   応答終了  "), "{all}");
         assert!(!all.contains("docs detail"), "{all}");
     }
 
@@ -6838,7 +6844,7 @@ mod tests {
         board.update(next, changed + Duration::from_secs(30));
         board.key(Key::Char(' '));
         let all = rendered(&board, 80, 40, changed + Duration::from_secs(180));
-        assert!(all.contains("完了 3 分前"), "{all}");
+        assert!(all.contains("応答終了 3 分前"), "{all}");
     }
 
     #[test]
@@ -7011,7 +7017,7 @@ mod tests {
         board.key(Key::Char(' '));
         let all = rendered(&board, 80, 40, start + Duration::from_secs(120));
         assert!(
-            all.contains("✕ #3 docs  完了後に閉じた · 1 分前  docs detail"),
+            all.contains("✕ #3 docs  応答終了後に閉じた · 1 分前  docs detail"),
             "{all}"
         );
         // The first listing is the state found, not a closing.
@@ -8162,7 +8168,7 @@ mod tests {
             line_with(&all, "NOA / CONTROL").contains("ワーカー 4"),
             "{all}"
         );
-        assert!(all.contains("! 要対応 1   ● 作業中 3"), "{all}");
+        assert!(all.contains("! 要対応 1  ● 作業中 3"), "{all}");
         assert_eq!(board.title(), "ボード · 要対応 1");
 
         // sub-b needs someone: it is selected in the queue, and its
@@ -8266,8 +8272,8 @@ mod tests {
                     .map(|line| visible(line).replace(' ', ""))
                     .collect();
                 let space = lang.pick(
-                    "作業中のワーカーの子をたたむ / 開く(それ以外では完了・終了を開く / たたむ)",
-                    "fold / open a subtree at work (elsewhere: list / fold done and exited)",
+                    "作業中のワーカーの子をたたむ / 開く(それ以外では応答終了・終了を開く / たたむ)",
+                    "fold / open a subtree at work (elsewhere: list / fold ended and exited)",
                 );
                 assert!(text.contains(&space.replace(' ', "")), "{cols}: {text}");
                 assert!(!text.contains('…'), "{cols}: {text}");
@@ -8427,7 +8433,7 @@ mod tests {
         let all = rendered(&board, 80, 30, Instant::now());
         assert!(!all.contains("docs") && all.contains("Space 開く"), "{all}");
         let footer = visible(&board.render(140, 30, Instant::now()).pop().unwrap());
-        assert!(footer.contains("Space 完了を開く"), "{footer}");
+        assert!(footer.contains("Space 終了を開く"), "{footer}");
         board.key(Key::Char(' '));
         let all = rendered(&board, 80, 30, Instant::now());
         assert!(all.contains("✓ docs") && all.contains("· tests"), "{all}");
@@ -11490,6 +11496,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    // BD-3: a turn that ended was drawn as a green "✓ 完了", a success no
+    // one verified. Green is kept for a result file that was written.
+    #[test]
+    fn an_ended_turn_is_neutral_and_never_green() {
+        let now = Instant::now();
+        let green = Some(ink_rgb(GREEN));
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(vec![worker(4, 1, "docs", Some("finished"), 2)], now);
+        board.settled_open = true;
+        for lang in [Lang::Ja, Lang::En] {
+            board.lang = lang;
+            let lines = board.render(80, 24, now);
+            let word = lang.pick("応答終了", "turn ended");
+            let row = lines
+                .iter()
+                .find(|line| visible(line).contains("docs") && visible(line).contains(word))
+                .unwrap_or_else(|| panic!("no row in {lines:#?}"));
+            assert_ne!(style_of(row, word).0, green, "{row:?}");
+            assert_ne!(style_of(row, "✓").0, green, "{row:?}");
+            for line in &lines {
+                assert!(
+                    styled_runs(line)
+                        .iter()
+                        .all(|(color, _, _)| *color != green),
+                    "green in {:?}",
+                    visible(line)
+                );
+            }
+            assert!(!lines.iter().any(|line| visible(line).contains("完了")));
+        }
+        board.lang = Lang::Ja;
+        board.key(Key::Char('v'));
+        let flow = board.render(120, 40, now);
+        let bar = flow
+            .iter()
+            .find(|line| visible(line).contains("全員終了"))
+            .unwrap_or_else(|| panic!("no return bar in {flow:#?}"));
+        assert_ne!(style_of(bar, "全員終了").0, green, "{bar:?}");
+    }
+
+    // BD-9: an agent that has not reported yet was drawn grey, as an
+    // exited one, under the "● 作業中" heading.
+    #[test]
+    fn an_agent_that_has_not_reported_is_drawn_at_work() {
+        let now = Instant::now();
+        let mut silent = worker(2, 1, "quiet", None, 0);
+        silent.agent.as_mut().unwrap().detail = None;
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(vec![silent], now);
+        let row = board
+            .render(80, 24, now)
+            .into_iter()
+            .find(|line| visible(line).contains("報告なし"))
+            .unwrap();
+        assert_eq!(style_of(&row, "報告なし").0, Some(ink_rgb(BLUE)), "{row:?}");
+        assert_ne!(Status::Quiet.color(), Status::Exited(Some(0)).color());
     }
 
     // BD-1: every colour was a fixed truecolor value picked for a dark

@@ -2240,3 +2240,46 @@ fn a_detail_built_after_typing_offers_only_decisions_that_can_be_taken() {
     assert!(!screen.deferred_inspector);
     assert!(!screen.tree.is_enabled(answer(&screen)));
 }
+
+/// Every text a person reads in the window: labels, tags and button titles.
+fn shown_words(screen: &WorkflowScreen) -> Vec<String> {
+    let mut words = label_texts(screen, screen.tree.root().unwrap());
+    let mut stack = vec![screen.tree.root().unwrap()];
+    while let Some(id) = stack.pop() {
+        if let Some(button) = screen.tree.get::<Button>(id) {
+            words.push(button.label().to_string());
+        }
+        if let Some(tag) = screen.tree.get::<Tag>(id) {
+            words.push(tag.text().to_string());
+        }
+        stack.extend(screen.tree.children(id).iter().copied());
+    }
+    words
+}
+
+#[test]
+fn a_canceled_and_a_failed_run_are_each_named_with_one_word() {
+    // 中断 is the state of a canceled run (and 一時停止 a paused one): asking
+    // to cancel, refusing after it and its history all say 中断.
+    let (mut screen, mut text) = prepared("approval");
+    screen.act(Action::Cancel, &mut text).unwrap();
+    let mut words = shown_words(&screen);
+    screen.act(Action::KeepRunning, &mut text).unwrap();
+    screen.view.run.as_mut().unwrap().cancel_requested = true;
+    screen.build_body(&mut text);
+    words.extend(shown_words(&screen));
+    screen.act(Action::Tab(Tab::History), &mut text).unwrap();
+    words.extend(shown_words(&screen));
+    assert!(words.iter().any(|w| w.contains("中断")));
+    for word in &words {
+        assert!(!word.replace("一時停止", "").contains("停止"), "{word}");
+    }
+    // A failed stage is 問題あり wherever the window names it.
+    let (mut screen, mut text) = prepared("failed");
+    screen.prepare(Size::new(720.0, 640.0), &mut text);
+    let mut words = shown_words(&screen);
+    screen.act(Action::Tab(Tab::History), &mut text).unwrap();
+    words.extend(shown_words(&screen));
+    assert!(words.iter().any(|w| w.contains("問題")));
+    assert!(!words.iter().any(|w| w.contains("失敗")), "{words:?}");
+}

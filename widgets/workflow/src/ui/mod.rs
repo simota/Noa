@@ -334,7 +334,7 @@ fn event_label(kind: &str) -> &str {
         "started" => "開始",
         "observed" => "観測",
         "succeeded" => "完了",
-        "failed" => "失敗",
+        "failed" => "問題あり",
         "timeout" => "時間切れ",
         "retry" | "retry_scheduled" => "再試行",
         "retry_target" => "再試行の対象",
@@ -342,8 +342,8 @@ fn event_label(kind: &str) -> &str {
         "paused" => "一時停止",
         "resumed" => "再開",
         "reconciling" => "照合",
-        "cancel_requested" => "停止を要求",
-        "canceled" => "停止",
+        "cancel_requested" => "中断を要求",
+        "canceled" => "中断",
         "approval_waiting" => "承認待ち",
         "approved" => "承認",
         "approval_invalidated" | "invalidated" => "無効化",
@@ -1369,11 +1369,11 @@ impl WorkflowScreen {
                 {
                     let stop = self.tree.insert(
                         Some(toolbar),
-                        destructive::button("実行を停止…").control_size(ControlSize::Small),
+                        destructive::button("実行を中断…").control_size(ControlSize::Small),
                     );
                     destructive::set_armed(&mut self.tree, stop, false);
                     self.tree
-                        .set_accessible_label(stop, "この実行を停止する（確認があります）");
+                        .set_accessible_label(stop, "この実行を中断する（確認があります）");
                     self.actions.push((stop, Action::Cancel));
                 }
             }
@@ -1513,7 +1513,7 @@ impl WorkflowScreen {
             _ if self.is_saved_run() => "工程の詳細と根拠を見る",
             (NodeState::Waiting, NodeKind::Approval) => "根拠を確認して承認へ",
             (NodeState::Waiting, _) => "質問を読んで回答へ",
-            (NodeState::Failed, _) => "失敗の内容と再試行へ",
+            (NodeState::Failed, _) => "問題の内容と再試行へ",
             _ => "外部処理の状態を確認へ",
         };
         let strip = self.tree.insert(
@@ -2073,13 +2073,13 @@ impl WorkflowScreen {
         let refused = |reason: &str| Some(reason.to_owned());
         match action {
             Action::Approve(..) if run.cancel_requested => {
-                refused("停止を要求した実行は承認できません。")
+                refused("中断を要求した実行は承認できません。")
             }
             Action::Approve(..) if run.pause_requested => {
                 refused("一時停止中は承認できません。再開してから承認してください。")
             }
             Action::Retry(_) | Action::Repair if run.cancel_requested => {
-                refused("停止を要求した実行は再試行・修正できません。")
+                refused("中断を要求した実行は再試行・修正できません。")
             }
             // A retry waits until no other worker can still report.
             Action::Retry(_)
@@ -2116,7 +2116,7 @@ impl WorkflowScreen {
                 .run
                 .as_ref()
                 .is_some_and(|run| run.cancel_requested)
-                .then(|| "停止を要求済みです。外部処理の終了を待っています。".into());
+                .then(|| "中断を要求済みです。外部処理の終了を待っています。".into());
         }
         if self.demo {
             return Some(
@@ -2283,9 +2283,9 @@ impl WorkflowScreen {
 
     fn build_run_inspector(&mut self, host: WidgetId) {
         if self.confirm_cancel {
-            self.section(host, "停止の確認");
-            self.label(host, "この実行を停止しますか？", Words::Title);
-            self.label(host,"停止した実行は再開できません。動作中の工程には中断を要求し、外部処理の終了を確認するまで停止済みとは扱いません。成果物と履歴は残ります。",Words::Note);
+            self.section(host, "中断の確認");
+            self.label(host, "この実行を中断しますか？", Words::Title);
+            self.label(host,"中断した実行は再開できません。動作中の工程には中断を要求し、外部処理の終了を確認するまで中断済みとは扱いません。成果物と履歴は残ります。",Words::Note);
             if let Some(run) = &self.view.run
                 && run.nodes.values().any(|node| {
                     node.state == NodeState::Waiting
@@ -2302,7 +2302,7 @@ impl WorkflowScreen {
             let row = self.decision_row(host);
             let stop = self
                 .tree
-                .insert(Some(row), destructive::button("この実行を停止"));
+                .insert(Some(row), destructive::button("この実行を中断"));
             destructive::set_armed(&mut self.tree, stop, true);
             self.actions.push((stop, Action::ConfirmCancel));
             let keep = self.button(row, "実行に戻る", Action::KeepRunning);
@@ -2689,7 +2689,7 @@ impl WorkflowScreen {
             .set_accessible_label(field, "承認対象のダイジェスト（コピー可能）");
         self.label(
             host,
-            "承認しない場合は、実行を停止して依頼や工程を見直し、新しい実行を準備します。承認するまでPRは作成されません。",
+            "承認しない場合は、実行を中断して依頼や工程を見直し、新しい実行を準備します。承認するまでPRは作成されません。",
             Words::Note,
         );
         let Some(approval_digest) = run
@@ -2717,13 +2717,13 @@ impl WorkflowScreen {
         );
         let decline = self.tree.insert(
             Some(row),
-            destructive::button("承認せず実行を停止…").control_size(ControlSize::Small),
+            destructive::button("承認せず実行を中断…").control_size(ControlSize::Small),
         );
         destructive::set_armed(&mut self.tree, decline, false);
         self.tree.set_accessible_label(
             decline,
             format!(
-                "{} を承認せず、この実行を停止する（確認があります）",
+                "{} を承認せず、この実行を中断する（確認があります）",
                 run.id
             ),
         );

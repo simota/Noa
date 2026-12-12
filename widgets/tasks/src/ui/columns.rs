@@ -185,14 +185,13 @@ fn insert_card(
             tree.insert(Some(labels), Tag::new(label.clone()));
         }
     }
-    // What waits on a person, as the list says it: a broken file, an
+    // What waits on a person, as the list says it: a broken file, then an
     // agent asking for permission or input, a run that failed or ended
     // without a report.
-    let mut looks: Vec<Look> = task
-        .problem
-        .iter()
-        .map(|problem| Look::new(Tone::Warning, problem.clone()))
-        .collect();
+    if let Some(problem) = &task.problem {
+        super::organizer::problem_text(tree, pressed, problem);
+    }
+    let mut looks = Vec::new();
     if let Some((status, tone)) = super::organizer::run_status(card.last)
         && matches!(tone, Tone::Warning | Tone::Critical)
     {

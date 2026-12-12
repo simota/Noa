@@ -296,6 +296,14 @@ pub(super) fn run_status(run: Option<&RunView>) -> Option<(&'static str, Tone)> 
     Some((tasks::workspace::agent_status(Some(run)), tone))
 }
 
+/// Why a local file does not parse: a sentence, so it wraps instead of
+/// being one tag wider than its row; strong, in the warning ink.
+pub(super) fn problem_text(tree: &mut UiTree, host: WidgetId, problem: &str) {
+    let look = Look::new(Tone::Warning, problem.to_owned());
+    let text = look.text(tree.theme(), Text::Note).wrap(true);
+    tree.insert(Some(host), text);
+}
+
 fn workflow_choice(meta: &TaskMeta) -> usize {
     meta.workflow
         .and_then(|w| Workflow::ALL.iter().position(|v| *v == w))
@@ -565,7 +573,7 @@ pub(super) fn list(
 fn insert_facts(tree: &mut UiTree, host: WidgetId, card: &Row<'_>, now: Millis) {
     let task = card.task;
     if let Some(problem) = &task.problem {
-        state_mark(tree, host, Look::new(Tone::Warning, problem.clone()));
+        problem_text(tree, host, problem);
     }
     if let Some((status, tone)) = run_status(card.last) {
         let agent = card.last.map(|r| r.run.agent.command()).unwrap_or("");

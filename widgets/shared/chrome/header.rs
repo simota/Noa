@@ -67,7 +67,8 @@ pub fn header(tree: &mut UiTree, parent: WidgetId, screen: &str) -> Header {
                 height: auto(),
             },
             ..Default::default()
-        }),
+        })
+        .clip(true),
     );
     let context = tree.insert(
         Some(slot),
@@ -315,6 +316,9 @@ mod tests {
             assert_eq!(band.wrapping.get(), wraps, "at {width}");
             let slot = tree.parent(band.context).unwrap();
             let context = tree.layout(slot).map_or(0.0, |l| l.rect.width);
+            if let Some(drawn) = tree.visible_rect(band.context) {
+                assert!(drawn.width <= context + 0.5, "at {width}: {drawn:?}");
+            }
             if wraps {
                 assert!(
                     tree.is_hidden(band.title) && context < 1.0,

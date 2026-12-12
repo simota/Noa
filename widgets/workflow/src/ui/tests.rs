@@ -2283,3 +2283,84 @@ fn a_canceled_and_a_failed_run_are_each_named_with_one_word() {
     assert!(words.iter().any(|w| w.contains("問題")));
     assert!(!words.iter().any(|w| w.contains("失敗")), "{words:?}");
 }
+
+/// Switches the window to the other appearance, as the system would.
+fn flip_appearance(screen: &mut WorkflowScreen) {
+    use noa_gpui_core::Appearance;
+    let next = match screen.tree.theme().appearance {
+        Appearance::Light => Appearance::Dark,
+        Appearance::Dark => Appearance::Light,
+    };
+    let theme = screen.tree.theme().clone().with_appearance(next);
+    screen.tree.set_theme(theme);
+}
+
+#[test]
+fn a_change_of_appearance_redraws_fixed_colours_and_keeps_the_person_s_place() {
+    let size = Size::new(1280.0, 800.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen
+        .act(Action::Select("approval".into()), &mut text)
+        .unwrap();
+    screen.prepare(size, &mut text);
+    let scroll = screen.tree.parent(screen.inspector.unwrap()).unwrap();
+    screen.tree.update::<ScrollView, _>(scroll, |s, cx| {
+        s.set_scroll_position(cx, Point::new(0.0, 80.0))
+    });
+    screen.prepare(size, &mut text);
+    let scrolled = screen
+        .tree
+        .get::<ScrollView>(scroll)
+        .unwrap()
+        .scroll_position();
+    assert!(scrolled.y > 0.0);
+    let decline = action_id(&screen, |a| matches!(a, Action::Decline)).unwrap();
+    screen.tree.set_focus(Some(decline));
+    let ink = |screen: &WorkflowScreen, id| screen.tree.computed_style(id).unwrap().color.clone();
+    let before = ink(&screen, decline);
+
+    flip_appearance(&mut screen);
+    screen.prepare(size, &mut text);
+    screen.prepare(size, &mut text);
+
+    let critical = crate::chrome::look::tone_ink(screen.tree.theme(), Tone::Critical);
+    for wanted in [Action::Decline, Action::Cancel] {
+        let id = action_id(&screen, |a| *a == wanted).unwrap();
+        assert_eq!(ink(&screen, id), Some(critical.into()));
+    }
+    assert_ne!(
+        ink(
+            &screen,
+            action_id(&screen, |a| matches!(a, Action::Decline)).unwrap()
+        ),
+        before
+    );
+    let decline = action_id(&screen, |a| matches!(a, Action::Decline)).unwrap();
+    assert_eq!(screen.tree.focused(), Some(decline));
+    assert_eq!(screen.selected_run.as_deref(), Some("approval"));
+    let scroll = screen.tree.parent(screen.inspector.unwrap()).unwrap();
+    assert_eq!(
+        screen
+            .tree
+            .get::<ScrollView>(scroll)
+            .unwrap()
+            .scroll_position(),
+        scrolled
+    );
+
+    // A drafted answer keeps its text, its focus and what was selected in it.
+    let (mut screen, mut text) = question_screen();
+    let field = answer_field(&screen);
+    screen.tree.set_focus(Some(field));
+    screen.dispatch(Event::Text("draft answer".into()), &mut text);
+    screen
+        .tree
+        .update::<TextArea, _>(field, |f, cx| f.select(cx, 0..5));
+    flip_appearance(&mut screen);
+    screen.prepare(size, &mut text);
+    let field = answer_field(&screen);
+    assert_eq!(screen.tree.focused(), Some(field));
+    let area = screen.tree.get::<TextArea>(field).unwrap();
+    assert_eq!(area.text(), "draft answer");
+    assert_eq!(area.selection(), 0..5);
+}

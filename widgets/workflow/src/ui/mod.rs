@@ -291,6 +291,10 @@ pub(crate) struct WorkflowScreen {
     show_palette: bool,
     viewport: Size,
     built: bool,
+    /// The appearance the window was last built for. The destructive buttons
+    /// and the canvas's attention bars take fixed colours from the theme, so a
+    /// change of appearance builds the window again.
+    drawn_for: noa_gpui_core::Appearance,
     deferred_inspector: bool,
     drag: Option<Drag>,
     connecting: bool,
@@ -527,6 +531,7 @@ impl WorkflowScreen {
     fn new(view: View, channel: Option<Channel>, demo: bool) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, style::theme());
+        let drawn_for = tree.theme().appearance;
         let root = tree.insert(
             None,
             Container::new(style::root()).background(Role::Background),
@@ -617,6 +622,7 @@ impl WorkflowScreen {
             show_palette: false,
             viewport: Size::new(1280.0, 860.0),
             built: false,
+            drawn_for,
             deferred_inspector: false,
             drag: None,
             connecting: false,
@@ -2779,6 +2785,8 @@ impl WorkflowScreen {
             Some(self.body),
             ScrollView::new(style::fill()).vertical(true),
         );
+        // Like the other panes, the record keeps its place when built again.
+        self.tree.set_autosave_name(scroll, "workflow/history");
         let content = self
             .tree
             .insert(Some(scroll), Container::new(style::pane(24.0, 12.0)));
@@ -3672,6 +3680,21 @@ impl WorkflowScreen {
             self.tree.get::<TextField>(id).is_some() || self.tree.get::<TextArea>(id).is_some()
         })
     }
+
+    /// Whether the focused field holds text an input method is still composing,
+    /// which building the field again would lose.
+    fn composing(&self) -> bool {
+        self.tree.focused().is_some_and(|id| {
+            self.tree
+                .get::<TextField>(id)
+                .is_some_and(|f| !f.composition().is_empty())
+                || self
+                    .tree
+                    .get::<TextArea>(id)
+                    .is_some_and(|f| !f.composition().is_empty())
+        })
+    }
+
     fn bounds(&self, id: WidgetId) -> Option<Rect> {
         let origin = self.tree.window_origin(id)?;
         let layout = self.tree.layout(id)?;
@@ -3829,6 +3852,7 @@ impl WorkflowScreen {
 }
 
 impl Screen for WorkflowScreen {
+    /// A changed appearance is drawn on the next [`Screen::prepare`].
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
     }
@@ -3841,10 +3865,23 @@ impl Screen for WorkflowScreen {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         self.viewport = viewport;
         let narrow = viewport.width < narrow_below();
+        let appearance = self.tree.theme().appearance;
         if !self.built || self.narrow != narrow {
             self.narrow = narrow;
             self.built = true;
+            self.drawn_for = appearance;
             self.build_body(text);
+        } else if appearance != self.drawn_for && !self.composing() {
+            // Colours fixed for the old appearance are drawn again. The
+            // selection, drafts and scroll positions live outside the widgets,
+            // and the focused control takes focus back.
+            self.drawn_for = appearance;
+            if self.evidence_preview.is_some() {
+                // Nothing in the reader has a fixed colour; it keeps its place.
+                self.status();
+            } else {
+                self.build_body(text);
+            }
         }
         if self.deferred_inspector && !self.text_focused() {
             self.build_inspector(text);

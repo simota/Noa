@@ -5,6 +5,7 @@
 //! edit and freezes the criteria together. What is typed and not yet saved
 //! survives the rebuilds a new state of the verification makes.
 
+use crate::chrome::text::Text;
 use std::collections::BTreeMap;
 
 use noa_gpui_core::style::AlignItems;
@@ -384,12 +385,7 @@ pub(super) fn insert(
 ) {
     let list = scroll_column(tree, host, 10.0);
     keep_scroll(tree, list, session, "criteria");
-    tree.insert(
-        Some(list),
-        Label::new("受け入れ基準の確認")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(list), Text::Heading.label("受け入れ基準の確認"));
     note(
         tree,
         list,
@@ -399,9 +395,10 @@ pub(super) fn insert(
         editor.pending_label = Some(
             tree.insert(
                 Some(list),
-                Label::new("")
-                    .font_size(crate::appearance::font(12.0))
-                    .wrap(true),
+                Text::Note
+                    .label("")
+                    .wrap(true)
+                    .color(noa_gpui_core::Role::Text),
             ),
         );
     }
@@ -426,12 +423,7 @@ pub(super) fn insert(
             Some(box_),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tree.insert(
-            Some(top),
-            Label::new(c.id.clone())
-                .font_size(crate::appearance::font(12.5))
-                .weight(crate::chrome::text::STRONG),
-        );
+        tree.insert(Some(top), Text::Heading.label(c.id.clone()));
         tag(
             tree,
             top,

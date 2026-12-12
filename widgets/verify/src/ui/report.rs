@@ -2,7 +2,8 @@
 //! (headings larger, list items as lines). Media links are shown relative
 //! to the judge's reply dir, as the report's own text lists them.
 
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label};
+use crate::chrome::text::Text;
+use noa_gpui_core::widgets::{Button, Container, ControlSize};
 use noa_gpui_core::{Role, UiTree, WidgetId};
 
 use verify::model::export;
@@ -138,34 +139,25 @@ pub(super) fn insert(
     let md = export::report_markdown(session, None);
     for line in md.lines() {
         let label = if let Some(rest) = line.strip_prefix("# ") {
-            Label::new(plain(rest))
-                .font_size(crate::appearance::font(17.0))
-                .weight(crate::chrome::text::STRONG)
+            Text::Screen.label(plain(rest))
         } else if let Some(rest) = line.strip_prefix("## ") {
             // A little air above each section.
             tree.insert(
                 Some(list),
                 noa_gpui_core::widgets::Container::column().padding(crate::appearance::space(4.0)),
             );
-            Label::new(plain(rest))
-                .font_size(crate::appearance::font(15.0))
-                .weight(600)
+            Text::Screen.label(plain(rest))
         } else if let Some(rest) = line.strip_prefix("### ") {
-            Label::new(plain(rest))
-                .font_size(crate::appearance::font(13.0))
-                .weight(600)
-                .wrap(true)
+            Text::Heading.label(plain(rest)).wrap(true)
         } else if line.trim().is_empty() {
             continue;
         } else if line.starts_with("  ") {
-            Label::new(plain(line.trim_start()))
-                .font_size(crate::appearance::font(12.0))
+            Text::Note
+                .label(plain(line.trim_start()))
                 .color(Role::Muted)
                 .wrap(true)
         } else {
-            Label::new(plain(line))
-                .font_size(crate::appearance::font(12.5))
-                .wrap(true)
+            Text::Body.label(plain(line)).wrap(true)
         };
         tree.insert(Some(list), label.selectable(true));
         let references = references(line, session);

@@ -3,10 +3,11 @@
 //! and verifier, then one row per defect in rank order with its repro
 //! steps.
 
+use crate::chrome::text::Text;
 use std::collections::BTreeSet;
 
 use noa_gpui_core::style::{AlignItems, Size as LayoutSize, auto, percent};
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Pressable, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use verify::model::types::{Agreement, Defect, DefectStatus, PartId, Session, Severity};
@@ -143,9 +144,7 @@ pub(super) fn filter_row(tree: &mut UiTree, parent: WidgetId, title: &str) -> Wi
     );
     tree.insert(
         Some(row),
-        Label::new(title.to_owned())
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
+        Text::Note.label(title.to_owned()).color(Role::Muted),
     );
     row
 }
@@ -346,12 +345,7 @@ pub(super) fn insert(
             Some(c),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tree.insert(
-            Some(top),
-            Label::new(d.id.clone())
-                .font_size(crate::appearance::font(12.5))
-                .weight(crate::chrome::text::STRONG),
-        );
+        tree.insert(Some(top), Text::Heading.label(d.id.clone()));
         tag(tree, top, d.severity.label(), severity_tone(d.severity));
         tag(
             tree,
@@ -368,16 +362,16 @@ pub(super) fn insert(
         );
         tree.insert(
             Some(c),
-            Label::new(d.claim.clone())
-                .font_size(crate::appearance::font(12.5))
+            Text::Body
+                .label(d.claim.clone())
                 .wrap(true)
                 .max_lines(2)
                 .truncation(Truncation::Tail),
         );
         tree.insert(
             Some(c),
-            Label::new(format!("再現手順: {}", d.repro))
-                .font_size(crate::appearance::font(11.5))
+            Text::Note
+                .label(format!("再現手順: {}", d.repro))
                 .color(Role::Muted)
                 .wrap(true)
                 .max_lines(2)
@@ -436,8 +430,8 @@ fn unplaced(tree: &mut UiTree, list: WidgetId, session: &Session) {
         caption(tree, top, format!("R{}", raw.round));
         tree.insert(
             Some(row),
-            Label::new(raw.claim.clone())
-                .font_size(crate::appearance::font(12.5))
+            Text::Body
+                .label(raw.claim.clone())
                 .wrap(true)
                 .max_lines(2)
                 .truncation(Truncation::Tail),

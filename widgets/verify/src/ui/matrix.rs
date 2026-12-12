@@ -8,7 +8,7 @@ use noa_gpui_core::style::{
     AlignItems, FlexDirection, JustifyContent, Rect as LayoutRect, Size as LayoutSize, auto,
     length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Pressable, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use verify::model::rules::History;
@@ -365,8 +365,8 @@ pub(super) fn insert(
         let c = verifier_box(tree, header);
         tree.insert(
             Some(c),
-            Label::new(part.id.to_string())
-                .font_size(crate::appearance::font(11.0))
+            Text::Note
+                .label(part.id.to_string())
                 .color(Role::Muted)
                 .truncation(Truncation::Tail),
         );
@@ -440,9 +440,10 @@ pub(super) fn insert(
         );
         tree.insert(
             Some(line),
-            Label::new(criterion.id.clone())
-                .font_size(crate::appearance::font(12.0))
-                .weight(STRONG),
+            Text::Note
+                .label(criterion.id.clone())
+                .weight(STRONG)
+                .color(Role::Text),
         );
         tag(
             tree,
@@ -455,20 +456,16 @@ pub(super) fn insert(
         );
         tree.insert(
             Some(name),
-            Label::new(criterion.statement.clone())
-                .font_size(crate::appearance::font(11.5))
-                .truncation(Truncation::Tail),
+            Text::Note
+                .label(criterion.statement.clone())
+                .truncation(Truncation::Tail)
+                .color(Role::Text),
         );
         for part in &session.verifiers {
             let at = verifier_box(tree, row);
             let cell = cell(session, &part.id, &criterion.id);
             if cell.outcome.is_none() {
-                tree.insert(
-                    Some(at),
-                    Label::new("·")
-                        .font_size(crate::appearance::font(12.0))
-                        .color(Role::Muted),
-                );
+                tree.insert(Some(at), Text::Note.label("·").color(Role::Muted));
             } else {
                 let press = tree.insert(
                     Some(at),
@@ -494,10 +491,7 @@ pub(super) fn insert(
                 for line in lines {
                     tree.insert(
                         Some(press),
-                        Label::new(line)
-                            .font_size(crate::appearance::font(10.5))
-                            .color(Role::Muted)
-                            .wrap(true),
+                        Text::Note.label(line).color(Role::Muted).wrap(true),
                     );
                 }
                 actions.push((
@@ -556,9 +550,7 @@ fn legend(tree: &mut UiTree, list: WidgetId) {
         );
         tree.insert(
             Some(key_box),
-            Label::new(key)
-                .font_size(crate::appearance::font(11.5))
-                .weight(600),
+            Text::Note.label(key).weight(600).color(Role::Text),
         );
         let text_box = tree.insert(
             Some(row),
@@ -575,10 +567,7 @@ fn legend(tree: &mut UiTree, list: WidgetId) {
         );
         tree.insert(
             Some(text_box),
-            Label::new(text)
-                .font_size(crate::appearance::font(11.5))
-                .color(Role::Muted)
-                .wrap(true),
+            Text::Note.label(text).color(Role::Muted).wrap(true),
         );
     }
     note(

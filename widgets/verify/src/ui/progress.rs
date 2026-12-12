@@ -2,10 +2,11 @@
 //! its rounds, which step it is on (基準策定 → 配信 → 検証 → 証跡収集 → 判定),
 //! how far each agent got, and how many re-runs have an outcome.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, ProgressBar, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, ProgressBar, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use verify::model::types::{
@@ -168,12 +169,7 @@ pub(super) fn insert(
         None if session.phase() == Phase::Confirming => "基準確認待ち".to_owned(),
         None => "基準策定中".to_owned(),
     };
-    tree.insert(
-        Some(top),
-        Label::new(round_label)
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(top), Text::Heading.label(round_label));
     if max > 0 {
         let value = done.min(max);
         tree.insert(
@@ -376,9 +372,10 @@ fn part_chip(
     );
     tree.insert(
         Some(chip),
-        Label::new(name.to_owned())
-            .font_size(crate::appearance::font(12.0))
-            .weight(600),
+        Text::Note
+            .label(name.to_owned())
+            .weight(600)
+            .color(Role::Text),
     );
     let Some(brief) = brief else {
         state(tree, chip, "判定待ち", Tone::Neutral);

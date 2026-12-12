@@ -7,6 +7,7 @@
 //! Also the two parts that stay built across rebuilds: the read-only log
 //! view (開く on a command's log) and the 証跡を追加 form.
 
+use crate::chrome::text::Text;
 use std::path::PathBuf;
 
 use noa_gpui_core::style::{
@@ -501,10 +502,7 @@ pub(super) fn insert(
         );
         tree.insert(
             Some(top),
-            Label::new(focus.title.clone())
-                .font_size(crate::appearance::font(13.0))
-                .weight(600)
-                .wrap(true),
+            Text::Heading.label(focus.title.clone()).wrap(true),
         );
         let back = tree.insert(
             Some(top),
@@ -634,9 +632,10 @@ fn row(tree: &mut UiTree, list: WidgetId, item: &Evidence, actions: &mut Vec<(Wi
     );
     tree.insert(
         Some(top),
-        Label::new(item.key.to_string())
-            .font_size(crate::appearance::font(12.0))
-            .weight(crate::chrome::text::STRONG),
+        Text::Note
+            .label(item.key.to_string())
+            .weight(crate::chrome::text::STRONG)
+            .color(Role::Text),
     );
     let kind = Kind::of(item);
     let format = item.media().map(Media::name);
@@ -657,12 +656,13 @@ fn row(tree: &mut UiTree, list: WidgetId, item: &Evidence, actions: &mut Vec<(Wi
         EvidenceBody::Command { cmd, cwd, exit, .. } => {
             tree.insert(
                 Some(c),
-                Label::new(format!("$ {cmd}"))
-                    .font_size(crate::appearance::font(12.0))
+                Text::Note
+                    .label(format!("$ {cmd}"))
                     .wrap(true)
                     .max_lines(3)
                     .truncation(Truncation::Tail)
-                    .selectable(true),
+                    .selectable(true)
+                    .color(Role::Text),
             );
             let facts = tree.insert(
                 Some(c),
@@ -680,9 +680,10 @@ fn row(tree: &mut UiTree, list: WidgetId, item: &Evidence, actions: &mut Vec<(Wi
         } => {
             tree.insert(
                 Some(c),
-                Label::new(path.clone())
-                    .font_size(crate::appearance::font(12.0))
-                    .truncation(Truncation::Tail),
+                Text::Note
+                    .label(path.clone())
+                    .truncation(Truncation::Tail)
+                    .color(Role::Text),
             );
             if let Some(cap) = cap {
                 caption(tree, c, cap.clone());
@@ -700,9 +701,7 @@ fn row(tree: &mut UiTree, list: WidgetId, item: &Evidence, actions: &mut Vec<(Wi
             tag(tree, line, "未裏付け", Tone::Warning);
             tree.insert(
                 Some(line),
-                Label::new(text.clone())
-                    .font_size(crate::appearance::font(12.0))
-                    .wrap(true),
+                Text::Note.label(text.clone()).wrap(true).color(Role::Text),
             );
         }
     }
@@ -779,9 +778,8 @@ fn gallery_groups(
         }
         tree.insert(
             Some(list),
-            Label::new(format!("{} {}", c.id, c.statement))
-                .font_size(crate::appearance::font(12.5))
-                .weight(600)
+            Text::Heading
+                .label(format!("{} {}", c.id, c.statement))
                 .truncation(Truncation::Tail),
         );
         let strip = tree.insert(
@@ -802,9 +800,7 @@ fn gallery_groups(
     if !rest.is_empty() {
         tree.insert(
             Some(list),
-            Label::new("基準に紐づかない証跡（不具合の根拠など）")
-                .font_size(crate::appearance::font(12.5))
-                .weight(600),
+            Text::Heading.label("基準に紐づかない証跡（不具合の根拠など）"),
         );
         let strip = tree.insert(
             Some(list),
@@ -893,8 +889,8 @@ pub(super) fn media_card(
     if !images.insert(tree, preview, item) {
         tree.insert(
             Some(preview),
-            Label::new(if media.is_video() { "▶" } else { "▣" })
-                .font_size(crate::appearance::font(18.0))
+            Text::Screen
+                .label(if media.is_video() { "▶" } else { "▣" })
                 .color(Role::Muted),
         );
     }
@@ -902,18 +898,20 @@ pub(super) fn media_card(
     // as well as alongside a thumbnail or an unsupported-format fallback.
     tree.insert(
         Some(preview),
-        Label::new(format!("{} · {}", media.label(), media.name()))
-            .font_size(crate::appearance::font(11.5))
-            .weight(600),
+        Text::Note
+            .label(format!("{} · {}", media.label(), media.name()))
+            .weight(600)
+            .color(Role::Text),
     );
     if !caption_text.is_empty() {
         tree.insert(
             Some(card),
-            Label::new(caption_text)
-                .font_size(crate::appearance::font(11.5))
+            Text::Note
+                .label(caption_text)
                 .wrap(true)
                 .max_lines(3)
-                .truncation(Truncation::Tail),
+                .truncation(Truncation::Tail)
+                .color(Role::Text),
         );
     }
     let who = tree.insert(
@@ -934,8 +932,8 @@ pub(super) fn media_card(
         for mark in marks {
             tree.insert(
                 Some(card),
-                Label::new(format!("▶ {} {}", mark_time(mark.t_ms), mark.note))
-                    .font_size(crate::appearance::font(11.0))
+                Text::Note
+                    .label(format!("▶ {} {}", mark_time(mark.t_ms), mark.note))
                     .color(Role::Muted)
                     .wrap(true),
             );
@@ -988,10 +986,7 @@ pub(super) fn insert_log(tree: &mut UiTree, parent: WidgetId) -> LogParts {
     );
     let title = tree.insert(
         Some(head),
-        Label::new("")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600)
-            .truncation(Truncation::Tail),
+        Text::Heading.label("").truncation(Truncation::Tail),
     );
     spacer(tree, head);
     let close = tree.insert(
@@ -1006,12 +1001,7 @@ pub(super) fn insert_log(tree: &mut UiTree, parent: WidgetId) -> LogParts {
     );
     let search = tree.insert(Some(bar), TextField::new("ログを検索", 300.0));
     tree.set_accessible_label(search, "ログを検索");
-    let found = tree.insert(
-        Some(bar),
-        Label::new("")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    );
+    let found = tree.insert(Some(bar), Text::Note.label("").color(Role::Muted));
     let host = tree.insert(Some(root), Container::new(fill()));
     let view = tree.insert(
         Some(host),
@@ -1098,19 +1088,10 @@ pub(super) fn insert_attach(tree: &mut UiTree, parent: WidgetId) -> AttachParts 
             .border(1.0, Role::Accent)
             .radius(8.0),
     );
-    let title = tree.insert(
-        Some(root),
-        Label::new("証跡を追加")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600)
-            .wrap(true),
-    );
+    let title = tree.insert(Some(root), Text::Heading.label("証跡を追加").wrap(true));
     let kind = tree.insert(
         Some(root),
-        Label::new("")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted)
-            .wrap(true),
+        Text::Note.label("").color(Role::Muted).wrap(true),
     );
     caption(tree, root, format!("説明（必須・{MAX_CAPTION}文字まで）"));
     let caption_area = tree.insert(
@@ -1121,11 +1102,11 @@ pub(super) fn insert_attach(tree: &mut UiTree, parent: WidgetId) -> AttachParts 
     let shows = tree.insert(Some(root), TextField::new("例: AC-1, AC-2", 300.0));
     let marks_label = tree.insert(
         Some(root),
-        Label::new(format!(
-            "見どころ（動画のみ・任意・1行に「mm:ss 説明」・{MAX_MARKS}個まで）"
-        ))
-        .font_size(crate::appearance::font(11.0))
-        .color(Role::Muted),
+        Text::Note
+            .label(format!(
+                "見どころ（動画のみ・任意・1行に「mm:ss 説明」・{MAX_MARKS}個まで）"
+            ))
+            .color(Role::Muted),
     );
     let marks = tree.insert(
         Some(root),
@@ -1133,14 +1114,12 @@ pub(super) fn insert_attach(tree: &mut UiTree, parent: WidgetId) -> AttachParts 
     );
     let error = tree.insert(
         Some(root),
-        Label::new("")
-            .font_size(crate::appearance::font(11.5))
-            .wrap(true),
+        Text::Note.label("").wrap(true).color(Role::Text),
     );
     let closed = tree.insert(
         Some(root),
-        Label::new(ATTACH_CLOSED)
-            .font_size(crate::appearance::font(11.5))
+        Text::Note
+            .label(ATTACH_CLOSED)
             .color(Role::Muted)
             .wrap(true),
     );

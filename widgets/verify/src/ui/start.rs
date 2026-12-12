@@ -4,6 +4,7 @@
 //! strategy), the isolation, the round limit, and the list of past
 //! verifications to open, resume or set up again.
 
+use crate::chrome::text::Text;
 use std::path::{Path, PathBuf};
 
 use noa_gpui_core::style::{
@@ -632,12 +633,7 @@ fn section(tree: &mut UiTree, parent: WidgetId, title: &str) -> WidgetId {
         Some(parent),
         Container::column().gap(crate::appearance::space(6.0)),
     );
-    tree.insert(
-        Some(col),
-        Label::new(title)
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(col), Text::Heading.label(title));
     col
 }
 
@@ -696,26 +692,17 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     let card = tree.insert(Some(cards), card_container());
     let handoff = tree.insert(
         Some(card),
-        Label::new("")
-            .font_size(crate::appearance::font(12.0))
-            .color(Role::Muted)
-            .wrap(true),
+        Text::Note.label("").color(Role::Muted).wrap(true),
     );
     tree.set_hidden(handoff, true);
+    tree.insert(Some(card), Text::Screen.label("新しい検証"));
     tree.insert(
         Some(card),
-        Label::new("新しい検証")
-            .font_size(crate::appearance::font(17.0))
-            .weight(600),
-    );
-    tree.insert(
-        Some(card),
-        Label::new(
+        Text::Note.label(
             "手法の違う検証者が、確認した受け入れ基準に沿って変更を各自の worktree で実際に動かして\
              確かめ、次のラウンドで互いの結果を追試します。判定役が保存・ハッシュした証跡から基準ごとに判定し、\
              総合判定とレポートを出します。",
         )
-        .font_size(crate::appearance::font(12.0))
         .color(Role::Muted)
         .wrap(true),
     );
@@ -767,10 +754,9 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
     tree.insert(
         Some(target),
-        Label::new(
+        Text::Note.label(
             "開始時に対象をスナップショットとして保存します（リポジトリ内の .noa/verify/ に置かれ、git には載りません）。git の作業ツリーでのみ検証できます。",
         )
-        .font_size(crate::appearance::font(11.0))
         .color(Role::Muted)
         .wrap(true),
     );
@@ -812,10 +798,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
     let recheck_note = tree.insert(
         Some(criteria_col),
-        Label::new("")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted)
-            .wrap(true),
+        Text::Note.label("").color(Role::Muted).wrap(true),
     );
     tree.set_hidden(recheck_note, true);
     let confirm = tree.insert(
@@ -831,9 +814,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     let settings_head = section(tree, card, "実行設定");
     let settings_summary = tree.insert(
         Some(settings_head),
-        Label::new("")
-            .font_size(crate::appearance::font(12.0))
-            .wrap(true),
+        Text::Note.label("").wrap(true).color(Role::Text),
     );
     let settings_controls = tree.insert(
         Some(settings_head),
@@ -862,12 +843,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(8.0)),
     );
-    tree.insert(
-        Some(judge_head),
-        Label::new("判定役")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(judge_head), Text::Heading.label("判定役"));
     spacer(tree, judge_head);
     let judge_row = tree.insert(
         Some(judge_col),
@@ -913,8 +889,8 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
     tree.insert(
         Some(panel_foot),
-        Label::new("同じエージェントの2体目以降は claude-2 … として参加します")
-            .font_size(crate::appearance::font(11.0))
+        Text::Note
+            .label("同じエージェントの2体目以降は claude-2 … として参加します")
             .color(Role::Muted),
     );
 
@@ -1553,9 +1529,10 @@ pub(super) fn show_refusal(tree: &mut UiTree, parts: &Parts, why: &str, text: &m
     tag(tree, row, "開始できません", Tone::Critical);
     tree.insert(
         Some(row),
-        Label::new(why.to_owned())
-            .font_size(crate::appearance::font(11.5))
-            .wrap(true),
+        Text::Note
+            .label(why.to_owned())
+            .wrap(true)
+            .color(Role::Text),
     );
 }
 
@@ -1696,22 +1673,14 @@ pub(super) fn rebuild_past(
         let summary = match &listed.summary {
             Ok(summary) => summary,
             Err(why) => {
-                tree.insert(
-                    Some(info),
-                    Label::new(dir_name(&listed.dir))
-                        .font_size(crate::appearance::font(12.5))
-                        .weight(600),
-                );
+                tree.insert(Some(info), Text::Heading.label(dir_name(&listed.dir)));
                 super::note(tree, info, format!("読めません: {why}"));
                 continue;
             }
         };
         tree.insert(
             Some(info),
-            Label::new(summary.label.clone())
-                .font_size(crate::appearance::font(12.5))
-                .weight(600)
-                .wrap(true),
+            Text::Heading.label(summary.label.clone()).wrap(true),
         );
         let tags = tree.insert(
             Some(info),

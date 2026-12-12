@@ -3,8 +3,9 @@
 //! 新しい検証) and the status bar with the round controls, ペインをすべて閉じる
 //! and ワークツリーを削除.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Switch, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Switch, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 
@@ -181,8 +182,8 @@ impl Verify {
                 );
                 self.tree.insert(
                     Some(detail_box),
-                    Label::new(detail)
-                        .font_size(crate::appearance::font(11.0))
+                    Text::Note
+                        .label(detail)
                         .color(Role::Muted)
                         .truncation(Truncation::Tail),
                 );

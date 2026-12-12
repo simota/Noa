@@ -2913,29 +2913,21 @@ pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
 }
 
 pub(super) fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
-    tree.insert(
-        Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    );
+    tree.insert(Some(parent), chrome::text::Text::Note.label(text.into()));
 }
 
 pub(super) fn note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(11.5))
-            .color(Role::Muted)
-            .wrap(true),
+        chrome::text::Text::Note.label(text.into()).wrap(true),
     );
 }
 
 pub(super) fn body(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(12.5))
+        chrome::text::Text::Body
+            .label(text.into())
             .wrap(true)
             .selectable(true),
     );

@@ -363,15 +363,21 @@ fn sidebar_progress_flash_card_bg(panel_bg: Rgb, selected: bool, kind: ProgressF
 /// fallback already bundled by `noa-font` covers these Font Awesome codepoints.
 fn status_indicator(ink: &SidebarInk, dot: StatusDot) -> (&'static str, Rgb) {
     match dot {
-        StatusDot::Blue => ("\u{f04b}", ink.blue),     // play
-        StatusDot::Green => ("\u{f10c}", ink.green),   // circle-o
-        StatusDot::Yellow => ("\u{f0f3}", ink.yellow), // bell
-        StatusDot::Red => ("\u{f12a}", ink.red),       // exclamation
-        StatusDot::Ended => ("\u{f04d}", ink.dim),     // stop
+        StatusDot::Blue => ("\u{f04b}", ink.blue),      // play
+        StatusDot::Green => ("\u{f10c}", ink.green),    // circle-o
+        StatusDot::Yellow => ("\u{f0f3}", ink.yellow),  // bell
+        StatusDot::Red => ("\u{f12a}", ink.red),        // exclamation
+        StatusDot::Ended => ("\u{f04d}", ink.dim),      // stop
+        StatusDot::EndedUnseen => ("\u{f111}", ink.fg), // circle: not read yet
     }
 }
 
+/// The word an ended turn nobody has looked at carries after its state, on
+/// the card and in its spoken label. Neutral: it is not a wait.
+const UNSEEN_LABEL: &str = "unseen";
+
 /// A card's spoken label (SB-8): the words the card shows, in full.
+#[cfg(target_os = "macos")]
 fn sidebar_card_ax_label(card: &SessionCard, lines: &CardLines) -> String {
     let program = match card.agent.kind {
         AgentKind::Generic => lines.process.as_str(),
@@ -380,9 +386,15 @@ fn sidebar_card_ax_label(card: &SessionCard, lines: &CardLines) -> String {
     let state = card
         .agent_status
         .as_ref()
-        .map(|status| status.state.label())
-        .or(card.attention.then_some(ATTENTION_LABEL))
-        .or(card.unread_bell.then_some("unread bell"));
+        .map(|status| {
+            if card.turn_unseen && status.state == noa_grid::AgentState::Finished {
+                format!("{}, {UNSEEN_LABEL}", status.state.label())
+            } else {
+                status.state.label().to_string()
+            }
+        })
+        .or(card.attention.then(|| ATTENTION_LABEL.to_string()))
+        .or(card.unread_bell.then(|| "unread bell".to_string()));
     let detail = card
         .agent_status
         .as_ref()
@@ -394,7 +406,7 @@ fn sidebar_card_ax_label(card: &SessionCard, lines: &CardLines) -> String {
     };
     crate::macos_sidebar_ax::card_label(
         &lines.name,
-        state,
+        state.as_deref(),
         &program,
         detail,
         &lines.branch,

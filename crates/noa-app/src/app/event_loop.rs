@@ -633,7 +633,10 @@ impl ApplicationHandler<UserEvent> for App {
         // Keep each tab's accessibility elements on its pane layout (a
         // lock-free no-op unless a split, close, focus or resize moved it).
         self.sync_accessibility();
-        self.sync_sidebar_accessibility();
+        #[cfg(target_os = "macos")]
+        if std::mem::take(&mut self.sidebar_ax_dirty) {
+            self.sync_sidebar_accessibility();
+        }
         // Keep the noa-ipc read snapshot fresh (a no-op when the server was
         // never started).
         self.sync_ipc_snapshot();
@@ -828,6 +831,7 @@ impl App {
             WindowEvent::CloseRequested => self.request_close_tab(event_loop, window_id),
             WindowEvent::RedrawRequested => self.redraw(window_id),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.mark_sidebar_ax_dirty();
                 self.on_scale_factor_changed(window_id, scale_factor)
             }
             // A dragged-across-monitors window can land on a different
@@ -841,6 +845,7 @@ impl App {
                 }
                 self.end_copy_mode_for_window(window_id);
                 self.close_context_menu(window_id);
+                self.mark_sidebar_ax_dirty();
                 self.on_resize(window_id, size);
             }
             WindowEvent::ThemeChanged(theme) => self.on_system_appearance_changed(theme),

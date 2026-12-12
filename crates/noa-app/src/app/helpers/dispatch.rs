@@ -393,6 +393,7 @@ pub(crate) fn command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::SetTabTitle
         | AppCommand::MoveTabToNewWindow
         | AppCommand::MoveTab(_)
+        | AppCommand::RenameSession
         | AppCommand::CloseTab => CommandScope::FocusedTab,
         AppCommand::ToggleTabOverview
         | AppCommand::NextNotification
@@ -432,6 +433,7 @@ pub(crate) fn command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::OpenAgentUsage
         | AppCommand::Spawn(_)
         | AppCommand::ToggleSidebar
+        | AppCommand::ShowApprovalPanel
         | AppCommand::CloseWindow
         | AppCommand::Quit => CommandScope::App,
     }
@@ -544,6 +546,7 @@ pub(crate) fn overview_command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::OpenWidgetSettings
         | AppCommand::OpenAgentUsage
         | AppCommand::Spawn(_)
+        | AppCommand::ShowApprovalPanel
         | AppCommand::ToggleSidebar => CommandScope::App,
         // Off macOS it opens a window of its own, so it is held back like
         // New Window; on macOS it only opens the file like Edit Config File.
@@ -588,6 +591,7 @@ pub(crate) fn overview_command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::Float(_)
         | AppCommand::ToggleAutoApprove
         | AppCommand::SetTabTitle
+        | AppCommand::RenameSession
         | AppCommand::MoveTabToNewWindow
         | AppCommand::MoveTab(_)
         | AppCommand::CloseTab

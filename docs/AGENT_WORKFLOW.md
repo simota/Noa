@@ -43,8 +43,12 @@ Unread notifications belong to individual panes. Selecting a pane acknowledges
 only that pane. An unselected pane can become unread even while its window is
 focused. Desktop notifications retain their existing window-level suppression.
 
-Use Cmd+Shift+J, or Go to Next Unread Notification in the command palette,
-to visit unread panes in the current window group. The configurable action is
+Use Cmd+Shift+J, or Go to Next Waiting or Unread Session in the command
+palette, to visit the panes in the current window group that want you: every
+pane whose agent waits (an approval, then a question, then a failure, then a
+notification), then every unread bell, then every response that ended while
+nobody was looking (marked "unseen" on its sidebar card). Each press goes on
+to the next one and wraps around. The configurable action is
 `session.next-notification`.
 
 ## Writing a prompt

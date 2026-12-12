@@ -243,7 +243,7 @@ impl Status {
             Self::Error => lang.pick("エラー", "error").to_string(),
             Self::Attention => lang.pick("通知あり", "notified").to_string(),
             Self::Running => lang.pick("作業中", "working").to_string(),
-            Self::Finished => lang.pick("応答終了", "turn ended").to_string(),
+            Self::Finished => lang.pick("応答終了", "response ended").to_string(),
             Self::Exited(Some(code)) if code != 0 => {
                 format!("{} {code}", lang.pick("失敗", "failed"))
             }
@@ -289,7 +289,7 @@ impl Status {
             Self::Running => lang.pick("作業中に閉じた", "closed at work"),
             Self::Quiet => lang.pick("報告がないまま閉じた", "closed before it reported"),
             Self::Command => lang.pick("実行中に閉じた", "closed while running"),
-            Self::Finished => lang.pick("応答終了後に閉じた", "closed after its turn ended"),
+            Self::Finished => lang.pick("応答終了後に閉じた", "closed after its response ended"),
             Self::Exited(Some(code)) => {
                 return lang.pick(
                     format!("終了コード {code} で閉じた"),
@@ -301,16 +301,12 @@ impl Status {
         .to_string()
     }
 
-    /// The label for a narrow pane: the states that share a colour keep a
-    /// word each, so they stay apart without the full label.
+    /// The label for a narrow pane. A state that waits on the person keeps
+    /// its whole word (a failure drops only its exit code): it is the one
+    /// thing a narrow pane must say in full. Only the rest shorten.
     fn short_label(self, lang: Lang) -> String {
         match self {
-            Self::Permission => lang.pick("承認", "appr").to_string(),
-            Self::Question => lang.pick("質問", "ask").to_string(),
-            Self::Input => lang.pick("入力", "input").to_string(),
-            Self::Attention => lang.pick("通知", "note").to_string(),
-            Self::Error => lang.pick("エラー", "error").to_string(),
-            status if status.failed() => lang.pick("失敗", "fail").to_string(),
+            status if status.failed() => lang.pick("失敗", "failed").to_string(),
             Self::Finished => lang.pick("応答終了", "ended").to_string(),
             status => status.label(lang),
         }
@@ -351,7 +347,7 @@ impl Group {
         match self {
             Self::Needs => lang.pick("要対応", "needs you"),
             Self::Working => lang.pick("作業中", "working"),
-            Self::Done => lang.pick("応答終了", "turn ended"),
+            Self::Done => lang.pick("応答終了", "response ended"),
             Self::Exited => lang.pick("終了", "exited"),
         }
     }
@@ -736,13 +732,38 @@ impl Board {
             .unwrap_or_default()
     }
 
-    /// The last line of `pane`'s screen with text on it, rules aside.
-    fn last_screen_line(&self, pane: u64) -> Option<&str> {
-        self.screens
-            .get(&pane)?
+    /// What a live worker says: [`Self::last_word`], else, while it waits
+    /// on someone, what its screen shows it asks
+    /// ([`Self::waiting_screen_line`]).
+    fn said(&self, panel: &Panel) -> String {
+        let said = self.last_word(panel);
+        if !said.is_empty() || Status::of(panel).group() != Group::Needs {
+            return said;
+        }
+        self.waiting_screen_line(panel.pane_id.0)
+            .unwrap_or_default()
+    }
+
+    /// What a worker that waits on someone shows it is asking, when its
+    /// report says nothing: its dialog's question (and the command it asks
+    /// to run), else the last line of its screen that is not a key hint,
+    /// else that hint.
+    fn waiting_screen_line(&self, pane: u64) -> Option<String> {
+        let lines = self.screens.get(&pane)?;
+        if let Some(ask) = dialog_ask(lines) {
+            return Some(ask);
+        }
+        let mut lines = lines
             .iter()
-            .map(|line| line.trim())
-            .rfind(|line| !line.is_empty() && !is_rule(line))
+            .map(|line| dialog_text(line))
+            .filter(|line| !line.is_empty() && !is_rule(line));
+        let last = lines.clone().next_back()?;
+        Some(
+            lines
+                .rfind(|line| !is_key_hint(line))
+                .unwrap_or(last)
+                .to_string(),
+        )
     }
 
     /// The last non-empty line of the work on `pane`'s screen.
@@ -2046,6 +2067,71 @@ pub(crate) fn is_rule(line: &str) -> bool {
     line.chars().count() >= 20 && line.chars().all(|ch| matches!(ch, '─' | '━' | '═'))
 }
 
+/// A screen line without its surrounding blanks and the box edges some
+/// agents draw their dialogs in.
+fn dialog_text(line: &str) -> &str {
+    line.trim().trim_matches(['│', '┃', '|']).trim()
+}
+
+/// A choice row of an agent's dialog numbered `1.` (`❯ 1. Yes`,
+/// `› 1. Yes, proceed (y)`).
+fn first_choice(line: &str) -> bool {
+    line.trim_start_matches(['❯', '›', '>', ' '])
+        .starts_with("1. ")
+}
+
+/// A line that only says which keys work in an agent's dialog: claude's
+/// `Esc to cancel · Tab to amend`, codex's `Press enter to confirm or esc
+/// to cancel`, agy's `↑/↓ Navigate · enter Select · esc Skip`.
+fn is_key_hint(line: &str) -> bool {
+    let line = line.to_lowercase();
+    [
+        "esc to cancel",
+        "enter to confirm",
+        "enter to select",
+        "esc skip",
+        "↑/↓",
+    ]
+    .iter()
+    .any(|hint| line.contains(hint))
+}
+
+/// What the dialog at the bottom of an agent's screen asks: what it asks
+/// to run where the dialog shows it (codex's `$ …` line, or the first line
+/// under agy's `Requesting permission for:`), then the question above its
+/// numbered choices (claude's `Do you want to proceed?`, codex's `Would you
+/// like to run the following command?`, agy's `Run this command?`). The
+/// command comes first: a narrow pane cuts the end. `None` when the screen
+/// shows no such dialog.
+fn dialog_ask(lines: &[String]) -> Option<String> {
+    let lines: Vec<&str> = lines
+        .iter()
+        .map(|line| dialog_text(line))
+        .filter(|line| !line.is_empty() && !is_rule(line))
+        .collect();
+    let choices = lines.iter().rposition(|line| first_choice(line))?;
+    let above = &lines[..choices];
+    let question = above.iter().rposition(|line| line.ends_with('?'));
+    let command = above
+        .iter()
+        .rfind(|line| line.starts_with("$ "))
+        .or_else(|| {
+            let asked = above
+                .iter()
+                .position(|line| *line == "Requesting permission for:")?
+                + 1;
+            (Some(asked) != question)
+                .then(|| above.get(asked))
+                .flatten()
+        });
+    match (question.map(|at| above[at]), command) {
+        (Some(question), Some(command)) => Some(format!("{command} · {question}")),
+        (Some(question), None) => Some(question.to_string()),
+        (None, Some(command)) => Some(command.to_string()),
+        (None, None) => None,
+    }
+}
+
 /// The part of a screen that shows work: above the agent's input box (the
 /// rules near the bottom and what lies between and below them, where its
 /// prompt and status line live). A screen without one is all work.
@@ -2478,7 +2564,8 @@ impl Palette {
     /// keep their hue and move toward black or white until they read on
     /// `bg`; the greys are mixed from the theme's own two colours.
     pub(crate) fn on(fg: Rgb, bg: Rgb) -> Self {
-        let text = |color| readable(color, bg, TEXT_CONTRAST);
+        let readable = |color, floor| crate::chrome::readable_on(color, &[bg], floor);
+        let text = |color| readable(color, TEXT_CONTRAST);
         Self {
             orange: text(Rgb::new(240, 163, 94)),
             red: text(Rgb::new(255, 122, 122)),
@@ -2486,7 +2573,7 @@ impl Palette {
             green: text(Rgb::new(95, 196, 160)),
             grey: text(noa_render::blend(fg, bg, 0.42)),
             dim: text(noa_render::blend(fg, bg, 0.35)),
-            border: readable(noa_render::blend(fg, bg, 0.55), bg, MARK_CONTRAST),
+            border: readable(noa_render::blend(fg, bg, 0.55), MARK_CONTRAST),
         }
     }
 
@@ -2499,45 +2586,6 @@ impl Palette {
             Ink::Grey => self.grey,
             Ink::Dim => self.dim,
             Ink::Border => self.border,
-        }
-    }
-}
-
-/// `color` as it is when it reaches `floor` against `bg`, else moved
-/// toward black or white, whichever gets there with the smaller change
-/// (the better of the two where neither does).
-fn readable(color: Rgb, bg: Rgb, floor: f32) -> Rgb {
-    if noa_render::contrast_ratio(color, bg) >= floor {
-        return color;
-    }
-    let toward = |end: Rgb| {
-        if noa_render::contrast_ratio(end, bg) < floor {
-            return (end, 1.0);
-        }
-        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-        for _ in 0..12 {
-            let mid = (lo + hi) / 2.0;
-            if noa_render::contrast_ratio(noa_render::blend(color, end, mid), bg) >= floor {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        (noa_render::blend(color, end, hi), hi)
-    };
-    let (dark, dark_by) = toward(Rgb::new(0, 0, 0));
-    let (light, light_by) = toward(Rgb::new(255, 255, 255));
-    let reach = |rgb: Rgb| noa_render::contrast_ratio(rgb, bg) >= floor;
-    match (reach(dark), reach(light)) {
-        (true, true) if dark_by <= light_by => dark,
-        (true, true) | (false, true) => light,
-        (true, false) => dark,
-        (false, false) => {
-            if noa_render::contrast_ratio(dark, bg) >= noa_render::contrast_ratio(light, bg) {
-                dark
-            } else {
-                light
-            }
         }
     }
 }
@@ -2757,9 +2805,9 @@ fn rule(cols: usize, title: &[(Option<Ink>, String)], hint: Option<&str>) -> Str
 enum StateForm {
     /// "承認待ち 5 秒"
     Full,
-    /// "承認 5 秒"
+    /// "作業中 5 秒": a waiting state keeps its whole word
     Short,
-    /// "承認"
+    /// "作業中"
     Bare,
 }
 
@@ -3630,7 +3678,7 @@ impl Board {
                     let pane = panel.pane_id.0;
                     let state = self.state_text(pane, status, StateForm::Full, now);
                     let state = format!("  {} {state}", status.mark());
-                    (status.color(), state, clean(&self.last_word(panel)))
+                    (status.color(), state, clean(&self.said(panel)))
                 })
             });
         let room = cols.saturating_sub(title.width + count.width() + 1);
@@ -4126,7 +4174,7 @@ impl Board {
                 let exited = count(Group::Exited);
                 title.push((
                     Some(DIM),
-                    format!("✓ {} {done}", l("応答終了", "turn ended")),
+                    format!("✓ {} {done}", l("応答終了", "response ended")),
                 ));
                 title.push((Some(GREY), format!("   · {} {exited}", l("終了", "exited"))));
                 if !self.gone.is_empty() {
@@ -4519,14 +4567,9 @@ impl Board {
             // What it said, else, while it needs someone, the last line of
             // its screen (its question is in the input box, under the work),
             // and while it works, the last line of its work.
-            let mut detail = self.last_word(panel);
-            if detail.is_empty() {
-                let line = match status.group() {
-                    Group::Needs => self.last_screen_line(pane),
-                    Group::Working => self.last_output(pane),
-                    Group::Done | Group::Exited => None,
-                };
-                detail = line.unwrap_or_default().to_string();
+            let mut detail = self.said(panel);
+            if detail.is_empty() && status.group() == Group::Working {
+                detail = self.last_output(pane).unwrap_or_default().to_string();
             }
             let detail = clean(&detail);
             // A narrow pane shows no preview: what a waiting worker asks
@@ -6800,6 +6843,112 @@ mod tests {
         panel
     }
 
+    // L-2: a waiting worker whose report says nothing showed its dialog's
+    // key-hint footer as what it asks. Each agent's dialog gives its
+    // question and the command instead; a report's own words still win.
+    #[test]
+    fn a_waiting_row_shows_the_dialogs_question_not_its_key_hints() {
+        let lines = |rows: &[&str]| rows.iter().map(|row| row.to_string()).collect::<Vec<_>>();
+        let codex = lines(&[
+            "Would you like to run the following command?",
+            "",
+            "Reason: 変更をステージしてよいですか？",
+            "",
+            "$ git add sample.rs",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. Yes, and don't ask again for commands that start with `git add` (p)",
+            "  3. No, and tell Codex what to do differently (esc)",
+            "",
+            "Press enter to confirm or esc to cancel",
+        ]);
+        assert_eq!(
+            dialog_ask(&codex).as_deref(),
+            Some("$ git add sample.rs · Would you like to run the following command?")
+        );
+        let claude = lines(&[
+            &"─".repeat(40),
+            " Bash command",
+            "",
+            "   cargo test",
+            "",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and don't ask again for cargo commands",
+            "   3. No",
+            "",
+            " Esc to cancel · Tab to amend",
+        ]);
+        assert_eq!(
+            dialog_ask(&claude).as_deref(),
+            Some("Do you want to proceed?")
+        );
+        let agy = lines(&[
+            "Command",
+            "Requesting permission for:",
+            "    python3 -c 'print(1)'",
+            "",
+            "Do you want to proceed?",
+            "> 1. Yes",
+            "  2. No",
+            "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+        ]);
+        assert_eq!(
+            dialog_ask(&agy).as_deref(),
+            Some("python3 -c 'print(1)' · Do you want to proceed?")
+        );
+        assert_eq!(dialog_ask(&lines(&["$ ls", "done"])), None);
+
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        let mut silent = worker(2, 1, "rev", Some("permission"), 2);
+        silent.agent.as_mut().unwrap().detail = None;
+        let reported = worker(3, 1, "api", Some("permission"), 2);
+        board.update(vec![silent, reported], now);
+        board.set_screen(2, &codex.join("\n"));
+        board.set_screen(3, &codex.join("\n"));
+        for cols in [120, 80, 40] {
+            let lines = board.render(cols, 30, now);
+            let row = lines
+                .iter()
+                .position(|line| visible(line).contains("▶1 ! rev"))
+                .unwrap_or_else(|| panic!("{cols}: {lines:#?}"));
+            // The row and, at 40 columns, the two lines under it.
+            let asked: String = lines[row..row + 3].iter().map(|l| visible(l)).collect();
+            assert!(!asked.contains("Press enter"), "{cols}: {asked}");
+            let joined = asked.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(joined.contains("$ git add sample.rs"), "{cols}: {asked}");
+            let api = lines
+                .iter()
+                .find(|line| visible(line).contains("! api"))
+                .unwrap();
+            assert!(visible(api).contains("api det"), "{cols}: {api:?}");
+        }
+        // The flow's card says the same, not 「報告なし」.
+        board.key(Key::Char('v'));
+        let flow = rendered(&board, 80, 40, now);
+        assert!(flow.contains("$ git add sample.rs"), "{flow}");
+        board.key(Key::Char('v'));
+        // Only hints on screen: the hint, rather than nothing.
+        let row_of = |board: &Board| {
+            board
+                .render(120, 30, now)
+                .iter()
+                .map(|line| visible(line))
+                .find(|line| line.contains("▶1 ! rev"))
+                .unwrap()
+        };
+        board.set_screen(2, "Esc to cancel · Tab to amend");
+        let row = row_of(&board);
+        assert!(row.contains("Esc to cancel"), "{row}");
+        board.set_screen(2, "Thinking about it\nEsc to cancel · Tab to amend");
+        let row = row_of(&board);
+        assert!(
+            row.contains("Thinking about it") && !row.contains("Esc to"),
+            "{row}"
+        );
+    }
+
     // A question dialog is answered in its pane like an approval: the Enter
     // that submits a send line would pick its first choice. An input
     // reported without a dialog (a hook) still takes a message.
@@ -7690,7 +7839,9 @@ mod tests {
     }
 
     // Review B09: at 30 columns the state column was dropped, so 承認待ち,
-    // 入力待ち and 通知あり (one colour) looked the same.
+    // 入力待ち and 通知あり (one colour) looked the same. L-1: a state that
+    // waits on the person is not shortened either (「承認」 was cut from
+    // 承認待ち); only the others are.
     #[test]
     fn a_narrow_pane_shortens_the_state_before_dropping_it() {
         let mut board = Board::new(Some(1), Some(8));
@@ -7698,8 +7849,10 @@ mod tests {
         panels[0].agent.as_mut().unwrap().state = Some("input".to_string());
         board.update(panels, Instant::now());
         let all = rendered(&board, 26, 20, Instant::now());
-        assert!(all.contains("承認 ") && all.contains("入力 "), "{all}");
-        assert!(!all.contains("承認待ち"), "{all}");
+        assert!(
+            all.contains("承認待ち") && all.contains("入力待ち"),
+            "{all}"
+        );
         let wide = rendered(&board, 80, 20, Instant::now());
         assert!(
             wide.contains("承認待ち") && wide.contains("入力待ち"),
@@ -8455,7 +8608,7 @@ mod tests {
             line_with(&full, "● lead").contains("▾ 子 2 · 要対応 1"),
             "{full}"
         );
-        let short = rendered(&board, 50, 30, Instant::now());
+        let short = rendered(&board, 56, 30, Instant::now());
         assert!(
             line_with(&short, "● lead").contains("▾2 要対応1"),
             "{short}"
@@ -11727,7 +11880,7 @@ mod tests {
         for lang in [Lang::Ja, Lang::En] {
             board.lang = lang;
             let lines = board.render(80, 24, now);
-            let word = lang.pick("応答終了", "turn ended");
+            let word = lang.pick("応答終了", "response ended");
             let row = lines
                 .iter()
                 .find(|line| visible(line).contains("docs") && visible(line).contains(word))
@@ -11750,9 +11903,47 @@ mod tests {
         let flow = board.render(120, 40, now);
         let bar = flow
             .iter()
-            .find(|line| visible(line).contains("全員終了"))
+            .find(|line| visible(line).contains("全員 応答終了 1"))
             .unwrap_or_else(|| panic!("no return bar in {flow:#?}"));
-        assert_ne!(style_of(bar, "全員終了").0, green, "{bar:?}");
+        assert_ne!(style_of(bar, "全員 応答終了").0, green, "{bar:?}");
+    }
+
+    // R-5: 終了 means an exited worker on the board; the flow's return bar
+    // counts ended responses as 応答終了, apart from the exited.
+    #[test]
+    fn the_flow_bar_keeps_ended_responses_apart_from_exited_workers() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        let mut gone = worker(5, 1, "api", Some("finished"), 2);
+        gone.exit = serde_json::from_value(serde_json::json!({ "code": 0 })).unwrap();
+        board.update(vec![worker(4, 1, "docs", Some("finished"), 2), gone], now);
+        board.lang = Lang::Ja;
+        board.key(Key::Char('v'));
+        let flow: Vec<String> = board
+            .render(120, 40, now)
+            .iter()
+            .map(|l| visible(l))
+            .collect();
+        assert!(
+            flow.iter()
+                .any(|line| line.contains("全員 応答終了 1 · 終了 1 → ")),
+            "{flow:#?}"
+        );
+        assert!(
+            !flow.iter().any(|line| line.contains("全員終了")),
+            "{flow:#?}"
+        );
+        board.lang = Lang::En;
+        let flow: Vec<String> = board
+            .render(120, 40, now)
+            .iter()
+            .map(|l| visible(l))
+            .collect();
+        assert!(
+            flow.iter()
+                .any(|line| line.contains("all: response ended 1 · exited 1 → ")),
+            "{flow:#?}"
+        );
     }
 
     // BD-2: what a waiting worker asks was dim, the least visible text on
@@ -11770,8 +11961,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{cols}: {lines:#?}"));
             let orange = Some(ink_rgb(ORANGE));
             assert_eq!(style_of(row, "!"), (orange, true), "{cols}: {row:?}");
-            let state = if cols >= 80 { "承認待ち" } else { "承認" };
-            assert_eq!(style_of(row, state), (orange, true), "{cols}: {row:?}");
+            // L-1: whole at every width, never cut to 「承認」.
+            assert_eq!(style_of(row, "承認待ち"), (orange, true), "{cols}: {row:?}");
             assert_eq!(style_of(row, "ui det").0, None, "{cols}: {row:?}");
             // A worker at work keeps its detail dimmed.
             let working = lines

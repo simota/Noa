@@ -704,6 +704,8 @@ fn keybind_parser_rejects_missing_or_unknown_key() {
 fn agent_workflow_actions_round_trip_and_next_notification_has_a_shortcut() {
     for (action, command) in [
         ("session.next-notification", AppCommand::NextNotification),
+        ("session.rename", AppCommand::RenameSession),
+        ("approval-panel.show", AppCommand::ShowApprovalPanel),
         ("agent.compose-prompt", AppCommand::ComposePrompt),
         ("terminal.read-output", AppCommand::ReadOutput),
     ] {

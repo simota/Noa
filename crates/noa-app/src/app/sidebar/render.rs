@@ -1576,30 +1576,19 @@ mod tests {
 
     /// The chrome palette `select_palette` installs for `theme`, built
     /// without touching the process-wide active palette.
-    fn chrome_for(theme: &noa_render::Theme) -> crate::chrome::ChromePalette {
-        let base = if theme.is_light() {
-            crate::chrome::CHROME_LIGHT
-        } else {
-            crate::chrome::CHROME_DARK
-        };
-        crate::chrome::ChromePalette {
-            accent: noa_render::accent_on(
-                theme.ui_accent(),
-                &[base.bg, base.card, base.card_selected, base.band, base.pill],
-            ),
-            ..base
-        }
-    }
-
     // SB-9: every sidebar ink — chrome text, status hues, agent brands and
     // project-icon tints — reads at 4.5:1 on every ground a card shows, and
     // the current card's outline clears the 3:1 non-text floor, in every
-    // bundled theme, light and dark.
+    // bundled theme, light and dark, at every glass level, with the palette
+    // the app installs (R-7).
     #[test]
     fn every_bundled_theme_sidebar_ink_clears_the_contrast_floor() {
-        for (name, _) in noa_theme::THEMES {
+        for ((name, _), level) in noa_theme::THEMES
+            .iter()
+            .flat_map(|theme| noa_config::GlassLevel::ALL.map(|level| (theme, level)))
+        {
             let theme = crate::theme::resolve_theme(Some(name));
-            let chrome = chrome_for(&theme);
+            let chrome = crate::chrome::palette_for(&theme, level);
             let ink = SidebarInk::derive(theme.default_bg, chrome);
             let grounds = sidebar_card_grounds(theme.default_bg, chrome);
             let text = [
@@ -1633,11 +1622,11 @@ mod tests {
                 let ratio = worst(color);
                 assert!(
                     ratio >= 4.5 || ratio >= best - 0.01,
-                    "{name}: {role} {ratio:.2} (best {best:.2})"
+                    "{name} {level:?}: {role} {ratio:.2} (best {best:.2})"
                 );
             }
             let ratio = worst(ink.ring);
-            assert!(ratio >= 3.0, "{name}: selection ring {ratio:.2}");
+            assert!(ratio >= 3.0, "{name} {level:?}: selection ring {ratio:.2}");
         }
     }
 

@@ -783,6 +783,11 @@ fn emit_meta_row(
         text.push_str(&sgr_fg(tone));
         text.push_str(" · ");
         text.push_str(status.state.label());
+        if card.turn_unseen && status.state == noa_grid::AgentState::Finished {
+            text.push_str(&sgr_fg(ink.fg));
+            text.push_str(", ");
+            text.push_str(UNSEEN_LABEL);
+        }
     }
     if let Some(status) = card
         .agent_status
@@ -1531,6 +1536,26 @@ mod tests {
         assert!(runs[0].text.contains(&neutral), "{:?}", runs[0].text);
         assert!(!runs[0].text.contains(&sgr_fg(ink.red)));
         assert_eq!(status_indicator(&ink, status_dot(&card)).1, ink.dim);
+    }
+
+    // R-4: an ended turn nobody has read says so in a word and a glyph, in
+    // neutral tones: never red, never bold, never a lead.
+    #[test]
+    fn an_unseen_ended_turn_says_so_without_becoming_urgent() {
+        let mut card = store_card(false, "claude");
+        report(&mut card, noa_grid::AgentState::Finished, "");
+        card.turn_unseen = true;
+        let ink = test_ink();
+        let runs = meta_runs(&card, 2000);
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].bold);
+        let word = format!("response ended{}, unseen", sgr_fg(ink.fg));
+        assert!(runs[0].text.contains(&word), "{:?}", runs[0].text);
+        assert!(!runs[0].text.contains(&sgr_fg(ink.red)));
+        let (glyph, fg) = status_indicator(&ink, status_dot(&card));
+        assert_eq!(fg, ink.fg);
+        assert_ne!(glyph, status_indicator(&ink, StatusDot::Ended).0);
+        assert_eq!(card_status_rail(&ink, &card), None);
     }
 
     // SB-10: the cwd is fitted by display width to the room the row has

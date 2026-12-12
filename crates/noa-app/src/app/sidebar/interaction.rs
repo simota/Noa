@@ -143,6 +143,50 @@ impl App {
         }
     }
 
+    /// The focused session's card in `window_id`'s sidebar, if it lists one
+    /// (a float or a window with no sidebar has none).
+    pub(in crate::app) fn current_session_card(
+        &self,
+        window_id: WindowId,
+    ) -> Option<SessionCardId> {
+        if !self.window_sidebar_eligible(window_id) {
+            return None;
+        }
+        let state = self.windows.get(&window_id)?;
+        let card = Self::session_card_id(window_id, state.focused_pane);
+        self.sidebar_card_ids(window_id)
+            .contains(&card)
+            .then_some(card)
+    }
+
+    /// Rename Session… (SB-7): open the inline rename on the focused
+    /// session's card from the keyboard, showing the sidebar first when it
+    /// is hidden and scrolling the card into view.
+    pub(in crate::app) fn rename_current_session(&mut self) {
+        let Some(window_id) = self.focused else {
+            return;
+        };
+        let Some(card) = self.current_session_card(window_id) else {
+            return;
+        };
+        if !self.window_sidebar_visible(window_id)
+            && let Some(group) = self.windows.get(&window_id).map(|state| state.group)
+        {
+            self.set_group_sidebar_visible(group, true);
+        }
+        let inset = self.window_sidebar_inset_px(window_id);
+        let bounds = self.sidebar_layout_bounds(window_id, inset);
+        let metrics = self.sidebar_metrics(window_id);
+        let ids = self.sidebar_card_ids(window_id);
+        if let Some(index) = ids.iter().position(|id| *id == card)
+            && let Some(state) = self.windows.get_mut(&window_id)
+        {
+            state.sidebar_scroll =
+                metrics.scroll_to_show(bounds, ids.len(), index, state.sidebar_scroll);
+        }
+        self.start_sidebar_rename(window_id, card);
+    }
+
     /// Open the inline rename editor on `card` (FR-7 Rename), seeded with the
     /// name the card currently displays — including a shadowing tab title
     /// (tab-title REQ-TTL-11) — so a small correction doesn't require
@@ -520,7 +564,7 @@ fn palette_session_keywords(card: &SessionCard, lines: &CardLines) -> String {
         Some(AgentState::Permission) => "承認待ち 承認 許可 approve approval permission",
         Some(AgentState::Input) => "入力待ち 質問 返答 reply question input",
         Some(AgentState::Error) => "失敗 エラー failed failure",
-        Some(AgentState::Finished) => "終了 ended finished",
+        Some(AgentState::Finished) => "応答終了 終了 response ended finished",
         Some(AgentState::Running) => "実行中 作業中",
         None if card.attention => "通知あり 通知",
         None => "",

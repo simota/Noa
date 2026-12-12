@@ -341,7 +341,7 @@ impl Tasks {
             ("triage", "未仕分け"),
             ("active", "アクティブ"),
             ("backlog", "バックログ"),
-            ("review", "レビュー待ち"),
+            ("review", Workflow::InReview.label()),
             ("done", "完了・キャンセル"),
             ("pinned", "ピン留め"),
         ] {

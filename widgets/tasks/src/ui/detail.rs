@@ -12,12 +12,10 @@
 use noa_gpui_core::style::{AlignItems, FlexDirection, auto, length};
 use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, ScrollView, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
-use noa_gpui_scene::Color;
 
-use tasks::model::column::column;
 use tasks::model::types::{
-    AgentKind, AgentState, GhFailure, Isolation, IssueDetail, Liveness, Millis, ResultFact, RunId,
-    RunView, State, Task, TaskRef,
+    AgentKind, GhFailure, Isolation, IssueDetail, Liveness, Millis, ResultFact, RunId, RunView,
+    State, Task, TaskRef,
 };
 use tasks::related::{self, Related};
 use tasks::runs;
@@ -33,12 +31,9 @@ use super::organizer::Controls;
 use super::relations::{self, Summary};
 use super::style::{self, gap};
 use crate::chrome::emphasis::{self, Emphasis};
-use crate::chrome::look::{Look, state_mark};
+use crate::chrome::look::tone_ink;
 use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
-
-/// A problem's or a failure's colour.
-const PROBLEM: Color = Color::hex(0xff9f0a);
 
 pub(super) struct DetailLinks<'a> {
     pub artifacts: Option<&'a Related>,
@@ -75,21 +70,6 @@ pub(super) fn insert(
             ..style::fill()
         }),
     );
-    let col = column(task, runs.first().copied());
-
-    let head = tree.insert(Some(pane), Container::new(style::row(6.0)));
-    tree.insert(
-        Some(head),
-        Tag::new(task.r#ref.badge()).tone(style::source_tone(task.r#ref.source())),
-    );
-    state_mark(tree, head, Look::new(style::column_tone(col), col.label()));
-    tree.insert(
-        Some(pane),
-        Label::new(task.title.clone())
-            .font_size(crate::appearance::font(15.0))
-            .weight(crate::chrome::text::STRONG)
-            .wrap(true),
-    );
     if !task.labels.is_empty() {
         let labels = tree.insert(Some(pane), Container::wrapping_row(4.0, 4.0));
         for label in &task.labels {
@@ -102,7 +82,7 @@ pub(super) fn insert(
             Label::new(problem.clone())
                 .font_size(crate::appearance::font(12.0))
                 .wrap(true)
-                .color(PROBLEM),
+                .color(tone_ink(tree.theme(), Tone::Warning)),
         );
     }
 
@@ -206,7 +186,7 @@ pub(super) fn insert(
                 let age_label = tree.insert(
                     Some(pane),
                     Label::new(format!("{} · {}", comment.author, age(now, comment.at)))
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::appearance::font(12.0))
                         .color(Role::Muted),
                 );
                 style::remember_age(
@@ -225,7 +205,7 @@ pub(super) fn insert(
                 Label::new(format!("本文を読めません: {}", failure.reason()))
                     .font_size(crate::appearance::font(12.0))
                     .wrap(true)
-                    .color(PROBLEM),
+                    .color(tone_ink(tree.theme(), Tone::Warning)),
             );
         }
         (TaskRef::GitHub { .. }, None) if task.body.is_none() => {
@@ -292,11 +272,7 @@ fn insert_related(
                 }
                 buttons.push(("worktree の場所を開く", Intent::OpenWorktree(id.clone())));
                 Line {
-                    text: format!(
-                        "{id} · {} · {}",
-                        view.run.agent.command(),
-                        liveness(&view.liveness)
-                    ),
+                    text: format!("{id} · {} · {}", view.run.agent.command(), liveness(view)),
                     buttons,
                 }
             }
@@ -549,7 +525,7 @@ fn insert_run(
             "{} · {} · {}",
             run.agent.command(),
             age(now, run.started),
-            liveness(&view.liveness)
+            liveness(view)
         ))
         .font_size(crate::appearance::font(12.0))
         .weight(600),
@@ -559,7 +535,7 @@ fn insert_run(
         age_label,
         run.started,
         &format!("{} · ", run.agent.command()),
-        &format!(" · {}", liveness(&view.liveness)),
+        &format!(" · {}", liveness(view)),
     );
     let place = match &run.branch {
         Some(branch) => format!("{branch} · {}", run.workdir.display()),
@@ -568,7 +544,7 @@ fn insert_run(
     tree.insert(
         Some(frame),
         Label::new(place)
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::appearance::font(12.0))
             .wrap(true)
             .color(Role::Muted),
     );
@@ -646,7 +622,7 @@ fn insert_share(
             tree.insert(
                 Some(row),
                 Label::new(label)
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(crate::appearance::font(12.0))
                     .color(if status.failed() {
                         Role::Text
                     } else {
@@ -658,7 +634,7 @@ fn insert_share(
                 tree.insert(
                     Some(row),
                     Label::new(detail)
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::appearance::font(12.0))
                         .color(Role::Muted),
                 );
             }
@@ -689,19 +665,9 @@ fn insert_share(
     }
 }
 
-/// What a run's pane is doing, in a word.
-fn liveness(liveness: &Liveness) -> &'static str {
-    match liveness {
-        Liveness::Starting => "起動中",
-        Liveness::Alive { agent } => match agent {
-            None | Some(AgentState::Running) => "実行中",
-            Some(AgentState::Permission) => "許可待ち",
-            Some(AgentState::Input) => "入力待ち",
-            Some(AgentState::Finished) => "終了を報告",
-            Some(AgentState::Error) => "エラー",
-        },
-        Liveness::Gone => "終了",
-    }
+/// What a run's agent is doing, in the word the list and the search use.
+fn liveness(view: &RunView) -> &'static str {
+    tasks::workspace::agent_status(Some(view))
 }
 
 fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
@@ -798,8 +764,11 @@ mod tests {
         }
     }
 
+    /// The side pane top to bottom: the heading (title, id, states), then
+    /// the detail.
     fn shown(screen: &Tasks) -> Vec<String> {
         let mut out = Vec::new();
+        texts(&screen.tree, screen.planning.properties_host, &mut out);
         texts(&screen.tree, screen.detail_host, &mut out);
         out
     }
@@ -888,15 +857,18 @@ mod tests {
         assert!(screen.select("t-3", &mut text));
         screen.prepare(window(), &mut text);
         let list = shown(&screen);
-        assert_eq!(list[0], "ローカル");
-        assert!(list.contains(&"確認待ち".to_owned()), "{list:?}");
+        // The title first, then the id and the state, said once.
+        assert_eq!(list[0], "noa-tasks スキルの例を最新の形式にする");
+        assert_eq!(list[1], "t-3");
+        assert_eq!(list[2], "レビュー中");
+        assert_eq!(list.iter().filter(|t| *t == "レビュー中").count(), 1);
         assert!(list.contains(&"docs".to_owned()), "{list:?}");
         let body = at(&list, "手順と完了条件はこの本文に書きます。");
         let runs = at(&list, "実行 2");
         assert!(body < runs);
         // Newest first: claude 19 hours ago, then codex two days before.
-        let newest = at(&list, "claude · 19 時間前 · 終了");
-        let older = at(&list, "codex · 2 日前 · 終了");
+        let newest = at(&list, "claude · 19 時間前 · 報告ありで終了");
+        let older = at(&list, "codex · 2 日前 · 報告ありで終了");
         assert!(runs < newest && newest < older, "{list:?}");
         let report = at(&list, "SKILL.md の例を新しい見出しの形式に書き換えました。");
         assert!(newest < report && report < older);
@@ -910,7 +882,7 @@ mod tests {
         let (mut screen, _, mut text) = screen_on(view());
         assert!(screen.select("#12", &mut text));
         let list = shown(&screen);
-        assert_eq!(list[0], "#12");
+        assert_eq!(list[1], "#12");
         let body = at(&list, "タブを Cmd+Shift+[ / ] で左右に動かしたい。");
         let comments = at(&list, "コメント 1");
         let author = at(&list, "reviewer · 3 時間前");
@@ -1146,7 +1118,7 @@ mod tests {
         assert!(*tags.last().unwrap() < body);
         let branch = format!("task-{run}");
         let rows = [
-            format!("{run} · claude · 終了"),
+            format!("{run} · claude · 報告ありで終了"),
             format!("v2（現在） 1a2b3c4 · {branch}"),
             format!("v1 9f8e7d6 · {branch}"),
             format!("{review} · v2 · 承認"),

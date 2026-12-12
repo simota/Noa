@@ -5,7 +5,6 @@
 use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, auto, length};
 use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
-use noa_gpui_scene::Color;
 
 use tasks::model::types::Task;
 use tasks::readiness::{Relation, TaskGraph};
@@ -13,7 +12,8 @@ use tasks::workspace::Workflow;
 
 use super::organizer::{Action, Controls};
 use super::style;
-use crate::chrome::look::{Look, state_mark};
+use crate::chrome::look::{Look, state_mark, tone_ink};
+use crate::chrome::text::Text;
 
 #[derive(Debug, Default)]
 pub(super) struct Summary {
@@ -109,14 +109,15 @@ pub(super) fn insert(tree: &mut UiTree, host: WidgetId, summary: &Summary) -> Co
 
 fn readiness(tree: &mut UiTree, host: WidgetId, summary: &Summary) {
     if summary.ready {
-        state_mark(tree, host, Look::new(Tone::Success, "着手可能"));
+        state_mark(tree, host, Look::new(Tone::Success, "依存関係: 着手可能"));
     } else if let Some(reason) = &summary.blocked_reason {
+        let ink = tone_ink(tree.theme(), Tone::Warning);
         tree.insert(
             Some(host),
-            Label::new(reason)
-                .font_size(crate::appearance::font(12.0))
+            Text::Note
+                .label(format!("依存関係: {reason}"))
                 .wrap(true)
-                .color(Color::hex(0xff9f0a)),
+                .color(ink),
         );
     }
 }
@@ -232,7 +233,7 @@ fn muted(tree: &mut UiTree, host: WidgetId, value: impl Into<String>) {
     tree.insert(
         Some(host),
         Label::new(value)
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::appearance::font(12.0))
             .wrap(true)
             .color(Role::Muted),
     );
@@ -341,7 +342,7 @@ mod tests {
         texts(&tree, host, &mut labels);
         assert!(labels.contains(&"前提を確認済み".into()));
         assert!(labels.contains(&"キャンセル".into()));
-        assert!(labels.contains(&"着手可能".into()));
+        assert!(labels.contains(&"依存関係: 着手可能".into()));
         assert!(!labels.contains(&"完了".into()));
     }
 

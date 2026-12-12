@@ -43,7 +43,7 @@ use noa_gpui_core::{
     Appearance, Event, Key, Message, Modifiers, Role, Style, Theme, UiTree, WidgetId,
 };
 use noa_gpui_platform::Screen;
-use noa_gpui_scene::{Color, Size};
+use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
 use tasks::auto_assign::AutoRecord;
@@ -216,7 +216,6 @@ const SOURCES: [(&str, Option<Source>); 4] = [
 ];
 /// The label filter's first choice.
 const ALL_LABELS: &str = "すべてのラベル";
-const FAILURE: Color = Color::hex(0xff9f0a);
 const NOTICE: &str = "お知らせ";
 const GITHUB_FAILED: &str = "GitHub の取得に失敗";
 const STATUS_SENTENCE: (f32, f32) = (0.0, 360.0);

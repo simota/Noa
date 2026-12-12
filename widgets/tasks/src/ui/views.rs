@@ -304,7 +304,7 @@ pub(super) fn timeline(
         tree.insert(
             Some(item),
             Label::new(word)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .color(Role::Muted),
         );
     }
@@ -343,7 +343,7 @@ pub(super) fn timeline(
             tree.insert(
                 Some(at),
                 Label::new(dates::month_day(*day))
-                    .font_size(crate::appearance::font(10.0))
+                    .font_size(crate::appearance::font(12.0))
                     .color(Role::Muted),
             );
         }
@@ -518,7 +518,7 @@ pub(super) fn calendar(
         tree.insert(
             Some(cell),
             Label::new(name)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .color(Role::Muted),
         );
     }
@@ -597,7 +597,7 @@ pub(super) fn calendar(
             tree.insert(
                 Some(cell),
                 Label::new(dates::day_of(day).day.to_string())
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(crate::appearance::font(12.0))
                     .weight(if today {
                         crate::chrome::text::STRONG
                     } else {
@@ -641,14 +641,14 @@ pub(super) fn calendar(
                 tree.insert(
                     Some(pressed),
                     Label::new(mark)
-                        .font_size(crate::appearance::font(10.0))
+                        .font_size(crate::appearance::font(12.0))
                         .color(color),
                 );
                 let host = tree.insert(Some(pressed), Container::new(grow()));
                 tree.insert(
                     Some(host),
                     Label::new(title_of(item.task()))
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::appearance::font(12.0))
                         .max_lines(1),
                 );
                 rows.push((pressed, item.task().clone()));

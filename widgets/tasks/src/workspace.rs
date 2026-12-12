@@ -617,25 +617,29 @@ pub fn needs_attention(last: Option<&RunView>) -> bool {
     })
 }
 
-/// A searchable description, separate from the person's workflow.
+/// What the last run's agent is doing, in the one word every view shows
+/// for it (and searches), separate from the person's workflow.
 pub fn agent_status(last: Option<&RunView>) -> &'static str {
-    match last.map(|run| &run.liveness) {
-        None => "未実行",
-        Some(Liveness::Starting) => "起動中",
-        Some(Liveness::Alive {
+    let Some(run) = last else {
+        return "未実行";
+    };
+    match &run.liveness {
+        Liveness::Starting => "起動中",
+        Liveness::Alive {
             agent: Some(AgentState::Permission),
-        }) => "許可待ち",
-        Some(Liveness::Alive {
+        } => "許可待ち",
+        Liveness::Alive {
             agent: Some(AgentState::Input),
-        }) => "入力待ち",
-        Some(Liveness::Alive {
+        } => "入力待ち",
+        Liveness::Alive {
             agent: Some(AgentState::Error),
-        }) => "失敗",
-        Some(Liveness::Alive {
+        } => "エラー",
+        Liveness::Alive {
             agent: Some(AgentState::Finished),
-        }) => "実行終了",
-        Some(Liveness::Alive { .. }) => "実行中",
-        Some(Liveness::Gone) => "ペイン終了",
+        } => "実行終了",
+        Liveness::Alive { .. } => "実行中",
+        Liveness::Gone if matches!(run.result, ResultFact::Missing) => "報告なしで終了",
+        Liveness::Gone => "報告ありで終了",
     }
 }
 
@@ -1469,6 +1473,34 @@ mod tests {
 
     fn local_ref(id: &str) -> TaskRef {
         TaskRef::Local(id.into())
+    }
+
+    /// The board's column and the workflow it derives are one state, so
+    /// they are one word (`docs/WIDGET_USABILITY.md` UI rule 3).
+    #[test]
+    fn a_column_is_named_as_the_workflow_it_derives() {
+        let open = local("t-1", "Open");
+        let mut closed = local("t-2", "Closed");
+        closed.state = State::Closed;
+        let runs = [
+            None,
+            Some(run_view(
+                &open.r#ref,
+                Liveness::Alive { agent: None },
+                ResultFact::Missing,
+            )),
+            Some(run_view(&open.r#ref, Liveness::Gone, ResultFact::Missing)),
+        ];
+        let mut seen = BTreeSet::new();
+        for task in [&open, &closed] {
+            for last in &runs {
+                let col = column(task, last.as_ref());
+                let derived = effective_workflow(task, last.as_ref(), &TaskMeta::default());
+                assert_eq!(col.label(), derived.label(), "{col:?}");
+                seen.insert(col);
+            }
+        }
+        assert_eq!(seen.len(), Column::ALL.len());
     }
 
     #[test]

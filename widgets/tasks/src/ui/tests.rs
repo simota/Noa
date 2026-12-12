@@ -152,7 +152,7 @@ fn ac04_four_columns_in_order() {
         .iter()
         .map(|c| labels_under(&screen.tree, *c)[0].clone())
         .collect();
-    assert_eq!(heads, ["未着手", "実行中", "確認待ち", "完了"]);
+    assert_eq!(heads, ["未着手", "進行中", "レビュー中", "完了"]);
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn ac04_cards_carry_their_source_badge() {
     for (id, r) in &screen.cards {
         let labels = labels_under(&screen.tree, *id);
         let badge = match r {
-            TaskRef::Local(_) => "ローカル".to_owned(),
+            TaskRef::Local(id) => id.clone(),
             TaskRef::GitHub { number, .. } => format!("#{number}"),
             TaskRef::Code { path, .. } => path.rsplit('/').next().unwrap().to_owned(),
         };
@@ -253,7 +253,7 @@ fn ac04_a_broken_local_file_shows_its_problem() {
         .unwrap();
     assert!(self::shown(&screen)[Column::Todo as usize].contains(&broken));
     let labels = labels_under(&screen.tree, card_of(&screen, &broken));
-    assert_eq!(labels[0], "ローカル");
+    assert_eq!(labels[0], "t-5");
     assert!(labels.contains(&problem), "{labels:?}");
 }
 

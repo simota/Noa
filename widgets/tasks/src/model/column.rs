@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn ac01_columns_are_labelled_in_order() {
         let labels: Vec<_> = Column::ALL.iter().map(|c| c.label()).collect();
-        assert_eq!(labels, ["未着手", "実行中", "確認待ち", "完了"]);
+        assert_eq!(labels, ["未着手", "進行中", "レビュー中", "完了"]);
     }
 
     fn passes(tasks: &[Task], filter: &Filter) -> Vec<String> {
@@ -161,7 +161,7 @@ mod tests {
             source: Some(Source::Local),
             ..Filter::default()
         };
-        assert_eq!(passes(&tasks, &local_only), ["ローカル Fix Resize"]);
+        assert_eq!(passes(&tasks, &local_only), ["t-1700000000000 Fix Resize"]);
         let github = Filter {
             source: Some(Source::GitHub),
             ..Filter::default()
@@ -177,7 +177,10 @@ mod tests {
             ..Filter::default()
         };
         assert_eq!(passes(&tasks, &label("enhancement")), ["#12 Add search"]);
-        assert_eq!(passes(&tasks, &label("BUG")), ["ローカル Fix Resize"]);
+        assert_eq!(
+            passes(&tasks, &label("BUG")),
+            ["t-1700000000000 Fix Resize"]
+        );
         assert!(passes(&tasks, &label("enh")).is_empty());
 
         let text = |t: &str| Filter {
@@ -185,10 +188,16 @@ mod tests {
             ..Filter::default()
         };
         // Title, case-insensitive.
-        assert_eq!(passes(&tasks, &text("resize")), ["ローカル Fix Resize"]);
+        assert_eq!(
+            passes(&tasks, &text("resize")),
+            ["t-1700000000000 Fix Resize"]
+        );
         assert_eq!(passes(&tasks, &text("  CRASH ")), ["#120 Crash on start"]);
         // A local id.
-        assert_eq!(passes(&tasks, &text("T-1700")), ["ローカル Fix Resize"]);
+        assert_eq!(
+            passes(&tasks, &text("T-1700")),
+            ["t-1700000000000 Fix Resize"]
+        );
         // An issue's #N (and the start of a longer number).
         assert_eq!(
             passes(&tasks, &text("#12")),

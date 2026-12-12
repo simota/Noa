@@ -141,7 +141,7 @@ fn insert_card(
                 run.run.agent.command(),
                 age(now, run.run.started)
             ))
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::appearance::font(12.0))
             .color(Role::Muted)
             .wrap(true),
         );
@@ -170,7 +170,7 @@ fn insert_card(
         tree.insert(
             Some(pressed),
             Label::new(problem.clone())
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .weight(600)
                 .wrap(true),
         );

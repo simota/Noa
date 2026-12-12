@@ -358,6 +358,9 @@ pub(super) struct WindowState {
     /// (`zoom_tab_title`). `title` stays the raw resolved title; this mirror
     /// is what `refresh_window_title` compares `zoomed.is_some()` against.
     pub(super) title_zoom_mark: bool,
+    /// Whether the label last pushed for this tab carried
+    /// [`super::helpers::WAIT_TAB_MARK`] (a pane waits on the person).
+    pub(super) title_wait_mark: bool,
     /// A user-set tab title (tab-title REQ-TTL-2/5). While `Some`, it masks
     /// the shell-driven title on the native tab label and overview tile;
     /// `Terminal.title` keeps tracking OSC 0/2 underneath so clearing the

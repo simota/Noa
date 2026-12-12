@@ -247,7 +247,7 @@ impl App {
                     .filter(|title| !title.is_empty())
                     .unwrap_or("Noa");
                 let zoomed = state.is_some_and(|state| state.zoomed.is_some());
-                zoom_tab_title(title, zoomed).into_owned()
+                tab_label(title, zoomed, self.tab_waits_on_person(*id)).into_owned()
             })
             .collect();
         Some((titles, active))

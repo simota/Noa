@@ -703,6 +703,7 @@ impl App {
                 background_tab: false,
                 title: "Noa".to_string(),
                 title_zoom_mark: false,
+                title_wait_mark: false,
                 proxy_icon_cwd: None,
                 last_touchpad_stage: 0,
                 auto_approve_enabled,

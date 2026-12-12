@@ -2535,6 +2535,18 @@ fn zoom_tab_title_never_doubles_the_mark() {
     assert_eq!(zoom_tab_title(&marked, false), marked.as_str());
 }
 
+// TAB-1: a tab with a pane that waits on the person says so in its label,
+// in front of the zoom mark, and never twice.
+#[test]
+fn tab_label_marks_a_waiting_tab_before_the_zoom_mark() {
+    assert_eq!(tab_label("api", false, true), "! api");
+    assert_eq!(tab_label("api", true, true), "! \u{2922} api");
+    assert_eq!(tab_label("api", true, false), "\u{2922} api");
+    assert_eq!(tab_label("api", false, false), "api");
+    let marked = tab_label("api", false, true).into_owned();
+    assert_eq!(tab_label(&marked, false, true), marked.as_str());
+}
+
 #[test]
 fn title_push_needed_fires_on_a_raw_title_or_a_mark_change() {
     // Steady state: nothing to push.

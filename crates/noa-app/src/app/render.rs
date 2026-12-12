@@ -330,23 +330,27 @@ impl App {
         }) else {
             return;
         };
+        let waiting = self.tab_waits_on_person(window_id);
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
         // The zoom mark is a label decoration: `state.title` keeps the raw
         // resolved title, `title_zoom_mark` mirrors what was pushed.
         let zoomed = state.zoomed.is_some();
-        if title_push_needed(&state.title, &title, state.title_zoom_mark, zoomed) {
+        if title_push_needed(&state.title, &title, state.title_zoom_mark, zoomed)
+            || state.title_wait_mark != waiting
+        {
             // A tab behind another in a shared OS window (`linux_tabs`) owns
             // only its tab bar label, which the front tab paints (from the
             // raw title and `zoomed`, so only the mirrors move here).
             if state.background_tab {
                 state.title = title;
                 state.title_zoom_mark = zoomed;
+                state.title_wait_mark = waiting;
                 state.window.request_redraw();
                 return;
             }
-            let label = zoom_tab_title(&title, zoomed);
+            let label = tab_label(&title, zoomed, waiting);
             state.window.set_title(&label);
             // `set_title` alone updates the titlebar but not an already-laid-out
             // native tab button (AppKit caches its label at layout time), so
@@ -356,7 +360,20 @@ impl App {
             crate::macos_window::set_native_tab_title(&state.window, &label);
             state.title = title;
             state.title_zoom_mark = zoomed;
+            state.title_wait_mark = waiting;
         }
+    }
+
+    /// Whether any pane of `window_id` (its floats included) runs an agent
+    /// that waits on the person: approval, a reply, or an error.
+    pub(super) fn tab_waits_on_person(&self, window_id: WindowId) -> bool {
+        self.windows.get(&window_id).is_some_and(|state| {
+            state.surfaces.keys().any(|pane_id| {
+                self.session_store
+                    .get(&Self::session_card_id(window_id, *pane_id))
+                    .is_some_and(|card| card.agent_needs_attention())
+            })
+        })
     }
 
     /// The title `window_id`'s tab shows with `title_override`, or, with

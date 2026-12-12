@@ -198,6 +198,22 @@ pub(crate) fn zoom_tab_title(title: &str, zoomed: bool) -> std::borrow::Cow<'_, 
     }
 }
 
+/// Prefix of a tab whose panes include one that waits on the person
+/// (approval, a reply, an error): a text glyph, so a background tab says it
+/// without colour and through the one title channel the zoom mark uses.
+pub(crate) const WAIT_TAB_MARK: &str = "! ";
+
+/// `title` as a tab shows it: [`WAIT_TAB_MARK`] first while a pane waits on
+/// the person, then the zoom mark ([`zoom_tab_title`]).
+pub(crate) fn tab_label(title: &str, zoomed: bool, waiting: bool) -> std::borrow::Cow<'_, str> {
+    let zoomed = zoom_tab_title(title, zoomed);
+    if waiting && !zoomed.starts_with(WAIT_TAB_MARK) {
+        std::borrow::Cow::Owned(format!("{WAIT_TAB_MARK}{zoomed}"))
+    } else {
+        zoomed
+    }
+}
+
 /// Whether `refresh_window_title` must push a label: the raw resolved title
 /// changed against the applied mirror (`tab_title_update`), or the zoom mark
 /// the pushed label carries no longer matches the zoom state. Zoom toggles

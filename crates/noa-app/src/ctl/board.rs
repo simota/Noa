@@ -594,6 +594,9 @@ pub(crate) struct Board {
     /// When the first listing was taken: a state found then has held since.
     opened: Option<Instant>,
     activity: lens::Activity,
+    /// What each worker's checkout changed, for the Matrix lens, from git
+    /// run off the drawing path.
+    worktrees: lens::Worktrees,
 }
 
 impl Board {
@@ -642,6 +645,7 @@ impl Board {
             tl_io: Vec::new(),
             opened: None,
             activity: lens::Activity::default(),
+            worktrees: lens::Worktrees::default(),
         }
     }
 
@@ -5083,6 +5087,7 @@ fn run_until_quit(
         }
         // Journals and result files, at most every few seconds (D18).
         dirty |= board.refresh_files(now);
+        dirty |= board.refresh_worktrees(now);
         // A connection opened again may reach a Noa that differs in what
         // it serves.
         board.timeline.unsupported = !client.supports_board_timeline();

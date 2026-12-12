@@ -17,6 +17,7 @@ mod swimlane;
 mod treemap;
 
 pub(super) use heatmap::Activity;
+pub(super) use matrix::Worktrees;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lens {

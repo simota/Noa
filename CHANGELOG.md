@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.38] - 2026-12-12
+
+The board gains ten views, and the board, the app's surfaces and every
+widget read, confirm and fail the same way on a light theme as on a dark
+one.
+
+### Added
+
+- The board switches between views with `v` / `V` and `--view`: Mission
+  Control, Kanban, Swimlane, Matrix, Heat map, Orbit, DAG, Metro, Signal
+  and Treemap, beside the list and the flow. (#364)
+- Every widget has a screen for loading, empty, no match, failed and
+  offline. (#365)
+
+### Changed
+
+- The board draws in inks worked out from the colours the terminal
+  reports, so its text holds 4.5:1 and its rules 3:1 on a light theme.
+  (#365)
+- The board's close confirmation wraps instead of being cut to one line,
+  its header shortens in a narrow pane, and a row that waits on a person
+  is bold and shows more of what it asks. (#365)
+- The sidebar, palette, settings cards, overlays and approval panel share
+  state wording, empty and failed states and focus return. (#365)
+- Widgets hold their layout at 720×640 and at 150% scale. (#365)
+- Agent Dashboard: pressing `X` twice no longer ends a single agent, and
+  "end all" acts only on the rows shown under Ended. (#365)
+- Agent Usage draws the limit history with its own chart. (#365)
+- A widget snapshot takes scripted input (`--keys`, `--click`) on demo
+  data only. (#365)
+
+### Fixed
+
+- A widget's confirmation no longer fires on a default Return, or on the
+  second press of the key that armed it. (#365)
+- Counts, names and targets in a confirmation come from one list, so what
+  is named is what is acted on. (#365)
+
 ## [0.9.37] - 2026-12-12
 
 The factory runs its units side by side and merges only what its checks

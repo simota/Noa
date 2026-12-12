@@ -1665,10 +1665,7 @@ mod tests {
             sidebar_card_fill_opacity(false),
             SIDEBAR_CARD_STATIC_FILL_OPACITY
         );
-        assert_eq!(
-            sidebar_card_fill_opacity(true),
-            SIDEBAR_CARD_FILLED_OPACITY
-        );
+        assert_eq!(sidebar_card_fill_opacity(true), SIDEBAR_CARD_FILLED_OPACITY);
         assert_eq!(sidebar_card_fill_opacity(false), 0.0);
         assert_eq!(sidebar_card_fill_opacity(true), 1.0);
     }

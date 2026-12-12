@@ -1081,7 +1081,10 @@ mod tests {
         let mut palette = [Rgb::new(0, 0, 0); 256];
         palette[5] = Rgb::new(50, 60, 70);
         let ink = test_ink();
-        assert_eq!(resolve_preview_color(Color::Default, &palette, &ink), ink.dim);
+        assert_eq!(
+            resolve_preview_color(Color::Default, &palette, &ink),
+            ink.dim
+        );
         assert_eq!(
             resolve_preview_color(Color::Palette(5), &palette, &ink),
             Rgb::new(50, 60, 70)
@@ -1504,7 +1507,12 @@ mod tests {
         assert!(rest.text.ends_with('\u{2026}'), "{:?}", rest.text);
         let wide = meta_runs(&card, 2000);
         let all: String = wide.iter().map(|run| run.text.as_str()).collect();
-        for part in ["AUTO ON", "Claude Code", "Bash: cargo test", "feature/a-long-branch"] {
+        for part in [
+            "AUTO ON",
+            "Claude Code",
+            "Bash: cargo test",
+            "feature/a-long-branch",
+        ] {
             assert!(all.contains(part), "{part} missing from {all:?}");
         }
     }

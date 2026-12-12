@@ -956,10 +956,7 @@ fn the_palette_card_stays_inside_a_narrow_pane() {
     assert!(layout.card_x >= 0.0, "{}", layout.card_x);
     assert!(layout.card_x + layout.card_w <= pane.w, "{}", layout.card_w);
     let wide = super::model::PaletteCardLayout::new(
-        PaneRectPt {
-            w: 1200.0,
-            ..pane
-        },
+        PaneRectPt { w: 1200.0, ..pane },
         &palette_snapshot(0),
     );
     assert_eq!(wide.card_w, PALETTE_WIDTH);

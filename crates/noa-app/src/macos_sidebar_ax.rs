@@ -432,8 +432,7 @@ mod imp {
                 return;
             }
             let text = NSString::from_str(text);
-            let _: () =
-                msg_send![dict, setObject: &*text, forKey: NSAccessibilityAnnouncementKey];
+            let _: () = msg_send![dict, setObject: &*text, forKey: NSAccessibilityAnnouncementKey];
             let _: () = msg_send![dict, setObject: priority, forKey: NSAccessibilityPriorityKey];
             NSAccessibilityPostNotificationWithUserInfo(
                 app,

@@ -2169,8 +2169,14 @@ mod tests {
             Some(notified)
         );
         store.clear_bell_for_card(notified);
-        assert_eq!(store.next_notification(&windows, Some(notified)), Some(approving));
-        assert_eq!(store.next_notification(&windows, Some(approving)), Some(bell));
+        assert_eq!(
+            store.next_notification(&windows, Some(notified)),
+            Some(approving)
+        );
+        assert_eq!(
+            store.next_notification(&windows, Some(approving)),
+            Some(bell)
+        );
     }
 
     #[test]

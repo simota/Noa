@@ -190,12 +190,11 @@ impl App {
                 id,
                 status: Some(status),
                 ..
-            } if status.state.needs_attention() => {
-                self.session_store
-                    .get(id)
-                    .filter(|card| card.agent_status.as_ref() != Some(status))
-                    .map(|_| *id)
-            }
+            } if status.state.needs_attention() => self
+                .session_store
+                .get(id)
+                .filter(|card| card.agent_status.as_ref() != Some(status))
+                .map(|_| *id),
             _ => None,
         };
         // panel-metrics-view FR-7: a metrics tick refreshes the open
@@ -306,13 +305,23 @@ impl App {
             };
             let selected = Self::session_card_id(window_id, state.focused_pane);
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (inset, state.sidebar_scroll, state.window.inner_size().height).hash(&mut hasher);
+            (
+                inset,
+                state.sidebar_scroll,
+                state.window.inner_size().height,
+            )
+                .hash(&mut hasher);
             (selected.window_id.0, selected.pane_id.get()).hash(&mut hasher);
             for id in &ids {
                 (id.window_id.0, id.pane_id.get()).hash(&mut hasher);
                 if let Some(card) = self.session_store.get(id) {
                     (card.display_name(), &card.cwd, &card.branch, &card.process).hash(&mut hasher);
-                    (card.attention, card.unread_bell, card.busy, card.auto_approve_enabled)
+                    (
+                        card.attention,
+                        card.unread_bell,
+                        card.busy,
+                        card.auto_approve_enabled,
+                    )
                         .hash(&mut hasher);
                     card.agent_status
                         .as_ref()
@@ -330,9 +339,9 @@ impl App {
                 crate::macos_sidebar_ax::AxSidebar::default()
             } else {
                 let bounds = self.sidebar_layout_bounds(window_id, inset);
-                let layout = self
-                    .sidebar_metrics(window_id)
-                    .layout(bounds, &ids, state.sidebar_scroll);
+                let layout =
+                    self.sidebar_metrics(window_id)
+                        .layout(bounds, &ids, state.sidebar_scroll);
                 let home = std::env::var("HOME").ok();
                 let now = crate::localtime::wall_clock_now();
                 let cards = layout
@@ -352,7 +361,12 @@ impl App {
                     })
                     .collect();
                 crate::macos_sidebar_ax::AxSidebar {
-                    band: Some(PaneRectApp::new(0, 0, inset, state.window.inner_size().height)),
+                    band: Some(PaneRectApp::new(
+                        0,
+                        0,
+                        inset,
+                        state.window.inner_size().height,
+                    )),
                     new_button: Some(layout.new_button),
                     cards,
                 }

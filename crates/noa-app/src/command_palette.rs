@@ -344,7 +344,9 @@ pub(crate) fn command_palette_keywords_ja(command: AppCommand) -> &'static str {
         AppCommand::CheckpointScrollback => "スクロールバック 保存 チェックポイント",
         AppCommand::PipeScrollbackToPager => "スクロールバック ページャ 履歴",
         AppCommand::Terminal(TerminalAction::Clear) => "画面 消去 クリア",
-        AppCommand::Terminal(TerminalAction::ClearScrollback) => "スクロールバック 消去 クリア 履歴",
+        AppCommand::Terminal(TerminalAction::ClearScrollback) => {
+            "スクロールバック 消去 クリア 履歴"
+        }
         AppCommand::Terminal(TerminalAction::SelectAll) => "すべて選択 全選択",
         AppCommand::FontSize(FontSizeAction::Increase) => "文字 拡大 フォント 大きく",
         AppCommand::FontSize(FontSizeAction::Decrease) => "文字 縮小 フォント 小さく",
@@ -574,7 +576,9 @@ pub(crate) const UNAVAILABLE_SUFFIX: &str = " (unavailable here)";
 /// Enter will change from (PAL-1). `None` for a command without one.
 pub(crate) fn toggle_state_title(command: AppCommand, on: bool) -> Option<&'static str> {
     match (command, on) {
-        (AppCommand::ToggleAutoApprove, false) => Some("Toggle Auto Approve for This Tab (now off)"),
+        (AppCommand::ToggleAutoApprove, false) => {
+            Some("Toggle Auto Approve for This Tab (now off)")
+        }
         (AppCommand::ToggleAutoApprove, true) => Some("Toggle Auto Approve for This Tab (now on)"),
         (AppCommand::ToggleSidebar, false) => Some("Toggle Sidebar (now hidden)"),
         (AppCommand::ToggleSidebar, true) => Some("Toggle Sidebar (now shown)"),
@@ -1985,7 +1989,11 @@ mod session_and_state_tests {
     fn a_japanese_state_word_finds_the_session() {
         let mut palette = CommandPalette::open_with_sessions(
             default_palette_entries(),
-            vec![session(3, "reply needed \u{2014} api (Codex)", "入力待ち 質問")],
+            vec![session(
+                3,
+                "reply needed \u{2014} api (Codex)",
+                "入力待ち 質問",
+            )],
         );
         palette.push_text("入力待ち");
         assert_eq!(palette.selected_session(), Some(session(3, "", "").card));
@@ -2000,13 +2008,22 @@ mod session_and_state_tests {
             vec![session(1, "a", ""), session(2, "b", "")],
         );
         let items = palette.items();
-        assert!(matches!(items[0], PaletteItem::Header(CommandCategory::Sessions)));
+        assert!(matches!(
+            items[0],
+            PaletteItem::Header(CommandCategory::Sessions)
+        ));
         assert!(matches!(items[1], PaletteItem::Session { .. }));
         assert!(matches!(items[2], PaletteItem::Session { .. }));
-        assert!(matches!(items[3], PaletteItem::Header(CommandCategory::Agents)));
+        assert!(matches!(
+            items[3],
+            PaletteItem::Header(CommandCategory::Agents)
+        ));
         assert!(matches!(
             items[4],
-            PaletteItem::Entry { command: AppCommand::NextNotification, .. }
+            PaletteItem::Entry {
+                command: AppCommand::NextNotification,
+                ..
+            }
         ));
         assert_eq!(palette.selected(), 1);
     }

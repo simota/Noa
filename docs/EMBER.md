@@ -217,7 +217,7 @@ codex's directory prompt in a new worktree will show up as 要確認.
 The header names Ember and the agent it runs on, with the scope picker on the
 right. Below it, four pages in a horizontal tab bar: conversation, activity
 (アクティビティ), memory and settings. The activity tab adds **要確認 N** while
-runs in the scope need you. The status bar at the bottom spans the window and
+runs in the scope need you; a search does not change that count. The status bar at the bottom spans the window and
 always shows the current notice, with **デモ** or **未接続** before it. The
 conversation uses a centered reading column, with your messages on the right
 and Ember's on the left; the recent activity cards come before the messages, so
@@ -252,9 +252,14 @@ after its title, before the details.
 **＋ 新しい依頼** opens the request form above the list; it opens by itself when
 the scope has no requests, and it stays open while it holds a draft. Memory
 keeps its form above the saved memories. Deleting a request, a memory or a
-scope's history first shows what will be removed; the red button names it
-(**依頼と成果物を削除**, **記憶を削除**, **会話と依頼を削除**), and **戻る** or Esc
-returns focus to the control that opened it.
+scope's history first shows what will be removed: the request's title (or the
+memory's text, or the scope), with its id when another one reads the same. The
+red button names the action (**依頼と成果物を削除**, **記憶を削除**,
+**会話と依頼を削除**) and, for assistive technology, the same target. The
+confirmation opens with the focus on **戻る**, so Space (or a key held down)
+cancels it; Return never confirms. Changing the page or the scope, or the target
+going away, closes it without deleting, and one press of the red button sends
+the deletion once. **戻る** or Esc returns focus to the control that opened it.
 
 Both Conversation and Activity have a search: **会話を検索** / **依頼を検索** (or
 ⌘F) opens a field with **検索** (Return) and **解除** (Esc), which clears the
@@ -263,7 +268,9 @@ Search looks through the selected scope's saved content, including messages
 outside the visible page. Space-separated terms must all match; English case
 is ignored, and Japanese text is matched as written. Activity searches the
 objective, answer, error and artifact title together with the selected status
-and archived-run filters. Search does not send text to an agent.
+and archived-run filters. When the search hides runs that need you, a line under
+it says how many (**要確認 N件**) with **検索を解除して要確認を表示**, which clears the
+search and selects the 要確認 filter. Search does not send text to an agent.
 
 The conversation-first layout takes design cues from
 [dots](https://learn.chatgpt.com/docs/dots): a named assistant, ongoing

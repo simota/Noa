@@ -1525,6 +1525,43 @@ fn at_150_percent_neighbouring_verifier_columns_keep_a_gap_or_stack() {
     assert!(grids > 0);
 }
 
+#[test]
+fn at_150_percent_the_image_comparison_and_why_it_is_off_stay_whole_in_every_width() {
+    if !at_large_text(
+        "ui::tests::at_150_percent_the_image_comparison_and_why_it_is_off_stay_whole_in_every_width",
+    ) {
+        return;
+    }
+    let mut screen = Verify::demo().with_view(Some(CenterTab::Evidence), None);
+    let mut text = TextStore::new(Default::default());
+    for width in (SMALLEST.0 as u32..=1440).step_by(20) {
+        lay_out_with_text(&mut screen, (width as f32, 800.0), &mut text);
+        let pane = screen.tree.window_rect(screen.center_host).unwrap();
+        let compare = widget_for(&screen, &Action::PreviewImages).unwrap();
+        let button = screen.tree.window_rect(compare).unwrap();
+        assert!(
+            button.x >= pane.x - 0.5 && button.right() <= pane.right() + 0.5,
+            "{width} px: {button:?} in {pane:?}"
+        );
+        let cut: Vec<String> = cut_off(&screen, screen.center_host)
+            .into_iter()
+            .map(|id| {
+                let rect = screen.tree.window_rect(id).unwrap();
+                let what = labels_under(&screen.tree, id).join(" ");
+                format!("{what} {rect:?} past {}", pane.right())
+            })
+            .collect();
+        assert_eq!(cut, Vec::<String>::new(), "{width} px");
+        let shown = labels_under(&screen.tree, screen.center_host);
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.starts_with("保存済みの検証でのみ比較できます")),
+            "{width} px: {shown:?}"
+        );
+    }
+}
+
 /// Runs the test `name` again in a child process whose saved text scale is
 /// 150 % (the scale is read once per process); `true` in that child.
 fn at_large_text(name: &str) -> bool {

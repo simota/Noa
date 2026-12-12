@@ -270,7 +270,8 @@ pub(super) fn mark_time(t_ms: u64) -> String {
     out
 }
 
-/// A re-run compares exit codes, never the command's output.
+/// A re-run compares exit codes, never the command's output. Why one was
+/// not run is its own line ([`rerun_details`]): it may be long.
 pub(super) fn rerun_text(item: &Evidence) -> Option<String> {
     Some(match item.rerun.as_ref()? {
         Rerun::Matched { exit, .. } => format!("↻ 終了コード一致（{exit}）"),
@@ -279,7 +280,7 @@ pub(super) fn rerun_text(item: &Evidence) -> Option<String> {
             None => "≠ 再実行の終了コードを取得できず".to_owned(),
         },
         Rerun::TimedOut { .. } => "⏱ 再実行が時間切れ".to_owned(),
-        Rerun::NotRun { why, .. } => format!("– 再実行されず: {why}"),
+        Rerun::NotRun { .. } => "– 再実行されず".to_owned(),
     })
 }
 
@@ -330,12 +331,14 @@ pub(super) fn rerun_details(tree: &mut UiTree, parent: WidgetId, item: &Evidence
             Tone::Neutral
         },
     );
-    if matches!(rerun, Rerun::Matched { .. } | Rerun::Differed { .. }) {
-        note(
+    match rerun {
+        Rerun::Matched { .. } | Rerun::Differed { .. } => note(
             tree,
             column,
             "出力内容は未比較（ウィジェットは終了コードだけを比較します）",
-        );
+        ),
+        Rerun::NotRun { why, .. } => note(tree, column, format!("理由: {why}")),
+        Rerun::TimedOut { .. } => {}
     }
 }
 
@@ -560,7 +563,7 @@ pub(super) fn insert(
         session.evidence.len()
     };
     caption(tree, top, format!("表示 {} / 全 {all}", shown.len()));
-    super::preview::control(tree, top, preview, actions);
+    let why_not = super::preview::control(tree, top, preview, actions);
     // Offered while some condition applies: with none, it would do nothing.
     if focus.is_none() && *filters != Filters::default() {
         let clear = tree.insert(
@@ -577,6 +580,9 @@ pub(super) fn insert(
                 .tooltip("スクリーンショットや画面収録を選ぶか、ウィンドウにドロップします"),
         );
         actions.push((attach, Action::AttachEvidence));
+    }
+    if let Some(why) = why_not {
+        note(tree, list, why);
     }
     if focus.is_none()
         && super::filter_fold(tree, list, folded, *filters != Filters::default(), actions)

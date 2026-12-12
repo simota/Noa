@@ -3360,3 +3360,78 @@ fn the_welcome_is_read_from_its_top_in_a_short_window() {
         0.0
     );
 }
+
+fn tab_title(screen: &EmberScreen, page: Page) -> String {
+    let tab = screen.ids.navigation_buttons[page.index()];
+    screen.tree.get::<Button>(tab).unwrap().label().to_owned()
+}
+
+fn hidden_attention(screen: &EmberScreen) -> Option<String> {
+    (!screen.hidden(screen.ids.activity_hidden)).then(|| {
+        screen
+            .tree
+            .get::<crate::chrome::tag::Tag>(screen.ids.activity_hidden_tag)
+            .unwrap()
+            .text()
+            .to_owned()
+    })
+}
+
+#[test]
+fn a_search_does_not_hide_the_attention_count_and_one_press_shows_what_it_hides() {
+    let (mut screen, mut text) = prepared("attention");
+    let size = Size::new(720.0, 640.0);
+    let waiting: Vec<String> = screen
+        .view
+        .state
+        .runs
+        .iter()
+        .filter(|run| ActivityFilter::NeedsAttention.matches(run.status))
+        .map(|run| run.objective.clone())
+        .collect();
+    assert_eq!(waiting.len(), 2);
+    assert_eq!(
+        tab_title(&screen, Page::Requests),
+        "アクティビティ · 要確認 2"
+    );
+    assert_eq!(hidden_attention(&screen), None);
+
+    screen.set_field(screen.ids.activity_search, "zzzz".into());
+    screen.act(Action::SearchActivity, &mut text).unwrap();
+    screen
+        .act(Action::Page(Page::Conversation), &mut text)
+        .unwrap();
+    assert_eq!(
+        tab_title(&screen, Page::Requests),
+        "アクティビティ · 要確認 2",
+        "a search on another page does not hide work waiting on the person"
+    );
+    screen.act(Action::Page(Page::Requests), &mut text).unwrap();
+    while screen.prepare(size, &mut text) {}
+    assert_eq!(hidden_attention(&screen).as_deref(), Some("要確認 2件"));
+    assert!(wholly_visible(&screen, screen.ids.activity_show_attention));
+
+    // A search that finds one of them says only the other is hidden.
+    screen.set_field(screen.ids.activity_search, "ctl の help".into());
+    screen.act(Action::SearchActivity, &mut text).unwrap();
+    assert_eq!(hidden_attention(&screen).as_deref(), Some("要確認 1件"));
+    assert_eq!(
+        tab_title(&screen, Page::Requests),
+        "アクティビティ · 要確認 2"
+    );
+
+    screen.act(Action::ShowAttention, &mut text).unwrap();
+    assert!(screen.activity_query.is_empty());
+    assert_eq!(screen.activity_filter, ActivityFilter::NeedsAttention);
+    assert!(screen.hidden(screen.ids.activity_search_row));
+    assert_eq!(hidden_attention(&screen), None);
+    let cards = labels_below(&screen, screen.ids.request_list);
+    for objective in &waiting {
+        assert!(cards.contains(objective.as_str()), "{objective}: {cards}");
+    }
+    assert_eq!(
+        screen.tree.focused(),
+        Some(screen.ids.activity_filters[3]),
+        "focus lands on the 要確認 filter it switched to"
+    );
+}

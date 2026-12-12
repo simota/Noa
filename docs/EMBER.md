@@ -217,7 +217,7 @@ codex's directory prompt in a new worktree will show up as 要確認.
 The header names Ember and the agent it runs on, with the scope picker on the
 right. Below it, four pages in a horizontal tab bar: conversation, activity
 (アクティビティ), memory and settings. The activity tab adds **要確認 N** while
-runs in the scope need you. The status bar at the bottom spans the window and
+runs in the scope need you; a search does not change that count. The status bar at the bottom spans the window and
 always shows the current notice, with **デモ** or **未接続** before it. The
 conversation uses a centered reading column, with your messages on the right
 and Ember's on the left; the recent activity cards come before the messages, so
@@ -263,7 +263,9 @@ Search looks through the selected scope's saved content, including messages
 outside the visible page. Space-separated terms must all match; English case
 is ignored, and Japanese text is matched as written. Activity searches the
 objective, answer, error and artifact title together with the selected status
-and archived-run filters. Search does not send text to an agent.
+and archived-run filters. When the search hides runs that need you, a line under
+it says how many (**要確認 N件**) with **検索を解除して要確認を表示**, which clears the
+search and selects the 要確認 filter. Search does not send text to an agent.
 
 The conversation-first layout takes design cues from
 [dots](https://learn.chatgpt.com/docs/dots): a named assistant, ongoing

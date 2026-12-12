@@ -568,6 +568,25 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::ClearActivitySearch,
         &mut actions,
     );
+    let activity_hidden = row(tree, request_header);
+    let activity_hidden_tag = tree.insert(
+        Some(activity_hidden),
+        crate::chrome::tag::Tag::new("").tone(Tone::Warning),
+    );
+    label(
+        tree,
+        activity_hidden,
+        "の依頼が検索に一致せず、一覧に出ていません。",
+        Text::Note,
+    );
+    let activity_show_attention = button(
+        tree,
+        activity_hidden,
+        "検索を解除して要確認を表示",
+        Action::ShowAttention,
+        &mut actions,
+    );
+    tree.set_hidden(activity_hidden, true);
     let request_scroll = tree.insert(
         Some(requests),
         ScrollView::new(style::fill()).vertical(true),
@@ -923,6 +942,9 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             activity_search,
             activity_search_row,
             activity_search_toggle,
+            activity_hidden,
+            activity_hidden_tag,
+            activity_show_attention,
             reuse_panels: [conversation_reuse, request_reuse],
             reuse_labels: [conversation_reuse_label, request_reuse_label],
             kind,
@@ -962,13 +984,29 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
 }
 
 impl EmberScreen {
-    pub(super) fn activity_run_matches(&self, run: &Run, filter: ActivityFilter) -> bool {
+    /// Whether the activity list shows `run` under `filter`, search aside: the
+    /// scope, the kind and the archived-run toggle.
+    fn activity_run_listed(&self, run: &Run, filter: ActivityFilter) -> bool {
         run.scope == self.scope
             && (run.kind != RunKind::Conversation
                 || ActivityFilter::NeedsAttention.matches(run.status))
             && (self.show_archived || !run.archived)
             && filter.matches(run.status)
-            && self.activity_matches(run)
+    }
+
+    pub(super) fn activity_run_matches(&self, run: &Run, filter: ActivityFilter) -> bool {
+        self.activity_run_listed(run, filter) && self.activity_matches(run)
+    }
+
+    /// The runs of the scope that wait on the person, whatever the search says:
+    /// the tab's 要確認 count, so a search cannot hide work waiting on someone.
+    pub(super) fn attention_total(&self) -> usize {
+        self.view
+            .state
+            .runs
+            .iter()
+            .filter(|run| self.activity_run_listed(run, ActivityFilter::NeedsAttention))
+            .count()
     }
 
     pub(super) fn sync_chrome(&mut self) {
@@ -981,6 +1019,20 @@ impl EmberScreen {
                 .filter(|run| self.activity_run_matches(run, filter))
                 .count()
         });
+        let attention = self.attention_total();
+        let hidden = attention.saturating_sub(counts[3]);
+        self.tree.set_hidden(self.ids.activity_hidden, hidden == 0);
+        if hidden > 0 {
+            let tag = format!("要確認 {hidden}件");
+            self.tree.update::<crate::chrome::tag::Tag, _>(
+                self.ids.activity_hidden_tag,
+                |tag_widget, cx| tag_widget.set_text(cx, tag),
+            );
+            self.tree.set_accessible_label(
+                self.ids.activity_show_attention,
+                format!("検索を解除して要確認の依頼 {attention}件を表示"),
+            );
+        }
         let agent = self.picked_agent().command();
         let status = if self.demo {
             format!("{agent} · サンプルの会話と依頼")
@@ -1199,10 +1251,10 @@ impl EmberScreen {
                 self.ids.pages[page.index()],
                 self.preview.is_some() || self.page != page,
             );
-            let (title, name) = if page == Page::Requests && counts[3] > 0 {
+            let (title, name) = if page == Page::Requests && attention > 0 {
                 (
-                    format!("{} · 要確認 {}", page.label(), counts[3]),
-                    format!("{}を表示（要確認 {}件）", page.label(), counts[3]),
+                    format!("{} · 要確認 {}", page.label(), attention),
+                    format!("{}を表示（要確認 {}件）", page.label(), attention),
                 )
             } else {
                 (page.label().to_owned(), format!("{}を表示", page.label()))

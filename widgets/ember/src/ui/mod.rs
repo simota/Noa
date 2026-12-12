@@ -122,6 +122,9 @@ enum Action {
     LatestHistory,
     SearchActivity,
     ClearActivitySearch,
+    /// Clears the activity search and shows every run that needs the person
+    /// (the cue that says a search hides some of them).
+    ShowAttention,
     PrepareReuse(String, ReuseMode),
     ReviewReuse(Page),
     ClearReuse(Page),
@@ -247,6 +250,11 @@ struct Ids {
     activity_search: WidgetId,
     activity_search_row: WidgetId,
     activity_search_toggle: WidgetId,
+    /// Says how many runs that need the person the activity search hides,
+    /// with the one press that shows them.
+    activity_hidden: WidgetId,
+    activity_hidden_tag: WidgetId,
+    activity_show_attention: WidgetId,
     reuse_panels: [WidgetId; 2],
     reuse_labels: [WidgetId; 2],
     kind: WidgetId,
@@ -695,6 +703,17 @@ impl EmberScreen {
                     self.sync_chrome();
                     self.tree.set_focus(Some(toggle));
                 }
+            }
+            Action::ShowAttention => {
+                self.discover(&Action::ClearActivitySearch)?;
+                self.search_open[reuse::index(Page::Requests)] = false;
+                self.activity_filter = ActivityFilter::NeedsAttention;
+                self.sync_chrome();
+                let chip = ActivityFilter::ALL
+                    .iter()
+                    .position(|filter| *filter == ActivityFilter::NeedsAttention)
+                    .map(|index| self.ids.activity_filters[index]);
+                self.tree.set_focus(chip);
             }
             Action::PrepareReuse(run_id, mode) => self.prepare_reuse(run_id, mode)?,
             Action::ReviewReuse(page) => self.review_reuse(page)?,

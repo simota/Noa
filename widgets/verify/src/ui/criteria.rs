@@ -385,16 +385,32 @@ pub(super) fn insert(
 ) {
     let list = scroll_column(tree, host, 10.0);
     keep_scroll(tree, list, session, "criteria");
-    tree.insert(Some(list), Text::Heading.label("受け入れ基準の確認"));
-    note(
-        tree,
-        list,
-        "判定役の基準を確かめ、必要なら直してから検証を始めます。未保存の変更と追加欄の基準も、開始時にまとめて保存します。変更はレポートの「基準の変更」に記録され、検証が始まると基準は固定されます。",
+    // The heading and where the edits stand share a line, so the criteria
+    // start higher in a short pane.
+    let head = tree.insert(
+        Some(list),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(12.0)),
     );
+    tree.insert(Some(head), Text::Heading.label("受け入れ基準の確認"));
     if editable {
+        let pending = tree.insert(
+            Some(head),
+            Container::new(noa_gpui_core::Style {
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: noa_gpui_core::style::length(0.0),
+                min_size: noa_gpui_core::style::Size {
+                    width: noa_gpui_core::style::length(0.0),
+                    height: noa_gpui_core::style::auto(),
+                },
+                ..Default::default()
+            }),
+        );
         editor.pending_label = Some(
             tree.insert(
-                Some(list),
+                Some(pending),
                 Text::Note
                     .label("")
                     .wrap(true)
@@ -402,6 +418,11 @@ pub(super) fn insert(
             ),
         );
     }
+    note(
+        tree,
+        list,
+        "判定役の基準を確かめ、必要なら直してから検証を始めます。未保存の変更と追加欄の基準も、開始時にまとめて保存します。変更はレポートの「基準の変更」に記録され、検証が始まると基準は固定されます。",
+    );
     if !session.criteria_summary.is_empty() {
         let c = card(tree, list, true);
         caption(tree, c, "判定役のまとめ");

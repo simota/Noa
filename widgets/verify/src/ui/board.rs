@@ -127,15 +127,7 @@ impl Verify {
             session.target.kind.label(),
             Tone::Neutral,
         );
-        let (status, tone) = if session.closed {
-            ("完了", Tone::Neutral)
-        } else if session.waits_to_continue() {
-            ("停止中", Tone::Warning)
-        } else if session.phase() == Phase::Confirming {
-            ("基準確認待ち", Tone::Warning)
-        } else {
-            ("進行中", Tone::Neutral)
-        };
+        let (status, tone) = super::progress::session_word(&session);
         state(&mut self.tree, row, status, tone);
         if let Some(verdict) = session.verdict() {
             state(
@@ -264,6 +256,18 @@ impl Verify {
             );
         }
         self.round_controls(buttons, &session);
+        if !self.read_only && !session.closed {
+            let close = button(
+                &mut self.tree,
+                buttons,
+                chrome::destructive::button("検証を終了")
+                    .control_size(ControlSize::Small)
+                    .tooltip("総合判定なしで終わります（確認してから終了します）"),
+                Action::Close,
+                &mut self.actions,
+            );
+            chrome::destructive::set_armed(&mut self.tree, close, false);
+        }
     }
 
     fn round_controls(&mut self, parent: WidgetId, session: &Session) {
@@ -321,14 +325,14 @@ impl Verify {
         };
         let phase = self.session.as_deref().map(|session| {
             if session.closed {
-                "終了".to_owned()
+                super::progress::session_word(session).0.to_owned()
             } else if let Some(r) = session.current_round() {
-                // A round's own close is its ruling done, not the verification's end.
-                let phase = match r.phase {
-                    Phase::Closed => "判定済",
-                    phase => phase.label(),
-                };
-                format!("R{} ({}) · {phase}", r.no, r.kind.label())
+                format!(
+                    "R{} ({}) · {}",
+                    r.no,
+                    r.kind.label(),
+                    super::progress::round_word(r.phase)
+                )
             } else {
                 session.phase().label().to_owned()
             }
@@ -355,19 +359,6 @@ impl Verify {
             && !self.extending
             && live_window;
         if !self.read_only && !session.closed {
-            let hold = tree.insert(
-                Some(trailing),
-                Container::row()
-                    .align_items(AlignItems::CENTER)
-                    .gap(crate::appearance::space(6.0)),
-            );
-            caption(tree, hold, "ラウンドごとに停止");
-            let switch = tree.insert(
-                Some(hold),
-                Switch::new(session.hold).control_size(ControlSize::Small),
-            );
-            tree.set_accessible_label(switch, hold_switch_label(session.hold));
-            actions.push((switch, Action::SetHold(!session.hold)));
             if session.waits_to_continue() {
                 button(
                     tree,
@@ -380,15 +371,18 @@ impl Verify {
                 );
             }
             if session.phase() == Phase::Confirming {
-                button(
+                let start = button(
                     tree,
                     trailing,
-                    small("変更を保存して検証を開始").tooltip(
-                        "未保存の変更と追加欄をまとめて保存し、基準を確定して R1 を始めます",
-                    ),
+                    button_of("検証を開始", Emphasis::Primary)
+                        .control_size(ControlSize::Small)
+                        .tooltip(
+                            "未保存の変更と追加欄をまとめて保存し、基準を確定して R1 を始めます",
+                        ),
                     Action::StartVerify,
                     actions,
                 );
+                tree.set_accessible_label(start, "変更を保存して検証を開始");
             }
         }
         if stored_free && noa && !session.closed {
@@ -443,9 +437,6 @@ impl Verify {
                 actions,
             );
         }
-        if !self.read_only && !session.closed {
-            button(tree, trailing, small("終了"), Action::Close, actions);
-        }
         // Requirement A: once finished (a verdict, or 終了), in a live
         // window: the runner's own panes, or a stored verification's that
         // Noa says are still open.
@@ -455,15 +446,18 @@ impl Verify {
                 .as_ref()
                 .is_some_and(|(dir, n)| *n > 0 && self.stored_dir.as_ref() == Some(dir));
         if noa && session.closed && (!self.read_only || stored_open) {
-            button(
+            let close = button(
                 tree,
                 trailing,
-                small("ペインをすべて閉じる").tooltip(
-                    "判定役と検証者のペインを Noa でまとめて閉じます（修正依頼のタブは残します）",
-                ),
+                chrome::destructive::button("ペインをすべて閉じる")
+                    .control_size(ControlSize::Small)
+                    .tooltip(
+                        "判定役と検証者のペインを Noa でまとめて閉じます（確認してから閉じます。修正依頼のタブは残します）",
+                    ),
                 Action::ClosePanes,
                 actions,
             );
+            chrome::destructive::set_armed(tree, close, false);
         }
         // docs/specs/task-links.md L1-7: back to the task the verification
         // is linked to, disabled with why when Tasks cannot be pointed at it.
@@ -482,6 +476,28 @@ impl Verify {
             tree.set_enabled(open, enabled);
         }
     }
+}
+
+/// ラウンドごとに停止, beside the rounds it holds.
+pub(super) fn hold_switch(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    hold: bool,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
+    let row = tree.insert(
+        Some(parent),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(6.0)),
+    );
+    caption(tree, row, "ラウンドごとに停止");
+    let switch = tree.insert(
+        Some(row),
+        Switch::new(hold).control_size(ControlSize::Small),
+    );
+    tree.set_accessible_label(switch, hold_switch_label(hold));
+    actions.push((switch, Action::SetHold(!hold)));
 }
 
 pub(super) fn hold_switch_label(on: bool) -> &'static str {

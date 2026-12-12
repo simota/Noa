@@ -1850,8 +1850,8 @@ pub(super) fn rebuild_past(
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
         let (status, tone) = match (summary.closed, summary.busy) {
-            (true, _) => ("完了", Tone::Neutral),
-            (false, true) => ("他のウィンドウで実行中", Tone::Success),
+            (true, _) => ("終了", Tone::Neutral),
+            (false, true) => ("他のウィンドウで実行中", Tone::Neutral),
             (false, false) => ("中断", Tone::Warning),
         };
         state(tree, tags, status, tone);

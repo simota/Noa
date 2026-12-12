@@ -1200,10 +1200,10 @@ fn round_hold_is_a_labelled_switch_that_sends_its_new_state() {
     let (mut screen, link) = live_with(crate::demo::held());
     let id = widget_for(&screen, &Action::SetHold(false)).expect("the hold switch");
     assert!(screen.tree.get::<Switch>(id).expect("a switch").is_on());
-    let status = labels_under(&screen.tree, screen.status_trailing);
+    let strip = labels_under(&screen.tree, screen.progress_host);
     assert!(
-        status.contains(&"ラウンドごとに停止".to_owned()),
-        "{status:?}"
+        strip.contains(&"ラウンドごとに停止".to_owned()),
+        "{strip:?}"
     );
     assert!(
         screen
@@ -1445,6 +1445,103 @@ fn every_column_of_six_verifiers_fits_at_150_percent_in_every_width() {
             "{width} px"
         );
     }
+}
+
+/// Runs the test `name` again in a child process whose saved text scale is
+/// 150 % (the scale is read once per process); `true` in that child.
+fn at_large_text(name: &str) -> bool {
+    if std::env::var_os(LARGE_TEXT_CHILD).is_some() {
+        assert_eq!(crate::appearance::font(1.0), 1.5);
+        return true;
+    }
+    let settings = temp(&format!("large-{}", name.len())).join("appearance.json");
+    std::fs::write(
+        &settings,
+        r#"{"schema_version":1,"appearance":"dark","font_scale":1.5,"density":"standard"}"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(LARGE_TEXT_CHILD, "1")
+        .env("NOA_WIDGET_APPEARANCE_FILE", &settings)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+#[test]
+fn at_150_percent_the_smallest_window_shows_the_criteria_to_confirm() {
+    if !at_large_text("ui::tests::at_150_percent_the_smallest_window_shows_the_criteria_to_confirm")
+    {
+        return;
+    }
+    let (mut screen, _link) = live_with(crate::demo::criteria_held());
+    let mut text = TextStore::new(Default::default());
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    // The composer gives its room to the criteria, its draft kept.
+    assert!(screen.composer_short);
+    assert!(!screen.tree.is_hidden(screen.composer.unfold));
+    let center = screen.tree.window_rect(screen.center_host).unwrap();
+    assert!(center.height >= 160.0, "{center:?}");
+    let first = screen.tree.parent(screen.editor.rows[0].statement).unwrap();
+    let card = screen.tree.window_rect(first).unwrap();
+    assert!(
+        card.y + 40.0 < center.bottom(),
+        "AC-1 starts at {card:?}, under the pane {center:?}"
+    );
+    // One line of status, the start of the verification on it.
+    let start = screen
+        .actions
+        .iter()
+        .find(|(id, a)| {
+            *a == Action::StartVerify && screen.focus_scope(*id) == screen.status_trailing
+        })
+        .map(|(id, _)| *id)
+        .expect("検証を開始 in the status bar");
+    let bar = screen.tree.parent(screen.status_trailing).unwrap();
+    let bar = screen.tree.window_rect(bar).unwrap();
+    let button = screen.tree.window_rect(start).unwrap();
+    assert!(
+        button.y >= bar.y - 0.5 && button.bottom() <= bar.bottom() + 0.5,
+        "{button:?} in {bar:?}"
+    );
+    assert!(bar.bottom() <= SMALLEST.1 + 0.5);
+    // Unfolding focuses the field; folding keeps the draft and says so.
+    press_button_with_text(&mut screen, &Action::OpenComposer(true), &mut text);
+    assert_eq!(screen.tree.focused(), Some(screen.composer.area));
+    screen
+        .tree
+        .update::<TextArea, _>(screen.composer.area, |a, cx| {
+            a.set_text(cx, "AC-2 は Linux でも")
+        });
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    press_button_with_text(&mut screen, &Action::OpenComposer(false), &mut text);
+    lay_out_with_text(&mut screen, SMALLEST, &mut text);
+    assert_eq!(screen.tree.focused(), Some(screen.composer.unfold));
+    assert_eq!(
+        composer::text(&screen.tree, &screen.composer),
+        "AC-2 は Linux でも"
+    );
+    let folded = labels_under(&screen.tree, screen.composer.root);
+    assert!(
+        folded.contains(&"下書きがあります".to_owned()),
+        "{folded:?}"
+    );
+}
+
+#[test]
+fn a_tall_pane_keeps_the_whole_composer() {
+    let mut screen = Verify::demo_held();
+    lay_out(&mut screen, SMALLEST);
+    assert!(!screen.composer_short);
+    assert!(!screen.tree.is_hidden(screen.composer.area));
+    assert!(screen.tree.is_hidden(screen.composer.fold));
 }
 
 fn ids_past_their_column(screen: &Verify) -> Vec<String> {
@@ -1756,7 +1853,7 @@ fn collapsed_progress_keeps_failures_rejections_and_resume_visible() {
         "worker disconnected",
         "missing evidence",
         "停止中",
-        "再実行相違",
+        "再実行の警告 3",
     ] {
         assert!(strip.contains(warning), "{warning}: {strip}");
     }
@@ -2157,8 +2254,9 @@ fn the_progress_strip_names_the_round_steps_and_re_runs() {
         "ラウンド 1 / 2 · 独立検証",
         "✓ 基準策定",
         "✓ 判定",
-        "再実行 9 / 9",
-        "停止中（次のラウンドへ で再開）",
+        "再実行 9/9",
+        "停止中",
+        "再実行相違 1",
     ] {
         assert!(strip.iter().any(|l| l == expected), "{expected}: {strip:?}");
     }
@@ -3583,6 +3681,13 @@ fn an_unfinished_verification_is_resumed_from_its_read_only_view_and_goes_live()
     link.snapshots.send(snapshot(session, None, 1)).unwrap();
     screen.poll_live(&mut TextStore::new(Default::default()));
     assert!(!screen.read_only);
+    // Live again: ending it is offered, under 操作 with the other supplements.
+    assert!(
+        acts(&screen)
+            .iter()
+            .any(|a| matches!(a, Action::SetHold(_)))
+    );
+    act(&mut screen, Action::ToggleActions);
     assert!(acts(&screen).contains(&Action::Close));
     let done = stored_demo(&root);
     let (channel, _link) = Channel::fake();

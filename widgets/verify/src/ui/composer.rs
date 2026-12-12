@@ -1,5 +1,7 @@
 //! The composer under the center pane: the person's instructions to
-//! everyone, the judge, or one verifier.
+//! everyone, the judge, or one verifier. When the center pane is short it
+//! folds to one line, 追加指示を書く…, so the criteria and results keep the
+//! room; the draft and the recipient stay as they were.
 
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
@@ -12,9 +14,17 @@ use verify::model::types::{JUDGE_ID, PartId, Session};
 
 use super::{caption, clear_children, fill, gap, note};
 use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::text::Text;
 
 pub(super) struct Parts {
     pub(super) root: WidgetId,
+    /// The one line shown while folded.
+    folded: WidgetId,
+    pub(super) unfold: WidgetId,
+    draft_mark: WidgetId,
+    /// Folds the composer again, shown while it is open in a short pane.
+    pub(super) fold: WidgetId,
+    explanation: WidgetId,
     recipients_host: WidgetId,
     pub(super) recipients: WidgetId,
     pub(super) area: WidgetId,
@@ -60,6 +70,18 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         })
         .background(Role::SurfaceAlt),
     );
+    let folded = tree.insert(
+        Some(root),
+        Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
+    );
+    let unfold = tree.insert(
+        Some(folded),
+        Button::new("追加指示を書く…")
+            .control_size(ControlSize::Small)
+            .tooltip("宛先を選んで、検証者や判定役に追加指示を送ります"),
+    );
+    let draft_mark = tree.insert(Some(folded), Text::Note.label("下書きがあります"));
+    tree.set_hidden(folded, true);
     let row = tree.insert(
         Some(root),
         Container::row()
@@ -84,13 +106,45 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         TextArea::new("追加指示を送る（例: AC-2 は Linux でも確かめてください）").min_lines(2),
     );
     let send = tree.insert(Some(row), send_button(true));
+    let foot = tree.insert(
+        Some(root),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(8.0)),
+    );
+    let explanation = tree.insert(
+        Some(foot),
+        Container::new(Style {
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            flex_basis: length(0.0),
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: auto(),
+            },
+            ..Default::default()
+        }),
+    );
     note(
         tree,
-        root,
+        explanation,
         "追加指示は次のブリーフで宛先に届きます（判定役には全員分が届きます）",
     );
+    let fold = tree.insert(
+        Some(foot),
+        Button::new("畳む")
+            .control_size(ControlSize::Small)
+            .tooltip("追加指示の欄を1行に畳みます（下書きは残ります）"),
+    );
+    tree.set_accessible_label(fold, "追加指示の欄を畳む");
+    tree.set_hidden(fold, true);
     Parts {
         root,
+        folded,
+        unfold,
+        draft_mark,
+        fold,
+        explanation: foot,
         recipients_host,
         recipients,
         area,
@@ -110,6 +164,17 @@ fn send_button(default: bool) -> Button {
     emphasis::button("送信", emphasis)
         .default_button(default)
         .control_size(ControlSize::Small)
+}
+
+/// Folds the composer to its one line when the pane is `short` and the
+/// person has not opened it; marks a kept draft.
+pub(super) fn show(tree: &mut UiTree, parts: &Parts, short: bool, open: bool) {
+    let folded = short && !open;
+    tree.set_hidden(parts.folded, !folded);
+    tree.set_hidden(parts.row, folded);
+    tree.set_hidden(parts.explanation, folded);
+    tree.set_hidden(parts.fold, !short || folded);
+    tree.set_hidden(parts.draft_mark, text(tree, parts).is_empty());
 }
 
 /// Makes the send button the screen's default (Return) button, or not: a

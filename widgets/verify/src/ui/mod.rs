@@ -73,6 +73,9 @@ const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
 const SCREEN_NAME: &str = "Verify";
 const STATUS_SENTENCE: (f32, f32) = (0.0, 240.0);
+/// The center pane's height, at 100 % text, below which the composer folds
+/// to one line so the criteria and results keep the room.
+const COMPOSER_ROOM: f32 = 480.0;
 const COMPACT_PANES: [&str; 3] = ["対象・パネル", "基準・結果", "選択の詳細"];
 pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
@@ -105,6 +108,8 @@ pub enum Action {
     RevealPast(PathBuf),
     /// Brings the past list into view (a stacked start view).
     ShowPast,
+    /// Opens the folded composer (追加指示を書く…) or folds it (畳む).
+    OpenComposer(bool),
     /// Fills the start view to verify again what the verification shown
     /// (`None`) or the one stored in the folder verified, as it was set up.
     VerifyAgain(Option<PathBuf>),
@@ -380,6 +385,10 @@ pub struct Verify {
     attach: evidence::AttachParts,
     right_host: WidgetId,
     composer: composer::Parts,
+    /// The center pane is too short for the whole composer.
+    composer_short: bool,
+    /// The person opened the composer while the pane is short.
+    composer_open: bool,
     status: chrome::status::StatusBar,
     status_leading: WidgetId,
     status_trailing: WidgetId,
@@ -702,6 +711,8 @@ impl Verify {
             attach,
             right_host,
             composer,
+            composer_short: false,
+            composer_open: false,
             status,
             status_leading,
             status_trailing,
@@ -1000,7 +1011,7 @@ impl Verify {
     fn rebuild_progress(&mut self, text: &mut TextStore) {
         let focused = self.focused_action();
         self.actions
-            .retain(|(_, action)| *action != Action::ToggleProgress);
+            .retain(|(_, action)| !matches!(action, Action::ToggleProgress | Action::SetHold(_)));
         clear_children(&mut self.tree, self.progress_host, text);
         let Some(session) = &self.session else {
             return;
@@ -1011,6 +1022,7 @@ impl Verify {
             session,
             system_now(),
             self.progress_expanded,
+            !self.read_only,
             &mut self.actions,
         );
         if self.tree.focused().is_none()
@@ -1360,6 +1372,52 @@ impl Verify {
             self.pending_intervention = None;
         }
         self.actions.push((self.composer.send, Action::Send));
+        self.actions
+            .push((self.composer.unfold, Action::OpenComposer(true)));
+        self.actions
+            .push((self.composer.fold, Action::OpenComposer(false)));
+        composer::show(
+            &mut self.tree,
+            &self.composer,
+            self.composer_short,
+            self.composer_open,
+        );
+    }
+
+    /// Folds or unfolds the composer for the center pane's height: once the
+    /// pane is laid out, and only while it is shown. `true` when it changed.
+    fn fit_composer(&mut self) -> bool {
+        let center = self.pane_roots[1];
+        if self.tree.is_hidden(center) || self.tree.is_hidden(self.composer.root) {
+            return false;
+        }
+        let Some(height) = self.tree.layout(center).map(|l| l.rect.height) else {
+            return false;
+        };
+        let short = height < crate::appearance::font(COMPOSER_ROOM);
+        if short == self.composer_short {
+            return false;
+        }
+        self.composer_short = short;
+        let typing = self.tree.focused().is_some_and(|id| {
+            [
+                self.composer.area,
+                self.composer.send,
+                self.composer.recipients,
+            ]
+            .contains(&id)
+        });
+        // Folding under the person's typing would hide the field they are in.
+        if short && typing {
+            self.composer_open = true;
+        }
+        composer::show(
+            &mut self.tree,
+            &self.composer,
+            self.composer_short,
+            self.composer_open,
+        );
+        true
     }
 
     /// Takes the installed-agents report, once it has arrived: the menus
@@ -1937,6 +1995,15 @@ impl Verify {
                 _ => self.open(Open::File(dir)),
             },
             Action::ShowPast => start::show_past(&mut self.tree, &self.start),
+            Action::OpenComposer(open) => {
+                self.composer_open = open;
+                composer::show(&mut self.tree, &self.composer, self.composer_short, open);
+                self.tree.set_focus(Some(if open {
+                    self.composer.area
+                } else {
+                    self.composer.unfold
+                }));
+            }
             Action::ResumePast(dir) => match self.load_stored(&dir) {
                 Ok(session) if session.closed => {
                     if let Err(why) = self.show_stored(&dir, text) {
@@ -2562,6 +2629,9 @@ impl Screen for Verify {
         if chrome::header::fit(&mut self.tree, &self.header) {
             changed |= self.tree.prepare(viewport, text).is_some();
         }
+        if self.fit_composer() {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
         if let Some((action, scope, nth)) = self.layout_focus.take() {
             // SplitView synchronizes hidden children during prepare, so a
             // newly revealed pane can take focus only after that first pass.
@@ -3017,22 +3087,21 @@ pub(super) fn clear_children(tree: &mut UiTree, parent: WidgetId, text: &mut Tex
     }
 }
 
-/// A card: a bordered surface column.
-pub(super) fn card(tree: &mut UiTree, parent: WidgetId, accent: bool) -> WidgetId {
+/// A card: a bordered surface column. A `raised` card (the judge's summary,
+/// the verdict) stands out by its ground; the accent edge is left to the
+/// selection and the focus ring.
+pub(super) fn card(tree: &mut UiTree, parent: WidgetId, raised: bool) -> WidgetId {
     tree.insert(
         Some(parent),
         Container::column()
             .gap(crate::appearance::space(6.0))
             .padding(crate::appearance::space(10.0))
-            .background(Role::Background)
-            .border(
-                1.0,
-                if accent {
-                    Role::Accent
-                } else {
-                    Role::Separator
-                },
-            )
+            .background(if raised {
+                Role::SurfaceAlt
+            } else {
+                Role::Background
+            })
+            .border(1.0, Role::Separator)
             .radius(8.0),
     )
 }

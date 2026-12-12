@@ -128,3 +128,32 @@ bounds, delayed reports, duplicate requests and recovery. Visual behavior on a
 real macOS or Linux desktop still needs manual review, especially Japanese IME,
 large text, and a mix of long labels and small windows. A successful compilation
 or headless layout test is not a claim of manual visual verification.
+
+## Check keyboard flows without a window
+
+Every widget's headless snapshot takes scripted input, so focus and keyboard
+paths can be checked through the real event path (the screen's own
+`dispatch`, then layout and render) without a person at the window. The
+parser is `widgets/shared/keys.rs`.
+
+- `--keys=SEQ` and `--click=X,Y` (logical px) go with `--snapshot`; both may
+  repeat and run in command-line order. `--click` sends a pointer move, press
+  and release of the primary button.
+- Plain characters are typed (`?` and capitals with Shift, as the platform
+  reports them). Named keys: `<Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down>
+  <Left> <Right> <Backspace> <Delete> <Home> <End> <PageUp> <PageDown>`.
+  Chords are modifiers (`Cmd`, `Ctrl`, `Alt`, `S` or `Shift`) and a key:
+  `<Cmd-K> <Cmd-L> <Cmd-F> <Cmd-Enter> <Cmd-S-Z> <Alt-Left>`. Any other `<`
+  is typed, so `Vec<T>` types those characters. Control characters are an error.
+
+```sh
+# Tab twice: the focus ring lands on "Noaに計画を依頼"
+tasks --demo --layout=list --keys='<Tab><Tab>' --snapshot=tab.png --size=720x640
+# ⌘F focuses the findings search; --click then switches the tab
+review --demo --tab=findings --keys='<Cmd-F>' --click=420,107 --snapshot=find.png
+```
+
+Compare with the same command without `--keys`; look at the image, as with any
+snapshot. widget-host takes the same flags on `--manifest` / `--preview-id`
+snapshots (`--manifest=.noa-widgets/agent-request/widget.json --keys='<Tab>'`);
+scaffold takes them as `--keys=SEQ` (not `--keys SEQ`).

@@ -345,12 +345,18 @@ fn themed(base: ChromePalette, theme: &noa_render::Theme) -> ChromePalette {
 /// level; [`GlassLevel::Off`] installs the byte-identical opaque palette this
 /// function has always installed, so the default path is unchanged.
 pub fn select_palette(theme: &noa_render::Theme, level: GlassLevel) {
+    swap_palette(palette_for(theme, level));
+}
+
+/// The palette [`select_palette`] installs for `theme` at `level`, without
+/// installing it: what contrast tests check the chrome's inks against.
+pub fn palette_for(theme: &noa_render::Theme, level: GlassLevel) -> ChromePalette {
     let base = if theme.is_light() {
         CHROME_LIGHT
     } else {
         CHROME_DARK
     };
-    swap_palette(glassify(themed(base, theme), level));
+    glassify(themed(base, theme), level)
 }
 
 /// Replace the active chrome palette in place (theme-settings-ui R-13's

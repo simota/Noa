@@ -336,6 +336,15 @@ impl Discussion {
         )
     }
 
+    /// The held demo once ended (`--demo-ended`).
+    pub fn demo_ended() -> Self {
+        Self::build(
+            Source::Demo,
+            Link::Live,
+            Some(Arc::new(crate::demo::ended())),
+        )
+    }
+
     /// The demo's start view, with canned stored discussions
     /// (`--demo-start`).
     pub fn demo_start() -> Self {

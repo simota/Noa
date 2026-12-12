@@ -50,12 +50,13 @@ use discussion::store::Summary;
 use crate::live::{Link, Snapshot};
 use crate::ui::Discussion;
 
-const USAGE: &str = "usage: discussion [--demo | --demo-start | --demo-held | --session=DIR] \
+const USAGE: &str = "usage: discussion [--demo | --demo-start | --demo-held | --demo-ended | --session=DIR] \
                      [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y]]\n  \
                      the live discussion by default; \
                      --demo shows a canned multi-round discussion, \
                      --demo-start the start view with canned stored discussions, \
                      --demo-held the demo paused after a round, \
+                     --demo-ended that demo once ended, \
                      --session the discussion stored at DIR, read-only\n  --keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
 const DEFAULT_SIZE: (u32, u32) = (1440, 900);
 const SNAPSHOT_SCALE: f32 = 2.0;
@@ -161,6 +162,7 @@ fn main() -> Result<(), String> {
     let mut demo = false;
     let mut demo_start = false;
     let mut demo_held = false;
+    let mut demo_ended = false;
     let mut stored = None;
     let mut size = DEFAULT_SIZE;
     let mut script = keys::Script::default();
@@ -180,6 +182,8 @@ fn main() -> Result<(), String> {
             demo_start = true;
         } else if arg == "--demo-held" {
             demo_held = true;
+        } else if arg == "--demo-ended" {
+            demo_ended = true;
         } else if arg == "--help" || arg == "-h" {
             println!("{USAGE}");
             return Ok(());
@@ -191,11 +195,12 @@ fn main() -> Result<(), String> {
     if usize::from(demo)
         + usize::from(demo_start)
         + usize::from(demo_held)
+        + usize::from(demo_ended)
         + usize::from(stored.is_some())
         > 1
     {
         return Err(format!(
-            "--demo, --demo-start, --demo-held and --session do not go together\n{USAGE}"
+            "--demo, --demo-start, --demo-held, --demo-ended and --session do not go together\n{USAGE}"
         ));
     }
     // Folded read-only: no agent or runner starts.
@@ -218,6 +223,8 @@ fn main() -> Result<(), String> {
             Discussion::demo_start()
         } else if demo_held {
             Discussion::demo_held()
+        } else if demo_ended {
+            Discussion::demo_ended()
         } else if let Some((dir, session)) = stored {
             Discussion::of_stored(dir, session)
         } else {
@@ -238,6 +245,9 @@ fn main() -> Result<(), String> {
         }
         if demo_held {
             return Box::new(Discussion::demo_held());
+        }
+        if demo_ended {
+            return Box::new(Discussion::demo_ended());
         }
         if let Some((dir, session)) = stored {
             return Box::new(Discussion::of_stored(dir, session));

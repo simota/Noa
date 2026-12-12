@@ -143,6 +143,14 @@ pub fn held() -> Session {
     run(true)
 }
 
+/// The held demo after the person ended it (`--demo-ended`): what an ended
+/// discussion offers, such as closing every pane.
+pub fn ended() -> Session {
+    let mut session = held();
+    session.closed = true;
+    session
+}
+
 fn run(held: bool) -> Session {
     let config = Config {
         debate_max_exchanges: 2,

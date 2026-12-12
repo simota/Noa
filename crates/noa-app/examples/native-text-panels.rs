@@ -97,8 +97,7 @@ fn main() {
                     "Compose Prompt — Sample / feature/test",
                     PROMPT,
                     TextPanelMode::Compose,
-                    WindowId::from(1u64),
-                    split_tree::PaneId::new(1),
+                    (WindowId::from(1u64), split_tree::PaneId::new(1)),
                     None,
                     self.proxy.clone(),
                     14.0,
@@ -153,7 +152,7 @@ fn main() {
                 );
                 panel.close();
                 self.panel = Some(TextPanel::open("Output Snapshot — Sample", "# Result\n\n日本語と English の説明。\n\n```rust\nfn main() {\n    println!(\"Hello\");\n}\n```\n\nThe terminal keeps running while this snapshot stays still.",
-                    TextPanelMode::Output, WindowId::from(1u64), split_tree::PaneId::new(1), None, self.proxy.clone(), 14.0).unwrap());
+                    TextPanelMode::Output, (WindowId::from(1u64), split_tree::PaneId::new(1)), None, self.proxy.clone(), 14.0).unwrap());
                 self.phase = 2;
                 self.focus_deadline = Instant::now() + Duration::from_secs(10);
                 self.ready = Instant::now() + Duration::from_millis(300);
@@ -169,8 +168,7 @@ fn main() {
                             "Agent Workflows — Sample",
                             include_str!("../../../docs/AGENT_WORKFLOW.md"),
                             TextPanelMode::Guide,
-                            WindowId::from(1u64),
-                            split_tree::PaneId::new(1),
+                            (WindowId::from(1u64), split_tree::PaneId::new(1)),
                             None,
                             self.proxy.clone(),
                             14.0,

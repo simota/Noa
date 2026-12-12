@@ -398,8 +398,14 @@ mod tests {
             noa_grid::SearchAnchor::Backward(noa_grid::SelectionPoint::new(0, 0)),
         );
         // The searched query drawn with " no matches" (11 columns).
-        assert_eq!(search_prompt_ime_caret_col("needle", "", "", &search, 80), 68);
-        assert_eq!(search_prompt_ime_caret_col("nee", "", "dle", &search, 80), 65);
+        assert_eq!(
+            search_prompt_ime_caret_col("needle", "", "", &search, 80),
+            68
+        );
+        assert_eq!(
+            search_prompt_ime_caret_col("nee", "", "dle", &search, 80),
+            65
+        );
         // Typed text not searched yet is drawn with the " …" pending mark
         // (2 columns, SRCH-2).
         assert_eq!(

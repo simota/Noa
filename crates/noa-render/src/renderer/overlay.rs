@@ -215,6 +215,79 @@ pub(super) fn append_copy_mode_badge_instances(
     );
 }
 
+/// The zoom badge's text for a `cols`-wide pane and the columns of its
+/// waiting count (start, len), if any: that the pane is zoomed, how many
+/// split panes it hides, and how many of those wait on the person. The
+/// waiting count never gives way; the word "Zoomed" does first, then the
+/// hidden count.
+pub fn zoom_badge_text(badge: ZoomBadge, cols: u16) -> (String, Option<(usize, usize)>) {
+    let waiting = (badge.waiting > 0).then(|| format!("! {} waiting", badge.waiting));
+    let hidden = format!("{} hidden", badge.hidden);
+    let candidates = [
+        vec!["\u{2922} Zoomed", hidden.as_str()],
+        vec!["\u{2922}", hidden.as_str()],
+        vec!["\u{2922}"],
+    ];
+    let compose = |head: &[&str]| {
+        let mut segments: Vec<&str> = head.to_vec();
+        segments.extend(waiting.as_deref());
+        format!(" {} ", segments.join(" \u{00B7} "))
+    };
+    let text = candidates
+        .iter()
+        .map(|head| compose(head))
+        .find(|text| text_cols(text) <= usize::from(cols))
+        .unwrap_or_else(|| compose(&candidates[2]));
+    let text: String = text.chars().take(usize::from(cols)).collect();
+    let span = waiting.as_deref().and_then(|waiting| {
+        let start = text.find(waiting)?;
+        Some((text[..start].chars().count(), waiting.chars().count()))
+    });
+    (text, span)
+}
+
+/// Append the zoom badge at the zoomed pane's top right (PANE-3): with the
+/// other panes out of sight, it says how many the zoom hides and, bold in
+/// the theme's red behind a `!`, how many of them wait on the person. The
+/// search prompt and the copy-mode badge own the corner while they show.
+pub(super) fn append_zoom_badge_instances(
+    instances: &mut Vec<CellInstance>,
+    snap: &FrameSnapshot,
+    font: &mut FontGrid,
+    theme: &Theme,
+    target_format_is_srgb: bool,
+    metrics: Metrics,
+) {
+    let Some(badge) = snap.zoom_badge else {
+        return;
+    };
+    if snap.copy_cursor.is_some() || snap.search_prompt.is_some() || snap.cols == 0 {
+        return;
+    }
+    let style = OverlayStyle::from_theme(theme);
+    let (text_ink, _, band) = copy_mode_badge_inks(theme);
+    let waiting_ink = crate::theme::text_on(theme.palette[1], &[band]);
+    let ink = |c: noa_core::Rgb| to_u8_color(surface_output_rgba(rgba(c), target_format_is_srgb));
+    let (text, span) = zoom_badge_text(badge, snap.cols);
+    let mut cells = search_prompt_segment_cells(&text, ink(text_ink));
+    if let Some((start, len)) = span {
+        for cell in cells.iter_mut().skip(start).take(len) {
+            cell.color = ink(waiting_ink);
+            cell.bold = true;
+        }
+    }
+    let x_start = snap.cols - cells.len() as u16;
+    append_top_right_band(
+        instances,
+        &cells,
+        x_start,
+        &style,
+        font,
+        target_format_is_srgb,
+        metrics,
+    );
+}
+
 /// Append the inline IME pre-edit (composition) run, if any, to `instances`.
 /// Ghostty-style inline composition: the composing glyphs are drawn in place
 /// starting at the cursor cell, on the terminal's default background, with an

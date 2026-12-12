@@ -364,6 +364,37 @@ impl App {
         }
     }
 
+    /// The zoomed pane of `window_id` with what its badge says (PANE-3): the
+    /// split panes the zoom hides, and how many of them, or of the floats
+    /// anchored to them, run an agent that waits on the person. `None`
+    /// unless a pane is zoomed.
+    fn zoom_badge(&self, window_id: WindowId) -> Option<(PaneId, noa_render::ZoomBadge)> {
+        let state = self.windows.get(&window_id)?;
+        let zoomed = state.draw_zoomed()?;
+        let waits = |pane: PaneId| {
+            self.session_store
+                .get(&Self::session_card_id(window_id, pane))
+                .is_some_and(|card| card.agent_needs_attention())
+        };
+        let hidden: Vec<PaneId> = state
+            .surfaces
+            .keys()
+            .copied()
+            .filter(|pane| *pane != zoomed && !state.is_float(*pane))
+            .collect();
+        let anchored = state
+            .floats
+            .floats()
+            .iter()
+            .filter_map(|float| match float.anchor {
+                crate::floating::FloatAnchor::Pane(anchor) if hidden.contains(&anchor) => {
+                    Some(float.id)
+                }
+                _ => None,
+            });
+        Some((zoomed, zoom_badge_counts(&hidden, anchored, waits)))
+    }
+
     /// Whether any pane of `window_id` (its floats included) runs an agent
     /// that waits on the person: approval, a reply, or an error.
     pub(super) fn tab_waits_on_person(&self, window_id: WindowId) -> bool {
@@ -546,6 +577,7 @@ impl App {
         let tab_bar = self
             .tab_bar_model(window_id)
             .map(|model| (model, self.window_sidebar_inset_px(window_id)));
+        let zoom_badge = self.zoom_badge(window_id);
         #[cfg(target_os = "macos")]
         let background_opacity = self.shown_background_opacity();
         let (Some(gpu), Some(state)) = (self.gpu.as_mut(), self.windows.get_mut(&window_id)) else {
@@ -828,6 +860,9 @@ impl App {
                 prompt_text.map(|(before, after)| format!("{before}{search_preedit}{after}"));
             snapshot.search_prompt_caret_tail =
                 prompt_text.map_or(0, |(_, after)| after.chars().count());
+            snapshot.zoom_badge = zoom_badge
+                .filter(|(zoomed, _)| *zoomed == pane_id)
+                .map(|(_, badge)| badge);
             // A pane draws a solid cursor only when it is both the split's
             // focused pane AND its window has OS focus; otherwise (an
             // inactive split pane, or any pane in an unfocused window) it
@@ -1678,8 +1713,45 @@ fn sync_output_snapshot_release_decision(synchronized: bool) -> bool {
     !synchronized
 }
 
+/// A zoom badge for the split panes `hidden` behind a zoom and the floats
+/// `anchored` to them: how many panes are hidden, and how many of those
+/// panes and floats `waits` on the person.
+fn zoom_badge_counts(
+    hidden: &[PaneId],
+    anchored: impl IntoIterator<Item = PaneId>,
+    waits: impl Fn(PaneId) -> bool,
+) -> noa_render::ZoomBadge {
+    let waiting = hidden
+        .iter()
+        .copied()
+        .chain(anchored)
+        .filter(|pane| waits(*pane))
+        .count();
+    noa_render::ZoomBadge {
+        hidden: hidden.len() as u16,
+        waiting: waiting as u16,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // PANE-3: a zoom over two split panes, one of which has a float that
+    // waits on the person, says 2 hidden and 1 waiting.
+    #[test]
+    fn the_zoom_badge_counts_hidden_panes_and_their_waiting_floats() {
+        use super::PaneId;
+        let hidden = [PaneId::new(2), PaneId::new(3)];
+        let float = PaneId::new(9);
+        let badge = super::zoom_badge_counts(&hidden, [float], |pane| pane == float);
+        assert_eq!(
+            badge,
+            noa_render::ZoomBadge {
+                hidden: 2,
+                waiting: 1
+            }
+        );
+    }
+
     use super::{
         SyncSnapshotDecision, patch_copy_mode_cursor, repair_copy_mode_for_redraw,
         sync_output_snapshot_decision, sync_output_snapshot_release_decision,

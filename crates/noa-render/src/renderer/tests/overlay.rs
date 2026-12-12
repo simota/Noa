@@ -977,3 +977,74 @@ fn the_palette_block_keeps_its_last_row_for_the_legend() {
     let cramped = command_palette_layout(&palette, 80, 2).expect("fits");
     assert!(!cramped.show_legend);
 }
+
+// PANE-3: the zoom badge says how many panes the zoom hides and, never
+// cut, how many of them wait; the words give way at narrow widths.
+#[test]
+fn the_zoom_badge_counts_hidden_and_waiting_panes() {
+    let quiet = ZoomBadge {
+        hidden: 3,
+        waiting: 0,
+    };
+    assert_eq!(
+        zoom_badge_text(quiet, 80),
+        (" \u{2922} Zoomed \u{00B7} 3 hidden ".to_string(), None)
+    );
+    let waiting = ZoomBadge {
+        hidden: 3,
+        waiting: 1,
+    };
+    let (wide, span) = zoom_badge_text(waiting, 80);
+    assert_eq!(
+        wide,
+        " \u{2922} Zoomed \u{00B7} 3 hidden \u{00B7} ! 1 waiting "
+    );
+    let (start, len) = span.expect("a waiting span");
+    let chars: Vec<char> = wide.chars().collect();
+    assert_eq!(
+        chars[start..start + len].iter().collect::<String>(),
+        "! 1 waiting"
+    );
+    for cols in [24u16, 18] {
+        let (narrow, span) = zoom_badge_text(waiting, cols);
+        assert!(narrow.contains("! 1 waiting"), "{cols}: {narrow:?}");
+        assert!(
+            text_cols(&narrow) <= usize::from(cols),
+            "{cols}: {narrow:?}"
+        );
+        assert!(span.is_some());
+    }
+}
+
+#[test]
+fn the_zoom_badge_draws_only_on_a_zoomed_pane_without_search_or_copy() {
+    let Some(mut font) = font_with_rasterized_m() else {
+        return;
+    };
+    let theme = Theme::new();
+    let mut terminal = Terminal::new(GridSize::new(40, 6));
+    let mut snap = FrameSnapshot::from_terminal(&mut terminal);
+    let mut plain = Vec::new();
+    rebuild_cell_instances(&mut plain, &snap, &mut font, &theme, false);
+    snap.zoom_badge = Some(ZoomBadge {
+        hidden: 2,
+        waiting: 1,
+    });
+    let mut zoomed = Vec::new();
+    rebuild_cell_instances(&mut zoomed, &snap, &mut font, &theme, false);
+    assert!(zoomed.len() > plain.len());
+    snap.search_prompt = Some(String::new());
+    let mut searching = Vec::new();
+    rebuild_cell_instances(&mut searching, &snap, &mut font, &theme, false);
+    let mut search_only_snap = FrameSnapshot::from_terminal(&mut terminal);
+    search_only_snap.search_prompt = Some(String::new());
+    let mut search_only = Vec::new();
+    rebuild_cell_instances(
+        &mut search_only,
+        &search_only_snap,
+        &mut font,
+        &theme,
+        false,
+    );
+    assert_eq!(searching.len(), search_only.len());
+}

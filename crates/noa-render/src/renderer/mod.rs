@@ -25,7 +25,7 @@ use crate::pipeline::CellPipeline;
 use crate::segment::{RunPool, SegmentCell, ShapeRun, segment_row, segment_row_into};
 use crate::snapshot::{
     CommandPaletteSnapshot, ConfirmDialogSnapshot, FrameSnapshot, HoverLink,
-    ImagePlacementSnapshot, PaletteRow, SnapshotImage,
+    ImagePlacementSnapshot, PaletteRow, SnapshotImage, ZoomBadge,
 };
 use crate::theme::{OverlayStyle, Theme, rgba};
 
@@ -1860,4 +1860,4 @@ pub use overlay::{
     ConfirmDialogLayout, PaletteLayout, command_palette_layout, command_palette_legend,
     confirm_dialog_layout, search_prompt_caret_col,
 };
-pub use overlay::{copy_mode_badge_inks, copy_mode_badge_text};
+pub use overlay::{copy_mode_badge_inks, copy_mode_badge_text, zoom_badge_text};

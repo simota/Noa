@@ -341,7 +341,7 @@ pub struct Tasks {
     calendar_undated: bool,
     undated_button: Option<WidgetId>,
     /// The window's width at the last layout: the timeline spaces its
-    /// dates by it ([`views::axis_step`]).
+    /// dates by it ([`views::axis`]).
     viewport_width: f32,
     /// What to scroll into view once it is laid out (today's week).
     reveal: Option<WidgetId>,
@@ -805,7 +805,7 @@ impl Tasks {
             })
             .collect();
         let now = self.view.now;
-        let step = self.timeline_step();
+        let axis = self.timeline_axis();
         let built = match self.layout {
             Layout::List => {
                 let graph = tasks::readiness::TaskGraph::new(
@@ -853,7 +853,7 @@ impl Tasks {
                 &cards,
                 &self.view.runs,
                 self.selected.as_ref().or(self.offscreen.as_ref()),
-                (now, step),
+                (now, axis),
             ),
             Layout::Calendar | Layout::Board => {
                 let tasks: Vec<&Task> = cards.iter().map(|c| c.task).collect();
@@ -940,10 +940,9 @@ impl Tasks {
         self.tree.set_hidden(self.selection_note, task.is_none());
     }
 
-    /// How many days apart the timeline names its dates in this window:
-    /// its track is what the label column, the sidebar and the detail
-    /// leave of the window.
-    fn timeline_step(&self) -> usize {
+    /// How the timeline names its dates in this window: its track is what
+    /// the label column, the sidebar and the detail leave of the window.
+    fn timeline_axis(&self) -> views::Axis {
         let mut width = self.viewport_width - 2.0 * GUTTER - 20.0;
         if !self.tree.is_hidden(self.planning.nav_host) && !self.narrow {
             width -= crate::appearance::font(180.0) + GUTTER;
@@ -952,7 +951,7 @@ impl Tasks {
             width -= DETAIL_WIDTH + GUTTER;
         }
         let label = (width * 0.34).min(crate::appearance::font(240.0));
-        views::axis_step(width - label - 8.0)
+        views::axis(width - label - 8.0, self.view.now)
     }
 
     /// Whether the board's columns, beside the open detail in a window
@@ -1693,9 +1692,9 @@ impl Screen for Tasks {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
-        let step = self.timeline_step();
+        let axis = self.timeline_axis();
         self.viewport_width = viewport.width;
-        if self.layout == Layout::Timeline && self.timeline_step() != step {
+        if self.layout == Layout::Timeline && self.timeline_axis() != axis {
             self.deferred_rebuild = true;
         }
         let compact = viewport.width < crate::appearance::font(COMPACT_BELOW);

@@ -2246,3 +2246,68 @@ fn a_waiting_state_is_whole_on_the_narrowest_board_card() {
         );
     }
 }
+
+/// The timeline's axis dates under `id`, with their widgets.
+fn axis_dates(tree: &UiTree, id: WidgetId, out: &mut Vec<(WidgetId, String)>) {
+    if let Some(label) = tree.get::<Label>(id) {
+        let text = label.text();
+        let date = text.split_once('/').is_some_and(|(m, d)| {
+            [m, d]
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        });
+        if date {
+            out.push((id, text.to_owned()));
+        }
+    }
+    for child in tree.children(id) {
+        axis_dates(tree, *child, out);
+    }
+}
+
+/// UI rule 6: the timeline's axis names today and its other dates inside
+/// the axis, none on another, from the minimum window up, early in the day
+/// (the demo's now) and late in it.
+#[test]
+fn the_timeline_axis_dates_stay_inside_and_apart() {
+    for now in [demo::NOW, demo::NOW + 20 * 3_600_000] {
+        let mut view = demo::view();
+        view.now = now;
+        let today = dates::month_day(now);
+        let (mut screen, _, mut text) = screen_on(view);
+        screen.set_layout(Layout::Timeline, &mut text);
+        for width in [720.0, 800.0, 900.0, 1000.0, 1119.0, 1280.0, 1600.0] {
+            let size = Size::new(width, 640.0);
+            screen.prepare(size, &mut text);
+            screen.prepare(size, &mut text);
+            let mut found = Vec::new();
+            axis_dates(&screen.tree, screen.tree.root().unwrap(), &mut found);
+            let names: Vec<&str> = found.iter().map(|(_, t)| t.as_str()).collect();
+            assert!(names.contains(&today.as_str()), "{width}: {names:?}");
+            let axis = screen
+                .tree
+                .parent(found[0].0)
+                .and_then(|at| screen.tree.parent(at))
+                .unwrap();
+            let axis = screen.tree.window_rect(axis).unwrap();
+            let mut rects: Vec<_> = found
+                .iter()
+                .map(|(id, t)| (t, screen.tree.window_rect(*id).unwrap()))
+                .collect();
+            rects.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+            for (t, r) in &rects {
+                assert!(
+                    r.x >= axis.x - 0.5 && r.x + r.width <= axis.x + axis.width + 0.5,
+                    "{width}: {t} at {r:?} outside the axis {axis:?}"
+                );
+            }
+            for pair in rects.windows(2) {
+                let ((a, ra), (b, rb)) = (&pair[0], &pair[1]);
+                assert!(
+                    ra.x + ra.width < rb.x,
+                    "{width}: {a} {ra:?} touches {b} {rb:?}"
+                );
+            }
+        }
+    }
+}

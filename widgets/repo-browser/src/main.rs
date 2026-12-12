@@ -1,5 +1,7 @@
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod controls;
@@ -95,7 +97,7 @@ use noa_gpui_text::TextStore;
 use crate::ui::{RepoBrowser, SnapshotView};
 
 const USAGE: &str = "usage: repo-browser [--demo] [--worktree=PATH] [--base=REF] \
-                     [--snapshot=FILE.png [--size=WxH] [--merge | --commit] [--composer]]\n  \
+                     [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y] [--merge | --commit] [--composer]]\n  \
                      live data from the running Noa control server by default; \
                      --demo shows canned multi-worktree data;\n  \
                      --worktree selects the worktree holding PATH, including local browsing without Noa;\n  \
@@ -103,7 +105,7 @@ const USAGE: &str = "usage: repo-browser [--demo] [--worktree=PATH] [--base=REF]
                      --base sets the initial comparison ref for discovered repositories; --worktree selects the intended worktree;\n  \
                      comparison refs may name branches, remotes, tags or commits (not with --demo);\n  \
                      --merge shows a predicted merge conflict, --commit the newest commit, \
-                     --composer quotes the selection into the review prompt";
+                     --composer quotes the selection into the review prompt\n  --keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
 const DEFAULT_SIZE: (u32, u32) = (1440, 900);
 const SNAPSHOT_SCALE: f32 = 2.0;
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(3);
@@ -169,10 +171,11 @@ fn render_snapshot(
     screen: &mut dyn Screen,
     size: (u32, u32),
     text: &mut TextStore,
+    script: &keys::Script,
 ) -> Result<(), String> {
     let mut headless = Headless::new_or_software();
     let viewport = Size::new(size.0 as f32, size.1 as f32);
-    screen.prepare(viewport, text);
+    script.run(screen, text, viewport);
     headless
         .render_screen(screen, text, size, SNAPSHOT_SCALE)
         .map_err(|e| e.to_string())?
@@ -191,10 +194,13 @@ fn main() -> Result<(), String> {
     let mut worktree = None;
     let mut base = None;
     let mut size = DEFAULT_SIZE;
+    let mut script = keys::Script::default();
 
     for arg in std::env::args().skip(1) {
         if let Some(path) = arg.strip_prefix("--snapshot=") {
             snapshot_path = Some(PathBuf::from(path));
+        } else if script.arg(&arg).map_err(|e| format!("{e}\n{USAGE}"))? {
+            // --keys / --click
         } else if let Some(raw) = arg.strip_prefix("--size=") {
             size = parse_size(raw)?;
         } else if let Some(path) = parse_worktree_arg(&arg) {
@@ -224,6 +230,9 @@ fn main() -> Result<(), String> {
         ));
     }
 
+    script
+        .needs_snapshot(snapshot_path.is_some())
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     if let Some(path) = snapshot_path {
         let view = match view.as_deref() {
             Some("--merge") => SnapshotView::Merge,
@@ -262,7 +271,7 @@ fn main() -> Result<(), String> {
         if composer {
             screen.show_composer();
         }
-        render_snapshot(&path, &mut screen, size, &mut text)?;
+        render_snapshot(&path, &mut screen, size, &mut text, &script)?;
         println!("wrote {}", path.display());
         return Ok(());
     }

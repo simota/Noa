@@ -6,7 +6,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use noa_gpui_platform::{App, AppOptions, Headless, Screen, Setup};
+use noa_gpui_platform::{App, AppOptions, Headless, Setup};
 use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 use noa_widget::Manifest;
@@ -50,13 +50,18 @@ fn options(title: String) -> AppOptions {
     }
 }
 
-fn snapshot(screen: &mut WidgetScreen, path: &Path, size: (u32, u32)) -> Result<(), String> {
+fn snapshot(
+    screen: &mut WidgetScreen,
+    path: &Path,
+    size: (u32, u32),
+    script: &widget_host::keys::Script,
+) -> Result<(), String> {
     // The software renderer makes previews available without a window,
     // display server or GPU adapter and is deterministic for a given font set.
     let mut renderer = Headless::software();
     screen.upload_images(&mut |width, height, rgba| renderer.create_image(width, height, rgba));
     let mut text = TextStore::new(Default::default());
-    screen.prepare(Size::new(size.0 as f32, size.1 as f32), &mut text);
+    script.run(screen, &mut text, Size::new(size.0 as f32, size.1 as f32));
     renderer
         .render_screen(screen, &mut text, size, 2.0)
         .map_err(|error| error.to_string())?
@@ -118,7 +123,12 @@ fn main() -> Result<(), String> {
             .with_fixtures(fixtures);
             let title = format!("Noa · {} · Preview", screen.title());
             if let Some(path) = args.snapshot {
-                snapshot(&mut screen, &path, args.size.unwrap_or(DEFAULT_SIZE))?;
+                snapshot(
+                    &mut screen,
+                    &path,
+                    args.size.unwrap_or(DEFAULT_SIZE),
+                    &args.script,
+                )?;
                 println!("wrote {}", path.display());
                 return Ok(());
             }
@@ -151,7 +161,12 @@ fn main() -> Result<(), String> {
     let mut screen = WidgetScreen::preview_package(manifest, data, &assets)?;
     drop(assets);
     if let Some(path) = args.snapshot {
-        snapshot(&mut screen, &path, args.size.unwrap_or(DEFAULT_SIZE))?;
+        snapshot(
+            &mut screen,
+            &path,
+            args.size.unwrap_or(DEFAULT_SIZE),
+            &args.script,
+        )?;
         println!("wrote {}", path.display());
         return Ok(());
     }

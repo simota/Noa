@@ -2,6 +2,8 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod alert;
@@ -20,12 +22,12 @@ mod ui;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use noa_gpui_platform::{App, AppOptions, Headless, Screen};
+use noa_gpui_platform::{App, AppOptions, Headless};
 use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 use workflow::client::Channel;
 
-const USAGE: &str = "Usage: workflow --repo=PATH [--task-origin=JSON | --ember-origin=JSON | --run=RUN_ID]\n       workflow --demo[=planning|editor|approval|failed|saved] [--snapshot=PNG] [--size=1280x860]\n\nA native visual development workflow editor for Noa.\nTask and Ember handoffs open the planning form; --run opens a saved run read-only.\nSnapshots and demos never start agents or publish changes.";
+const USAGE: &str = "Usage: workflow --repo=PATH [--task-origin=JSON | --ember-origin=JSON | --run=RUN_ID]\n       workflow --demo[=planning|editor|approval|failed|saved] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n\nA native visual development workflow editor for Noa.\nTask and Ember handoffs open the planning form; --run opens a saved run read-only.\nSnapshots and demos never start agents or publish changes.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -37,6 +39,7 @@ struct Args {
     task_origin: Option<PathBuf>,
     ember_origin: Option<PathBuf>,
     run: Option<String>,
+    script: keys::Script,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -49,6 +52,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         task_origin: None,
         ember_origin: None,
         run: None,
+        script: keys::Script::default(),
     };
     for arg in args {
         if matches!(arg.as_str(), "--help" | "-h") {
@@ -74,6 +78,12 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 return Err("unknown demo; use planning, editor, approval, failed or saved".into());
             }
             parsed.demo = Some(demo.into());
+        } else if parsed
+            .script
+            .arg(&arg)
+            .map_err(|e| format!("{e}\n{USAGE}"))?
+        {
+            // --keys / --click
         } else if let Some(path) = arg.strip_prefix("--snapshot=") {
             parsed.snapshot = Some(PathBuf::from(path));
         } else if let Some(size) = arg.strip_prefix("--size=") {
@@ -119,6 +129,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     {
         return Err("--repo cannot be empty".into());
     }
+    parsed.script.needs_snapshot(parsed.snapshot.is_some())?;
     if parsed.snapshot.is_some() && parsed.demo.is_none() {
         return Err(
             "--snapshot requires --demo; live repositories are never executed for a screenshot"
@@ -148,7 +159,11 @@ fn main() -> Result<(), String> {
         if let Some(path) = args.snapshot {
             let mut renderer = Headless::software();
             let mut text = TextStore::new(Default::default());
-            screen.prepare(Size::new(args.size.0 as f32, args.size.1 as f32), &mut text);
+            args.script.run(
+                &mut screen,
+                &mut text,
+                Size::new(args.size.0 as f32, args.size.1 as f32),
+            );
             renderer
                 .render_screen(&mut screen, &mut text, args.size, 2.0)
                 .map_err(|e| e.to_string())?

@@ -4,6 +4,8 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod controls;
@@ -31,12 +33,16 @@ const USAGE: &str =
     "Scaffold — see a project's setup, register its development assets, and plan the next step.
 
 usage: scaffold [DIR | --repo DIR] [--demo]
-       scaffold --demo --snapshot FILE.png [--size WxH]
+       scaffold --demo --snapshot FILE.png [--size WxH] [--keys=SEQ] [--click=X,Y]
 
   DIR, --repo DIR    Project directory (default: current directory; finds the Git root)
   --demo            Explore sample data without reading or changing a project
   --snapshot FILE   Save the demo as a PNG without opening a window (requires --demo)
   --size WxH        Snapshot size in logical pixels (default: 1280x860)
+  --keys=SEQ, --click=X,Y
+                    Input sent before the snapshot, in command-line order: typed
+                    characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left>
+                    <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter>; click is logical px
   -h, --help        Show this help
 
 Options also accept --name=value. Opening a project only reads its files;
@@ -104,6 +110,7 @@ struct Args {
     snapshot: Option<PathBuf>,
     size: Option<(u32, u32)>,
     help: bool,
+    script: keys::Script,
 }
 
 fn parse_size(arg: &str) -> Result<(u32, u32), String> {
@@ -141,6 +148,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             a.repo = Some(PathBuf::from(value()?));
         } else if name == "--snapshot" {
             a.snapshot = Some(PathBuf::from(value()?));
+        } else if a.script.arg(&arg).map_err(|e| format!("{e}\n{USAGE}"))? {
+            // --keys / --click
         } else if name == "--size" {
             a.size = Some(parse_size(&value()?)?);
         } else if !arg.starts_with('-') {
@@ -162,6 +171,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if a.size.is_some() && a.snapshot.is_none() {
         return Err(format!("--size goes with --snapshot\n{USAGE}"));
     }
+    a.script
+        .needs_snapshot(a.snapshot.is_some())
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     Ok(a)
 }
 
@@ -190,11 +202,16 @@ fn validate_repo(repo: &Path) -> Result<(), String> {
     }
 }
 
-fn render_snapshot(path: &Path, screen: &mut dyn Screen, size: (u32, u32)) -> Result<(), String> {
+fn render_snapshot(
+    path: &Path,
+    screen: &mut dyn Screen,
+    size: (u32, u32),
+    script: &keys::Script,
+) -> Result<(), String> {
     let mut headless = Headless::new_or_software();
     let mut text = TextStore::new(Default::default());
     let viewport = Size::new(size.0 as f32, size.1 as f32);
-    screen.prepare(viewport, &mut text);
+    script.run(screen, &mut text, viewport);
     headless
         .render_screen(screen, &mut text, size, SNAPSHOT_SCALE)
         .map_err(|e| e.to_string())?
@@ -214,7 +231,12 @@ fn main() -> Result<(), String> {
 
     if let Some(path) = &args.snapshot {
         let mut screen = Scaffold::new(Box::new(demo::Demo));
-        render_snapshot(path, &mut screen, args.size.unwrap_or(DEFAULT_SIZE))?;
+        render_snapshot(
+            path,
+            &mut screen,
+            args.size.unwrap_or(DEFAULT_SIZE),
+            &args.script,
+        )?;
         println!("wrote {}", path.display());
         return Ok(());
     }

@@ -3,6 +3,8 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod controls;
@@ -46,12 +48,12 @@ use crate::live::{Link, Snapshot};
 use crate::ui::Discussion;
 
 const USAGE: &str = "usage: discussion [--demo | --demo-start | --demo-held | --session=DIR] \
-                     [--snapshot=FILE.png [--size=WxH]]\n  \
+                     [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y]]\n  \
                      the live discussion by default; \
                      --demo shows a canned multi-round discussion, \
                      --demo-start the start view with canned stored discussions, \
                      --demo-held the demo paused after a round, \
-                     --session the discussion stored at DIR, read-only";
+                     --session the discussion stored at DIR, read-only\n  --keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
 const DEFAULT_SIZE: (u32, u32) = (1440, 900);
 const SNAPSHOT_SCALE: f32 = 2.0;
 /// How long `--snapshot` waits for the live feed's first snapshot.
@@ -135,11 +137,12 @@ fn render_snapshot(
     path: &PathBuf,
     screen: &mut dyn Screen,
     size: (u32, u32),
+    script: &keys::Script,
 ) -> Result<(), String> {
     let mut headless = Headless::new_or_software();
     let mut text = TextStore::new(Default::default());
     let viewport = Size::new(size.0 as f32, size.1 as f32);
-    screen.prepare(viewport, &mut text);
+    script.run(screen, &mut text, viewport);
     headless
         .render_screen(screen, &mut text, size, SNAPSHOT_SCALE)
         .map_err(|e| e.to_string())?
@@ -157,10 +160,13 @@ fn main() -> Result<(), String> {
     let mut demo_held = false;
     let mut stored = None;
     let mut size = DEFAULT_SIZE;
+    let mut script = keys::Script::default();
 
     for arg in std::env::args().skip(1) {
         if let Some(path) = arg.strip_prefix("--snapshot=") {
             snapshot_path = Some(PathBuf::from(path));
+        } else if script.arg(&arg).map_err(|e| format!("{e}\n{USAGE}"))? {
+            // --keys / --click
         } else if let Some(raw) = arg.strip_prefix("--size=") {
             size = parse_size(raw)?;
         } else if let Some(dir) = arg.strip_prefix("--session=") {
@@ -199,6 +205,9 @@ fn main() -> Result<(), String> {
         None => None,
     };
 
+    script
+        .needs_snapshot(snapshot_path.is_some())
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     if let Some(path) = snapshot_path {
         let mut screen = if demo {
             Discussion::demo()
@@ -212,7 +221,7 @@ fn main() -> Result<(), String> {
             let (snapshot, history) = first_live_snapshot()?;
             Discussion::of_snapshot(snapshot).with_history(history)
         };
-        render_snapshot(&path, &mut screen, size)?;
+        render_snapshot(&path, &mut screen, size, &script)?;
         println!("wrote {}", path.display());
         return Ok(());
     }

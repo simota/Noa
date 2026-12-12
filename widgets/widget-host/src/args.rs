@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: widget-host --manifest=FILE [--data=FILE] [--snapshot=FILE.png [--size=WxH]]\n       widget-host --repo=DIR [--preview-id=ID [--snapshot=FILE.png [--size=WxH]]]\n       widget-host --bridge-stdio";
+pub const USAGE: &str = "usage: widget-host --manifest=FILE [--data=FILE] [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y]]\n       widget-host --repo=DIR [--preview-id=ID [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y]]]\n       widget-host --bridge-stdio";
 pub const DEFAULT_SIZE: (u32, u32) = (960, 720);
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -16,6 +16,7 @@ pub struct Args {
     pub preview_id: Option<String>,
     pub bridge: bool,
     pub help: bool,
+    pub script: crate::keys::Script,
 }
 
 fn path_arg(slot: &mut Option<PathBuf>, name: &str, value: &str) -> Result<(), String> {
@@ -62,6 +63,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             noa_widget::check_id(value).map_err(|error| error.to_string())?;
             parsed.preview_id = Some(value.to_owned());
+        } else if parsed
+            .script
+            .arg(&arg)
+            .map_err(|e| format!("{e}\n{USAGE}"))?
+        {
+            // --keys / --click
         } else if let Some(value) = arg.strip_prefix("--size=") {
             if parsed.size.is_some() {
                 return Err("--size may be specified once".into());
@@ -91,6 +98,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     {
         return Err("--snapshot requires --manifest or --repo with --preview-id".into());
     }
+    parsed.script.needs_snapshot(parsed.snapshot.is_some())?;
     if parsed.size.is_some() && parsed.snapshot.is_none() {
         return Err("--size requires --snapshot".into());
     }

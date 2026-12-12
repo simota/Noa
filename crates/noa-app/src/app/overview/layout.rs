@@ -185,7 +185,11 @@ impl App {
         Some(TitleMark {
             status,
             word,
-            color: crate::chrome::readable_on(tone, &[palette.band], crate::chrome::TEXT_MIN_CONTRAST),
+            color: crate::chrome::readable_on(
+                tone,
+                &[palette.band],
+                crate::chrome::TEXT_MIN_CONTRAST,
+            ),
         })
     }
 

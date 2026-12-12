@@ -506,7 +506,11 @@ impl TabBarTones {
     ) -> Self {
         Self {
             muted: crate::chrome::readable_on(muted, &[bar_bg], crate::chrome::TEXT_MIN_CONTRAST),
-            active_fg: crate::chrome::readable_on(fg, &[active_bg], crate::chrome::TEXT_MIN_CONTRAST),
+            active_fg: crate::chrome::readable_on(
+                fg,
+                &[active_bg],
+                crate::chrome::TEXT_MIN_CONTRAST,
+            ),
             active_bg,
             active_mark: noa_render::ensure_minimum_contrast(
                 accent,

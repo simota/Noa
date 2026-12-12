@@ -564,7 +564,11 @@ impl App {
         let (padding, grid_size) = self.overview_label_grid(band_size)?;
         let no_matches = !query.is_empty() && live_tile_count == 0;
         let palette = crate::chrome::palette();
-        let dim = crate::chrome::readable_on(palette.dim_fg, &[palette.pill], crate::chrome::TEXT_MIN_CONTRAST);
+        let dim = crate::chrome::readable_on(
+            palette.dim_fg,
+            &[palette.pill],
+            crate::chrome::TEXT_MIN_CONTRAST,
+        );
         let text = overview_search_field_row(&query, grid_size.cols, no_matches, dim);
 
         let texture = self

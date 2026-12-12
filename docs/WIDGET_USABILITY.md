@@ -69,6 +69,30 @@ Every widget and the settings window follow these rules.
 8. Every control has an accessible name that includes its subject; focus is
    visible (3:1) and returns where it came from when a dialog or menu closes.
 
+Confirmations follow from rules 2 and 8. A review of the first pass found each
+of these broken in at least one widget, so check them whenever a confirmation is
+added:
+
+- While a confirmation shows inside the window (an armed or asking state), no
+  Return default elsewhere in the window fires. Return does nothing or cancels.
+- Arming moves the focus to the cancelling control, so a held key or a repeated
+  Space alternates between arming and cancelling and never confirms. The
+  platform reports neither key releases nor repeats: a second press of the same
+  key is never a confirmation.
+- The count, the names in the confirmation text and the targets sent come from
+  one list, and the armed state is dropped when the person changes selection,
+  round, tab, filter or pane, and consumed when the command is sent.
+- Closing every agent pane is one operation everywhere: 「ペインをすべて閉じる…」
+  with the destructive look, then a Critical dialog whose Cancel takes Return
+  and Esc.
+- A window rebuilds what fixed its colours at build time (destructive buttons,
+  series colours, state ink) when the system appearance changes, keeping drafts,
+  selection, scroll and focus.
+
+A test for a confirmation asserts that no command at all is sent on Return while
+it shows, with a draft in the composer and while paused, not only that the
+confirmed command is absent.
+
 The shared chrome (`widgets/shared/chrome`) carries these rules:
 
 - `header`: the context gives way first, then the title; the actions and tags wrap

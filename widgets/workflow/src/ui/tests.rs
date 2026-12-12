@@ -1617,8 +1617,9 @@ fn the_decision_stays_visible_below_scrolling_evidence() {
             bounds.y >= 0.0 && bounds.y + bounds.height <= size.height,
             "{size:?}: {bounds:?}"
         );
-        let evidence = screen.bounds(screen.inspector.unwrap()).unwrap();
-        assert!(evidence.y < bounds.y);
+        // What will be published is read before the decision to publish it.
+        let publication = action_id(&screen, |a| matches!(a, Action::PreviewText(..))).unwrap();
+        assert!(screen.bounds(publication).unwrap().y < bounds.y, "{size:?}");
     }
     let (screen, _) = prepared("editor");
     assert!(screen.tree.is_hidden(screen.decision_dock.unwrap().0));

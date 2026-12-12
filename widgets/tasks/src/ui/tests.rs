@@ -2139,3 +2139,17 @@ fn a_compact_window_folds_the_filters_into_one_menu() {
     screen.prepare(window(), &mut text);
     assert!(!screen.compact && !screen.tree.is_hidden(screen.source));
 }
+
+/// UI rule 1: a card whose agent waits on a person says so on the board,
+/// as its list row does.
+#[test]
+fn a_board_card_says_its_agent_waits_for_permission() {
+    let screen = demo_screen();
+    let labels = labels_under(&screen.tree, card_of(&screen, &gh(15)));
+    assert!(
+        labels.contains(&"codex · 許可待ち".to_owned()),
+        "{labels:?}"
+    );
+    let labels = labels_under(&screen.tree, card_of(&screen, &local("t-2")));
+    assert!(!labels.iter().any(|l| l.contains("実行中")), "{labels:?}");
+}

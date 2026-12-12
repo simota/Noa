@@ -5,12 +5,13 @@
 //! and age. A card is pressed as a whole (its id is the press's source).
 
 use noa_gpui_core::style::{FlexDirection, FlexWrap, Size as LayoutSize, auto, length, percent};
-use noa_gpui_core::widgets::{Container, Label, ScrollView};
+use noa_gpui_core::widgets::{Container, Label, ScrollView, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use tasks::model::types::{Column, DONE_DAYS, Millis, RunView, Task, TaskRef};
 
 use super::style::{self, COLUMN_BASIS, gap};
 use super::surface::RowSurface;
+use crate::chrome::look::{Look, state_mark};
 use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 
@@ -184,14 +185,25 @@ fn insert_card(
             tree.insert(Some(labels), Tag::new(label.clone()));
         }
     }
-    if let Some(problem) = &task.problem {
-        tree.insert(
-            Some(pressed),
-            Label::new(problem.clone())
-                .font_size(crate::appearance::font(12.0))
-                .weight(600)
-                .wrap(true),
-        );
+    // What waits on a person, as the list says it: a broken file, an
+    // agent asking for permission or input, a run that failed or ended
+    // without a report.
+    let mut looks: Vec<Look> = task
+        .problem
+        .iter()
+        .map(|problem| Look::new(Tone::Warning, problem.clone()))
+        .collect();
+    if let Some((status, tone)) = super::organizer::run_status(card.last)
+        && matches!(tone, Tone::Warning | Tone::Critical)
+    {
+        let agent = card.last.map_or("", |run| run.run.agent.command());
+        looks.push(Look::new(tone, format!("{agent} · {status}")));
+    }
+    if !looks.is_empty() {
+        let marks = tree.insert(Some(pressed), Container::wrapping_row(4.0, 4.0));
+        for look in looks {
+            state_mark(tree, marks, look);
+        }
     }
     pressed
 }

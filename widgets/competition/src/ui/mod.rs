@@ -851,7 +851,14 @@ impl Competition {
             let phase_text = if session.closed {
                 "終了".to_owned()
             } else if let Some(r) = session.current_round() {
-                format!("R{} · {}", r.no, progress::phase_word(&session, r))
+                // Held, the pause is what the person acts on; the strip
+                // still says where the round got.
+                let phase = if session.waits_to_continue() {
+                    "一時停止中".to_owned()
+                } else {
+                    progress::phase_word(&session, r)
+                };
+                format!("R{} · {phase}", r.no)
             } else {
                 "準備中".to_owned()
             };
@@ -2947,6 +2954,23 @@ mod tests {
         assert_eq!(winners.len(), MAX_PANEL);
         for rect in winners {
             assert!(rect.right() <= center.right(), "{rect:?} past {center:?}");
+        }
+
+        // The confirmation fits its entry in the smallest window too.
+        let narrow = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        let claude = PartId::new("claude-3");
+        screen.handle_action(Action::SelectWinner(claude.clone()), &mut text);
+        screen.prepare(narrow, &mut text);
+        let center = screen.tree.window_rect(screen.center_host).unwrap();
+        for action in [Action::ConfirmWinner(claude), Action::Disarm] {
+            let rect = screen
+                .tree
+                .window_rect(widget_for(&screen, &action).unwrap())
+                .unwrap();
+            assert!(
+                rect.right() <= center.right(),
+                "{action:?} {rect:?} past {center:?}"
+            );
         }
     }
 

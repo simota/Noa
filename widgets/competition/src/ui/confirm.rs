@@ -60,7 +60,7 @@ pub(super) fn sentence(armed: &Armed, session: &Session) -> String {
 /// The label of the button that confirms `armed`.
 pub(super) fn confirm_label(armed: &Armed) -> String {
     match armed {
-        Armed::Winner(part) => format!("終了して {part} を優勝に確定"),
+        Armed::Winner(_) => "優勝に確定して終了".to_owned(),
         Armed::Close => "優勝なしで終了".to_owned(),
         Armed::ClosePanes => "ペインをすべて閉じる".to_owned(),
     }
@@ -120,7 +120,11 @@ pub(super) fn insert(
         destructive::button(label.clone()).control_size(ControlSize::Small),
     );
     destructive::set_armed(tree, confirm, true);
-    tree.set_accessible_label(confirm, format!("{label}（取り消せません）"));
+    let subject = match armed {
+        Armed::Winner(part) => format!("{part} を"),
+        Armed::Close | Armed::ClosePanes => String::new(),
+    };
+    tree.set_accessible_label(confirm, format!("{subject}{label}（取り消せません）"));
     actions.push((confirm, confirm_action(armed)));
     let cancel = tree.insert(
         Some(row),

@@ -133,8 +133,10 @@ pub(super) fn insert(
                 flex_grow: 1.0,
                 flex_shrink: 1.0,
                 flex_basis: length(0.0),
+                // Grows with the text, so large text puts fewer entries in
+                // a row instead of cutting their buttons.
                 min_size: LayoutSize {
-                    width: length(220.0),
+                    width: length(crate::appearance::font(220.0)),
                     height: auto(),
                 },
                 gap: gap(8.0),

@@ -146,14 +146,19 @@ pub(super) fn insert(
             .current_round()
             .and_then(|cur| Some((cur.no, cur.brief(part)?)));
         if brief.is_some() || can_focus {
+            if let Some((no, brief)) = brief {
+                let state = tree.insert(
+                    Some(card),
+                    Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+                );
+                super::progress::receipt_state(tree, state, &format!("R{no}"), &brief.receipt);
+            }
+            // The entry's actions on their own line: both stay whole at
+            // large text, side by side.
             let row = tree.insert(
                 Some(card),
-                Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+                Container::wrapping_row(4.0, 2.0).align_items(AlignItems::CENTER),
             );
-            if let Some((no, brief)) = brief {
-                super::progress::receipt_state(tree, row, &format!("R{no}"), &brief.receipt);
-            }
-            spacer(tree, row);
             focus_button(tree, row, actions, part);
             let btn = tree.insert(
                 Some(row),

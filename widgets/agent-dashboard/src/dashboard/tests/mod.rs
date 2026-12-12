@@ -21,6 +21,7 @@ mod help_overlay;
 mod hints;
 mod instructions;
 mod keys;
+mod large_text;
 mod layout_states;
 mod list;
 mod paging;

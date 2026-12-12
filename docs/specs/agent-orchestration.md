@@ -470,6 +470,15 @@ Behaviours of the floats on such a board (checked in code; unit tests where mark
 - Checked: unit tests for `board` parsing beside the spawn extensions, the version gate, the client's env fill, `+ctl board --of self` parsing (and its refusal with `--open`), the server's argv parsing back to `--of self`, the board label, `stows_on` for a board tab's floats and their workers, and the board with `of == me` (listing, queue, header, empty note, quit prompt); loopback tests (`crates/noa-ipc/tests/orchestration_tests.rs`) for the request reaching the backend as `SpawnTarget::BoardTab` and every refusal; `scripts/verify.sh`.
 - Not checked on a real machine: the board tab opening and its floats stowing in the GUI, focus from a widget, close and ⌘W with running agents, auto approval of a stowed agent.
 
+### D21: The board reads on any theme, and an ended turn is no success (2026-12-12)
+
+From the main-app UI audit (BD-1 … BD-11). It changes words and colours set in D7, D13 and D15; the state marks of D15 stay.
+- Colours: the board asks the pane for its default colours (OSC 10/11, again on each focus return; DECSET 1004) and derives every ink from them: state hues clamped to 4.5:1 against the background, greys mixed from the theme's foreground and background, rules and box edges 3:1. A test holds the floors for all bundled themes. A terminal that does not answer keeps Noa's default colours.
+- `finished` is 「応答終了」 / `turn ended` (short `ended`) in the neutral ink, not a green 「完了」: an ended turn is not verified work. Its section and the flow's return bar say 「応答終了」 / 「全員終了 → … へ戻る」. Green is kept for a written result file and passed checks. The ✓ mark stays (D15).
+- A state that waits on a person is bold and what it asks is in the text colour; in a pane too narrow for the preview it goes on up to two lines under the row. A stall (「出力なし N 分」) is in the warning ink and counted beside the working section in the header.
+- The close prompt says what closing loses before its keys, wrapped over as many lines as it takes.
+- The footer offers a key only where it acts (`s`, `r`), lists the keys that go to a worker before close and quit, and shows the fold-back chord as the person's config binds it.
+
 ### D6: Confine per-agent differences to hook configuration
 
 > Added 2026-11-18: all three now report their own state with OSC 7501 (Claude Code 2.1.295+, Codex 0.163+ with `app=codex`, agy 1.4+ with `app=antigravity`; all include `blocked:kind=permission|question`). So the hook paths in the table below are no longer needed. In addition, Claude Code and Codex start hooks in a new session (setsid), so `+ctl report` from a hook cannot open `/dev/tty` and nothing arrives. The Codex procedure never worked from the start. `scripts/noa-agent-hook.py` for Claude Code was changed to report through the hook's `terminalSequence` output. A6 was resolved in the form "hooks are not needed". agy's `PreInvocation` hook fires on every model call, and the top level of `.agents/hooks.json` is keyed by hook name (the description was removed from `docs/AGENT_WORKFLOW.md`).

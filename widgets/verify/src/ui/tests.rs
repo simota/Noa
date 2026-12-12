@@ -2008,12 +2008,12 @@ fn ac23_the_evidence_tab_filters_by_verifier_round_kind_criterion_and_rerun_outc
     // Each chip says how many choosing it would show.
     let labels = labels_under(&screen.tree, screen.center_host);
     for expected in [
-        "claude 7",
-        "あなた 1",
-        "R2 4",
-        "動画 1",
-        "≠ 終了コード相違 2",
-        "AC-1 7",
+        "claude · 7",
+        "あなた · 1",
+        "R2 · 4",
+        "動画 · 1",
+        "≠ 終了コード相違 · 2",
+        "AC-1 · 7",
     ] {
         assert!(
             labels.iter().any(|l| l == expected),

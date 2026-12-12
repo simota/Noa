@@ -408,7 +408,7 @@ fn filter_bar(
         chip(
             tree,
             row,
-            format!("{label} {n}"),
+            format!("{label} · {n}"),
             filters,
             Filter::Owner(Some(id)),
             actions,
@@ -420,7 +420,7 @@ fn filter_bar(
         chip(
             tree,
             row,
-            format!("R{} {n}", round.no),
+            format!("R{} · {n}", round.no),
             filters,
             Filter::Round(Some(round.no)),
             actions,
@@ -435,7 +435,7 @@ fn filter_bar(
         chip(
             tree,
             row,
-            format!("{} {n}", kind.label()),
+            format!("{} · {n}", kind.label()),
             filters,
             Filter::Kind(Some(kind)),
             actions,
@@ -447,7 +447,7 @@ fn filter_bar(
         chip(
             tree,
             row,
-            format!("{} {n}", c.id),
+            format!("{} · {n}", c.id),
             filters,
             Filter::Criterion(Some(c.id.clone())),
             actions,
@@ -460,7 +460,7 @@ fn filter_bar(
             chip(
                 tree,
                 row,
-                format!("{} {n}", kind.label()),
+                format!("{} · {n}", kind.label()),
                 filters,
                 Filter::Rerun(Some(kind)),
                 actions,

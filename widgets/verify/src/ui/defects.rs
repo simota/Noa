@@ -217,7 +217,7 @@ pub(super) fn insert(
         chip(
             tree,
             row,
-            format!("{} {n}", s.label()),
+            format!("{} · {n}", s.label()),
             filters.severities.contains(&s),
             Action::ToggleSeverity(s),
             actions,
@@ -251,7 +251,7 @@ pub(super) fn insert(
         chip(
             tree,
             row,
-            format!("{} {n}", s.label()),
+            format!("{} · {n}", s.label()),
             filters.statuses.contains(&status_key(s)),
             Action::ToggleStatus(s),
             actions,
@@ -263,7 +263,7 @@ pub(super) fn insert(
         chip(
             tree,
             row,
-            format!("{} {n}", a.label()),
+            format!("{} · {n}", a.label()),
             filters.agreements.contains(&agreement_key(a)),
             Action::ToggleAgreement(a),
             actions,

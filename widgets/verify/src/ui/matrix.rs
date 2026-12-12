@@ -428,7 +428,7 @@ pub(super) fn insert(
             .count();
         let button = tree.insert(
             Some(filters),
-            Button::new(format!("{} {count}", candidate.label()))
+            Button::new(format!("{} · {count}", candidate.label()))
                 .control_size(ControlSize::Small)
                 .selected(filter == candidate),
         );

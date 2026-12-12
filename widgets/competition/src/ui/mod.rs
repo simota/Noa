@@ -1225,7 +1225,7 @@ impl Competition {
                 }
                 let form = start::read(&self.tree, &self.start);
                 // The note beside the button keeps showing what is missing.
-                if let Some(problem) = start::problems(&form).into_iter().next() {
+                if let Some((_, problem)) = start::problems(&form).into_iter().next() {
                     self.toast(problem);
                     return;
                 }
@@ -5212,6 +5212,31 @@ mod tests {
         }
         let form = start::read(&screen.tree, &screen.start);
         assert_eq!(form.workdir, typed);
+    }
+
+    #[test]
+    fn the_start_note_tells_an_empty_field_from_a_wrong_one() {
+        let mut screen = Competition::demo_start();
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(VIEW, &mut text);
+        let workdir = screen.start.workdir;
+        retype(&mut screen, workdir, "relative/dir", &mut text);
+        set_request(&mut screen, "", &mut text);
+        let note = texts_under(&screen.tree, screen.start.note);
+        let at = |line: &str| {
+            note.iter()
+                .position(|t| t == line)
+                .unwrap_or_else(|| panic!("{line:?} in {note:?}"))
+        };
+        let request = at("依頼内容を入力してください");
+        let workdir = at("relative/dir は絶対パスではありません");
+        assert_eq!(note[request - 1], start::MISSING, "{note:?}");
+        assert_eq!(note[workdir - 1], start::INVALID, "{note:?}");
+        assert_eq!(
+            note.iter().filter(|t| *t == start::MISSING).count(),
+            1,
+            "{note:?}"
+        );
     }
 
     /// Whether the pull-down is on, and the auto note.

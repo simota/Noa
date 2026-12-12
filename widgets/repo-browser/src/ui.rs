@@ -300,8 +300,9 @@ pub struct RepoBrowser {
     pending_focus: Option<WidgetId>,
     /// Whether the user folded the panel of a wide window.
     inspector_folded: bool,
-    /// The diff mode segment's selection last set (`None` inside: no mode).
-    mode_segment_shown: Option<Option<usize>>,
+    /// What the diff mode segment last showed: the commit or merge preview
+    /// shown instead of the diff, if any, and the mode.
+    mode_segment_shown: Option<(Option<String>, usize)>,
     /// The pane the user picked to receive the prompt, while the selected
     /// worktree stays `target_wt`; `None` means the worktree's primary pane.
     target_pane: Option<u64>,
@@ -2092,19 +2093,42 @@ impl RepoBrowser {
         self.sync_mode_segment();
     }
 
-    /// The diff mode segment names what the diff view shows: no mode while a
-    /// commit or a merge preview is shown instead of the worktree's diff.
+    /// The diff mode segment names what the diff view shows: a commit or a
+    /// merge preview shown instead of the worktree's diff takes a segment of
+    /// its own, selected, and choosing a mode goes back to the diff.
     fn sync_mode_segment(&mut self) {
-        let showing = (self.current_commit().is_none() && self.current_merge().is_none())
-            .then(|| DiffMode::ALL.iter().position(|m| *m == self.diff_mode))
-            .flatten();
-        if self.mode_segment_shown == Some(showing) {
+        let away = if let Some(commit) = self.current_commit() {
+            Some(format!("コミット {}", commit.short))
+        } else {
+            self.current_merge().map(|_| "マージ衝突".to_owned())
+        };
+        let mode = DiffMode::ALL
+            .iter()
+            .position(|m| *m == self.diff_mode)
+            .unwrap_or(0);
+        let shown = (away.clone(), mode);
+        if self.mode_segment_shown.as_ref() == Some(&shown) {
             return;
         }
-        self.mode_segment_shown = Some(showing);
+        self.mode_segment_shown = Some(shown);
+        let mut labels: Vec<String> = DiffMode::ALL
+            .map(DiffMode::label)
+            .map(String::from)
+            .to_vec();
+        let selected = match away {
+            Some(label) => {
+                labels.push(label);
+                DiffMode::ALL.len()
+            }
+            None => mode,
+        };
+        let control = SegmentedControl::new(labels, SegmentMode::SelectOne)
+            .control_size(control_size(ControlSize::Small))
+            .with_selected(&[selected]);
         self.tree
             .update::<SegmentedControl, _>(self.diff_mode_seg, |seg, cx| {
-                seg.set_selected(cx, &showing.into_iter().collect::<Vec<_>>())
+                *seg = control;
+                cx.request_layout();
             });
     }
 
@@ -3569,6 +3593,10 @@ impl RepoBrowser {
         if message.source == self.diff_mode_seg
             && let Some(SelectionChanged(idx)) = message.downcast_ref::<SelectionChanged>()
         {
+            // The segment after the modes is the commit or merge preview shown.
+            if *idx >= DiffMode::ALL.len() {
+                return;
+            }
             let mode = DiffMode::from_index(*idx);
             // A mode chosen while a commit or merge preview is shown goes back
             // to the worktree's diff, in that mode.
@@ -4978,6 +5006,43 @@ mod tests {
             .get::<SegmentedControl>(screen.diff_mode_seg)
             .unwrap();
         assert_eq!(seg.selected(), &[false, true, false]);
+    }
+
+    #[test]
+    fn the_mode_segment_names_a_shown_commit_and_a_mode_goes_back_to_the_diff() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        screen.prepare(Size::new(1440.0, 900.0), &mut text);
+        screen.show_first_commit(&mut text);
+        let segment = |screen: &RepoBrowser| {
+            let seg = screen
+                .tree()
+                .get::<SegmentedControl>(screen.diff_mode_seg)
+                .unwrap();
+            seg.selected().to_vec()
+        };
+        assert_eq!(segment(&screen), [false, false, false, true]);
+        let back = screen.tree().get::<Button>(screen.merge_btn.unwrap());
+        assert_eq!(
+            back.map(|b| b.label().to_owned()).as_deref(),
+            Some(BACK_TO_DIFF_LABEL)
+        );
+
+        // From the commit's segment the next one round is the mode shown.
+        screen.tree.set_focus(Some(screen.diff_mode_seg));
+        let keys = crate::keys::parse_keys("<Right><Space>").unwrap();
+        dispatch_to(&mut screen, &mut text, keys);
+        assert!(screen.current_commit().is_none());
+        assert_eq!(screen.diff_mode, DiffMode::Unstaged);
+        assert_eq!(segment(&screen), [true, false, false]);
+
+        screen.show_first_merge(&mut text);
+        assert_eq!(segment(&screen), [false, false, false, true]);
+        screen.tree.set_focus(Some(screen.diff_mode_seg));
+        let keys = crate::keys::parse_keys("<Right><Right><Space>").unwrap();
+        dispatch_to(&mut screen, &mut text, keys);
+        assert!(screen.current_merge().is_none());
+        assert_eq!(segment(&screen), [false, true, false]);
     }
 
     /// The palette action that selects `path` in the palette as it was opened.

@@ -1,10 +1,12 @@
 //! The レポート tab: the Markdown report as it stands, drawn as text
-//! (headings larger, list items as lines). Media links are shown relative
+//! (headings larger, list items as lines, nested items indented, tables as
+//! rows and columns). Media links are shown relative
 //! to the judge's reply dir, as the report's own text lists them.
 
 use crate::chrome::text::Text;
+use noa_gpui_core::style::{AlignItems, Rect as LayoutRect, Size as LayoutSize, auto, length};
 use noa_gpui_core::widgets::{Button, Container, ControlSize};
-use noa_gpui_core::{Role, UiTree, WidgetId};
+use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use verify::model::export;
 use verify::model::types::{EvidenceKey, Session};
@@ -137,7 +139,16 @@ pub(super) fn insert(
     let list = scroll_column(tree, host, 4.0);
     keep_scroll(tree, list, session, "report");
     let md = export::report_markdown(session, None);
-    for line in md.lines() {
+    let mut lines = md.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with('|') {
+            let mut rows = vec![line];
+            while let Some(next) = lines.next_if(|l| l.starts_with('|')) {
+                rows.push(next);
+            }
+            table(tree, list, &rows, session, actions);
+            continue;
+        }
         let label = if let Some(rest) = line.strip_prefix("# ") {
             Text::Screen.label(plain(rest))
         } else if let Some(rest) = line.strip_prefix("## ") {
@@ -152,31 +163,181 @@ pub(super) fn insert(
         } else if line.trim().is_empty() {
             continue;
         } else if line.starts_with("  ") {
-            Text::Note
-                .label(plain(line.trim_start()))
-                .color(Role::Muted)
-                .wrap(true)
+            // A nested item: indented under its parent, read like any line.
+            let depth = (line.len() - line.trim_start().len()) / 2;
+            let indent = tree.insert(
+                Some(list),
+                Container::new(Style {
+                    padding: LayoutRect {
+                        left: length(crate::appearance::space(16.0) * depth as f32),
+                        right: length(0.0),
+                        top: length(0.0),
+                        bottom: length(0.0),
+                    },
+                    ..Default::default()
+                }),
+            );
+            tree.insert(
+                Some(indent),
+                Text::Body
+                    .label(plain(line.trim_start()))
+                    .wrap(true)
+                    .selectable(true),
+            );
+            links(tree, list, line, session, actions);
+            continue;
         } else {
             Text::Body.label(plain(line)).wrap(true)
         };
         tree.insert(Some(list), label.selectable(true));
-        let references = references(line, session);
-        if !references.is_empty() {
-            let row = tree.insert(Some(list), Container::wrapping_row(6.0, 4.0));
-            for (label, action) in references {
-                let link = tree.insert(
-                    Some(row),
-                    Button::new(format!("{label} を確認")).control_size(ControlSize::Small),
-                );
-                actions.push((link, action));
+        links(tree, list, line, session, actions);
+    }
+}
+
+/// The 「… を確認」 buttons for what `line` refers to.
+fn links(
+    tree: &mut UiTree,
+    list: WidgetId,
+    line: &str,
+    session: &Session,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
+    let references = references(line, session);
+    if references.is_empty() {
+        return;
+    }
+    let row = tree.insert(Some(list), Container::wrapping_row(6.0, 4.0));
+    for (label, action) in references {
+        let link = tree.insert(
+            Some(row),
+            Button::new(format!("{label} を確認")).control_size(ControlSize::Small),
+        );
+        actions.push((link, action));
+    }
+}
+
+/// A Markdown table's cells: the text between the pipes, trimmed; an
+/// escaped pipe (`\\|`) is a pipe in the cell.
+fn cells(row: &str) -> Vec<String> {
+    let row = row.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let row = row
+        .strip_suffix('|')
+        .filter(|r| !r.ends_with('\\'))
+        .unwrap_or(row);
+    let mut out = vec![String::new()];
+    let mut chars = row.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                out.last_mut().expect("one cell at least").push('|');
+                chars.next();
             }
+            '|' => out.push(String::new()),
+            c => out.last_mut().expect("one cell at least").push(c),
         }
     }
+    out.iter().map(|cell| plain(cell.trim())).collect()
+}
+
+/// A delimiter row (`|---|:--:|`): draws nothing.
+fn delimiter(row: &str) -> bool {
+    cells(row)
+        .iter()
+        .all(|cell| !cell.is_empty() && cell.chars().all(|c| matches!(c, '-' | ':')))
+}
+
+/// A Markdown table as rows of equal columns that wrap, the header row
+/// strong; what its rows refer to follows it.
+fn table(
+    tree: &mut UiTree,
+    list: WidgetId,
+    rows: &[&str],
+    session: &Session,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
+    let grid = tree.insert(
+        Some(list),
+        Container::column()
+            .padding(crate::appearance::space(6.0))
+            .background(Role::Surface)
+            .border(1.0, Role::Separator)
+            .radius(6.0),
+    );
+    let body: Vec<Vec<String>> = rows
+        .iter()
+        .filter(|row| !delimiter(row))
+        .map(|row| cells(row))
+        .collect();
+    // A column takes room by its longest text: the statement wide, the
+    // marks narrow.
+    let columns = body.iter().map(Vec::len).max().unwrap_or(0);
+    let weights: Vec<f32> = (0..columns)
+        .map(|at| {
+            let longest = body
+                .iter()
+                .filter_map(|row| row.get(at))
+                .map(|cell| cell.chars().count())
+                .max()
+                .unwrap_or(1);
+            (longest as f32 / 6.0).clamp(1.0, 6.0)
+        })
+        .collect();
+    let mut header = true;
+    for row in &body {
+        let line = tree.insert(
+            Some(grid),
+            Container::row()
+                .align_items(AlignItems::START)
+                .gap(crate::appearance::space(8.0))
+                .padding(crate::appearance::space(4.0))
+                .background(if header {
+                    Role::SurfaceAlt
+                } else {
+                    Role::Surface
+                }),
+        );
+        for (at, cell) in row.iter().enumerate() {
+            let at = tree.insert(
+                Some(line),
+                Container::new(Style {
+                    flex_grow: weights[at],
+                    flex_shrink: 1.0,
+                    flex_basis: length(0.0),
+                    // Room for an id such as AC-12 on one line.
+                    min_size: LayoutSize {
+                        width: length(crate::appearance::font(40.0)),
+                        height: auto(),
+                    },
+                    ..Default::default()
+                }),
+            );
+            let label = if header {
+                Text::Heading.label(cell.clone())
+            } else {
+                Text::Body.label(cell.clone())
+            };
+            tree.insert(Some(at), label.wrap(true).selectable(true));
+        }
+        header = false;
+    }
+    let all = rows.join(" ");
+    links(tree, list, &all, session, actions);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{plain, references};
+    use super::{cells, delimiter, plain, references};
+
+    #[test]
+    fn a_table_row_splits_at_its_pipes_and_keeps_an_escaped_one() {
+        assert_eq!(
+            cells("| AC-1 | 必須 | `a \\| b` を **出す** | 不合格 |"),
+            ["AC-1", "必須", "a | b を 出す", "不合格"]
+        );
+        assert!(delimiter("|---|:--:|---|"));
+        assert!(!delimiter("| ID | 優先度 |"));
+    }
 
     #[test]
     fn references_link_only_whole_known_ids_and_never_external_paths() {

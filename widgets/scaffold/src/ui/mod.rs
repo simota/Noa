@@ -171,10 +171,8 @@ pub struct Scaffold {
 impl Scaffold {
     pub fn new(backend: Box<dyn Backend>) -> Scaffold {
         let mut tree = UiTree::new();
-        let mut theme = Theme::for_appearance(Appearance::Dark);
-        // Keep secondary text and status colors readable on the selected row.
-        theme.selection = noa_gpui_core::theme::mix(theme.surface, theme.accent, 0.12);
-        crate::appearance::install(&mut tree, theme);
+        crate::appearance::install(&mut tree, Theme::for_appearance(Appearance::Dark));
+        keep_selection_readable(&mut tree);
         let root = tree.insert(
             None,
             Container::new(Style {
@@ -1700,6 +1698,20 @@ impl Scaffold {
 }
 
 const SCREEN_NAME: &str = "Scaffold";
+/// How much accent tints a selected row: muted words keep 4.5:1 on it.
+const SELECTION_TINT: f32 = 0.09;
+
+/// Keeps secondary text and status colours readable on the selected row, in
+/// either appearance: a new appearance's theme brings its own selection.
+fn keep_selection_readable(tree: &mut UiTree) {
+    let mut theme = tree.theme().clone();
+    let tint = noa_gpui_core::theme::mix(theme.surface, theme.accent, SELECTION_TINT);
+    if theme.selection != tint {
+        theme.selection = tint;
+        tree.set_theme(theme);
+    }
+}
+
 /// The list's narrowest width beside an open detail, at 100 % text.
 const LIST_MIN: f32 = 360.0;
 
@@ -1788,6 +1800,7 @@ impl Screen for Scaffold {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        keep_selection_readable(&mut self.tree);
         // State inks are picked for the theme they are drawn on.
         self.appearance_changed |= self.tree.theme().appearance != before;
     }

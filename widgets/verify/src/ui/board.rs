@@ -402,15 +402,18 @@ impl Verify {
                 .values()
                 .any(|w| w.state == WorktreeState::Made)
         {
-            button(
+            let remove = button(
                 tree,
                 trailing,
-                small("ワークツリーを削除").tooltip(
-                    "この検証が作った検証者の worktree を削除します（中断した検証は再開時に作り直します）",
-                ),
+                chrome::destructive::button("ワークツリーを削除…")
+                    .control_size(ControlSize::Small)
+                    .tooltip(
+                        "この検証が作った検証者の worktree を削除します（確認が出ます。中断した検証は再開時に作り直します）",
+                    ),
                 Action::RemoveWorktrees,
                 actions,
             );
+            chrome::destructive::set_armed(tree, remove, false);
         }
         if self.read_only && self.report_stale && self.stored_free && !self.extending {
             button(
@@ -449,15 +452,16 @@ impl Verify {
             let close = button(
                 tree,
                 trailing,
-                chrome::destructive::button("ペインをすべて閉じる")
+                chrome::destructive::button("ペインをすべて閉じる…")
                     .control_size(ControlSize::Small)
                     .tooltip(
-                        "判定役と検証者のペインを Noa でまとめて閉じます（確認してから閉じます。修正依頼のタブは残します）",
+                        "判定役と検証者のペインを Noa でまとめて閉じ、エージェントを終了します（確認が出ます。修正依頼のタブは残します）",
                     ),
                 Action::ClosePanes,
                 actions,
             );
             chrome::destructive::set_armed(tree, close, false);
+            tree.set_accessible_label(close, "判定役と検証者のペインをすべて閉じる…");
         }
         // docs/specs/task-links.md L1-7: back to the task the verification
         // is linked to, disabled with why when Tasks cannot be pointed at it.

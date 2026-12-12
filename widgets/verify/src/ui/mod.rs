@@ -335,6 +335,8 @@ pub struct Verify {
     close_alert: Option<WidgetId>,
     /// The open alert that asks before every agent pane is closed.
     panes_alert: Option<WidgetId>,
+    /// The open alert that asks before the verifiers' worktrees are removed.
+    worktrees_alert: Option<WidgetId>,
     /// How many panes Noa says the stored verification on screen still has
     /// open (its folder, the count), once asked.
     stored_panes: Option<(PathBuf, usize)>,
@@ -684,6 +686,7 @@ impl Verify {
             refusal: None,
             close_alert: None,
             panes_alert: None,
+            worktrees_alert: None,
             stored_panes: None,
             origin: None,
             start_origin: None,
@@ -967,9 +970,23 @@ impl Verify {
     /// different verification, even when its reply arrives after a switch.
     fn invalidate_view_actions(&mut self, text: &mut TextStore) {
         self.view_generation += 1;
-        for alert in [self.close_alert.take(), self.panes_alert.take()]
-            .into_iter()
-            .flatten()
+        for alert in [
+            self.close_alert.take(),
+            self.panes_alert.take(),
+            self.worktrees_alert.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.tree.close_overlay(alert, text);
+        }
+    }
+
+    /// A confirmation that no longer applies goes: 検証を終了 once the
+    /// verification has ended without it.
+    fn drop_stale_confirmations(&mut self, text: &mut TextStore) {
+        if self.session.as_ref().is_none_or(|s| s.closed)
+            && let Some(alert) = self.close_alert.take()
         {
             self.tree.close_overlay(alert, text);
         }
@@ -1680,6 +1697,7 @@ impl Verify {
                 self.reference_selection = false;
             }
             self.session = snapshot.session;
+            self.drop_stale_confirmations(text);
             self.drop_hidden_selection();
             if snapshot.reply_root.is_some() {
                 self.reply_root = snapshot.reply_root;
@@ -2411,15 +2429,17 @@ impl Verify {
                         .open(&mut self.tree),
                 );
             }
+            // Closing the panes ends the agents in them, so it is asked
+            // first; Return and Escape keep them.
             Action::ClosePanes => {
                 self.panes_alert = Some(
-                    Alert::new("エージェントのペインをすべて閉じますか？")
+                    Alert::new("判定役と検証者のペインを閉じますか？")
                         .informative_text(
-                            "判定役と検証者のペインを Noa でまとめて閉じます（修正依頼のタブは残します）。閉じたペインは元に戻せません。",
+                            "判定役と検証者のペインを Noa でまとめて閉じ、エージェントは終了します。閉じたペインは元に戻せず、そのエージェントとの会話も続けられません。修正依頼のタブは残ります。",
                         )
-                        .style(AlertStyle::Warning)
+                        .style(AlertStyle::Critical)
                         .button("キャンセル")
-                        .button("ペインをすべて閉じる")
+                        .button("ペインを閉じる")
                         .cancel_button(0)
                         .open(&mut self.tree),
                 );
@@ -2490,10 +2510,20 @@ impl Verify {
                 self.stored_free = !store::is_busy(&dir);
                 self.rebuild(text);
             }
+            // Removing them drops what is in them for good, so it is asked
+            // first; Return and Escape keep them.
             Action::RemoveWorktrees => {
-                if let Some(dir) = self.stored_dir.clone() {
-                    self.send_cmd(Command::RemoveWorktrees { dir });
-                }
+                self.worktrees_alert = Some(
+                    Alert::new("検証者のワークツリーを削除しますか？")
+                        .informative_text(
+                            "この検証が作った検証者の worktree を削除します。中のコミットしていない変更は元に戻せません。中断した検証は、再開するときに作り直します。",
+                        )
+                        .style(AlertStyle::Critical)
+                        .button("キャンセル")
+                        .button("ワークツリーを削除")
+                        .cancel_button(0)
+                        .open(&mut self.tree),
+                );
             }
             Action::RequestFix { agent, scope } => {
                 let Some(session) = self.session.clone() else {
@@ -2771,6 +2801,15 @@ impl Screen for Verify {
                         }
                         _ => self.send_cmd(Command::ClosePanes),
                     }
+                }
+                return;
+            }
+            if self.worktrees_alert == Some(message.source) {
+                self.worktrees_alert = None;
+                if answer.button == 1
+                    && let Some(dir) = self.stored_dir.clone()
+                {
+                    self.send_cmd(Command::RemoveWorktrees { dir });
                 }
                 return;
             }

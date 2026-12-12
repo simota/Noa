@@ -2675,6 +2675,104 @@ fn ending_a_verification_asks_first_and_return_keeps_it_running() {
     assert_eq!(commands(&link), vec![Command::Close]);
 }
 
+/// The alert `id` opened with its cancelling button focused, and which
+/// button that is.
+fn asks_with_cancel_focused(screen: &Verify, id: Option<WidgetId>) -> Vec<String> {
+    let id = id.expect("a confirmation shows");
+    assert_eq!(screen.tree.focused(), Some(id));
+    let alert = screen.tree.get::<Alert>(id).unwrap();
+    assert_eq!(alert.focused_control(), 0);
+    assert_eq!(alert.buttons()[0], "キャンセル");
+    alert.buttons().to_vec()
+}
+
+#[test]
+fn return_sends_nothing_at_all_while_a_confirmation_shows() {
+    // Held before its next round, with a draft: Return alone is
+    // 次のラウンドへ, so the window does have a Return default.
+    let held = crate::demo::held();
+    assert!(held.waits_to_continue());
+    let (mut probe, probe_link) = live_with(held.clone());
+    press(&mut probe, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&probe_link), [Command::Continue]);
+
+    let (mut screen, link) = live_with(held);
+    type_draft(&mut screen, "AC-2 も見て");
+    act(&mut screen, Action::Close);
+    let buttons = asks_with_cancel_focused(&screen, screen.close_alert);
+    assert_eq!(buttons, ["キャンセル", "検証を終了"]);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), []);
+    assert!(screen.close_alert.is_none());
+    assert_eq!(draft(&screen), "AC-2 も見て");
+
+    // Finished: ペインをすべて閉じる… asks, and Return sends nothing.
+    let (mut screen, link) = live_with(crate::demo::session());
+    type_draft(&mut screen, "AC-2 も見て");
+    act(&mut screen, Action::ClosePanes);
+    let buttons = asks_with_cancel_focused(&screen, screen.panes_alert);
+    assert_eq!(buttons, ["キャンセル", "ペインを閉じる"]);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), []);
+    assert!(screen.panes_alert.is_none());
+
+    // A stored interrupted one: ワークツリーを削除… asks the same way.
+    let root = temp("worktrees-return");
+    let dir = stored_unfinished(&root);
+    let (channel, link) = Channel::fake();
+    let mut screen = stored_ready(channel, &dir);
+    let _ = commands(&link);
+    act(&mut screen, Action::RemoveWorktrees);
+    let buttons = asks_with_cancel_focused(&screen, screen.worktrees_alert);
+    assert_eq!(buttons, ["キャンセル", "ワークツリーを削除"]);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), []);
+    assert!(screen.worktrees_alert.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn closing_the_panes_is_a_critical_confirmation_that_says_the_agents_end() {
+    let (mut screen, _link) = live_with(crate::demo::session());
+    let button = widget_for(&screen, &Action::ClosePanes).unwrap();
+    assert_eq!(
+        screen.tree.get::<Button>(button).unwrap().label(),
+        "ペインをすべて閉じる…"
+    );
+    act(&mut screen, Action::ClosePanes);
+    let alert = screen
+        .tree
+        .get::<Alert>(screen.panes_alert.unwrap())
+        .unwrap();
+    // The toolkit reads neither back but in its debug form.
+    let shown = format!("{alert:?}");
+    assert!(shown.contains("style: Critical"), "{shown}");
+    assert!(shown.contains("エージェントは終了します"), "{shown}");
+    assert!(shown.contains("元に戻せず"), "{shown}");
+}
+
+#[test]
+fn an_ending_verification_takes_its_end_confirmation_away() {
+    let (mut screen, link) = live_with(crate::demo::held());
+    act(&mut screen, Action::Close);
+    assert!(screen.close_alert.is_some());
+    // The runner ends it on its own (its last round ruled) meanwhile.
+    let mut ended = crate::demo::held();
+    ended.closed = true;
+    ended.rev += 1;
+    link.snapshots.send(snapshot(ended, None, 0)).unwrap();
+    screen.poll_live(&mut TextStore::new(Default::default()));
+    assert!(screen.close_alert.is_none());
+    assert!(
+        screen
+            .tree
+            .overlays()
+            .next()
+            .is_none_or(|top| { screen.tree.get::<Alert>(top).is_none() })
+    );
+    assert_eq!(commands(&link), []);
+}
+
 #[test]
 fn the_shown_tab_is_a_selected_segment_and_the_filters_on_are_selected_buttons() {
     let mut screen = Verify::demo().with_view(Some(CenterTab::Defects), None);
@@ -3775,7 +3873,19 @@ fn worktrees_of_a_stored_interrupted_verification_are_removed_on_demand() {
     let mut screen = stored_ready(channel, &dir);
     let _ = commands(&link);
     assert!(acts(&screen).contains(&Action::RemoveWorktrees));
+    // It cannot be taken back: it asks first, and Return and Escape keep
+    // them.
     act(&mut screen, Action::RemoveWorktrees);
+    assert_eq!(commands(&link), []);
+    press(&mut screen, noa_gpui_core::Key::Escape);
+    assert!(screen.worktrees_alert.is_none());
+    act(&mut screen, Action::RemoveWorktrees);
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert_eq!(commands(&link), []);
+    // Chosen on purpose, they go.
+    act(&mut screen, Action::RemoveWorktrees);
+    press(&mut screen, noa_gpui_core::Key::Tab);
+    press(&mut screen, noa_gpui_core::Key::Space);
     assert_eq!(commands(&link), [Command::RemoveWorktrees { dir }]);
     // The finished demo removed its own; the running one has its runner.
     let done = stored_demo(&root);

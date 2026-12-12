@@ -8,6 +8,8 @@ use noa_gpui_core::{Appearance, Style, Theme};
 use workflow::model::NodeState;
 
 pub(super) const MIN_CONNECTION_TARGET: f32 = 32.0;
+/// A text field's width is the most it takes; this lets it fill its column.
+pub(super) const FILL_WIDTH: f32 = 4096.0;
 
 pub(super) fn fill() -> Style {
     Style {
@@ -29,6 +31,30 @@ pub(super) fn column() -> Style {
             height: length(crate::appearance::space(8.0)),
         },
         ..fill()
+    }
+}
+/// A scrolling pane's column: as wide as its pane, so text wraps and fields
+/// fill it instead of widening the pane.
+pub(super) fn pane(padding: f32, gap: f32) -> Style {
+    let padding = length(crate::appearance::space(padding));
+    let gap = length(crate::appearance::space(gap));
+    Style {
+        flex_direction: FlexDirection::Column,
+        size: LayoutSize {
+            width: percent(1.0),
+            height: auto(),
+        },
+        padding: LayoutRect {
+            left: padding,
+            right: padding,
+            top: padding,
+            bottom: padding,
+        },
+        gap: LayoutSize {
+            width: gap,
+            height: gap,
+        },
+        ..Default::default()
     }
 }
 pub(super) fn root() -> Style {

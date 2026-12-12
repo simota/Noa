@@ -7,8 +7,9 @@ use noa_gpui_core::style::{
 use noa_gpui_core::widgets::{Container, ControlSize, Label, ProgressBar, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
-use competition::model::types::{Brief, JUDGE_ID, Millis, Phase, Receipt, Round, Session};
+use competition::model::types::{Brief, Millis, Phase, Receipt, Round, Session};
 
+use super::leaderboard::who;
 use super::{caption, gap, spacer, tag};
 
 const BAR_WIDTH: f32 = 140.0;
@@ -153,13 +154,7 @@ pub(super) fn insert(
             .weight(600),
     );
     if let Some(round) = current.filter(|_| !session.closed) {
-        let phase = match round.phase {
-            Phase::Briefing => "配信中".to_owned(),
-            Phase::Competing => "制作中".to_owned(),
-            Phase::Judging => judging_label(session, round),
-            Phase::Closed => "ラウンド完了".to_owned(),
-        };
-        super::state(tree, top, phase, Tone::Neutral);
+        super::state(tree, top, phase_word(session, round), Tone::Neutral);
         let submitted = round
             .briefs
             .iter()
@@ -206,20 +201,19 @@ pub(super) fn insert(
     }
     if let Some(round) = current {
         if let (true, Some(state)) = (verdict_due, state) {
-            super::state(tree, state, "採点完了", Tone::Neutral);
-            caption(tree, state, "最終講評を待っています");
+            caption(tree, state, verdict_wait(session));
         }
         // Problems remain visible even while the delivery trace is collapsed.
         for brief in all_briefs(round) {
             let notice = if let Some(why) = &brief.receipt.failed {
-                Some(format!("✗ {}: {why}", brief.to))
+                Some(format!("✗ {}: {why}", who(session, &brief.to)))
             } else {
                 brief
                     .receipt
                     .rejected
                     .as_ref()
                     .filter(|_| brief.receipt.replied.is_none())
-                    .map(|why| format!("↻ {}: 修正依頼中 — {why}", brief.to))
+                    .map(|why| format!("↻ {}: 修正依頼中 — {why}", who(session, &brief.to)))
             };
             if let Some(notice) = notice {
                 tree.insert(
@@ -267,16 +261,17 @@ pub(super) fn insert(
             } else {
                 round.co_judge_briefs.iter().find(|b| b.to == judge.id)
             };
-            part_chip(tree, parts, &format!("審判 ({})", judge.id), brief, now);
+            part_chip(tree, parts, &who(session, &judge.id), brief, now);
         }
         if let Some(brief) = &round.verdict_brief {
-            part_chip(tree, parts, &format!("講評 ({JUDGE_ID})"), Some(brief), now);
+            let lead = super::leaderboard::seat_name(session, 0);
+            part_chip(tree, parts, &format!("{lead} の講評"), Some(brief), now);
         }
     } else {
         part_chip(
             tree,
             parts,
-            &format!("審判 ({JUDGE_ID})"),
+            &super::leaderboard::seat_name(session, 0),
             round.judge_brief.as_ref(),
             now,
         );
@@ -286,6 +281,28 @@ pub(super) fn insert(
 
 /// `採点 2/3` while a panel's round is being scored: the judges whose
 /// scorecard is in, of all of them. `採点` otherwise.
+/// The one word for where the running competition's `round` is, wherever
+/// the window says it (the strip, the status bar).
+pub(super) fn phase_word(session: &Session, round: &Round) -> String {
+    if super::judge::awaits_verdict(session, round) {
+        return "最終講評待ち".to_owned();
+    }
+    match round.phase {
+        Phase::Briefing => "配信中".to_owned(),
+        Phase::Competing => "制作中".to_owned(),
+        Phase::Judging => judging_label(session, round).replacen("採点", "採点中", 1),
+        Phase::Closed => "ラウンド完了".to_owned(),
+    }
+}
+
+/// Who the competition waits for while the lead's verdict is due.
+pub(super) fn verdict_wait(session: &Session) -> String {
+    format!(
+        "採点は完了。{} の最終講評を待っています",
+        super::leaderboard::seat_name(session, 0)
+    )
+}
+
 fn judging_label(session: &Session, round: &Round) -> String {
     let name = STEPS[2].1;
     if !session.is_panel() || round.phase != Phase::Judging {

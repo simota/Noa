@@ -198,7 +198,7 @@ impl Auto {
         let status = tree.insert(
             Some(host),
             Label::new("")
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::chrome::text::Text::Note.size())
                 .color(Role::Muted),
         );
         let cancel = tree.insert(

@@ -147,7 +147,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     let hint = tree.insert(
         Some(root),
         Label::new(NEXT_ROUND_HINT)
-            .font_size(crate::appearance::font(11.5))
+            .font_size(crate::chrome::text::Text::Note.size())
             .color(Role::Muted)
             .wrap(true),
     );

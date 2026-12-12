@@ -1,6 +1,7 @@
-use noa_gpui_core::widgets::{Kbd, TextField};
+use noa_gpui_core::widgets::{Button, ControlSize, TextField};
 use noa_gpui_core::{UiTree, WidgetId};
 
+use crate::chrome::controls::control_size;
 use crate::chrome::header::{self, Header};
 use crate::chrome::text::Text;
 use crate::fleet::Worker;
@@ -14,7 +15,12 @@ pub(super) struct HeaderParts {
     pub(super) band: Header,
     pub(super) filter_field: WidgetId,
     pub(super) match_count: WidgetId,
+    /// 「?」: the keyboard help, for the pointer too.
+    pub(super) help: WidgetId,
 }
+
+/// What the header's 「?」 is named by and says when pointed at.
+pub(super) const HELP_NAME: &str = "キーボード操作のヘルプ（?）";
 
 pub(super) fn header(
     tree: &mut UiTree,
@@ -38,11 +44,18 @@ pub(super) fn header(
         Text::Note.label(match_text(workers, filter)),
     );
     tree.set_hidden(match_count, !filter.active());
-    tree.insert(Some(band.actions), Kbd::new(["?"]));
+    let help = tree.insert(
+        Some(band.actions),
+        Button::new("?")
+            .control_size(control_size(ControlSize::Small))
+            .tooltip(HELP_NAME),
+    );
+    tree.set_accessible_label(help, HELP_NAME);
     HeaderParts {
         band,
         filter_field,
         match_count,
+        help,
     }
 }
 

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, length, percent,
 };
+use noa_gpui_core::styling::StylePatch;
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, ScrollView, SegmentMode, SegmentedControl,
     SelectionChanged, TextArea, TextChanged, TextField, Toggled,
@@ -55,7 +56,7 @@ use pager::ListParts;
 use panel::empty;
 pub use prefs::{Prefs, PrefsStore, default_path as default_prefs_path};
 use select::Step;
-use style::{GUTTER, caption, fill_remaining, gap, set_label, spacer};
+use style::{GUTTER, fill_remaining, gap, set_label};
 
 /// What a rebuild carries over to the drawer it builds: the unsent
 /// messages (`Dashboard::drafts`, `Dashboard::send_caret`), so the drawer
@@ -221,8 +222,15 @@ const STATUS_WIDTH: (f32, f32) = (140.0, 360.0);
 const DEMO_NO_LAUNCH: &str = "[DEMO] デモでは Repo Browser を起動しません";
 const SNAPSHOT_NO_LAUNCH: &str = "スナップショットでは Repo Browser を起動しません";
 const NOTHING_SELECTED: &str = "ワーカーが選ばれていません（J / K で選ぶ）";
+/// What the notice says when a waiting close is taken back (Esc, 取消).
+const PANE_KEPT: &str = "ペインの終了を取り消しました";
+const BULK_KEPT: &str = "まとめて終了を取り消しました";
 const DRAWER_WIDTH: f32 = 384.0;
+/// The accent edge of the selected row.
+const SELECTED_EDGE: f32 = 2.0;
 const HELP_WIDTH: f32 = 520.0;
+/// The room the help leaves to the window's edges, each side.
+const HELP_MARGIN: f32 = 16.0;
 /// Where `cancel_press` lets go of a press: outside the window, over no
 /// widget.
 const OUTSIDE: Point = Point::new(-1.0, -1.0);
@@ -363,9 +371,6 @@ impl Feed {
 enum Pulse {
     /// A row's wait or last update (`list::time_text`).
     RowTime(u64),
-    /// A quiet row's qualifiers, which say how long its output stood still
-    /// (`list::qualifiers`).
-    RowQuiet(u64),
     RowFolded(u64),
     /// A label in the details drawer that time changes (`drawer::refresh`).
     Drawer(u64, drawer::Slot),
@@ -407,6 +412,9 @@ pub struct Registry {
     rows: Vec<(WidgetId, u64)>,
     /// Each row's button and what it does (AC8).
     row_actions: Vec<(WidgetId, u64, RowAction)>,
+    /// The row whose button is filled while no shown row is selected: the
+    /// first that needs attention.
+    primary_fallback: Option<u64>,
     /// The list's 現在 / 要対応 / 終了 switch.
     scope_control: Option<WidgetId>,
     /// The toolbar's 「絞り込み外に要対応N件」 and its 絞り込みを解除 (AC7).
@@ -414,10 +422,13 @@ pub struct Registry {
     clear_filter: Option<WidgetId>,
     /// The drawer overlay and its 閉じる.
     drawer: Option<(WidgetId, WidgetId)>,
-    /// The drawer's ペインを閉じる / 本当に閉じる button.
+    /// The drawer's ペインを終了 / 本当にペインを終了 button.
     close_pane_button: Option<(WidgetId, u64)>,
-    /// The drawer's まとめて閉じる button, with the count it names.
+    /// The 終了 list's bulk close (⇧X), with the count it names.
     close_ended_button: Option<(WidgetId, usize)>,
+    /// Each open row's armed close and its 取消, shown in place of the row's
+    /// button while X waits for the press that confirms it.
+    row_confirms: Vec<RowConfirm>,
     /// The drawer's 差分を見る button.
     diff_button: Option<(WidgetId, u64)>,
     /// The drawer's result 表示 / 隠す.
@@ -458,6 +469,9 @@ impl Registry {
         self.list = None;
         self.rows.clear();
         self.row_actions.clear();
+        self.primary_fallback = None;
+        self.row_confirms.clear();
+        self.close_ended_button = None;
         self.scope_control = None;
         self.outside_note = None;
         self.clear_filter = None;
@@ -471,14 +485,26 @@ impl Registry {
     }
 }
 
-/// An analysis tab's first row: 一覧へ戻る, the 統計 / マップ / タイムライン
-/// switch, and the grouping control (it orders the タイムライン only: the
-/// list has no groups, and 統計 and マップ do not read it).
+/// A row's close waiting for its confirming press: the row's own button,
+/// and the pair shown in its place (本当にペインを終了, 取消).
+#[derive(Debug, Clone, Copy)]
+struct RowConfirm {
+    pane: u64,
+    button: WidgetId,
+    pair: WidgetId,
+    confirm: WidgetId,
+    cancel: WidgetId,
+}
+
+/// An analysis tab's first row: 一覧へ戻る and the 統計 / マップ /
+/// タイムライン switch, wrapping rather than cut. The grouping orders the
+/// タイムライン only, and is its toolbar's (`gantt::build`).
 fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Registry) {
     let bar = tree.insert(
         Some(body),
         Container::new(Style {
             flex_direction: FlexDirection::Row,
+            flex_wrap: noa_gpui_core::style::FlexWrap::Wrap,
             align_items: AlignItems::CENTER,
             gap: gap(10.0),
             flex_shrink: 0.0,
@@ -501,25 +527,46 @@ fn analysis_bar(tree: &mut UiTree, body: WidgetId, view: &View, reg: &mut Regist
                 .control_size(control_size(ControlSize::Small)),
         ),
     );
-    spacer(tree, bar);
-    caption(tree, bar, "グループ");
-    let grouping = Grouping::ALL
-        .iter()
-        .position(|g| *g == view.grouping)
-        .unwrap_or(0);
-    reg.grouping_control = Some(
-        tree.insert(
-            Some(bar),
-            SegmentedControl::new(Grouping::ALL.map(Grouping::title), SegmentMode::SelectOne)
-                .with_selected(&[grouping])
-                .control_size(control_size(ControlSize::Small)),
-        ),
-    );
+}
+
+/// Where the open drawer lies: between the header band and the status bar
+/// (`top`, `height`), whose notice says what its actions did, and beside
+/// the list, or across the window (`in_place_of_list`) where the list would
+/// be narrower than `list::min_width` beside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DrawerFit {
+    top: f32,
+    height: Option<f32>,
+    in_place_of_list: bool,
+    width: f32,
+}
+
+impl DrawerFit {
+    /// The fit in `window`, under a header band `top` high and over a
+    /// status bar `bottom` high.
+    fn of(window: Option<Size>, top: f32, bottom: f32) -> Self {
+        let beside = crate::appearance::font(DRAWER_WIDTH);
+        let height = window.map(|w| (w.height - top - bottom).max(0.0));
+        match window {
+            Some(w) if w.width - beside - 3.0 * GUTTER < list::min_width() => DrawerFit {
+                top,
+                height,
+                in_place_of_list: true,
+                width: w.width,
+            },
+            _ => DrawerFit {
+                top,
+                height,
+                in_place_of_list: false,
+                width: beside,
+            },
+        }
+    }
 }
 
 /// The body's layout: the window's width less the gutters, and less the
-/// drawer's width too while the `drawer` is open: the drawer lies beside
-/// the list, so every row's time and button stay in reach.
+/// drawer's width too while the `drawer` lies beside the list, so every
+/// row's time and button stay in reach.
 fn body_style(drawer: bool) -> Style {
     let right = if drawer {
         crate::appearance::font(DRAWER_WIDTH) + GUTTER
@@ -550,6 +597,34 @@ fn alert_host_style(drawer: bool) -> Style {
             right: length(right),
             ..LayoutRect::length(0.0)
         },
+        ..Default::default()
+    }
+}
+
+/// The help overlay's layout: `HELP_WIDTH` wide, as tall as its rows, and
+/// never larger than the window less `HELP_MARGIN` all round, where its
+/// bindings scroll (`help::build`) and its title and 閉じる stay in view.
+fn help_style(viewport: Option<Size>) -> Style {
+    let room = |side: f32| length((side - 2.0 * HELP_MARGIN).max(0.0));
+    let max_size = match viewport {
+        Some(size) => LayoutSize {
+            width: room(size.width),
+            height: room(size.height),
+        },
+        None => LayoutSize {
+            width: noa_gpui_core::style::auto(),
+            height: noa_gpui_core::style::auto(),
+        },
+    };
+    Style {
+        flex_direction: FlexDirection::Column,
+        gap: gap(8.0),
+        padding: LayoutRect::length(crate::appearance::space(16.0)),
+        size: LayoutSize {
+            width: length(crate::appearance::font(HELP_WIDTH)),
+            height: noa_gpui_core::style::auto(),
+        },
+        max_size,
         ..Default::default()
     }
 }
@@ -641,10 +716,13 @@ pub struct Dashboard {
     /// What the open help disabled under it, to enable again when it
     /// closes (`open_help`).
     shielded: Vec<WidgetId>,
+    /// How the open drawer was laid out; `prepare` builds it again when the
+    /// window or the header band asks for another fit.
+    drawer_fit: Option<DrawerFit>,
     /// When the close `view.confirm_close` (or `close_ended`) waits for
     /// ends unconfirmed: as its notice does (`NOTICE_FOR`).
     close_until: Option<Instant>,
-    /// The ended workers a first ⇧X (or まとめて閉じる) named, waiting for
+    /// The ended workers a first ⇧X (or the 終了 list's bulk close) named, waiting for
     /// the second press to close them all (`request_close_ended`).
     close_ended: Option<Vec<u64>>,
     /// Shift came up since `close_ended` was armed. The platform marks no
@@ -1160,11 +1238,15 @@ impl Dashboard {
             let worker = |pane: u64| fleet.worker(pane).expect("the same structure");
             match pulse {
                 Pulse::RowTime(pane) => set_label(tree, id, list::time_text(worker(pane))),
-                Pulse::RowQuiet(pane) => set_label(tree, id, list::qualifiers(worker(pane))),
                 Pulse::RowFolded(pane) => {
                     set_label(tree, id, list::folded_text(fleet, worker(pane)));
                 }
                 Pulse::Drawer(pane, slot) => drawer::refresh(tree, id, slot, worker(pane)),
+            }
+        }
+        for &(id, pane) in &self.registry.rows {
+            if let Some(worker) = fleet.worker(pane) {
+                tree.set_accessible_label(id, list::row_name(worker));
             }
         }
         self.paint_selection();
@@ -1350,6 +1432,7 @@ impl Dashboard {
             ticked: None,
             held: Vec::new(),
             shielded: Vec::new(),
+            drawer_fit: None,
             close_until: None,
             close_ended: drafts.close_ended,
             shift_up: false,
@@ -1379,6 +1462,7 @@ impl Dashboard {
     /// Builds the body for the view and the filter: the worker list, or
     /// the tab's analysis view.
     fn fill_body(&mut self) {
+        let close_ended = self.close_ended_offer();
         let Self {
             tree,
             view,
@@ -1411,7 +1495,7 @@ impl Dashboard {
                 &feed.fleet,
                 &view,
                 filter,
-                view.folded,
+                close_ended,
                 registry,
             ),
             (None, Tab::Analytics) => {
@@ -1428,14 +1512,16 @@ impl Dashboard {
                 ));
             }
             (None, Tab::Timeline) => {
-                registry.scale_control = Some(gantt::build(
+                let controls = gantt::build(
                     tree,
                     body,
                     &matching,
                     view.grouping,
                     view.time_scale,
                     registry,
-                ));
+                );
+                registry.scale_control = Some(controls.scale);
+                registry.grouping_control = Some(controls.grouping);
             }
         }
         self.paint_selection();
@@ -1483,9 +1569,51 @@ impl Dashboard {
         true
     }
 
-    /// Shows the selection on every widget registered for it, in place.
+    /// Shows the selection on every widget registered for it, in place: a
+    /// selected row is edged and barred, and its button is the list's one
+    /// filled button, the action Enter's pane is the subject of; with no row
+    /// selected, the first that needs attention has it.
     fn paint_selection(&mut self) {
         let selected = self.view.selected;
+        let shown = |pane: u64| self.registry.rows.iter().any(|(_, p)| *p == pane);
+        let primary = selected
+            .filter(|pane| shown(*pane))
+            .or(self.registry.primary_fallback);
+        for &(button, pane, _) in &self.registry.row_actions {
+            let mut look = StylePatch::default();
+            if primary == Some(pane) {
+                look.background_color = Some(Role::Accent.into());
+                look.border_color = Some(Role::Accent.into());
+                look.color = Some(Role::OnAccent.into());
+            }
+            self.tree.set_inline_style(button, look);
+        }
+        for &(row, pane) in &self.registry.rows {
+            let edge = (selected == Some(pane)).then(|| (SELECTED_EDGE, Role::Accent.into()));
+            self.tree
+                .update::<Container, _>(row, |c, cx| c.set_border(cx, edge));
+        }
+        let armed = self.view.confirm_close;
+        let focused = self.tree.focused();
+        for confirm in &self.registry.row_confirms {
+            let on = armed == Some(confirm.pane);
+            self.tree.set_hidden(confirm.button, on);
+            self.tree.set_hidden(confirm.pair, !on);
+            if on && focused == Some(confirm.button) {
+                self.tree.set_focus(Some(confirm.cancel));
+            }
+        }
+        if let Some((id, _)) = self.registry.close_ended_button
+            && let Some((count, armed)) = self.close_ended_offer()
+        {
+            let title = list::end_ended_title(count, armed);
+            let named = bulk_names(&self.feed.fleet, &self.ended_workers());
+            self.tree
+                .set_accessible_label(id, format!("{title}: {named}"));
+            self.tree
+                .update::<Button, _>(id, |b, cx| b.set_label(cx, title));
+            crate::chrome::destructive::set_armed(&mut self.tree, id, armed);
+        }
         for &(id, pane, mark) in &self.registry.marks {
             let on = selected == Some(pane);
             match mark {
@@ -1579,14 +1707,16 @@ impl Dashboard {
             self.view.detail = None;
             return;
         };
+        let fit = self.wanted_drawer_fit();
+        self.drawer_fit = Some(fit);
         let root = self.tree.open_overlay(
             Container::new(Style {
                 flex_direction: FlexDirection::Column,
                 gap: gap(10.0),
                 padding: LayoutRect::length(crate::appearance::space(14.0)),
                 size: LayoutSize {
-                    width: length(crate::appearance::font(DRAWER_WIDTH)),
-                    height: percent(1.0),
+                    width: length(fit.width),
+                    height: fit.height.map_or(percent(1.0), length),
                 },
                 ..Default::default()
             })
@@ -1594,7 +1724,7 @@ impl Dashboard {
             .border(1.0, Role::Separator),
             Placement::Drawer {
                 edge: Edge::Right,
-                top: HEADER_HEIGHT,
+                top: fit.top,
             },
             OverlayOptions::PASSIVE,
         );
@@ -1620,12 +1750,6 @@ impl Dashboard {
         let preview = self.preview.as_ref().map(|(_, _, preview)| preview);
         let draft = self.drafts.get(&pane).map_or("", String::as_str);
         let confirm_close = self.view.confirm_close == Some(pane);
-        let ended_workers = self.ended_workers();
-        let ended = ended_workers.len();
-        // Armed only for the workers it named: for others the next click
-        // names them again (`request_close_ended`), and the button says so.
-        let armed = self.close_ended.as_ref() == Some(&ended_workers);
-        let close_ended = (ended > 0).then_some((ended, armed));
         let buttons = drawer::build(
             &mut self.tree,
             root,
@@ -1640,7 +1764,7 @@ impl Dashboard {
                     _ => draft.len(),
                 },
                 confirm_close,
-                close_ended,
+                in_place_of_list: fit.in_place_of_list,
                 expanded: self.view.drawer_open,
             },
             &mut self.registry,
@@ -1649,7 +1773,6 @@ impl Dashboard {
             .open_buttons
             .extend(buttons.open.map(|id| (id, pane)));
         self.registry.close_pane_button = buttons.close_pane.map(|id| (id, pane));
-        self.registry.close_ended_button = buttons.close_ended.map(|id| (id, ended));
         self.registry.diff_button = buttons.diff.map(|id| (id, pane));
         self.registry.drawer = Some((root, buttons.close));
         self.registry.result_toggle = buttons.result;
@@ -1670,7 +1793,8 @@ impl Dashboard {
     /// Narrows the body by the drawer's width while it is open, so the
     /// drawer lies beside the list, not over its rows' times and buttons.
     fn fit_body(&mut self) {
-        let drawer = self.registry.drawer.is_some();
+        let drawer = self.registry.drawer.is_some()
+            && self.drawer_fit.is_some_and(|fit| !fit.in_place_of_list);
         let style = body_style(drawer);
         self.tree
             .update::<Container, _>(self.body, |c, cx| c.set_style(cx, style));
@@ -1679,13 +1803,43 @@ impl Dashboard {
             .update::<Container, _>(self.alert_host, |c, cx| c.set_style(cx, style));
     }
 
+    /// The drawer's fit for the window and header band as last laid out.
+    fn wanted_drawer_fit(&self) -> DrawerFit {
+        let height = |id: WidgetId| self.tree.layout(id).map(|l| l.rect.height);
+        let top = height(self.header.band.bar).unwrap_or(HEADER_HEIGHT);
+        let foot = self
+            .tree
+            .root()
+            .and_then(|root| self.tree.children(root).last().copied());
+        let bottom = foot.and_then(height).unwrap_or(0.0);
+        DrawerFit::of(self.viewport, top, bottom)
+    }
+
+    /// Builds the open drawer again when the window or the header band
+    /// changed its fit (beside the list or in its place), keeping its draft
+    /// and the send field's focus; true when it did.
+    fn refit_drawer(&mut self, text: &mut TextStore) -> bool {
+        if self.registry.drawer.is_none() || self.drawer_fit == Some(self.wanted_drawer_fit()) {
+            return false;
+        }
+        let typing = self
+            .registry
+            .send_field
+            .is_some_and(|(id, _)| self.tree.focused() == Some(id));
+        self.reopen_drawer(text);
+        if typing && let Some((id, _)) = self.registry.send_field {
+            self.tree.set_focus(Some(id));
+        }
+        true
+    }
+
     fn close_drawer(&mut self, text: &mut TextStore) {
         if let Some((root, _)) = self.registry.drawer.take() {
             self.tree.close_overlay(root, text);
         }
+        self.drawer_fit = None;
         self.registry.open_buttons.clear();
         self.registry.close_pane_button = None;
-        self.registry.close_ended_button = None;
         self.registry.diff_button = None;
         self.registry.result_toggle = None;
         self.registry.result_reload = None;
@@ -1747,21 +1901,10 @@ impl Dashboard {
 
     fn open_help(&mut self) {
         let root = self.tree.open_overlay(
-            Container::new(Style {
-                flex_direction: FlexDirection::Column,
-                // 5, not more: every row then fits the smallest window
-                // (1100 x 700) with the ⇧X row too.
-                gap: gap(5.0),
-                padding: LayoutRect::length(crate::appearance::space(16.0)),
-                size: LayoutSize {
-                    width: length(crate::appearance::font(HELP_WIDTH)),
-                    height: noa_gpui_core::style::auto(),
-                },
-                ..Default::default()
-            })
-            .background(Role::Surface)
-            .border(1.0, Role::Separator)
-            .radius(10.0),
+            Container::new(help_style(self.viewport))
+                .background(Role::Surface)
+                .border(1.0, Role::Separator)
+                .radius(10.0),
             Placement::Center,
             OverlayOptions::MODAL,
         );
@@ -2012,37 +2155,40 @@ impl Dashboard {
             return;
         }
         let label = worker.label.clone();
-        if self.close_ended.take().is_some()
-            && self.view.detail.is_some_and(|detail| detail != pane)
-        {
-            // Its drawer no longer says 本当にまとめて閉じる.
-            self.reopen_drawer(text);
-        }
+        self.close_ended = None;
         if self.view.confirm_close != Some(pane) {
             self.view.confirm_close = Some(pane);
             self.close_until = Some(Instant::now() + NOTICE_FOR);
             if self.view.detail == Some(pane) {
                 self.reopen_drawer(text);
             }
+            self.paint_selection();
+            let label = fleet::one_line(&label);
+            let press = if self.close_shown(pane) {
+                format!("もう一度 X または「{}」で終了", list::END_PANE_ARMED)
+            } else {
+                "もう一度 X で終了".to_owned()
+            };
             self.show_notice(format!(
-                "{label} のペインを閉じますか？ もう一度 X または「本当に閉じる」で実行（Esc でキャンセル）"
+                "{label} のペインを終了しますか？ {press}（Esc で取消）"
             ));
             return;
         }
         self.view.confirm_close = None;
+        self.paint_selection();
         match &self.feed.channel {
             Some(_) if self.feed.link != Some(Link::Live) => {
                 if self.view.detail == Some(pane) {
                     self.reopen_drawer(text);
                 }
-                self.show_notice("ペインを閉じられません: Noa に接続していません".to_owned());
+                self.show_notice("ペインを終了できません: Noa に接続していません".to_owned());
             }
             Some(_) if !self.feed.can_focus => {
                 if self.view.detail == Some(pane) {
                     self.reopen_drawer(text);
                 }
                 self.show_notice(
-                    "ペインを閉じられません: Noa の server-scopes に control がありません（例: server-scopes = read,control）"
+                    "ペインを終了できません: Noa の server-scopes に control がありません（例: server-scopes = read,control）"
                         .to_owned(),
                 );
             }
@@ -2056,7 +2202,7 @@ impl Dashboard {
                 if self.view.detail == Some(pane) {
                     self.reopen_drawer(text);
                 }
-                self.show_notice(format!("{label} のペインを閉じます"));
+                self.show_notice(format!("{label} のペインを終了します"));
             }
             None => {
                 let old = self.order();
@@ -2064,7 +2210,7 @@ impl Dashboard {
                 self.drafts.remove(&pane);
                 self.reselect(&old, Vanish::Neighbour);
                 self.rebuilt(self.view, text);
-                self.show_notice(format!("{label} のペインを閉じました"));
+                self.show_notice(format!("{label} のペインを終了しました"));
             }
         }
     }
@@ -2082,6 +2228,25 @@ impl Dashboard {
             .collect()
     }
 
+    /// What the 終了 list's bulk close offers: how many ended workers the
+    /// filter shows, and whether a first press armed their close (only for
+    /// the workers it named: for others the next press names them again);
+    /// `None` in any other view, or with none ended.
+    fn close_ended_offer(&self) -> Option<(usize, bool)> {
+        if self.view.tab != Tab::Operations || self.view.scope != Scope::Ended {
+            return None;
+        }
+        let ended = self.ended_workers();
+        let armed = self.close_ended.as_ref() == Some(&ended);
+        (!ended.is_empty()).then_some((ended.len(), armed))
+    }
+
+    /// Whether the press that confirms closing `pane` is on screen: the
+    /// drawer on it, or its row in the list.
+    fn close_shown(&self, pane: u64) -> bool {
+        self.view.detail == Some(pane) || self.registry.row_confirms.iter().any(|c| c.pane == pane)
+    }
+
     /// Two-step confirmation to close every ended worker the filter shows
     /// (`ended_workers`). The first press names them; the second closes
     /// them when they are still the same, and else names the new ones.
@@ -2097,7 +2262,8 @@ impl Dashboard {
             if single.is_some() && single == self.view.detail {
                 self.reopen_drawer(text);
             }
-            self.show_notice("まとめて閉じる完了・失敗のワーカーはありません".to_owned());
+            self.paint_selection();
+            self.show_notice("終了できる完了・失敗のワーカーはありません".to_owned());
             return;
         }
         if self.close_ended.as_ref() == Some(&ended) && !pressed_again {
@@ -2110,24 +2276,34 @@ impl Dashboard {
             self.close_ended = Some(ended);
             self.shift_up = false;
             self.close_until = Some(Instant::now() + NOTICE_FOR);
-            if self.view.detail.is_some() {
+            if single.is_some() && single == self.view.detail {
                 self.reopen_drawer(text);
             }
+            self.paint_selection();
+            let press = if self.registry.close_ended_button.is_some() {
+                format!(
+                    "もう一度 ⇧X または「{}」で終了",
+                    list::end_ended_title(count, true)
+                )
+            } else {
+                "もう一度 ⇧X で終了".to_owned()
+            };
             self.show_notice(format!(
-                "完了・失敗の {count} 件を閉じますか？ {names} — もう一度 ⇧X または「本当にまとめて閉じる」で実行（⇧X は Shift を離してから。Esc でキャンセル）"
+                "完了・失敗の {count} 件のペインを終了しますか？ {names} — {press}（⇧X は Shift を離してから。Esc で取消）"
             ));
             return;
         }
         self.close_ended = None;
         self.close_until = None;
+        self.paint_selection();
         let count = ended.len();
         match &self.feed.channel {
             Some(_) if self.feed.link != Some(Link::Live) => {
-                self.show_notice("ペインを閉じられません: Noa に接続していません".to_owned());
+                self.show_notice("ペインを終了できません: Noa に接続していません".to_owned());
             }
             Some(_) if !self.feed.can_focus => {
                 self.show_notice(
-                    "ペインを閉じられません: Noa の server-scopes に control がありません（例: server-scopes = read,control）"
+                    "ペインを終了できません: Noa の server-scopes に control がありません（例: server-scopes = read,control）"
                         .to_owned(),
                 );
             }
@@ -2148,7 +2324,7 @@ impl Dashboard {
                         targets,
                     });
                 }
-                self.show_notice(format!("{count} 件のペインを閉じます"));
+                self.show_notice(format!("{count} 件のペインを終了します"));
             }
             None => {
                 let old = self.order();
@@ -2158,11 +2334,11 @@ impl Dashboard {
                 }
                 self.reselect(&old, Vanish::Neighbour);
                 self.rebuilt(self.view, text);
-                self.show_notice(format!("{count} 件のペインを閉じました"));
+                self.show_notice(format!("{count} 件のペインを終了しました"));
                 return;
             }
         }
-        if self.view.detail.is_some() {
+        if single.is_some() && single == self.view.detail {
             self.reopen_drawer(text);
         }
     }
@@ -2305,12 +2481,17 @@ impl Dashboard {
             return false;
         }
         let under = |id: WidgetId| self.tree.ancestors(hit).any(|anc| anc == id);
-        // A row's button acts as a button (`click`).
+        // A row's buttons act as buttons (`click`).
         if self
             .registry
             .row_actions
             .iter()
             .any(|(id, _, _)| under(*id))
+            || self
+                .registry
+                .row_confirms
+                .iter()
+                .any(|c| under(c.confirm) || under(c.cancel))
         {
             return false;
         }
@@ -2349,8 +2530,11 @@ impl Dashboard {
         self.close_until = None;
         let bulk = self.close_ended.take().is_some();
         let single = self.view.confirm_close.take();
-        if self.view.detail.is_some() && (bulk || single == self.view.detail) {
+        if single.is_some() && single == self.view.detail {
             self.reopen_drawer(text);
+        }
+        if bulk || single.is_some() {
+            self.paint_selection();
         }
     }
 
@@ -2442,15 +2626,14 @@ impl Dashboard {
             Action::Back => {
                 if self.close_ended.take().is_some() {
                     self.close_until = None;
-                    if self.view.detail.is_some() {
-                        self.reopen_drawer(text);
-                    }
-                    self.show_notice("まとめて閉じるのをキャンセルしました".to_owned());
+                    self.paint_selection();
+                    self.show_notice(BULK_KEPT.to_owned());
                 } else if let Some(pane) = self.view.confirm_close.take() {
                     if self.view.detail == Some(pane) {
                         self.reopen_drawer(text);
                     }
-                    self.show_notice("ペイン終了をキャンセルしました".to_owned());
+                    self.paint_selection();
+                    self.show_notice(PANE_KEPT.to_owned());
                 } else if self.view.detail.is_some() {
                     self.set_detail(None, text);
                 } else if self.filter.active() {
@@ -2705,8 +2888,14 @@ impl Screen for Dashboard {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let sized = self.viewport != Some(viewport);
         let resized = self.viewport.is_some_and(|old| old != viewport);
         self.viewport = Some(viewport);
+        if sized && let Some((root, _)) = self.registry.help {
+            let style = help_style(self.viewport);
+            self.tree
+                .update::<Container, _>(root, |c, cx| c.set_style(cx, style));
+        }
         if resized && self.report_parts.is_some() {
             let position = self.report_position();
             let focus = self.report_focus();
@@ -2721,7 +2910,7 @@ impl Screen for Dashboard {
             return true;
         }
         let mut changed = self.tree.prepare(viewport, text).is_some();
-        if self.fold_rows(text) {
+        if self.refit_drawer(text) || self.fold_rows(text) {
             return true;
         }
         let header = crate::chrome::header::fit(&mut self.tree, &self.header.band);
@@ -2924,7 +3113,12 @@ impl Screen for Dashboard {
             || self
                 .registry
                 .close_ended_button
-                .is_some_and(|(id, _)| id == source);
+                .is_some_and(|(id, _)| id == source)
+            || self
+                .registry
+                .row_confirms
+                .iter()
+                .any(|c| c.confirm == source);
         let (disarmed, bulk) = if confirms {
             (None, false)
         } else {
@@ -2934,9 +3128,7 @@ impl Screen for Dashboard {
                 self.close_ended.take().is_some(),
             )
         };
-        let relabels = |detail: Option<u64>| {
-            (disarmed.is_some() && disarmed == detail) || (bulk && detail.is_some())
-        };
+        let relabels = |detail: Option<u64>| disarmed.is_some() && disarmed == detail;
         if in_row && relabels(self.view.detail) {
             self.reopen_drawer(text);
         }
@@ -2944,9 +3136,20 @@ impl Screen for Dashboard {
             self.start_send(pane, text);
             return;
         }
+        let cancelled = self
+            .registry
+            .row_confirms
+            .iter()
+            .any(|c| c.cancel == source);
         self.click(source, text);
         if !in_row && relabels(self.view.detail) {
             self.reopen_drawer(text);
+        }
+        if disarmed.is_some() || bulk {
+            self.paint_selection();
+        }
+        if cancelled {
+            self.show_notice(PANE_KEPT.to_owned());
         }
     }
 }
@@ -2956,8 +3159,16 @@ impl Dashboard {
     fn click(&mut self, source: WidgetId, text: &mut TextStore) {
         let mut row_actions = self.registry.row_actions.iter();
         let row_action = row_actions.find(|(id, _, _)| *id == source);
+        let row_confirm = self
+            .registry
+            .row_confirms
+            .iter()
+            .find(|c| c.confirm == source)
+            .map(|c| c.pane);
         if let Some(&(_, pane, action)) = row_action {
             self.row_action(pane, action, text);
+        } else if let Some(pane) = row_confirm {
+            self.request_close_pane(pane, text);
         } else if self.registry.clear_filter == Some(source) {
             self.clear_filter(text);
         } else if self.registry.analysis_button == Some(source) {
@@ -3021,9 +3232,18 @@ impl Dashboard {
             .is_some_and(|(_, close)| close == source)
         {
             self.view.confirm_close = None;
+            let pane = self.view.detail;
             self.set_detail(None, text);
+            // The focus goes back to the row the drawer is about, as to
+            // where it came from when its button opened it.
+            let row = self.registry.row_actions.iter();
+            if let Some((button, ..)) = row.into_iter().find(|(_, p, _)| Some(*p) == pane) {
+                self.tree.set_focus(Some(*button));
+            }
         } else if self.registry.help.is_some_and(|(_, close)| close == source) {
             self.close_help(text);
+        } else if source == self.header.help {
+            self.act(Action::OpenHelp, text);
         }
     }
 

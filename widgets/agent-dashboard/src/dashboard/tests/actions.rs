@@ -31,6 +31,11 @@ fn structured_filter_supports_qualifiers_and_negation() {
     assert_eq!(matching("state:input"), set(&[16]));
     assert_eq!(matching("state:error"), set(&[19]));
     assert_eq!(matching("state:quiet"), set(&[13]));
+    assert_eq!(
+        matching("state:出力なし"),
+        set(&[13]),
+        "the word the rows say"
+    );
     assert_eq!(matching("state:waiting"), set(&[14, 15, 16, 19]));
 
     assert_eq!(matching("need:approval"), set(&[14, 15]));
@@ -198,7 +203,7 @@ fn close_pane_requires_two_step_confirmation_and_supports_cancel() {
     // Esc cancels confirmation.
     key(&mut dashboard, &mut text, Key::Escape);
     assert_eq!(dashboard.view.confirm_close, None);
-    assert_eq!(notice_of(&dashboard), "ペイン終了をキャンセルしました");
+    assert_eq!(notice_of(&dashboard), "ペインの終了を取り消しました");
 
     // Two X presses send Command::Close(17).
     key(&mut dashboard, &mut text, Key::Char('x'));
@@ -218,7 +223,7 @@ fn close_pane_requires_two_step_confirmation_and_supports_cancel() {
     key(&mut demo, &mut text, Key::Char('x'));
     key(&mut demo, &mut text, Key::Char('x'));
     assert!(demo.feed.fleet.worker(17).is_none());
-    assert_eq!(notice_of(&demo), "lint-pass のペインを閉じました");
+    assert_eq!(notice_of(&demo), "lint-pass のペインを終了しました");
 }
 
 #[test]
@@ -489,7 +494,7 @@ fn a_switch_takes_back_a_waiting_close() {
         ("scope", Tab::Operations, |d| {
             d.registry.scope_control.unwrap()
         }),
-        ("grouping", Tab::Analytics, |d| {
+        ("grouping", Tab::Timeline, |d| {
             d.registry.grouping_control.unwrap()
         }),
         ("tab", Tab::Analytics, |d| d.registry.tab_control.unwrap()),

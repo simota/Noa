@@ -27,7 +27,7 @@ not tasks or completed jobs (the in-app help and `docs/FEATURES.md` say so).
 | AC3 | One attention predicate used by the count, the 要対応 view, `state:waiting`/`state:要対応`, analytics `waiting`, per-parent counts, top ordering; count = rows under the same filter |
 | AC4 | Row = state · task + report + parent · kind + label · wait/update · one action; no sparkline, gauge, model, branch, report count, longest tag; model/effort/branch/cwd in a collapsed 実行情報; branch/cwd searchable |
 | AC5 | approval > input > failed > running; longest wait first within a kind; running stable (parent, start); a clock advance does not reorder; selection kept by identity |
-| AC6 | quiet = 実行中 + 「出力未変化 N 分」; 終了 never 成功, with 閉じた / 結果あり; missing task = 「作業内容未取得」, never the label |
+| AC6 | quiet = 実行中, its time 「出力なし N 分」 said once (no second qualifier); 終了 never 成功, with 閉じた / 結果あり; missing task = 「作業内容未取得」, never the label |
 | AC7 | 「絞り込み外に要対応N件」 with a clear-filter action, only when such items exist |
 | AC8 | One primary action per state, wired to open-pane / drawer / result |
 | AC9 | Drawer order: reason or report, actions, results/diff, instructions + log (collapsed), run info (collapsed) |
@@ -216,7 +216,7 @@ impl Worker {
 | open, Permission | Approval 承認待ち | ✓ | ✓ | | |
 | open, Input | Input 入力待ち | ✓ | ✓ | | |
 | open, Error | Failed 失敗 | ✓ | ✓ | | 結果あり |
-| open, Running | Running 実行中 | ✓ | | | 出力未変化 N 分 when quiet |
+| open, Running | Running 実行中 | ✓ | | | none (a quiet one's time says 出力なし N 分) |
 | open, Running / Finished, `attention` (notice) | Running / Ended | as its state | | as its state | none (see Q4) |
 | open, Finished | Ended 終了 | | | ✓ | 結果あり |
 | closed, outcome error | Failed 失敗 | | | ✓ | 閉じた, 結果あり |
@@ -317,10 +317,10 @@ impl Worker {
 
   | # | Column | Width | Content |
   | --- | --- | --- | --- |
-  | 1 | 状態 | 112 px | `status().title()` 14 px (weight 700 and `need_color` for Approval/Input/Failed; muted normal weight for Running/Ended); below, 12 px muted qualifiers joined by " · " (閉じた, 結果あり, 出力未変化 N 分) |
+  | 1 | 状態 | 112 px | `status().title()`: a warning or critical tag (`look::state_mark`) for Approval/Input/Failed; muted 14 px for Running/Ended; below, 12 px muted qualifiers joined by " · " (閉じた, 結果あり) |
   | 2 | 作業・最新の報告 | grows, min 0 | task 14 px, one line, `Truncation::Tail`, or 「作業内容未取得」 muted; below, 12 px muted one line: `detail` · 親 `parent_name` (each part left out when empty) |
   | 3 | エージェント | 168 px | kind tag (`Tone::Accent`, small) + label 12 px, one line, cut |
-  | 4 | 待ち／更新 | 104 px | attention: 「待ち {since}」 in the need colour; otherwise `since` muted ("N 前に出力", "出力なし N", "N 前に完了", "N 分前に閉じた"); empty → 「—」 |
+  | 4 | 待ち／更新 | 104 px | attention: 「待ち {since}」 (「失敗から {since}」 for a failure) in the state ink; otherwise `since` muted ("N 前に出力", "出力なし N", "N 前に完了", "N 分前に閉じた"); empty → 「—」 |
   | 5 | 操作 | 104 px | one small button (AC8) |
 
   Fonts: 14 px primary, 12 px secondary, so every row has the same height
@@ -453,7 +453,10 @@ kind):
 5. `DisclosureGroup` 「実行情報」, collapsed: model · effort (agents only),
    branch, cwd, pane ID, 時間 (start, since, took, 人待ち合計, phases).
 
-The fixed footer keeps まとめて閉じる and the drawer's 閉じる. The tag row
+The fixed footer keeps 引継ぎを作成… and the drawer's 詳細を閉じる (一覧に戻る
+where the drawer takes the list's place); the bulk close (⇧X) is the 終了
+list's, not a worker's drawer's, and ペインを終了 sits on a row of its own
+after the send field. The tag row
 (model/branch/閉じた/結果) under the head goes; 閉じた / 結果あり move into
 section 1 as qualifiers.
 

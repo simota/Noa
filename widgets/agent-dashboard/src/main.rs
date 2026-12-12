@@ -53,6 +53,8 @@ const USAGE: &str = "usage: agent-dashboard [--demo | --demo-closed] [--group=pa
                      live data from the running Noa's control server by default; \
                      --demo shows canned data, --demo-closed with two closed workers";
 const DEFAULT_SIZE: (u32, u32) = (1440, 900);
+/// The smallest window every helper works at (docs/WIDGET_USABILITY.md).
+const MIN_SIZE: (f64, f64) = (720.0, 640.0);
 const SNAPSHOT_SCALE: f32 = 2.0;
 /// How long `--snapshot` waits for the live feed's first snapshot.
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(3);
@@ -93,6 +95,7 @@ fn options() -> AppOptions {
     AppOptions {
         title: title(|key| std::env::var(key).ok(), system_language).into(),
         size: (1440.0, 900.0),
+        min_size: Some(MIN_SIZE),
         ..AppOptions::new("Noa Agent Dashboard")
     }
 }

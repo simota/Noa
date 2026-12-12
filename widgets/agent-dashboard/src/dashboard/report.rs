@@ -166,7 +166,7 @@ pub(super) fn build(tree: &mut UiTree, frozen: &Frozen, viewport: Option<Size>) 
         } else {
             "収録件数・未収録件数と内容の省略理由は文書内に記載しています。"
         })
-        .font_size(crate::appearance::font(11.0))
+        .font_size(crate::appearance::font(12.0))
         .color(Role::Muted)
         .wrap(true),
     );
@@ -189,7 +189,7 @@ pub(super) fn build(tree: &mut UiTree, frozen: &Frozen, viewport: Option<Size>) 
     tree.insert(
         Some(root),
         Label::new("保存は新しいファイル名を指定してください。既存ファイルは上書きしません。")
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::appearance::font(12.0))
             .color(Role::Muted)
             .wrap(true),
     );

@@ -38,7 +38,7 @@ fn scope_switch_cycles_release_the_old_text_layouts() {
 #[test]
 fn a_grouping_change_releases_the_old_text_layouts() {
     let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
-    super::tabs::show_tab(&mut dashboard, &mut text, Tab::Analytics);
+    super::tabs::show_tab(&mut dashboard, &mut text, Tab::Timeline);
     let control = dashboard.registry.grouping_control.unwrap();
     let origin = dashboard.tree.window_origin(control).unwrap();
     let rect = dashboard.tree.layout(control).unwrap().rect;

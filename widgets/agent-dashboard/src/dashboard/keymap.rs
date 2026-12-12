@@ -102,8 +102,7 @@ const SCOPES: &str = "表示の切替（現在・要対応・終了）";
 
 /// `/`'s row: `state:要対応` is the list's 要対応 (approval, input,
 /// failure); `need:any` also takes notices and quiet panes.
-pub(super) const FILTER: &str =
-    "絞り込む（state:要対応 = 承認・入力・失敗 / need:any = 通知・静止も含む / parent: / -否定）";
+pub(super) const FILTER: &str = "絞り込む（state:要対応 = 承認・入力・失敗 / need:any = 通知・出力なしも含む / parent: / -否定）";
 
 pub(super) const BINDINGS: &[Binding] = &[
     bind(Browse, K(Key::Char('j')), &["J"], Next, NEXT),
@@ -145,7 +144,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         K(Key::Char('x')),
         &["X"],
         ClosePane,
-        "選んだワーカーのペインを閉じる（2 回で確認）",
+        "選んだワーカーのペインを終了（2 回で確認）",
     ),
     // On its text, as S is: Shift+X is the key `x` with Shift held, which
     // no `Key` binding takes, then the text "X".
@@ -154,7 +153,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         T("X"),
         &["⇧X"],
         CloseEnded,
-        "絞り込み中の完了・失敗をまとめて閉じる（2 回で確認）",
+        "絞り込み中の完了・失敗のペインをまとめて終了（2 回で確認）",
     ),
     bind(
         Browse,

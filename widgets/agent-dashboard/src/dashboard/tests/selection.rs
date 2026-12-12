@@ -501,10 +501,13 @@ fn rows_are_named_groups() {
             .filter_map(|(_, node)| node.label())
             .collect();
         for pane in rows_of(&dashboard) {
-            let label = label_of(&dashboard, pane);
+            let worker = dashboard.feed.fleet.worker(pane).unwrap();
+            let name = super::super::list::row_name(worker);
+            assert!(name.starts_with(&worker.label), "{name}");
+            assert!(name.contains(worker.status().title()), "{name}");
             assert!(
-                groups.contains(&label),
-                "no group for {label} in {groups:?}"
+                groups.contains(&name.as_str()),
+                "no group for {name} in {groups:?}"
             );
         }
     }

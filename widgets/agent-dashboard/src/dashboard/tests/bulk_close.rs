@@ -1,4 +1,4 @@
-//! ⇧X and the drawer's まとめて閉じる: every ended worker the filter shows,
+//! ⇧X and the 終了 list's bulk close: every ended worker the filter shows,
 //! closed after a second press.
 
 use std::sync::mpsc::{Receiver, Sender};
@@ -98,7 +98,7 @@ fn two_shift_x_close_the_ended_workers_the_filter_shows_and_no_other() {
     assert!(asked.contains("lint-pass、changelog"), "{asked}");
     shift_x(&mut demo, &mut text);
     assert_eq!(panes(&demo), [11, 12, 13, 14, 15, 16, 19]);
-    assert_eq!(notice_of(&demo), "2 件のペインを閉じました");
+    assert_eq!(notice_of(&demo), "2 件のペインを終了しました");
 
     // With no filter the failed one goes too; the running, the quiet and
     // those waiting on a person stay.
@@ -115,7 +115,7 @@ fn the_live_close_is_one_command_for_the_instance_shown() {
     assert!(closed_many(&commands).is_empty());
     shift_x(&mut dashboard, &mut text);
     assert_eq!(closed_many(&commands), [vec![17, 18, 19]]);
-    assert_eq!(notice_of(&dashboard), "3 件のペインを閉じます");
+    assert_eq!(notice_of(&dashboard), "3 件のペインを終了します");
 }
 
 #[test]
@@ -131,10 +131,7 @@ fn the_confirmation_holds_only_for_the_next_action_and_its_notice() {
     let (mut dashboard, mut text, _snapshots, commands) = live_canned();
     shift_x(&mut dashboard, &mut text);
     key(&mut dashboard, &mut text, Key::Escape);
-    assert_eq!(
-        notice_of(&dashboard),
-        "まとめて閉じるのをキャンセルしました"
-    );
+    assert_eq!(notice_of(&dashboard), "まとめて終了を取り消しました");
     shift_x(&mut dashboard, &mut text);
     assert!(closed_many(&commands).is_empty(), "Esc in between");
 
@@ -188,24 +185,32 @@ fn nothing_ended_in_the_filter_is_said_and_closes_nothing() {
     assert!(closed_many(&commands).is_empty());
     assert_eq!(
         notice_of(&dashboard),
-        "まとめて閉じる完了・失敗のワーカーはありません"
+        "終了できる完了・失敗のワーカーはありません"
     );
 }
 
+/// D-03: the bulk close is the 終了 list's, not a worker's drawer's: it
+/// acts on every ended worker the filter shows.
 #[test]
-fn the_drawers_button_closes_them_after_a_second_click() {
+fn the_ended_lists_button_closes_them_after_a_second_click() {
     let (mut dashboard, mut text, _snapshots, commands) = live_canned();
+    assert!(dashboard.close_ended_button.is_none(), "not in 現在");
     dashboard.select(Some(11), &mut text);
     key(&mut dashboard, &mut text, Key::Space);
-    let (button, count) = dashboard.close_ended_button.expect("the drawer offers it");
+    assert!(dashboard.close_ended_button.is_none(), "not in the drawer");
+    key(&mut dashboard, &mut text, Key::Escape);
+    key(&mut dashboard, &mut text, Key::Char('3'));
+    dashboard.prepare(window(), &mut text);
+    let (button, count) = dashboard
+        .close_ended_button
+        .expect("the 終了 list offers it");
     assert_eq!(count, 3);
     let pos = center(&dashboard.tree, button);
     click(&mut dashboard, &mut text, pos);
     assert!(closed_many(&commands).is_empty());
-    assert!(dashboard.drawer.is_some(), "the drawer stays open");
     let (button, _) = dashboard.close_ended_button.unwrap();
     let armed = dashboard.tree.get::<Button>(button).unwrap();
-    assert_eq!(armed.label(), "本当にまとめて閉じる（3 件）");
+    assert_eq!(armed.label(), "本当に 3 件のペインを終了");
     assert!(
         !armed.is_selected(),
         "armed reads as a warning, not a selection"
@@ -223,7 +228,6 @@ fn the_drawers_button_closes_them_after_a_second_click() {
 
     // A filter with none ended: no such button.
     filtered(&mut dashboard, &mut text, "state:running");
-    assert!(dashboard.view.detail.is_some());
     assert!(dashboard.close_ended_button.is_none());
 }
 
@@ -245,13 +249,13 @@ fn a_down_link_or_no_control_scope_closes_nothing() {
 }
 
 /// Review #5: a rebuild while a bulk close waits (a worker came, the ended
-/// ones are the same) keeps the drawer's button saying what its next click
+/// ones are the same) keeps the list's button saying what its next click
 /// does.
 #[test]
 fn a_rebuild_keeps_the_armed_button_armed() {
     let (mut dashboard, mut text, snapshots, commands) = live_canned();
-    dashboard.select(Some(11), &mut text);
-    key(&mut dashboard, &mut text, Key::Space);
+    key(&mut dashboard, &mut text, Key::Char('3'));
+    dashboard.prepare(window(), &mut text);
     let (button, _) = dashboard.close_ended_button.unwrap();
     let pos = center(&dashboard.tree, button);
     click(&mut dashboard, &mut text, pos);
@@ -265,7 +269,7 @@ fn a_rebuild_keeps_the_armed_button_armed() {
     dashboard.prepare(window(), &mut text);
     let (button, _) = dashboard.close_ended_button.expect("still offered");
     let armed = dashboard.tree.get::<Button>(button).unwrap();
-    assert_eq!(armed.label(), "本当にまとめて閉じる（3 件）");
+    assert_eq!(armed.label(), "本当に 3 件のペインを終了");
     assert!(closed_many(&commands).is_empty());
 
     // Other ended workers since: the button asks again.
@@ -281,7 +285,7 @@ fn a_rebuild_keeps_the_armed_button_armed() {
         .unwrap()
         .label()
         .to_owned();
-    assert_eq!(label, "完了・失敗をまとめて閉じる（2 件）");
+    assert_eq!(label, "完了・失敗のペインを終了（2 件）");
 }
 
 /// Review #15: a link that went down after the workers were shown: two
@@ -311,7 +315,7 @@ fn a_bulk_close_while_the_link_is_down_closes_nothing() {
     assert!(closed_many(&commands).is_empty());
     assert_eq!(
         notice_of(&dashboard),
-        "ペインを閉じられません: Noa に接続していません"
+        "ペインを終了できません: Noa に接続していません"
     );
 }
 

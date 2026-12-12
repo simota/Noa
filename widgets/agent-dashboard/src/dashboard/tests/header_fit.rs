@@ -7,8 +7,6 @@ use std::time::Instant;
 
 use noa_gpui_text::TextStyle;
 
-use noa_gpui_core::widgets::Kbd;
-
 use super::*;
 
 const WIDTHS: [f32; 5] = [1100.0, 1280.0, 1440.0, 1680.0, 1920.0];
@@ -118,11 +116,7 @@ fn shown_children(dashboard: &Dashboard) -> Vec<(WidgetId, [f32; 4])> {
 }
 
 fn keycap(dashboard: &Dashboard) -> WidgetId {
-    let tree = &dashboard.tree;
-    descendants(tree, dashboard.header.band.bar)
-        .into_iter()
-        .find(|id| tree.get::<Kbd>(*id).is_some())
-        .expect("the ? keycap")
+    dashboard.header.help
 }
 
 fn width_of(dashboard: &Dashboard, id: WidgetId) -> f32 {

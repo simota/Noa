@@ -1,12 +1,14 @@
 //! The keyboard help overlay (AC5). `Dashboard` opens and closes the overlay
 //! and routes its keys; this fills in the content from `keymap::BINDINGS`.
 
-use noa_gpui_core::style::{AlignItems, Size as LayoutSize, auto, length};
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Kbd, Label};
-use noa_gpui_core::{Role, Style, UiTree, WidgetId};
+use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, auto, length};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Kbd, ScrollView};
+use noa_gpui_core::{Style, UiTree, WidgetId};
+
+use crate::chrome::text::Text;
 
 use super::keymap::{BINDINGS, Mode};
-use super::style::{gap, spacer};
+use super::style::gap;
 
 /// What one row of the list stands for.
 pub(super) const ROW_NOTE: &str = "1 行 = 1 ワーカーペイン（依頼の件数ではありません）";
@@ -42,25 +44,29 @@ fn rows(mode: Mode) -> Vec<Row> {
     rows
 }
 
-/// Fills the overlay `root`; returns its 閉じる button.
+/// Fills the overlay `root`: the title, the bindings in a scroll view that
+/// gives way when the window is too short for them, and the footer with
+/// 閉じる, which stays in view. Returns 閉じる.
 pub(super) fn build(tree: &mut UiTree, root: WidgetId) -> WidgetId {
-    tree.insert(
+    tree.insert(Some(root), Text::Screen.label("キーボード操作"));
+    let list = tree.insert(
         Some(root),
-        Label::new("キーボード操作")
-            .font_size(crate::appearance::font(14.0))
-            .weight(700),
+        ScrollView::new(Style {
+            flex_direction: FlexDirection::Column,
+            gap: gap(5.0),
+            flex_shrink: 1.0,
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: length(0.0),
+            },
+            ..Default::default()
+        }),
     );
     for (mode, heading) in SECTIONS {
-        tree.insert(
-            Some(root),
-            Label::new(heading)
-                .font_size(crate::appearance::font(11.0))
-                .weight(700)
-                .color(Role::Muted),
-        );
+        tree.insert(Some(list), Text::Heading.label(heading));
         for row in rows(mode) {
             let line = tree.insert(
-                Some(root),
+                Some(list),
                 Container::row()
                     .align_items(AlignItems::CENTER)
                     .gap(crate::appearance::space(8.0)),
@@ -83,21 +89,11 @@ pub(super) fn build(tree: &mut UiTree, root: WidgetId) -> WidgetId {
             }
             // Wrapped, so a long description (`/`'s) stays inside the
             // help instead of running past its right edge.
-            tree.insert(
-                Some(line),
-                Label::new(row.title)
-                    .font_size(crate::appearance::font(12.0))
-                    .wrap(true),
-            );
+            tree.insert(Some(line), Text::Body.label(row.title).wrap(true));
         }
     }
     // What a row is: a pane, which can be given more tasks.
-    tree.insert(
-        Some(root),
-        Label::new(ROW_NOTE)
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    );
+    tree.insert(Some(list), Text::Note.label(ROW_NOTE).wrap(true));
     // The footer: the note on the mouse, and 閉じる at the row's end.
     let footer = tree.insert(
         Some(root),
@@ -105,13 +101,24 @@ pub(super) fn build(tree: &mut UiTree, root: WidgetId) -> WidgetId {
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(8.0)),
     );
-    tree.insert(
+    let note = tree.insert(
         Some(footer),
-        Label::new("マウス: 行のボタン・表示の切替・分析はクリックでも操作できます")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
+        Container::new(Style {
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: auto(),
+            },
+            ..Default::default()
+        }),
     );
-    spacer(tree, footer);
+    tree.insert(
+        Some(note),
+        Text::Note
+            .label("マウス: 行のボタン・表示の切替・分析はクリックでも操作できます")
+            .wrap(true),
+    );
     tree.insert(
         Some(footer),
         Button::new("閉じる").control_size(ControlSize::Small),

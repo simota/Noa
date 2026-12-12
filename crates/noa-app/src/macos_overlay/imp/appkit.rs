@@ -2473,12 +2473,20 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
         };
 
         let card_w = TITLE_PROMPT_WIDTH.min(pane.w - 32.0).max(240.0);
-        let card_h = TITLE_PROMPT_H;
+        // The key hint wraps rather than losing "Esc to cancel" on a narrow
+        // card; the card grows downward by what it needs, so its top (and
+        // the IME caret anchored to it) stays where the model puts it.
+        let hint_font = system_font(11.5, WEIGHT_REGULAR);
+        let hint_h = wrapped_text_height(
+            crate::macos_overlay::TITLE_PROMPT_HINT,
+            hint_font,
+            card_w - CARD_PAD_H * 2.0,
+        )
+        .max(15.0);
+        let card_h = TITLE_PROMPT_H + (hint_h - 15.0);
+        let card_top = (pane.h * 0.30).min(pane.h - TITLE_PROMPT_H);
         let card_frame = NSRect::new(
-            NSPoint::new(
-                (pane.w - card_w) / 2.0,
-                from_top(pane.h, (pane.h * 0.30).min(pane.h - card_h), card_h),
-            ),
+            NSPoint::new((pane.w - card_w) / 2.0, from_top(pane.h, card_top, card_h)),
             NSSize::new(card_w, card_h),
         );
         let (root, effect) = card_for(
@@ -2529,14 +2537,15 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
             apply_text_field_ax(input_label, "Tab Title", input, None);
             let _: () = msg_send![effect, addSubview: input_label];
         }
-        let hint = make_label(
+        let hint = make_wrapping_label(
             crate::macos_overlay::TITLE_PROMPT_HINT,
-            system_font(11.5, WEIGHT_REGULAR),
+            hint_font,
             ns_color(colors.muted, 1.0),
             NSRect::new(
-                NSPoint::new(CARD_PAD_H, from_top(card_h, 72.0, 15.0)),
-                NSSize::new(card_w - CARD_PAD_H * 2.0, 15.0),
+                NSPoint::new(CARD_PAD_H, from_top(card_h, 72.0, hint_h)),
+                NSSize::new(card_w - CARD_PAD_H * 2.0, hint_h),
             ),
+            0,
         );
         if !hint.is_null() {
             set_alignment(hint, ALIGN_CENTER);
@@ -2837,5 +2846,17 @@ mod tests {
         };
         assert!(short > 0.0 && short < 24.0, "{short}");
         assert!(long >= short * 2.0, "{short} {long}");
+    }
+
+    // At the narrowest title-prompt card (240pt, 208pt of text) its key hint
+    // takes a second line instead of losing "Esc to cancel" at the right.
+    #[test]
+    fn the_title_prompt_hint_wraps_on_the_narrowest_card() {
+        let font = unsafe { system_font(11.5, WEIGHT_REGULAR) };
+        let hint = crate::macos_overlay::TITLE_PROMPT_HINT;
+        let wide = unsafe { wrapped_text_height(hint, font, 420.0 - CARD_PAD_H * 2.0) };
+        let narrow = unsafe { wrapped_text_height(hint, font, 240.0 - CARD_PAD_H * 2.0) };
+        assert!(wide <= 16.0, "{wide}");
+        assert!(narrow > wide, "{wide} {narrow}");
     }
 }

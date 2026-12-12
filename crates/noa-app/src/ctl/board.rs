@@ -591,6 +591,8 @@ pub(crate) struct Board {
     worker_view: View,
     /// What the timeline asked of the connection, for the run loop.
     tl_io: Vec<TlAction>,
+    /// When the first listing was taken: a state found then has held since.
+    opened: Option<Instant>,
 }
 
 impl Board {
@@ -637,6 +639,7 @@ impl Board {
             timeline: timeline::Timeline::new(Lang::Ja, |_| 0),
             worker_view: View::List,
             tl_io: Vec::new(),
+            opened: None,
         }
     }
 
@@ -719,6 +722,9 @@ impl Board {
     pub(crate) fn update(&mut self, panels: Vec<Panel>, now: Instant) -> bool {
         let first = !self.started;
         self.started = true;
+        if first {
+            self.opened = Some(now);
+        }
         self.synced = Some(now);
         let unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -726,7 +726,7 @@ fn t_hands_the_selected_candidate_off() {
 }
 
 fn header_notice(s: &Scaffold) -> Vec<String> {
-    labels_under(&s.tree, s.ids.notice)
+    labels_under(&s.tree, s.notice_alert.band)
 }
 
 #[test]

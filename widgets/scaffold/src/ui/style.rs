@@ -5,10 +5,6 @@ use noa_gpui_core::style::{
     percent,
 };
 use noa_gpui_core::{PaintCx, Style, Widget};
-use noa_gpui_scene::Color;
-
-/// Refusals and unreadable sources.
-pub const RED: Color = Color::hex(0xff453a);
 
 pub const GUTTER: f32 = 16.0;
 /// The detail pane's width.

@@ -27,17 +27,19 @@ impl Scaffold {
                 .radius(8.0)
                 .padding(16.0),
         );
+        // The explanations close in a short window, so the checks that need
+        // a person start within it; the counts, states and actions stay.
+        let explain = self.intro_shown();
         self.tree.insert(
             Some(card),
-            Label::new("開発を始める準備を確認")
-                .font_size(crate::appearance::font(20.0))
-                .weight(STRONG)
-                .wrap(true),
+            Text::Screen.label("開発を始める準備を確認").wrap(true),
         );
-        self.note(
-            card,
-            "手順書・検証設定・チームのルールを見つけ、足りない準備を次の作業につなげます。",
-        );
+        if explain {
+            self.note(
+                card,
+                "手順書・検証設定・チームのルールを見つけ、足りない準備を次の作業につなげます。",
+            );
+        }
         let stacks = if self.state.setup.stacks.is_empty() {
             "技術構成はまだ検出されていません".to_owned()
         } else {
@@ -125,7 +127,15 @@ impl Scaffold {
                 self.button(actions, label, press);
             }
         }
-        self.note(card, "この一覧は構成ファイルの検出結果です。ツールのインストール状況やコマンドの実行結果は含みません。");
+        let toggle = if explain {
+            "説明を隠す"
+        } else {
+            "説明を表示"
+        };
+        self.quiet_button(actions, toggle, Press::ToggleIntro);
+        if explain {
+            self.note(card, "この一覧は構成ファイルの検出結果です。ツールのインストール状況やコマンドの実行結果は含みません。");
+        }
         let items = self.items(Tab::Setup);
         if items.is_empty() {
             if !self.state.setup.checks.is_empty() {
@@ -139,10 +149,12 @@ impl Scaffold {
             }
             return;
         }
-        self.note(
-            self.ids.list,
-            "チェック項目を選ぶと、根拠と次の手順を確認できます。",
-        );
+        if explain {
+            self.note(
+                self.ids.list,
+                "チェック項目を選ぶと、根拠と次の手順を確認できます。",
+            );
+        }
         for item in items {
             let Item::Setup(id) = &item else { continue };
             let Some(check) = self
@@ -174,6 +186,11 @@ impl Scaffold {
                     .color(Role::Muted),
             );
         }
+    }
+
+    /// Whether the setup intro shows its explanations.
+    pub(super) fn intro_shown(&self) -> bool {
+        self.intro_open.unwrap_or(!self.short)
     }
 
     pub(super) fn setup_detail(&mut self, id: &str) {

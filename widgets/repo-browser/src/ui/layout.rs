@@ -41,6 +41,8 @@ const PANEL_MIN: f32 = 260.0;
 const BROWSER_MIN: f32 = 140.0;
 const BROWSER_HEIGHT: f32 = 250.0;
 const BROWSER_SHARE: f32 = 0.35;
+/// The most of the window's height the list takes to show all its rows.
+const BROWSER_MOST: f32 = 0.45;
 const DIFF_MIN: f32 = 200.0;
 
 impl RepoBrowser {
@@ -136,6 +138,42 @@ impl RepoBrowser {
         if focused.is_some_and(|id| self.is_hidden_within(id)) {
             self.tree.set_focus(Some(self.pane_switch));
         }
+    }
+
+    /// In a wide window the list takes the height its rows need, between
+    /// [`BROWSER_MIN`] and [`BROWSER_MOST`] of the window, until the person
+    /// drags its divider; true when it changed.
+    pub(super) fn fit_browser(&mut self, viewport: Size) -> bool {
+        if self.is_compact() || !self.browser_fits || self.tree.is_hidden(self.columns_host) {
+            return false;
+        }
+        let height = |id| self.tree.layout(id).map(|l| l.rect.height);
+        let (Some(pane), Some(host)) = (height(self.browser_pane), height(self.columns_host))
+        else {
+            return false;
+        };
+        let rows = self
+            .columns
+            .iter()
+            .map(|list| list.content_height(&self.tree))
+            .fold(0.0, f32::max);
+        let wanted = (pane - host + rows)
+            .ceil()
+            .min(BROWSER_MOST * viewport.height)
+            .max(BROWSER_MIN);
+        if (wanted - pane).abs() < 1.0 {
+            return false;
+        }
+        self.wide_sizes.0 = Some(wanted);
+        let left = SplitView::vertical()
+            .pane(SplitPane::fixed(wanted).min(BROWSER_MIN))
+            .pane(SplitPane::flexible().min(DIFF_MIN));
+        self.tree
+            .update::<SplitView, _>(self.left_split, |split, cx| {
+                *split = left;
+                cx.request_layout();
+            });
+        true
     }
 
     /// Shows `pane` when the window is narrow; remembered for when it narrows.

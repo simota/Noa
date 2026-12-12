@@ -2,16 +2,17 @@
 //!
 //! noa-gpui 0.4's `BrowserView` and `TableView` draw 13 px rows that ignore the
 //! text scale, one string per row, so a narrow column cut the state words off its
-//! end. These rows are the widget's own: the name on one line (cut at its tail),
-//! then the states that need a person as tags and the rest as a muted note, which
-//! wrap onto further lines instead of being cut. Each row is pressed as a whole and
-//! is announced by its full title.
+//! end. These rows are the widget's own: the name, then the states that need a
+//! person as tags, then the rest as a muted note, on one line while they fit; the
+//! tags and note wrap onto a second line instead of being cut, and the name is cut
+//! at its tail. Each row is pressed as a whole and is announced by its full title.
+//! A list with rows below its fold says how many under it.
 
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, FlexWrap, Overflow, Rect as LayoutRect, Size as LayoutSize, auto,
     length, percent,
 };
-use noa_gpui_core::widgets::{Container, Pressable, ScrollView, Truncation};
+use noa_gpui_core::widgets::{Container, Label, Pressable, ScrollView, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 
@@ -35,7 +36,10 @@ pub(super) struct Row<K> {
 /// A scrolling list of rows; rebuilt only when what it shows changes, so a
 /// change of selection keeps its scroll position and the focused row.
 pub(super) struct List<K> {
+    pub(super) scroll: WidgetId,
     list: WidgetId,
+    /// "▼ ほかに n 件" under the list while rows lie below its fold.
+    pub(super) cue: WidgetId,
     shown: Vec<Row<K>>,
     empty: String,
     rows: Vec<WidgetId>,
@@ -60,8 +64,18 @@ impl<K: Clone + PartialEq> List<K> {
                 ..Default::default()
             }),
         );
+        let cue = tree.insert(
+            Some(parent),
+            Text::Note
+                .label("")
+                .max_lines(1)
+                .truncation(Truncation::Tail),
+        );
+        tree.set_hidden(cue, true);
         Self {
+            scroll,
             list,
+            cue,
             shown: Vec::new(),
             empty: String::new(),
             rows: Vec::new(),
@@ -117,19 +131,50 @@ impl<K: Clone + PartialEq> List<K> {
         self.empty = empty.to_owned();
     }
 
+    /// Says how many rows lie below the fold, under the list; true when that
+    /// changed what is shown, so the layout must be prepared again.
+    pub fn update_cue(&self, tree: &mut UiTree) -> bool {
+        let Some(view) = tree.window_rect(self.scroll) else {
+            return false;
+        };
+        let below = self
+            .rows
+            .iter()
+            .filter_map(|&row| tree.window_rect(row))
+            .filter(|row| row.y + row.height > view.y + view.height + 0.5)
+            .count();
+        let text = format!("▼ ほかに {below} 件");
+        let hidden = below == 0;
+        let shown = tree.get::<Label>(self.cue).map(|l| l.text().to_owned());
+        if hidden == tree.is_hidden(self.cue) && (hidden || shown.as_deref() == Some(&text)) {
+            return false;
+        }
+        tree.set_hidden(self.cue, hidden);
+        tree.update::<Label, _>(self.cue, |label, cx| label.set_text(cx, text));
+        true
+    }
+
+    /// The height the rows take, all of them shown.
+    pub fn content_height(&self, tree: &UiTree) -> f32 {
+        tree.layout(self.list).map_or(0.0, |l| l.rect.height)
+    }
+
+    /// The row a key moves from: the focused one, if it is this list's.
+    pub fn focused(&self, tree: &UiTree) -> Option<&K> {
+        tree.focused().and_then(|id| self.kind_of(id))
+    }
+
     /// What the row `id` selects, when it is one of this list's.
     pub fn kind_of(&self, id: WidgetId) -> Option<&K> {
         let at = self.rows.iter().position(|&row| row == id)?;
         self.shown.get(at).map(|row| &row.kind)
     }
 
-    #[cfg(test)]
     pub fn row_of(&self, kind: &K) -> Option<WidgetId> {
         let at = self.shown.iter().position(|row| row.kind == *kind)?;
         self.rows.get(at).copied()
     }
 
-    #[cfg(test)]
     pub fn shown(&self) -> &[Row<K>] {
         &self.shown
     }
@@ -144,17 +189,18 @@ fn insert_row<K>(tree: &mut UiTree, parent: WidgetId, row: &Row<K>) -> WidgetId 
     let press = tree.insert(
         Some(parent),
         Pressable::new(Style {
-            flex_direction: FlexDirection::Column,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
             flex_shrink: 0.0,
             gap: LayoutSize {
-                width: length(0.0),
-                height: length(crate::appearance::space(3.0)),
+                width: length(crate::appearance::space(4.0)),
+                height: length(0.0),
             },
             padding: LayoutRect {
                 left: length(crate::appearance::space(8.0)),
                 right: length(crate::appearance::space(6.0)),
-                top: length(crate::appearance::space(4.0)),
-                bottom: length(crate::appearance::space(4.0)),
+                top: length(crate::appearance::space(3.0)),
+                bottom: length(crate::appearance::space(3.0)),
             },
             size: LayoutSize {
                 width: percent(1.0),
@@ -166,53 +212,47 @@ fn insert_row<K>(tree: &mut UiTree, parent: WidgetId, row: &Row<K>) -> WidgetId 
         .tooltip(row.title.clone())
         .selected(row.selected),
     );
-    let line = tree.insert(Some(press), line_style(false));
+    let line = tree.insert(
+        Some(press),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            flex_basis: length(0.0),
+            gap: LayoutSize {
+                width: length(crate::appearance::space(6.0)),
+                height: length(crate::appearance::space(2.0)),
+            },
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: auto(),
+            },
+            ..Default::default()
+        }),
+    );
     tree.insert(
         Some(line),
         Text::Body
             .label(row.name.clone())
             .truncation(Truncation::Tail),
     );
-    if row.opens {
-        tree.insert(Some(line), Container::row().grow(1.0));
-        tree.insert(Some(line), Text::Note.label("›"));
-    }
-    if row.states.is_empty() && row.note.is_empty() {
-        return press;
-    }
-    let more = tree.insert(Some(press), line_style(true));
     for look in &row.states {
-        state_mark(tree, more, look.clone());
+        state_mark(tree, line, look.clone());
     }
     if !row.note.is_empty() {
-        tree.insert(Some(more), Text::Note.label(row.note.clone()).wrap(true));
+        tree.insert(
+            Some(line),
+            Text::Note
+                .label(row.note.clone())
+                .truncation(Truncation::Tail),
+        );
+    }
+    if row.opens {
+        tree.insert(Some(press), Text::Note.label("›"));
     }
     press
-}
-
-fn line_style(wrap: bool) -> Container {
-    Container::new(Style {
-        flex_direction: FlexDirection::Row,
-        flex_wrap: if wrap {
-            FlexWrap::Wrap
-        } else {
-            FlexWrap::NoWrap
-        },
-        align_items: AlignItems::CENTER,
-        gap: LayoutSize {
-            width: length(crate::appearance::space(6.0)),
-            height: length(crate::appearance::space(3.0)),
-        },
-        size: LayoutSize {
-            width: percent(1.0),
-            height: auto(),
-        },
-        min_size: LayoutSize {
-            width: length(0.0),
-            height: auto(),
-        },
-        ..Default::default()
-    })
 }
 
 /// A list that fills its parent and scrolls on its own.
@@ -265,7 +305,8 @@ pub(super) fn columns<K: Clone + PartialEq>(
             },
             ..Default::default()
         })
-        .background(Role::Separator),
+        .background(Role::Separator)
+        .focus_group(true),
     );
     let lists = [(); 3].map(|()| {
         let cell = tree.insert(

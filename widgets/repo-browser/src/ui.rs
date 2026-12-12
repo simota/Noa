@@ -9,10 +9,10 @@ use noa_gpui_core::style::{
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, COMMAND_PALETTE_SHORTCUTS, ComboButton, CommandChosen, CommandPalette,
     Container, ControlSize, EmptyState, FIND_SHORTCUT, FileDropZone, FilesDropped, FindBar, Kbd,
-    Label, LogLine, LogView, MenuChosen, MenuItem, PaletteCommand, PathControl, PathItemClicked,
-    Pressable, PullDownButton, RecentCommands, ScrollView, SegmentMode, SegmentedControl,
-    SelectionChanged, SplitPane, SplitView, TabView, Terminal, TextArea, TokenField, TokensChanged,
-    Tone, Truncation, drive_find,
+    Label, LogLine, LogView, MenuChosen, MenuItem, PaletteCommand, PanesChanged, PathControl,
+    PathItemClicked, Pressable, PullDownButton, RecentCommands, ScrollView, SegmentMode,
+    SegmentedControl, SelectionChanged, SplitPane, SplitView, TabView, Terminal, TextArea,
+    TokenField, TokensChanged, Tone, Truncation, drive_find,
 };
 use noa_gpui_core::{Message, Role, Shortcut, ShortcutPressed, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
@@ -249,6 +249,8 @@ pub struct RepoBrowser {
     /// The browser's height and the panel's width in a wide window, kept
     /// while a narrow one shows one pane at a time.
     wide_sizes: (Option<f32>, f32),
+    /// The list's height follows its rows until the person drags its divider.
+    browser_fits: bool,
     /// The repository, worktree and file columns, hidden while `browser_empty`
     /// says why there is nothing to list.
     columns_host: WidgetId,
@@ -941,6 +943,7 @@ impl RepoBrowser {
             pane: Pane::Diff,
             applied_layout: None,
             wide_sizes: (None, 400.0),
+            browser_fits: true,
             columns_host,
             columns,
             browser_empty,
@@ -1418,7 +1421,9 @@ impl RepoBrowser {
     }
 
     /// A row of the repository, worktree or file column was chosen.
-    fn choose_browser_row(&mut self, kind: NodeKind, text: &mut TextStore) {
+    /// `open`: a file chosen (not stepped onto with the arrow keys) shows its
+    /// diff in a narrow window.
+    fn choose_browser_row(&mut self, kind: NodeKind, open: bool, text: &mut TextStore) {
         self.leave_commit();
         self.leave_merge();
         match kind {
@@ -1440,7 +1445,9 @@ impl RepoBrowser {
                 self.sel_repo = ri;
                 self.sel_wt = wi;
                 self.sel_file = fi;
-                self.show_compact_pane(Pane::Diff);
+                if open {
+                    self.show_compact_pane(Pane::Diff);
+                }
             }
         }
         self.rebuild_comparison(text);
@@ -1746,6 +1753,80 @@ impl RepoBrowser {
         repo_list.show(&mut self.tree, text, repos, "");
         wt_list.show(&mut self.tree, text, worktrees, "worktree がありません");
         file_list.show(&mut self.tree, text, files, no_files);
+    }
+
+    /// The arrow keys and Return on a focused browser row, as noa-gpui's
+    /// `BrowserView` took them: ↑/↓ choose the row above or below in its
+    /// column, → the first row of the next column, ← the row it hangs from;
+    /// the focus follows the choice. Return chooses the row as Space does.
+    /// False when the focus is not on a browser row or the key is another.
+    fn browser_key(&mut self, key: noa_gpui_core::Key, text: &mut TextStore) -> bool {
+        use noa_gpui_core::Key;
+        let Some((column, kind)) = self
+            .columns
+            .iter()
+            .enumerate()
+            .find_map(|(c, list)| list.focused(&self.tree).map(|k| (c, k.clone())))
+        else {
+            return false;
+        };
+        let rows: Vec<NodeKind> = self.columns[column]
+            .shown()
+            .iter()
+            .map(|row| row.kind.clone())
+            .collect();
+        let at = rows.iter().position(|k| *k == kind).unwrap_or(0);
+        let has_worktree = |ri: usize| {
+            self.filtered
+                .repos
+                .get(ri)
+                .is_some_and(|r| !r.worktrees.is_empty())
+        };
+        let has_file = |ri: usize, wi: usize| {
+            self.filtered
+                .repos
+                .get(ri)
+                .and_then(|r| r.worktrees.get(wi))
+                .is_some_and(|w| !w.files.is_empty())
+        };
+        let target = match key {
+            Key::ArrowUp => rows.get(at.saturating_sub(1)).cloned(),
+            Key::ArrowDown => rows
+                .get((at + 1).min(rows.len().saturating_sub(1)))
+                .cloned(),
+            Key::ArrowRight => match kind {
+                NodeKind::Repo(ri) if has_worktree(ri) => Some(NodeKind::Worktree(ri, 0)),
+                NodeKind::Worktree(ri, wi) if has_file(ri, wi) => Some(NodeKind::File(ri, wi, 0)),
+                _ => None,
+            },
+            Key::ArrowLeft => match kind {
+                NodeKind::Worktree(ri, _) => Some(NodeKind::Repo(ri)),
+                NodeKind::File(ri, wi, _) => Some(NodeKind::Worktree(ri, wi)),
+                NodeKind::Repo(_) => None,
+            },
+            Key::Enter => {
+                self.choose_browser_row(kind.clone(), true, text);
+                self.focus_browser_row(&kind);
+                return true;
+            }
+            _ => return false,
+        };
+        if let Some(target) = target {
+            // Stepping back to a worktree starts its files from the first,
+            // as the browser view's path did.
+            if key == Key::ArrowLeft && matches!(target, NodeKind::Worktree(..)) {
+                self.sel_file = 0;
+            }
+            self.choose_browser_row(target.clone(), false, text);
+            self.focus_browser_row(&target);
+        }
+        true
+    }
+
+    fn focus_browser_row(&mut self, kind: &NodeKind) {
+        if let Some(row) = self.columns.iter().find_map(|list| list.row_of(kind)) {
+            self.tree.set_focus(Some(row));
+        }
     }
 
     /// What the browser row `id` selects, if it is one.
@@ -3551,7 +3632,7 @@ impl RepoBrowser {
         if message.downcast_ref::<ButtonClicked>().is_some()
             && let Some(kind) = self.browser_row_kind(message.source)
         {
-            self.choose_browser_row(kind, text);
+            self.choose_browser_row(kind, true, text);
             return;
         }
 
@@ -3612,6 +3693,11 @@ impl RepoBrowser {
             return;
         }
 
+        if message.source == self.left_split && message.downcast_ref::<PanesChanged>().is_some() {
+            self.browser_fits = false;
+            return;
+        }
+
         if message.source == self.pane_switch
             && let Some(SelectionChanged(idx)) = message.downcast_ref::<SelectionChanged>()
         {
@@ -3667,6 +3753,22 @@ impl RepoBrowser {
 }
 
 impl Screen for RepoBrowser {
+    fn dispatch(&mut self, event: noa_gpui_core::Event, text: &mut TextStore) {
+        if let noa_gpui_core::Event::KeyDown { key, modifiers } = &event
+            && !(modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.meta)
+            && !modifiers.shift
+            && self.browser_key(*key, text)
+        {
+            self.after_input();
+            return;
+        }
+        self.tree.dispatch(event, text);
+        for message in self.tree.take_messages() {
+            self.handle(message, text);
+        }
+        self.after_input();
+    }
+
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
         keep_selection_readable(&mut self.tree);
@@ -3718,6 +3820,19 @@ impl Screen for RepoBrowser {
                 self.last_terminal_key = TerminalShown::Nothing;
                 self.update_terminal();
             }
+            self.tree.prepare(viewport, text);
+            changed = true;
+        }
+        if self.fit_browser(viewport) {
+            self.tree.prepare(viewport, text);
+            changed = true;
+        }
+        let mut cues = false;
+        for list in &self.columns {
+            cues |= list.update_cue(&mut self.tree);
+        }
+        cues |= self.commit_list.update_cue(&mut self.tree);
+        if cues {
             self.tree.prepare(viewport, text);
             changed = true;
         }
@@ -5463,6 +5578,126 @@ mod tests {
     }
 
     #[test]
+    fn arrow_keys_step_through_the_columns_as_the_browser_view_did() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        let wide = Size::new(1280.0, 800.0);
+        screen.prepare(wide, &mut text);
+        let focused_kind = |screen: &RepoBrowser| screen.browser_row_kind(screen.tree().focused()?);
+        let press = |screen: &mut RepoBrowser, text: &mut TextStore, keys: &str| {
+            for event in crate::keys::parse_keys(keys).unwrap() {
+                screen.dispatch(event, text);
+            }
+            screen.prepare(wide, text);
+        };
+        screen.focus_browser_row(&NodeKind::File(0, 0, 0));
+
+        press(&mut screen, &mut text, "<Down>");
+        assert_eq!(focused_kind(&screen), Some(NodeKind::File(0, 0, 1)));
+        assert_eq!(screen.sel_file, 1);
+        let path = screen.current_file().unwrap().path.clone();
+        assert!(
+            screen.diff_lines_text().contains(&path),
+            "the diff follows: {path}"
+        );
+        press(&mut screen, &mut text, "<Down>");
+        assert_eq!(
+            focused_kind(&screen),
+            Some(NodeKind::File(0, 0, 1)),
+            "stays at the end"
+        );
+
+        press(&mut screen, &mut text, "<Left>");
+        assert_eq!(focused_kind(&screen), Some(NodeKind::Worktree(0, 0)));
+        assert_eq!(screen.sel_file, 0);
+        press(&mut screen, &mut text, "<Down>");
+        assert_eq!(focused_kind(&screen), Some(NodeKind::Worktree(0, 1)));
+        assert_eq!((screen.sel_wt, screen.sel_file), (1, 0));
+        press(&mut screen, &mut text, "<Right>");
+        assert_eq!(focused_kind(&screen), Some(NodeKind::File(0, 1, 0)));
+        press(&mut screen, &mut text, "<Up>");
+        assert_eq!(
+            focused_kind(&screen),
+            Some(NodeKind::File(0, 1, 0)),
+            "stays at the top"
+        );
+        press(&mut screen, &mut text, "<Left><Left><Down>");
+        assert_eq!(focused_kind(&screen), Some(NodeKind::Repo(1)));
+        assert_eq!((screen.sel_repo, screen.sel_wt), (1, 0));
+        press(&mut screen, &mut text, "<Left>");
+        assert_eq!(
+            focused_kind(&screen),
+            Some(NodeKind::Repo(1)),
+            "no column before the first"
+        );
+
+        // The three columns are one Tab stop: Tab leaves them.
+        press(&mut screen, &mut text, "<Tab>");
+        assert_eq!(focused_kind(&screen), None);
+        press(&mut screen, &mut text, "<S-Tab>");
+        assert!(
+            focused_kind(&screen).is_some(),
+            "and S-Tab comes back to a row"
+        );
+
+        // In a narrow window stepping keeps the list; Return opens the diff.
+        let narrow = Size::new(720.0, 640.0);
+        screen.choose_compact_pane(0);
+        screen.prepare(narrow, &mut text);
+        screen.focus_browser_row(&NodeKind::Repo(0));
+        for keys in ["<Right>", "<Right>", "<Down>"] {
+            for event in crate::keys::parse_keys(keys).unwrap() {
+                screen.dispatch(event, &mut text);
+            }
+            screen.prepare(narrow, &mut text);
+            assert_eq!(screen.pane, Pane::List, "{keys}");
+        }
+        assert_eq!(focused_kind(&screen), Some(NodeKind::File(0, 0, 1)));
+        for event in crate::keys::parse_keys("<Enter>").unwrap() {
+            screen.dispatch(event, &mut text);
+        }
+        assert_eq!(screen.pane, Pane::Diff);
+        assert_eq!(screen.sel_file, 1);
+    }
+
+    #[test]
+    fn the_list_shows_every_worktree_at_the_default_size_and_says_what_a_short_one_cuts() {
+        let mut screen = RepoBrowser::demo();
+        let mut text = TextStore::new(Default::default());
+        let viewport = Size::new(1280.0, 800.0);
+        assert_settles(&mut screen, viewport, &mut text, "fitted list");
+        let worktrees = &screen.columns[1];
+        let view = screen.tree().window_rect(worktrees.scroll).unwrap();
+        assert_eq!(worktrees.rows().len(), 4);
+        for &row in worktrees.rows() {
+            let rect = screen.tree().window_rect(row).unwrap();
+            assert!(
+                rect.y + rect.height <= view.y + view.height + 0.5,
+                "{rect:?} cut at {view:?}"
+            );
+        }
+        assert!(screen.tree().is_hidden(worktrees.cue));
+
+        // A divider dragged up keeps its height and says how many rows it hides.
+        screen.browser_fits = false;
+        screen.wide_sizes.0 = Some(140.0);
+        screen.applied_layout = None;
+        assert_settles(&mut screen, viewport, &mut text, "dragged list");
+        let worktrees = &screen.columns[1];
+        assert!(!screen.tree().is_hidden(worktrees.cue));
+        let cue = screen
+            .tree()
+            .get::<Label>(worktrees.cue)
+            .unwrap()
+            .text()
+            .to_owned();
+        assert!(
+            cue.starts_with("▼ ほかに ") && cue.ends_with(" 件"),
+            "{cue}"
+        );
+    }
+
+    #[test]
     fn quoting_shows_the_prompt_it_went_into_with_the_focus_there() {
         for (width, folded) in [(720.0, false), (1280.0, true)] {
             let mut screen = RepoBrowser::demo();
@@ -6143,6 +6378,12 @@ mod tests {
         let row = screen.columns.iter().find_map(|l| l.row_of(kind)).unwrap();
         let row = screen.tree().get::<Pressable>(row).unwrap();
         row.label_text().to_owned()
+    }
+
+    impl RepoBrowser {
+        fn diff_lines_text(&self) -> String {
+            self.tree.get::<LogView>(self.diff_log).unwrap().all_text()
+        }
     }
 
     fn selected_commits(screen: &RepoBrowser) -> Vec<usize> {

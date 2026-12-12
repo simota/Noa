@@ -1,6 +1,7 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, JustifyContent, Size as LayoutSize, length, percent,
 };
+use noa_gpui_core::theme::{MARK_CONTRAST, TEXT_CONTRAST, readable};
 use noa_gpui_core::widgets::{Container, Image, ImageScaling, Label};
 use noa_gpui_core::{Appearance, Length, Role, Style, StylePatch, Theme, UiTree, WidgetId};
 use noa_gpui_scene::{Color, Size};
@@ -117,7 +118,13 @@ pub(super) fn theme() -> Theme {
     theme.on_accent = Color::hex(0x30220d);
     theme.separator = Color::hex(0xe3e0d9);
     theme.outline = Color::hex(0xb8b4ac);
-    theme.focus_ring = theme.accent;
     theme.selection = Color::hex(0xf6dfbe);
+    // Ember's warm greys and amber, carried to the contrast the rules ask: muted
+    // text 4.5:1 and the focus ring 3:1 on every ground a control sits on. The
+    // ring is the accent's darker kin, so it stays apart from the amber fill that
+    // marks a selected tab or filter.
+    let grounds = [theme.background, theme.surface, theme.surface_alt];
+    theme.muted = readable(theme.muted, theme.text, &grounds, TEXT_CONTRAST);
+    theme.focus_ring = readable(theme.accent_pressed, theme.text, &grounds, MARK_CONTRAST);
     theme
 }

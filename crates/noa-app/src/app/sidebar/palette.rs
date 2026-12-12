@@ -2071,9 +2071,11 @@ pub(in crate::app) fn draw_scrollbar_thumbs(
         return;
     }
     ensure_card_pipeline(gpu, surface_format);
-    let style = OverlayStyle::from_theme(active_theme(&gpu.theme, &gpu.preview_theme));
+    let theme = active_theme(&gpu.theme, &gpu.preview_theme);
+    let style = OverlayStyle::from_theme(theme);
+    let (tint, least_opacity) =
+        scrollbar::thumb_ink(rgb_from_rgba(style.muted_fg()), theme.default_bg);
     {
-        let tint = rgb_from_rgba(style.muted_fg());
         let GpuState {
             device,
             queue,
@@ -2132,7 +2134,7 @@ pub(in crate::app) fn draw_scrollbar_thumbs(
             draw_pill(track, opacity);
         }
         if let Some(rect) = scrollbar::thumb(thumb.pane, thumb.scroll, scale, thumb.emphasis) {
-            draw_pill(rect, thumb.emphasis.thumb_opacity());
+            draw_pill(rect, thumb.emphasis.thumb_opacity().max(least_opacity));
         }
     }
 }
@@ -2148,6 +2150,9 @@ pub(in crate::app) fn draw_bell_flash(
     area: PaneRectApp,
 ) {
     ensure_card_pipeline(gpu, surface_format);
+    // A wash of the theme's own foreground: a fixed white one vanished on
+    // light themes (1.00:1 on GitHub Light).
+    let wash = active_theme(&gpu.theme, &gpu.preview_theme).default_fg;
     {
         let GpuState {
             device,
@@ -2160,7 +2165,7 @@ pub(in crate::app) fn draw_bell_flash(
             queue,
             &mut chrome_textures.bell_flash_tex,
             "noa-bell-flash",
-            [255, 255, 255, 56], // ~22% white wash
+            [wash.r, wash.g, wash.b, 56], // ~22% foreground wash
         ) {
             #[cfg(debug_assertions)]
             chrome_textures.record_rebuild();

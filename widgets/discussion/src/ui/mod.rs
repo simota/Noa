@@ -1383,6 +1383,20 @@ pub(crate) fn state_tag(state: IssueState) -> (&'static str, Tone) {
     }
 }
 
+/// The one word for a debate's state wherever the screen shows it (the
+/// brief row, the banner above the chat, the debate view); `None` is a
+/// debate drafted here and not sent yet.
+pub(crate) fn debate_status(status: Option<DebateStatus>) -> (&'static str, Tone) {
+    match status {
+        None => ("下書き", Tone::Neutral),
+        Some(DebateStatus::Proposed) => ("討論の提案", Tone::Warning),
+        Some(DebateStatus::Approved) => ("承認済み", Tone::Neutral),
+        Some(DebateStatus::Active) => ("進行中", Tone::Neutral),
+        Some(DebateStatus::Closed) => ("終了", Tone::Success),
+        Some(DebateStatus::Declined) => ("却下", Tone::Neutral),
+    }
+}
+
 pub(crate) fn position_tag(pos: Option<Position>) -> (&'static str, Tone) {
     match pos {
         Some(Position::For) => ("賛成", Tone::Success),

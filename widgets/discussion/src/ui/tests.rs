@@ -5,7 +5,7 @@ use noa_gpui_core::{Event, PointerButton};
 use noa_gpui_scene::Point;
 
 use discussion::model::types::{
-    AgentChoice, AgentSetup, Debate, DebateStatus, MAX_PANEL, MinuteSection,
+    AgentChoice, AgentSetup, Debate, DebateStatus, MAX_PANEL, MinuteSection, RoundKind,
 };
 
 use super::*;
@@ -475,6 +475,49 @@ fn an_ended_debate_shows_sides_moderator_and_verdict() {
 
     screen.run(Action::BackToChat, &mut text);
     assert_eq!(screen.center, Center::Chat);
+}
+
+#[test]
+fn the_brief_of_an_ended_debates_round_says_the_debate_has_ended() {
+    let mut screen = Discussion::demo_held();
+    let mut text = TextStore::new(Default::default());
+    screen.prepare(window(), &mut text);
+    let session = screen.session.clone().unwrap();
+    let round = session.current_round().unwrap();
+    let RoundKind::Debate(id) = &round.kind else {
+        panic!("the held demo stops after a debate's round");
+    };
+    assert_eq!(session.debate(id).unwrap().status, DebateStatus::Closed);
+    let shown = labels_under(&screen.tree, screen.center_host);
+    let at = shown
+        .iter()
+        .position(|l| l == "論点 B の討論")
+        .unwrap_or_else(|| panic!("{shown:?}"));
+    assert_eq!(shown[at + 1], "終了", "{shown:?}");
+    assert!(!shown.iter().any(|l| l.contains("討論中")), "{shown:?}");
+}
+
+#[test]
+fn a_running_debate_is_named_with_one_word_in_the_banner_and_its_view() {
+    let mut session = crate::demo::session();
+    session.debates[0].status = DebateStatus::Active;
+    let id = session.debates[0].id.clone();
+    let mut screen = Discussion::of_snapshot(Snapshot {
+        link: Link::Live,
+        session: Some(Arc::new(session)),
+    });
+    let mut text = TextStore::new(Default::default());
+    screen.run(Action::ShowChat, &mut text);
+    screen.prepare(window(), &mut text);
+    let banner = labels_under(&screen.tree, screen.center_host);
+    assert!(banner.iter().any(|l| l == "進行中"), "{banner:?}");
+    screen.run(Action::ShowDebate(id), &mut text);
+    screen.prepare(window(), &mut text);
+    let view = labels_under(&screen.tree, screen.center_host);
+    assert!(view.iter().any(|l| l == "進行中"), "{view:?}");
+    for shown in [banner, view] {
+        assert!(!shown.iter().any(|l| l.contains("討論中")), "{shown:?}");
+    }
 }
 
 // ── Composer ────────────────────────────────────────────────────────────────

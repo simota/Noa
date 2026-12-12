@@ -214,10 +214,14 @@ codex's directory prompt in a new worktree will show up as 要確認.
 
 ## Conversation, activity and memory
 
-The window has four pages in a horizontal tab bar: conversation, activity
-(アクティビティ), memory and settings. Select Ember's profile in the header to
-open Activity. The conversation uses a centered reading column, with your
-messages on the right and Ember's on the left. The composer stays below the
+The header names Ember and the agent it runs on, with the scope picker on the
+right. Below it, four pages in a horizontal tab bar: conversation, activity
+(アクティビティ), memory and settings. The activity tab adds **要確認 N** while
+runs in the scope need you. The status bar at the bottom spans the window and
+always shows the current notice, with **デモ** or **未接続** before it. The
+conversation uses a centered reading column, with your messages on the right
+and Ember's on the left; the recent activity cards come before the messages, so
+the end of the scroll is the newest exchange. The composer stays below the
 scrolling conversation so you can keep writing while reading replies and
 checking background work. Shared widget appearance preferences still control
 the theme, text size and spacing.
@@ -241,9 +245,20 @@ with their reason and a pane action when the service can still identify that pan
 The conversation also shows up to three recent activity cards, keeping a
 completed artifact visible when newer work is still running. Open an artifact from
 its card, stop an active request, open its pane, or open Activity to inspect the
-rest.
+rest. A card's first line is its state: a run that needs you shows the state
+itself (**失敗**, **結果を確認できません**) as a tag, and its actions come right
+after its title, before the details.
 
-Both Conversation and Activity have a search field with **検索** and **解除**.
+**＋ 新しい依頼** opens the request form above the list; it opens by itself when
+the scope has no requests, and it stays open while it holds a draft. Memory
+keeps its form above the saved memories. Deleting a request, a memory or a
+scope's history first shows what will be removed; the red button names it
+(**依頼と成果物を削除**, **記憶を削除**, **会話と依頼を削除**), and **戻る** or Esc
+returns focus to the control that opened it.
+
+Both Conversation and Activity have a search: **会話を検索** / **依頼を検索** (or
+⌘F) opens a field with **検索** (Return) and **解除** (Esc), which clears the
+search and closes the field.
 Search looks through the selected scope's saved content, including messages
 outside the visible page. Space-separated terms must all match; English case
 is ignored, and Japanese text is matched as written. Activity searches the

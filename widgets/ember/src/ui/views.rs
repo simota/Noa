@@ -1,10 +1,10 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, FlexWrap, JustifyContent, Rect as LayoutRect, Size as LayoutSize,
-    auto, length,
+    auto, length, percent,
 };
 use noa_gpui_core::widgets::{
-    Button, Checkbox, Container, ControlSize, Label, PopUpButton, ScrollView, TextArea, TextField,
-    TextView, Tone,
+    Button, Checkbox, Container, ControlSize, PopUpButton, ScrollView, TextArea, TextField,
+    TextView, Tone, Truncation,
 };
 use noa_gpui_core::{Length, Role, Style, StylePatch, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
@@ -15,7 +15,8 @@ use super::{
     scope_description, style, visible,
 };
 use crate::chrome::emphasis::{self, Emphasis};
-use crate::chrome::tag::Tag;
+use crate::chrome::status::{self, Presence};
+use crate::chrome::text::Text;
 use ember::model::{AgentKind, Run, RunKind, RunStatus, Scope};
 
 fn space(value: f32) -> f32 {
@@ -31,6 +32,9 @@ const PREVIEWING: &str = "プレビューの準備が終わるまで待ってく
 const REUSING: &str = "再利用の準備が終わるまで待ってください";
 const DIFFING: &str = "差分を読み込んでいます";
 const CHANGE_NEEDS_GIT: &str = "「変更を依頼」は、Git のプロジェクトを選ぶと使えます。";
+const NO_CHANGES: &str = "変更はありません";
+const SAVED: &str = "保存しました";
+const READING_WIDTH: f32 = 780.0;
 
 pub(super) enum Gate {
     Untouched,
@@ -65,25 +69,69 @@ pub(super) fn navigation_style(narrow: bool) -> Style {
             width: length(space(if narrow { 4.0 } else { 8.0 })),
             height: length(space(4.0)),
         },
-        padding: LayoutRect::length(space(6.0)),
+        padding: LayoutRect {
+            left: length(space(8.0)),
+            right: length(space(8.0)),
+            top: length(space(2.0)),
+            bottom: length(space(6.0)),
+        },
         ..Default::default()
     }
 }
 
+/// Text in one of the shared type roles, wrapping in its column.
 pub(super) fn label(
     tree: &mut UiTree,
     parent: WidgetId,
     value: impl Into<String>,
-    size: f32,
-    muted: bool,
+    role: Text,
 ) -> WidgetId {
+    tree.insert(Some(parent), role.label(value).wrap(true))
+}
+
+/// Body text a person reads past: an empty list's guidance, the welcome line.
+pub(super) fn muted(tree: &mut UiTree, parent: WidgetId, value: impl Into<String>) -> WidgetId {
     tree.insert(
         Some(parent),
-        Label::new(value)
-            .font_size(crate::appearance::font(size))
-            .color(if muted { Role::Muted } else { Role::Text })
-            .wrap(true),
+        Text::Body.label(value).color(Role::Muted).wrap(true),
     )
+}
+
+/// A column that shrinks below its content's width, so the one-line labels in it
+/// truncate instead of pushing their neighbours out of the window.
+fn shrinking(tree: &mut UiTree, parent: WidgetId, grow: f32, align: AlignItems) -> WidgetId {
+    tree.insert(
+        Some(parent),
+        Container::new(Style {
+            flex_direction: FlexDirection::Column,
+            align_items: align,
+            flex_grow: grow,
+            flex_shrink: 1.0,
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: auto(),
+            },
+            gap: LayoutSize {
+                width: length(0.0),
+                height: length(space(2.0)),
+            },
+            ..Default::default()
+        }),
+    )
+}
+
+/// One line of text that is cut with an ellipsis where its column ends; the whole
+/// text stays in its accessible name.
+fn one_line(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    value: &str,
+    role: Text,
+    cut: Truncation,
+) -> WidgetId {
+    let id = tree.insert(Some(parent), role.label(value).truncation(cut));
+    tree.set_accessible_label(id, value);
+    id
 }
 
 pub(super) fn button(
@@ -148,7 +196,7 @@ fn rule(tree: &mut UiTree, parent: WidgetId) {
         })
         .background(Role::Separator),
     );
-    style::reading_width(tree, id, 780.0);
+    style::reading_width(tree, id, READING_WIDTH);
 }
 
 fn column(tree: &mut UiTree, parent: WidgetId, padding: f32) -> WidgetId {
@@ -160,11 +208,40 @@ fn column(tree: &mut UiTree, parent: WidgetId, padding: f32) -> WidgetId {
     id
 }
 
+/// A page's fixed band above its scrolling content: tight above and below, so the
+/// content keeps the height a short window has.
+fn band(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+    let id = tree.insert(
+        Some(parent),
+        Container::new(Style {
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,
+            gap: LayoutSize {
+                width: length(0.0),
+                height: length(space(6.0)),
+            },
+            padding: LayoutRect {
+                left: length(space(16.0)),
+                right: length(space(16.0)),
+                top: length(space(6.0)),
+                bottom: length(space(8.0)),
+            },
+            ..Default::default()
+        }),
+    );
+    style::reading_width(tree, id, READING_WIDTH);
+    id
+}
+
 pub(super) fn row(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
     tree.insert(
         Some(parent),
         Container::wrapping_row(space(8.0), space(6.0)).align_items(AlignItems::CENTER),
     )
+}
+
+fn spacer(tree: &mut UiTree, parent: WidgetId) {
+    tree.insert(Some(parent), Container::row().grow(1.0));
 }
 
 fn input(tree: &mut UiTree, parent: WidgetId, name: &str) -> WidgetId {
@@ -174,6 +251,7 @@ fn input(tree: &mut UiTree, parent: WidgetId, name: &str) -> WidgetId {
     id
 }
 
+/// The search row a toggle opens: the field, then search and clear.
 fn search_controls(
     tree: &mut UiTree,
     parent: WidgetId,
@@ -181,7 +259,7 @@ fn search_controls(
     search: Action,
     clear: Action,
     actions: &mut Vec<(WidgetId, Action)>,
-) -> WidgetId {
+) -> (WidgetId, WidgetId) {
     let controls = row(tree, parent);
     let field = tree.insert(Some(controls), TextField::new(name, 220.0));
     let mut patch = StylePatch::default();
@@ -190,9 +268,11 @@ fn search_controls(
     patch.max_width = Some(Length::Percent(1.0));
     tree.set_inline_style(field, patch);
     tree.set_accessible_label(field, name);
-    button(tree, controls, "検索", search, actions);
-    button(tree, controls, "解除", clear, actions);
-    field
+    let go = button(tree, controls, "検索", search, actions);
+    tree.set_accessible_label(go, format!("{name} (Return)"));
+    let clear = button(tree, controls, "解除", clear, actions);
+    tree.set_accessible_label(clear, "検索を解除して閉じる (Esc)");
+    (controls, field)
 }
 
 fn reuse_controls(
@@ -202,14 +282,7 @@ fn reuse_controls(
     actions: &mut Vec<(WidgetId, Action)>,
 ) -> (WidgetId, WidgetId) {
     let panel = tree.insert(Some(parent), Container::column().gap(space(4.0)));
-    let label = tree.insert(
-        Some(panel),
-        Label::new("")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted)
-            .wrap(true)
-            .max_lines(2),
-    );
+    let label = tree.insert(Some(panel), Text::Note.label("").wrap(true).max_lines(2));
     let controls = row(tree, panel);
     button(
         tree,
@@ -228,7 +301,9 @@ fn reuse_controls(
     (panel, label)
 }
 
-fn area(tree: &mut UiTree, parent: WidgetId, name: &str, lines: u32, height: f32) -> WidgetId {
+/// A multi-line editor in a box of `lines` text lines at the saved text scale.
+fn area(tree: &mut UiTree, parent: WidgetId, name: &str, lines: u32) -> WidgetId {
+    let height = crate::appearance::font(14.0) * 1.45 * lines as f32 + space(12.0);
     let scroller = tree.insert(
         Some(parent),
         ScrollView::new(Style {
@@ -251,86 +326,89 @@ fn area(tree: &mut UiTree, parent: WidgetId, name: &str, lines: u32, height: f32
     id
 }
 
+/// A card that sets a form apart from the list below it.
+fn form_card(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+    let id = tree.insert(
+        Some(parent),
+        Container::column()
+            .padding(space(14.0))
+            .gap(space(8.0))
+            .background(Role::Surface)
+            .border(1.0, Role::Separator)
+            .radius(18.0),
+    );
+    style::wide(tree, id);
+    id
+}
+
 pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(WidgetId, Action)>) {
     let mut actions = Vec::new();
     let root = tree.insert(
         None,
         Container::new(style::root()).background(Role::Background),
     );
+    // Header band: who (Ember and the agent it runs on), then the scope every page reads.
     let top = tree.insert(
         Some(root),
-        Container::row()
-            .padding(space(12.0))
-            .gap(space(10.0))
-            .align_items(AlignItems::CENTER)
-            .justify_content(JustifyContent::CENTER),
+        Container::new(Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: LayoutSize {
+                width: length(space(10.0)),
+                height: length(0.0),
+            },
+            padding: LayoutRect {
+                left: length(space(16.0)),
+                right: length(space(16.0)),
+                top: length(space(8.0)),
+                bottom: length(space(4.0)),
+            },
+            size: LayoutSize {
+                width: percent(1.0),
+                height: auto(),
+            },
+            ..Default::default()
+        }),
     );
     style::avatar(tree, top, 44.0, avatar);
-    let brand = tree.insert(Some(top), Container::column().gap(space(1.0)));
-    let profile = quiet_button(
-        tree,
-        brand,
-        "エンバー  ▾",
-        Action::Page(Page::Requests),
-        &mut actions,
+    let brand = shrinking(tree, top, 1.0, AlignItems::START);
+    one_line(tree, brand, "エンバー", Text::Screen, Truncation::Tail);
+    let status = one_line(tree, brand, "接続中…", Text::Note, Truncation::Tail);
+    let scope_box = shrinking(tree, top, 0.0, AlignItems::END);
+    let scope = tree.insert(
+        Some(scope_box),
+        PopUpButton::new(["個人の会話", "プロジェクト"])
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
-    tree.set_accessible_label(profile, "エンバーのアクティビティを開く");
-    let mut profile_style = StylePatch::default();
-    profile_style.font_size = Some(crate::appearance::font(17.0));
-    profile_style.font_weight = Some(600);
-    profile_style.border_radius = Some(18.0);
-    profile_style.min_height = Some(Length::Px(32.0));
-    tree.set_inline_style(profile, profile_style);
-    let status = label(tree, brand, "接続中…", 11.0, true);
+    tree.set_accessible_label(scope, "会話と依頼の参照範囲");
+    let scope_label = one_line(
+        tree,
+        scope_box,
+        "すべての会話（個人）",
+        Text::Note,
+        Truncation::Middle,
+    );
     let shell = tree.insert(Some(root), Container::new(shell_style(false)));
     let navigation = tree.insert(Some(shell), Container::new(navigation_style(false)));
     let navigation_buttons = Page::ALL.map(|page| {
-        quiet_button(
+        let id = quiet_button(
             tree,
             navigation,
             page.label(),
             Action::Page(page),
             &mut actions,
-        )
+        );
+        tree.set_accessible_label(id, format!("{}を表示", page.label()));
+        id
     });
-    let scope_bar = tree.insert(
-        Some(shell),
-        Container::wrapping_row(space(10.0), space(4.0))
-            .padding(space(8.0))
-            .align_items(AlignItems::CENTER)
-            .justify_content(JustifyContent::CENTER),
-    );
-    style::reading_width(tree, scope_bar, 780.0);
-    let scope = tree.insert(
-        Some(scope_bar),
-        PopUpButton::new(["個人の会話", "プロジェクト"])
-            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
-    );
-    tree.set_accessible_label(scope, "会話と依頼の参照範囲");
-    let scope_label = tree.insert(
-        Some(scope_bar),
-        Label::new("すべての会話（個人）")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted)
-            .wrap(true)
-            .max_lines(1),
-    );
     let content = tree.insert(Some(shell), Container::new(style::column()));
     let pages = Page::ALL.map(|_| tree.insert(Some(content), Container::new(style::column())));
 
     let conversation = pages[Page::Conversation.index()];
-    let history_header = column(tree, conversation, 8.0);
-    style::reading_width(tree, history_header, 780.0);
-    let history_search = search_controls(
-        tree,
-        history_header,
-        "この範囲の全会話を検索",
-        Action::SearchHistory,
-        Action::ClearHistorySearch,
-        &mut actions,
-    );
+    let history_header = band(tree, conversation);
     let history_navigation = row(tree, history_header);
-    let history_summary = label(tree, history_navigation, "", 11.0, true);
+    let history_summary = label(tree, history_navigation, "", Text::Note);
     let history_older = button(
         tree,
         history_navigation,
@@ -352,6 +430,23 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::LatestHistory,
         &mut actions,
     );
+    spacer(tree, history_navigation);
+    let history_search_toggle = quiet_button(
+        tree,
+        history_navigation,
+        "会話を検索",
+        Action::OpenSearch(Page::Conversation),
+        &mut actions,
+    );
+    tree.set_accessible_label(history_search_toggle, "この範囲の会話を検索 (⌘F)");
+    let (history_search_row, history_search) = search_controls(
+        tree,
+        history_header,
+        "この範囲の全会話を検索",
+        Action::SearchHistory,
+        Action::ClearHistorySearch,
+        &mut actions,
+    );
     rule(tree, conversation);
     let history_scroll = tree.insert(
         Some(conversation),
@@ -360,8 +455,8 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             .follows_end(true),
     );
     let history = column(tree, history_scroll, 24.0);
-    let compose = column(tree, conversation, 16.0);
-    style::reading_width(tree, compose, 780.0);
+    let compose = column(tree, conversation, 10.0);
+    style::reading_width(tree, compose, READING_WIDTH);
     let compose_card = tree.insert(
         Some(compose),
         Container::column()
@@ -373,7 +468,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     );
     let (conversation_reuse, conversation_reuse_label) =
         reuse_controls(tree, compose_card, Page::Conversation, &mut actions);
-    let composer = area(tree, compose_card, "エンバーにメッセージ…", 2, 64.0);
+    let composer = area(tree, compose_card, "エンバーにメッセージ…", 2);
     let mut composer_style = StylePatch::default();
     composer_style.width = Some(Length::Percent(1.0));
     composer_style.min_width = Some(Length::Px(0.0));
@@ -406,10 +501,9 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         } else {
             "Ctrl Enter で送信"
         },
-        11.0,
-        true,
+        Text::Note,
     );
-    tree.insert(Some(compose_actions), Container::row().grow(1.0));
+    spacer(tree, compose_actions);
     let send = primary_button(tree, compose_actions, "↑ 送信", Action::Send, &mut actions);
     tree.set_accessible_label(send, "メッセージを送信");
     let stop = button(
@@ -421,24 +515,10 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     );
 
     let requests = pages[Page::Requests.index()];
-    let request_header = column(tree, requests, 16.0);
-    style::reading_width(tree, request_header, 780.0);
+    let request_header = band(tree, requests);
     let header_row = row(tree, request_header);
-    label(tree, header_row, "アクティビティ", 22.0, false);
-    let archive_toggle = button(
-        tree,
-        header_row,
-        "保管済みも表示",
-        Action::ShowArchived,
-        &mut actions,
-    );
-    let activity_summary = label(
-        tree,
-        request_header,
-        "任せた仕事と、届いた成果物。",
-        12.0,
-        true,
-    );
+    label(tree, header_row, "アクティビティ", Text::Screen);
+    let activity_summary = label(tree, header_row, "任せた仕事と、届いた成果物。", Text::Note);
     let filters = row(tree, request_header);
     let activity_filters = ActivityFilter::ALL.map(|filter| {
         quiet_button(
@@ -449,7 +529,34 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             &mut actions,
         )
     });
-    let activity_search = search_controls(
+    spacer(tree, filters);
+    let archive_toggle = quiet_button(
+        tree,
+        filters,
+        "保管済みも表示",
+        Action::ShowArchived,
+        &mut actions,
+    );
+    let activity_search_toggle = quiet_button(
+        tree,
+        filters,
+        "依頼を検索",
+        Action::OpenSearch(Page::Requests),
+        &mut actions,
+    );
+    tree.set_accessible_label(
+        activity_search_toggle,
+        "依頼・結果・エラー・成果物名を検索 (⌘F)",
+    );
+    let new_request = button(
+        tree,
+        filters,
+        "＋ 新しい依頼",
+        Action::NewRequest,
+        &mut actions,
+    );
+    tree.set_accessible_label(new_request, "新しい依頼の入力欄を開く");
+    let (activity_search_row, activity_search) = search_controls(
         tree,
         request_header,
         "依頼・結果・エラー・成果物名を検索",
@@ -461,28 +568,36 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Some(requests),
         ScrollView::new(style::fill()).vertical(true),
     );
-    let request_list = column(tree, request_scroll, 16.0);
-    style::reading_width(tree, request_list, 780.0);
-    let request_form = column(tree, requests, 16.0);
-    style::reading_width(tree, request_form, 780.0);
-    let kind_row = row(tree, request_form);
-    label(tree, kind_row, "新しい依頼", 13.0, false);
+    let request_body = column(tree, request_scroll, 16.0);
+    let request_frame = column(tree, request_body, 0.0);
+    style::reading_width(tree, request_frame, READING_WIDTH);
+    let request_card = form_card(tree, request_frame);
+    let kind_row = row(tree, request_card);
+    label(tree, kind_row, "新しい依頼", Text::Heading);
     let kind = tree.insert(
         Some(kind_row),
         PopUpButton::new(["文書の作成", "選択資料の調査", "変更（専用の worktree）"])
             .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
     tree.set_accessible_label(kind, "依頼の種類");
+    spacer(tree, kind_row);
+    let close_request = quiet_button(
+        tree,
+        kind_row,
+        "閉じる",
+        Action::CloseRequestForm,
+        &mut actions,
+    );
+    tree.set_accessible_label(close_request, "新しい依頼の入力欄を閉じる");
     let (request_reuse, request_reuse_label) =
-        reuse_controls(tree, request_form, Page::Requests, &mut actions);
+        reuse_controls(tree, request_card, Page::Requests, &mut actions);
     let objective = area(
         tree,
-        request_form,
+        request_card,
         "目的と、どんな成果物がほしいかを入力",
         3,
-        76.0,
     );
-    let request_buttons = row(tree, request_form);
+    let request_buttons = row(tree, request_card);
     button(
         tree,
         request_buttons,
@@ -497,26 +612,27 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::Start,
         &mut actions,
     );
-    let form_note = label(tree, request_form, "", 11.0, true);
+    let form_note = label(tree, request_card, "", Text::Note);
+    let request_list = column(tree, request_body, 0.0);
+    style::reading_width(tree, request_list, READING_WIDTH);
 
     let memory = pages[Page::Memory.index()];
-    let memory_heading = column(tree, memory, 16.0);
-    style::reading_width(tree, memory_heading, 780.0);
-    label(tree, memory_heading, "記憶", 19.0, false);
+    let memory_heading = band(tree, memory);
+    let memory_title = row(tree, memory_heading);
+    label(tree, memory_title, "記憶", Text::Screen);
     label(
         tree,
-        memory_heading,
+        memory_title,
         "自分で保存した内容だけを使います。現在の範囲で使える記憶を表示しています。",
-        12.0,
-        true,
+        Text::Note,
     );
     let memory_scroll = tree.insert(Some(memory), ScrollView::new(style::fill()).vertical(true));
-    let memory_list = column(tree, memory_scroll, 16.0);
-    style::reading_width(tree, memory_list, 780.0);
-    let memory_form = column(tree, memory, 16.0);
-    style::reading_width(tree, memory_form, 780.0);
+    let memory_body = column(tree, memory_scroll, 16.0);
+    let memory_frame = column(tree, memory_body, 0.0);
+    style::reading_width(tree, memory_frame, READING_WIDTH);
+    let memory_form = form_card(tree, memory_frame);
     let memory_row = row(tree, memory_form);
-    label(tree, memory_row, "保存内容と範囲", 13.0, false);
+    label(tree, memory_row, "保存内容と範囲", Text::Heading);
     let memory_scope = tree.insert(
         Some(memory_row),
         PopUpButton::new(["すべての会話", "プロジェクト限定"])
@@ -525,13 +641,9 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     tree.set_accessible_label(memory_scope, "記憶を使う範囲");
     let memory_scope_label = tree.insert(
         Some(memory_form),
-        Label::new("")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted)
-            .wrap(true)
-            .max_lines(2),
+        Text::Note.label("").wrap(true).max_lines(2),
     );
-    let memory_text = area(tree, memory_form, "覚えておいてほしいことを入力", 3, 76.0);
+    let memory_text = area(tree, memory_form, "覚えておいてほしいことを入力", 3);
     let memory_buttons = row(tree, memory_form);
     let memory_save = primary_button(
         tree,
@@ -547,6 +659,8 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::NewMemory,
         &mut actions,
     );
+    let memory_list = column(tree, memory_body, 0.0);
+    style::reading_width(tree, memory_list, READING_WIDTH);
 
     let settings = pages[Page::Settings.index()];
     let settings_scroll = tree.insert(
@@ -554,16 +668,15 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         ScrollView::new(style::fill()).vertical(true),
     );
     let settings_body = column(tree, settings_scroll, 22.0);
-    style::reading_width(tree, settings_body, 780.0);
-    label(tree, settings_body, "設定", 19.0, false);
+    style::reading_width(tree, settings_body, READING_WIDTH);
+    label(tree, settings_body, "設定", Text::Screen);
     let backend_notice = label(
         tree,
         settings_body,
         "接続設定を確認しています。",
-        12.0,
-        true,
+        Text::Note,
     );
-    label(tree, settings_body, "エージェント", 13.0, false);
+    label(tree, settings_body, "エージェント", Text::Heading);
     let agent_row = row(tree, settings_body);
     let agents = AgentKind::ALL.map(|kind| {
         let id = button(
@@ -579,7 +692,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         );
         id
     });
-    let agent_notes = AgentKind::ALL.map(|_| label(tree, settings_body, "", 12.0, true));
+    let agent_notes = AgentKind::ALL.map(|_| label(tree, settings_body, "", Text::Note));
     let responsibilities = tree.insert(
         Some(settings_body),
         Container::column()
@@ -592,35 +705,35 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         tree,
         responsibilities,
         "エージェントにさせること",
-        13.0,
-        false,
+        Text::Heading,
     );
     for line in TIER_LINES {
-        label(tree, responsibilities, line, 12.0, true);
+        label(tree, responsibilities, line, Text::Note);
     }
     label(
         tree,
         settings_body,
         "モデルと思考量は、依頼の種類に合わせてエンバーが選びます。",
-        12.0,
-        true,
+        Text::Note,
     );
     let notifications = tree.insert(
         Some(settings_body),
         Checkbox::new("依頼の完了・失敗を知らせる"),
     );
+    let settings_actions = row(tree, settings_body);
     let settings_save = primary_button(
         tree,
-        settings_body,
+        settings_actions,
         "エージェントと通知を保存",
         Action::SaveSettings,
         &mut actions,
     );
-    label(tree, settings_body, "参照するプロジェクト", 13.0, false);
+    label(tree, settings_body, "参照するプロジェクト", Text::Heading);
     let project_path = input(tree, settings_body, "プロジェクトのフォルダーのパス");
+    let project_actions = row(tree, settings_body);
     button(
         tree,
-        settings_body,
+        project_actions,
         "このプロジェクトを選ぶ",
         Action::ApplyProject,
         &mut actions,
@@ -629,8 +742,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         tree,
         settings_body,
         "選ぶだけでは送信しません。依頼を実行すると、エージェントはこのプロジェクト内のファイルを読み取れます。添付する資料は内容を確認してから選べます。",
-        12.0,
-        true,
+        Text::Note,
     );
     let connection = tree.insert(
         Some(settings_body),
@@ -640,14 +752,20 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             .background(Role::Surface)
             .radius(8.0),
     );
-    label(tree, connection, "接続設定", 13.0, false);
-    button(tree, connection, "再接続", Action::Reconnect, &mut actions);
+    label(tree, connection, "接続設定", Text::Heading);
+    let reconnect_row = row(tree, connection);
+    button(
+        tree,
+        reconnect_row,
+        "再接続",
+        Action::Reconnect,
+        &mut actions,
+    );
     label(
         tree,
         connection,
         "エンバーは選んだエージェントを Noa のペイン（エンバーのボード）で動かします。各エージェントにはログインしておいてください。",
-        12.0,
-        true,
+        Text::Note,
     );
     label(
         tree,
@@ -656,15 +774,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             "Noa の設定ファイルに次の2行が必要です。追加後は Noa を再起動して再接続してください。\n{}",
             ember::model::SERVER_CONFIG_LINES
         ),
-        12.0,
-        true,
+        Text::Note,
     );
     label(
         tree,
         settings_body,
         "Noa終了・端末スリープ・接続断の後は実行状態を確認します。確認できない結果を完了扱いにしません。",
-        12.0,
-        true,
+        Text::Note,
     );
     let data_actions = row(tree, settings_body);
     button(
@@ -677,7 +793,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     button(
         tree,
         data_actions,
-        "この範囲の会話と依頼を削除",
+        "この範囲の会話と依頼を削除…",
         Action::ClearConversation,
         &mut actions,
     );
@@ -689,15 +805,16 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             .gap(space(12.0)),
     );
     let preview_row = row(tree, preview_page);
-    button(
+    let preview_back = button(
         tree,
         preview_row,
         "戻る",
         Action::ClosePreview,
         &mut actions,
     );
-    let preview_title = label(tree, preview_row, "", 18.0, false);
-    let preview_note = label(tree, preview_page, "", 12.0, true);
+    tree.set_accessible_label(preview_back, "プレビューを閉じて戻る (Esc)");
+    let preview_title = label(tree, preview_row, "", Text::Screen);
+    let preview_note = label(tree, preview_page, "", Text::Note);
     let preview_body = tree.insert(
         Some(preview_page),
         TextView::new(400.0).fill_height().read_only(true),
@@ -719,17 +836,17 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         Action::OpenHandoff,
         &mut actions,
     );
-    let preview_confirm = button(
-        tree,
-        preview_actions,
-        "削除する",
-        Action::Confirm,
-        &mut actions,
+    let preview_confirm = tree.insert(
+        Some(preview_actions),
+        crate::chrome::destructive::button("削除する").control_size(ControlSize::Regular),
     );
+    style::pill(tree, preview_confirm, false);
+    crate::chrome::destructive::set_armed(tree, preview_confirm, false);
+    actions.push((preview_confirm, Action::Confirm));
 
     let share_panel = column(tree, root, 12.0);
-    style::reading_width(tree, share_panel, 780.0);
-    label(tree, share_panel, "共有する資料", 13.0, false);
+    style::reading_width(tree, share_panel, READING_WIDTH);
+    label(tree, share_panel, "共有する資料", Text::Heading);
     let attachment_path = input(tree, share_panel, "資料ファイルの絶対パス");
     let attachment_buttons = row(tree, share_panel);
     let preview_file = button(
@@ -750,32 +867,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
         tree,
         share_panel,
         "内容を確認してから共有できます。送信時点の内容を読み取ります。",
-        11.0,
-        true,
+        Text::Note,
     );
-    let attachment_summary = label(tree, root, "", 11.0, true);
-    let notice_container = tree.insert(
-        Some(root),
-        Container::wrapping_row(space(10.0), space(6.0))
-            .padding(space(10.0))
-            .background(Role::Surface),
-    );
-    let mut bar = style::reading_patch(780.0);
-    bar.padding[0] = Some(Length::Px(space(7.5)));
-    bar.padding[2] = Some(Length::Px(space(7.5)));
-    tree.set_inline_style(notice_container, bar);
-    let status_badge = tree.insert(Some(notice_container), Tag::new(""));
-    let notice = tree.insert(
-        Some(notice_container),
-        Label::new("")
-            .font_size(crate::appearance::font(11.0))
-            .wrap(true)
-            .max_lines(3)
-            .color(Role::Muted),
-    );
+    let attachment_summary = label(tree, root, "", Text::Note);
+    let (status_bar, trailing) = status::status_bar(tree, root, (0.0, 360.0));
     let retry = button(
         tree,
-        notice_container,
+        trailing,
         "受付を再確認",
         Action::RetryPending,
         &mut actions,
@@ -785,18 +883,17 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             shell,
             navigation,
             navigation_buttons,
-            profile,
             pages,
             status,
-            notice_container,
-            status_badge,
-            notice,
+            status_bar,
             retry,
             scope,
             scope_label,
             history,
             history_scroll,
             history_search,
+            history_search_row,
+            history_search_toggle,
             history_summary,
             history_older,
             history_newer,
@@ -806,8 +903,13 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             stop,
             request_list,
             request_scroll,
+            request_form: request_frame,
+            new_request,
+            close_request,
             objective,
             activity_search,
+            activity_search_row,
+            activity_search_toggle,
             reuse_panels: [conversation_reuse, request_reuse],
             reuse_labels: [conversation_reuse_label, request_reuse_label],
             kind,
@@ -833,6 +935,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
             attachment_summary,
             preview_file,
             preview_page,
+            preview_back,
             preview_title,
             preview_body,
             preview_note,
@@ -845,7 +948,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
 }
 
 impl EmberScreen {
-    fn activity_run_matches(&self, run: &Run, filter: ActivityFilter) -> bool {
+    pub(super) fn activity_run_matches(&self, run: &Run, filter: ActivityFilter) -> bool {
         run.scope == self.scope
             && (run.kind != RunKind::Conversation
                 || ActivityFilter::NeedsAttention.matches(run.status))
@@ -880,11 +983,17 @@ impl EmberScreen {
         } else {
             format!("{} · 相談を受け付けています", self.picked_agent().command())
         };
+        self.tree
+            .set_accessible_label(self.ids.status, status.clone());
         self.label(self.ids.status, status);
-        let badge = if self.demo {
-            Some(("デモ", Tone::Neutral))
+        let presence = if self.demo {
+            Some(Presence::demo(""))
         } else if !self.connected {
-            Some(("サービス未接続", Tone::Critical))
+            Some(Presence::new(
+                "未接続",
+                Tone::Critical,
+                "エンバーのサービスに接続していません",
+            ))
         } else {
             None
         };
@@ -892,33 +1001,21 @@ impl EmberScreen {
             self.notice.clone()
         } else if let Some(notice) = self.view.notice.clone() {
             notice
-        } else if badge.is_some() && !self.demo {
+        } else if presence.is_some() && !self.demo {
             "エンバーのサービスに接続していません。設定から再接続してください。".to_owned()
         } else {
             String::new()
         };
-        self.label(self.ids.notice, excerpt(&notice, 700));
-        self.tree.set_hidden(self.ids.status_badge, badge.is_none());
-        if let Some((text, tone)) = badge {
-            self.tree
-                .update::<Tag, _>(self.ids.status_badge, |tag, cx| {
-                    tag.set_text(cx, text);
-                    tag.set_tone(cx, tone);
-                });
-        }
-        self.tree.set_hidden(
-            self.ids.notice_container,
-            notice.is_empty()
-                && badge.is_none()
-                && self
-                    .pending
-                    .as_ref()
-                    .is_none_or(|pending| pending.in_flight),
+        status::show_status(
+            &mut self.tree,
+            &self.ids.status_bar,
+            presence.as_ref(),
+            &excerpt(&notice, 700),
         );
-        self.label(
-            self.ids.scope_label,
-            excerpt(&scope_description(&self.scope), 72),
-        );
+        let scope = excerpt(&scope_description(&self.scope), 72);
+        self.tree
+            .set_accessible_label(self.ids.scope_label, format!("参照範囲: {scope}"));
+        self.label(self.ids.scope_label, scope);
         self.label(
             self.ids.activity_summary,
             format!(
@@ -1005,10 +1102,6 @@ impl EmberScreen {
             });
         }
         self.tree
-            .update::<Button, _>(self.ids.profile, |button, cx| {
-                button.set_selected(cx, self.page == Page::Requests && self.preview.is_none())
-            });
-        self.tree
             .update::<PopUpButton, _>(self.ids.scope, |picker, cx| {
                 picker.set_selected(cx, usize::from(matches!(self.scope, Scope::Project { .. })))
             });
@@ -1045,15 +1138,67 @@ impl EmberScreen {
                     },
                 )
             });
+        for (index, page) in [Page::Conversation, Page::Requests].into_iter().enumerate() {
+            let (row, toggle, query) = if page == Page::Conversation {
+                (
+                    self.ids.history_search_row,
+                    self.ids.history_search_toggle,
+                    &self.history_query,
+                )
+            } else {
+                (
+                    self.ids.activity_search_row,
+                    self.ids.activity_search_toggle,
+                    &self.activity_query,
+                )
+            };
+            let open = self.search_open[index] || !query.is_empty();
+            self.tree.set_hidden(row, !open);
+            self.tree.set_hidden(toggle, open);
+        }
+        let draft = !self.area(self.ids.objective).is_empty()
+            || self.composing(self.ids.objective)
+            || self.reuse_drafts[1].is_some();
+        let empty = !self
+            .view
+            .state
+            .runs
+            .iter()
+            .any(|run| self.activity_run_matches(run, ActivityFilter::All));
+        let form = self.request_form_open || draft || empty;
+        self.tree.set_hidden(self.ids.request_form, !form);
+        self.tree.set_hidden(self.ids.new_request, form);
+        self.tree.set_hidden(self.ids.close_request, draft || empty);
+        if let Some(Preview::Confirm(command)) = &self.preview {
+            let title = match command {
+                ember::model::Command::DeleteRun { .. } => "依頼と成果物を削除",
+                ember::model::Command::DeleteMemory { .. } => "記憶を削除",
+                _ => "会話と依頼を削除",
+            };
+            self.tree
+                .update::<Button, _>(self.ids.preview_confirm, |button, cx| {
+                    button.set_label(cx, title)
+                });
+        }
         for page in Page::ALL {
             self.tree.set_hidden(
                 self.ids.pages[page.index()],
                 self.preview.is_some() || self.page != page,
             );
-            self.tree
-                .update::<Button, _>(self.ids.navigation_buttons[page.index()], |button, cx| {
-                    button.set_selected(cx, self.page == page)
-                });
+            let (title, name) = if page == Page::Requests && counts[3] > 0 {
+                (
+                    format!("{} · 要確認 {}", page.label(), counts[3]),
+                    format!("{}を表示（要確認 {}件）", page.label(), counts[3]),
+                )
+            } else {
+                (page.label().to_owned(), format!("{}を表示", page.label()))
+            };
+            let tab = self.ids.navigation_buttons[page.index()];
+            self.tree.set_accessible_label(tab, name);
+            self.tree.update::<Button, _>(tab, |button, cx| {
+                button.set_selected(cx, self.page == page);
+                button.set_label(cx, title);
+            });
         }
         self.tree
             .set_hidden(self.ids.preview_page, self.preview.is_none());
@@ -1201,10 +1346,18 @@ impl EmberScreen {
             }
         }
         let backend = (!self.view.backend_available()).then_some(NO_BACKEND);
+        let settings =
+            self.write_block()
+                .or((!self.settings_dirty).then_some(if self.settings_saved {
+                    SAVED
+                } else {
+                    NO_CHANGES
+                }));
         for (id, reason) in [
             (self.ids.send, self.write_block().or(backend)),
             (self.ids.start, self.write_block().or(backend)),
             (self.ids.memory_save, self.write_block()),
+            (self.ids.settings_save, settings),
         ] {
             if let Some(reason) = reason {
                 blocked.push((id, reason));
@@ -1284,7 +1437,7 @@ impl EmberScreen {
             .retain(|row, label| self.tree.contains(*row) && self.tree.contains(*label));
         let mut rows: Vec<(WidgetId, Vec<&'static str>)> = Vec::new();
         for (id, reason) in blocked {
-            if self.tree.is_hidden(id) {
+            if self.hidden(id) {
                 continue;
             }
             let Some(row) = self.tree.parent(id) else {
@@ -1305,7 +1458,7 @@ impl EmberScreen {
             let label = match self.explanations.get(&row) {
                 Some(label) => *label,
                 None => {
-                    let label = label(&mut self.tree, row, "", 11.0, true);
+                    let label = label(&mut self.tree, row, "", Text::Note);
                     self.explanations.insert(row, label);
                     label
                 }
@@ -1357,6 +1510,11 @@ impl EmberScreen {
                 });
             }
         }
+        // The welcome reads from its top; the first message then follows the end.
+        let welcome = self.history_query.is_empty() && self.history_matches().is_empty();
+        if welcome || std::mem::replace(&mut self.welcome_shown, welcome) {
+            self.history_scroll_reset = Some(!welcome);
+        }
         if let Some(latest) = self.history_scroll_reset.take() {
             self.tree
                 .update::<ScrollView, _>(self.ids.history_scroll, |scroll, cx| {
@@ -1390,26 +1548,24 @@ impl EmberScreen {
             .cloned()
             .collect::<Vec<_>>();
         if runs.is_empty() {
-            label(
+            muted(
                 &mut self.tree,
                 self.ids.request_list,
                 if !self.activity_query.is_empty() {
                     "検索に一致する依頼はありません。検索語、状態、保管済みの表示を確認してください。"
                 } else if self.activity_filter == ActivityFilter::All {
-                    "この会話の依頼はまだありません。下の入力欄から、文書の作成や資料の調査を任せられます。"
+                    "この会話の依頼はまだありません。上の入力欄から、文書の作成や資料の調査を任せられます。"
                 } else {
                     "この状態の依頼はありません。「すべて」で他の依頼を確認できます。"
                 },
-                14.0,
-                true,
             );
         }
         for run in runs {
             let card = self.tree.insert(
                 Some(self.ids.request_list),
                 Container::column()
-                    .padding(space(18.0))
-                    .gap(space(9.0))
+                    .padding(space(16.0))
+                    .gap(space(8.0))
                     .background(Role::Surface)
                     .border(1.0, Role::Separator)
                     .radius(18.0),
@@ -1419,51 +1575,35 @@ impl EmberScreen {
                 card,
                 &run,
                 format!(
-                    "{} · {}{}",
-                    run.status.label(),
+                    "{}{}",
                     run.kind.label(),
                     if run.archived { " · 保管済み" } else { "" }
                 ),
-                12.0,
             );
-            if let Some(artifact) = &run.artifact {
-                label(
-                    &mut self.tree,
-                    card,
-                    excerpt(&artifact.title, 120),
-                    17.0,
-                    false,
-                );
-            }
+            let title = run
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.title.as_str())
+                .filter(|title| !title.trim().is_empty());
             label(
                 &mut self.tree,
                 card,
-                excerpt(&run.objective, 180),
-                if run.artifact.is_some() { 13.0 } else { 15.0 },
-                run.artifact.is_some(),
+                excerpt(title.unwrap_or(&run.objective), 180),
+                Text::Heading,
             );
+            if title.is_some() {
+                label(
+                    &mut self.tree,
+                    card,
+                    excerpt(&run.objective, 180),
+                    Text::Note,
+                );
+            }
             if let Some(error) = &run.error {
-                label(&mut self.tree, card, excerpt(error, 350), 12.0, true);
+                label(&mut self.tree, card, excerpt(error, 350), Text::Body);
             }
-            if run.status == RunStatus::Uncertain {
-                label(
-                    &mut self.tree,
-                    card,
-                    "結果が確定していないため、自動では同じ処理をやり直しません。",
-                    12.0,
-                    true,
-                );
-            }
-            if run.status == RunStatus::Canceled {
-                label(
-                    &mut self.tree,
-                    card,
-                    "停止しました。この依頼の結果は保存していません。",
-                    12.0,
-                    true,
-                );
-            }
-            runcard::details(&mut self.tree, card, &run);
+            // The actions come before the details, so the next step of a run that
+            // waits on a person shows with its state even in a short window.
             let controls = row(&mut self.tree, card);
             runcard::controls(
                 &mut self.tree,
@@ -1516,10 +1656,28 @@ impl EmberScreen {
                     &mut self.tree,
                     controls,
                     "削除…",
-                    Action::DeleteRun(run.id),
+                    Action::DeleteRun(run.id.clone()),
                     &mut self.actions,
                 );
             }
+            runcard::name_controls(&mut self.tree, controls, title.unwrap_or(&run.objective));
+            if run.status == RunStatus::Uncertain {
+                label(
+                    &mut self.tree,
+                    card,
+                    "結果が確定していないため、自動では同じ処理をやり直しません。",
+                    Text::Note,
+                );
+            }
+            if run.status == RunStatus::Canceled {
+                label(
+                    &mut self.tree,
+                    card,
+                    "停止しました。この依頼の結果は保存していません。",
+                    Text::Note,
+                );
+            }
+            runcard::details(&mut self.tree, card, &run);
         }
     }
 
@@ -1533,12 +1691,10 @@ impl EmberScreen {
             .cloned()
             .collect::<Vec<_>>();
         if entries.is_empty() {
-            label(
+            muted(
                 &mut self.tree,
                 self.ids.memory_list,
                 "この範囲で使う記憶はありません。会話の「記憶に保存…」から内容を選ぶこともできます。",
-                14.0,
-                true,
             );
         }
         for memory in entries {
@@ -1554,10 +1710,9 @@ impl EmberScreen {
                 &mut self.tree,
                 card,
                 scope_description(&memory.scope),
-                11.0,
-                true,
+                Text::Note,
             );
-            label(&mut self.tree, card, visible(&memory.text), 14.0, false);
+            label(&mut self.tree, card, visible(&memory.text), Text::Body);
             let controls = row(&mut self.tree, card);
             button(
                 &mut self.tree,
@@ -1569,9 +1724,14 @@ impl EmberScreen {
             button(
                 &mut self.tree,
                 controls,
-                "削除",
+                "削除…",
                 Action::DeleteMemory(memory.id),
                 &mut self.actions,
+            );
+            runcard::name_controls(
+                &mut self.tree,
+                controls,
+                &format!("記憶「{}」", memory.text),
             );
         }
     }

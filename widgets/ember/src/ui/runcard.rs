@@ -3,24 +3,29 @@
 
 use ember::model::{Message, Role as MessageRole, Run, RunKind, RunStatus};
 use ember::reuse::ReuseMode;
-use noa_gpui_core::widgets::Tone;
+use noa_gpui_core::widgets::{Button, Tone};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use super::views::{button, label, row};
 use super::{Action, excerpt};
-use crate::chrome::tag::Tag;
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::text::Text;
 
-pub(super) fn heading(tree: &mut UiTree, card: WidgetId, run: &Run, text: String, size: f32) {
-    let line = row(tree, card);
-    let tone = match run.status {
-        RunStatus::Failed => Some(Tone::Critical),
-        RunStatus::Uncertain => Some(Tone::Warning),
-        _ => None,
-    };
-    if let Some(tone) = tone {
-        tree.insert(Some(line), Tag::new("要確認").tone(tone));
+/// The tone of a run's state: the ones that wait on a person are tags in a
+/// warning or critical tone; the others are muted words.
+fn tone(status: RunStatus) -> Tone {
+    match status {
+        RunStatus::Failed => Tone::Critical,
+        RunStatus::Uncertain => Tone::Warning,
+        _ => Tone::Neutral,
     }
-    label(tree, line, text, size, true);
+}
+
+/// The card's first line: the run's state in its own word, then what kind of run it is.
+pub(super) fn heading(tree: &mut UiTree, card: WidgetId, run: &Run, detail: String) {
+    let line = row(tree, card);
+    state_mark(tree, line, Look::new(tone(run.status), run.status.label()));
+    label(tree, line, detail, Text::Note);
 }
 
 /// File lines of the diff summary shown on a card.
@@ -95,7 +100,7 @@ pub(super) fn ran_on(run: &Run) -> Option<String> {
 /// summary and worktree note.
 pub(super) fn details(tree: &mut UiTree, card: WidgetId, run: &Run) {
     if let Some(line) = ran_on(run) {
-        label(tree, card, line, 11.0, true);
+        label(tree, card, line, Text::Note);
     }
     if let Some(origin) = &run.origin {
         label(
@@ -110,8 +115,7 @@ pub(super) fn details(tree: &mut UiTree, card: WidgetId, run: &Run) {
                 },
                 excerpt(&origin.run_id, 60)
             ),
-            11.0,
-            true,
+            Text::Note,
         );
     }
     if run.kind != RunKind::Change {
@@ -122,8 +126,7 @@ pub(super) fn details(tree: &mut UiTree, card: WidgetId, run: &Run) {
             tree,
             card,
             "エンバーが開始 · 会話の依頼から、確認なしで始めた変更です",
-            12.0,
-            true,
+            Text::Note,
         );
     }
     if let Some(worktree) = &run.worktree {
@@ -131,18 +134,17 @@ pub(super) fn details(tree: &mut UiTree, card: WidgetId, run: &Run) {
             tree,
             card,
             format!("専用の worktree で作業 · {}", short_path(worktree)),
-            12.0,
-            true,
+            Text::Note,
         );
     }
     if let Some(change) = &run.change {
-        label(tree, card, excerpt(&change.headline(), 240), 12.0, false);
+        label(tree, card, excerpt(&change.headline(), 240), Text::Body);
         let (files, more) = stat_files(&change.stat);
         for file in files {
-            label(tree, card, file, 11.0, true);
+            label(tree, card, file, Text::Note);
         }
         if more > 0 {
-            label(tree, card, format!("ほか {more} ファイル"), 11.0, true);
+            label(tree, card, format!("ほか {more} ファイル"), Text::Note);
         }
     }
     if let Some(change) = &run.change
@@ -153,8 +155,7 @@ pub(super) fn details(tree: &mut UiTree, card: WidgetId, run: &Run) {
             tree,
             card,
             "HEAD が作成時のコミットから動いたため、完了とせず要確認にしています。コミットの内容は差分の確認で見てください。",
-            12.0,
-            true,
+            Text::Note,
         );
     }
     if run.held {
@@ -162,8 +163,7 @@ pub(super) fn details(tree: &mut UiTree, card: WidgetId, run: &Run) {
             tree,
             card,
             "エージェントのペインがまだ動いている可能性があります。ペインを閉じるか確認済みにするまで、このリポジトリの新しい変更と、この依頼の削除はできません。",
-            12.0,
-            true,
+            Text::Note,
         );
     }
     if let Some(note) = &run.worktree_note {
@@ -171,8 +171,7 @@ pub(super) fn details(tree: &mut UiTree, card: WidgetId, run: &Run) {
             tree,
             card,
             format!("worktree: {}", excerpt(note, 300)),
-            12.0,
-            true,
+            Text::Note,
         );
     }
 }
@@ -242,6 +241,22 @@ pub(super) fn controls(
                 Action::ChangePreview(run.id.clone()),
                 actions,
             );
+        }
+    }
+}
+
+/// Gives every button in `controls` an accessible name that says what it acts on:
+/// a row of 「削除…」 buttons reads as one per card.
+pub(super) fn name_controls(tree: &mut UiTree, controls: WidgetId, subject: &str) {
+    let subject = excerpt(subject, 60);
+    for id in tree.children(controls).to_vec() {
+        let title = tree
+            .get::<Button>(id)
+            .map(|button| button.label().to_owned());
+        if let Some(title) = title
+            && tree.accessible_label(id).is_none()
+        {
+            tree.set_accessible_label(id, format!("{title}: {subject}"));
         }
     }
 }

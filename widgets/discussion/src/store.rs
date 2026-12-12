@@ -133,9 +133,14 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::Io(e) => write!(f, "{e}"),
             StoreError::Corrupt { line, error } => {
-                write!(f, "{EVENTS_FILE} line {line} is damaged: {error}")
+                write!(
+                    f,
+                    "記録（{EVENTS_FILE}）の {line} 行目が壊れています: {error}"
+                )
             }
-            StoreError::Reduce(e) => write!(f, "{EVENTS_FILE} does not fold: {e}"),
+            StoreError::Reduce(e) => {
+                write!(f, "記録（{EVENTS_FILE}）の内容がつじつまが合いません: {e}")
+            }
             StoreError::Busy => f.write_str("別のウィンドウで実行中です"),
         }
     }
@@ -267,6 +272,9 @@ pub struct Summary {
     pub dir: PathBuf,
     /// What the log folds to, or why it does not.
     pub state: Result<Outline, String>,
+    /// A runner (in this window or another) has the log open: the
+    /// discussion is running, so it can be shown but not resumed.
+    pub running: bool,
 }
 
 /// The facts a listed discussion shows.
@@ -303,7 +311,13 @@ pub fn summaries(root: &Path) -> io::Result<Vec<Summary>> {
             let state = load(&dir)
                 .map(|session| Outline::of(&session))
                 .map_err(|e| e.to_string());
-            Summary { id, dir, state }
+            let running = is_busy(&dir);
+            Summary {
+                id,
+                dir,
+                state,
+                running,
+            }
         })
         .collect())
 }
@@ -675,7 +689,7 @@ mod tests {
             listed[1]
                 .state
                 .as_ref()
-                .is_err_and(|why| why.contains("line 1")),
+                .is_err_and(|why| why.contains("1 行目")),
             "{:?}",
             listed[1].state
         );

@@ -732,6 +732,18 @@ impl Board {
             .unwrap_or_default()
     }
 
+    /// What a live worker says: [`Self::last_word`], else, while it waits
+    /// on someone, what its screen shows it asks
+    /// ([`Self::waiting_screen_line`]).
+    fn said(&self, panel: &Panel) -> String {
+        let said = self.last_word(panel);
+        if !said.is_empty() || Status::of(panel).group() != Group::Needs {
+            return said;
+        }
+        self.waiting_screen_line(panel.pane_id.0)
+            .unwrap_or_default()
+    }
+
     /// What a worker that waits on someone shows it is asking, when its
     /// report says nothing: its dialog's question (and the command it asks
     /// to run), else the last line of its screen that is not a key hint,
@@ -2084,12 +2096,13 @@ fn is_key_hint(line: &str) -> bool {
     .any(|hint| line.contains(hint))
 }
 
-/// What the dialog at the bottom of an agent's screen asks: the question
-/// above its numbered choices (claude's `Do you want to proceed?`, codex's
-/// `Would you like to run the following command?`, agy's `Run this
-/// command?`), followed by what it asks to run where the dialog shows it:
-/// codex's `$ …` line, or the first line under agy's `Requesting
-/// permission for:`. `None` when the screen shows no such dialog.
+/// What the dialog at the bottom of an agent's screen asks: what it asks
+/// to run where the dialog shows it (codex's `$ …` line, or the first line
+/// under agy's `Requesting permission for:`), then the question above its
+/// numbered choices (claude's `Do you want to proceed?`, codex's `Would you
+/// like to run the following command?`, agy's `Run this command?`). The
+/// command comes first: a narrow pane cuts the end. `None` when the screen
+/// shows no such dialog.
 fn dialog_ask(lines: &[String]) -> Option<String> {
     let lines: Vec<&str> = lines
         .iter()
@@ -2112,7 +2125,7 @@ fn dialog_ask(lines: &[String]) -> Option<String> {
                 .flatten()
         });
     match (question.map(|at| above[at]), command) {
-        (Some(question), Some(command)) => Some(format!("{question} {command}")),
+        (Some(question), Some(command)) => Some(format!("{command} · {question}")),
         (Some(question), None) => Some(question.to_string()),
         (None, Some(command)) => Some(command.to_string()),
         (None, None) => None,
@@ -3665,7 +3678,7 @@ impl Board {
                     let pane = panel.pane_id.0;
                     let state = self.state_text(pane, status, StateForm::Full, now);
                     let state = format!("  {} {state}", status.mark());
-                    (status.color(), state, clean(&self.last_word(panel)))
+                    (status.color(), state, clean(&self.said(panel)))
                 })
             });
         let room = cols.saturating_sub(title.width + count.width() + 1);
@@ -4554,14 +4567,9 @@ impl Board {
             // What it said, else, while it needs someone, the last line of
             // its screen (its question is in the input box, under the work),
             // and while it works, the last line of its work.
-            let mut detail = self.last_word(panel);
-            if detail.is_empty() {
-                let line = match status.group() {
-                    Group::Needs => self.waiting_screen_line(pane),
-                    Group::Working => self.last_output(pane).map(str::to_string),
-                    Group::Done | Group::Exited => None,
-                };
-                detail = line.unwrap_or_default();
+            let mut detail = self.said(panel);
+            if detail.is_empty() && status.group() == Group::Working {
+                detail = self.last_output(pane).unwrap_or_default().to_string();
             }
             let detail = clean(&detail);
             // A narrow pane shows no preview: what a waiting worker asks
@@ -6856,7 +6864,7 @@ mod tests {
         ]);
         assert_eq!(
             dialog_ask(&codex).as_deref(),
-            Some("Would you like to run the following command? $ git add sample.rs")
+            Some("$ git add sample.rs · Would you like to run the following command?")
         );
         let claude = lines(&[
             &"─".repeat(40),
@@ -6887,7 +6895,7 @@ mod tests {
         ]);
         assert_eq!(
             dialog_ask(&agy).as_deref(),
-            Some("Do you want to proceed? python3 -c 'print(1)'")
+            Some("python3 -c 'print(1)' · Do you want to proceed?")
         );
         assert_eq!(dialog_ask(&lines(&["$ ls", "done"])), None);
 
@@ -6909,13 +6917,18 @@ mod tests {
             let asked: String = lines[row..row + 3].iter().map(|l| visible(l)).collect();
             assert!(!asked.contains("Press enter"), "{cols}: {asked}");
             let joined = asked.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(joined.contains("Would you like to run"), "{cols}: {asked}");
+            assert!(joined.contains("$ git add sample.rs"), "{cols}: {asked}");
             let api = lines
                 .iter()
                 .find(|line| visible(line).contains("! api"))
                 .unwrap();
             assert!(visible(api).contains("api det"), "{cols}: {api:?}");
         }
+        // The flow's card says the same, not 「報告なし」.
+        board.key(Key::Char('v'));
+        let flow = rendered(&board, 80, 40, now);
+        assert!(flow.contains("$ git add sample.rs"), "{flow}");
+        board.key(Key::Char('v'));
         // Only hints on screen: the hint, rather than nothing.
         let row_of = |board: &Board| {
             board

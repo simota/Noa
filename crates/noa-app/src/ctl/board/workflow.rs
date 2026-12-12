@@ -856,7 +856,7 @@ impl Board {
                 DIM,
                 &format!(" · {}", self.state_text(pane, status, StateForm::Full, now)),
             );
-        let detail = clean(&self.last_word(node.panel));
+        let detail = clean(&self.said(node.panel));
         if !detail.is_empty() {
             line.fg(DIM, &format!(" · {detail}"));
         }
@@ -898,7 +898,7 @@ impl Board {
                     status.mark(),
                     self.state_text(panel.pane_id.0, status, StateForm::Short, now)
                 ),
-                detail: clean(&self.last_word(panel)),
+                detail: clean(&self.said(panel)),
                 facts: card_facts(self, panel, now),
                 context: String::new(),
                 color: BLUE,
@@ -938,7 +938,7 @@ impl Board {
         } else {
             self.lang.pick("ワーカー", "Worker")
         };
-        let detail = clean(&self.last_word(panel));
+        let detail = clean(&self.said(panel));
         let detail = if detail.is_empty() {
             match self.insight.task(pane) {
                 Some(Task::Sent { text, .. }) => clean(text),

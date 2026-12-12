@@ -699,10 +699,11 @@ pub fn command_palette_layout(
 /// `selected_row_wash_reproduces_the_old_srgb_lerp_after_gpu_blend` in
 /// `renderer/tests/overlay.rs` for the measured error in both cases.
 ///
-/// Skipped when the target ISN'T sRGB: there `surface_output_rgba` is a
-/// passthrough, so the GPU blends the stored values directly and a plain
-/// accent quad already reproduces the old sRGB-space math with no
-/// compensation needed.
+/// When the target ISN'T sRGB, `surface_output_rgba` is a passthrough and
+/// the GPU blends the stored values directly, so the same solve runs on the
+/// stored values without the transfer function. (A plain accent quad no
+/// longer does: `selected_bg` can be tinted less than the wash alpha, and
+/// the accent is raised against the band after the band is derived.)
 pub(super) fn selected_row_wash_color(
     style: &OverlayStyle,
     target_format_is_srgb: bool,
@@ -721,8 +722,16 @@ pub(super) fn selected_row_wash_color(
             a,
         ])
     } else {
-        let [ar, ag, ab, _] = style.accent();
-        to_u8_color(surface_output_rgba([ar, ag, ab, a], target_format_is_srgb))
+        let [tr, tg, tb, _] = style.selected_bg();
+        let [sr, sg, sb, _] = style.surface_bg();
+        let compensate =
+            |target: f32, surface: f32| ((target - (1.0 - a) * surface) / a).clamp(0.0, 1.0);
+        to_u8_color([
+            compensate(tr, sr),
+            compensate(tg, sg),
+            compensate(tb, sb),
+            a,
+        ])
     }
 }
 

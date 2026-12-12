@@ -1104,9 +1104,8 @@ impl Renderer {
         // Theme-derived overlay colors for the divider / focus-indicator
         // instances emitted later in `prepare_overlay_instances` (which has no
         // theme access of its own).
-        let overlay = OverlayStyle::from_theme(theme);
         self.divider_color = to_u8_color(surface_output_rgba(
-            overlay.border(),
+            crate::theme::overlay_border(theme),
             self.target_format_is_srgb,
         ));
         let accent = to_u8_color(surface_output_rgba(

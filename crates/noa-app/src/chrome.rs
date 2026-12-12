@@ -544,12 +544,15 @@ mod tests {
                 let ratio = noa_render::contrast_ratio(chrome.accent, face);
                 assert!(ratio >= floor, "{name}: chrome accent {ratio}");
             }
+            // The overlay accent is also held on the selected band (R-8);
+            // `every_bundled_theme_overlay_text_clears_the_text_floor` checks
+            // it there.
             let overlay_face = noa_render::blend(theme.default_bg, theme.default_fg, 0.08);
-            let overlay_accent = noa_render::accent_on(theme.ui_accent(), &[overlay_face]);
-            assert_eq!(
-                noa_render::OverlayStyle::from_theme(&theme).accent(),
-                rgba(overlay_accent),
-                "{name}"
+            let [r, g, b, _] = noa_render::OverlayStyle::from_theme(&theme).accent();
+            let overlay_accent = Rgb::new(
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
             );
             let ratio = noa_render::contrast_ratio(overlay_accent, overlay_face);
             assert!(ratio >= floor, "{name}: overlay accent {ratio}");
@@ -559,10 +562,14 @@ mod tests {
         }
     }
 
-    // X-1/SET-7: across the whole bundled catalog, the overlay cards' muted
-    // text and danger ink clear the 4.5:1 text floor on both grounds they
-    // are drawn on (card face and selected-row band), light and dark themes
-    // alike — and the danger ink follows the theme it is drawn in.
+    // X-1/SET-7/R-8: across the whole bundled catalog, the overlay cards'
+    // text (full and muted) and danger ink clear the 4.5:1 text floor on
+    // both grounds they are drawn on (card face and selected-row band, which
+    // is also the search prompt's and copy-mode badge's ground), and the
+    // accent bar drawn along that band clears 3:1 on it, light and dark
+    // themes alike — and the danger ink follows the theme it is drawn in.
+    // The band itself gives way where no ink could clear both grounds, so
+    // the floor holds on every theme (Blue Dolphin and Grass were capped).
     #[test]
     fn every_bundled_theme_overlay_text_clears_the_text_floor() {
         let floor = noa_render::OVERLAY_TEXT_MIN_CONTRAST;
@@ -573,33 +580,32 @@ mod tests {
                 (b * 255.0).round() as u8,
             )
         };
-        let (mut light_seen, mut dark_seen, mut capped) = (false, false, Vec::new());
+        let (mut light_seen, mut dark_seen) = (false, false);
         for (name, _) in noa_theme::THEMES {
             let theme = crate::theme::resolve_theme(Some(name));
             light_seen |= theme.is_light();
             dark_seen |= !theme.is_light();
             let style = noa_render::OverlayStyle::from_theme(&theme);
             let grounds = [opaque(style.surface_bg()), opaque(style.selected_bg())];
-            // A mid-tone ground pair can cap what any ink reaches: then the
-            // floor is the best black or white manages on both grounds.
             let worst = |ink: Rgb| {
                 grounds
                     .iter()
                     .map(|&ground| noa_render::contrast_ratio(ink, ground))
                     .fold(f32::MAX, f32::min)
             };
-            let achievable = worst(Rgb::new(0, 0, 0)).max(worst(Rgb::new(255, 255, 255)));
-            if achievable < floor {
-                capped.push(*name);
-            }
-            let required = floor.min(achievable);
+            let text = worst(opaque(style.surface_fg()));
+            assert!(text >= floor, "{name}: text {text}");
             let muted = worst(opaque(style.muted_fg()));
-            assert!(muted >= required, "{name}: muted text {muted}");
+            assert!(muted >= floor, "{name}: muted text {muted}");
             let danger = worst(overlay_danger(&theme, &style));
-            assert!(danger >= required, "{name}: danger text {danger}");
+            assert!(danger >= floor, "{name}: danger text {danger}");
+            let bar = worst(opaque(style.accent()));
+            assert!(
+                bar >= noa_render::UI_ACCENT_MIN_CONTRAST,
+                "{name}: accent bar {bar}"
+            );
         }
         assert!(light_seen && dark_seen);
-        assert!(capped.len() <= 5, "grounds no ink can clear: {capped:?}");
         let light = crate::theme::resolve_theme(Some("GitHub Light Default"));
         let dark = crate::theme::resolve_theme(Some("iTerm2 Solarized Dark"));
         assert_ne!(

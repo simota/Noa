@@ -498,6 +498,21 @@ pub(super) struct Toast {
 pub(super) enum ToastKind {
     Resize,
     Undo(noa_config::ConfigUndo),
+    /// Something failed (OVL-1): drawn in the danger tone behind a "⚠" and
+    /// announced to VoiceOver, never as a neutral pill.
+    Error,
+}
+
+impl ToastKind {
+    /// How the toast is drawn and whether it is spoken: the resize readout
+    /// updates every drag frame, so only the others are announced.
+    pub(super) fn tone(&self) -> crate::macos_overlay::ToastTone {
+        match self {
+            ToastKind::Resize => crate::macos_overlay::ToastTone::Readout,
+            ToastKind::Undo(_) => crate::macos_overlay::ToastTone::Notice,
+            ToastKind::Error => crate::macos_overlay::ToastTone::Error,
+        }
+    }
 }
 
 /// How long the `visual-bell` flash stays up.

@@ -486,7 +486,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RemoteRequestCompleted { request_id } => {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
-            UserEvent::HelperProgramFailed(message) => self.show_notice_toast(message),
+            UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
                 // No dialog left on the screen to answer: show the pane.
                 if !self.approve_pane(id) {

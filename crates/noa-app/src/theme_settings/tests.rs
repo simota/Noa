@@ -4942,8 +4942,7 @@ fn an_unset_font_family_reads_as_the_default_font() {
 #[test]
 fn settings_footer_names_every_key_the_rows_and_search_handle() {
     use super::rich::{FOOTER_KEY_ENTER, FOOTER_KEY_RESET, FOOTER_KEY_TAB};
-    let (rows, error) = footer_text(ThemeSettingsMode::Settings, false, None);
-    assert!(!error);
+    let rows = footer_text(ThemeSettingsMode::Settings, false, 0, true);
     for hint in [
         "\u{2191}\u{2193} Navigate".to_string(),
         "\u{2190}\u{2192} Change".to_string(),
@@ -4954,7 +4953,7 @@ fn settings_footer_names_every_key_the_rows_and_search_handle() {
     ] {
         assert!(rows.contains(&hint), "{hint} in {rows}");
     }
-    let (search, _) = footer_text(ThemeSettingsMode::Settings, true, None);
+    let search = footer_text(ThemeSettingsMode::Settings, true, 0, true);
     for hint in [
         "\u{2191}\u{2193} Navigate".to_string(),
         format!("{FOOTER_KEY_ENTER} Go to setting"),
@@ -4963,9 +4962,12 @@ fn settings_footer_names_every_key_the_rows_and_search_handle() {
     ] {
         assert!(search.contains(&hint), "{hint} in {search}");
     }
-    assert_eq!(
-        footer_text(ThemeSettingsMode::Settings, true, Some("disk full")),
-        ("disk full".to_string(), true)
+    // SET-2: with edits pending, Esc says what it throws away.
+    assert!(
+        footer_text(ThemeSettingsMode::Settings, false, 1, true).contains("Esc Discard 1 change")
+    );
+    assert!(
+        footer_text(ThemeSettingsMode::Settings, true, 3, true).contains("Esc Discard 3 changes")
     );
 }
 
@@ -4978,7 +4980,7 @@ fn settings_footer_text_is_the_shared_hint_list_joined() {
             .collect::<Vec<_>>()
             .join("   ");
         assert_eq!(
-            footer_text(ThemeSettingsMode::Settings, search_active, None).0,
+            footer_text(ThemeSettingsMode::Settings, search_active, 0, true),
             joined
         );
     }
@@ -5002,4 +5004,83 @@ fn settings_reset_hint_names_both_keys_the_router_resets_on() {
             .iter()
             .all(|hint| hint.action != "Reset")
     );
+}
+
+// SET-2: every touched row counts as unsaved, and so does a picked theme
+// other than the one the overlay opened with; Esc names what it discards.
+#[test]
+fn unsaved_count_tracks_touched_rows_and_a_picked_theme() {
+    let now = Instant::now();
+    let mut settings = ThemeSettings::open(settings_init());
+    assert_eq!(settings.unsaved_count(), 0);
+    settings.adjust(1, now);
+    settings.move_down();
+    settings.move_down();
+    settings.move_down();
+    settings.adjust(1, now);
+    assert_eq!(settings.unsaved_count(), 2);
+    assert_eq!(super::rich::escape_action(2), "Discard 2 changes");
+    assert_eq!(super::rich::unsaved_label(0), None);
+
+    let mut theme = ThemeSettings::open(init());
+    assert_eq!(theme.unsaved_count(), 0);
+    theme.move_down();
+    assert_eq!(theme.unsaved_count(), 1);
+}
+
+// SET-3: a word only a description uses still finds its setting, after
+// the label matches.
+#[test]
+fn settings_search_also_matches_descriptions() {
+    let mut settings = ThemeSettings::open(settings_init());
+    settings.toggle_settings_search();
+    settings.push_text("frosted", Instant::now());
+    let found: Vec<_> = (0..settings.settings_filtered_len())
+        .filter_map(|i| settings.settings_filtered_row_index(i))
+        .map(|idx| SettingsRowKind::ALL[idx])
+        .collect();
+    assert!(found.contains(&SettingsRowKind::Glassmorphism), "{found:?}");
+}
+
+// SET-4: an invalid chord is marked on its row and blocks the save with a
+// message naming the row and the way out, instead of a silent skip.
+#[test]
+fn an_invalid_scratch_terminal_key_blocks_the_save_and_says_why() {
+    let now = Instant::now();
+    let mut settings = ThemeSettings::open(settings_init());
+    while SettingsRowKind::ALL[settings.selected_row()] != SettingsRowKind::ScratchTerminalKey {
+        settings.move_down();
+    }
+    assert!(settings.validation_error().is_none());
+    settings.push_text("zz+", now);
+    assert!(settings.row_is_invalid(SettingsRowKind::ScratchTerminalKey));
+    let message = settings
+        .validation_error()
+        .expect("invalid chord blocks the save");
+    assert!(message.contains("Scratch Terminal Key"), "{message}");
+    assert!(message.contains("zz+"), "{message}");
+    assert!(message.contains(super::rich::FOOTER_KEY_RESET), "{message}");
+
+    settings.reset_selected_row(now);
+    assert!(!settings.row_is_invalid(SettingsRowKind::ScratchTerminalKey));
+    assert!(settings.validation_error().is_none());
+}
+
+// SET-5: with nothing highlighted, the Theme picker has nothing to save and
+// its footer stops offering Save.
+#[test]
+fn an_empty_theme_list_cannot_save_and_drops_the_save_hint() {
+    let mut theme = ThemeSettings::open(init());
+    assert!(theme.can_save());
+    theme.push_text("no-such-theme-zzzz", Instant::now());
+    assert_eq!(theme.filtered_len(), 0);
+    assert!(!theme.can_save());
+    let footer = footer_text(
+        ThemeSettingsMode::Theme,
+        false,
+        theme.unsaved_count(),
+        false,
+    );
+    assert!(!footer.contains(" Save"), "{footer}");
+    assert!(footer.contains("Esc Cancel"), "{footer}");
 }

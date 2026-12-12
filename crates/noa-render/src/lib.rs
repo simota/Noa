@@ -42,6 +42,6 @@ pub use snapshot::{
     ImagePlacementSnapshot, PaletteRow, Preedit, SnapshotImage,
 };
 pub use theme::{
-    BRAND_ACCENT, OverlayStyle, Theme, UI_ACCENT_MIN_CONTRAST, accent_on, blend, contrast_ratio,
-    overlay_surface_alpha, set_overlay_surface_alpha,
+    BRAND_ACCENT, OVERLAY_TEXT_MIN_CONTRAST, OverlayStyle, Theme, UI_ACCENT_MIN_CONTRAST,
+    accent_on, blend, contrast_ratio, overlay_surface_alpha, set_overlay_surface_alpha, text_on,
 };

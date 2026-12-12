@@ -3,7 +3,7 @@
 //! limit history chart.
 
 use noa_gpui_core::style::{Rect as LayoutRect, length};
-use noa_gpui_core::widgets::{Chart, ChartSeries, Container, Label, Tag, Tone};
+use noa_gpui_core::widgets::{Chart, ChartSeries, Container, Label, Tone};
 use noa_gpui_core::{Paint, Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
@@ -19,6 +19,7 @@ use super::style::{
     self, AGY, CLAUDE, CODEX, Faded, GREEN, ORANGE, RED, STALE_OPACITY, caption, cell, gap,
     heading, severity_paint,
 };
+use crate::chrome::tag::Tag;
 use crate::chrome::text::{self, Text};
 
 const LABEL_W: f32 = 96.0;

@@ -1121,7 +1121,10 @@ fn insert_setup_controls(
     );
     let effort = tree.insert(
         Some(host),
-        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied())),
+        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied()))
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            )),
     );
     (model, effort)
 }
@@ -1156,6 +1159,9 @@ fn insert_kind_menu(
     tree.insert(
         Some(host),
         PopUpButton::new(kinds.iter().map(|k| k.command()))
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            ))
             .selected_index(kind_index(kinds, selected)),
     )
 }
@@ -1209,7 +1215,11 @@ fn insert_row(
     };
     let lens = tree.insert(
         Some(bottom),
-        PopUpButton::new(lens_labels()).selected_index(lens_index),
+        PopUpButton::new(lens_labels())
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            ))
+            .selected_index(lens_index),
     );
     let custom = tree.insert(
         Some(bottom),

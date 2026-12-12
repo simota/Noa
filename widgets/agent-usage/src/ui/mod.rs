@@ -397,7 +397,7 @@ impl AgentUsage {
         let stats_shell = tree.insert(Some(body), Container::new(fill()));
         let explorer = explore::Explorer::new(&mut tree, stats_shell);
         let stats_host = tree.insert(Some(stats_shell), ScrollView::new(scroll_style()));
-        let (status, trailing) = status::status_bar(&mut tree, root, (160.0, 460.0));
+        let (status, trailing) = status::status_bar(&mut tree, root, (0.0, 460.0));
         let coverage = tree.insert(Some(trailing), Text::Note.label(""));
 
         let now = clock.now();

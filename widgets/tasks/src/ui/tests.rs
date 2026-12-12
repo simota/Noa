@@ -6,12 +6,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use noa_gpui_core::widgets::{ScrollView, Tag};
+use noa_gpui_core::widgets::ScrollView;
 use noa_gpui_scene::Size;
 
 use tasks::model::types::GhFailure;
 
 use super::*;
+use crate::chrome::tag::Tag;
 use crate::demo::{self, DemoFeed};
 
 /// Hands out `view` once and records every intent.

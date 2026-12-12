@@ -6,13 +6,17 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use noa_gpui_core::style::{Size as LayoutSize, percent};
+use noa_gpui_core::style::{AlignItems, Size as LayoutSize, percent};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, Label, PopUpButton, ScrollView, SelectionChanged,
+    Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView,
+    SelectionChanged, Tone,
 };
-use noa_gpui_core::{Appearance, Message, Role, Style, Theme, UiTree, WidgetId};
+use noa_gpui_core::{Appearance, Message, Style, Theme, UiTree, WidgetId};
 use noa_gpui_platform::{App, AppOptions, Screen};
 use noa_gpui_text::TextStore;
+
+use crate::chrome::tag::Tag;
+use crate::chrome::text::Text;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
@@ -186,6 +190,28 @@ pub fn font(points: f32) -> f32 {
     points * settings().font_scale
 }
 
+const CONTROL_SIZES: [ControlSize; 4] = [
+    ControlSize::Mini,
+    ControlSize::Small,
+    ControlSize::Regular,
+    ControlSize::Large,
+];
+
+/// The toolkit control size nearest `base` grown by `scale`, never smaller than `base`.
+pub fn control_size_at(base: ControlSize, scale: f32) -> ControlSize {
+    let wanted = base.scale() * scale;
+    CONTROL_SIZES
+        .into_iter()
+        .filter(|size| size.scale() >= base.scale())
+        .min_by(|a, b| {
+            let gap = |s: &ControlSize| (s.scale() - wanted).abs();
+            gap(a)
+                .total_cmp(&gap(b))
+                .then(b.scale().total_cmp(&a.scale()))
+        })
+        .unwrap_or(base)
+}
+
 /// Density changes whitespace, without shrinking text or minimum click targets.
 pub fn space(points: f32) -> f32 {
     points * if settings().compact { 0.75 } else { 1.0 }
@@ -251,6 +277,11 @@ pub fn run_if_requested() -> Result<bool, String> {
     Ok(true)
 }
 
+const MODES: [&str; 3] = ["システムに合わせる", "ライト", "ダーク"];
+const SCALES: [&str; 4] = ["100%", "115%", "130%", "150%"];
+const DENSITIES: [&str; 2] = ["標準", "コンパクト"];
+const SAMPLE: &str = "表示例: 変更を確認して、次の作業へ。";
+
 struct SettingsScreen {
     tree: UiTree,
     chosen: Settings,
@@ -259,10 +290,12 @@ struct SettingsScreen {
     mode: WidgetId,
     font: WidgetId,
     density: WidgetId,
-    sample: WidgetId,
     save: WidgetId,
     reset: WidgetId,
+    problem: WidgetId,
     notice: WidgetId,
+    /// Every text, with its role, sized at the chosen scale as a preview.
+    texts: Vec<(WidgetId, Text)>,
 }
 
 impl SettingsScreen {
@@ -287,67 +320,59 @@ impl SettingsScreen {
             .vertical(true),
         );
         let root = tree.insert(Some(scroll), Container::column().padding(24.0).gap(12.0));
-        tree.insert(
-            Some(root),
-            Label::new("ウィジェットの表示設定")
-                .font_size(21.0)
-                .weight(700),
+        let mut texts = Vec::new();
+        let mut text = |tree: &mut UiTree, parent: WidgetId, role: Text, words: &str| {
+            let label = role
+                .label(words)
+                .font_size(role.points() * chosen.font_scale)
+                .wrap(true);
+            let id = tree.insert(Some(parent), label);
+            texts.push((id, role));
+            id
+        };
+        text(&mut tree, root, Text::Screen, "ウィジェットの表示設定");
+        text(
+            &mut tree,
+            root,
+            Text::Body,
+            "すべてのNoaウィジェットに適用します。",
         );
-        tree.insert(
-            Some(root),
-            Label::new("すべてのNoaウィジェットに適用します。").font_size(13.0),
+        let scale = chosen.font_scale;
+        let mut choice = |tree: &mut UiTree, name: &str, options: &[&str], at: usize| {
+            text(tree, root, Text::Heading, name);
+            let id = tree.insert(Some(root), popup(options, at, scale));
+            tree.set_accessible_label(id, name);
+            id
+        };
+        let mode = choice(
+            &mut tree,
+            "外観",
+            &MODES,
+            match chosen.mode {
+                Mode::System => 0,
+                Mode::Light => 1,
+                Mode::Dark => 2,
+            },
         );
-        tree.insert(Some(root), Label::new("外観").font_size(12.0));
-        let mode = tree.insert(
-            Some(root),
-            PopUpButton::new(["システムに合わせる", "ライト", "ダーク"]).selected_index(
-                match chosen.mode {
-                    Mode::System => 0,
-                    Mode::Light => 1,
-                    Mode::Dark => 2,
-                },
-            ),
+        let font = choice(&mut tree, "文字サイズ", &SCALES, scale_index(scale));
+        let density = choice(
+            &mut tree,
+            "表示密度",
+            &DENSITIES,
+            usize::from(chosen.compact),
         );
-        tree.set_accessible_label(mode, "外観");
-        tree.insert(
-            Some(root),
-            Label::new("本文・入力の文字サイズ").font_size(12.0),
+        text(&mut tree, root, Text::Body, SAMPLE);
+        text(
+            &mut tree,
+            root,
+            Text::Note,
+            "本文・ボタン・入力欄・状態のタグは選んだ倍率で表示します。メニューと切替タブは115%までです。",
         );
-        let font = tree.insert(
-            Some(root),
-            PopUpButton::new(["100%", "115%", "130%", "150%"]).selected_index(
-                [1.0, 1.15, 1.3, 1.5]
-                    .iter()
-                    .position(|s| (chosen.font_scale - s).abs() < 0.001)
-                    .unwrap_or(0),
-            ),
-        );
-        tree.set_accessible_label(font, "本文・入力の文字サイズ");
-        tree.insert(Some(root), Label::new("表示密度").font_size(12.0));
-        let density = tree.insert(
-            Some(root),
-            PopUpButton::new(["標準", "コンパクト"]).selected_index(usize::from(chosen.compact)),
-        );
-        tree.set_accessible_label(density, "表示密度");
-        let sample = tree.insert(
-            Some(root),
-            Label::new("表示例: 変更を確認して、次の作業へ。")
-                .font_size(13.0 * chosen.font_scale)
-                .wrap(true),
-        );
-        tree.insert(
-            Some(root),
-            Label::new("メニュー・切替タブ・タグは標準の文字サイズです。")
-                .font_size(12.0)
-                .color(Role::Muted)
-                .wrap(true),
-        );
-        tree.insert(
-            Some(root),
-            Label::new("保存後、開いているウィジェットを開き直すと反映されます。")
-                .font_size(12.0)
-                .color(Role::Muted)
-                .wrap(true),
+        text(
+            &mut tree,
+            root,
+            Text::Note,
+            "保存後、開いているウィジェットを開き直すと反映されます。",
         );
         let row = tree.insert(Some(root), Container::row().gap(12.0));
         let save = tree.insert(
@@ -356,13 +381,15 @@ impl SettingsScreen {
                 .default_button(true)
                 .cancel_button(false),
         );
+        tree.set_accessible_label(save, "表示設定を保存");
         let reset = tree.insert(Some(row), Button::new("標準に戻す"));
-        let notice = tree.insert(
+        tree.set_accessible_label(reset, "表示設定を標準に戻す");
+        let result = tree.insert(
             Some(root),
-            Label::new(error.unwrap_or_default())
-                .font_size(12.0)
-                .wrap(true),
+            Container::row().gap(8.0).align_items(AlignItems::CENTER),
         );
+        let problem = tree.insert(Some(result), Tag::new("").tone(Tone::Critical));
+        let notice = text(&mut tree, result, Text::Body, "");
         let mut screen = Self {
             tree,
             saved: chosen.clone(),
@@ -371,26 +398,43 @@ impl SettingsScreen {
             mode,
             font,
             density,
-            sample,
             save,
             reset,
+            problem,
             notice,
+            texts,
         };
+        match error {
+            Some(error) => screen.problem("読み込めません", error),
+            None => screen.notice(String::new()),
+        }
         screen.preview();
         screen
     }
+
     fn preview(&mut self) {
         self.tree
             .set_theme(Theme::for_appearance(self.chosen.appearance(self.system)));
-        apply_control_fonts(&mut self.tree, self.chosen.font_scale);
-        let size = 13.0 * self.chosen.font_scale;
-        self.tree.update::<Label, _>(self.sample, |label, cx| {
-            *label = Label::new("表示例: 変更を確認して、次の作業へ。")
-                .font_size(size)
-                .wrap(true);
-            cx.request_layout();
-        });
+        let scale = self.chosen.font_scale;
+        apply_control_fonts(&mut self.tree, scale);
+        for &(id, role) in &self.texts {
+            self.tree.update::<Label, _>(id, |label, cx| {
+                label.set_font(cx, None, role.points() * scale, role.weight(), false);
+            });
+        }
+        let choices: [(WidgetId, &[&str]); 3] = [
+            (self.mode, &MODES),
+            (self.font, &SCALES),
+            (self.density, &DENSITIES),
+        ];
+        for (id, options) in choices {
+            self.tree.update::<PopUpButton, _>(id, |control, cx| {
+                *control = popup(options, control.selected(), scale);
+                cx.request_layout();
+            });
+        }
     }
+
     fn choose(&mut self, source: WidgetId, selected: usize) {
         if source == self.mode {
             self.chosen.mode = match selected {
@@ -400,7 +444,7 @@ impl SettingsScreen {
             };
         }
         if source == self.font {
-            self.chosen.font_scale = [1.0, 1.15, 1.3, 1.5][selected.min(3)];
+            self.chosen.font_scale = SCALE_STEPS[selected.min(3)];
         }
         if source == self.density {
             self.chosen.compact = selected == 1;
@@ -418,10 +462,36 @@ impl SettingsScreen {
         }
     }
 
+    /// A result or a hint beside the buttons that produced it.
     fn notice(&mut self, message: String) {
+        self.tree.set_hidden(self.problem, true);
         self.tree
             .update::<Label, _>(self.notice, |label, cx| label.set_text(cx, message));
     }
+
+    /// A failure the person must act on: its word as a critical tag, then why.
+    fn problem(&mut self, word: &str, why: String) {
+        self.notice(why);
+        let word = word.to_owned();
+        self.tree
+            .update::<Tag, _>(self.problem, |tag, cx| tag.set_text(cx, word));
+        self.tree.set_hidden(self.problem, false);
+    }
+}
+
+const SCALE_STEPS: [f32; 4] = [1.0, 1.15, 1.3, 1.5];
+
+fn scale_index(scale: f32) -> usize {
+    SCALE_STEPS
+        .iter()
+        .position(|s| (scale - s).abs() < 0.001)
+        .unwrap_or(0)
+}
+
+fn popup(options: &[impl AsRef<str>], selected: usize, scale: f32) -> PopUpButton {
+    PopUpButton::new(options.iter().map(|o| o.as_ref().to_owned()))
+        .selected_index(selected)
+        .control_size(control_size_at(ControlSize::Regular, scale))
 }
 
 impl Screen for SettingsScreen {
@@ -444,14 +514,13 @@ impl Screen for SettingsScreen {
             self.choose(message.source, selected);
         } else if message.downcast_ref::<ButtonClicked>().is_some() {
             if message.source == self.save {
-                let notice = match path().and_then(|path| save(&path, &self.chosen)) {
+                match path().and_then(|path| save(&path, &self.chosen)) {
                     Ok(()) => {
                         self.saved = self.chosen.clone();
-                        "保存しました。ウィジェットを開き直してください。".into()
+                        self.notice("保存しました。ウィジェットを開き直してください。".into());
                     }
-                    Err(error) => format!("保存できません: {error}"),
-                };
-                self.notice(notice);
+                    Err(error) => self.problem("保存できません", error),
+                }
             } else if message.source == self.reset {
                 self.chosen = Settings::default();
                 for id in [self.mode, self.font, self.density] {
@@ -560,6 +629,41 @@ mod tests {
         assert!(notice(&screen).contains("未保存"), "{}", notice(&screen));
         screen.choose(screen.font, 0);
         assert_eq!(notice(&screen), "");
+    }
+
+    #[test]
+    fn a_failure_is_named_by_a_tag_beside_its_reason() {
+        let screen =
+            SettingsScreen::from_settings(Settings::default(), Some("壊れています".to_owned()));
+        assert!(!screen.tree.is_hidden(screen.problem));
+        let tag = screen.tree.get::<Tag>(screen.problem).unwrap();
+        assert_eq!(tag.text(), "読み込めません");
+        let why = screen.tree.get::<Label>(screen.notice).unwrap();
+        assert_eq!(why.text(), "壊れています");
+        let fine = SettingsScreen::from_settings(Settings::default(), None);
+        assert!(fine.tree.is_hidden(fine.problem));
+    }
+
+    #[test]
+    fn the_chosen_scale_is_previewed_inside_the_smallest_window() {
+        let mut screen = SettingsScreen::from_settings(Settings::default(), None);
+        screen.choose(screen.font, 3);
+        let mut text = TextStore::new(Default::default());
+        let width = 520.0;
+        screen.prepare(Size::new(width, 480.0), &mut text);
+        let title = screen.texts[0].0;
+        let line = noa_gpui_text::TextStyle::new(Text::Screen.points() * 1.5).line_height;
+        assert!(screen.tree.layout(title).unwrap().rect.height >= line);
+        let controls = [screen.mode, screen.font, screen.density, screen.save];
+        let texts = screen.texts.iter().map(|(id, _)| *id);
+        for id in texts.chain(controls) {
+            let rect = screen.tree.window_rect(id).unwrap();
+            assert!(rect.x + rect.width <= width + 0.5, "{rect:?}");
+        }
+        assert_eq!(
+            screen.tree.accessible_label(screen.save),
+            Some("表示設定を保存")
+        );
     }
 
     #[test]

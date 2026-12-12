@@ -4,12 +4,13 @@
 use std::time::{Duration, Instant};
 
 use noa_gpui_core::UiTree;
-use noa_gpui_core::widgets::{Tag, Tone};
+use noa_gpui_core::widgets::Tone;
 
 use crate::chrome::alert::{Alert, show_alert};
 use crate::chrome::link;
 use crate::chrome::look::Look;
 use crate::chrome::status::{self, Presence, StatusBar};
+use crate::chrome::tag::Tag;
 use crate::fleet::{Fleet, minutes_text, one_line};
 use crate::live::{Link, Snapshot};
 

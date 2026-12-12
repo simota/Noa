@@ -1,9 +1,10 @@
 use noa_gpui_core::Key;
-use noa_gpui_core::widgets::{DisclosureGroup, Label, Tag};
+use noa_gpui_core::widgets::{DisclosureGroup, Label};
 use noa_gpui_core::{Event, Modifiers, PointerButton};
 use noa_gpui_scene::{Border, DisplayList, DrawCommand, Point, Size};
 
 use super::*;
+use crate::chrome::tag::Tag;
 
 mod actions;
 mod attention;

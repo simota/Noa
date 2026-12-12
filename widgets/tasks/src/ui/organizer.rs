@@ -12,7 +12,7 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, CheckState, Checkbox, Container, ControlSize, Label, PopUpButton,
-    Pressable, ScrollView, SelectionChanged, Tag, TextArea, TextField, Tone,
+    Pressable, ScrollView, SelectionChanged, TextArea, TextField, Tone,
 };
 use noa_gpui_core::{Message, Role, Style, UiTree, WidgetId};
 
@@ -26,6 +26,7 @@ use super::style::{self, DETAIL_WIDTH, gap};
 use super::surface::RowSurface;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::{Look, state_mark};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::{self, Text};
 
 /// A workspace navigation entry. Keys belong to the screen; the renderer

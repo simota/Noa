@@ -7,12 +7,13 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Chart, ChartSeries, Container, ControlSize, Label, ScrollView, SegmentMode, SegmentedControl,
-    Tag, Tone, Truncation,
+    Tone, Truncation,
 };
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use crate::chrome::controls::control_size;
 use crate::chrome::look::Look;
+use crate::chrome::tag::Tag;
 use crate::fleet::{Grouping, Phase, Worker, minutes_text, one_line};
 
 use super::graph::mark;

@@ -6,12 +6,13 @@ use std::collections::BTreeSet;
 
 use agent_usage::model::Agent;
 use agent_usage::stats::types::{Availability, Counts};
-use noa_gpui_core::widgets::{Chart, Label, Tag};
+use noa_gpui_core::widgets::{Chart, Label};
 use noa_gpui_core::{Modifiers, PointerButton, StyleSheet};
 use noa_gpui_scene::{Point, Rect, Size};
 
 use super::style::CellText;
 use super::*;
+use crate::chrome::tag::Tag;
 use crate::demo;
 
 struct Harness {

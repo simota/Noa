@@ -3,8 +3,8 @@ use noa_gpui_core::style::{
     auto, length,
 };
 use noa_gpui_core::widgets::{
-    Button, Checkbox, Container, ControlSize, Label, PopUpButton, ScrollView, Tag, TextArea,
-    TextField, TextView, Tone,
+    Button, Checkbox, Container, ControlSize, Label, PopUpButton, ScrollView, TextArea, TextField,
+    TextView, Tone,
 };
 use noa_gpui_core::{Length, Role, Style, StylePatch, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
@@ -15,6 +15,7 @@ use super::{
     scope_description, style, visible,
 };
 use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::tag::Tag;
 use ember::model::{AgentKind, Run, RunKind, RunStatus, Scope};
 
 fn space(value: f32) -> f32 {
@@ -302,7 +303,8 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     style::reading_width(tree, scope_bar, 780.0);
     let scope = tree.insert(
         Some(scope_bar),
-        PopUpButton::new(["個人の会話", "プロジェクト"]).control_size(ControlSize::Small),
+        PopUpButton::new(["個人の会話", "プロジェクト"])
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
     tree.set_accessible_label(scope, "会話と依頼の参照範囲");
     let scope_label = tree.insert(
@@ -468,7 +470,7 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     let kind = tree.insert(
         Some(kind_row),
         PopUpButton::new(["文書の作成", "選択資料の調査", "変更（専用の worktree）"])
-            .control_size(ControlSize::Small),
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
     tree.set_accessible_label(kind, "依頼の種類");
     let (request_reuse, request_reuse_label) =
@@ -517,7 +519,8 @@ pub(super) fn build(tree: &mut UiTree, avatar: Option<Avatar>) -> (Ids, Vec<(Wid
     label(tree, memory_row, "保存内容と範囲", 13.0, false);
     let memory_scope = tree.insert(
         Some(memory_row),
-        PopUpButton::new(["すべての会話", "プロジェクト限定"]).control_size(ControlSize::Small),
+        PopUpButton::new(["すべての会話", "プロジェクト限定"])
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
     tree.set_accessible_label(memory_scope, "記憶を使う範囲");
     let memory_scope_label = tree.insert(

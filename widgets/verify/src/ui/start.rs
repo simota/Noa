@@ -727,6 +727,9 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             TargetKind::ALL.iter().map(|k| k.label()),
             SegmentMode::SelectOne,
         )
+        .control_size(crate::chrome::controls::control_size(
+            noa_gpui_core::widgets::ControlSize::Regular,
+        ))
         .with_selected(&[0]),
     );
     let repo = field(
@@ -922,6 +925,9 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             Isolation::ALL.iter().map(|i| i.label()),
             SegmentMode::SelectOne,
         )
+        .control_size(crate::chrome::controls::control_size(
+            noa_gpui_core::widgets::ControlSize::Regular,
+        ))
         .with_selected(&[0]),
     );
     caption(
@@ -1091,7 +1097,10 @@ fn insert_setup_controls(
     );
     let effort = tree.insert(
         Some(host),
-        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied())),
+        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied()))
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            )),
     );
     (model, effort)
 }
@@ -1126,6 +1135,9 @@ fn insert_kind_menu(
     tree.insert(
         Some(host),
         PopUpButton::new(kinds.iter().map(|k| k.command()))
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            ))
             .selected_index(kind_index(kinds, selected)),
     )
 }
@@ -1182,7 +1194,11 @@ fn insert_row(
     };
     let strategy = tree.insert(
         Some(bottom),
-        PopUpButton::new(strategy_labels()).selected_index(index),
+        PopUpButton::new(strategy_labels())
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            ))
+            .selected_index(index),
     );
     let custom = tree.insert(
         Some(bottom),

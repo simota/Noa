@@ -122,7 +122,7 @@ impl Explorer {
         let sort_control = tree.insert(
             Some(filters),
             SegmentedControl::new(["トークン順", "ターン順", "名前順"], SegmentMode::SelectOne)
-                .control_size(ControlSize::Small)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                 .with_selected(&[0]),
         );
         let list = tree.insert(Some(panel), Container::new(style::column(3.0)));

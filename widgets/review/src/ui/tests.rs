@@ -512,7 +512,7 @@ pub(super) fn labels_under(tree: &UiTree, root: WidgetId) -> Vec<String> {
     while let Some(id) = stack.pop() {
         if let Some(label) = tree.get::<noa_gpui_core::widgets::Label>(id) {
             out.push(label.text().to_owned());
-        } else if let Some(tag) = tree.get::<noa_gpui_core::widgets::Tag>(id) {
+        } else if let Some(tag) = tree.get::<crate::chrome::tag::Tag>(id) {
             out.push(tag.text().to_owned());
         }
         stack.extend(tree.children(id).iter().rev());
@@ -1217,7 +1217,7 @@ fn tag_texts(screen: &Review, host: WidgetId) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![host];
     while let Some(id) = stack.pop() {
-        if let Some(tag) = screen.tree.get::<noa_gpui_core::widgets::Tag>(id) {
+        if let Some(tag) = screen.tree.get::<crate::chrome::tag::Tag>(id) {
             out.push(tag.text().to_owned());
         }
         stack.extend(screen.tree.children(id).iter().rev());

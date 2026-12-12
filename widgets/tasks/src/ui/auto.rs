@@ -281,7 +281,8 @@ impl Auto {
             .collect();
         let menu = tree.insert(
             Some(row),
-            PullDownButton::new("自動で割り当て", items).control_size(ControlSize::Small),
+            PullDownButton::new("自動で割り当て", items)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
         );
         let caption = tree.insert(
             Some(row),

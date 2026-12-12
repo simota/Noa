@@ -13,21 +13,36 @@ pub enum Text {
 }
 
 impl Text {
-    pub fn size(self) -> f32 {
-        crate::appearance::font(match self {
+    /// The role's size at 100 % text.
+    pub fn points(self) -> f32 {
+        match self {
             Text::Screen => 16.0,
             Text::Heading => 13.0,
             Text::Body => 14.0,
             Text::Note => 12.0,
-        })
+        }
+    }
+
+    /// The role's size at the saved text scale.
+    pub fn size(self) -> f32 {
+        crate::appearance::font(self.points())
+    }
+
+    /// The role's weight.
+    pub fn weight(self) -> u16 {
+        match self {
+            Text::Screen | Text::Heading => STRONG,
+            Text::Body | Text::Note => 400,
+        }
     }
 
     pub fn label(self, text: impl Into<String>) -> Label {
-        let label = Label::new(text).font_size(self.size());
+        let label = Label::new(text)
+            .font_size(self.size())
+            .weight(self.weight());
         match self {
-            Text::Screen | Text::Heading => label.weight(STRONG),
-            Text::Body => label,
             Text::Note => label.color(Role::Muted),
+            _ => label,
         }
     }
 }

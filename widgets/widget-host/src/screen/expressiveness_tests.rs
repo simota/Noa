@@ -2,8 +2,9 @@
 //! disabled values. Layout preferences must remain usable at narrow widths.
 
 use super::*;
+use crate::chrome::tag::Tag;
 use noa_gpui_core::Modifiers;
-use noa_gpui_core::widgets::{Tag, TextArea, TextField};
+use noa_gpui_core::widgets::{TextArea, TextField};
 use noa_gpui_scene::{Rect, Size};
 use serde_json::json;
 

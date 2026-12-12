@@ -240,7 +240,6 @@ fn muted(tree: &mut UiTree, host: WidgetId, value: impl Into<String>) {
 
 #[cfg(test)]
 mod tests {
-    use noa_gpui_core::widgets::Tag;
     use noa_gpui_core::{Event, Key, Modifiers};
     use noa_gpui_scene::Size;
     use noa_gpui_text::TextStore;
@@ -249,6 +248,7 @@ mod tests {
     use tasks::workspace::{self, WorkspaceData};
 
     use super::*;
+    use crate::chrome::tag::Tag;
 
     fn task(id: &str, title: &str) -> Task {
         Task {

@@ -41,8 +41,8 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
-    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag,
-    TextChanged, Toggled, Tone,
+    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, TextChanged,
+    Toggled, Tone,
 };
 use noa_gpui_core::{
     DragData, Event as UiEvent, Message as UiMessage, Role, Style, Theme, UiTree, WidgetId,
@@ -60,6 +60,7 @@ use verify::task_links::{self, Origin, SessionKind};
 use verify::timeline::Status;
 
 use crate::chrome;
+use crate::chrome::tag::Tag;
 use crate::installed::Installed;
 use crate::live::{Attachment, Channel, Command, Link, Snapshot};
 use crate::session::fix::FixRequest;
@@ -71,7 +72,7 @@ const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
 const SCREEN_NAME: &str = "Verify";
-const STATUS_SENTENCE: (f32, f32) = (120.0, 240.0);
+const STATUS_SENTENCE: (f32, f32) = (0.0, 240.0);
 const COMPACT_PANES: [&str; 3] = ["対象・パネル", "基準・結果", "選択の詳細"];
 pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
@@ -3045,7 +3046,7 @@ mod timeline {
         let mut out = Vec::new();
         let mut stack = vec![screen.header_host];
         while let Some(id) = stack.pop() {
-            if let Some(tag) = screen.tree.get::<noa_gpui_core::widgets::Tag>(id) {
+            if let Some(tag) = screen.tree.get::<crate::chrome::tag::Tag>(id) {
                 out.push(tag.text().to_owned());
             } else if let Some(label) = screen.tree.get::<Label>(id) {
                 out.push(label.text().to_owned());

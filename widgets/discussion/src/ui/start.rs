@@ -375,7 +375,8 @@ fn insert_history_card(
     tree.set_accessible_label(query, "過去の議論を議題または ID で検索");
     let state = tree.insert(
         Some(controls),
-        PopUpButton::new(["すべて", "未終了", "終了"]).control_size(ControlSize::Small),
+        PopUpButton::new(["すべて", "未終了", "終了"])
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
     tree.set_accessible_label(state, "過去の議論の終了状態");
     let count = tree.insert(Some(controls), Container::row());
@@ -627,7 +628,10 @@ fn insert_setup_controls(
     );
     let effort = tree.insert(
         Some(host),
-        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied())),
+        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied()))
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            )),
     );
     (model, effort)
 }
@@ -648,7 +652,11 @@ fn set_setup(tree: &mut UiTree, parts: &SetupParts, kind: AgentKind, setup: &Age
 /// `kind` is not among them).
 fn kind_menu(available: &[AgentKind], kind: AgentKind) -> PopUpButton {
     let index = available.iter().position(|&k| k == kind).unwrap_or(0);
-    PopUpButton::new(available.iter().map(|k| k.command())).selected_index(index)
+    PopUpButton::new(available.iter().map(|k| k.command()))
+        .control_size(crate::chrome::controls::control_size(
+            noa_gpui_core::widgets::ControlSize::Regular,
+        ))
+        .selected_index(index)
 }
 
 /// One panel row showing `choice`: kind menu, model, effort, remove.

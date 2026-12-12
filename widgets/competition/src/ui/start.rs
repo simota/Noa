@@ -650,7 +650,10 @@ fn insert_setup_controls(
     );
     let effort = tree.insert(
         Some(host),
-        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied())),
+        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied()))
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            )),
     );
     (model, effort)
 }
@@ -677,6 +680,9 @@ fn insert_kind_menu(
     tree.insert(
         Some(host),
         PopUpButton::new(kinds.iter().map(|k| k.command()))
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            ))
             .selected_index(kind_index(kinds, selected)),
     )
 }

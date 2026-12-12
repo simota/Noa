@@ -11,7 +11,6 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, Container, ControlSize, Label, Pressable, ScrollView, SegmentMode, SegmentedControl,
-    Tag,
 };
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
@@ -23,6 +22,7 @@ use super::columns::Card;
 use super::dates::{self, Happened};
 use super::style::{self, gap};
 use super::surface::RowSurface;
+use crate::chrome::tag::Tag;
 
 /// The days the timeline spans, ending today.
 pub(super) const TIMELINE_DAYS: usize = 14;

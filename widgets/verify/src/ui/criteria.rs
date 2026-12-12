@@ -368,7 +368,7 @@ fn priority_menu(tree: &mut UiTree, parent: WidgetId, priority: Priority) -> Wid
                     .position(|p| *p == priority)
                     .unwrap_or(0),
             )
-            .control_size(ControlSize::Small),
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     )
 }
 

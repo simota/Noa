@@ -219,7 +219,7 @@ const ALL_LABELS: &str = "すべてのラベル";
 const FAILURE: Color = Color::hex(0xff9f0a);
 const NOTICE: &str = "お知らせ";
 const GITHUB_FAILED: &str = "GitHub の取得に失敗";
-const STATUS_SENTENCE: (f32, f32) = (160.0, 360.0);
+const STATUS_SENTENCE: (f32, f32) = (0.0, 360.0);
 const DAY_MS: Millis = 86_400_000;
 
 enum SemanticFocus {

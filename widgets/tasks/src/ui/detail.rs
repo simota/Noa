@@ -10,7 +10,7 @@
 //! the form's to choose).
 
 use noa_gpui_core::style::{AlignItems, FlexDirection, auto, length};
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, ScrollView, Tag, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, ScrollView, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
@@ -34,6 +34,7 @@ use super::relations::{self, Summary};
 use super::style::{self, gap};
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::{Look, state_mark};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 
 /// A problem's or a failure's colour.

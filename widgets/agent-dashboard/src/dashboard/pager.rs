@@ -11,13 +11,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
 use noa_gpui_core::style::Display;
-use noa_gpui_core::widgets::{Label, Tag};
+use noa_gpui_core::widgets::Label;
 use noa_gpui_core::{Dirty, Event, PaintCx, Style, UiTree, Widget, WidgetId};
 use noa_gpui_scene::{Rect, Size};
 use noa_gpui_text::TextStore;
 
 use super::View;
 use super::style::set_label;
+use crate::chrome::tag::Tag;
 
 /// Wheel travel that turns one page item (logical pixels).
 pub(super) const WHEEL_STEP: f32 = 40.0;

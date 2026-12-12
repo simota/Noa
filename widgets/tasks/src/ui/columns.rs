@@ -5,12 +5,13 @@
 //! and age. A card is pressed as a whole (its id is the press's source).
 
 use noa_gpui_core::style::{FlexDirection, FlexWrap, Size as LayoutSize, auto, length, percent};
-use noa_gpui_core::widgets::{Container, Label, ScrollView, Tag};
+use noa_gpui_core::widgets::{Container, Label, ScrollView};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 use tasks::model::types::{Column, Millis, RunView, Task, TaskRef};
 
 use super::style::{self, COLUMN_BASIS, gap};
 use super::surface::RowSurface;
+use crate::chrome::tag::Tag;
 
 /// One card to show: the task and its last run.
 pub(super) struct Card<'a> {

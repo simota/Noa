@@ -15,11 +15,8 @@ const PADDING: f32 = 16.0;
 const GAP: f32 = 12.0;
 const ROW_GAP: f32 = 8.0;
 const SHOW_SLACK: f32 = 8.0;
-/// The context gives way first; tags and actions wrap onto further lines only once it
-/// has no room left. The later factor stays 1: below 1, flexbox hands a lone
-/// shrinking item only part of the overflow.
+/// Once tags and actions may wrap, the context still gives way before they do.
 const CONTEXT_GIVES_WAY: f32 = 1000.0;
-const WRAPS_LAST: f32 = 1.0;
 
 pub struct Header {
     pub bar: WidgetId,
@@ -28,6 +25,7 @@ pub struct Header {
     pub tags: WidgetId,
     pub actions: WidgetId,
     title_width: Cell<f32>,
+    wrapping: Cell<bool>,
 }
 
 /// The header band: title, context, tags and actions. Insert tags and actions into
@@ -75,9 +73,9 @@ pub fn header(tree: &mut UiTree, parent: WidgetId, screen: &str) -> Header {
         Some(slot),
         Text::Note.label("").truncation(Truncation::Tail),
     );
-    let tags = tree.insert(Some(bar), row());
+    let tags = tree.insert(Some(bar), Container::new(row_style(false)));
     tree.insert(Some(bar), Container::row().grow(1.0));
-    let actions = tree.insert(Some(bar), row());
+    let actions = tree.insert(Some(bar), Container::new(row_style(false)));
     Header {
         bar,
         title,
@@ -85,6 +83,7 @@ pub fn header(tree: &mut UiTree, parent: WidgetId, screen: &str) -> Header {
         tags,
         actions,
         title_width: Cell::new(0.0),
+        wrapping: Cell::new(false),
     }
 }
 
@@ -95,8 +94,9 @@ pub fn set_context(tree: &mut UiTree, header: &Header, context: &str) {
     tree.update::<Label, _>(header.context, |label, cx| label.set_text(cx, shown));
 }
 
-/// Hides the title when the tags and actions would need its room on one line (they
-/// wrap onto further lines past that); true when the layout must be prepared again.
+/// Hides the title when the tags and actions need its room on one line, and lets them
+/// wrap onto further lines when even that is not enough (the context gives way
+/// before either); true when the layout must be prepared again.
 pub fn fit(tree: &mut UiTree, header: &Header) -> bool {
     let width_of = |tree: &UiTree, id: WidgetId| tree.layout(id).map_or(0.0, |l| l.rect.width);
     if !tree.is_hidden(header.title) {
@@ -111,10 +111,19 @@ pub fn fit(tree: &mut UiTree, header: &Header) -> bool {
     } else {
         with > inner
     };
-    if hide != hidden {
+    let mut changed = hide != hidden;
+    if changed {
         tree.set_hidden(header.title, hide);
     }
-    hide != hidden
+    let wrap = kept + crate::appearance::space(GAP) * 3.0 > inner;
+    if wrap != header.wrapping.get() {
+        header.wrapping.set(wrap);
+        for row in [header.tags, header.actions] {
+            tree.update::<Container, _>(row, |row, cx| row.set_style(cx, row_style(wrap)));
+        }
+        changed = true;
+    }
+    changed
 }
 
 /// The width `row`'s shown children take side by side, wrapped or not.
@@ -136,17 +145,19 @@ fn gap(px: f32) -> LayoutSize<LengthPercentage> {
     }
 }
 
-fn row() -> Container {
-    Container::new(Style {
+/// A row of tags or actions: one line, or wrapping onto further lines in the room
+/// left once the context is gone.
+fn row_style(wrap: bool) -> Style {
+    Style {
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::Wrap,
         align_items: AlignItems::CENTER,
         align_content: AlignContent::CENTER,
         justify_content: JustifyContent::FLEX_END,
         gap: gap(8.0),
-        flex_shrink: WRAPS_LAST,
+        flex_shrink: if wrap { 1.0 } else { 0.0 },
         ..Default::default()
-    })
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +275,53 @@ mod tests {
                 band.height <= 640.0 / 4.0,
                 "{width}: {band:?} crowds out the content"
             );
+        }
+    }
+
+    #[test]
+    fn the_actions_wrap_only_once_the_context_and_title_are_gone() {
+        let (one, single, _text) = laid_out(320.0);
+        let first = one.layout(single.actions).unwrap().rect;
+        assert!(!single.wrapping.get(), "one action still fits: {first:?}");
+        let mut tree = UiTree::new();
+        let root = tree.insert(
+            None,
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: percent(1.0),
+                },
+                ..Default::default()
+            }),
+        );
+        let band = header(&mut tree, root, "Agent Dashboard");
+        set_context(&mut tree, &band, "この Noa のエージェントペイン");
+        for label in ["絞り込み", "再取得", "分析"] {
+            tree.insert(Some(band.actions), Button::new(label));
+        }
+        let mut text = TextStore::new(Default::default());
+        for (width, wraps) in [
+            (640.0, false),
+            (360.0, false),
+            (220.0, true),
+            (640.0, false),
+        ] {
+            let size = Size::new(width, 400.0);
+            tree.prepare(size, &mut text);
+            while fit(&mut tree, &band) {
+                tree.prepare(size, &mut text);
+            }
+            assert_eq!(band.wrapping.get(), wraps, "at {width}");
+            let slot = tree.parent(band.context).unwrap();
+            let context = tree.layout(slot).map_or(0.0, |l| l.rect.width);
+            if wraps {
+                assert!(
+                    tree.is_hidden(band.title) && context < 1.0,
+                    "at {width}: title hidden {}, context {context}",
+                    tree.is_hidden(band.title)
+                );
+            }
         }
     }
 

@@ -2237,6 +2237,13 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
 
         let header_y = 16.0 + title_h + hint_h;
         let mono_header = system_font(11.0, WEIGHT_SEMIBOLD);
+        // A narrow card drops the columns it has no room for, from the
+        // right, instead of drawing them past its edge; each row's
+        // accessibility label still carries every field.
+        let available = card_w - pad * 2.0;
+        let fits = |x: f64, w: f64| {
+            crate::macos_overlay::model::process_monitor_column_width(x, w, available)
+        };
         for (label, x, w, align) in [
             (
                 "PROCESS",
@@ -2274,7 +2281,10 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
                 card_w - pad * 2.0 - PM_COL_LOCATION_X,
                 ALIGN_LEFT,
             ),
-        ] {
+        ]
+        .into_iter()
+        .filter_map(|(text, x, w, align)| fits(x, w).map(|w| (text, x, w, align)))
+        {
             let field = make_label(
                 label,
                 mono_header,
@@ -2342,7 +2352,10 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
                     card_w - pad * 2.0 - PM_COL_LOCATION_X,
                     ALIGN_LEFT,
                 ),
-            ] {
+            ]
+            .into_iter()
+            .filter_map(|(text, x, w, align)| fits(x, w).map(|w| (text, x, w, align)))
+            {
                 let field = make_label(
                     text,
                     row_font,

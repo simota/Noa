@@ -1043,8 +1043,8 @@ mod tests {
         assert!(matches!(s[2].aged_state(now), SourceState::Stale { .. }));
         assert!(!s[0].buckets.is_empty() && s[0].spend.is_some());
         assert!(s[1].windows[1].pace_delta(now).unwrap() > 0.10);
-        let (agent, w) = binding_window(&s, now).unwrap();
-        assert_eq!((agent, w.id.as_str()), (Agent::Codex, "codex-7d"));
+        let p = binding_window(&s, now).unwrap();
+        assert_eq!((p.agent, p.window.id.as_str()), (Agent::Codex, "codex-7d"));
     }
 
     #[test]

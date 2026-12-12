@@ -3,17 +3,19 @@
 //! limit history chart.
 
 use noa_gpui_core::style::{Rect as LayoutRect, length};
-use noa_gpui_core::widgets::{Chart, ChartSeries, Container, Tone};
+use noa_gpui_core::widgets::{Container, Tone};
 use noa_gpui_core::{Paint, Role, Style, Theme, UiTree, WidgetId};
 
 use agent_usage::history::Series;
 use agent_usage::model::{
-    Agent, Origin, Severity, SourceState, Unix, UsageSource, UsageWindow, binding_window, format,
+    Agent, Origin, Projection, Severity, SourceState, Unix, UsageSource, UsageWindow,
+    binding_window, first_to_run_out, format,
 };
 use agent_usage::stats::types::{AgentFilter, Period};
 use agent_usage::time::{Tz, local};
 
 use super::charts::{Dot, Gauge, bin_series, history_bins};
+use super::history_chart::{HistoryChart, HistorySeries};
 use super::style::{
     self, agent_series, caption, cell, gap, heading, note, severity_ink, severity_tone,
 };
@@ -77,14 +79,14 @@ pub fn summary_text(sources: &[UsageSource], now: Unix, tz: &dyn Tz) -> String {
         return "現在値なし".to_owned();
     }
     match binding_window(sources, now) {
-        Some((agent, w)) => {
+        Some(p) => {
             let mut text = format!(
                 "{} {} {}",
-                agent.display(),
-                w.label,
-                format::percent(w.used_percent)
+                p.agent.display(),
+                p.window.label,
+                format::percent(p.window.used_percent)
             );
-            if let Some(ex) = format::exhaustion(w, now, tz) {
+            if let Some(ex) = format::exhaustion(p.window, p.observed, now, tz) {
                 text.push_str(" · ");
                 text.push_str(&ex);
             }
@@ -95,26 +97,19 @@ pub fn summary_text(sources: &[UsageSource], now: Unix, tz: &dyn Tz) -> String {
 }
 
 /// The window among `sources` with values that are not current that would
-/// run out first at their old pace.
-fn stale_binding(sources: &[UsageSource], now: Unix) -> Option<(Agent, &UsageWindow)> {
-    let mut best: Option<(Agent, &UsageWindow)> = None;
-    for source in sources
-        .iter()
-        .filter(|s| !s.windows.is_empty() && !s.is_current(now))
-    {
-        for w in &source.windows {
-            if w.projected_exhaustion(now).is_some()
-                && best.is_none_or(|(_, b)| w.exhausts_before(b, now))
-            {
-                best = Some((source.agent, w));
-            }
-        }
-    }
-    best
+/// run out first at the pace they had when read.
+fn stale_binding(sources: &[UsageSource], now: Unix) -> Option<Projection<'_>> {
+    first_to_run_out(
+        sources
+            .iter()
+            .filter(|s| !s.windows.is_empty() && !s.is_current(now))
+            .flat_map(|s| s.projections(now)),
+    )
 }
 
 /// The lines under the headline: what it leaves out. `shown` are the sources
-/// the filter shows, `all` every source that answered.
+/// the filter shows, `all` every source that answered. Windows are compared
+/// by the absolute time each runs out, from when its value was read.
 /// - A shown source with old values: the headline judges by the current ones
 ///   only, and an old value that would run out sooner is named.
 /// - A filter that hides the window that runs out first overall names it.
@@ -133,29 +128,29 @@ pub fn summary_notes(
         .map(|s| s.agent.display())
         .collect();
     if !old.is_empty() {
-        let sooner = stale_binding(shown, now)
-            .filter(|(_, w)| current.is_none_or(|(_, c)| w.exhausts_before(c, now)));
+        let sooner =
+            stale_binding(shown, now).filter(|p| current.is_none_or(|c| p.runs_out_before(&c)));
         notes.push(match sooner {
-            Some((agent, w)) => format!(
+            Some(p) => format!(
                 "取得できた値のみで判定。古い値の {} {} は、{}",
-                agent.display(),
-                w.label,
-                format::exhaustion(w, now, tz).unwrap_or_default()
+                p.agent.display(),
+                p.window.label,
+                format::exhaustion(p.window, p.observed, now, tz).unwrap_or_default()
             ),
             None => format!("取得できた値のみで判定（{} は古い値）", old.join("・")),
         });
     }
     if let AgentFilter::One(agent) = filter
-        && let Some((other, w)) = binding_window(all, now)
-        && other != agent
-        && current.is_none_or(|(_, c)| w.exhausts_before(c, now))
+        && let Some(p) = binding_window(all, now)
+        && p.agent != agent
+        && current.is_none_or(|c| p.runs_out_before(&c))
     {
         let mut text = format!(
             "絞り込み外の {} {} が先に上限に達します",
-            other.display(),
-            w.label
+            p.agent.display(),
+            p.window.label
         );
-        if let Some(ex) = format::exhaustion(w, now, tz) {
+        if let Some(ex) = format::exhaustion(p.window, p.observed, now, tz) {
             text.push_str(&format!("（{ex}）"));
         }
         text.push_str(" · 「全体」で表示");
@@ -164,10 +159,11 @@ pub fn summary_notes(
     notes
 }
 
-/// "ペース超過 +27% · このペースだと11/27(木)に上限" when over pace.
-pub fn pace_line(w: &UsageWindow, now: Unix, tz: &dyn Tz) -> Option<String> {
-    let mut text = format::over_pace(w, now)?;
-    if let Some(ex) = format::exhaustion(w, now, tz) {
+/// "ペース超過 +27% · このペースだと11/27(木)に上限" when the value read
+/// at `observed` was over pace then.
+pub fn pace_line(w: &UsageWindow, observed: Unix, now: Unix, tz: &dyn Tz) -> Option<String> {
+    let mut text = format::over_pace(w, observed)?;
+    if let Some(ex) = format::exhaustion(w, observed, now, tz) {
         text.push_str(" · ");
         text.push_str(&ex);
     }
@@ -455,9 +451,11 @@ fn card(tree: &mut UiTree, parent: WidgetId, s: &UsageSource, now: Unix, tz: &dy
         .iter()
         .position(|w| w.label == "7d" || w.id.ends_with("7d"))
         .or(s.windows.len().checked_sub(1));
+    // Pace and forecast are those the values had when read.
+    let observed = s.observed_at(now);
     for (i, w) in s.windows.iter().enumerate() {
-        let severity = w.severity(now);
-        let pace = pace_line(w, now, tz);
+        let severity = w.severity(observed);
+        let pace = pace_line(w, observed, now, tz);
         let reset = format::resets_in(w.resets_at, now, tz);
         row.gauge(
             tree,
@@ -466,7 +464,7 @@ fn card(tree: &mut UiTree, parent: WidgetId, s: &UsageSource, now: Unix, tz: &dy
                 label: &w.label,
                 indent: 0.0,
                 used: w.used_percent,
-                tick: w.elapsed_fraction(now),
+                tick: w.elapsed_fraction(observed),
                 severity,
                 reset: &reset,
                 pace: pace.as_deref(),
@@ -822,19 +820,16 @@ fn history_card(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Vec<Widge
             }),
         );
         heading(tree, column, kind_title(kind));
-        let mut chart = Chart::line(labels.clone())
-            .range(0.0, 100.0)
-            .format(|v| format!("{v:.0}%"))
-            .height(HISTORY_MIN_HEIGHT);
-        for (s, hue) in of_kind.iter().zip(hues) {
-            chart = chart.series(
-                ChartSeries::new(
-                    s.label.clone(),
-                    bin_series(s, &bins, input.range.1, super::MAX_GAP),
-                )
-                .color(series::mark(&theme, hue)),
-            );
-        }
+        let lines = of_kind
+            .iter()
+            .zip(hues)
+            .map(|(s, hue)| HistorySeries {
+                name: s.label.clone(),
+                values: bin_series(s, &bins, input.range.1, super::MAX_GAP),
+                color: series::mark(&theme, hue),
+            })
+            .collect();
+        let chart = HistoryChart::new(labels.clone(), lines, HISTORY_MIN_HEIGHT);
         let id = tree.insert(Some(column), chart);
         tree.set_accessible_label(id, format!("制限の推移 {}", kind_title(kind)));
         charts.push(id);

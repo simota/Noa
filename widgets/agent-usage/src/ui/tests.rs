@@ -252,7 +252,8 @@ fn pace_tick_and_over_pace_line_appear_when_ahead() {
     // 5h and 7d both have a length and a reset: both carry the tick.
     assert_eq!(gauges.len(), 2);
     let tick = gauges[1].1.unwrap();
-    assert!((tick - codex.elapsed_fraction(now).unwrap()).abs() < 1e-9);
+    let observed = sources[1].observed_at(now);
+    assert!((tick - codex.elapsed_fraction(observed).unwrap()).abs() < 1e-9);
     assert!((tick - 0.4).abs() < 0.01);
     let labels = card_labels(&screen, Agent::Codex);
     let line = labels
@@ -373,10 +374,11 @@ fn summary_names_the_binding_window() {
     let tz = demo::tz();
     let screen = demo_screen();
     let summary = summary_of(&screen);
-    let codex = &demo::sources(now)[1].windows[1];
+    let sources = demo::sources(now);
+    let codex = &sources[1].windows[1];
     let expected = format!(
         "Codex 7d 56% · {}",
-        format::exhaustion(codex, now, &tz).unwrap()
+        format::exhaustion(codex, sources[1].observed_at(now), now, &tz).unwrap()
     );
     assert_eq!(summary, expected);
     assert!(summary.starts_with("Codex 7d 56% · このペースだと"));
@@ -405,11 +407,13 @@ fn the_headline_says_it_judges_by_current_values_and_names_an_older_sooner_one()
     let parts = summary_parts(&screen);
     assert_eq!(parts[0], limits::RUNS_OUT_FIRST);
     // Antigravity's values are old; at their pace Gemini 5h runs out before
-    // Codex 7d, the headline's window.
+    // Codex 7d, the headline's window. Read 12 min ago 2 h 48 min into its
+    // 5 h at 72 %, it is full 3 h 53 min in: 53 min from now (not the 1 h 10
+    // min a re-projection from now would give).
     assert!(
         has(
             &parts,
-            "取得できた値のみで判定。古い値の Antigravity Gemini 5h は、このペースだと1時間10分後に上限"
+            "取得できた値のみで判定。古い値の Antigravity Gemini 5h は、このペースだと53分後に上限"
         ),
         "{parts:?}"
     );
@@ -1614,4 +1618,89 @@ fn question_mark_shows_the_keys_and_escape_hides_them() {
     assert!(!screen.explorer.open);
     key(&mut screen, &mut text, '/');
     assert!(screen.explorer.open);
+}
+
+/// The size of every glyph drawn inside `rect`.
+fn glyph_sizes_in(tree: &UiTree, text: &TextStore, rect: noa_gpui_scene::Rect) -> Vec<f32> {
+    use noa_gpui_scene::DrawCommand;
+    tree.display_list()
+        .commands()
+        .iter()
+        .filter_map(|c| match c {
+            DrawCommand::Text {
+                rect: r, layout, ..
+            } if r.x >= rect.x - 0.5
+                && r.right() <= rect.right() + 0.5
+                && r.y >= rect.y - 0.5
+                && r.bottom() <= rect.bottom() + 0.5 =>
+            {
+                Some(*layout)
+            }
+            _ => None,
+        })
+        .flat_map(|layout| {
+            text.layouts()
+                .buffer(layout)
+                .layout_runs()
+                .flat_map(|run| run.glyphs.iter().map(|g| g.font_size))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn the_history_charts_draw_every_word_in_the_note_role() {
+    let tall = Size::new(1280.0, 1300.0);
+    let (screen, _, text) = screen_at(demo::sources(demo::now()), Prefs::default(), tall);
+    assert_eq!(screen.history_charts.len(), 2, "a 5h and a 7d chart");
+    for id in &screen.history_charts {
+        // Legend, value axis and time axis.
+        let sizes = glyph_sizes_in(&screen.tree, &text, window_rect(&screen.tree, *id));
+        assert!(sizes.len() > 20, "{sizes:?}");
+        assert!(
+            sizes
+                .iter()
+                .all(|s| *s == crate::chrome::text::Text::Note.size()),
+            "{sizes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_history_chart_is_read_and_its_lines_toggled_from_the_keyboard() {
+    use super::history_chart::HistoryChart;
+    let tall = Size::new(1280.0, 1300.0);
+    let (mut screen, _, mut text) = screen_at(demo::sources(demo::now()), Prefs::default(), tall);
+    let chart = screen.history_charts[0];
+    let readout = |screen: &AgentUsage| {
+        screen
+            .tree
+            .get::<HistoryChart>(chart)
+            .unwrap()
+            .readout()
+            .map(|(label, values)| (label, values.len()))
+    };
+    screen.tree.set_focus(Some(chart));
+    let key = |key| Event::KeyDown {
+        key,
+        modifiers: Modifiers::default(),
+    };
+    assert_eq!(readout(&screen), None);
+    screen.dispatch(key(Key::End), &mut text);
+    let (last, lines) = readout(&screen).expect("End inspects the last time");
+    assert!(!last.is_empty());
+    assert_eq!(lines, 3, "Claude, Codex and agy 5h");
+    screen.dispatch(key(Key::ArrowLeft), &mut text);
+    assert_ne!(readout(&screen).unwrap().0, last);
+    // 1 and 2 switch tabs; the third line is toggled by 3.
+    screen.dispatch(key(Key::Char('3')), &mut text);
+    let c = screen.tree.get::<HistoryChart>(chart).unwrap();
+    assert!(!c.is_series_visible(2) && c.is_series_visible(0));
+    assert_eq!(
+        readout(&screen).unwrap().1,
+        2,
+        "a hidden line leaves the readout"
+    );
+    screen.dispatch(key(Key::Escape), &mut text);
+    assert_eq!(readout(&screen), None);
 }

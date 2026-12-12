@@ -753,6 +753,8 @@ impl Competition {
                 Some(tabs),
                 Button::new("解除").control_size(ControlSize::Small),
             );
+            self.tree
+                .set_accessible_label(clear, format!("{part} の絞込を解除"));
             self.actions.push((clear, Action::ClearPartFilter));
         }
         match self.tab {

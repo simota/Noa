@@ -230,6 +230,14 @@ pub(super) fn insert(
                         Button::new(format!("{} [{}]", file.rel_path, file.kind.label()))
                             .control_size(ControlSize::Small),
                     );
+                    tree.set_accessible_label(
+                        btn,
+                        format!(
+                            "{part} の {} を開く（{}）",
+                            file.rel_path,
+                            file.kind.label()
+                        ),
+                    );
                     actions.push((
                         btn,
                         Action::OpenArtifact {

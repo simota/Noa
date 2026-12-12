@@ -497,6 +497,10 @@ pub(super) fn insert(
         let remove = tree.insert(Some(top), small("削除").tooltip(why));
         tree.set_accessible_label(remove, format!("{} を削除", c.id));
         tree.set_enabled(remove, can_remove);
+        if !can_remove {
+            // Why it is off, in the card: a disabled button's tooltip may never show.
+            note(tree, box_, why);
+        }
         actions.push((remove, Action::RemoveCriterion(c.id.clone())));
         let (statement_text, how_text) = editor
             .drafts

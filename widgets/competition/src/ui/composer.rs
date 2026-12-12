@@ -162,11 +162,20 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     }
 }
 
-pub(super) fn sync(tree: &mut UiTree, parts: &mut Parts, session: &Session, text: &mut TextStore) {
-    // While held, Return belongs to the explicit next-round action.
+/// Keeps the composer to `session`. Return sends only when `takes_return`
+/// (no confirmation is on screen) and the competition neither ended nor
+/// waits to continue: held, Return belongs to the next-round action.
+pub(super) fn sync(
+    tree: &mut UiTree,
+    parts: &mut Parts,
+    session: &Session,
+    takes_return: bool,
+    text: &mut TextStore,
+) {
+    let default = takes_return && !session.closed && !session.waits_to_continue();
     tree.update::<Button, _>(parts.send, |button, cx| {
         let existing = std::mem::replace(button, Button::new("送信"));
-        *button = existing.default_button(!session.closed && !session.waits_to_continue());
+        *button = existing.default_button(default);
         cx.request_paint();
     });
     if parts.built_for.as_deref() == Some(session.id.as_str()) {

@@ -2033,3 +2033,63 @@ fn flow_settings_leave_no_stage_drawn_as_selected() {
         );
     }
 }
+
+fn press(screen: &mut WorkflowScreen, text: &mut TextStore, keys: &[Key]) {
+    for key in keys {
+        screen.dispatch(
+            Event::KeyDown {
+                key: *key,
+                modifiers: Modifiers::default(),
+            },
+            text,
+        );
+    }
+}
+
+#[test]
+fn switching_panes_from_the_keyboard_keeps_focus_on_the_switch() {
+    let size = Size::new(720.0, 640.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(size, &mut text);
+    assert!(screen.narrow && !screen.detail_only);
+    screen.tree.set_focus(screen.pane_switch);
+    press(&mut screen, &mut text, &[Key::ArrowRight, Key::Space]);
+    screen.prepare(size, &mut text);
+    assert!(screen.detail_only);
+    assert!(screen.pane_switch.is_some());
+    assert_eq!(screen.tree.focused(), screen.pane_switch);
+    press(&mut screen, &mut text, &[Key::ArrowLeft, Key::Space]);
+    screen.prepare(size, &mut text);
+    assert!(!screen.detail_only);
+    assert_eq!(screen.tree.focused(), screen.pane_switch);
+}
+
+#[test]
+fn choosing_a_zoom_keeps_focus_on_the_zoom_control() {
+    let narrow = Size::new(720.0, 640.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(narrow, &mut text);
+    let menu = screen.menus[0].0;
+    screen.tree.set_focus(Some(menu));
+    let before = screen.zoom;
+    press(
+        &mut screen,
+        &mut text,
+        &[Key::Space, Key::ArrowDown, Key::ArrowDown, Key::Enter],
+    );
+    screen.prepare(narrow, &mut text);
+    assert_ne!(screen.zoom, before, "a zoom was chosen");
+    let menu = screen.menus[0].0;
+    assert_eq!(screen.tree.focused(), Some(menu));
+
+    let wide = Size::new(1280.0, 800.0);
+    let (mut screen, mut text) = prepared("approval");
+    screen.prepare(wide, &mut text);
+    let larger = action_id(&screen, |a| *a == Action::Zoom(0.1)).unwrap();
+    screen.tree.set_focus(Some(larger));
+    press(&mut screen, &mut text, &[Key::Space]);
+    screen.prepare(wide, &mut text);
+    assert!((screen.zoom - 1.0).abs() < 0.001);
+    let larger = action_id(&screen, |a| *a == Action::Zoom(0.1)).unwrap();
+    assert_eq!(screen.tree.focused(), Some(larger));
+}

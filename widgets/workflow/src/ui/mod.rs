@@ -185,7 +185,7 @@ struct AnswerTarget {
     input_sequence: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Field {
     Title,
     Instruction,
@@ -218,6 +218,19 @@ struct Form {
     cost: String,
     agent: AgentChoice,
     dirty: bool,
+}
+
+/// The control that had keyboard focus, named by what it stands for rather
+/// than by its widget, so the same control can take focus back once the part
+/// of the window it lives in is built again.
+#[derive(Clone, PartialEq)]
+enum Focused {
+    Views,
+    Panes,
+    /// The `n`th control, in build order, that triggers the action.
+    Action(Action, usize),
+    Menu(Vec<Action>),
+    Field(Field, std::ops::Range<usize>),
 }
 
 struct Drag {
@@ -1133,7 +1146,90 @@ impl WorkflowScreen {
         format!("{}%", (self.zoom * 100.0).round() as u32)
     }
 
+    /// What has keyboard focus now, if it is a control this screen builds.
+    fn focused_control(&self) -> Option<Focused> {
+        let id = self.tree.focused()?;
+        if Some(id) == self.views {
+            return Some(Focused::Views);
+        }
+        if Some(id) == self.pane_switch {
+            return Some(Focused::Panes);
+        }
+        if let Some(index) = self.actions.iter().position(|(widget, _)| *widget == id) {
+            let action = &self.actions[index].1;
+            let nth = self.actions[..index]
+                .iter()
+                .filter(|(_, other)| other == action)
+                .count();
+            return Some(Focused::Action(action.clone(), nth));
+        }
+        if let Some((_, actions)) = self.menus.iter().find(|(widget, _)| *widget == id) {
+            return Some(Focused::Menu(actions.clone()));
+        }
+        let (_, field) = self.fields.iter().find(|(widget, _)| *widget == id)?;
+        let selection = self
+            .tree
+            .get::<TextField>(id)
+            .map(TextField::selection)
+            .or_else(|| self.tree.get::<TextArea>(id).map(TextArea::selection))
+            .unwrap_or(0..0);
+        Some(Focused::Field(field.clone(), selection))
+    }
+
+    /// Gives focus back to the control that had it, when building lost it.
+    /// Focus a build placed on purpose (a confirmation's cancel) is kept.
+    fn refocus(&mut self, before: Option<Focused>) {
+        if self.tree.focused().is_some() {
+            return;
+        }
+        let id = match before {
+            None => None,
+            Some(Focused::Views) => self.views,
+            Some(Focused::Panes) => self.pane_switch,
+            Some(Focused::Action(action, nth)) => self
+                .actions
+                .iter()
+                .filter(|(_, other)| *other == action)
+                .nth(nth)
+                .map(|(id, _)| *id),
+            Some(Focused::Menu(actions)) => self
+                .menus
+                .iter()
+                .find(|(_, other)| *other == actions)
+                .map(|(id, _)| *id),
+            Some(Focused::Field(field, selection)) => {
+                let id = self
+                    .fields
+                    .iter()
+                    .find(|(_, other)| *other == field)
+                    .map(|(id, _)| *id);
+                if let Some(id) = id {
+                    if self.tree.get::<TextField>(id).is_some() {
+                        self.tree
+                            .update::<TextField, _>(id, |f, cx| f.select(cx, selection));
+                    } else if self.tree.get::<TextArea>(id).is_some() {
+                        self.tree
+                            .update::<TextArea, _>(id, |f, cx| f.select(cx, selection));
+                    }
+                }
+                id
+            }
+        };
+        if let Some(id) = id {
+            self.tree.set_focus(Some(id));
+        }
+    }
+
+    /// Builds the view bar's tools and the body again. The control that had
+    /// focus keeps it: the pane switch after switching panes, the zoom after
+    /// choosing a zoom.
     fn build_body(&mut self, text: &mut TextStore) {
+        let focused = self.focused_control();
+        self.build_body_parts(text);
+        self.refocus(focused);
+    }
+
+    fn build_body_parts(&mut self, text: &mut TextStore) {
         self.sync_views(text);
         self.clear(self.header.toolbar, text);
         self.clear(self.header.panes, text);

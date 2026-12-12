@@ -93,7 +93,7 @@ pub fn past() -> Vec<Listed> {
         listed("comp-2", false),
         Listed {
             dir: PathBuf::from("/demo/comp-1"),
-            summary: Err("events.jsonl line 4 is damaged: EOF while parsing".into()),
+            summary: Err("記録 events.jsonl の 4 行目が壊れています（EOF while parsing）".into()),
         },
     ]
 }

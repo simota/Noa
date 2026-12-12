@@ -31,6 +31,7 @@ pub(super) fn insert(
                 Some(row),
                 button("ペインを開く", Emphasis::Quiet).control_size(ControlSize::Small),
             );
+            tree.set_accessible_label(btn, format!("{} のペインを Noa で開く", who(session, part)));
             actions.push((btn, Action::FocusPane(part.clone())));
         }
     };
@@ -46,6 +47,14 @@ pub(super) fn insert(
             },
             expanded,
         ),
+    );
+    tree.set_accessible_label(
+        details,
+        if expanded {
+            "スコアの詳細を閉じる"
+        } else {
+            "スコアの詳細を表示"
+        },
     );
     actions.push((details, Action::ToggleScoreDetails));
     let list = scroll_column(tree, host, 10.0);
@@ -106,7 +115,16 @@ pub(super) fn insert(
             caption(tree, card, setup);
         }
         if session.is_panel() {
-            panel_scores(tree, top, card, session, part, &score_hist, expanded);
+            panel_scores(
+                tree,
+                top,
+                card,
+                session,
+                part,
+                &score_hist,
+                expanded,
+                actions,
+            );
         } else if let Some(&(_, score)) = score_hist.last() {
             tag(tree, top, super::score_text(score), Tone::Neutral);
         } else {
@@ -143,10 +161,15 @@ pub(super) fn insert(
                     if is_selected {
                         "絞込を解除"
                     } else {
-                        "絞込"
+                        "この案だけ表示"
                     },
                     Emphasis::Quiet,
                 )
+                .tooltip(if is_selected {
+                    "比較・タイムライン・マップに全員の案を戻します"
+                } else {
+                    "比較・タイムライン・マップをこの参加者の案だけにします"
+                })
                 .control_size(ControlSize::Small)
                 .selected(is_selected),
             );
@@ -248,6 +271,7 @@ fn panel_scores(
     part: &PartId,
     score_hist: &[(RoundNo, u8)],
     expanded: bool,
+    actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let label = |no: RoundNo| {
         session
@@ -282,6 +306,20 @@ fn panel_scores(
                 format!("審判間の差 {}", panel.spread()),
                 Tone::Warning,
             );
+            let open = tree.insert(
+                Some(row),
+                button("審判別の評価", Emphasis::Quiet)
+                    .tooltip(super::judge::spread_hint())
+                    .control_size(ControlSize::Small),
+            );
+            tree.set_accessible_label(
+                open,
+                format!(
+                    "{part} の R{last} の審判別の評価を表示（審判間の差 {}）",
+                    panel.spread()
+                ),
+            );
+            actions.push((open, Action::ShowJudgeDetails(last)));
         } else if expanded {
             super::note(tree, card, judge_line(session, &panel));
         }

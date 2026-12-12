@@ -81,6 +81,8 @@ pub enum Action {
     ToggleScoreDetails,
     ToggleTools,
     ToggleJudgeDetails(RoundNo),
+    /// Opens the judge board's scores by judge of that round.
+    ShowJudgeDetails(RoundNo),
     ToggleEntryDetails(PartId),
     SelectRound(RoundNo),
     FilterPart(PartId),
@@ -124,6 +126,8 @@ pub enum Action {
     ResumePast(PathBuf),
     /// Fills the start form with a stored competition's settings.
     RematchPast(PathBuf),
+    /// Shows the folder of a stored competition that cannot be read.
+    RevealPast(PathBuf),
     /// Leaves the competition on screen for a clean start view.
     NewCompetition,
     /// Leaves the competition on screen for the start view, filled with
@@ -1238,6 +1242,10 @@ impl Competition {
                 }
                 self.rebuild(text);
             }
+            Action::ShowJudgeDetails(round) => {
+                self.judge_details.insert(round);
+                self.rebuild(text);
+            }
             Action::ToggleEntryDetails(part) => {
                 if !self.entry_details.remove(&part) {
                     self.entry_details.insert(part);
@@ -1333,6 +1341,7 @@ impl Competition {
                 }
                 let body = composer::text(&self.tree, &self.composer);
                 if body.is_empty() {
+                    self.toast("追加指示の本文が空です");
                     return;
                 }
                 let (_, to) = composer::recipient(&self.tree, &self.composer, session);
@@ -1388,6 +1397,10 @@ impl Competition {
                 }
                 self.render_auto(text);
             }
+            Action::RevealPast(dir) => match self.source {
+                Source::Demo => self.toast("デモ表示ではフォルダを開けません"),
+                Source::Live(_) | Source::Snapshot => self.open_in_os(&dir),
+            },
             Action::RematchPast(dir) => match self.load_stored(&dir) {
                 Ok((session, _)) => {
                     // A rematch is staffed by hand unless assigned again.
@@ -3103,6 +3116,62 @@ mod tests {
         report(&mut screen, &tx, found(&[AgentKind::Codex]), &mut text);
         let panel = start::read(&screen.tree, &screen.start).panel;
         assert_eq!(kinds_of(&panel), [AgentKind::Codex, AgentKind::Codex]);
+    }
+
+    #[test]
+    fn the_winner_banner_offers_adoption_or_says_why_it_cannot() {
+        let mut session = crate::demo::session();
+        session.winner = Some(PartId::new("claude"));
+        session.closed = true;
+        let screen = Competition::build(
+            Source::Demo,
+            Link::Live,
+            Some(Arc::new(session.clone())),
+            None,
+        );
+        let right = texts_under(&screen.tree, screen.right_host);
+        assert!(
+            right
+                .iter()
+                .any(|t| t.starts_with("参照ディレクトリなしで開始したため")),
+            "{right:?}"
+        );
+        assert!(
+            !actions(&screen)
+                .iter()
+                .any(|a| matches!(a, Action::Adopt { .. }))
+        );
+
+        session.workdir = Some(PathBuf::from("/repos/roastery"));
+        let screen = Competition::build(Source::Demo, Link::Live, Some(Arc::new(session)), None);
+        let adopt = widget_for(
+            &screen,
+            &Action::Adopt {
+                winner: PartId::new("claude"),
+                agent: AgentKind::Codex,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            screen.tree.get::<Button>(adopt).unwrap().label(),
+            "codex で採用"
+        );
+        assert_eq!(
+            screen.tree.accessible_label(adopt),
+            Some("codex に claude の案を roastery へ取り込ませる")
+        );
+    }
+
+    #[test]
+    fn an_empty_intervention_says_so() {
+        let (mut screen, link, mut text) = live_running();
+        screen.handle_action(Action::Send, &mut text);
+        assert!(commands(&link).is_empty());
+        assert!(
+            toasts(&screen)
+                .iter()
+                .any(|t| t == "追加指示の本文が空です")
+        );
     }
 
     #[test]

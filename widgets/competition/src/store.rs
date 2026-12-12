@@ -281,9 +281,12 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::Io(e) => write!(f, "{e}"),
             StoreError::Corrupt { line, error } => {
-                write!(f, "{EVENTS_FILE} line {line} is damaged: {error}")
+                write!(
+                    f,
+                    "記録 {EVENTS_FILE} の {line} 行目が壊れています（{error}）"
+                )
             }
-            StoreError::Reduce(e) => write!(f, "{EVENTS_FILE} does not fold: {e}"),
+            StoreError::Reduce(e) => write!(f, "記録 {EVENTS_FILE} を組み立てられません（{e}）"),
             StoreError::Busy => f.write_str("別のウィンドウで実行中です"),
             StoreError::MaybeRunning => write!(
                 f,

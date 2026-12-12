@@ -418,7 +418,11 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         )
         .min_lines(3),
     );
-    caption(tree, card, "参照ディレクトリ（任意・リポジトリ）");
+    caption(
+        tree,
+        card,
+        "参照ディレクトリ（任意・リポジトリ。空欄のときは優勝案をリポジトリに採用できません）",
+    );
     let workdir = tree.insert(
         Some(card),
         TextField::new("空欄: コンペ専用フォルダ。例: ~/repos/my-app", 572.0),
@@ -428,7 +432,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Label::new(
             "各参加者の成果物は専用フォルダ（.noa/competitions/<id>/entries/<panel>/）に分離出力されます（git には載りません）。",
         )
-        .font_size(crate::appearance::font(11.0))
+        .font_size(crate::chrome::text::Text::Note.size())
         .color(Role::Muted)
         .wrap(true),
     );
@@ -523,7 +527,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
              ほかの審判は採点だけを行います。審判は毎ラウンド全員が採点し、\
              各参加者のスコアは審判の平均点になります",
         )
-        .font_size(crate::appearance::font(11.0))
+        .font_size(crate::chrome::text::Text::Note.size())
         .color(Role::Muted)
         .wrap(true),
     );
@@ -559,7 +563,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     tree.insert(
         Some(panel_foot),
         Label::new("同じエージェントの2体目以降は claude-2, claude-3 … として参加します")
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::chrome::text::Text::Note.size())
             .color(Role::Muted),
     );
 
@@ -1043,11 +1047,11 @@ pub(super) fn rebuild_past(
     }
     let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
     for listed in past {
+        // What it is above what can be done with it: the buttons never
+        // squeeze the request into a column of single characters.
         let row = tree.insert(
             Some(parts.past),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(10.0)),
+            Container::column().gap(crate::appearance::space(6.0)),
         );
         let info = tree.insert(
             Some(row),
@@ -1069,7 +1073,7 @@ pub(super) fn rebuild_past(
                 tree.insert(
                     Some(info),
                     Label::new(dir_name(&listed.dir))
-                        .font_size(crate::appearance::font(12.5))
+                        .font_size(crate::chrome::text::Text::Heading.size())
                         .weight(600),
                 );
                 let state = tree.insert(
@@ -1077,7 +1081,14 @@ pub(super) fn rebuild_past(
                     Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
                 );
                 tag(tree, state, "読み込み失敗", Tone::Critical);
-                super::note(tree, info, format!("読めません: {why}"));
+                super::note(tree, info, why.clone());
+                let reveal = tree.insert(Some(row), Container::wrapping_row(6.0, 6.0));
+                let reveal = tree.insert(Some(reveal), small("フォルダを開く"));
+                tree.set_accessible_label(
+                    reveal,
+                    format!("読み込めない {} のフォルダを開く", dir_name(&listed.dir)),
+                );
+                actions.push((reveal, Action::RevealPast(listed.dir.clone())));
                 continue;
             }
         };
@@ -1100,44 +1111,41 @@ pub(super) fn rebuild_past(
         tree.insert(
             Some(info),
             Label::new(excerpt(&summary.request))
-                .font_size(crate::appearance::font(12.5))
+                .font_size(crate::chrome::text::Text::Heading.size())
                 .weight(600)
                 .wrap(true),
         );
         super::note(tree, info, summary.contestants.join(" · "));
 
-        let buttons = tree.insert(
-            Some(row),
-            Container::row().gap(crate::appearance::space(6.0)),
-        );
+        let buttons = tree.insert(Some(row), Container::wrapping_row(6.0, 6.0));
         let dir: PathBuf = listed.dir.clone();
+        let subject = excerpt(&summary.request);
         let open = if !summary.closed && !summary.busy && !summary.maybe_running {
             let resume = tree.insert(Some(buttons), small("再開"));
             tree.set_accessible_label(
                 resume,
-                format!(
-                    "{} を再開（エージェントが起動します）",
-                    excerpt(&summary.request)
-                ),
+                format!("{subject} を再開（エージェントが起動します）"),
             );
             (resume, Action::ResumePast(dir.clone()))
         } else {
-            let label = if summary.closed { "開く" } else { "閲覧" };
-            (
-                tree.insert(Some(buttons), small(label)),
-                Action::OpenPast(dir.clone()),
-            )
+            let show = tree.insert(Some(buttons), small("表示"));
+            tree.set_accessible_label(show, format!("{subject} を表示（読み取り専用）"));
+            (show, Action::OpenPast(dir.clone()))
         };
         actions.push(open);
         // A competition that ran all its rounds goes on with more.
         if summary.closed && summary.extendable && !summary.busy && !summary.maybe_running {
             for by in super::EXTEND_BY {
-                let more = tree.insert(Some(buttons), small(&format!("+{by}")));
-                tree.set_accessible_label(more, format!("ラウンドを {by} 追加して再開"));
+                let more = tree.insert(Some(buttons), small(&format!("+{by} ラウンド")));
+                tree.set_accessible_label(
+                    more,
+                    format!("{subject} にラウンドを {by} 追加して再開"),
+                );
                 actions.push((more, Action::ExtendPast(dir.clone(), by)));
             }
         }
         let rematch = tree.insert(Some(buttons), small("リマッチ"));
+        tree.set_accessible_label(rematch, format!("{subject} と同じ設定でフォームを埋める"));
         actions.push((rematch, Action::RematchPast(dir)));
     }
 }

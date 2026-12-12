@@ -274,6 +274,14 @@ pub(super) fn insert(
                     expanded,
                 ),
             );
+            tree.set_accessible_label(
+                details,
+                if expanded {
+                    format!("{part} の根拠・提出レポートを閉じる")
+                } else {
+                    format!("{part} の根拠・提出レポートを表示")
+                },
+            );
             actions.push((details, Action::ToggleEntryDetails(part.clone())));
             if expanded {
                 caption(tree, col, "提出レポート");

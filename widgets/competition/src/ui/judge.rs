@@ -33,7 +33,14 @@ pub(super) fn insert(
     let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
     spacer(tree, header);
     let tools = tree.insert(Some(header), small("操作").selected(tools_expanded));
-    tree.set_accessible_label(tools, "結果の出力・コンペの操作を表示");
+    tree.set_accessible_label(
+        tools,
+        if tools_expanded {
+            "結果の出力・コンペの操作を閉じる"
+        } else {
+            "結果の出力・コンペの操作を表示"
+        },
+    );
     actions.push((tools, Action::ToggleTools));
 
     // Keep the opened controls beside their toggle, independent of the
@@ -64,13 +71,6 @@ pub(super) fn insert(
             let button = tree.insert(Some(tools), small(label));
             actions.push((button, action));
         }
-        if can_act && session.workdir.is_none() {
-            note(
-                tree,
-                group,
-                "優勝案の採用には、開始時に参照ディレクトリを指定してください",
-            );
-        }
         Some(tools)
     } else {
         None
@@ -94,21 +94,47 @@ pub(super) fn insert(
             .radius(8.0),
         );
         tag(tree, banner, format!("優勝: {winner}"), Tone::Success);
-        if can_act && session.workdir.is_some() && !agents.is_empty() {
-            let adopt = tree.insert(
-                Some(banner),
-                Container::wrapping_row(6.0, 6.0).align_items(AlignItems::CENTER),
-            );
-            caption(tree, adopt, "優勝案を採用:");
-            for &kind in agents {
-                let button = tree.insert(Some(adopt), small(kind.command()));
-                actions.push((
-                    button,
-                    Action::Adopt {
-                        winner: winner.clone(),
-                        agent: kind,
-                    },
-                ));
+        // Adopting needs the repository the competition was started on;
+        // without one the banner says why instead of offering nothing.
+        let repo = session
+            .workdir
+            .as_ref()
+            .and_then(|dir| dir.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        match (&repo, agents.is_empty()) {
+            _ if !can_act => {}
+            (None, _) => note(
+                tree,
+                banner,
+                "参照ディレクトリなしで開始したため、優勝案をリポジトリに採用できません。成果物は「操作」の比較ビューアーから開けます",
+            ),
+            (Some(_), true) => note(tree, banner, "採用を任せられるエージェントが見つかりません"),
+            (Some(repo), false) => {
+                let adopt = tree.insert(
+                    Some(banner),
+                    Container::wrapping_row(6.0, 6.0).align_items(AlignItems::CENTER),
+                );
+                caption(tree, adopt, format!("優勝案を {repo} に採用:"));
+                for &kind in agents {
+                    let command = kind.command();
+                    let button = tree.insert(
+                        Some(adopt),
+                        small(&format!("{command} で採用")).tooltip(format!(
+                            "{command} が {winner} の案を {repo} に取り込みます"
+                        )),
+                    );
+                    tree.set_accessible_label(
+                        button,
+                        format!("{command} に {winner} の案を {repo} へ取り込ませる"),
+                    );
+                    actions.push((
+                        button,
+                        Action::Adopt {
+                            winner: winner.clone(),
+                            agent: kind,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -182,17 +208,33 @@ pub(super) fn insert(
         note(tree, card, ranks.join(" · "));
         if panel {
             let expanded = expanded_rounds.contains(&round.no);
+            let split = outcome.ranking.iter().any(|part| {
+                session
+                    .panel_scores(round.no, part)
+                    .is_some_and(|scores| scores.spread() >= SPREAD_WARN)
+            });
             let details = tree.insert(Some(card), Container::row().align_items(AlignItems::CENTER));
-            let details = tree.insert(
-                Some(details),
-                disclosure(
-                    if expanded {
-                        "審判別の詳細を閉じる"
-                    } else {
-                        "審判別の評価"
-                    },
-                    expanded,
-                ),
+            let toggle = disclosure(
+                if expanded {
+                    "審判別の詳細を閉じる"
+                } else {
+                    "審判別の評価"
+                },
+                expanded,
+            );
+            let toggle = if split {
+                toggle.tooltip(spread_hint())
+            } else {
+                toggle
+            };
+            let details = tree.insert(Some(details), toggle);
+            tree.set_accessible_label(
+                details,
+                if expanded {
+                    format!("R{} の審判別の評価を閉じる", round.no)
+                } else {
+                    format!("R{} の審判別の評価を表示", round.no)
+                },
             );
             actions.push((details, Action::ToggleJudgeDetails(round.no)));
             if expanded {
@@ -320,6 +362,13 @@ fn panel_details(tree: &mut UiTree, card: WidgetId, session: &Session, round: &R
             Text::Body.label(card_out.overview.clone()).wrap(true),
         );
     }
+}
+
+/// What a large spread between the judges means, and where to look.
+pub(super) fn spread_hint() -> String {
+    format!(
+        "審判の採点が {SPREAD_WARN} 点以上割れています。審判別の評価で各審判の点と総評を確認してください"
+    )
 }
 
 /// Whether `round` still waits for the lead's verdict: asked for, not in,

@@ -170,7 +170,7 @@ pub(super) fn insert(
                 tree.insert(
                     Some(body),
                     Label::new(session.request.clone())
-                        .font_size(crate::appearance::font(12.5))
+                        .font_size(crate::chrome::text::Text::Heading.size())
                         .weight(600)
                         .wrap(true)
                         .max_lines(3),
@@ -190,7 +190,7 @@ pub(super) fn insert(
                         "ラウンド {}{limit} · {state}",
                         session.rounds.len()
                     ))
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(crate::chrome::text::Text::Note.size())
                     .color(Role::Muted),
                 );
             }
@@ -227,7 +227,7 @@ pub(super) fn insert(
                 tree.insert(
                     Some(row),
                     Label::new(format!("提出 {count}件"))
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::chrome::text::Text::Note.size())
                         .color(Role::Muted),
                 );
             }
@@ -272,7 +272,7 @@ pub(super) fn insert(
                     tree.insert(
                         Some(body),
                         Label::new(format!("審判: {strengths}"))
-                            .font_size(crate::appearance::font(10.5))
+                            .font_size(crate::chrome::text::Text::Note.size())
                             .color(Role::Muted)
                             .truncation(Truncation::Tail),
                     );

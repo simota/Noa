@@ -555,7 +555,7 @@ fn minimum_width_and_large_text_keep_exploration_controls_accessible() {
             },
             None,
         );
-        h.size = Size::new(960.0, 640.0);
+        h.size = Size::new(720.0, 640.0);
         // The supported appearance presets stop at 1.5. Stress the scalable
         // controls at 1.6 without changing process-wide appearance settings.
         // GPUI 0.2.1 segments intentionally ignore CSS font-size.

@@ -23,6 +23,7 @@ use super::style::{
     tokens, usd,
 };
 use super::style::{wrap_item, wrap_row};
+use crate::chrome::text::Text;
 
 pub const DASH: &str = "—";
 const PROJECTS_SHOWN: usize = 15;
@@ -356,7 +357,7 @@ fn kpi(tree: &mut UiTree, parent: WidgetId, title: &str, value: &str, detail: &s
         tree.insert(
             Some(parent),
             Label::new(text.to_owned())
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted)
                 .wrap(true),
         );
@@ -491,7 +492,7 @@ fn token_note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(parent),
         Label::new(text.into())
-            .font_size(crate::appearance::font(11.0))
+            .font_size(Text::Note.size())
             .color(Role::Muted)
             .wrap(true),
     );
@@ -503,7 +504,7 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         parent,
         Style {
             gap: gap(10.0),
-            ..wrap_item(SHARE_LEGEND + CARD_CHROME, 3.0)
+            ..wrap_item(column_width(SHARE_LEGEND) + CARD_CHROME, 3.0)
         },
     );
     heading(tree, c, "モデル別シェア");
@@ -557,14 +558,14 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         cell(
             tree,
             row,
-            LEGEND_NAME,
+            column_width(LEGEND_NAME),
             false,
             Label::new(name).font_size(crate::appearance::font(12.0)),
         );
         cell(
             tree,
             row,
-            LEGEND_TOKENS,
+            column_width(LEGEND_TOKENS),
             true,
             Label::new(tokens(t))
                 .font_size(crate::appearance::font(12.0))
@@ -573,7 +574,7 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         cell(
             tree,
             row,
-            LEGEND_PERCENT,
+            column_width(LEGEND_PERCENT),
             true,
             Label::new(format!("{:.1}%", t as f64 * 100.0 / total as f64))
                 .font_size(crate::appearance::font(12.0))
@@ -615,8 +616,21 @@ fn heatmap_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
 
 /// The style of a card holding a table of `columns` in a wrapping row.
 fn table_item(columns: &Columns, grow: f32) -> Style {
-    let width: f32 = columns.iter().map(|c| c.1).sum();
-    wrap_item(width + SCROLL_TRACK + CARD_CHROME, grow)
+    wrap_item(table_width(columns) + SCROLL_TRACK + CARD_CHROME, grow)
+}
+
+/// The space between two columns of a table.
+const COLUMN_GAP: f32 = 12.0;
+
+/// A column's width at the text scale.
+fn column_width(points: f32) -> f32 {
+    crate::appearance::font(points)
+}
+
+/// A table's width: its columns at the text scale and the gaps between them.
+fn table_width(columns: &Columns) -> f32 {
+    let cells: f32 = columns.iter().map(|c| column_width(c.1)).sum();
+    cells + crate::appearance::space(COLUMN_GAP) * columns.len().saturating_sub(1) as f32
 }
 
 /// A table of fixed-width columns in a view that scrolls sideways when the
@@ -631,7 +645,7 @@ fn table(
     cut: Truncation,
     rows: &[Vec<String>],
 ) -> WidgetId {
-    let width: f32 = columns.iter().map(|c| c.1).sum();
+    let width = table_width(columns);
     // Vertical too, with nothing to scroll that way: a plain wheel then
     // passes on to the page instead of turning sideways.
     let scroll = tree.insert(
@@ -657,15 +671,15 @@ fn table(
             ..Default::default()
         }),
     );
-    let header = tree.insert(Some(body), Container::new(style::row(0.0)));
+    let header = tree.insert(Some(body), Container::new(style::row(COLUMN_GAP)));
     for (i, (title, w)) in columns.iter().enumerate() {
         cell(
             tree,
             header,
-            *w,
+            column_width(*w),
             i >= left,
             Label::new(*title)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted),
         );
     }
@@ -679,7 +693,7 @@ fn table(
                     top: length(3.0),
                     bottom: length(3.0),
                 },
-                ..style::row(0.0)
+                ..style::row(COLUMN_GAP)
             })
             .background(if r % 2 == 0 {
                 Role::SurfaceAlt
@@ -692,7 +706,7 @@ fn table(
             cut_cell(
                 tree,
                 line,
-                *w,
+                column_width(*w),
                 i >= left,
                 Label::new(text.clone())
                     .font_size(crate::appearance::font(12.0))
@@ -833,7 +847,7 @@ fn tools_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scroll
     heading(tree, c, "ツール上位");
     if report.project.is_some() {
         tree.insert(Some(c), Label::new("プロジェクト別のツール内訳は記録されていません。呼び出し総数は上の集計で確認できます。")
-            .font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+            .font_size(Text::Note.size()).color(Role::Muted).wrap(true));
         return;
     }
     if report.tools.is_empty() {
@@ -845,7 +859,7 @@ fn tools_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scroll
         tree.insert(
             Some(c),
             Label::new(text)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted)
                 .wrap(true),
         );
@@ -900,7 +914,7 @@ fn skills_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scrol
         tree.insert(
             Some(c),
             Label::new(text)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted)
                 .wrap(true),
         );
@@ -933,7 +947,7 @@ fn workers_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scro
     heading(tree, c, "Noa ワーカー");
     if report.project.is_some() {
         tree.insert(Some(c), Label::new("プロジェクト別の起動数はジャーナルから関連付けられません。全プロジェクトで確認できます。")
-            .font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+            .font_size(Text::Note.size()).color(Role::Muted).wrap(true));
         return;
     }
     if report.per_agent.is_empty() {

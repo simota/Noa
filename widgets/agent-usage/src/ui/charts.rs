@@ -15,6 +15,7 @@ use agent_usage::model::{Severity, Unix};
 
 use super::style::severity_mark;
 use crate::chrome::tag::tone_ink;
+use crate::chrome::text::Text;
 
 pub const GAUGE_HEIGHT: f32 = 16.0;
 /// Room above the bar for the pace tick's ▽.
@@ -210,9 +211,15 @@ impl Texts {
 
 pub const HEAT_CELL: f32 = 22.0;
 pub const HEAT_GAP: f32 = 2.0;
-const HEAT_ROW_LABEL: f32 = 22.0;
-const HEAT_COL_LABEL: f32 = 16.0;
-const HEAT_FONT: f32 = 10.0;
+/// The weekday column and the hour row grow with the text scale; the cells
+/// keep their size.
+fn heat_row_label() -> f32 {
+    crate::appearance::font(22.0)
+}
+
+fn heat_col_label() -> f32 {
+    crate::appearance::font(16.0)
+}
 pub const WEEKDAYS_JA: [&str; 7] = ["月", "火", "水", "木", "金", "土", "日"];
 
 /// 7 rows (Monday first) × 24 local hours; each cell's colour scales to the
@@ -258,18 +265,18 @@ impl Heatmap {
     }
 
     pub fn width() -> f32 {
-        HEAT_ROW_LABEL + 24.0 * (HEAT_CELL + HEAT_GAP)
+        heat_row_label() + 24.0 * (HEAT_CELL + HEAT_GAP)
     }
 
     pub fn height() -> f32 {
-        HEAT_COL_LABEL + 7.0 * (HEAT_CELL + HEAT_GAP)
+        heat_col_label() + 7.0 * (HEAT_CELL + HEAT_GAP)
     }
 
     /// A cell's rectangle relative to the widget's origin.
     pub fn cell_rect(row: usize, col: usize) -> Rect {
         Rect::new(
-            HEAT_ROW_LABEL + col as f32 * (HEAT_CELL + HEAT_GAP),
-            HEAT_COL_LABEL + row as f32 * (HEAT_CELL + HEAT_GAP),
+            heat_row_label() + col as f32 * (HEAT_CELL + HEAT_GAP),
+            heat_col_label() + row as f32 * (HEAT_CELL + HEAT_GAP),
             HEAT_CELL,
             HEAT_CELL,
         )
@@ -314,12 +321,13 @@ impl Widget for Heatmap {
                 );
             }
         }
-        self.texts.ensure(cx.text_store(), &self.labels, HEAT_FONT);
+        self.texts
+            .ensure(cx.text_store(), &self.labels, Text::Note.size());
         for (i, (id, size)) in self.texts.shaped.clone().into_iter().enumerate() {
             let rect = if i < 7 {
                 let cell = Heatmap::cell_rect(i, 0);
                 Rect::new(
-                    origin.x + (HEAT_ROW_LABEL - size.width) / 2.0 - 2.0,
+                    origin.x + (heat_row_label() - size.width) / 2.0 - 2.0,
                     origin.y + cell.y + (HEAT_CELL - size.height) / 2.0,
                     size.width,
                     size.height,
@@ -340,6 +348,37 @@ impl Widget for Heatmap {
     fn removed(&mut self, text: &mut TextStore) {
         self.texts.release(text);
     }
+
+    fn accessibility_role(&self) -> Option<accesskit::Role> {
+        Some(accesskit::Role::Image)
+    }
+
+    fn accessibility(&self, node: &mut accesskit::Node) {
+        node.set_label(heat_summary(&self.cells));
+    }
+}
+
+/// What assistive technology reads for the heatmap: each weekday's total
+/// and busiest hour ("月 214（最多 16時 51）、火 …").
+pub fn heat_summary(cells: &[[u64; 24]; 7]) -> String {
+    let days: Vec<String> = cells
+        .iter()
+        .zip(WEEKDAYS_JA)
+        .map(|(hours, day)| {
+            let total: u64 = hours.iter().sum();
+            match hours
+                .iter()
+                .enumerate()
+                .max_by_key(|(h, v)| (**v, std::cmp::Reverse(*h)))
+            {
+                Some((hour, peak)) if total > 0 => {
+                    format!("{day} {total}（最多 {hour}時 {peak}）")
+                }
+                _ => format!("{day} 0"),
+            }
+        })
+        .collect();
+    format!("時間帯ヒートマップ: {}", days.join("、"))
 }
 
 /// One horizontal 100 % bar split into parts.
@@ -413,6 +452,20 @@ impl Widget for ShareBar {
             cx.fill_rect(r, *color);
             x += w;
         }
+    }
+
+    fn accessibility_role(&self) -> Option<accesskit::Role> {
+        Some(accesskit::Role::Image)
+    }
+
+    fn accessibility(&self, node: &mut accesskit::Node) {
+        let total: u64 = self.parts.iter().map(|(_, t, _)| t).sum();
+        let parts: Vec<String> = self
+            .parts
+            .iter()
+            .map(|(name, t, _)| format!("{name} {:.1}%", *t as f64 * 100.0 / total.max(1) as f64))
+            .collect();
+        node.set_label(format!("モデル別シェア: {}", parts.join("、")));
     }
 }
 
@@ -554,6 +607,13 @@ mod tests {
         assert!((map.cell_color(0.25, empty).a - 0.3625).abs() < 1e-6);
         assert_eq!(map.labels.len(), 7 + 24);
         assert_eq!(map.labels[0], "月");
+        // Read out: each weekday's total and busiest hour.
+        let summary = heat_summary(&cells);
+        assert!(
+            summary.starts_with("時間帯ヒートマップ: 月 40（最多 9時 40）、火 0"),
+            "{summary}"
+        );
+        assert!(summary.contains("金 10（最多 14時 10）"), "{summary}");
         // Cells line up in rows of 24 and columns of 7.
         let a = Heatmap::cell_rect(0, 0);
         let b = Heatmap::cell_rect(6, 23);

@@ -377,7 +377,7 @@ pub enum SessionDelta {
         icon: IconKind,
     },
     /// Apply a user rename (FR-7): sets `name_override`, which survives later
-    /// `Upsert`s.
+    /// `Upsert`s. An empty `name` clears the override.
     Rename { id: SessionCardId, name: String },
     /// Mark an unread bell (FR-11). Cleared when the pane is selected.
     Bell { id: SessionCardId },
@@ -888,7 +888,8 @@ impl SessionStore {
             }
             SessionDelta::Rename { id, name } => {
                 if let Some(card) = self.cards.get_mut(&id) {
-                    card.name_override = Some(name);
+                    // An empty name hands the card back to its automatic name.
+                    card.name_override = (!name.is_empty()).then_some(name);
                 }
             }
             SessionDelta::Bell { id } => {
@@ -1355,6 +1356,25 @@ mod tests {
 
     // Omen T10: an Upsert that arrives after the card was removed (stale/queued
     // message with an older-or-equal seq) is dropped, not resurrected.
+    #[test]
+    fn an_empty_rename_returns_the_card_to_its_automatic_name() {
+        let mut store = SessionStore::new();
+        let id = card_id(1, 1);
+        store.apply(upsert(id, 1, "shell title"));
+        store.apply(SessionDelta::Rename {
+            id,
+            name: "mine".to_string(),
+        });
+        assert_eq!(store.get(&id).unwrap().display_name(), "mine");
+        store.apply(SessionDelta::Rename {
+            id,
+            name: String::new(),
+        });
+        let card = store.get(&id).unwrap();
+        assert_eq!(card.name_override, None);
+        assert_eq!(card.display_name(), "shell title");
+    }
+
     #[test]
     fn stale_upsert_after_remove_is_dropped() {
         let mut store = SessionStore::new();

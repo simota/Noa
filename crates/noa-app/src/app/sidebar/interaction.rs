@@ -166,10 +166,11 @@ impl App {
     }
 
     /// One keystroke for the open inline rename (FR-7 Rename): printable text
-    /// appends, Backspace pops, Enter commits a non-empty trimmed name as a
-    /// [`SessionDelta::Rename`] (an all-whitespace buffer cancels instead, so a
-    /// card can't end up unnamed), Escape cancels. Everything is consumed —
-    /// the session is modal for its window's keyboard.
+    /// appends, Backspace pops, Enter commits the trimmed buffer as a
+    /// [`SessionDelta::Rename`] (an all-whitespace buffer clears the rename,
+    /// so the card goes back to its automatic name rather than going blank),
+    /// Escape cancels. Everything is consumed — the session is modal for its
+    /// window's keyboard. The card shows the keys while the field is open.
     pub(in crate::app) fn handle_sidebar_rename_key(&mut self, event: &KeyEvent) {
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
@@ -179,12 +180,10 @@ impl App {
                 let Some(session) = self.sidebar_rename.take() else {
                     return;
                 };
-                if let Some(name) = committed_rename_name(&session.buffer) {
-                    self.session_store.apply(SessionDelta::Rename {
-                        id: session.card,
-                        name,
-                    });
-                }
+                self.session_store.apply(SessionDelta::Rename {
+                    id: session.card,
+                    name: committed_rename_name(&session.buffer),
+                });
                 self.request_sidebar_redraw();
             }
             Key::Named(NamedKey::Backspace) => {
@@ -443,12 +442,11 @@ fn sanitize_rename_input(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// The name a rename buffer commits to on Enter, or `None` when it is empty
-/// once trimmed — an all-whitespace buffer cancels rather than naming a card
-/// blank (FR-7).
-fn committed_rename_name(buffer: &str) -> Option<String> {
-    let name = buffer.trim();
-    (!name.is_empty()).then(|| name.to_string())
+/// The name a rename buffer commits to on Enter: the buffer trimmed. Empty
+/// once trimmed means "clear the rename" — the card is never named blank
+/// (FR-7).
+fn committed_rename_name(buffer: &str) -> String {
+    buffer.trim().to_string()
 }
 
 #[cfg(test)]
@@ -477,17 +475,14 @@ mod tests {
 
     #[test]
     fn committed_rename_name_trims_and_keeps_nonempty() {
-        assert_eq!(
-            committed_rename_name("  build  "),
-            Some("build".to_string())
-        );
-        assert_eq!(committed_rename_name("build"), Some("build".to_string()));
+        assert_eq!(committed_rename_name("  build  "), "build");
+        assert_eq!(committed_rename_name("build"), "build");
     }
 
     #[test]
-    fn committed_rename_name_rejects_blank_buffer() {
-        assert_eq!(committed_rename_name(""), None);
-        assert_eq!(committed_rename_name("   "), None);
-        assert_eq!(committed_rename_name("\t\n"), None);
+    fn committed_rename_name_turns_a_blank_buffer_into_a_clear() {
+        assert_eq!(committed_rename_name(""), "");
+        assert_eq!(committed_rename_name("   "), "");
+        assert_eq!(committed_rename_name("\t\n"), "");
     }
 }

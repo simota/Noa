@@ -16,10 +16,12 @@ use super::result::{self, StartError};
 use super::{EXIT_OK, Failure, HOLD_BANNER, SUBMIT_DELAY, journal};
 
 mod insight;
+mod lens;
 mod timeline;
 mod workflow;
 
 use insight::{FileState, Insight, ResultFile, Task};
+pub(crate) use lens::Lens;
 use timeline::{PostId, TlAction};
 
 /// How often the pane list is read again.
@@ -358,11 +360,14 @@ pub(crate) struct Report {
     pub(crate) at: Option<Instant>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum View {
+    #[default]
     List,
     /// The live delegation paths, from the orchestrator to its workers.
     Workflow,
+    /// One of the switchable overviews drawn by `board/lens/`.
+    Lens(Lens),
     Detail(u64),
     /// The board's timeline (`docs/specs/board-timeline.md` AC-3).
     Timeline,
@@ -1282,15 +1287,14 @@ impl Board {
     /// echoes and the folded subtrees. The finished and exited ones count
     /// while folded, so `j` past the last row opens them.
     fn picks(&self) -> Vec<u64> {
-        if self.view == View::Workflow
-            || (matches!(self.view, View::Detail(_)) && self.overview == View::Workflow)
-        {
-            return self
-                .lead()
-                .into_iter()
-                .chain(self.workers())
-                .map(|panel| panel.pane_id.0)
-                .collect();
+        let overview = match self.view {
+            View::Detail(_) => &self.overview,
+            ref view => view,
+        };
+        match overview {
+            View::Workflow => return lens::tree_order(self),
+            View::Lens(lens) => return lens.order(self),
+            _ => {}
         }
         self.layout()
             .iter()
@@ -1412,7 +1416,7 @@ impl Board {
     /// heads the queue), and the selected one, which is previewed.
     pub(crate) fn wanted_screens(&self) -> Vec<u64> {
         match self.view {
-            View::List | View::Workflow => self
+            View::List | View::Workflow | View::Lens(_) => self
                 .lead()
                 .into_iter()
                 .chain(self.workers())
@@ -1439,7 +1443,7 @@ impl Board {
         match self.view {
             View::Detail(pane) => Some(pane),
             View::Timeline | View::PostDetail(_) => None,
-            View::List | View::Workflow => self.selected,
+            View::List | View::Workflow | View::Lens(_) => self.selected,
         }
     }
 
@@ -1453,10 +1457,13 @@ impl Board {
         let Some(spawn) = &panel.spawn else {
             return Vec::new();
         };
-        let unix_now = self
-            .wall
-            .map(|(unix, at)| unix + now.saturating_duration_since(at).as_secs());
-        spawn_facts(spawn, unix_now, self.lang)
+        spawn_facts(spawn, self.unix_now(now), self.lang)
+    }
+
+    /// The Unix time at `now`, told from the last listing's.
+    fn unix_now(&self, now: Instant) -> Option<u64> {
+        self.wall
+            .map(|(unix, at)| unix + now.saturating_duration_since(at).as_secs())
     }
 
     fn name(&self, pane: u64) -> String {
@@ -1476,7 +1483,7 @@ impl Board {
         if workers.is_empty() {
             // Nothing to select: j/k scroll the closed section, as far as
             // its title and entries go.
-            if matches!(self.view, View::List | View::Workflow) {
+            if self.view.is_overview() {
                 let reach = 1 + self.gone.len();
                 self.past = self.past.saturating_add_signed(step).min(reach);
             }
@@ -1770,10 +1777,16 @@ impl Board {
                 if self.in_timeline() {
                     return self.timeline_key(key);
                 }
+                if let View::Lens(lens) = self.view
+                    && lens.key(self, &key)
+                {
+                    return None;
+                }
                 match key {
                     Key::Char('q') | Key::CtrlC => return self.quit_pressed(),
                     Key::Char('t') => self.open_timeline(),
-                    Key::Char('v') => self.toggle_workflow(),
+                    Key::Char('v') => self.cycle_view(1),
+                    Key::Char('V') => self.cycle_view(-1),
                     Key::Char('o') => return self.focus_orchestrator(),
                     Key::Char('?') => {
                         self.help = true;
@@ -1815,7 +1828,7 @@ impl Board {
                         }
                     }
                     Key::Esc | Key::Char('h') | Key::Left => {
-                        if self.view == View::Workflow {
+                        if matches!(self.view, View::Workflow | View::Lens(_)) {
                             self.overview = View::List;
                         }
                         self.view = self.overview.clone();
@@ -2744,6 +2757,7 @@ impl Board {
             }
             (false, View::List) => self.render_list(cols, rows, now),
             (false, View::Workflow) => self.render_workflow(cols, rows, now),
+            (false, View::Lens(lens)) => self.render_lens(*lens, cols, rows, now),
             (false, View::Detail(pane)) => self.render_detail(*pane, cols, rows, now),
             (false, View::Timeline | View::PostDetail(_)) => {
                 let mut lines = self.timeline.render(cols, rows, now);
@@ -2982,13 +2996,9 @@ impl Board {
                         format!("{BACK_TO_BOARD} ワーカーをたたんでボードへ  ·  ? キー一覧"),
                         format!("{BACK_TO_BOARD} fold an opened worker, back here  ·  ? keys"),
                     );
-                    let switch = if self.view == View::Workflow {
-                        self.lang.pick("  ·  v 一覧", "  ·  v list")
-                    } else {
-                        self.lang.pick("  ·  v フロー", "  ·  v flow")
-                    };
+                    let switch = format!("  ·  v {}", self.next_view().title(self.lang));
                     if hint.width() + switch.width() <= room {
-                        hint.push_str(switch);
+                        hint.push_str(&switch);
                     }
                     line.fg(DIM, &fit(&hint, room));
                 }
@@ -3052,7 +3062,10 @@ impl Board {
             ),
             (
                 "Esc h ←",
-                l("前の一覧・フローに戻る", "back to the list or flow"),
+                l(
+                    "詳細から元のビューへ、ほかのビューから一覧へ戻る",
+                    "from details back to their view, from another view back to the list",
+                ),
             ),
             (
                 "g",
@@ -3097,10 +3110,10 @@ impl Board {
                 ),
             ),
             (
-                "v",
+                "v / V",
                 l(
-                    "一覧と委譲フローを切り替える(指揮 → ワーカー → 子ワーカー)",
-                    "switch between the list and delegation flow (lead → worker → child)",
+                    "次 / 前のビュー(一覧、委譲フロー、ほかの俯瞰ビュー)",
+                    "next / previous view (list, delegation flow, the other overviews)",
                 ),
             ),
             (
@@ -3164,8 +3177,14 @@ impl Board {
                 l("検索と絞り込みを解除", "clear the search and filters"),
             ),
         ];
+        let views = self.views_help(cols);
+        let keys = keys
+            .iter()
+            .map(|(key, what)| (key.to_string(), what.to_string()))
+            .chain(views.keys);
         // A description too long for the pane goes on under itself (U11).
         for (key, what) in keys {
+            let (key, what) = (key.as_str(), what.as_str());
             if what.is_empty() {
                 let mut line = Line::default();
                 line.plain(" ").bold(key);
@@ -3179,6 +3198,7 @@ impl Board {
                 lines.push(line.finish(cols));
             }
         }
+        lines.extend(views.names);
         let room = rows.saturating_sub(1);
         let mut out = vec![title.finish(cols)];
         if lines.len() <= room {
@@ -3226,18 +3246,20 @@ impl Board {
             format!("workers {n} · synced {synced} "),
         );
         // A narrow pane gets the short title before the count is cut.
-        let long = if self.view == View::Workflow {
-            "NOA / WORKFLOW"
-        } else {
-            "NOA / CONTROL"
+        let long = match self.view {
+            View::Workflow => "NOA / WORKFLOW".to_string(),
+            View::Lens(lens) => format!("NOA / {}", lens.cli().to_uppercase()),
+            _ => "NOA / CONTROL".to_string(),
         };
         const SCOPE_ROOM: usize = 8;
         let name = if 1 + long.width() + 2 + SCOPE_ROOM + count.width() <= cols {
-            long
-        } else if self.view == View::Workflow {
-            self.lang.pick("フロー", "Flow")
+            long.as_str()
         } else {
-            self.lang.pick("ボード", "Board")
+            match self.view {
+                View::Workflow => self.lang.pick("フロー", "Flow"),
+                View::Lens(lens) => lens.title(self.lang),
+                _ => self.lang.pick("ボード", "Board"),
+            }
         };
         let count = if 1 + name.width() + 2 + SCOPE_ROOM + long_count.width() <= cols {
             long_count
@@ -4120,11 +4142,7 @@ impl Board {
         head.plain(" ")
             .fg(
                 DIM,
-                if self.overview == View::Workflow {
-                    self.lang.pick("← フロー (Esc)  /  ", "← flow (Esc)  /  ")
-                } else {
-                    self.lang.pick("← 一覧 (Esc)  /  ", "← list (Esc)  /  ")
-                },
+                &format!("← {} (Esc)  /  ", self.overview.back_word(self.lang)),
             )
             .bold(&fit(&worker_name(panel), cols / 3));
         let kind = worker_kind(panel);
@@ -4501,11 +4519,7 @@ impl Board {
     fn footer(&self, cols: usize, help_cut: bool) -> String {
         let mut line = Line::default();
         let l = |ja, en| self.lang.pick(ja, en);
-        let back = if self.overview == View::Workflow {
-            l("フロー", "flow")
-        } else {
-            l("一覧", "list")
-        };
+        let back = self.overview.back_word(self.lang);
         // (key, what, what when the line is tight), most important first.
         let keys: Vec<(&str, &str, &str)> = match &self.mode {
             Mode::Send(..) => vec![
@@ -4566,7 +4580,7 @@ impl Board {
                     ("q", l("終了", "quit"), l("終了", "quit")),
                 ]);
                 match self.view {
-                    View::List | View::Workflow => {
+                    View::List | View::Workflow | View::Lens(_) => {
                         keys.extend([
                             ("Enter", l("詳細", "details"), l("詳細", "details")),
                             ("n", l("次の要対応", "next"), l("次", "next")),
@@ -4634,11 +4648,7 @@ impl Board {
         // View changes use spare room only. They must not shorten the
         // approval guidance or displace close, quit, and result scrolling.
         if self.mode == Mode::Normal && !self.in_timeline() {
-            let view = if self.view == View::Workflow {
-                l("一覧", "list")
-            } else {
-                l("フロー", "flow")
-            };
+            let view = self.next_view().title(self.lang);
             for (key, what, offered) in [
                 ("v", view, true),
                 ("o", l("指揮", "lead"), self.orchestrator().is_some()),
@@ -4937,7 +4947,8 @@ pub(crate) const TERMINATING_SIGNALS: [libc::c_int; 3] =
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Open {
     pub timeline: bool,
-    pub workflow: bool,
+    /// The overview to start in (`--view`, `--workflow`).
+    pub view: View,
     pub board_id: Option<String>,
 }
 
@@ -4989,8 +5000,8 @@ fn run_until_quit(
     board.timeline.offset_at = timeline::local_offset_at;
     board.timeline.unsupported = !client.supports_board_timeline();
     let visits = noa_config::timeline_visits_path();
-    if open.workflow {
-        board.open_workflow();
+    if open.view != View::List {
+        board.open_overview(open.view);
     } else if open.timeline {
         board.timeline.set_board_id(open.board_id);
         board.open_timeline();

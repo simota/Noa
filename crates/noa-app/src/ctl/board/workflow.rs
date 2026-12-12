@@ -22,10 +22,10 @@ const BAR_COLS: (usize, usize) = (8, 40);
 const LOG_NAME_COLS: usize = 16;
 
 /// One styled run of text: in its colour, or bold when it has none.
-type Piece = (Option<Rgb>, String);
+pub(super) type Piece = (Option<Rgb>, String);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Edge {
+pub(super) enum Edge {
     Solid,
     Heavy,
     Dashed,
@@ -55,18 +55,18 @@ impl Edge {
 
 /// A box whose top border can carry a label on the left and a tag on the
 /// right, and whose borders can carry a joint where a connector meets them.
-struct Frame {
-    edge: Edge,
-    border: Rgb,
-    label: Vec<Piece>,
-    tag: Vec<Piece>,
-    top: Option<(usize, char)>,
-    bottom: Option<(usize, char)>,
-    centred: bool,
+pub(super) struct Frame {
+    pub(super) edge: Edge,
+    pub(super) border: Rgb,
+    pub(super) label: Vec<Piece>,
+    pub(super) tag: Vec<Piece>,
+    pub(super) top: Option<(usize, char)>,
+    pub(super) bottom: Option<(usize, char)>,
+    pub(super) centred: bool,
 }
 
 impl Frame {
-    fn new(edge: Edge, border: Rgb) -> Self {
+    pub(super) fn new(edge: Edge, border: Rgb) -> Self {
         Self {
             edge,
             border,
@@ -79,7 +79,7 @@ impl Frame {
     }
 
     /// `body` in `height` rows inside a frame exactly `cols` wide.
-    fn draw(&self, body: &[Vec<Piece>], cols: usize, height: usize) -> Vec<String> {
+    pub(super) fn draw(&self, body: &[Vec<Piece>], cols: usize, height: usize) -> Vec<String> {
         let (across, down, [top_left, top_right, bottom_left, bottom_right]) = self.edge.glyphs();
         let inner = cols - 4;
         let mut out = Vec::with_capacity(height + 2);
@@ -161,12 +161,12 @@ impl Frame {
     }
 }
 
-fn pieces_width(pieces: &[Piece]) -> usize {
+pub(super) fn pieces_width(pieces: &[Piece]) -> usize {
     pieces.iter().map(|(_, text)| text.width()).sum()
 }
 
 /// `pieces` written into `line`, cut with `…` to `room` columns.
-fn put(line: &mut Line, pieces: &[Piece], room: usize) {
+pub(super) fn put(line: &mut Line, pieces: &[Piece], room: usize) {
     let mut left = room;
     for (color, text) in pieces {
         if left == 0 {
@@ -212,29 +212,7 @@ impl Laid {
 
 impl Board {
     pub(crate) fn open_workflow(&mut self) {
-        if self.in_timeline() {
-            self.leave_timeline(View::Workflow);
-        } else {
-            self.view = View::Workflow;
-        }
-        self.overview = View::Workflow;
-        self.result_shown = false;
-        self.result_scroll = 0;
-        self.past = 0;
-    }
-
-    pub(super) fn toggle_workflow(&mut self) {
-        if self.view == View::Workflow {
-            self.view = View::List;
-            self.overview = View::List;
-            // The flow shows folded workers too. Reveal the selected one
-            // when returning to the list, without changing its number.
-            if let Some(pane) = self.selected {
-                self.select(pane);
-            }
-        } else {
-            self.open_workflow();
-        }
+        self.open_overview(View::Workflow);
     }
 
     pub(super) fn focus_orchestrator(&mut self) -> Option<Action> {
@@ -617,7 +595,7 @@ impl Board {
         laid.body.push(line.finish(cols));
     }
 
-    fn ink(&self, color: Rgb) -> Rgb {
+    pub(super) fn ink(&self, color: Rgb) -> Rgb {
         if self.offline.is_some() { DIM } else { color }
     }
 
@@ -880,15 +858,7 @@ impl Board {
         } else {
             self.lang.pick("ワーカー", "Worker")
         };
-        let detail = clean(&self.last_word(panel));
-        let detail = if detail.is_empty() {
-            match self.insight.task(pane) {
-                Some(Task::Sent { text, .. }) => clean(text),
-                _ => self.lang.pick("報告なし", "no report yet").to_string(),
-            }
-        } else {
-            detail
-        };
+        let detail = self.card_detail(panel);
         Card {
             pane: Some(pane),
             role: format!("{} {role}", self.number(pane)),
@@ -903,6 +873,19 @@ impl Board {
             context: worker_place(panel),
             color: status.color(),
             state_color: status.color(),
+        }
+    }
+
+    /// What a worker's card says it is on: its last word, else the task
+    /// sent to it, else that it has not reported yet.
+    pub(super) fn card_detail(&self, panel: &Panel) -> String {
+        let detail = clean(&self.last_word(panel));
+        if !detail.is_empty() {
+            return detail;
+        }
+        match self.insight.task(panel.pane_id.0) {
+            Some(Task::Sent { text, .. }) => clean(text),
+            _ => self.lang.pick("報告なし", "no report yet").to_string(),
         }
     }
 
@@ -1122,6 +1105,11 @@ mod tests {
         assert_eq!(board.view, View::Workflow);
         assert_eq!(board.key(Key::Char('g')), Some(Action::Focus(3)));
         board.key(Key::Char('v'));
+        assert_eq!(board.view, View::Lens(Lens::Mission));
+        assert_eq!(board.selected, Some(3));
+        board.key(Key::Char('V'));
+        assert_eq!(board.view, View::Workflow);
+        board.key(Key::Char('V'));
         assert_eq!(board.view, View::List);
         assert_eq!(board.selected, Some(3));
     }

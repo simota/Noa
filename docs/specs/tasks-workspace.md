@@ -136,7 +136,7 @@ The four layouts have different purposes:
 | Layout | Meaning |
 |---|---|
 | `list` | Personal work planning, including old source-closed tasks while the source still lists them |
-| `board` (実行ボード) | The existing four source/run-derived columns: 未着手 / 実行中 / 確認待ち / 完了; source-closed tasks older than seven days are omitted |
+| `board` (実行ボード) | The existing four source/run-derived columns, named with the work-state words they derive (未着手 / 進行中 / レビュー中 / 完了); source-closed tasks older than seven days are omitted and counted |
 | `timeline` | The existing fourteen-day history of agent runs and source close events |
 | `calendar` | Month view with planned due dates, actual run starts/source closes, or both |
 

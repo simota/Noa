@@ -6,6 +6,7 @@ mod compare;
 mod composer;
 mod confirm;
 mod judge;
+mod layout;
 mod leaderboard;
 mod map;
 mod progress;
@@ -35,7 +36,7 @@ use noa_gpui_text::TextStore;
 
 use competition::model::export;
 use competition::model::types::{
-    AgentChoice, AgentKind, AgentSetup, MAX_PANEL, Millis, PartId, RoundNo, Session,
+    AgentChoice, AgentKind, AgentSetup, Millis, PartId, RoundNo, Session,
 };
 use competition::store;
 
@@ -52,12 +53,12 @@ use crate::live::{Channel, Command, Link, Snapshot};
 use competition::store::Listed;
 
 const LEFT_WIDTH: f32 = 280.0;
+const LEFT_MIN: f32 = 220.0;
 const RIGHT_WIDTH: f32 = 310.0;
+const RIGHT_MIN: f32 = 240.0;
 const CENTER_MIN: f32 = 520.0;
-pub(crate) const MIN_WINDOW: (f64, f64) = (
-    (LEFT_WIDTH + CENTER_MIN + RIGHT_WIDTH + 2.0 * noa_gpui_core::widgets::DIVIDER) as f64,
-    600.0,
-);
+/// Below [`layout::THREE_PANES`] the panes are shown one at a time.
+pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
 fn hold_label(on: bool) -> &'static str {
     if on {
@@ -226,6 +227,21 @@ pub struct Competition {
     auto: auto::Auto,
     start: start::Parts,
     board: WidgetId,
+    /// The view bar of a narrow window: which pane it shows.
+    navigation: WidgetId,
+    navigation_switch: WidgetId,
+    split: WidgetId,
+    /// The leaderboard, the center column and the judge board.
+    pane_roots: [WidgetId; 3],
+    /// The window shows one pane at a time.
+    compact: bool,
+    /// The pane a narrow window shows, and the one last applied.
+    compact_pane: usize,
+    applied_pane: Option<usize>,
+    /// A pane switch hid the control that had focus: the view bar takes it.
+    refocus_bar: bool,
+    /// The side panes' widths in the three-pane layout, kept while narrow.
+    wide_sizes: (f32, f32),
     left_host: WidgetId,
     progress_host: WidgetId,
     center_host: WidgetId,
@@ -367,12 +383,26 @@ impl Competition {
         let assign = auto::Auto::new(&mut tree, start.auto_host);
 
         let board = tree.insert(Some(body), Container::new(fill()));
+        let navigation = tree.insert(
+            Some(board),
+            Container::wrapping_row(6.0, 4.0)
+                .padding(crate::appearance::space(8.0))
+                .background(Role::SurfaceAlt),
+        );
+        let navigation_switch = tree.insert(
+            Some(navigation),
+            SegmentedControl::new(layout::PANE_NAMES, SegmentMode::SelectOne)
+                .control_size(control_size(ControlSize::Small))
+                .with_selected(&[layout::CENTER_PANE]),
+        );
+        tree.set_accessible_label(navigation_switch, "表示するペイン");
+        tree.set_hidden(navigation, true);
         let split = tree.insert(
             Some(board),
             SplitView::horizontal()
-                .pane(SplitPane::fixed(LEFT_WIDTH).min(220.0))
+                .pane(SplitPane::fixed(LEFT_WIDTH).min(LEFT_MIN))
                 .pane(SplitPane::flexible().min(CENTER_MIN))
-                .pane(SplitPane::fixed(RIGHT_WIDTH).min(240.0)),
+                .pane(SplitPane::fixed(RIGHT_WIDTH).min(RIGHT_MIN)),
         );
         let left_host = tree.insert(Some(split), pane_column(Role::Surface));
         let center_col = tree.insert(Some(split), pane_column(Role::Background));
@@ -425,6 +455,15 @@ impl Competition {
             auto: assign,
             start,
             board,
+            navigation,
+            navigation_switch,
+            split,
+            pane_roots: [left_host, center_col, right_host],
+            compact: false,
+            compact_pane: layout::CENTER_PANE,
+            applied_pane: None,
+            refocus_bar: false,
+            wide_sizes: (LEFT_WIDTH, RIGHT_WIDTH),
             left_host,
             progress_host,
             center_host,
@@ -1176,16 +1215,9 @@ impl Competition {
                     return;
                 }
                 let form = start::read(&self.tree, &self.start);
-                if form.request.is_empty() {
-                    self.toast("依頼内容を入力してください");
-                    return;
-                }
-                if form.panel.len() < 2 {
-                    self.toast("参加パネルを2体以上選んでください");
-                    return;
-                }
-                if form.panel.len() > MAX_PANEL {
-                    self.toast(format!("参加パネルは{MAX_PANEL}体までです"));
+                // The note beside the button keeps showing what is missing.
+                if let Some(problem) = start::problems(&form).into_iter().next() {
+                    self.toast(problem);
                     return;
                 }
                 let workdir = match start::workdir(&form.workdir) {
@@ -1244,6 +1276,7 @@ impl Competition {
             }
             Action::ShowJudgeDetails(round) => {
                 self.judge_details.insert(round);
+                self.show_pane(layout::RIGHT_PANE);
                 self.rebuild(text);
             }
             Action::ToggleEntryDetails(part) => {
@@ -1254,10 +1287,12 @@ impl Competition {
             }
             Action::SelectRound(no) => {
                 self.selected_round = Some(no);
+                self.show_pane(layout::CENTER_PANE);
                 self.rebuild(text);
             }
             Action::FilterPart(part) => {
                 self.filter_part = Some(part);
+                self.show_pane(layout::CENTER_PANE);
                 self.rebuild(text);
             }
             Action::ClearPartFilter => {
@@ -1553,6 +1588,7 @@ impl Screen for Competition {
     }
 
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        self.adapt_layout(viewport.width);
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
             changed |= self.tree.prepare(viewport, text).is_some();
@@ -1581,6 +1617,12 @@ impl Screen for Competition {
                 };
                 self.handle_action(action, text);
             }
+            return;
+        }
+        if message.source == self.navigation_switch
+            && let Some(SelectionChanged(index)) = message.downcast_ref()
+        {
+            self.show_pane(*index);
             return;
         }
         if message.source == self.composer.recipients
@@ -1618,6 +1660,13 @@ impl Screen for Competition {
                 || message.downcast_ref::<SelectionChanged>().is_some())
         {
             self.render_auto(text);
+            start::rebuild_note(
+                &mut self.tree,
+                &self.start,
+                &self.link,
+                &self.detection,
+                text,
+            );
         }
         let Some((_, action)) = self
             .actions
@@ -1849,7 +1898,7 @@ pub(super) fn clear_children(tree: &mut UiTree, parent: WidgetId, text: &mut Tex
 #[cfg(test)]
 mod tests {
     use super::*;
-    use competition::model::types::Phase;
+    use competition::model::types::{MAX_PANEL, Phase};
     use noa_gpui_core::Widget;
 
     #[test]
@@ -1857,6 +1906,8 @@ mod tests {
         let mut screen = Competition::demo_panel();
         let mut text = TextStore::new(Default::default());
         let size = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        // The smallest window shows the judge board on its own.
+        screen.show_pane(layout::RIGHT_PANE);
         screen.prepare(size, &mut text);
         let judge_scroll = |screen: &Competition| {
             screen
@@ -2004,6 +2055,100 @@ mod tests {
         let confirm = widget_for(&screen, &Action::ConfirmClose).unwrap();
         click(&mut screen, confirm, &mut text);
         assert!(matches!(commands(&link).as_slice(), [Command::Close]));
+    }
+
+    /// Every shown widget under `root` that reaches past `size`.
+    fn outside(tree: &UiTree, root: WidgetId, size: Size) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if tree.is_hidden(id) {
+                continue;
+            }
+            if let Some(rect) = tree.window_rect(id)
+                && rect.width > 0.0
+                && (rect.x < -0.5 || rect.right() > size.width + 0.5)
+            {
+                found.push(format!("{id:?} {rect:?}"));
+            }
+            stack.extend(tree.children(id).iter().copied());
+        }
+        found
+    }
+
+    #[test]
+    fn the_smallest_window_shows_one_pane_at_a_time_and_keeps_the_draft() {
+        let (mut screen, _link, mut text) = live_running();
+        let wide = Size::new(1280.0, 800.0);
+        let narrow = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        screen.prepare(wide, &mut text);
+        assert!(screen.tree.is_hidden(screen.navigation));
+        assert!(screen.pane_roots.iter().all(|&r| !screen.tree.is_hidden(r)));
+
+        screen
+            .tree
+            .update::<noa_gpui_core::widgets::TextArea, _>(screen.composer.area, |a, cx| {
+                a.set_text(cx, "配色を見直してください")
+            });
+        screen.tree.set_focus(Some(screen.composer.area));
+        screen.prepare(narrow, &mut text);
+        assert!(!screen.tree.is_hidden(screen.navigation));
+        let shown: Vec<bool> = screen
+            .pane_roots
+            .iter()
+            .map(|&r| !screen.tree.is_hidden(r))
+            .collect();
+        assert_eq!(shown, [false, true, false], "the comparison first");
+        assert_eq!(screen.tree.focused(), Some(screen.composer.area));
+        assert!(outside(&screen.tree, screen.board, narrow).is_empty());
+
+        // The leaderboard's filter shows the comparison it narrows.
+        screen.show_pane(layout::LEFT_PANE);
+        screen.prepare(narrow, &mut text);
+        assert!(!screen.tree.is_hidden(screen.left_host));
+        assert!(outside(&screen.tree, screen.board, narrow).is_empty());
+        let filter = widget_for(&screen, &Action::FilterPart(PartId::new("codex"))).unwrap();
+        click_at(&mut screen, filter, narrow, &mut text);
+        screen.prepare(narrow, &mut text);
+        assert!(screen.tree.is_hidden(screen.left_host));
+        assert!(!screen.tree.is_hidden(screen.center_host));
+        assert_eq!(screen.filter_part, Some(PartId::new("codex")));
+        assert_eq!(
+            screen.tree.focused(),
+            Some(screen.navigation_switch),
+            "focus leaves the hidden pane for the view bar"
+        );
+
+        screen.show_pane(layout::RIGHT_PANE);
+        screen.prepare(narrow, &mut text);
+        assert!(outside(&screen.tree, screen.board, narrow).is_empty());
+
+        screen.prepare(wide, &mut text);
+        assert!(screen.tree.is_hidden(screen.navigation));
+        assert!(screen.pane_roots.iter().all(|&r| !screen.tree.is_hidden(r)));
+        assert_eq!(
+            composer::text(&screen.tree, &screen.composer),
+            "配色を見直してください"
+        );
+        assert_eq!(screen.filter_part, Some(PartId::new("codex")));
+    }
+
+    #[test]
+    fn the_start_view_stacks_its_cards_and_keeps_the_start_button_in_view() {
+        let mut screen = Competition::demo_start();
+        let mut text = TextStore::new(Default::default());
+        for size in [Size::new(1280.0, 800.0), Size::new(720.0, 640.0)] {
+            screen.prepare(size, &mut text);
+            assert!(
+                outside(&screen.tree, screen.start.root, size).is_empty(),
+                "{size:?}"
+            );
+            let button = screen.tree.window_rect(screen.start.start_button).unwrap();
+            assert!(
+                button.bottom() <= size.height && button.right() <= size.width,
+                "{size:?}"
+            );
+        }
     }
 
     #[test]
@@ -2673,7 +2818,11 @@ mod tests {
     /// Clicks `button` as a pointer would, and hands the messages that
     /// raises to the screen.
     fn click(screen: &mut Competition, button: WidgetId, text: &mut TextStore) {
-        screen.prepare(VIEW, text);
+        click_at(screen, button, VIEW, text);
+    }
+
+    fn click_at(screen: &mut Competition, button: WidgetId, size: Size, text: &mut TextStore) {
+        screen.prepare(size, text);
         let rect = screen.tree.window_rect(button).unwrap();
         let pos = noa_gpui_scene::Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
         for event in [

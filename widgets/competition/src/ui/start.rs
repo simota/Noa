@@ -24,6 +24,7 @@ use competition::model::types::{
 use competition::store::Listed;
 
 use super::{Action, caption, clear_children, gap, spacer, tag};
+use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::Link;
 
@@ -67,6 +68,13 @@ pub(super) struct Parts {
     note: WidgetId,
     /// Holds the list of past competitions.
     past: WidgetId,
+    /// Holds the form card and the past card, side by side or stacked.
+    cards: WidgetId,
+    past_card: WidgetId,
+    /// The start button and what keeps it from starting, under the form.
+    foot: WidgetId,
+    /// The cards are stacked (a narrow window).
+    stacked: bool,
 }
 
 impl Parts {
@@ -297,7 +305,7 @@ fn card_container() -> Container {
         gap: gap(12.0),
         padding: LayoutRect::length(crate::appearance::space(24.0)),
         size: LayoutSize {
-            width: length(620.0),
+            width: length(FORM_WIDTH),
             height: auto(),
         },
         max_size: LayoutSize {
@@ -311,43 +319,119 @@ fn card_container() -> Container {
     .radius(10.0)
 }
 
+const FORM_WIDTH: f32 = 620.0;
 const PAST_WIDTH: f32 = 380.0;
 const PAST_HEIGHT: f32 = 600.0;
 
-/// The card beside the form that lists the past runs; returns the list's
-/// column.
-fn insert_past_card(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+/// The width below which the past card goes under the form.
+const STACK_BELOW: f32 = FORM_WIDTH + PAST_WIDTH + 16.0 + 2.0 * 24.0;
+
+/// The footer's row: as wide as the cards, the start button at the
+/// form's right edge.
+fn foot_style(stacked: bool) -> Style {
+    Style {
+        flex_direction: FlexDirection::Row,
+        align_items: AlignItems::CENTER,
+        gap: gap(12.0),
+        size: LayoutSize {
+            width: length(if stacked {
+                FORM_WIDTH
+            } else {
+                FORM_WIDTH + 16.0 + PAST_WIDTH
+            }),
+            height: auto(),
+        },
+        max_size: LayoutSize {
+            width: percent(1.0),
+            height: auto(),
+        },
+        padding: LayoutRect {
+            left: length(0.0),
+            right: length(if stacked { 0.0 } else { 16.0 + PAST_WIDTH }),
+            top: length(0.0),
+            bottom: length(0.0),
+        },
+        ..Default::default()
+    }
+}
+
+/// The past card's layout beside the form, or under it when `stacked`.
+fn past_style(stacked: bool) -> Style {
+    Style {
+        flex_direction: FlexDirection::Column,
+        flex_shrink: if stacked { 0.0 } else { 1.0 },
+        size: LayoutSize {
+            width: length(if stacked { FORM_WIDTH } else { PAST_WIDTH }),
+            height: length(PAST_HEIGHT),
+        },
+        min_size: LayoutSize {
+            width: length(0.0),
+            height: length(0.0),
+        },
+        max_size: LayoutSize {
+            width: percent(1.0),
+            height: if stacked { auto() } else { percent(1.0) },
+        },
+        ..Default::default()
+    }
+}
+
+/// The card beside the form that lists the past runs; returns the card
+/// and the list's column.
+fn insert_past_card(tree: &mut UiTree, parent: WidgetId) -> (WidgetId, WidgetId) {
     let card = tree.insert(
         Some(parent),
-        Container::new(Style {
-            flex_direction: FlexDirection::Column,
-            flex_shrink: 1.0,
-            size: LayoutSize {
-                width: length(PAST_WIDTH),
-                height: length(PAST_HEIGHT),
-            },
-            min_size: LayoutSize {
-                width: length(0.0),
-                height: length(0.0),
-            },
-            max_size: LayoutSize {
-                width: percent(1.0),
-                height: percent(1.0),
-            },
-            ..Default::default()
-        })
-        .background(Role::Surface)
-        .border(1.0, Role::Separator)
-        .radius(10.0),
+        Container::new(past_style(false))
+            .background(Role::Surface)
+            .border(1.0, Role::Separator)
+            .radius(10.0),
     );
     super::heading(tree, card, "過去のコンペ");
-    super::scroll_column(tree, card, 12.0)
+    (card, super::scroll_column(tree, card, 12.0))
+}
+
+/// Puts the past card under the form when `width` cannot hold both side
+/// by side, and back beside it when it can. Nothing is rebuilt: drafts,
+/// selection and focus stay.
+pub(super) fn adapt(tree: &mut UiTree, parts: &mut Parts, width: f32) {
+    use noa_gpui_core::Widget;
+    let stacked = width < STACK_BELOW;
+    if stacked == parts.stacked {
+        return;
+    }
+    parts.stacked = stacked;
+    if let Some(mut style) = tree.get::<Container>(parts.cards).map(Widget::style) {
+        style.flex_direction = if stacked {
+            FlexDirection::Column
+        } else {
+            FlexDirection::Row
+        };
+        style.align_items = if stacked {
+            AlignItems::CENTER
+        } else {
+            AlignItems::START
+        };
+        tree.update::<Container, _>(parts.cards, |cards, cx| cards.set_style(cx, style));
+    }
+    tree.update::<Container, _>(parts.past_card, |card, cx| {
+        card.set_style(cx, past_style(stacked));
+    });
+    tree.update::<Container, _>(parts.foot, |foot, cx| {
+        foot.set_style(cx, foot_style(stacked));
+    });
+}
+
+/// A field's caption that wraps instead of leaving the card at large text.
+fn label_wrapped(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
+    tree.insert(Some(parent), Text::Note.label(text).wrap(true));
 }
 
 pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
-    // Scrolls as a whole: six panel rows outgrow a short window.
-    let root = tree.insert(
-        Some(parent),
+    let root = tree.insert(Some(parent), Container::new(super::fill()));
+    // Scrolls as a whole: six panel rows outgrow a short window. The start
+    // button stays below it, in view at every size.
+    let scroll = tree.insert(
+        Some(root),
         ScrollView::new(Style {
             overflow: LayoutPoint {
                 x: Overflow::Hidden,
@@ -357,7 +441,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         }),
     );
     let centered = tree.insert(
-        Some(root),
+        Some(scroll),
         Container::new(Style {
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::CENTER,
@@ -418,7 +502,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         )
         .min_lines(3),
     );
-    caption(
+    label_wrapped(
         tree,
         card,
         "参照ディレクトリ（任意・リポジトリ。空欄のときは優勝案をリポジトリに採用できません）",
@@ -489,7 +573,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(card),
         Container::column().gap(crate::appearance::space(6.0)),
     );
-    caption(
+    label_wrapped(
         tree,
         judge_col,
         format!("審判 (Judge)（1〜{MAX_JUDGES}人）・エージェント・モデル・エフォート"),
@@ -536,7 +620,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(card),
         Container::column().gap(crate::appearance::space(6.0)),
     );
-    caption(
+    label_wrapped(
         tree,
         panel_col,
         format!("参加パネル（2〜{MAX_PANEL}体）・エージェント・モデル・エフォート"),
@@ -567,28 +651,53 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             .color(Role::Muted),
     );
 
-    let foot = tree.insert(
-        Some(card),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(8.0)),
-    );
-    let notes = tree.insert(
-        Some(foot),
-        Container::column()
-            .grow(1.0)
-            .gap(crate::appearance::space(4.0)),
-    );
-    let note = tree.insert(Some(notes), Container::column());
+    // What auto-assignment says stays with the rows it fills.
     let auto_note = tree.insert(
-        Some(notes),
+        Some(card),
         Container::column().gap(crate::appearance::space(2.0)),
+    );
+    let band = tree.insert(
+        Some(root),
+        Container::new(Style {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            padding: LayoutRect {
+                left: length(crate::appearance::space(24.0)),
+                right: length(crate::appearance::space(24.0)),
+                top: length(crate::appearance::space(10.0)),
+                bottom: length(crate::appearance::space(10.0)),
+            },
+            size: LayoutSize {
+                width: percent(1.0),
+                height: auto(),
+            },
+            ..Default::default()
+        })
+        .background(Role::Surface)
+        .border(1.0, Role::Separator),
+    );
+    // Lined up with the form: the start acts on it.
+    let foot = tree.insert(Some(band), Container::new(foot_style(false)));
+    let note = tree.insert(
+        Some(foot),
+        Container::new(Style {
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            min_size: LayoutSize {
+                width: length(0.0),
+                height: auto(),
+            },
+            gap: gap(4.0),
+            ..Default::default()
+        }),
     );
     let start_button = tree.insert(
         Some(foot),
         Button::new("コンペティションを開始").default_button(true),
     );
-    let past = insert_past_card(tree, cards);
+    let (past_card, past) = insert_past_card(tree, cards);
     let mut parts = Parts {
         root,
         request,
@@ -610,6 +719,10 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         auto_note,
         note,
         past,
+        cards,
+        past_card,
+        foot,
+        stacked: false,
     };
     sync_row_buttons(tree, &mut parts);
     parts
@@ -965,6 +1078,26 @@ fn read_setup(tree: &UiTree, parts: &SetupParts, kind: AgentKind) -> AgentSetup 
     AgentSetup { model, effort }
 }
 
+/// What the form still lacks before it can start, in form order.
+pub(super) fn problems(form: &Form) -> Vec<String> {
+    let mut problems = Vec::new();
+    if form.request.is_empty() {
+        problems.push("依頼内容を入力してください".to_owned());
+    }
+    if let Err(why) = workdir(&form.workdir) {
+        problems.push(why);
+    }
+    if form.panel.len() < 2 {
+        problems.push("参加パネルを2体以上選んでください".to_owned());
+    }
+    if form.panel.len() > MAX_PANEL {
+        problems.push(format!("参加パネルは{MAX_PANEL}体までです"));
+    }
+    problems
+}
+
+/// Beside the start button: the link, the agent check, and what the form
+/// lacks, each kept until it is resolved.
 pub(super) fn rebuild_note(
     tree: &mut UiTree,
     parts: &Parts,
@@ -984,6 +1117,14 @@ pub(super) fn rebuild_note(
     ];
     for note in notes.into_iter().flatten() {
         super::note(tree, parts.note, note);
+    }
+    for problem in problems(&read(tree, parts)) {
+        let row = tree.insert(
+            Some(parts.note),
+            Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+        );
+        tag(tree, row, "未入力", Tone::Warning);
+        tree.insert(Some(row), Text::Body.label(problem).wrap(true));
     }
 }
 

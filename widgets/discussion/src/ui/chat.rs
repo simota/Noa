@@ -116,7 +116,9 @@ fn brief_bar(
             .weight(600),
     );
     if let RoundKind::Debate(id) = &round.kind {
-        tag(tree, row, &format!("討論 {id}"), Tone::Warning);
+        let label = debate_label(session, id);
+        let shown = super::state(tree, row, &label, Tone::Neutral);
+        tree.set_accessible_label(shown, format!("{label}（討論 {id}）"));
     }
     caption(tree, row, phase_label(round.phase));
     if session.waits_to_continue() {
@@ -178,30 +180,42 @@ fn debate_banner(
         .issues
         .get(&debate.issue)
         .map_or(String::new(), |i| i.title.clone());
-    let (text, button) = match debate.status {
-        discussion::model::types::DebateStatus::Proposed => (
-            format!("Noa が {} の討論を提案しています: {title}", debate.issue),
+    let proposed = debate.status == discussion::model::types::DebateStatus::Proposed;
+    let (text, button, emphasis) = if proposed {
+        (
+            format!(
+                "Noa が論点 {} の討論を提案しています: {title}",
+                debate.issue
+            ),
             "確認する",
-        ),
-        _ => (
-            format!("討論 {} が進行中: {} {title}", debate.id, debate.issue),
+            Emphasis::Primary,
+        )
+    } else {
+        (
+            format!("論点 {} の討論が進行中: {title}", debate.issue),
             "討論を表示",
-        ),
+            Emphasis::Normal,
+        )
     };
-    tag(tree, row, "討論", Tone::Warning);
+    if proposed {
+        tag(tree, row, "討論の提案", Tone::Warning);
+    } else {
+        super::state(tree, row, "討論中", Tone::Neutral);
+    }
     tree.insert(
         Some(row),
-        Label::new(text)
+        Label::new(text.clone())
             .font_size(crate::appearance::font(12.0))
             .truncation(Truncation::Tail),
     );
     spacer(tree, row);
+    // Return stays with the composer or the next round: the proposal is
+    // decided in the debate view, after the sides are seen.
     let open = tree.insert(
         Some(row),
-        crate::chrome::emphasis::button(button, Emphasis::Primary)
-            .default_button(true)
-            .control_size(ControlSize::Small),
+        crate::chrome::emphasis::button(button, emphasis).control_size(ControlSize::Small),
     );
+    tree.set_accessible_label(open, format!("{button}: {text}"));
     actions.push((open, Action::ShowDebate(debate.id.clone())));
 }
 
@@ -322,15 +336,82 @@ pub(super) fn message_card(
     }
     caption(tree, head, format!("R{} · {}", message.round, message.id));
 
+    let verdict = (message.kind == MsgKind::Verdict)
+        .then(|| verdict_of(session, message))
+        .flatten();
+    let body = match verdict {
+        Some(verdict) => {
+            let (outcome, tone) = super::state_tag(verdict.outcome);
+            let row = tree.insert(
+                Some(card),
+                Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+            );
+            super::state(tree, row, outcome, tone);
+            verdict.rationale.clone()
+        }
+        None => match default_question_ja(message) {
+            Some(question) => {
+                caption(
+                    tree,
+                    card,
+                    "既定の質問（エージェントには英語の原文で届いています）",
+                );
+                question.to_owned()
+            }
+            None => message.body.clone(),
+        },
+    };
     tree.insert(
         Some(card),
-        Label::new(message.body.clone())
+        Label::new(body)
             .font_size(crate::appearance::font(if question { 13.0 } else { 14.0 }))
             .color(if question { Role::Muted } else { Role::Text })
             .wrap(true)
             .selectable(true),
     );
     card
+}
+
+/// How a debate is named where a person reads it: by the issue it is on.
+pub(crate) fn debate_label(session: &Session, id: &discussion::model::types::DebateId) -> String {
+    match session.debate(id) {
+        Some(debate) => format!("討論中（論点 {}）", debate.issue),
+        None => "討論中".to_owned(),
+    }
+}
+
+/// The Japanese reading of a question the moderator left to the default
+/// (`brief::DEBATE_SIDE_QUESTION` and `DEBATE_OBSERVER_QUESTION`), which the
+/// agents get in English.
+fn default_question_ja(message: &Message) -> Option<&'static str> {
+    use discussion::model::brief::{DEBATE_OBSERVER_QUESTION, DEBATE_SIDE_QUESTION};
+    if message.kind != MsgKind::Brief {
+        return None;
+    }
+    match message.body.as_str() {
+        DEBATE_SIDE_QUESTION => {
+            Some("自分の側の最も強い主張を示し、相手側の直近の論点に答えてください。")
+        }
+        DEBATE_OBSERVER_QUESTION => Some(
+            "討論に足りない点があれば補足してください。補足がなければ、その旨を短く答えてください。",
+        ),
+        _ => None,
+    }
+}
+
+/// The verdict a verdict message carries: the engine logs it as
+/// `outcome — rationale` with the outcome's English name, which people
+/// read from the debate's verdict instead.
+fn verdict_of<'a>(
+    session: &'a Session,
+    message: &Message,
+) -> Option<&'a discussion::model::types::Verdict> {
+    session
+        .debates
+        .iter()
+        .filter(|debate| message.issues.contains(&debate.issue))
+        .filter_map(|debate| debate.verdict.as_ref())
+        .find(|verdict| message.body.ends_with(verdict.rationale.as_str()))
 }
 
 /// A participant's name or tag (the caller puts it inside): a click brings

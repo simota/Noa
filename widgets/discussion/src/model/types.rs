@@ -538,6 +538,10 @@ pub struct MinuteItem {
     pub since: RoundNo,
     /// The session `rev` the item was added in.
     pub rev: u64,
+    /// The debate verdict the item records, if a debate's verdict added it:
+    /// people read it from this (`export::minute_text`), agents from `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

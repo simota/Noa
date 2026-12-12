@@ -21,6 +21,7 @@ use super::{
     state_tag, tag, tail_column,
 };
 use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::text::Text;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DebateTarget {
@@ -221,21 +222,23 @@ pub(super) fn insert(
         })
         .background(Role::SurfaceAlt),
     );
-    tree.insert(
+    let heading = tree.insert(
         Some(head),
-        Label::new(match debate {
-            Some(d) => format!("討論 {}", d.id),
-            None => "討論の準備".to_owned(),
-        })
-        .font_size(crate::appearance::font(13.0))
-        .weight(600),
+        Text::Heading.label(match (debate, &issue_id) {
+            (Some(_), Some(issue)) => format!("論点 {issue} の討論"),
+            (Some(_), None) => "討論".to_owned(),
+            (None, _) => "討論の準備".to_owned(),
+        }),
     );
+    if let Some(d) = debate {
+        tree.set_accessible_label(heading, format!("討論 {}", d.id));
+    }
     if let Some(issue) = issue {
         tag(tree, head, issue.id.as_str(), Tone::Neutral);
         tree.insert(
             Some(head),
-            Label::new(issue.title.clone())
-                .font_size(crate::appearance::font(12.5))
+            Text::Body
+                .label(issue.title.clone())
                 .truncation(Truncation::Tail),
         );
     }
@@ -266,12 +269,18 @@ pub(super) fn insert(
             Button::new(cancel).control_size(ControlSize::Small),
         );
         actions.push((cancel, Action::CancelDebate));
+        // Not the Return default: Return stays with the composer, or with
+        // the next round of a held discussion, so a decision on the sides
+        // is always a click on this button.
+        let label = match &issue_id {
+            Some(issue) => format!("論点 {issue} の討論を{confirm}"),
+            None => confirm.to_owned(),
+        };
         let confirm = tree.insert(
             Some(head),
-            button(confirm, Emphasis::Primary)
-                .default_button(true)
-                .control_size(ControlSize::Small),
+            button(confirm, Emphasis::Primary).control_size(ControlSize::Small),
         );
+        tree.set_accessible_label(confirm, label);
         actions.push((confirm, Action::ConfirmDebate));
     } else {
         let back = tree.insert(
@@ -300,9 +309,7 @@ pub(super) fn insert(
         let text = tree.insert(Some(row), Container::new(fill()));
         tree.insert(
             Some(text),
-            Label::new(verdict.rationale.clone())
-                .font_size(crate::appearance::font(12.5))
-                .wrap(true),
+            Text::Body.label(verdict.rationale.clone()).wrap(true),
         );
     }
 
@@ -360,12 +367,7 @@ pub(super) fn insert(
                 ..Default::default()
             }),
         );
-        tree.insert(
-            Some(top),
-            Label::new(title)
-                .font_size(crate::appearance::font(12.0))
-                .weight(600),
-        );
+        tree.insert(Some(top), Text::Heading.label(title));
         if parts.is_empty() {
             caption(tree, top, "（不在）");
         }

@@ -142,7 +142,7 @@ pub fn layout(session: &Session) -> MindMap {
         for item in session.minutes.section(section) {
             let kind = NodeKind::Minute {
                 section,
-                text: item.text.clone(),
+                text: super::export::minute_text(item),
             };
             if let Some(&idx) = item.issues.iter().find_map(|id| by_id.get(id.as_str())) {
                 issue_leaves[idx].push(kind);

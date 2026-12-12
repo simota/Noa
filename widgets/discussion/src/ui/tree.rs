@@ -103,6 +103,10 @@ pub(super) fn insert(
                     .tooltip(format!("{} を討論にかける", issue.id))
                     .control_size(ControlSize::Small),
             );
+            tree.set_accessible_label(
+                sword,
+                format!("論点 {} {} を討論にかける", issue.id, issue.title),
+            );
             actions.push((sword, Action::DraftDebate(issue.id.clone())));
         }
     }
@@ -133,7 +137,7 @@ fn issue_node(
             padding: LayoutRect::length(crate::appearance::space(8.0)),
             ..Default::default()
         })
-        .label(format!("{} {}", issue.id, issue.title))
+        .label(issue_label(session, issue, selected))
         .selected(selected),
     );
     let title = tree.insert(
@@ -178,7 +182,24 @@ fn issue_node(
     node
 }
 
-fn stance_summary(session: &Session, issue: &Issue) -> String {
+/// What an issue row says to assistive technology: its state, id, title
+/// and stances, and what a press does.
+pub(crate) fn issue_label(session: &Session, issue: &Issue, selected: bool) -> String {
+    let (state, _) = state_tag(issue.state);
+    let press = if selected {
+        "押すと絞り込みを解除"
+    } else {
+        "押すとこの論点の発言に絞り込み"
+    };
+    format!(
+        "{state} {} {}。{}。{press}",
+        issue.id,
+        issue.title,
+        stance_summary(session, issue)
+    )
+}
+
+pub(crate) fn stance_summary(session: &Session, issue: &Issue) -> String {
     let mut counts = [0; 4];
     for part in &session.panelists {
         let index = match issue.stances.get(&part.id).map(|stance| stance.pos) {

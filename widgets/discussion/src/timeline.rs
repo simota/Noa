@@ -107,7 +107,7 @@ fn candidates(session: &Session, close: usize) -> Vec<PostInput> {
             .section(section)
             .iter()
             .map(|item| Item {
-                text: item.text.clone(),
+                text: export::minute_text(item),
                 r#ref: None,
             })
             .collect()
@@ -1029,6 +1029,7 @@ mod tests {
             issues: vec![],
             since: 1,
             rev: 1,
+            verdict: None,
         };
         for (count, text) in [
             (90, "\"".repeat(1024)),

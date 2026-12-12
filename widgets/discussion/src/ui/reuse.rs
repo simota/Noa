@@ -1,8 +1,8 @@
 //! Prepare a new discussion from a saved one. The old runner must acknowledge
 //! leaving before the form is filled, otherwise its final snapshot clears it.
 
+use noa_gpui_core::UiTree;
 use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, TextArea, TextField};
-use noa_gpui_core::{Role, UiTree};
 use noa_gpui_text::TextStore;
 
 use discussion::model::types::{AgentChoice, FollowUp, Session};
@@ -116,12 +116,11 @@ impl Discussion {
         );
         self.tree.insert(
             Some(self.start.context),
-            Label::new(
-                "新しい議題を入力してください。前回の結果は全員の参考資料として保存されます。",
-            )
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted)
-            .wrap(true),
+            crate::chrome::text::Text::Note
+                .label(
+                    "新しい議題を入力してください。前回の結果は全員の参考資料として保存されます。",
+                )
+                .wrap(true),
         );
         let row = self
             .tree

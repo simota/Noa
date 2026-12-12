@@ -1,7 +1,7 @@
 //! AC5: the `?` help lists every binding, blocks the screen below and
 //! closes again.
 
-use noa_gpui_core::widgets::Kbd;
+use noa_gpui_core::widgets::{Kbd, ScrollView};
 
 use super::super::keymap::{BINDINGS, Mode};
 use super::*;
@@ -29,9 +29,14 @@ struct Help {
 
 fn help_of(tree: &UiTree, root: WidgetId) -> Help {
     let label = |id: WidgetId| tree.get::<Label>(id).map(|l| l.text().to_owned());
-    let kids = tree.children(root);
-    let (title, rest) = kids.split_first().expect("the help has a title");
-    let (footer, body) = rest.split_last().expect("the help has a footer");
+    let [title, list, footer] = tree.children(root) else {
+        panic!("the help is a title, the scrolling bindings and a footer");
+    };
+    assert!(
+        tree.get::<ScrollView>(*list).is_some(),
+        "the bindings scroll"
+    );
+    let body = tree.children(*list);
     let mut sections: Vec<(String, Vec<HelpRow>)> = Vec::new();
     let mut note = None;
     for id in body {
@@ -154,7 +159,7 @@ fn the_footer_note_and_close_share_a_row() {
     let kids = tree.children(help.footer);
     let note = kids
         .iter()
-        .copied()
+        .flat_map(|id| std::iter::once(*id).chain(tree.children(*id).iter().copied()))
         .find(|id| tree.get::<Label>(*id).is_some())
         .expect("the footer's note");
     assert_eq!(
@@ -209,7 +214,7 @@ fn help_blocks_the_keys_below() {
 
 #[test]
 fn help_fits_the_smallest_window() {
-    let size = Size::new(1100.0, 700.0);
+    let size = Size::new(720.0, 640.0);
     let mut dashboard = Dashboard::new(Grouping::Orchestrator);
     let mut text = TextStore::new(Default::default());
     dashboard.prepare(size, &mut text);
@@ -221,11 +226,13 @@ fn help_fits_the_smallest_window() {
 
 /// Every label of the help (titles, headings, row descriptions, the note
 /// and the footer) lies inside the overlay, at the smallest window and a
-/// common one: the widths are those the layout measured with the test's
-/// `TextStore`, so this holds with whatever fonts the platform has.
+/// common one; a binding the window is too short for lies inside it across
+/// and is reached by scrolling the bindings, which lie inside it. The
+/// widths are those the layout measured with the test's `TextStore`, so
+/// this holds with whatever fonts the platform has.
 #[test]
 fn every_help_label_lies_inside_the_overlay() {
-    for size in [Size::new(1100.0, 700.0), Size::new(1440.0, 900.0)] {
+    for size in [Size::new(720.0, 640.0), Size::new(1440.0, 900.0)] {
         let mut dashboard = Dashboard::new(Grouping::Orchestrator);
         let mut text = TextStore::new(Default::default());
         dashboard.prepare(size, &mut text);
@@ -234,6 +241,9 @@ fn every_help_label_lies_inside_the_overlay() {
         let root = overlay(&dashboard);
         let tree = &dashboard.tree;
         let outer = rect(tree, root);
+        let list = tree.children(root)[1];
+        assert!(inside(rect(tree, list), outer), "{size:?}");
+        let scrolled = |id: WidgetId| tree.ancestors(id).any(|a| a == list);
         let mut stack = vec![root];
         let mut labels = 0;
         while let Some(id) = stack.pop() {
@@ -241,8 +251,13 @@ fn every_help_label_lies_inside_the_overlay() {
             if let Some(label) = tree.get::<Label>(id) {
                 labels += 1;
                 let r = rect(tree, id);
+                let shown = if scrolled(id) {
+                    r[0] >= outer[0] && r[0] + r[2] <= outer[0] + outer[2]
+                } else {
+                    inside(r, outer)
+                };
                 assert!(
-                    inside(r, outer),
+                    shown,
                     "{size:?}: {:?} at {r:?} leaves the help at {outer:?}",
                     label.text()
                 );

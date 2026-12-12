@@ -307,7 +307,7 @@ fn kpi_card(
     tree.insert(
         Some(card),
         Label::new(subtitle)
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::appearance::font(12.0))
             .color(Role::Muted)
             .truncation(Truncation::Tail),
     );

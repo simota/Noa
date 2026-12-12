@@ -472,7 +472,7 @@ fn rich_node(tree: &mut UiTree, row: WidgetId, worker: &Worker, muted: bool, reg
         tree.insert(
             Some(node),
             Label::new(one_line(&worker.task))
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .color(Role::Muted)
                 .truncation(Truncation::Tail),
         );

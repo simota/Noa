@@ -1,6 +1,8 @@
 use noa_gpui_core::style::{LengthPercentage, Size as LayoutSize, auto, length};
 use noa_gpui_core::widgets::{Container, Label};
-use noa_gpui_core::{Role, Style, UiTree, WidgetId};
+
+use crate::chrome::text::Text;
+use noa_gpui_core::{Style, UiTree, WidgetId};
 use noa_gpui_scene::Color;
 
 use crate::fleet::{Need, Phase};
@@ -70,12 +72,7 @@ pub(super) fn fixed_width(width: f32) -> Style {
 }
 
 pub(super) fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) -> WidgetId {
-    tree.insert(
-        Some(parent),
-        Label::new(text)
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    )
+    tree.insert(Some(parent), Text::Note.label(text))
 }
 
 pub(super) fn set_label(tree: &mut UiTree, id: WidgetId, text: String) {

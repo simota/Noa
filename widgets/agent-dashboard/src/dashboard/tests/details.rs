@@ -242,24 +242,23 @@ fn tail_texts(dashboard: &Dashboard) -> Vec<String> {
         .collect()
 }
 
-/// An empty tail is said in the section captions' style: 11 px, muted.
+/// An empty tail is said in the note role: 12 px, muted.
 fn assert_caption(dashboard: &Dashboard, text: &mut TextStore, wanted: &str) {
     let (drawn, color) = drawn_text(dashboard, drawer_label(dashboard, wanted));
     assert_eq!(color, dashboard.tree.theme().color(Role::Muted), "{wanted}");
-    let caption = width_in(text, wanted, TextStyle::new(11.0));
-    let body = width_in(text, wanted, TextStyle::new(12.0));
+    let note = width_in(text, wanted, TextStyle::new(12.0));
     assert!(
-        (drawn[2] - caption).abs() <= 0.5 && (body - caption).abs() > 1.0,
-        "{wanted}: drawn {} wide, 11 px {caption}, 12 px {body}",
+        (drawn[2] - note).abs() <= 0.5,
+        "{wanted}: drawn {} wide, 12 px {note}",
         drawn[2]
     );
 }
 
 /// Line `index` of the drawer's tail, which says `line`, is drawn in the
-/// 11 px monospace font: as wide as `line` is in it. Returns that width.
+/// 12 px monospace font: as wide as `line` is in it. Returns that width.
 fn assert_monospace(dashboard: &Dashboard, text: &mut TextStore, index: usize, line: &str) -> f32 {
     let (drawn, _) = drawn_text(dashboard, tail_lines(dashboard)[index]);
-    let monospace = TextStyle::new(11.0).family(text.font_family("monospace"));
+    let monospace = TextStyle::new(12.0).family(text.font_family("monospace"));
     let mono = width_in(text, line, monospace);
     assert!(
         (drawn[2] - mono).abs() <= 0.5,
@@ -301,7 +300,7 @@ fn the_drawer_shows_the_screen_tail() {
     key(&mut dashboard, &mut text, Key::Space);
     expand_drawer(&mut dashboard, &mut text);
     assert_eq!(tail_texts(&dashboard), ["$ make", narrow]);
-    let proportional = width_in(&mut text, narrow, TextStyle::new(11.0));
+    let proportional = width_in(&mut text, narrow, TextStyle::new(12.0));
     let mono = assert_monospace(&dashboard, &mut text, 1, narrow);
     assert!(mono - proportional > 10.0, "{mono} vs {proportional}");
 

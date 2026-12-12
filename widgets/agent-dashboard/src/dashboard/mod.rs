@@ -223,6 +223,8 @@ const SNAPSHOT_NO_LAUNCH: &str = "スナップショットでは Repo Browser �
 const NOTHING_SELECTED: &str = "ワーカーが選ばれていません（J / K で選ぶ）";
 const DRAWER_WIDTH: f32 = 384.0;
 const HELP_WIDTH: f32 = 520.0;
+/// The room the help leaves to the window's edges, each side.
+const HELP_MARGIN: f32 = 16.0;
 /// Where `cancel_press` lets go of a press: outside the window, over no
 /// widget.
 const OUTSIDE: Point = Point::new(-1.0, -1.0);
@@ -550,6 +552,34 @@ fn alert_host_style(drawer: bool) -> Style {
             right: length(right),
             ..LayoutRect::length(0.0)
         },
+        ..Default::default()
+    }
+}
+
+/// The help overlay's layout: `HELP_WIDTH` wide, as tall as its rows, and
+/// never larger than the window less `HELP_MARGIN` all round, where its
+/// bindings scroll (`help::build`) and its title and 閉じる stay in view.
+fn help_style(viewport: Option<Size>) -> Style {
+    let room = |side: f32| length((side - 2.0 * HELP_MARGIN).max(0.0));
+    let max_size = match viewport {
+        Some(size) => LayoutSize {
+            width: room(size.width),
+            height: room(size.height),
+        },
+        None => LayoutSize {
+            width: noa_gpui_core::style::auto(),
+            height: noa_gpui_core::style::auto(),
+        },
+    };
+    Style {
+        flex_direction: FlexDirection::Column,
+        gap: gap(8.0),
+        padding: LayoutRect::length(crate::appearance::space(16.0)),
+        size: LayoutSize {
+            width: length(crate::appearance::font(HELP_WIDTH)),
+            height: noa_gpui_core::style::auto(),
+        },
+        max_size,
         ..Default::default()
     }
 }
@@ -1747,21 +1777,10 @@ impl Dashboard {
 
     fn open_help(&mut self) {
         let root = self.tree.open_overlay(
-            Container::new(Style {
-                flex_direction: FlexDirection::Column,
-                // 5, not more: every row then fits the smallest window
-                // (1100 x 700) with the ⇧X row too.
-                gap: gap(5.0),
-                padding: LayoutRect::length(crate::appearance::space(16.0)),
-                size: LayoutSize {
-                    width: length(crate::appearance::font(HELP_WIDTH)),
-                    height: noa_gpui_core::style::auto(),
-                },
-                ..Default::default()
-            })
-            .background(Role::Surface)
-            .border(1.0, Role::Separator)
-            .radius(10.0),
+            Container::new(help_style(self.viewport))
+                .background(Role::Surface)
+                .border(1.0, Role::Separator)
+                .radius(10.0),
             Placement::Center,
             OverlayOptions::MODAL,
         );
@@ -2705,8 +2724,14 @@ impl Screen for Dashboard {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let sized = self.viewport != Some(viewport);
         let resized = self.viewport.is_some_and(|old| old != viewport);
         self.viewport = Some(viewport);
+        if sized && let Some((root, _)) = self.registry.help {
+            let style = help_style(self.viewport);
+            self.tree
+                .update::<Container, _>(root, |c, cx| c.set_style(cx, style));
+        }
         if resized && self.report_parts.is_some() {
             let position = self.report_position();
             let focus = self.report_focus();

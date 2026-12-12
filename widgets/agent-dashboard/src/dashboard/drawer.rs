@@ -918,7 +918,7 @@ pub(super) fn build(
                 } else {
                     one_line(&shown)
                 })
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .wrap(true),
             );
         }
@@ -1144,7 +1144,7 @@ fn screen_tail(
             tree.insert(
                 Some(screen),
                 Label::new(one_line(line))
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(crate::appearance::font(12.0))
                     .font_family("monospace")
                     .truncation(Truncation::Tail),
             );
@@ -1181,7 +1181,7 @@ fn result_section(
                 tree.insert(
                     Some(body),
                     Label::new(one_line(line))
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::appearance::font(12.0))
                         .font_family("monospace")
                         .wrap(true),
                 );

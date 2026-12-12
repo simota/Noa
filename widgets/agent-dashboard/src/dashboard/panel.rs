@@ -4,9 +4,10 @@
 use noa_gpui_core::style::{
     FlexDirection, Position, Rect as LayoutRect, Size as LayoutSize, auto, length,
 };
-use noa_gpui_core::widgets::{Container, EmptyState, Label};
+use noa_gpui_core::widgets::{Container, EmptyState};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
+use crate::chrome::text::{STRONG, Text};
 use crate::fleet::one_line;
 use crate::live::Link;
 
@@ -45,10 +46,9 @@ pub(super) fn card_list(tree: &mut UiTree, parent: WidgetId, gap_px: f32) -> Wid
 pub(super) fn group_header(tree: &mut UiTree, parent: WidgetId, name: &str, n: usize) -> WidgetId {
     tree.insert(
         Some(parent),
-        Label::new(format!("{} · {n}", one_line(name)))
-            .font_size(crate::appearance::font(11.0))
-            .weight(700)
-            .color(Role::Muted),
+        Text::Note
+            .label(format!("{} · {n}", one_line(name)))
+            .weight(STRONG),
     )
 }
 

@@ -408,7 +408,7 @@ fn gantt_row(tree: &mut UiTree, lanes: WidgetId, worker: &Worker, span: f64, reg
         tree.insert(
             Some(stats),
             Label::new(format!("待 {}", minutes_text(waited)))
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .weight(600)
                 .color(Look::new(Tone::Warning, "").ink(tree.theme())),
         );

@@ -2881,10 +2881,13 @@ fn tally_pieces(tally: Tally, form: StateForm, lang: Lang) -> Vec<(Ink, String)>
     let mut pieces = Vec::new();
     match form {
         StateForm::Full => {
-            let kids = lang.pick(
-                format!("{mark} 子 {kids}"),
-                format!("{mark} {kids} workers"),
-            );
+            let kids = match kids {
+                1 => lang.pick(format!("{mark} 子 1"), format!("{mark} 1 worker")),
+                kids => lang.pick(
+                    format!("{mark} 子 {kids}"),
+                    format!("{mark} {kids} workers"),
+                ),
+            };
             pieces.push((DIM, kids));
             if needs > 0 {
                 pieces.push((DIM, " · ".to_string()));
@@ -4563,26 +4566,35 @@ impl Board {
             return lines;
         };
         let status = Status::of(panel);
-        let mut head = Line::default();
-        head.plain(" ")
-            .fg(
-                DIM,
-                if self.overview == View::Workflow {
-                    self.lang.pick("← フロー (Esc)  /  ", "← flow (Esc)  /  ")
-                } else {
-                    self.lang.pick("← 一覧 (Esc)  /  ", "← list (Esc)  /  ")
-                },
-            )
-            .bold(&fit(&worker_name(panel, self.lang), cols / 3));
+        // Its state is never cut off the line: the name and the program
+        // give way first.
+        let back = if self.overview == View::Workflow {
+            self.lang.pick("← フロー (Esc)  /  ", "← flow (Esc)  /  ")
+        } else {
+            self.lang.pick("← 一覧 (Esc)  /  ", "← list (Esc)  /  ")
+        };
+        let state = status.label(self.lang);
+        let back = if 1 + back.width() + 4 + 2 + state.width() < cols {
+            back
+        } else {
+            "← Esc  "
+        };
         let kind = worker_kind(panel);
-        if !kind.is_empty() {
+        let name_room = cols
+            .saturating_sub(1 + back.width() + 2 + state.width() + 1)
+            .min(cols / 3)
+            .max(4);
+        let name = fit(&worker_name(panel, self.lang), name_room);
+        let mut head = Line::default();
+        head.plain(" ").fg(DIM, back).bold(&name);
+        if !kind.is_empty() && head.width + 2 + kind.width() + 2 + state.width() < cols {
             head.plain("  ").fg(DIM, &kind);
         }
         head.plain("  ");
         if status.group() == Group::Needs {
-            head.strong(status.color(), &status.label(self.lang));
+            head.strong(status.color(), &state);
         } else {
-            head.fg(status.color(), &status.label(self.lang));
+            head.fg(status.color(), &state);
         }
         let right = match &panel.agent {
             Some(agent) => format!(
@@ -12006,6 +12018,32 @@ mod tests {
         assert!(!all.contains('↑'), "{all}");
         for line in board.render(80, 20, now) {
             assert_eq!(visible(&line).width(), 80);
+        }
+    }
+
+    // Rule 1: at 40 columns the detail heading cut the waiting state off.
+    #[test]
+    fn the_detail_heading_keeps_the_state_at_40_columns() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(
+            vec![worker(
+                3,
+                1,
+                "認証リファクタリング担当",
+                Some("permission"),
+                1,
+            )],
+            now,
+        );
+        board.key(Key::Enter);
+        for (lang, state) in [(Lang::Ja, "承認待ち"), (Lang::En, "approval")] {
+            board.lang = lang;
+            for cols in [120, 80, 40, 30] {
+                let head = visible(&board.render(cols, 24, now)[0]);
+                assert!(head.contains(state), "{cols}: {head:?}");
+                assert_eq!(head.width(), cols);
+            }
         }
     }
 

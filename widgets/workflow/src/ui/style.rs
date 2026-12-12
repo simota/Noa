@@ -5,7 +5,6 @@ use noa_gpui_core::widgets::Tone;
 
 use crate::chrome::look::Look;
 use noa_gpui_core::{Appearance, Style, Theme};
-use noa_gpui_scene::Color;
 use workflow::model::NodeState;
 
 pub(super) const MIN_CONNECTION_TARGET: f32 = 32.0;
@@ -71,12 +70,5 @@ pub(super) fn state_look(state: NodeState) -> Look {
         NodeState::Paused => Look::new(Tone::Warning, "Ⅱ 一時停止"),
         NodeState::Canceled => Look::new(Tone::Neutral, "× 中断"),
         NodeState::Pending => Look::new(Tone::Neutral, "○ 未開始"),
-    }
-}
-pub(super) fn tone_color(theme: &Theme, tone: Tone) -> Option<Color> {
-    match tone {
-        Tone::Warning => Some(theme.warning),
-        Tone::Critical => Some(theme.critical),
-        Tone::Success | Tone::Neutral | Tone::Accent => None,
     }
 }

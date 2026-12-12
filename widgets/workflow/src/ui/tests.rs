@@ -1785,3 +1785,55 @@ fn prepare_settles_when_nothing_changes() {
         }
     }
 }
+
+#[test]
+fn cards_keep_their_full_layout_at_every_text_scale() {
+    for text_scale in [1.0, 1.15, 1.3, 1.5] {
+        let layout = canvas::card_layout(0.9, text_scale, false);
+        assert!(!layout.overview, "{text_scale}");
+        assert!(layout.detail_size >= 12.0 * text_scale);
+        let editing = canvas::card_layout(0.9, text_scale, true);
+        assert!(!editing.overview, "{text_scale}");
+        let overview = canvas::card_layout(0.5, text_scale, true);
+        assert!(overview.overview);
+        assert!(
+            overview.pad_x >= style::MIN_CONNECTION_TARGET / 2.0 + 4.0,
+            "text clears the input port"
+        );
+    }
+}
+
+#[test]
+fn connections_tell_handed_over_from_pending_by_shape_in_both_appearances() {
+    let (screen, _) = prepared("failed");
+    let run = screen.view.run.as_ref().unwrap();
+    let wires = canvas::wires(&run.definition, Some(run), 800.0);
+    let strokes: Vec<_> = run
+        .definition
+        .edges
+        .iter()
+        .zip(&wires)
+        .map(|(edge, wire)| (edge.from.as_str(), edge.to.as_str(), wire.stroke))
+        .collect();
+    assert!(strokes.contains(&("task", "plan", canvas::Stroke::Solid)));
+    assert!(strokes.contains(&("verify", "approval", canvas::Stroke::Dotted)));
+    assert!(strokes.contains(&("implement", "approval", canvas::Stroke::Dashed)));
+    let editing = canvas::wires(&run.definition, None, 800.0);
+    assert!(
+        editing
+            .iter()
+            .all(|wire| wire.stroke != canvas::Stroke::Dotted)
+    );
+    for appearance in [
+        noa_gpui_core::Appearance::Light,
+        noa_gpui_core::Appearance::Dark,
+    ] {
+        let theme = noa_gpui_core::Theme::for_appearance(appearance);
+        let ink = noa_gpui_core::theme::over(theme.muted, theme.background);
+        let ratio = noa_gpui_core::theme::contrast(ink, theme.background);
+        assert!(
+            ratio >= noa_gpui_core::theme::MARK_CONTRAST,
+            "{appearance:?}: {ratio:.2}"
+        );
+    }
+}

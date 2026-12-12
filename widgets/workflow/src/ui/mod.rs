@@ -1288,7 +1288,7 @@ impl WorkflowScreen {
         if self.tab == Tab::Build {
             parts.push("● 出力 → ○ 入力 でつなぐ");
         } else if self.view.run.is_some() && !self.preparing_run {
-            parts.push("濃い線: 受け渡し済み");
+            parts.push("実線: 受け渡し済み  ·  点線: 未着手");
         }
         let definition = self.shown_definition();
         if definition
@@ -1345,6 +1345,7 @@ impl WorkflowScreen {
                 selected,
                 source: self.editor.source.as_deref(),
                 zoom: self.zoom,
+                text_scale: crate::appearance::font(1.0),
                 editable: self.tab == Tab::Build,
                 flagged: &if self.tab == Tab::Build {
                     definition
@@ -1447,14 +1448,15 @@ impl WorkflowScreen {
             return false;
         };
         let (w, h) = canvas::extent(&run.definition);
+        let scale = self.canvas_scale();
         let card = Rect::new(
-            node.position.x * self.zoom,
-            node.position.y * self.zoom,
-            canvas::CARD_W * self.zoom,
-            canvas::CARD_H * self.zoom,
+            node.position.x * scale,
+            node.position.y * scale,
+            canvas::CARD_W * scale,
+            canvas::CARD_H * scale,
         );
-        let max_x = (w * self.zoom - view.width).max(0.0);
-        let max_y = (h * self.zoom - view.height).max(0.0);
+        let max_x = (w * scale - view.width).max(0.0);
+        let max_y = (h * scale - view.height).max(0.0);
         let mut target = current;
         if card.x < current.x || card.x + card.width > current.x + view.width {
             target.x = (card.x - 24.0).clamp(0.0, max_x);
@@ -1469,6 +1471,11 @@ impl WorkflowScreen {
         self.tree
             .update::<ScrollView, _>(host, |scroll, cx| scroll.set_scroll_position(cx, target));
         true
+    }
+
+    /// Canvas units to window points: the person's zoom times the text scale.
+    fn canvas_scale(&self) -> f32 {
+        self.zoom * crate::appearance::font(1.0)
     }
 
     fn decision_host(&self, fallback: WidgetId) -> WidgetId {
@@ -2875,8 +2882,9 @@ impl WorkflowScreen {
                     Size::new(self.viewport.width, self.viewport.height - 150.0),
                     |rect| Size::new(rect.width, rect.height),
                 );
-                self.zoom = ((area.width - 24.0) / w)
-                    .min((area.height - 24.0) / h)
+                let text_scale = crate::appearance::font(1.0);
+                self.zoom = ((area.width - 24.0) / (w * text_scale))
+                    .min((area.height - 24.0) / (h * text_scale))
                     .clamp(0.5, 1.5);
                 self.build_body(text);
                 if let Some(host) = self.canvas_host {
@@ -3283,9 +3291,10 @@ impl WorkflowScreen {
             }
             Event::PointerMove { pos } => {
                 if let Some(drag) = &self.drag {
+                    let scale = self.canvas_scale();
                     let delta = Point::new(
-                        (pos.x - drag.pointer.x) / self.zoom,
-                        (pos.y - drag.pointer.y) / self.zoom,
+                        (pos.x - drag.pointer.x) / scale,
+                        (pos.y - drag.pointer.y) / scale,
                     );
                     if let Some(node) = self
                         .editor

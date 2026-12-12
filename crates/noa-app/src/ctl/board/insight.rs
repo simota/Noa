@@ -96,6 +96,16 @@ impl ResultFile {
     }
 }
 
+/// What a worker's parent journaled sending it: how many sends were tasks
+/// or follow-ups, how many answered a prompt, and the worker it was
+/// started again from (`+ctl retry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Traffic {
+    pub(super) sends: usize,
+    pub(super) answers: usize,
+    pub(super) retry_of: Option<u64>,
+}
+
 /// The result text the detail view shows: whose, read at which stamp.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Shown {
@@ -121,6 +131,7 @@ pub(super) struct Insight {
     shown: Option<Shown>,
     /// When the files were last looked at.
     at: Option<Instant>,
+    traffic: HashMap<u64, Traffic>,
 }
 
 impl Insight {
@@ -130,6 +141,12 @@ impl Insight {
 
     pub(super) fn result(&self, pane: u64) -> Option<&ResultFile> {
         self.results.get(&pane)
+    }
+
+    /// `None` until the files were looked at, and for a worker its parent's
+    /// journal does not have ([`Self::task`] says why).
+    pub(super) fn traffic(&self, pane: u64) -> Option<Traffic> {
+        self.traffic.get(&pane).copied()
     }
 
     /// The result text read for `pane`, if it is the one shown.
@@ -197,6 +214,7 @@ impl Insight {
         let mut journals_seen: HashSet<PathBuf> = HashSet::new();
         self.tasks.clear();
         self.results.clear();
+        self.traffic.clear();
         for &pane in panes {
             let Some(panel) = by_id.get(&pane) else {
                 continue;
@@ -222,6 +240,15 @@ impl Insight {
                     Some(worker) => Task::from_worker(worker),
                 },
             };
+            let traffic = workers
+                .as_ref()
+                .ok()
+                .and_then(|workers| workers.iter().find(|worker| worker.pane == pane))
+                .map(|worker| Traffic {
+                    sends: worker.sends,
+                    answers: worker.answers,
+                    retry_of: worker.retry_of,
+                });
             let result = match crate::ctl::result_path(workers.unwrap_or(&[]), panel) {
                 None => ResultFile::Unknown,
                 Some(path) => {
@@ -230,6 +257,9 @@ impl Insight {
                 }
             };
             self.tasks.insert(pane, task);
+            if let Some(traffic) = traffic {
+                self.traffic.insert(pane, traffic);
+            }
             self.results.insert(pane, result);
         }
         self.journals.retain(|path, _| journals_seen.contains(path));

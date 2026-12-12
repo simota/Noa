@@ -6,7 +6,11 @@ impl App {
             return;
         };
         let windows = self.session_windows_for_window(window_id);
-        if let Some(card) = self.session_store.next_notification(&windows) {
+        let current = self
+            .windows
+            .get(&window_id)
+            .map(|state| Self::session_card_id(window_id, state.focused_pane));
+        if let Some(card) = self.session_store.next_notification(&windows, current) {
             self.hide_tab_overview();
             self.focus_session_card(card);
         }

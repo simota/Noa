@@ -10,6 +10,7 @@
 //! (NFR-1/AC-17) — it only reads already-published card state.
 
 pub use crate::split_tree::{Point, Rect as SidebarRect};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::session_store::{
     AgentKind, IconKind, SessionCard, SessionCardId, WallClock, format_relative_time,
@@ -755,20 +756,30 @@ pub fn agent_display_name(kind: AgentKind, process: &str) -> &str {
     }
 }
 
-/// Truncate `s` tail-first to at most `max` characters, prefixing an ellipsis
-/// so the most-specific (rightmost) path segment stays visible (FR-2).
+/// Truncate `s` tail-first to at most `max` display columns, prefixing an
+/// ellipsis so the most-specific (rightmost) path segment stays visible
+/// (FR-2). Wide (CJK) characters count two columns.
 fn truncate_tail(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
+    if UnicodeWidthStr::width(s) <= max {
         return s.to_string();
     }
-    let keep = max.saturating_sub(1);
-    let tail: String = s.chars().skip(count - keep).collect();
+    let budget = max.saturating_sub(1);
+    let mut kept = Vec::new();
+    let mut cols = 0;
+    for ch in s.chars().rev() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cols + width > budget {
+            break;
+        }
+        kept.push(ch);
+        cols += width;
+    }
+    let tail: String = kept.into_iter().rev().collect();
     format!("…{tail}")
 }
 
 /// Format a cwd for the card's cwd row: abbreviate `home` to `~`, then — if the
-/// result still exceeds `max` characters — drop *middle* path segments
+/// result still exceeds `max` display columns — drop *middle* path segments
 /// (`~/repos/…/noa`) so both the root and the identifying tail segments stay
 /// visible. A tail-first cut (`…hub.com/example/noa`) would hide the owner of
 /// the repository, which is usually the disambiguating part. A single overlong
@@ -783,7 +794,7 @@ pub fn format_cwd(cwd: &str, home: Option<&str>, max: usize) -> String {
         }
         _ => cwd.to_string(),
     };
-    if abbreviated.chars().count() <= max {
+    if UnicodeWidthStr::width(abbreviated.as_str()) <= max {
         return abbreviated;
     }
 
@@ -791,11 +802,11 @@ pub fn format_cwd(cwd: &str, home: Option<&str>, max: usize) -> String {
     if segments.len() >= 3 {
         let head = segments[0];
         // Keep the head plus as many tail segments as fit alongside `…`.
-        let head_len = head.chars().count();
+        let head_len = UnicodeWidthStr::width(head);
         let mut kept: Vec<&str> = Vec::new();
         let mut used = head_len + 2; // head + "/…"
         for segment in segments.iter().rev() {
-            let extra = segment.chars().count() + 1; // "/segment"
+            let extra = UnicodeWidthStr::width(*segment) + 1; // "/segment"
             if used + extra > max || kept.len() + 2 >= segments.len() {
                 break;
             }

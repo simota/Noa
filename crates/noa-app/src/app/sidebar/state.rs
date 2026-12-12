@@ -190,9 +190,7 @@ impl App {
                 id,
                 status: Some(status),
                 ..
-            } if status.state.needs_attention()
-                || status.state == noa_grid::AgentState::Finished =>
-            {
+            } if status.state.needs_attention() => {
                 self.session_store
                     .get(id)
                     .filter(|card| card.agent_status.as_ref() != Some(status))

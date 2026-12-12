@@ -4918,48 +4918,60 @@ impl Board {
                 } else {
                     l("移動", "go")
                 };
-                // Nothing can be sent to an exited worker.
-                let exited = self.target().is_some_and(|pane| self.has_exited(pane));
+                // Only what works now is offered: nothing can be sent to a
+                // worker awaiting an approval or a question's answer, or
+                // exited; `r` needs a result file to look at (BD-6). What
+                // goes to and opens a worker comes first, so a narrow pane
+                // keeps it and drops close and quit before it (BD-5); `j/k`,
+                // which the arrows say too, gives way before close and quit
+                // (review B10).
+                let sendable = self
+                    .target()
+                    .is_some_and(|pane| self.cannot_send(pane).is_none());
                 let mut keys = vec![("g", go, l("移動", "go"))];
-                if !exited {
-                    keys.push(("s", l("送る", "send"), l("送る", "send")));
-                }
-                keys.extend([
-                    ("x", l("閉じる", "close"), l("閉じる", "close")),
-                    ("q", l("終了", "quit"), l("終了", "quit")),
-                ]);
+                let mut moves = Vec::new();
                 match self.view {
                     View::List | View::Workflow => {
                         keys.extend([
-                            ("Enter", l("詳細", "details"), l("詳細", "details")),
                             ("n", l("次の要対応", "next"), l("次", "next")),
-                            ("j/k", l("選択", "select"), l("選択", "select")),
+                            ("Enter", l("詳細", "details"), l("詳細", "details")),
                         ]);
-                        // What Space does: to the subtree the selection is
-                        // in, else to the finished and exited workers.
-                        if self.view == View::List
-                            && let Some(folded) = self.space_folded()
-                        {
-                            let what = match (self.space_target().is_some(), folded) {
-                                (true, true) => l("開く", "open"),
-                                (true, false) => l("たたむ", "fold"),
-                                (false, true) => l("終了を開く", "open ended"),
-                                (false, false) => l("終了をたたむ", "fold ended"),
-                            };
-                            keys.push(("Space", what, what));
-                        }
+                        moves.push(("j/k", l("選択", "select"), l("選択", "select")));
                     }
                     View::Detail(_) if self.result_shown => keys.extend([
                         ("Esc", back, back),
                         ("r", l("画面", "screen"), l("画面", "screen")),
                         ("j/k", l("スクロール", "scroll"), l("スクロール", "scroll")),
                     ]),
-                    View::Detail(_) => keys.extend([
-                        ("Esc", back, back),
-                        ("r", l("結果", "result"), l("結果", "result")),
-                        ("j/k", l("前後", "prev/next"), l("前後", "prev/next")),
-                    ]),
+                    View::Detail(pane) => {
+                        keys.push(("Esc", back, back));
+                        if self.insight.result(pane).is_some() {
+                            keys.push(("r", l("結果", "result"), l("結果", "result")));
+                        }
+                        moves.push(("j/k", l("前後", "prev/next"), l("前後", "prev/next")));
+                    }
                     View::Timeline | View::PostDetail(_) => {}
+                }
+                if sendable {
+                    keys.push(("s", l("送る", "send"), l("送る", "send")));
+                }
+                keys.extend([
+                    ("x", l("閉じる", "close"), l("閉じる", "close")),
+                    ("q", l("終了", "quit"), l("終了", "quit")),
+                ]);
+                keys.extend(moves);
+                // What Space does: to the subtree the selection is in, else
+                // to the finished and exited workers.
+                if self.view == View::List
+                    && let Some(folded) = self.space_folded()
+                {
+                    let what = match (self.space_target().is_some(), folded) {
+                        (true, true) => l("開く", "open"),
+                        (true, false) => l("たたむ", "fold"),
+                        (false, true) => l("終了を開く", "open ended"),
+                        (false, false) => l("終了をたたむ", "fold ended"),
+                    };
+                    keys.push(("Space", what, what));
                 }
                 keys
             }
@@ -11755,6 +11767,59 @@ mod tests {
             assert!(short.contains('…'), "{short}");
             assert!(short.contains(keys.split(" · ").next().unwrap()), "{short}");
         }
+    }
+
+    // BD-6: a hint offered a key that did nothing there: "s 送る" to a
+    // worker awaiting an approval, "r 結果" with no result file, and a
+    // fixed fold-back chord after it was rebound or unbound.
+    #[test]
+    fn hints_offer_only_keys_that_work() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        assert_eq!(board.selected(), Some(3));
+        let footer = visible(&board.render(120, 24, now).pop().unwrap());
+        assert!(!footer.contains("s 送る"), "{footer}");
+        assert_eq!(board.key(Key::Char('s')), None);
+        assert_eq!(board.mode, Mode::Normal);
+        board.key(Key::Char('j'));
+        let footer = visible(&board.render(120, 24, now).pop().unwrap());
+        assert!(footer.contains("s 送る"), "{footer}");
+        // No result file looked at: `r` does nothing, and is not offered.
+        board.key(Key::Enter);
+        let footer = visible(&board.render(120, 24, now).pop().unwrap());
+        assert!(!footer.contains("r 結果"), "{footer}");
+        board.key(Key::Char('r'));
+        assert!(!board.result_shown);
+        // The chord is the bound one, and gone once it is unbound.
+        board.key(Key::Esc);
+        board.back_key = Some("⌥B".to_string());
+        assert!(rendered(&board, 120, 24, now).contains("⌥B ワーカーをたたんでボードへ"));
+        board.back_key = None;
+        let all = rendered(&board, 120, 24, now);
+        assert!(!all.contains("ワーカーをたたんで"), "{all}");
+        assert!(all.contains("? キー一覧"), "{all}");
+        board.key(Key::Char('?'));
+        let help = rendered(&board, 120, 60, now);
+        assert!(
+            !help.contains("開いたワーカーをたたんでボードへ戻る"),
+            "{help}"
+        );
+        assert!(help.contains("ワーカーをこの下に開く"), "{help}");
+    }
+
+    // BD-5: at 40 columns the footer kept "x 閉じる" and lost the keys that
+    // move to and open a worker.
+    #[test]
+    fn a_narrow_footer_keeps_the_keys_that_go_to_a_worker() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        let footer = visible(&board.render(40, 24, now).pop().unwrap());
+        for key in ["g 移動", "n 次", "Enter 詳細", "? ヘルプ"] {
+            assert!(footer.contains(key), "{footer}");
+        }
+        assert!(!footer.contains("x 閉じる"), "{footer}");
     }
 
     // BD-9: an agent that has not reported yet was drawn grey, as an

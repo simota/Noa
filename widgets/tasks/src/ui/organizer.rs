@@ -1102,9 +1102,9 @@ mod tests {
     fn waiting_and_failed_runs_keep_their_own_labels() {
         let task = local("t-ui", "task");
         for (agent, expected) in [
-            (AgentState::Permission, "許可待ち"),
+            (AgentState::Permission, "承認待ち"),
             (AgentState::Input, "入力待ち"),
-            (AgentState::Error, "エラー"),
+            (AgentState::Error, "失敗"),
             (AgentState::Finished, "実行終了"),
         ] {
             let run = run_view(

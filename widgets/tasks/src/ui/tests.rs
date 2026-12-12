@@ -2147,7 +2147,7 @@ fn a_board_card_says_its_agent_waits_for_permission() {
     let screen = demo_screen();
     let labels = labels_under(&screen.tree, card_of(&screen, &gh(15)));
     assert!(
-        labels.contains(&"codex · 許可待ち".to_owned()),
+        labels.contains(&"codex · 承認待ち".to_owned()),
         "{labels:?}"
     );
     let labels = labels_under(&screen.tree, card_of(&screen, &local("t-2")));

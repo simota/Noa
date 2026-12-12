@@ -156,8 +156,10 @@ again; no shortcut acts on it meanwhile.
 
 One word names a state everywhere: the board's columns use the work-state
 words (未着手 / 進行中 / レビュー中 / 完了), and an agent's state (実行中,
-許可待ち, 入力待ち, エラー, 実行終了, 報告ありで終了, 報告なしで終了) is the
-same on a list row, a timeline row, the detail and in search. A local task
+承認待ち, 入力待ち, 失敗, 実行終了, 報告ありで終了, 報告なしで終了) is the
+same on a list row, a timeline row, the detail and in search, and the same
+as Agent Dashboard's. A search for a word earlier versions showed (許可待ち,
+エラー, ペイン終了) still finds that state. A local task
 shows its `t-…` id wherever an issue shows `#N`. The timeline draws a run
 still going as a filled accent bar, one that ended with a report as a filled
 warning bar, one without as an outlined bar, and a close as a dot; each row

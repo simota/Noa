@@ -19,7 +19,7 @@ use ember::model::{
 use ember::reuse::{PreparedReuse, ReuseMode};
 use noa_gpui_core::widgets::{
     ButtonClicked, CheckState, Checkbox, CheckboxChanged, Container, Label, PopUpButton,
-    SelectionChanged, TextArea, TextField, TextView,
+    ScrollView, SelectionChanged, TextArea, TextField, TextView,
 };
 use noa_gpui_core::{Event, Key, Message, UiTree, WidgetId};
 use noa_gpui_platform::Screen;
@@ -111,6 +111,10 @@ enum Suggestion {
 enum Action {
     Page(Page),
     FilterActivity(ActivityFilter),
+    /// Opens the search row of the conversation or the activity page (⌘F).
+    OpenSearch(Page),
+    NewRequest,
+    CloseRequestForm,
     SearchHistory,
     ClearHistorySearch,
     OlderHistory,
@@ -118,6 +122,9 @@ enum Action {
     LatestHistory,
     SearchActivity,
     ClearActivitySearch,
+    /// Clears the activity search and shows every run that needs the person
+    /// (the cue that says a search hides some of them).
+    ShowAttention,
     PrepareReuse(String, ReuseMode),
     ReviewReuse(Page),
     ClearReuse(Page),
@@ -209,25 +216,26 @@ enum Preview {
         scope: Scope,
     },
     Handoff(PathBuf),
-    Confirm(Command),
+    /// A deletion waiting for its confirming press: the command that is sent
+    /// and the name of what it deletes, both taken from the same target.
+    Confirm(Command, String),
 }
 
 struct Ids {
     shell: WidgetId,
     navigation: WidgetId,
     navigation_buttons: [WidgetId; 4],
-    profile: WidgetId,
     pages: [WidgetId; 4],
     status: WidgetId,
-    notice_container: WidgetId,
-    status_badge: WidgetId,
-    notice: WidgetId,
+    status_bar: crate::chrome::status::StatusBar,
     retry: WidgetId,
     scope: WidgetId,
     scope_label: WidgetId,
     history: WidgetId,
     history_scroll: WidgetId,
     history_search: WidgetId,
+    history_search_row: WidgetId,
+    history_search_toggle: WidgetId,
     history_summary: WidgetId,
     history_older: WidgetId,
     history_newer: WidgetId,
@@ -237,8 +245,18 @@ struct Ids {
     stop: WidgetId,
     request_list: WidgetId,
     request_scroll: WidgetId,
+    request_form: WidgetId,
+    new_request: WidgetId,
+    close_request: WidgetId,
     objective: WidgetId,
     activity_search: WidgetId,
+    activity_search_row: WidgetId,
+    activity_search_toggle: WidgetId,
+    /// Says how many runs that need the person the activity search hides,
+    /// with the one press that shows them.
+    activity_hidden: WidgetId,
+    activity_hidden_tag: WidgetId,
+    activity_show_attention: WidgetId,
     reuse_panels: [WidgetId; 2],
     reuse_labels: [WidgetId; 2],
     kind: WidgetId,
@@ -264,12 +282,15 @@ struct Ids {
     attachment_summary: WidgetId,
     preview_file: WidgetId,
     preview_page: WidgetId,
+    preview_back: WidgetId,
     preview_title: WidgetId,
     preview_body: WidgetId,
     preview_note: WidgetId,
     preview_share: WidgetId,
     preview_open: WidgetId,
     preview_confirm: WidgetId,
+    /// Every text editor with its own inline look.
+    editors: Vec<(WidgetId, noa_gpui_core::StylePatch)>,
 }
 
 pub(crate) struct EmberScreen {
@@ -313,6 +334,21 @@ pub(crate) struct EmberScreen {
     refresh_needed: bool,
     narrow: Option<bool>,
     explanations: std::collections::HashMap<WidgetId, WidgetId>,
+    /// The search rows a person opened (conversation, activity). A row with a
+    /// query stays open whatever this says.
+    search_open: [bool; 2],
+    /// Whether the new-request form was opened. It also stays open while it holds
+    /// a draft, and when there is nothing in the list to show instead.
+    request_form_open: bool,
+    /// The settings were saved and not changed since: the save button says so.
+    settings_saved: bool,
+    /// The history showed the welcome (no messages) when it was last built.
+    welcome_shown: bool,
+    /// The action whose control had focus when a preview opened; focus goes back
+    /// to it when the preview closes.
+    preview_return: Option<Action>,
+    /// The editor drawn with the focus ring's edge.
+    ringed_editor: Option<WidgetId>,
 }
 
 impl EmberScreen {
@@ -346,6 +382,7 @@ impl EmberScreen {
     fn new(view: View, feed: Option<Feed>, demo: bool, avatar: Option<Avatar>) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, style::theme());
+        tree.set_theme(style::readable_roles(tree.theme().clone()));
         let (ids, actions) = views::build(&mut tree, avatar);
         let mut screen = Self {
             tree,
@@ -387,6 +424,12 @@ impl EmberScreen {
             refresh_needed: true,
             narrow: None,
             explanations: std::collections::HashMap::new(),
+            search_open: [false; 2],
+            request_form_open: false,
+            settings_saved: false,
+            welcome_shown: false,
+            preview_return: None,
+            ringed_editor: None,
         };
         screen.sync_settings();
         screen.sync_chrome();
@@ -545,6 +588,56 @@ impl EmberScreen {
     }
 
     fn act(&mut self, action: Action, text: &mut TextStore) -> Result<(), String> {
+        let had_preview = self.preview_kind();
+        let result = self.perform(action, text);
+        self.moved_preview(had_preview);
+        result
+    }
+
+    /// Whether a preview is open, and whether it is a deletion waiting for its
+    /// confirming press.
+    fn preview_kind(&self) -> Option<bool> {
+        self.preview
+            .as_ref()
+            .map(|preview| matches!(preview, Preview::Confirm(..)))
+    }
+
+    /// Focus enters a preview on its 「戻る」 when it opens, and goes back to the
+    /// control that opened it when it closes. A deletion that waits for its
+    /// confirming press always starts on 「戻る」, so the next Space (or the same
+    /// key held down) cancels it instead of confirming it.
+    fn moved_preview(&mut self, had_preview: Option<bool>) {
+        match (had_preview, self.preview_kind()) {
+            (None, Some(_)) | (Some(false), Some(true)) => {
+                self.sync_chrome();
+                self.tree.set_focus(Some(self.ids.preview_back));
+            }
+            (Some(_), None) => self.return_from_preview(),
+            _ => {}
+        }
+    }
+
+    /// Focus goes back to the control that opened the preview, or to the page's
+    /// tab when that control is gone (a deleted run's card).
+    fn return_from_preview(&mut self) {
+        let opener = self.preview_return.take().and_then(|action| {
+            self.actions
+                .iter()
+                .find(|(id, candidate)| *candidate == action && !self.hidden(*id))
+                .map(|(id, _)| *id)
+        });
+        let id = opener.unwrap_or(self.ids.navigation_buttons[self.page.index()]);
+        self.tree.set_focus(Some(id));
+    }
+
+    /// Whether `id` or a container around it is hidden.
+    fn hidden(&self, id: WidgetId) -> bool {
+        std::iter::once(id)
+            .chain(self.tree.ancestors(id))
+            .any(|id| self.tree.is_hidden(id))
+    }
+
+    fn perform(&mut self, action: Action, text: &mut TextStore) -> Result<(), String> {
         self.refresh_git();
         if matches!(
             action,
@@ -578,13 +671,62 @@ impl EmberScreen {
                 self.activity_filter = filter;
                 self.refresh_needed = true;
             }
+            Action::OpenSearch(page) => {
+                let field = if page == Page::Conversation {
+                    self.ids.history_search
+                } else {
+                    self.ids.activity_search
+                };
+                self.search_open[reuse::index(page)] = true;
+                self.page = page;
+                self.preview = None;
+                self.sync_chrome();
+                self.tree.set_focus(Some(field));
+            }
+            Action::NewRequest => {
+                self.request_form_open = true;
+                self.sync_chrome();
+                self.tree
+                    .update::<ScrollView, _>(self.ids.request_scroll, |scroll, cx| {
+                        scroll.set_offset(cx, 0.0)
+                    });
+                self.tree.set_focus(Some(self.ids.objective));
+            }
+            Action::CloseRequestForm => {
+                self.request_form_open = false;
+                self.sync_chrome();
+                self.tree.set_focus(Some(self.ids.new_request));
+            }
             Action::SearchHistory
             | Action::ClearHistorySearch
             | Action::OlderHistory
             | Action::NewerHistory
             | Action::LatestHistory
             | Action::SearchActivity
-            | Action::ClearActivitySearch => self.discover(&action)?,
+            | Action::ClearActivitySearch => {
+                self.discover(&action)?;
+                let closed = match action {
+                    Action::ClearHistorySearch => Some((0, self.ids.history_search_toggle)),
+                    Action::ClearActivitySearch => Some((1, self.ids.activity_search_toggle)),
+                    _ => None,
+                };
+                if let Some((index, toggle)) = closed {
+                    self.search_open[index] = false;
+                    self.sync_chrome();
+                    self.tree.set_focus(Some(toggle));
+                }
+            }
+            Action::ShowAttention => {
+                self.discover(&Action::ClearActivitySearch)?;
+                self.search_open[reuse::index(Page::Requests)] = false;
+                self.activity_filter = ActivityFilter::NeedsAttention;
+                self.sync_chrome();
+                let chip = ActivityFilter::ALL
+                    .iter()
+                    .position(|filter| *filter == ActivityFilter::NeedsAttention)
+                    .map(|index| self.ids.activity_filters[index]);
+                self.tree.set_focus(chip);
+            }
             Action::PrepareReuse(run_id, mode) => self.prepare_reuse(run_id, mode)?,
             Action::ReviewReuse(page) => self.review_reuse(page)?,
             Action::ClearReuse(page) => {
@@ -620,6 +762,7 @@ impl EmberScreen {
                 }
                 self.agent_choice = kind;
                 self.settings_dirty = true;
+                self.settings_saved = false;
             }
             Action::ResolveChange(run_id) => {
                 self.command(Command::ResolveChange { run_id }, Completion::Resolved)?
@@ -676,6 +819,7 @@ impl EmberScreen {
                 self.preview = None;
                 if page == Page::Requests {
                     self.activity_filter = ActivityFilter::All;
+                    self.request_form_open = true;
                 }
                 self.sync_chrome();
                 self.tree.set_focus(Some(editor));
@@ -849,21 +993,31 @@ impl EmberScreen {
                 self.set_area(self.ids.memory_text, String::new());
             }
             Action::DeleteMemory(id) => {
-                let expected_revision = self
+                let memory = self
                     .view
                     .state
                     .memories
                     .iter()
                     .find(|memory| memory.id == id)
                     .ok_or("記憶が見つかりません")?
-                    .revision;
-                self.command(
+                    .clone();
+                let name = self.memory_name(&memory);
+                self.open_text(
+                    "記憶を削除".into(),
+                    format!(
+                        "対象: {name}\n\n{}\n\n使う範囲: {}",
+                        memory.text,
+                        scope_description(&memory.scope)
+                    ),
+                    "この記憶を削除し、今後の応答で使わないようにします。必要な内容は先にコピーしてください。",
+                );
+                self.preview = Some(Preview::Confirm(
                     Command::DeleteMemory {
                         id,
-                        expected_revision,
+                        expected_revision: memory.revision,
                     },
-                    Completion::Other,
-                )?;
+                    name,
+                ));
             }
             Action::SaveSettings => {
                 let settings = Settings {
@@ -914,13 +1068,26 @@ impl EmberScreen {
                 self.refresh_needed = true;
             }
             Action::DeleteRun(run_id) => {
+                let run = self
+                    .view
+                    .state
+                    .runs
+                    .iter()
+                    .find(|run| run.id == run_id)
+                    .ok_or("削除する依頼が見つかりません")?;
+                let name = self.run_name(run);
+                let body = format!(
+                    "対象: {name}\n{} · {}{}\n\nこの依頼と保存した成果物を削除します。必要な内容は先にコピーしてください。",
+                    run.kind.label(),
+                    run.status.label(),
+                    if run.archived { " · 保管済み" } else { "" },
+                );
                 self.open_text(
                     "依頼を削除".into(),
-                    "この依頼と保存した成果物を削除します。必要な内容は先にコピーしてください。"
-                        .into(),
+                    body,
                     "削除する対象を確認してください。",
                 );
-                self.preview = Some(Preview::Confirm(Command::DeleteRun { run_id }));
+                self.preview = Some(Preview::Confirm(Command::DeleteRun { run_id }, name));
             }
             Action::ClearConversation => {
                 self.open_text(
@@ -931,12 +1098,15 @@ impl EmberScreen {
                     ),
                     "実行中の依頼がある場合は、先に停止してください。",
                 );
-                self.preview = Some(Preview::Confirm(Command::ClearConversation {
-                    scope: self.scope.clone(),
-                }));
+                self.preview = Some(Preview::Confirm(
+                    Command::ClearConversation {
+                        scope: self.scope.clone(),
+                    },
+                    scope_description(&self.scope),
+                ));
             }
             Action::Confirm => {
-                let Some(Preview::Confirm(command)) = self.preview.take() else {
+                let Some(Preview::Confirm(command, _)) = self.preview.take() else {
                     return Ok(());
                 };
                 self.command(command, Completion::Other)?;
@@ -1026,6 +1196,14 @@ impl EmberScreen {
     }
 
     fn open_text(&mut self, title: String, body: String, note: &str) {
+        if self.preview.is_none() {
+            self.preview_return = self.tree.focused().and_then(|focused| {
+                self.actions
+                    .iter()
+                    .find(|(id, _)| *id == focused)
+                    .map(|(_, action)| action.clone())
+            });
+        }
         self.invalidate_previews();
         self.label(self.ids.preview_title, visible(&title));
         self.label(self.ids.preview_note, note);
@@ -1075,6 +1253,9 @@ impl EmberScreen {
                 }
                 if same_target && self.attachment_paths() == paths {
                     self.attachments.clear();
+                }
+                if self.area(self.ids.objective).is_empty() {
+                    self.request_form_open = false;
                 }
                 self.notice =
                     "依頼を受け付けました。アクティビティで進み具合を確認できます。".into();
@@ -1149,6 +1330,7 @@ impl EmberScreen {
                         .get::<Checkbox>(self.ids.notifications)
                         .is_some_and(|checkbox| checkbox.state() == CheckState::On)
                         != settings.notifications;
+                self.settings_saved = !self.settings_dirty;
                 self.notice = "設定を保存しました".into();
             }
             Completion::Resolved => {
@@ -1164,12 +1346,38 @@ impl EmberScreen {
     fn receive_view(&mut self, view: View) {
         self.connected = true;
         self.view = view;
+        if let Some(Preview::Confirm(command, _)) = &self.preview {
+            let present = match command {
+                Command::DeleteRun { run_id } => {
+                    self.view.state.runs.iter().any(|run| run.id == *run_id)
+                }
+                Command::DeleteMemory { id, .. } => self
+                    .view
+                    .state
+                    .memories
+                    .iter()
+                    .any(|memory| memory.id == *id),
+                _ => true,
+            };
+            if !present {
+                // What the confirmation names is gone: never send it for
+                // something else.
+                self.preview = None;
+                self.notice = "削除の対象がなくなったため、確認を閉じました".into();
+            }
+        }
         self.refresh_search_results();
         self.sync_settings();
         self.refresh_needed = true;
     }
 
     fn receive(&mut self, update: Update) {
+        let had_preview = self.preview_kind();
+        self.accept(update);
+        self.moved_preview(had_preview);
+    }
+
+    fn accept(&mut self, update: Update) {
         match update {
             Update::Connected(view) => {
                 self.notice.clear();
@@ -1334,6 +1542,36 @@ impl EmberScreen {
         self.sync_chrome();
     }
 
+    /// The scope picker chose `selected` (0: personal, 1: the project). A
+    /// deletion waiting for its confirming press is dropped when the scope
+    /// changes; the focus stays on the picker the person is using.
+    fn select_scope(&mut self, selected: usize) {
+        self.scope_chosen = true;
+        let scope = if selected == 0 {
+            Some(Scope::Global)
+        } else {
+            self.project.clone()
+        };
+        let Some(scope) = scope else {
+            self.notice = "設定でプロジェクトのフォルダーを選んでください".into();
+            return;
+        };
+        if scope != self.scope {
+            self.attachments.clear();
+            self.notice = "参照範囲を切り替え、共有資料を外しました".into();
+            if self.preview_kind() == Some(true) {
+                self.preview = None;
+                self.preview_return = None;
+                self.notice = "参照範囲を切り替え、削除の確認と共有資料を外しました".into();
+            }
+            self.scope = scope;
+        }
+        self.refresh_needed = true;
+        if self.memory_edit.is_none() {
+            self.memory_scope = self.scope.clone();
+        }
+    }
+
     fn picked_agent(&self) -> AgentKind {
         self.agent_choice
     }
@@ -1362,6 +1600,63 @@ impl EmberScreen {
         })
     }
 
+    /// ⌘F opens the page's search; Esc closes a preview (focus returns to what
+    /// opened it) or a search row (clearing its query). Menus and IME text keep
+    /// their own keys.
+    fn shortcut(&self, event: &Event) -> Option<Action> {
+        let Event::KeyDown { key, modifiers } = event else {
+            return None;
+        };
+        if self.in_overlay() {
+            return None;
+        }
+        match key {
+            Key::Char('f') if modifiers.command && self.preview.is_none() => {
+                matches!(self.page, Page::Conversation | Page::Requests)
+                    .then_some(Action::OpenSearch(self.page))
+            }
+            Key::Escape if !modifiers.command => {
+                if self.preview.is_some() {
+                    return Some(Action::ClosePreview);
+                }
+                let focused = self.tree.focused()?;
+                if focused == self.ids.history_search
+                    && !self.field_composing(self.ids.history_search)
+                {
+                    Some(Action::ClearHistorySearch)
+                } else if focused == self.ids.activity_search
+                    && !self.field_composing(self.ids.activity_search)
+                {
+                    Some(Action::ClearActivitySearch)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn ring_focused_editor(&mut self) {
+        let focused = self.tree.focused();
+        let ringed = self
+            .ids
+            .editors
+            .iter()
+            .any(|(id, _)| Some(*id) == focused)
+            .then_some(focused)
+            .flatten();
+        if ringed == self.ringed_editor {
+            return;
+        }
+        for (id, base) in &self.ids.editors {
+            if Some(*id) == ringed || Some(*id) == self.ringed_editor {
+                self.tree
+                    .set_inline_style(*id, style::editor_patch(base, Some(*id) == ringed));
+            }
+        }
+        self.ringed_editor = ringed;
+    }
+
     fn composing(&self, id: WidgetId) -> bool {
         self.tree
             .get::<TextArea>(id)
@@ -1378,6 +1673,10 @@ impl Screen for EmberScreen {
     }
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
+        let theme = style::readable_roles(self.tree.theme().clone());
+        if *self.tree.theme() != theme {
+            self.tree.set_theme(theme);
+        }
     }
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         let narrow = viewport.width < 940.0;
@@ -1397,6 +1696,7 @@ impl Screen for EmberScreen {
         }
         self.sync_settings();
         self.sync_chrome();
+        self.ring_focused_editor();
         self.tree.prepare(viewport, text).is_some()
     }
     fn woken(&mut self, text: &mut TextStore) {
@@ -1409,6 +1709,13 @@ impl Screen for EmberScreen {
         }
     }
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        if let Some(action) = self.shortcut(&event) {
+            if let Err(error) = self.act(action, text) {
+                self.notice = error;
+                self.sync_chrome();
+            }
+            return;
+        }
         if let Event::KeyDown {
             key: Key::Enter,
             modifiers,
@@ -1482,25 +1789,7 @@ impl Screen for EmberScreen {
                 .get::<PopUpButton>(message.source)
                 .map_or(0, PopUpButton::selected);
             if message.source == self.ids.scope {
-                self.scope_chosen = true;
-                let scope = if selected == 0 {
-                    Some(Scope::Global)
-                } else {
-                    self.project.clone()
-                };
-                if let Some(scope) = scope {
-                    if scope != self.scope {
-                        self.attachments.clear();
-                        self.notice = "参照範囲を切り替え、共有資料を外しました".into();
-                    }
-                    self.scope = scope;
-                    self.refresh_needed = true;
-                    if self.memory_edit.is_none() {
-                        self.memory_scope = self.scope.clone();
-                    }
-                } else {
-                    self.notice = "設定でプロジェクトのフォルダーを選んでください".into();
-                }
+                self.select_scope(selected);
             } else if message.source == self.ids.memory_scope {
                 if selected == 0 {
                     self.memory_scope = Scope::Global;
@@ -1515,6 +1804,7 @@ impl Screen for EmberScreen {
             && message.source == self.ids.notifications
         {
             self.settings_dirty = true;
+            self.settings_saved = false;
         }
         self.sync_chrome();
     }
@@ -1526,6 +1816,64 @@ fn scope_description(scope: &Scope) -> String {
     match scope {
         Scope::Global => "すべての会話（個人）".into(),
         Scope::Project { root } => format!("このプロジェクト · {}", visible(root)),
+    }
+}
+
+/// A run's artifact title, when it has one worth showing.
+fn artifact_title(run: &ember::model::Run) -> Option<&str> {
+    run.artifact
+        .as_ref()
+        .map(|artifact| artifact.title.as_str())
+        .filter(|title| !title.trim().is_empty())
+}
+
+/// What a run's card is headed with: its artifact's title, else its objective.
+fn run_title(run: &ember::model::Run) -> &str {
+    artifact_title(run).unwrap_or(&run.objective)
+}
+
+/// `「title」`, with ` (id)` after it when another of `others` reads the same: how
+/// a confirmation names what it deletes.
+fn named<'a>(
+    title: &str,
+    id: &str,
+    others: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let line = |title: &str| excerpt(&title.split_whitespace().collect::<Vec<_>>().join(" "), 60);
+    let shown = line(title);
+    let shared = others
+        .into_iter()
+        .any(|(other_id, other)| other_id != id && line(other) == shown);
+    if shared {
+        format!("「{shown}」({})", excerpt(id, 24))
+    } else {
+        format!("「{shown}」")
+    }
+}
+
+impl EmberScreen {
+    fn run_name(&self, run: &ember::model::Run) -> String {
+        named(
+            run_title(run),
+            &run.id,
+            self.view
+                .state
+                .runs
+                .iter()
+                .map(|other| (other.id.as_str(), run_title(other))),
+        )
+    }
+
+    fn memory_name(&self, memory: &MemoryEntry) -> String {
+        named(
+            &memory.text,
+            &memory.id,
+            self.view
+                .state
+                .memories
+                .iter()
+                .map(|other| (other.id.as_str(), other.text.as_str())),
+        )
     }
 }
 

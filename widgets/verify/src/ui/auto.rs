@@ -9,6 +9,7 @@
 //! back to a row, and the control and the assignment block in the start
 //! view.
 
+use crate::chrome::text::Text;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
@@ -141,7 +142,8 @@ fn planner_menu(planners: &[Planner]) -> PullDownButton {
         .iter()
         .map(|p| MenuItem::new(format!("{} で決める", p.agent)))
         .collect();
-    PullDownButton::new("自動で割り当て", items).control_size(ControlSize::Small)
+    PullDownButton::new("自動で割り当て", items)
+        .control_size(crate::chrome::controls::control_size(ControlSize::Small))
 }
 
 pub(super) struct Auto {
@@ -319,12 +321,7 @@ impl Auto {
         if gone {
             clear_children(tree, host, text);
             let menu = tree.insert(Some(host), planner_menu(&planners));
-            let status = tree.insert(
-                Some(host),
-                Label::new("")
-                    .font_size(crate::appearance::font(11.0))
-                    .color(Role::Muted),
-            );
+            let status = tree.insert(Some(host), Text::Note.label("").color(Role::Muted));
             let cancel = tree.insert(
                 Some(host),
                 Button::new("中止").control_size(ControlSize::Small),
@@ -384,12 +381,8 @@ impl Auto {
         };
         for line in &lines {
             let label = match line {
-                Line::Heading(text) => Label::new(text.clone())
-                    .font_size(crate::appearance::font(12.0))
-                    .weight(600),
-                Line::Text(text) => Label::new(text.clone())
-                    .font_size(crate::appearance::font(11.5))
-                    .color(Role::Muted),
+                Line::Heading(text) => Text::Note.label(text.clone()).weight(600).color(Role::Text),
+                Line::Text(text) => Text::Note.label(text.clone()).color(Role::Muted),
             };
             tree.insert(Some(host), label.wrap(true));
         }

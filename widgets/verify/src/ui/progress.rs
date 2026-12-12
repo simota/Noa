@@ -2,10 +2,11 @@
 //! its rounds, which step it is on (基準策定 → 配信 → 検証 → 証跡収集 → 判定),
 //! how far each agent got, and how many re-runs have an outcome.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, ProgressBar, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, ProgressBar, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use verify::model::types::{
@@ -14,6 +15,8 @@ use verify::model::types::{
 };
 
 use super::{Action, caption, gap, spacer, state, tag};
+use crate::chrome::look::Look;
+use crate::chrome::tag::Tag;
 
 const BAR_WIDTH: f32 = 140.0;
 
@@ -121,12 +124,58 @@ pub(super) fn reruns(session: &Session, round: &Round) -> (usize, usize) {
     (done, asked.len())
 }
 
+/// The words a state has on this screen: the header, the strip, the status
+/// bar and the past list all take them from here.
+pub(super) fn session_word(session: &Session) -> (&'static str, Tone) {
+    if session.closed {
+        ("終了", Tone::Neutral)
+    } else if session.waits_to_continue() {
+        ("停止中", Tone::Warning)
+    } else if session.phase() == Phase::Confirming {
+        ("基準確認待ち", Tone::Warning)
+    } else {
+        ("進行中", Tone::Neutral)
+    }
+}
+
+/// A round's step as a word: its own close is its ruling done, not the
+/// verification's end.
+pub(super) fn round_word(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Closed => "判定済",
+        phase => phase.label(),
+    }
+}
+
+/// The re-runs of `round` that need a look: differed, timed out, not run.
+fn rerun_warnings(session: &Session, round: &Round) -> [(&'static str, usize); 3] {
+    let mut warnings = [("相違", 0), ("時間切れ", 0), ("未実行", 0)];
+    for item in session
+        .evidence
+        .iter()
+        .filter(|e| e.key.split().is_some_and(|(_, r, _)| r == round.no))
+    {
+        match item.rerun {
+            Some(Rerun::Differed { .. }) => warnings[0].1 += 1,
+            Some(Rerun::TimedOut { .. }) => warnings[1].1 += 1,
+            Some(Rerun::NotRun { .. }) => warnings[2].1 += 1,
+            _ => {}
+        }
+    }
+    warnings
+}
+
+/// The strip: one line of where the rounds stand, one of what needs a look
+/// (the held state, the re-run warnings, failed and rejected briefs), and
+/// the breakdown when 進捗の内訳 is open. A state already named elsewhere
+/// is not named twice here.
 pub(super) fn insert(
     tree: &mut UiTree,
     host: WidgetId,
     session: &Session,
     now: Millis,
     expanded: bool,
+    holdable: bool,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let strip = tree.insert(
@@ -134,12 +183,12 @@ pub(super) fn insert(
         Container::new(Style {
             flex_direction: FlexDirection::Column,
             flex_shrink: 0.0,
-            gap: gap(6.0),
+            gap: gap(crate::appearance::space(6.0)),
             padding: LayoutRect {
                 left: length(12.0),
                 right: length(12.0),
-                top: length(8.0),
-                bottom: length(8.0),
+                top: length(crate::appearance::space(8.0)),
+                bottom: length(crate::appearance::space(8.0)),
             },
             size: LayoutSize {
                 width: percent(1.0),
@@ -150,8 +199,8 @@ pub(super) fn insert(
         .background(Role::SurfaceAlt),
     );
 
-    // Wraps, so the steps move under the round label in a narrow pane
-    // instead of running past its edge.
+    // Wraps, so the bar and the count move under the round label in a
+    // narrow pane instead of running past its edge.
     let top = tree.insert(
         Some(strip),
         Container::wrapping_row(8.0, 6.0).align_items(AlignItems::CENTER),
@@ -168,23 +217,24 @@ pub(super) fn insert(
         None if session.phase() == Phase::Confirming => "基準確認待ち".to_owned(),
         None => "基準策定中".to_owned(),
     };
-    tree.insert(
-        Some(top),
-        Label::new(round_label)
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(top), Text::Heading.label(round_label));
     if max > 0 {
         let value = done.min(max);
-        tree.insert(
+        let bar = tree.insert(
             Some(top),
             ProgressBar::new(BAR_WIDTH)
                 .value(f64::from(value), f64::from(max))
                 .control_size(ControlSize::Small),
         );
-        caption(tree, top, format!("{value}/{max} 完了"));
+        tree.set_accessible_label(bar, format!("判定済のラウンド {value} / {max}"));
+        caption(tree, top, format!("判定済 {value}/{max}"));
     }
     spacer(tree, top);
+    // Alone, the switch would take a line of its own: it joins the rounds'.
+    let hold_on_top = current.is_none() && !session.waits_to_continue();
+    if holdable && !session.closed && hold_on_top {
+        super::board::hold_switch(tree, top, session.hold, actions);
+    }
     let details = tree.insert(
         Some(top),
         Button::new(if expanded {
@@ -199,12 +249,21 @@ pub(super) fn insert(
     if expanded {
         let phases = tree.insert(Some(strip), Container::wrapping_row(6.0, 4.0));
         steps(tree, phases, session);
-    } else if !session.closed {
-        caption(tree, strip, session.phase().label());
     }
 
     if session.closed {
         return;
+    }
+    let line = tree.insert(
+        Some(strip),
+        Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
+    );
+    let mid = tree.insert(
+        Some(line),
+        Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
+    );
+    if session.waits_to_continue() {
+        tag(tree, mid, session_word(session).0, Tone::Warning);
     }
     let parts = tree.insert(Some(strip), Container::wrapping_row(6.0, 6.0));
     match current {
@@ -215,46 +274,31 @@ pub(super) fn insert(
                 .filter(|b| b.receipt.replied.is_some())
                 .count();
             let total = round.briefs.len();
-            let mid = tree.insert(
-                Some(strip),
-                Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
-            );
-            caption(tree, mid, format!("R{} 返答", round.no));
-            if total > 0 {
-                tree.insert(
-                    Some(mid),
-                    ProgressBar::new(BAR_WIDTH)
-                        .value(submitted as f64, total as f64)
-                        .control_size(ControlSize::Small),
-                );
-            }
-            caption(tree, mid, format!("{submitted}/{total}"));
+            caption(tree, mid, format!("R{} 返答 {submitted}/{total}", round.no));
             let (reran, asked) = reruns(session, round);
             if asked > 0 {
-                tag(
-                    tree,
-                    mid,
-                    format!("再実行 {reran} / {asked}"),
-                    Tone::Neutral,
+                caption(tree, mid, format!("再実行 {reran}/{asked}"));
+            }
+            let warnings = rerun_warnings(session, round);
+            let count: usize = warnings.iter().map(|(_, n)| n).sum();
+            if count > 0 {
+                let breakdown: Vec<String> = warnings
+                    .iter()
+                    .filter(|(_, n)| *n > 0)
+                    .map(|(label, n)| format!("再実行{label} {n}"))
+                    .collect();
+                let warning = tree.insert(
+                    Some(mid),
+                    Tag::new(format!("再実行の警告 {count}")).tone(Tone::Warning),
                 );
-            }
-            let mut warnings = [0; 3];
-            for item in session
-                .evidence
-                .iter()
-                .filter(|e| e.key.split().is_some_and(|(_, r, _)| r == round.no))
-            {
-                match item.rerun {
-                    Some(Rerun::Differed { .. }) => warnings[0] += 1,
-                    Some(Rerun::TimedOut { .. }) => warnings[1] += 1,
-                    Some(Rerun::NotRun { .. }) => warnings[2] += 1,
-                    _ => {}
-                }
-            }
-            for (label, count) in ["相違", "時間切れ", "未実行"].into_iter().zip(warnings)
-            {
-                if count > 0 {
-                    tag(tree, mid, format!("再実行{label} {count}"), Tone::Warning);
+                tree.set_accessible_label(
+                    warning,
+                    format!("再実行の警告 {count}: {}", breakdown.join("・")),
+                );
+                if expanded {
+                    for line in breakdown {
+                        tag(tree, parts, line, Tone::Warning);
+                    }
                 }
             }
             if expanded {
@@ -275,24 +319,13 @@ pub(super) fn insert(
         ),
         None => {}
     }
-    if session.waits_to_continue() {
-        let row = tree.insert(
-            Some(strip),
-            Container::row().align_items(AlignItems::CENTER),
-        );
-        tag(tree, row, "停止中（次のラウンドへ で再開）", Tone::Warning);
-    } else if session.phase() == Phase::Confirming {
-        let row = tree.insert(
-            Some(strip),
-            Container::row().align_items(AlignItems::CENTER),
-        );
-        tag(
-            tree,
-            row,
-            "基準確認待ち（基準を確定して検証を開始）",
-            Tone::Warning,
-        );
+    tree.set_hidden(mid, tree.children(mid).is_empty());
+    if holdable && !hold_on_top {
+        spacer(tree, line);
+        super::board::hold_switch(tree, line, session.hold, actions);
     }
+    tree.set_hidden(line, tree.children(line).is_empty());
+    tree.set_hidden(parts, tree.children(parts).is_empty());
 
     let briefs: Vec<&Brief> = match current {
         Some(round) => round
@@ -310,16 +343,23 @@ pub(super) fn insert(
             brief.to.to_string()
         };
         if let Some(why) = &brief.receipt.failed {
-            caption(tree, strip, format!("✗ {who}: {why}"));
+            attention(tree, strip, format!("✗ {who}: {why}"));
         } else if let Some(why) = brief
             .receipt
             .rejected
             .as_ref()
             .filter(|_| brief.receipt.replied.is_none())
         {
-            caption(tree, strip, format!("↻ {who}: 修正依頼中 — {why}"));
+            attention(tree, strip, format!("↻ {who}: 修正依頼中 — {why}"));
         }
     }
+}
+
+/// A line that needs a person: the state's ink, strong, wrapped.
+fn attention(tree: &mut UiTree, parent: WidgetId, text: String) {
+    let look = Look::new(Tone::Warning, text);
+    let label = look.text(tree.theme(), Text::Note).wrap(true);
+    tree.insert(Some(parent), label);
 }
 
 /// Where in [`STEPS`] the verification is, and whether everything up to
@@ -376,9 +416,10 @@ fn part_chip(
     );
     tree.insert(
         Some(chip),
-        Label::new(name.to_owned())
-            .font_size(crate::appearance::font(12.0))
-            .weight(600),
+        Text::Note
+            .label(name.to_owned())
+            .weight(600)
+            .color(Role::Text),
     );
     let Some(brief) = brief else {
         state(tree, chip, "判定待ち", Tone::Neutral);

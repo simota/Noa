@@ -178,7 +178,8 @@ fn planner_menu(planners: &[Planner]) -> PullDownButton {
         .iter()
         .map(|p| MenuItem::new(format!("{} で決める", p.agent)))
         .collect();
-    PullDownButton::new("自動で割り当て", items).control_size(ControlSize::Small)
+    PullDownButton::new("自動で割り当て", items)
+        .control_size(crate::chrome::controls::control_size(ControlSize::Small))
 }
 
 /// The kinds a planner may be: the installed ones, all of them when the
@@ -197,7 +198,7 @@ impl Auto {
         let status = tree.insert(
             Some(host),
             Label::new("")
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::chrome::text::Text::Note.size())
                 .color(Role::Muted),
         );
         let cancel = tree.insert(

@@ -30,9 +30,9 @@ const BAND_MIN_COLS: usize = 4;
 /// Eighths of a row, thinnest first.
 const THICKNESS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-const SENT: Rgb = BLUE;
-const ANSWERED: Rgb = ORANGE;
-const REPORTED: Rgb = GREEN;
+const SENT: Ink = BLUE;
+const ANSWERED: Ink = ORANGE;
+const REPORTED: Ink = GREEN;
 
 /// What was recorded of one worker's traffic. `None`: not known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +145,7 @@ fn render(board: &Board, cols: usize, rows: usize, now: Instant) -> Vec<String> 
 }
 
 /// The orchestrator's colour, the trunk's; the border's without one.
-fn trunk_color(board: &Board) -> Rgb {
+fn trunk_color(board: &Board) -> Ink {
     board
         .orchestrator()
         .and_then(|of| board.panel(of))
@@ -205,13 +205,13 @@ struct Layout {
     band_cols: usize,
     label_cols: usize,
     cols: usize,
-    trunk: Rgb,
+    trunk: Ink,
 }
 
 /// One band row: the trunk, the band (or nothing), its count, and a label.
 struct Row {
-    band: Option<(Rgb, usize, bool)>,
-    count: Option<(Rgb, String)>,
+    band: Option<(Ink, usize, bool)>,
+    count: Option<(Ink, String)>,
     label: Vec<Piece>,
 }
 

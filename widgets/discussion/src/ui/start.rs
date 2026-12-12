@@ -26,11 +26,17 @@ const MAX_MAX_ROUNDS: RoundNo = 50;
 
 use super::{Action, caption, clear_children, gap, spacer};
 use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::text::Text;
 use crate::installed::Installed;
 use crate::live::Link;
 
 pub(super) struct Parts {
     pub(super) root: WidgetId,
+    /// The form and the history card, side by side or stacked.
+    cards: WidgetId,
+    form: WidgetId,
+    history_card: WidgetId,
+    stacked: bool,
     pub(super) topic: WidgetId,
     pub(super) workdir: WidgetId,
     pub(super) max_rounds: WidgetId,
@@ -128,7 +134,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Container::new(Style {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::START,
-            gap: gap(16.0),
+            gap: gap(CARD_GAP),
             // Centered while it fits; from the top once it scrolls.
             margin: LayoutRect {
                 left: length(0.0),
@@ -151,7 +157,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
             gap: gap(12.0),
             padding: LayoutRect::length(crate::appearance::space(24.0)),
             size: LayoutSize {
-                width: length(560.0),
+                width: length(form_width()),
                 height: auto(),
             },
             ..Default::default()
@@ -160,6 +166,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         .border(1.0, Role::Separator)
         .radius(10.0),
     );
+    let form = card;
     tree.insert(
         Some(card),
         Label::new("新しいディスカッション")
@@ -193,12 +200,11 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
     tree.insert(
         Some(card),
-        Label::new(
-            "エージェントはここで起動し、コードを読んで議論します。返答ファイルは .noa/discussions に書かれます（git には載りません）。",
-        )
-        .font_size(crate::appearance::font(11.0))
-        .color(Role::Muted)
-        .wrap(true),
+        Text::Note
+            .label(
+                "エージェントはここで起動し、コードを読んで議論します。返答ファイルは .noa/discussions に書かれます（git には載りません）。",
+            )
+            .wrap(true),
     );
 
     let rounds = tree.insert(
@@ -274,9 +280,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         .collect();
     let panel_foot = tree.insert(
         Some(panel_col),
-        Container::row()
-            .align_items(AlignItems::CENTER)
-            .gap(crate::appearance::space(8.0)),
+        Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
     );
     let add_row = tree.insert(
         Some(panel_foot),
@@ -284,9 +288,9 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     );
     tree.insert(
         Some(panel_foot),
-        Label::new("同じエージェントの2体目以降は claude-2, claude-3 … として参加します")
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
+        Text::Note
+            .label("同じエージェントの2体目以降は claude-2, claude-3 … として参加します")
+            .wrap(true),
     );
 
     let foot = tree.insert(
@@ -300,9 +304,14 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         Some(foot),
         button("ディスカッションを開始", Emphasis::Primary).default_button(true),
     );
-    let (history, history_query, history_state, history_count) = insert_history_card(tree, cards);
+    let (history_card, history, history_query, history_state, history_count) =
+        insert_history_card(tree, cards);
     let mut parts = Parts {
         root,
+        cards,
+        form,
+        history_card,
+        stacked: false,
         topic,
         workdir,
         max_rounds,
@@ -332,15 +341,100 @@ fn default_panel() -> Vec<AgentChoice> {
     AgentKind::ALL.iter().map(|&k| k.into()).collect()
 }
 
+const FORM_WIDTH: f32 = 560.0;
 const HISTORY_WIDTH: f32 = 380.0;
 const HISTORY_HEIGHT: f32 = 600.0;
+/// The history card's height under the form in a narrow window: its list
+/// scrolls inside it, and the whole view scrolls past it.
+const STACKED_HISTORY_HEIGHT: f32 = 420.0;
+/// The gap between and around the cards.
+const CARD_GAP: f32 = 16.0;
+
+/// Below this width the form and the history card stack: side by side
+/// they would squeeze the history list to a sliver.
+fn stacks(width: f32) -> bool {
+    width < form_width() + HISTORY_WIDTH + 3.0 * CARD_GAP
+}
+
+/// The form's width: its rows of menus grow with the text scale.
+fn form_width() -> f32 {
+    FORM_WIDTH * crate::appearance::font(1.0)
+}
+
+/// Puts the history card under the form in a narrow window, beside it
+/// otherwise. Neither card is rebuilt, so drafts and focus stay.
+pub(super) fn adapt(tree: &mut UiTree, parts: &mut Parts, width: f32) {
+    use noa_gpui_core::Widget;
+    let stacked = stacks(width);
+    if stacked == parts.stacked {
+        return;
+    }
+    parts.stacked = stacked;
+    let restyle = |tree: &mut UiTree, id: WidgetId, change: &dyn Fn(&mut Style)| {
+        if let Some(mut style) = tree.get::<Container>(id).map(Widget::style) {
+            change(&mut style);
+            tree.update::<Container, _>(id, |card, cx| card.set_style(cx, style));
+        }
+    };
+    let narrow = LayoutSize {
+        width: percent(1.0),
+        height: auto(),
+    };
+    let readable = form_width();
+    restyle(tree, parts.cards, &|style| {
+        style.flex_direction = if stacked {
+            FlexDirection::Column
+        } else {
+            FlexDirection::Row
+        };
+        style.align_items = if stacked {
+            AlignItems::CENTER
+        } else {
+            AlignItems::START
+        };
+        style.size = if stacked { narrow } else { LayoutSize::auto() };
+        style.padding = LayoutRect::length(if stacked {
+            crate::appearance::space(CARD_GAP)
+        } else {
+            0.0
+        });
+    });
+    restyle(tree, parts.form, &|style| {
+        style.flex_shrink = if stacked { 1.0 } else { 0.0 };
+        style.size.width = if stacked {
+            percent(1.0)
+        } else {
+            length(readable)
+        };
+        style.max_size.width = if stacked { length(readable) } else { auto() };
+    });
+    restyle(tree, parts.history_card, &|style| {
+        style.size = if stacked {
+            LayoutSize {
+                width: percent(1.0),
+                height: length(STACKED_HISTORY_HEIGHT),
+            }
+        } else {
+            LayoutSize {
+                width: length(HISTORY_WIDTH),
+                height: length(HISTORY_HEIGHT),
+            }
+        };
+        style.max_size.width = if stacked {
+            length(readable)
+        } else {
+            percent(1.0)
+        };
+        style.flex_shrink = if stacked { 0.0 } else { 1.0 };
+    });
+}
 
 /// The card beside the form that lists the stored discussions; returns the
 /// list's column.
 fn insert_history_card(
     tree: &mut UiTree,
     parent: WidgetId,
-) -> (WidgetId, WidgetId, WidgetId, WidgetId) {
+) -> (WidgetId, WidgetId, WidgetId, WidgetId, WidgetId) {
     let card = tree.insert(
         Some(parent),
         Container::new(Style {
@@ -375,11 +469,18 @@ fn insert_history_card(
     tree.set_accessible_label(query, "過去の議論を議題または ID で検索");
     let state = tree.insert(
         Some(controls),
-        PopUpButton::new(["すべて", "未終了", "終了"]).control_size(ControlSize::Small),
+        PopUpButton::new(["すべて", "実行中・中断", "終了"])
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
     tree.set_accessible_label(state, "過去の議論の終了状態");
     let count = tree.insert(Some(controls), Container::row());
-    (super::scroll_column(tree, card, 8.0), query, state, count)
+    (
+        card,
+        super::scroll_column(tree, card, 8.0),
+        query,
+        state,
+        count,
+    )
 }
 
 /// Match every whitespace-separated term, without changing the newest-first
@@ -482,9 +583,8 @@ fn history_row(
         Err(why) => {
             tree.insert(
                 Some(row),
-                Label::new(summary.id.to_string())
-                    .font_size(crate::appearance::font(12.5))
-                    .weight(600)
+                Text::Heading
+                    .label(summary.id.to_string())
                     .truncation(Truncation::Tail),
             );
             let state = tree.insert(
@@ -492,27 +592,36 @@ fn history_row(
                 Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
             );
             super::tag(tree, state, "読み込み失敗", Tone::Critical);
-            super::note(tree, row, format!("読めません: {why}"));
+            super::spacer(tree, state);
+            let copy = tree.insert(
+                Some(state),
+                Button::new("場所をコピー").control_size(ControlSize::Small),
+            );
+            tree.set_accessible_label(
+                copy,
+                format!("読み込めない {} のフォルダの場所をコピー", summary.id),
+            );
+            actions.push((copy, Action::CopyPath(summary.dir.clone())));
+            super::note(tree, row, why.clone());
             return;
         }
     };
     tree.insert(
         Some(row),
-        Label::new(outline.topic.lines().next().unwrap_or_default().to_owned())
-            .font_size(crate::appearance::font(12.5))
-            .weight(600)
+        Text::Heading
+            .label(outline.topic.lines().next().unwrap_or_default().to_owned())
             .truncation(Truncation::Tail),
     );
     let line = tree.insert(
         Some(row),
         Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
-    let (state, tone) = if outline.closed {
-        ("終了", Tone::Neutral)
-    } else {
-        ("進行中", Tone::Neutral)
-    };
-    super::state(tree, line, state, tone);
+    super::state(
+        tree,
+        line,
+        history_state(outline, summary.running),
+        Tone::Neutral,
+    );
     caption(tree, line, rounds_label(outline.rounds, outline.max_rounds));
     caption(tree, line, local_date(outline.created_at));
     super::spacer(tree, line);
@@ -524,12 +633,33 @@ fn history_row(
     );
     let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
     let open = tree.insert(Some(buttons), small("表示"));
-    tree.set_accessible_label(open, format!("{} を表示（読み取りのみ）", outline.topic));
+    tree.set_accessible_label(
+        open,
+        if summary.running {
+            format!(
+                "{} を表示（別のウィンドウで実行中・読み取りのみ）",
+                outline.topic
+            )
+        } else {
+            format!("{} を表示（読み取りのみ）", outline.topic)
+        },
+    );
     actions.push((open, Action::Open(summary.dir.clone())));
-    if !outline.closed {
+    // A running discussion is resumed in the window that runs it.
+    if !outline.closed && !summary.running {
         let resume = tree.insert(Some(buttons), small("再開"));
         tree.set_accessible_label(resume, format!("{} を再開", outline.topic));
         actions.push((resume, Action::Resume(summary.dir.clone())));
+    }
+}
+
+/// The word for a stored discussion's state, as Competition's list uses
+/// it: running in a window, interrupted (can be resumed), or ended.
+pub(crate) fn history_state(outline: &discussion::store::Outline, running: bool) -> &'static str {
+    match (outline.closed, running) {
+        (true, _) => "終了",
+        (false, true) => "実行中",
+        (false, false) => "中断",
     }
 }
 
@@ -627,7 +757,10 @@ fn insert_setup_controls(
     );
     let effort = tree.insert(
         Some(host),
-        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied())),
+        PopUpButton::new(std::iter::once(DEFAULT_EFFORT).chain(kind.efforts().iter().copied()))
+            .control_size(crate::chrome::controls::control_size(
+                noa_gpui_core::widgets::ControlSize::Regular,
+            )),
     );
     (model, effort)
 }
@@ -648,7 +781,11 @@ fn set_setup(tree: &mut UiTree, parts: &SetupParts, kind: AgentKind, setup: &Age
 /// `kind` is not among them).
 fn kind_menu(available: &[AgentKind], kind: AgentKind) -> PopUpButton {
     let index = available.iter().position(|&k| k == kind).unwrap_or(0);
-    PopUpButton::new(available.iter().map(|k| k.command())).selected_index(index)
+    PopUpButton::new(available.iter().map(|k| k.command()))
+        .control_size(crate::chrome::controls::control_size(
+            noa_gpui_core::widgets::ControlSize::Regular,
+        ))
+        .selected_index(index)
 }
 
 /// One panel row showing `choice`: kind menu, model, effort, remove.

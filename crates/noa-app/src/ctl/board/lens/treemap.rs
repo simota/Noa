@@ -145,7 +145,7 @@ fn squarify(weights: &[f64], area: Area) -> Vec<Area> {
 struct Cell {
     /// `\0` behind a wide character.
     ch: char,
-    color: Option<Rgb>,
+    color: Option<Ink>,
     bold: bool,
 }
 
@@ -165,7 +165,7 @@ impl Canvas {
         }
     }
 
-    fn put(&mut self, x: usize, y: usize, text: &str, color: Option<Rgb>, bold: bool) {
+    fn put(&mut self, x: usize, y: usize, text: &str, color: Option<Ink>, bold: bool) {
         let mut x = x;
         for ch in text.chars() {
             let width = ch.width().unwrap_or(0);
@@ -194,11 +194,9 @@ impl Canvas {
                     if cell.ch != '\0' {
                         run.push(cell.ch);
                     }
-                    let ends = row.get(x + 1).is_none_or(|next| {
-                        next.bold != cell.bold
-                            || next.color.map(|Rgb(r, g, b)| (r, g, b))
-                                != cell.color.map(|Rgb(r, g, b)| (r, g, b))
-                    });
+                    let ends = row
+                        .get(x + 1)
+                        .is_none_or(|next| next.bold != cell.bold || next.color != cell.color);
                     if ends {
                         if cell.bold {
                             line.text.push_str("\x1b[1m");

@@ -232,7 +232,7 @@ fn task_text(session: &Session, source: &Source) -> Result<String, String> {
         out.push_str("この時点では決定事項は記録されていません。\n");
     }
     for decision in &session.minutes.decisions {
-        let _ = writeln!(out, "- {}", decision.text);
+        let _ = writeln!(out, "- {}", crate::model::export::minute_text(decision));
     }
     Ok(out)
 }
@@ -967,6 +967,7 @@ mod tests {
             issues: Vec::new(),
             since: 1,
             rev: 3,
+            verdict: None,
         });
         session
     }
@@ -1011,6 +1012,7 @@ mod tests {
             issues: vec![IssueId::new("A")],
             since: 2,
             rev: 4,
+            verdict: None,
         });
         input.messages.push(Message {
             id: MessageId::new("m4"),

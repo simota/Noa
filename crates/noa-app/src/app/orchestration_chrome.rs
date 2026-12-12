@@ -14,15 +14,34 @@ pub(super) enum PaneRole {
     Board,
 }
 
+/// The language the role strips speak: the board's, detected once (the
+/// strip is drawn every frame).
+fn role_lang() -> crate::ctl::Lang {
+    static LANG: std::sync::OnceLock<crate::ctl::Lang> = std::sync::OnceLock::new();
+    *LANG.get_or_init(crate::ctl::Lang::detect)
+}
+
 impl PaneRole {
+    /// The role's English name, the longest that fits `room` columns: the
+    /// float strips' chip.
     pub(super) fn label(self, room: usize) -> &'static str {
-        match self {
-            Self::Orchestrator if room >= 12 => "Orchestrator",
-            Self::Orchestrator if room >= 4 => "ORCH",
-            Self::Orchestrator => "O",
-            Self::Board if room >= 5 => "Board",
-            Self::Board => "B",
-        }
+        self.label_in(room, crate::ctl::Lang::En)
+    }
+
+    /// The role's name in `lang`'s board words, the longest that fits
+    /// `room` columns (measured by display width).
+    fn label_in(self, room: usize, lang: crate::ctl::Lang) -> &'static str {
+        let words: &[&'static str] = match (self, lang) {
+            (Self::Orchestrator, crate::ctl::Lang::Ja) => &["オーケストレーター", "指揮", "O"],
+            (Self::Orchestrator, crate::ctl::Lang::En) => &["Orchestrator", "ORCH", "O"],
+            (Self::Board, crate::ctl::Lang::Ja) => &["ボード", "B"],
+            (Self::Board, crate::ctl::Lang::En) => &["Board", "B"],
+        };
+        words
+            .iter()
+            .copied()
+            .find(|word| UnicodeWidthStr::width(*word) <= room)
+            .unwrap_or(words[words.len() - 1])
     }
 
     pub(super) fn colors(self, focused: bool) -> (Rgb, Rgb) {
@@ -50,6 +69,7 @@ impl PaneRole {
 
 pub(super) struct PaneChrome {
     pub(super) role: PaneRole,
+    lang: crate::ctl::Lang,
     terminal: Terminal,
     cols: u16,
     bytes: String,
@@ -59,6 +79,7 @@ impl PaneChrome {
     fn new(role: PaneRole) -> Self {
         Self {
             role,
+            lang: role_lang(),
             terminal: Terminal::new(GridSize::new(1, 1)),
             cols: 1,
             bytes: String::new(),
@@ -72,7 +93,7 @@ impl PaneChrome {
             self.bytes.clear();
         }
         let (bg, fg) = self.role.colors(focused);
-        let label = header_text(self.role, title, usize::from(cols));
+        let label = header_text(self.role, title, usize::from(cols), self.lang);
         let bytes = format!(
             "\x1b[?25l\x1b[?7l\x1b[0;48;2;{};{};{};38;2;{};{};{}m\x1b[H\x1b[2K\x1b[1m{label}",
             bg.r, bg.g, bg.b, fg.r, fg.g, fg.b
@@ -107,17 +128,17 @@ pub(super) fn split_rect(
     )
 }
 
-fn header_text(role: PaneRole, title: &str, cols: usize) -> String {
+fn header_text(role: PaneRole, title: &str, cols: usize, lang: crate::ctl::Lang) -> String {
     if cols == 0 {
         return String::new();
     }
-    let label = role.label(cols.saturating_sub(2));
-    let mut text = if cols >= label.len() + 2 {
+    let label = role.label_in(cols.saturating_sub(2), lang);
+    let mut text = if cols >= UnicodeWidthStr::width(label) + 2 {
         format!("[{label}]")
     } else {
         label.to_string()
     };
-    if cols >= text.len() + 4 && !title.is_empty() {
+    if cols >= UnicodeWidthStr::width(text.as_str()) + 4 && !title.is_empty() {
         text.push_str(" · ");
         let mut room = cols - UnicodeWidthStr::width(text.as_str());
         for ch in title.chars().filter(|ch| !ch.is_control()) {
@@ -294,24 +315,50 @@ mod tests {
 
     #[test]
     fn narrow_labels_keep_the_role_and_titles_cannot_inject_terminal_controls() {
-        for role in [PaneRole::Orchestrator, PaneRole::Board] {
-            for cols in 1..80 {
-                let label = header_text(role, "日本語の長いタイトル\x1b[2J\nname", cols);
-                assert!(
-                    UnicodeWidthStr::width(label.as_str()) <= cols,
-                    "{cols}: {label}"
-                );
-                assert!(!label.chars().any(char::is_control));
-                assert!(label.contains(role.label(cols.saturating_sub(2))));
+        use crate::ctl::Lang;
+        for lang in [Lang::En, Lang::Ja] {
+            for role in [PaneRole::Orchestrator, PaneRole::Board] {
+                for cols in 1..80 {
+                    let label = header_text(role, "日本語の長いタイトル\x1b[2J\nname", cols, lang);
+                    assert!(
+                        UnicodeWidthStr::width(label.as_str()) <= cols,
+                        "{cols}: {label}"
+                    );
+                    assert!(!label.chars().any(char::is_control));
+                    assert!(label.contains(role.label_in(cols.saturating_sub(2), lang)));
+                }
             }
         }
-        assert_eq!(header_text(PaneRole::Orchestrator, "title", 6), "[ORCH]");
-        assert_eq!(header_text(PaneRole::Orchestrator, "title", 1), "O");
+        assert_eq!(
+            header_text(PaneRole::Orchestrator, "title", 6, Lang::En),
+            "[ORCH]"
+        );
+        assert_eq!(
+            header_text(PaneRole::Orchestrator, "title", 1, Lang::En),
+            "O"
+        );
+    }
+
+    // R-5: where the board speaks Japanese, the role strip uses the board's
+    // words for the same panes (「NOA / ボード」, 「o 指揮」).
+    #[test]
+    fn a_japanese_role_strip_uses_the_boards_words() {
+        use crate::ctl::Lang;
+        assert_eq!(header_text(PaneRole::Board, "", 20, Lang::Ja), "[ボード]");
+        assert_eq!(
+            header_text(PaneRole::Orchestrator, "lead", 40, Lang::Ja),
+            "[オーケストレーター] · lead"
+        );
+        assert_eq!(
+            header_text(PaneRole::Orchestrator, "lead", 8, Lang::Ja),
+            "[指揮]"
+        );
     }
 
     #[test]
     fn both_focus_states_render_the_role_without_a_cursor() {
         let mut chrome = PaneChrome::new(PaneRole::Orchestrator);
+        chrome.lang = crate::ctl::Lang::En;
         for focused in [false, true, false] {
             let snapshot = chrome.snapshot(40, "build coordinator", focused);
             let row: String = snapshot.rows[0].cells.iter().map(|cell| cell.ch).collect();

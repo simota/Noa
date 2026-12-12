@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use noa_core::Rgb;
 use noa_ipc::{Client, ClientError, Panel, PanelSpawn, TextSource};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -64,13 +65,6 @@ const ROW_INDENT: usize = 6;
 /// How long a lone ESC waits for the rest of a sequence before it counts
 /// as the Esc key.
 const ESC_WAIT: Duration = Duration::from_millis(50);
-/// The `float.toggle-focus` binding, which folds an opened worker back
-/// into its row and takes focus to the board (agent-orchestration D10).
-const BACK_TO_BOARD: &str = if cfg!(target_os = "macos") {
-    "⌘⇧I"
-} else {
-    "^⇧I"
-};
 /// JSON-RPC code for a pane whose process ended or that closed.
 const RPC_PANE_CLOSED: i64 = -32004;
 /// The smallest pane the board draws in.
@@ -129,6 +123,37 @@ fn system_language() -> Option<String> {
 #[cfg(not(target_os = "macos"))]
 fn system_language() -> Option<String> {
     None
+}
+
+/// The `float.toggle-focus` chord of `keybinds`, which folds an opened
+/// worker back into its row and takes focus to the board
+/// (agent-orchestration D10), as the command palette shows chords.
+fn back_key_of(keybinds: &crate::commands::KeybindEngine) -> Option<String> {
+    keybinds
+        .chord_for(crate::commands::AppCommand::Float(
+            crate::commands::FloatAction::ToggleFocus,
+        ))
+        .map(|chord| crate::command_palette::keybind_symbols(&chord))
+}
+
+fn default_back_key() -> String {
+    back_key_of(&crate::commands::KeybindEngine::default())
+        .expect("float.toggle-focus has a default binding")
+}
+
+/// The chord as the person's config binds it. A config that cannot be read
+/// leaves the default binding.
+fn configured_back_key() -> Option<String> {
+    let Ok((config, _)) = noa_config::load_startup_config(noa_config::ConfigOverrides::default())
+    else {
+        return Some(default_back_key());
+    };
+    let (mut keybinds, _) = crate::commands::KeybindEngine::from_config(
+        &config.keybinds,
+        config.sidebar_hotkey.as_deref(),
+    );
+    let _ = keybinds.apply_scratch_terminal_key(config.scratch_terminal_key.as_deref());
+    back_key_of(&keybinds)
 }
 
 /// What a worker is doing, as far as its panel says.
@@ -220,7 +245,7 @@ impl Status {
             Self::Error => lang.pick("エラー", "error").to_string(),
             Self::Attention => lang.pick("通知あり", "notified").to_string(),
             Self::Running => lang.pick("作業中", "working").to_string(),
-            Self::Finished => lang.pick("完了", "done").to_string(),
+            Self::Finished => lang.pick("応答終了", "response ended").to_string(),
             Self::Exited(Some(code)) if code != 0 => {
                 format!("{} {code}", lang.pick("失敗", "failed"))
             }
@@ -266,7 +291,7 @@ impl Status {
             Self::Running => lang.pick("作業中に閉じた", "closed at work"),
             Self::Quiet => lang.pick("報告がないまま閉じた", "closed before it reported"),
             Self::Command => lang.pick("実行中に閉じた", "closed while running"),
-            Self::Finished => lang.pick("完了後に閉じた", "closed when done"),
+            Self::Finished => lang.pick("応答終了後に閉じた", "closed after its response ended"),
             Self::Exited(Some(code)) => {
                 return lang.pick(
                     format!("終了コード {code} で閉じた"),
@@ -278,16 +303,13 @@ impl Status {
         .to_string()
     }
 
-    /// The label for a narrow pane: the states that share a colour keep a
-    /// word each, so they stay apart without the full label.
+    /// The label for a narrow pane. A state that waits on the person keeps
+    /// its whole word (a failure drops only its exit code): it is the one
+    /// thing a narrow pane must say in full. Only the rest shorten.
     fn short_label(self, lang: Lang) -> String {
         match self {
-            Self::Permission => lang.pick("承認", "appr").to_string(),
-            Self::Question => lang.pick("質問", "ask").to_string(),
-            Self::Input => lang.pick("入力", "input").to_string(),
-            Self::Attention => lang.pick("通知", "note").to_string(),
-            Self::Error => lang.pick("エラー", "error").to_string(),
-            status if status.failed() => lang.pick("失敗", "fail").to_string(),
+            status if status.failed() => lang.pick("失敗", "failed").to_string(),
+            Self::Finished => lang.pick("応答終了", "ended").to_string(),
             status => status.label(lang),
         }
     }
@@ -306,14 +328,16 @@ impl Status {
         }
     }
 
-    fn color(self) -> Rgb {
+    fn color(self) -> Ink {
         match self {
             Self::Permission | Self::Question | Self::Input | Self::Attention => ORANGE,
             Self::Error => RED,
             status if status.failed() => RED,
-            Self::Running | Self::Command => BLUE,
-            Self::Finished => GREEN,
-            Self::Exited(_) | Self::Quiet => GREY,
+            // Alive though it has not reported: at work, not exited.
+            Self::Running | Self::Command | Self::Quiet => BLUE,
+            // A turn that ended is no verified success: neutral.
+            Self::Finished => DIM,
+            Self::Exited(_) => GREY,
         }
     }
 }
@@ -325,7 +349,7 @@ impl Group {
         match self {
             Self::Needs => lang.pick("要対応", "needs you"),
             Self::Working => lang.pick("作業中", "working"),
-            Self::Done => lang.pick("完了", "done"),
+            Self::Done => lang.pick("応答終了", "response ended"),
             Self::Exited => lang.pick("終了", "exited"),
         }
     }
@@ -339,11 +363,11 @@ impl Group {
         }
     }
 
-    fn color(self) -> Rgb {
+    fn color(self) -> Ink {
         match self {
             Self::Needs => ORANGE,
             Self::Working => BLUE,
-            Self::Done => GREEN,
+            Self::Done => DIM,
             Self::Exited => GREY,
         }
     }
@@ -591,6 +615,14 @@ pub(crate) struct Board {
     worker_view: View,
     /// What the timeline asked of the connection, for the run loop.
     tl_io: Vec<TlAction>,
+    /// The pane's default colours as the terminal reported them (OSC
+    /// 10/11), Noa's defaults until it does, and the inks drawn from them.
+    terminal: (Rgb, Rgb),
+    palette: Palette,
+    /// The `float.toggle-focus` chord as the person bound it, which folds
+    /// an opened worker back into its row (agent-orchestration D10); `None`
+    /// when it is unbound, so no hint offers it.
+    pub(crate) back_key: Option<String>,
     /// When the first listing was taken: a state found then has held since.
     opened: Option<Instant>,
     activity: lens::Activity,
@@ -643,10 +675,22 @@ impl Board {
             timeline: timeline::Timeline::new(Lang::Ja, |_| 0),
             worker_view: View::List,
             tl_io: Vec::new(),
+            terminal: (noa_core::DEFAULT_FG, noa_core::DEFAULT_BG),
+            palette: Palette::default(),
+            back_key: Some(default_back_key()),
             opened: None,
             activity: lens::Activity::default(),
             worktrees: lens::Worktrees::default(),
         }
+    }
+
+    /// Take a colour the terminal reported; the inks follow it.
+    pub(crate) fn set_terminal_color(&mut self, color: TermColor) {
+        match color {
+            TermColor::Fg(fg) => self.terminal.0 = fg,
+            TermColor::Bg(bg) => self.terminal.1 = bg,
+        }
+        self.palette = Palette::on(self.terminal.0, self.terminal.1);
     }
 
     /// Look at the workers' journals and result files when it is time, and
@@ -702,13 +746,38 @@ impl Board {
             .unwrap_or_default()
     }
 
-    /// The last line of `pane`'s screen with text on it, rules aside.
-    fn last_screen_line(&self, pane: u64) -> Option<&str> {
-        self.screens
-            .get(&pane)?
+    /// What a live worker says: [`Self::last_word`], else, while it waits
+    /// on someone, what its screen shows it asks
+    /// ([`Self::waiting_screen_line`]).
+    fn said(&self, panel: &Panel) -> String {
+        let said = self.last_word(panel);
+        if !said.is_empty() || Status::of(panel).group() != Group::Needs {
+            return said;
+        }
+        self.waiting_screen_line(panel.pane_id.0)
+            .unwrap_or_default()
+    }
+
+    /// What a worker that waits on someone shows it is asking, when its
+    /// report says nothing: its dialog's question (and the command it asks
+    /// to run), else the last line of its screen that is not a key hint,
+    /// else that hint.
+    fn waiting_screen_line(&self, pane: u64) -> Option<String> {
+        let lines = self.screens.get(&pane)?;
+        if let Some(ask) = dialog_ask(lines) {
+            return Some(ask);
+        }
+        let mut lines = lines
             .iter()
-            .map(|line| line.trim())
-            .rfind(|line| !line.is_empty() && !is_rule(line))
+            .map(|line| dialog_text(line))
+            .filter(|line| !line.is_empty() && !is_rule(line));
+        let last = lines.clone().next_back()?;
+        Some(
+            lines
+                .rfind(|line| !is_key_hint(line))
+                .unwrap_or(last)
+                .to_string(),
+        )
     }
 
     /// The last non-empty line of the work on `pane`'s screen.
@@ -742,7 +811,7 @@ impl Board {
             .map(|panel| {
                 let gone = Gone {
                     number: self.numbers.get(&panel.pane_id.0).copied(),
-                    name: worker_name(panel),
+                    name: worker_name(panel, self.lang),
                     status: Status::of(panel),
                     detail: self.last_word(panel),
                     at: now,
@@ -1494,8 +1563,8 @@ impl Board {
                 .to_string();
         }
         self.panel(pane)
-            .map(worker_name)
-            .unwrap_or_else(|| format!("pane {pane}"))
+            .map(|panel| worker_name(panel, self.lang))
+            .unwrap_or_else(|| pane_word(pane, self.lang))
     }
 
     fn move_selection(&mut self, step: isize) {
@@ -2031,6 +2100,71 @@ pub(crate) fn is_rule(line: &str) -> bool {
     line.chars().count() >= 20 && line.chars().all(|ch| matches!(ch, '─' | '━' | '═'))
 }
 
+/// A screen line without its surrounding blanks and the box edges some
+/// agents draw their dialogs in.
+fn dialog_text(line: &str) -> &str {
+    line.trim().trim_matches(['│', '┃', '|']).trim()
+}
+
+/// A choice row of an agent's dialog numbered `1.` (`❯ 1. Yes`,
+/// `› 1. Yes, proceed (y)`).
+fn first_choice(line: &str) -> bool {
+    line.trim_start_matches(['❯', '›', '>', ' '])
+        .starts_with("1. ")
+}
+
+/// A line that only says which keys work in an agent's dialog: claude's
+/// `Esc to cancel · Tab to amend`, codex's `Press enter to confirm or esc
+/// to cancel`, agy's `↑/↓ Navigate · enter Select · esc Skip`.
+fn is_key_hint(line: &str) -> bool {
+    let line = line.to_lowercase();
+    [
+        "esc to cancel",
+        "enter to confirm",
+        "enter to select",
+        "esc skip",
+        "↑/↓",
+    ]
+    .iter()
+    .any(|hint| line.contains(hint))
+}
+
+/// What the dialog at the bottom of an agent's screen asks: what it asks
+/// to run where the dialog shows it (codex's `$ …` line, or the first line
+/// under agy's `Requesting permission for:`), then the question above its
+/// numbered choices (claude's `Do you want to proceed?`, codex's `Would you
+/// like to run the following command?`, agy's `Run this command?`). The
+/// command comes first: a narrow pane cuts the end. `None` when the screen
+/// shows no such dialog.
+fn dialog_ask(lines: &[String]) -> Option<String> {
+    let lines: Vec<&str> = lines
+        .iter()
+        .map(|line| dialog_text(line))
+        .filter(|line| !line.is_empty() && !is_rule(line))
+        .collect();
+    let choices = lines.iter().rposition(|line| first_choice(line))?;
+    let above = &lines[..choices];
+    let question = above.iter().rposition(|line| line.ends_with('?'));
+    let command = above
+        .iter()
+        .rfind(|line| line.starts_with("$ "))
+        .or_else(|| {
+            let asked = above
+                .iter()
+                .position(|line| *line == "Requesting permission for:")?
+                + 1;
+            (Some(asked) != question)
+                .then(|| above.get(asked))
+                .flatten()
+        });
+    match (question.map(|at| above[at]), command) {
+        (Some(question), Some(command)) => Some(format!("{command} · {question}")),
+        (Some(question), None) => Some(question.to_string()),
+        (None, Some(command)) => Some(command.to_string()),
+        (None, None) => None,
+    }
+}
+
 /// The part of a screen that shows work: above the agent's input box (the
 /// rules near the bottom and what lies between and below them, where its
 /// prompt and status line live). A screen without one is all work.
@@ -2050,13 +2184,18 @@ pub(crate) fn content_lines(lines: &[String]) -> &[String] {
     &lines[..first]
 }
 
-fn worker_name(panel: &Panel) -> String {
+fn worker_name(panel: &Panel, lang: Lang) -> String {
     panel
         .label
         .as_deref()
         .map(clean)
         .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| format!("pane {}", panel.pane_id.0))
+        .unwrap_or_else(|| pane_word(panel.pane_id.0, lang))
+}
+
+/// "ペイン 5" ("pane 5"): a pane known only by its id.
+fn pane_word(pane: u64, lang: Lang) -> String {
+    lang.pick(format!("ペイン {pane}"), format!("pane {pane}"))
 }
 
 /// `panel`'s git branch, if it has one.
@@ -2154,9 +2293,68 @@ pub(crate) struct KeyReader {
     paste: Option<Vec<u8>>,
     /// When the held-over escape start arrived.
     pending_since: Option<Instant>,
+    /// The colours the terminal reported, in order, until taken.
+    reported: Vec<TermColor>,
+    /// The pane got focus (DECSET 1004) since this was last taken.
+    focused: bool,
+}
+
+/// A default colour the terminal reported in answer to [`COLOR_QUERY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TermColor {
+    Fg(Rgb),
+    Bg(Rgb),
+}
+
+/// Asks the terminal for its default foreground and background (OSC
+/// 10/11), which Noa answers from the pane's theme.
+const COLOR_QUERY: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+/// The longest colour report the reader waits to complete.
+const REPORT_MAX: usize = 64;
+
+/// A colour report's body, `11;rgb:ffff/ffff/ffff`, or `None` when it is
+/// no default-colour report.
+fn term_color(body: &[u8]) -> Option<TermColor> {
+    let text = std::str::from_utf8(body).ok()?;
+    let (code, spec) = text.split_once(';')?;
+    let rgb = spec.strip_prefix("rgb:")?;
+    let mut parts = rgb.split('/').map(|part| {
+        let digits = part.len();
+        if !(1..=4).contains(&digits) {
+            return None;
+        }
+        let value = u32::from_str_radix(part, 16).ok()?;
+        let max = (1u32 << (4 * digits)) - 1;
+        u8::try_from((value * 255 + max / 2) / max).ok()
+    });
+    let (r, g, b) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some() {
+        return None;
+    }
+    let rgb = Rgb::new(r, g, b);
+    match code {
+        "10" => Some(TermColor::Fg(rgb)),
+        "11" => Some(TermColor::Bg(rgb)),
+        _ => None,
+    }
+}
+
+/// Whether `byte` can be part of a colour report's body.
+fn in_color_report(byte: u8) -> bool {
+    byte.is_ascii_hexdigit() || matches!(byte, b';' | b':' | b'/' | b'r' | b'g')
 }
 
 impl KeyReader {
+    /// The colours reported since the last call, oldest first.
+    pub(crate) fn take_reported(&mut self) -> Vec<TermColor> {
+        std::mem::take(&mut self.reported)
+    }
+
+    /// Whether the pane got focus since the last call.
+    pub(crate) fn take_focused(&mut self) -> bool {
+        std::mem::take(&mut self.focused)
+    }
+
     /// Keys in `bytes`, which arrived at `at`. An escape start held over
     /// from a read [`ESC_WAIT`] or more before is settled first: keys
     /// pressed apart never join into one sequence, however late the loop
@@ -2237,6 +2435,32 @@ impl KeyReader {
                     self.pending = rest.to_vec();
                     return keys;
                 }
+                if rest[1] == b']' {
+                    // A colour report: `ESC ] 11 ; rgb:… ST` (or BEL). What
+                    // stops looking like one was Option/Meta with `]`.
+                    let body = &rest[2..];
+                    let end = body.iter().position(|b| !in_color_report(*b));
+                    match end {
+                        Some(at) if body[at] == 0x07 => {
+                            self.reported.extend(term_color(&body[..at]));
+                            i += 2 + at + 1;
+                        }
+                        Some(at) if body[at] == 0x1b && body.get(at + 1) == Some(&b'\\') => {
+                            self.reported.extend(term_color(&body[..at]));
+                            i += 2 + at + 2;
+                        }
+                        Some(at) if body[at] == 0x1b && at + 1 == body.len() => {
+                            self.pending = rest.to_vec();
+                            return keys;
+                        }
+                        None if body.len() < REPORT_MAX => {
+                            self.pending = rest.to_vec();
+                            return keys;
+                        }
+                        _ => i += 2,
+                    }
+                    continue;
+                }
                 if rest[1] == b'[' || rest[1] == b'O' {
                     match rest[2..]
                         .iter()
@@ -2248,6 +2472,7 @@ impl KeyReader {
                                 b'B' => keys.push(Key::Down),
                                 b'C' => keys.push(Key::Right),
                                 b'D' => keys.push(Key::Left),
+                                b'I' if rest[1] == b'[' && at == 0 => self.focused = true,
                                 _ => {}
                             }
                             i += 3 + at;
@@ -2327,16 +2552,92 @@ fn char_key(ch: char) -> Option<Key> {
 // ---------------------------------------------------------------------------
 // Drawing
 
-#[derive(Clone, Copy)]
-struct Rgb(u8, u8, u8);
+/// What a piece of the board says by its colour. The colour itself comes
+/// from the pane's terminal colours through the [`Palette`] that
+/// [`Board::render`] puts in place, so the board reads on a light theme as
+/// on a dark one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ink {
+    Orange,
+    Red,
+    Blue,
+    Green,
+    Grey,
+    Dim,
+    Border,
+}
 
-const ORANGE: Rgb = Rgb(240, 163, 94);
-const RED: Rgb = Rgb(255, 122, 122);
-const BLUE: Rgb = Rgb(106, 168, 255);
-const GREEN: Rgb = Rgb(95, 196, 160);
-const GREY: Rgb = Rgb(139, 144, 160);
-const DIM: Rgb = Rgb(158, 162, 177);
-const BORDER: Rgb = Rgb(104, 110, 128);
+const ORANGE: Ink = Ink::Orange;
+const RED: Ink = Ink::Red;
+const BLUE: Ink = Ink::Blue;
+const GREEN: Ink = Ink::Green;
+const GREY: Ink = Ink::Grey;
+const DIM: Ink = Ink::Dim;
+const BORDER: Ink = Ink::Border;
+
+/// WCAG floor for the board's text against the pane's background.
+const TEXT_CONTRAST: f32 = 4.5;
+/// WCAG floor for its rules and box borders, which are no text.
+const MARK_CONTRAST: f32 = 3.0;
+
+/// The colour of each [`Ink`] on one terminal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Palette {
+    orange: Rgb,
+    red: Rgb,
+    blue: Rgb,
+    green: Rgb,
+    grey: Rgb,
+    dim: Rgb,
+    border: Rgb,
+}
+
+impl Palette {
+    /// The inks on a terminal that draws `fg` on `bg`: the state hues
+    /// keep their hue and move toward black or white until they read on
+    /// `bg`; the greys are mixed from the theme's own two colours.
+    pub(crate) fn on(fg: Rgb, bg: Rgb) -> Self {
+        let readable = |color, floor| crate::chrome::readable_on(color, &[bg], floor);
+        let text = |color| readable(color, TEXT_CONTRAST);
+        Self {
+            orange: text(Rgb::new(240, 163, 94)),
+            red: text(Rgb::new(255, 122, 122)),
+            blue: text(Rgb::new(106, 168, 255)),
+            green: text(Rgb::new(95, 196, 160)),
+            grey: text(noa_render::blend(fg, bg, 0.42)),
+            dim: text(noa_render::blend(fg, bg, 0.35)),
+            border: readable(noa_render::blend(fg, bg, 0.55), MARK_CONTRAST),
+        }
+    }
+
+    fn get(&self, ink: Ink) -> Rgb {
+        match ink {
+            Ink::Orange => self.orange,
+            Ink::Red => self.red,
+            Ink::Blue => self.blue,
+            Ink::Green => self.green,
+            Ink::Grey => self.grey,
+            Ink::Dim => self.dim,
+            Ink::Border => self.border,
+        }
+    }
+}
+
+impl Default for Palette {
+    /// Noa's default colours, until the terminal says its own.
+    fn default() -> Self {
+        Self::on(noa_core::DEFAULT_FG, noa_core::DEFAULT_BG)
+    }
+}
+
+thread_local! {
+    /// The palette the frame being drawn on this thread uses.
+    static INKS: Cell<Palette> = Cell::new(Palette::default());
+}
+
+fn ink_rgb(ink: Ink) -> Rgb {
+    INKS.with(|inks| inks.get().get(ink))
+}
 
 /// A line built from styled pieces, tracking its display width.
 #[derive(Default)]
@@ -2352,10 +2653,24 @@ impl Line {
         self
     }
 
-    fn fg(&mut self, color: Rgb, s: &str) -> &mut Self {
-        let Rgb(r, g, b) = color;
+    fn fg(&mut self, color: Ink, s: &str) -> &mut Self {
+        self.rgb(ink_rgb(color), s)
+    }
+
+    /// `s` in a colour worked out from an ink, which no ink names.
+    fn rgb(&mut self, color: Rgb, s: &str) -> &mut Self {
+        let Rgb { r, g, b } = color;
         self.text
             .push_str(&format!("\x1b[38;2;{r};{g};{b}m{s}\x1b[39m"));
+        self.width += s.width();
+        self
+    }
+
+    /// `s` in `color` and bold: a state that waits on a person.
+    fn strong(&mut self, color: Ink, s: &str) -> &mut Self {
+        let Rgb { r, g, b } = ink_rgb(color);
+        self.text
+            .push_str(&format!("\x1b[1;38;2;{r};{g};{b}m{s}\x1b[22;39m"));
         self.width += s.width();
         self
     }
@@ -2425,6 +2740,31 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// `parts` on lines of at most `width` columns, as many to a line as fit
+/// with a space between (none between a Japanese full stop and Japanese
+/// text); a part wider than a line is [`wrap`]ped.
+fn pack(parts: &[&str], width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in parts {
+        let gap = |line: &String| {
+            if line.ends_with('。') && !part.starts_with(|ch: char| ch.is_ascii()) {
+                ""
+            } else {
+                " "
+            }
+        };
+        match lines.last_mut() {
+            Some(line) if line.width() + gap(line).len() + part.width() <= width => {
+                line.push_str(gap(line));
+                line.push_str(part);
+            }
+            _ if part.width() <= width => lines.push(part.to_string()),
+            _ => lines.extend(wrap(part, width)),
+        }
+    }
+    lines
+}
+
 /// `s` fitted to exactly `width` columns: cut with `…`, or padded.
 fn pad(s: &str, width: usize) -> String {
     let s = fit(s, width);
@@ -2473,7 +2813,7 @@ fn more_line(
 /// A section's title rule, `─ title ─────── hint ─`, exactly `cols` wide;
 /// the hint goes first when it does not fit. A piece without a colour is
 /// bold.
-fn rule(cols: usize, title: &[(Option<Rgb>, String)], hint: Option<&str>) -> String {
+fn rule(cols: usize, title: &[(Option<Ink>, String)], hint: Option<&str>) -> String {
     let mut line = Line::default();
     line.fg(BORDER, "─ ");
     for (color, text) in title {
@@ -2503,9 +2843,9 @@ fn rule(cols: usize, title: &[(Option<Rgb>, String)], hint: Option<&str>) -> Str
 enum StateForm {
     /// "承認待ち 5 秒"
     Full,
-    /// "承認 5 秒"
+    /// "作業中 5 秒": a waiting state keeps its whole word
     Short,
-    /// "承認"
+    /// "作業中"
     Bare,
 }
 
@@ -2621,16 +2961,19 @@ struct Tally {
 
 /// A tally as styled pieces: "▾ 子 3 · 要対応 1", "▾3 要対応1", or "▾" alone.
 /// Only parts with something in them are said.
-fn tally_pieces(tally: Tally, form: StateForm, lang: Lang) -> Vec<(Rgb, String)> {
+fn tally_pieces(tally: Tally, form: StateForm, lang: Lang) -> Vec<(Ink, String)> {
     let mark = if tally.collapsed { "▸" } else { "▾" };
     let Tally { kids, needs, .. } = tally;
     let mut pieces = Vec::new();
     match form {
         StateForm::Full => {
-            let kids = lang.pick(
-                format!("{mark} 子 {kids}"),
-                format!("{mark} {kids} workers"),
-            );
+            let kids = match kids {
+                1 => lang.pick(format!("{mark} 子 1"), format!("{mark} 1 worker")),
+                kids => lang.pick(
+                    format!("{mark} 子 {kids}"),
+                    format!("{mark} {kids} workers"),
+                ),
+            };
             pieces.push((DIM, kids));
             if needs > 0 {
                 pieces.push((DIM, " · ".to_string()));
@@ -2687,7 +3030,7 @@ fn cut_styled(text: &str, width: usize) -> String {
 
 /// `body` (lines, each dimmed or plain) in a box `cols` wide with
 /// `height` rows inside, its borders in `border`; what does not fit is cut.
-fn boxed(body: &[(Option<Rgb>, String)], cols: usize, height: usize, border: Rgb) -> Vec<String> {
+fn boxed(body: &[(Option<Ink>, String)], cols: usize, height: usize, border: Ink) -> Vec<String> {
     let inner = cols - 4;
     let mut out = Vec::with_capacity(height + 2);
     let mut top = Line::default();
@@ -2747,6 +3090,7 @@ fn span_ago(span: Duration, lang: Lang) -> String {
 impl Board {
     /// The screen as `rows` lines of exactly `cols` columns each.
     pub(crate) fn render(&self, cols: usize, rows: usize, now: Instant) -> Vec<String> {
+        INKS.with(|inks| inks.set(self.palette));
         // Drawing wider than the pane would wrap every line; say so instead.
         if cols < MIN_COLS || rows < MIN_ROWS {
             let note = self.lang.pick(
@@ -2790,7 +3134,7 @@ impl Board {
                 let timeline_speaks = self.timeline.typing()
                     || (self.mode == Mode::Normal && self.timeline.owns_notice());
                 if board_notice && !timeline_speaks && lines.len() > 2 {
-                    lines[2] = self.notice_line(cols, now);
+                    lines.splice(2..3, self.notice_lines(cols, body_rows, now));
                 }
                 lines
             }
@@ -2828,6 +3172,98 @@ impl Board {
         } else {
             self.lang.pick("ボード", "Board").to_string()
         }
+    }
+
+    /// The lines under the header: the close prompt on as many lines as it
+    /// takes, up to `max`, else the one [`Self::notice_line`].
+    fn notice_lines(&self, cols: usize, max: usize, now: Instant) -> Vec<String> {
+        match self.mode {
+            Mode::ConfirmClose(pane) => self.close_prompt(pane, cols, max),
+            _ => vec![self.notice_line(cols, now)],
+        }
+    }
+
+    /// Asks whether to close `pane`, what closing it loses first and the
+    /// keys last, wrapped over at most `max` lines: what is lost is never
+    /// cut off at the right as one line was at 80 columns (BD-4). Only a
+    /// pane too short for it all gives up the end of the consequences,
+    /// never the keys.
+    fn close_prompt(&self, pane: u64, cols: usize, max: usize) -> Vec<String> {
+        // Closing a worker mid-task loses its work, not only its screen:
+        // say so.
+        let busy = self
+            .panel(pane)
+            .and_then(|panel| Status::of(panel).still(self.lang))
+            .unwrap_or_default();
+        // D13: its own workers close with it.
+        let kids = self
+            .listed()
+            .filter(|panel| panel.parent_pane_id.is_some_and(|p| p.0 == pane))
+            .count();
+        let kids = match kids {
+            0 => String::new(),
+            1 => self
+                .lang
+                .pick("ワーカーの子 1 件も閉じます。", "Its worker closes too.")
+                .to_string(),
+            kids => self.lang.pick(
+                format!("ワーカーの子 {kids} 件も閉じます。"),
+                format!("Its {kids} workers close too."),
+            ),
+        };
+        // The board only closes the pane: the worktree `spawn --worktree`
+        // made for it stays, and its branch (U6).
+        let worktree = self
+            .panel(pane)
+            .and_then(|panel| {
+                let label = panel.label.as_deref()?;
+                in_label_worktree(&panel.cwd, label).then(|| clean(label))
+            })
+            .map(|label| {
+                self.lang.pick(
+                    format!("worktree とブランチ orch/{label} は残ります。"),
+                    format!("Its worktree and branch orch/{label} stay."),
+                )
+            })
+            .unwrap_or_default();
+        let name = self.name(pane);
+        let ask = self
+            .lang
+            .pick(format!("{name} を閉じますか?"), format!("Close {name}?"));
+        let lost = self.lang.pick("出力は消えます。", "Its output is lost.");
+        // The keys are in the prompt: an opened worker covers the footer
+        // that lists them (D10).
+        let keys = self.lang.pick(
+            "y で閉じる · ほかのキーで取り消し",
+            "y closes · other keys cancel",
+        );
+        let room = cols.saturating_sub(2).max(1);
+        // Sentence by sentence, so a line breaks between them where it can.
+        let what: Vec<&str> = [ask.as_str(), busy.trim_end(), &kids, &worktree, lost]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut parts = pack(
+            &what.iter().copied().chain([keys]).collect::<Vec<_>>(),
+            room,
+        );
+        if parts.len() > max.max(2) {
+            let mut what = pack(&what, room);
+            what.truncate(max.max(2) - 1);
+            if let Some(last) = what.last_mut() {
+                *last = fit(&format!("{last}…"), room);
+            }
+            what.extend(wrap(keys, room));
+            parts = what;
+        }
+        parts
+            .iter()
+            .map(|part| {
+                let mut line = Line::default();
+                line.plain(" ").strong(RED, part);
+                line.finish(cols)
+            })
+            .collect()
     }
 
     /// The line under the header: the send line while typing, a prompt
@@ -2870,54 +3306,8 @@ impl Board {
                 }
                 line.plain(&tail).plain("█");
             }
-            Mode::ConfirmClose(pane) => {
-                // Closing a worker mid-task loses its work, not only its
-                // screen: say so.
-                let busy = self
-                    .panel(*pane)
-                    .and_then(|panel| Status::of(panel).still(self.lang))
-                    .unwrap_or_default();
-                // D13: its own workers close with it.
-                let kids = self
-                    .listed()
-                    .filter(|panel| panel.parent_pane_id.is_some_and(|p| p.0 == *pane))
-                    .count();
-                let kids = if kids > 0 {
-                    self.lang.pick(
-                        format!("ワーカーの子 {kids} 件も閉じます。"),
-                        format!("Its {kids} workers close too. "),
-                    )
-                } else {
-                    String::new()
-                };
-                // The board only closes the pane: the worktree `spawn
-                // --worktree` made for it stays, and its branch (U6).
-                let worktree = self
-                    .panel(*pane)
-                    .and_then(|panel| {
-                        let label = panel.label.as_deref()?;
-                        in_label_worktree(&panel.cwd, label).then(|| clean(label))
-                    })
-                    .map(|label| {
-                        self.lang.pick(
-                            format!("worktree とブランチ orch/{label} は残ります。"),
-                            format!("Its worktree and branch orch/{label} stay. "),
-                        )
-                    })
-                    .unwrap_or_default();
-                let name = self.name(*pane);
-                // The keys are in the prompt: an opened worker covers the
-                // footer that lists them (D10).
-                let ask = self.lang.pick(
-                    format!(
-                        "{name} を閉じますか? y で閉じる · ほかのキーで取り消し · {busy}{kids}{worktree}出力は消えます。"
-                    ),
-                    format!(
-                        "Close {name}? y closes · other keys cancel · {busy}{kids}{worktree}Its output is lost."
-                    ),
-                );
-                line.fg(RED, &fit(&ask, room));
-            }
+            // Drawn over lines of its own (see `notice_lines`).
+            Mode::ConfirmClose(_) => {}
             Mode::ConfirmQuit => {
                 let own = self.own_tree();
                 let kids = own
@@ -3012,10 +3402,13 @@ impl Board {
                     line.fg(color, &fit(&clean(&notice.text), room));
                 }
                 (None, None) => {
-                    let mut hint = self.lang.pick(
-                        format!("{BACK_TO_BOARD} ワーカーをたたんでボードへ  ·  ? キー一覧"),
-                        format!("{BACK_TO_BOARD} fold an opened worker, back here  ·  ? keys"),
-                    );
+                    let mut hint = match &self.back_key {
+                        Some(back) => self.lang.pick(
+                            format!("{back} ワーカーをたたんでボードへ  ·  ? キー一覧"),
+                            format!("{back} fold an opened worker, back here  ·  ? keys"),
+                        ),
+                        None => self.lang.pick("? キー一覧", "? keys").to_string(),
+                    };
                     let switch = format!("  ·  v {}", self.next_view().title(self.lang));
                     if hint.width() + switch.width() <= room {
                         hint.push_str(&switch);
@@ -3062,8 +3455,8 @@ impl Board {
             (
                 "Space",
                 l(
-                    "作業中のワーカーの子をたたむ / 開く(それ以外では完了・終了を開く / たたむ)",
-                    "fold / open a subtree at work (elsewhere: list / fold done and exited)",
+                    "作業中のワーカーの子をたたむ / 開く(それ以外では応答終了・終了を開く / たたむ)",
+                    "fold / open a subtree at work (elsewhere: list / fold ended and exited)",
                 ),
             ),
             (
@@ -3095,7 +3488,7 @@ impl Board {
                 ),
             ),
             (
-                BACK_TO_BOARD,
+                self.back_key.as_deref().unwrap_or_default(),
                 l(
                     "開いたワーカーをたたんでボードへ戻る",
                     "fold the opened worker and come back here",
@@ -3139,8 +3532,8 @@ impl Board {
             (
                 "o",
                 l(
-                    "オーケストレーターのペインへ移動",
-                    "go to the orchestrator's pane",
+                    "指揮(オーケストレーター)のペインへ移動",
+                    "go to the lead (the orchestrator's pane)",
                 ),
             ),
             ("", ""),
@@ -3203,7 +3596,8 @@ impl Board {
             .map(|(key, what)| (key.to_string(), what.to_string()))
             .chain(views.keys);
         // A description too long for the pane goes on under itself (U11).
-        for (key, what) in keys {
+        // A key the person left unbound is not offered.
+        for (key, what) in keys.filter(|(key, what)| !key.is_empty() || what.is_empty()) {
             let (key, what) = (key.as_str(), what.as_str());
             if what.is_empty() {
                 let mut line = Line::default();
@@ -3246,7 +3640,7 @@ impl Board {
         (out, true)
     }
 
-    fn header(&self, cols: usize, now: Instant) -> Vec<String> {
+    fn header(&self, cols: usize, rows: usize, now: Instant) -> Vec<String> {
         let workers = self.workers();
         // When the list was last read: a stale one says how stale (an
         // unreachable server is said on the notice line too).
@@ -3267,9 +3661,9 @@ impl Board {
         );
         // A narrow pane gets the short title before the count is cut.
         let long = match self.view {
-            View::Workflow => "NOA / WORKFLOW".to_string(),
+            View::Workflow => self.lang.pick("NOA / フロー", "NOA / WORKFLOW").to_string(),
             View::Lens(lens) => format!("NOA / {}", lens.cli().to_uppercase()),
-            _ => "NOA / CONTROL".to_string(),
+            _ => self.lang.pick("NOA / ボード", "NOA / CONTROL").to_string(),
         };
         const SCOPE_ROOM: usize = 8;
         let name = if 1 + long.width() + 2 + SCOPE_ROOM + count.width() <= cols {
@@ -3306,7 +3700,7 @@ impl Board {
                 let name = panel
                     .map(|panel| clean(&panel.name))
                     .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| format!("pane {of}"));
+                    .unwrap_or_else(|| pane_word(of, self.lang));
                 match panel.map(worker_kind).filter(|kind| !kind.is_empty()) {
                     Some(kind) => format!("{name} · {kind}"),
                     None => name,
@@ -3328,7 +3722,7 @@ impl Board {
                     let pane = panel.pane_id.0;
                     let state = self.state_text(pane, status, StateForm::Full, now);
                     let state = format!("  {} {state}", status.mark());
-                    (status.color(), state, clean(&self.last_word(panel)))
+                    (status.color(), state, clean(&self.said(panel)))
                 })
             });
         let room = cols.saturating_sub(title.width + count.width() + 1);
@@ -3346,9 +3740,7 @@ impl Board {
         let pad = cols.saturating_sub(title.width + count.width());
         title.plain(&" ".repeat(pad)).fg(DIM, &count);
 
-        let mut chips = Line::default();
-        chips.plain(" ");
-        for group in Group::ALL {
+        let counts = Group::ALL.map(|group| {
             let n = match group {
                 Group::Needs => self.needing().len(),
                 _ => workers
@@ -3356,25 +3748,58 @@ impl Board {
                     .filter(|panel| Status::of(panel).group() == group)
                     .count(),
             };
-            let text = format!(" {} {n}", group.title(self.lang));
-            // An empty section is dimmed, so the ones with workers stand out.
-            if n == 0 {
-                chips.fg(BORDER, group.mark()).fg(BORDER, &text);
-            } else if group == Group::Needs {
-                chips
-                    .fg(group.color(), group.mark())
-                    .fg(group.color(), &text);
-            } else {
-                chips.fg(group.color(), group.mark()).plain(&text);
+            (group, n)
+        });
+        // Workers whose screens stopped moving, counted with the working
+        // ones so a stall shows from the header (BD-10).
+        let stalled = workers
+            .iter()
+            .filter(|panel| self.quiet_for(panel.pane_id.0, Status::of(panel)).is_some())
+            .count();
+        let stall_word = self.lang.pick("出力なし", "quiet");
+        // Each section as "! 要対応 1", or in a narrow pane as "!1": cut,
+        // the line would end in a bare separator (BD-5).
+        let chips_line = |compact: bool| {
+            let mut chips = Line::default();
+            chips.plain(" ");
+            for (group, n) in counts {
+                let mark = group.mark();
+                let text = if compact {
+                    n.to_string()
+                } else {
+                    format!(" {} {n}", group.title(self.lang))
+                };
+                // An empty section is dimmed, so the ones with workers stand
+                // out; the people waiting stand out most.
+                if n == 0 {
+                    chips.fg(DIM, mark).fg(DIM, &text);
+                } else if group == Group::Needs {
+                    chips
+                        .strong(group.color(), mark)
+                        .strong(group.color(), &text);
+                } else {
+                    chips.fg(group.color(), mark).plain(&text);
+                }
+                if group == Group::Working && stalled > 0 {
+                    let stall = if compact {
+                        format!(" {stall_word}{stalled}")
+                    } else {
+                        format!(" · {stall_word} {stalled}")
+                    };
+                    chips.fg(ORANGE, &stall);
+                }
+                chips.plain(if compact { " " } else { "  " });
             }
-            chips.plain("   ");
+            chips
+        };
+        let mut chips = chips_line(false);
+        if chips.width > cols {
+            chips = chips_line(true);
         }
         self.timeline_chip(&mut chips, cols);
-        vec![
-            title.finish(cols),
-            chips.finish(cols),
-            self.notice_line(cols, now),
-        ]
+        let mut lines = vec![title.finish(cols), chips.finish(cols)];
+        lines.extend(self.notice_lines(cols, rows.saturating_sub(3), now));
+        lines
     }
 
     /// The timeline beside the workers (proposal §4.1), at the end of the
@@ -3424,7 +3849,7 @@ impl Board {
     /// selected worker's screen beside it in a wide pane, under it in a
     /// tall enough one, and not at all in a narrow one (`Enter` shows it).
     fn render_list(&self, cols: usize, rows: usize, now: Instant) -> Vec<String> {
-        let mut lines = self.header(cols, now);
+        let mut lines = self.header(cols, rows, now);
         let room = rows.saturating_sub(lines.len() + 1);
         // The orchestrator needing someone is listed (and selectable) with
         // no worker too.
@@ -3445,7 +3870,18 @@ impl Board {
                 lines.push(format!("{list}{bar}{side}"));
             }
         } else if preview && cols >= STACKED_COLS && rows >= STACKED_ROWS {
-            let height = (room / 3).clamp(3, 8);
+            // What a waiting worker asks (an approval's command, a
+            // question's choices) is at the bottom of its screen: give it
+            // half the room (BD-11).
+            let asks = self
+                .selected
+                .and_then(|pane| self.panel(pane))
+                .is_some_and(|panel| Status::of(panel).group() == Group::Needs);
+            let height = if asks {
+                (room / 2).max(3)
+            } else {
+                (room / 3).clamp(3, 8)
+            };
             lines.extend(self.list_lines(cols, room - height, now));
             lines.extend(self.preview_lines(cols, height, now));
         } else {
@@ -3457,17 +3893,18 @@ impl Board {
     /// With no worker left: a note, and the closed section, which `j`/`k`
     /// scroll by `past`.
     fn empty_lines(&self, cols: usize, room: usize, now: Instant) -> Vec<String> {
-        let mut empty = Line::default();
         // No worker can come any more once the orchestrator closed; before
         // the first listing none is known not to be there (U12).
         let note = if !self.started || (self.foreign_board() && !self.timeline.context_known()) {
             self.lang.pick("読み込み中…", "Loading…")
         } else if self.foreign_board() && self.timeline.archived() {
-            self.lang
-                .pick("アーカイブ: ライブworkerなし", "archive: no live worker")
+            self.lang.pick(
+                "アーカイブ: ライブのワーカーなし",
+                "archive: no live worker",
+            )
         } else if self.foreign_board() {
             self.lang.pick(
-                "このボードのライブworkerはここにいません",
+                "このボードのライブのワーカーはここにいません",
                 "none of this board's live workers is here",
             )
         } else if self.orchestrates_itself() {
@@ -3486,8 +3923,16 @@ impl Board {
                 "No workers yet. They appear here once the orchestrator runs `+ctl spawn`.",
             )
         };
-        empty.plain(" ").fg(DIM, &fit(note, cols - 1));
-        let mut body = vec![empty.finish(cols)];
+        // The note whole, on as many lines as it takes: it says what to do.
+        let mut body: Vec<String> = wrap(note, cols - 2)
+            .iter()
+            .map(|part| {
+                let mut line = Line::default();
+                line.plain(" ").fg(DIM, part);
+                line.finish(cols)
+            })
+            .collect();
+        let note_lines = body.len();
         body.extend(self.gone_lines(cols, now));
         // The closed section scrolls by `past`; its entries start after
         // the note and the section title.
@@ -3495,7 +3940,7 @@ impl Board {
         let (mut above, mut below) = (false, false);
         let mut offset = 0;
         let gone_hidden = |offset: usize, avail: usize| {
-            let lines = 2..body.len();
+            let lines = note_lines + 1..body.len();
             let above = lines.clone().filter(|&line| line < offset).count();
             let below = lines.filter(|&line| line >= offset + avail).count();
             (above, below)
@@ -3571,6 +4016,9 @@ impl Board {
         // Each selectable row's line in `body`, and its worker's group.
         let mut spans: Vec<(usize, Group)> = Vec::new();
         let mut selected_line = None;
+        // Where the selected worker's lines end: a waiting worker's question
+        // can take lines under its row.
+        let mut selected_end = None;
         let mut last_section = None;
         for entry in &shown {
             let section = if entry.queued {
@@ -3585,14 +4033,17 @@ impl Board {
                 last_section = Some(section);
                 body.push(self.section_rule(section, &tree, space_on_subtree, cols));
             }
+            let selected = !entry.echo && Some(entry.node.panel.pane_id.0) == self.selected;
             if !entry.echo {
-                let pane = entry.node.panel.pane_id.0;
                 spans.push((body.len(), Status::of(entry.node.panel).group()));
-                if Some(pane) == self.selected {
+                if selected {
                     selected_line = Some(body.len());
                 }
             }
-            body.push(self.row(entry, tally(entry), &columns, cols, now));
+            body.extend(self.row(entry, tally(entry), &columns, cols, now));
+            if selected {
+                selected_end = Some(body.len());
+            }
         }
         // The finished and exited workers: counted on one line, listed
         // under it once opened, with the workers closed since the board
@@ -3613,7 +4064,10 @@ impl Board {
                 if Some(pane) == self.selected {
                     selected_line = Some(body.len());
                 }
-                body.push(self.row(entry, tally(entry), &columns, cols, now));
+                body.extend(self.row(entry, tally(entry), &columns, cols, now));
+                if Some(pane) == self.selected {
+                    selected_end = Some(body.len());
+                }
             }
             let gone = self.gone_lines(cols, now);
             if !gone.is_empty() {
@@ -3637,7 +4091,7 @@ impl Board {
         let sel_end = if Some(selected_line) == last_pick {
             body.len()
         } else {
-            selected_line + 1
+            selected_end.unwrap_or(selected_line + 1)
         };
         let hidden = |offset: usize, avail: usize| {
             let end = offset + avail;
@@ -3757,12 +4211,15 @@ impl Board {
                     });
                 let mut title = Vec::new();
                 if hidden_selection {
-                    title.push((Some(GREEN), "▶ ".to_string()));
+                    title.push((Some(BLUE), "▶ ".to_string()));
                 }
                 let l = |ja, en| self.lang.pick(ja, en);
                 let done = count(Group::Done);
                 let exited = count(Group::Exited);
-                title.push((Some(GREEN), format!("✓ {} {done}", l("完了", "done"))));
+                title.push((
+                    Some(DIM),
+                    format!("✓ {} {done}", l("応答終了", "response ended")),
+                ));
                 title.push((Some(GREY), format!("   · {} {exited}", l("終了", "exited"))));
                 if !self.gone.is_empty() {
                     let gone = self.gone.len();
@@ -3860,10 +4317,12 @@ impl Board {
         if !kind.is_empty() {
             meta.fg(DIM, &format!("{kind} · "));
         }
-        meta.fg(
-            status.color(),
-            &self.state_text(pane, status, StateForm::Full, now),
-        );
+        let state = self.state_text(pane, status, StateForm::Full, now);
+        if status.group() == Group::Needs {
+            meta.strong(status.color(), &state);
+        } else {
+            meta.fg(status.color(), &state);
+        }
         if let Some(agent) = &panel.agent {
             let report = self.lang.pick("報告", "report");
             meta.fg(DIM, &format!(" · {report} {}", agent.seq));
@@ -3901,7 +4360,7 @@ impl Board {
         out
     }
 
-    /// The state column: "承認待ち 5 秒", "完了 3 分前", or shorter.
+    /// The state column: "承認待ち 5 秒", "応答終了 3 分前", or shorter.
     fn state_text(&self, pane: u64, status: Status, form: StateForm, now: Instant) -> String {
         match self.state_parts(pane, status, form, now) {
             (state, Some(quiet)) => format!("{state} {quiet}"),
@@ -4056,7 +4515,7 @@ impl Board {
         columns: &Columns,
         cols: usize,
         now: Instant,
-    ) -> String {
+    ) -> Vec<String> {
         let panel = entry.node.panel;
         let pane = panel.pane_id.0;
         let status = Status::of(panel);
@@ -4068,6 +4527,9 @@ impl Board {
             Some(_) => (DIM, format!("{}?", status.mark())),
             None => (status.color(), status.mark().to_string()),
         };
+        // A worker waiting on a person: its state in bold, and what it asks
+        // in the text colour, the most visible things on its row (BD-2).
+        let asks = status.group() == Group::Needs && self.offline.is_none() && !entry.echo;
 
         let mut line = Line::default();
         line.plain(" ");
@@ -4093,7 +4555,13 @@ impl Board {
             Some(number) => format!("{number:>width$}"),
             None => " ".repeat(width),
         };
-        line.fg(DIM, &number).plain(" ").fg(color, &mark).plain(" ");
+        line.fg(DIM, &number).plain(" ");
+        if asks {
+            line.strong(color, &mark);
+        } else {
+            line.fg(color, &mark);
+        }
+        line.plain(" ");
         let name = pad(&format!("{crumb}{}", self.name(pane)), name_width);
         if selected {
             line.bold(&name);
@@ -4108,10 +4576,17 @@ impl Board {
         }
         if columns.state > 0 {
             let (state, quiet) = self.state_parts(pane, status, columns.form, now);
-            line.plain("  ").fg(color, &state);
+            line.plain("  ");
+            if asks {
+                line.strong(color, &state);
+            } else {
+                line.fg(color, &state);
+            }
             let mut used = state.width();
+            // A worker whose screen stopped moving may be stuck (BD-10).
             if let Some(quiet) = quiet {
-                line.fg(DIM, &format!(" {quiet}"));
+                let ink = if self.offline.is_none() { ORANGE } else { DIM };
+                line.fg(ink, &format!(" {quiet}"));
                 used += 1 + quiet.width();
             }
             line.plain(&" ".repeat(columns.state.saturating_sub(used)));
@@ -4136,20 +4611,40 @@ impl Board {
             // What it said, else, while it needs someone, the last line of
             // its screen (its question is in the input box, under the work),
             // and while it works, the last line of its work.
-            let mut detail = self.last_word(panel);
-            if detail.is_empty() {
-                let line = match status.group() {
-                    Group::Needs => self.last_screen_line(pane),
-                    Group::Working => self.last_output(pane),
-                    Group::Done | Group::Exited => None,
-                };
-                detail = line.unwrap_or_default().to_string();
+            let mut detail = self.said(panel);
+            if detail.is_empty() && status.group() == Group::Working {
+                detail = self.last_output(pane).unwrap_or_default().to_string();
+            }
+            let detail = clean(&detail);
+            // A narrow pane shows no preview: what a waiting worker asks
+            // goes on up to two lines under its row rather than be cut to
+            // a few columns.
+            if asks && cols < STACKED_COLS && detail.width() > room {
+                let width = cols.saturating_sub(ROW_INDENT + 1).max(1);
+                let mut parts = wrap(&detail, width);
+                if parts.len() > 2 {
+                    parts.truncate(2);
+                    parts[1] = fit(&format!("{}…", parts[1]), width);
+                }
+                let mut out = vec![line.finish(cols)];
+                for part in parts {
+                    let mut ask = Line::default();
+                    ask.plain(&" ".repeat(ROW_INDENT)).plain(&part);
+                    out.push(ask.finish(cols));
+                }
+                return out;
             }
             if !detail.is_empty() {
-                line.plain("  ").fg(DIM, &fit(&clean(&detail), room));
+                let detail = fit(&detail, room);
+                line.plain("  ");
+                if asks {
+                    line.plain(&detail);
+                } else {
+                    line.fg(DIM, &detail);
+                }
             }
         }
-        line.finish(cols)
+        vec![line.finish(cols)]
     }
 
     fn render_detail(&self, pane: u64, cols: usize, rows: usize, now: Instant) -> Vec<String> {
@@ -4158,33 +4653,47 @@ impl Board {
             return lines;
         };
         let status = Status::of(panel);
-        let mut head = Line::default();
-        head.plain(" ")
-            .fg(
-                DIM,
-                &format!("← {} (Esc)  /  ", self.overview.back_word(self.lang)),
-            )
-            .bold(&fit(&worker_name(panel), cols / 3));
+        // Its state is never cut off the line: the name and the program
+        // give way first.
+        let back = format!("← {} (Esc)  /  ", self.overview.back_word(self.lang));
+        let state = status.label(self.lang);
+        let back = if 1 + back.width() + 4 + 2 + state.width() < cols {
+            back.as_str()
+        } else {
+            "← Esc  "
+        };
         let kind = worker_kind(panel);
-        if !kind.is_empty() {
+        let name_room = cols
+            .saturating_sub(1 + back.width() + 2 + state.width() + 1)
+            .min(cols / 3)
+            .max(4);
+        let name = fit(&worker_name(panel, self.lang), name_room);
+        let mut head = Line::default();
+        head.plain(" ").fg(DIM, back).bold(&name);
+        if !kind.is_empty() && head.width + 2 + kind.width() + 2 + state.width() < cols {
             head.plain("  ").fg(DIM, &kind);
         }
-        head.plain("  ")
-            .fg(status.color(), &status.label(self.lang));
+        head.plain("  ");
+        if status.group() == Group::Needs {
+            head.strong(status.color(), &state);
+        } else {
+            head.fg(status.color(), &state);
+        }
         let right = match &panel.agent {
             Some(agent) => format!(
-                "pane {pane} · {} {} ",
+                "{} · {} {} ",
+                pane_word(pane, self.lang),
                 self.lang.pick("報告", "report"),
                 agent.seq
             ),
-            None => format!("pane {pane} "),
+            None => format!("{} ", pane_word(pane, self.lang)),
         };
         if head.width + right.width() < cols {
             let pad = cols - head.width - right.width();
             head.plain(&" ".repeat(pad)).fg(DIM, &right);
         }
         lines.push(head.finish(cols));
-        lines.push(self.notice_line(cols, now));
+        lines.extend(self.notice_lines(cols, rows.saturating_sub(2), now));
         // Where it works, whole (U6): its branch and directory, on as many
         // lines as they take.
         let place = match branch_of(panel) {
@@ -4243,7 +4752,7 @@ impl Board {
             lines.push(title.finish(cols));
             let screen = self.screens.get(&pane).map(Vec::as_slice).unwrap_or(&[]);
             let skip = screen.len().saturating_sub(screen_rows);
-            let body: Vec<(Option<Rgb>, String)> = screen[skip..]
+            let body: Vec<(Option<Ink>, String)> = screen[skip..]
                 .iter()
                 .map(|line| (None, clean(line)))
                 .collect();
@@ -4375,7 +4884,7 @@ impl Board {
 
     /// What a result file's state says, and in which colour: written (how
     /// much, how long ago) or why there is nothing to read.
-    fn result_state(&self, state: &FileState, now: Instant) -> (Rgb, String) {
+    fn result_state(&self, state: &FileState, now: Instant) -> (Ink, String) {
         let l = |ja: &str, en: &str| self.lang.pick(ja, en).to_string();
         match state {
             FileState::Written {
@@ -4469,7 +4978,7 @@ impl Board {
     ) -> Vec<String> {
         let l = |ja, en| self.lang.pick(ja, en);
         let dim = |text: String| (Some(DIM), text);
-        let mut body: Vec<(Option<Rgb>, String)> = Vec::new();
+        let mut body: Vec<(Option<Ink>, String)> = Vec::new();
         match self.insight.result(pane) {
             None => body.push(dim(l("読んでいます…", "reading…").to_string())),
             Some(ResultFile::Unknown) => {
@@ -4589,48 +5098,60 @@ impl Board {
                 } else {
                     l("移動", "go")
                 };
-                // Nothing can be sent to an exited worker.
-                let exited = self.target().is_some_and(|pane| self.has_exited(pane));
+                // Only what works now is offered: nothing can be sent to a
+                // worker awaiting an approval or a question's answer, or
+                // exited; `r` needs a result file to look at (BD-6). What
+                // goes to and opens a worker comes first, so a narrow pane
+                // keeps it and drops close and quit before it (BD-5); `j/k`,
+                // which the arrows say too, gives way before close and quit
+                // (review B10).
+                let sendable = self
+                    .target()
+                    .is_some_and(|pane| self.cannot_send(pane).is_none());
                 let mut keys = vec![("g", go, l("移動", "go"))];
-                if !exited {
-                    keys.push(("s", l("送る", "send"), l("送る", "send")));
-                }
-                keys.extend([
-                    ("x", l("閉じる", "close"), l("閉じる", "close")),
-                    ("q", l("終了", "quit"), l("終了", "quit")),
-                ]);
+                let mut moves = Vec::new();
                 match self.view {
                     View::List | View::Workflow | View::Lens(_) => {
                         keys.extend([
-                            ("Enter", l("詳細", "details"), l("詳細", "details")),
                             ("n", l("次の要対応", "next"), l("次", "next")),
-                            ("j/k", l("選択", "select"), l("選択", "select")),
+                            ("Enter", l("詳細", "details"), l("詳細", "details")),
                         ]);
-                        // What Space does: to the subtree the selection is
-                        // in, else to the finished and exited workers.
-                        if self.view == View::List
-                            && let Some(folded) = self.space_folded()
-                        {
-                            let what = match (self.space_target().is_some(), folded) {
-                                (true, true) => l("開く", "open"),
-                                (true, false) => l("たたむ", "fold"),
-                                (false, true) => l("完了を開く", "open done"),
-                                (false, false) => l("完了をたたむ", "fold done"),
-                            };
-                            keys.push(("Space", what, what));
-                        }
+                        moves.push(("j/k", l("選択", "select"), l("選択", "select")));
                     }
                     View::Detail(_) if self.result_shown => keys.extend([
                         ("Esc", back, back),
                         ("r", l("画面", "screen"), l("画面", "screen")),
                         ("j/k", l("スクロール", "scroll"), l("スクロール", "scroll")),
                     ]),
-                    View::Detail(_) => keys.extend([
-                        ("Esc", back, back),
-                        ("r", l("結果", "result"), l("結果", "result")),
-                        ("j/k", l("前後", "prev/next"), l("前後", "prev/next")),
-                    ]),
+                    View::Detail(pane) => {
+                        keys.push(("Esc", back, back));
+                        if self.insight.result(pane).is_some() {
+                            keys.push(("r", l("結果", "result"), l("結果", "result")));
+                        }
+                        moves.push(("j/k", l("前後", "prev/next"), l("前後", "prev/next")));
+                    }
                     View::Timeline | View::PostDetail(_) => {}
+                }
+                if sendable {
+                    keys.push(("s", l("送る", "send"), l("送る", "send")));
+                }
+                keys.extend([
+                    ("x", l("閉じる", "close"), l("閉じる", "close")),
+                    ("q", l("終了", "quit"), l("終了", "quit")),
+                ]);
+                keys.extend(moves);
+                // What Space does: to the subtree the selection is in, else
+                // to the finished and exited workers.
+                if self.view == View::List
+                    && let Some(folded) = self.space_folded()
+                {
+                    let what = match (self.space_target().is_some(), folded) {
+                        (true, true) => l("開く", "open"),
+                        (true, false) => l("たたむ", "fold"),
+                        (false, true) => l("終了を開く", "open ended"),
+                        (false, false) => l("終了をたたむ", "fold ended"),
+                    };
+                    keys.push(("Space", what, what));
                 }
                 keys
             }
@@ -4714,7 +5235,10 @@ impl Screen {
         let mut out = std::io::stdout().lock();
         // Bracketed paste, so pasted text is never read as keys; the pane
         // title is saved (CSI 22 t) for `set_title`, and put back on drop.
-        let _ = out.write_all(b"\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J");
+        // Focus reports ask for the theme's colours again on each return,
+        // in case they changed meanwhile.
+        let _ = out.write_all(b"\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[2J");
+        let _ = out.write_all(COLOR_QUERY);
         let _ = out.flush();
         Self { saved }
     }
@@ -4781,7 +5305,7 @@ impl Frames {
 impl Drop for Screen {
     fn drop(&mut self) {
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(b"\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l\x1b[23;0t");
+        let _ = out.write_all(b"\x1b[0m\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[?1049l\x1b[23;0t");
         let _ = out.flush();
         if let Some(saved) = self.saved {
             // SAFETY: restores the termios read in `enter`.
@@ -5016,6 +5540,7 @@ fn run_until_quit(
 ) -> Result<i32, Failure> {
     let mut board = Board::new(of, me);
     board.lang = Lang::detect();
+    board.back_key = configured_back_key();
     board.timeline.lang = board.lang;
     board.timeline.offset_at = timeline::local_offset_at;
     board.timeline.unsupported = !client.supports_board_timeline();
@@ -5145,6 +5670,13 @@ fn run_until_quit(
                 return Ok(EXIT_OK);
             }
         };
+        for color in reader.take_reported() {
+            board.set_terminal_color(color);
+            dirty = true;
+        }
+        if reader.take_focused() {
+            Screen::write(COLOR_QUERY);
+        }
         for key in keys {
             dirty = true;
             let Some(action) = board.key_at(key, at) else {
@@ -5931,7 +6463,7 @@ mod tests {
         // The selected worker's screen is previewed under the list (D15).
         assert!(all.contains("› 1. Yes   2. No"));
         // Finished and exited workers are counted until opened.
-        assert!(all.contains("✓ 完了 1   · 終了 1"), "{all}");
+        assert!(all.contains("✓ 応答終了 1   · 終了 1"), "{all}");
         assert!(!all.contains("終了 0"), "{all}");
         board.key(Key::Char(' '));
         let all = rendered(&board, 80, 40, Instant::now());
@@ -6345,6 +6877,112 @@ mod tests {
         panel
     }
 
+    // L-2: a waiting worker whose report says nothing showed its dialog's
+    // key-hint footer as what it asks. Each agent's dialog gives its
+    // question and the command instead; a report's own words still win.
+    #[test]
+    fn a_waiting_row_shows_the_dialogs_question_not_its_key_hints() {
+        let lines = |rows: &[&str]| rows.iter().map(|row| row.to_string()).collect::<Vec<_>>();
+        let codex = lines(&[
+            "Would you like to run the following command?",
+            "",
+            "Reason: 変更をステージしてよいですか？",
+            "",
+            "$ git add sample.rs",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. Yes, and don't ask again for commands that start with `git add` (p)",
+            "  3. No, and tell Codex what to do differently (esc)",
+            "",
+            "Press enter to confirm or esc to cancel",
+        ]);
+        assert_eq!(
+            dialog_ask(&codex).as_deref(),
+            Some("$ git add sample.rs · Would you like to run the following command?")
+        );
+        let claude = lines(&[
+            &"─".repeat(40),
+            " Bash command",
+            "",
+            "   cargo test",
+            "",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and don't ask again for cargo commands",
+            "   3. No",
+            "",
+            " Esc to cancel · Tab to amend",
+        ]);
+        assert_eq!(
+            dialog_ask(&claude).as_deref(),
+            Some("Do you want to proceed?")
+        );
+        let agy = lines(&[
+            "Command",
+            "Requesting permission for:",
+            "    python3 -c 'print(1)'",
+            "",
+            "Do you want to proceed?",
+            "> 1. Yes",
+            "  2. No",
+            "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+        ]);
+        assert_eq!(
+            dialog_ask(&agy).as_deref(),
+            Some("python3 -c 'print(1)' · Do you want to proceed?")
+        );
+        assert_eq!(dialog_ask(&lines(&["$ ls", "done"])), None);
+
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        let mut silent = worker(2, 1, "rev", Some("permission"), 2);
+        silent.agent.as_mut().unwrap().detail = None;
+        let reported = worker(3, 1, "api", Some("permission"), 2);
+        board.update(vec![silent, reported], now);
+        board.set_screen(2, &codex.join("\n"));
+        board.set_screen(3, &codex.join("\n"));
+        for cols in [120, 80, 40] {
+            let lines = board.render(cols, 30, now);
+            let row = lines
+                .iter()
+                .position(|line| visible(line).contains("▶1 ! rev"))
+                .unwrap_or_else(|| panic!("{cols}: {lines:#?}"));
+            // The row and, at 40 columns, the two lines under it.
+            let asked: String = lines[row..row + 3].iter().map(|l| visible(l)).collect();
+            assert!(!asked.contains("Press enter"), "{cols}: {asked}");
+            let joined = asked.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(joined.contains("$ git add sample.rs"), "{cols}: {asked}");
+            let api = lines
+                .iter()
+                .find(|line| visible(line).contains("! api"))
+                .unwrap();
+            assert!(visible(api).contains("api det"), "{cols}: {api:?}");
+        }
+        // The flow's card says the same, not 「報告なし」.
+        board.key(Key::Char('v'));
+        let flow = rendered(&board, 80, 40, now);
+        assert!(flow.contains("$ git add sample.rs"), "{flow}");
+        board.key(Key::Char('V'));
+        // Only hints on screen: the hint, rather than nothing.
+        let row_of = |board: &Board| {
+            board
+                .render(120, 30, now)
+                .iter()
+                .map(|line| visible(line))
+                .find(|line| line.contains("▶1 ! rev"))
+                .unwrap()
+        };
+        board.set_screen(2, "Esc to cancel · Tab to amend");
+        let row = row_of(&board);
+        assert!(row.contains("Esc to cancel"), "{row}");
+        board.set_screen(2, "Thinking about it\nEsc to cancel · Tab to amend");
+        let row = row_of(&board);
+        assert!(
+            row.contains("Thinking about it") && !row.contains("Esc to"),
+            "{row}"
+        );
+    }
+
     // A question dialog is answered in its pane like an approval: the Enter
     // that submits a send line would pick its first choice. An input
     // reported without a dialog (a hook) still takes a message.
@@ -6550,7 +7188,7 @@ mod tests {
         quiet.update(panels, start);
         quiet.key(Key::Char(' '));
         let all = rendered(&quiet, 80, 40, start);
-        assert!(all.contains("✓ docs   完了  "), "{all}");
+        assert!(all.contains("✓ docs   応答終了  "), "{all}");
         assert!(!all.contains("docs detail"), "{all}");
     }
 
@@ -6597,7 +7235,7 @@ mod tests {
         board.update(next, changed + Duration::from_secs(30));
         board.key(Key::Char(' '));
         let all = rendered(&board, 80, 40, changed + Duration::from_secs(180));
-        assert!(all.contains("完了 3 分前"), "{all}");
+        assert!(all.contains("応答終了 3 分前"), "{all}");
     }
 
     #[test]
@@ -6770,7 +7408,7 @@ mod tests {
         board.key(Key::Char(' '));
         let all = rendered(&board, 80, 40, start + Duration::from_secs(120));
         assert!(
-            all.contains("✕ #3 docs  完了後に閉じた · 1 分前  docs detail"),
+            all.contains("✕ #3 docs  応答終了後に閉じた · 1 分前  docs detail"),
             "{all}"
         );
         // The first listing is the state found, not a closing.
@@ -6833,9 +7471,12 @@ mod tests {
         board.key(Key::Char('j'));
         board.key(Key::Char('x'));
         let lines = board.render(100, 20, Instant::now());
-        // U4: the keys are said where an opened worker does not cover them.
+        // U4: the keys are said where an opened worker does not cover them,
+        // after what closing loses (BD-4).
         assert!(
-            visible(&lines[2]).contains("api を閉じますか? y で閉じる · ほかのキーで取り消し"),
+            visible(&lines[2]).contains(
+                "api を閉じますか? まだ作業中です。出力は消えます。 y で閉じる · ほかのキーで取り消し"
+            ),
             "{}",
             visible(&lines[2])
         );
@@ -6967,7 +7608,7 @@ mod tests {
         assert_eq!(board.title(), "ボード · 要対応 1");
         let all = rendered(&board, 120, 30, Instant::now());
         assert!(
-            line_with(&all, "NOA / CONTROL").contains("このボード"),
+            line_with(&all, "NOA / ボード").contains("このボード"),
             "{all}"
         );
         assert!(!all.contains("オーケストレーター"), "{all}");
@@ -7232,7 +7873,9 @@ mod tests {
     }
 
     // Review B09: at 30 columns the state column was dropped, so 承認待ち,
-    // 入力待ち and 通知あり (one colour) looked the same.
+    // 入力待ち and 通知あり (one colour) looked the same. L-1: a state that
+    // waits on the person is not shortened either (「承認」 was cut from
+    // 承認待ち); only the others are.
     #[test]
     fn a_narrow_pane_shortens_the_state_before_dropping_it() {
         let mut board = Board::new(Some(1), Some(8));
@@ -7240,8 +7883,10 @@ mod tests {
         panels[0].agent.as_mut().unwrap().state = Some("input".to_string());
         board.update(panels, Instant::now());
         let all = rendered(&board, 26, 20, Instant::now());
-        assert!(all.contains("承認 ") && all.contains("入力 "), "{all}");
-        assert!(!all.contains("承認待ち"), "{all}");
+        assert!(
+            all.contains("承認待ち") && all.contains("入力待ち"),
+            "{all}"
+        );
         let wide = rendered(&board, 80, 20, Instant::now());
         assert!(
             wide.contains("承認待ち") && wide.contains("入力待ち"),
@@ -7284,7 +7929,7 @@ mod tests {
             .iter()
             .find(|l| visible(l).contains("failer"))
             .unwrap();
-        let Rgb(r, g, b) = RED;
+        let Rgb { r, g, b } = ink_rgb(RED);
         assert!(
             line.contains(&format!("38;2;{r};{g};{b}m失敗 3")),
             "{line:?}"
@@ -7621,14 +8266,14 @@ mod tests {
                 .find(|line| visible(line).contains(" api "))
                 .unwrap()
         };
-        let Rgb(r, g, b) = BLUE;
+        let Rgb { r, g, b } = ink_rgb(BLUE);
         assert!(
             row(&board).contains(&format!("38;2;{r};{g};{b}m●")),
             "{:?}",
             row(&board)
         );
         board.offline = Some(t0);
-        let Rgb(r, g, b) = DIM;
+        let Rgb { r, g, b } = ink_rgb(DIM);
         assert!(
             row(&board).contains(&format!("38;2;{r};{g};{b}m●?")),
             "{:?}",
@@ -7694,10 +8339,16 @@ mod tests {
         assert!(all.contains("● api  作業中 出力なし 3 分"), "{all}");
         let lines = board.render(80, 40, at);
         let row = lines.iter().find(|l| visible(l).contains("● api")).unwrap();
-        let Rgb(r, g, b) = DIM;
+        // BD-10: drawn dim, a stall was easy to miss; it is in the warning
+        // ink, and counted in the header.
+        let Rgb { r, g, b } = ink_rgb(ORANGE);
         assert!(
             row.contains(&format!("38;2;{r};{g};{b}m 出力なし 3 分")),
             "{row:?}"
+        );
+        assert!(
+            line_with(&all, "要対応").contains("● 作業中 1 · 出力なし 1"),
+            "{all}"
         );
 
         // New work clears it.
@@ -7918,10 +8569,10 @@ mod tests {
         board.update(panels, Instant::now());
         let all = rendered(&board, 80, 30, Instant::now());
         assert!(
-            line_with(&all, "NOA / CONTROL").contains("ワーカー 4"),
+            line_with(&all, "NOA / ボード").contains("ワーカー 4"),
             "{all}"
         );
-        assert!(all.contains("! 要対応 1   ● 作業中 3"), "{all}");
+        assert!(all.contains("! 要対応 1  ● 作業中 3"), "{all}");
         assert_eq!(board.title(), "ボード · 要対応 1");
 
         // sub-b needs someone: it is selected in the queue, and its
@@ -7991,7 +8642,7 @@ mod tests {
             line_with(&full, "● lead").contains("▾ 子 2 · 要対応 1"),
             "{full}"
         );
-        let short = rendered(&board, 50, 30, Instant::now());
+        let short = rendered(&board, 56, 30, Instant::now());
         assert!(
             line_with(&short, "● lead").contains("▾2 要対応1"),
             "{short}"
@@ -8025,8 +8676,8 @@ mod tests {
                     .map(|line| visible(line).replace(' ', ""))
                     .collect();
                 let space = lang.pick(
-                    "作業中のワーカーの子をたたむ / 開く(それ以外では完了・終了を開く / たたむ)",
-                    "fold / open a subtree at work (elsewhere: list / fold done and exited)",
+                    "作業中のワーカーの子をたたむ / 開く(それ以外では応答終了・終了を開く / たたむ)",
+                    "fold / open a subtree at work (elsewhere: list / fold ended and exited)",
                 );
                 assert!(text.contains(&space.replace(' ', "")), "{cols}: {text}");
                 assert!(!text.contains('…'), "{cols}: {text}");
@@ -8186,7 +8837,7 @@ mod tests {
         let all = rendered(&board, 80, 30, Instant::now());
         assert!(!all.contains("docs") && all.contains("Space 開く"), "{all}");
         let footer = visible(&board.render(140, 30, Instant::now()).pop().unwrap());
-        assert!(footer.contains("Space 完了を開く"), "{footer}");
+        assert!(footer.contains("Space 終了を開く"), "{footer}");
         board.key(Key::Char(' '));
         let all = rendered(&board, 80, 30, Instant::now());
         assert!(all.contains("✓ docs") && all.contains("· tests"), "{all}");
@@ -9692,7 +10343,7 @@ mod tests {
         board.key(Key::Right);
         let all = rendered(&board, 120, 24, Instant::now());
         assert!(all.contains("[ 種類: 節目 ]"), "{all}");
-        assert!(all.contains("worker: api"), "{all}");
+        assert!(all.contains("ワーカー: api"), "{all}");
         board.key(Key::Tab);
         board.key(Key::Left);
         assert!(rendered(&board, 120, 24, Instant::now()).contains("[ 結果: 結果不明 ]"));
@@ -10002,7 +10653,7 @@ mod tests {
         let ctx = tl_context(vec![tl_worker(2, "s-2", true)], true);
         board.timeline.on_context(&ctx, &board.panels, true);
         let all = rendered(&board, 80, 24, Instant::now());
-        assert!(all.contains("アーカイブ: ライブworkerなし"), "{all}");
+        assert!(all.contains("アーカイブ: ライブのワーカーなし"), "{all}");
         for key in ['g', 'w'] {
             assert_eq!(board.key(Key::Char(key)), None);
             assert_eq!(board.view, View::Timeline);
@@ -10395,7 +11046,7 @@ mod tests {
         board.key(Key::Char('t'));
         assert_eq!(board.view, View::List);
         let all = rendered(&board, 80, 24, now);
-        assert!(all.contains("アーカイブ: ライブworkerなし"), "{all}");
+        assert!(all.contains("アーカイブ: ライブのワーカーなし"), "{all}");
         assert!(all.contains("release"), "{all}");
         assert!(!all.contains("api"), "{all}");
         assert!(board.workers().is_empty());
@@ -10669,7 +11320,7 @@ mod tests {
         let ctx = tl_context(vec![tl_worker(2, "s-2", true), alpha], false);
         board.timeline.on_context(&ctx, &board.panels, true);
         let all = rendered(&board, 120, 24, Instant::now());
-        assert!(all.contains("[ worker: api ]"), "{all}");
+        assert!(all.contains("[ ワーカー: api ]"), "{all}");
         board.key(Key::Enter);
         let io = board.take_timeline_io();
         let [TlAction::Page(list)] = &io[..] else {
@@ -10697,7 +11348,7 @@ mod tests {
         let all = rendered(&tl_board(1), 24, 6, now);
         assert!(all.contains("Enter で全文"), "{all}");
         board.key(Key::Char('f'));
-        for (tabs, shown) in [(0, "worker: すべて"), (3, "結果: すべて")] {
+        for (tabs, shown) in [(0, "ワーカー: すべて"), (3, "結果: すべて")] {
             for _ in 0..tabs {
                 board.key(Key::Tab);
             }
@@ -10943,7 +11594,7 @@ mod tests {
         assert!(board.workers().is_empty());
         let all = rendered(&board, 80, 24, now);
         assert!(
-            all.contains("このボードのライブworkerはここにいません"),
+            all.contains("このボードのライブのワーカーはここにいません"),
             "{all}"
         );
         // Worker 2 registers on the board. No post is read meanwhile (no
@@ -11169,6 +11820,564 @@ mod tests {
         assert!(!header.contains("すべてのワーカー"), "{header}");
         assert!(header.contains("release"), "{header}");
         assert!(header.contains("ワーカー 1"), "{header}");
+    }
+
+    /// `line` as runs of text, each with the colour and weight it is drawn
+    /// in (`None`: the terminal's own foreground).
+    fn styled_runs(line: &str) -> Vec<(Option<Rgb>, bool, String)> {
+        let mut runs: Vec<(Option<Rgb>, bool, String)> = Vec::new();
+        let (mut color, mut bold) = (None, false);
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                let mut params = String::new();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                    params.push(next);
+                }
+                let fields: Vec<&str> = params.split(';').collect();
+                let mut at = 0;
+                while at < fields.len() {
+                    match fields[at] {
+                        "0" | "" => (color, bold) = (None, false),
+                        "1" => bold = true,
+                        "22" => bold = false,
+                        "39" => color = None,
+                        "38" if fields.get(at + 1) == Some(&"2") => {
+                            let channel = |n: usize| fields[at + n].parse::<u8>().unwrap();
+                            color = Some(Rgb::new(channel(2), channel(3), channel(4)));
+                            at += 4;
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+                continue;
+            }
+            match runs.last_mut() {
+                Some((c, b, text)) if *c == color && *b == bold => text.push(ch),
+                _ => runs.push((color, bold, ch.to_string())),
+            }
+        }
+        runs
+    }
+
+    /// The colour and weight of the run holding `text` in `line`.
+    fn style_of(line: &str, text: &str) -> (Option<Rgb>, bool) {
+        styled_runs(line)
+            .into_iter()
+            .find(|(_, _, run)| run.contains(text))
+            .map(|(color, bold, _)| (color, bold))
+            .unwrap_or_else(|| panic!("no run with {text:?} in {line:?}"))
+    }
+
+    /// Rules, box edges and separators: marks, not text.
+    fn is_mark(text: &str) -> bool {
+        text.chars().all(|ch| {
+            ch.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&ch) || "·▼▲".contains(ch)
+        })
+    }
+
+    /// Every coloured run of `lines` clears the floor for what it is on
+    /// `bg`: text 4.5:1, marks 3:1.
+    fn assert_every_run_reads(lines: &[String], bg: Rgb, what: &str) {
+        for line in lines {
+            for (color, _, text) in styled_runs(line) {
+                let Some(color) = color else { continue };
+                let floor = if is_mark(&text) {
+                    MARK_CONTRAST
+                } else {
+                    TEXT_CONTRAST
+                };
+                let ratio = noa_render::contrast_ratio(color, bg);
+                assert!(
+                    ratio >= floor,
+                    "{what}: {text:?} at {ratio:.2}:1 on {bg:?} in {:?}",
+                    visible(line)
+                );
+            }
+        }
+    }
+
+    // BD-3: a turn that ended was drawn as a green "✓ 完了", a success no
+    // one verified. Green is kept for a result file that was written.
+    #[test]
+    fn an_ended_turn_is_neutral_and_never_green() {
+        let now = Instant::now();
+        let green = Some(ink_rgb(GREEN));
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(vec![worker(4, 1, "docs", Some("finished"), 2)], now);
+        board.settled_open = true;
+        for lang in [Lang::Ja, Lang::En] {
+            board.lang = lang;
+            let lines = board.render(80, 24, now);
+            let word = lang.pick("応答終了", "response ended");
+            let row = lines
+                .iter()
+                .find(|line| visible(line).contains("docs") && visible(line).contains(word))
+                .unwrap_or_else(|| panic!("no row in {lines:#?}"));
+            assert_ne!(style_of(row, word).0, green, "{row:?}");
+            assert_ne!(style_of(row, "✓").0, green, "{row:?}");
+            for line in &lines {
+                assert!(
+                    styled_runs(line)
+                        .iter()
+                        .all(|(color, _, _)| *color != green),
+                    "green in {:?}",
+                    visible(line)
+                );
+            }
+            assert!(!lines.iter().any(|line| visible(line).contains("完了")));
+        }
+        board.lang = Lang::Ja;
+        board.key(Key::Char('v'));
+        let flow = board.render(120, 40, now);
+        let bar = flow
+            .iter()
+            .find(|line| visible(line).contains("全員 応答終了 1"))
+            .unwrap_or_else(|| panic!("no return bar in {flow:#?}"));
+        assert_ne!(style_of(bar, "全員 応答終了").0, green, "{bar:?}");
+    }
+
+    // R-5: 終了 means an exited worker on the board; the flow's return bar
+    // counts ended responses as 応答終了, apart from the exited.
+    #[test]
+    fn the_flow_bar_keeps_ended_responses_apart_from_exited_workers() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        let mut gone = worker(5, 1, "api", Some("finished"), 2);
+        gone.exit = serde_json::from_value(serde_json::json!({ "code": 0 })).unwrap();
+        board.update(vec![worker(4, 1, "docs", Some("finished"), 2), gone], now);
+        board.lang = Lang::Ja;
+        board.key(Key::Char('v'));
+        let flow: Vec<String> = board
+            .render(120, 40, now)
+            .iter()
+            .map(|l| visible(l))
+            .collect();
+        assert!(
+            flow.iter()
+                .any(|line| line.contains("全員 応答終了 1 · 終了 1 → ")),
+            "{flow:#?}"
+        );
+        assert!(
+            !flow.iter().any(|line| line.contains("全員終了")),
+            "{flow:#?}"
+        );
+        board.lang = Lang::En;
+        let flow: Vec<String> = board
+            .render(120, 40, now)
+            .iter()
+            .map(|l| visible(l))
+            .collect();
+        assert!(
+            flow.iter()
+                .any(|line| line.contains("all: response ended 1 · exited 1 → ")),
+            "{flow:#?}"
+        );
+    }
+
+    // BD-2: what a waiting worker asks was dim, the least visible text on
+    // its row, and its state was not bold.
+    #[test]
+    fn a_waiting_workers_state_is_bold_and_its_question_in_the_text_colour() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        for cols in [120, 80, 40] {
+            let lines = board.render(cols, 30, now);
+            let row = lines
+                .iter()
+                .find(|line| visible(line).contains("! ui") && visible(line).contains("ui det"))
+                .unwrap_or_else(|| panic!("{cols}: {lines:#?}"));
+            let orange = Some(ink_rgb(ORANGE));
+            assert_eq!(style_of(row, "!"), (orange, true), "{cols}: {row:?}");
+            // L-1: whole at every width, never cut to 「承認」.
+            assert_eq!(style_of(row, "承認待ち"), (orange, true), "{cols}: {row:?}");
+            assert_eq!(style_of(row, "ui det").0, None, "{cols}: {row:?}");
+            // A worker at work keeps its detail dimmed.
+            let working = lines
+                .iter()
+                .find(|line| visible(line).contains("● api"))
+                .unwrap();
+            assert_eq!(style_of(working, "api det"), (Some(ink_rgb(DIM)), false));
+        }
+    }
+
+    // BD-5: at 40 columns the header's sections were cut, ending in a bare
+    // separator.
+    #[test]
+    fn narrow_header_sections_shorten_to_mark_and_count() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        let chips = visible(&board.render(40, 24, now)[1]);
+        assert!(chips.contains("!1 ●1 ✓1 ·1"), "{chips:?}");
+        let wide = visible(&board.render(80, 24, now)[1]);
+        assert!(
+            wide.contains("! 要対応 1  ● 作業中 1  ✓ 応答終了 1  · 終了 1"),
+            "{wide:?}"
+        );
+    }
+
+    // BD-4: the close prompt was one line cut from the right, keys first:
+    // at 80 columns what else closing loses was cut off.
+    #[test]
+    fn the_close_prompt_wraps_what_is_lost_before_its_keys_at_any_width() {
+        let now = Instant::now();
+        let mut lead = worker(2, 1, "api-refactor", Some("running"), 4);
+        lead.cwd = "/Users/me/repo-wt/api-refactor".to_string();
+        let panels = vec![
+            lead,
+            worker(10, 2, "sub-a", Some("running"), 1),
+            worker(11, 2, "sub-b", Some("running"), 1),
+            worker(8, 1, "board", None, 0),
+        ];
+        for (lang, lost, keys) in [
+            (
+                Lang::Ja,
+                [
+                    "まだ作業中です。",
+                    "ワーカーの子 2 件も閉じます。",
+                    "worktree とブランチ orch/api-refactor は残ります。",
+                    "出力は消えます。",
+                ],
+                "y で閉じる · ほかのキーで取り消し",
+            ),
+            (
+                Lang::En,
+                [
+                    "It is still at work.",
+                    "Its 2 workers close too.",
+                    "Its worktree and branch orch/api-refactor stay.",
+                    "Its output is lost.",
+                ],
+                "y closes · other keys cancel",
+            ),
+        ] {
+            let mut board = Board::new(Some(1), Some(8));
+            board.lang = lang;
+            board.update(panels.clone(), now);
+            board.selected = Some(2);
+            board.key(Key::Char('x'));
+            assert_eq!(board.mode, Mode::ConfirmClose(2));
+            for cols in [120, 80, 40] {
+                let lines = board.render(cols, 24, now);
+                let prompt: Vec<String> = lines[2..]
+                    .iter()
+                    .map(|line| visible(line))
+                    .take_while(|line| !line.trim().is_empty() && !line.contains('─'))
+                    .collect();
+                let joined: String = prompt.join("").split_whitespace().collect();
+                let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+                let mut at = 0;
+                for part in lost.iter().chain([&keys]) {
+                    let found = joined[at..]
+                        .find(&squeeze(part))
+                        .unwrap_or_else(|| panic!("{lang:?} {cols}: no {part:?} in {prompt:#?}"));
+                    at += found;
+                }
+                assert!(!joined.contains('…'), "{cols}: {prompt:#?}");
+                for line in &lines {
+                    assert_eq!(visible(line).width(), cols);
+                }
+                let style = style_of(&lines[2], lang.pick("閉", "Close")).0;
+                assert_eq!(style, Some(ink_rgb(RED)));
+            }
+            // A pane too short for all of it gives up the end of what is
+            // lost, never the keys.
+            let short = rendered(&board, 30, 8, now);
+            assert!(short.contains('…'), "{short}");
+            assert!(short.contains(keys.split(" · ").next().unwrap()), "{short}");
+        }
+    }
+
+    // BD-6: a hint offered a key that did nothing there: "s 送る" to a
+    // worker awaiting an approval, "r 結果" with no result file, and a
+    // fixed fold-back chord after it was rebound or unbound.
+    #[test]
+    fn hints_offer_only_keys_that_work() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        assert_eq!(board.selected(), Some(3));
+        let footer = visible(&board.render(120, 24, now).pop().unwrap());
+        assert!(!footer.contains("s 送る"), "{footer}");
+        assert_eq!(board.key(Key::Char('s')), None);
+        assert_eq!(board.mode, Mode::Normal);
+        board.key(Key::Char('j'));
+        let footer = visible(&board.render(120, 24, now).pop().unwrap());
+        assert!(footer.contains("s 送る"), "{footer}");
+        // No result file looked at: `r` does nothing, and is not offered.
+        board.key(Key::Enter);
+        let footer = visible(&board.render(120, 24, now).pop().unwrap());
+        assert!(!footer.contains("r 結果"), "{footer}");
+        board.key(Key::Char('r'));
+        assert!(!board.result_shown);
+        // The chord is the bound one, and gone once it is unbound.
+        board.key(Key::Esc);
+        board.back_key = Some("⌥B".to_string());
+        assert!(rendered(&board, 120, 24, now).contains("⌥B ワーカーをたたんでボードへ"));
+        board.back_key = None;
+        let all = rendered(&board, 120, 24, now);
+        assert!(!all.contains("ワーカーをたたんで"), "{all}");
+        assert!(all.contains("? キー一覧"), "{all}");
+        board.key(Key::Char('?'));
+        let help = rendered(&board, 120, 60, now);
+        assert!(
+            !help.contains("開いたワーカーをたたんでボードへ戻る"),
+            "{help}"
+        );
+        assert!(help.contains("ワーカーをこの下に開く"), "{help}");
+    }
+
+    // BD-5: at 40 columns the footer kept "x 閉じる" and lost the keys that
+    // move to and open a worker.
+    #[test]
+    fn a_narrow_footer_keeps_the_keys_that_go_to_a_worker() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        let footer = visible(&board.render(40, 24, now).pop().unwrap());
+        for key in ["g 移動", "n 次", "Enter 詳細", "? ヘルプ"] {
+            assert!(footer.contains(key), "{footer}");
+        }
+        assert!(!footer.contains("x 閉じる"), "{footer}");
+    }
+
+    // BD-11: at 80×24 the stacked preview was 4 lines, too few for the
+    // command an approval asks about.
+    #[test]
+    fn a_stacked_preview_of_a_waiting_worker_gets_half_the_room() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(sample(), now);
+        let screen: String = (1..=12).map(|n| format!("command line {n}\n")).collect();
+        board.set_screen_at(3, &screen, now);
+        board.set_screen_at(2, &screen, now);
+        let all = rendered(&board, 80, 24, now);
+        let shown = (1..=12)
+            .filter(|n| all.contains(&format!("command line {n} ")))
+            .count();
+        assert!(shown >= 8, "{shown}: {all}");
+        // A worker at work keeps the smaller preview.
+        board.key(Key::Char('j'));
+        assert_eq!(board.selected(), Some(2));
+        let all = rendered(&board, 80, 24, now);
+        let shown = (1..=12)
+            .filter(|n| all.contains(&format!("command line {n} ")))
+            .count();
+        assert!(shown <= 4, "{shown}: {all}");
+    }
+
+    // Rule 1 of the audit's design rules: at 40 columns what a waiting
+    // worker asks was cut to three columns beside its row.
+    #[test]
+    fn a_narrow_pane_shows_what_a_waiting_worker_asks_under_its_row() {
+        let now = Instant::now();
+        let mut ask = worker(3, 1, "ui", Some("input"), 5);
+        ask.agent.as_mut().unwrap().detail =
+            Some("Which colour scheme should the board use, light or dark?".to_string());
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(vec![ask, worker(2, 1, "api", Some("running"), 1)], now);
+        let lines = board.render(40, 24, now);
+        let all: String = lines
+            .iter()
+            .map(|line| visible(line).trim_end().to_string() + "\n")
+            .collect();
+        assert!(
+            all.contains("      Which colour scheme should the\n"),
+            "{all}"
+        );
+        assert!(all.contains("      board use, light or dark?"), "{all}");
+        // `j` from it goes to the next worker, past its question.
+        board.key(Key::Char('j'));
+        assert_eq!(board.selected(), Some(2));
+        // Wide enough for the preview, it stays on the row.
+        let all = rendered(&board, 80, 24, now);
+        assert!(line_with(&all, "? ui").contains("Which colour"), "{all}");
+    }
+
+    // A note that says what to do is wrapped, never cut.
+    #[test]
+    fn the_empty_board_says_its_note_whole_at_40_columns() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(vec![worker(1, 0, "lead", Some("running"), 1)], now);
+        let all = rendered(&board, 40, 24, now);
+        let note: String = all.lines().skip(3).take(4).collect::<Vec<_>>().join("");
+        assert!(!note.contains('…'), "{all}");
+        assert!(
+            note.replace(' ', "")
+                .contains("オーケストレーターが`+ctlspawn`すると、ここに並びます。"),
+            "{all}"
+        );
+    }
+
+    // Reviewed at 80 columns: the narrow flow scrolled to the selection and
+    // hid the workers needing someone above it without a word.
+    #[test]
+    fn a_scrolled_flow_says_how_many_hidden_workers_need_someone() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(
+            vec![
+                worker(2, 1, "ui", Some("permission"), 1),
+                worker(3, 1, "ask", Some("input"), 1),
+                worker(4, 1, "api", Some("running"), 1),
+                worker(5, 1, "db", Some("running"), 1),
+                worker(6, 1, "web", Some("running"), 1),
+            ],
+            now,
+        );
+        board.key(Key::Char('v'));
+        board.selected = Some(6);
+        let all = rendered(&board, 80, 20, now);
+        assert!(line_with(&all, "↑ あと").contains("うち要対応 2"), "{all}");
+        board.selected = Some(2);
+        let all = rendered(&board, 80, 20, now);
+        assert!(all.contains("↓ あと 3 件"), "{all}");
+        assert!(!all.contains('↑'), "{all}");
+        for line in board.render(80, 20, now) {
+            assert_eq!(visible(&line).width(), 80);
+        }
+    }
+
+    // Rule 1: at 40 columns the detail heading cut the waiting state off.
+    #[test]
+    fn the_detail_heading_keeps_the_state_at_40_columns() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(
+            vec![worker(
+                3,
+                1,
+                "認証リファクタリング担当",
+                Some("permission"),
+                1,
+            )],
+            now,
+        );
+        board.key(Key::Enter);
+        for (lang, state) in [(Lang::Ja, "承認待ち"), (Lang::En, "approval")] {
+            board.lang = lang;
+            for cols in [120, 80, 40, 30] {
+                let head = visible(&board.render(cols, 24, now)[0]);
+                assert!(head.contains(state), "{cols}: {head:?}");
+                assert_eq!(head.width(), cols);
+            }
+        }
+    }
+
+    // BD-9: an agent that has not reported yet was drawn grey, as an
+    // exited one, under the "● 作業中" heading.
+    #[test]
+    fn an_agent_that_has_not_reported_is_drawn_at_work() {
+        let now = Instant::now();
+        let mut silent = worker(2, 1, "quiet", None, 0);
+        silent.agent.as_mut().unwrap().detail = None;
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(vec![silent], now);
+        let row = board
+            .render(80, 24, now)
+            .into_iter()
+            .find(|line| visible(line).contains("報告なし"))
+            .unwrap();
+        assert_eq!(style_of(&row, "報告なし").0, Some(ink_rgb(BLUE)), "{row:?}");
+        assert_ne!(Status::Quiet.color(), Status::Exited(Some(0)).color());
+    }
+
+    // BD-1: every colour was a fixed truecolor value picked for a dark
+    // background; on a light theme "needs you" fell to 2.1:1.
+    #[test]
+    fn every_ink_reads_on_every_bundled_theme() {
+        assert_eq!(noa_theme::THEMES.len(), 575);
+        for (name, _) in noa_theme::THEMES {
+            let theme = crate::theme::resolve_theme(Some(name));
+            let bg = theme.default_bg;
+            let palette = Palette::on(theme.default_fg, bg);
+            for ink in [ORANGE, RED, BLUE, GREEN, GREY, DIM] {
+                let ratio = noa_render::contrast_ratio(palette.get(ink), bg);
+                assert!(ratio >= TEXT_CONTRAST, "{name}: {ink:?} {ratio:.2}");
+            }
+            let ratio = noa_render::contrast_ratio(palette.get(BORDER), bg);
+            assert!(ratio >= MARK_CONTRAST, "{name}: border {ratio:.2}");
+        }
+    }
+
+    // BD-1: the board asks the terminal for its colours and reads the
+    // answer out of the key stream, where its digits would select workers.
+    #[test]
+    fn a_colour_report_is_taken_and_never_read_as_keys() {
+        let mut reader = KeyReader::default();
+        let keys = reader.feed(b"\x1b]10;rgb:2020/2020/2020\x1b\\\x1b]11;rgb:ffff/fefe/fdfd\x07j");
+        assert_eq!(keys, vec![Key::Char('j')]);
+        assert_eq!(
+            reader.take_reported(),
+            vec![
+                TermColor::Fg(Rgb::new(0x20, 0x20, 0x20)),
+                TermColor::Bg(Rgb::new(0xff, 0xfe, 0xfd)),
+            ]
+        );
+        // Cut between two reads, it waits for the rest.
+        assert_eq!(reader.feed(b"\x1b]11;rgb:1e"), vec![]);
+        assert_eq!(reader.feed(b"1e/1e1e/1e1e\x1b"), vec![]);
+        assert_eq!(reader.feed(b"\\2"), vec![Key::Char('2')]);
+        assert_eq!(
+            reader.take_reported(),
+            vec![TermColor::Bg(Rgb::new(0x1e, 0x1e, 0x1e))]
+        );
+        // Option with `]` and a key is no report: the key stays a key.
+        assert_eq!(reader.feed(b"\x1b]x"), vec![Key::Char('x')]);
+        assert_eq!(reader.take_reported(), vec![]);
+        // A focus report asks again.
+        assert_eq!(reader.feed(b"\x1b[I"), vec![]);
+        assert!(reader.take_focused());
+        assert!(!reader.take_focused());
+    }
+
+    // BD-1: what the terminal reports is what the frame is drawn against,
+    // in a light theme as in a dark one.
+    #[test]
+    fn every_coloured_run_reads_on_light_and_dark_terminals() {
+        let now = Instant::now();
+        let mut failed = worker(6, 1, "build", None, 0);
+        failed.agent = None;
+        failed.exit = Some(PanelExit { code: Some(1) });
+        let mut panels = sample();
+        panels.push(failed);
+        panels.push(worker(7, 1, "ask", Some("input"), 3));
+        panels.push(worker(10, 1, "broke", Some("error"), 3));
+        for (fg, bg) in [
+            (Rgb::new(0x24, 0x29, 0x2e), Rgb::new(0xff, 0xff, 0xff)),
+            (Rgb::new(0x65, 0x7b, 0x83), Rgb::new(0xfd, 0xf6, 0xe3)),
+            (noa_core::DEFAULT_FG, noa_core::DEFAULT_BG),
+        ] {
+            let mut board = Board::new(Some(1), Some(8));
+            board.set_terminal_color(TermColor::Fg(fg));
+            board.set_terminal_color(TermColor::Bg(bg));
+            board.update(panels.clone(), now);
+            board.settled_open = true;
+            for cols in [120, 80, 40] {
+                assert_every_run_reads(&board.render(cols, 30, now), bg, "list");
+            }
+            board.key(Key::Char('v'));
+            assert_every_run_reads(&board.render(120, 40, now), bg, "flow");
+            board.key(Key::Char('v'));
+            board.key(Key::Enter);
+            assert_every_run_reads(&board.render(80, 30, now), bg, "detail");
+            // Empty sections, and no worker at all.
+            let mut lone = Board::new(Some(1), Some(8));
+            lone.set_terminal_color(TermColor::Fg(fg));
+            lone.set_terminal_color(TermColor::Bg(bg));
+            lone.update(vec![worker(2, 1, "api", Some("running"), 1)], now);
+            assert_every_run_reads(&lone.render(80, 24, now), bg, "one worker");
+            lone.update(Vec::new(), now);
+            assert_every_run_reads(&lone.render(80, 24, now), bg, "no worker");
+        }
     }
 }
 

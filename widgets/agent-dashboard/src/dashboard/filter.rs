@@ -34,7 +34,10 @@ impl Filter {
 /// `parent:`/`p:`, `label:`/`l:`, `task:`/`t:`, `result:`/`r:`; `state:closed`
 /// is a worker whose pane is gone, rebuilt from its journal;
 /// `state:waiting` is [`Worker::needs_attention`], while `need:any` is any
-/// need, notices and quiet workers included). Plain terms match label,
+/// need, notices and quiet workers included). A state's value is the word
+/// the list shows (承認待ち, 入力待ち, 失敗, 実行中, 出力なし), and the words
+/// used before or by Tasks (許可待ち, エラー, 作業中, 静止, 質問, 実行終了)
+/// stay as aliases, so a saved filter keeps finding the same workers. Plain terms match label,
 /// agent, model, branch or task, never the cwd: every cwd shares the repo's
 /// path. An empty query matches every worker.
 pub(super) fn matches(worker: &Worker, query: &str) -> bool {
@@ -75,25 +78,31 @@ fn match_qualified(worker: &Worker, term: &str) -> Option<bool> {
     let hit = match key {
         "state" | "s" => match value {
             "running" | "作業中" | "実行中" => worker.state == State::Running,
-            "permission" | "approval" | "承認" | "承認待ち" => {
+            "permission" | "approval" | "承認" | "承認待ち" | "許可" | "許可待ち" => {
                 worker.state == State::Permission
             }
             "input" | "question" | "入力" | "入力待ち" | "質問" => {
                 worker.state == State::Input
             }
-            "finished" | "done" | "完了" | "終了" => worker.state == State::Finished,
-            "error" | "fail" | "failure" | "失敗" => worker.state == State::Error,
-            "quiet" | "静止" => worker.quiet,
+            "finished" | "done" | "完了" | "終了" | "実行終了" => {
+                worker.state == State::Finished
+            }
+            "error" | "fail" | "failure" | "失敗" | "エラー" => worker.state == State::Error,
+            "quiet" | "静止" | "出力なし" => worker.quiet,
             "closed" | "閉じた" => worker.is_closed(),
             "waiting" | "要対応" => worker.needs_attention(),
             _ => false,
         },
         "need" | "n" => match value {
-            "approval" | "承認" | "承認待ち" => worker.need() == Some(Need::Approval),
-            "question" | "質問" => worker.need() == Some(Need::Question),
-            "failure" | "失敗" => worker.need() == Some(Need::Failure),
+            "approval" | "承認" | "承認待ち" | "許可" | "許可待ち" => {
+                worker.need() == Some(Need::Approval)
+            }
+            "question" | "質問" | "input" | "入力" | "入力待ち" => {
+                worker.need() == Some(Need::Question)
+            }
+            "failure" | "失敗" | "error" | "エラー" => worker.need() == Some(Need::Failure),
             "notice" | "通知" => worker.need() == Some(Need::Notice),
-            "quiet" | "静止" => worker.need() == Some(Need::Quiet),
+            "quiet" | "静止" | "出力なし" => worker.need() == Some(Need::Quiet),
             "decision" | "判断待ち" => worker
                 .need()
                 .is_some_and(|n| n.tier() == crate::fleet::Tier::Decision),

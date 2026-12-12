@@ -366,6 +366,11 @@ impl App {
     /// (agent-automation REQ-015). Only the visible panes are listed: a
     /// zoomed tab shows just its zoomed pane.
     pub(super) fn sync_accessibility(&mut self) {
+        // The elements are native AppKit objects; elsewhere there is nothing
+        // to keep in line.
+        if !cfg!(target_os = "macos") {
+            return;
+        }
         let confirm_win = self.confirm_dialog.as_ref().map(|s| s.window_id);
         let title_win = self.tab_title_prompt.as_ref().map(|s| s.window_id);
         let palette_win = self.command_palette.as_ref().map(|s| s.window_id);
@@ -373,6 +378,28 @@ impl App {
         let remote_win = self.remote_ui.as_ref().map(|s| s.window_id);
         let theme_win = self.theme_settings.as_ref().map(|s| s.window_id);
         let monitor_win = self.process_monitor.as_ref().map(|s| s.window_id);
+        let copy_pane = self
+            .copy_mode
+            .as_ref()
+            .map(|session| (session.window_id, session.pane_id));
+        // The search prompt's pane and what its title reads: the query as
+        // typed and, once searched, where the result stands (R-11).
+        let search = self.search_prompt.as_ref().and_then(|session| {
+            let surface = self
+                .windows
+                .get(&session.window_id)?
+                .surfaces
+                .get(&session.pane_id)?;
+            let terminal = surface.terminal.lock();
+            let search = &terminal.active().search;
+            let summary = crate::macos_accessibility::search_ax_summary(
+                session.prompt.buffer(),
+                search.query(),
+                search.matches().len(),
+                search.active_index(),
+            );
+            Some(((session.window_id, session.pane_id), summary))
+        });
         for (&window_id, state) in &mut self.windows {
             let modal_open = window_modal_overlay_open(
                 confirm_win == Some(window_id),
@@ -386,13 +413,32 @@ impl App {
             let mut panes: Vec<crate::macos_accessibility::AxPane> = state
                 .surfaces
                 .iter()
-                .filter(|(pane, _)| state.zoomed.is_none_or(|zoomed| zoomed == **pane))
-                .filter(|(pane, _)| !state.is_float(**pane))
-                .map(|(pane, surface)| crate::macos_accessibility::AxPane {
-                    id: pane.get(),
-                    rect: surface.rect,
-                    focused: state.focused_pane == *pane,
-                    terminal: Some(surface.terminal.clone()),
+                .filter(|(pane, _)| {
+                    if state.is_float(**pane) {
+                        state.floats.laid_out(**pane)
+                    } else {
+                        state.zoomed.is_none_or(|zoomed| zoomed == **pane)
+                    }
+                })
+                .map(|(pane, surface)| {
+                    let agent = self
+                        .session_store
+                        .get(&Self::session_card_id(window_id, *pane))
+                        .and_then(|card| card.agent_status.as_ref())
+                        .map(|status| status.state.label());
+                    let copy_mode = (copy_pane == Some((window_id, *pane)))
+                        .then_some(crate::macos_accessibility::COPY_MODE_AX_STATE);
+                    crate::macos_accessibility::AxPane {
+                        id: pane.get(),
+                        rect: surface.rect,
+                        focused: state.focused_pane == *pane,
+                        terminal: Some(surface.terminal.clone()),
+                        status: crate::macos_accessibility::ax_status(agent, copy_mode),
+                        search: search
+                            .as_ref()
+                            .filter(|(at, _)| *at == (window_id, *pane))
+                            .map(|(_, summary)| summary.clone()),
+                    }
                 })
                 .collect();
             panes.sort_by_key(|pane| pane.id);

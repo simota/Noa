@@ -110,7 +110,7 @@ impl Form {
                     tree.insert(
                         Some(column),
                         SegmentedControl::new(["検証", "レビュー"], SegmentMode::SelectOne)
-                            .control_size(ControlSize::Small)
+                            .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                             .with_selected(&[selected]),
                     ),
                 );
@@ -127,7 +127,7 @@ impl Form {
                 tree.insert(
                     Some(column),
                     Label::new("移す先")
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::chrome::text::Text::Note.size())
                         .color(Role::Muted),
                 );
                 ids.choice = Some(
@@ -137,7 +137,7 @@ impl Form {
                             choices.iter().map(|c| c.label()),
                             SegmentMode::SelectOne,
                         )
-                        .control_size(ControlSize::Small)
+                        .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                         .with_selected(&[0]),
                     ),
                 );
@@ -145,7 +145,7 @@ impl Form {
                 tree.insert(
                     Some(column),
                     Label::new("根拠（関連付けから選ぶ・パスを書く）")
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::chrome::text::Text::Note.size())
                         .color(Role::Muted),
                 );
                 for (kind, id) in links {

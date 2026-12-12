@@ -242,24 +242,23 @@ fn tail_texts(dashboard: &Dashboard) -> Vec<String> {
         .collect()
 }
 
-/// An empty tail is said in the section captions' style: 11 px, muted.
+/// An empty tail is said in the note role: 12 px, muted.
 fn assert_caption(dashboard: &Dashboard, text: &mut TextStore, wanted: &str) {
     let (drawn, color) = drawn_text(dashboard, drawer_label(dashboard, wanted));
     assert_eq!(color, dashboard.tree.theme().color(Role::Muted), "{wanted}");
-    let caption = width_in(text, wanted, TextStyle::new(11.0));
-    let body = width_in(text, wanted, TextStyle::new(12.0));
+    let note = width_in(text, wanted, TextStyle::new(12.0));
     assert!(
-        (drawn[2] - caption).abs() <= 0.5 && (body - caption).abs() > 1.0,
-        "{wanted}: drawn {} wide, 11 px {caption}, 12 px {body}",
+        (drawn[2] - note).abs() <= 0.5,
+        "{wanted}: drawn {} wide, 12 px {note}",
         drawn[2]
     );
 }
 
 /// Line `index` of the drawer's tail, which says `line`, is drawn in the
-/// 11 px monospace font: as wide as `line` is in it. Returns that width.
+/// 12 px monospace font: as wide as `line` is in it. Returns that width.
 fn assert_monospace(dashboard: &Dashboard, text: &mut TextStore, index: usize, line: &str) -> f32 {
     let (drawn, _) = drawn_text(dashboard, tail_lines(dashboard)[index]);
-    let monospace = TextStyle::new(11.0).family(text.font_family("monospace"));
+    let monospace = TextStyle::new(12.0).family(text.font_family("monospace"));
     let mono = width_in(text, line, monospace);
     assert!(
         (drawn[2] - mono).abs() <= 0.5,
@@ -301,7 +300,7 @@ fn the_drawer_shows_the_screen_tail() {
     key(&mut dashboard, &mut text, Key::Space);
     expand_drawer(&mut dashboard, &mut text);
     assert_eq!(tail_texts(&dashboard), ["$ make", narrow]);
-    let proportional = width_in(&mut text, narrow, TextStyle::new(11.0));
+    let proportional = width_in(&mut text, narrow, TextStyle::new(12.0));
     let mono = assert_monospace(&dashboard, &mut text, 1, narrow);
     assert!(mono - proportional > 10.0, "{mono} vs {proportional}");
 
@@ -1111,8 +1110,8 @@ fn the_drawer_sections_come_in_order() {
         "親 release-0.9.7",
         "操作",
         "開く",
-        "ペインを閉じる",
         "送信",
+        "ペインを終了",
         "結果・差分",
         drawer::NO_RESULT_FILE,
         drawer::DIFF,
@@ -1127,7 +1126,7 @@ fn the_drawer_sections_come_in_order() {
         "ペイン ID 11",
         "/work/noa-api",
         "時間",
-        "閉じる",
+        "詳細を閉じる",
     ];
     let places: Vec<usize> = order.iter().map(|wanted| at(wanted)).collect();
     assert!(
@@ -1282,7 +1281,7 @@ fn the_state_section_ticks_in_place() {
     dashboard.set_detail(Some(13), &mut text);
     dashboard.prepare(window(), &mut text);
     assert!(
-        shows(&dashboard, "出力未変化 3 分"),
+        shows(&dashboard, "出力なし 3 分"),
         "{:?}",
         drawer_texts(&dashboard)
     );
@@ -1295,7 +1294,7 @@ fn the_state_section_ticks_in_place() {
     dashboard.apply(live(fleet, 0), &mut text);
     dashboard.prepare(window(), &mut text);
     assert_eq!(drawer(&dashboard), before, "no rebuild");
-    for wanted in ["出力未変化 5 分", "出力なし 5 分"] {
+    for wanted in ["出力なし 5 分"] {
         assert!(
             shows(&dashboard, wanted),
             "{wanted}: {:?}",
@@ -1329,7 +1328,14 @@ fn a_collapsed_disclosure_takes_no_click_or_focus() {
     click(&mut dashboard, &mut text, pos);
     assert_eq!(dashboard.view.drawer_open, [false, false]);
     assert!(dashboard.tree.is_hidden(copy));
-    click(&mut dashboard, &mut text, at);
+    let hit = dashboard.tree.hit_test(at);
+    assert!(
+        hit.is_none_or(|id| id != copy && !dashboard.tree.ancestors(id).any(|a| a == copy)),
+        "where コピー was still takes its click"
+    );
+    if hit.is_none_or(|id| dashboard.tree.get::<Button>(id).is_none()) {
+        click(&mut dashboard, &mut text, at);
+    }
     assert_eq!(dashboard.tree_mut().clipboard().read_text(), None);
     assert_ne!(notice_of(&dashboard), "画面の末尾をコピーしました（1 行）");
     // Tab goes round the screen without stopping on a hidden widget.
@@ -1348,6 +1354,50 @@ fn a_collapsed_disclosure_takes_no_click_or_focus() {
         "Tab reaches the group's title"
     );
     assert!(!reached.contains(&copy));
+}
+
+/// D-04: where the list would be too narrow beside the drawer (720 px), the
+/// drawer takes the list's place, between the header band and the status
+/// bar, and says it goes back to the list; widened, it lies beside the list
+/// again with the draft, the selection and the send field's focus kept.
+#[test]
+fn a_narrow_window_shows_the_drawer_in_place_of_the_list() {
+    let narrow = Size::new(720.0, 640.0);
+    let (mut dashboard, mut text) = live_at(fleet::canned(), narrow);
+    dashboard.select(Some(11), &mut text);
+    stroke(&mut dashboard, &mut text, 's');
+    typed(&mut dashboard, &mut text, "続けて");
+    dashboard.prepare(narrow, &mut text);
+    let (root, close) = dashboard.registry.drawer.expect("the drawer");
+    let drawer = rect(&dashboard.tree, root);
+    assert!((drawer[2] - narrow.width).abs() <= 0.5, "{drawer:?}");
+    let label =
+        |dashboard: &Dashboard, id| dashboard.tree.get::<Button>(id).unwrap().label().to_owned();
+    assert_eq!(label(&dashboard, close), drawer::BACK_TO_LIST);
+    let foot = rect(&dashboard.tree, dashboard.foot.notice);
+    assert!(
+        drawer[1] + drawer[3] <= foot[1] + 0.5,
+        "{drawer:?} over {foot:?}"
+    );
+
+    let wide = window();
+    dashboard.prepare(wide, &mut text);
+    let (root, close) = dashboard.registry.drawer.expect("still open");
+    let drawer = rect(&dashboard.tree, root);
+    assert!(drawer[2] < wide.width / 2.0, "{drawer:?}");
+    assert_eq!(label(&dashboard, close), drawer::CLOSE_DETAIL);
+    let list = rect(
+        &dashboard.tree,
+        dashboard.registry.list.as_ref().unwrap().list,
+    );
+    assert!(list[0] + list[2] <= drawer[0], "{list:?} under {drawer:?}");
+    assert_eq!(dashboard.view.selected, Some(11));
+    assert_eq!(
+        dashboard.drafts.get(&11).map(String::as_str),
+        Some("続けて")
+    );
+    let (field, _) = dashboard.registry.send_field.expect("the send field");
+    assert_eq!(dashboard.tree.focused(), Some(field));
 }
 
 /// The list narrows by the drawer's width while it is open: every row's

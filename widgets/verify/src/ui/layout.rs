@@ -4,9 +4,59 @@
 use noa_gpui_core::WidgetId;
 use noa_gpui_core::widgets::{SegmentedControl, SplitPane, SplitView};
 
-use super::{CENTER_MIN, LEFT_WIDTH, RIGHT_WIDTH, Verify, start};
+use noa_gpui_core::widgets::SegmentMode;
+
+use super::{CENTER_MIN, COMPACT_PANES, LEFT_WIDTH, RIGHT_WIDTH, Selected, Verify, start};
 
 impl Verify {
+    /// The pane names a narrow window switches between; the third names
+    /// what it shows (the verdict, or the criterion or defect chosen).
+    fn pane_names(&self) -> [String; 3] {
+        let detail = match self.shown_selection() {
+            Some(Selected::Criterion(id)) => format!("基準 {id}"),
+            Some(Selected::Defect(id)) => format!("不具合 {id}"),
+            None => "判定・修正依頼".to_owned(),
+        };
+        [
+            COMPACT_PANES[0].to_owned(),
+            COMPACT_PANES[1].to_owned(),
+            detail,
+        ]
+    }
+
+    /// Renames the pane switch when the third pane's subject changes; its
+    /// focus and selected pane go to the new switch.
+    pub(super) fn name_panes(&mut self, text: &mut noa_gpui_text::TextStore) {
+        let names = self.pane_names();
+        if self.pane_labels == names {
+            return;
+        }
+        let old = self.navigation_switch;
+        let focused = self.tree.focused() == Some(old);
+        let selected = self.compact_pane.min(2);
+        // The switch is the bar's only child: the new one takes its place.
+        self.tree.remove(old, text);
+        let switch = self.tree.insert(
+            Some(self.navigation),
+            SegmentedControl::new(names.clone(), SegmentMode::SelectOne)
+                .control_size(crate::chrome::controls::control_size(
+                    noa_gpui_core::widgets::ControlSize::Small,
+                ))
+                .with_selected(&[selected]),
+        );
+        self.tree.set_accessible_label(switch, "表示するペイン");
+        for (id, _) in &mut self.actions {
+            if *id == old {
+                *id = switch;
+            }
+        }
+        self.navigation_switch = switch;
+        self.pane_labels = names;
+        if focused {
+            self.tree.set_focus(Some(switch));
+        }
+    }
+
     pub(super) fn adapt_layout(&mut self, width: f32) {
         self.viewport_width = width;
         start::adapt(&mut self.tree, &mut self.start, width);

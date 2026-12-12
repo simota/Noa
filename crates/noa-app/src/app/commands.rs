@@ -1,5 +1,6 @@
 //! App command dispatch and app-scoped toggles.
 
+use super::overview::{OverviewCommandRoute, overview_command_route};
 use super::*;
 use crate::theme_settings::ThemeSettingsMode;
 
@@ -16,6 +17,8 @@ impl App {
             }
             AppCommand::NewSplitUp => self.can_create_split_in_window(window_id, Direction::Up),
             AppCommand::NewSplitDown => self.can_create_split_in_window(window_id, Direction::Down),
+            AppCommand::RenameSession => self.current_session_card(window_id).is_some(),
+            AppCommand::ShowApprovalPanel => self.approval_panel_can_show(),
             _ => true,
         }
     }
@@ -55,8 +58,13 @@ impl App {
         {
             return;
         }
-        if overview_should_intercept_command(command, self.overview_visible, origin) {
-            return;
+        match overview_command_route(command, self.overview_visible, origin) {
+            OverviewCommandRoute::Run => {}
+            OverviewCommandRoute::Swallow => return,
+            OverviewCommandRoute::CloseSelectedTile => {
+                self.close_selected_overview_tile(event_loop);
+                return;
+            }
         }
         if self.handle_copy_mode_before_app_command(command) {
             return;
@@ -221,6 +229,8 @@ impl App {
             AppCommand::OpenSettings => self.open_theme_settings(ThemeSettingsMode::Settings),
             AppCommand::ToggleProcessMonitor => self.toggle_process_monitor(),
             AppCommand::NextNotification => self.focus_next_notification(),
+            AppCommand::RenameSession => self.rename_current_session(),
+            AppCommand::ShowApprovalPanel => self.show_approval_panel(),
             AppCommand::ComposePrompt => self.open_text_panel(true),
             AppCommand::ReadOutput => self.open_text_panel(false),
             AppCommand::ToggleFullscreen => self.toggle_fullscreen(),
@@ -284,7 +294,10 @@ impl App {
         {
             self.command_palette = Some(CommandPaletteSession {
                 window_id,
-                palette: CommandPalette::open(self.palette_entries.clone()),
+                palette: CommandPalette::open_with_sessions(
+                    self.palette_entries_with_state(window_id),
+                    self.palette_sessions(window_id),
+                ),
                 opened_at: Instant::now(),
             });
         }
@@ -418,12 +431,48 @@ impl App {
             let _ = proxy.send_event(UserEvent::HelperProgramFailed(message));
         });
         if let Err(message) = started {
-            self.show_notice_toast(message);
+            self.show_error_toast(message);
         }
     }
 
-    /// A transient message in the focused window (else any window).
-    pub(super) fn show_notice_toast(&mut self, text: String) {
+    /// Whether Show Approval Panel has something to show: the panel is on
+    /// and an agent waits for an approval. Never off macOS, which has no
+    /// panel.
+    fn approval_panel_can_show(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.config.permission_panel && self.approval_panel_has_waiting()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Show Approval Panel (PERM-4): bring the panel back after its close
+    /// button hid it. When there is nothing it can show, say why.
+    fn show_approval_panel(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.config.permission_panel {
+            self.show_error_toast(
+                "The approval panel is off. Set permission-panel = true in the config to use it."
+                    .to_string(),
+            );
+        } else if !self.approval_panel_has_waiting() {
+            self.show_error_toast(
+                "No agent is waiting for an approval, so the approval panel has nothing to show."
+                    .to_string(),
+            );
+        } else {
+            self.reopen_permission_panel();
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.show_error_toast("The approval panel is available on macOS only.".to_string());
+    }
+
+    /// A failure message in the focused window (else any window), in the
+    /// danger tone and announced (OVL-1).
+    pub(super) fn show_error_toast(&mut self, text: String) {
         let window_id = self
             .focused
             .filter(|id| self.windows.contains_key(id))
@@ -434,13 +483,13 @@ impl App {
         state.resize_overlay = Some(Toast {
             text,
             until: Instant::now() + NOTICE_TOAST_DURATION,
-            kind: ToastKind::Resize,
+            kind: ToastKind::Error,
         });
         state.window.request_redraw();
     }
 }
 
-/// How long [`App::show_notice_toast`] stays up: long enough to read a
+/// How long [`App::show_error_toast`] stays up: long enough to read a
 /// sentence.
 const NOTICE_TOAST_DURATION: Duration = Duration::from_secs(5);
 

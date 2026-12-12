@@ -55,6 +55,7 @@ pub(super) fn scratch_terminal_command_blocked(command: AppCommand) -> bool {
             | AppCommand::MoveTab(_)
             | AppCommand::CloseWindow
             | AppCommand::ToggleSidebar
+            | AppCommand::RenameSession
             // Fix 3: `ToggleFullscreen` acts on the focused *window* (its
             // native/borderless-fullscreen chrome), and
             // `PipeScrollbackToPager` spawns a new tab/pager pane — both are
@@ -438,6 +439,7 @@ impl App {
                 background_tab: false,
                 title: "Scratch Terminal".to_string(),
                 title_zoom_mark: false,
+                title_wait_mark: false,
                 title_override: None,
                 proxy_icon_cwd: None,
                 last_touchpad_stage: 0,
@@ -761,6 +763,7 @@ mod tests {
             AppCommand::SetTabTitle,
             AppCommand::CloseWindow,
             AppCommand::ToggleSidebar,
+            AppCommand::RenameSession,
             AppCommand::ToggleFullscreen,
             AppCommand::PipeScrollbackToPager,
         ] {

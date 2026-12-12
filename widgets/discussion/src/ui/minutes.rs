@@ -2,7 +2,7 @@
 //! and next actions, each item linked to its issues.
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length};
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label};
+use noa_gpui_core::widgets::{Button, Container, ControlSize};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use discussion::model::types::{MinuteSection, Session};
@@ -18,6 +18,11 @@ pub(crate) fn section_title(section: MinuteSection) -> &'static str {
         MinuteSection::OpenQuestions => "未解決の問い",
         MinuteSection::Actions => "次のアクション",
     }
+}
+
+/// The round an item has stood since, as the item's foot shows it.
+pub(crate) fn since_label(round: u32) -> String {
+    format!("R{round} から")
 }
 
 pub(super) fn insert(
@@ -46,12 +51,7 @@ pub(super) fn insert(
                 .align_items(noa_gpui_core::style::AlignItems::CENTER)
                 .gap(crate::appearance::space(6.0)),
         );
-        tree.insert(
-            Some(title),
-            Label::new(section_title(section))
-                .font_size(crate::appearance::font(13.0))
-                .weight(600),
-        );
+        tree.insert(Some(title), Text::Heading.label(section_title(section)));
         caption(tree, title, items.len().to_string());
         for (index, item) in items.iter().enumerate() {
             let entry = tree.insert(
@@ -77,7 +77,7 @@ pub(super) fn insert(
             tree.insert(
                 Some(entry),
                 Text::Body
-                    .label(item.text.clone())
+                    .label(discussion::model::export::minute_text(item))
                     .wrap(true)
                     .selectable(true),
             );
@@ -89,7 +89,8 @@ pub(super) fn insert(
             for issue in &item.issues {
                 issue_link(tree, links, issue, actions);
             }
-            caption(tree, links, format!("R{}〜", item.since));
+            let since = caption(tree, links, since_label(item.since));
+            tree.set_accessible_label(since, format!("ラウンド {} から", item.since));
             if section == MinuteSection::Actions {
                 let save = tree.insert(
                     Some(links),

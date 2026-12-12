@@ -28,19 +28,29 @@ pub(super) struct Offer {
     scope: String,
 }
 
+/// The comparison's button in `parent`, and why it is off when it is: the
+/// caller shows that on a line of its own, wrapped (a disabled button's
+/// tooltip may never show).
 pub(super) fn control(
     tree: &mut UiTree,
     parent: WidgetId,
     offer: &Offer,
     actions: &mut Vec<(WidgetId, Action)>,
-) {
+) -> Option<&'static str> {
     let label = if offer.busy {
         "比較を準備中…".to_owned()
     } else {
         format!("画像を比較（{}）…", offer.count)
     };
-    let tooltip = if !offer.available {
-        "保存された検証の画像をブラウザで比較します".to_owned()
+    let why_not = if !offer.available {
+        Some("保存済みの検証でのみ比較できます（デモ・スナップショットでは不可）")
+    } else if offer.count == 0 && !offer.busy {
+        Some("表示中の証跡に比較できる保存済み画像がありません")
+    } else {
+        None
+    };
+    let tooltip = if let Some(why) = why_not {
+        why.to_owned()
     } else {
         format!(
             "{}の保存済み画像をブラウザで比較します（最大 {} 枚・合計 64 MiB）",
@@ -56,6 +66,7 @@ pub(super) fn control(
     );
     tree.set_enabled(id, offer.available && !offer.busy && offer.count > 0);
     actions.push((id, Action::PreviewImages));
+    why_not
 }
 
 fn image_keys(

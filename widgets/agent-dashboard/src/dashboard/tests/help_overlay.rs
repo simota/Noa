@@ -1,7 +1,7 @@
 //! AC5: the `?` help lists every binding, blocks the screen below and
 //! closes again.
 
-use noa_gpui_core::widgets::Kbd;
+use noa_gpui_core::widgets::{Kbd, ScrollView};
 
 use super::super::keymap::{BINDINGS, Mode};
 use super::*;
@@ -29,9 +29,14 @@ struct Help {
 
 fn help_of(tree: &UiTree, root: WidgetId) -> Help {
     let label = |id: WidgetId| tree.get::<Label>(id).map(|l| l.text().to_owned());
-    let kids = tree.children(root);
-    let (title, rest) = kids.split_first().expect("the help has a title");
-    let (footer, body) = rest.split_last().expect("the help has a footer");
+    let [title, list, footer] = tree.children(root) else {
+        panic!("the help is a title, the scrolling bindings and a footer");
+    };
+    assert!(
+        tree.get::<ScrollView>(*list).is_some(),
+        "the bindings scroll"
+    );
+    let body = tree.children(*list);
     let mut sections: Vec<(String, Vec<HelpRow>)> = Vec::new();
     let mut note = None;
     for id in body {
@@ -126,7 +131,10 @@ fn the_help_names_the_scopes_the_attention_filter_and_the_tabs() {
         filter.contains("state:要対応 = 承認・入力・失敗"),
         "{filter}"
     );
-    assert!(filter.contains("need:any = 通知・静止も含む"), "{filter}");
+    assert!(
+        filter.contains("need:any = 通知・出力なしも含む"),
+        "{filter}"
+    );
     assert_eq!(
         title_of("T"),
         "タブを切り替え（一覧 / 統計 / マップ / タイムライン）"
@@ -154,7 +162,7 @@ fn the_footer_note_and_close_share_a_row() {
     let kids = tree.children(help.footer);
     let note = kids
         .iter()
-        .copied()
+        .flat_map(|id| std::iter::once(*id).chain(tree.children(*id).iter().copied()))
         .find(|id| tree.get::<Label>(*id).is_some())
         .expect("the footer's note");
     assert_eq!(
@@ -209,7 +217,7 @@ fn help_blocks_the_keys_below() {
 
 #[test]
 fn help_fits_the_smallest_window() {
-    let size = Size::new(1100.0, 700.0);
+    let size = Size::new(720.0, 640.0);
     let mut dashboard = Dashboard::new(Grouping::Orchestrator);
     let mut text = TextStore::new(Default::default());
     dashboard.prepare(size, &mut text);
@@ -221,11 +229,13 @@ fn help_fits_the_smallest_window() {
 
 /// Every label of the help (titles, headings, row descriptions, the note
 /// and the footer) lies inside the overlay, at the smallest window and a
-/// common one: the widths are those the layout measured with the test's
-/// `TextStore`, so this holds with whatever fonts the platform has.
+/// common one; a binding the window is too short for lies inside it across
+/// and is reached by scrolling the bindings, which lie inside it. The
+/// widths are those the layout measured with the test's `TextStore`, so
+/// this holds with whatever fonts the platform has.
 #[test]
 fn every_help_label_lies_inside_the_overlay() {
-    for size in [Size::new(1100.0, 700.0), Size::new(1440.0, 900.0)] {
+    for size in [Size::new(720.0, 640.0), Size::new(1440.0, 900.0)] {
         let mut dashboard = Dashboard::new(Grouping::Orchestrator);
         let mut text = TextStore::new(Default::default());
         dashboard.prepare(size, &mut text);
@@ -234,6 +244,9 @@ fn every_help_label_lies_inside_the_overlay() {
         let root = overlay(&dashboard);
         let tree = &dashboard.tree;
         let outer = rect(tree, root);
+        let list = tree.children(root)[1];
+        assert!(inside(rect(tree, list), outer), "{size:?}");
+        let scrolled = |id: WidgetId| tree.ancestors(id).any(|a| a == list);
         let mut stack = vec![root];
         let mut labels = 0;
         while let Some(id) = stack.pop() {
@@ -241,13 +254,73 @@ fn every_help_label_lies_inside_the_overlay() {
             if let Some(label) = tree.get::<Label>(id) {
                 labels += 1;
                 let r = rect(tree, id);
+                let shown = if scrolled(id) {
+                    r[0] >= outer[0] && r[0] + r[2] <= outer[0] + outer[2]
+                } else {
+                    inside(r, outer)
+                };
                 assert!(
-                    inside(r, outer),
+                    shown,
                     "{size:?}: {:?} at {r:?} leaves the help at {outer:?}",
                     label.text()
                 );
             }
         }
         assert!(labels >= 20, "{size:?}: {labels} labels");
+    }
+}
+
+/// W-R10: where the window is too short for the help's keys, ↓ / ↑ move
+/// them a row, PageDown / PageUp a screen, and End / Home to the last and
+/// first, never past either end; the help stays open.
+#[test]
+fn the_keys_scroll_the_help_in_a_short_window() {
+    let size = Size::new(720.0, 480.0);
+    let mut dashboard = Dashboard::new(Grouping::Orchestrator);
+    let mut text = TextStore::new(Default::default());
+    dashboard.prepare(size, &mut text);
+    dashboard.dispatch(Event::Text("?".to_owned()), &mut text);
+    dashboard.prepare(size, &mut text);
+    let list = dashboard.tree.children(overlay(&dashboard))[1];
+    let layout = dashboard.tree.layout(list).unwrap();
+    let end = layout.content_size.height - layout.rect.height;
+    assert!(end > 0.0, "the help is taller than the window");
+    let offset = |d: &Dashboard| d.tree.get::<ScrollView>(list).unwrap().offset();
+    // Each key, then the frame at this window's size (`key` lays out at
+    // a larger one).
+    let mut press = |key: Key| {
+        let modifiers = Modifiers::default();
+        dashboard.dispatch(Event::KeyDown { key, modifiers }, &mut text);
+        dashboard.prepare(size, &mut text);
+        offset(&dashboard)
+    };
+
+    let line = press(Key::ArrowDown);
+    assert!(line > 0.0, "↓ moves a row");
+    assert_eq!(press(Key::ArrowUp), 0.0, "↑ moves it back");
+    assert_eq!(press(Key::ArrowUp), 0.0, "not above the first");
+    let page = press(Key::PageDown);
+    assert!(
+        page > line,
+        "PageDown moves more than a row: {page} > {line}"
+    );
+    assert_eq!(press(Key::End), end, "End reaches the last key");
+    assert_eq!(press(Key::PageDown), end, "not past the last");
+    assert_eq!(press(Key::ArrowDown), end);
+    assert!(press(Key::PageUp) < end);
+    assert_eq!(press(Key::Home), 0.0);
+    assert!(dashboard.view.help, "the keys leave the help open");
+}
+
+/// The help names the keys that move it.
+#[test]
+fn the_help_lists_its_scrolling_keys() {
+    let rows = expected_rows(Mode::Help);
+    for keys in [["↑", "↓"], ["PgUp", "PgDn"], ["Home", "End"]] {
+        let want: Vec<Vec<String>> = keys.iter().map(|k| vec![k.to_string()]).collect();
+        assert!(
+            rows.iter().any(|(caps, _)| *caps == want),
+            "{keys:?}: {rows:?}"
+        );
     }
 }

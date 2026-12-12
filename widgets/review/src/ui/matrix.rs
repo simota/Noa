@@ -2,8 +2,9 @@
 //! cell opens the board filtered to it), with lenses nobody holds greyed,
 //! then file coverage: per target file its findings and who reviewed it.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::{AlignItems, Size as LayoutSize, auto, length};
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Pressable, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Pressable, Tone, Truncation};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use review::model::export;
@@ -65,9 +66,7 @@ pub(super) fn insert(
     keep_scroll(tree, list, session, "matrix");
     tree.insert(
         Some(list),
-        Label::new("観点 × 重大度（未検証・合意・対立の指摘）")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
+        Text::Heading.label("観点 × 重大度（未検証・合意・対立の指摘）"),
     );
     let grid = tree.insert(
         Some(list),
@@ -146,8 +145,8 @@ pub(super) fn insert(
         );
         tree.insert(
             Some(line),
-            Label::new(label)
-                .font_size(crate::appearance::font(12.0))
+            Text::Note
+                .label(label.clone())
                 .color(if held { Role::Text } else { Role::Muted })
                 .truncation(Truncation::Tail),
         );
@@ -166,6 +165,7 @@ pub(super) fn insert(
                 row,
                 n,
                 severity_tone(s),
+                format!("{label} · {}", s.label()),
                 Action::ShowCell(id.clone(), Some(s)),
                 actions,
             );
@@ -175,6 +175,7 @@ pub(super) fn insert(
             row,
             total,
             Tone::Neutral,
+            format!("{label} · 合計"),
             Action::ShowCell(id.clone(), None),
             actions,
         );
@@ -234,12 +235,7 @@ pub(super) fn insert(
             Some(row),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tree.insert(
-            Some(top),
-            Label::new(file.path.clone())
-                .font_size(crate::appearance::font(12.0))
-                .weight(600),
-        );
+        tree.insert(Some(top), Text::Heading.label(file.path.clone()));
         if !file.status.label().is_empty() {
             tag(tree, top, file.status.label(), Tone::Neutral);
         }
@@ -323,12 +319,7 @@ pub(super) fn insert(
                 .align_items(AlignItems::CENTER)
                 .padding(crate::appearance::space(8.0)),
         );
-        tree.insert(
-            Some(row),
-            Label::new(o.path.clone())
-                .font_size(crate::appearance::font(12.0))
-                .color(Role::Muted),
-        );
+        tree.insert(Some(row), Text::Note.label(o.path.clone()));
         tag(tree, row, "スナップショット外", Tone::Neutral);
         caption(tree, row, o.reason.clone());
     }
@@ -339,17 +330,13 @@ fn cell(
     row: WidgetId,
     n: usize,
     tone: Tone,
+    name: String,
     action: Action,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let host = cell_box(tree, row, CELL);
     if n == 0 {
-        tree.insert(
-            Some(host),
-            Label::new("·")
-                .font_size(crate::appearance::font(12.0))
-                .color(Role::Muted),
-        );
+        tree.insert(Some(host), Text::Note.label("·"));
         return;
     }
     let press = tree.insert(
@@ -361,7 +348,7 @@ fn cell(
             },
             ..Default::default()
         })
-        .label(format!("{n} 件"))
+        .label(format!("{name} {n} 件。この条件で絞り込む"))
         .radius(6.0),
     );
     actions.push((press, action));

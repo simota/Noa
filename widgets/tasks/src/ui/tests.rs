@@ -6,12 +6,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use noa_gpui_core::widgets::{ScrollView, Tag};
+use noa_gpui_core::widgets::ScrollView;
 use noa_gpui_scene::Size;
 
-use tasks::model::types::GhFailure;
+use tasks::model::types::{AgentState, GhFailure, Liveness, ResultFact};
 
 use super::*;
+use crate::chrome::tag::Tag;
 use crate::demo::{self, DemoFeed};
 
 /// Hands out `view` once and records every intent.
@@ -151,7 +152,7 @@ fn ac04_four_columns_in_order() {
         .iter()
         .map(|c| labels_under(&screen.tree, *c)[0].clone())
         .collect();
-    assert_eq!(heads, ["未着手", "実行中", "確認待ち", "完了"]);
+    assert_eq!(heads, ["未着手", "進行中", "レビュー中", "完了"]);
 }
 
 #[test]
@@ -193,7 +194,7 @@ fn ac04_cards_carry_their_source_badge() {
     for (id, r) in &screen.cards {
         let labels = labels_under(&screen.tree, *id);
         let badge = match r {
-            TaskRef::Local(_) => "ローカル".to_owned(),
+            TaskRef::Local(id) => id.clone(),
             TaskRef::GitHub { number, .. } => format!("#{number}"),
             TaskRef::Code { path, .. } => path.rsplit('/').next().unwrap().to_owned(),
         };
@@ -252,7 +253,7 @@ fn ac04_a_broken_local_file_shows_its_problem() {
         .unwrap();
     assert!(self::shown(&screen)[Column::Todo as usize].contains(&broken));
     let labels = labels_under(&screen.tree, card_of(&screen, &broken));
-    assert_eq!(labels[0], "ローカル");
+    assert_eq!(labels[0], "t-5");
     assert!(labels.contains(&problem), "{labels:?}");
 }
 
@@ -1864,10 +1865,7 @@ fn the_detail_offers_one_primary_action_the_next_step() {
     screen.prepare(window(), &mut text);
     assert!(screen.select("t-3", &mut text));
     screen.prepare(window(), &mut text);
-    assert_eq!(
-        primary_buttons(&screen.tree, screen.detail_host),
-        ["実行 (X)"]
-    );
+    assert_eq!(primary_buttons(&screen.tree, screen.detail_host), ["実行"]);
 
     assert!(screen.select("#15", &mut text));
     screen.prepare(window(), &mut text);
@@ -1991,5 +1989,325 @@ fn prepare_settles_when_nothing_changes() {
         }
         assert!(!screen.tree.wants_animation_frame());
         assert!(!screen.prepare(size, &mut text));
+    }
+}
+
+/// The texts under `id`, in tree order.
+fn texts_under(tree: &UiTree, id: WidgetId) -> Vec<String> {
+    let mut out: Vec<String> = tree
+        .get::<Label>(id)
+        .map(|l| l.text().to_owned())
+        .into_iter()
+        .collect();
+    for child in tree.children(id) {
+        out.extend(texts_under(tree, *child));
+    }
+    out
+}
+
+/// UI rule 7 (T-01): every layout counts what the section and the
+/// filters let through; one that shows fewer says how many and which.
+#[test]
+fn every_layout_counts_the_same_tasks_and_says_what_it_leaves_out() {
+    let (mut screen, _, mut text) = screen_on(demo::view());
+    let total = {
+        screen.set_layout(Layout::List, &mut text);
+        rows(&screen).len()
+    };
+    let line = texts_under(&screen.tree, screen.planning.toolbar_host).join(" ");
+    assert!(
+        line.contains(&format!("すべてのタスク · {total} 件")),
+        "{line}"
+    );
+    for (layout, reason) in [
+        (Layout::Board, "7 日より前の完了 2 件はリストで表示"),
+        (Layout::Timeline, "直近 14 日に実行・完了したもの"),
+        (Layout::Calendar, "この月の予定・実績"),
+    ] {
+        screen.set_layout(layout, &mut text);
+        let shown: BTreeSet<TaskRef> = rows(&screen).into_iter().collect();
+        let line = texts_under(&screen.tree, screen.planning.toolbar_host).join(" ");
+        assert!(
+            line.contains(&format!("{total} 件中 {} 件を表示", shown.len())),
+            "{layout:?}: {line}"
+        );
+        assert!(line.contains(reason), "{layout:?}: {line}");
+    }
+    // The board also says it under 完了.
+    screen.set_layout(Layout::Board, &mut text);
+    let done = texts_under(&screen.tree, screen.columns[Column::Done as usize]);
+    assert!(done.contains(&"7 日より前の完了 2 件はリストで表示".to_owned()));
+}
+
+/// UI rule 7 (T-02): a layout that does not show the selected task keeps
+/// it aside and says so, and the next layout that shows it selects it
+/// again; the calendar draws its selected item as selected.
+#[test]
+fn the_selection_survives_a_layout_that_leaves_it_out() {
+    let (mut screen, log, mut text) = screen_on(demo::view());
+    screen.set_layout(Layout::List, &mut text);
+    screen.select_ref(&local("t-1"));
+    screen.rebuild(&mut text);
+    screen.set_layout(Layout::Timeline, &mut text);
+    assert_eq!(screen.selected, None, "no shortcut acts on it here");
+    assert!(!screen.tree.is_hidden(screen.selection_note));
+    let note = texts_under(&screen.tree, screen.selection_note).join(" ");
+    assert!(
+        note.contains("t-1") && note.contains("この表示にありません"),
+        "{note}"
+    );
+    key(&mut screen, &mut text, 'd');
+    assert!(sent(&log).is_empty());
+    screen.set_layout(Layout::List, &mut text);
+    assert_eq!(screen.selected, Some(local("t-1")));
+    assert!(screen.tree.is_hidden(screen.selection_note));
+
+    // 「リストで表示」 goes back to it.
+    screen.set_layout(Layout::Timeline, &mut text);
+    let show = screen.show_in_list;
+    click(&mut screen, &mut text, show);
+    assert_eq!(screen.layout, Layout::List);
+    assert_eq!(screen.selected, Some(local("t-1")));
+
+    // The calendar draws its selected item.
+    screen.select_ref(&gh(15));
+    screen.set_layout(Layout::Calendar, &mut text);
+    assert_eq!(screen.selected, Some(gh(15)));
+    let drawn: Vec<bool> = screen
+        .cards
+        .iter()
+        .filter(|(_, r)| *r == gh(15))
+        .filter_map(|(id, _)| screen.tree.get::<noa_gpui_core::widgets::Pressable>(*id))
+        .map(|p| p.is_selected())
+        .collect();
+    assert!(!drawn.is_empty() && drawn.iter().all(|s| *s), "{drawn:?}");
+}
+
+/// T-14: the calendar's undated open tasks are one button in its heading,
+/// listed above the month when it is pressed.
+#[test]
+fn the_calendars_undated_tasks_are_one_press_away() {
+    let (mut screen, _, mut text) = screen_on(demo::view());
+    screen.calendar_mode = views::CalendarMode::Planned;
+    screen.set_layout(Layout::Calendar, &mut text);
+    assert!(!rows(&screen).contains(&local("t-1")));
+    let button = screen.undated_button.expect("期限なし");
+    let label = screen
+        .tree
+        .get::<Button>(button)
+        .unwrap()
+        .label()
+        .to_owned();
+    assert!(label.starts_with("期限なし"), "{label}");
+    click(&mut screen, &mut text, button);
+    assert!(rows(&screen).contains(&local("t-1")));
+    let button = screen.undated_button.unwrap();
+    assert!(screen.tree.get::<Button>(button).unwrap().is_selected());
+}
+
+/// T-11: in a window too narrow for the filter line at its text size,
+/// 取得元 and the label filter are one 絞り込み menu that filters the same.
+#[test]
+fn a_compact_window_folds_the_filters_into_one_menu() {
+    let (mut screen, _, mut text) = screen_on(demo::view());
+    screen.set_layout(Layout::List, &mut text);
+    let compact = Size::new(crate::appearance::font(COMPACT_BELOW) - 1.0, 640.0);
+    screen.prepare(compact, &mut text);
+    assert!(screen.compact);
+    assert!(screen.tree.is_hidden(screen.source));
+    let (menu, choices) = screen.filter_menu.clone().expect("絞り込み");
+    assert!(screen.tree.get::<PullDownButton>(menu).is_some());
+    let github = FilterChoice::Source(Some(tasks::model::types::Source::GitHub));
+    assert!(choices.contains(&github));
+    assert!(choices.contains(&FilterChoice::Label(Some("bug".into()))));
+    screen.choose_filter(github, &mut text);
+    screen.prepare(compact, &mut text);
+    let (menu, _) = screen.filter_menu.clone().unwrap();
+    assert_eq!(
+        screen.tree.accessible_label(menu),
+        Some("取得元とラベルで絞り込み: GitHub")
+    );
+    assert_eq!(
+        screen.filter.source,
+        Some(tasks::model::types::Source::GitHub)
+    );
+    assert!(
+        rows(&screen)
+            .iter()
+            .all(|r| matches!(r, TaskRef::GitHub { .. }))
+    );
+    screen.prepare(window(), &mut text);
+    assert!(!screen.compact && !screen.tree.is_hidden(screen.source));
+}
+
+/// UI rule 1: a card whose agent waits on a person says so on the board,
+/// as its list row does: the state in a tag, the agent on the card's first
+/// line, both in its accessible name.
+#[test]
+fn a_board_card_says_its_agent_waits_for_permission() {
+    let screen = demo_screen();
+    let card = card_of(&screen, &gh(15));
+    let labels = labels_under(&screen.tree, card);
+    assert!(labels.contains(&"承認待ち".to_owned()), "{labels:?}");
+    assert!(labels.contains(&"codex · 40 分前".to_owned()), "{labels:?}");
+    let name = screen.tree.get::<surface::RowSurface>(card).unwrap().name();
+    assert!(name.ends_with(" · codex 承認待ち"), "{name}");
+    let labels = labels_under(&screen.tree, card_of(&screen, &local("t-2")));
+    assert!(!labels.iter().any(|l| l.contains("実行中")), "{labels:?}");
+}
+
+/// The tag whose text is `word` under `id`.
+fn tag_under(tree: &UiTree, id: WidgetId, word: &str) -> Option<WidgetId> {
+    if tree.get::<Tag>(id).is_some_and(|t| t.text() == word) {
+        return Some(id);
+    }
+    tree.children(id)
+        .iter()
+        .find_map(|c| tag_under(tree, *c, word))
+}
+
+/// UI rule 1: the state of an agent that waits on a person is whole on its
+/// board card at the minimum window and beside an open detail (at 150 %
+/// text: the snapshots). UI rule 6: where the detail would leave the
+/// columns too narrow for that, the detail takes the window instead, and
+/// the columns come back with the focus on the card when it closes.
+#[test]
+fn a_waiting_state_is_whole_on_the_narrowest_board_card() {
+    let states = [
+        (
+            Liveness::Alive {
+                agent: Some(AgentState::Permission),
+            },
+            "承認待ち",
+        ),
+        (
+            Liveness::Alive {
+                agent: Some(AgentState::Input),
+            },
+            "入力待ち",
+        ),
+        (
+            Liveness::Alive {
+                agent: Some(AgentState::Error),
+            },
+            "失敗",
+        ),
+        (Liveness::Gone, "報告なしで終了"),
+    ];
+    for (liveness, word) in states {
+        let mut view = demo::view();
+        let run = view.runs.iter_mut().find(|v| v.run.task == gh(15)).unwrap();
+        run.liveness = liveness;
+        run.result = ResultFact::Missing;
+        run.report = None;
+        let (mut screen, _, mut text) = screen_on(view);
+        for (size, detail) in [
+            (Size::new(720.0, 640.0), false),
+            (Size::new(1120.0, 640.0), false),
+            (Size::new(1280.0, 640.0), true),
+        ] {
+            screen.prepare(size, &mut text);
+            if detail {
+                assert!(screen.select("#15", &mut text));
+                screen.prepare(size, &mut text);
+                assert!(!screen.narrow, "the detail stays beside the columns");
+            }
+            let card = card_of(&screen, &gh(15));
+            let tag = tag_under(&screen.tree, card, word)
+                .unwrap_or_else(|| panic!("no {word} on the card"));
+            let (card, tag) = (
+                screen.tree.window_rect(card).unwrap(),
+                screen.tree.window_rect(tag).unwrap(),
+            );
+            assert!(
+                tag.x >= card.x && tag.x + tag.width <= card.x + card.width,
+                "{word} at {size:?}: tag {tag:?} outside card {card:?}"
+            );
+        }
+        // Narrower, the open detail takes the window from its card.
+        let size = Size::new(1120.0, 640.0);
+        screen.tree.set_focus(Some(card_of(&screen, &gh(15))));
+        screen.prepare(size, &mut text);
+        assert!(screen.narrow && screen.tree.is_hidden(screen.columns_host));
+        assert_eq!(screen.tree.focused(), Some(screen.back_button));
+        screen.dispatch(
+            Event::KeyDown {
+                key: Key::Escape,
+                modifiers: Modifiers::default(),
+            },
+            &mut text,
+        );
+        screen.prepare(size, &mut text);
+        assert!(!screen.narrow && !screen.tree.is_hidden(screen.columns_host));
+        assert_eq!(
+            screen.tree.focused(),
+            Some(card_of(&screen, &gh(15))),
+            "the focus is back on the card"
+        );
+    }
+}
+
+/// The timeline's axis dates under `id`, with their widgets.
+fn axis_dates(tree: &UiTree, id: WidgetId, out: &mut Vec<(WidgetId, String)>) {
+    if let Some(label) = tree.get::<Label>(id) {
+        let text = label.text();
+        let date = text.split_once('/').is_some_and(|(m, d)| {
+            [m, d]
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        });
+        if date {
+            out.push((id, text.to_owned()));
+        }
+    }
+    for child in tree.children(id) {
+        axis_dates(tree, *child, out);
+    }
+}
+
+/// UI rule 6: the timeline's axis names today and its other dates inside
+/// the axis, none on another, from the minimum window up, early in the day
+/// (the demo's now) and late in it.
+#[test]
+fn the_timeline_axis_dates_stay_inside_and_apart() {
+    for now in [demo::NOW, demo::NOW + 20 * 3_600_000] {
+        let mut view = demo::view();
+        view.now = now;
+        let today = dates::month_day(now);
+        let (mut screen, _, mut text) = screen_on(view);
+        screen.set_layout(Layout::Timeline, &mut text);
+        for width in [720.0, 800.0, 900.0, 1000.0, 1119.0, 1280.0, 1600.0] {
+            let size = Size::new(width, 640.0);
+            screen.prepare(size, &mut text);
+            screen.prepare(size, &mut text);
+            let mut found = Vec::new();
+            axis_dates(&screen.tree, screen.tree.root().unwrap(), &mut found);
+            let names: Vec<&str> = found.iter().map(|(_, t)| t.as_str()).collect();
+            assert!(names.contains(&today.as_str()), "{width}: {names:?}");
+            let axis = screen
+                .tree
+                .parent(found[0].0)
+                .and_then(|at| screen.tree.parent(at))
+                .unwrap();
+            let axis = screen.tree.window_rect(axis).unwrap();
+            let mut rects: Vec<_> = found
+                .iter()
+                .map(|(id, t)| (t, screen.tree.window_rect(*id).unwrap()))
+                .collect();
+            rects.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+            for (t, r) in &rects {
+                assert!(
+                    r.x >= axis.x - 0.5 && r.x + r.width <= axis.x + axis.width + 0.5,
+                    "{width}: {t} at {r:?} outside the axis {axis:?}"
+                );
+            }
+            for pair in rects.windows(2) {
+                let ((a, ra), (b, rb)) = (&pair[0], &pair[1]);
+                assert!(
+                    ra.x + ra.width < rb.x,
+                    "{width}: {a} {ra:?} touches {b} {rb:?}"
+                );
+            }
+        }
     }
 }

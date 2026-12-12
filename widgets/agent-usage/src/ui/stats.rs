@@ -19,13 +19,14 @@ use agent_usage::time::Tz;
 use super::charts::{Heatmap, ShareBar, Swatch, WEEKDAYS_JA, fold_shares, heat_max};
 use super::limits::{filter_label, period_label};
 use super::style::{
-    self, agent_color, caption, card, cell, count, cut_cell, duration, gap, heading, tokens, usd,
+    self, agent_mark, agent_series, caption, card, cell, count, cut_cell, duration, gap, heading,
+    tokens, usd,
 };
 use super::style::{wrap_item, wrap_row};
+use crate::chrome::text::Text;
 
 pub const DASH: &str = "—";
 const PROJECTS_SHOWN: usize = 15;
-const HEAT_COLOR: Color = Color::hex(0x0a84ff);
 const LEGEND_NAME: f32 = 190.0;
 const LEGEND_TOKENS: f32 = 80.0;
 const LEGEND_PERCENT: f32 = 56.0;
@@ -356,7 +357,7 @@ fn kpi(tree: &mut UiTree, parent: WidgetId, title: &str, value: &str, detail: &s
         tree.insert(
             Some(parent),
             Label::new(text.to_owned())
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted)
                 .wrap(true),
         );
@@ -394,6 +395,7 @@ fn kpi_row(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
 }
 
 fn token_series(
+    theme: &noa_gpui_core::Theme,
     rows: &[(String, [u64; 3])],
     filter: AgentFilter,
     report: &StatsReport,
@@ -412,7 +414,7 @@ fn token_series(
                 a.display(),
                 rows.iter().map(|(_, v)| v[a.index()] as f64).collect(),
             )
-            .color(agent_color(a))
+            .color(agent_mark(theme, a))
         })
         .collect();
     (labels, series)
@@ -452,7 +454,7 @@ fn daily_card(
     if no_tokens(tree, c, report) {
         return;
     }
-    let (labels, series) = token_series(&report.days, filter, report);
+    let (labels, series) = token_series(&tree.theme().clone(), &report.days, filter, report);
     let mut chart = Chart::bar(labels)
         .stacked(true)
         .format(token_axis)
@@ -470,7 +472,7 @@ fn cumulative_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, fi
     if no_tokens(tree, c, report) {
         return;
     }
-    let (labels, series) = token_series(&report.cumulative, filter, report);
+    let (labels, series) = token_series(&tree.theme().clone(), &report.cumulative, filter, report);
     let mut chart = Chart::line(labels).format(token_axis).height(220.0);
     for s in series {
         chart = chart.series(s);
@@ -490,22 +492,10 @@ fn token_note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(parent),
         Label::new(text.into())
-            .font_size(crate::appearance::font(11.0))
+            .font_size(Text::Note.size())
             .color(Role::Muted)
             .wrap(true),
     );
-}
-
-/// Colours of the models, shades of their agent's colour by rank.
-fn model_color(agent: Agent, rank: usize) -> Color {
-    let base = agent_color(agent);
-    let f = [0.0, 0.35, 0.6, 0.75][rank.min(3)];
-    Color::rgba(
-        base.r + (1.0 - base.r) * f,
-        base.g + (1.0 - base.g) * f,
-        base.b + (1.0 - base.b) * f,
-        1.0,
-    )
 }
 
 fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
@@ -514,7 +504,7 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         parent,
         Style {
             gap: gap(10.0),
-            ..wrap_item(SHARE_LEGEND + CARD_CHROME, 3.0)
+            ..wrap_item(column_width(SHARE_LEGEND) + CARD_CHROME, 3.0)
         },
     );
     heading(tree, c, "モデル別シェア");
@@ -536,17 +526,21 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         return;
     }
     let total: u64 = folded.iter().map(|(_, t)| t).sum();
-    let mut ranks = [0usize; 3];
+    // Each model its own hue, its agent's first; "その他" muted.
+    let agents: Vec<Option<Agent>> = folded
+        .iter()
+        .map(|(name, _)| rows.iter().find(|(m, _, _)| m == name).map(|r| r.2))
+        .collect();
+    let owned: Vec<usize> = agents.iter().flatten().map(|a| agent_series(*a)).collect();
+    let mut hues = style::distinct_hues(&owned).into_iter();
+    let theme = tree.theme().clone();
     let parts: Vec<(String, u64, Color)> = folded
         .iter()
-        .map(|(name, t)| {
-            let color = match rows.iter().find(|(m, _, _)| m == name) {
-                Some((_, _, agent)) => {
-                    let r = ranks[agent.index()];
-                    ranks[agent.index()] += 1;
-                    model_color(*agent, r)
-                }
-                None => Color::hex(0x8e8e93),
+        .zip(&agents)
+        .map(|((name, t), agent)| {
+            let color = match agent {
+                Some(_) => crate::chrome::series::mark(&theme, hues.next().unwrap_or(0)),
+                None => theme.muted,
             };
             (name.clone(), *t, color)
         })
@@ -564,26 +558,26 @@ fn share_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         cell(
             tree,
             row,
-            LEGEND_NAME,
+            column_width(LEGEND_NAME),
             false,
-            Label::new(name).font_size(crate::appearance::font(12.0)),
+            Label::new(name).font_size(Text::Note.size()),
         );
         cell(
             tree,
             row,
-            LEGEND_TOKENS,
+            column_width(LEGEND_TOKENS),
             true,
             Label::new(tokens(t))
-                .font_size(crate::appearance::font(12.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted),
         );
         cell(
             tree,
             row,
-            LEGEND_PERCENT,
+            column_width(LEGEND_PERCENT),
             true,
             Label::new(format!("{:.1}%", t as f64 * 100.0 / total as f64))
-                .font_size(crate::appearance::font(12.0))
+                .font_size(Text::Note.size())
                 .weight(600),
         );
     }
@@ -617,13 +611,26 @@ fn heatmap_card(tree: &mut UiTree, parent: WidgetId, report: &StatsReport) {
         None => "ターン+メッセージ · 記録なし".to_owned(),
     };
     caption(tree, head, text);
-    tree.insert(Some(c), Heatmap::new(report.heatmap, HEAT_COLOR));
+    tree.insert(Some(c), Heatmap::new(report.heatmap, tree.theme().accent));
 }
 
 /// The style of a card holding a table of `columns` in a wrapping row.
 fn table_item(columns: &Columns, grow: f32) -> Style {
-    let width: f32 = columns.iter().map(|c| c.1).sum();
-    wrap_item(width + SCROLL_TRACK + CARD_CHROME, grow)
+    wrap_item(table_width(columns) + SCROLL_TRACK + CARD_CHROME, grow)
+}
+
+/// The space between two columns of a table.
+const COLUMN_GAP: f32 = 12.0;
+
+/// A column's width at the text scale.
+fn column_width(points: f32) -> f32 {
+    crate::appearance::font(points)
+}
+
+/// A table's width: its columns at the text scale and the gaps between them.
+fn table_width(columns: &Columns) -> f32 {
+    let cells: f32 = columns.iter().map(|c| column_width(c.1)).sum();
+    cells + crate::appearance::space(COLUMN_GAP) * columns.len().saturating_sub(1) as f32
 }
 
 /// A table of fixed-width columns in a view that scrolls sideways when the
@@ -638,7 +645,7 @@ fn table(
     cut: Truncation,
     rows: &[Vec<String>],
 ) -> WidgetId {
-    let width: f32 = columns.iter().map(|c| c.1).sum();
+    let width = table_width(columns);
     // Vertical too, with nothing to scroll that way: a plain wheel then
     // passes on to the page instead of turning sideways.
     let scroll = tree.insert(
@@ -664,15 +671,15 @@ fn table(
             ..Default::default()
         }),
     );
-    let header = tree.insert(Some(body), Container::new(style::row(0.0)));
+    let header = tree.insert(Some(body), Container::new(style::row(COLUMN_GAP)));
     for (i, (title, w)) in columns.iter().enumerate() {
         cell(
             tree,
             header,
-            *w,
+            column_width(*w),
             i >= left,
             Label::new(*title)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted),
         );
     }
@@ -686,7 +693,7 @@ fn table(
                     top: length(3.0),
                     bottom: length(3.0),
                 },
-                ..style::row(0.0)
+                ..style::row(COLUMN_GAP)
             })
             .background(if r % 2 == 0 {
                 Role::SurfaceAlt
@@ -699,10 +706,10 @@ fn table(
             cut_cell(
                 tree,
                 line,
-                *w,
+                column_width(*w),
                 i >= left,
                 Label::new(text.clone())
-                    .font_size(crate::appearance::font(12.0))
+                    .font_size(Text::Note.size())
                     .weight(if i == 0 { 600 } else { 400 }),
                 if i < left { cut } else { Truncation::Tail },
             );
@@ -840,7 +847,7 @@ fn tools_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scroll
     heading(tree, c, "ツール上位");
     if report.project.is_some() {
         tree.insert(Some(c), Label::new("プロジェクト別のツール内訳は記録されていません。呼び出し総数は上の集計で確認できます。")
-            .font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+            .font_size(Text::Note.size()).color(Role::Muted).wrap(true));
         return;
     }
     if report.tools.is_empty() {
@@ -852,7 +859,7 @@ fn tools_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scroll
         tree.insert(
             Some(c),
             Label::new(text)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted)
                 .wrap(true),
         );
@@ -907,7 +914,7 @@ fn skills_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scrol
         tree.insert(
             Some(c),
             Label::new(text)
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted)
                 .wrap(true),
         );
@@ -940,7 +947,7 @@ fn workers_table(tree: &mut UiTree, parent: WidgetId, report: &StatsReport, scro
     heading(tree, c, "Noa ワーカー");
     if report.project.is_some() {
         tree.insert(Some(c), Label::new("プロジェクト別の起動数はジャーナルから関連付けられません。全プロジェクトで確認できます。")
-            .font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+            .font_size(Text::Note.size()).color(Role::Muted).wrap(true));
         return;
     }
     if report.per_agent.is_empty() {

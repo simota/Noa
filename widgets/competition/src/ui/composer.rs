@@ -130,7 +130,8 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     caption(tree, recipients_host, "宛先");
     let recipients = tree.insert(
         Some(recipients_host),
-        PopUpButton::new(["全員"]).control_size(ControlSize::Small),
+        PopUpButton::new(["全員"])
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
     let field = tree.insert(Some(row), Container::new(fill()));
     let area = tree.insert(
@@ -146,7 +147,7 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     let hint = tree.insert(
         Some(root),
         Label::new(NEXT_ROUND_HINT)
-            .font_size(crate::appearance::font(11.5))
+            .font_size(crate::chrome::text::Text::Note.size())
             .color(Role::Muted)
             .wrap(true),
     );
@@ -161,11 +162,20 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
     }
 }
 
-pub(super) fn sync(tree: &mut UiTree, parts: &mut Parts, session: &Session, text: &mut TextStore) {
-    // While held, Return belongs to the explicit next-round action.
+/// Keeps the composer to `session`. Return sends only when `takes_return`
+/// (no confirmation is on screen) and the competition neither ended nor
+/// waits to continue: held, Return belongs to the next-round action.
+pub(super) fn sync(
+    tree: &mut UiTree,
+    parts: &mut Parts,
+    session: &Session,
+    takes_return: bool,
+    text: &mut TextStore,
+) {
+    let default = takes_return && !session.closed && !session.waits_to_continue();
     tree.update::<Button, _>(parts.send, |button, cx| {
         let existing = std::mem::replace(button, Button::new("送信"));
-        *button = existing.default_button(!session.closed && !session.waits_to_continue());
+        *button = existing.default_button(default);
         cx.request_paint();
     });
     if parts.built_for.as_deref() == Some(session.id.as_str()) {
@@ -177,7 +187,8 @@ pub(super) fn sync(tree: &mut UiTree, parts: &mut Parts, session: &Session, text
     let labels: Vec<String> = choices(session).into_iter().map(|(l, _)| l).collect();
     parts.recipients = tree.insert(
         Some(parts.recipients_host),
-        PopUpButton::new(labels).control_size(ControlSize::Small),
+        PopUpButton::new(labels)
+            .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
     );
 }
 

@@ -246,7 +246,7 @@ fn track(canvas: &mut Canvas, centre: (f64, f64), radius: (f64, f64)) {
         for (col, bits) in line.iter().enumerate() {
             if *bits != 0 {
                 let dot = char::from_u32(0x2800 + u32::from(*bits)).unwrap_or(' ');
-                canvas.put(col, row, &dot.to_string(), Ink::Fg(BORDER));
+                canvas.put(col, row, &dot.to_string(), Paint::Fg(BORDER));
             }
         }
     }
@@ -278,7 +278,7 @@ fn hub(
     let selected = lead.is_some() && board.selected == lead;
     let start = if selected { x - 1 } else { x };
     let mark = if selected { "▶◆" } else { "◆" };
-    canvas.put(start, y, mark, Ink::Fg(color));
+    canvas.put(start, y, mark, Paint::Fg(color));
     reserve(taken, y, start, x + 1);
     halo(canvas, taken, y, start, x + 1);
     let Some(lead) = lead else {
@@ -296,7 +296,11 @@ fn hub(
         return;
     }
     let start = x + 1 - name.width().div_ceil(2);
-    let ink = if selected { Ink::Bold } else { Ink::Fg(DIM) };
+    let ink = if selected {
+        Paint::Bold
+    } else {
+        Paint::Fg(DIM)
+    };
     canvas.put(start, y + 1, &name, ink);
     reserve(taken, y + 1, start, start + name.width());
     halo(canvas, taken, y + 1, start, start + name.width());
@@ -308,7 +312,7 @@ fn halo(canvas: &mut Canvas, taken: &[Vec<bool>], y: usize, start: usize, end: u
     let row = &taken[y];
     for x in [start.checked_sub(1), Some(end)].into_iter().flatten() {
         if x < row.len() && !row[x] {
-            canvas.put(x, y, " ", Ink::Plain);
+            canvas.put(x, y, " ", Paint::Plain);
         }
     }
 }
@@ -360,29 +364,31 @@ fn place<'a>(
 fn draw_satellite(canvas: &mut Canvas, satellite: &Placed<'_>, glow: bool) {
     let worker = satellite.worker;
     let exited = worker.group() == Group::Exited;
-    let mut color = worker.color();
-    if glow && worker.group() == Group::Needs {
-        color = brighter(color);
-    }
+    let color = worker.color();
+    let mark = if glow && worker.group() == Group::Needs {
+        Paint::Lit(color)
+    } else {
+        Paint::Fg(color)
+    };
     let (x, y) = (satellite.x, satellite.y);
     if worker.selected() {
-        canvas.put(x - 1, y, "▶", Ink::Fg(color));
+        canvas.put(x - 1, y, "▶", mark);
     }
     let tag = if worker.selected() {
-        Ink::Bold
+        Paint::Bold
     } else if exited {
-        Ink::Fg(BORDER)
+        Paint::Fg(BORDER)
     } else {
-        Ink::Plain
+        Paint::Plain
     };
-    let after = canvas.put(x, y, worker.mark(), Ink::Fg(color));
+    let after = canvas.put(x, y, worker.mark(), mark);
     canvas.put(x + after, y, &worker.tag(), tag);
 }
 
 /// Halfway from `color` to white: the bright phase of a pulse.
 fn brighter(color: Rgb) -> Rgb {
     let lift = |channel: u8| channel + (255 - channel) / 2;
-    Rgb(lift(color.0), lift(color.1), lift(color.2))
+    Rgb::new(lift(color.r), lift(color.g), lift(color.b))
 }
 
 /// The satellite's name beside its label, on the side away from the
@@ -409,11 +415,11 @@ fn name(canvas: &mut Canvas, taken: &mut [Vec<bool>], satellite: &Placed<'_>) {
     }
     let text = fit(&name, room);
     let ink = if worker.selected() {
-        Ink::Bold
+        Paint::Bold
     } else if worker.group() == Group::Exited {
-        Ink::Fg(BORDER)
+        Paint::Fg(BORDER)
     } else {
-        Ink::Plain
+        Paint::Plain
     };
     let (start, end) = if satellite.right {
         (satellite.end + 1, satellite.end + 1 + text.width())
@@ -428,17 +434,19 @@ fn name(canvas: &mut Canvas, taken: &mut [Vec<bool>], satellite: &Placed<'_>) {
 
 /// How a cell is drawn.
 #[derive(Clone, Copy)]
-pub(super) enum Ink {
+pub(super) enum Paint {
     Plain,
     Bold,
-    Fg(Rgb),
+    Fg(Ink),
+    /// An ink halfway to white: the bright phase of a pulse.
+    Lit(Ink),
 }
 
-impl Ink {
+impl Paint {
     fn same(self, other: Self) -> bool {
         match (self, other) {
             (Self::Plain, Self::Plain) | (Self::Bold, Self::Bold) => true,
-            (Self::Fg(a), Self::Fg(b)) => (a.0, a.1, a.2) == (b.0, b.1, b.2),
+            (Self::Fg(a), Self::Fg(b)) | (Self::Lit(a), Self::Lit(b)) => a == b,
             _ => false,
         }
     }
@@ -447,7 +455,7 @@ impl Ink {
 #[derive(Clone, Copy)]
 struct Cell {
     ch: char,
-    ink: Ink,
+    ink: Paint,
     /// The cell holds the left half of a wide character.
     wide: bool,
     /// The cell is the right half of the wide character before it.
@@ -456,7 +464,7 @@ struct Cell {
 
 const BLANK: Cell = Cell {
     ch: ' ',
-    ink: Ink::Plain,
+    ink: Paint::Plain,
     wide: false,
     tail: false,
 };
@@ -483,7 +491,7 @@ impl Canvas {
 
     /// `text` from column `x` of row `y`, cut at the right edge; returns
     /// the columns it took.
-    pub(super) fn put(&mut self, x: usize, y: usize, text: &str, ink: Ink) -> usize {
+    pub(super) fn put(&mut self, x: usize, y: usize, text: &str, ink: Paint) -> usize {
         let Some(row) = self.cells.get_mut(y) else {
             return 0;
         };
@@ -524,17 +532,22 @@ impl Canvas {
     pub(super) fn line(&self, y: usize) -> String {
         let mut line = Line::default();
         let mut run = String::new();
-        let mut ink = Ink::Plain;
-        let flush = |line: &mut Line, run: &mut String, ink: Ink| {
+        let mut ink = Paint::Plain;
+        let flush = |line: &mut Line, run: &mut String, ink: Paint| {
             match ink {
-                Ink::Plain => line.plain(run),
-                Ink::Bold => line.bold(run),
-                Ink::Fg(color) => line.fg(color, run),
+                Paint::Plain => line.plain(run),
+                Paint::Bold => line.bold(run),
+                Paint::Fg(color) => line.fg(color, run),
+                Paint::Lit(color) => line.rgb(brighter(ink_rgb(color)), run),
             };
             run.clear();
         };
         for cell in self.cells[y].iter().filter(|cell| !cell.tail) {
-            let cell_ink = if cell.ch == ' ' { Ink::Plain } else { cell.ink };
+            let cell_ink = if cell.ch == ' ' {
+                Paint::Plain
+            } else {
+                cell.ink
+            };
             if !cell_ink.same(ink) && !run.is_empty() {
                 flush(&mut line, &mut run, ink);
             }
@@ -821,10 +834,10 @@ mod tests {
     #[test]
     fn the_canvas_keeps_wide_characters_whole() {
         let mut canvas = Canvas::new(8, 1);
-        canvas.put(0, 0, "日本語", Ink::Plain);
-        canvas.put(1, 0, "x", Ink::Plain);
+        canvas.put(0, 0, "日本語", Paint::Plain);
+        canvas.put(1, 0, "x", Paint::Plain);
         assert_eq!(plain(&canvas.line(0)), " x本語  ");
-        canvas.put(6, 0, "日本", Ink::Plain);
+        canvas.put(6, 0, "日本", Paint::Plain);
         assert_eq!(plain(&canvas.line(0)).width(), 8);
     }
 }

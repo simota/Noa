@@ -2,9 +2,17 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
+    pub mod controls;
+    pub mod destructive;
     pub mod emphasis;
+    pub mod look;
+    pub mod status;
+    pub mod tag;
+    pub mod text;
 }
 mod demo;
 mod ui;
@@ -12,13 +20,13 @@ mod ui;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use noa_gpui_platform::{App, AppOptions, Headless, Screen};
+use noa_gpui_platform::{App, AppOptions, Headless};
 use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
 const DEFAULT_SIZE: (u32, u32) = (1120, 780);
 const MIN_SIZE: (u32, u32) = (720, 640);
-const USAGE: &str = "Usage: ember [--repo=PATH]\n       ember --demo[=welcome|conversation|requests|memory|settings|error|change|delegated|attention] [--snapshot=PNG] [--size=1120x780]\n\nA personal assistant window for Noa.\nDemos and snapshots never start the service, read projects, or start an agent.\n--widget-settings opens the shared widget appearance settings.";
+const USAGE: &str = "Usage: ember [--repo=PATH]\n       ember --demo[=welcome|conversation|requests|memory|settings|error|change|delegated|attention] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1120x780]\n\nA personal assistant window for Noa.\nDemos and snapshots never start the service, read projects, or start an agent.\n--widget-settings opens the shared widget appearance settings.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -29,6 +37,7 @@ struct Args {
     service: bool,
     data_dir: Option<PathBuf>,
     help: bool,
+    script: keys::Script,
 }
 
 fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -40,6 +49,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Args, String> {
         service: false,
         data_dir: None,
         help: false,
+        script: keys::Script::default(),
     };
     let mut size_set = false;
     for argument in arguments {
@@ -62,6 +72,12 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 );
             }
             parsed.demo = Some(kind.into());
+        } else if parsed
+            .script
+            .arg(&argument)
+            .map_err(|e| format!("{e}\n{USAGE}"))?
+        {
+            // --keys / --click
         } else if let Some(path) = argument.strip_prefix("--snapshot=") {
             if path.is_empty() || parsed.snapshot.is_some() {
                 return Err("--snapshot requires one nonempty path".into());
@@ -105,6 +121,10 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if parsed.snapshot.is_some() && parsed.demo.is_none() {
         return Err("--snapshot requires --demo".into());
     }
+    parsed.script.needs_snapshot(keys::Shot {
+        snapshot: parsed.snapshot.is_some(),
+        demo: parsed.demo.is_some(),
+    })?;
     if size_set && parsed.demo.is_none() {
         return Err("--size requires --demo".into());
     }
@@ -149,7 +169,11 @@ fn main() -> Result<(), String> {
             });
             let mut screen = ui::EmberScreen::demo(&kind, avatar);
             let mut text = TextStore::new(Default::default());
-            screen.prepare(Size::new(args.size.0 as f32, args.size.1 as f32), &mut text);
+            args.script.run(
+                &mut screen,
+                &mut text,
+                Size::new(args.size.0 as f32, args.size.1 as f32),
+            );
             renderer
                 .render_screen(&mut screen, &mut text, args.size, 2.0)
                 .map_err(|error| error.to_string())?
@@ -218,5 +242,22 @@ mod tests {
         assert!(args(&["--service", "--data-dir=relative"]).is_err());
         assert!(args(&["--service", "--data-dir=/data", "--repo=/work"]).is_err());
         assert!(args(&["--service", "--data-dir=/data", "--snapshot=x.png"]).is_err());
+    }
+
+    #[test]
+    fn scripted_input_needs_demo_data() {
+        // A live or stored screen could act on a running Noa or the
+        // person's files: --keys and --click are refused there.
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [&[][..], &["--repo=/work"]] {
+                let mut list = live.to_vec();
+                list.extend(["--snapshot=x.png", script]);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            assert!(
+                args(&["--demo", "--snapshot=x.png", script]).is_ok(),
+                "{script}"
+            );
+        }
     }
 }

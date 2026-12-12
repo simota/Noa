@@ -2,14 +2,17 @@
 //! スナップショットを開く to it), one card per reviewer (lens, model,
 //! this round's receipt, what it wrote, its pane), and the lead's card.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Container, ControlSize, Label, Tone, Truncation};
+use noa_gpui_core::widgets::{Container, ControlSize, Tone, Truncation};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::types::{Millis, PartId, Participant, Session, short_id};
 
 use super::progress::{delivery, elapsed};
-use super::{Action, caption, card, heading, keep_scroll, note, scroll_column, spacer, tag};
+use super::{
+    Action, CardLook, caption, card, heading, keep_scroll, note, scroll_column, spacer, tag,
+};
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::{Look, state_mark};
 
@@ -27,7 +30,7 @@ pub(super) fn insert(
     keep_scroll(tree, list, session, "cards");
 
     let m = &session.manifest;
-    let target = card(tree, list, false);
+    let target = card(tree, list, CardLook::Plain);
     let head = tree.insert(
         Some(target),
         Container::row()
@@ -45,10 +48,7 @@ pub(super) fn insert(
     }
     tree.insert(
         Some(target),
-        Label::new(m.label.clone())
-            .font_size(crate::appearance::font(12.5))
-            .weight(600)
-            .wrap(true),
+        Text::Heading.label(m.label.clone()).wrap(true),
     );
     if let (Some(base), Some(head_sha)) = (&m.base_sha, &m.head_sha) {
         note(
@@ -72,19 +72,22 @@ pub(super) fn insert(
     let round = session.current_round();
     for part in &session.reviewers {
         let selected = filtered == Some(&part.id);
-        let c = card(tree, list, selected);
+        let c = card(
+            tree,
+            list,
+            if selected {
+                CardLook::Selected
+            } else {
+                CardLook::Plain
+            },
+        );
         let top = tree.insert(
             Some(c),
             Container::row()
                 .align_items(AlignItems::CENTER)
                 .gap(crate::appearance::space(6.0)),
         );
-        tree.insert(
-            Some(top),
-            Label::new(part.id.to_string())
-                .font_size(crate::appearance::font(13.0))
-                .weight(600),
-        );
+        tree.insert(Some(top), Text::Heading.label(part.id.to_string()));
         if let Some(lens) = &part.lens {
             tag(tree, top, lens.label(), Tone::Neutral);
         }
@@ -109,8 +112,8 @@ pub(super) fn insert(
         {
             tree.insert(
                 Some(c),
-                Label::new(summary)
-                    .font_size(crate::appearance::font(11.5))
+                Text::Body
+                    .label(summary)
                     .wrap(true)
                     .max_lines(3)
                     .truncation(Truncation::Tail),
@@ -137,19 +140,14 @@ pub(super) fn insert(
         }
     }
 
-    let lead = card(tree, list, false);
+    let lead = card(tree, list, CardLook::Plain);
     let top = tree.insert(
         Some(lead),
         Container::row()
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(6.0)),
     );
-    tree.insert(
-        Some(top),
-        Label::new("リード")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(top), Text::Heading.label("リード"));
     let line = tree.insert(
         Some(lead),
         Container::wrapping_row(6.0, 2.0).align_items(AlignItems::CENTER),

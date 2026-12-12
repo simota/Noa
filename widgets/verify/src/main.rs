@@ -4,15 +4,19 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod controls;
+    pub mod destructive;
     pub mod emphasis;
     pub mod header;
     pub mod link;
     pub mod look;
     pub mod readonly;
     pub mod status;
+    pub mod tag;
     pub mod text;
     pub mod toast;
 }
@@ -47,7 +51,7 @@ const USAGE: &str = "usage: verify [--demo | --demo-start | --demo-held | --demo
                      --session=DIR | --repo=DIR] \
                      [--tab=criteria|evidence|gallery|defects|report] [--criterion=ID] \
                      [--base=SHA --revision=SHA] [--origin-repo=DIR --origin-task=ID --origin-run=ID] \
-                     [--snapshot=FILE.png [--size=WxH]]\n  \
+                     [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y]]\n  \
                      the live verification by default; \
                      --repo puts DIR (absolute) in the start view's repository field \
                      (Noa passes its focused pane's); \
@@ -58,7 +62,7 @@ const USAGE: &str = "usage: verify [--demo | --demo-start | --demo-held | --demo
                      --session the verification stored at DIR \
                      (<data>/noa/verifications/ver-*), read-only; \
                      --tab and --criterion pick the center tab (gallery: the evidence tab's \
-                     ギャラリー) and the selected criterion";
+                     ギャラリー) and the selected criterion\n  --keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
 const DEFAULT_SIZE: (u32, u32) = (1440, 900);
 const SNAPSHOT_SCALE: f32 = 2.0;
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(3);
@@ -134,11 +138,12 @@ fn render_snapshot(
     path: &PathBuf,
     screen: &mut dyn Screen,
     size: (u32, u32),
+    script: &keys::Script,
 ) -> Result<(), String> {
     let mut headless = Headless::new_or_software();
     let mut text = TextStore::new(Default::default());
     let viewport = Size::new(size.0 as f32, size.1 as f32);
-    screen.prepare(viewport, &mut text);
+    script.run(screen, &mut text, viewport);
     headless
         .render_screen(screen, &mut text, size, SNAPSHOT_SCALE)
         .map_err(|e| e.to_string())?
@@ -166,6 +171,7 @@ struct Args {
     tab: Option<CenterTab>,
     criterion: Option<String>,
     help: bool,
+    script: keys::Script,
 }
 
 impl Args {
@@ -185,6 +191,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     for arg in args {
         if let Some(path) = arg.strip_prefix("--snapshot=") {
             out.snapshot = Some(PathBuf::from(path));
+        } else if out.script.arg(&arg).map_err(|e| format!("{e}\n{USAGE}"))? {
+            // --keys / --click
         } else if let Some(raw) = arg.strip_prefix("--size=") {
             out.size = Some(parse_size(raw)?);
         } else if let Some(dir) = arg.strip_prefix("--session=") {
@@ -266,6 +274,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     {
         return Err("a task handoff requires --origin-repo, --origin-task, --origin-run, --base and --revision".into());
     }
+    out.script
+        .needs_snapshot(keys::Shot {
+            snapshot: out.snapshot.is_some(),
+            demo: out.demo || out.demo_start || out.demo_held || out.demo_criteria,
+        })
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     Ok(out)
 }
 
@@ -329,7 +343,7 @@ fn main() -> Result<(), String> {
                 args.origin(),
             )
             .with_view(tab, criterion);
-        render_snapshot(path, &mut screen, size)?;
+        render_snapshot(path, &mut screen, size, &args.script)?;
         println!("wrote {}", path.display());
         return Ok(());
     }
@@ -547,5 +561,23 @@ mod task_handoff_args_tests {
         let mut args = handoff();
         args.push("--demo".into());
         assert!(parse_args(args).is_err());
+    }
+
+    #[test]
+    fn scripted_input_needs_demo_data() {
+        // A live or stored screen could act on a running Noa or the
+        // person's files: --keys and --click are refused there.
+        let args = |list: &[&str]| parse_args(list.iter().map(|s| s.to_string()));
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [&[][..], &["--session=/x"], &["--repo=/r"]] {
+                let mut list = live.to_vec();
+                list.extend(["--snapshot=x.png", script]);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            assert!(
+                args(&["--demo-criteria", "--snapshot=x.png", script]).is_ok(),
+                "{script}"
+            );
+        }
     }
 }

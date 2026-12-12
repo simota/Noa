@@ -229,7 +229,7 @@ impl Board {
         rows: usize,
         now: Instant,
     ) -> Vec<String> {
-        let mut lines = self.header(cols, now);
+        let mut lines = self.header(cols, rows, now);
         if rows >= lines.len() + STRIP_MIN_BODY + 2 {
             lines.push(self.view_strip(cols));
         }
@@ -393,7 +393,7 @@ impl<'a> Worker<'a> {
     }
 
     /// The state's colour; dimmed while the board is offline.
-    pub(super) fn color(self) -> Rgb {
+    pub(super) fn color(self) -> Ink {
         self.board.ink(self.status().color())
     }
 
@@ -653,7 +653,7 @@ pub(super) fn beside(
 /// heavy and in `color` while selected, else light in the border colour.
 pub(super) fn card(
     selected: bool,
-    color: Rgb,
+    color: Ink,
     label: Vec<Piece>,
     body: &[Vec<Piece>],
     cols: usize,

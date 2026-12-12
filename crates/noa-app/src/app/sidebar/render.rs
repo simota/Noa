@@ -5,7 +5,7 @@ use super::*;
 const SIDEBAR_CARD_RULE_HEIGHT: f32 = 1.0;
 const SIDEBAR_CARD_RULE_BORDER_MIX: f32 = 0.34;
 const SIDEBAR_CARD_STATIC_FILL_OPACITY: f32 = 0.0;
-const SIDEBAR_CARD_FLASH_FILL_OPACITY: f32 = 1.0;
+const SIDEBAR_CARD_FILLED_OPACITY: f32 = 1.0;
 const SIDEBAR_PROGRESS_HEIGHT: f32 = 3.0;
 const SIDEBAR_PROGRESS_INSET_X: f32 = 5.0;
 
@@ -57,9 +57,9 @@ fn sidebar_model_has_progress(model: &SidebarDrawModel) -> bool {
             .is_some_and(|card| card.progress_bar.is_some())
 }
 
-fn sidebar_card_fill_opacity(flash_fill: bool) -> f32 {
-    if flash_fill {
-        SIDEBAR_CARD_FLASH_FILL_OPACITY
+fn sidebar_card_fill_opacity(filled: bool) -> f32 {
+    if filled {
+        SIDEBAR_CARD_FILLED_OPACITY
     } else {
         SIDEBAR_CARD_STATIC_FILL_OPACITY
     }
@@ -434,6 +434,23 @@ enum SidebarCardFrame {
     Resting,
     Selected,
     Attention,
+}
+
+/// The style every sidebar card composites with: the current card (a
+/// `selected` placement) is outlined in the theme accent, held to the 3:1
+/// non-text floor on every card ground ([`SidebarInk`]), at the shared
+/// [`RING_SELECTED`](crate::chrome::RING_SELECTED) width. Its fill alone is
+/// too close to the resting row to tell the current session apart.
+fn sidebar_card_style(panel_bg: Rgb, scale: f32) -> CardStyle {
+    CardStyle {
+        background: chrome().surface_rgba(sidebar_card_bg(panel_bg)),
+        border_color: [0.0; 4],
+        focus_color: rgb_to_rgba(SidebarInk::on(panel_bg).ring),
+        corner_radius: 0.0,
+        border_width: 0.0,
+        focus_width: (crate::chrome::RING_SELECTED * scale).round().max(1.0),
+        focus_glow_width: 0.0,
+    }
 }
 
 fn sidebar_card_frame(selected: bool, attention: bool) -> SidebarCardFrame {
@@ -1024,15 +1041,7 @@ fn draw_sidebar_cards(
         return;
     }
     let panel_bg = active_theme(&gpu.theme, &gpu.preview_theme).default_bg;
-    let card_style = CardStyle {
-        background: chrome().surface_rgba(sidebar_card_bg(panel_bg)),
-        border_color: [0.0; 4],
-        focus_color: [0.0; 4],
-        corner_radius: 0.0,
-        border_width: 0.0,
-        focus_width: 0.0,
-        focus_glow_width: 0.0,
-    };
+    let card_style = sidebar_card_style(panel_bg, model.scale);
 
     // Every fully-visible card has the same height (`card_h`), so its status
     // rail uses one reusable solid-color scratch. Geometry varies by category.
@@ -1091,15 +1100,14 @@ fn draw_sidebar_cards(
             card_size,
             card_draw.grid,
             card_draw.bg,
-            sidebar_card_fill_opacity(card_draw.flash_fill),
+            sidebar_card_fill_opacity(card_draw.filled),
             &card_draw.runs,
         );
-        // Attention keeps the same flat row treatment as Selected; the red
-        // indicator/label/status rail carry urgency without an outline seam.
-        let selected = matches!(
-            sidebar_card_frame(card_draw.selected, card_draw.attention),
-            SidebarCardFrame::Selected | SidebarCardFrame::Attention
-        );
+        // Only the current card is outlined. Attention keeps the flat row
+        // treatment; its bold red word, indicator and solid rail carry the
+        // urgency without a second outline competing with the current one.
+        let selected = sidebar_card_frame(card_draw.selected, card_draw.attention)
+            == SidebarCardFrame::Selected;
         pipeline.overlay_texture_cards_clipped(
             &gpu.device,
             &gpu.queue,
@@ -1371,15 +1379,7 @@ fn draw_sidebar_drag(
         return;
     };
     let panel_bg = active_theme(&gpu.theme, &gpu.preview_theme).default_bg;
-    let card_style = CardStyle {
-        background: chrome().surface_rgba(sidebar_card_bg(panel_bg)),
-        border_color: [0.0; 4],
-        focus_color: [0.0; 4],
-        corner_radius: 0.0,
-        border_width: 0.0,
-        focus_width: 0.0,
-        focus_glow_width: 0.0,
-    };
+    let card_style = sidebar_card_style(panel_bg, model.scale);
     let theme = active_theme(&gpu.theme, &gpu.preview_theme);
     let progress_view = gpu
         .chrome_textures
@@ -1538,7 +1538,7 @@ mod tests {
                 rect: SidebarRect::new(8, 40, 216, 120),
                 grid: GridSize { cols: 24, rows: 8 },
                 bg: Rgb::new(10, 11, 12),
-                flash_fill: false,
+                filled: false,
                 selected: true,
                 attention: false,
                 status_rail: None,
@@ -1574,6 +1574,72 @@ mod tests {
         }
     }
 
+    /// The chrome palette `select_palette` installs for `theme`, built
+    /// without touching the process-wide active palette.
+    // SB-9: every sidebar ink — chrome text, status hues, agent brands and
+    // project-icon tints — reads at 4.5:1 on every ground a card shows, and
+    // the current card's outline clears the 3:1 non-text floor, in every
+    // bundled theme, light and dark, at every glass level, with the palette
+    // the app installs (R-7).
+    #[test]
+    fn every_bundled_theme_sidebar_ink_clears_the_contrast_floor() {
+        for ((name, _), level) in noa_theme::THEMES
+            .iter()
+            .flat_map(|theme| noa_config::GlassLevel::ALL.map(|level| (theme, level)))
+        {
+            let theme = crate::theme::resolve_theme(Some(name));
+            let chrome = crate::chrome::palette_for(&theme, level);
+            let ink = SidebarInk::derive(theme.default_bg, chrome);
+            let grounds = sidebar_card_grounds(theme.default_bg, chrome);
+            let text = [
+                ("fg", ink.fg),
+                ("dim", ink.dim),
+                ("accent", ink.accent),
+                ("blue", ink.blue),
+                ("green", ink.green),
+                ("yellow", ink.yellow),
+                ("red", ink.red),
+                ("claude", ink.claude),
+                ("codex", ink.codex),
+                ("agy", ink.agy),
+                ("rust", ink.rust),
+                ("node", ink.node),
+                ("terraform", ink.terraform),
+                ("go", ink.go),
+                ("python", ink.python),
+                ("git", ink.git),
+            ];
+            let worst = |color: Rgb| {
+                grounds
+                    .iter()
+                    .map(|&ground| noa_render::contrast_ratio(color, ground))
+                    .fold(f32::INFINITY, f32::min)
+            };
+            // Where no colour reaches the floor on every ground (a saturated
+            // mid-tone background), the ink must be the best there is.
+            let best = worst(Rgb::new(0, 0, 0)).max(worst(Rgb::new(0xff, 0xff, 0xff)));
+            for (role, color) in text {
+                let ratio = worst(color);
+                assert!(
+                    ratio >= 4.5 || ratio >= best - 0.01,
+                    "{name} {level:?}: {role} {ratio:.2} (best {best:.2})"
+                );
+            }
+            let ratio = worst(ink.ring);
+            assert!(ratio >= 3.0, "{name} {level:?}: selection ring {ratio:.2}");
+        }
+    }
+
+    // SB-1: the current card is outlined, nothing else is.
+    #[test]
+    fn the_current_card_carries_a_visible_outline() {
+        let style = sidebar_card_style(Rgb::new(0x1e, 0x1e, 0x1e), 2.0);
+        assert!(style.focus_width >= 1.0, "{}", style.focus_width);
+        assert_eq!(style.focus_color[3], 1.0);
+        assert_eq!(style.border_width, 0.0);
+        assert_eq!(style.focus_glow_width, 0.0);
+    }
+
     #[test]
     fn attention_frame_does_not_override_selected_sidebar_card() {
         assert_eq!(sidebar_card_frame(false, false), SidebarCardFrame::Resting);
@@ -1588,10 +1654,7 @@ mod tests {
             sidebar_card_fill_opacity(false),
             SIDEBAR_CARD_STATIC_FILL_OPACITY
         );
-        assert_eq!(
-            sidebar_card_fill_opacity(true),
-            SIDEBAR_CARD_FLASH_FILL_OPACITY
-        );
+        assert_eq!(sidebar_card_fill_opacity(true), SIDEBAR_CARD_FILLED_OPACITY);
         assert_eq!(sidebar_card_fill_opacity(false), 0.0);
         assert_eq!(sidebar_card_fill_opacity(true), 1.0);
     }
@@ -1743,7 +1806,7 @@ mod tests {
         let mut changed_hover = model.clone();
         changed_hover.new_button_hover = true;
         let mut changed_flash = model.clone();
-        changed_flash.cards[0].flash_fill = true;
+        changed_flash.cards[0].filled = true;
         let mut changed_text = model;
         changed_text.runs[0].text.push_str(" changed");
 

@@ -3,16 +3,20 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod alert;
     pub mod controls;
+    pub mod destructive;
     pub mod emphasis;
     pub mod header;
     pub mod link;
     pub mod look;
     pub mod readonly;
     pub mod status;
+    pub mod tag;
     pub mod text;
     pub mod toast;
 }
@@ -39,7 +43,7 @@ use crate::live::{Link, Snapshot};
 use crate::ui::Competition;
 
 const USAGE: &str = "usage: competition [--demo [--start | --held | --judges] | --session=DIR] \
-                     [--snapshot=FILE.png [--size=WxH]]\n       \
+                     [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y]]\n       \
                      competition --check=ENTRY_DIR [--out=DIR]\n  \
                      the live competition by default; \
                      --demo shows a canned multi-round competition \
@@ -49,7 +53,7 @@ const USAGE: &str = "usage: competition [--demo [--start | --held | --judges] | 
                      --session shows the competition stored in DIR \
                      (<data>/noa/competitions/comp-*) read-only; \
                      --check runs the snapshot check a submission gets (viewer copy, \
-                     screenshots, manifest) on ENTRY_DIR";
+                     screenshots, manifest) on ENTRY_DIR\n  --keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
 const DEFAULT_SIZE: (u32, u32) = (1440, 900);
 const SNAPSHOT_SCALE: f32 = 2.0;
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(3);
@@ -133,11 +137,12 @@ fn render_snapshot(
     path: &PathBuf,
     screen: &mut dyn Screen,
     size: (u32, u32),
+    script: &keys::Script,
 ) -> Result<(), String> {
     let mut headless = Headless::new_or_software();
     let mut text = TextStore::new(Default::default());
     let viewport = Size::new(size.0 as f32, size.1 as f32);
-    screen.prepare(viewport, &mut text);
+    script.run(screen, &mut text, viewport);
     headless
         .render_screen(screen, &mut text, size, SNAPSHOT_SCALE)
         .map_err(|e| e.to_string())?
@@ -175,6 +180,7 @@ fn main() -> Result<(), String> {
     let mut snapshot_path = None;
     let mut demo = false;
     let mut size = DEFAULT_SIZE;
+    let mut script = keys::Script::default();
     let mut check_entry = None;
     let mut check_out = None;
     let mut session_dir = None;
@@ -189,6 +195,8 @@ fn main() -> Result<(), String> {
             check_out = Some(PathBuf::from(path));
         } else if let Some(path) = arg.strip_prefix("--snapshot=") {
             snapshot_path = Some(PathBuf::from(path));
+        } else if script.arg(&arg).map_err(|e| format!("{e}\n{USAGE}"))? {
+            // --keys / --click
         } else if let Some(raw) = arg.strip_prefix("--size=") {
             size = parse_size(raw)?;
         } else if let Some(dir) = arg.strip_prefix("--session=") {
@@ -228,6 +236,12 @@ fn main() -> Result<(), String> {
         return Err(format!("--demo and --session do not go together\n{USAGE}"));
     }
 
+    script
+        .needs_snapshot(keys::Shot {
+            snapshot: snapshot_path.is_some(),
+            demo,
+        })
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     if let Some(path) = snapshot_path {
         let mut screen = if demo && start_view {
             Competition::demo_start()
@@ -242,7 +256,7 @@ fn main() -> Result<(), String> {
         } else {
             Competition::of_snapshot(first_live_snapshot()?)
         };
-        render_snapshot(&path, &mut screen, size)?;
+        render_snapshot(&path, &mut screen, size, &script)?;
         println!("wrote {}", path.display());
         return Ok(());
     }

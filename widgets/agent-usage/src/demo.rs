@@ -86,7 +86,7 @@ pub fn sources(now: Unix) -> Vec<UsageSource> {
             },
             window("codex-7d", "7d", 56.0, (4.2 * D as f64) as i64, 10_080, now),
         ],
-        notes: vec!["クレジット残高 42".into()],
+        notes: vec!["クレジット残高 42 クレジット".into()],
         last_updated: Some(now - 95),
         state: SourceState::Ok,
         origin: Origin::Live,
@@ -1043,8 +1043,8 @@ mod tests {
         assert!(matches!(s[2].aged_state(now), SourceState::Stale { .. }));
         assert!(!s[0].buckets.is_empty() && s[0].spend.is_some());
         assert!(s[1].windows[1].pace_delta(now).unwrap() > 0.10);
-        let (agent, w) = binding_window(&s, now).unwrap();
-        assert_eq!((agent, w.id.as_str()), (Agent::Codex, "codex-7d"));
+        let p = binding_window(&s, now).unwrap();
+        assert_eq!((p.agent, p.window.id.as_str()), (Agent::Codex, "codex-7d"));
     }
 
     #[test]

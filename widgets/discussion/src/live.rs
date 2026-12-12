@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
@@ -180,6 +180,7 @@ fn start_with(
         notices: notice_tx,
         history: history_tx,
         wake: wake.clone(),
+        listing: Arc::new(AtomicU64::new(0)),
     };
     out.start_view(root.as_deref());
     std::thread::Builder::new()
@@ -205,6 +206,9 @@ struct Out {
     notices: Sender<String>,
     history: Sender<Arc<Vec<Summary>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// How many lists the start view was sent: a second look at one sends
+    /// nothing once a newer one went.
+    listing: Arc<AtomicU64>,
 }
 
 impl Out {
@@ -223,12 +227,32 @@ impl Out {
             }
             None => Vec::new(),
         };
-        let _ = self.history.send(Arc::new(listed));
+        let running = listed.iter().any(|s| s.running);
+        let listed = Arc::new(listed);
+        let _ = self.history.send(listed.clone());
         let _ = self.snapshots.send(Snapshot {
             link: Link::Connecting,
             session: None,
         });
         (self.wake)();
+        // A lock seen once may be a starting child's for an instant: those
+        // listed as running are looked at again off this thread, and the
+        // list sent again if one was not, unless a newer list went since.
+        let listing = self.listing.fetch_add(1, Ordering::SeqCst) + 1;
+        if running {
+            let out = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("discussion-history-settle".into())
+                .spawn(move || {
+                    let mut listed = Vec::clone(&listed);
+                    if discussion::store::settle_running(&mut listed)
+                        && out.listing.load(Ordering::SeqCst) == listing
+                    {
+                        let _ = out.history.send(Arc::new(listed));
+                        (out.wake)();
+                    }
+                });
+        }
     }
 }
 
@@ -775,6 +799,37 @@ mod tests {
         assert_eq!(listed.len(), 2);
         let back = snapshot_within(&channel, Duration::from_secs(1)).unwrap();
         assert!(back.session.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_discussion_locked_for_an_instant_at_listing_is_listed_again_as_not_running() {
+        let root = temp_root("listed-instant");
+        let dir = stored(&root, "disc-1", false);
+        // A child being started elsewhere holds the log for a moment.
+        let child = std::fs::File::open(dir.join(discussion::store::EVENTS_FILE)).unwrap();
+        child.lock().unwrap();
+        let exec = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(child);
+        });
+        let channel = start_with(
+            Some(root.clone()),
+            || {},
+            None,
+            |s| runner::spawn_session(s, || {}),
+        );
+        let first = channel
+            .history
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert!(first[0].running, "the first look is fooled");
+        let again = channel
+            .history
+            .recv_timeout(discussion::store::LOCK_GRACE + Duration::from_secs(1))
+            .expect("listed again");
+        assert!(!again[0].running);
+        exec.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -113,14 +113,14 @@ Each use is kept per (UTC hour, skill, session key, project) with its count and 
 1. `widgets/agent-usage` is a crate of its own (`[workspace]` in its manifest, its own `Cargo.lock`), binary `agent-usage`, library `agent_usage` (everything but the UI). Dependencies: `noa-gpui-platform 0.2.1` (`native`), `noa-gpui-core`, `noa-gpui-scene`, `noa-gpui-text` (0.2.1), `serde` (derive), `serde_json`, `libc`, `dirs = "6"`; macOS `objc2-foundation` (title locale, as the others); dev `tempfile = "3"`. No `noa-ipc`: the widget needs neither the control server nor `server-enable`.
 2. Noa: `AppCommand::OpenAgentUsage`, menu id `noa.view.open-agent-usage`, action `agent-usage.open`, palette title "Open Agent Usage", description "Show Claude Code, Codex and Antigravity usage limits and statistics in a window of its own.", category View; macOS View menu item "Agent Usage" after "Review"; `helper_program::AGENT_USAGE = { title: "Agent Usage", bundled: "Noa Agent Usage", crate_name: "agent-usage" }`, no launch arguments. Not found / not started / exited with an error → the existing toast path (`open_helper_program`).
 3. `scripts/bundle-macos.sh` builds it and copies `$TARGET_DIR/agent-usage` to `Contents/Helpers/Noa Agent Usage`, with the same `[ -x ]` check. `scripts/package-linux.sh` is unchanged (it ships no widget).
-4. Window: title "Noa · エージェント使用量" for a Japanese locale, else "Noa · Agent Usage" (the dashboard's `title` rule); `AppOptions::new("Noa Agent Usage")`, 1280 × 860. Two tabs: 制限 (limits) and 統計 (statistics). UI labels are Japanese like the other widgets, the reset and over-pace notation included (`残り3時間08分`, `11/28(金)まで`, `ペース超過 +27%`).
+4. Window: title "Noa · エージェント使用量" for a Japanese locale, else "Noa · Agent Usage" (the dashboard's `title` rule); `AppOptions::new("Noa Agent Usage")`, 1280 × 860, at least 720 × 640. Two tabs: 制限 (limits) and 統計 (statistics). UI labels are Japanese like the other widgets, the reset and over-pace notation included (`3時間08分後`, `11/28(金)` under a "リセット" heading, `ペース超過 +27%`).
 
 ### L1-2. Limits view (AC2)
 
-1. One card per agent in the fixed order Claude Code, Codex, Antigravity. Header: name, plan (`Max`, `Pro`, … capitalised from `subscriptionType` / `planType`; none for agy), state mark, and "N分前に取得" / "updated 2m ago". The account e-mail is not shown (screenshots get shared).
-2. One row per window: label (`5h`, `7d`, `Spark 5h`, `Gemini 5h`, `Claude/GPT 7d`), a gauge filled to used % in the severity colour with the pace tick (▽ at `elapsed_fraction`, omitted when the window length or reset is unknown), `NN%`, the reset (`残り48分` / `残り3時間08分` / `11/28(金)まで` / `リセット済み` / `—`), and under it "ペース超過 +N% · このペースだと11/27(木)に上限" when over pace. Claude `weekly_scoped` limits are rows under the 7d row (indented, no pace: they carry no window length). A spend allowance (Claude credits, Codex spend) is a last row with `$79.71`-style detail and no pace tick. Codex notes (limit reached, free resets, credit balance) and agy's "デスクトップアプリ・SDK と共有の枠です" go under the rows.
-3. Above the cards, a summary line: the window that runs out first among current (non-stale) sources by `projected_exhaustion`, e.g. "Codex 7d 56% · このペースだと11/28(金)に上限", else "このペースで上限に達する枠はありません"; nothing current → "現在値なし".
-4. Stale: the card's rows and gauges are drawn at 50 % opacity colours (`Role::TextSecondary` instead of severity), the state mark is an outline, and the header says "古い値 · 12分前" with the reason (note) on the next line. An error with no earlier value: the card shows only the reason ("agy が見つかりません（Antigravity CLI をインストールしてください）", "トークンの期限が切れています（Claude Code を起動すると更新されます）", "codex app-server を起動できません", …). Unconfigured (CLI absent and no log fallback): "未設定" and how to set it up.
+1. One card per agent the agent filter shows, in the fixed order Claude Code, Codex, Antigravity. Header: name (in the agent's series colour), plan (`Max`, `Pro`, … capitalised from `subscriptionType` / `planType`; none for agy), state mark, and "N分前に取得" / "updated 2m ago". The account e-mail is not shown (screenshots get shared).
+2. One row per window: label (`5h`, `7d`, `Spark 5h`, `Gemini 5h`, `Claude/GPT 7d`), a gauge filled to used % in the severity colour (made at least 3:1 on the theme) with the pace tick (▽ at `elapsed_fraction` when the value was read, omitted when the window length or reset is unknown), `NN%` under a "使用" heading, the reset under a "リセット" heading (`48分後` / `3時間08分後` / `11/28(金)` / `リセット済み` / `—`), and under it "ペース超過 +N% · このペースだと11/27(木)に上限" when over pace. Pace, severity and forecast are those the value had when it was read (`last_updated`): the forecast is an absolute time derived once from that time, the value and the window, so an old value's forecast does not slide later as the clock runs; only the "N時間後" wording uses the current time, and a forecast time already past reads "このペースだと13:05に上限に達した見込み". Claude `weekly_scoped` limits are rows under the 7d row (indented, no pace: they carry no window length). A spend allowance (Claude credits, Codex spend) is a last row with "使用額 $79.71"-style detail and no pace tick. One line under the cards explains the bar and its ▼. Each gauge is a progress indicator for assistive technology, named with its agent, window, use, reset and pace. Codex notes (limit reached, free resets, credit balance) and agy's "デスクトップアプリ・SDK と共有の枠です" go under the rows.
+3. Above the cards, a summary line: the window that runs out first among the current (non-stale) sources the filter shows, by the absolute time each runs out (`Projection::at`, from when its value was read), e.g. "Codex 7d 56% · このペースだと11/28(金)に上限", else "このペースで上限に達する枠はありません"; nothing current → "現在値なし". Under it: when a shown source is stale, "取得できた値のみで判定" with the stale window that would run out sooner at its old pace, else the stale sources' names; when the filter hides the window that runs out first overall, that window; and a tag per shown source with no value that needs a person ("Codex 取得失敗", "Antigravity 未設定").
+4. Stale: the card's labels and percentages are muted text (opaque) and its gauges are filled in the muted colour, the state mark is an outline, and the header says "古い値 · 12分前" with the reason (note) on the next line. An error: a critical "取得失敗" tag in the header; with no earlier value the card shows only the reason ("agy が見つかりません（Antigravity CLI をインストールしてください）", "トークンの期限が切れています（Claude Code を起動すると更新されます）", "codex app-server を起動できません", …). Unconfigured (CLI absent and no log fallback): a warning "未設定" tag and how to set it up.
 5. Codex falls back to the newest rollout's `token_count.rate_limits` when `codex` is missing or the app-server fails: the card shows those windows with "ログから · 3時間前" and stale styling once past `stale_after`.
 6. Each source runs on its own thread; a failure, a hang (timeouts above) or a dead thread affects only its card (a disconnected channel turns it into `Error("internal error")`). Refresh: automatic per L1-2 rules, plus 更新 (button, `R`) which asks every source at once.
 7. Every successful, fresh sample of every window is offered to the history store (L1-4.5).
@@ -139,7 +139,7 @@ Each use is kept per (UTC hour, skill, session key, project) with its count and 
 2. モデル別シェア: one horizontal 100 % bar split by model (token share), with a legend of model, tokens and percent; models under 2 % fold into "その他". Custom `ShareBar` widget.
 3. 時間帯ヒートマップ: 7 rows (月–日) × 24 columns (0–23 local), cell = turns + messages in that slot for the period, colour scaled to the maximum cell, with row/column labels and the max in a caption. Custom `Heatmap` widget.
 4. 累積トレンド: line chart of cumulative tokens per agent over the period's days (`Chart::line`).
-5. 制限の推移: line chart of used % (0–100 fixed range) over the period for every window seen in the history file, one series per window (`Claude 5h`, `Codex 7d`, …); a gap of more than 2 × the poll interval breaks the line (`NAN`).
+5. 制限の推移: one line chart per window kind (5時間枠, 7日枠, then any other; side by side where two fit) of used % (0–100 fixed range) over the period, for every window of the agents the filter shows seen in the history file, one series per window (`Claude 5h`, `Codex 7d`, …) in its agent's series colour (a second window of the same agent in a chart takes a free hue); a gap of more than 2 × the poll interval breaks the line (`NAN`). These charts are drawn by the widget (`ui/history_chart.rs`), not the toolkit `Chart`, whose text is a fixed 11 pt: legend, value axis, time axis and readout are in the Note role at the text scale. As with `Chart`, a legend entry (a click, or its digit while the chart is focused) shows or hides its line, and hovering or ←/→/Home/End inspect a time, whose values a readout lists; time labels that would touch are left out. Agent colours in every chart, share bar and legend are the shared series colours (`chrome::series`), readable on every ground of the theme; the heatmap uses the theme accent. The heatmap and share bar expose a spoken summary.
 6. The history file is `<data dir>/noa/agent-usage/limits.jsonl`, one `LimitSample` per line, appended with `O_APPEND` (lines < 512 bytes, so concurrent writers do not interleave). A sample is written only when the window's value is fresh (`SourceState::Ok`, `Origin::Live`) and either 5 min have passed since that window's last sample or its used % changed by ≥ 1 point. At start, samples older than 400 days are dropped by rewriting the file (temp file + rename) when more than 10 % of it is old.
 
 ### L1-5. Headless rendering (AC5)
@@ -205,8 +205,10 @@ pub struct UsageWindow { pub id: String, pub label: String, pub used_percent: f6
 impl UsageWindow {
     pub fn elapsed_fraction(&self, now: Unix) -> Option<f64>;
     pub fn pace_delta(&self, now: Unix) -> Option<f64>;
-    pub fn projected_exhaustion(&self, now: Unix) -> Option<Unix>;
-    pub fn severity(&self, now: Unix) -> Severity;   // from used %, escalated over pace
+    // When the pace the value had at `observed` (when it was read) reaches 100 %;
+    // None once the known reset has passed by `now`.
+    pub fn projected_exhaustion(&self, observed: Unix, now: Unix) -> Option<Unix>;
+    pub fn severity(&self, observed: Unix) -> Severity;   // from used %, escalated over pace
 }
 pub struct UsageBucket { pub id: String, pub label: String, pub used_percent: f64 }
 pub struct UsageSpend  { pub label: String, pub used_percent: f64, pub detail: String }
@@ -219,19 +221,25 @@ impl UsageSource {
     pub fn placeholder(agent: Agent) -> Self;           // Unconfigured, no windows
     pub fn aged_state(&self, now: Unix) -> SourceState; // Ok → Stale by age or rollover
     pub fn is_current(&self, now: Unix) -> bool;
+    pub fn observed_at(&self, now: Unix) -> Unix;        // last_updated, else now
+    pub fn projections(&self, now: Unix) -> impl Iterator<Item = Projection<'_>>;
 }
+pub struct Projection<'a> { pub agent: Agent, pub window: &'a UsageWindow, pub observed: Unix, pub at: Unix }
+impl Projection<'_> { pub fn runs_out_before(&self, other: &Projection) -> bool; } // at, active, used, id
+pub fn first_to_run_out<'a>(p: impl IntoIterator<Item = Projection<'a>>) -> Option<Projection<'a>>;
 pub enum Severity { Normal, Caution, Warning, Critical }  // <60, <80, <95, ≥95
 pub const OVER_PACE_THRESHOLD: f64 = 0.10;
-pub fn binding_window(sources: &[UsageSource], now: Unix) -> Option<(Agent, &UsageWindow)>;
+pub fn binding_window(sources: &[UsageSource], now: Unix) -> Option<Projection<'_>>;
 
 #[derive(Serialize, Deserialize)]
 pub struct LimitSample { pub ts: Unix, pub agent: Agent, pub window_id: String, pub label: String,
     pub used_percent: f64, pub resets_at: Option<Unix>, pub window_minutes: Option<i64> }
 
 pub mod format {   // all take a Tz for local dates
-    pub fn resets_in(at: Option<Unix>, now: Unix, tz: &dyn Tz) -> String;   // "残り48分" …
-    pub fn over_pace(w: &UsageWindow, now: Unix) -> Option<String>;          // "ペース超過 +27%"
-    pub fn exhaustion(w: &UsageWindow, now: Unix, tz: &dyn Tz) -> Option<String>;
+    pub fn resets_in(at: Option<Unix>, now: Unix, tz: &dyn Tz) -> String;   // "48分後" …
+    pub fn over_pace(w: &UsageWindow, observed: Unix) -> Option<String>;     // "ペース超過 +27%"
+    pub fn exhaustion(w: &UsageWindow, observed: Unix, now: Unix, tz: &dyn Tz) -> Option<String>;
+    pub fn moment(at: Unix, now: Unix, tz: &dyn Tz) -> String;              // "13:05" / "11/23(月) 13:05"
     pub fn relative(at: Option<Unix>, now: Unix) -> String;                  // "12秒前"
     pub fn percent(v: f64) -> String;                                        // half away from zero
 }

@@ -1,14 +1,16 @@
 //! The footer keeps the current state and next step in view. Result tools
 //! and less frequent controls share an expandable panel above it.
 
+use noa_gpui_core::WidgetId;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Container, ControlSize, Switch, Tone};
+use noa_gpui_core::widgets::{Container, ControlSize, Label, Switch, Tone};
 use noa_gpui_text::TextStore;
 
 use super::{
     Action, Discussion, EXTEND_BY, Link, Source, caption, clear_children, note, phase_label,
 };
 use crate::chrome::controls::control_size;
+use crate::chrome::destructive;
 use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::link;
 use crate::chrome::look::{Look, state_mark};
@@ -86,6 +88,9 @@ impl Discussion {
             Container::wrapping_row(8.0, 6.0).align_items(AlignItems::CENTER),
         );
         caption(&mut self.tree, controls, "議論");
+        if self.hold_in_tools.is_some() && !session.closed && !read_only {
+            self.insert_hold(controls, session.hold);
+        }
         // A completed stored session can resume with more rounds; a
         // one-off snapshot cannot start the runner needed to do that.
         if session.extendable().is_ok() && (!read_only || (session.closed && navigates)) {
@@ -107,8 +112,14 @@ impl Discussion {
             if session.closed {
                 let close = self.tree.insert(
                     Some(controls),
-                    small("ペインをすべて閉じる")
-                        .tooltip("司会とパネリストのペインを Noa でまとめて閉じます"),
+                    destructive::button(super::CLOSE_PANES_LABEL)
+                        .control_size(ControlSize::Small)
+                        .tooltip("司会とパネリストのペインを Noa でまとめて閉じ、中のエージェントを終了します。確認が出ます"),
+                );
+                destructive::set_armed(&mut self.tree, close, false);
+                self.tree.set_accessible_label(
+                    close,
+                    "司会とパネリストのペインをすべて閉じ、エージェントを終了する（確認あり）",
                 );
                 self.actions.push((close, Action::ClosePanes));
             } else {
@@ -159,6 +170,61 @@ impl Discussion {
                 Status::Publish(PublishState::Pending) => {}
             };
         }
+    }
+
+    /// The hold switch with its caption, in `parent`; returns the row.
+    fn insert_hold(&mut self, parent: WidgetId, hold: bool) -> WidgetId {
+        let row = self.tree.insert(
+            Some(parent),
+            Container::row()
+                .align_items(AlignItems::CENTER)
+                .gap(crate::appearance::space(6.0)),
+        );
+        caption(&mut self.tree, row, "ラウンドごとに停止");
+        let switch = self.tree.insert(
+            Some(row),
+            Switch::new(hold).control_size(control_size(ControlSize::Small)),
+        );
+        self.tree
+            .set_accessible_label(switch, super::hold_label(hold));
+        self.actions.push((switch, Action::SetHold(!hold)));
+        row
+    }
+
+    /// Whether the status bar shows less than its current state: the notice
+    /// (round and phase) or the presence sentence cut short.
+    fn status_cut(&self) -> bool {
+        [self.status.notice, self.status.sentence]
+            .into_iter()
+            .filter_map(|id| self.tree.get::<Label>(id))
+            .any(|label| label.shown_text() != label.text())
+    }
+
+    /// Keeps the status bar's state whole after a layout at `width`: when
+    /// the trailing controls leave it too little room, the hold switch (a
+    /// setting, not the next step) moves into the 操作 panel, and comes
+    /// back once the window is wide enough for it again. True when it moved
+    /// and the screen was rebuilt.
+    pub(super) fn fit_status(&mut self, width: f32, text: &mut TextStore) -> bool {
+        match self.hold_in_tools {
+            None => {
+                let Some(row) = self.status_hold else {
+                    return false;
+                };
+                if !self.status_cut() {
+                    return false;
+                }
+                let room = self.tree.layout(row).map_or(0.0, |l| l.rect.width)
+                    + crate::appearance::space(8.0);
+                self.hold_in_tools = Some(width + room);
+            }
+            // As wide as the bar was with the switch moved out, plus the
+            // switch: what fitted then fits with it back.
+            Some(back_at) if width >= back_at => self.hold_in_tools = None,
+            Some(_) => return false,
+        }
+        self.rebuild(text);
+        true
     }
 
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
@@ -241,21 +307,13 @@ impl Discussion {
             Some(&presence),
             &notice.join(" · "),
         );
+        self.status_hold = None;
         if !session.closed && !self.read_only() {
-            let hold = self.tree.insert(
-                Some(self.status_trailing),
-                Container::row()
-                    .align_items(AlignItems::CENTER)
-                    .gap(crate::appearance::space(6.0)),
-            );
-            caption(&mut self.tree, hold, "ラウンドごとに停止");
-            let switch = self.tree.insert(
-                Some(hold),
-                Switch::new(session.hold).control_size(control_size(ControlSize::Small)),
-            );
-            self.tree
-                .set_accessible_label(switch, super::hold_label(session.hold));
-            self.actions.push((switch, Action::SetHold(!session.hold)));
+            // In the bar unless the bar is too short for it and the state
+            // beside it (see `Discussion::fit_status`).
+            if self.hold_in_tools.is_none() {
+                self.status_hold = Some(self.insert_hold(self.status_trailing, session.hold));
+            }
             if session.waits_to_continue() {
                 let go = self.tree.insert(
                     Some(self.status_trailing),
@@ -266,7 +324,12 @@ impl Discussion {
                 self.actions.push((go, Action::Continue));
             }
         }
-        if let (false, Link::Stored(dir), true) = (session.closed, &self.link, self.navigates()) {
+        if let (false, Link::Stored(dir), true, false) = (
+            session.closed,
+            &self.link,
+            self.navigates(),
+            self.stored_running,
+        ) {
             let resume = self.tree.insert(
                 Some(self.status_trailing),
                 button("再開", Emphasis::Primary)
@@ -288,10 +351,18 @@ impl Discussion {
         }
         let tools = self.tree.insert(
             Some(self.status_trailing),
-            button("操作", Emphasis::Normal)
-                .selected(self.tools_open)
-                .control_size(ControlSize::Small)
-                .tooltip("結果のコピー・書き出し、実装の依頼、ラウンドの追加など"),
+            // Open or not is said in words: a selected look would read as a
+            // second accent-filled action beside the next step.
+            button(
+                if self.tools_open {
+                    "操作を閉じる"
+                } else {
+                    "操作"
+                },
+                Emphasis::Normal,
+            )
+            .control_size(ControlSize::Small)
+            .tooltip("結果のコピー・書き出し、実装の依頼、ラウンドの追加など"),
         );
         self.tree.set_accessible_label(
             tools,

@@ -44,10 +44,13 @@ pub(crate) struct NativeOverlayCache {
     /// Last announced selection label while the command palette is open
     /// (`None` while closed).
     pub(super) palette_ax: Option<Option<String>>,
-    /// Last `(mode, selection_label)` announced while theme/settings is open
+    /// Last `(mode, selection_label, error)` announced while theme/settings is open
     /// (`None` while closed).
-    pub(super) theme_settings_ax:
-        Option<(crate::theme_settings::ThemeSettingsMode, Option<String>)>,
+    pub(super) theme_settings_ax: Option<(
+        crate::theme_settings::ThemeSettingsMode,
+        Option<String>,
+        Option<String>,
+    )>,
     /// Last selected `(index, process, location)` while process monitor is
     /// open (`None` while closed). Metric ticks keep this identical so they
     /// never spam VoiceOver announcements.
@@ -137,13 +140,34 @@ pub(crate) fn format_dialog_announcement(message: &str, hint: &str) -> String {
     }
 }
 
-/// Accessible label for a theme row in the Theme picker.
-pub(crate) fn theme_row_ax_label(name: &str, favorite: bool) -> String {
-    if favorite {
-        format!("{name}, Favorite")
-    } else {
-        name.to_string()
+/// Accessible label for a theme row in the Theme picker: the name, then
+/// "Current" for the theme Esc returns to and "Favorite" for a starred one.
+pub(crate) fn theme_row_ax_label(name: &str, favorite: bool, current: bool) -> String {
+    let mut label = name.to_string();
+    if current {
+        label.push_str(", Current");
     }
+    if favorite {
+        label.push_str(", Favorite");
+    }
+    label
+}
+
+/// Accessible label for a settings row: its name and value, then every
+/// state the row shows beside the value — unsaved, refused, or fixed by
+/// Glassmorphism — so VoiceOver hears what the eye sees.
+pub(crate) fn settings_row_ax_label(row: &SettingsRowView) -> String {
+    let mut label = format_ax_item(&row.label, Some(&row.value));
+    if row.invalid {
+        label.push_str(", invalid, will not be saved");
+    } else if row.touched {
+        label.push_str(", unsaved");
+    }
+    if row.glass_managed {
+        label.push_str(", ");
+        label.push_str(crate::theme_settings::GLASS_MANAGED_NOTE);
+    }
+    label
 }
 
 /// Accessible label for a row in the Process Monitor table.
@@ -170,13 +194,12 @@ pub(crate) fn theme_settings_selected_ax_label(vm: &ThemeSettingsViewModel) -> O
         crate::theme_settings::ThemeSettingsMode::Theme => vm
             .themes
             .iter()
-            .find(|(_, highlighted, _)| *highlighted)
-            .map(|(name, _, favorite)| theme_row_ax_label(name, *favorite)),
+            .find(|row| row.highlighted)
+            .map(|row| theme_row_ax_label(&row.name, row.favorite, row.current)),
         crate::theme_settings::ThemeSettingsMode::Settings => {
             vm.settings_visible.iter().copied().find_map(|idx| {
                 let row = vm.rows.get(idx)?;
-                row.selected
-                    .then(|| format_ax_item(&row.label, Some(&row.value)))
+                row.selected.then(|| settings_row_ax_label(row))
             })
         }
     }
@@ -196,6 +219,8 @@ pub(crate) const CARD_PAD_H: f64 = 16.0;
 pub(crate) const ENTRY_ROW_H: f64 = 26.0;
 pub(crate) const HEADER_ROW_H: f64 = 24.0;
 pub(crate) const LIST_PAD_V: f64 = 6.0;
+/// The palette's key legend row under the list (PAL-7).
+pub(crate) const PALETTE_FOOTER_H: f64 = 26.0;
 /// Maximum visible list rows, including headers.
 const PALETTE_CAPACITY: usize = 12;
 pub(crate) const TITLE_PROMPT_WIDTH: f64 = 420.0;
@@ -229,8 +254,8 @@ pub(crate) struct PaletteCardLayout {
 
 impl PaletteCardLayout {
     pub(crate) fn new(pane: PaneRectPt, snapshot: &CommandPaletteSnapshot) -> Self {
-        let capacity = (((pane.h - 24.0 - QUERY_ROW_H - 1.0 - LIST_PAD_V * 2.0) / ENTRY_ROW_H)
-            as usize)
+        let capacity = (((pane.h - 24.0 - QUERY_ROW_H - 1.0 - LIST_PAD_V * 2.0 - PALETTE_FOOTER_H)
+            / ENTRY_ROW_H) as usize)
             .clamp(3, PALETTE_CAPACITY);
         let (offset, shown) =
             overlay_scroll_window(snapshot.rows.len(), snapshot.selected, capacity);
@@ -247,12 +272,17 @@ impl PaletteCardLayout {
                 .sum::<f64>()
                 + LIST_PAD_V * 2.0
         };
-        let card_w = PALETTE_WIDTH.min(pane.w - 32.0).max(280.0);
-        let card_h = (QUERY_ROW_H + 1.0 + list_h).min(pane.h - 24.0);
+        // Never wider than the pane less an 8pt margin each side, so a
+        // narrow pane does not push the card over its neighbours (PAL-5).
+        let card_w = PALETTE_WIDTH
+            .min(pane.w - 32.0)
+            .max(280.0)
+            .min((pane.w - 16.0).max(0.0));
+        let card_h = (QUERY_ROW_H + 1.0 + list_h + PALETTE_FOOTER_H).min(pane.h - 24.0);
         Self {
             card_w,
             card_h,
-            card_x: (pane.w - card_w) / 2.0,
+            card_x: ((pane.w - card_w) / 2.0).max(0.0),
             card_top: (pane.h * 0.14).min(pane.h - card_h).max(8.0),
             offset,
             shown,
@@ -297,13 +327,14 @@ pub(crate) fn theme_settings_caret(
     state: &crate::theme_settings::ThemeSettings,
 ) -> CaretPt {
     use crate::theme_settings::ThemeSettingsMode;
-    let card_w = THEME_SETTINGS_WIDTH.min(pane.w - 32.0).max(320.0);
+    let card_w = theme_settings_card_w(pane.w);
     let settings_total = state.settings_list().len();
     let layout = ThemeSettingsLayout::new(
         pane.h,
         state.mode(),
         state.filtered_len().min(THEME_LIST_ROWS),
         settings_total,
+        state.commit_error().is_some(),
     );
     let card_x = (pane.w - card_w) / 2.0;
     let card_top = (pane.h - layout.card_h) / 2.0;
@@ -506,6 +537,35 @@ impl OverlayColors {
     }
 }
 
+/// How a transient toast is drawn and spoken (OVL-1).
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum ToastTone {
+    /// The live `cols × rows` resize readout: neutral, never announced
+    /// (it changes every drag frame).
+    Readout,
+    /// A confirmation such as the post-save Undo toast: neutral, announced.
+    Notice,
+    /// A failure: danger ink behind a "⚠", announced at high priority.
+    Error,
+}
+
+impl ToastTone {
+    /// The text as drawn and spoken — a failure leads with "⚠" so it is not
+    /// told apart by colour alone.
+    pub(crate) fn display_text(self, text: &str) -> String {
+        match self {
+            ToastTone::Error => format!("\u{26a0} {text}"),
+            ToastTone::Readout | ToastTone::Notice => text.to_string(),
+        }
+    }
+}
+
+/// The widest a toast may be inside a `bounds_w`-point window: 16pt clear of
+/// each edge, so a long message wraps instead of running off-window.
+pub(crate) fn toast_max_width(bounds_w: f64) -> f64 {
+    (bounds_w - 32.0).max(72.0)
+}
+
 /// Windowing shared with the wgpu path's policy: show up to `capacity` rows,
 /// keeping `selected` centered once the list overflows. Returns
 /// `(offset, shown)`.
@@ -521,14 +581,6 @@ pub(crate) fn overlay_scroll_window(
     (offset, capacity)
 }
 
-/// The footer line's emphasis: the muted key hint or the danger-colored
-/// commit error.
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub(crate) enum Tone {
-    Muted,
-    Danger,
-}
-
 /// One settings row's display data (R-1/R-3/R-6): label, current value, the
 /// always-visible [`crate::theme_settings::Liveness`] badge and
 /// [`crate::theme_settings::RestartReason`] note (independent signals, R-3),
@@ -540,6 +592,24 @@ pub(crate) struct SettingsRowView {
     pub(crate) liveness: crate::theme_settings::Liveness,
     pub(crate) restart_reason: crate::theme_settings::RestartReason,
     pub(crate) selected: bool,
+    /// The value is being typed into (head-truncated so the caret shows).
+    pub(crate) editing: bool,
+    /// Save would write this row (SET-2's unsaved mark).
+    pub(crate) touched: bool,
+    /// Save refuses this value (SET-4).
+    pub(crate) invalid: bool,
+    /// `glassmorphism` sets this row; ← / → do nothing (SET-10).
+    pub(crate) glass_managed: bool,
+}
+
+/// One Theme-picker row.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct ThemeRowView {
+    pub(crate) name: String,
+    pub(crate) highlighted: bool,
+    pub(crate) favorite: bool,
+    /// The theme the overlay opened with — what Esc returns to.
+    pub(crate) current: bool,
 }
 
 /// R-33: one representative sample text row, colors resolved to `u8` RGB
@@ -577,8 +647,8 @@ pub(crate) struct ThemeSettingsViewModel {
     /// local hint — [`crate::theme_settings::favorites_chip_label`]).
     pub(crate) favorites_chip: &'static str,
     pub(crate) favorites_only: bool,
-    /// Windowed theme list: (name, highlighted, favorited).
-    pub(crate) themes: Vec<(String, bool, bool)>,
+    /// Windowed theme list.
+    pub(crate) themes: Vec<ThemeRowView>,
     /// ANSI 16 sample swatches (rgb), in palette order.
     pub(crate) ansi_swatches: Vec<(u8, u8, u8)>,
     /// Semantic swatches (fg/bg/cursor/selection), in order.
@@ -607,8 +677,24 @@ pub(crate) struct ThemeSettingsViewModel {
     pub(crate) selected_description: &'static str,
     /// R-7/C-5: whether the post-Reset highlight is still showing.
     pub(crate) reset_flash: bool,
-    /// The footer line: commit error (danger) or the key hint (muted).
-    pub(crate) footer: (String, Tone),
+    /// The footer's key hints; optional ones drop first when narrow.
+    pub(crate) footer: Vec<crate::theme_settings::FooterHintLine>,
+    /// A failed or refused save, drawn on its own wrapping band above the
+    /// footer in the danger tone (SET-4/SET-6) — never in place of it.
+    pub(crate) error: Option<String>,
+    /// The title row's pending-edit count, `None` with nothing unsaved.
+    pub(crate) unsaved: Option<String>,
+}
+
+impl ThemeSettingsViewModel {
+    /// Every footer hint on one line, as announced to VoiceOver.
+    pub(crate) fn footer_line(&self) -> String {
+        self.footer
+            .iter()
+            .map(|hint| format!("{} {}", hint.key, hint.action))
+            .collect::<Vec<_>>()
+            .join("   ")
+    }
 }
 
 /// Rows the theme list shows at once in the native card.
@@ -620,7 +706,16 @@ pub(crate) const THEME_ROW_H: f64 = 24.0;
 pub(crate) const SETTINGS_TOP: f64 = 66.0;
 pub(crate) const SETTINGS_ROW_H: f64 = 23.0;
 pub(crate) const SETTINGS_FOOTER_H: f64 = 34.0;
-pub(crate) const SETTINGS_DESCRIPTION_H: f64 = 19.0;
+/// Two 12pt lines: a description is wrapped, not cut (SET-8).
+pub(crate) const SETTINGS_DESCRIPTION_H: f64 = 34.0;
+/// A failed or refused save's own band above the footer: up to four 12pt
+/// lines, the widgets' alert-band depth, so an OS error is not cut (SET-6).
+pub(crate) const SETTINGS_ERROR_H: f64 = 68.0;
+/// Below this card width the Theme card drops its sample column and the
+/// Settings card its apply-timing column, so names and values keep the room
+/// (SET-1). The terminal itself still previews the highlighted theme, and
+/// the selected row's timing moves into its description line.
+pub(crate) const THEME_SETTINGS_NARROW_W: f64 = 480.0;
 pub(crate) const SETTINGS_SEARCH_H: f64 = 16.0;
 pub(crate) const SETTINGS_SEARCH_TOP: f64 = 46.0;
 
@@ -631,20 +726,27 @@ pub(crate) struct ThemeSettingsLayout {
 }
 
 impl ThemeSettingsLayout {
+    /// `has_error` reserves [`SETTINGS_ERROR_H`] above the footer; the list
+    /// gives up rows for it — down to one when the window is that short —
+    /// rather than the card outgrowing the area it is centred in.
     pub(crate) fn new(
-        pane_h: f64,
+        area_h: f64,
         mode: crate::theme_settings::ThemeSettingsMode,
         theme_rows: usize,
         settings_total: usize,
+        has_error: bool,
     ) -> Self {
         use crate::theme_settings::ThemeSettingsMode;
-        let avail = (pane_h - 24.0).max(240.0);
+        let avail = (area_h - 24.0).max(240.0);
+        let error_h = if has_error { SETTINGS_ERROR_H } else { 0.0 };
+        let floor = if has_error { 1 } else { 3 };
         match mode {
             ThemeSettingsMode::Theme => {
-                let needed =
-                    |rows: usize| THEME_LIST_TOP + rows as f64 * THEME_ROW_H + SETTINGS_FOOTER_H;
+                let needed = |rows: usize| {
+                    THEME_LIST_TOP + rows as f64 * THEME_ROW_H + error_h + SETTINGS_FOOTER_H
+                };
                 let mut list_rows = theme_rows.max(1);
-                while needed(list_rows) > avail && list_rows > 3 {
+                while needed(list_rows) > avail && list_rows > floor {
                     list_rows -= 1;
                 }
                 Self {
@@ -654,21 +756,83 @@ impl ThemeSettingsLayout {
                 }
             }
             ThemeSettingsMode::Settings => {
-                let (settings_rows, card_h) = settings_rows_budget(
+                let (mut settings_rows, _) = settings_rows_budget(
                     settings_total,
                     avail,
                     SETTINGS_TOP,
                     SETTINGS_ROW_H,
-                    SETTINGS_FOOTER_H,
+                    SETTINGS_FOOTER_H + error_h,
                     SETTINGS_DESCRIPTION_H,
                 );
+                let needed = |rows: usize| {
+                    SETTINGS_TOP
+                        + rows as f64 * SETTINGS_ROW_H
+                        + SETTINGS_FOOTER_H
+                        + error_h
+                        + SETTINGS_DESCRIPTION_H
+                };
+                while needed(settings_rows) > avail && settings_rows > floor {
+                    settings_rows -= 1;
+                }
                 Self {
                     list_rows: 0,
                     settings_rows,
-                    card_h,
+                    card_h: needed(settings_rows).min(avail),
                 }
             }
         }
+    }
+}
+
+/// The theme/settings card's width inside an area `area_w` points wide:
+/// the full 660pt card when it fits with a 16pt margin each side, else
+/// the area minus that margin — never wider than the area itself.
+pub(crate) fn theme_settings_card_w(area_w: f64) -> f64 {
+    THEME_SETTINGS_WIDTH
+        .min(area_w - 32.0)
+        .max(240.0)
+        .min(area_w)
+}
+
+/// One Settings row's column geometry at a card `card_w` points wide
+/// (x values relative to the card). At full width this is D-2's fixed
+/// layout (label 20+170, badge 172+70, value from 250); narrower cards
+/// shrink the name column first, and below [`THEME_SETTINGS_NARROW_W`] the
+/// apply-timing badge column gives way (`badge` is `None`) so a value
+/// keeps at least a third of the card (SET-1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SettingsColumns {
+    pub(crate) label_x: f64,
+    pub(crate) label_w: f64,
+    /// `(x, w)` of the right-aligned apply-timing badge, when shown.
+    pub(crate) badge: Option<(f64, f64)>,
+    pub(crate) value_x: f64,
+    pub(crate) value_w: f64,
+}
+
+/// Room each Settings row keeps at its right for the scroll cue.
+pub(crate) const SETTINGS_CUE_W: f64 = 16.0;
+
+pub(crate) fn settings_columns(card_w: f64) -> SettingsColumns {
+    const PAD: f64 = 20.0;
+    const FULL_W: f64 = 560.0;
+    const BADGE_W: f64 = 70.0;
+    let (label_w, badge, value_x) = if card_w >= FULL_W {
+        (170.0, Some((172.0, BADGE_W)), PAD + 230.0)
+    } else if card_w >= THEME_SETTINGS_NARROW_W {
+        let label_w = card_w * 0.26;
+        let badge_x = PAD + label_w + 2.0;
+        (label_w, Some((badge_x, BADGE_W)), badge_x + BADGE_W + 8.0)
+    } else {
+        let label_w = (card_w * 0.36).clamp(96.0, 170.0);
+        (label_w, None, PAD + label_w + 8.0)
+    };
+    SettingsColumns {
+        label_x: PAD,
+        label_w,
+        badge,
+        value_x,
+        value_w: (card_w - PAD - SETTINGS_CUE_W - value_x).max(0.0),
     }
 }
 
@@ -677,8 +841,8 @@ pub(crate) fn theme_settings_view_model(
 ) -> ThemeSettingsViewModel {
     use crate::theme_settings::{
         ATTRIBUTE_CHIP_HINT, Section, SettingsRowKind, Swatch, attribute_chip_segments,
-        contrast_label, favorites_chip_label, footer_text, sample_lines, sample_swatches,
-        settings_row_display_value,
+        contrast_label, favorites_chip_label, footer_hint_list, sample_lines, sample_swatches,
+        settings_row_display_value, unsaved_label,
     };
 
     let total = state.filtered_len();
@@ -686,12 +850,11 @@ pub(crate) fn theme_settings_view_model(
     let (offset, shown) = overlay_scroll_window(total, highlighted, THEME_LIST_ROWS);
     let themes = (offset..offset + shown)
         .filter_map(|idx| {
-            state.filtered_entry(idx).map(|(name, _)| {
-                (
-                    name.to_string(),
-                    idx == highlighted,
-                    state.is_favorite(name),
-                )
+            state.filtered_entry(idx).map(|(name, _)| ThemeRowView {
+                name: name.to_string(),
+                highlighted: idx == highlighted,
+                favorite: state.is_favorite(name),
+                current: name == state.current_theme_name(),
             })
         })
         .collect();
@@ -753,6 +916,10 @@ pub(crate) fn theme_settings_view_model(
                 liveness: state.liveness(*kind),
                 restart_reason: state.restart_reason(*kind),
                 selected: Some(idx) == highlighted_all_index,
+                editing,
+                touched: state.row_touched(*kind),
+                invalid: state.row_is_invalid(*kind),
+                glass_managed: state.row_is_glass_managed(*kind),
             }
         })
         .collect();
@@ -769,10 +936,8 @@ pub(crate) fn theme_settings_view_model(
     let selected_description =
         highlighted_all_index.map_or("", |idx| SettingsRowKind::ALL[idx].description());
 
-    let footer = match footer_text(state.mode(), search_active, state.commit_error()) {
-        (text, true) => (text, Tone::Danger),
-        (text, false) => (text, Tone::Muted),
-    };
+    let unsaved = state.unsaved_count();
+    let footer = footer_hint_list(state.mode(), search_active, unsaved, state.can_save());
 
     ThemeSettingsViewModel {
         mode: state.mode(),
@@ -801,6 +966,8 @@ pub(crate) fn theme_settings_view_model(
         selected_description,
         reset_flash: state.reset_flash_active(std::time::Instant::now()),
         footer,
+        error: state.commit_error().map(str::to_string),
+        unsaved: unsaved_label(unsaved),
     }
 }
 
@@ -885,8 +1052,104 @@ pub(crate) fn process_monitor_view_model(
     }
 }
 
+/// Narrowest a process monitor column is still drawn at.
+const PROCESS_MONITOR_MIN_COLUMN_W: f64 = 40.0;
+
+/// The width a process monitor column at `x`, `w` wide, is drawn at on a
+/// card with `available` points of row: cut to what is left, or `None` when
+/// less than [`PROCESS_MONITOR_MIN_COLUMN_W`] is, so no column runs past
+/// the card.
+pub(crate) fn process_monitor_column_width(x: f64, w: f64, available: f64) -> Option<f64> {
+    let room = available - x;
+    (room >= PROCESS_MONITOR_MIN_COLUMN_W.min(w)).then(|| w.min(room))
+}
+
+/// Where the confirm card's wrapped message and key hint sit (points, from
+/// the card's top) and how tall the card is: the message on as many lines
+/// as it needs, the hint below it, the card growing to hold both — up to
+/// what the pane leaves, where the message gives way first and the hint
+/// keeps its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ConfirmCardGeometry {
+    pub(crate) card_h: f64,
+    pub(crate) message_top: f64,
+    pub(crate) message_h: f64,
+    pub(crate) hint_top: f64,
+    pub(crate) hint_h: f64,
+}
+
+impl ConfirmCardGeometry {
+    const TOP: f64 = 18.0;
+    const GAP: f64 = 12.0;
+    const BOTTOM: f64 = 21.0;
+    const MESSAGE_LINE: f64 = 18.0;
+    const HINT_LINE: f64 = 15.0;
+
+    /// For a message `message_h` and a hint `hint_h` points tall once
+    /// wrapped, in a pane `pane_h` points tall (the card keeps 16pt clear
+    /// above and below). One line of each gives the 84pt card it always was.
+    pub(crate) fn new(message_h: f64, hint_h: f64, pane_h: f64) -> Self {
+        let hint_h = hint_h.max(Self::HINT_LINE);
+        let chrome = Self::TOP + Self::GAP + hint_h + Self::BOTTOM;
+        let room = (pane_h - 32.0 - chrome).max(Self::MESSAGE_LINE);
+        let message_h = message_h.max(Self::MESSAGE_LINE).min(room);
+        let hint_top = Self::TOP + message_h + Self::GAP;
+        Self {
+            card_h: hint_top + hint_h + Self::BOTTOM,
+            message_top: Self::TOP,
+            message_h,
+            hint_top,
+            hint_h,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // A 360pt pane leaves the process monitor card 296pt of row: the
+    // columns past it are dropped, the one it cuts into is narrowed, and no
+    // column ends past the card.
+    #[test]
+    fn process_monitor_columns_stay_inside_a_narrow_card() {
+        let available = 328.0 - 32.0;
+        let columns = [
+            (0.0, 150.0),
+            (150.0, 60.0),
+            (210.0, 80.0),
+            (290.0, 40.0),
+            (330.0, 80.0),
+            (410.0, 180.0),
+        ];
+        let shown: Vec<(f64, f64)> = columns
+            .iter()
+            .filter_map(|&(x, w)| {
+                super::process_monitor_column_width(x, w, available).map(|w| (x, w))
+            })
+            .collect();
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert!(shown.iter().all(|(x, w)| x + w <= available), "{shown:?}");
+        assert_eq!(
+            super::process_monitor_column_width(410.0, 180.0, 800.0 - 32.0),
+            Some(180.0)
+        );
+    }
+
+    // The confirm card grows with its wrapped message instead of cutting
+    // it at the right; one line each keeps the 84pt card; a pane too short
+    // for every line squeezes the message, never the key hint.
+    #[test]
+    fn the_confirm_card_grows_with_a_wrapped_message() {
+        let one = super::ConfirmCardGeometry::new(17.0, 15.0, 600.0);
+        assert_eq!(one.card_h, 84.0);
+        assert_eq!((one.message_top, one.hint_top), (18.0, 48.0));
+        let three = super::ConfirmCardGeometry::new(54.0, 15.0, 600.0);
+        assert_eq!(three.card_h, 84.0 + 36.0);
+        assert!(three.hint_top >= three.message_top + 54.0);
+        let squeezed = super::ConfirmCardGeometry::new(400.0, 30.0, 200.0);
+        assert!(squeezed.card_h <= 200.0 - 32.0, "{squeezed:?}");
+        assert_eq!(squeezed.hint_h, 30.0);
+    }
+
     use super::*;
 
     // R-10: the selected-row background/foreground pair stays legible (WCAG
@@ -902,7 +1165,8 @@ mod tests {
     fn selected_row_and_accent_colors_meet_the_contrast_floor_for_a_real_theme() {
         let theme = crate::theme::resolve_theme(Some("3024 Day"));
         let style = noa_render::OverlayStyle::from_theme(&theme);
-        let colors = OverlayColors::from_style(&style, crate::chrome::palette().dot_red);
+        let colors =
+            OverlayColors::from_style(&style, crate::chrome::overlay_danger(&theme, &style));
 
         const WCAG_AA_LARGE_TEXT_FLOOR: f32 = 3.0;
         let selected_contrast =
@@ -966,8 +1230,88 @@ mod tests {
             crate::theme_settings::ThemeSettingsMode::Settings,
             0,
             3,
+            false,
         );
         assert_eq!((layout.settings_rows, layout.card_h), (rows, height));
+    }
+
+    // SET-1: the card is sized from the pane area beside the sidebar, and
+    // at every width rule 1 names (a 360pt split or a 720pt window with the
+    // 360pt sidebar) a value keeps at least a third of the card; the full
+    // card keeps D-2's absolute layout.
+    #[test]
+    fn settings_columns_keep_values_readable_at_narrow_widths() {
+        let full = settings_columns(theme_settings_card_w(1200.0));
+        assert_eq!((full.label_x, full.label_w), (20.0, 170.0));
+        assert_eq!(full.badge, Some((172.0, 70.0)));
+        assert_eq!(full.value_x, 250.0);
+        for area_w in [360.0, 400.0, 512.0, 600.0, 720.0] {
+            let card_w = theme_settings_card_w(area_w);
+            assert!(card_w <= area_w, "{area_w}: card {card_w}");
+            let columns = settings_columns(card_w);
+            assert!(
+                columns.value_w >= card_w / 3.0,
+                "{area_w}: value column {} of {card_w}",
+                columns.value_w
+            );
+            assert!(columns.value_x + columns.value_w <= card_w);
+            if let Some((badge_x, badge_w)) = columns.badge {
+                // The right-aligned "ON LAUNCH" (64pt at 9.5pt semibold)
+                // starts after the longest label (144pt) or its cut.
+                let badge_text_x = badge_x + badge_w - 64.0;
+                assert!(badge_text_x >= columns.label_x + columns.label_w.min(144.0));
+                assert!(badge_x + badge_w <= columns.value_x);
+            } else {
+                assert!(card_w < THEME_SETTINGS_NARROW_W);
+            }
+        }
+    }
+
+    // SET-6: an error band is reserved without the card outgrowing its area
+    // — the list gives up rows instead, down to one in a short window.
+    #[test]
+    fn an_error_band_fits_by_shrinking_the_list() {
+        use crate::theme_settings::ThemeSettingsMode;
+        for mode in [ThemeSettingsMode::Theme, ThemeSettingsMode::Settings] {
+            for area_h in [264.0, 400.0, 800.0] {
+                let plain = ThemeSettingsLayout::new(area_h, mode, 8, 40, false);
+                let error = ThemeSettingsLayout::new(area_h, mode, 8, 40, true);
+                let avail = (area_h - 24.0_f64).max(240.0);
+                assert!(error.card_h <= avail, "{mode:?} {area_h}: {}", error.card_h);
+                let rows = |layout: &ThemeSettingsLayout| match mode {
+                    ThemeSettingsMode::Theme => layout.list_rows,
+                    ThemeSettingsMode::Settings => layout.settings_rows,
+                };
+                assert!(rows(&error) >= 1 && rows(&error) <= rows(&plain));
+                let needed = match mode {
+                    ThemeSettingsMode::Theme => {
+                        THEME_LIST_TOP
+                            + rows(&error) as f64 * THEME_ROW_H
+                            + SETTINGS_ERROR_H
+                            + SETTINGS_FOOTER_H
+                    }
+                    ThemeSettingsMode::Settings => {
+                        SETTINGS_TOP
+                            + rows(&error) as f64 * SETTINGS_ROW_H
+                            + SETTINGS_ERROR_H
+                            + SETTINGS_FOOTER_H
+                            + SETTINGS_DESCRIPTION_H
+                    }
+                };
+                assert_eq!(error.card_h, needed, "{mode:?} {area_h}");
+            }
+        }
+    }
+
+    // OVL-1: a failure toast leads with a glyph (not colour alone) and no
+    // toast is wider than the window less a 16pt margin each side.
+    #[test]
+    fn error_toasts_carry_a_glyph_and_toasts_fit_the_window() {
+        assert_eq!(ToastTone::Error.display_text("boom"), "\u{26a0} boom");
+        assert_eq!(ToastTone::Notice.display_text("saved"), "saved");
+        assert_eq!(ToastTone::Readout.display_text("80 × 24"), "80 × 24");
+        assert_eq!(toast_max_width(720.0), 688.0);
+        assert!(toast_max_width(40.0) >= 72.0);
     }
 
     #[test]

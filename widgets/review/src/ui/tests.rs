@@ -347,13 +347,17 @@ fn leaving_a_pending_start_allows_another_review() {
     commands(&link);
     act(&mut screen, Action::NewReview);
     assert!(!screen.starting);
-    assert!(screen.tree.is_enabled(screen.start.start_button));
+    // The clean form waits for its target, and says so by the button.
+    assert!(!screen.tree.is_enabled(screen.start.start_button));
+    assert!(labels_under(&screen.tree, screen.start.blocker).contains(&"リポジトリを指定してください".to_owned()));
     start::fill(
         &mut screen.tree,
         &mut screen.start,
         &document_form(),
         &mut text,
     );
+    screen.rebuild(&mut text);
+    assert!(screen.tree.is_enabled(screen.start.start_button));
     act(&mut screen, Action::Start);
     assert!(matches!(
         &commands(&link)[..],
@@ -395,17 +399,36 @@ fn reviewing_again_from_history_cancels_a_pending_start() {
     act(&mut screen, Action::ReviewAgain(Some(dir)));
     assert_eq!(commands(&link), [Command::Leave]);
     assert!(!screen.starting);
-    assert!(screen.tree.is_enabled(screen.start.start_button));
     let mut expected = start::Form::from_session(&stored);
     expected.request = start::without_again_note(&expected.request);
     assert_eq!(start::read(&screen.tree, &screen.start), expected);
     assert_eq!(screen.start_recheck.as_ref().unwrap().parent, stored.id);
+    // No longer waiting: once the target is one that exists here, the
+    // button is back on and starts.
+    start::fill(
+        &mut screen.tree,
+        &mut screen.start,
+        &document_form(),
+        &mut text,
+    );
+    screen.rebuild(&mut text);
+    assert!(screen.tree.is_enabled(screen.start.start_button));
+    act(&mut screen, Action::Start);
+    assert!(matches!(&commands(&link)[..], [Command::Start { .. }]));
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn a_demo_start_does_not_leave_the_form_waiting_for_a_runner() {
     let mut screen = Review::demo_start();
+    let mut text = TextStore::new(Default::default());
+    start::fill(
+        &mut screen.tree,
+        &mut screen.start,
+        &document_form(),
+        &mut text,
+    );
+    screen.rebuild(&mut text);
     act(&mut screen, Action::Start);
     assert!(!screen.starting);
     assert!(screen.tree.is_enabled(screen.start.start_button));
@@ -512,7 +535,7 @@ pub(super) fn labels_under(tree: &UiTree, root: WidgetId) -> Vec<String> {
     while let Some(id) = stack.pop() {
         if let Some(label) = tree.get::<noa_gpui_core::widgets::Label>(id) {
             out.push(label.text().to_owned());
-        } else if let Some(tag) = tree.get::<noa_gpui_core::widgets::Tag>(id) {
+        } else if let Some(tag) = tree.get::<crate::chrome::tag::Tag>(id) {
             out.push(tag.text().to_owned());
         }
         stack.extend(tree.children(id).iter().rev());
@@ -859,6 +882,13 @@ fn an_unknown_check_offers_every_kind_and_allows_starting() {
         Installed::Unknown("zsh".into()),
         &mut text,
     );
+    start::fill(
+        &mut screen.tree,
+        &mut screen.start,
+        &document_form(),
+        &mut text,
+    );
+    screen.rebuild(&mut text);
     assert!(screen.tree.is_enabled(screen.start.start_button));
     assert_eq!(screen.start.kinds(), AgentKind::ALL);
     let (lead, row) = (screen.start.lead, screen.start.panel[0].kind);
@@ -1217,7 +1247,7 @@ fn tag_texts(screen: &Review, host: WidgetId) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![host];
     while let Some(id) = stack.pop() {
-        if let Some(tag) = screen.tree.get::<noa_gpui_core::widgets::Tag>(id) {
+        if let Some(tag) = screen.tree.get::<crate::chrome::tag::Tag>(id) {
             out.push(tag.text().to_owned());
         }
         stack.extend(screen.tree.children(id).iter().rev());
@@ -1228,8 +1258,17 @@ fn tag_texts(screen: &Review, host: WidgetId) -> Vec<String> {
 #[test]
 fn a_held_review_does_not_read_as_finished() {
     let mut screen = Review::demo_held();
-    let summary = tag_texts(&screen, screen.progress_host);
-    assert!(summary.contains(&"一時停止中".to_owned()), "{summary:?}");
+    // One word for the review's state, in the header; the strip and the
+    // status bar say where the round is, never that the review ended.
+    let header = tag_texts(&screen, screen.header.tags);
+    assert!(header.contains(&"停止中".to_owned()), "{header:?}");
+    let strip = labels_under(&screen.tree, screen.progress_host);
+    assert!(strip.contains(&"ラウンド完了".to_owned()), "{strip:?}");
+    for word in ["停止中", "一時停止中", "終了", "完了"] {
+        assert!(!strip.contains(&word.to_owned()), "{word}: {strip:?}");
+    }
+    let notice = screen.tree.get::<Label>(screen.status.notice).unwrap().text();
+    assert_eq!(notice, "R1 独立レビュー · ラウンド完了");
     act(&mut screen, Action::ToggleProgressDetails);
     let marks = labels_under(&screen.tree, screen.progress_host);
     assert!(marks.contains(&"✓ ラウンド完了".to_owned()), "{marks:?}");
@@ -1267,7 +1306,15 @@ fn the_agents_panes_close_together_once_the_review_has_ended() {
     let (mut screen, link) = live_with(finished);
     act(&mut screen, Action::ToggleSessionTools);
     assert!(acts(&screen).contains(&Action::ClosePanes));
+    // Closing ends the agents in them: asked first, and Return keeps them.
     act(&mut screen, Action::ClosePanes);
+    assert!(screen.close_panes_alert.is_some());
+    press(&mut screen, noa_gpui_core::Key::Enter);
+    assert!(screen.close_panes_alert.is_none());
+    assert_eq!(commands(&link), vec![]);
+    act(&mut screen, Action::ClosePanes);
+    press(&mut screen, noa_gpui_core::Key::Tab);
+    press(&mut screen, noa_gpui_core::Key::Space);
     assert_eq!(commands(&link), vec![Command::ClosePanes]);
     lay_out(&mut screen, SMALLEST);
     assert_eq!(cut_off(&screen, screen.status_trailing), vec![]);
@@ -1800,11 +1847,12 @@ fn all_text(screen: &Review) -> String {
     labels_under(&screen.tree, screen.right_host).join("\n")
 }
 
+/// The fix requests the card offers: one 修正… button per agent and scope.
 fn fix_actions(screen: &Review) -> Vec<(AgentKind, FixScope)> {
     acts(screen)
         .into_iter()
         .filter_map(|a| match a {
-            Action::RequestFix { agent, scope } => Some((agent, scope)),
+            Action::AskFix { agent, scope } => Some((agent, scope)),
             _ => None,
         })
         .collect()
@@ -1823,17 +1871,21 @@ fn the_verdict_offers_a_fix_of_its_must_fix_and_of_the_shown_findings_by_every_a
         }
     }
     assert_eq!(offered.len(), 2 * AgentKind::ALL.len());
-    // Each button says what it does to a screen reader.
+    // Each button says what it does, on screen and to a screen reader.
     let codex = widget_for(
         &screen,
-        &Action::RequestFix {
+        &Action::AskFix {
             agent: AgentKind::Codex,
             scope: FixScope::MustFix,
         },
     )
     .unwrap();
+    assert_eq!(
+        screen.tree.get::<Button>(codex).unwrap().label(),
+        "codex で修正…"
+    );
     let label = screen.tree.accessible_label(codex).unwrap_or_default();
-    assert!(label.starts_with("codex に要修正"), "{label}");
+    assert!(label.starts_with("codex で要修正"), "{label}");
 }
 
 #[test]
@@ -2853,6 +2905,13 @@ fn the_fix_and_review_again_buttons_are_pressable_from_the_keyboard() {
     let (mut screen, link) = live_with_dirs(crate::demo::session());
     press_button(
         &mut screen,
+        &Action::AskFix {
+            agent: AgentKind::Codex,
+            scope: FixScope::MustFix,
+        },
+    );
+    press_button(
+        &mut screen,
         &Action::RequestFix {
             agent: AgentKind::Codex,
             scope: FixScope::MustFix,
@@ -3614,7 +3673,11 @@ mod auto_assign {
             assert!(
                 note_lines(&screen)
                     .iter()
-                    .any(|s| s.contains("リポジトリを指定してください"))
+                    .any(|s| s.contains("先にレビュー対象を正しく指定してください"))
+            );
+            assert!(
+                labels_under(&screen.tree, screen.start.blocker)
+                    .contains(&"リポジトリを指定してください".to_owned())
             );
             start::fill(
                 &mut screen.tree,
@@ -4045,7 +4108,7 @@ fn collapsed_progress_keeps_failures_and_rejected_replies_visible() {
     let shown = labels_under(&screen.tree, screen.progress_host).join("\n");
     assert!(shown.contains("エージェントに接続できません"));
     assert!(shown.contains("根拠を補ってください"));
-    assert!(shown.contains("一時停止中"));
+    assert!(tag_texts(&screen, screen.header.tags).contains(&"停止中".to_owned()));
     assert!(widget_for(&screen, &Action::Continue).is_some());
 }
 
@@ -4192,7 +4255,11 @@ fn return_on_a_finished_review_that_needs_fixes_asks_no_agent_and_the_primary_bu
     let must_fix = session.verdict().unwrap().must_fix.clone();
     let (mut screen, link) = live_with_dirs(session);
     let (first, _) = fix_actions(&screen)[0].clone();
-    let primary = Action::RequestFix {
+    let primary = Action::AskFix {
+        agent: first,
+        scope: FixScope::MustFix,
+    };
+    let confirm = Action::RequestFix {
         agent: first,
         scope: FixScope::MustFix,
     };
@@ -4204,7 +4271,22 @@ fn return_on_a_finished_review_that_needs_fixes_asks_no_agent_and_the_primary_bu
     screen.tree.set_focus(None);
     press(&mut screen, noa_gpui_core::Key::Enter);
     assert_eq!(commands(&link), vec![]);
+    // The press says what will start and waits, focused on やめる (a
+    // second press cancels); the confirming press takes no key either.
     press_button(&mut screen, &primary);
+    assert_eq!(commands(&link), vec![]);
+    assert_eq!(focused_action(&screen), Some(Action::CancelFix));
+    let id = widget_for(&screen, &confirm).unwrap();
+    assert!(
+        noa_gpui_core::Widget::key_equivalent(screen.tree.get::<Button>(id).unwrap()).is_none()
+    );
+    assert!(all_text(&screen).contains("作業ツリーが書き換わります"));
+    press_button(&mut screen, &confirm);
+    assert_eq!(
+        focused_action(&screen),
+        Some(primary),
+        "focus returns to the button the request came from"
+    );
     let sent = commands(&link);
     let [Command::RequestFix(req)] = sent.as_slice() else {
         panic!("{sent:?}");
@@ -4437,4 +4519,365 @@ fn the_hold_switch_reads_out_what_it_shows_before_the_runner_answers() {
             "from hold {hold}: shows {shown}, reads {label}"
         );
     }
+}
+
+#[test]
+fn a_short_window_folds_the_composer_and_keeps_its_draft() {
+    let (mut screen, _link) = live_with(crate::demo::held());
+    screen
+        .tree
+        .update::<noa_gpui_core::widgets::TextArea, _>(screen.composer.area, |a, cx| {
+            a.set_text(cx, "認可も見てください")
+        });
+    let mut text = TextStore::new(Default::default());
+    let mut lay_out = |screen: &mut Review, (w, h): (f32, f32)| {
+        noa_gpui_platform::Screen::prepare(screen, noa_gpui_scene::Size::new(w, h), &mut text);
+    };
+    lay_out(&mut screen, (1440.0, 900.0));
+    assert!(!screen.tree.is_hidden(screen.composer.send));
+    lay_out(&mut screen, SMALLEST);
+    // Folded: one line that opens it, naming the draft it holds.
+    assert!(screen.tree.is_hidden(screen.composer.area));
+    let open = screen.composer.open;
+    assert!(!screen.tree.is_hidden(open));
+    assert_eq!(
+        screen.tree.get::<Button>(open).unwrap().label(),
+        "追加指示の下書きを開く…"
+    );
+    press_button(&mut screen, &Action::OpenComposer(true));
+    assert!(!screen.tree.is_hidden(screen.composer.area));
+    assert_eq!(screen.tree.focused(), Some(screen.composer.area));
+    assert_eq!(
+        composer::text(&screen.tree, &screen.composer),
+        "認可も見てください"
+    );
+    // Folding again returns focus to the line that opens it.
+    press_button(&mut screen, &Action::OpenComposer(false));
+    assert!(screen.tree.is_hidden(screen.composer.area));
+    assert_eq!(screen.tree.focused(), Some(open));
+}
+
+#[test]
+fn a_narrow_start_view_leads_to_the_reviews_it_can_resume() {
+    let mut screen = Review::demo_start();
+    let mut text = TextStore::new(Default::default());
+    let mut lay_out = |screen: &mut Review, (w, h): (f32, f32)| {
+        noa_gpui_platform::Screen::prepare(screen, noa_gpui_scene::Size::new(w, h), &mut text);
+    };
+    lay_out(&mut screen, (1280.0, 800.0));
+    assert!(screen.tree.is_hidden(screen.start.resume_line));
+    lay_out(&mut screen, SMALLEST);
+    assert!(!screen.tree.is_hidden(screen.start.resume_line));
+    let resume = widget_for(
+        &screen,
+        &acts(&screen)
+            .into_iter()
+            .find(|a| matches!(a, Action::ResumePast(_)))
+            .unwrap(),
+    )
+    .unwrap();
+    press_button(&mut screen, &Action::ShowPast);
+    assert_eq!(screen.tree.focused(), Some(resume));
+}
+
+#[test]
+fn a_wrong_path_is_named_under_its_field_and_in_its_accessible_name() {
+    let screen = Review::demo_start().with_place(Path::new("/no/such/place"));
+    let repo = screen.start.repo;
+    let label = screen.tree.accessible_label(repo).unwrap_or_default();
+    assert_eq!(label, "リポジトリ: /no/such/place はフォルダではありません");
+    assert!(!screen.tree.is_enabled(screen.start.start_button));
+    let place = temp_dir("field");
+    let screen = Review::demo_start().with_place(&place);
+    assert_eq!(
+        screen.tree.accessible_label(repo).as_deref(),
+        Some("リポジトリ")
+    );
+    assert!(screen.tree.is_enabled(screen.start.start_button));
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[test]
+fn the_third_narrow_pane_is_named_by_what_it_shows() {
+    let (mut screen, _link) = live_with_dirs(crate::demo::session());
+    assert_eq!(screen.pane_names[2], "取りまとめ・修正依頼");
+    act(&mut screen, Action::SelectFinding(Some("F2".into())));
+    assert_eq!(screen.pane_names[2], "指摘 F2 の詳細");
+    // A headless stored view offers no fix: the pane is the summary only.
+    let root = temp_dir("pane-names");
+    let headless = Review::stored(&stored_demo(&root)).unwrap();
+    assert_eq!(headless.pane_names[2], "取りまとめ");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- A fix waiting for its confirming press ----
+
+/// `session` live, with `draft` in the composer and the first fix the card
+/// offers asked for (its confirmation showing).
+fn asking_fix(session: Session, draft: &str) -> (Review, crate::live::FakeLink, Action) {
+    let (mut screen, link) = live_with_dirs(session);
+    type_draft(&mut screen, draft);
+    let (agent, scope) = fix_actions(&screen)[0].clone();
+    let ask = Action::AskFix { agent, scope };
+    press_button(&mut screen, &ask);
+    assert!(screen.fix_asking.is_some());
+    assert!(widget_for(&screen, &Action::CancelFix).is_some());
+    (screen, link, ask)
+}
+
+fn running_held_demo() -> Session {
+    let mut running = crate::demo::held();
+    running.hold = false;
+    running
+}
+
+#[test]
+fn return_sends_nothing_while_a_fix_waits_for_its_confirming_press() {
+    let cases = [
+        ("paused", crate::demo::held(), ""),
+        ("paused, with a draft", crate::demo::held(), "認可も見てください"),
+        ("running, with a draft", running_held_demo(), "認可も見てください"),
+    ];
+    for (name, session, draft) in cases {
+        let (mut screen, link, _) = asking_fix(session, draft);
+        // The confirmation opens on its cancelling button.
+        assert_eq!(focused_action(&screen), Some(Action::CancelFix), "{name}");
+        // Return, wherever the focus is, sends nothing at all and leaves
+        // the confirmation and the draft as they were.
+        for focus in [screen.tree.focused(), None] {
+            screen.tree.set_focus(focus);
+            press(&mut screen, noa_gpui_core::Key::Enter);
+            assert_eq!(commands(&link), vec![], "{name}, focus {focus:?}");
+            assert!(screen.fix_asking.is_some(), "{name}");
+            assert_eq!(draft_text(&screen), draft, "{name}");
+        }
+        // Cancelled, Return is the screen's default again: the next round
+        // while paused, the draft while running.
+        press_button(&mut screen, &Action::CancelFix);
+        press(&mut screen, noa_gpui_core::Key::Enter);
+        let sent = commands(&link);
+        if screen.session.as_ref().unwrap().waits_to_continue() {
+            assert_eq!(sent, vec![Command::Continue], "{name}");
+        } else {
+            assert!(
+                matches!(sent.as_slice(), [Command::Intervene { body, .. }] if body == draft),
+                "{name}: {sent:?}"
+            );
+        }
+    }
+}
+
+fn draft_text(screen: &Review) -> String {
+    composer::text(&screen.tree, &screen.composer)
+}
+
+#[test]
+fn a_second_space_on_a_fix_cancels_it_instead_of_starting_the_agent() {
+    let (mut screen, link, ask) = asking_fix(crate::demo::held(), "");
+    // The key held down, or pressed twice: the second press lands on やめる.
+    press(&mut screen, noa_gpui_core::Key::Space);
+    assert!(screen.fix_asking.is_none());
+    assert_eq!(commands(&link), vec![]);
+    assert_eq!(focused_action(&screen), Some(ask));
+}
+
+#[test]
+fn the_button_a_fix_was_asked_from_is_not_drawn_selected_beside_the_confirming_one() {
+    let (screen, _link, ask) = asking_fix(crate::demo::session(), "");
+    assert!(!is_selected(&screen, &ask));
+}
+
+#[test]
+fn a_fix_confirmation_goes_when_the_view_the_filters_or_the_round_change() {
+    let changes = [
+        Action::ShowTab(CenterTab::Matrix),
+        Action::CompactPane(1),
+        Action::ToggleSeverity(Severity::Critical),
+        Action::ClearFilters,
+        Action::SelectFinding(Some("F2".into())),
+        Action::RevealFinding("F2".into()),
+        Action::Continue,
+    ];
+    for change in changes {
+        let (mut screen, _link, _) = asking_fix(crate::demo::held(), "");
+        act(&mut screen, change.clone());
+        assert!(screen.fix_asking.is_none(), "{change:?}");
+        // Back to what it was asked about, no confirmation reappears.
+        act(&mut screen, Action::SelectFinding(None));
+        act(&mut screen, Action::ShowTab(CenterTab::Findings));
+        assert!(
+            widget_for(&screen, &Action::CancelFix).is_none(),
+            "{change:?}"
+        );
+    }
+    // Typed into the search (open before the fix was asked for).
+    let (mut screen, _link) = live_with_dirs(crate::demo::held());
+    act(&mut screen, Action::ToggleSearch);
+    let (agent, scope) = fix_actions(&screen)[0].clone();
+    press_button(&mut screen, &Action::AskFix { agent, scope });
+    assert!(screen.fix_asking.is_some());
+    type_search(&mut screen, "F1", &mut TextStore::new(Default::default()));
+    assert!(screen.fix_asking.is_none());
+    // The runner moved to another state of the review: the next round.
+    let (mut screen, link, _) = asking_fix(crate::demo::held(), "");
+    link.snapshots
+        .send(Snapshot {
+            link: Link::Live,
+            session: Some(Arc::new(crate::demo::session())),
+            reply_root: Some(PathBuf::from("/w/.noa/reviews/rev-demo")),
+            session_dir: Some(PathBuf::from("/data/noa/reviews/rev-demo")),
+            generation: 0,
+        })
+        .unwrap();
+    screen.poll_live(&mut TextStore::new(Default::default()));
+    assert!(screen.fix_asking.is_none());
+    assert!(widget_for(&screen, &Action::CancelFix).is_none());
+}
+
+// ---- The composer ----
+
+/// Lays `screen` out in a window of `size` with `text`: once laid out, a
+/// screen keeps to one text store.
+fn lay_out_in(screen: &mut Review, size: (f32, f32), text: &mut TextStore) {
+    noa_gpui_platform::Screen::prepare(screen, noa_gpui_scene::Size::new(size.0, size.1), text);
+}
+
+#[test]
+fn a_short_window_keeps_the_composer_open_while_a_control_in_it_has_focus() {
+    for control in ["send", "recipients"] {
+        let (mut screen, _link) = live_with(running_held_demo());
+        let mut text = TextStore::new(Default::default());
+        type_draft(&mut screen, "認可も見てください");
+        lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+        let id = match control {
+            "send" => screen.composer.send,
+            _ => screen.composer.recipients,
+        };
+        screen.tree.set_focus(Some(id));
+        lay_out_in(&mut screen, SMALLEST, &mut text);
+        assert!(!screen.tree.is_hidden(id), "{control}");
+        assert_eq!(screen.tree.focused(), Some(id), "{control}");
+    }
+    // Focus elsewhere: it folds, as before.
+    let (mut screen, _link) = live_with(running_held_demo());
+    let mut text = TextStore::new(Default::default());
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    screen.tree.set_focus(None);
+    lay_out_in(&mut screen, SMALLEST, &mut text);
+    assert!(screen.tree.is_hidden(screen.composer.area));
+}
+
+#[test]
+fn a_new_review_folds_the_composer_and_says_it_is_empty() {
+    let (mut screen, link) = live_with(running_held_demo());
+    let mut text = TextStore::new(Default::default());
+    type_draft(&mut screen, "認可も見てください");
+    lay_out_in(&mut screen, SMALLEST, &mut text);
+    let open = screen.composer.open;
+    assert_eq!(
+        screen.tree.get::<Button>(open).unwrap().label(),
+        "追加指示の下書きを開く…"
+    );
+    screen.handle_action(Action::NewReview, &mut text);
+    assert_eq!(
+        screen.tree.get::<Button>(open).unwrap().label(),
+        "追加指示を書く…"
+    );
+    // Opened in the review left, it starts folded in the next one.
+    screen.handle_action(Action::OpenComposer(true), &mut text);
+    assert!(composer::is_open(&screen.composer));
+    screen.handle_action(Action::NewReview, &mut text);
+    link.snapshots
+        .send(Snapshot {
+            link: Link::Live,
+            session: Some(Arc::new(running_held_demo())),
+            reply_root: None,
+            session_dir: None,
+            generation: match &screen.source {
+                Source::Live(channel) => channel.generation(),
+                _ => unreachable!("a live screen"),
+            },
+        })
+        .unwrap();
+    screen.poll_live(&mut text);
+    lay_out_in(&mut screen, SMALLEST, &mut text);
+    assert!(screen.session.is_some());
+    assert!(!composer::is_open(&screen.composer));
+    assert!(screen.tree.is_hidden(screen.composer.area));
+}
+
+// ---- The demo's start view ----
+
+#[test]
+fn the_demo_start_view_shows_a_form_that_can_start() {
+    let screen = Review::demo_start();
+    assert!(screen.tree.is_enabled(screen.start.start_button));
+    assert_eq!(
+        screen.tree.accessible_label(screen.start.repo).as_deref(),
+        Some("リポジトリ")
+    );
+    assert!(
+        labels_under(&screen.tree, screen.start.blocker).is_empty(),
+        "{:?}",
+        labels_under(&screen.tree, screen.start.blocker)
+    );
+    // Only the demo's own repository is taken on trust: the same path in a
+    // live window is checked against the disk.
+    let form = start::read(&screen.tree, &screen.start);
+    assert!(form.target().is_err());
+}
+
+// ---- A new system appearance ----
+
+#[test]
+fn a_new_system_appearance_recolours_the_destructive_buttons_and_keeps_the_screen() {
+    use noa_gpui_core::Appearance;
+    let ink = |screen: &Review, action: &Action| {
+        let id = widget_for(screen, action).unwrap();
+        screen.tree.computed_style(id).unwrap().color.clone()
+    };
+    let expected = |screen: &Review| {
+        Some(
+            crate::chrome::look::tone_ink(
+                screen.tree.theme(),
+                noa_gpui_core::widgets::Tone::Critical,
+            )
+            .into(),
+        )
+    };
+    let (mut screen, _link) = live_with(running_held_demo());
+    let mut text = TextStore::new(Default::default());
+    type_draft(&mut screen, "認可も見てください");
+    screen.handle_action(Action::SelectFinding(Some("F2".into())), &mut text);
+    screen.handle_action(Action::ToggleSessionTools, &mut text);
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    assert_eq!(screen.tree.theme().appearance, Appearance::Dark);
+    let dark = ink(&screen, &Action::Close);
+    assert_eq!(dark, expected(&screen));
+    let close = widget_for(&screen, &Action::Close).unwrap();
+    screen.tree.set_focus(Some(close));
+
+    noa_gpui_platform::Screen::set_system_appearance(&mut screen, Appearance::Light);
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    assert_eq!(screen.tree.theme().appearance, Appearance::Light);
+    assert_ne!(ink(&screen, &Action::Close), dark);
+    assert_eq!(ink(&screen, &Action::Close), expected(&screen));
+    // The draft, the selection and the focus are where they were.
+    assert_eq!(draft_text(&screen), "認可も見てください");
+    assert_eq!(screen.selected.as_deref(), Some("F2"));
+    assert_eq!(focused_action(&screen), Some(Action::Close));
+
+    // The ended review's ペインをすべて閉じる… too.
+    let (mut screen, _link) = live_with(crate::demo::session());
+    let mut text = TextStore::new(Default::default());
+    screen.handle_action(Action::ToggleSessionTools, &mut text);
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    noa_gpui_platform::Screen::set_system_appearance(&mut screen, Appearance::Light);
+    lay_out_in(&mut screen, (1440.0, 900.0), &mut text);
+    assert_eq!(ink(&screen, &Action::ClosePanes), expected(&screen));
+    let id = widget_for(&screen, &Action::ClosePanes).unwrap();
+    assert_eq!(
+        screen.tree.get::<Button>(id).unwrap().label(),
+        "ペインをすべて閉じる…"
+    );
 }

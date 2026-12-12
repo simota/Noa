@@ -6,7 +6,11 @@ impl App {
             return;
         };
         let windows = self.session_windows_for_window(window_id);
-        if let Some(card) = self.session_store.next_notification(&windows) {
+        let current = self
+            .windows
+            .get(&window_id)
+            .map(|state| Self::session_card_id(window_id, state.focused_pane));
+        if let Some(card) = self.session_store.next_notification(&windows, current) {
             self.hide_tab_overview();
             self.focus_session_card(card);
         }
@@ -24,13 +28,16 @@ impl App {
         window_id: WindowId,
         point: split_tree::Point,
     ) -> bool {
+        // Any click while an inline rename is open cancels it, in the band or
+        // in a terminal (mirrors the `…` popup's click-anywhere dismissal);
+        // the click still routes. Left open, the rename would keep taking
+        // the keys the user now means for the shell.
+        self.cancel_sidebar_rename();
         let inset = self.window_sidebar_inset_px(window_id);
         if inset == 0 || point.x >= inset {
+            self.close_sidebar_menu(window_id);
             return false;
         }
-        // Any sidebar click while an inline rename is open cancels it (mirrors
-        // the `…` popup's click-anywhere dismissal); the click still routes.
-        self.cancel_sidebar_rename();
         let metrics = self.sidebar_metrics(window_id);
 
         // An open card `…` menu takes the click first: an item hit runs the
@@ -41,18 +48,14 @@ impl App {
         let mut dismissed_menu: Option<SessionCardId> = None;
         if let Some(open) = self.windows.get(&window_id).and_then(|s| s.sidebar_menu) {
             if let Some(anchor) = self.card_menu_anchor(window_id, open) {
-                let popup = metrics.card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), inset);
-                // Mirror the draw-side guard (`sidebar_draw_model` skips a popup
-                // whose `bottom() > height`): a popup that would spill past the
-                // window bottom is never rendered, so a click in its invisible
-                // region must not fire an item — fall through to dismiss instead.
                 let height = self
                     .windows
                     .get(&window_id)
                     .map_or(0, |s| s.window.inner_size().height);
-                if popup.bottom() <= height
-                    && let Some(item) = metrics.card_menu_hit_test(popup, point)
-                {
+                // The same placement the drawer uses (upward near the bottom).
+                let popup =
+                    metrics.card_menu_popup_rect(anchor, CARD_MENU_ITEMS.len(), inset, height);
+                if let Some(item) = metrics.card_menu_hit_test(popup, point) {
                     self.close_sidebar_menu(window_id);
                     self.activate_card_menu_item(event_loop, window_id, open, item);
                     return true;
@@ -140,6 +143,50 @@ impl App {
         }
     }
 
+    /// The focused session's card in `window_id`'s sidebar, if it lists one
+    /// (a float or a window with no sidebar has none).
+    pub(in crate::app) fn current_session_card(
+        &self,
+        window_id: WindowId,
+    ) -> Option<SessionCardId> {
+        if !self.window_sidebar_eligible(window_id) {
+            return None;
+        }
+        let state = self.windows.get(&window_id)?;
+        let card = Self::session_card_id(window_id, state.focused_pane);
+        self.sidebar_card_ids(window_id)
+            .contains(&card)
+            .then_some(card)
+    }
+
+    /// Rename Session… (SB-7): open the inline rename on the focused
+    /// session's card from the keyboard, showing the sidebar first when it
+    /// is hidden and scrolling the card into view.
+    pub(in crate::app) fn rename_current_session(&mut self) {
+        let Some(window_id) = self.focused else {
+            return;
+        };
+        let Some(card) = self.current_session_card(window_id) else {
+            return;
+        };
+        if !self.window_sidebar_visible(window_id)
+            && let Some(group) = self.windows.get(&window_id).map(|state| state.group)
+        {
+            self.set_group_sidebar_visible(group, true);
+        }
+        let inset = self.window_sidebar_inset_px(window_id);
+        let bounds = self.sidebar_layout_bounds(window_id, inset);
+        let metrics = self.sidebar_metrics(window_id);
+        let ids = self.sidebar_card_ids(window_id);
+        if let Some(index) = ids.iter().position(|id| *id == card)
+            && let Some(state) = self.windows.get_mut(&window_id)
+        {
+            state.sidebar_scroll =
+                metrics.scroll_to_show(bounds, ids.len(), index, state.sidebar_scroll);
+        }
+        self.start_sidebar_rename(window_id, card);
+    }
+
     /// Open the inline rename editor on `card` (FR-7 Rename), seeded with the
     /// name the card currently displays — including a shadowing tab title
     /// (tab-title REQ-TTL-11) — so a small correction doesn't require
@@ -163,10 +210,11 @@ impl App {
     }
 
     /// One keystroke for the open inline rename (FR-7 Rename): printable text
-    /// appends, Backspace pops, Enter commits a non-empty trimmed name as a
-    /// [`SessionDelta::Rename`] (an all-whitespace buffer cancels instead, so a
-    /// card can't end up unnamed), Escape cancels. Everything is consumed —
-    /// the session is modal for its window's keyboard.
+    /// appends, Backspace pops, Enter commits the trimmed buffer as a
+    /// [`SessionDelta::Rename`] (an all-whitespace buffer clears the rename,
+    /// so the card goes back to its automatic name rather than going blank),
+    /// Escape cancels. Everything is consumed — the session is modal for its
+    /// window's keyboard. The card shows the keys while the field is open.
     pub(in crate::app) fn handle_sidebar_rename_key(&mut self, event: &KeyEvent) {
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
@@ -176,12 +224,10 @@ impl App {
                 let Some(session) = self.sidebar_rename.take() else {
                     return;
                 };
-                if let Some(name) = committed_rename_name(&session.buffer) {
-                    self.session_store.apply(SessionDelta::Rename {
-                        id: session.card,
-                        name,
-                    });
-                }
+                self.session_store.apply(SessionDelta::Rename {
+                    id: session.card,
+                    name: committed_rename_name(&session.buffer),
+                });
                 self.request_sidebar_redraw();
             }
             Key::Named(NamedKey::Backspace) => {
@@ -239,6 +285,93 @@ impl App {
             };
             state.window.request_redraw();
         }
+    }
+
+    /// A key press while `window_id`'s card `…` menu is open: Escape closes
+    /// it and is consumed; any other key closes it and goes on to its usual
+    /// handler, the way a click elsewhere does. Returns whether the key was
+    /// consumed.
+    pub(in crate::app) fn handle_sidebar_menu_key(
+        &mut self,
+        window_id: WindowId,
+        event: &KeyEvent,
+    ) -> bool {
+        if self
+            .windows
+            .get(&window_id)
+            .is_none_or(|state| state.sidebar_menu.is_none())
+        {
+            return false;
+        }
+        self.close_sidebar_menu(window_id);
+        matches!(event.logical_key, Key::Named(NamedKey::Escape))
+    }
+
+    /// The palette's entries for `window_id` with the toggles it shows a
+    /// state for titled by that state (PAL-1).
+    pub(in crate::app) fn palette_entries_with_state(
+        &self,
+        window_id: WindowId,
+    ) -> Vec<crate::command_palette::PaletteEntry> {
+        let auto_approve = self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| state.auto_approve_enabled.load(Ordering::Relaxed));
+        crate::command_palette::with_toggle_states(
+            self.palette_entries.clone(),
+            &[
+                (AppCommand::ToggleAutoApprove, auto_approve),
+                (
+                    AppCommand::ToggleSidebar,
+                    self.window_sidebar_visible(window_id),
+                ),
+            ],
+        )
+    }
+
+    /// Every session the palette can go to from `window_id` (SB-7), in the
+    /// sidebar's order — the most urgent wait first — across every window,
+    /// leaving out the pane already in front.
+    pub(in crate::app) fn palette_sessions(
+        &self,
+        window_id: WindowId,
+    ) -> Vec<crate::command_palette::PaletteSession> {
+        let current = self
+            .windows
+            .get(&window_id)
+            .map(|state| Self::session_card_id(window_id, state.focused_pane));
+        let now = crate::localtime::wall_clock_now();
+        let home = std::env::var("HOME").ok();
+        self.session_store
+            .ordered_ids()
+            .into_iter()
+            .filter(|id| Some(*id) != current)
+            .filter(|id| self.windows.contains_key(&WindowId::from(id.window_id.0)))
+            .filter_map(|id| {
+                let card = self.session_store.get(&id)?;
+                let tab_title = self.tab_title_override_for_card(&id);
+                let lines = card_lines(card, now, home.as_deref(), tab_title.as_deref());
+                Some(crate::command_palette::PaletteSession {
+                    card: id,
+                    title: palette_session_title(card, &lines),
+                    keywords: palette_session_keywords(card, &lines),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the recency re-sort must wait: the person is aiming at a card
+    /// (hovering one, pressing or dragging one, its menu is open, or a
+    /// rename is being typed). Re-sorting then would move the card from
+    /// under the pointer, so a click or menu item would land on another
+    /// session.
+    pub(in crate::app) fn sidebar_order_is_held(&self) -> bool {
+        self.sidebar_rename.is_some()
+            || self.windows.values().any(|state| {
+                state.sidebar_drag.is_some()
+                    || state.sidebar_menu.is_some()
+                    || state.sidebar_card_hover.is_some()
+            })
     }
 
     /// Close any open card `…` menu in `window_id`.
@@ -304,7 +437,7 @@ impl App {
     /// Switch focus to the window/pane a clicked card belongs to (FR-3,
     /// A-flavor: focus only, never an active-swap). Converts the card's
     /// GUI-agnostic window id back to the winit `WindowId`.
-    fn focus_session_card(&mut self, card: SessionCardId) {
+    pub(in crate::app) fn focus_session_card(&mut self, card: SessionCardId) {
         let window_id = WindowId::from(card.window_id.0);
         if !self.windows.contains_key(&window_id) {
             return;
@@ -399,6 +532,54 @@ impl App {
     }
 }
 
+/// A session's palette title: a state that waits on the person leads it
+/// (`approval needed — noa (Claude Code)`), so a query for the state finds
+/// it first and a narrow palette keeps it; any other state follows the
+/// program (`noa (Codex · running)`). The words are the sidebar's.
+fn palette_session_title(card: &SessionCard, lines: &CardLines) -> String {
+    let program = match card.agent.kind {
+        AgentKind::Generic => lines.process.as_str(),
+        kind => agent_display_name(kind, &lines.process),
+    };
+    let state = card
+        .agent_status
+        .as_ref()
+        .map(|status| status.state.label())
+        .or(card.attention.then_some(ATTENTION_LABEL));
+    match state {
+        Some(state) if card.waiting_rank().is_some() => {
+            format!("{state} \u{2014} {} ({program})", lines.name)
+        }
+        Some(state) => format!("{} ({program} \u{b7} {state})", lines.name),
+        None => format!("{} ({program})", lines.name),
+    }
+}
+
+/// The further words a session is found by: its state in English and in
+/// the Japanese the agent dashboard uses, "waiting" words while it waits,
+/// and its branch and cwd.
+fn palette_session_keywords(card: &SessionCard, lines: &CardLines) -> String {
+    use noa_grid::AgentState;
+    let state = match card.agent_status.as_ref().map(|status| status.state) {
+        Some(AgentState::Permission) => "承認待ち 承認 許可 approve approval permission",
+        Some(AgentState::Input) => "入力待ち 質問 返答 reply question input",
+        Some(AgentState::Error) => "失敗 エラー failed failure",
+        Some(AgentState::Finished) => "応答終了 終了 response ended finished",
+        Some(AgentState::Running) => "実行中 作業中",
+        None if card.attention => "通知あり 通知",
+        None => "",
+    };
+    let waiting = if card.waiting_rank().is_some() {
+        "waiting 待ち 要対応"
+    } else {
+        ""
+    };
+    format!(
+        "session セッション 移動 {state} {waiting} {} {}",
+        lines.branch, lines.cwd
+    )
+}
+
 /// Strip control characters from a chunk of rename input (typed keys and
 /// committed IME compositions share this), yielding only the printable text to
 /// append to the buffer.
@@ -406,12 +587,11 @@ fn sanitize_rename_input(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// The name a rename buffer commits to on Enter, or `None` when it is empty
-/// once trimmed — an all-whitespace buffer cancels rather than naming a card
-/// blank (FR-7).
-fn committed_rename_name(buffer: &str) -> Option<String> {
-    let name = buffer.trim();
-    (!name.is_empty()).then(|| name.to_string())
+/// The name a rename buffer commits to on Enter: the buffer trimmed. Empty
+/// once trimmed means "clear the rename" — the card is never named blank
+/// (FR-7).
+fn committed_rename_name(buffer: &str) -> String {
+    buffer.trim().to_string()
 }
 
 #[cfg(test)]
@@ -440,17 +620,14 @@ mod tests {
 
     #[test]
     fn committed_rename_name_trims_and_keeps_nonempty() {
-        assert_eq!(
-            committed_rename_name("  build  "),
-            Some("build".to_string())
-        );
-        assert_eq!(committed_rename_name("build"), Some("build".to_string()));
+        assert_eq!(committed_rename_name("  build  "), "build");
+        assert_eq!(committed_rename_name("build"), "build");
     }
 
     #[test]
-    fn committed_rename_name_rejects_blank_buffer() {
-        assert_eq!(committed_rename_name(""), None);
-        assert_eq!(committed_rename_name("   "), None);
-        assert_eq!(committed_rename_name("\t\n"), None);
+    fn committed_rename_name_turns_a_blank_buffer_into_a_clear() {
+        assert_eq!(committed_rename_name(""), "");
+        assert_eq!(committed_rename_name("   "), "");
+        assert_eq!(committed_rename_name("\t\n"), "");
     }
 }

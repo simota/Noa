@@ -172,14 +172,20 @@ pub struct WallClock {
 
 /// The status dot color for a card (FR-11). Semantics: `Blue` = busy (a
 /// program is running), `Green` = idle, `Yellow` = an unread bell is pending,
-/// `Red` = an unread notification or an explicitly reported request/error.
-/// Precedence is attention > bell > busy > idle (see [`status_dot`]).
+/// `Red` = an unread notification or an explicitly reported request/error,
+/// `Ended` = an agent's turn ended (neutral: neither waiting nor a verified
+/// success). Precedence is attention > bell > busy > ended > idle (see
+/// [`status_dot`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusDot {
     Blue,
     Green,
     Yellow,
     Red,
+    Ended,
+    /// A turn that ended in a pane nobody has looked at since: neutral, not
+    /// a wait.
+    EndedUnseen,
 }
 
 /// One auto-approve audit entry shown on the session card. The store keeps the
@@ -208,6 +214,10 @@ pub struct SessionCard {
     /// Unread notification for this pane; acknowledged when this pane is selected.
     /// A notification alone does not imply that the process is waiting for input.
     pub attention: bool,
+    /// The agent's turn ended while this pane was not being read; cleared
+    /// when it is. Neither a wait nor a notification: no rank, no red, but
+    /// Next Waiting or Unread still visits it after the waits and the bells.
+    pub turn_unseen: bool,
     pub busy: bool,
     /// Task progress reported by the foreground application via `OSC 9;4`.
     pub progress: Option<noa_grid::TerminalProgress>,
@@ -317,9 +327,51 @@ impl SessionCard {
             .as_ref()
             .is_some_and(|report| report.state.needs_attention())
     }
+    /// How urgently this card waits on the person, most urgent first:
+    /// approval, then a question, then a failure (the agent dashboard's
+    /// ranking), then an unread notification. `None` when nothing waits; a
+    /// finished turn or an unread bell is not a wait.
+    pub fn waiting_rank(&self) -> Option<u8> {
+        match self.agent_status.as_ref().map(|report| report.state) {
+            Some(noa_grid::AgentState::Permission) => Some(0),
+            Some(noa_grid::AgentState::Input) => Some(1),
+            Some(noa_grid::AgentState::Error) => Some(2),
+            _ if self.attention => Some(3),
+            _ => None,
+        }
+    }
+    /// The agent reported that its turn ended. That is neither a wait nor a
+    /// verified success.
+    pub fn agent_ended(&self) -> bool {
+        self.agent_status
+            .as_ref()
+            .is_some_and(|report| report.state == noa_grid::AgentState::Finished)
+    }
     /// The name to display: the user rename if present, else the shell title.
     pub fn display_name(&self) -> &str {
         self.name_override.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// The flags a card keeps until its pane is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnreadFlags {
+    pub attention: bool,
+    pub bell: bool,
+    pub turn_unseen: bool,
+}
+
+impl UnreadFlags {
+    fn of(card: &SessionCard) -> Self {
+        Self {
+            attention: card.attention,
+            bell: card.unread_bell,
+            turn_unseen: card.turn_unseen,
+        }
+    }
+
+    fn any(self) -> bool {
+        self.attention || self.bell || self.turn_unseen
     }
 }
 
@@ -354,7 +406,7 @@ pub enum SessionDelta {
         icon: IconKind,
     },
     /// Apply a user rename (FR-7): sets `name_override`, which survives later
-    /// `Upsert`s.
+    /// `Upsert`s. An empty `name` clears the override.
     Rename { id: SessionCardId, name: String },
     /// Mark an unread bell (FR-11). Cleared when the pane is selected.
     Bell { id: SessionCardId },
@@ -491,6 +543,10 @@ pub struct SessionStore {
     /// spawned after a reorder) append in natural order, and dead ids are pruned
     /// in [`retire`](Self::retire). Not persisted across restarts (v1 scope).
     manual_order: Vec<SessionCardId>,
+    /// The card [`next_notification`](Self::next_notification) last went to
+    /// and the tier it was in, so the walk can go on past it after reading
+    /// it took it out of the list.
+    notification_cursor: Option<(SessionCardId, u8)>,
     /// The recency auto-sort sequence (most recently updated first) — the base
     /// order while the user has not manually reordered. A snapshot rather than
     /// a live sort: it only changes when the app calls
@@ -533,9 +589,10 @@ impl SessionStore {
             })
     }
 
-    /// Every live card id in a stable, deterministic order: cards with a
-    /// pending attention request float to the top (so an agent waiting for the
-    /// user is never buried below the scroll fold), the rest follow the base
+    /// Every live card id in a stable, deterministic order: cards waiting on
+    /// the person float to the top by [`SessionCard::waiting_rank`] (so an
+    /// approval is never buried below the scroll fold or under a mere
+    /// notification), the rest follow the base
     /// order — the user's manual drag order when set, else the recency
     /// auto-sort snapshot (most recently updated first, re-sorted only on the
     /// app's [`refresh_auto_order`](Self::refresh_auto_order) cadence so cards
@@ -544,11 +601,16 @@ impl SessionStore {
     /// target agree — a `HashMap` iteration order would let them drift.
     pub fn ordered_ids(&self) -> Vec<SessionCardId> {
         let mut ids = self.base_order_ids();
-        // Stable partition: cards with a pending attention request float to the
-        // top while every card keeps its base-order position among its peers.
-        // `sort_by_key` is a stable sort, so the manual/natural sequence within
-        // each group survives.
-        ids.sort_by_key(|id| !self.cards.get(id).is_some_and(|card| card.attention));
+        // Stable partition by rank: waiting cards float to the top while every
+        // card keeps its base-order position among its peers. `sort_by_key` is
+        // a stable sort, so the manual/natural sequence within each rank
+        // survives.
+        ids.sort_by_key(|id| {
+            self.cards
+                .get(id)
+                .and_then(SessionCard::waiting_rank)
+                .unwrap_or(u8::MAX)
+        });
         ids
     }
 
@@ -671,29 +733,41 @@ impl SessionStore {
         if let Some(card) = self.cards.get_mut(&id) {
             card.unread_bell = false;
             card.attention = false;
+            card.turn_unseen = false;
         }
     }
 
-    /// Every card's unread flags (`attention`, `unread_bell`) that has one,
-    /// for [`Self::restore_unread`].
-    pub fn unread_flags(&self) -> Vec<(SessionCardId, bool, bool)> {
+    /// Mark that `id`'s agent ended its turn while nobody was reading the
+    /// pane (the caller checks focus). A card whose agent no longer reports
+    /// an ended turn is left alone.
+    pub fn mark_turn_unseen(&mut self, id: SessionCardId) {
+        if let Some(card) = self.cards.get_mut(&id)
+            && card.agent_ended()
+        {
+            card.turn_unseen = true;
+        }
+    }
+
+    /// Every card's unread flags that has one, for [`Self::restore_unread`].
+    pub fn unread_flags(&self) -> Vec<(SessionCardId, UnreadFlags)> {
         self.cards
             .iter()
-            .filter(|(_, card)| card.attention || card.unread_bell)
-            .map(|(id, card)| (*id, card.attention, card.unread_bell))
+            .map(|(id, card)| (*id, UnreadFlags::of(card)))
+            .filter(|(_, flags)| flags.any())
             .collect()
     }
 
     /// Put back unread flags [`Self::unread_flags`] saw, for cards that still
     /// exist: a focus move nobody looked at (an orchestrator placing a
     /// worker) is not an acknowledgement. Returns whether a flag changed.
-    pub fn restore_unread(&mut self, flags: &[(SessionCardId, bool, bool)]) -> bool {
+    pub fn restore_unread(&mut self, flags: &[(SessionCardId, UnreadFlags)]) -> bool {
         let mut changed = false;
-        for (id, attention, bell) in flags {
+        for (id, flags) in flags {
             if let Some(card) = self.cards.get_mut(id) {
-                changed |= (card.attention, card.unread_bell) != (*attention, *bell);
-                card.attention |= attention;
-                card.unread_bell |= bell;
+                changed |= UnreadFlags::of(card) != *flags;
+                card.attention |= flags.attention;
+                card.unread_bell |= flags.bell;
+                card.turn_unseen |= flags.turn_unseen;
             }
         }
         changed
@@ -727,15 +801,53 @@ impl SessionStore {
         self.cards.values().filter(|card| card.attention).count()
     }
 
-    /// Use the same stable ordering as the sidebar and stay inside its window group.
-    pub fn next_notification(&self, windows: &HashSet<SessionWindowId>) -> Option<SessionCardId> {
-        self.ordered_ids_for_windows(windows)
-            .into_iter()
-            .find(|id| {
-                self.cards
-                    .get(id)
-                    .is_some_and(|card| card.attention || card.unread_bell)
-            })
+    /// The card after `current` among those that want the person, inside
+    /// `windows`'s group: every waiting card (most urgent first, in the
+    /// sidebar's order), then every card with an unread bell, then every
+    /// turn that ended unseen. Repeating the command walks the whole list
+    /// and wraps, so a request that is still pending (it keeps its rank
+    /// until the agent moves on) never hides the ones after it. A bell or
+    /// an unseen turn drops out of the list once read, so the last card
+    /// visited is remembered with its place, and the walk goes on from
+    /// there. From any other card not in the list it starts at the top.
+    pub fn next_notification(
+        &mut self,
+        windows: &HashSet<SessionWindowId>,
+        current: Option<SessionCardId>,
+    ) -> Option<SessionCardId> {
+        let ids = self.ordered_ids_for_windows(windows);
+        let tier = |card: &SessionCard| {
+            if card.waiting_rank().is_some() {
+                Some(0)
+            } else if card.unread_bell {
+                Some(1)
+            } else if card.turn_unseen {
+                Some(2)
+            } else {
+                None
+            }
+        };
+        let mut wanted: Vec<((u8, usize), SessionCardId)> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(at, id)| Some(((tier(self.cards.get(id)?)?, at), *id)))
+            .collect();
+        wanted.sort_by_key(|(key, _)| *key);
+        let place = current.and_then(|current| {
+            let at = ids.iter().position(|id| *id == current)?;
+            let tier = self.cards.get(&current).and_then(tier).or(self
+                .notification_cursor
+                .filter(|(visited, _)| *visited == current)
+                .map(|(_, tier)| tier))?;
+            Some((tier, at))
+        });
+        let next = wanted
+            .iter()
+            .find(|(key, id)| place.is_none_or(|place| *key > place) && Some(*id) != current)
+            .or_else(|| wanted.iter().find(|(_, id)| Some(*id) != current))
+            .copied();
+        self.notification_cursor = next.map(|((tier, _), id)| (id, tier));
+        next.map(|(_, id)| id)
     }
 
     /// The `(busy, attention)` counts among cards whose `window_id` is in
@@ -810,6 +922,7 @@ impl SessionStore {
                                 icon: IconKind::default(),
                                 unread_bell: false,
                                 attention: false,
+                                turn_unseen: false,
                                 busy,
                                 progress: None,
                                 agent_status: None,
@@ -850,7 +963,8 @@ impl SessionStore {
             }
             SessionDelta::Rename { id, name } => {
                 if let Some(card) = self.cards.get_mut(&id) {
-                    card.name_override = Some(name);
+                    // An empty name hands the card back to its automatic name.
+                    card.name_override = (!name.is_empty()).then_some(name);
                 }
             }
             SessionDelta::Bell { id } => {
@@ -881,6 +995,12 @@ impl SessionStore {
                     {
                         card.attention = false;
                         card.unread_bell = false;
+                    }
+                    if status
+                        .as_ref()
+                        .is_none_or(|report| report.state != noa_grid::AgentState::Finished)
+                    {
+                        card.turn_unseen = false;
                     }
                     card.agent_status = status;
                     card.refresh_agent_kind();
@@ -1040,6 +1160,10 @@ pub fn status_dot(card: &SessionCard) -> StatusDot {
         StatusDot::Yellow
     } else if card.is_running() {
         StatusDot::Blue
+    } else if card.agent_ended() && card.turn_unseen {
+        StatusDot::EndedUnseen
+    } else if card.agent_ended() {
+        StatusDot::Ended
     } else {
         StatusDot::Green
     }
@@ -1316,6 +1440,25 @@ mod tests {
     // Omen T10: an Upsert that arrives after the card was removed (stale/queued
     // message with an older-or-equal seq) is dropped, not resurrected.
     #[test]
+    fn an_empty_rename_returns_the_card_to_its_automatic_name() {
+        let mut store = SessionStore::new();
+        let id = card_id(1, 1);
+        store.apply(upsert(id, 1, "shell title"));
+        store.apply(SessionDelta::Rename {
+            id,
+            name: "mine".to_string(),
+        });
+        assert_eq!(store.get(&id).unwrap().display_name(), "mine");
+        store.apply(SessionDelta::Rename {
+            id,
+            name: String::new(),
+        });
+        let card = store.get(&id).unwrap();
+        assert_eq!(card.name_override, None);
+        assert_eq!(card.display_name(), "shell title");
+    }
+
+    #[test]
     fn stale_upsert_after_remove_is_dropped() {
         let mut store = SessionStore::new();
         let id = card_id(1, 1);
@@ -1431,6 +1574,7 @@ mod tests {
             icon: IconKind::default(),
             unread_bell: false,
             attention: false,
+            turn_unseen: false,
             busy: false,
             progress: None,
             agent_status: None,
@@ -2037,12 +2181,170 @@ mod tests {
         store.apply(SessionDelta::Bell { id: b });
         store.apply(SessionDelta::Attention { id: c });
         let windows = [SessionWindowId(1)].into_iter().collect();
-        assert_eq!(store.next_notification(&windows), Some(a));
+        assert_eq!(store.next_notification(&windows, None), Some(a));
         store.clear_bell_for_card(a);
-        assert_eq!(store.next_notification(&windows), Some(b));
+        assert_eq!(store.next_notification(&windows, None), Some(b));
         store.clear_bell_for_card(b);
-        assert_eq!(store.next_notification(&windows), None);
+        assert_eq!(store.next_notification(&windows, None), None);
         assert!(store.get(&c).unwrap().attention);
+    }
+
+    fn report(store: &mut SessionStore, id: SessionCardId, state: noa_grid::AgentState) {
+        store.apply(SessionDelta::AgentStatus {
+            id,
+            status: Some(noa_grid::AgentStatus {
+                state,
+                detail: String::new(),
+                blocked: None,
+                app: None,
+            }),
+            at: wall(10, 0),
+            reports: 1,
+        });
+    }
+
+    // SB-2: a session blocked on the person sorts above a mere notification,
+    // in the dashboard's rank (approval > question > failure), and a finished
+    // turn does not float at all.
+    #[test]
+    fn waiting_cards_float_by_rank_and_a_finished_turn_does_not() {
+        let mut store = SessionStore::new();
+        let ids = [
+            card_id(1, 1),
+            card_id(1, 2),
+            card_id(1, 3),
+            card_id(1, 4),
+            card_id(1, 5),
+        ];
+        for id in ids {
+            store.apply(upsert(id, 1, "agent"));
+        }
+        store.refresh_auto_order();
+        let base = store.ordered_ids();
+        let [notified, failed, asking, approving, finished] = ids;
+        store.apply(SessionDelta::Attention { id: notified });
+        report(&mut store, failed, noa_grid::AgentState::Error);
+        report(&mut store, asking, noa_grid::AgentState::Input);
+        report(&mut store, approving, noa_grid::AgentState::Permission);
+        report(&mut store, finished, noa_grid::AgentState::Finished);
+        let order = store.ordered_ids();
+        assert_eq!(&order[..4], &[approving, asking, failed, notified]);
+        assert_eq!(order[4], finished);
+        assert_eq!(store.get(&finished).unwrap().waiting_rank(), None);
+        assert!(base.contains(&finished));
+    }
+
+    #[test]
+    fn next_notification_prefers_the_most_urgent_wait_and_moves_past_the_current_one() {
+        let mut store = SessionStore::new();
+        let (bell, notified, approving) = (card_id(1, 1), card_id(1, 2), card_id(1, 3));
+        for id in [bell, notified, approving] {
+            store.apply(upsert(id, 1, "agent"));
+        }
+        store.apply(SessionDelta::Bell { id: bell });
+        store.apply(SessionDelta::Attention { id: notified });
+        report(&mut store, approving, noa_grid::AgentState::Permission);
+        let windows = [SessionWindowId(1)].into_iter().collect();
+        assert_eq!(store.next_notification(&windows, None), Some(approving));
+        // Looking at it does not answer it, but the next press moves on.
+        store.clear_bell_for_card(approving);
+        assert_eq!(
+            store.next_notification(&windows, Some(approving)),
+            Some(notified)
+        );
+        // Reading the notification takes it out of the list; the walk goes
+        // on to the bell after it, then wraps to the approval still pending.
+        store.clear_bell_for_card(notified);
+        assert_eq!(
+            store.next_notification(&windows, Some(notified)),
+            Some(bell)
+        );
+        store.clear_bell_for_card(bell);
+        assert_eq!(
+            store.next_notification(&windows, Some(bell)),
+            Some(approving)
+        );
+    }
+
+    // R-1: approvals keep their rank until the agent moves on, so the
+    // command must walk past them all instead of flipping between the first
+    // two; bells and unseen ended turns come after every wait.
+    #[test]
+    fn next_notification_visits_every_wait_then_every_bell_then_unseen_turns() {
+        let mut store = SessionStore::new();
+        let ids: Vec<SessionCardId> = (1..=6).map(|pane| card_id(1, pane)).collect();
+        for &id in &ids {
+            store.apply(upsert(id, 1, "agent"));
+        }
+        store.refresh_auto_order();
+        let (quiet, ended, bell, first, second, third) =
+            (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
+        report(&mut store, ended, noa_grid::AgentState::Finished);
+        store.mark_turn_unseen(ended);
+        store.apply(SessionDelta::Bell { id: bell });
+        for id in [first, second, third] {
+            report(&mut store, id, noa_grid::AgentState::Permission);
+        }
+        let windows = [SessionWindowId(1)].into_iter().collect();
+        let mut at = Some(quiet);
+        let mut visited = Vec::new();
+        for _ in 0..10 {
+            at = store.next_notification(&windows, at);
+            visited.push(at.unwrap());
+            // Looking at a card acknowledges its bell and its unseen turn,
+            // never an approval.
+            store.clear_bell_for_card(at.unwrap());
+        }
+        let waits = &visited[..3];
+        for id in [first, second, third] {
+            assert!(waits.contains(&id), "{visited:?}");
+        }
+        assert_eq!(&visited[3..5], &[bell, ended], "{visited:?}");
+        assert_eq!(&visited[5..8], waits, "{visited:?}");
+        assert!(!visited.contains(&quiet));
+    }
+
+    // R-4: an ended turn nobody read stays findable without becoming urgent.
+    #[test]
+    fn an_unseen_ended_turn_is_neutral_and_cleared_by_reading_or_a_new_turn() {
+        let mut store = SessionStore::new();
+        let (ended, approving) = (card_id(1, 1), card_id(1, 2));
+        for id in [ended, approving] {
+            store.apply(upsert(id, 1, "agent"));
+        }
+        store.refresh_auto_order();
+        let base = store.ordered_ids();
+        store.mark_turn_unseen(ended);
+        assert!(!store.get(&ended).unwrap().turn_unseen, "no ended turn yet");
+        report(&mut store, ended, noa_grid::AgentState::Finished);
+        store.mark_turn_unseen(ended);
+        let card = store.get(&ended).unwrap();
+        assert!(card.turn_unseen);
+        assert_eq!(card.waiting_rank(), None);
+        assert!(!card.attention);
+        assert_eq!(status_dot(card), StatusDot::EndedUnseen);
+        assert_eq!(store.ordered_ids(), base, "it does not float");
+
+        let flags = store.unread_flags();
+        store.clear_bell_for_card(ended);
+        assert!(!store.get(&ended).unwrap().turn_unseen);
+        assert_eq!(status_dot(store.get(&ended).unwrap()), StatusDot::Ended);
+        assert!(store.restore_unread(&flags));
+        assert!(store.get(&ended).unwrap().turn_unseen);
+
+        report(&mut store, ended, noa_grid::AgentState::Running);
+        assert!(!store.get(&ended).unwrap().turn_unseen);
+    }
+
+    #[test]
+    fn a_finished_turn_shows_the_neutral_ended_dot() {
+        let mut store = SessionStore::new();
+        let id = card_id(1, 1);
+        store.apply(upsert(id, 1, "agent"));
+        report(&mut store, id, noa_grid::AgentState::Finished);
+        let card = store.get(&id).unwrap();
+        assert_eq!(status_dot(card), StatusDot::Ended);
+        assert!(!card.attention);
     }
 
     #[test]

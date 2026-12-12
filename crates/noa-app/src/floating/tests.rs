@@ -1269,3 +1269,29 @@ fn a_handed_back_worker_dragged_by_hand_is_not_taken_back() {
     assert_ne!(set.placed(id(1), &layout(&SPLIT), M).unwrap().outer, strip);
     assert!(set.restow_candidates(A, id(99), 20).is_empty());
 }
+
+// R-15: the accessibility tree reads which floats the last layout showed
+// expanded instead of placing every float again on each event-loop pass;
+// a collapsed float is not among them, and each layout replaces the record.
+#[test]
+fn the_laid_out_record_lists_the_expanded_floats_of_the_last_layout() {
+    let mut set = FloatSet::default();
+    let shown = float_at(&mut set, 1, A, &SINGLE, Rect::new(10, 10, 300, 200));
+    let folded = float_at(&mut set, 2, A, &SINGLE, Rect::new(50, 300, 300, 200));
+    set.toggle_collapse(folded).unwrap();
+    let expanded = |set: &FloatSet| {
+        set.draw_order(&layout(&SINGLE), M)
+            .into_iter()
+            .filter(|placed| placed.content.is_some())
+            .map(|placed| placed.id)
+            .collect::<Vec<_>>()
+    };
+    set.set_laid_out(expanded(&set));
+    assert!(set.laid_out(shown));
+    assert!(!set.laid_out(folded));
+    set.toggle_collapse(folded).unwrap();
+    set.toggle_collapse(shown).unwrap();
+    set.set_laid_out(expanded(&set));
+    assert!(set.laid_out(folded));
+    assert!(!set.laid_out(shown));
+}

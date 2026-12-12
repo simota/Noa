@@ -36,14 +36,15 @@ use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, PopUpButton, ScrollView, SegmentMode,
-    SegmentedControl, SelectionChanged, TextArea, TextChanged, TextField, TextSubmitted, Tone,
+    Button, ButtonClicked, Container, ControlSize, Label, MenuChosen, MenuItem, PopUpButton,
+    PullDownButton, ScrollView, SegmentMode, SegmentedControl, SelectionChanged, TextArea,
+    TextChanged, TextField, TextSubmitted, Tone,
 };
 use noa_gpui_core::{
     Appearance, Event, Key, Message, Modifiers, Role, Style, Theme, UiTree, WidgetId,
 };
 use noa_gpui_platform::Screen;
-use noa_gpui_scene::{Color, Size};
+use noa_gpui_scene::Size;
 use noa_gpui_text::TextStore;
 
 use tasks::auto_assign::AutoRecord;
@@ -214,12 +215,40 @@ const SOURCES: [(&str, Option<Source>); 4] = [
     ("GitHub", Some(Source::GitHub)),
     ("コード", Some(Source::Code)),
 ];
+/// One choice of the compact 絞り込み menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FilterChoice {
+    Source(Option<Source>),
+    Label(Option<String>),
+}
+
+/// The source filter's word, as its segment says it.
+fn source_word(source: Option<Source>) -> &'static str {
+    SOURCES
+        .iter()
+        .find(|(_, s)| *s == source)
+        .map_or("すべて", |(word, _)| word)
+}
+
+/// Below this width (at 100 % text, scaled with it) the filter line
+/// folds 取得元 and the label filter into one menu.
+const COMPACT_BELOW: f32 = 560.0;
+
+/// Below this width the sidebar becomes a menu and the detail takes the
+/// window's width.
+const NARROW_BELOW: f32 = 1120.0;
+
+/// A board column narrower than this (at 100 % text, scaled with it) does
+/// not hold its cards' words (「報告なしで終了」 is the longest state): with
+/// the detail beside it, the detail takes the window's width instead.
+const COLUMN_MIN: f32 = 125.0;
+
 /// The label filter's first choice.
 const ALL_LABELS: &str = "すべてのラベル";
-const FAILURE: Color = Color::hex(0xff9f0a);
+const LABEL_FILTER: &str = "ラベルで絞り込み";
 const NOTICE: &str = "お知らせ";
 const GITHUB_FAILED: &str = "GitHub の取得に失敗";
-const STATUS_SENTENCE: (f32, f32) = (160.0, 360.0);
+const STATUS_SENTENCE: (f32, f32) = (0.0, 360.0);
 const DAY_MS: Millis = 86_400_000;
 
 enum SemanticFocus {
@@ -236,6 +265,14 @@ pub struct Tasks {
     /// The column the selection is in, in [`Column::ALL`] order.
     sel_col: usize,
     selected: Option<TaskRef>,
+    /// The selection the current layout does not show (an undated task on
+    /// the calendar, an old done one on the board): said in
+    /// [`Tasks::selection_note`] and selected again by the first layout
+    /// that shows it.
+    offscreen: Option<TaskRef>,
+    selection_note: WidgetId,
+    selection_note_text: WidgetId,
+    show_in_list: WidgetId,
     /// The task whose detail the side pane shows.
     detail: Option<TaskRef>,
     /// A `--select` not listed yet, opened once a View lists it; dropped
@@ -251,8 +288,18 @@ pub struct Tasks {
     new_button: WidgetId,
     plan_button: WidgetId,
     refresh_button: WidgetId,
+    /// その他: the command palette, the sidebar, the keys' help.
+    more_menu: WidgetId,
     source: WidgetId,
+    source_label: WidgetId,
     label_host: WidgetId,
+    /// Where 取得元 and the label filter fold into one 絞り込み menu
+    /// while the window is [`Tasks::compact`], and that menu's choices.
+    filter_menu_host: WidgetId,
+    filter_menu: Option<(WidgetId, Vec<FilterChoice>)>,
+    /// The filter line is too narrow for its text at this scale: the
+    /// filters are one menu.
+    compact: bool,
     label_popup: WidgetId,
     /// The label filter's choices after [`ALL_LABELS`].
     label_choices: Vec<String>,
@@ -273,6 +320,12 @@ pub struct Tasks {
     detail_scroll: Option<(TaskRef, WidgetId)>,
     cards: Vec<(WidgetId, TaskRef)>,
     detail_actions: Vec<(WidgetId, Intent)>,
+    /// The run whose 「エージェントを終了」/「ペインを閉じる」 was pressed once:
+    /// the next press on it closes the pane (and is consumed), anything
+    /// else disarms it.
+    armed_close: Option<RunId>,
+    /// Its 「取り消す」, which has the focus once it is armed.
+    close_cancel: Option<WidgetId>,
     layout: Layout,
     layout_control: WidgetId,
     /// The calendar's month, from this one.
@@ -283,6 +336,15 @@ pub struct Tasks {
     calendar_control: Option<WidgetId>,
     calendar_day: Option<Millis>,
     calendar_days: Vec<(WidgetId, Millis)>,
+    /// Whether the calendar lists its open tasks with no due date, and
+    /// the button that does.
+    calendar_undated: bool,
+    undated_button: Option<WidgetId>,
+    /// The window's width at the last layout: the timeline spaces its
+    /// dates by it ([`views::axis`]).
+    viewport_width: f32,
+    /// What to scroll into view once it is laid out (today's week).
+    reveal: Option<WidgetId>,
     /// The list's, timeline's or calendar's scroll view and which it is
     /// (the calendar's month with it): its position is kept across a
     /// rebuild of the same one.
@@ -293,7 +355,6 @@ pub struct Tasks {
     planning: planning::Planning,
     narrow: bool,
     narrow_sidebar_open: bool,
-    sidebar_button: WidgetId,
     back_button: WidgetId,
     last_related: Option<BTreeMap<TaskRef, Related>>,
     last_timeline: Option<BTreeMap<RunId, Status>>,
@@ -323,16 +384,22 @@ impl Tasks {
         );
 
         let header = header::header(&mut tree, root, "Tasks");
-        let quiet =
-            |label| emphasis::button(label, Emphasis::Quiet).control_size(ControlSize::Small);
-        let normal =
-            |label| emphasis::button(label, Emphasis::Normal).control_size(ControlSize::Small);
         let placeholder = header.context;
-        let sidebar_button = tree.insert(Some(header.actions), quiet("ビュー"));
-        let plan_button = tree.insert(Some(header.actions), normal("Noaに計画を依頼"));
-        let new_button = tree.insert(Some(header.actions), normal("新規 (C)"));
-        let palette_button = tree.insert(Some(header.actions), quiet("コマンド ⌘K"));
-        let refresh_button = tree.insert(Some(header.actions), quiet("再取得 (R)"));
+        let mut action = |label: &str, name: &str| {
+            let id = tree.insert(
+                Some(header.actions),
+                emphasis::button(label, Emphasis::Normal)
+                    .control_size(ControlSize::Small)
+                    .tooltip(name),
+            );
+            tree.set_accessible_label(id, name);
+            id
+        };
+        let plan_button = action("Noaに計画を依頼", "Noaに計画を依頼");
+        let new_button = action("新規", "新規タスク (C)");
+        let refresh_button = action("再取得", "GitHub とローカルのタスクを再取得 (R)");
+        let more_menu = tree.insert(Some(header.actions), more_menu(true));
+        tree.set_accessible_label(more_menu, MORE_NAME);
         let (notice_alert, _) = alert::alert(&mut tree, root);
         let (gh_alert, _) = alert::alert(&mut tree, root);
         style::hairline(&mut tree, root);
@@ -344,39 +411,60 @@ impl Tasks {
                 .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                 .with_selected(&[0]),
         );
-        tree.insert(
-            Some(filters),
-            Label::new("取得元")
-                .font_size(crate::appearance::font(12.0))
-                .color(Role::Muted),
-        );
+        tree.set_accessible_label(layout_control, "表示形式 (V)");
+        let source_label = tree.insert(Some(filters), Text::Note.label("取得元"));
         let source = tree.insert(
             Some(filters),
             SegmentedControl::new(SOURCES.map(|(label, _)| label), SegmentMode::SelectOne)
                 .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                 .with_selected(&[0]),
         );
+        tree.set_accessible_label(source, "取得元");
         let label_host = tree.insert(Some(filters), Container::new(style::row(0.0)));
         let label_popup = tree.insert(
             Some(label_host),
             PopUpButton::new([ALL_LABELS])
                 .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
         );
+        tree.set_accessible_label(label_popup, LABEL_FILTER);
+        let filter_menu_host = tree.insert(Some(filters), Container::new(style::row(0.0)));
+        tree.set_hidden(filter_menu_host, true);
         let text = tree.insert(
             Some(filters),
-            TextField::new(
-                "タイトル・本文・属性を検索（/）",
-                crate::appearance::font(240.0),
-            ),
+            TextField::new("タイトル・本文・属性を検索", crate::appearance::font(240.0)),
         );
+        tree.set_accessible_label(text, "タスクを検索 (/)");
         let toolbar_host = tree.insert(
             Some(filters),
             Container::new(Style {
                 flex_grow: 1.0,
+                flex_shrink: 1.0,
+                min_size: noa_gpui_core::style::Size {
+                    width: length(0.0),
+                    height: noa_gpui_core::style::auto(),
+                },
                 ..style::row(8.0)
             }),
         );
         style::hairline(&mut tree, root);
+        let selection_note = style::bar(&mut tree, root, 8.0);
+        let selection_note_text = tree.insert(
+            Some(selection_note),
+            Container::new(Style {
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                min_size: noa_gpui_core::style::Size {
+                    width: length(0.0),
+                    height: noa_gpui_core::style::auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        let show_in_list = tree.insert(
+            Some(selection_note),
+            Button::new("リストで表示").control_size(ControlSize::Small),
+        );
+        tree.set_hidden(selection_note, true);
 
         let body = tree.insert(
             Some(root),
@@ -418,6 +506,7 @@ impl Tasks {
                     height: noa_gpui_core::style::percent(1.0),
                 },
                 padding: LayoutRect::length(crate::appearance::space(12.0)),
+                gap: gap(8.0),
                 ..Default::default()
             })
             .background(Role::Surface)
@@ -427,8 +516,11 @@ impl Tasks {
         );
         let back_button = tree.insert(
             Some(side),
-            Button::new("一覧へ戻る (Esc)").control_size(ControlSize::Small),
+            Button::new("一覧へ戻る")
+                .control_size(ControlSize::Small)
+                .tooltip("一覧へ戻る (Esc)"),
         );
+        tree.set_accessible_label(back_button, "一覧へ戻る (Esc)");
         let properties_host = tree.insert(
             Some(side),
             Container::new(Style {
@@ -449,13 +541,8 @@ impl Tasks {
         );
         let gh_status = tree.insert(Some(trailing), Text::Note.label(""));
 
-        let planning = planning::Planning::new(
-            feed.as_ref(),
-            nav_host,
-            properties_host,
-            toolbar_host,
-            palette_button,
-        );
+        let planning =
+            planning::Planning::new(feed.as_ref(), nav_host, properties_host, toolbar_host);
         let mut screen = Tasks {
             tree,
             feed,
@@ -471,6 +558,10 @@ impl Tasks {
             filter: Filter::default(),
             sel_col: 0,
             selected: None,
+            offscreen: None,
+            selection_note,
+            selection_note_text,
+            show_in_list,
             detail: None,
             select_later: None,
             form: None,
@@ -480,8 +571,13 @@ impl Tasks {
             new_button,
             plan_button,
             refresh_button,
+            more_menu,
             source,
+            source_label,
             label_host,
+            filter_menu_host,
+            filter_menu: None,
+            compact: false,
             label_popup,
             label_choices: Vec::new(),
             text,
@@ -497,6 +593,8 @@ impl Tasks {
             detail_scroll: None,
             cards: Vec::new(),
             detail_actions: Vec::new(),
+            armed_close: None,
+            close_cancel: None,
             layout: Layout::Board,
             layout_control,
             month: 0,
@@ -505,13 +603,16 @@ impl Tasks {
             calendar_control: None,
             calendar_day: None,
             calendar_days: Vec::new(),
+            calendar_undated: false,
+            undated_button: None,
+            viewport_width: 1280.0,
+            reveal: None,
             layout_scroll: None,
             auto_hooks,
             task_plan_hooks,
             planning,
             narrow: false,
             narrow_sidebar_open: false,
-            sidebar_button,
             back_button,
             last_related: None,
             last_timeline: None,
@@ -606,9 +707,11 @@ impl Tasks {
             .then(|| (Look::new(Tone::Critical, GITHUB_FAILED), failure.as_str()));
         alert::show_alert(&mut self.tree, &self.gh_alert, failed);
         self.rebuild_labels(text);
+        self.rebuild_filter_menu(text);
 
         if self.layout != Layout::Board {
             self.rebuild_layout(text);
+            self.show_selection_note(text);
             self.rebuild_planning(text);
             self.rebuild_detail(text);
             self.restore_focus(focused);
@@ -640,11 +743,14 @@ impl Tasks {
                 })
                 .collect()
         });
+        let older_done =
+            self.planning_cards(false).len() - lists.iter().map(Vec::len).sum::<usize>();
         let built = columns::build(
             &mut self.tree,
             self.columns_host,
             &lists,
             self.selected.as_ref(),
+            older_done,
             self.view.now,
         );
         self.columns = built.columns;
@@ -655,6 +761,7 @@ impl Tasks {
             }
         }
         self.column_scrolls = Some(built.scrolls);
+        self.show_selection_note(text);
         self.rebuild_planning(text);
         self.rebuild_detail(text);
         self.restore_focus(focused);
@@ -698,6 +805,7 @@ impl Tasks {
             })
             .collect();
         let now = self.view.now;
+        let axis = self.timeline_axis();
         let built = match self.layout {
             Layout::List => {
                 let graph = tasks::readiness::TaskGraph::new(
@@ -715,12 +823,17 @@ impl Tasks {
                         unresolved: graph.blockers(&c.task.r#ref).len(),
                     })
                     .collect();
+                let stacked =
+                    self.detail.is_some() || self.form.is_some() || self.planning.form_open();
                 let built = organizer::list(
                     &mut self.tree,
                     pane,
                     &rows,
-                    self.selected.as_ref(),
-                    &self.planning.checked,
+                    (
+                        self.selected.as_ref().or(self.offscreen.as_ref()),
+                        &self.planning.checked,
+                    ),
+                    stacked,
                     now,
                 );
                 self.planning.row_controls = built.controls;
@@ -730,6 +843,8 @@ impl Tasks {
                     months: None,
                     calendar_mode: None,
                     days: Vec::new(),
+                    undated: None,
+                    today: None,
                 }
             }
             Layout::Timeline => views::timeline(
@@ -737,8 +852,8 @@ impl Tasks {
                 pane,
                 &cards,
                 &self.view.runs,
-                self.selected.as_ref(),
-                now,
+                self.selected.as_ref().or(self.offscreen.as_ref()),
+                (now, axis),
             ),
             Layout::Calendar | Layout::Board => {
                 let tasks: Vec<&Task> = cards.iter().map(|c| c.task).collect();
@@ -747,14 +862,24 @@ impl Tasks {
                     pane,
                     &tasks,
                     &self.view.runs,
-                    self.month,
-                    now,
                     &self.planning.workspace,
-                    self.calendar_mode,
-                    self.calendar_day,
+                    views::Shown {
+                        month: self.month,
+                        now,
+                        mode: self.calendar_mode,
+                        expanded: self.calendar_day,
+                        undated_open: self.calendar_undated,
+                        selected: self.selected.as_ref().or(self.offscreen.as_ref()),
+                    },
                 )
             }
         };
+        self.undated_button = built.undated;
+        // A month shown afresh opens on today's week (also when it is
+        // built again before its first layout).
+        if kept.is_none() || self.reveal.is_some() {
+            self.reveal = built.today;
+        }
         if let Some(at) = kept {
             set_scroll_position(&mut self.tree, built.scroll, at);
         }
@@ -765,11 +890,87 @@ impl Tasks {
         self.columns = [pane; 4];
         self.column_scrolls = None;
         self.cards = built.rows;
-        // A task this layout does not show (the timeline's and the
-        // calendar's are dated) is not what a shortcut acts on.
-        if self.selected.as_ref().is_some_and(|r| !self.shows(r)) {
+        self.place_selection();
+    }
+
+    /// A task this layout does not show (the timeline's and the calendar's
+    /// are dated, the board leaves old done ones to the list) is not what
+    /// a shortcut acts on: it is kept aside and said, and selected again
+    /// once a layout shows it.
+    fn place_selection(&mut self) {
+        if let Some(r) = self.selected.clone().filter(|r| !self.shows(r)) {
             self.selected = None;
+            self.offscreen = Some(r);
         }
+        if self.selected.is_some() {
+            self.offscreen = None;
+        }
+        if let Some(r) = self.offscreen.clone() {
+            if self.shows(&r) {
+                self.offscreen = None;
+                self.selected = Some(r);
+            } else if self.task(&r).is_none() {
+                self.offscreen = None;
+            }
+        }
+    }
+
+    /// The line under the filters that says which selected task this
+    /// layout leaves out, with the way to it.
+    fn show_selection_note(&mut self, text: &mut TextStore) {
+        clear(&mut self.tree, self.selection_note_text, text);
+        let task = self
+            .offscreen
+            .as_ref()
+            .and_then(|r| self.task(r))
+            .map(|t| (t.r#ref.badge(), t.title.clone()));
+        if let Some((id, title)) = &task {
+            let sentence = format!("選択中の {id}「{title}」はこの表示にありません");
+            self.tree.insert(
+                Some(self.selection_note_text),
+                Text::Note
+                    .label(sentence.clone())
+                    .truncation(noa_gpui_core::widgets::Truncation::Tail),
+            );
+            self.tree
+                .set_accessible_label(self.show_in_list, format!("{id}「{title}」をリストで表示"));
+        }
+        self.tree
+            .set_hidden(self.show_in_list, self.layout == Layout::List);
+        self.tree.set_hidden(self.selection_note, task.is_none());
+    }
+
+    /// How the timeline names its dates in this window: its track is what
+    /// the label column, the sidebar and the detail leave of the window.
+    fn timeline_axis(&self) -> views::Axis {
+        let mut width = self.viewport_width - 2.0 * GUTTER - 20.0;
+        if !self.tree.is_hidden(self.planning.nav_host) && !self.narrow {
+            width -= crate::appearance::font(180.0) + GUTTER;
+        }
+        if !self.tree.is_hidden(self.side) && !self.narrow {
+            width -= DETAIL_WIDTH + GUTTER;
+        }
+        let label = (width * 0.34).min(crate::appearance::font(240.0));
+        views::axis(width - label - 8.0, self.view.now)
+    }
+
+    /// Whether the board's columns, beside the open detail in a window
+    /// `width` wide, are narrower than their cards' words need
+    /// ([`COLUMN_MIN`]).
+    fn squeezed(&self, width: f32) -> bool {
+        let detail = self.detail.as_ref().is_some_and(|r| self.task(r).is_some())
+            || self.form.is_some()
+            || self.planning.form_open();
+        if self.layout != Layout::Board || !detail {
+            return false;
+        }
+        let space = crate::appearance::space;
+        let mut columns = width - 2.0 * GUTTER - DETAIL_WIDTH - space(GUTTER);
+        if !self.planning.sidebar_hidden {
+            columns -= crate::appearance::font(180.0) + space(GUTTER);
+        }
+        let column = (columns - 3.0 * space(12.0)) / Column::ALL.len() as f32;
+        column < crate::appearance::font(COLUMN_MIN)
     }
 
     /// The screen's own notice, else the feed's.
@@ -821,7 +1022,89 @@ impl Tasks {
                 .control_size(crate::chrome::controls::control_size(ControlSize::Small))
                 .selected_index(at),
         );
+        self.tree
+            .set_accessible_label(self.label_popup, LABEL_FILTER);
         self.label_choices = labels;
+    }
+
+    /// In a compact window: 取得元 and the label filter as one menu whose
+    /// title says what is filtered; else the segmented control and the
+    /// label menu.
+    fn rebuild_filter_menu(&mut self, text: &mut TextStore) {
+        for id in [self.source_label, self.source, self.label_host] {
+            self.tree.set_hidden(id, self.compact);
+        }
+        self.tree.set_hidden(self.filter_menu_host, !self.compact);
+        let focused = self
+            .filter_menu
+            .as_ref()
+            .is_some_and(|(id, _)| self.tree.focused() == Some(*id));
+        clear(&mut self.tree, self.filter_menu_host, text);
+        self.filter_menu = None;
+        if !self.compact {
+            return;
+        }
+        let mut choices: Vec<FilterChoice> = SOURCES
+            .iter()
+            .map(|(_, source)| FilterChoice::Source(*source))
+            .collect();
+        choices.push(FilterChoice::Label(None));
+        choices.extend(
+            self.label_choices
+                .iter()
+                .map(|label| FilterChoice::Label(Some(label.clone()))),
+        );
+        let items = choices
+            .iter()
+            .map(|choice| {
+                let (label, on) = match choice {
+                    FilterChoice::Source(source) => (
+                        format!("取得元: {}", source_word(*source)),
+                        self.filter.source == *source,
+                    ),
+                    FilterChoice::Label(label) => (
+                        format!("ラベル: {}", label.as_deref().unwrap_or(ALL_LABELS)),
+                        self.filter.label == *label,
+                    ),
+                };
+                MenuItem::new(label).checked(on)
+            })
+            .collect();
+        let active: Vec<String> = self
+            .filter
+            .source
+            .map(|s| source_word(Some(s)).to_owned())
+            .into_iter()
+            .chain(self.filter.label.clone())
+            .collect();
+        let title = if active.is_empty() {
+            "絞り込み".to_owned()
+        } else {
+            format!("絞り込み: {}", active.join(" · "))
+        };
+        let menu = self.tree.insert(
+            Some(self.filter_menu_host),
+            PullDownButton::new(&title, items)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
+        );
+        self.tree
+            .set_accessible_label(menu, format!("取得元とラベルで{title}"));
+        if focused {
+            self.tree.set_focus(Some(menu));
+        }
+        self.filter_menu = Some((menu, choices));
+    }
+
+    /// A choice of the compact 絞り込み menu, as the segment or the label
+    /// menu would make it.
+    fn choose_filter(&mut self, choice: FilterChoice, text: &mut TextStore) {
+        match choice {
+            FilterChoice::Source(source) => self.filter.source = source,
+            FilterChoice::Label(label) => self.filter.label = label,
+        }
+        self.sync_filter_controls();
+        self.mark_preferences_dirty();
+        self.rebuild(text);
     }
 
     fn rebuild_detail(&mut self, text: &mut TextStore) {
@@ -835,6 +1118,7 @@ impl Tasks {
             .map(|(_, id)| scroll_position(&self.tree, id));
         clear(&mut self.tree, self.detail_host, text);
         self.detail_actions.clear();
+        self.close_cancel = None;
         self.planning.relation_controls = organizer::Controls::default();
         let shown = self.form.is_none()
             && !self.planning.form_open()
@@ -846,6 +1130,14 @@ impl Tasks {
                 let mut runs: Vec<&RunView> =
                     self.view.runs.iter().filter(|v| v.run.task == r).collect();
                 runs.sort_by(|a, b| b.run.started.cmp(&a.run.started));
+                // Armed only while its run can still be closed from here.
+                if self.armed_close.as_ref().is_some_and(|armed| {
+                    !runs
+                        .iter()
+                        .any(|v| &v.run.run == armed && v.run.closed.is_none())
+                }) {
+                    self.armed_close = None;
+                }
                 let loaded = match &r {
                     TaskRef::GitHub { number, .. } => self.view.github.details.get(number),
                     TaskRef::Local(_) | TaskRef::Code { .. } => None,
@@ -855,7 +1147,7 @@ impl Tasks {
                     &mut self.tree,
                     self.detail_host,
                     &task,
-                    (&runs, self.feed.timeline()),
+                    (&runs, self.feed.timeline(), self.armed_close.as_ref()),
                     loaded,
                     detail::DetailLinks {
                         artifacts: related,
@@ -865,6 +1157,7 @@ impl Tasks {
                 );
                 self.detail_actions = built.actions;
                 self.planning.relation_controls = built.relations;
+                self.close_cancel = built.cancel_close;
                 if let Some(&scroll) = self.tree.children(self.detail_host).first() {
                     if let Some(at) = kept {
                         set_scroll_position(&mut self.tree, scroll, at);
@@ -901,13 +1194,20 @@ impl Tasks {
             return;
         }
         let lists = self.column_refs();
-        if let Some(r) = &self.selected
-            && let Some(col) = lists.iter().position(|l| l.contains(r))
-        {
-            self.sel_col = col;
-            return;
+        let column_of = |r: &TaskRef| lists.iter().position(|l| l.contains(r));
+        if let Some(r) = self.selected.take().or_else(|| self.offscreen.take()) {
+            match column_of(&r) {
+                Some(col) => {
+                    self.sel_col = col;
+                    self.selected = Some(r);
+                }
+                None if self.task(&r).is_some() => self.offscreen = Some(r),
+                None => {}
+            }
         }
-        self.selected = lists[self.sel_col].first().cloned();
+        if self.selected.is_none() && self.offscreen.is_none() {
+            self.selected = lists[self.sel_col].first().cloned();
+        }
     }
 
     fn select_ref(&mut self, r: &TaskRef) {
@@ -920,6 +1220,14 @@ impl Tasks {
         if let Some(col) = self.column_refs().iter().position(|l| l.contains(r)) {
             self.sel_col = col;
             self.selected = Some(r.clone());
+        }
+    }
+
+    /// Puts the focus back on task `r`'s row or card, where a closed
+    /// detail was opened from.
+    fn focus_row(&mut self, r: &TaskRef) {
+        if let Some((id, _)) = self.cards.iter().find(|(_, x)| x == r) {
+            self.tree.set_focus(Some(*id));
         }
     }
 
@@ -955,6 +1263,7 @@ impl Tasks {
     /// again.
     fn open_detail(&mut self, r: TaskRef, text: &mut TextStore) {
         self.narrow_sidebar_open = false;
+        self.armed_close = None;
         if let TaskRef::GitHub { number, .. } = &r
             && !matches!(self.view.github.details.get(number), Some(Ok(_)))
         {
@@ -1259,6 +1568,9 @@ impl Tasks {
     /// Escape: closes the form, else leaves the filter, else closes the
     /// detail.
     fn escape(&mut self, text: &mut TextStore) -> bool {
+        if self.cancel_close(text) {
+            return true;
+        }
         if self.planning.form_open() {
             self.close_planning_form(text);
             return true;
@@ -1269,8 +1581,9 @@ impl Tasks {
             self.tree.set_focus(None);
         } else if self.detail.is_some() && !self.planning.relation_trail.is_empty() {
             self.back_to_related_task(text);
-        } else if self.detail.take().is_some() {
-            self.rebuild_detail(text);
+        } else if let Some(closed) = self.detail.take() {
+            self.rebuild(text);
+            self.focus_row(&closed);
         } else {
             return false;
         }
@@ -1361,7 +1674,13 @@ fn clear(tree: &mut UiTree, parent: WidgetId, text: &mut TextStore) {
 
 impl Screen for Tasks {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        // State inks (the calendar's marks, the timeline's bars) are made
+        // for a theme: drawn again for the new one.
+        if self.tree.theme().appearance != before {
+            self.deferred_rebuild = true;
+        }
     }
 
     fn tree(&self) -> &UiTree {
@@ -1373,19 +1692,58 @@ impl Screen for Tasks {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
-        let narrow = viewport.width < 1120.0;
+        let axis = self.timeline_axis();
+        self.viewport_width = viewport.width;
+        if self.layout == Layout::Timeline && self.timeline_axis() != axis {
+            self.deferred_rebuild = true;
+        }
+        let compact = viewport.width < crate::appearance::font(COMPACT_BELOW);
+        if compact != self.compact {
+            self.compact = compact;
+            self.deferred_rebuild = true;
+        }
+        let narrow = viewport.width < NARROW_BELOW || self.squeezed(viewport.width);
+        let to_narrow = narrow && !self.narrow;
+        let on_card = self
+            .tree
+            .focused()
+            .is_some_and(|id| self.cards.iter().any(|(card, _)| *card == id));
         if narrow != self.narrow {
             self.narrow = narrow;
             self.narrow_sidebar_open = false;
             self.apply_responsive();
+            self.show_more_menu(text);
+            self.deferred_rebuild = true;
         }
         if self.deferred_rebuild && !self.in_overlay() {
             self.deferred_rebuild = false;
             self.rebuild(text);
         }
-        let laid = self.tree.prepare(viewport, text).is_some();
+        // The columns gave way to the detail: the focus leaves their
+        // hidden card for the detail's 一覧へ戻る.
+        if to_narrow && on_card && self.tree.is_hidden(self.columns_host) {
+            self.tree.set_focus(Some(self.back_button));
+        }
+        let mut laid = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
-            return self.tree.prepare(viewport, text).is_some() || laid;
+            laid |= self.tree.prepare(viewport, text).is_some();
+        }
+        if let Some(id) = self.reveal.take()
+            && let Some((_, scroll)) = self.layout_scroll
+            && let (Some(cell), Some(view)) =
+                (self.tree.window_rect(id), self.tree.window_rect(scroll))
+        {
+            // Its week at the top, unless that is already in view.
+            let at = scroll_position(&self.tree, scroll);
+            if cell.y + cell.height > view.y + view.height {
+                let top = at.y + cell.y - view.y;
+                set_scroll_position(
+                    &mut self.tree,
+                    scroll,
+                    noa_gpui_scene::Point::new(at.x, top),
+                );
+                laid |= self.tree.prepare(viewport, text).is_some();
+            }
         }
         laid
     }
@@ -1473,6 +1831,7 @@ impl Screen for Tasks {
                     && !modifiers.alt
                     && self.planning_command_key(key, text) =>
             {
+                self.disarm_close(text);
                 return;
             }
             Event::KeyDown {
@@ -1490,6 +1849,7 @@ impl Screen for Tasks {
                     .is_none_or(|id| self.cards.iter().any(|(card, _)| *card == id));
                 let letter = matches!(key, Key::Char(_));
                 if (letter || free) && self.press(key, text) {
+                    self.disarm_close(text);
                     if let Key::Char(c) = key {
                         self.swallow = Some(*c);
                     }
@@ -1505,6 +1865,24 @@ impl Screen for Tasks {
     }
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
+        let confirming = self.armed_close.as_ref().is_some_and(|run| {
+            self.detail_actions.iter().any(|(id, intent)| {
+                *id == message.source && *intent == Intent::ClosePane(run.clone())
+            })
+        });
+        // 「取り消す」: disarmed, and the focus goes back to the button it
+        // came from.
+        if self.close_cancel == Some(message.source)
+            && message.downcast_ref::<ButtonClicked>().is_some()
+        {
+            self.cancel_close(text);
+            return;
+        }
+        // Disarmed by any other control; redrawn after it acts, so its own
+        // widget is still the one the message names.
+        if !confirming && self.armed_close.take().is_some() {
+            self.deferred_rebuild = true;
+        }
         if self.planning_message(&message, text) {
             return;
         }
@@ -1548,6 +1926,26 @@ impl Screen for Tasks {
             }
         }
         let source = message.source;
+        if let Some(MenuChosen(i)) = message.downcast_ref::<MenuChosen>()
+            && let Some((menu, choices)) = &self.filter_menu
+            && source == *menu
+        {
+            if let Some(choice) = choices.get(*i).cloned() {
+                self.choose_filter(choice, text);
+            }
+            return;
+        }
+        if let Some(MenuChosen(i)) = message.downcast_ref::<MenuChosen>()
+            && source == self.more_menu
+        {
+            match MORE.get(*i).map(|(_, command)| *command) {
+                Some(More::Commands) => self.open_commands(None),
+                Some(More::Sidebar) => self.toggle_sidebar(text),
+                Some(More::Help) => self.show_help(),
+                None => {}
+            }
+            return;
+        }
         if let Some(SelectionChanged(i)) = message.downcast_ref::<SelectionChanged>() {
             if Some(source) == self.calendar_control {
                 if let Some(mode) = views::CalendarMode::ALL.get(*i) {
@@ -1582,9 +1980,7 @@ impl Screen for Tasks {
                 self.tree.set_focus(None);
             }
         } else if message.downcast_ref::<ButtonClicked>().is_some() {
-            if source == self.sidebar_button {
-                self.toggle_sidebar();
-            } else if source == self.back_button {
+            if source == self.back_button {
                 if self.form.as_ref().is_some_and(|form| !form.can_close()) {
                     return;
                 }
@@ -1597,9 +1993,17 @@ impl Screen for Tasks {
                 }
                 self.form = None;
                 self.close_planning_form(text);
-                self.detail = None;
+                let closed = self.detail.take();
                 clear(&mut self.tree, self.form_host, text);
-                self.rebuild_detail(text);
+                self.rebuild(text);
+                if let Some(closed) = closed {
+                    self.focus_row(&closed);
+                }
+            } else if Some(source) == self.undated_button {
+                self.calendar_undated = !self.calendar_undated;
+                self.rebuild(text);
+            } else if source == self.show_in_list {
+                self.set_layout(Layout::List, text);
             } else if source == self.new_button {
                 self.open_form(Form::new_task(), text);
             } else if source == self.plan_button {
@@ -1643,13 +2047,37 @@ impl Screen for Tasks {
 }
 
 impl Tasks {
-    fn toggle_sidebar(&mut self) {
+    fn toggle_sidebar(&mut self, text: &mut TextStore) {
         if self.narrow {
             self.narrow_sidebar_open = !self.narrow_sidebar_open;
         } else {
             self.planning.sidebar_hidden = !self.planning.sidebar_hidden;
         }
         self.apply_responsive();
+        self.show_more_menu(text);
+    }
+
+    /// Whether the smart lists' sidebar is shown in this window's width.
+    fn sidebar_shown(&self) -> bool {
+        if self.narrow {
+            self.narrow_sidebar_open
+        } else {
+            !self.planning.sidebar_hidden
+        }
+    }
+
+    /// その他 again, its sidebar item saying what it will do now, in the
+    /// same place; the focus stays on it.
+    fn show_more_menu(&mut self, text: &mut TextStore) {
+        let focused = self.tree.focused() == Some(self.more_menu);
+        self.tree.remove(self.more_menu, text);
+        self.more_menu = self
+            .tree
+            .insert(Some(self.header.actions), more_menu(self.sidebar_shown()));
+        self.tree.set_accessible_label(self.more_menu, MORE_NAME);
+        if focused {
+            self.tree.set_focus(Some(self.more_menu));
+        }
     }
 
     fn apply_responsive(&mut self) {
@@ -1693,6 +2121,7 @@ impl Tasks {
                         height: noa_gpui_core::style::percent(1.0),
                     },
                     padding: LayoutRect::length(crate::appearance::space(12.0)),
+                    gap: gap(8.0),
                     ..Default::default()
                 },
             )
@@ -1764,6 +2193,33 @@ impl Tasks {
         self.tree.set_focus(id);
     }
 
+    /// 「取り消す」 or Escape while a close is armed: disarmed, and the focus
+    /// goes back to the button it came from; whether one was armed.
+    fn cancel_close(&mut self, text: &mut TextStore) -> bool {
+        let Some(run) = self.armed_close.take() else {
+            return false;
+        };
+        self.rebuild(text);
+        let close = Intent::ClosePane(run);
+        let back = self
+            .detail_actions
+            .iter()
+            .find(|(_, intent)| *intent == close)
+            .map(|(id, _)| *id);
+        if back.is_some() {
+            self.tree.set_focus(back);
+        }
+        true
+    }
+
+    /// A shortcut moved the selection, the layout or the filter (or did
+    /// anything else): an armed close is dropped with it.
+    fn disarm_close(&mut self, text: &mut TextStore) {
+        if self.armed_close.take().is_some() {
+            self.rebuild(text);
+        }
+    }
+
     /// A detail button: 編集, 実行 and 関連を追加 open their form, the rest
     /// are sent.
     fn detail_action(&mut self, intent: Intent, text: &mut TextStore) {
@@ -1779,9 +2235,60 @@ impl Tasks {
                     self.run_form(&task, text);
                 }
             }
+            // The second press: sent once, and the armed state is spent
+            // with it.
+            Intent::ClosePane(run) if self.armed_close.as_ref() == Some(&run) => {
+                self.armed_close = None;
+                self.act(Intent::ClosePane(run));
+                self.rebuild(text);
+            }
+            // The first press arms it and moves the focus to 「取り消す」:
+            // the next Space of a held key cancels instead of confirming.
+            Intent::ClosePane(run) => {
+                self.armed_close = Some(run);
+                self.rebuild(text);
+                if self.close_cancel.is_some() {
+                    self.tree.set_focus(self.close_cancel);
+                }
+            }
             other => self.act(other),
         }
     }
+}
+
+/// What その他 offers, in order.
+#[derive(Clone, Copy)]
+enum More {
+    Commands,
+    Sidebar,
+    Help,
+}
+
+const MORE: [(&str, More); 3] = [
+    ("コマンドを検索…", More::Commands),
+    ("サイドバー", More::Sidebar),
+    ("キー操作と検索のヘルプ", More::Help),
+];
+const MORE_NAME: &str = "その他の操作";
+
+/// The header's その他 menu; its sidebar item says whether it shows or
+/// hides the sidebar (`shown`: it is shown now).
+fn more_menu(shown: bool) -> PullDownButton {
+    let items = MORE
+        .iter()
+        .map(|(label, command)| match command {
+            More::Commands => MenuItem::new(*label).shortcut("⌘K"),
+            More::Sidebar => MenuItem::new(if shown {
+                "サイドバーを隠す"
+            } else {
+                "サイドバーを表示"
+            })
+            .shortcut("⌘B"),
+            More::Help => MenuItem::new(*label).shortcut("?"),
+        })
+        .collect();
+    PullDownButton::new("その他", items)
+        .control_size(crate::chrome::controls::control_size(ControlSize::Small))
 }
 
 /// Shortcuts are plain keys; Shift is allowed on letters and `?` for

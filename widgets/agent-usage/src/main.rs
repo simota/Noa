@@ -4,11 +4,15 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod controls;
     pub mod header;
+    pub mod series;
     pub mod status;
+    pub mod tag;
     pub mod text;
 }
 
@@ -34,11 +38,11 @@ use ui::{AgentUsage, Clock, LiveFeed};
 
 const USAGE: &str = "usage: agent-usage [--demo] [--tab=limits|stats] [--period=today|7d|30d|all] \
                      [--agent=all|claude|codex|agy] [--project=EXACT_DISPLAY_PATH] [--prefs=FILE] \
-                     [--snapshot=FILE.png [--size=WxH]]\n\
+                     [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y]]\n\
                      or: agent-usage [--demo] --export=FILE.json|FILE.csv|- [--format=json|csv] \
                      [--period=today|7d|30d|all] [--agent=all|claude|codex|agy] [--project=EXACT_DISPLAY_PATH]\n\
                      Export reads local statistics only; defaults to 7d/all, uses only explicit flags, and never replaces a file. \
-                     Use --project= to select all projects; '-' writes to stdout (JSON by default).";
+                     Use --project= to select all projects; '-' writes to stdout (JSON by default).\n  --keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
 const DEFAULT_SIZE: (u32, u32) = (1280, 860);
 const SNAPSHOT_SCALE: f32 = 2.0;
 /// How often the window redraws on its own, so ages and "today" move.
@@ -85,7 +89,7 @@ fn options() -> AppOptions {
     AppOptions {
         title: window_title().into(),
         size: (DEFAULT_SIZE.0 as f64, DEFAULT_SIZE.1 as f64),
-        min_size: Some((960.0, 640.0)),
+        min_size: Some((720.0, 640.0)),
         ..AppOptions::new("Noa Agent Usage")
     }
 }
@@ -100,6 +104,7 @@ struct Args {
     export: Option<PathBuf>,
     format: Option<Format>,
     help: bool,
+    script: keys::Script,
 }
 
 fn parse_size(arg: &str) -> Result<(u32, u32), String> {
@@ -129,6 +134,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             a.prefs = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--snapshot=") {
             a.snapshot = Some(PathBuf::from(v));
+        } else if a.script.arg(&arg).map_err(|e| format!("{e}\n{USAGE}"))? {
+            // --keys / --click
         } else if let Some(v) = arg.strip_prefix("--size=") {
             a.size = Some(parse_size(v)?);
         } else if let Some(v) = arg.strip_prefix("--export=") {
@@ -165,6 +172,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if a.size.is_some() && a.snapshot.is_none() {
         return Err(format!("--size goes with --snapshot\n{USAGE}"));
     }
+    a.script
+        .needs_snapshot(keys::Shot {
+            snapshot: a.snapshot.is_some(),
+            demo: a.demo,
+        })
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     Ok(a)
 }
 
@@ -227,11 +240,12 @@ fn render_snapshot(
     path: &PathBuf,
     screen: &mut dyn Screen,
     size: (u32, u32),
+    script: &keys::Script,
 ) -> Result<(), String> {
     let mut headless = Headless::new_or_software();
     let mut text = TextStore::new(Default::default());
     let viewport = Size::new(size.0 as f32, size.1 as f32);
-    screen.prepare(viewport, &mut text);
+    script.run(screen, &mut text, viewport);
     headless
         .render_screen(screen, &mut text, size, SNAPSHOT_SCALE)
         .map_err(|e| e.to_string())?
@@ -263,7 +277,12 @@ fn main() -> Result<(), String> {
 
     if let Some(path) = &args.snapshot {
         let mut screen = AgentUsage::demo(prefs, store);
-        render_snapshot(path, &mut screen, args.size.unwrap_or(DEFAULT_SIZE))?;
+        render_snapshot(
+            path,
+            &mut screen,
+            args.size.unwrap_or(DEFAULT_SIZE),
+            &args.script,
+        )?;
         println!("wrote {}", path.display());
         return Ok(());
     }
@@ -407,5 +426,22 @@ mod tests {
         assert!(args(&["--export=unknown.txt"]).is_err());
         assert!(args(&["--export=report.data", "--format=csv"]).is_ok());
         assert!(args(&["--export=-", "--format=xml"]).is_err());
+    }
+
+    #[test]
+    fn scripted_input_needs_demo_data() {
+        // A live or stored screen could act on a running Noa or the
+        // person's files: --keys and --click are refused there.
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [&[][..]] {
+                let mut list = live.to_vec();
+                list.extend(["--snapshot=x.png", script]);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            assert!(
+                args(&["--demo", "--snapshot=x.png", script]).is_ok(),
+                "{script}"
+            );
+        }
     }
 }

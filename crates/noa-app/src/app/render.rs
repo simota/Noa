@@ -330,23 +330,27 @@ impl App {
         }) else {
             return;
         };
+        let waiting = self.tab_waits_on_person(window_id);
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
         // The zoom mark is a label decoration: `state.title` keeps the raw
         // resolved title, `title_zoom_mark` mirrors what was pushed.
         let zoomed = state.zoomed.is_some();
-        if title_push_needed(&state.title, &title, state.title_zoom_mark, zoomed) {
+        if title_push_needed(&state.title, &title, state.title_zoom_mark, zoomed)
+            || state.title_wait_mark != waiting
+        {
             // A tab behind another in a shared OS window (`linux_tabs`) owns
             // only its tab bar label, which the front tab paints (from the
             // raw title and `zoomed`, so only the mirrors move here).
             if state.background_tab {
                 state.title = title;
                 state.title_zoom_mark = zoomed;
+                state.title_wait_mark = waiting;
                 state.window.request_redraw();
                 return;
             }
-            let label = zoom_tab_title(&title, zoomed);
+            let label = tab_label(&title, zoomed, waiting);
             state.window.set_title(&label);
             // `set_title` alone updates the titlebar but not an already-laid-out
             // native tab button (AppKit caches its label at layout time), so
@@ -356,7 +360,51 @@ impl App {
             crate::macos_window::set_native_tab_title(&state.window, &label);
             state.title = title;
             state.title_zoom_mark = zoomed;
+            state.title_wait_mark = waiting;
         }
+    }
+
+    /// The zoomed pane of `window_id` with what its badge says (PANE-3): the
+    /// split panes the zoom hides, and how many of them, or of the floats
+    /// anchored to them, run an agent that waits on the person. `None`
+    /// unless a pane is zoomed.
+    fn zoom_badge(&self, window_id: WindowId) -> Option<(PaneId, noa_render::ZoomBadge)> {
+        let state = self.windows.get(&window_id)?;
+        let zoomed = state.draw_zoomed()?;
+        let waits = |pane: PaneId| {
+            self.session_store
+                .get(&Self::session_card_id(window_id, pane))
+                .is_some_and(|card| card.agent_needs_attention())
+        };
+        let hidden: Vec<PaneId> = state
+            .surfaces
+            .keys()
+            .copied()
+            .filter(|pane| *pane != zoomed && !state.is_float(*pane))
+            .collect();
+        let anchored = state
+            .floats
+            .floats()
+            .iter()
+            .filter_map(|float| match float.anchor {
+                crate::floating::FloatAnchor::Pane(anchor) if hidden.contains(&anchor) => {
+                    Some(float.id)
+                }
+                _ => None,
+            });
+        Some((zoomed, zoom_badge_counts(&hidden, anchored, waits)))
+    }
+
+    /// Whether any pane of `window_id` (its floats included) runs an agent
+    /// that waits on the person: approval, a reply, or an error.
+    pub(super) fn tab_waits_on_person(&self, window_id: WindowId) -> bool {
+        self.windows.get(&window_id).is_some_and(|state| {
+            state.surfaces.keys().any(|pane_id| {
+                self.session_store
+                    .get(&Self::session_card_id(window_id, *pane_id))
+                    .is_some_and(|card| card.agent_needs_attention())
+            })
+        })
     }
 
     /// The title `window_id`'s tab shows with `title_override`, or, with
@@ -468,6 +516,12 @@ impl App {
             .as_ref()
             .filter(|session| session.window_id == window_id)
             .map(|session| (std::sync::Arc::clone(&session.state), session.opened_at));
+        // SET-1: the theme/settings card is laid out in the window's whole
+        // pane area (beside the sidebar), not the focused split, so a
+        // narrow split never squeezes its values into "…".
+        let theme_settings_area = theme_settings_card
+            .as_ref()
+            .map(|_| self.window_pane_bounds(window_id));
         // Same for the process-monitor overlay (panel-metrics-view), mutually
         // exclusive with the palette/theme-settings (R-3). Not `Arc`-shared
         // like theme-settings' state — the row list is small (pane count),
@@ -523,6 +577,7 @@ impl App {
         let tab_bar = self
             .tab_bar_model(window_id)
             .map(|model| (model, self.window_sidebar_inset_px(window_id)));
+        let zoom_badge = self.zoom_badge(window_id);
         #[cfg(target_os = "macos")]
         let background_opacity = self.shown_background_opacity();
         let (Some(gpu), Some(state)) = (self.gpu.as_mut(), self.windows.get_mut(&window_id)) else {
@@ -805,6 +860,9 @@ impl App {
                 prompt_text.map(|(before, after)| format!("{before}{search_preedit}{after}"));
             snapshot.search_prompt_caret_tail =
                 prompt_text.map_or(0, |(_, after)| after.chars().count());
+            snapshot.zoom_badge = zoom_badge
+                .filter(|(zoomed, _)| *zoomed == pane_id)
+                .map(|(_, badge)| badge);
             // A pane draws a solid cursor only when it is both the split's
             // focused pane AND its window has OS focus; otherwise (an
             // inactive split pane, or any pane in an unfocused window) it
@@ -1013,6 +1071,9 @@ impl App {
                 content_origin: (frame.content.x, frame.content.y),
                 sibling_alpha: frame.sibling_alpha,
             }));
+        state
+            .renderer
+            .set_chrome_scale(state.window.scale_factor() as f32);
         state.renderer.draw_rebuilt_panes(
             &gpu.device,
             &gpu.queue,
@@ -1092,9 +1153,11 @@ impl App {
         // R2's accent ring alone still identifies the popup there).
         #[cfg(target_os = "macos")]
         {
+            let overlay_theme = active_theme(&gpu.theme, &gpu.preview_theme);
+            let overlay_style = noa_render::OverlayStyle::from_theme(overlay_theme);
             let colors = crate::macos_overlay::OverlayColors::from_style(
-                &noa_render::OverlayStyle::from_theme(active_theme(&gpu.theme, &gpu.preview_theme)),
-                crate::chrome::palette().dot_red,
+                &overlay_style,
+                crate::chrome::overlay_danger(overlay_theme, &overlay_style),
             );
             let scale = state.window.scale_factor();
             let focused_rect = snapshots
@@ -1131,7 +1194,17 @@ impl App {
                 &mut state.native_overlays,
                 theme_settings_card
                     .as_ref()
-                    .and_then(|(ts, _)| focused_rect.map(|r| (ts.as_ref(), r))),
+                    .zip(theme_settings_area)
+                    .and_then(|((ts, _), area)| {
+                        focused_rect.map(|_| {
+                            (
+                                ts.as_ref(),
+                                crate::macos_overlay::PaneRectPt::from_px(
+                                    area.x, area.y, area.w, area.h, scale,
+                                ),
+                            )
+                        })
+                    }),
                 &colors,
             );
             crate::macos_overlay::sync_process_monitor(
@@ -1158,15 +1231,15 @@ impl App {
                 state.ax.restore_focus_after_modal();
             }
             let toast_now = Instant::now();
-            let toast_text = state
+            let toast = state
                 .resize_overlay
                 .as_ref()
                 .filter(|toast| toast_now < toast.until)
-                .map(|toast| toast.text.clone());
+                .map(|toast| (toast.text.clone(), toast.kind.tone()));
             crate::macos_overlay::sync_toast(
                 &state.window,
                 &mut state.native_overlays,
-                toast_text.as_deref(),
+                toast.as_ref().map(|(text, tone)| (text.as_str(), *tone)),
                 &colors,
             );
             // scratch-terminal kaizen cycle 2: a persistent identity badge
@@ -1295,9 +1368,10 @@ impl App {
         // palette (mutually exclusive with it, R-3) — same fade-in.
         #[cfg(not(target_os = "macos"))]
         if let Some((theme_settings, opened_at)) = theme_settings_card.as_ref()
-            && let Some((_, rect, snapshot)) = snapshots
+            && let Some(area) = theme_settings_area
+            && snapshots
                 .iter()
-                .find(|(pane_id, _, _)| *pane_id == state.focused_pane)
+                .any(|(pane_id, _, _)| *pane_id == state.focused_pane)
         {
             let surface_size = PixelSize {
                 w: state.surface_config.width,
@@ -1312,9 +1386,7 @@ impl App {
                 &view,
                 surface_size,
                 theme_settings,
-                render_pane_rect(*rect),
-                snapshot.cols,
-                snapshot.rows_n,
+                render_pane_rect(area),
                 padding,
                 state.window.scale_factor() as f32,
                 fade.progress(now),
@@ -1413,7 +1485,7 @@ impl App {
             );
         }
         #[cfg(not(target_os = "macos"))]
-        if let Some(((titles, active), x)) = tab_bar.as_ref() {
+        if let Some(((tabs, active), x)) = tab_bar.as_ref() {
             let surface_size = PixelSize {
                 w: state.surface_config.width,
                 h: state.surface_config.height,
@@ -1425,7 +1497,7 @@ impl App {
                 &view,
                 surface_size,
                 *x,
-                titles,
+                tabs,
                 *active,
             );
         }
@@ -1469,6 +1541,7 @@ impl App {
                 surface_size,
                 window_card_area(surface_size, overlay_panel),
                 &toast.text,
+                toast.kind.tone(),
                 state.window.scale_factor() as f32,
             );
         }
@@ -1640,8 +1713,45 @@ fn sync_output_snapshot_release_decision(synchronized: bool) -> bool {
     !synchronized
 }
 
+/// A zoom badge for the split panes `hidden` behind a zoom and the floats
+/// `anchored` to them: how many panes are hidden, and how many of those
+/// panes and floats `waits` on the person.
+fn zoom_badge_counts(
+    hidden: &[PaneId],
+    anchored: impl IntoIterator<Item = PaneId>,
+    waits: impl Fn(PaneId) -> bool,
+) -> noa_render::ZoomBadge {
+    let waiting = hidden
+        .iter()
+        .copied()
+        .chain(anchored)
+        .filter(|pane| waits(*pane))
+        .count();
+    noa_render::ZoomBadge {
+        hidden: hidden.len() as u16,
+        waiting: waiting as u16,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // PANE-3: a zoom over two split panes, one of which has a float that
+    // waits on the person, says 2 hidden and 1 waiting.
+    #[test]
+    fn the_zoom_badge_counts_hidden_panes_and_their_waiting_floats() {
+        use super::PaneId;
+        let hidden = [PaneId::new(2), PaneId::new(3)];
+        let float = PaneId::new(9);
+        let badge = super::zoom_badge_counts(&hidden, [float], |pane| pane == float);
+        assert_eq!(
+            badge,
+            noa_render::ZoomBadge {
+                hidden: 2,
+                waiting: 1
+            }
+        );
+    }
+
     use super::{
         SyncSnapshotDecision, patch_copy_mode_cursor, repair_copy_mode_for_redraw,
         sync_output_snapshot_decision, sync_output_snapshot_release_decision,

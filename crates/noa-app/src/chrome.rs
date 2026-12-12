@@ -345,12 +345,18 @@ fn themed(base: ChromePalette, theme: &noa_render::Theme) -> ChromePalette {
 /// level; [`GlassLevel::Off`] installs the byte-identical opaque palette this
 /// function has always installed, so the default path is unchanged.
 pub fn select_palette(theme: &noa_render::Theme, level: GlassLevel) {
+    swap_palette(palette_for(theme, level));
+}
+
+/// The palette [`select_palette`] installs for `theme` at `level`, without
+/// installing it: what contrast tests check the chrome's inks against.
+pub fn palette_for(theme: &noa_render::Theme, level: GlassLevel) -> ChromePalette {
     let base = if theme.is_light() {
         CHROME_LIGHT
     } else {
         CHROME_DARK
     };
-    swap_palette(glassify(themed(base, theme), level));
+    glassify(themed(base, theme), level)
 }
 
 /// Replace the active chrome palette in place (theme-settings-ui R-13's
@@ -385,6 +391,25 @@ pub fn palette() -> ChromePalette {
     ACTIVE_PALETTE.read().unwrap_or(CHROME_DARK)
 }
 
+/// The overlay cards' danger ink (a failed save, a low-contrast warning) in
+/// `theme`, the theme the card is drawn in — a previewed one included, not
+/// the committed chrome palette: its ANSI red raised to the text floor on
+/// both grounds such text sits on, the card face and the selected-row band.
+pub fn overlay_danger(theme: &noa_render::Theme, style: &noa_render::OverlayStyle) -> Rgb {
+    let opaque = |[r, g, b, _]: [f32; 4]| {
+        Rgb::new(
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+        )
+    };
+    readable_on(
+        theme.palette[1],
+        &[opaque(style.surface_bg()), opaque(style.selected_bg())],
+        TEXT_MIN_CONTRAST,
+    )
+}
+
 /// Convert a chrome `Rgb` to straight display-space RGBA. The overview and
 /// sidebar surfaces use non-sRGB formats (`Bgra8Unorm`), so the components
 /// are a plain `/255` with no gamma re-encode.
@@ -395,6 +420,56 @@ pub const fn rgba(color: Rgb) -> [f32; 4] {
         color.b as f32 / 255.0,
         1.0,
     ]
+}
+
+/// WCAG floor for chrome text (state words, labels) on its own ground.
+pub const TEXT_MIN_CONTRAST: f32 = 4.5;
+/// WCAG floor for chrome marks that are not text (scrollbar thumb, rings).
+pub const MARK_MIN_CONTRAST: f32 = 3.0;
+
+/// `fg` as it is when it reaches `minimum` (a WCAG contrast ratio) against
+/// every one of `grounds`, else moved toward black or white, whichever gets
+/// there with the smaller change; where neither does, the better of the
+/// two. The app's one contrast clamp for chrome ink drawn on theme-derived
+/// grounds, whose colour is only known once the terminal theme is: the
+/// sidebar, the overview, the overlay cards' danger ink and the board all
+/// take their floors from it.
+pub fn readable_on(fg: Rgb, grounds: &[Rgb], minimum: f32) -> Rgb {
+    let worst = |color: Rgb| {
+        grounds
+            .iter()
+            .map(|&ground| noa_render::contrast_ratio(color, ground))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if worst(fg) >= minimum {
+        return fg;
+    }
+    // The least blend toward `pole` that reaches the floor (`1.0`, the pole
+    // itself, when none does).
+    let toward = |pole: Rgb| {
+        if worst(pole) < minimum {
+            return (pole, 1.0);
+        }
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..12 {
+            let mid = (lo + hi) / 2.0;
+            if worst(noa_render::blend(fg, pole, mid)) >= minimum {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        (noa_render::blend(fg, pole, hi), hi)
+    };
+    let (dark, dark_by) = toward(Rgb::new(0, 0, 0));
+    let (light, light_by) = toward(Rgb::new(0xff, 0xff, 0xff));
+    match (worst(dark) >= minimum, worst(light) >= minimum) {
+        (true, true) if dark_by <= light_by => dark,
+        (true, true) | (false, true) => light,
+        (true, false) => dark,
+        (false, false) if worst(dark) >= worst(light) => dark,
+        (false, false) => light,
+    }
 }
 
 #[cfg(test)]
@@ -483,12 +558,15 @@ mod tests {
                 let ratio = noa_render::contrast_ratio(chrome.accent, face);
                 assert!(ratio >= floor, "{name}: chrome accent {ratio}");
             }
+            // The overlay accent is also held on the selected band (R-8);
+            // `every_bundled_theme_overlay_text_clears_the_text_floor` checks
+            // it there.
             let overlay_face = noa_render::blend(theme.default_bg, theme.default_fg, 0.08);
-            let overlay_accent = noa_render::accent_on(theme.ui_accent(), &[overlay_face]);
-            assert_eq!(
-                noa_render::OverlayStyle::from_theme(&theme).accent(),
-                rgba(overlay_accent),
-                "{name}"
+            let [r, g, b, _] = noa_render::OverlayStyle::from_theme(&theme).accent();
+            let overlay_accent = Rgb::new(
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
             );
             let ratio = noa_render::contrast_ratio(overlay_accent, overlay_face);
             assert!(ratio >= floor, "{name}: overlay accent {ratio}");
@@ -496,6 +574,58 @@ mod tests {
             let ratio = noa_render::contrast_ratio(focus, theme.default_bg);
             assert!(ratio >= floor, "{name}: focus ring {ratio}");
         }
+    }
+
+    // X-1/SET-7/R-8: across the whole bundled catalog, the overlay cards'
+    // text (full and muted) and danger ink clear the 4.5:1 text floor on
+    // both grounds they are drawn on (card face and selected-row band, which
+    // is also the search prompt's and copy-mode badge's ground), and the
+    // accent bar drawn along that band clears 3:1 on it, light and dark
+    // themes alike — and the danger ink follows the theme it is drawn in.
+    // The band itself gives way where no ink could clear both grounds, so
+    // the floor holds on every theme (Blue Dolphin and Grass were capped).
+    #[test]
+    fn every_bundled_theme_overlay_text_clears_the_text_floor() {
+        let floor = noa_render::OVERLAY_TEXT_MIN_CONTRAST;
+        let opaque = |[r, g, b, _]: [f32; 4]| {
+            Rgb::new(
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+            )
+        };
+        let (mut light_seen, mut dark_seen) = (false, false);
+        for (name, _) in noa_theme::THEMES {
+            let theme = crate::theme::resolve_theme(Some(name));
+            light_seen |= theme.is_light();
+            dark_seen |= !theme.is_light();
+            let style = noa_render::OverlayStyle::from_theme(&theme);
+            let grounds = [opaque(style.surface_bg()), opaque(style.selected_bg())];
+            let worst = |ink: Rgb| {
+                grounds
+                    .iter()
+                    .map(|&ground| noa_render::contrast_ratio(ink, ground))
+                    .fold(f32::MAX, f32::min)
+            };
+            let text = worst(opaque(style.surface_fg()));
+            assert!(text >= floor, "{name}: text {text}");
+            let muted = worst(opaque(style.muted_fg()));
+            assert!(muted >= floor, "{name}: muted text {muted}");
+            let danger = worst(overlay_danger(&theme, &style));
+            assert!(danger >= floor, "{name}: danger text {danger}");
+            let bar = worst(opaque(style.accent()));
+            assert!(
+                bar >= noa_render::UI_ACCENT_MIN_CONTRAST,
+                "{name}: accent bar {bar}"
+            );
+        }
+        assert!(light_seen && dark_seen);
+        let light = crate::theme::resolve_theme(Some("GitHub Light Default"));
+        let dark = crate::theme::resolve_theme(Some("iTerm2 Solarized Dark"));
+        assert_ne!(
+            overlay_danger(&light, &noa_render::OverlayStyle::from_theme(&light)),
+            overlay_danger(&dark, &noa_render::OverlayStyle::from_theme(&dark)),
+        );
     }
 
     #[test]

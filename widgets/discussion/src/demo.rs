@@ -143,6 +143,14 @@ pub fn held() -> Session {
     run(true)
 }
 
+/// The held demo after the person ended it (`--demo-ended`): what an ended
+/// discussion offers, such as closing every pane.
+pub fn ended() -> Session {
+    let mut session = held();
+    session.closed = true;
+    session
+}
+
 fn run(held: bool) -> Session {
     let config = Config {
         debate_max_exchanges: 2,
@@ -383,7 +391,8 @@ fn run(held: bool) -> Session {
 }
 
 /// Stored discussions for the demo's start view (`--demo-start`): one
-/// that ended, one still going, one whose log does not fold.
+/// that ended, one running in another window, one interrupted, one whose
+/// log does not fold.
 pub fn history() -> Vec<discussion::store::Summary> {
     use discussion::store::{Outline, Summary};
     let session = session();
@@ -399,21 +408,37 @@ pub fn history() -> Vec<discussion::store::Summary> {
         closed: false,
         created_at: session.created_at + 86_400_000,
     };
+    let running = Outline {
+        topic: "API のレート制限をどこで扱うか".into(),
+        rounds: 1,
+        max_rounds: Some(4),
+        closed: false,
+        created_at: session.created_at + 2 * 86_400_000,
+    };
     vec![
+        Summary {
+            id: SessionId::new("disc-demo-4"),
+            dir: base.join("disc-demo-4"),
+            state: Ok(running),
+            running: true,
+        },
         Summary {
             id: SessionId::new("disc-demo-3"),
             dir: base.join("disc-demo-3"),
             state: Ok(going),
+            running: false,
         },
         Summary {
             id: SessionId::new("disc-demo-2"),
             dir: base.join("disc-demo-2"),
-            state: Err("events.jsonl line 4 is damaged: expected value".into()),
+            state: Err("記録（events.jsonl）の 4 行目が壊れています: expected value".into()),
+            running: false,
         },
         Summary {
             id: SessionId::new("disc-demo-1"),
             dir: base.join("disc-demo-1"),
             state: Ok(ended),
+            running: false,
         },
     ]
 }

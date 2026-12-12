@@ -3,8 +3,9 @@
 //! this round's receipt and results, its pane and worktree), and the
 //! judge's card.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone, Truncation};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Tone, Truncation};
 use noa_gpui_core::{Role, UiTree, WidgetId};
 
 use verify::model::types::{
@@ -81,10 +82,7 @@ pub(super) fn insert(
     }
     tree.insert(
         Some(target),
-        Label::new(m.label.clone())
-            .font_size(crate::appearance::font(12.5))
-            .weight(600)
-            .wrap(true),
+        Text::Heading.label(m.label.clone()).wrap(true),
     );
     if let Some(head_sha) = &m.head_sha {
         let head = format!(
@@ -92,7 +90,7 @@ pub(super) fn insert(
             m.head_ref.as_deref().unwrap_or("作業ツリー"),
             short_id(head_sha, 8)
         );
-        caption(
+        note(
             tree,
             target,
             match &m.base_sha {
@@ -109,9 +107,9 @@ pub(super) fn insert(
     if m.additions() > 0 || m.deletions() > 0 {
         stat.push_str(&format!("  +{} −{}", m.additions(), m.deletions()));
     }
-    caption(tree, target, stat);
+    note(tree, target, stat);
     if let Some(spec) = &session.spec {
-        caption(tree, target, format!("仕様: {}", spec.path));
+        note(tree, target, format!("仕様: {}", spec.path));
     }
 
     let round = session.current_round();
@@ -121,12 +119,7 @@ pub(super) fn insert(
             Some(c),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        tree.insert(
-            Some(top),
-            Label::new(part.id.to_string())
-                .font_size(crate::appearance::font(13.0))
-                .weight(600),
-        );
+        tree.insert(Some(top), Text::Heading.label(part.id.to_string()));
         if let Some(strategy) = &part.strategy {
             tag(tree, top, strategy.label(), Tone::Neutral);
         }
@@ -150,11 +143,12 @@ pub(super) fn insert(
         {
             tree.insert(
                 Some(c),
-                Label::new(summary)
-                    .font_size(crate::appearance::font(11.5))
+                Text::Note
+                    .label(summary)
                     .wrap(true)
                     .max_lines(3)
-                    .truncation(Truncation::Tail),
+                    .truncation(Truncation::Tail)
+                    .color(Role::Text),
             );
         }
         let worktree = session.worktrees.get(&part.id);
@@ -169,6 +163,7 @@ pub(super) fn insert(
         let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
         if live {
             let open = tree.insert(Some(buttons), small("ペインを開く"));
+            tree.set_accessible_label(open, format!("{} のペインを開く", part.id));
             actions.push((open, Action::FocusPane(part.id.clone())));
         }
         if worktree.is_some_and(|w| w.state == WorktreeState::Made) {
@@ -192,12 +187,7 @@ pub(super) fn insert(
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(6.0)),
     );
-    tree.insert(
-        Some(top),
-        Label::new("判定役")
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(top), Text::Heading.label("判定役"));
     let line = receipt_line(tree, judge, &session.judge);
     receipt_tag(tree, line, session, &session.judge, now);
     note(
@@ -210,6 +200,7 @@ pub(super) fn insert(
             Some(judge),
             Button::new("ペインを開く").control_size(ControlSize::Small),
         );
+        tree.set_accessible_label(open, "判定役のペインを開く");
         actions.push((open, Action::FocusPane(session.judge.id.clone())));
     }
     target
@@ -223,8 +214,8 @@ fn receipt_line(tree: &mut UiTree, card: WidgetId, part: &Participant) -> Widget
     );
     tree.insert(
         Some(line),
-        Label::new(setup_line(part))
-            .font_size(crate::appearance::font(11.0))
+        Text::Note
+            .label(setup_line(part))
             .color(Role::Muted)
             .wrap(true),
     );

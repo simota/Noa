@@ -726,7 +726,7 @@ fn t_hands_the_selected_candidate_off() {
 }
 
 fn header_notice(s: &Scaffold) -> Vec<String> {
-    labels_under(&s.tree, s.ids.notice)
+    labels_under(&s.tree, s.notice_alert.band)
 }
 
 #[test]
@@ -1389,4 +1389,87 @@ fn list_rows_announce_their_human_title_and_state() {
         s.tree.is_hidden(s.ids.detail),
         "a preview does not open an invisible checklist row"
     );
+}
+
+#[test]
+fn a_selected_row_keeps_its_muted_and_state_words_readable_in_both_appearances() {
+    use noa_gpui_core::theme::{TEXT_CONTRAST, contrast};
+    for appearance in [Appearance::Dark, Appearance::Light] {
+        let (mut s, _, _) = demo_screen();
+        s.set_system_appearance(appearance);
+        let theme = s.tree.theme().clone();
+        let muted = contrast(theme.muted, theme.selection);
+        assert!(muted >= TEXT_CONTRAST, "{appearance:?} muted: {muted:.2}");
+        for tone in [Tone::Warning, Tone::Critical] {
+            let ink = crate::chrome::look::tone_ink(&theme, tone);
+            let ratio = contrast(ink, theme.selection);
+            assert!(
+                ratio >= TEXT_CONTRAST,
+                "{appearance:?} {tone:?}: {ratio:.2}"
+            );
+        }
+    }
+}
+
+#[test]
+fn closing_the_narrow_detail_gives_the_focus_back_to_the_row_it_was_opened_from() {
+    let narrow = Size::new(720.0, 640.0);
+    let press = |s: &mut Scaffold, text: &mut TextStore, key: Key| {
+        s.dispatch(
+            Event::KeyDown {
+                key,
+                modifiers: Modifiers::default(),
+            },
+            text,
+        );
+        s.prepare(narrow, text);
+    };
+    let row_of = |s: &Scaffold, item: &Item| {
+        s.rows
+            .iter()
+            .find(|(_, row)| row == item)
+            .map(|(id, _)| *id)
+            .unwrap()
+    };
+    for by_button in [false, true] {
+        let (mut s, _, mut text) = demo_screen();
+        s.set_tab(Tab::Sources, &mut text);
+        s.prepare(narrow, &mut text);
+        assert!(s.narrow);
+        let items = s.items(Tab::Sources);
+        assert!(items.len() > 2);
+        let item = items[1].clone();
+        let row = row_of(&s, &item);
+        let message = message_from(&mut s.tree, row);
+        s.handle(message, &mut text);
+        s.prepare(narrow, &mut text);
+        assert!(!s.tree.is_hidden(s.ids.detail));
+        assert!(s.tree.is_hidden(s.ids.list), "the detail covers the list");
+
+        if by_button {
+            let close = s
+                .presses
+                .iter()
+                .find(|(_, p)| matches!(p, Press::CloseDetail))
+                .map(|(id, _)| *id)
+                .unwrap();
+            let message = message_from(&mut s.tree, close);
+            s.handle(message, &mut text);
+            s.prepare(narrow, &mut text);
+        } else {
+            press(&mut s, &mut text, Key::Escape);
+        }
+        assert!(s.tree.is_hidden(s.ids.detail), "button {by_button}");
+        assert_eq!(
+            s.tree.focused(),
+            Some(row_of(&s, &item)),
+            "button {by_button}: the focus is back on the row"
+        );
+        press(&mut s, &mut text, Key::Tab);
+        assert_eq!(
+            s.tree.focused(),
+            Some(row_of(&s, &items[2])),
+            "button {by_button}: Tab goes on down the list"
+        );
+    }
 }

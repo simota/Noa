@@ -12,7 +12,7 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, CheckState, Checkbox, Container, ControlSize, Label, PopUpButton,
-    Pressable, ScrollView, SelectionChanged, Tag, TextArea, TextField, Tone,
+    Pressable, ScrollView, SelectionChanged, TextArea, TextField, Tone,
 };
 use noa_gpui_core::{Message, Role, Style, UiTree, WidgetId};
 
@@ -26,6 +26,7 @@ use super::style::{self, DETAIL_WIDTH, gap};
 use super::surface::RowSurface;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::{Look, state_mark};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::{self, Text};
 
 /// A workspace navigation entry. Keys belong to the screen; the renderer
@@ -135,6 +136,11 @@ impl Controls {
     }
 }
 
+/// The button that opens a task's property and comment editor, the same
+/// word on a list row and in the detail.
+const PROPERTIES: &str = "プロパティ";
+const PROPERTIES_TIP: &str = "プロパティとコメントを編集";
+
 fn heading(tree: &mut UiTree, host: WidgetId, text: &str) {
     tree.insert(Some(host), Text::Heading.label(text).color(Role::Muted));
 }
@@ -143,7 +149,7 @@ fn muted(tree: &mut UiTree, host: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(host),
         Label::new(text.into())
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::appearance::font(12.0))
             .color(Role::Muted)
             .wrap(true),
     );
@@ -225,7 +231,7 @@ pub(super) fn sidebar(
         tree.insert(
             Some(row),
             Label::new(entry.count.to_string())
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .color(Role::Muted),
         );
         controls
@@ -273,28 +279,29 @@ fn task_id(task: &Task) -> String {
 
 /// Kept separate from workflow: an agent waiting for a person does not
 /// become a different planning status, and a finished process is not Done.
+/// The word is [`tasks::workspace::agent_status`]'s, the one every view and
+/// the search use; a state that waits on a person is a warning.
 pub(super) fn run_status(run: Option<&RunView>) -> Option<(&'static str, Tone)> {
     let run = run?;
-    Some(match &run.liveness {
-        Liveness::Starting => ("起動中", Tone::Neutral),
+    let tone = match &run.liveness {
         Liveness::Alive {
-            agent: Some(AgentState::Permission),
-        } => ("許可待ち", Tone::Warning),
-        Liveness::Alive {
-            agent: Some(AgentState::Input),
-        } => ("入力待ち", Tone::Warning),
+            agent: Some(AgentState::Permission | AgentState::Input),
+        } => Tone::Warning,
         Liveness::Alive {
             agent: Some(AgentState::Error),
-        } => ("実行エラー", Tone::Critical),
-        Liveness::Alive {
-            agent: Some(AgentState::Finished),
-        } => ("実行終了", Tone::Neutral),
-        Liveness::Alive { .. } => ("実行中", Tone::Neutral),
-        Liveness::Gone if matches!(run.result, ResultFact::Missing) => {
-            ("報告なしで終了", Tone::Warning)
-        }
-        Liveness::Gone => ("報告あり", Tone::Neutral),
-    })
+        } => Tone::Critical,
+        Liveness::Gone if matches!(run.result, ResultFact::Missing) => Tone::Warning,
+        Liveness::Starting | Liveness::Alive { .. } | Liveness::Gone => Tone::Neutral,
+    };
+    Some((tasks::workspace::agent_status(Some(run)), tone))
+}
+
+/// Why a local file does not parse: a sentence, so it wraps instead of
+/// being one tag wider than its row; strong, in the warning ink.
+pub(super) fn problem_text(tree: &mut UiTree, host: WidgetId, problem: &str) {
+    let look = Look::new(Tone::Warning, problem.to_owned());
+    let text = look.text(tree.theme(), Text::Note).wrap(true);
+    tree.insert(Some(host), text);
 }
 
 fn workflow_choice(meta: &TaskMeta) -> usize {
@@ -342,12 +349,14 @@ fn priority_menu(tree: &mut UiTree, host: WidgetId, meta: &TaskMeta) -> WidgetId
 
 /// Dense rows with sibling controls: clicking a property never also
 /// opens the issue, which would steal focus from the property menu.
+/// `stacked` (the detail takes part of the width): every row's controls
+/// go under its title, so the rows line up whatever their titles.
 pub(super) fn list(
     tree: &mut UiTree,
     host: WidgetId,
     cards: &[Row<'_>],
-    selected: Option<&TaskRef>,
-    checked: &BTreeSet<TaskRef>,
+    (selected, checked): (Option<&TaskRef>, &BTreeSet<TaskRef>),
+    stacked: bool,
     now: Millis,
 ) -> ListBuilt {
     let scroll = tree.insert(
@@ -400,7 +409,7 @@ pub(super) fn list(
                 padding: LayoutRect::length(crate::appearance::space(4.0)),
                 ..Default::default()
             })
-            .label(task.title.clone())
+            .label(format!("{} {}", task.r#ref.badge(), task.title))
             .tooltip(task.title.clone())
             .selected(is_selected),
         );
@@ -446,7 +455,11 @@ pub(super) fn list(
                 flex_shrink: 1.0,
                 flex_basis: length(0.0),
                 min_size: LayoutSize {
-                    width: length(crate::appearance::font(260.0)),
+                    width: if stacked {
+                        percent(0.8)
+                    } else {
+                        length(crate::appearance::font(260.0))
+                    },
                     height: auto(),
                 },
                 padding: LayoutRect {
@@ -463,7 +476,7 @@ pub(super) fn list(
         tree.insert(
             Some(heading),
             Label::new(task_id(task))
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .color(Role::Muted)
                 .max_lines(1),
         );
@@ -504,16 +517,18 @@ pub(super) fn list(
         let tools = tree.insert(Some(row), Container::new(style::row(6.0)));
         let row = tools;
         let workflow = workflow_menu(tree, row, task, card.last, &card.meta);
+        tree.set_accessible_label(workflow, format!("{} の状態", task.title));
         controls.workflows.push((workflow, task.r#ref.clone()));
         let priority = priority_menu(tree, row, &card.meta);
+        tree.set_accessible_label(priority, format!("{} の優先度", task.title));
         controls.priorities.push((priority, task.r#ref.clone()));
         let edit = tree.insert(
             Some(row),
-            emphasis::button("詳細", Emphasis::Quiet)
+            emphasis::button(PROPERTIES, Emphasis::Quiet)
                 .control_size(ControlSize::Small)
-                .tooltip("詳細設定"),
+                .tooltip(PROPERTIES_TIP),
         );
-        tree.set_accessible_label(edit, format!("{} の詳細設定", task.title));
+        tree.set_accessible_label(edit, format!("{} の{PROPERTIES_TIP}", task.title));
         controls
             .buttons
             .push((edit, Action::Edit(task.r#ref.clone())));
@@ -558,7 +573,7 @@ pub(super) fn list(
 fn insert_facts(tree: &mut UiTree, host: WidgetId, card: &Row<'_>, now: Millis) {
     let task = card.task;
     if let Some(problem) = &task.problem {
-        state_mark(tree, host, Look::new(Tone::Warning, problem.clone()));
+        problem_text(tree, host, problem);
     }
     if let Some((status, tone)) = run_status(card.last) {
         let agent = card.last.map(|r| r.run.agent.command()).unwrap_or("");
@@ -602,7 +617,7 @@ fn insert_facts(tree: &mut UiTree, host: WidgetId, card: &Row<'_>, now: Millis) 
     let updated = tree.insert(
         Some(host),
         Label::new(age(now, task.updated))
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::appearance::font(12.0))
             .color(Role::Muted),
     );
     style::remember_age(tree, updated, task.updated, "", "");
@@ -618,7 +633,18 @@ pub(super) fn property_summary(
     last: Option<&RunView>,
 ) -> Controls {
     let mut controls = Controls::default();
+    tree.insert(
+        Some(host),
+        Label::new(task.title.clone())
+            .font_size(crate::appearance::font(15.0))
+            .weight(crate::chrome::text::STRONG)
+            .wrap(true),
+    );
     let row = tree.insert(Some(host), Container::wrapping_row(6.0, 4.0));
+    tree.insert(
+        Some(row),
+        Tag::new(task.r#ref.badge()).tone(style::source_tone(task.r#ref.source())),
+    );
     let workflow = effective_workflow(task, last, meta);
     state_mark(
         tree,
@@ -643,12 +669,16 @@ pub(super) fn property_summary(
         tree.insert(Some(row), Tag::new(meta.cycle.clone()).tone(Tone::Neutral));
     }
     if let Some((status, tone)) = run_status(last) {
-        state_mark(tree, row, Look::new(tone, status));
+        let agent = last.map_or("", |run| run.run.agent.command());
+        state_mark(tree, row, Look::new(tone, format!("{agent} · {status}")));
     }
     let edit = tree.insert(
         Some(row),
-        Button::new("プロパティ・コメント").control_size(ControlSize::Small),
+        Button::new(PROPERTIES)
+            .control_size(ControlSize::Small)
+            .tooltip(PROPERTIES_TIP),
     );
+    tree.set_accessible_label(edit, format!("{} の{PROPERTIES_TIP}", task.title));
     controls
         .buttons
         .push((edit, Action::Edit(task.r#ref.clone())));
@@ -804,7 +834,7 @@ impl PropertyForm {
             Label::new("")
                 .font_size(crate::appearance::font(12.0))
                 .wrap(true)
-                .color(super::FAILURE),
+                .color(crate::chrome::look::tone_ink(tree.theme(), Tone::Critical)),
         );
         let buttons = tree.insert(Some(column), Container::wrapping_row(8.0, 4.0));
         let save = tree.insert(Some(buttons), Button::new("保存").default_button(true));
@@ -1072,9 +1102,9 @@ mod tests {
     fn waiting_and_failed_runs_keep_their_own_labels() {
         let task = local("t-ui", "task");
         for (agent, expected) in [
-            (AgentState::Permission, "許可待ち"),
+            (AgentState::Permission, "承認待ち"),
             (AgentState::Input, "入力待ち"),
-            (AgentState::Error, "実行エラー"),
+            (AgentState::Error, "失敗"),
             (AgentState::Finished, "実行終了"),
         ] {
             let run = run_view(

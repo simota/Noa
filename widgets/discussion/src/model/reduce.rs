@@ -395,6 +395,7 @@ fn apply_one(session: &mut Session, event: &Event) -> Result<(), ReduceError> {
                     issues: op.issues.clone(),
                     since: *round,
                     rev,
+                    verdict: None,
                 });
             }
             if let Some(limit) = output.round_limit {
@@ -464,6 +465,7 @@ fn apply_one(session: &mut Session, event: &Event) -> Result<(), ReduceError> {
                 issues: vec![issue_id],
                 since: *round,
                 rev,
+                verdict: Some(verdict.clone()),
             });
         }
         Event::SessionClosed => session.closed = true,

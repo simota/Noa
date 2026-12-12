@@ -172,29 +172,24 @@ pub(crate) fn attribute_chip_segments(active: Option<Attribute>) -> [AttributeCh
 
 /// R-26/R-30/R-53 (ux.md §2): the mode-specific footer key-hint line — the
 /// single shared function §0-2's grounding correction calls out (native was
-/// mode-blind, wgpu already correct; this closes that gap for both).
-/// `commit_error` (when `Some`) takes over regardless of mode, matching the
-/// pre-existing behavior both draw paths already had independently.
+/// mode-blind, wgpu already correct; this closes that gap for both). A
+/// failed save no longer takes this line over: the error gets its own band
+/// above it ([`ThemeSettings::commit_error`](super::ThemeSettings::commit_error)),
+/// so how to retry (Save) and how to leave (Esc) stay on screen beside it.
+/// Both draw paths lay out [`footer_hint_list`] themselves (dropping
+/// optional hints to fit), so this one-line join is what tests compare.
+#[cfg(test)]
 pub(crate) fn footer_text(
     mode: super::ThemeSettingsMode,
     search_active: bool,
-    commit_error: Option<&str>,
-) -> (String, bool) {
-    if let Some(error) = commit_error {
-        return (error.to_string(), true);
-    }
-    let hint = match mode {
-        super::ThemeSettingsMode::Theme => {
-            "\u{2191}\u{2193} Navigate   \u{21e5} Filter   \u{21e7}\u{21e5} Settings   \u{2303}F Favorite   \u{23ce} Save   Esc Cancel"
-                .to_string()
-        }
-        super::ThemeSettingsMode::Settings => settings_footer_hints(search_active)
-            .iter()
-            .map(|hint| format!("{} {}", hint.key, hint.action))
-            .collect::<Vec<_>>()
-            .join("   "),
-    };
-    (hint, false)
+    unsaved: usize,
+    can_save: bool,
+) -> String {
+    footer_hint_list(mode, search_active, unsaved, can_save)
+        .iter()
+        .map(|hint| format!("{} {}", hint.key, hint.action))
+        .collect::<Vec<_>>()
+        .join("   ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,10 +199,31 @@ pub(crate) struct FooterHint {
     pub(crate) optional: bool,
 }
 
+/// One footer hint as drawn: [`FooterHint`] with the Esc action spelled
+/// out for the edits it would discard.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FooterHintLine {
+    pub(crate) key: &'static str,
+    pub(crate) action: String,
+    pub(crate) optional: bool,
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) const FOOTER_KEY_TAB: &str = "\u{21e5}";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const FOOTER_KEY_TAB: &str = "Tab";
+#[cfg(target_os = "macos")]
+pub(crate) const FOOTER_KEY_BACKTAB: &str = "\u{21e7}\u{21e5}";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const FOOTER_KEY_BACKTAB: &str = "Shift+Tab";
+#[cfg(target_os = "macos")]
+pub(crate) const FOOTER_KEY_FAVORITE: &str = "\u{2303}F";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const FOOTER_KEY_FAVORITE: &str = "Ctrl+F";
+#[cfg(target_os = "macos")]
+pub(crate) const FOOTER_KEY_BACKSPACE: &str = "\u{232b}";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const FOOTER_KEY_BACKSPACE: &str = "Backspace";
 #[cfg(target_os = "macos")]
 pub(crate) const FOOTER_KEY_ENTER: &str = "\u{23ce}";
 #[cfg(not(target_os = "macos"))]
@@ -217,29 +233,102 @@ pub(crate) const FOOTER_KEY_RESET: &str = "\u{2326}/\u{2318}\u{232b}";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const FOOTER_KEY_RESET: &str = "Delete/Super+Backspace";
 
-pub(crate) fn settings_footer_hints(search_active: bool) -> &'static [FooterHint] {
-    const fn hint(key: &'static str, action: &'static str, optional: bool) -> FooterHint {
-        FooterHint {
-            key,
-            action,
-            optional,
-        }
+const fn hint(key: &'static str, action: &'static str, optional: bool) -> FooterHint {
+    FooterHint {
+        key,
+        action,
+        optional,
     }
-    const SEARCH: [FooterHint; 4] = [
+}
+
+pub(crate) fn settings_footer_hints(search_active: bool) -> &'static [FooterHint] {
+    const SEARCH: [FooterHint; 5] = [
         hint("\u{2191}\u{2193}", "Navigate", true),
         hint(FOOTER_KEY_ENTER, "Go to setting", false),
         hint(FOOTER_KEY_TAB, "Show all", false),
+        hint(FOOTER_KEY_BACKTAB, "Theme", true),
         hint("Esc", "Cancel", false),
     ];
-    const ROWS: [FooterHint; 6] = [
+    const ROWS: [FooterHint; 7] = [
         hint("\u{2191}\u{2193}", "Navigate", true),
         hint("\u{2190}\u{2192}", "Change", false),
         hint(FOOTER_KEY_TAB, "Search", true),
+        hint(FOOTER_KEY_BACKTAB, "Theme", true),
         hint(FOOTER_KEY_RESET, "Reset", true),
         hint(FOOTER_KEY_ENTER, "Save", false),
         hint("Esc", "Cancel", false),
     ];
     if search_active { &SEARCH } else { &ROWS }
+}
+
+/// The Theme picker's footer hints. Save is left out while no theme is
+/// highlighted (an empty filter result), because Enter does nothing then.
+pub(crate) fn theme_footer_hints(can_save: bool) -> &'static [FooterHint] {
+    const WITH_SAVE: [FooterHint; 6] = [
+        hint("\u{2191}\u{2193}", "Navigate", true),
+        hint(FOOTER_KEY_TAB, "Filter", true),
+        hint(FOOTER_KEY_BACKTAB, "Settings", true),
+        hint(FOOTER_KEY_FAVORITE, "Favorite", true),
+        hint(FOOTER_KEY_ENTER, "Save", false),
+        hint("Esc", "Cancel", false),
+    ];
+    const WITHOUT_SAVE: [FooterHint; 4] = [
+        hint(FOOTER_KEY_TAB, "Filter", true),
+        hint(FOOTER_KEY_BACKTAB, "Settings", true),
+        hint(FOOTER_KEY_BACKSPACE, "Edit filter", false),
+        hint("Esc", "Cancel", false),
+    ];
+    if can_save { &WITH_SAVE } else { &WITHOUT_SAVE }
+}
+
+/// What Esc does, said with what it costs: `Cancel` with nothing to lose,
+/// otherwise `Discard N change(s)` (Addendum B: Esc reverts every edit).
+pub(crate) fn escape_action(unsaved: usize) -> String {
+    match unsaved {
+        0 => "Cancel".to_string(),
+        1 => "Discard 1 change".to_string(),
+        n => format!("Discard {n} changes"),
+    }
+}
+
+/// Shown beside the opacity and blur rows while `glassmorphism` sets them,
+/// where ← / → do nothing (SET-10).
+pub(crate) const GLASS_MANAGED_NOTE: &str = "set by Glassmorphism";
+
+/// Shown beside a value Save refuses to write (SET-4).
+pub(crate) const INVALID_VALUE_NOTE: &str = "invalid \u{2014} not saved";
+
+/// The Theme picker's mark on the theme the overlay opened with (SET-10).
+pub(crate) const CURRENT_THEME_NOTE: &str = "current";
+
+/// The title row's pending-edit count — `None` when nothing is unsaved.
+pub(crate) fn unsaved_label(unsaved: usize) -> Option<String> {
+    (unsaved > 0).then(|| format!("\u{25cf} {unsaved} unsaved"))
+}
+
+/// The footer hints for `mode`, Esc spelled out by [`escape_action`].
+pub(crate) fn footer_hint_list(
+    mode: super::ThemeSettingsMode,
+    search_active: bool,
+    unsaved: usize,
+    can_save: bool,
+) -> Vec<FooterHintLine> {
+    let hints = match mode {
+        super::ThemeSettingsMode::Theme => theme_footer_hints(can_save),
+        super::ThemeSettingsMode::Settings => settings_footer_hints(search_active),
+    };
+    hints
+        .iter()
+        .map(|hint| FooterHintLine {
+            key: hint.key,
+            action: if hint.key == "Esc" {
+                escape_action(unsaved)
+            } else {
+                hint.action.to_string()
+            },
+            optional: hint.optional,
+        })
+        .collect()
 }
 
 #[cfg(test)]

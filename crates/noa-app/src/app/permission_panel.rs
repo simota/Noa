@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::ember::{self, Pane};
-use crate::permission_panel::{Dismissed, PermissionCard, PermissionPanel, dialog_lines};
+use crate::permission_panel::{
+    Dismissed, PermissionCard, PermissionPanel, PressedApprove, dialog_lines, full_dialog_text,
+    pressed_approve, stable_order,
+};
 
 /// How often waiting panes' screens are read again while any waits: the
 /// dialog is drawn after the report that the agent waits.
@@ -28,6 +31,13 @@ impl PermissionPanelState {
 
     fn hides(&self, waiting: &[SessionCardId]) -> bool {
         self.dismissed.hides(waiting)
+    }
+
+    /// Show Approval Panel: forget what closing dismissed, and look at the
+    /// waiting screens on the next tick.
+    fn reopen(&mut self) {
+        self.dismissed = Dismissed::default();
+        self.next_scan = None;
     }
 }
 
@@ -62,7 +72,11 @@ impl App {
                 .as_ref()
                 .map(|(matched, rows)| dialog_lines(&rows[matched.region.clone()]))
                 .unwrap_or_default(),
-            approvable: prompt.is_some(),
+            full_dialog: prompt
+                .as_ref()
+                .map(|(matched, rows)| full_dialog_text(&rows[matched.region.clone()]))
+                .unwrap_or_default(),
+            question: prompt.as_ref().map(|(matched, _)| matched.region_hash),
         })
     }
 
@@ -89,7 +103,8 @@ impl App {
             return Some(next);
         }
         let home = dirs::home_dir().map(|home| home.to_string_lossy().into_owned());
-        let cards: Vec<PermissionCard> = waiting
+        let shown: Vec<SessionCardId> = state.shown.iter().map(|card| card.id).collect();
+        let cards: Vec<PermissionCard> = stable_order(&shown, &waiting)
             .iter()
             .filter_map(|id| self.permission_card(*id, home.as_deref()))
             .collect();
@@ -109,13 +124,41 @@ impl App {
         Some(next)
     }
 
-    /// The panel's close button: stay hidden until another pane waits.
+    /// The panel's close button: stay hidden until another pane waits, or
+    /// until Show Approval Panel.
     pub(super) fn permission_panel_closed(&mut self) {
         self.permission_panel.close();
     }
 
-    pub(super) fn permission_panel_approve(&mut self, id: SessionCardId) {
-        self.approve_pane(id);
+    /// Whether any pane's agent waits for an approval the panel could show.
+    pub(super) fn approval_panel_has_waiting(&self) -> bool {
+        !self.panes_awaiting_permission().is_empty()
+    }
+
+    /// Show the panel again after its close button hid it (PERM-4); the
+    /// event loop's next tick shows it.
+    pub(super) fn reopen_permission_panel(&mut self) {
+        self.permission_panel.reopen();
+    }
+
+    /// 許可する on a card drawn for the dialog `question`. Only that dialog
+    /// is answered: when another one has taken its place since the card was
+    /// drawn, nothing is sent and the panel shows the new one. With no
+    /// dialog left on the pane's screen to answer (it was answered or moved
+    /// on), the pane is shown instead, as Ember does, so the press is never
+    /// silently lost.
+    pub(super) fn permission_panel_approve(&mut self, id: SessionCardId, question: u64) {
+        let prompt = self.person_prompt(id).map(|(matched, _)| matched);
+        let shown = match pressed_approve(question, prompt.as_ref().map(|m| m.region_hash)) {
+            PressedApprove::Answer => {
+                prompt.is_some_and(|matched| self.approve_prompt(id, &matched))
+            }
+            PressedApprove::Redraw => true,
+            PressedApprove::Jump => false,
+        };
+        if !shown {
+            self.jump_to_pane(id);
+        }
         self.permission_panel.next_scan = None;
     }
 }
@@ -131,7 +174,8 @@ mod tests {
             title: String::new(),
             detail: String::new(),
             dialog: Vec::new(),
-            approvable: false,
+            full_dialog: String::new(),
+            question: None,
         }
     }
 

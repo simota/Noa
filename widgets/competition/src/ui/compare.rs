@@ -12,7 +12,9 @@ use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use competition::model::types::{PartId, RoundKind, RoundNo, Session};
 
+use super::confirm::Armed;
 use super::{Action, caption, disclosure, gap, keep_scroll, note, scroll_column, spacer, tag};
+use crate::chrome::destructive;
 use crate::chrome::text::Text;
 
 pub(super) fn insert(
@@ -23,6 +25,7 @@ pub(super) fn insert(
     filter_part: Option<&PartId>,
     can_act: bool,
     expanded_entries: &BTreeSet<PartId>,
+    armed: Option<&Armed>,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let list = scroll_column(tree, host, 12.0);
@@ -130,8 +133,10 @@ pub(super) fn insert(
                 flex_grow: 1.0,
                 flex_shrink: 1.0,
                 flex_basis: length(0.0),
+                // Grows with the text, so large text puts fewer entries in
+                // a row instead of cutting their buttons.
                 min_size: LayoutSize {
-                    width: length(220.0),
+                    width: length(crate::appearance::font(220.0)),
                     height: auto(),
                 },
                 gap: gap(8.0),
@@ -170,17 +175,41 @@ pub(super) fn insert(
         }
         spacer(tree, head);
         if let Some(score) = session.score_label(round.no, part) {
-            tag(tree, head, format!("{score}/100"), Tone::Neutral);
+            tag(tree, head, super::score_text(score), Tone::Neutral);
         }
         // In the header, not after the report: a long report or artifact
         // list must not push the choice out of reach.
+        // A choice in a running competition ends it: it names that, and
+        // asks before it acts. On its own row under the name, so the label
+        // is never cut and a long report cannot push it away.
         if can_act && round.submissions.contains_key(part) && !is_winner {
-            let win_btn = tree.insert(
-                Some(head),
-                Button::new("この案を優勝に選ぶ").control_size(ControlSize::Small),
+            let choice = tree.insert(
+                Some(col),
+                Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
             );
-            tree.set_accessible_label(win_btn, format!("{part} の案を優勝に選ぶ"));
-            actions.push((win_btn, Action::SelectWinner(part.clone())));
+            if session.closed {
+                let win_btn = tree.insert(
+                    Some(choice),
+                    Button::new("この案を優勝に選ぶ").control_size(ControlSize::Small),
+                );
+                tree.set_accessible_label(win_btn, format!("{part} の案を優勝に選ぶ"));
+                actions.push((win_btn, Action::SelectWinner(part.clone())));
+            } else {
+                let win_btn = tree.insert(
+                    Some(choice),
+                    destructive::button("優勝に決めて終了…")
+                        .tooltip("この案を優勝にしてコンペを終了します（確認があります）")
+                        .control_size(ControlSize::Small),
+                );
+                destructive::set_armed(tree, win_btn, false);
+                tree.set_accessible_label(win_btn, format!("{part} を優勝に決めてコンペを終了…"));
+                actions.push((win_btn, Action::SelectWinner(part.clone())));
+            }
+        }
+        if let Some(armed @ Armed::Winner(chosen)) = armed
+            && chosen == part
+        {
+            super::confirm::insert(tree, col, armed, session, actions);
         }
 
         if let Some(sub) = round.submissions.get(part) {
@@ -200,6 +229,14 @@ pub(super) fn insert(
                         Some(files),
                         Button::new(format!("{} [{}]", file.rel_path, file.kind.label()))
                             .control_size(ControlSize::Small),
+                    );
+                    tree.set_accessible_label(
+                        btn,
+                        format!(
+                            "{part} の {} を開く（{}）",
+                            file.rel_path,
+                            file.kind.label()
+                        ),
                     );
                     actions.push((
                         btn,
@@ -246,6 +283,14 @@ pub(super) fn insert(
                     },
                     expanded,
                 ),
+            );
+            tree.set_accessible_label(
+                details,
+                if expanded {
+                    format!("{part} の根拠・提出レポートを閉じる")
+                } else {
+                    format!("{part} の根拠・提出レポートを表示")
+                },
             );
             actions.push((details, Action::ToggleEntryDetails(part.clone())));
             if expanded {

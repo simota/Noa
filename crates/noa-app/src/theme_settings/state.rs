@@ -499,6 +499,65 @@ impl ThemeSettings {
         self.rows[row_index(kind)].touched
     }
 
+    /// Whether Enter has anything to save: always in Settings mode; in
+    /// Theme mode only while a theme is highlighted (SET-5).
+    pub(crate) fn can_save(&self) -> bool {
+        self.mode == ThemeSettingsMode::Settings || self.highlighted_theme_name().is_some()
+    }
+
+    /// How many edits Save would write and Esc would throw away: every
+    /// touched row, plus a picked theme other than the one the overlay
+    /// opened with (only a Theme-mode session can change the theme).
+    pub(crate) fn unsaved_count(&self) -> usize {
+        let theme_changed = self.section == Section::ThemePicker
+            && self
+                .highlighted_theme_name()
+                .is_some_and(|name| name != self.snapshot.theme_name);
+        self.saved_rows().filter(|row| row.touched).count() + usize::from(theme_changed)
+    }
+
+    /// The rows Save writes from (each when touched): the live rows, and the
+    /// opacity and blur rows `glassmorphism` took over mid-session, stashed
+    /// with whatever the user had typed into them. The live rows swapped in
+    /// for those hold derived values and are untouched.
+    fn saved_rows(&self) -> impl Iterator<Item = &SettingsRow> {
+        let stashed = self
+            .pre_glass_rows
+            .iter()
+            .flat_map(|(opacity, blur)| [opacity, blur]);
+        self.rows.iter().chain(stashed)
+    }
+
+    /// Whether `kind`'s draft is a value Save refuses to write — today only
+    /// a non-empty `scratch-terminal-key` that is not a valid key chord.
+    pub(crate) fn row_is_invalid(&self, kind: SettingsRowKind) -> bool {
+        match &self.rows[row_index(kind)].draft {
+            RowDraft::ScratchTerminalKey(chord) => {
+                let normalized = normalize_scratch_terminal_key(chord);
+                !normalized.is_empty() && !crate::commands::is_valid_keybind_chord(&normalized)
+            }
+            _ => false,
+        }
+    }
+
+    /// Why Save must not write right now, said so the person can act on it:
+    /// a touched row holding a value [`Self::row_is_invalid`] refuses.
+    /// `None` when every touched row can be written.
+    pub(crate) fn validation_error(&self) -> Option<String> {
+        SettingsRowKind::ALL
+            .iter()
+            .find(|kind| self.row_touched(**kind) && self.row_is_invalid(**kind))
+            .map(|kind| {
+                let value = self.rows[row_index(*kind)].draft.display_value();
+                format!(
+                    "Not saved: {} \u{201c}{value}\u{201d} is not a valid key chord. \
+                     Fix it, or press {} on the row to reset it.",
+                    kind.label(),
+                    super::rich::FOOTER_KEY_RESET,
+                )
+            })
+    }
+
     pub(crate) fn rows(&self) -> &[SettingsRow; SettingsRowKind::COUNT] {
         &self.rows
     }
@@ -530,7 +589,7 @@ impl ThemeSettings {
     /// here would show a value the next reload throws away. They are
     /// displayed (snapped to the values that will actually apply) but not
     /// adjustable.
-    fn row_is_glass_managed(&self, row: SettingsRowKind) -> bool {
+    pub(crate) fn row_is_glass_managed(&self, row: SettingsRowKind) -> bool {
         self.glass_draft().is_on()
             && matches!(
                 row,
@@ -2045,14 +2104,9 @@ impl ThemeSettings {
         // the toggle on they are the *fallback* appearance — what the window
         // returns to the moment glassmorphism is turned back off — so
         // dropping them would silently discard a deliberate setting. The
-        // stashed rows commit exactly like any other touched row; the live
-        // rows they were swapped out for hold derived values and are
-        // untouched, so they contribute nothing here.
-        let stashed = self
-            .pre_glass_rows
-            .iter()
-            .flat_map(|(opacity, blur)| [opacity, blur]);
-        for row in self.rows.iter().chain(stashed) {
+        // stashed rows commit exactly like any other touched row
+        // (`saved_rows`), and count among the unsaved edits the same way.
+        for row in self.saved_rows() {
             if !row.touched {
                 continue;
             }
@@ -2577,7 +2631,10 @@ fn score_and_sort(filter: &str, indices: impl ExactSizeIterator<Item = usize>) -
 /// R-5: `SettingsRowKind::ALL` fuzzy-filtered by label, best match first,
 /// reusing [`fuzzy_match`] like [`filter_themes`] does. An empty filter
 /// matches every row in `ALL` order (AC-15), mirroring `filter_themes`'s own
-/// empty-query behavior.
+/// empty-query behavior. Rows whose label does not match but whose
+/// description contains the query (case-insensitive) follow, in `ALL`
+/// order — so a word that only the description uses ("transparent",
+/// "restart") still finds its setting.
 fn filter_settings_rows(filter: &str) -> Vec<usize> {
     let mut matches: Vec<(i32, usize)> = SettingsRowKind::ALL
         .iter()
@@ -2587,7 +2644,20 @@ fn filter_settings_rows(filter: &str) -> Vec<usize> {
         })
         .collect();
     matches.sort_by_key(|b| std::cmp::Reverse(b.0));
-    matches.into_iter().map(|(_, idx)| idx).collect()
+    let mut rows: Vec<usize> = matches.into_iter().map(|(_, idx)| idx).collect();
+    let needle = filter.trim().to_lowercase();
+    if !needle.is_empty() {
+        let described = SettingsRowKind::ALL
+            .iter()
+            .enumerate()
+            .filter(|(index, kind)| {
+                !rows.contains(index) && kind.description().to_lowercase().contains(&needle)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        rows.extend(described);
+    }
+    rows
 }
 
 /// R-29/R-30: whether catalog entry `index` survives the current

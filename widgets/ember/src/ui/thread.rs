@@ -4,8 +4,9 @@ use noa_gpui_core::style::{AlignItems, FlexDirection, Size as LayoutSize, auto, 
 use noa_gpui_core::widgets::{Container, Label};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
-use super::views::{button, label, quiet_button, row};
+use super::views::{button, label, muted, quiet_button, row};
 use super::{Action, EmberScreen, Page, Suggestion, excerpt, runcard, style};
+use crate::chrome::text::Text;
 
 fn space(value: f32) -> f32 {
     crate::appearance::space(value)
@@ -21,14 +22,18 @@ impl EmberScreen {
             .iter()
             .map(|message| (*message).clone())
             .collect();
+        // Work started from this conversation leads, so the end of the scroll (where
+        // it rests) is the newest exchange. Without messages, the welcome leads.
+        let leads = !messages.is_empty();
+        if leads {
+            self.recent_activity(parent);
+        }
 
         if messages.is_empty() && !self.history_query.is_empty() {
-            label(
+            muted(
                 &mut self.tree,
                 parent,
                 "一致する会話はありません。検索語を変更するか「解除」で全会話に戻れます。",
-                14.0,
-                true,
             );
         } else if messages.is_empty() {
             let welcome = self.tree.insert(
@@ -40,19 +45,19 @@ impl EmberScreen {
             );
             style::wide(&mut self.tree, welcome);
             style::avatar(&mut self.tree, welcome, 52.0, self.avatar);
-            label(
-                &mut self.tree,
-                welcome,
-                "今日は、何を進めましょう。",
-                23.0,
-                false,
+            // Ember's greeting keeps its display size (larger than the Screen role);
+            // it follows the text scale like every other line.
+            self.tree.insert(
+                Some(welcome),
+                Label::new("今日は、何を進めましょう。")
+                    .font_size(crate::appearance::font(23.0))
+                    .weight(crate::chrome::text::STRONG)
+                    .wrap(true),
             );
-            label(
+            muted(
                 &mut self.tree,
                 welcome,
                 "考えを整理したり、次の一歩を一緒に考えたり。\nまずは気軽に話しかけてください。",
-                14.0,
-                true,
             );
             let suggestions = row(&mut self.tree, welcome);
             for (title, suggestion) in [
@@ -96,7 +101,7 @@ impl EmberScreen {
                 );
                 self.tree
                     .set_accessible_label(group, format!("{}のメッセージ", message.role.label()));
-                label(&mut self.tree, group, message.role.label(), 11.0, true);
+                label(&mut self.tree, group, message.role.label(), Text::Note);
                 let bubble = self.tree.insert(
                     Some(group),
                     Container::column()
@@ -106,8 +111,8 @@ impl EmberScreen {
                 );
                 let body = self.tree.insert(
                     Some(bubble),
-                    Label::new(excerpt(&message.content, 1800))
-                        .font_size(crate::appearance::font(15.0))
+                    Text::Body
+                        .label(excerpt(&message.content, 1800))
                         .color(if user { Role::OnAccent } else { Role::Text })
                         .wrap(true),
                 );
@@ -145,7 +150,7 @@ impl EmberScreen {
                             )
                         }
                     };
-                    label(&mut self.tree, group, text, 12.0, true);
+                    label(&mut self.tree, group, text, Text::Note);
                 }
                 let controls = row(&mut self.tree, group);
                 quiet_button(
@@ -199,11 +204,19 @@ impl EmberScreen {
                                 },
                                 excerpt(&origin.run_id, 60)
                             ),
-                            11.0,
-                            true,
+                            Text::Note,
                         );
                     }
                 }
+                runcard::name_controls(
+                    &mut self.tree,
+                    controls,
+                    &format!(
+                        "{}のメッセージ「{}」",
+                        message.role.label(),
+                        message.content
+                    ),
+                );
             }
         }
 
@@ -214,8 +227,7 @@ impl EmberScreen {
                 &mut self.tree,
                 parent,
                 format!("エンバー · {}", run.status.label()),
-                12.0,
-                true,
+                Text::Note,
             );
         }
         if let Some(run) = self
@@ -229,10 +241,16 @@ impl EmberScreen {
             run_notice(&mut self.tree, parent, run);
         }
 
+        if !leads {
+            self.recent_activity(parent);
+        }
+    }
+
+    fn recent_activity(&mut self, parent: WidgetId) {
         let activity = activity_runs(&self.view.state.runs, &self.scope);
         if !activity.is_empty() {
             let heading = row(&mut self.tree, parent);
-            label(&mut self.tree, heading, "最近のアクティビティ", 12.0, true);
+            label(&mut self.tree, heading, "最近のアクティビティ", Text::Note);
             quiet_button(
                 &mut self.tree,
                 heading,
@@ -252,20 +270,14 @@ impl EmberScreen {
                     .radius(space(16.0)),
             );
             style::wide(&mut self.tree, card);
-            runcard::heading(
-                &mut self.tree,
-                card,
-                &run,
-                format!("{} · {}", run.kind.label(), run.status.label()),
-                11.0,
-            );
+            runcard::heading(&mut self.tree, card, &run, run.kind.label().to_owned());
             let title = run
                 .artifact
                 .as_ref()
                 .map(|artifact| artifact.title.as_str())
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or(&run.objective);
-            label(&mut self.tree, card, excerpt(title, 140), 15.0, false);
+            label(&mut self.tree, card, excerpt(title, 140), Text::Heading);
             run_notice(&mut self.tree, card, &run);
             runcard::details(&mut self.tree, card, &run);
             let controls = row(&mut self.tree, card);
@@ -314,6 +326,7 @@ impl EmberScreen {
                 Action::Page(Page::Requests),
                 &mut self.actions,
             );
+            runcard::name_controls(&mut self.tree, controls, title);
         }
     }
 }
@@ -324,8 +337,7 @@ fn run_notice(tree: &mut UiTree, parent: WidgetId, run: &Run) {
             tree,
             parent,
             format!("{}：{}", run.status.label(), excerpt(error, 500)),
-            12.0,
-            true,
+            Text::Note,
         );
     }
     match run.status {
@@ -334,8 +346,7 @@ fn run_notice(tree: &mut UiTree, parent: WidgetId, run: &Run) {
                 tree,
                 parent,
                 "停止しました。この依頼の結果は保存していません。",
-                12.0,
-                true,
+                Text::Note,
             );
         }
         RunStatus::Uncertain => {
@@ -343,8 +354,7 @@ fn run_notice(tree: &mut UiTree, parent: WidgetId, run: &Run) {
                 tree,
                 parent,
                 "結果が確定していないため、自動では同じ処理をやり直しません。",
-                12.0,
-                true,
+                Text::Note,
             );
         }
         _ => {}

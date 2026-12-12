@@ -189,7 +189,7 @@ impl WidgetScreen {
                 .background(Role::Surface),
         );
         tree.set_hidden(footer, instance.is_none());
-        let (bar, _) = status::status_bar(&mut tree, root, (200.0, 520.0));
+        let (bar, _) = status::status_bar(&mut tree, root, (0.0, 520.0));
         let presence = if instance.is_some() {
             Presence::new(
                 "ライブ",
@@ -1125,8 +1125,8 @@ mod expressiveness_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chrome::tag::Tag;
     use noa_gpui_core::widgets::Button;
-    use noa_gpui_core::widgets::Tag;
     use noa_gpui_core::{Event, Key, Modifiers};
     use serde_json::json;
     use std::path::Path;

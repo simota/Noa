@@ -3,7 +3,7 @@
 //! who spawned whom (`Panel.parentPaneId`) and which worker `+ctl retry`
 //! started in another's place (the journal's `retryOf`).
 
-use super::orbit::{Canvas, Ink};
+use super::orbit::{Canvas, Paint};
 use super::*;
 
 pub(super) const SPEC: Spec = Spec {
@@ -51,7 +51,7 @@ impl Vertex<'_> {
         board.selected == Some(self.pane)
     }
 
-    fn color(&self, board: &Board) -> Rgb {
+    fn color(&self, board: &Board) -> Ink {
         self.worker
             .map_or(DIM, |worker| board.ink(worker.status().color()))
     }
@@ -395,7 +395,7 @@ impl Links {
                 let Some((_, dashed)) = family else {
                     continue;
                 };
-                let ink = Ink::Fg(if *dashed { DIM } else { BORDER });
+                let ink = Paint::Fg(if *dashed { DIM } else { BORDER });
                 canvas.put(x, y, &link_char(*bits, *dashed).to_string(), ink);
             }
         }
@@ -471,7 +471,7 @@ fn draw(
     }
     links.draw(&mut canvas);
     for ((x, y), dashed) in arrows {
-        canvas.put(x, y, "▸", Ink::Fg(if dashed { DIM } else { BORDER }));
+        canvas.put(x, y, "▸", Paint::Fg(if dashed { DIM } else { BORDER }));
     }
     for vertex in vertices {
         draw_box(board, &mut canvas, vertex, layout, now);
@@ -493,7 +493,7 @@ fn draw_box(
     let width = layout.box_cols;
     let selected = vertex.selected(board);
     let color = vertex.color(board);
-    let ink = Ink::Fg(color);
+    let ink = Paint::Fg(color);
     let [h, v, tl, tr, bl, br] = if selected {
         ["━", "┃", "┏", "┓", "┗", "┛"]
     } else {
@@ -503,7 +503,7 @@ fn draw_box(
     canvas.put(x, y, &format!("{tl}{rule}{tr}"), ink);
     for row in 1..BOX_ROWS - 1 {
         canvas.put(x, y + row, v, ink);
-        canvas.put(x + 1, y + row, &" ".repeat(width - 2), Ink::Plain);
+        canvas.put(x + 1, y + row, &" ".repeat(width - 2), Paint::Plain);
         canvas.put(x + width - 1, y + row, v, ink);
     }
     canvas.put(x, y + BOX_ROWS - 1, &format!("{bl}{rule}{br}"), ink);
@@ -513,7 +513,7 @@ fn draw_box(
     let tag_ink = if vertex.worker.is_none() || vertex.worker.and_then(Worker::number).is_none() {
         ink
     } else {
-        Ink::Plain
+        Paint::Plain
     };
     let mut first = vec![(tag_ink, tag(board, vertex))];
     if let Some(worker) = vertex.worker.filter(|_| layout.fit == Fit::Narrow) {
@@ -530,11 +530,11 @@ fn draw_box(
         first.push((ink, format!(" {}", worker.mark())));
     }
     let name_ink = if selected {
-        Ink::Bold
+        Paint::Bold
     } else if exited {
-        Ink::Fg(DIM)
+        Paint::Fg(DIM)
     } else {
-        Ink::Plain
+        Paint::Plain
     };
     first.push((name_ink, format!(" {}", board.name(vertex.pane))));
     pieces(canvas, x + 2, y + 1, &first, width - 4);
@@ -544,7 +544,7 @@ fn draw_box(
     let mut second = vec![(ink, worker.state(StateForm::Short, now))];
     if let Some(span) = worker.elapsed(now) {
         second.push((
-            Ink::Fg(DIM),
+            Paint::Fg(DIM),
             format!(" · {}", elapsed_text(span, board.lang)),
         ));
     }
@@ -553,7 +553,7 @@ fn draw_box(
 
 /// `pieces` from column `x` of row `y`, the last that does not fit cut
 /// with `…` and the rest dropped, in at most `room` columns.
-fn pieces(canvas: &mut Canvas, x: usize, y: usize, pieces: &[(Ink, String)], room: usize) {
+fn pieces(canvas: &mut Canvas, x: usize, y: usize, pieces: &[(Paint, String)], room: usize) {
     let mut used = 0;
     for (ink, text) in pieces {
         let left = room - used;

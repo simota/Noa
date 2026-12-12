@@ -7,6 +7,16 @@
 use std::borrow::Cow;
 
 const DIVIDER_THICKNESS_PX: u32 = 1;
+/// The focus ring's width in points, and a divider's: both are drawn in
+/// physical pixels at the display's scale, so neither thins to a hairline
+/// on a 2x display (PANE-2).
+const FOCUS_RING_PT: f32 = 2.0;
+const DIVIDER_PT: f32 = 1.0;
+
+/// `points` at display `scale` in whole physical pixels, never under one.
+fn scaled_px(points: f32, scale: f32) -> u32 {
+    (points * scale).round().max(1.0) as u32
+}
 
 /// Stable render-side identity for a pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -167,6 +177,23 @@ pub fn build_draw_plan_with_zoom_fx(
     force_ring: bool,
     fx: Option<(PaneId, PaneRect)>,
 ) -> Vec<DrawOp> {
+    build_draw_plan_at_scale(layout, overlays, focused, zoomed, force_ring, fx, 1.0)
+}
+
+/// [`build_draw_plan_with_zoom_fx`] on a display of `scale` physical pixels
+/// per point: the focus ring is [`FOCUS_RING_PT`] wide and each divider
+/// [`DIVIDER_PT`], in whole physical pixels. A split pane beside floats
+/// keeps its ring though it is the only split pane, since focus can then be
+/// on it or on a float.
+pub fn build_draw_plan_at_scale(
+    layout: &[(PaneId, PaneRect)],
+    overlays: &[OverlayGroup],
+    focused: Option<PaneId>,
+    zoomed: Option<PaneId>,
+    force_ring: bool,
+    fx: Option<(PaneId, PaneRect)>,
+    scale: f32,
+) -> Vec<DrawOp> {
     let is_overlay = |pane: &PaneId| overlays.iter().any(|group| group.panes.contains(pane));
     // Without overlays (the common frame) the split layout is the whole
     // layout, so it is borrowed rather than copied.
@@ -220,12 +247,27 @@ pub fn build_draw_plan_with_zoom_fx(
     let rects = if zoomed.is_some() || fx.is_some() {
         Vec::new()
     } else {
-        divider_rects(&base)
+        divider_rects(&base, scaled_px(DIVIDER_PT, scale))
     };
     plan.push(DrawOp::Dividers { rects });
 
+    let floats_shown = overlays.iter().any(|group| {
+        group.outer.w > 0
+            && group.outer.h > 0
+            && group
+                .panes
+                .iter()
+                .any(|pane| layout.iter().any(|(candidate, _)| candidate == pane))
+    });
+    let force_ring = force_ring || floats_shown;
     if fx.is_none()
-        && let Some((pane, rects)) = focus_indicator(&base, focused, zoomed, force_ring)
+        && let Some((pane, rects)) = focus_indicator(
+            &base,
+            focused,
+            zoomed,
+            force_ring,
+            scaled_px(FOCUS_RING_PT, scale),
+        )
     {
         plan.push(DrawOp::FocusIndicator { pane, rects });
     }
@@ -237,7 +279,14 @@ pub fn build_draw_plan_with_zoom_fx(
         plan.push(DrawOp::OverlayFrame {
             backdrop: group.outer,
             header: group.header,
-            border: overlay_border_rects(group.outer),
+            border: overlay_border_rects(
+                group.outer,
+                if group.focused {
+                    scaled_px(FOCUS_RING_PT, scale)
+                } else {
+                    scaled_px(DIVIDER_PT, scale)
+                },
+            ),
             focused: group.focused,
         });
         for pane in &group.panes {
@@ -299,22 +348,32 @@ pub(crate) fn zoom_fx_pane_alpha(
     }
 }
 
-/// A one-pixel frame just inside `rect`.
-fn overlay_border_rects(rect: PaneRect) -> Vec<PaneRect> {
-    let mut rects = vec![PaneRect::new(rect.x, rect.y, rect.w, 1)];
-    if rect.h > 1 {
-        rects.push(PaneRect::new(rect.x, rect.bottom() - 1, rect.w, 1));
+/// A frame `thickness` pixels wide just inside `rect` (the float's focus
+/// cue when it is the focused group's, so as wide as the pane ring).
+fn overlay_border_rects(rect: PaneRect, thickness: u32) -> Vec<PaneRect> {
+    let t = thickness.min(rect.w).min(rect.h).max(1);
+    let mut rects = vec![PaneRect::new(rect.x, rect.y, rect.w, t)];
+    if rect.h > t {
+        rects.push(PaneRect::new(rect.x, rect.bottom() - t, rect.w, t));
     }
-    if rect.h > 2 {
-        rects.push(PaneRect::new(rect.x, rect.y + 1, 1, rect.h - 2));
-        if rect.w > 1 {
-            rects.push(PaneRect::new(rect.right() - 1, rect.y + 1, 1, rect.h - 2));
+    if rect.h > 2 * t {
+        rects.push(PaneRect::new(rect.x, rect.y + t, t, rect.h - 2 * t));
+        if rect.w > t {
+            rects.push(PaneRect::new(
+                rect.right() - t,
+                rect.y + t,
+                t,
+                rect.h - 2 * t,
+            ));
         }
     }
     rects
 }
 
-fn divider_rects(layout: &[(PaneId, PaneRect)]) -> Vec<PaneRect> {
+/// The dividers in the one-pixel gaps between `layout`'s panes, each
+/// widened to `thickness` pixels over the panes' edges either side (their
+/// padding), the extra pixel, if odd, on the right or below.
+fn divider_rects(layout: &[(PaneId, PaneRect)], thickness: u32) -> Vec<PaneRect> {
     let mut rects = Vec::new();
     for (index, (_, a)) in layout.iter().enumerate() {
         for (_, b) in layout.iter().skip(index + 1) {
@@ -329,6 +388,18 @@ fn divider_rects(layout: &[(PaneId, PaneRect)]) -> Vec<PaneRect> {
             }
             if let Some(rect) = horizontal_divider_between(*b, *a) {
                 push_unique(&mut rects, rect);
+            }
+        }
+    }
+    if thickness > DIVIDER_THICKNESS_PX {
+        let before = (thickness - DIVIDER_THICKNESS_PX) / 2;
+        for rect in &mut rects {
+            if rect.w == DIVIDER_THICKNESS_PX {
+                rect.x = rect.x.saturating_sub(before);
+                rect.w = thickness;
+            } else {
+                rect.y = rect.y.saturating_sub(before);
+                rect.h = thickness;
             }
         }
     }
@@ -382,6 +453,7 @@ fn focus_indicator(
     focused: Option<PaneId>,
     zoomed: Option<PaneId>,
     force_ring: bool,
+    thickness: u32,
 ) -> Option<(PaneId, Vec<PaneRect>)> {
     let visible_count = layout
         .iter()
@@ -398,12 +470,12 @@ fn focus_indicator(
     let rect = layout
         .iter()
         .find_map(|(pane, rect)| (*pane == focused).then_some(*rect))?;
-    let rects = focus_indicator_rects(rect);
+    let rects = focus_indicator_rects(rect, thickness);
     (!rects.is_empty()).then_some((focused, rects))
 }
 
-fn focus_indicator_rects(rect: PaneRect) -> Vec<PaneRect> {
-    let thickness = 2.min(rect.w).min(rect.h);
+fn focus_indicator_rects(rect: PaneRect, thickness: u32) -> Vec<PaneRect> {
+    let thickness = thickness.min(rect.w).min(rect.h);
     if thickness == 0 {
         return Vec::new();
     }
@@ -993,8 +1065,73 @@ mod tests {
             plan.last(),
             Some(&DrawOp::FocusIndicator {
                 pane: PaneId::new(1),
-                rects: focus_indicator_rects(PaneRect::new(0, 0, 50, 20)),
+                rects: focus_indicator_rects(PaneRect::new(0, 0, 50, 20), 2),
             })
+        );
+    }
+
+    // PANE-2: on a 2x display the ring stays 2pt (4px) and a divider 1pt
+    // (2px, over the panes' edges), not a hairline; at 1x they are as before.
+    #[test]
+    fn the_ring_and_dividers_keep_their_width_in_points() {
+        let layout = [
+            (PaneId::new(1), PaneRect::new(0, 0, 499, 300)),
+            (PaneId::new(2), PaneRect::new(500, 0, 500, 300)),
+        ];
+        let at = |scale| {
+            build_draw_plan_at_scale(&layout, &[], Some(PaneId::new(1)), None, false, None, scale)
+        };
+        let ring_width = |plan: &[DrawOp]| {
+            plan.iter()
+                .find_map(|op| match op {
+                    DrawOp::FocusIndicator { rects, .. } => Some(rects[0].h),
+                    _ => None,
+                })
+                .expect("a ring")
+        };
+        let divider = |plan: &[DrawOp]| {
+            plan.iter()
+                .find_map(|op| match op {
+                    DrawOp::Dividers { rects } => rects.first().copied(),
+                    _ => None,
+                })
+                .expect("a divider")
+        };
+        assert_eq!(ring_width(&at(1.0)), 2);
+        assert_eq!(divider(&at(1.0)), PaneRect::new(499, 0, 1, 300));
+        assert_eq!(ring_width(&at(2.0)), 4);
+        assert_eq!(divider(&at(2.0)), PaneRect::new(499, 0, 2, 300));
+        assert_eq!(divider(&at(3.0)), PaneRect::new(498, 0, 3, 300));
+    }
+
+    // PANE-2: with a float shown, the one split pane keeps its ring, so it
+    // reads whether focus is on it or on the float.
+    #[test]
+    fn a_single_split_pane_beside_a_float_keeps_its_ring() {
+        let layout = [
+            (PaneId::new(1), PaneRect::new(0, 0, 1000, 600)),
+            (PaneId::new(2), PaneRect::new(100, 100, 300, 200)),
+        ];
+        let float = [OverlayGroup {
+            outer: PaneRect::new(90, 80, 320, 230),
+            header: None,
+            panes: vec![PaneId::new(2)],
+            focused: false,
+        }];
+        let plan =
+            build_draw_plan_with_overlays(&layout, &float, Some(PaneId::new(1)), None, false);
+        assert!(plan.iter().any(|op| matches!(
+            op,
+            DrawOp::FocusIndicator {
+                pane,
+                ..
+            } if *pane == PaneId::new(1)
+        )));
+        let alone = build_draw_plan(&layout[..1], Some(PaneId::new(1)), None, false);
+        assert!(
+            !alone
+                .iter()
+                .any(|op| matches!(op, DrawOp::FocusIndicator { .. }))
         );
     }
 }

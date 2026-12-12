@@ -40,7 +40,12 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
     _: &ModalAxActions,
 ) {
 }
-pub(in crate::macos_overlay) fn rebuild_toast(_: &Window, _: Option<&str>, _: &OverlayColors) {}
+pub(in crate::macos_overlay) fn rebuild_toast(
+    _: &Window,
+    _: Option<(&str, crate::macos_overlay::ToastTone)>,
+    _: &OverlayColors,
+) {
+}
 pub(in crate::macos_overlay) fn rebuild_scratch_badge(
     _: &Window,
     _: Option<&str>,

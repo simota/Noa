@@ -162,7 +162,7 @@ fn draw(line: &mut Line, board: &Board, cells: &[Cell]) {
                 line.fg(board.ink(status.color()), "█");
             }
             Cell::Split(a, eighths, b) => {
-                let Rgb(r, g, bl) = board.ink(b.color());
+                let Rgb { r, g, b: bl } = ink_rgb(board.ink(b.color()));
                 line.text.push_str(&format!("\x1b[48;2;{r};{g};{bl}m"));
                 line.fg(board.ink(a.color()), LEFT_BLOCKS[eighths - 1]);
                 line.text.push_str("\x1b[49m");

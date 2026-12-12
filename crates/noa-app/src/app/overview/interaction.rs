@@ -2,7 +2,7 @@ use super::super::*;
 // v3 paging pure fns: imported locally (rather than through app.rs's shared
 // `use crate::session_overview::{...}` block) to keep this file's diff
 // self-contained.
-use crate::session_overview::{WHEEL_PAGE_THRESHOLD, page_after_wheel, page_step};
+use crate::session_overview::{TileStatus, WHEEL_PAGE_THRESHOLD, page_after_wheel, page_step};
 
 impl App {
     pub(in crate::app) fn focus_overview_tile_at_last_cursor(&mut self) {
@@ -118,8 +118,100 @@ impl App {
             return;
         }
         if let Some(command) = self.keybinds.resolve(&event.logical_key, self.modifiers) {
+            if event.repeat && !overview_key_may_repeat(command) {
+                return;
+            }
             self.handle_app_command(event_loop, command, CommandOrigin::OverviewWindow);
         }
+    }
+
+    /// The close-tab chord or menu item while the Overview is up closes the
+    /// selected tile's tab, the same as its ✕ (REQ-OV-13), so closing has a
+    /// keyboard path and the menu does what the key does.
+    pub(in crate::app) fn close_selected_overview_tile(&mut self, event_loop: &ActiveEventLoop) {
+        let page_view = self.overview_page_view();
+        if let Some(&target) = page_view.slice.get(page_view.selected_in_page) {
+            self.close_tab_from_overview(event_loop, target);
+        }
+    }
+
+    /// A tile pressed through the accessibility tree: go to its tab, as
+    /// Return on the selected tile does. Ignored once the Overview is gone.
+    #[cfg(target_os = "macos")]
+    pub(in crate::app) fn press_overview_tile(&mut self, tab: WindowId) {
+        if self.overview_visible {
+            self.focus_tile_from_overview(tab, None);
+        }
+    }
+
+    /// Bring the host window's accessibility tiles in line with the page
+    /// drawn (`slice`, laid out at `rects`): each tile named by its number,
+    /// its tab's title and its state word, the selected one selected.
+    #[cfg(target_os = "macos")]
+    pub(in crate::app) fn sync_overview_accessibility(
+        &mut self,
+        slice: &[WindowId],
+        rects: &[split_tree::Rect],
+    ) {
+        let Some(host) = self.overview_host() else {
+            return;
+        };
+        let selected = self
+            .overview_window
+            .as_ref()
+            .map_or(0, |overview| overview.selected);
+        let tiles: Vec<crate::macos_overview_ax::AxTile> = slice
+            .iter()
+            .zip(rects)
+            .enumerate()
+            .map(|(index, (&tab, &rect))| {
+                let title = self.overview_tab_label(tab).unwrap_or_default();
+                let state = self
+                    .overview_tab_status(tab)
+                    .map(|(status, word)| overview_state_word(status, word));
+                crate::macos_overview_ax::AxTile {
+                    tab,
+                    label: crate::macos_overview_ax::tile_label(index + 1, &title, state),
+                    selected: index == selected,
+                    rect,
+                }
+            })
+            .collect();
+        self.sync_overview_ax_tiles(host, tiles);
+    }
+
+    /// Show `tiles` as `host`'s overview elements; none clears them.
+    #[cfg(target_os = "macos")]
+    pub(in crate::app) fn sync_overview_ax_tiles(
+        &mut self,
+        host: WindowId,
+        tiles: Vec<crate::macos_overview_ax::AxTile>,
+    ) {
+        let proxy = self.proxy.clone();
+        if let Some(state) = self.windows.get_mut(&host) {
+            let scale = state.window.scale_factor();
+            state.ax.overview.sync(&state.window, scale, tiles, &proxy);
+        }
+    }
+
+    /// Close a tile's tab from the Overview (REQ-OV-13). With nothing
+    /// running the tab closes at once and the Overview stays open, its tile
+    /// removed and the grid relaid out (the REQ-OV-9 path). With programs
+    /// running, the confirmation is drawn in the tab itself, so the Overview
+    /// steps aside and brings that tab forward first; the confirmation names
+    /// the tab and what stops.
+    pub(in crate::app) fn close_tab_from_overview(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+    ) {
+        if self.tab_running_program_count(window_id) == 0 {
+            self.close_tab(event_loop, window_id);
+            return;
+        }
+        self.hide_tab_overview();
+        self.focus_tab(window_id);
+        self.request_close_tab(event_loop, window_id);
     }
 
     /// Escape while the Overview is focused (REQ-OV-16): a non-empty search
@@ -328,21 +420,27 @@ impl App {
         }
     }
 
-    /// The status-dot color for a tile's title band, mirroring the sidebar's
-    /// precedence (FR-11/FR-16): red for attention, else yellow for an unread
-    /// bell, blue for a busy program, and `None` for idle.
-    pub(in crate::app) fn overview_tile_dot_color(
+    /// A tile's state for its title band, mirroring the sidebar's precedence
+    /// (FR-11/FR-16): attention (with the agent's state word when it reported
+    /// one), else an unread bell, else a busy program, and `None` for idle.
+    pub(in crate::app) fn overview_tile_status(
         &self,
         tile_id: OverviewTileId,
-    ) -> Option<noa_core::Rgb> {
+    ) -> Option<(TileStatus, Option<&'static str>)> {
         let card_id = Self::session_card_id(tile_id.window_id, tile_id.pane_id);
         let card = self.session_store.get(&card_id)?;
-        if card.attention || card.agent_needs_attention() {
-            Some(crate::chrome::palette().dot_red)
+        if card.agent_needs_attention() {
+            let word = card
+                .agent_status
+                .as_ref()
+                .map(|status| status.state.label());
+            Some((TileStatus::Attention, word))
+        } else if card.attention {
+            Some((TileStatus::Attention, None))
         } else if card.unread_bell {
-            Some(crate::chrome::palette().dot_yellow)
+            Some((TileStatus::Bell, None))
         } else if card.is_running() {
-            Some(crate::chrome::palette().dot_blue)
+            Some((TileStatus::Busy, None))
         } else {
             None
         }
@@ -413,26 +511,13 @@ impl App {
                     match *state {
                         ElementState::Pressed => {
                             // REQ-OV-13: the close-button corner wins over the
-                            // tile body. Close the targeted pane (`close_pane`
-                            // falls back to closing the tab when it was the last
-                            // pane); otherwise arm a pending pane drag from the
-                            // tile under the press. A below-threshold release
+                            // tile body and closes that tile's tab; otherwise
+                            // arm a pending pane drag from the tile under the
+                            // press. A below-threshold release
                             // resolves that drag back to the old plain-click
                             // tile focus (`finish_overview_pane_drag`).
                             if let Some(target_tab) = self.overview_close_target_at_last_cursor() {
-                                // Overview U1: the tab tile's close button closes
-                                // the tab's focused pane (`close_pane` falls back
-                                // to closing the whole tab when it was the last
-                                // pane).
-                                let focused_pane = self
-                                    .windows
-                                    .get(&target_tab)
-                                    .map(|state| state.split_focus());
-                                self.hide_tab_overview();
-                                self.focus_tab(target_tab);
-                                if let Some(pane) = focused_pane {
-                                    self.request_close_pane(event_loop, target_tab, pane);
-                                }
+                                self.close_tab_from_overview(event_loop, target_tab);
                             } else {
                                 self.arm_overview_pane_drag();
                             }
@@ -468,5 +553,99 @@ impl App {
             }
             _ => false,
         }
+    }
+}
+
+/// The word a tile's state is read out with: the agent's own word for what
+/// it waits on, else the tile mark's meaning.
+#[cfg(target_os = "macos")]
+fn overview_state_word(status: TileStatus, word: Option<&'static str>) -> &'static str {
+    match (status, word) {
+        (_, Some(word)) => word,
+        (TileStatus::Attention, None) => "needs attention",
+        (TileStatus::Bell, None) => "bell",
+        (TileStatus::Busy, None) => "running",
+    }
+}
+
+/// Whether a held key may run `command` again in the Overview: closing a
+/// tab may not, or the tile that moves into the selected slot would close
+/// on the next repeat.
+pub(in crate::app) fn overview_key_may_repeat(command: AppCommand) -> bool {
+    !matches!(command, AppCommand::CloseTab | AppCommand::CloseWindow)
+}
+
+/// What a command does while the Overview is up: the close-tab command,
+/// from a key or a menu, closes the selected tile's tab; other
+/// Overview-scoped commands do nothing (REQ-OV-7); the rest run as usual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum OverviewCommandRoute {
+    Run,
+    Swallow,
+    CloseSelectedTile,
+}
+
+pub(in crate::app) fn overview_command_route(
+    command: AppCommand,
+    overview_visible: bool,
+    origin: CommandOrigin,
+) -> OverviewCommandRoute {
+    if !overview_should_intercept_command(command, overview_visible, origin) {
+        return OverviewCommandRoute::Run;
+    }
+    if command == AppCommand::CloseTab {
+        OverviewCommandRoute::CloseSelectedTile
+    } else {
+        OverviewCommandRoute::Swallow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // PANE-1: a tile with no agent word still reads its mark's meaning.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tile_state_reads_the_agent_word_or_the_marks_meaning() {
+        assert_eq!(
+            overview_state_word(TileStatus::Attention, Some("approval needed")),
+            "approval needed"
+        );
+        assert_eq!(overview_state_word(TileStatus::Bell, None), "bell");
+        assert_eq!(overview_state_word(TileStatus::Busy, None), "running");
+    }
+
+    // R-3: holding the close-tab chord closes one tab, not the next tile
+    // that slides into the selected slot on each repeat.
+    #[test]
+    fn a_held_close_chord_does_not_repeat_in_the_overview() {
+        assert!(!overview_key_may_repeat(AppCommand::CloseTab));
+        assert!(!overview_key_may_repeat(AppCommand::CloseWindow));
+        assert!(overview_key_may_repeat(AppCommand::NextTab));
+    }
+
+    // R-7: Close Tab from the macOS menu while the Overview is up closes the
+    // selected tile, as the key does, instead of being swallowed.
+    #[test]
+    fn close_tab_from_the_menu_closes_the_selected_tile() {
+        for origin in [CommandOrigin::App, CommandOrigin::OverviewWindow] {
+            assert_eq!(
+                overview_command_route(AppCommand::CloseTab, true, origin),
+                OverviewCommandRoute::CloseSelectedTile
+            );
+        }
+        assert_eq!(
+            overview_command_route(AppCommand::NextTab, true, CommandOrigin::App),
+            OverviewCommandRoute::Swallow
+        );
+        assert_eq!(
+            overview_command_route(AppCommand::CloseTab, false, CommandOrigin::App),
+            OverviewCommandRoute::Run
+        );
+        assert_eq!(
+            overview_command_route(AppCommand::CloseTab, true, CommandOrigin::TerminalWindow),
+            OverviewCommandRoute::Run
+        );
     }
 }

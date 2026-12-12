@@ -31,6 +31,11 @@ fn structured_filter_supports_qualifiers_and_negation() {
     assert_eq!(matching("state:input"), set(&[16]));
     assert_eq!(matching("state:error"), set(&[19]));
     assert_eq!(matching("state:quiet"), set(&[13]));
+    assert_eq!(
+        matching("state:出力なし"),
+        set(&[13]),
+        "the word the rows say"
+    );
     assert_eq!(matching("state:waiting"), set(&[14, 15, 16, 19]));
 
     assert_eq!(matching("need:approval"), set(&[14, 15]));
@@ -175,6 +180,88 @@ fn permission_worker_cannot_be_sent_messages_and_missing_scope_keeps_draft() {
     assert_eq!(dashboard.drafts.get(&11).map(String::as_str), Some("hello"));
 }
 
+/// Clicks the armed 本当にペインを終了 of `pane`: the drawer's when it is
+/// on `pane`, else its row's.
+pub(super) fn confirm_row_close(dashboard: &mut Dashboard, text: &mut TextStore, pane: u64) {
+    let drawer = dashboard
+        .registry
+        .close_pane_button
+        .filter(|(_, p)| *p == pane)
+        .map(|(id, _)| id);
+    let confirm = drawer.unwrap_or_else(|| {
+        dashboard
+            .registry
+            .row_confirms
+            .iter()
+            .find(|c| c.pane == pane)
+            .expect("the row's confirmation")
+            .confirm
+    });
+    let pos = center(&dashboard.tree, confirm);
+    click(dashboard, text, pos);
+}
+
+/// Holding X down sends X again and again (the platform marks no repeat):
+/// the close waits, with the focus on 取消, and nothing is sent.
+#[test]
+fn holding_x_down_closes_nothing() {
+    let (mut dashboard, mut text, _snapshots, commands) = live_dashboard();
+    key(&mut dashboard, &mut text, Key::Char('3'));
+    dashboard.select(Some(17), &mut text);
+    for _ in 0..20 {
+        key(&mut dashboard, &mut text, Key::Char('x'));
+    }
+    assert_eq!(dashboard.view.confirm_close, Some(17));
+    assert!(closed(&commands).is_empty());
+    let cancel = dashboard
+        .registry
+        .row_confirms
+        .iter()
+        .find(|c| c.pane == 17)
+        .unwrap()
+        .cancel;
+    assert_eq!(dashboard.tree.focused(), Some(cancel));
+    // Return on the armed button only says what confirms.
+    let confirm = dashboard
+        .registry
+        .row_confirms
+        .iter()
+        .find(|c| c.pane == 17)
+        .unwrap()
+        .confirm;
+    dashboard.tree.set_focus(Some(confirm));
+    key(&mut dashboard, &mut text, Key::Enter);
+    assert_eq!(dashboard.view.confirm_close, Some(17));
+    assert!(closed(&commands).is_empty());
+    assert_eq!(notice_of(&dashboard), RETURN_NEVER_CLOSES);
+}
+
+/// The drawer's ペインを終了 pressed with Space: the drawer is built again
+/// armed, with the focus on its 取消, so Space held down takes the close
+/// back instead of confirming it, and the focus returns to the button.
+#[test]
+fn space_held_on_the_drawers_close_closes_nothing() {
+    let (mut dashboard, mut text, _snapshots, commands) = live_dashboard();
+    dashboard.set_detail(Some(17), &mut text);
+    let (button, _) = dashboard.registry.close_pane_button.unwrap();
+    dashboard.tree.set_focus(Some(button));
+    key(&mut dashboard, &mut text, Key::Space);
+    assert_eq!(dashboard.view.confirm_close, Some(17));
+    let cancel = dashboard
+        .registry
+        .close_pane_cancel
+        .expect("取消 beside it");
+    assert_eq!(dashboard.tree.focused(), Some(cancel));
+    key(&mut dashboard, &mut text, Key::Space);
+    assert_eq!(dashboard.view.confirm_close, None);
+    let (button, _) = dashboard.registry.close_pane_button.unwrap();
+    assert_eq!(dashboard.tree.focused(), Some(button));
+    for _ in 0..20 {
+        key(&mut dashboard, &mut text, Key::Space);
+    }
+    assert!(closed(&commands).is_empty());
+}
+
 #[test]
 fn close_pane_requires_two_step_confirmation_and_supports_cancel() {
     // Live mode: two presses send Command::Close; Esc cancels first press.
@@ -198,11 +285,19 @@ fn close_pane_requires_two_step_confirmation_and_supports_cancel() {
     // Esc cancels confirmation.
     key(&mut dashboard, &mut text, Key::Escape);
     assert_eq!(dashboard.view.confirm_close, None);
-    assert_eq!(notice_of(&dashboard), "ペイン終了をキャンセルしました");
+    assert_eq!(notice_of(&dashboard), "ペインの終了を取り消しました");
 
-    // Two X presses send Command::Close(17).
+    // A second X never confirms (X held down repeats it); the armed
+    // 本当にペインを終了 sends Command::Close(17).
     key(&mut dashboard, &mut text, Key::Char('x'));
     key(&mut dashboard, &mut text, Key::Char('x'));
+    assert_eq!(dashboard.view.confirm_close, Some(17), "still waiting");
+    assert!(
+        commands
+            .try_iter()
+            .all(|c| !matches!(c, Command::Close { .. }))
+    );
+    confirm_row_close(&mut dashboard, &mut text, 17);
     let closed: Vec<u64> = commands
         .try_iter()
         .filter_map(|c| match c {
@@ -212,13 +307,13 @@ fn close_pane_requires_two_step_confirmation_and_supports_cancel() {
         .collect();
     assert_eq!(closed, vec![17]);
 
-    // Demo mode: two presses remove the worker from the fleet.
+    // Demo mode: X and the armed button remove the worker from the fleet.
     let (mut demo, mut text) = laid_out(Grouping::Orchestrator);
     demo.select(Some(17), &mut text);
     key(&mut demo, &mut text, Key::Char('x'));
-    key(&mut demo, &mut text, Key::Char('x'));
+    confirm_row_close(&mut demo, &mut text, 17);
     assert!(demo.feed.fleet.worker(17).is_none());
-    assert_eq!(notice_of(&demo), "lint-pass のペインを閉じました");
+    assert_eq!(notice_of(&demo), "lint-pass のペインを終了しました");
 }
 
 #[test]
@@ -489,7 +584,7 @@ fn a_switch_takes_back_a_waiting_close() {
         ("scope", Tab::Operations, |d| {
             d.registry.scope_control.unwrap()
         }),
-        ("grouping", Tab::Analytics, |d| {
+        ("grouping", Tab::Timeline, |d| {
             d.registry.grouping_control.unwrap()
         }),
         ("tab", Tab::Analytics, |d| d.registry.tab_control.unwrap()),
@@ -500,6 +595,16 @@ fn a_switch_takes_back_a_waiting_close() {
     ];
     for (switch, tab, control) in switches {
         for arm in ["X", "⇧X"] {
+            // ⇧X shows the 終了 list, with the scope switch, wherever it
+            // is pressed (W-R1): the analysis tabs' switches are gone.
+            if arm == "⇧X" && tab != Tab::Operations {
+                let (mut dashboard, mut text, _snapshots, _commands) = live_dashboard();
+                super::tabs::show_tab(&mut dashboard, &mut text, tab);
+                super::bulk_close::shift_x(&mut dashboard, &mut text);
+                assert_eq!(dashboard.view.tab, Tab::Operations, "{switch}");
+                assert_eq!(dashboard.view.scope, Scope::Ended, "{switch}");
+                continue;
+            }
             let (mut dashboard, mut text, _snapshots, commands) = live_dashboard();
             super::tabs::show_tab(&mut dashboard, &mut text, tab);
             // Finished: lint-pass is outside 現在 and 要対応 alike, so no

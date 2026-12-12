@@ -51,6 +51,20 @@ pub(super) enum Action {
     ClearFilter,
     CommitFilter,
     CloseHelp,
+    /// Moves the help's list of keys (it scrolls when the window is too
+    /// short for it).
+    ScrollHelp(HelpScroll),
+}
+
+/// How far a key moves the help's list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HelpScroll {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Start,
+    End,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,14 +110,16 @@ const NEXT: &str = "次のワーカーを選ぶ";
 const PREV: &str = "前のワーカーを選ぶ";
 const MOVE: &str = "入力したまま選択を動かす";
 const CLOSE_HELP: &str = "ヘルプを閉じる";
+const HELP_LINE: &str = "ヘルプを 1 行ずつ送る";
+const HELP_PAGE: &str = "ヘルプを 1 画面ずつ送る";
+const HELP_ENDS: &str = "ヘルプの先頭・末尾へ";
 /// The three scope keys share one help row (one keycap, 1–3), so every row
 /// fits the smallest window. 4 and 5 are bound to nothing.
 const SCOPES: &str = "表示の切替（現在・要対応・終了）";
 
 /// `/`'s row: `state:要対応` is the list's 要対応 (approval, input,
 /// failure); `need:any` also takes notices and quiet panes.
-pub(super) const FILTER: &str =
-    "絞り込む（state:要対応 = 承認・入力・失敗 / need:any = 通知・静止も含む / parent: / -否定）";
+pub(super) const FILTER: &str = "絞り込む（state:要対応 = 承認・入力・失敗 / need:any = 通知・出力なしも含む / parent: / -否定）";
 
 pub(super) const BINDINGS: &[Binding] = &[
     bind(Browse, K(Key::Char('j')), &["J"], Next, NEXT),
@@ -145,7 +161,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         K(Key::Char('x')),
         &["X"],
         ClosePane,
-        "選んだワーカーのペインを閉じる（2 回で確認）",
+        "選んだワーカーのペインを終了（「本当にペインを終了」で確定）",
     ),
     // On its text, as S is: Shift+X is the key `x` with Shift held, which
     // no `Key` binding takes, then the text "X".
@@ -154,7 +170,7 @@ pub(super) const BINDINGS: &[Binding] = &[
         T("X"),
         &["⇧X"],
         CloseEnded,
-        "絞り込み中の完了・失敗をまとめて閉じる（2 回で確認）",
+        "「終了」一覧の完了したペインをまとめて終了（2 回で確認）",
     ),
     bind(
         Browse,
@@ -225,6 +241,48 @@ pub(super) const BINDINGS: &[Binding] = &[
     bind(Filter, K(Key::ArrowUp), &["↑"], Prev, MOVE),
     bind(Help, K(Key::Escape), &["Esc"], CloseHelp, CLOSE_HELP),
     bind(Help, T("?"), &["?"], CloseHelp, CLOSE_HELP),
+    bind(
+        Help,
+        K(Key::ArrowUp),
+        &["↑"],
+        ScrollHelp(HelpScroll::LineUp),
+        HELP_LINE,
+    ),
+    bind(
+        Help,
+        K(Key::ArrowDown),
+        &["↓"],
+        ScrollHelp(HelpScroll::LineDown),
+        HELP_LINE,
+    ),
+    bind(
+        Help,
+        K(Key::PageUp),
+        &["PgUp"],
+        ScrollHelp(HelpScroll::PageUp),
+        HELP_PAGE,
+    ),
+    bind(
+        Help,
+        K(Key::PageDown),
+        &["PgDn"],
+        ScrollHelp(HelpScroll::PageDown),
+        HELP_PAGE,
+    ),
+    bind(
+        Help,
+        K(Key::Home),
+        &["Home"],
+        ScrollHelp(HelpScroll::Start),
+        HELP_ENDS,
+    ),
+    bind(
+        Help,
+        K(Key::End),
+        &["End"],
+        ScrollHelp(HelpScroll::End),
+        HELP_ENDS,
+    ),
 ];
 
 /// No modifier held: `Modifiers::default()` and `Modifiers::on_apple()` both

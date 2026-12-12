@@ -10,6 +10,7 @@
 
 pub mod charts;
 pub mod explore;
+pub mod history_chart;
 pub mod limits;
 pub mod prefs;
 pub mod stats;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Chart, Container, ControlSize, Label, ScrollView, SegmentMode,
+    Button, ButtonClicked, Container, ControlSize, Label, ScrollView, SegmentMode,
     SegmentedControl, SelectionChanged, TextField, Tone,
 };
 use noa_gpui_core::{
@@ -289,6 +290,11 @@ impl Clock {
 }
 
 pub const PERIOD_LABELS: [&str; 4] = ["今日", "7日", "30日", "全期間"];
+
+/// The keys, shown under the view bar by キー操作 (?) or `?`.
+pub const KEY_HELP: &str = "キー操作: 1 制限 · 2 統計 · T タブを切替 · P 期間を順に切替 · \
+     A エージェントを順に切替 · R 更新 · / プロジェクトを選択（統計） · \
+     Esc 選択パネル・この表示を閉じる · ? この表示を開閉";
 pub const FILTER_LABELS: [&str; 4] = ["全体", "Claude", "Codex", "agy"];
 
 pub struct AgentUsage {
@@ -309,11 +315,18 @@ pub struct AgentUsage {
     period: WidgetId,
     agent: WidgetId,
     refresh: WidgetId,
+    /// キー操作 (?) and the line of keys it shows.
+    keys_button: WidgetId,
+    key_help: WidgetId,
     header: header::Header,
     status: StatusBar,
     coverage: WidgetId,
     limits_host: WidgetId,
-    history_chart: Option<WidgetId>,
+    /// The limit history's charts, one per window kind.
+    history_charts: Vec<WidgetId>,
+    /// The theme changed since the tab was built: its chart colours are
+    /// picked for the theme, so it is built again.
+    restyle: bool,
     stats_host: WidgetId,
     stats_shell: WidgetId,
     /// The minute the shown tab was built for (ages and "today" move).
@@ -323,6 +336,9 @@ pub struct AgentUsage {
     built_states: Vec<Option<SourceState>>,
     /// The statistics tables' sideways scroll views, kept across rebuilds.
     stats_scrolls: stats::Scrolls,
+    /// A key just ran a shortcut: the text the platform sends after the key
+    /// is not typed (`/` would land in the project search it opened).
+    swallow_text: bool,
 }
 
 impl AgentUsage {
@@ -341,6 +357,10 @@ impl AgentUsage {
         );
         let header = header::header(&mut tree, root, TITLE);
         header::set_context(&mut tree, &header, CONTEXT);
+        let keys_button = tree.insert(
+            Some(header.actions),
+            Button::new("キー操作 (?)").tooltip("キーボードで使える操作を表示します"),
+        );
         let refresh = tree.insert(Some(header.actions), Button::new("更新 (R)"));
         let switches = tree.insert(
             Some(root),
@@ -374,6 +394,28 @@ impl AgentUsage {
                 .control_size(controls::control_size(ControlSize::Small))
                 .with_selected(&[filter_index(prefs.agent)]),
         );
+        tree.set_accessible_label(tabs, "表示 (1 制限 / 2 統計 / T 切替)");
+        tree.set_accessible_label(period, "期間 (P で順に切替)");
+        tree.set_accessible_label(
+            agent,
+            "エージェントの絞り込み、制限と統計の両方に効きます (A で順に切替)",
+        );
+        let key_help = tree.insert(
+            Some(root),
+            Container::new(Style {
+                padding: LayoutRect {
+                    left: length(GUTTER),
+                    right: length(GUTTER),
+                    top: length(0.0),
+                    bottom: length(crate::appearance::space(8.0)),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .background(Role::Surface),
+        );
+        tree.insert(Some(key_help), Text::Note.label(KEY_HELP).wrap(true));
+        tree.set_hidden(key_help, true);
         tree.insert(
             Some(root),
             Container::new(Style {
@@ -397,7 +439,7 @@ impl AgentUsage {
         let stats_shell = tree.insert(Some(body), Container::new(fill()));
         let explorer = explore::Explorer::new(&mut tree, stats_shell);
         let stats_host = tree.insert(Some(stats_shell), ScrollView::new(scroll_style()));
-        let (status, trailing) = status::status_bar(&mut tree, root, (160.0, 460.0));
+        let (status, trailing) = status::status_bar(&mut tree, root, (0.0, 460.0));
         let coverage = tree.insert(Some(trailing), Text::Note.label(""));
 
         let now = clock.now();
@@ -417,16 +459,20 @@ impl AgentUsage {
             period,
             agent,
             refresh,
+            keys_button,
+            key_help,
             header,
             status,
             coverage,
             limits_host,
-            history_chart: None,
+            history_charts: Vec::new(),
+            restyle: false,
             stats_host,
             stats_shell,
             built_minute: None,
             built_states: Vec::new(),
             stats_scrolls: Vec::new(),
+            swallow_text: false,
         };
         // Nothing is laid out yet: any store serves the first build.
         screen.poll(true, &mut TextStore::new(Default::default()));
@@ -532,7 +578,7 @@ impl AgentUsage {
                     .into_iter()
                     .filter(|s| series_matches(&s.label, self.prefs.agent))
                     .collect();
-                self.history_chart = limits::build(
+                self.history_charts = limits::build(
                     &mut self.tree,
                     self.limits_host,
                     &limits::Input {
@@ -605,31 +651,54 @@ impl AgentUsage {
         }
     }
 
+    /// Grows the history charts into the height the limits tab leaves below
+    /// its last card: each chart by all of it when they share a line, by an
+    /// equal share when they are stacked; never under the minimum.
     fn fit_history(&mut self) -> bool {
-        let Some(chart) = self.history_chart.filter(|_| self.prefs.tab == Tab::Limits) else {
+        if self.prefs.tab != Tab::Limits || self.history_charts.is_empty() {
             return false;
-        };
+        }
         let last = self.tree.children(self.limits_host).last().copied();
-        let (Some(host), Some(drawn), Some(last)) = (
+        let (Some(host), Some(last)) = (
             self.tree.layout(self.limits_host),
-            self.tree.layout(chart),
             last.and_then(|id| self.tree.layout(id)),
         ) else {
             return false;
         };
-        let spare = host.rect.height - (last.rect.y + last.rect.height) - GUTTER;
-        let height = (drawn.rect.height + spare)
-            .max(limits::HISTORY_MIN_HEIGHT)
-            .floor();
-        if (height - drawn.rect.height).abs() < 1.0 {
+        let drawn: Option<Vec<(WidgetId, f32, f32)>> = self
+            .history_charts
+            .iter()
+            .map(|id| {
+                let y = self.tree.window_origin(*id)?.y;
+                Some((*id, y, self.tree.layout(*id)?.rect.height))
+            })
+            .collect();
+        let Some(drawn) = drawn else {
             return false;
+        };
+        let lines = {
+            let mut ys: Vec<f32> = drawn.iter().map(|(_, y, _)| *y).collect();
+            ys.sort_by(f32::total_cmp);
+            ys.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+            ys.len().max(1)
+        };
+        let spare = host.rect.height - (last.rect.y + last.rect.height) - GUTTER;
+        let mut changed = false;
+        for (chart, _, height) in drawn {
+            let wanted = (height + spare / lines as f32)
+                .max(limits::HISTORY_MIN_HEIGHT)
+                .floor();
+            if (wanted - height).abs() < 1.0 {
+                continue;
+            }
+            self.tree
+                .update::<history_chart::HistoryChart, _>(chart, |chart, cx| {
+                    chart.set_height(wanted);
+                    cx.request_layout();
+                });
+            changed = true;
         }
-        self.tree.update::<Chart, _>(chart, |chart, cx| {
-            let sized = std::mem::replace(chart, Chart::line(Vec::new())).height(height);
-            *chart = sized;
-            cx.request_layout();
-        });
-        true
+        changed
     }
 
     fn set_prefs(&mut self, prefs: Prefs, text: &mut TextStore) {
@@ -708,10 +777,23 @@ impl AgentUsage {
                 text,
             ),
             'r' => self.refresh_all(text),
+            '?' => self.show_keys(!self.keys_shown()),
             '/' if p.tab == Tab::Stats => self.explorer.set_open(&mut self.tree, true),
             _ => return false,
         }
         true
+    }
+
+    fn keys_shown(&self) -> bool {
+        !self.tree.is_hidden(self.key_help)
+    }
+
+    /// Shows or hides the line of keys; キー操作 (?) is drawn pressed while
+    /// it shows.
+    fn show_keys(&mut self, shown: bool) {
+        self.tree.set_hidden(self.key_help, !shown);
+        self.tree
+            .update::<Button, _>(self.keys_button, |b, cx| b.set_selected(cx, shown));
     }
 
     fn refresh_all(&mut self, text: &mut TextStore) {
@@ -762,6 +844,15 @@ fn series_matches(label: &str, filter: AgentFilter) -> bool {
     }
 }
 
+/// The character a key press types for the shortcuts: the platform reports
+/// the unshifted key, so ⇧/ is `?`; letters are taken in lower case.
+fn typed(key: char, shift: bool) -> char {
+    match key {
+        '/' if shift => '?',
+        c => c.to_ascii_lowercase(),
+    }
+}
+
 fn period_index(period: Period) -> usize {
     PERIODS.iter().position(|p| *p == period).unwrap_or(0)
 }
@@ -782,6 +873,9 @@ const CONTEXT: &str = "この端末のエージェント";
 
 impl Screen for AgentUsage {
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        if std::mem::take(&mut self.restyle) {
+            self.rebuild(text);
+        }
         let drawn = self.tree.prepare(viewport, text).is_some();
         let refit = header::fit(&mut self.tree, &self.header);
         if self.fit_history() || refit {
@@ -792,7 +886,9 @@ impl Screen for AgentUsage {
     }
 
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        self.restyle |= self.tree.theme().appearance != before;
     }
     fn tree(&self) -> &UiTree {
         &self.tree
@@ -807,6 +903,11 @@ impl Screen for AgentUsage {
     }
 
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        match &event {
+            Event::Text(_) if std::mem::take(&mut self.swallow_text) => return,
+            Event::ModifiersChanged(_) => {}
+            _ => self.swallow_text = false,
+        }
         if let Event::KeyDown {
             key: Key::Escape, ..
         } = &event
@@ -821,13 +922,22 @@ impl Screen for AgentUsage {
             return;
         }
         if let Event::KeyDown {
+            key: Key::Escape, ..
+        } = &event
+            && self.keys_shown()
+        {
+            self.show_keys(false);
+            return;
+        }
+        if let Event::KeyDown {
             key: Key::Char(c),
             modifiers,
         } = &event
             && !(modifiers.ctrl || modifiers.alt || modifiers.meta || modifiers.command)
             && self.tree.focused() != Some(self.explorer.search)
-            && self.press(c.to_ascii_lowercase(), text)
+            && self.press(typed(*c, modifiers.shift), text)
         {
+            self.swallow_text = true;
             return;
         }
         // Buttons in the pinned toolkit activate with Space. Also accept
@@ -901,6 +1011,10 @@ impl Screen for AgentUsage {
             && message.downcast_ref::<ButtonClicked>().is_some()
         {
             self.refresh_all(text);
+        } else if message.source == self.keys_button
+            && message.downcast_ref::<ButtonClicked>().is_some()
+        {
+            self.show_keys(!self.keys_shown());
         }
     }
 }

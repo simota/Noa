@@ -5,28 +5,30 @@
 //! `rows` decides who is in a scope and in what order; `build` lays the
 //! list out (its toolbar, then one fixed-height row per worker). The order
 //! is decided only when the list is built: `Dashboard::refresh` updates a
-//! row's time texts in place (`Pulse::RowTime`, `Pulse::RowQuiet`) and
+//! row's time texts in place (`Pulse::RowTime`, `Pulse::RowFolded`) and
 //! moves nothing, so a clock tick never reorders the rows.
 
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length,
 };
 use noa_gpui_core::widgets::{
-    Container, ControlSize, EmptyState, Label, SegmentMode, SegmentedControl, Tag, Tone, Truncation,
+    Container, ControlSize, EmptyState, Label, SegmentMode, SegmentedControl, Tone, Truncation,
 };
 use noa_gpui_core::{Role, Style, Theme, UiTree, WidgetId};
 
 use crate::chrome::controls::control_size;
+use crate::chrome::destructive;
 use crate::chrome::emphasis::{self, Emphasis};
-use crate::chrome::look::Look;
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
-use crate::fleet::{Fleet, Scope, Status, Worker, minutes_text, one_line};
+use crate::fleet::{Fleet, Scope, Status, Worker, one_line};
 
 use super::filter::Filter;
 use super::pager::ListParts;
 use super::panel::{card_list, indicator, mark_card};
 use super::style::{fill_remaining, fixed_width, gap, joined, spacer};
-use super::{Pulse, Registry, View};
+use super::{Pulse, Registry, RowConfirm, View};
 
 /// Every row's height at 100 % text, whatever its texts: 14 px and 12 px
 /// lines in 8 px of padding above and below.
@@ -38,11 +40,25 @@ const STATUS_WIDTH: f32 = 112.0;
 const META_WIDTH: f32 = 168.0;
 const ACTION_WIDTH: f32 = 104.0;
 const TASK_MIN_WIDTH: f32 = 280.0;
-const FOLDED_STATUS_WIDTH: f32 = 64.0;
+const FOLDED_STATUS_WIDTH: f32 = 76.0;
 const FOLDED_ACTION_WIDTH: f32 = 88.0;
+const PANEL_PADDING: f32 = 10.0;
 
 pub(super) fn row_height() -> f32 {
     crate::appearance::font(ROW_HEIGHT)
+}
+
+/// The narrowest the list may be beside the drawer: a folded row's task at
+/// its least and its button, in the panel. Narrower, the drawer takes the
+/// list's place (`Dashboard::drawer_fit`).
+pub(super) fn min_width() -> f32 {
+    let font = crate::appearance::font;
+    let space = crate::appearance::space;
+    font(TASK_MIN_WIDTH)
+        + font(FOLDED_ACTION_WIDTH)
+        + space(COLUMN_GAP)
+        + 2.0 * ROW_PADDING
+        + 2.0 * space(PANEL_PADDING)
 }
 
 pub(super) fn folds(width: f32) -> bool {
@@ -66,6 +82,30 @@ pub(super) const CLOSED_TAG: &str = "閉じた";
 /// What a row says in place of a task never sent (never the label: the
 /// label has its own column).
 pub(super) const NO_TASK: &str = "作業内容未取得";
+/// The action that ends a worker's pane, at rest and waiting for the press
+/// that confirms it (the row's and the drawer's, and X).
+pub(super) const END_PANE: &str = "ペインを終了";
+pub(super) const END_PANE_ARMED: &str = "本当にペインを終了";
+/// What takes a waiting close back, beside the row's armed button.
+pub(super) const KEEP_PANE: &str = "取消";
+
+/// The bulk close's label (⇧X): how many of the 終了 list's open panes it
+/// ends, at rest and waiting for its confirming press.
+pub(super) fn end_ended_title(count: usize, armed: bool) -> String {
+    if armed {
+        format!("本当に {count} 件のペインを終了")
+    } else {
+        format!("完了したペインを終了（{count} 件）")
+    }
+}
+
+/// The accessible name of the 取消 beside an armed bulk close.
+pub(super) fn keep_ended_name(count: usize) -> String {
+    format!("{count} 件のペインの終了を{KEEP_PANE}")
+}
+
+/// How the journal names a parent whose pane is gone (`live::journal`).
+const CLOSED_PARENT: &str = "閉じた親";
 
 /// The one thing a row's button does (AC8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,37 +210,75 @@ pub(super) fn empty_text(scope: Scope, filtering: bool) -> &'static str {
     }
 }
 
-/// The row's qualifiers under its status: 閉じた, 結果あり, 出力未変化 N 分.
+/// The row's qualifiers under its status: 閉じた, 結果あり. A quiet
+/// worker's 出力なし N 分 is its time (`time_text`), said once.
 pub(super) fn qualifiers(worker: &Worker) -> String {
-    let quiet = if worker.quiet && worker.status() == Status::Running {
-        format!("出力未変化 {}", minutes_text(worker.wait_minutes))
-    } else {
-        String::new()
-    };
     let closed = if worker.is_closed() { CLOSED_TAG } else { "" };
     let result = if worker.has_result {
         "結果あり"
     } else {
         ""
     };
-    joined(&[closed, result, &quiet], " · ")
+    joined(&[closed, result], " · ")
 }
 
-/// The row's wait or last update: 「待ち …」 for one that needs attention,
-/// else what the feed says of its output (`since`); 「—」 when unknown.
+/// The row's wait or last update: 「待ち …」 for one waiting on a person,
+/// 「失敗から …」 for a failure (nothing waits there, the time runs from
+/// the failure), else what the feed says of its output (`since`); 「—」
+/// when unknown.
 pub(super) fn time_text(worker: &Worker) -> String {
     let since = one_line(&worker.since);
     match since.as_str() {
         "" => "—".to_owned(),
+        _ if worker.needs_attention() && worker.status() == Status::Failed => {
+            format!("失敗から {since}")
+        }
         _ if worker.needs_attention() => format!("待ち {since}"),
         _ => since,
     }
 }
 
-/// The row's second line: the latest report, then the parent.
+/// The row's second line: the latest report, then the parent. A parent
+/// whose pane is gone is named 閉じた親 already, and takes no 親 before it.
 pub(super) fn report_text(fleet: &Fleet, worker: &Worker) -> String {
-    let parent = format!("親 {}", fleet.parent_name(worker));
+    let name = fleet.parent_name(worker);
+    let parent = if name.starts_with(CLOSED_PARENT) {
+        name
+    } else {
+        format!("親 {name}")
+    };
     joined(&[&one_line(&worker.detail), &parent], " · ")
+}
+
+/// What a row, and assistive technology, names a worker by: its label, its
+/// state with the qualifiers, its wait or last update, and its task.
+pub(super) fn row_name(worker: &Worker) -> String {
+    let task = match worker.task.as_str() {
+        "" => NO_TASK.to_owned(),
+        task => one_line(task),
+    };
+    let time = time_text(worker);
+    let time = if time == "—" { String::new() } else { time };
+    joined(
+        &[
+            &one_line(&worker.label),
+            worker.status().title(),
+            &qualifiers(worker),
+            &time,
+            &task,
+        ],
+        "、",
+    )
+}
+
+/// What a row's button is named by: its worker, then what it does
+/// (「fix-tests の承認画面へ」), as several rows' buttons say the same.
+pub(super) fn action_name(worker: &Worker, action: RowAction) -> String {
+    format!(
+        "{} の{}",
+        one_line(&worker.label),
+        action.title(worker.status())
+    )
 }
 
 pub(super) fn folded_text(fleet: &Fleet, worker: &Worker) -> String {
@@ -215,7 +293,8 @@ pub(super) fn scope_titles(counts: [usize; 3]) -> [String; 3] {
 }
 
 /// Builds the list into `body`: a panel with the toolbar (the scope switch,
-/// the out-of-filter notice, the pager's indicator, 分析) and the rows of
+/// in 終了 the bulk close of `close_ended` (how many, whether armed), the
+/// out-of-filter notice, the pager's indicator, 分析) and the rows of
 /// `view.scope`.
 pub(super) fn build(
     tree: &mut UiTree,
@@ -223,15 +302,16 @@ pub(super) fn build(
     fleet: &Fleet,
     view: &View,
     filter: &Filter,
-    folded: bool,
+    close_ended: Option<(usize, bool)>,
     reg: &mut Registry,
 ) {
+    let folded = view.folded;
     let panel = tree.insert(
         Some(body),
         Container::new(Style {
             flex_direction: FlexDirection::Column,
             gap: gap(8.0),
-            padding: LayoutRect::length(crate::appearance::space(10.0)),
+            padding: LayoutRect::length(crate::appearance::space(PANEL_PADDING)),
             ..fill_remaining()
         })
         .background(Role::Surface)
@@ -256,6 +336,21 @@ pub(super) fn build(
             .control_size(control_size(ControlSize::Small)),
     );
     reg.scope_control = Some(switch);
+    if let Some((count, armed)) = close_ended {
+        let id = tree.insert(
+            Some(toolbar),
+            destructive::button(end_ended_title(count, armed)).control_size(ControlSize::Small),
+        );
+        destructive::set_armed(tree, id, armed);
+        reg.close_ended_button = Some((id, count));
+        let cancel = tree.insert(
+            Some(toolbar),
+            emphasis::button(KEEP_PANE, Emphasis::Quiet).control_size(ControlSize::Small),
+        );
+        tree.set_accessible_label(cancel, keep_ended_name(count));
+        tree.set_hidden(cancel, !armed);
+        reg.close_ended_cancel = Some(cancel);
+    }
     let outside = outside_attention(fleet, filter);
     if filter.active() && outside > 0 {
         let ink = Look::new(Tone::Warning, "").ink(tree.theme());
@@ -297,21 +392,13 @@ pub(super) fn build(
         }
         reg.clear_filter = reg.clear_filter.or(state.insert(tree, list).action);
     }
-    let head = rows.iter().position(|worker| worker.needs_attention());
+    reg.primary_fallback = rows
+        .iter()
+        .find(|worker| worker.needs_attention())
+        .map(|worker| worker.pane);
     let items = rows
         .iter()
-        .enumerate()
-        .map(|(at, worker)| {
-            let emphasis = if Some(at) == head {
-                Emphasis::Primary
-            } else if worker.needs_attention() {
-                Emphasis::Normal
-            } else {
-                Emphasis::Quiet
-            };
-            let shape = Shape { folded, emphasis };
-            (row(tree, list, fleet, worker, shape, reg), worker.pane)
-        })
+        .map(|worker| (row(tree, list, fleet, worker, folded, reg), worker.pane))
         .collect();
     reg.list = Some(ListParts {
         list,
@@ -351,22 +438,17 @@ fn time_line(theme: &Theme, worker: &Worker) -> Label {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Shape {
-    folded: bool,
-    emphasis: Emphasis,
-}
-
 /// One worker's row: 状態, 作業・最新の報告, エージェントと待ち／更新, 操作.
-/// A focus group named by the worker's label, with the selection bar of a
-/// card; the row registers itself for a click that selects it, its time
-/// texts for `refresh`, and its button.
+/// A focus group named by `row_name`, with the selection bar of a card; the
+/// row registers itself for a click that selects it, its time texts for
+/// `refresh`, and its button, which `Dashboard::paint_selection` fills on
+/// the row it acts on.
 fn row(
     tree: &mut UiTree,
     list: WidgetId,
     fleet: &Fleet,
     worker: &Worker,
-    shape: Shape,
+    folded: bool,
     reg: &mut Registry,
 ) -> WidgetId {
     let pane = worker.pane;
@@ -395,16 +477,16 @@ fn row(
         .radius(8.0)
         .focus_group(true),
     );
-    tree.set_accessible_label(row, &worker.label);
+    tree.set_accessible_label(row, row_name(worker));
 
-    if shape.folded {
+    if folded {
         folded_columns(tree, row, &theme, fleet, worker, reg);
     } else {
         columns(tree, row, &theme, fleet, worker, reg);
     }
 
     let action = RowAction::of(worker);
-    let action_width = if shape.folded {
+    let action_width = if folded {
         FOLDED_ACTION_WIDTH
     } else {
         ACTION_WIDTH
@@ -424,9 +506,38 @@ fn row(
     );
     let button = tree.insert(
         Some(slot),
-        emphasis::button(action.title(status), shape.emphasis).control_size(ControlSize::Small),
+        emphasis::button(action.title(status), Emphasis::Normal).control_size(ControlSize::Small),
     );
+    tree.set_accessible_label(button, action_name(worker, action));
     reg.row_actions.push((button, pane, action));
+    if !worker.is_closed() {
+        let pair = tree.insert(
+            Some(slot),
+            Container::row()
+                .align_items(AlignItems::CENTER)
+                .gap(crate::appearance::space(6.0)),
+        );
+        let confirm = tree.insert(
+            Some(pair),
+            destructive::button(END_PANE_ARMED).control_size(ControlSize::Small),
+        );
+        destructive::set_armed(tree, confirm, true);
+        let label = one_line(&worker.label);
+        tree.set_accessible_label(confirm, format!("{label} の{END_PANE_ARMED}"));
+        let cancel = tree.insert(
+            Some(pair),
+            emphasis::button(KEEP_PANE, Emphasis::Quiet).control_size(ControlSize::Small),
+        );
+        tree.set_accessible_label(cancel, format!("{label} のペイン終了を{KEEP_PANE}"));
+        tree.set_hidden(pair, true);
+        reg.row_confirms.push(RowConfirm {
+            pane,
+            button,
+            pair,
+            confirm,
+            cancel,
+        });
+    }
     reg.rows.push((row, pane));
     mark_card(tree, row, pane, reg);
     row
@@ -443,18 +554,10 @@ fn columns(
     let pane = worker.pane;
     let status = worker.status();
     let state = column(tree, row, STATUS_WIDTH);
-    tree.insert(
-        Some(state),
-        status_look(status)
-            .text(theme, Text::Body)
-            .truncation(Truncation::Tail),
-    );
+    status_mark(tree, state, theme, status);
     let qualifiers = qualifiers(worker);
     if !qualifiers.is_empty() {
-        let id = tree.insert(Some(state), line(qualifiers, Text::Note));
-        if worker.quiet && status == Status::Running {
-            reg.pulses.push((id, Pulse::RowQuiet(pane)));
-        }
+        tree.insert(Some(state), line(qualifiers, Text::Note));
     }
 
     let work = work_column(tree, row);
@@ -504,12 +607,7 @@ fn folded_columns(
         Some(first),
         Container::new(fixed_width(crate::appearance::font(FOLDED_STATUS_WIDTH))),
     );
-    tree.insert(
-        Some(status),
-        status_look(worker.status())
-            .text(theme, Text::Body)
-            .truncation(Truncation::Tail),
-    );
+    status_mark(tree, status, theme, worker.status());
     let task = tree.insert(Some(first), Container::new(fill_remaining()));
     tree.insert(Some(task), task_line(worker));
     let second = tree.insert(Some(work), line_row());
@@ -518,6 +616,21 @@ fn folded_columns(
     let rest = tree.insert(Some(second), Container::new(fill_remaining()));
     let id = tree.insert(Some(rest), line(folded_text(fleet, worker), Text::Note));
     reg.pulses.push((id, Pulse::RowFolded(pane)));
+}
+
+/// A row's state: a tag in the warning or critical tone for one that waits
+/// on a person, else the muted word (`state_mark`).
+fn status_mark(tree: &mut UiTree, parent: WidgetId, theme: &Theme, status: Status) {
+    let look = status_look(status);
+    if look.needs_attention() {
+        let slot = tree.insert(Some(parent), Container::row());
+        state_mark(tree, slot, look);
+    } else {
+        tree.insert(
+            Some(parent),
+            look.text(theme, Text::Body).truncation(Truncation::Tail),
+        );
+    }
 }
 
 fn work_column(tree: &mut UiTree, row: WidgetId) -> WidgetId {

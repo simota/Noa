@@ -358,6 +358,9 @@ pub(super) struct WindowState {
     /// (`zoom_tab_title`). `title` stays the raw resolved title; this mirror
     /// is what `refresh_window_title` compares `zoomed.is_some()` against.
     pub(super) title_zoom_mark: bool,
+    /// Whether the label last pushed for this tab carried
+    /// [`super::helpers::WAIT_TAB_MARK`] (a pane waits on the person).
+    pub(super) title_wait_mark: bool,
     /// A user-set tab title (tab-title REQ-TTL-2/5). While `Some`, it masks
     /// the shell-driven title on the native tab label and overview tile;
     /// `Terminal.title` keeps tracking OSC 0/2 underneath so clearing the
@@ -498,6 +501,21 @@ pub(super) struct Toast {
 pub(super) enum ToastKind {
     Resize,
     Undo(noa_config::ConfigUndo),
+    /// Something failed (OVL-1): drawn in the danger tone behind a "⚠" and
+    /// announced to VoiceOver, never as a neutral pill.
+    Error,
+}
+
+impl ToastKind {
+    /// How the toast is drawn and whether it is spoken: the resize readout
+    /// updates every drag frame, so only the others are announced.
+    pub(super) fn tone(&self) -> crate::macos_overlay::ToastTone {
+        match self {
+            ToastKind::Resize => crate::macos_overlay::ToastTone::Readout,
+            ToastKind::Undo(_) => crate::macos_overlay::ToastTone::Notice,
+            ToastKind::Error => crate::macos_overlay::ToastTone::Error,
+        }
+    }
 }
 
 /// How long the `visual-bell` flash stays up.

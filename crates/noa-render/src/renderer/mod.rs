@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::background_image::{BackgroundImage, BackgroundImageLayer};
 use crate::draw_plan::{
-    DrawOp, OverlayGroup, PaneId, PaneRect, SplitZoomFx, build_draw_plan_with_zoom_fx,
+    DrawOp, OverlayGroup, PaneId, PaneRect, SplitZoomFx, build_draw_plan_at_scale,
     zoom_fx_pane_alpha, zoom_fx_uniform_layout,
 };
 use crate::image_layer::{ImageDraw, ImageLayer};
@@ -25,7 +25,7 @@ use crate::pipeline::CellPipeline;
 use crate::segment::{RunPool, SegmentCell, ShapeRun, segment_row, segment_row_into};
 use crate::snapshot::{
     CommandPaletteSnapshot, ConfirmDialogSnapshot, FrameSnapshot, HoverLink,
-    ImagePlacementSnapshot, PaletteRow, SnapshotImage,
+    ImagePlacementSnapshot, PaletteRow, SnapshotImage, ZoomBadge,
 };
 use crate::theme::{OverlayStyle, Theme, rgba};
 
@@ -461,6 +461,9 @@ pub struct Renderer {
     /// [`FOCUS_INDICATOR_ALPHA`], converted to the target's output space each
     /// [`Renderer::rebuild_panes`].
     focus_indicator_color: [u8; 4],
+    /// Physical pixels per point of the window this renderer draws, so the
+    /// focus ring and dividers keep their width in points.
+    chrome_scale: f32,
     /// Overlay groups drawn above the split layout
     /// ([`Renderer::set_overlays`]).
     overlays: Vec<OverlayGroup>,
@@ -585,6 +588,7 @@ impl Renderer {
             pixel_overlay_gpu: 0,
             divider_color: DIVIDER_RGBA,
             focus_indicator_color: FOCUS_INDICATOR_RGBA,
+            chrome_scale: 1.0,
             overlays: Vec::new(),
             overlay_backdrop_color: [0, 0, 0, 255],
             overlay_frame_ranges: Vec::new(),
@@ -1104,9 +1108,8 @@ impl Renderer {
         // Theme-derived overlay colors for the divider / focus-indicator
         // instances emitted later in `prepare_overlay_instances` (which has no
         // theme access of its own).
-        let overlay = OverlayStyle::from_theme(theme);
         self.divider_color = to_u8_color(surface_output_rgba(
-            overlay.border(),
+            crate::theme::overlay_border(theme),
             self.target_format_is_srgb,
         ));
         let accent = to_u8_color(surface_output_rgba(
@@ -1158,6 +1161,12 @@ impl Renderer {
         self.draw_panes(device, queue, view, &layout, focused, zoomed, force_ring);
     }
 
+    /// The display scale (physical pixels per point) of the window drawn
+    /// into: the focus ring and dividers are sized in points from it.
+    pub fn set_chrome_scale(&mut self, scale: f32) {
+        self.chrome_scale = scale;
+    }
+
     /// Draw a split-pane layout into `view` using the pure draw-plan order.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_panes(
@@ -1179,13 +1188,14 @@ impl Renderer {
                     .iter()
                     .any(|group| group.panes.contains(&fx.pane))
         });
-        let plan = build_draw_plan_with_zoom_fx(
+        let plan = build_draw_plan_at_scale(
             layout,
             &self.overlays,
             focused,
             zoomed,
             force_ring,
             fx.map(|fx| (fx.pane, fx.clip)),
+            self.chrome_scale,
         );
         // Uniforms and kitty images see the transition pane at its content
         // origin; the plan keeps the real rect, which bounds the scissor.
@@ -1847,6 +1857,7 @@ use color::*;
 use cursor::*;
 use overlay::*;
 pub use overlay::{
-    ConfirmDialogLayout, PaletteLayout, command_palette_layout, confirm_dialog_layout,
-    search_prompt_caret_col,
+    ConfirmDialogLayout, PaletteLayout, command_palette_layout, command_palette_legend,
+    confirm_dialog_layout, search_prompt_caret_col,
 };
+pub use overlay::{copy_mode_badge_inks, copy_mode_badge_text, zoom_badge_text};

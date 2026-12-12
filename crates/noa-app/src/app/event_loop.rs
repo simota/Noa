@@ -486,7 +486,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RemoteRequestCompleted { request_id } => {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
-            UserEvent::HelperProgramFailed(message) => self.show_notice_toast(message),
+            UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
                 // No dialog left on the screen to answer: show the pane.
                 if !self.approve_pane(id) {
@@ -494,11 +494,11 @@ impl ApplicationHandler<UserEvent> for App {
                     self.ember_jump(id);
                 }
             }
-            UserEvent::PermissionPanelApprove(id) => {
+            UserEvent::PermissionPanelApprove(id, question) => {
                 #[cfg(target_os = "macos")]
-                self.permission_panel_approve(id);
+                self.permission_panel_approve(id, question);
                 #[cfg(not(target_os = "macos"))]
-                let _ = id;
+                let _ = (id, question);
             }
             UserEvent::PermissionPanelJump(id) => {
                 #[cfg(target_os = "macos")]
@@ -510,6 +510,13 @@ impl ApplicationHandler<UserEvent> for App {
             {
                 #[cfg(target_os = "macos")]
                 self.permission_panel_closed()
+            }
+            UserEvent::SidebarFocusCard(id) => self.focus_session_card(id),
+            UserEvent::OverviewTilePressed(tab) => {
+                #[cfg(target_os = "macos")]
+                self.press_overview_tile(tab);
+                #[cfg(not(target_os = "macos"))]
+                let _ = tab;
             }
             UserEvent::EmberJump(id) => {
                 #[cfg(target_os = "macos")]
@@ -618,6 +625,8 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         self.install_macos_menu_if_needed();
+        #[cfg(target_os = "macos")]
+        self.sync_macos_close_menu_label();
         self.install_global_hotkey_if_needed();
         // Keep the AppleScript snapshot fresh for synchronous property reads
         // (a no-op when the bridge was never installed).
@@ -630,6 +639,10 @@ impl ApplicationHandler<UserEvent> for App {
         // Keep each tab's accessibility elements on its pane layout (a
         // lock-free no-op unless a split, close, focus or resize moved it).
         self.sync_accessibility();
+        #[cfg(target_os = "macos")]
+        if std::mem::take(&mut self.sidebar_ax_dirty) {
+            self.sync_sidebar_accessibility();
+        }
         // Keep the noa-ipc read snapshot fresh (a no-op when the server was
         // never started).
         self.sync_ipc_snapshot();
@@ -824,6 +837,7 @@ impl App {
             WindowEvent::CloseRequested => self.request_close_tab(event_loop, window_id),
             WindowEvent::RedrawRequested => self.redraw(window_id),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.mark_sidebar_ax_dirty();
                 self.on_scale_factor_changed(window_id, scale_factor)
             }
             // A dragged-across-monitors window can land on a different
@@ -837,6 +851,7 @@ impl App {
                 }
                 self.end_copy_mode_for_window(window_id);
                 self.close_context_menu(window_id);
+                self.mark_sidebar_ax_dirty();
                 self.on_resize(window_id, size);
             }
             WindowEvent::ThemeChanged(theme) => self.on_system_appearance_changed(theme),
@@ -1291,6 +1306,9 @@ impl App {
                     if pressed {
                         self.handle_sidebar_rename_key(&event);
                     }
+                    return;
+                }
+                if pressed && self.handle_sidebar_menu_key(window_id, &event) {
                     return;
                 }
                 if pressed

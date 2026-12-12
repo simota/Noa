@@ -5,6 +5,24 @@ palette. It works independently of the Noa control server. The **制限** tab
 shows provider limits; **統計** reads local agent logs to explain where usage
 was recorded. This guide covers exploring and reusing those statistics.
 
+## Read the limits
+
+The headline names the window that runs out first. It judges by current
+values only: when a source's values are old it says so, and names an old
+window that would run out sooner at its last pace. A forecast is worked out
+from the time its value was read, so an old value's forecast stays put; once
+that time has passed it says so ("…に上限に達した見込み"). Each card lists its
+windows with how much is used (**使用**) and when they reset (**リセット**:
+"3時間08分後" or a date). The ▼ on a bar is how far the window has run; a bar
+past its ▼ is ahead of pace. A source that failed or is not set up carries a
+**取得失敗** / **未設定** tag on its card and at the top.
+
+The agent switch (全体 / Claude / Codex / agy) narrows the cards, the
+headline and the history alike. When it hides the window that runs out
+first overall, a line under the headline names it. The history draws the 5h
+and 7d windows as separate charts, each agent in its own colour (the colour
+of its name on the card); click a legend entry to hide or show its line.
+
 ## Investigate a project
 
 1. Select **統計**, then a period and agent.
@@ -39,6 +57,7 @@ mixed project's tokens and cost identify the measured contribution.
 | `1` / `2` / `T` | Limits / statistics / switch tabs |
 | `P` / `A` | Cycle period / agent |
 | `R` | Refresh providers and statistics |
+| `?` (or **キー操作 (?)**) | Show or hide the list of keys; `Escape` hides it |
 | `/` in statistics | Open project search and focus the search field |
 | `Enter` in project search | Move focus to the first visible result |
 | `Tab`, `Shift+Tab`, `Enter` / `Space` | Navigate and activate native controls |

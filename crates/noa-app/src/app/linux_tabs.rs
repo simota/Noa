@@ -230,9 +230,9 @@ impl App {
         }
     }
 
-    /// Titles of `tab`'s siblings plus the index of `tab` among them, for the
-    /// tab bar `tab` paints; `None` while there is no bar.
-    pub(super) fn tab_bar_model(&self, tab: WindowId) -> Option<(Vec<String>, usize)> {
+    /// `tab`'s siblings as the tab bar `tab` paints them, plus the index of
+    /// `tab` among them; `None` while there is no bar.
+    pub(super) fn tab_bar_model(&self, tab: WindowId) -> Option<(Vec<BarTab>, usize)> {
         let siblings = self.tab_siblings(tab);
         if cfg!(target_os = "macos") || siblings.len() < 2 {
             return None;
@@ -247,7 +247,11 @@ impl App {
                     .filter(|title| !title.is_empty())
                     .unwrap_or("Noa");
                 let zoomed = state.is_some_and(|state| state.zoomed.is_some());
-                zoom_tab_title(title, zoomed).into_owned()
+                let waiting = self.tab_waits_on_person(*id);
+                BarTab {
+                    title: tab_label(title, zoomed, waiting).into_owned(),
+                    waiting,
+                }
             })
             .collect();
         Some((titles, active))
@@ -277,7 +281,8 @@ impl App {
             let rel = (point.x - x0).checked_sub(pad_x)?;
             let col = (rel as f32 / metrics.cell_w) as u16;
             let siblings = self.tab_siblings(tab);
-            Some(match tab_bar_hit_at(siblings.len(), cols, col)? {
+            let active = siblings.iter().position(|id| *id == tab)?;
+            Some(match tab_bar_hit_at(siblings.len(), active, cols, col)? {
                 SegmentHit::Select(index) => TabBarHit::Select(siblings[index]),
                 SegmentHit::Close(index) => TabBarHit::Close(siblings[index]),
             })
@@ -291,29 +296,80 @@ pub(super) fn tab_bar_cols(width_px: u32, pad_x: u32, cell_w: f32) -> u16 {
     ((usable / cell_w).floor().max(1.0) as usize).min(u16::MAX as usize) as u16
 }
 
-/// `(start, width)` of each of `count` equal tab segments across `cols`
-/// columns; the remainder goes one column each to the leading segments.
-fn tab_segments(count: usize, cols: u16) -> Vec<(u16, u16)> {
-    if count == 0 {
-        return Vec::new();
+/// Narrowest segment a tab gets before the bar scrolls: room for a couple of
+/// title characters, the ellipsis and the close mark.
+const MIN_SEGMENT_COLS: u16 = 10;
+/// Columns of an overflow marker (`‹ 12` / `12 ›`) at a scrolled bar's edge,
+/// with room for the `!` that says a tab scrolled off that way waits.
+const OVERFLOW_MARKER_COLS: u16 = 6;
+
+/// One tab as the bar shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BarTab {
+    /// The label, `! ` in front while the tab waits on the person.
+    pub(super) title: String,
+    /// An agent in the tab waits on the person (approval, reply, error).
+    pub(super) waiting: bool,
+}
+
+/// Where each tab and overflow marker of a bar sits, in columns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabBarLayout {
+    /// `(tab index, start, width)` of every visible tab, in order. A segment
+    /// that is not the last visible one ends in a one-column separator.
+    segments: Vec<(usize, u16, u16)>,
+    /// Tabs scrolled off before the first visible one.
+    hidden_before: usize,
+    /// Tabs scrolled off after the last visible one.
+    hidden_after: usize,
+}
+
+/// Lay `count` tabs across `cols` columns. Equal segments while each gets at
+/// least [`MIN_SEGMENT_COLS`]; past that the bar scrolls: the visible run
+/// keeps `active` in it, and each edge with tabs scrolled off shows a marker
+/// that selects the nearest hidden tab, so every tab stays reachable.
+fn tab_bar_layout(count: usize, active: usize, cols: u16) -> TabBarLayout {
+    let mut layout = TabBarLayout {
+        segments: Vec::new(),
+        hidden_before: 0,
+        hidden_after: 0,
+    };
+    if count == 0 || cols == 0 {
+        return layout;
     }
-    let count_u16 = count.min(cols.max(1) as usize) as u16;
-    let base = cols / count_u16;
-    let extra = cols % count_u16;
-    let mut start = 0;
-    (0..count)
-        .map(|i| {
-            let i = i as u16;
-            let width = if i < count_u16 {
-                base + u16::from(i < extra)
-            } else {
-                0
-            };
-            let segment = (start, width);
-            start += width;
-            segment
-        })
-        .collect()
+    let active = active.min(count - 1);
+    let fits = (cols / MIN_SEGMENT_COLS).max(1) as usize;
+    let (first, visible) = if count <= fits {
+        (0, count)
+    } else {
+        let room = cols.saturating_sub(2 * OVERFLOW_MARKER_COLS);
+        let visible = ((room / MIN_SEGMENT_COLS).max(1) as usize).min(count);
+        let first = active.saturating_sub(visible / 2).min(count - visible);
+        (first, visible)
+    };
+    layout.hidden_before = first;
+    layout.hidden_after = count - first - visible;
+    let lead = if layout.hidden_before > 0 {
+        OVERFLOW_MARKER_COLS
+    } else {
+        0
+    };
+    let trail = if layout.hidden_after > 0 {
+        OVERFLOW_MARKER_COLS
+    } else {
+        0
+    };
+    let room = cols.saturating_sub(lead + trail);
+    let visible_u16 = visible as u16;
+    let base = room / visible_u16;
+    let extra = room % visible_u16;
+    let mut start = lead;
+    for i in 0..visible_u16 {
+        let width = base + u16::from(i < extra);
+        layout.segments.push((first + i as usize, start, width));
+        start += width;
+    }
+    layout
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,18 +378,36 @@ enum SegmentHit {
     Close(usize),
 }
 
-fn tab_bar_hit_at(count: usize, cols: u16, col: u16) -> Option<SegmentHit> {
-    tab_segments(count, cols)
-        .into_iter()
+fn tab_bar_hit_at(count: usize, active: usize, cols: u16, col: u16) -> Option<SegmentHit> {
+    let layout = tab_bar_layout(count, active, cols);
+    let last = layout.segments.len().saturating_sub(1);
+    if let Some((visible_index, &(index, start, width))) = layout
+        .segments
+        .iter()
         .enumerate()
-        .find(|(_, (start, width))| col >= *start && col < start + width)
-        .map(|(index, (start, width))| {
-            if width >= MIN_CLOSABLE_SEGMENT_COLS && col >= start + width - CLOSE_ZONE_COLS {
-                SegmentHit::Close(index)
-            } else {
-                SegmentHit::Select(index)
-            }
-        })
+        .find(|(_, (_, start, width))| col >= *start && col < start + width)
+    {
+        let label_width = width - u16::from(visible_index < last);
+        let in_close = label_width >= MIN_CLOSABLE_SEGMENT_COLS
+            && col >= start + label_width - CLOSE_ZONE_COLS;
+        return Some(if in_close && col < start + label_width {
+            SegmentHit::Close(index)
+        } else {
+            SegmentHit::Select(index)
+        });
+    }
+    let first = layout.segments.first()?;
+    let end = layout
+        .segments
+        .last()
+        .map(|(_, start, width)| start + width)?;
+    if layout.hidden_before > 0 && col < first.1 {
+        return Some(SegmentHit::Select(first.0 - 1));
+    }
+    if layout.hidden_after > 0 && col >= end && col < cols {
+        return Some(SegmentHit::Select(layout.segments[last].0 + 1));
+    }
+    None
 }
 
 /// `title` centered in exactly `width` display columns, truncated with `…`
@@ -379,13 +453,166 @@ fn segment_label(title: &str, width: u16) -> String {
     }
 }
 
-/// Each tab's segment text across a `cols`-wide bar, in tab order.
-pub(super) fn tab_bar_labels(titles: &[String], cols: u16) -> Vec<String> {
-    tab_segments(titles.len(), cols)
-        .into_iter()
-        .zip(titles)
-        .map(|((_, width), title)| segment_label(title, width))
-        .collect()
+/// One piece of a tab bar row, in order across the bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TabBarPiece {
+    /// A tab's label; `front` for the tab in front, `waiting` while it
+    /// waits on the person.
+    Tab {
+        label: String,
+        front: bool,
+        waiting: bool,
+    },
+    /// The one-column line between two tabs.
+    Separator,
+    /// The count of tabs scrolled off at an edge, with its arrow, and `!`
+    /// while one of them waits on the person.
+    Overflow { label: String, waiting: bool },
+}
+
+/// The pieces of a `cols`-wide bar for `tabs` with `active` in front,
+/// left to right, exactly `cols` columns together.
+pub(super) fn tab_bar_pieces(tabs: &[BarTab], active: usize, cols: u16) -> Vec<TabBarPiece> {
+    let layout = tab_bar_layout(tabs.len(), active, cols);
+    let mut pieces = Vec::new();
+    if layout.hidden_before > 0 {
+        let waiting = tabs[..layout.hidden_before].iter().any(|tab| tab.waiting);
+        let mark = if waiting { "!" } else { "" };
+        let marker = format!("{mark}\u{2039} {}", layout.hidden_before);
+        pieces.push(TabBarPiece::Overflow {
+            label: centered_label(&marker, OVERFLOW_MARKER_COLS),
+            waiting,
+        });
+    }
+    let last = layout.segments.len().saturating_sub(1);
+    for (visible_index, &(index, _, width)) in layout.segments.iter().enumerate() {
+        let separated = visible_index < last;
+        let label = segment_label(&tabs[index].title, width - u16::from(separated));
+        pieces.push(TabBarPiece::Tab {
+            label,
+            front: index == active,
+            waiting: tabs[index].waiting,
+        });
+        if separated {
+            pieces.push(TabBarPiece::Separator);
+        }
+    }
+    if layout.hidden_after > 0 {
+        let waiting = tabs[tabs.len() - layout.hidden_after..]
+            .iter()
+            .any(|tab| tab.waiting);
+        let mark = if waiting { "!" } else { "" };
+        let marker = format!("{} \u{203A}{mark}", layout.hidden_after);
+        pieces.push(TabBarPiece::Overflow {
+            label: centered_label(&marker, OVERFLOW_MARKER_COLS),
+            waiting,
+        });
+    }
+    pieces
+}
+
+/// The tones a tab bar row is drawn in, each already held at its contrast
+/// floor on the ground it sits on.
+pub(super) struct TabBarTones {
+    /// Inactive titles, overflow counts and separators on the bar.
+    pub(super) muted: noa_core::Rgb,
+    /// The front tab's title on its own ground.
+    pub(super) active_fg: noa_core::Rgb,
+    pub(super) active_bg: noa_core::Rgb,
+    /// The front tab's underline, the cue that does not rest on the small
+    /// ground step alone.
+    pub(super) active_mark: noa_core::Rgb,
+    /// A tab behind the front one, or an edge's hidden tabs, that waits on
+    /// the person: drawn bold behind its `!` in this tone on the bar.
+    pub(super) waiting: noa_core::Rgb,
+}
+
+impl TabBarTones {
+    /// Tones for a bar on `bar_bg` with the front tab on `active_bg`: text at
+    /// 4.5:1, the separator and underline at 3:1; `danger` is the tone of a
+    /// tab that waits on the person.
+    pub(super) fn new(
+        muted: noa_core::Rgb,
+        fg: noa_core::Rgb,
+        accent: noa_core::Rgb,
+        danger: noa_core::Rgb,
+        bar_bg: noa_core::Rgb,
+        active_bg: noa_core::Rgb,
+    ) -> Self {
+        Self {
+            waiting: crate::chrome::readable_on(
+                danger,
+                &[bar_bg],
+                crate::chrome::TEXT_MIN_CONTRAST,
+            ),
+            muted: crate::chrome::readable_on(muted, &[bar_bg], crate::chrome::TEXT_MIN_CONTRAST),
+            active_fg: crate::chrome::readable_on(
+                fg,
+                &[active_bg],
+                crate::chrome::TEXT_MIN_CONTRAST,
+            ),
+            active_bg,
+            active_mark: noa_render::ensure_minimum_contrast(
+                accent,
+                active_bg,
+                crate::chrome::MARK_MIN_CONTRAST,
+            ),
+        }
+    }
+}
+
+/// The ANSI row the bar's one-row terminal is fed: autowrap off, the front
+/// tab bold and underlined on its own ground, a waiting tab or edge bold in
+/// the waiting tone, the rest in the muted tone.
+pub(super) fn tab_bar_row_ansi(
+    tabs: &[BarTab],
+    active: usize,
+    cols: u16,
+    tones: &TabBarTones,
+) -> String {
+    use std::fmt::Write as _;
+    let sgr_fg = |c: noa_core::Rgb| format!("38;2;{};{};{}", c.r, c.g, c.b);
+    let muted = sgr_fg(tones.muted);
+    let waiting = sgr_fg(tones.waiting);
+    let mut text = String::from("\x1b[?7l");
+    for piece in tab_bar_pieces(tabs, active, cols) {
+        match piece {
+            TabBarPiece::Tab {
+                label, front: true, ..
+            } => {
+                let (bg, mark) = (tones.active_bg, tones.active_mark);
+                let _ = write!(
+                    text,
+                    "\x1b[1;4;{};48;2;{};{};{};58;2;{};{};{}m{label}\x1b[0m",
+                    sgr_fg(tones.active_fg),
+                    bg.r,
+                    bg.g,
+                    bg.b,
+                    mark.r,
+                    mark.g,
+                    mark.b,
+                );
+            }
+            TabBarPiece::Tab {
+                label,
+                waiting: true,
+                ..
+            }
+            | TabBarPiece::Overflow {
+                label,
+                waiting: true,
+            } => {
+                let _ = write!(text, "\x1b[1;{waiting}m{label}\x1b[0m");
+            }
+            TabBarPiece::Tab { label, .. } | TabBarPiece::Overflow { label, .. } => {
+                let _ = write!(text, "\x1b[{muted}m{label}\x1b[0m");
+            }
+            TabBarPiece::Separator => {
+                let _ = write!(text, "\x1b[{muted}m\u{2502}\x1b[0m");
+            }
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -393,27 +620,177 @@ mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
 
+    fn segments(count: usize, active: usize, cols: u16) -> Vec<(u16, u16)> {
+        tab_bar_layout(count, active, cols)
+            .segments
+            .into_iter()
+            .map(|(_, start, width)| (start, width))
+            .collect()
+    }
+
+    fn piece_text(piece: &TabBarPiece) -> String {
+        match piece {
+            TabBarPiece::Tab { label, .. } | TabBarPiece::Overflow { label, .. } => label.clone(),
+            TabBarPiece::Separator => "\u{2502}".to_string(),
+        }
+    }
+
+    fn bar_tabs(titles: &[&str]) -> Vec<BarTab> {
+        titles
+            .iter()
+            .map(|title| BarTab {
+                title: title.to_string(),
+                waiting: false,
+            })
+            .collect()
+    }
+
+    // R-10: a tab scrolled off the bar that waits on the person puts a `!`
+    // on its edge's marker, drawn bold in the waiting tone; the other edge
+    // stays plain, and the bar still fills exactly.
+    #[test]
+    fn an_edge_hiding_a_waiting_tab_says_so() {
+        let names: Vec<String> = (0..20).map(|i| format!("tab{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut tabs = bar_tabs(&names);
+        tabs[19].waiting = true;
+        let pieces = tab_bar_pieces(&tabs, 0, 40);
+        let Some(TabBarPiece::Overflow { label, waiting }) = pieces.last() else {
+            panic!("{pieces:?}");
+        };
+        assert!(*waiting && label.contains('!'), "{label:?}");
+        let text: String = pieces.iter().map(piece_text).collect();
+        assert_eq!(text.width(), 40, "{text:?}");
+
+        let plain = tab_bar_pieces(&bar_tabs(&names), 0, 40);
+        let Some(TabBarPiece::Overflow { label, waiting }) = plain.last() else {
+            panic!("{plain:?}");
+        };
+        assert!(!*waiting && !label.contains('!'), "{label:?}");
+
+        tabs[19].waiting = false;
+        tabs[0].waiting = true;
+        let from_end = tab_bar_pieces(&tabs, 19, 40);
+        assert!(matches!(
+            from_end.first(),
+            Some(TabBarPiece::Overflow { waiting: true, .. })
+        ));
+        let theme = noa_render::Theme::new();
+        let style = noa_render::OverlayStyle::from_theme(&theme);
+        let rgb = |c: [f32; 4]| {
+            noa_core::Rgb::new(
+                (c[0] * 255.0).round() as u8,
+                (c[1] * 255.0).round() as u8,
+                (c[2] * 255.0).round() as u8,
+            )
+        };
+        let tones = TabBarTones::new(
+            rgb(style.muted_fg()),
+            rgb(style.surface_fg()),
+            rgb(style.accent()),
+            crate::chrome::overlay_danger(&theme, &style),
+            rgb(style.surface_bg()),
+            theme.default_bg,
+        );
+        let waiting = tones.waiting;
+        let ansi = tab_bar_row_ansi(&tabs, 19, 40, &tones);
+        let bold_waiting = format!("\x1b[1;38;2;{};{};{}m", waiting.r, waiting.g, waiting.b);
+        assert!(
+            ansi.contains(&format!("{bold_waiting}!\u{2039}")),
+            "{ansi:?}"
+        );
+    }
+
     #[test]
     fn segments_split_evenly_with_leading_remainder() {
-        assert_eq!(tab_segments(3, 20), vec![(0, 7), (7, 7), (14, 6)]);
-        assert_eq!(tab_segments(2, 10), vec![(0, 5), (5, 5)]);
-        assert!(tab_segments(0, 10).is_empty());
+        assert_eq!(segments(3, 0, 32), vec![(0, 11), (11, 11), (22, 10)]);
+        assert_eq!(segments(2, 0, 20), vec![(0, 10), (10, 10)]);
+        assert!(segments(0, 0, 10).is_empty());
+    }
+
+    // TAB-2: past the minimum segment width the bar scrolls instead of
+    // giving the trailing tabs zero columns; the front tab is always shown
+    // and each edge with hidden tabs has a marker that selects the nearest.
+    #[test]
+    fn more_tabs_than_fit_scroll_and_stay_reachable() {
+        let count = 20;
+        for active in 0..count {
+            let layout = tab_bar_layout(count, active, 80);
+            assert!(
+                layout
+                    .segments
+                    .iter()
+                    .all(|(_, _, w)| *w >= MIN_SEGMENT_COLS)
+            );
+            assert!(layout.segments.iter().any(|(index, _, _)| *index == active));
+            assert_eq!(
+                layout.hidden_before + layout.segments.len() + layout.hidden_after,
+                count
+            );
+        }
+        let middle = tab_bar_layout(count, 10, 80);
+        assert!(middle.hidden_before > 0 && middle.hidden_after > 0);
+        let first = middle.segments[0].0;
+        let last = middle.segments.last().unwrap().0;
+        assert_eq!(
+            tab_bar_hit_at(count, 10, 80, 0),
+            Some(SegmentHit::Select(first - 1))
+        );
+        assert_eq!(
+            tab_bar_hit_at(count, 10, 80, 79),
+            Some(SegmentHit::Select(last + 1))
+        );
     }
 
     #[test]
-    fn more_tabs_than_columns_leaves_trailing_segments_empty() {
-        assert_eq!(tab_segments(3, 2), vec![(0, 1), (1, 1), (2, 0)]);
+    fn pieces_fill_the_bar_exactly_with_separators() {
+        let titles = bar_tabs(&["zsh", "日本語のとても長いタイトル"]);
+        let pieces = tab_bar_pieces(&titles, 0, 31);
+        let text: String = pieces.iter().map(piece_text).collect();
+        assert_eq!(text.width(), 31);
+        assert_eq!(pieces[1], TabBarPiece::Separator);
+        assert!(piece_text(&pieces[0]).ends_with(" × "));
+        assert!(piece_text(&pieces[2]).contains('…'));
+        let names: Vec<String> = (0..20).map(|i| format!("tab{i}")).collect();
+        let many = bar_tabs(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        for cols in [40u16, 80, 120] {
+            let text: String = tab_bar_pieces(&many, 7, cols)
+                .iter()
+                .map(piece_text)
+                .collect();
+            assert_eq!(text.width(), cols as usize, "{text:?}");
+        }
     }
 
+    // TAB-2 / X-1: inactive titles reach 4.5:1 on the bar and the front tab's
+    // underline 3:1 on its ground, in every bundled theme.
     #[test]
-    fn labels_fill_their_segment_exactly() {
-        let titles = vec!["zsh".to_string(), "日本語のとても長いタイトル".to_string()];
-        let labels = tab_bar_labels(&titles, 31);
-        assert_eq!(labels.len(), 2);
-        assert_eq!(labels[0].width(), 16);
-        assert_eq!(labels[1].width(), 15);
-        assert!(labels[0].ends_with(" × "));
-        assert!(labels[1].contains('…'));
+    fn tab_bar_tones_clear_the_contrast_floor_in_every_theme() {
+        let rgb = |c: [f32; 4]| {
+            noa_core::Rgb::new(
+                (c[0] * 255.0).round() as u8,
+                (c[1] * 255.0).round() as u8,
+                (c[2] * 255.0).round() as u8,
+            )
+        };
+        for (name, _) in noa_theme::THEMES {
+            let theme = crate::theme::resolve_theme(Some(name));
+            let style = noa_render::OverlayStyle::from_theme(&theme);
+            let bar = rgb(style.surface_bg());
+            let tones = TabBarTones::new(
+                rgb(style.muted_fg()),
+                rgb(style.surface_fg()),
+                rgb(style.accent()),
+                crate::chrome::overlay_danger(&theme, &style),
+                bar,
+                theme.default_bg,
+            );
+            let ratio = noa_render::contrast_ratio;
+            assert!(ratio(tones.waiting, bar) >= 4.5, "{name}");
+            assert!(ratio(tones.muted, bar) >= 4.5, "{name}");
+            assert!(ratio(tones.active_fg, tones.active_bg) >= 4.5, "{name}");
+            assert!(ratio(tones.active_mark, tones.active_bg) >= 3.0, "{name}");
+        }
     }
 
     #[test]
@@ -439,19 +816,25 @@ mod tests {
     #[test]
     fn narrow_segment_has_no_close_mark() {
         assert_eq!(segment_label("abc", 5), " abc ");
-        assert_eq!(tab_bar_hit_at(2, 10, 4), Some(SegmentHit::Select(0)));
+        // Two tabs in 10 columns scroll: a 4-column segment, then the
+        // 6-column marker for the hidden one. The segment's last column
+        // selects, as it has no close zone.
+        assert_eq!(tab_bar_hit_at(2, 0, 10, 3), Some(SegmentHit::Select(0)));
+        assert_eq!(tab_bar_hit_at(2, 0, 10, 4), Some(SegmentHit::Select(1)));
     }
 
     #[test]
     fn hit_test_separates_title_and_close_zone() {
-        // Two 10-column segments: close zone is the last 3 columns of each.
-        assert_eq!(tab_bar_hit_at(2, 20, 0), Some(SegmentHit::Select(0)));
-        assert_eq!(tab_bar_hit_at(2, 20, 6), Some(SegmentHit::Select(0)));
-        assert_eq!(tab_bar_hit_at(2, 20, 7), Some(SegmentHit::Close(0)));
-        assert_eq!(tab_bar_hit_at(2, 20, 9), Some(SegmentHit::Close(0)));
-        assert_eq!(tab_bar_hit_at(2, 20, 10), Some(SegmentHit::Select(1)));
-        assert_eq!(tab_bar_hit_at(2, 20, 19), Some(SegmentHit::Close(1)));
-        assert_eq!(tab_bar_hit_at(2, 20, 20), None);
+        // Two 10-column segments: the first ends in a separator, so its
+        // close zone is columns 6-8; the last has no separator (17-19).
+        assert_eq!(tab_bar_hit_at(2, 0, 20, 0), Some(SegmentHit::Select(0)));
+        assert_eq!(tab_bar_hit_at(2, 0, 20, 5), Some(SegmentHit::Select(0)));
+        assert_eq!(tab_bar_hit_at(2, 0, 20, 6), Some(SegmentHit::Close(0)));
+        assert_eq!(tab_bar_hit_at(2, 0, 20, 8), Some(SegmentHit::Close(0)));
+        assert_eq!(tab_bar_hit_at(2, 0, 20, 9), Some(SegmentHit::Select(0)));
+        assert_eq!(tab_bar_hit_at(2, 0, 20, 10), Some(SegmentHit::Select(1)));
+        assert_eq!(tab_bar_hit_at(2, 0, 20, 19), Some(SegmentHit::Close(1)));
+        assert_eq!(tab_bar_hit_at(2, 0, 20, 20), None);
     }
 
     #[test]

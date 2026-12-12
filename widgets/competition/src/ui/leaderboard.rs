@@ -31,6 +31,7 @@ pub(super) fn insert(
                 Some(row),
                 button("ペインを開く", Emphasis::Quiet).control_size(ControlSize::Small),
             );
+            tree.set_accessible_label(btn, format!("{} のペインを Noa で開く", who(session, part)));
             actions.push((btn, Action::FocusPane(part.clone())));
         }
     };
@@ -46,6 +47,14 @@ pub(super) fn insert(
             },
             expanded,
         ),
+    );
+    tree.set_accessible_label(
+        details,
+        if expanded {
+            "スコアの詳細を閉じる"
+        } else {
+            "スコアの詳細を表示"
+        },
     );
     actions.push((details, Action::ToggleScoreDetails));
     let list = scroll_column(tree, host, 10.0);
@@ -106,9 +115,18 @@ pub(super) fn insert(
             caption(tree, card, setup);
         }
         if session.is_panel() {
-            panel_scores(tree, top, card, session, part, &score_hist, expanded);
+            panel_scores(
+                tree,
+                top,
+                card,
+                session,
+                part,
+                &score_hist,
+                expanded,
+                actions,
+            );
         } else if let Some(&(_, score)) = score_hist.last() {
-            tag(tree, top, format!("{score} pt"), Tone::Neutral);
+            tag(tree, top, super::score_text(score), Tone::Neutral);
         } else {
             super::state(tree, top, "未採点", Tone::Neutral);
         }
@@ -128,14 +146,19 @@ pub(super) fn insert(
             .current_round()
             .and_then(|cur| Some((cur.no, cur.brief(part)?)));
         if brief.is_some() || can_focus {
+            if let Some((no, brief)) = brief {
+                let state = tree.insert(
+                    Some(card),
+                    Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+                );
+                super::progress::receipt_state(tree, state, &format!("R{no}"), &brief.receipt);
+            }
+            // The entry's actions on their own line: both stay whole at
+            // large text, side by side.
             let row = tree.insert(
                 Some(card),
-                Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+                Container::wrapping_row(4.0, 2.0).align_items(AlignItems::CENTER),
             );
-            if let Some((no, brief)) = brief {
-                super::progress::receipt_state(tree, row, &format!("R{no}"), &brief.receipt);
-            }
-            spacer(tree, row);
             focus_button(tree, row, actions, part);
             let btn = tree.insert(
                 Some(row),
@@ -143,10 +166,15 @@ pub(super) fn insert(
                     if is_selected {
                         "絞込を解除"
                     } else {
-                        "絞込"
+                        "この案だけ表示"
                     },
                     Emphasis::Quiet,
                 )
+                .tooltip(if is_selected {
+                    "比較・タイムライン・マップに全員の案を戻します"
+                } else {
+                    "比較・タイムライン・マップをこの参加者の案だけにします"
+                })
                 .control_size(ControlSize::Small)
                 .selected(is_selected),
             );
@@ -167,24 +195,8 @@ pub(super) fn insert(
         }
     }
 
-    if session.is_panel() {
-        for (seat, judge) in session.judges().enumerate() {
-            let name = match seat {
-                0 => "リード審判".to_owned(),
-                n => format!("審判 {}", n + 1),
-            };
-            judge_card(tree, list, session, judge, &name, &focus_button, actions);
-        }
-    } else {
-        judge_card(
-            tree,
-            list,
-            session,
-            &session.judge,
-            "審判",
-            &focus_button,
-            actions,
-        );
+    for (seat, judge) in session.judges().enumerate() {
+        judge_card(tree, list, session, judge, seat, &focus_button, actions);
     }
 
     let rhead = tree.insert(
@@ -264,6 +276,7 @@ fn panel_scores(
     part: &PartId,
     score_hist: &[(RoundNo, u8)],
     expanded: bool,
+    actions: &mut Vec<(WidgetId, Action)>,
 ) {
     let label = |no: RoundNo| {
         session
@@ -274,7 +287,7 @@ fn panel_scores(
         super::state(tree, top, "未採点", Tone::Neutral);
         return;
     };
-    tag(tree, top, format!("{} pt", label(last)), Tone::Neutral);
+    tag(tree, top, super::score_text(label(last)), Tone::Neutral);
     if expanded {
         let hist: Vec<String> = score_hist
             .iter()
@@ -290,7 +303,7 @@ fn panel_scores(
                 Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
             );
             if expanded {
-                super::note(tree, row, judge_scores(&panel));
+                super::note(tree, row, judge_scores(session, &panel));
             }
             tag(
                 tree,
@@ -298,8 +311,22 @@ fn panel_scores(
                 format!("審判間の差 {}", panel.spread()),
                 Tone::Warning,
             );
+            let open = tree.insert(
+                Some(row),
+                button("審判別の評価", Emphasis::Quiet)
+                    .tooltip(super::judge::spread_hint())
+                    .control_size(ControlSize::Small),
+            );
+            tree.set_accessible_label(
+                open,
+                format!(
+                    "{part} の R{last} の審判別の評価を表示（審判間の差 {}）",
+                    panel.spread()
+                ),
+            );
+            actions.push((open, Action::ShowJudgeDetails(last)));
         } else if expanded {
-            super::note(tree, card, judge_line(&panel));
+            super::note(tree, card, judge_line(session, &panel));
         }
     }
 }
@@ -323,19 +350,34 @@ fn judge_status_brief<'a>(
     }
 }
 
-/// `judge 80 · judge-2 83 · judge-3 81`.
-fn judge_scores(panel: &PanelScores) -> String {
+/// `リード 80 · 審判2 83 · 審判3 81`.
+fn judge_scores(session: &Session, panel: &PanelScores) -> String {
     let parts: Vec<String> = panel
         .scores
         .iter()
-        .map(|(judge, score)| format!("{judge} {score}"))
+        .map(|(judge, score)| {
+            let seat = session.judges().position(|j| &j.id == judge);
+            format!(
+                "{} {score}",
+                seat.map_or_else(|| judge.to_string(), seat_short)
+            )
+        })
         .collect();
     parts.join(" · ")
 }
 
-/// `judge 80 · judge-2 83 · judge-3 81 · 差 3`.
-fn judge_line(panel: &PanelScores) -> String {
-    format!("{} · 差 {}", judge_scores(panel), panel.spread())
+/// `リード 80 · 審判2 83 · 審判3 81 · 差 3`.
+fn judge_line(session: &Session, panel: &PanelScores) -> String {
+    format!("{} · 差 {}", judge_scores(session, panel), panel.spread())
+}
+
+/// A judge's seat in a table's narrow column: `リード`, `審判2`.
+pub(super) fn seat_short(seat: usize) -> String {
+    if seat == 0 {
+        "リード".to_owned()
+    } else {
+        format!("審判{}", seat + 1)
+    }
 }
 
 /// A judge, below the contestants: its seat (`name`), its agent, what it
@@ -346,7 +388,7 @@ fn judge_card(
     list: WidgetId,
     session: &Session,
     judge: &Participant,
-    name: &str,
+    seat: usize,
     focus_button: &impl Fn(&mut UiTree, WidgetId, &mut Vec<(WidgetId, Action)>, &PartId),
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
@@ -366,9 +408,10 @@ fn judge_card(
         .border(1.0, Role::Separator)
         .radius(8.0),
     );
+    let name = seat_name(session, seat);
     let label = match judge.setup.label() {
-        Some(setup) => format!("{name} · {} ({setup})", judge.kind.command()),
-        None => format!("{name} · {}", judge.kind.command()),
+        Some(setup) => format!("{name} ({setup})"),
+        None => name,
     };
     tree.insert(
         Some(card),
@@ -388,4 +431,28 @@ fn judge_card(
     }
     spacer(tree, row);
     focus_button(tree, row, actions, &judge.id);
+}
+
+/// Who `id` is, as the window names it: a contestant by its id, a judge
+/// by its seat ([`seat_name`]).
+pub(super) fn who(session: &Session, id: &PartId) -> String {
+    session
+        .judges()
+        .position(|judge| &judge.id == id)
+        .map_or_else(|| id.to_string(), |seat| seat_name(session, seat))
+}
+
+/// The judge in `seat` (0 is the lead) as the window names it everywhere:
+/// `リード審判 · claude`, `審判 2 · codex`, `審判 · claude` alone.
+pub(super) fn seat_name(session: &Session, seat: usize) -> String {
+    let kind = session
+        .judges()
+        .nth(seat)
+        .map_or("", |judge| judge.kind.command());
+    let title = match seat {
+        _ if !session.is_panel() => "審判".to_owned(),
+        0 => "リード審判".to_owned(),
+        n => format!("審判 {}", n + 1),
+    };
+    format!("{title} · {kind}")
 }

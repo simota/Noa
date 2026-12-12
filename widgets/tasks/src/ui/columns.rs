@@ -5,12 +5,15 @@
 //! and age. A card is pressed as a whole (its id is the press's source).
 
 use noa_gpui_core::style::{FlexDirection, FlexWrap, Size as LayoutSize, auto, length, percent};
-use noa_gpui_core::widgets::{Container, Label, ScrollView, Tag};
+use noa_gpui_core::widgets::{Container, Label, ScrollView, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
-use tasks::model::types::{Column, Millis, RunView, Task, TaskRef};
+use tasks::model::types::{Column, DONE_DAYS, Millis, RunView, Task, TaskRef};
 
 use super::style::{self, COLUMN_BASIS, gap};
 use super::surface::RowSurface;
+use crate::chrome::look::{Look, state_mark};
+use crate::chrome::tag::Tag;
+use crate::chrome::text::Text;
 
 /// One card to show: the task and its last run.
 pub(super) struct Card<'a> {
@@ -28,12 +31,14 @@ pub(super) struct Built {
 }
 
 /// Builds the four columns under `host` (a row), the cards of each in
-/// `lists` (in [`Column::ALL`] order), `selected` drawn as such.
+/// `lists` (in [`Column::ALL`] order), `selected` drawn as such; 完了 says
+/// how many `older_done` tasks it leaves to the list.
 pub(super) fn build(
     tree: &mut UiTree,
     host: WidgetId,
     lists: &[Vec<Card<'_>>; 4],
     selected: Option<&TaskRef>,
+    older_done: usize,
     now: Millis,
 ) -> Built {
     let mut cards = Vec::new();
@@ -79,6 +84,16 @@ pub(super) fn build(
             let pressed = insert_card(tree, scroll, card, is_selected, now);
             cards.push((pressed, card.task.r#ref.clone()));
         }
+        if column == Column::Done && older_done > 0 {
+            tree.insert(
+                Some(scroll),
+                Text::Note
+                    .label(format!(
+                        "{DONE_DAYS} 日より前の完了 {older_done} 件はリストで表示"
+                    ))
+                    .wrap(true),
+            );
+        }
         scrolls[column as usize] = scroll;
         id
     });
@@ -97,6 +112,12 @@ fn insert_card(
     now: Millis,
 ) -> WidgetId {
     let task = card.task;
+    // What waits on a person, as the list says it: an agent asking for
+    // permission or input, a run that failed or ended without a report.
+    let waiting = super::organizer::run_status(card.last)
+        .filter(|(_, tone)| matches!(tone, Tone::Warning | Tone::Critical));
+    let agent = card.last.map_or("", |run| run.run.agent.command());
+    let waits = waiting.map_or_else(String::new, |(status, _)| format!(" · {agent} {status}"));
     let frame = tree.insert(
         Some(parent),
         Container::new(Style {
@@ -116,7 +137,12 @@ fn insert_card(
     let pressed = tree.insert(
         Some(frame),
         RowSurface::new(style::card_style())
-            .label(task.title.clone())
+            .label(format!(
+                "{} {} · {}{waits}",
+                task.r#ref.badge(),
+                task.title,
+                tasks::model::column::column(task, card.last).label()
+            ))
             .selected(selected)
             .radius(8.0),
     );
@@ -140,7 +166,7 @@ fn insert_card(
                 run.run.agent.command(),
                 age(now, run.run.started)
             ))
-            .font_size(crate::appearance::font(11.0))
+            .font_size(crate::appearance::font(12.0))
             .color(Role::Muted)
             .wrap(true),
         );
@@ -165,14 +191,15 @@ fn insert_card(
             tree.insert(Some(labels), Tag::new(label.clone()));
         }
     }
+    // A broken file, then the agent's state when it waits on a person: the
+    // state word alone, whole on the narrowest card (the agent is named on
+    // the card's first line, and with the state in its accessible name).
     if let Some(problem) = &task.problem {
-        tree.insert(
-            Some(pressed),
-            Label::new(problem.clone())
-                .font_size(crate::appearance::font(11.0))
-                .weight(600)
-                .wrap(true),
-        );
+        super::organizer::problem_text(tree, pressed, problem);
+    }
+    if let Some((status, tone)) = waiting {
+        let marks = tree.insert(Some(pressed), Container::wrapping_row(4.0, 4.0));
+        state_mark(tree, marks, Look::new(tone, status));
     }
     pressed
 }

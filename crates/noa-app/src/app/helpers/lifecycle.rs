@@ -52,3 +52,63 @@ pub(crate) fn close_confirm_plural(running_programs: usize, scope: &str, questio
         format!("{running_programs} programs are still running in {scope}. {question}")
     }
 }
+
+/// Whether ⌘W (`CloseTab`) closes only the focused pane, `focused_is_float`
+/// when that pane is a float, in a tab of `pane_count` split panes: a
+/// focused float closes alone (floating-panes REQ-012), a split pane closes
+/// alone, and the last split pane closes the tab. The menu names the same
+/// target.
+pub(crate) fn close_targets_pane(focused_is_float: bool, pane_count: usize) -> bool {
+    focused_is_float || pane_count > 1
+}
+
+/// A tab's own panes that close with it, from its panes (`true` for a
+/// float) and `closing_floats`, the floats that close along: every split
+/// pane, and only those floats (a window float carried to another tab is
+/// not lost).
+pub(crate) fn panes_closing_with_tab(
+    panes: impl IntoIterator<Item = (PaneId, bool)>,
+    closing_floats: &[PaneId],
+) -> Vec<PaneId> {
+    panes
+        .into_iter()
+        .filter(|(pane, float)| !float || closing_floats.contains(pane))
+        .map(|(pane, _)| pane)
+        .collect()
+}
+
+/// The close-tab confirmation: what stops first, then which tab, so a card
+/// cut at its right edge still shows what will be lost. `programs` has one
+/// entry per running program that ends, its name when known (a pane whose
+/// process name is not resolved yet is `None` and still counts).
+pub(crate) fn close_tab_confirm_message(title: &str, programs: &[Option<String>]) -> String {
+    let running_programs = programs.len();
+    const TITLE_CHARS: usize = 32;
+    let mut shown: String = title.chars().take(TITLE_CHARS).collect();
+    if title.chars().nth(TITLE_CHARS).is_some() {
+        shown.push('\u{2026}');
+    }
+    let tab = if shown.trim().is_empty() {
+        "this tab".to_string()
+    } else {
+        format!("tab \u{201C}{shown}\u{201D}")
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for name in programs.iter().flatten() {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    let stops = match (running_programs, names.as_slice()) {
+        (0, _) => return format!("Close {tab}?"),
+        (1, [name]) => format!("Stops {name}."),
+        (count, [one]) if count > 1 => format!("Stops {one} and {} more.", count - 1),
+        (2, [first, second]) => format!("Stops {first} and {second}."),
+        (count, [first, second, ..]) => {
+            format!("Stops {first}, {second} and {} more.", count - 2)
+        }
+        (1, _) => "Stops 1 running program.".to_string(),
+        (count, _) => format!("Stops {count} running programs."),
+    };
+    format!("{stops} Close {tab}?")
+}

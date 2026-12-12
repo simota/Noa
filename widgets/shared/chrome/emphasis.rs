@@ -1,5 +1,8 @@
 use noa_gpui_core::widgets::{Button, ButtonStyle};
 
+/// How strongly a button asks to be pressed: at most one `Primary` per region, placed
+/// on the subject it acts on. An irreversible action is not an emphasis here: it
+/// comes from [`super::destructive`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Emphasis {
     Primary,
@@ -7,6 +10,7 @@ pub enum Emphasis {
     Quiet,
 }
 
+/// A button with `emphasis`; `Primary` is filled but never takes Return.
 pub fn button(label: impl Into<String>, emphasis: Emphasis) -> Button {
     let button = Button::new(label);
     match emphasis {

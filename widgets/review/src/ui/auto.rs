@@ -1,5 +1,6 @@
 //! The review start form's adapter to the shared assignment planner.
 
+use crate::chrome::text::Text;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
 
 use noa_gpui_core::widgets::{Button, ControlSize, Label, MenuItem, PullDownButton};
-use noa_gpui_core::{Role, UiTree, WidgetId};
+use noa_gpui_core::{UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use review::auto_assign::{
     self, Assignment, AutoRecord, Candidate, Job, Pick, PlanError, Planner, Planning, Request, Slot,
@@ -66,7 +67,8 @@ fn planner_menu(planners: &[Planner]) -> PullDownButton {
         .iter()
         .map(|p| MenuItem::new(format!("{} で決める", p.agent)))
         .collect();
-    PullDownButton::new("自動で割り当て", items).control_size(ControlSize::Small)
+    PullDownButton::new("自動で割り当て", items)
+        .control_size(crate::chrome::controls::control_size(ControlSize::Small))
 }
 
 fn choice(pick: &Pick) -> AgentChoice {
@@ -110,12 +112,7 @@ impl Auto {
         Self {
             spawn: Box::new(|job, wake| auto_assign::spawn(job, "review-assign", move || wake())),
             menu: tree.insert(Some(host), planner_menu(&[])),
-            status: tree.insert(
-                Some(host),
-                Label::new("")
-                    .font_size(crate::appearance::font(11.0))
-                    .color(Role::Muted),
-            ),
+            status: tree.insert(Some(host), Text::Note.label("")),
             cancel: tree.insert(
                 Some(host),
                 Button::new("中止").control_size(ControlSize::Small),
@@ -158,15 +155,25 @@ impl Review {
         let auto = &mut self.auto;
         let tree = &mut self.tree;
         let parts = &self.start;
+        let form = start::read(tree, parts);
+        let is_dir = match self.source {
+            // The demo's form names its made-up repository: taken as a
+            // folder (only it), so the canned form shows startable.
+            Source::Demo => crate::demo::is_dir,
+            Source::Live(_) | Source::Snapshot => start::is_dir,
+        };
+        start::name_controls(tree, parts);
+        start::show_checks(tree, parts, &form, is_dir);
+        let target = form.target_with(is_dir);
+        start::show_blocker(tree, parts, target.as_ref().err().map(String::as_str), text);
         tree.set_enabled(
             parts.start_button,
-            self.detection.startable() && !self.starting,
+            self.detection.startable() && !self.starting && target.is_ok(),
         );
         let had_focus = tree
             .focused()
             .is_some_and(|id| id == auto.menu || id == auto.cancel);
         clear_children(tree, parts.auto_note, text);
-        let form = start::read(tree, parts);
         let running = matches!(auto.state, State::Running(_));
         tree.set_hidden(auto.status, !running);
         tree.set_hidden(auto.cancel, !running);
@@ -192,8 +199,11 @@ impl Review {
                 None // The installed-agents note already explains this.
             } else if auto.planners.is_empty() {
                 Some(PlanError::NoPlanner.message(""))
+            } else if target.is_err() {
+                // The field and the start button already say what is wrong.
+                Some("自動で割り当てるには、先にレビュー対象を正しく指定してください".to_owned())
             } else {
-                plan_target(&form).err()
+                target.clone().and_then(plannable).err()
             };
             tree.set_enabled(
                 auto.menu,
@@ -376,7 +386,12 @@ fn slots(panel: &[ReviewerChoice]) -> Vec<Slot> {
 }
 
 fn plan_target(form: &Form) -> Result<Target, String> {
-    let target = form.target()?;
+    plannable(form.target()?)
+}
+
+/// `target`, when a planner can be given it (a document review's file must
+/// be a regular file it can read).
+fn plannable(target: Target) -> Result<Target, String> {
     if target.kind == TargetKind::Document
         && let Some(path) = &target.path
     {

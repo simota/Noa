@@ -510,8 +510,9 @@ impl App {
     /// `SIDEBAR_AUTOSORT_INTERVAL`, repainting only when the order actually
     /// changed. The refresh also fires on the arming tick (sidebar just became
     /// visible), so a stale order never shows for a full interval. A tick that
-    /// lands mid-drag skips the refresh — re-sorting would shuffle the list
-    /// under the pointer and retarget the drop — and retries next interval.
+    /// lands while the person is aiming at a card (see
+    /// [`App::sidebar_order_is_held`]) skips the refresh and retries next
+    /// interval.
     pub(super) fn tick_sidebar_autosort(&mut self) -> Option<Instant> {
         if !self.any_sidebar_visible() {
             self.sidebar_autosort_deadline = None;
@@ -521,11 +522,7 @@ impl App {
         match self.sidebar_autosort_deadline {
             Some(deadline) if now < deadline => Some(deadline),
             _ => {
-                let drag_active = self
-                    .windows
-                    .values()
-                    .any(|state| state.sidebar_drag.as_ref().is_some_and(|drag| drag.active));
-                if !drag_active && self.session_store.refresh_auto_order() {
+                if !self.sidebar_order_is_held() && self.session_store.refresh_auto_order() {
                     self.request_sidebar_redraw();
                 }
                 let next = now + SIDEBAR_AUTOSORT_INTERVAL;
@@ -665,7 +662,7 @@ impl App {
             if !state.title.is_empty() {
                 crate::macos_window::set_native_tab_title(
                     &state.window,
-                    &zoom_tab_title(&state.title, state.title_zoom_mark),
+                    &tab_label(&state.title, state.title_zoom_mark, state.title_wait_mark),
                 );
             }
         }

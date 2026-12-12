@@ -41,8 +41,8 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Alert, AlertResponse, AlertStyle, Container, ControlSize, Label, MenuChosen, ScrollView,
-    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, Tag,
-    TextChanged, Toggled, Tone,
+    SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, Switch, TextChanged,
+    Toggled, Tone,
 };
 use noa_gpui_core::{
     DragData, Event as UiEvent, Message as UiMessage, Role, Style, Theme, UiTree, WidgetId,
@@ -60,6 +60,7 @@ use verify::task_links::{self, Origin, SessionKind};
 use verify::timeline::Status;
 
 use crate::chrome;
+use crate::chrome::tag::Tag;
 use crate::installed::Installed;
 use crate::live::{Attachment, Channel, Command, Link, Snapshot};
 use crate::session::fix::FixRequest;
@@ -71,7 +72,10 @@ const LEFT_WIDTH: f32 = 280.0;
 const RIGHT_WIDTH: f32 = 340.0;
 const CENTER_MIN: f32 = 520.0;
 const SCREEN_NAME: &str = "Verify";
-const STATUS_SENTENCE: (f32, f32) = (120.0, 240.0);
+const STATUS_SENTENCE: (f32, f32) = (0.0, 240.0);
+/// The center pane's height, at 100 % text, below which the composer folds
+/// to one line so the criteria and results keep the room.
+const COMPOSER_ROOM: f32 = 480.0;
 const COMPACT_PANES: [&str; 3] = ["対象・パネル", "基準・結果", "選択の詳細"];
 pub(crate) const MIN_WINDOW: (f64, f64) = (720.0, 640.0);
 
@@ -100,6 +104,14 @@ pub enum Action {
     OpenPast(PathBuf),
     /// Continues a stored, unfinished verification.
     ResumePast(PathBuf),
+    /// Opens a past verification's folder (one whose log cannot be read).
+    RevealPast(PathBuf),
+    /// Brings the past list into view (a stacked start view).
+    ShowPast,
+    /// Opens the folded composer (追加指示を書く…) or folds it (畳む).
+    OpenComposer(bool),
+    /// Opens or folds the filters of a short evidence or defects tab.
+    OpenFilters(bool),
     /// Fills the start view to verify again what the verification shown
     /// (`None`) or the one stored in the folder verified, as it was set up.
     VerifyAgain(Option<PathBuf>),
@@ -323,6 +335,8 @@ pub struct Verify {
     close_alert: Option<WidgetId>,
     /// The open alert that asks before every agent pane is closed.
     panes_alert: Option<WidgetId>,
+    /// The open alert that asks before the verifiers' worktrees are removed.
+    worktrees_alert: Option<WidgetId>,
     /// How many panes Noa says the stored verification on screen still has
     /// open (its folder, the count), once asked.
     stored_panes: Option<(PathBuf, usize)>,
@@ -356,6 +370,8 @@ pub struct Verify {
     split: WidgetId,
     navigation: WidgetId,
     navigation_switch: WidgetId,
+    /// What the pane switch's segments read now.
+    pane_labels: [String; 3],
     pane_roots: [WidgetId; 3],
     compact: bool,
     compact_pane: usize,
@@ -375,6 +391,20 @@ pub struct Verify {
     attach: evidence::AttachParts,
     right_host: WidgetId,
     composer: composer::Parts,
+    /// The center pane is too short for the whole composer and the filter
+    /// panels: they fold to one line each.
+    pane_short: bool,
+    /// The person opened the folded filters of the evidence or defects tab.
+    filters_open: bool,
+    /// The criteria × verifier grid fits the center pane (else each
+    /// criterion lists its results under it).
+    matrix_grid: bool,
+    /// The person opened the composer while the pane is short.
+    composer_open: bool,
+    /// The system appearance changed: what fixed its colours when it was
+    /// built (destructive buttons, warning lines) is built again at the
+    /// next layout.
+    restyle: bool,
     status: chrome::status::StatusBar,
     status_leading: WidgetId,
     status_trailing: WidgetId,
@@ -530,6 +560,8 @@ impl Verify {
         }
         if let Some(id) = criterion {
             self.selected = Some(Selected::Criterion(id));
+            // A narrow window opens on what was asked for, as choosing it would.
+            self.compact_pane = 2;
         }
         self.rebuild(&mut TextStore::new(Default::default()));
         self
@@ -658,6 +690,7 @@ impl Verify {
             refusal: None,
             close_alert: None,
             panes_alert: None,
+            worktrees_alert: None,
             stored_panes: None,
             origin: None,
             start_origin: None,
@@ -679,6 +712,7 @@ impl Verify {
             split,
             navigation,
             navigation_switch,
+            pane_labels: COMPACT_PANES.map(str::to_owned),
             pane_roots: [left_host, center_col, right_col],
             compact: false,
             compact_pane: 1,
@@ -697,6 +731,11 @@ impl Verify {
             attach,
             right_host,
             composer,
+            pane_short: false,
+            filters_open: false,
+            matrix_grid: true,
+            composer_open: false,
+            restyle: false,
             status,
             status_leading,
             status_trailing,
@@ -724,12 +763,16 @@ impl Verify {
         self.thumbnails.begin_build();
         // Rebuilding replaces the widgets, and focus would go with them: it
         // goes back to the widget that takes the focused one's place.
+        // A criterion's field is no action: it is found by its row.
         let focused = self.focused_action();
+        let field = self.editor.anchor(&self.tree);
         self.rebuild_widgets(text);
-        if self.tree.focused().is_none()
-            && let Some((action, scope, nth)) = focused
-        {
-            self.focus_action_in(&action, Some(scope), nth);
+        if self.tree.focused().is_none() {
+            if let Some(field) = field {
+                self.editor.restore(&mut self.tree, &field);
+            } else if let Some((action, scope, nth)) = focused {
+                self.focus_action_in(&action, Some(scope), nth);
+            }
         }
     }
 
@@ -846,7 +889,7 @@ impl Verify {
             self.auto.actions(&mut self.actions);
             start::rebuild_past(
                 &mut self.tree,
-                &self.start,
+                &mut self.start,
                 &self.past,
                 self.past_total,
                 system_now(),
@@ -856,6 +899,9 @@ impl Verify {
         }
         self.rebuild_header(text);
         self.rebuild_status(text);
+        if started {
+            self.name_panes(text);
+        }
         self.adapt_layout(self.viewport_width);
     }
 
@@ -933,9 +979,23 @@ impl Verify {
     /// different verification, even when its reply arrives after a switch.
     fn invalidate_view_actions(&mut self, text: &mut TextStore) {
         self.view_generation += 1;
-        for alert in [self.close_alert.take(), self.panes_alert.take()]
-            .into_iter()
-            .flatten()
+        for alert in [
+            self.close_alert.take(),
+            self.panes_alert.take(),
+            self.worktrees_alert.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.tree.close_overlay(alert, text);
+        }
+    }
+
+    /// A confirmation that no longer applies goes: 検証を終了 once the
+    /// verification has ended without it.
+    fn drop_stale_confirmations(&mut self, text: &mut TextStore) {
+        if self.session.as_ref().is_none_or(|s| s.closed)
+            && let Some(alert) = self.close_alert.take()
         {
             self.tree.close_overlay(alert, text);
         }
@@ -995,7 +1055,7 @@ impl Verify {
     fn rebuild_progress(&mut self, text: &mut TextStore) {
         let focused = self.focused_action();
         self.actions
-            .retain(|(_, action)| *action != Action::ToggleProgress);
+            .retain(|(_, action)| !matches!(action, Action::ToggleProgress | Action::SetHold(_)));
         clear_children(&mut self.tree, self.progress_host, text);
         let Some(session) = &self.session else {
             return;
@@ -1006,6 +1066,7 @@ impl Verify {
             session,
             system_now(),
             self.progress_expanded,
+            !self.read_only,
             &mut self.actions,
         );
         if self.tree.focused().is_none()
@@ -1156,6 +1217,7 @@ impl Verify {
                 &session,
                 selected_criterion,
                 self.criteria_filter,
+                self.matrix_grid,
                 &mut self.actions,
             ),
             CenterTab::Evidence | CenterTab::Gallery => {
@@ -1170,6 +1232,7 @@ impl Verify {
                     can_attach,
                     &preview_offer,
                     &self.thumbnails,
+                    self.pane_short.then_some(self.filters_open),
                     &mut self.actions,
                 );
             }
@@ -1179,6 +1242,7 @@ impl Verify {
                 &session,
                 &self.defect_filters,
                 selected_defect,
+                self.pane_short.then_some(self.filters_open),
                 &mut self.actions,
             ),
             CenterTab::Report => report::insert(
@@ -1355,6 +1419,73 @@ impl Verify {
             self.pending_intervention = None;
         }
         self.actions.push((self.composer.send, Action::Send));
+        self.actions
+            .push((self.composer.unfold, Action::OpenComposer(true)));
+        self.actions
+            .push((self.composer.fold, Action::OpenComposer(false)));
+        composer::show(
+            &mut self.tree,
+            &self.composer,
+            self.pane_short,
+            self.composer_open,
+        );
+    }
+
+    /// Chooses the grid or the list form of the criteria × verifier view for
+    /// the center pane's width, once laid out. `true` when it changed.
+    fn fit_matrix(&mut self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let center = self.pane_roots[1];
+        if self.tree.is_hidden(center) {
+            return false;
+        }
+        let Some(width) = self.tree.layout(center).map(|l| l.rect.width) else {
+            return false;
+        };
+        let grid = matrix::grid_fits(width, session.verifiers.len());
+        if grid == self.matrix_grid {
+            return false;
+        }
+        self.matrix_grid = grid;
+        self.tab == CenterTab::Criteria && !session.rounds.is_empty()
+    }
+
+    /// Whether the center pane is short, once laid out and while shown: the
+    /// composer and the filter panels fold then. `true` when it changed.
+    fn fit_pane_height(&mut self) -> bool {
+        let center = self.pane_roots[1];
+        if self.tree.is_hidden(center) {
+            return false;
+        }
+        let Some(height) = self.tree.layout(center).map(|l| l.rect.height) else {
+            return false;
+        };
+        let short = height < crate::appearance::font(COMPOSER_ROOM);
+        if short == self.pane_short {
+            return false;
+        }
+        self.pane_short = short;
+        let typing = self.tree.focused().is_some_and(|id| {
+            [
+                self.composer.area,
+                self.composer.send,
+                self.composer.recipients,
+            ]
+            .contains(&id)
+        });
+        // Folding under the person's typing would hide the field they are in.
+        if short && typing {
+            self.composer_open = true;
+        }
+        composer::show(
+            &mut self.tree,
+            &self.composer,
+            self.pane_short,
+            self.composer_open,
+        );
+        true
     }
 
     /// Takes the installed-agents report, once it has arrived: the menus
@@ -1575,6 +1706,7 @@ impl Verify {
                 self.reference_selection = false;
             }
             self.session = snapshot.session;
+            self.drop_stale_confirmations(text);
             self.drop_hidden_selection();
             if snapshot.reply_root.is_some() {
                 self.reply_root = snapshot.reply_root;
@@ -1926,6 +2058,25 @@ impl Verify {
                 if let Err(why) = self.show_stored(&dir, text) {
                     self.toast(why);
                 }
+            }
+            Action::RevealPast(dir) => match self.source {
+                Source::Demo => self.toast("デモ表示には実体ファイルがありません"),
+                _ => self.open(Open::File(dir)),
+            },
+            Action::ShowPast => start::show_past(&mut self.tree, &self.start),
+            Action::OpenFilters(open) => {
+                self.filters_open = open;
+                self.rebuild(text);
+                self.focus_action(&Action::OpenFilters(!open), 0);
+            }
+            Action::OpenComposer(open) => {
+                self.composer_open = open;
+                composer::show(&mut self.tree, &self.composer, self.pane_short, open);
+                self.tree.set_focus(Some(if open {
+                    self.composer.area
+                } else {
+                    self.composer.unfold
+                }));
             }
             Action::ResumePast(dir) => match self.load_stored(&dir) {
                 Ok(session) if session.closed => {
@@ -2287,15 +2438,17 @@ impl Verify {
                         .open(&mut self.tree),
                 );
             }
+            // Closing the panes ends the agents in them, so it is asked
+            // first; Return and Escape keep them.
             Action::ClosePanes => {
                 self.panes_alert = Some(
-                    Alert::new("エージェントのペインをすべて閉じますか？")
+                    Alert::new("判定役と検証者のペインを閉じますか？")
                         .informative_text(
-                            "判定役と検証者のペインを Noa でまとめて閉じます（修正依頼のタブは残します）。閉じたペインは元に戻せません。",
+                            "判定役と検証者のペインを Noa でまとめて閉じ、エージェントは終了します。閉じたペインは元に戻せず、そのエージェントとの会話も続けられません。修正依頼のタブは残ります。",
                         )
-                        .style(AlertStyle::Warning)
+                        .style(AlertStyle::Critical)
                         .button("キャンセル")
-                        .button("ペインをすべて閉じる")
+                        .button("ペインを閉じる")
                         .cancel_button(0)
                         .open(&mut self.tree),
                 );
@@ -2366,10 +2519,20 @@ impl Verify {
                 self.stored_free = !store::is_busy(&dir);
                 self.rebuild(text);
             }
+            // Removing them drops what is in them for good, so it is asked
+            // first; Return and Escape keep them.
             Action::RemoveWorktrees => {
-                if let Some(dir) = self.stored_dir.clone() {
-                    self.send_cmd(Command::RemoveWorktrees { dir });
-                }
+                self.worktrees_alert = Some(
+                    Alert::new("検証者のワークツリーを削除しますか？")
+                        .informative_text(
+                            "この検証が作った検証者の worktree を削除します。中のコミットしていない変更は元に戻せません。中断した検証は、再開するときに作り直します。",
+                        )
+                        .style(AlertStyle::Critical)
+                        .button("キャンセル")
+                        .button("ワークツリーを削除")
+                        .cancel_button(0)
+                        .open(&mut self.tree),
+                );
             }
             Action::RequestFix { agent, scope } => {
                 let Some(session) = self.session.clone() else {
@@ -2544,12 +2707,29 @@ fn rerun_log(rerun: &Rerun) -> Option<&Stored> {
 
 impl Screen for Verify {
     fn set_system_appearance(&mut self, appearance: noa_gpui_core::Appearance) {
+        let before = self.tree.theme().appearance;
         crate::appearance::system(&mut self.tree, appearance);
+        if self.tree.theme().appearance != before {
+            self.restyle = true;
+        }
     }
+
     fn prepare(&mut self, viewport: noa_gpui_scene::Size, text: &mut TextStore) -> bool {
+        // Drafts, selection, scroll and focus survive a rebuild.
+        if std::mem::take(&mut self.restyle) {
+            self.rebuild(text);
+        }
         self.adapt_layout(viewport.width);
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if chrome::header::fit(&mut self.tree, &self.header) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        if self.fit_pane_height() {
+            self.rebuild(text);
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        if self.fit_matrix() {
+            self.rebuild(text);
             changed |= self.tree.prepare(viewport, text).is_some();
         }
         if let Some((action, scope, nth)) = self.layout_focus.take() {
@@ -2592,6 +2772,22 @@ impl Screen for Verify {
             self.queue_attachments(files, text);
             return;
         }
+        // A criterion's statement is one line: Return in it breaks nothing
+        // (while an input method composes, Return is the composition's).
+        if let UiEvent::KeyDown {
+            key: noa_gpui_core::Key::Enter,
+            modifiers,
+        } = &event
+            && *modifiers == Default::default()
+            && let Some(focused) = self.tree.focused()
+            && self.editor.statement_field(focused)
+            && self
+                .tree
+                .get::<noa_gpui_core::widgets::TextArea>(focused)
+                .is_some_and(|area| area.composition().is_empty())
+        {
+            return;
+        }
         self.tree.dispatch(event, text);
         for message in self.tree.take_messages() {
             self.handle(message, text);
@@ -2623,6 +2819,15 @@ impl Screen for Verify {
                         }
                         _ => self.send_cmd(Command::ClosePanes),
                     }
+                }
+                return;
+            }
+            if self.worktrees_alert == Some(message.source) {
+                self.worktrees_alert = None;
+                if answer.button == 1
+                    && let Some(dir) = self.stored_dir.clone()
+                {
+                    self.send_cmd(Command::RemoveWorktrees { dir });
                 }
                 return;
             }
@@ -2800,6 +3005,56 @@ fn system_now() -> Millis {
         .map_or(0, |d| d.as_millis() as Millis)
 }
 
+/// A severity tag. 致命的 and 高 share the critical colour, so each also
+/// carries its own mark (‼ and !): the colour is never the only cue.
+pub(super) fn severity_tag(tree: &mut UiTree, parent: WidgetId, severity: Severity) {
+    let text = match severity {
+        Severity::Critical => format!("‼ {}", severity.label()),
+        Severity::High => format!("! {}", severity.label()),
+        _ => severity.label().to_owned(),
+    };
+    let id = tree.insert(Some(parent), Tag::new(text).tone(severity_tone(severity)));
+    tree.set_accessible_label(id, format!("重大度: {}", severity.label()));
+}
+
+/// The fold of a filter panel in a short pane (`folded` is `Some(open)`):
+/// one button that opens or folds it, named with what it filters
+/// (`subject`: 証跡, 不具合), and whether conditions apply. `true` when the
+/// panel is to be drawn.
+pub(super) fn filter_fold(
+    tree: &mut UiTree,
+    list: WidgetId,
+    subject: &str,
+    folded: Option<bool>,
+    applied: bool,
+    actions: &mut Vec<(WidgetId, Action)>,
+) -> bool {
+    let Some(open) = folded else {
+        return true;
+    };
+    let row = tree.insert(
+        Some(list),
+        Container::wrapping_row(8.0, 4.0).align_items(noa_gpui_core::style::AlignItems::CENTER),
+    );
+    let label = if open {
+        "絞り込み条件を閉じる"
+    } else {
+        "絞り込み条件を開く"
+    };
+    let toggle = tree.insert(
+        Some(row),
+        noa_gpui_core::widgets::Button::new(label)
+            .control_size(ControlSize::Small)
+            .selected(open),
+    );
+    tree.set_accessible_label(toggle, format!("{subject}の{label}"));
+    actions.push((toggle, Action::OpenFilters(!open)));
+    if applied {
+        state(tree, row, "条件を適用中", Tone::Warning);
+    }
+    open
+}
+
 pub(super) fn severity_tone(severity: Severity) -> Tone {
     match severity {
         Severity::Critical | Severity::High => Tone::Critical,
@@ -2912,29 +3167,21 @@ pub(super) fn heading(tree: &mut UiTree, parent: WidgetId, text: &str) {
 }
 
 pub(super) fn caption(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
-    tree.insert(
-        Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    );
+    tree.insert(Some(parent), chrome::text::Text::Note.label(text.into()));
 }
 
 pub(super) fn note(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(11.5))
-            .color(Role::Muted)
-            .wrap(true),
+        chrome::text::Text::Note.label(text.into()).wrap(true),
     );
 }
 
 pub(super) fn body(tree: &mut UiTree, parent: WidgetId, text: impl Into<String>) {
     tree.insert(
         Some(parent),
-        Label::new(text.into())
-            .font_size(crate::appearance::font(12.5))
+        chrome::text::Text::Body
+            .label(text.into())
             .wrap(true)
             .selectable(true),
     );
@@ -3015,22 +3262,21 @@ pub(super) fn clear_children(tree: &mut UiTree, parent: WidgetId, text: &mut Tex
     }
 }
 
-/// A card: a bordered surface column.
-pub(super) fn card(tree: &mut UiTree, parent: WidgetId, accent: bool) -> WidgetId {
+/// A card: a bordered surface column. A `raised` card (the judge's summary,
+/// the verdict) stands out by its ground; the accent edge is left to the
+/// selection and the focus ring.
+pub(super) fn card(tree: &mut UiTree, parent: WidgetId, raised: bool) -> WidgetId {
     tree.insert(
         Some(parent),
         Container::column()
             .gap(crate::appearance::space(6.0))
             .padding(crate::appearance::space(10.0))
-            .background(Role::Background)
-            .border(
-                1.0,
-                if accent {
-                    Role::Accent
-                } else {
-                    Role::Separator
-                },
-            )
+            .background(if raised {
+                Role::SurfaceAlt
+            } else {
+                Role::Background
+            })
+            .border(1.0, Role::Separator)
             .radius(8.0),
     )
 }
@@ -3045,7 +3291,7 @@ mod timeline {
         let mut out = Vec::new();
         let mut stack = vec![screen.header_host];
         while let Some(id) = stack.pop() {
-            if let Some(tag) = screen.tree.get::<noa_gpui_core::widgets::Tag>(id) {
+            if let Some(tag) = screen.tree.get::<crate::chrome::tag::Tag>(id) {
                 out.push(tag.text().to_owned());
             } else if let Some(label) = screen.tree.get::<Label>(id) {
                 out.push(label.text().to_owned());

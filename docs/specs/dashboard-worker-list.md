@@ -27,7 +27,7 @@ not tasks or completed jobs (the in-app help and `docs/FEATURES.md` say so).
 | AC3 | One attention predicate used by the count, the 要対応 view, `state:waiting`/`state:要対応`, analytics `waiting`, per-parent counts, top ordering; count = rows under the same filter |
 | AC4 | Row = state · task + report + parent · kind + label · wait/update · one action; no sparkline, gauge, model, branch, report count, longest tag; model/effort/branch/cwd in a collapsed 実行情報; branch/cwd searchable |
 | AC5 | approval > input > failed > running; longest wait first within a kind; running stable (parent, start); a clock advance does not reorder; selection kept by identity |
-| AC6 | quiet = 実行中 + 「出力未変化 N 分」; 終了 never 成功, with 閉じた / 結果あり; missing task = 「作業内容未取得」, never the label |
+| AC6 | quiet = 実行中, its time 「出力なし N 分」 said once (no second qualifier); 終了 never 成功, with 閉じた / 結果あり; missing task = 「作業内容未取得」, never the label |
 | AC7 | 「絞り込み外に要対応N件」 with a clear-filter action, only when such items exist |
 | AC8 | One primary action per state, wired to open-pane / drawer / result |
 | AC9 | Drawer order: reason or report, actions, results/diff, instructions + log (collapsed), run info (collapsed) |
@@ -216,7 +216,7 @@ impl Worker {
 | open, Permission | Approval 承認待ち | ✓ | ✓ | | |
 | open, Input | Input 入力待ち | ✓ | ✓ | | |
 | open, Error | Failed 失敗 | ✓ | ✓ | | 結果あり |
-| open, Running | Running 実行中 | ✓ | | | 出力未変化 N 分 when quiet |
+| open, Running | Running 実行中 | ✓ | | | none (a quiet one's time says 出力なし N 分) |
 | open, Running / Finished, `attention` (notice) | Running / Ended | as its state | | as its state | none (see Q4) |
 | open, Finished | Ended 終了 | | | ✓ | 結果あり |
 | closed, outcome error | Failed 失敗 | | | ✓ | 閉じた, 結果あり |
@@ -317,10 +317,10 @@ impl Worker {
 
   | # | Column | Width | Content |
   | --- | --- | --- | --- |
-  | 1 | 状態 | 112 px | `status().title()` 14 px (weight 700 and `need_color` for Approval/Input/Failed; muted normal weight for Running/Ended); below, 12 px muted qualifiers joined by " · " (閉じた, 結果あり, 出力未変化 N 分) |
+  | 1 | 状態 | 112 px | `status().title()`: a warning or critical tag (`look::state_mark`) for Approval/Input/Failed; muted 14 px for Running/Ended; below, 12 px muted qualifiers joined by " · " (閉じた, 結果あり) |
   | 2 | 作業・最新の報告 | grows, min 0 | task 14 px, one line, `Truncation::Tail`, or 「作業内容未取得」 muted; below, 12 px muted one line: `detail` · 親 `parent_name` (each part left out when empty) |
   | 3 | エージェント | 168 px | kind tag (`Tone::Accent`, small) + label 12 px, one line, cut |
-  | 4 | 待ち／更新 | 104 px | attention: 「待ち {since}」 in the need colour; otherwise `since` muted ("N 前に出力", "出力なし N", "N 前に完了", "N 分前に閉じた"); empty → 「—」 |
+  | 4 | 待ち／更新 | 104 px | attention: 「待ち {since}」 (「失敗から {since}」 for a failure) in the state ink; otherwise `since` muted ("N 前に出力", "出力なし N", "N 前に完了", "N 分前に閉じた"); empty → 「—」 |
   | 5 | 操作 | 104 px | one small button (AC8) |
 
   Fonts: 14 px primary, 12 px secondary, so every row has the same height
@@ -453,7 +453,10 @@ kind):
 5. `DisclosureGroup` 「実行情報」, collapsed: model · effort (agents only),
    branch, cwd, pane ID, 時間 (start, since, took, 人待ち合計, phases).
 
-The fixed footer keeps まとめて閉じる and the drawer's 閉じる. The tag row
+The fixed footer keeps 引継ぎを作成… and the drawer's 詳細を閉じる (一覧に戻る
+where the drawer takes the list's place); the bulk close (⇧X) is the 終了
+list's, not a worker's drawer's, and ペインを終了 sits on a row of its own
+after the send field. The tag row
 (model/branch/閉じた/結果) under the head goes; 閉じた / 結果あり move into
 section 1 as qualifiers.
 
@@ -967,3 +970,58 @@ Built as designed (AC10's 分析, help and docs), with these choices:
 
 Not verified (needs a person at a window): the analysis row at 1100 px
 next to the マップ's and タイムライン's own controls.
+
+## Review fixes (W-R1, W-R8, W-R10)
+
+- W-R1, the bulk close: it acted on every finished or failed worker the
+  filter showed, so from the 終了 list it also closed a failed pane that
+  list does not show (it is in 現在 and 要対応), and the confirmation named
+  three panes over a list of two. Its targets are now one list,
+  `Dashboard::bulk_targets`: the 終了 list's rows under the filter whose
+  panes are open (`list::rows(…, Scope::Ended, …)`), in the list's order.
+  The button's count, the names in the confirmation, the button's
+  accessible name and the panes sent all come from it. The set chosen is
+  the list's, not the spec's earlier "finished or failed": no wording here
+  required closing a pane shown under another tab, and a failed pane needs
+  a person to look at it (it is 要対応), so it is closed one by one with X.
+  ⇧X pressed in another view or tab first shows the 終了 list, so every
+  pane it names is on screen with the button that confirms it. Its label
+  is 完了したペインを終了（N 件）.
+- Every in-window confirmation of a close (the bulk close, a row's and the
+  drawer's ペインを終了): arming moves the focus to a 取消 beside the armed
+  button (the bulk close and the drawer gained one), so a Space or Return
+  that follows takes it back; 取消 returns the focus to the button that
+  armed it. Return never confirms (on an armed button it says so on the
+  notice line). The armed state is consumed when the close is sent and
+  dropped by any other action, a changed filter (even one naming the same
+  panes), a selection, scope, tab or drawer change, Esc, 取消 or 8 s. A
+  held key never confirms: ⇧X needs Shift let go in between (as before),
+  and since the platform reports neither key releases nor repeats, a
+  second X no longer confirms a single close — only 本当にペインを終了
+  does (a click, or Space with the focus moved onto it).
+- W-R10: the help mode swallowed every key, so where the window is too
+  short for the help (720×640 at 150 %) its lower half could not be read
+  from the keyboard. ↑/↓ move its list a row, PageUp/PageDown a screen and
+  Home/End to either end (`Action::ScrollHelp`), clamped to its content;
+  the help lists these keys in its ヘルプ section.
+- W-R8 (the dashboard's half): the list's state words stay 承認待ち,
+  入力待ち, 失敗, 実行中, 出力なし. `state:` and `need:` also take the older
+  and Tasks' words (許可待ち, エラー, 作業中, 静止, 質問, 実行終了) as aliases,
+  so a saved filter keeps finding the same workers.
+- Tests: `bulk_close::{two_shift_x_close_the_ended_lists_open_rows_and_never_a_failed_pane,
+  the_count_the_names_and_the_panes_sent_are_the_rows_the_list_shows,
+  holding_space_on_the_button_closes_nothing,
+  return_on_the_armed_button_closes_nothing, shift_x_puts_the_focus_on_cancel,
+  a_change_of_filter_selection_or_pane_drops_the_armed_close}`,
+  `actions::{holding_x_down_closes_nothing,
+  space_held_on_the_drawers_close_closes_nothing}`,
+  `help_overlay::{the_keys_scroll_the_help_in_a_short_window,
+  the_help_lists_its_scrolling_keys}`,
+  `filtering::the_shown_state_words_and_their_old_aliases_find_the_same_workers`,
+  `saved_view::a_saved_filter_with_an_old_state_word_finds_the_same_workers`.
+  Rewritten to the corrected behaviour: the bulk close tests that expected
+  panes 17, 18 and 19 (19 is the failed e2e-smoke, shown in 現在) now
+  expect 17 and 18; `actions::close_pane_requires_two_step_confirmation_and_supports_cancel`
+  confirms with the armed button instead of a second X;
+  `actions::a_switch_takes_back_a_waiting_close` checks that ⇧X in an
+  analysis tab shows the 終了 list.

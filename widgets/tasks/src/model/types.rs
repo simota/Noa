@@ -88,11 +88,11 @@ impl TaskRef {
         }
     }
 
-    /// The card's source badge: ローカル, the issue's `#N`, or the
-    /// marker's file name.
+    /// The id a person and an agent name the task by: a local task's
+    /// `t-…`, the issue's `#N`, or the marker's file name.
     pub fn badge(&self) -> String {
         match self {
-            TaskRef::Local(_) => "ローカル".to_owned(),
+            TaskRef::Local(id) => id.clone(),
             TaskRef::GitHub { number, .. } => format!("#{number}"),
             TaskRef::Code { path, .. } => path.rsplit('/').next().unwrap_or(path).to_owned(),
         }
@@ -113,11 +113,14 @@ impl Column {
     /// In the order the screen shows them.
     pub const ALL: [Column; 4] = [Column::Todo, Column::Running, Column::Review, Column::Done];
 
+    /// The word of the workflow state the column stands for
+    /// (`workspace::effective_workflow`), so the board, the list and the
+    /// detail call one state by one word.
     pub fn label(self) -> &'static str {
         match self {
             Column::Todo => "未着手",
-            Column::Running => "実行中",
-            Column::Review => "確認待ち",
+            Column::Running => "進行中",
+            Column::Review => "レビュー中",
             Column::Done => "完了",
         }
     }
@@ -609,7 +612,7 @@ mod tests {
         };
         assert_eq!(
             (local.source(), local.badge().as_str()),
-            (Source::Local, "ローカル")
+            (Source::Local, "t-1")
         );
         assert_eq!(
             (issue.source(), issue.badge().as_str()),

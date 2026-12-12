@@ -571,6 +571,32 @@ fn role_strip_text(
     (format!("[{label}] {title}"), status)
 }
 
+/// `title` cut to `room` cells with `…` (a wide CJK character counts two,
+/// so the title never runs into the status or splits a glyph). A leading
+/// `[role]` chip is never cut: when only the chip fits, the rest goes
+/// without an ellipsis, since the chip says whose strip it is.
+fn fit_strip_title(title: &str, room: usize) -> String {
+    use crate::session_overview::ellipsize_to_cols;
+    let chip_end = title
+        .starts_with('[')
+        .then(|| title.find("] "))
+        .flatten()
+        .map(|end| end + 1);
+    match chip_end {
+        Some(end) => {
+            let (chip, rest) = title.split_at(end);
+            let (chip, chip_width) = ellipsize_to_cols(chip, room);
+            let rest_room = room.saturating_sub(chip_width + 1);
+            if rest_room == 0 {
+                return chip;
+            }
+            let (rest, _) = ellipsize_to_cols(rest.trim_start(), rest_room);
+            format!("{chip} {rest}")
+        }
+        None => ellipsize_to_cols(title, room).0,
+    }
+}
+
 /// The title strip as VT bytes for a one-row terminal `cols` wide (REQ-002):
 /// anchor icon, title, agent state, then the maximize, collapse and close
 /// buttons, each two cells wide.
@@ -599,7 +625,7 @@ fn strip_bytes(
     let status_len = status.chars().count();
     let status_at = buttons_at.saturating_sub(status_len + 1);
     let title_room = status_at.saturating_sub(3);
-    let title: String = title.chars().take(title_room).collect();
+    let title = fit_strip_title(title, title_room);
     let mut out = format!(
         "\x1b[?25l\x1b[?7l\x1b[0;48;2;{};{};{};38;2;{};{};{}m\x1b[H\x1b[2K",
         bg.r, bg.g, bg.b, fg.r, fg.g, fg.b
@@ -1997,6 +2023,30 @@ mod tests {
             cells[34..40],
             [' ', '\u{25a1}', ' ', '\u{2013}', ' ', '\u{00d7}']
         );
+    }
+
+    // FLT-2: a wide (CJK) title is cut by cell width with `…`, so it never
+    // runs into the status or splits a glyph, and the buttons stay put.
+    #[test]
+    fn a_wide_title_is_cut_by_cell_width_before_the_status() {
+        let palette = crate::chrome::palette();
+        let bytes = strip_bytes(
+            40,
+            FloatAnchor::Tab,
+            FloatState::Normal,
+            "日本語のとても長いワーカーのタイトル",
+            "approval needed",
+            palette.band,
+            palette.fg,
+        );
+        let mut terminal = Terminal::new(GridSize::new(40, 1));
+        Stream::new().feed(bytes.as_bytes(), &mut terminal);
+        let snapshot = FrameSnapshot::from_terminal(&mut terminal);
+        let row: String = snapshot.rows[0].cells.iter().map(|cell| cell.ch).collect();
+        assert!(row.contains('\u{2026}'), "{row:?}");
+        assert!(row.contains("approval needed"), "{row:?}");
+        let ellipsis = row.find('\u{2026}').unwrap();
+        assert!(ellipsis < row.find("approval needed").unwrap(), "{row:?}");
     }
 
     #[test]

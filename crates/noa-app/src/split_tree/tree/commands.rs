@@ -57,6 +57,8 @@ pub fn resolve_pane_command_target(
         | AppCommand::OpenSettings
         | AppCommand::ToggleProcessMonitor
         | AppCommand::NextNotification
+        | AppCommand::RenameSession
+        | AppCommand::ShowApprovalPanel
         | AppCommand::ToggleFullscreen
         | AppCommand::Float(_)
         | AppCommand::ToggleQuickTerminal

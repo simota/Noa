@@ -2,8 +2,13 @@ use crate::macos_overlay::model::{
     ModalAxActions, OverlayColors, PaneRectPt, ProcessMonitorViewModel, SETTINGS_DESCRIPTION_H,
     SETTINGS_FOOTER_H, SETTINGS_ROW_H, SETTINGS_SEARCH_H, SETTINGS_SEARCH_TOP, SETTINGS_TOP,
     THEME_FILTER_TOP, THEME_LIST_TOP, THEME_ROW_H, ThemeSettingsLayout, ThemeSettingsViewModel,
-    Tone, format_ax_item, overlay_scroll_window, process_monitor_row_ax_label, theme_row_ax_label,
+    format_ax_item, overlay_scroll_window, process_monitor_row_ax_label, theme_row_ax_label,
 };
+use crate::macos_overlay::model::{
+    PALETTE_FOOTER_H, SETTINGS_CUE_W, SETTINGS_ERROR_H, THEME_SETTINGS_NARROW_W, settings_columns,
+    settings_row_ax_label, theme_settings_card_w,
+};
+use crate::theme_settings::{CURRENT_THEME_NOTE, GLASS_MANAGED_NOTE, INVALID_VALUE_NOTE};
 use crate::theme_settings::{Liveness, SettingsListItem, ThemeSettingsMode, settings_list_window};
 use noa_render::{CommandPaletteSnapshot, ConfirmDialogSnapshot, PaletteRow};
 use objc2::msg_send;
@@ -45,7 +50,9 @@ const STATE_ACTIVE: isize = 1;
 const ALIGN_LEFT: isize = 0;
 const ALIGN_RIGHT: isize = 1;
 const ALIGN_CENTER: isize = 2;
-// NSLineBreakMode.byTruncatingTail.
+// NSLineBreakMode: byWordWrapping, byTruncatingHead, byTruncatingTail.
+const WORD_WRAP: usize = 0;
+const TRUNCATE_HEAD: usize = 3;
 const TRUNCATE_TAIL: usize = 4;
 // NSFontWeight (CGFloat constants from NSFontDescriptor.h).
 const WEIGHT_REGULAR: f64 = 0.0;
@@ -75,7 +82,7 @@ const MODAL_OVERLAY_IDS: &[&str] = &[
 /// also needs live in `model.rs` so the two can't drift.
 use crate::macos_overlay::model::{
     CARD_PAD_H, ChildExitedBar, ENTRY_ROW_H, HEADER_ROW_H, LIST_PAD_V, PaletteCardLayout,
-    QUERY_ROW_H, THEME_SETTINGS_WIDTH, TITLE_PROMPT_H, TITLE_PROMPT_WIDTH,
+    QUERY_ROW_H, TITLE_PROMPT_H, TITLE_PROMPT_WIDTH,
 };
 const CARD_RADIUS: f64 = 12.0;
 const SCRIM_ALPHA: f64 = 0.25;
@@ -661,6 +668,96 @@ unsafe fn make_label(
     }
 }
 
+/// A non-editable label that word-wraps onto at most `max_lines` lines in
+/// `frame`, ending in "…" only if even that is not enough.
+unsafe fn make_wrapping_label(
+    text: &str,
+    font: *mut AnyObject,
+    color: *mut AnyObject,
+    frame: NSRect,
+    max_lines: isize,
+) -> *mut AnyObject {
+    unsafe {
+        let label = make_label(text, font, color, frame);
+        if label.is_null() {
+            return label;
+        }
+        let _: () = msg_send![label, setMaximumNumberOfLines: max_lines];
+        let cell: *mut AnyObject = msg_send![label, cell];
+        if !cell.is_null() {
+            let _: () = msg_send![cell, setLineBreakMode: WORD_WRAP];
+            let _: () = msg_send![cell, setWraps: true];
+            let _: () = msg_send![cell, setTruncatesLastVisibleLine: true];
+        }
+        label
+    }
+}
+
+/// Height `text` takes in `font` word-wrapped at `width` points, as a
+/// wrapping NSTextField lays it out (cell insets included).
+unsafe fn wrapped_text_height(text: &str, font: *mut AnyObject, width: f64) -> f64 {
+    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 10_000.0));
+    unsafe {
+        let label = make_wrapping_label(text, font, std::ptr::null_mut(), bounds, 0);
+        if label.is_null() {
+            return 0.0;
+        }
+        let cell: *mut AnyObject = msg_send![label, cell];
+        if cell.is_null() {
+            return 0.0;
+        }
+        let size: NSSize = msg_send![cell, cellSizeForBounds: bounds];
+        size.height.ceil()
+    }
+}
+
+/// Cut `label`'s text at its start instead of its end — for a value being
+/// typed into, so the caret and the latest characters stay visible.
+unsafe fn truncate_head(label: *mut AnyObject) {
+    if label.is_null() {
+        return;
+    }
+    unsafe {
+        let cell: *mut AnyObject = msg_send![label, cell];
+        if !cell.is_null() {
+            let _: () = msg_send![cell, setLineBreakMode: TRUNCATE_HEAD];
+        }
+    }
+}
+
+/// The footer hints that fit `width` points in `font`: optional ones drop,
+/// first to last, until the rest fit; the required ones (how to save, how
+/// to leave) always stay. Returns the joined line and whether even the
+/// required hints need a second line.
+unsafe fn fit_footer_hints(
+    hints: &[crate::theme_settings::FooterHintLine],
+    width: f64,
+    font: *mut AnyObject,
+) -> (String, bool) {
+    let join = |keep: &[bool]| {
+        hints
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| **keep)
+            .map(|(hint, _)| format!("{} {}", hint.key, hint.action))
+            .collect::<Vec<_>>()
+            .join("   ")
+    };
+    let mut keep = vec![true; hints.len()];
+    let mut line = join(&keep);
+    for (i, hint) in hints.iter().enumerate() {
+        if unsafe { label_width(&line, font) } <= width {
+            return (line, false);
+        }
+        if hint.optional {
+            keep[i] = false;
+            line = join(&keep);
+        }
+    }
+    let overflow = unsafe { label_width(&line, font) } > width;
+    (line, overflow)
+}
+
 /// Measured width of `text` in `font` as an NSTextField label (cell padding
 /// included) — what a frame must be at least this wide to render without
 /// tail truncation. Uses a throwaway autoreleased label + `sizeToFit`.
@@ -1085,6 +1182,31 @@ pub(in crate::macos_overlay) fn rebuild_palette(
                 }
             }
         }
+        // Key legend under the list (PAL-7), naming only keys that act now.
+        let footer_rule = make_view(NSRect::new(
+            NSPoint::new(0.0, from_top(card_h, card_h - PALETTE_FOOTER_H, 1.0)),
+            NSSize::new(card_w, 1.0),
+        ));
+        if !footer_rule.is_null() {
+            tint_layer(footer_rule, ns_color(colors.border, 0.5), 0.0);
+            let _: () = msg_send![effect, addSubview: footer_rule];
+            release_owned(footer_rule);
+        }
+        let legend = make_label(
+            &noa_render::command_palette_legend(snap, usize::MAX),
+            system_font(11.5, WEIGHT_REGULAR),
+            muted,
+            NSRect::new(
+                NSPoint::new(
+                    CARD_PAD_H,
+                    from_top(card_h, card_h - PALETTE_FOOTER_H + 6.0, 15.0),
+                ),
+                NSSize::new(card_w - CARD_PAD_H * 2.0, 15.0),
+            ),
+        );
+        if !legend.is_null() {
+            let _: () = msg_send![effect, addSubview: legend];
+        }
         apply_modal_ax_actions(view, root, ax);
     }
 }
@@ -1109,7 +1231,11 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
             return;
         };
 
-        let card_w = THEME_SETTINGS_WIDTH.min(pane.w - 32.0).max(320.0);
+        // `pane` is the window's whole pane area (beside the sidebar), not
+        // the focused split, so a narrow split never squeezes the card
+        // (SET-1).
+        let card_w = theme_settings_card_w(pane.w);
+        let narrow = card_w < THEME_SETTINGS_NARROW_W;
         // The card height is content-driven: title block + exactly one
         // section (the theme list+sample pane in Theme mode, the settings
         // rows in Settings mode — a session never shows both, DEC-2) +
@@ -1142,7 +1268,13 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
             list_rows,
             settings_rows,
             card_h,
-        } = ThemeSettingsLayout::new(pane.h, vm.mode, vm.themes.len(), settings_total);
+        } = ThemeSettingsLayout::new(
+            pane.h,
+            vm.mode,
+            vm.themes.len(),
+            settings_total,
+            vm.error.is_some(),
+        );
         let card_frame = NSRect::new(
             NSPoint::new(
                 (pane.w - card_w) / 2.0,
@@ -1187,19 +1319,47 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
         if !title.is_null() {
             let _: () = msg_send![effect, addSubview: title];
         }
-        if let Some(badge) = vm.badge {
+        // Right of the title: the unsaved-edit count (SET-2), then — when
+        // it still fits — the "updates on Save" note. The count wins the
+        // room: it is what Esc would throw away.
+        let note_font = system_font(11.0, WEIGHT_MEDIUM);
+        let title_end = pad + label_width(title_text, system_font(15.0, WEIGHT_SEMIBOLD)) + 12.0;
+        let mut right = card_w - pad;
+        if let Some(unsaved) = &vm.unsaved {
+            let w = label_width(unsaved, note_font)
+                .min(right - title_end)
+                .max(0.0);
             let label = make_label(
-                badge,
-                system_font(11.0, WEIGHT_MEDIUM),
-                accent,
+                unsaved,
+                note_font,
+                fg,
                 NSRect::new(
-                    NSPoint::new(card_w - pad - 220.0, from_top(card_h, 19.0, 14.0)),
-                    NSSize::new(220.0, 14.0),
+                    NSPoint::new(right - w, from_top(card_h, 19.0, 14.0)),
+                    NSSize::new(w, 14.0),
                 ),
             );
             if !label.is_null() {
                 set_alignment(label, ALIGN_RIGHT);
                 let _: () = msg_send![effect, addSubview: label];
+            }
+            right -= w + 12.0;
+        }
+        if let Some(badge) = vm.badge {
+            let w = label_width(badge, note_font);
+            if right - w >= title_end {
+                let label = make_label(
+                    badge,
+                    note_font,
+                    accent,
+                    NSRect::new(
+                        NSPoint::new(right - w, from_top(card_h, 19.0, 14.0)),
+                        NSSize::new(w, 14.0),
+                    ),
+                );
+                if !label.is_null() {
+                    set_alignment(label, ALIGN_RIGHT);
+                    let _: () = msg_send![effect, addSubview: label];
+                }
             }
         }
 
@@ -1221,8 +1381,10 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
 
         match vm.mode {
             ThemeSettingsMode::Theme => {
-                // Left column: theme list. Right column: sample swatches.
-                let col_split = card_w * 0.46;
+                // Left column: theme list. Right column: sample swatches —
+                // dropped on a narrow card, where the list takes the whole
+                // width (the terminal behind still previews the theme).
+                let col_split = if narrow { card_w - 8.0 } else { card_w * 0.46 };
                 section_label(
                     if vm.theme_section_focused {
                         "Theme \u{25cf}"
@@ -1234,7 +1396,9 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                     46.0,
                     col_split - pad,
                 );
-                section_label("Sample", false, col_split + 12.0, 46.0, 120.0);
+                if !narrow {
+                    section_label("Sample", false, col_split + 12.0, 46.0, 120.0);
+                }
 
                 // Filter line (left) + R-26 live match count (right).
                 let count_w = 70.0;
@@ -1356,14 +1520,21 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
 
                 // Theme list rows, re-windowed around the highlight when the
                 // short-card policy shrank the list below the VM's window.
-                let theme_highlight = vm.themes.iter().position(|(_, h, _)| *h).unwrap_or(0);
+                let theme_highlight = vm
+                    .themes
+                    .iter()
+                    .position(|row| row.highlighted)
+                    .unwrap_or(0);
                 let (theme_off, theme_shown) =
                     overlay_scroll_window(vm.themes.len(), theme_highlight, list_rows);
-                for (i, (name, highlighted, favorite)) in vm.themes
-                    [theme_off..theme_off + theme_shown]
+                let tag_font = system_font(11.0, WEIGHT_REGULAR);
+                let current_w = label_width(CURRENT_THEME_NOTE, tag_font);
+                for (i, theme_row) in vm.themes[theme_off..theme_off + theme_shown]
                     .iter()
                     .enumerate()
                 {
+                    let (name, highlighted, favorite) =
+                        (&theme_row.name, &theme_row.highlighted, &theme_row.favorite);
                     let y_top = list_top + i as f64 * row_h;
                     let row_x = pad - 8.0;
                     let row_view = make_ax_row(
@@ -1371,7 +1542,7 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                             NSPoint::new(row_x, from_top(card_h, y_top, row_h)),
                             NSSize::new(col_split - pad, row_h),
                         ),
-                        &theme_row_ax_label(name, *favorite),
+                        &theme_row_ax_label(name, *favorite, theme_row.current),
                         *highlighted,
                     );
                     if *highlighted && !row_view.is_null() {
@@ -1382,6 +1553,13 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                     // room, never overlapping the fuzzy-highlighted text at
                     // its left.
                     let star_w = if *favorite { 16.0 } else { 0.0 };
+                    // SET-10: the theme Esc returns to says so, left of
+                    // the star, while the list browses others.
+                    let tag_w = if theme_row.current {
+                        current_w + 6.0
+                    } else {
+                        0.0
+                    };
                     let label = make_label(
                         name,
                         system_font(
@@ -1399,12 +1577,29 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                         },
                         NSRect::new(
                             NSPoint::new(pad - row_x, from_top(row_h, 4.0, 17.0)),
-                            NSSize::new(col_split - pad - 12.0 - star_w, 17.0),
+                            NSSize::new(col_split - pad - 12.0 - star_w - tag_w, 17.0),
                         ),
                     );
                     let container = if row_view.is_null() { effect } else { row_view };
                     if !label.is_null() {
                         let _: () = msg_send![container, addSubview: label];
+                    }
+                    if theme_row.current {
+                        let tag = make_label(
+                            CURRENT_THEME_NOTE,
+                            tag_font,
+                            muted,
+                            NSRect::new(
+                                NSPoint::new(
+                                    col_split - pad - star_w - tag_w - row_x,
+                                    from_top(row_h, 5.0, 15.0),
+                                ),
+                                NSSize::new(current_w, 15.0),
+                            ),
+                        );
+                        if !tag.is_null() {
+                            let _: () = msg_send![container, addSubview: tag];
+                        }
                     }
                     if *favorite {
                         let star = make_label(
@@ -1435,7 +1630,11 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                 let sw = 18.0;
                 let gap = 4.0;
                 let sample_x = col_split + 12.0;
-                let swatch_limit = list_top + list_rows as f64 * row_h;
+                let swatch_limit = if narrow {
+                    0.0
+                } else {
+                    list_top + list_rows as f64 * row_h
+                };
                 for (i, &(r, g, b)) in vm.ansi_swatches.iter().enumerate() {
                     let row = i / 8;
                     let col = i % 8;
@@ -1609,7 +1808,11 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                 let rows_top = settings_top;
                 if vm.search_active && vm.settings_visible.is_empty() {
                     let empty = make_label(
-                        &format!("No settings match \u{201c}{}\u{201d}", vm.search_query),
+                        &format!(
+                            "No settings match \u{201c}{}\u{201d} \u{b7} {} opens Theme",
+                            vm.search_query,
+                            crate::theme_settings::FOOTER_KEY_BACKTAB,
+                        ),
                         system_font(12.5, WEIGHT_REGULAR),
                         muted,
                         NSRect::new(
@@ -1630,7 +1833,8 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                         })
                         .unwrap_or(0);
                     let window = settings_list_window(settings_total, highlight, settings_rows);
-                    let cue_w = 16.0;
+                    let cue_w = SETTINGS_CUE_W;
+                    let columns = settings_columns(card_w);
                     for (i, item) in vm.settings_items[window.offset..window.offset + window.shown]
                         .iter()
                         .enumerate()
@@ -1700,7 +1904,7 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                                 NSPoint::new(row_x, from_top(card_h, y_top, srow_h)),
                                 NSSize::new(card_w - pad * 2.0 + 16.0, srow_h),
                             ),
-                            &format_ax_item(&row.label, Some(&row.value)),
+                            &settings_row_ax_label(row),
                             row.selected,
                         );
                         if row.selected && !row_view.is_null() {
@@ -1721,8 +1925,8 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                                 fg
                             },
                             NSRect::new(
-                                NSPoint::new(pad - row_x, from_top(srow_h, 4.0, 16.0)),
-                                NSSize::new(170.0, 16.0),
+                                NSPoint::new(columns.label_x - row_x, from_top(srow_h, 4.0, 16.0)),
+                                NSSize::new(columns.label_w, 16.0),
                             ),
                         );
                         if !label.is_null() {
@@ -1745,39 +1949,92 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                                 Liveness::OnSave | Liveness::OnLaunch => muted,
                             }
                         };
-                        let badge = make_label(
-                            row.liveness.badge_text(),
-                            system_font(9.5, WEIGHT_SEMIBOLD),
-                            badge_color,
-                            NSRect::new(
-                                NSPoint::new(172.0 - row_x, from_top(srow_h, 4.0, 14.0)),
-                                NSSize::new(70.0, 14.0),
-                            ),
-                        );
-                        if !badge.is_null() {
-                            set_alignment(badge, ALIGN_RIGHT);
-                            let _: () = msg_send![container, addSubview: badge];
+                        if let Some((badge_x, badge_w)) = columns.badge {
+                            let badge = make_label(
+                                row.liveness.badge_text(),
+                                system_font(9.5, WEIGHT_SEMIBOLD),
+                                badge_color,
+                                NSRect::new(
+                                    NSPoint::new(badge_x - row_x, from_top(srow_h, 4.0, 14.0)),
+                                    NSSize::new(badge_w, 14.0),
+                                ),
+                            );
+                            if !badge.is_null() {
+                                set_alignment(badge, ALIGN_RIGHT);
+                                let _: () = msg_send![container, addSubview: badge];
+                            }
                         }
-                        let reason = row.restart_reason.note();
-                        let value_text = match reason {
-                            Some(text) => format!("{}  {text}", row.value),
-                            None => row.value.clone(),
+                        // SET-2: an edit Save would write carries a dot
+                        // just left of its value — neutral ink, it is not
+                        // urgent, and the title row counts them.
+                        if row.touched {
+                            let dot = make_label(
+                                "\u{25cf}",
+                                system_font(8.0, WEIGHT_REGULAR),
+                                fg,
+                                NSRect::new(
+                                    NSPoint::new(
+                                        columns.value_x - 10.0 - row_x,
+                                        from_top(srow_h, 6.0, 12.0),
+                                    ),
+                                    NSSize::new(9.0, 12.0),
+                                ),
+                            );
+                            if !dot.is_null() {
+                                let _: () = msg_send![container, addSubview: dot];
+                            }
+                        }
+                        // Beside the value, the note that matters most: a
+                        // value Save refuses (danger, SET-4), a row
+                        // Glassmorphism sets (SET-10), else the restart note.
+                        let (note, note_color) = if row.invalid {
+                            (Some(INVALID_VALUE_NOTE), danger)
+                        } else if row.glass_managed {
+                            (Some(GLASS_MANAGED_NOTE), muted)
+                        } else {
+                            (row.restart_reason.note(), muted)
                         };
+                        let value_font = system_font(12.5, WEIGHT_REGULAR);
+                        let note_font = system_font(11.0, WEIGHT_REGULAR);
+                        let note_w = note.map_or(0.0, |note| {
+                            label_width(note, note_font).min(columns.value_w * 0.6)
+                        });
+                        let value_w =
+                            (columns.value_w - note_w - if note.is_some() { 6.0 } else { 0.0 })
+                                .max(0.0);
                         let value_label = make_label(
-                            &value_text,
-                            system_font(12.5, WEIGHT_REGULAR),
-                            if reason.is_some() && !flashing {
-                                muted
-                            } else {
-                                fg
-                            },
+                            &row.value,
+                            value_font,
+                            fg,
                             NSRect::new(
-                                NSPoint::new(pad + 230.0 - row_x, from_top(srow_h, 4.0, 16.0)),
-                                NSSize::new(card_w - pad * 2.0 - 230.0 - cue_w, 16.0),
+                                NSPoint::new(columns.value_x - row_x, from_top(srow_h, 4.0, 16.0)),
+                                NSSize::new(value_w, 16.0),
                             ),
                         );
                         if !value_label.is_null() {
+                            // SET-9: while typing, keep the caret end.
+                            if row.editing && row.value.ends_with('|') {
+                                truncate_head(value_label);
+                            }
                             let _: () = msg_send![container, addSubview: value_label];
+                        }
+                        if let Some(note) = note {
+                            let shown_w = label_width(&row.value, value_font).min(value_w);
+                            let note_label = make_label(
+                                note,
+                                note_font,
+                                if flashing { fg } else { note_color },
+                                NSRect::new(
+                                    NSPoint::new(
+                                        columns.value_x + shown_w + 6.0 - row_x,
+                                        from_top(srow_h, 5.0, 15.0),
+                                    ),
+                                    NSSize::new(note_w, 15.0),
+                                ),
+                            );
+                            if !note_label.is_null() {
+                                let _: () = msg_send![container, addSubview: note_label];
+                            }
                         }
                         if !row_view.is_null() {
                             let _: () = msg_send![effect, addSubview: row_view];
@@ -1785,16 +2042,37 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
                         }
                     }
                 }
-                // R-6: fixed one-line slot directly above the footer.
-                let description_y = card_h - footer_h - description_h;
-                let description = make_label(
-                    vm.selected_description,
+                // R-6/SET-8: two wrapped lines directly above the error
+                // band (when there is one) and the footer. On a narrow card
+                // the badge column is gone, so the selected row's apply
+                // timing leads its description instead.
+                let error_h = if vm.error.is_some() {
+                    SETTINGS_ERROR_H
+                } else {
+                    0.0
+                };
+                let description_y = card_h - footer_h - error_h - description_h;
+                let timing = vm
+                    .rows
+                    .iter()
+                    .find(|row| row.selected)
+                    .filter(|_| settings_columns(card_w).badge.is_none())
+                    .map(|row| row.liveness.badge_text());
+                let description_text = match timing {
+                    Some(timing) if !vm.selected_description.is_empty() => {
+                        format!("{timing} \u{b7} {}", vm.selected_description)
+                    }
+                    _ => vm.selected_description.to_string(),
+                };
+                let description = make_wrapping_label(
+                    &description_text,
                     system_font(12.0, WEIGHT_REGULAR),
                     muted,
                     NSRect::new(
-                        NSPoint::new(pad, from_top(card_h, description_y, 16.0)),
-                        NSSize::new(card_w - pad * 2.0, 16.0),
+                        NSPoint::new(pad, from_top(card_h, description_y, description_h - 2.0)),
+                        NSSize::new(card_w - pad * 2.0, description_h - 2.0),
                     ),
+                    2,
                 );
                 if !description.is_null() {
                     let _: () = msg_send![effect, addSubview: description];
@@ -1802,20 +2080,59 @@ pub(in crate::macos_overlay) fn rebuild_theme_settings(
             }
         }
 
-        // Footer: key hints or the commit error.
-        let (footer_text, tone) = &vm.footer;
-        let footer = make_label(
-            footer_text,
-            system_font(11.0, WEIGHT_REGULAR),
-            match tone {
-                Tone::Danger => danger,
-                Tone::Muted => muted,
-            },
-            NSRect::new(
-                NSPoint::new(pad, 12.0),
-                NSSize::new(card_w - pad * 2.0, 15.0),
-            ),
-        );
+        // SET-6/SET-4: a failed or refused save gets its own band above the
+        // footer — danger ink, a leading glyph so it is not colour alone,
+        // wrapped rather than cut — and the key hints stay below it.
+        if let Some(error) = &vm.error {
+            let band = make_wrapping_label(
+                &format!("\u{26a0} {error}"),
+                system_font(12.0, WEIGHT_MEDIUM),
+                danger,
+                NSRect::new(
+                    NSPoint::new(
+                        pad,
+                        from_top(
+                            card_h,
+                            card_h - footer_h - SETTINGS_ERROR_H + 4.0,
+                            SETTINGS_ERROR_H - 8.0,
+                        ),
+                    ),
+                    NSSize::new(card_w - pad * 2.0, SETTINGS_ERROR_H - 8.0),
+                ),
+                4,
+            );
+            if !band.is_null() {
+                let _: () = msg_send![effect, addSubview: band];
+            }
+        }
+
+        // Footer: the key hints, optional ones dropped to fit; the
+        // required ones wrap onto a second line rather than being cut.
+        let footer_font = system_font(11.0, WEIGHT_REGULAR);
+        let (footer_text, two_lines) =
+            fit_footer_hints(&vm.footer, card_w - pad * 2.0, footer_font);
+        let footer = if two_lines {
+            make_wrapping_label(
+                &footer_text,
+                footer_font,
+                muted,
+                NSRect::new(
+                    NSPoint::new(pad, 4.0),
+                    NSSize::new(card_w - pad * 2.0, 28.0),
+                ),
+                2,
+            )
+        } else {
+            make_label(
+                &footer_text,
+                footer_font,
+                muted,
+                NSRect::new(
+                    NSPoint::new(pad, 12.0),
+                    NSSize::new(card_w - pad * 2.0, 15.0),
+                ),
+            )
+        };
         if !footer.is_null() {
             let _: () = msg_send![effect, addSubview: footer];
         }
@@ -1920,6 +2237,13 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
 
         let header_y = 16.0 + title_h + hint_h;
         let mono_header = system_font(11.0, WEIGHT_SEMIBOLD);
+        // A narrow card drops the columns it has no room for, from the
+        // right, instead of drawing them past its edge; each row's
+        // accessibility label still carries every field.
+        let available = card_w - pad * 2.0;
+        let fits = |x: f64, w: f64| {
+            crate::macos_overlay::model::process_monitor_column_width(x, w, available)
+        };
         for (label, x, w, align) in [
             (
                 "PROCESS",
@@ -1957,7 +2281,10 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
                 card_w - pad * 2.0 - PM_COL_LOCATION_X,
                 ALIGN_LEFT,
             ),
-        ] {
+        ]
+        .into_iter()
+        .filter_map(|(text, x, w, align)| fits(x, w).map(|w| (text, x, w, align)))
+        {
             let field = make_label(
                 label,
                 mono_header,
@@ -2025,7 +2352,10 @@ pub(in crate::macos_overlay) fn rebuild_process_monitor(
                     card_w - pad * 2.0 - PM_COL_LOCATION_X,
                     ALIGN_LEFT,
                 ),
-            ] {
+            ]
+            .into_iter()
+            .filter_map(|(text, x, w, align)| fits(x, w).map(|w| (text, x, w, align)))
+            {
                 let field = make_label(
                     text,
                     row_font,
@@ -2067,7 +2397,17 @@ pub(in crate::macos_overlay) fn rebuild_confirm(
         };
 
         let card_w = 420.0_f64.min(pane.w - 32.0).max(240.0);
-        let card_h = 84.0;
+        // The message wraps rather than being cut at the right: what a
+        // close loses comes first in it, the key hint below it last.
+        let text_w = card_w - 32.0;
+        let message_font = system_font(13.5, WEIGHT_SEMIBOLD);
+        let hint_font = system_font(11.5, WEIGHT_REGULAR);
+        let geometry = crate::macos_overlay::model::ConfirmCardGeometry::new(
+            wrapped_text_height(&snap.message, message_font, text_w),
+            wrapped_text_height(&snap.hint, hint_font, text_w),
+            pane.h,
+        );
+        let card_h = geometry.card_h;
         let card_frame = NSRect::new(
             NSPoint::new(
                 (pane.w - card_w) / 2.0,
@@ -2090,27 +2430,32 @@ pub(in crate::macos_overlay) fn rebuild_confirm(
             return;
         }
 
-        let message = make_label(
+        let message = make_wrapping_label(
             &snap.message,
-            system_font(13.5, WEIGHT_SEMIBOLD),
+            message_font,
             ns_color(colors.surface_fg, 1.0),
             NSRect::new(
-                NSPoint::new(16.0, from_top(card_h, 18.0, 18.0)),
-                NSSize::new(card_w - 32.0, 18.0),
+                NSPoint::new(
+                    16.0,
+                    from_top(card_h, geometry.message_top, geometry.message_h),
+                ),
+                NSSize::new(text_w, geometry.message_h),
             ),
+            0,
         );
         if !message.is_null() {
             set_alignment(message, ALIGN_LEFT);
             let _: () = msg_send![effect, addSubview: message];
         }
-        let hint = make_label(
+        let hint = make_wrapping_label(
             &snap.hint,
-            system_font(11.5, WEIGHT_REGULAR),
+            hint_font,
             ns_color(colors.muted, 1.0),
             NSRect::new(
-                NSPoint::new(16.0, from_top(card_h, 48.0, 15.0)),
-                NSSize::new(card_w - 32.0, 15.0),
+                NSPoint::new(16.0, from_top(card_h, geometry.hint_top, geometry.hint_h)),
+                NSSize::new(text_w, geometry.hint_h),
             ),
+            0,
         );
         if !hint.is_null() {
             set_alignment(hint, ALIGN_CENTER);
@@ -2141,12 +2486,20 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
         };
 
         let card_w = TITLE_PROMPT_WIDTH.min(pane.w - 32.0).max(240.0);
-        let card_h = TITLE_PROMPT_H;
+        // The key hint wraps rather than losing "Esc to cancel" on a narrow
+        // card; the card grows downward by what it needs, so its top (and
+        // the IME caret anchored to it) stays where the model puts it.
+        let hint_font = system_font(11.5, WEIGHT_REGULAR);
+        let hint_h = wrapped_text_height(
+            crate::macos_overlay::TITLE_PROMPT_HINT,
+            hint_font,
+            card_w - CARD_PAD_H * 2.0,
+        )
+        .max(15.0);
+        let card_h = TITLE_PROMPT_H + (hint_h - 15.0);
+        let card_top = (pane.h * 0.30).min(pane.h - TITLE_PROMPT_H);
         let card_frame = NSRect::new(
-            NSPoint::new(
-                (pane.w - card_w) / 2.0,
-                from_top(pane.h, (pane.h * 0.30).min(pane.h - card_h), card_h),
-            ),
+            NSPoint::new((pane.w - card_w) / 2.0, from_top(pane.h, card_top, card_h)),
             NSSize::new(card_w, card_h),
         );
         let (root, effect) = card_for(
@@ -2197,14 +2550,15 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
             apply_text_field_ax(input_label, "Tab Title", input, None);
             let _: () = msg_send![effect, addSubview: input_label];
         }
-        let hint = make_label(
+        let hint = make_wrapping_label(
             crate::macos_overlay::TITLE_PROMPT_HINT,
-            system_font(11.5, WEIGHT_REGULAR),
+            hint_font,
             ns_color(colors.muted, 1.0),
             NSRect::new(
-                NSPoint::new(CARD_PAD_H, from_top(card_h, 72.0, 15.0)),
-                NSSize::new(card_w - CARD_PAD_H * 2.0, 15.0),
+                NSPoint::new(CARD_PAD_H, from_top(card_h, 72.0, hint_h)),
+                NSSize::new(card_w - CARD_PAD_H * 2.0, hint_h),
             ),
+            0,
         );
         if !hint.is_null() {
             set_alignment(hint, ALIGN_CENTER);
@@ -2220,21 +2574,31 @@ pub(in crate::macos_overlay) fn rebuild_title_prompt(
 
 pub(in crate::macos_overlay) fn rebuild_toast(
     window: &Window,
-    text: Option<&str>,
+    toast: Option<(&str, crate::macos_overlay::ToastTone)>,
     colors: &OverlayColors,
 ) {
+    use crate::macos_overlay::ToastTone;
     let view = content_view(window);
     if view.is_null() {
         return;
     }
     unsafe {
-        let Some(text) = text else {
+        let Some((text, tone)) = toast else {
             remove_subview(view, ID_TOAST);
             return;
         };
+        let text = tone.display_text(text);
+        let text = text.as_str();
         let bounds: NSRect = msg_send![view, bounds];
-        let pill_w = (text.chars().count() as f64 * 8.5 + 36.0).max(72.0);
-        let pill_h = 34.0;
+        // OVL-1: sized from the measured text (CJK included), never wider
+        // than the window; a message that does not fit wraps onto a second
+        // line instead of running past both edges.
+        let font = mono_digit_font(13.0);
+        let max_w = crate::macos_overlay::model::toast_max_width(bounds.size.width);
+        let text_w = label_width(text, font);
+        let two_lines = text_w + 36.0 > max_w;
+        let pill_w = (text_w + 36.0).clamp(72.0, max_w);
+        let pill_h = if two_lines { 52.0 } else { 34.0 };
         let pane = PaneRectPt {
             x: (bounds.size.width - pill_w) / 2.0,
             y: (bounds.size.height - pill_h) / 2.0,
@@ -2260,18 +2624,41 @@ pub(in crate::macos_overlay) fn rebuild_toast(
             return;
         }
 
-        let label = make_label(
-            text,
-            mono_digit_font(13.0),
-            ns_color(colors.surface_fg, 1.0),
-            NSRect::new(
-                NSPoint::new(8.0, from_top(pill_h, 9.0, 16.0)),
-                NSSize::new(pill_w - 16.0, 16.0),
-            ),
-        );
+        let ink = match tone {
+            ToastTone::Error => colors.danger,
+            ToastTone::Readout | ToastTone::Notice => colors.surface_fg,
+        };
+        let label = if two_lines {
+            make_wrapping_label(
+                text,
+                font,
+                ns_color(ink, 1.0),
+                NSRect::new(
+                    NSPoint::new(12.0, from_top(pill_h, 9.0, 34.0)),
+                    NSSize::new(pill_w - 24.0, 34.0),
+                ),
+                2,
+            )
+        } else {
+            make_label(
+                text,
+                font,
+                ns_color(ink, 1.0),
+                NSRect::new(
+                    NSPoint::new(8.0, from_top(pill_h, 9.0, 16.0)),
+                    NSSize::new(pill_w - 16.0, 16.0),
+                ),
+            )
+        };
         if !label.is_null() {
             set_alignment(label, ALIGN_CENTER);
             let _: () = msg_send![effect, addSubview: label];
+        }
+        // Spoken once per new message; the resize readout stays silent.
+        match tone {
+            ToastTone::Error => post_ax_announcement(root, text, true),
+            ToastTone::Notice => post_ax_announcement(root, text, false),
+            ToastTone::Readout => {}
         }
     }
 }
@@ -2450,3 +2837,39 @@ pub(in crate::macos_overlay) fn rebuild_child_exited_bars(
 
 /// `NSWindowOrderingMode.below`.
 const NS_WINDOW_BELOW: isize = -1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The confirm card measures its message wrapped at the card's text
+    // width: a close confirmation longer than a line takes several, which
+    // the card then grows to hold (`ConfirmCardGeometry`).
+    #[test]
+    fn a_long_confirmation_measures_taller_than_one_line() {
+        let font = unsafe { system_font(13.5, WEIGHT_SEMIBOLD) };
+        let short = unsafe { wrapped_text_height("Close tab?", font, 208.0) };
+        let long = unsafe {
+            wrapped_text_height(
+                "Stops claude, cargo and 2 more. Close tab \u{201C}api-refactor \
+                 日本語のタイトル\u{201D}?",
+                font,
+                208.0,
+            )
+        };
+        assert!(short > 0.0 && short < 24.0, "{short}");
+        assert!(long >= short * 2.0, "{short} {long}");
+    }
+
+    // At the narrowest title-prompt card (240pt, 208pt of text) its key hint
+    // takes a second line instead of losing "Esc to cancel" at the right.
+    #[test]
+    fn the_title_prompt_hint_wraps_on_the_narrowest_card() {
+        let font = unsafe { system_font(11.5, WEIGHT_REGULAR) };
+        let hint = crate::macos_overlay::TITLE_PROMPT_HINT;
+        let wide = unsafe { wrapped_text_height(hint, font, 420.0 - CARD_PAD_H * 2.0) };
+        let narrow = unsafe { wrapped_text_height(hint, font, 240.0 - CARD_PAD_H * 2.0) };
+        assert!(wide <= 16.0, "{wide}");
+        assert!(narrow > wide, "{wide} {narrow}");
+    }
+}

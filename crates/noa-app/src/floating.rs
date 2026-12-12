@@ -251,6 +251,10 @@ impl FloatRecord {
 #[derive(Clone, Debug, Default)]
 pub struct FloatSet {
     floats: Vec<Float>,
+    /// The floats the last layout gave a content area (shown, expanded):
+    /// the ones the accessibility tree lists as terminals, read there
+    /// without placing every float again on each event-loop pass.
+    laid_out: Vec<PaneId>,
 }
 
 /// Source of every float's creation, stacking and focus stamps. One clock
@@ -377,6 +381,17 @@ impl FloatSet {
 
     pub fn floats(&self) -> &[Float] {
         &self.floats
+    }
+
+    /// Record `ids` as the floats the layout just gave a content area.
+    pub fn set_laid_out(&mut self, ids: impl IntoIterator<Item = PaneId>) {
+        self.laid_out.clear();
+        self.laid_out.extend(ids);
+    }
+
+    /// Whether the last layout gave float `id` a content area.
+    pub fn laid_out(&self, id: PaneId) -> bool {
+        self.laid_out.contains(&id)
     }
 
     pub fn count_on(&self, anchor: FloatAnchor) -> usize {

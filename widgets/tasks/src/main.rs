@@ -5,15 +5,19 @@
 
 #[path = "../../shared/appearance.rs"]
 mod appearance;
+#[path = "../../shared/keys.rs"]
+mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod alert;
     pub mod controls;
+    pub mod destructive;
     pub mod emphasis;
     pub mod header;
     pub mod look;
     pub mod readonly;
     pub mod status;
+    pub mod tag;
     pub mod text;
 }
 mod demo;
@@ -37,7 +41,7 @@ use ui::{Feed, Intent, Layout, Tasks, View};
 
 const USAGE: &str = "usage: tasks [--demo | --repo=DIR] [--select=ID] \
                      [--layout=board|list|timeline|calendar] \
-                     [--snapshot=FILE.png [--size=WxH]]";
+                     [--snapshot=FILE.png [--size=WxH] [--keys=SEQ] [--click=X,Y]]\n  --keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed)";
 const DEFAULT_SIZE: (u32, u32) = (1280, 860);
 const SNAPSHOT_SCALE: f32 = 2.0;
 /// How often the window wakes on its own, so ages move.
@@ -84,7 +88,7 @@ fn options() -> AppOptions {
     AppOptions {
         title: window_title().into(),
         size: (DEFAULT_SIZE.0 as f64, DEFAULT_SIZE.1 as f64),
-        min_size: Some((720.0, 600.0)),
+        min_size: Some((720.0, 640.0)),
         ..AppOptions::new("Noa Tasks")
     }
 }
@@ -98,6 +102,7 @@ struct Args {
     snapshot: Option<PathBuf>,
     size: Option<(u32, u32)>,
     help: bool,
+    script: keys::Script,
 }
 
 fn parse_size(arg: &str) -> Result<(u32, u32), String> {
@@ -126,6 +131,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 Some(Layout::from_word(v).ok_or_else(|| format!("unknown layout {v:?}\n{USAGE}"))?);
         } else if let Some(v) = arg.strip_prefix("--snapshot=") {
             a.snapshot = Some(PathBuf::from(v));
+        } else if a.script.arg(&arg).map_err(|e| format!("{e}\n{USAGE}"))? {
+            // --keys / --click
         } else if let Some(v) = arg.strip_prefix("--size=") {
             a.size = Some(parse_size(v)?);
         } else if arg == "--help" || arg == "-h" {
@@ -144,6 +151,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if a.size.is_some() && a.snapshot.is_none() {
         return Err(format!("--size goes with --snapshot\n{USAGE}"));
     }
+    a.script
+        .needs_snapshot(keys::Shot {
+            snapshot: a.snapshot.is_some(),
+            demo: a.demo,
+        })
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     Ok(a)
 }
 
@@ -174,11 +187,16 @@ fn screen(
     Ok(screen)
 }
 
-fn render_snapshot(path: &Path, screen: &mut dyn Screen, size: (u32, u32)) -> Result<(), String> {
+fn render_snapshot(
+    path: &Path,
+    screen: &mut dyn Screen,
+    size: (u32, u32),
+    script: &keys::Script,
+) -> Result<(), String> {
     let mut headless = Headless::new_or_software();
     let mut text = TextStore::new(Default::default());
     let viewport = Size::new(size.0 as f32, size.1 as f32);
-    screen.prepare(viewport, &mut text);
+    script.run(screen, &mut text, viewport);
     headless
         .render_screen(screen, &mut text, size, SNAPSHOT_SCALE)
         .map_err(|e| e.to_string())?
@@ -233,7 +251,12 @@ fn main() -> Result<(), String> {
             args.select.as_deref(),
             args.layout,
         )?;
-        render_snapshot(path, &mut screen, args.size.unwrap_or(DEFAULT_SIZE))?;
+        render_snapshot(
+            path,
+            &mut screen,
+            args.size.unwrap_or(DEFAULT_SIZE),
+            &args.script,
+        )?;
         println!("wrote {}", path.display());
         return Ok(());
     }
@@ -377,5 +400,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn scripted_input_needs_demo_data() {
+        // A live or stored screen could act on a running Noa or the
+        // person's files: --keys and --click are refused there.
+        for script in ["--keys=<Tab><Space>", "--click=10,10"] {
+            for live in [&[][..], &["--repo=/r"]] {
+                let mut list = live.to_vec();
+                list.extend(["--snapshot=x.png", script]);
+                assert!(args(&list).is_err(), "{list:?}");
+            }
+            assert!(
+                args(&["--demo", "--snapshot=x.png", script]).is_ok(),
+                "{script}"
+            );
+        }
     }
 }

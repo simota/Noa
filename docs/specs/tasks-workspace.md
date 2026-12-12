@@ -136,7 +136,7 @@ The four layouts have different purposes:
 | Layout | Meaning |
 |---|---|
 | `list` | Personal work planning, including old source-closed tasks while the source still lists them |
-| `board` (実行ボード) | The existing four source/run-derived columns: 未着手 / 実行中 / 確認待ち / 完了; source-closed tasks older than seven days are omitted |
+| `board` (実行ボード) | The existing four source/run-derived columns, named with the work-state words they derive (未着手 / 進行中 / レビュー中 / 完了); source-closed tasks older than seven days are omitted and counted |
 | `timeline` | The existing fourteen-day history of agent runs and source close events |
 | `calendar` | Month view with planned due dates, actual run starts/source closes, or both |
 
@@ -294,7 +294,10 @@ Search is case-insensitive. Whitespace-separated terms are ANDed; double
 quotes preserve a phrase, and `-` negates one term. Unqualified text
 searches task titles, identifiers, available bodies, task labels, local
 comments, assignee, project, cycle, due date, effective work state, latest
-run report and agent-state text.
+run report and agent-state text. The agent-state text is the word every view
+shows (承認待ち, 入力待ち, 失敗, 実行中, the words Agent Dashboard uses) plus
+the words earlier versions showed for the same state (許可待ち, エラー,
+ペイン終了), so a saved search written with one still matches.
 
 GitHub bodies and comments are included only after their detail has been
 loaded. Typing a search does not fetch every issue's detail.

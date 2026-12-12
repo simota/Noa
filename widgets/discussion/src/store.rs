@@ -133,9 +133,14 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::Io(e) => write!(f, "{e}"),
             StoreError::Corrupt { line, error } => {
-                write!(f, "{EVENTS_FILE} line {line} is damaged: {error}")
+                write!(
+                    f,
+                    "記録（{EVENTS_FILE}）の {line} 行目が壊れています: {error}"
+                )
             }
-            StoreError::Reduce(e) => write!(f, "{EVENTS_FILE} does not fold: {e}"),
+            StoreError::Reduce(e) => {
+                write!(f, "記録（{EVENTS_FILE}）の内容がつじつまが合いません: {e}")
+            }
             StoreError::Busy => f.write_str("別のウィンドウで実行中です"),
         }
     }
@@ -207,6 +212,31 @@ pub fn held_elsewhere(dir: &Path) -> bool {
     false
 }
 
+/// Looks again, for up to [`LOCK_GRACE`], at the listed discussions found
+/// running: one whose lock was only held by a child being started (see
+/// [`is_busy`]) is released by then and listed as not running. Every
+/// entry is waited for at once, so the wait is [`LOCK_GRACE`] at most.
+/// True when an entry changed.
+pub fn settle_running(listed: &mut [Summary]) -> bool {
+    let until = Instant::now() + LOCK_GRACE;
+    let mut changed = false;
+    loop {
+        let mut held = false;
+        for summary in listed.iter_mut().filter(|s| s.running) {
+            if is_busy(&summary.dir) {
+                held = true;
+            } else {
+                summary.running = false;
+                changed = true;
+            }
+        }
+        if !held || Instant::now() >= until {
+            return changed;
+        }
+        std::thread::sleep(LOCK_POLL);
+    }
+}
+
 /// A log as read: its complete batches, how many bytes they take, and
 /// whether a last line was cut short.
 struct Log {
@@ -267,6 +297,9 @@ pub struct Summary {
     pub dir: PathBuf,
     /// What the log folds to, or why it does not.
     pub state: Result<Outline, String>,
+    /// A runner (in this window or another) has the log open: the
+    /// discussion is running, so it can be shown but not resumed.
+    pub running: bool,
 }
 
 /// The facts a listed discussion shows.
@@ -303,7 +336,13 @@ pub fn summaries(root: &Path) -> io::Result<Vec<Summary>> {
             let state = load(&dir)
                 .map(|session| Outline::of(&session))
                 .map_err(|e| e.to_string());
-            Summary { id, dir, state }
+            let running = is_busy(&dir);
+            Summary {
+                id,
+                dir,
+                state,
+                running,
+            }
         })
         .collect())
 }
@@ -615,6 +654,42 @@ mod tests {
     }
 
     #[test]
+    fn a_log_a_runner_holds_lists_as_running() {
+        let root = temp_root("listed-running");
+        let dir = session_dir(&root, &SessionId::new("disc-1"));
+        let runner = Store::create(&dir, &created()).unwrap();
+        let mut listed = summaries(&root).unwrap();
+        assert!(listed[0].running);
+        // Still held after the grace: it stays running.
+        assert!(!settle_running(&mut listed));
+        assert!(listed[0].running);
+        drop(runner);
+        let listed = summaries(&root).unwrap();
+        assert!(!listed[0].running);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_lock_held_for_an_instant_is_listed_running_only_until_looked_at_again() {
+        let root = temp_root("listed-instant");
+        let dir = session_dir(&root, &SessionId::new("disc-1"));
+        drop(Store::create(&dir, &created()).unwrap());
+        // A child being started holds a copy of the open log for a moment.
+        let child = File::open(dir.join(EVENTS_FILE)).unwrap();
+        child.lock().unwrap();
+        let mut listed = summaries(&root).unwrap();
+        assert!(listed[0].running, "the first look is fooled");
+        let exec = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(child);
+        });
+        assert!(settle_running(&mut listed));
+        assert!(!listed[0].running);
+        exec.join().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn load_folds_without_touching_a_torn_last_line() {
         let root = temp_root("load");
         let dir = root.join("s");
@@ -675,7 +750,7 @@ mod tests {
             listed[1]
                 .state
                 .as_ref()
-                .is_err_and(|why| why.contains("line 1")),
+                .is_err_and(|why| why.contains("1 行目")),
             "{:?}",
             listed[1].state
         );

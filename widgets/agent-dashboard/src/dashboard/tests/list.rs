@@ -360,14 +360,17 @@ fn new_attention_keeps_the_selection_and_says_so() {
     assert_eq!(notice_of(&dashboard), "要対応が 2 件増えました");
 }
 
-/// AC6: quiet is 実行中 with how long its output stood still; a closed
-/// worker that finished has ended, closed, with its result; no status
-/// says 成功 or 完了.
+/// AC6: quiet is 実行中 with how long its output stood still, said once
+/// (出力なし N 分, its time); a closed worker that finished has ended,
+/// closed, with its result; no status says 成功 or 完了.
 #[test]
 fn a_row_says_what_the_worker_does_in_the_row_words() {
     let (mut dashboard, mut text) = of(fleet::canned_with_closed());
     let quiet = row_texts(&dashboard, 13);
-    assert_eq!(quiet[..2], ["実行中", "出力未変化 3 分"], "{quiet:?}");
+    assert_eq!(quiet[0], "実行中", "{quiet:?}");
+    let still = quiet.iter().filter(|t| t.contains("出力なし 3 分")).count();
+    assert_eq!(still, 1, "{quiet:?}");
+    assert!(!quiet.iter().any(|t| t.contains("出力未変化")), "{quiet:?}");
     assert!(
         !quiet
             .iter()
@@ -534,16 +537,20 @@ fn press_row_button_for_assistive(dashboard: &mut Dashboard, text: &mut TextStor
 
 /// AC8: 入力する while a close waits for its second press (X on the
 /// selected worker, or ⇧X) takes the close back and leaves the send field
-/// focused, as S does: what is typed next is the message, not a key. Also
-/// with the drawer already open on the worker, its button relabelled.
+/// focused: what is typed next is the message, not a key. While X waits,
+/// the row offers the confirming press and 取消 in place of its button, so
+/// 入力する is S there, or the drawer's, its own button relabelled.
 #[test]
 fn the_input_button_focuses_the_send_field_while_a_close_waits() {
     for arm in ["X", "⇧X", "X with the drawer open"] {
         let (mut dashboard, mut text, _commands) = live_canned();
         let drawer_open = arm == "X with the drawer open";
         if arm == "⇧X" {
+            // ⇧X shows the 終了 list, where spec-review has no row: S on
+            // it as selected.
             super::bulk_close::shift_x(&mut dashboard, &mut text);
             assert!(dashboard.close_ended.is_some(), "{arm}");
+            dashboard.select(Some(16), &mut text);
         } else {
             dashboard.select(Some(16), &mut text);
             if drawer_open {
@@ -554,10 +561,20 @@ fn the_input_button_focuses_the_send_field_while_a_close_waits() {
         }
         assert_eq!(dashboard.view.detail.is_some(), drawer_open, "{arm}");
 
-        if drawer_open {
-            press_row_button_for_assistive(&mut dashboard, &mut text, 16);
-        } else {
-            press_row_button(&mut dashboard, &mut text, 16);
+        match arm {
+            "⇧X" => stroke(&mut dashboard, &mut text, 's'),
+            "X" => {
+                let row = row_texts(&dashboard, 16);
+                assert!(row.contains(&"本当にペインを終了".to_owned()), "{row:?}");
+                assert!(row.contains(&"取消".to_owned()), "{row:?}");
+                assert!(!row.contains(&"入力する".to_owned()), "{row:?}");
+                stroke(&mut dashboard, &mut text, 's');
+            }
+            _ => {
+                let (button, _) = dashboard.start_send_button.expect("the drawer's 入力する");
+                let pos = center(&dashboard.tree, button);
+                click(&mut dashboard, &mut text, pos);
+            }
         }
         assert_eq!(dashboard.view.confirm_close, None, "{arm}");
         assert!(dashboard.close_ended.is_none(), "{arm}");
@@ -579,6 +596,100 @@ fn the_input_button_focuses_the_send_field_while_a_close_waits() {
             "{arm}"
         );
     }
+}
+
+/// D-01: the list's one filled button is on the row Enter acts on: the
+/// selected one, else the first that needs attention; the selected row is
+/// edged in the accent too.
+#[test]
+fn the_filled_button_follows_the_selection() {
+    let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
+    let filled = |dashboard: &Dashboard| -> Vec<u64> {
+        let accent = Some(Role::Accent.into());
+        dashboard
+            .registry
+            .row_actions
+            .iter()
+            .filter(|(id, ..)| {
+                dashboard.tree.computed_style(*id).unwrap().background_color == accent
+            })
+            .map(|(_, pane, _)| *pane)
+            .collect()
+    };
+    let first = rows_of(&dashboard)[0];
+    assert!(
+        dashboard
+            .feed
+            .fleet
+            .worker(first)
+            .unwrap()
+            .needs_attention()
+    );
+    assert_eq!(filled(&dashboard), [first], "nothing selected");
+    for pane in [rows_of(&dashboard)[1], 11] {
+        dashboard.select(Some(pane), &mut text);
+        assert_eq!(filled(&dashboard), [pane]);
+        dashboard.prepare(window(), &mut text);
+        let row = rect(&dashboard.tree, row_of(&dashboard, pane));
+        let (_, edge) = quad_at(&dashboard, row).expect("the row's fill");
+        assert_eq!(
+            edge.color,
+            dashboard.tree.theme().color(Role::Accent),
+            "{pane}"
+        );
+        assert!(edge.width >= 2.0, "{pane}: {edge:?}");
+    }
+    key(&mut dashboard, &mut text, Key::Escape);
+    assert_eq!(dashboard.view.selected, None);
+    assert_eq!(filled(&dashboard), [first]);
+}
+
+/// D-02: X arms the close on the row it names: the row's button gives way to
+/// the armed 本当にペインを終了 and 取消, which takes it back; the armed one
+/// confirms it.
+#[test]
+fn the_row_shows_a_waiting_close_and_its_cancel() {
+    let (mut dashboard, mut text, commands) = live_canned();
+    dashboard.select(Some(11), &mut text);
+    key(&mut dashboard, &mut text, Key::Char('x'));
+    let confirm = *dashboard
+        .registry
+        .row_confirms
+        .iter()
+        .find(|c| c.pane == 11)
+        .expect("the row's confirmation");
+    assert!(dashboard.tree.is_hidden(confirm.button));
+    assert!(!dashboard.tree.is_hidden(confirm.pair));
+    assert_eq!(dashboard.tree.focused(), Some(confirm.cancel), "on 取消");
+    let armed = dashboard.tree.get::<Button>(confirm.confirm).unwrap();
+    assert!(
+        noa_gpui_core::Widget::key_equivalent(armed).is_none(),
+        "never on Return"
+    );
+    assert!(
+        notice_of(&dashboard).contains("「本当にペインを終了」"),
+        "{}",
+        notice_of(&dashboard)
+    );
+    let pos = center(&dashboard.tree, confirm.cancel);
+    click(&mut dashboard, &mut text, pos);
+    assert_eq!(dashboard.view.confirm_close, None);
+    assert_eq!(notice_of(&dashboard), "ペインの終了を取り消しました");
+    assert!(!dashboard.tree.is_hidden(confirm.button));
+    assert!(dashboard.tree.is_hidden(confirm.pair));
+    assert_eq!(dashboard.tree.focused(), Some(confirm.button), "back");
+
+    key(&mut dashboard, &mut text, Key::Char('x'));
+    let pos = center(&dashboard.tree, confirm.confirm);
+    click(&mut dashboard, &mut text, pos);
+    let closed: Vec<u64> = commands
+        .try_iter()
+        .filter_map(|c| match c {
+            Command::Close { pane, .. } => Some(pane),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, [11]);
 }
 
 /// AC8: 入力する selects its row also when the drawer is already on it: a

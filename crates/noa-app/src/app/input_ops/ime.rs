@@ -312,11 +312,24 @@ impl App {
                 )))
             }
             ModalImeTarget::ThemeSettings => {
+                // The card sits in the window's pane area, not the focused
+                // split (SET-1) — anchor the caret in the same frame.
                 let session = self.theme_settings.as_ref()?;
-                Some(caret_px(crate::macos_overlay::theme_settings_caret(
-                    pane,
-                    &session.state,
-                )))
+                let area = self.window_pane_bounds(window_id);
+                let area = crate::macos_overlay::PaneRectPt::from_px(
+                    area.x, area.y, area.w, area.h, scale,
+                );
+                let caret = crate::macos_overlay::theme_settings_caret(area, &session.state);
+                Some((
+                    PhysicalPosition::new(
+                        ((area.x + caret.x) * scale).round().max(0.0) as i32,
+                        ((area.y + caret.y) * scale).round().max(0.0) as i32,
+                    ),
+                    PhysicalSize::new(
+                        (caret.w * scale).ceil().max(1.0) as u32,
+                        (caret.h * scale).ceil().max(1.0) as u32,
+                    ),
+                ))
             }
             ModalImeTarget::SidebarRename => {
                 // The renamed card's name row, from the same layout the
@@ -384,21 +397,38 @@ mod tests {
             Vec::new(),
             noa_grid::SearchAnchor::Backward(noa_grid::SelectionPoint::new(0, 0)),
         );
+        // The searched query drawn with " no matches" (11 columns).
+        assert_eq!(
+            search_prompt_ime_caret_col("needle", "", "", &search, 80),
+            68
+        );
+        assert_eq!(
+            search_prompt_ime_caret_col("nee", "", "dle", &search, 80),
+            65
+        );
+        // Typed text not searched yet is drawn with the " …" pending mark
+        // (2 columns, SRCH-2).
         assert_eq!(
             search_prompt_ime_caret_col(&"a".repeat(30), &"b".repeat(10), "", &search, 80),
-            68
+            77
         );
-        assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 80), 68);
-        assert_eq!(search_prompt_ime_caret_col("a", "", "bcd", &search, 80), 65);
+        assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 80), 77);
+        assert_eq!(search_prompt_ime_caret_col("a", "", "bcd", &search, 80), 74);
         assert_eq!(
             search_prompt_ime_caret_col(&"日".repeat(100), "本", "", &search, 80),
-            68
+            77
         );
-        assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 5), 0);
+        // Five columns still show the caret beside the short pending mark
+        // (": ▏ …" after the front-drop clamp); too narrow for the caret is
+        // the left edge.
+        assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 5), 2);
+        assert_eq!(search_prompt_ime_caret_col("needle", "", "", &search, 5), 0);
         assert_eq!(search_prompt_ime_caret_col("a", "", "", &search, 0), 0);
+        // A fresh pane's first query is pending too (R-12): composing text
+        // there is drawn with " …", not "0/0", and the caret follows it.
         assert_eq!(
             search_prompt_ime_caret_col("", "日本", "", &noa_grid::SearchState::default(), 80),
-            75
+            77
         );
     }
 }

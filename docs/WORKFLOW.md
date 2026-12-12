@@ -14,8 +14,11 @@ These screenshots are rendered by the native widget's software renderer from exp
 
 Saved-run inspection uses the same read-only path as Tasks result links. The
 following offline fixtures were rendered on Linux at 2× scale, at logical sizes
-1280×860 and 720×600. The narrow graph scrolls vertically and its **詳細** button
-opens the full-width inspector. These images do not represent a live agent run.
+1280×860 and 720×600. These images do not represent a live agent run. The window's
+minimum is now 720×640. In a narrow window the **キャンバス** / **詳細** switch beside the
+view tabs shows the graph or the full-width inspector; while the graph is shown, a
+stage waiting on a person stays in one line below it, with a button that opens its
+decision.
 
 ![Saved run with its graph and evidence inspector](images/workflow/saved-run.png)
 
@@ -31,7 +34,7 @@ Reproduce these fixtures with `--demo=saved --snapshot=PATH.png` and
 3. Review the generated graph. Edit individual instructions or assignments, add or remove stages, and adjust their connections as needed. Undo returns to the draft from before the generated plan was applied. You can also construct and edit the graph manually.
 4. Save the draft, then choose **このフローで開始**. A run requires a valid graph. The runner captures the saved definition and the repository's current commit and file changes. Subsequent edits to the draft apply to a later run.
 5. Follow stage states and inspect their messages, artifacts, and evidence. An agent requesting input or permission remains a visible wait. An ordinary agent completion notification does not make a stage successful.
-6. When Review and Verify have succeeded for the same change, inspect the change and evidence before approving publication. Approval belongs to that exact run, definition, target, and set of input artifacts.
+6. When Review and Verify have succeeded for the same change, inspect the change and evidence before approving publication. The approval view lists the implementation, review and verification evidence first, then what will be published and the full target digest. Approval belongs to that exact run, definition, target, and set of input artifacts. Nothing is published until you approve; to end the run instead, **承認せず実行を中断…** opens the confirmation to cancel it (the run's state then reads 中断, the word the window uses for a canceled run). A canceled run cannot be resumed; revise the request or graph and prepare a new run.
 7. Follow the draft PR result. If the server response is lost, reconcile the saved operation. An uncertain publication is not automatically submitted again.
 
 The workflow can focus an underlying agent pane when direct inspection is useful. Explicit answers use Noa's guarded agent-input API; the runner does not automatically accept agent permission prompts. A worker pane is an implementation detail during normal progress, but it remains available for an exceptional situation the structured workflow cannot resolve.
@@ -60,7 +63,7 @@ The editor provides undo, redo, automatic arrangement, zoom, and a fit-to-graph 
 | Delete the focused stage | Delete or Backspace |
 | Abandon a drag or pending connection | Escape |
 
-Graph shortcuts do not replace text editing while a text field is focused. The execution view uses the run's frozen graph and exposes stage messages and artifact details. The history view displays the latest 500 run events; the persisted run retains its full bounded event history. Narrow windows switch between graph and details instead of compressing the inspector into an unusable column. Below 80% zoom, cards show a readable overview with the stage title and state; selecting a card opens its full details. Port click targets stay at least 32 logical points wide and high at every zoom level, and overview captions stay at least 11 points before the shared text-size preference is applied.
+Graph shortcuts do not replace text editing while a text field is focused. The execution view uses the run's frozen graph and exposes stage messages and artifact details. The history view displays the latest 500 run events; the persisted run retains its full bounded event history. Narrow windows switch between graph and details instead of compressing the inspector into an unusable column. The whole graph grows with the shared text-size preference, so cards keep their full layout at larger text. Below 80% zoom, cards show a readable overview with the stage title and state; selecting a card opens its full details. Port click targets stay at least 32 logical points wide and high at every zoom level, and card text stays at least 12 points before the text-size preference is applied. Connections are solid once their input was handed over, dotted before, and dashed for the change handed straight to the approval; a stage that needs a person carries a bar on its left edge and its state word, and the selected stage has the accent outline.
 
 ### Agent assignments and presets
 

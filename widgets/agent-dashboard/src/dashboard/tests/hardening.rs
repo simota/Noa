@@ -270,7 +270,7 @@ fn the_help_cancels_a_left_press_whatever_else_is_held() {
 #[test]
 fn a_cancelled_release_leaves_a_press_begun_since_alone() {
     let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
-    super::tabs::show_tab(&mut dashboard, &mut text, Tab::Analytics);
+    super::tabs::show_tab(&mut dashboard, &mut text, Tab::Timeline);
     let control = dashboard.registry.grouping_control.unwrap();
     let [x, y, width, height] = rect(&dashboard.tree, control);
     let last = Point::new(x + width - 12.0, y + height / 2.0);
@@ -332,6 +332,26 @@ fn closing_the_help_with_its_button_gives_the_focus_back() {
         Some(open),
         "where Tab goes on from"
     );
+}
+
+/// The header's 「?」 opens the help for the pointer too, named for what it
+/// opens; its 閉じる gives the focus back to the 「?」 it came from.
+#[test]
+fn the_headers_help_button_opens_the_help_and_takes_the_focus_back() {
+    let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
+    let help = dashboard.header.help;
+    assert_eq!(
+        dashboard.tree.accessible_label(help),
+        Some(super::super::header::HELP_NAME)
+    );
+    let pos = center(&dashboard.tree, help);
+    click(&mut dashboard, &mut text, pos);
+    assert!(dashboard.view.help);
+    let (_, close) = dashboard.registry.help.expect("the help is open");
+    let pos = center(&dashboard.tree, close);
+    click(&mut dashboard, &mut text, pos);
+    assert!(!dashboard.view.help);
+    assert_eq!(dashboard.tree.focused(), Some(help));
 }
 
 #[test]

@@ -54,6 +54,12 @@ impl RowSurface {
         self.selected
     }
 
+    /// Its accessible name.
+    #[cfg(test)]
+    pub fn name(&self) -> &str {
+        &self.label
+    }
+
     fn activate(&mut self, cx: &mut EventCx) {
         cx.emit(ButtonClicked);
         cx.set_handled();

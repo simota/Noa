@@ -156,6 +156,12 @@ pub enum AppCommand {
     /// `SelectTab`'s `menu_id() -> ""`).
     ToggleProcessMonitor,
     NextNotification,
+    /// Open the inline rename on the current session's sidebar card (SB-7),
+    /// showing the sidebar first when it is hidden.
+    RenameSession,
+    /// Show the permission panel again after its close button hid it
+    /// (PERM-4). macOS only, like the panel.
+    ShowApprovalPanel,
     ComposePrompt,
     ReadOutput,
     /// `spawn:<command line>` (a Noa extension): run the command line in the
@@ -392,7 +398,9 @@ impl AppCommand {
             AppCommand::OpenThemePicker => Self::OPEN_THEME_PICKER_MENU_ID,
             AppCommand::OpenSettings => Self::OPEN_SETTINGS_MENU_ID,
             AppCommand::ToggleProcessMonitor => "",
-            AppCommand::NextNotification => "",
+            AppCommand::NextNotification
+            | AppCommand::RenameSession
+            | AppCommand::ShowApprovalPanel => "",
             AppCommand::ComposePrompt | AppCommand::ReadOutput | AppCommand::Spawn(_) => "",
             AppCommand::NextTab => Self::NEXT_TAB_MENU_ID,
             AppCommand::PrevTab => Self::PREV_TAB_MENU_ID,
@@ -650,6 +658,8 @@ impl AppCommand {
             Self::OpenSettings => "settings.open",
             Self::ToggleProcessMonitor => "process-monitor.toggle",
             Self::NextNotification => "session.next-notification",
+            Self::RenameSession => "session.rename",
+            Self::ShowApprovalPanel => "approval-panel.show",
             Self::ComposePrompt => "agent.compose-prompt",
             Self::ReadOutput => "terminal.read-output",
             // The command line is named in `action_name`.
@@ -757,6 +767,8 @@ impl AppCommand {
             "settings.open" => Some(Self::OpenSettings),
             "process-monitor.toggle" => Some(Self::ToggleProcessMonitor),
             "session.next-notification" => Some(Self::NextNotification),
+            "session.rename" => Some(Self::RenameSession),
+            "approval-panel.show" => Some(Self::ShowApprovalPanel),
             "agent.compose-prompt" => Some(Self::ComposePrompt),
             "terminal.read-output" => Some(Self::ReadOutput),
             _ => FloatAction::ALL

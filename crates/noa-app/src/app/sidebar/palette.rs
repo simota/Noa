@@ -11,9 +11,10 @@ use std::fmt::Write as _;
 use super::render::ensure_scratch;
 use super::*;
 use crate::theme_settings::{
-    Liveness, RowDraft, SettingsListItem, SettingsRowKind, Swatch, ThemeSettings,
-    ThemeSettingsMode, attribute_chip_segments, contrast_label, match_count_label, sample_lines,
-    sample_swatches, settings_footer_hints, settings_list_window, settings_row_display_value,
+    CURRENT_THEME_NOTE, FOOTER_KEY_BACKTAB, GLASS_MANAGED_NOTE, INVALID_VALUE_NOTE, Liveness,
+    RowDraft, SettingsListItem, SettingsRowKind, Swatch, ThemeSettings, ThemeSettingsMode,
+    attribute_chip_segments, contrast_label, footer_hint_list, match_count_label, sample_lines,
+    sample_swatches, settings_list_window, settings_row_display_value, unsaved_label,
 };
 
 /// Corner radius (logical px) of a modal overlay card (H) — the shared
@@ -557,12 +558,23 @@ pub(in crate::app) fn draw_toast_card(
     // Where in the surface the toast is centered; see `window_card_area`.
     area: PaneRectApp,
     text: &str,
+    tone: crate::macos_overlay::ToastTone,
     scale: f32,
 ) {
-    // The toast text is digits, spaces, and `×` — all one column per char.
-    let cols = (text.chars().count().max(1)).min(u16::MAX as usize) as u16;
+    // OVL-1: measured in display columns (CJK is two), at most the window
+    // less a margin, wrapping onto a second row instead of running off it.
     let metrics = gpu.fonts.get(font_px).metrics();
-    let (interior, block_px) = modal_block_geometry(metrics, cols, 1);
+    let max_cols = ((area.w as f32 / metrics.cell_w.max(1.0)) as usize).saturating_sub(4);
+    let text = tone.display_text(text);
+    let lines = toast_lines(&text, max_cols.max(8));
+    let cols = lines
+        .iter()
+        .map(|line| text_cols(line))
+        .max()
+        .unwrap_or(1)
+        .max(1) as u16;
+    let rows = lines.len().max(1) as u16;
+    let (interior, block_px) = modal_block_geometry(metrics, cols, rows);
     ensure_overlay_card_gpu(gpu, surface_format, interior, font_px);
     ensure_shadow_source(gpu);
     if ensure_scratch(
@@ -587,7 +599,18 @@ pub(in crate::app) fn draw_toast_card(
     {
         let fg = rgb_from_rgba(style.surface_fg());
         let bg = rgb_from_rgba(style.surface_bg());
-        let mut term = Terminal::new(GridSize::new(cols, 1));
+        let mut body = String::new();
+        if tone == crate::macos_overlay::ToastTone::Error {
+            sgr_fg(
+                &mut body,
+                crate::chrome::overlay_danger(active_theme(&gpu.theme, &gpu.preview_theme), &style),
+            );
+        }
+        for (row, line) in lines.iter().enumerate() {
+            cup(&mut body, row as u16, 0);
+            body.push_str(line);
+        }
+        let mut term = Terminal::new(GridSize::new(cols, rows));
         term.set_base_colors(
             fg,
             bg,
@@ -596,7 +619,7 @@ pub(in crate::app) fn draw_toast_card(
         );
         let mut stream = Stream::new();
         stream.feed(b"\x1b[?7l", &mut term);
-        stream.feed(text.as_bytes(), &mut term);
+        stream.feed(body.as_bytes(), &mut term);
         let mut snapshot = FrameSnapshot::from_terminal(&mut term);
         snapshot.cursor.visible = false;
         let scratch_view = &gpu.chrome_textures.palette_scratch.as_ref().unwrap().2;
@@ -682,7 +705,7 @@ pub(in crate::app) fn tab_bar_geometry(metrics: noa_font::Metrics) -> (u32, u32)
 }
 
 /// Paint the non-macOS in-window tab bar across the top of the surface,
-/// starting at `x` (right of the sidebar band). `titles` are the OS window's
+/// starting at `x` (right of the sidebar band). `tabs` are the OS window's
 /// tabs in order; `active` is the one being drawn.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn draw_tab_bar(
@@ -692,7 +715,7 @@ pub(in crate::app) fn draw_tab_bar(
     view: &wgpu::TextureView,
     surface_size: PixelSize,
     x: u32,
-    titles: &[String],
+    tabs: &[super::super::linux_tabs::BarTab],
     active: usize,
 ) {
     let metrics = gpu.fonts.get(font_px).metrics();
@@ -724,23 +747,15 @@ pub(in crate::app) fn draw_tab_bar(
     let theme = active_theme(&gpu.theme, &gpu.preview_theme);
     let style = OverlayStyle::from_theme(theme);
     {
-        let active_fg = rgb_from_rgba(style.surface_fg());
-        let active_bg = theme.default_bg;
-        let mut text = String::from("\x1b[?7l");
-        for (index, label) in super::super::linux_tabs::tab_bar_labels(titles, cols)
-            .iter()
-            .enumerate()
-        {
-            if index == active {
-                let _ = write!(
-                    text,
-                    "\x1b[1;38;2;{};{};{};48;2;{};{};{}m{label}\x1b[0m",
-                    active_fg.r, active_fg.g, active_fg.b, active_bg.r, active_bg.g, active_bg.b,
-                );
-            } else {
-                text.push_str(label);
-            }
-        }
+        let tones = super::super::linux_tabs::TabBarTones::new(
+            rgb_from_rgba(style.muted_fg()),
+            rgb_from_rgba(style.surface_fg()),
+            rgb_from_rgba(style.accent()),
+            crate::chrome::overlay_danger(theme, &style),
+            rgb_from_rgba(style.surface_bg()),
+            theme.default_bg,
+        );
+        let text = super::super::linux_tabs::tab_bar_row_ansi(tabs, active, cols, &tones);
         let fg = rgb_from_rgba(style.muted_fg());
         let bg = rgb_from_rgba(style.surface_bg());
         let mut term = Terminal::new(GridSize::new(cols, 1));
@@ -971,6 +986,17 @@ pub(in crate::app) fn draw_context_menu(
 const THEME_SETTINGS_MAX_COLS: u16 = 84;
 const THEME_SETTINGS_MAX_ROWS: u16 = 32;
 
+/// The settings card's text grid for a pane area `pane_cols` × `pane_rows`.
+fn theme_settings_card_grid(pane_cols: u16, pane_rows: u16) -> (u16, u16) {
+    let cols = THEME_SETTINGS_MAX_COLS
+        .min(pane_cols.saturating_sub(8))
+        .max(30);
+    let rows = THEME_SETTINGS_MAX_ROWS
+        .min(pane_rows.saturating_sub(4))
+        .max(12);
+    (cols, rows)
+}
+
 /// Composite the open theme-settings overlay as a rounded modal card
 /// (theme-settings-ui R-2/R-5/R-7), mirroring
 /// [`draw_command_palette_card`]'s texture-raster-then-composite structure.
@@ -990,19 +1016,17 @@ pub(in crate::app) fn draw_theme_settings_card(
     view: &wgpu::TextureView,
     surface_size: PixelSize,
     state: &ThemeSettings,
+    // The window's pane area beside the sidebar, not the focused split, so
+    // a narrow split never squeezes the card (SET-1).
     pane_rect: PaneRect,
-    pane_cols: u16,
-    pane_rows: u16,
     _padding: GridPadding,
     scale: f32,
     opacity: f32,
 ) {
-    let cols = THEME_SETTINGS_MAX_COLS
-        .min(pane_cols.saturating_sub(8))
-        .max(30);
-    let rows = THEME_SETTINGS_MAX_ROWS
-        .min(pane_rows.saturating_sub(4))
-        .max(12);
+    let cell = gpu.fonts.get(font_px).metrics();
+    let pane_cols = (pane_rect.w as f32 / cell.cell_w.max(1.0)) as u16;
+    let pane_rows = (pane_rect.h as f32 / cell.cell_h.max(1.0)) as u16;
+    let (cols, rows) = theme_settings_card_grid(pane_cols, pane_rows);
     let metrics = gpu.fonts.get(font_px).metrics();
     let (interior, block_px) = modal_block_geometry(metrics, cols, rows);
     ensure_overlay_card_gpu(gpu, surface_format, interior, font_px);
@@ -1028,14 +1052,7 @@ pub(in crate::app) fn draw_theme_settings_card(
     let theme = active_theme(&gpu.theme, &gpu.preview_theme);
     let style = OverlayStyle::from_theme(theme);
     {
-        let colors = CardColors {
-            muted: rgb_from_rgba(style.muted_fg()),
-            accent: rgb_from_rgba(style.accent()),
-            danger: crate::chrome::palette().dot_red,
-            selected_bg: rgb_from_rgba(style.selected_bg()),
-            rule: rgb_from_rgba(style.border()),
-        };
-        let text = theme_settings_overlay_text(state, cols, rows, colors);
+        let text = theme_settings_overlay_text(state, cols, rows, card_colors(theme));
         let fg = rgb_from_rgba(style.surface_fg());
         let bg = rgb_from_rgba(style.surface_bg());
         let mut term = Terminal::new(GridSize::new(cols, rows));
@@ -1308,6 +1325,19 @@ struct CardColors {
     rule: Rgb,
 }
 
+/// The card colors for `theme` — the theme the card is drawn in, so a
+/// previewed theme's card carries its own danger ink, not the committed one.
+fn card_colors(theme: &noa_render::Theme) -> CardColors {
+    let style = OverlayStyle::from_theme(theme);
+    CardColors {
+        muted: rgb_from_rgba(style.muted_fg()),
+        accent: rgb_from_rgba(style.accent()),
+        danger: crate::chrome::overlay_danger(theme, &style),
+        selected_bg: rgb_from_rgba(style.selected_bg()),
+        rule: rgb_from_rgba(style.border()),
+    }
+}
+
 /// Build the overlay's whole content as one ANSI-escaped string, fed through
 /// [`Stream::feed`] into a fresh synthetic [`Terminal`] by the caller.
 /// Dispatches on [`ThemeSettings::mode`] (theme-settings-ui split): a
@@ -1353,6 +1383,36 @@ fn fit_cols(text: &str, width: usize) -> String {
     out
 }
 
+/// A toast's text as at most two rows of `max_cols` display columns,
+/// word-wrapped; only a message longer than that is cut, with "…".
+fn toast_lines(text: &str, max_cols: usize) -> Vec<String> {
+    wrap_cols(text, max_cols, 2)
+}
+
+/// `text` cut from its start to at most `width` columns, beginning with `…`
+/// when anything was cut — for a value being typed, whose end matters.
+fn fit_cols_head(text: &str, width: usize) -> String {
+    if text_cols(text) <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for ch in text.chars().rev() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > width - 1 {
+            break;
+        }
+        kept.push(ch);
+        used += w;
+    }
+    std::iter::once('\u{2026}')
+        .chain(kept.into_iter().rev())
+        .collect()
+}
+
 /// Word-wrap `text` into at most `lines` lines of `width` columns; the last
 /// line is ellipsized when the text runs longer.
 fn wrap_cols(text: &str, width: usize, lines: usize) -> Vec<String> {
@@ -1382,10 +1442,42 @@ fn wrap_cols(text: &str, width: usize, lines: usize) -> Vec<String> {
     out.into_iter().map(|line| fit_cols(&line, width)).collect()
 }
 
-/// Key hints for a footer of `width` columns, as `key action` pairs. Pairs
-/// marked optional are dropped, first to last, until the rest fit; the
-/// required ones (how to commit and how to leave) always stay.
-fn footer_hints(hints: &[(&str, &str, bool)], width: usize) -> String {
+/// Most rows the footer's key hints take.
+const FOOTER_MAX_ROWS: usize = 2;
+
+/// Key hints for a footer of `width` columns, as `key action` pairs, on one
+/// row or, when the required ones cannot share one, on up to
+/// [`FOOTER_MAX_ROWS`]. Pairs marked optional are dropped, first to last,
+/// until the rest fit; the required ones (how to change, how to commit and
+/// what Esc discards) always stay, each whole on its row.
+fn footer_lines(hints: &[(&str, &str, bool)], width: usize) -> Vec<String> {
+    let line = footer_hint_row(hints, width);
+    let required: Vec<String> = hints
+        .iter()
+        .filter(|(_, _, optional)| !optional)
+        .map(|(key, action, _)| format!("{key} {action}"))
+        .collect();
+    if text_cols(&line) <= width || required.len() < 2 {
+        return vec![fit_cols(&line, width)];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for hint in required {
+        let full = lines.len() == FOOTER_MAX_ROWS;
+        match lines.last_mut() {
+            Some(last) if full || text_cols(last) + 2 + text_cols(&hint) <= width => {
+                last.push_str("  ");
+                last.push_str(&hint);
+            }
+            _ => lines.push(hint),
+        }
+    }
+    lines.iter().map(|line| fit_cols(line, width)).collect()
+}
+
+/// Key hints for a footer of `width` columns on one row, as `key action`
+/// pairs: optional pairs dropped, first to last, until the rest fit, the
+/// required ones closed up; wider than `width` when even they do not fit.
+fn footer_hint_row(hints: &[(&str, &str, bool)], width: usize) -> String {
     let join = |keep: &[bool]| {
         hints
             .iter()
@@ -1406,7 +1498,12 @@ fn footer_hints(hints: &[(&str, &str, bool)], width: usize) -> String {
             line = join(&keep);
         }
     }
-    fit_cols(&line, width)
+    // The required hints (how to save, what Esc discards) close up before
+    // anything of theirs is cut.
+    if text_cols(&line) > width {
+        line = line.replace("   ", "  ");
+    }
+    line
 }
 
 /// A hairline rule across the card's full width at `row`.
@@ -1430,44 +1527,75 @@ fn write_card_title(
     out.push_str("\x1b[1m");
     out.push_str(title);
     sgr_reset(out);
-    if state.badge_visible() {
-        let room = (cols as usize).saturating_sub(text_cols(title) + 2);
-        let badge = fit_cols("Chrome/tabs update on Save", room);
-        let col = cols.saturating_sub(text_cols(&badge) as u16);
-        cup(out, 0, col);
-        sgr_fg(out, colors.accent);
-        out.push_str(&badge);
-        sgr_reset(out);
+    // Right of the title: the unsaved-edit count (SET-2) — what Esc would
+    // throw away, so it wins the room — then the "updates on Save" note
+    // when it still fits whole.
+    let mut right = cols as usize;
+    let room_from = text_cols(title) + 2;
+    if let Some(unsaved) = unsaved_label(state.unsaved_count()) {
+        let shown = fit_cols(&unsaved, right.saturating_sub(room_from));
+        right = right.saturating_sub(text_cols(&shown));
+        cup(out, 0, right as u16);
+        out.push_str(&shown);
+        right = right.saturating_sub(2);
     }
+    const BADGE: &str = "Chrome/tabs update on Save";
+    if state.badge_visible() && right >= room_from + text_cols(BADGE) {
+        right -= text_cols(BADGE);
+        cup(out, 0, right as u16);
+        sgr_fg(out, colors.accent);
+        out.push_str(BADGE);
+    }
+    sgr_reset(out);
 }
 
-/// The footer row: a commit error (which keeps the overlay open so it can be
-/// read) or the key hints.
-fn write_card_footer(
-    out: &mut String,
-    row: u16,
-    cols: u16,
-    error: Option<&str>,
-    hints: &str,
-    colors: CardColors,
-) {
-    cup(out, row, 0);
-    if let Some(error) = error {
-        // The way forward rides along when it fits: the edits are kept, so
-        // Enter retries the write and Esc discards them.
-        const RECOVERY: &str = "Enter retry \u{b7} Esc discard";
-        let room = (cols as usize).saturating_sub(text_cols(RECOVERY) + 3);
-        let message = fit_cols(error, room.max(cols as usize / 2));
-        sgr_fg(out, colors.danger);
-        out.push_str(&message);
-        if text_cols(&message) + 3 + text_cols(RECOVERY) <= cols as usize {
-            sgr_fg(out, colors.muted);
-            out.push_str("   ");
-            out.push_str(RECOVERY);
-        }
-    } else {
-        sgr_fg(out, colors.muted);
-        out.push_str(hints);
+/// Rows the error band takes above the footer: none without an error.
+const ERROR_BAND_ROWS: u16 = 3;
+
+/// SET-6/SET-4: a failed or refused save on its own wrapped band ending
+/// at `bottom` (inclusive) — danger ink behind a "⚠" so it is not colour
+/// alone — never in place of the key hints.
+fn write_error_band(out: &mut String, bottom: u16, cols: u16, error: &str, colors: CardColors) {
+    let top = bottom.saturating_sub(ERROR_BAND_ROWS - 1);
+    sgr_fg(out, colors.danger);
+    out.push_str("\x1b[1m");
+    for (i, line) in wrap_cols(
+        &format!("\u{26a0} {error}"),
+        cols as usize,
+        ERROR_BAND_ROWS as usize,
+    )
+    .iter()
+    .enumerate()
+    {
+        cup(out, top + i as u16, 0);
+        out.push_str(line);
+    }
+    sgr_reset(out);
+}
+
+/// The footer's key hint rows for `state` on a card `cols` wide.
+fn card_footer_lines(state: &ThemeSettings, cols: u16) -> Vec<String> {
+    let hints = footer_hint_list(
+        state.mode(),
+        state.settings_search_active(),
+        state.unsaved_count(),
+        state.can_save(),
+    );
+    let hints = hints
+        .iter()
+        .map(|hint| (hint.key, hint.action.as_str(), hint.optional))
+        .collect::<Vec<_>>();
+    footer_lines(&hints, cols as usize)
+}
+
+/// The footer from `row` down: the key hints, kept even while a save error
+/// shows (the error has its own band above, [`write_error_band`]), so
+/// Enter's retry and Esc's discard stay named beside it.
+fn write_card_footer(out: &mut String, row: u16, lines: &[String], colors: CardColors) {
+    sgr_fg(out, colors.muted);
+    for (i, line) in lines.iter().enumerate() {
+        cup(out, row + i as u16, 0);
+        out.push_str(line);
     }
     sgr_reset(out);
 }
@@ -1576,10 +1704,20 @@ fn theme_picker_overlay_text(
     }
     write_rule(&mut out, 3, cols, colors.rule);
 
-    // Rows 4..: the list, as tall as the card allows.
-    let footer_row = rows.saturating_sub(1);
+    // Rows 4..: the list, as tall as the card allows — less the error band
+    // while a save error shows.
+    let footer = card_footer_lines(state, cols);
+    let footer_row = rows.saturating_sub(footer.len() as u16);
+    let error_rows = if state.commit_error().is_some() {
+        ERROR_BAND_ROWS
+    } else {
+        0
+    };
     let list_top = 4u16;
-    let list_rows = footer_row.saturating_sub(1).saturating_sub(list_top).max(1);
+    let list_rows = footer_row
+        .saturating_sub(1 + error_rows)
+        .saturating_sub(list_top)
+        .max(1);
     let offset = highlighted
         .saturating_sub(list_rows as usize / 2)
         .min(total.saturating_sub(list_rows as usize));
@@ -1599,11 +1737,18 @@ fn theme_picker_overlay_text(
             cup(&mut out, list_top + i as u16, 2);
             out.push_str(line);
         }
-        cup(&mut out, list_top + 2, 2);
-        out.push_str(&fit_cols(
-            "Backspace to edit the filter.",
+        // SET-5: Enter has nothing to save here, and says so.
+        for (i, line) in wrap_cols(
+            "Backspace to edit the filter. Nothing to save until a theme is highlighted.",
             list_width as usize - 2,
-        ));
+            3,
+        )
+        .iter()
+        .enumerate()
+        {
+            cup(&mut out, list_top + 3 + i as u16, 2);
+            out.push_str(line);
+        }
         sgr_reset(&mut out);
     }
     for i in 0..list_rows {
@@ -1631,7 +1776,7 @@ fn theme_picker_overlay_text(
         // favorites, both kept clear of the name.
         let tag = match (is_current, is_favorite) {
             (true, true) => "current \u{2605}",
-            (true, false) => "current",
+            (true, false) => CURRENT_THEME_NOTE,
             (false, true) => "\u{2605}",
             (false, false) => "",
         };
@@ -1681,36 +1826,21 @@ fn theme_picker_overlay_text(
             theme_def,
             sample_col,
             list_top,
-            footer_row.saturating_sub(1),
+            footer_row.saturating_sub(1 + error_rows),
             colors,
         );
     }
 
     write_rule(
         &mut out,
-        footer_row.saturating_sub(1).max(list_top),
+        footer_row.saturating_sub(1 + error_rows).max(list_top),
         cols,
         colors.rule,
     );
-    let hints = footer_hints(
-        &[
-            ("\u{2191}\u{2193}", "Navigate", true),
-            ("Tab", "Filter", true),
-            ("Shift+Tab", "Settings", true),
-            ("Ctrl+F", "Favorite", true),
-            ("Enter", "Save", false),
-            ("Esc", "Cancel", false),
-        ],
-        cols as usize,
-    );
-    write_card_footer(
-        &mut out,
-        footer_row,
-        cols,
-        state.commit_error(),
-        &hints,
-        colors,
-    );
+    if let Some(error) = state.commit_error() {
+        write_error_band(&mut out, footer_row.saturating_sub(1), cols, error, colors);
+    }
+    write_card_footer(&mut out, footer_row, &footer, colors);
     out
 }
 
@@ -1865,10 +1995,17 @@ fn settings_rows_overlay_text(
     sgr_reset(&mut out);
     write_rule(&mut out, 2, cols, colors.rule);
 
-    // Bottom: a rule, two description lines, the footer.
-    let footer_row = rows.saturating_sub(1);
+    // Bottom: a rule, two description lines, the error band while a save
+    // error shows, the footer.
+    let footer = card_footer_lines(state, cols);
+    let footer_row = rows.saturating_sub(footer.len() as u16);
+    let error_rows = if state.commit_error().is_some() {
+        ERROR_BAND_ROWS
+    } else {
+        0
+    };
     let description_rows = 2u16;
-    let description_top = footer_row.saturating_sub(description_rows);
+    let description_top = footer_row.saturating_sub(description_rows + error_rows);
     let bottom_rule = description_top.saturating_sub(1);
     let settings_top = 3u16;
     let visible_cap = bottom_rule.saturating_sub(settings_top).max(1);
@@ -1878,7 +2015,8 @@ fn settings_rows_overlay_text(
         sgr_fg(&mut out, colors.muted);
         out.push_str(&fit_cols(
             &format!(
-                "No settings match \u{201c}{}\u{201d}. Backspace to edit, Tab to show all.",
+                "No settings match \u{201c}{}\u{201d}. Backspace to edit, Tab to show all, \
+                 {FOOTER_KEY_BACKTAB} for Theme.",
                 state.settings_filter()
             ),
             cols as usize - 2,
@@ -1935,9 +2073,22 @@ fn settings_rows_overlay_text(
     } else {
         Some(state.selected_row())
     };
-    let description = described.map_or("", |idx| SettingsRowKind::ALL[idx].description());
+    // A narrow card has no apply-timing column, so the selected row's
+    // timing leads its description instead.
+    let description = match described {
+        Some(idx) if !settings_badge_column(cols) => {
+            let kind = SettingsRowKind::ALL[idx];
+            format!(
+                "{} \u{b7} {}",
+                state.liveness(kind).badge_text(),
+                kind.description()
+            )
+        }
+        Some(idx) => SettingsRowKind::ALL[idx].description().to_string(),
+        None => String::new(),
+    };
     sgr_fg(&mut out, colors.muted);
-    for (i, line) in wrap_cols(description, cols as usize, description_rows as usize)
+    for (i, line) in wrap_cols(&description, cols as usize, description_rows as usize)
         .iter()
         .enumerate()
     {
@@ -1946,22 +2097,17 @@ fn settings_rows_overlay_text(
     }
     sgr_reset(&mut out);
 
-    let hints = footer_hints(
-        &settings_footer_hints(search_active)
-            .iter()
-            .map(|hint| (hint.key, hint.action, hint.optional))
-            .collect::<Vec<_>>(),
-        cols as usize,
-    );
-    write_card_footer(
-        &mut out,
-        footer_row,
-        cols,
-        state.commit_error(),
-        &hints,
-        colors,
-    );
+    if let Some(error) = state.commit_error() {
+        write_error_band(&mut out, footer_row.saturating_sub(1), cols, error, colors);
+    }
+    write_card_footer(&mut out, footer_row, &footer, colors);
     out
+}
+
+/// Whether a Settings card `cols` wide keeps the apply-timing column: below
+/// 60 columns it gives way so values keep their room (SET-1).
+fn settings_badge_column(cols: u16) -> bool {
+    cols >= 60
 }
 
 /// One settings row (R-1/R-3/R-6): the setting's name, its value (with any
@@ -2010,36 +2156,74 @@ fn write_settings_row(
     }
     out.push(' ');
 
-    let label_cols = settings_label_cols();
-    out.push_str(kind.label());
-    out.push_str(&" ".repeat(label_cols.saturating_sub(text_cols(kind.label()))));
+    // SET-1: a narrow card shrinks the name column (names are cut before
+    // values) and drops the apply-timing column.
+    let badge_column = settings_badge_column(cols);
+    let label_cols = settings_label_cols().min((cols as usize * 2 / 5).max(12));
+    out.push_str(&fit_cols(kind.label(), label_cols - 1));
+    out.push_str(
+        &" ".repeat(label_cols.saturating_sub(text_cols(&fit_cols(kind.label(), label_cols - 1)))),
+    );
 
     let editing = selected && !state.settings_search_active();
     let value = format_row_value(kind, &state.rows()[row_idx].draft, editing);
-    // This card is the off-macOS renderer, where a macOS-only setting has no
-    // effect; that outranks any restart note.
-    let reason = if kind.macos_only() {
-        "(macOS only)"
+    // The note that matters most rides beside the value: a value Save
+    // refuses (danger, SET-4), a row Glassmorphism sets (SET-10), then —
+    // this card being the off-macOS renderer, where a macOS-only setting
+    // has no effect — "(macOS only)", then the restart note.
+    let (reason, reason_color) = if state.row_is_invalid(kind) {
+        (INVALID_VALUE_NOTE, colors.danger)
+    } else if state.row_is_glass_managed(kind) {
+        (GLASS_MANAGED_NOTE, colors.muted)
+    } else if kind.macos_only() {
+        ("(macOS only)", colors.muted)
     } else {
-        state.restart_reason(kind).note().unwrap_or("")
+        (
+            state.restart_reason(kind).note().unwrap_or(""),
+            colors.muted,
+        )
     };
-    let value_room = (cols as usize).saturating_sub(2 + label_cols + BADGE_COLS + 3);
+    // Two columns before the value carry SET-2's unsaved dot.
+    let badge_cols = if badge_column { BADGE_COLS + 1 } else { 0 };
+    let value_room = (cols as usize).saturating_sub(2 + label_cols + 2 + badge_cols + 2);
+    if state.row_touched(kind) {
+        out.push_str("\u{25cf} ");
+    } else {
+        out.push_str("  ");
+    }
     if value.trim().is_empty() {
         tint(out, colors.muted);
         out.push_str(&fit_cols("Default", value_room));
         sgr_reset_fg(out);
     } else {
-        let value = fit_cols(&value, value_room);
+        // SET-9: a value being typed keeps its end (and the caret) in view.
+        let value = if editing && value.ends_with('|') {
+            fit_cols_head(&value, value_room)
+        } else {
+            fit_cols(&value, value_room)
+        };
         let used = text_cols(&value);
         out.push_str(&value);
-        if !reason.is_empty() && used + 2 < value_room {
+        // Short of room, a note keeps its first word whole ("invalid")
+        // rather than a cut-off phrase.
+        let room = value_room.saturating_sub(used + 1);
+        let reason = if text_cols(reason) <= room {
+            reason
+        } else {
+            reason.split(' ').next().unwrap_or(reason)
+        };
+        if !reason.is_empty() && text_cols(reason) <= room {
             out.push(' ');
-            tint(out, colors.muted);
-            out.push_str(&fit_cols(reason, value_room - used - 1));
+            tint(out, reason_color);
+            out.push_str(reason);
             sgr_reset_fg(out);
         }
     }
 
+    if !badge_column {
+        sgr_reset(out);
+        return;
+    }
     let liveness = state.liveness(kind);
     let badge = liveness.badge_text();
     // Two columns stay free at the right: a gap and the scroll cue's column.
@@ -2080,9 +2264,11 @@ pub(in crate::app) fn draw_scrollbar_thumbs(
         return;
     }
     ensure_card_pipeline(gpu, surface_format);
-    let style = OverlayStyle::from_theme(active_theme(&gpu.theme, &gpu.preview_theme));
+    let theme = active_theme(&gpu.theme, &gpu.preview_theme);
+    let style = OverlayStyle::from_theme(theme);
+    let (tint, least_opacity) =
+        scrollbar::thumb_ink(rgb_from_rgba(style.muted_fg()), theme.default_bg);
     {
-        let tint = rgb_from_rgba(style.muted_fg());
         let GpuState {
             device,
             queue,
@@ -2141,7 +2327,7 @@ pub(in crate::app) fn draw_scrollbar_thumbs(
             draw_pill(track, opacity);
         }
         if let Some(rect) = scrollbar::thumb(thumb.pane, thumb.scroll, scale, thumb.emphasis) {
-            draw_pill(rect, thumb.emphasis.thumb_opacity());
+            draw_pill(rect, thumb.emphasis.thumb_opacity().max(least_opacity));
         }
     }
 }
@@ -2157,6 +2343,9 @@ pub(in crate::app) fn draw_bell_flash(
     area: PaneRectApp,
 ) {
     ensure_card_pipeline(gpu, surface_format);
+    // A wash of the theme's own foreground: a fixed white one vanished on
+    // light themes (1.00:1 on GitHub Light).
+    let wash = active_theme(&gpu.theme, &gpu.preview_theme).default_fg;
     {
         let GpuState {
             device,
@@ -2169,7 +2358,7 @@ pub(in crate::app) fn draw_bell_flash(
             queue,
             &mut chrome_textures.bell_flash_tex,
             "noa-bell-flash",
-            [255, 255, 255, 56], // ~22% white wash
+            [wash.r, wash.g, wash.b, 56], // ~22% foreground wash
         ) {
             #[cfg(debug_assertions)]
             chrome_textures.record_rebuild();
@@ -2205,4 +2394,68 @@ pub(in crate::app) fn draw_bell_flash(
             selected: false,
         }],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme_settings::tests::settings_init;
+
+    /// The rows `text` draws on a `cols` × `rows` card, as plain text.
+    fn screen(text: &str, cols: u16, rows: u16) -> Vec<String> {
+        let mut term = Terminal::new(GridSize::new(cols, rows));
+        Stream::new().feed(text.as_bytes(), &mut term);
+        FrameSnapshot::from_terminal(&mut term)
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .filter(|cell| !cell.attrs.contains(noa_core::CellAttrs::WIDE_SPACER))
+                    .map(|cell| cell.ch)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    // R-9: in a 40-column pane the card is 32 columns, too narrow for the
+    // required hints on one row; they wrap whole instead of cutting what
+    // Esc discards.
+    #[test]
+    fn a_40_column_pane_keeps_what_esc_discards_readable() {
+        for pane_cols in [40, 38] {
+            let (cols, rows) = theme_settings_card_grid(pane_cols, 24);
+            let mut state = ThemeSettings::open(settings_init());
+            state.adjust(1, std::time::Instant::now());
+            let text = theme_settings_overlay_text(&state, cols, rows, card_colors(&Theme::new()));
+            let lines = screen(&text, cols, rows);
+            let footer = &lines[lines.len() - 2..];
+            assert!(
+                footer
+                    .iter()
+                    .any(|line| line.contains("Esc Discard 1 change")),
+                "{footer:?}"
+            );
+            assert!(
+                footer.iter().any(|line| line.contains("Save")),
+                "{footer:?}"
+            );
+            assert!(
+                footer.iter().all(|line| !line.contains('\u{2026}')),
+                "{footer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hints_that_fit_stay_on_one_row() {
+        let hints = [("Enter", "Save", false), ("Esc", "Cancel", false)];
+        assert_eq!(footer_lines(&hints, 40), vec!["Enter Save   Esc Cancel"]);
+        assert_eq!(
+            footer_lines(&hints, 12),
+            vec!["Enter Save".to_string(), "Esc Cancel".to_string()]
+        );
+    }
 }

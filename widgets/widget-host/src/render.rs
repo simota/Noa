@@ -6,13 +6,14 @@ use std::collections::BTreeSet;
 
 use noa_gpui_core::style::{AlignItems, FlexWrap, Size as LayoutSize, auto, length};
 use noa_gpui_core::styling::{Length, StylePatch};
-use noa_gpui_core::widgets::{Container, Label, Tag, TextArea, TextField, Tone};
+use noa_gpui_core::widgets::{Container, Label, TextArea, TextField, Tone};
 use noa_gpui_core::{Appearance, Paint, PaintCx, Role, Style, Theme, UiTree, Widget, WidgetId};
 use noa_gpui_scene::{Border, Color, Rect};
 use serde_json::{Value, json};
 
 use crate::appearance::{font, space};
 use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::tag::Tag;
 use crate::chrome::text;
 use crate::images::{self, Picture};
 use crate::style;

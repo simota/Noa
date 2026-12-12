@@ -11,6 +11,8 @@ mod style;
 
 #[path = "../../shared/appearance.rs"]
 pub mod appearance;
+#[path = "../../shared/keys.rs"]
+pub mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
     pub mod alert;
@@ -19,5 +21,6 @@ mod chrome {
     pub mod look;
     pub mod readonly;
     pub mod status;
+    pub mod tag;
     pub mod text;
 }

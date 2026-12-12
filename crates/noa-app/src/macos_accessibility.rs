@@ -27,13 +27,103 @@ pub(crate) struct AxPane {
     /// Whether this is the tab's focused pane.
     pub(crate) focused: bool,
     pub(crate) terminal: Option<TerminalHandle>,
+    /// The pane's state words for its accessibility title: the agent's state
+    /// and copy mode ([`ax_status`]).
+    pub(crate) status: Option<std::borrow::Cow<'static, str>>,
+    /// While the search prompt is open on this pane, what it shows: the
+    /// typed query and its result ([`search_ax_summary`]), for the title.
+    pub(crate) search: Option<String>,
+}
+
+/// What copy mode adds to a pane's accessibility title: the mode and that
+/// the view no longer follows output.
+pub(crate) const COPY_MODE_AX_STATE: &str = "copy mode, output held";
+
+/// A pane's state words for its accessibility title: the agent's state word
+/// and copy mode, comma-separated; `None` when neither applies.
+/// Borrowed unless both apply, since this runs on every event-loop pass.
+pub(crate) fn ax_status(
+    agent: Option<&'static str>,
+    copy_mode: Option<&'static str>,
+) -> Option<std::borrow::Cow<'static, str>> {
+    match (agent, copy_mode) {
+        (Some(agent), Some(copy_mode)) => Some(format!("{agent}, {copy_mode}").into()),
+        (one, other) => one.or(other).map(std::borrow::Cow::Borrowed),
+    }
+}
+
+/// The search prompt as the pane's title says it: the query and where the
+/// active match stands, or that nothing matches.
+/// The search prompt as its pane's accessibility title reads it: the query
+/// typed (`typed`) and, once it has been searched (`searched` is the query
+/// the results are for), where the result stands.
+pub(crate) fn search_ax_summary(
+    typed: &str,
+    searched: &str,
+    total: usize,
+    active: Option<usize>,
+) -> String {
+    if typed.is_empty() {
+        return "find".to_string();
+    }
+    if typed != searched {
+        return format!("find \u{201C}{typed}\u{201D}: searching");
+    }
+    match (total, active) {
+        (0, _) => format!("find \u{201C}{typed}\u{201D}: no matches"),
+        (total, Some(index)) => format!("find \u{201C}{typed}\u{201D}: {} of {total}", index + 1),
+        (total, None) => format!("find \u{201C}{typed}\u{201D}: {total} matches"),
+    }
+}
+
+/// Whether `summary` ([`search_ax_summary`]) reports a result rather than a
+/// search still running or an empty prompt.
+pub(crate) fn search_settled(summary: &str) -> bool {
+    summary.contains(": ") && !summary.ends_with(": searching")
+}
+
+/// A pane's accessibility title: its name, then its state, then the search,
+/// each after an em dash, so VoiceOver reads who waits before the search.
+pub(crate) fn pane_ax_title(name: &str, status: Option<&str>, search: Option<&str>) -> String {
+    [Some(name).filter(|name| !name.is_empty()), status, search]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" \u{2014} ")
+}
+
+/// What a pane's accessibility element was last synced to.
+type AxLayout = (
+    u64,
+    Rect,
+    bool,
+    Option<std::borrow::Cow<'static, str>>,
+    Option<String>,
+);
+
+/// `panes` as the layout [`WindowAx::sync`] compares: a change in any of it
+/// (the search the title reads included) re-syncs the elements.
+fn ax_layout(panes: &[AxPane]) -> Vec<AxLayout> {
+    panes
+        .iter()
+        .map(|pane| {
+            (
+                pane.id,
+                pane.rect,
+                pane.focused,
+                pane.status.clone(),
+                pane.search.clone(),
+            )
+        })
+        .collect()
 }
 
 /// The accessibility elements of one tab (native window).
 #[derive(Default)]
 pub(crate) struct WindowAx {
-    /// The `(id, rect, focused)` layout the elements were last synced to.
-    layout: Vec<(u64, Rect, bool)>,
+    /// The `(id, rect, focused, status, search)` layout the elements
+    /// were last synced to.
+    layout: Vec<AxLayout>,
     scale_factor: f64,
     /// Whether a modal overlay card currently covers this window, suppressing
     /// `TerminalAxElement::is_focused` while winit keeps first responder.
@@ -42,6 +132,9 @@ pub(crate) struct WindowAx {
     elements: Vec<(u64, objc2::rc::Retained<imp::TerminalAxElement>)>,
     #[cfg(target_os = "macos")]
     container: Option<objc2::rc::Retained<imp::TerminalAxContainer>>,
+    /// The tab overview's tiles while it is up over this window (PANE-1).
+    #[cfg(target_os = "macos")]
+    pub(crate) overview: crate::macos_overview_ax::OverviewAx,
 }
 
 impl WindowAx {
@@ -55,10 +148,7 @@ impl WindowAx {
         panes: &[AxPane],
         modal_open: bool,
     ) {
-        let layout: Vec<(u64, Rect, bool)> = panes
-            .iter()
-            .map(|pane| (pane.id, pane.rect, pane.focused))
-            .collect();
+        let layout = ax_layout(panes);
         if layout == self.layout
             && scale_factor == self.scale_factor
             && modal_open == self.modal_open
@@ -156,12 +246,15 @@ mod imp {
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    use super::{AxPane, WindowAx, cursor_viewport_row, pane_is_focused};
+    use super::{
+        AxPane, WindowAx, cursor_viewport_row, pane_ax_title, pane_is_focused, search_settled,
+    };
     use crate::macos_applescript::{terminal_contents, terminal_selection};
 
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
         static NSAccessibilityFocusedUIElementChangedNotification: *const AnyObject;
+        static NSAccessibilityTitleChangedNotification: *const AnyObject;
         fn NSAccessibilityPostNotification(element: *mut AnyObject, notification: *const AnyObject);
     }
 
@@ -178,6 +271,8 @@ mod imp {
         /// Weak, so an AX client holding a closed pane's element does not
         /// keep that pane's terminal and scrollback alive.
         terminal: Option<ArcWeak<parking_lot::Mutex<noa_grid::Terminal>>>,
+        status: Option<std::borrow::Cow<'static, str>>,
+        search: Option<String>,
     }
 
     define_class!(
@@ -285,7 +380,11 @@ mod imp {
                         )
                     })
                     .unwrap_or_default();
-                NSString::from_str(&name)
+                let (status, search) = {
+                    let state = self.ivars().borrow();
+                    (state.status.clone(), state.search.clone())
+                };
+                NSString::from_str(&pane_ax_title(&name, status.as_deref(), search.as_deref()))
             }
 
             #[unsafe(method_id(accessibilityValue))]
@@ -435,12 +534,35 @@ mod imp {
                 .map(|(_, element)| element.clone());
             let element = match existing {
                 Some(element) => {
+                    let (retitled, settled_search) = {
+                        let state = element.ivars().borrow();
+                        let settled = (state.search != pane.search)
+                            .then(|| pane.search.as_deref().filter(|s| search_settled(s)))
+                            .flatten()
+                            .map(str::to_string);
+                        (
+                            state.status != pane.status || state.search != pane.search,
+                            settled,
+                        )
+                    };
                     {
                         let mut state = element.ivars().borrow_mut();
                         state.frame = frame;
                         state.focused = pane.focused;
                         state.modal_open = modal_open;
                         state.terminal = terminal(pane);
+                        state.status = pane.status.clone();
+                        state.search = pane.search.clone();
+                    }
+                    if retitled {
+                        // SAFETY: reading AppKit's static notification name.
+                        post(&element, unsafe { NSAccessibilityTitleChangedNotification });
+                    }
+                    // The keyboard stays on the pane while the prompt is
+                    // typed into, so a new result is spoken, not only
+                    // retitled; "searching" steps are not.
+                    if let Some(summary) = settled_search {
+                        crate::macos_sidebar_ax::announce(&summary);
                     }
                     element
                 }
@@ -453,6 +575,8 @@ mod imp {
                         modal_open,
                         container: Weak::new(container_object),
                         terminal: terminal(pane),
+                        status: pane.status.clone(),
+                        search: pane.search.clone(),
                     },
                 ),
             };
@@ -470,6 +594,21 @@ mod imp {
         }
         ax.elements = elements;
         true
+    }
+
+    /// Post `notification` for `element` (a no-op when AppKit lacks the
+    /// constant).
+    fn post(element: &TerminalAxElement, notification: *const AnyObject) {
+        let ptr = (element as *const TerminalAxElement)
+            .cast_mut()
+            .cast::<AnyObject>();
+        // SAFETY: main thread; `element` is a live `TerminalAxElement` and
+        // `notification` is one of AppKit's static notification names.
+        unsafe {
+            if !notification.is_null() {
+                NSAccessibilityPostNotification(ptr, notification);
+            }
+        }
     }
 
     pub(super) fn set_modal_open(ax: &WindowAx, modal_open: bool) {
@@ -504,6 +643,65 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PANE-1: the pane title says who waits (agent state, copy mode) before
+    // the search, and the search names its query and match position.
+    #[test]
+    fn pane_title_carries_state_then_search() {
+        assert_eq!(
+            ax_status(Some("approval needed"), Some(COPY_MODE_AX_STATE)).as_deref(),
+            Some("approval needed, copy mode, output held")
+        );
+        assert_eq!(ax_status(None, None), None);
+        assert_eq!(
+            search_ax_summary("foo", "foo", 12, Some(2)),
+            "find \u{201C}foo\u{201D}: 3 of 12"
+        );
+        assert_eq!(
+            search_ax_summary("foo", "foo", 0, None),
+            "find \u{201C}foo\u{201D}: no matches"
+        );
+        assert_eq!(search_ax_summary("", "", 0, None), "find");
+        assert_eq!(
+            pane_ax_title("claude", Some("approval needed"), Some("find")),
+            "claude \u{2014} approval needed \u{2014} find"
+        );
+        assert_eq!(pane_ax_title("", Some("error"), None), "error");
+        assert_eq!(pane_ax_title("zsh", None, None), "zsh");
+    }
+
+    fn searching(summary: &str) -> AxPane {
+        AxPane {
+            id: 1,
+            rect: Rect::new(0, 0, 10, 10),
+            focused: true,
+            terminal: None,
+            status: None,
+            search: Some(summary.to_string()),
+        }
+    }
+
+    // R-11: a new query or a step from 1 of 12 to 2 of 12 changes the layout
+    // the elements are synced against (so the title is re-posted), and the
+    // summary follows the typed query, saying when it is not searched yet.
+    #[test]
+    fn a_search_step_or_a_new_query_resyncs_the_title() {
+        let first = search_ax_summary("foo", "foo", 12, Some(0));
+        let second = search_ax_summary("foo", "foo", 12, Some(1));
+        assert_ne!(
+            ax_layout(&[searching(&first)]),
+            ax_layout(&[searching(&second)])
+        );
+        let typing = search_ax_summary("food", "foo", 12, Some(1));
+        assert_eq!(typing, "find \u{201C}food\u{201D}: searching");
+        assert!(!search_settled(&typing));
+        assert!(search_settled(&second));
+        assert!(!search_settled(&search_ax_summary("", "", 0, None)));
+        assert_ne!(
+            ax_layout(&[searching(&second)]),
+            ax_layout(&[searching(&typing)])
+        );
+    }
 
     #[test]
     fn pane_frame_scale_boundaries() {

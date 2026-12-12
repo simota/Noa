@@ -157,8 +157,9 @@ fn severity(status: Status) -> u8 {
     }
 }
 
-/// The glyph and colour of a cell; `None` where the screen was not read.
-fn shade(bucket: Bucket) -> Option<(&'static str, Rgb)> {
+/// The glyph of a cell, its ink and how many sevenths of that ink's light
+/// it is drawn in; `None` where the screen was not read.
+fn shade(bucket: Bucket) -> Option<(&'static str, Ink, usize)> {
     let status = bucket.status.filter(|_| bucket.reads > 0)?;
     let level = match bucket.changes * 4 / bucket.reads {
         _ if bucket.changes == 0 => 0,
@@ -169,17 +170,21 @@ fn shade(bucket: Bucket) -> Option<(&'static str, Rgb)> {
     };
     const GLYPHS: [&str; 5] = ["░", "░", "▒", "▓", "█"];
     Some(match severity(status) {
-        2 => (GLYPHS[level], RED),
-        1 => (GLYPHS[level], ORANGE),
-        _ if level == 0 => ("·", BORDER),
-        _ => (GLYPHS[level], green(level)),
+        2 => (GLYPHS[level], RED, FULL),
+        1 => (GLYPHS[level], ORANGE, FULL),
+        _ if level == 0 => ("·", BORDER, FULL),
+        _ => (GLYPHS[level], GREEN, level + 3),
     })
 }
 
-fn green(level: usize) -> Rgb {
-    let Rgb(r, g, b) = GREEN;
-    let scale = |part: u8| (usize::from(part) * (level + 3) / 7) as u8;
-    Rgb(scale(r), scale(g), scale(b))
+/// An ink at its own light.
+const FULL: usize = 7;
+
+/// `ink` at `sevenths` of its light: the quieter a cell, the darker.
+fn dimmed(ink: Ink, sevenths: usize) -> Rgb {
+    let Rgb { r, g, b } = ink_rgb(ink);
+    let scale = |part: u8| (usize::from(part) * sevenths / FULL) as u8;
+    Rgb::new(scale(r), scale(g), scale(b))
 }
 
 fn quiet_text(span: Duration, at_least: bool, lang: Lang) -> String {
@@ -248,7 +253,9 @@ fn render(board: &Board, cols: usize, rows: usize, now: Instant) -> Vec<String> 
         line.plain(" ");
         for bucket in board.activity.cells(worker.pane(), now, per, width) {
             match shade(bucket) {
-                Some((glyph, color)) => line.fg(board.ink(color), glyph),
+                Some((glyph, color, sevenths)) => {
+                    line.rgb(dimmed(board.ink(color), sevenths), glyph)
+                }
                 None => line.plain(" "),
             };
         }
@@ -280,10 +287,10 @@ fn legend(lang: Lang, cols: usize) -> Vec<String> {
     keys.plain(" ")
         .fg(BORDER, "·")
         .fg(DIM, lang.pick(" 静か  ", " Quiet  "))
-        .fg(green(1), "░")
-        .fg(green(2), "▒")
-        .fg(green(3), "▓")
-        .fg(green(4), "█")
+        .rgb(dimmed(GREEN, 4), "░")
+        .rgb(dimmed(GREEN, 5), "▒")
+        .rgb(dimmed(GREEN, 6), "▓")
+        .rgb(dimmed(GREEN, FULL), "█")
         .fg(DIM, lang.pick(" 活動  ", " Active  "))
         .fg(ORANGE, "░▓")
         .fg(DIM, lang.pick(" 対応待ち  ", " Wait  "))
@@ -369,7 +376,7 @@ mod tests {
         let cells = board.activity.cells(2, now, 1, 10);
         let drawn: String = cells
             .iter()
-            .map(|cell| shade(*cell).map_or(" ", |(glyph, _)| glyph))
+            .map(|cell| shade(*cell).map_or(" ", |(glyph, ..)| glyph))
             .collect();
         assert_eq!(drawn, "  ████····");
     }
@@ -381,8 +388,8 @@ mod tests {
             changes,
             status: Some(status),
         };
-        let hue = |b| shade(b).map(|(glyph, Rgb(r, g, b))| (glyph, (r, g, b)));
-        let rgb = |Rgb(r, g, b)| (r, g, b);
+        let hue = |b| shade(b).map(|(glyph, ink, sevenths)| (glyph, dimmed(ink, sevenths)));
+        let rgb = |ink| ink_rgb(ink);
         assert_eq!(hue(bucket(Status::Permission, 0)), Some(("░", rgb(ORANGE))));
         assert_eq!(hue(bucket(Status::Error, 4)), Some(("█", rgb(RED))));
         assert_eq!(hue(bucket(Status::Running, 0)), Some(("·", rgb(BORDER))));

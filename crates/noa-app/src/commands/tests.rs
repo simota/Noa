@@ -704,6 +704,8 @@ fn keybind_parser_rejects_missing_or_unknown_key() {
 fn agent_workflow_actions_round_trip_and_next_notification_has_a_shortcut() {
     for (action, command) in [
         ("session.next-notification", AppCommand::NextNotification),
+        ("session.rename", AppCommand::RenameSession),
+        ("approval-panel.show", AppCommand::ShowApprovalPanel),
         ("agent.compose-prompt", AppCommand::ComposePrompt),
         ("terminal.read-output", AppCommand::ReadOutput),
     ] {
@@ -1231,7 +1233,7 @@ fn agent_usage_open_round_trips() {
     );
     assert_eq!(
         crate::command_palette::command_category(command),
-        crate::command_palette::CommandCategory::View
+        crate::command_palette::CommandCategory::Agents
     );
 }
 
@@ -1248,7 +1250,7 @@ fn the_review_widget_is_addressable_by_action_and_menu_id() {
     );
     assert_eq!(
         crate::command_palette::command_category(command),
-        crate::command_palette::CommandCategory::View
+        crate::command_palette::CommandCategory::Agents
     );
 }
 
@@ -1265,7 +1267,7 @@ fn ac28_the_tasks_widget_is_addressable_by_action_and_menu_id() {
     );
     assert_eq!(
         crate::command_palette::command_category(command),
-        crate::command_palette::CommandCategory::View
+        crate::command_palette::CommandCategory::Agents
     );
 }
 
@@ -1282,7 +1284,7 @@ fn scaffold_is_addressable_by_action_and_menu_id() {
     );
     assert_eq!(
         crate::command_palette::command_category(command),
-        crate::command_palette::CommandCategory::View
+        crate::command_palette::CommandCategory::Agents
     );
 }
 
@@ -1299,7 +1301,7 @@ fn workflow_is_addressable_by_action_and_menu_id() {
     );
     assert_eq!(
         crate::command_palette::command_category(command),
-        crate::command_palette::CommandCategory::View
+        crate::command_palette::CommandCategory::Agents
     );
 }
 
@@ -1316,7 +1318,7 @@ fn ember_is_addressable_without_changing_the_mascot_toggle() {
     );
     assert_eq!(
         crate::command_palette::command_category(command),
-        crate::command_palette::CommandCategory::View
+        crate::command_palette::CommandCategory::Agents
     );
     assert_eq!(
         AppCommand::from_action_name("ember.toggle"),
@@ -1358,6 +1360,6 @@ fn the_verify_widget_is_addressable_by_action_and_menu_id() {
     );
     assert_eq!(
         crate::command_palette::command_category(command),
-        crate::command_palette::CommandCategory::View
+        crate::command_palette::CommandCategory::Agents
     );
 }

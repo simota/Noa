@@ -65,7 +65,6 @@ pub(super) struct Planning {
     pub nav_host: WidgetId,
     pub properties_host: WidgetId,
     pub toolbar_host: WidgetId,
-    pub palette_button: WidgetId,
     pub nav_controls: Controls,
     pub row_controls: Controls,
     pub properties_controls: Controls,
@@ -79,6 +78,9 @@ pub(super) struct Planning {
     bulk_status: Option<WidgetId>,
     bulk_priority: Option<WidgetId>,
     sort_control: Option<WidgetId>,
+    /// In a narrow window, where the sidebar is hidden: the smart lists as
+    /// a menu in the filter line, with each one's key.
+    nav_popup: Option<(WidgetId, Vec<String>)>,
     active_palette: Option<(WidgetId, Vec<Command>)>,
     save_form: Option<(WidgetId, WidgetId, WidgetId)>,
     preferences_dirty: bool,
@@ -91,7 +93,6 @@ impl Planning {
         nav_host: WidgetId,
         properties_host: WidgetId,
         toolbar_host: WidgetId,
-        palette_button: WidgetId,
     ) -> Self {
         let (workspace, notice) = match feed.workspace_path() {
             Some(path) => match Workspace::open(path) {
@@ -114,7 +115,6 @@ impl Planning {
             nav_host,
             properties_host,
             toolbar_host,
-            palette_button,
             nav_controls: Controls::default(),
             row_controls: Controls::default(),
             properties_controls: Controls::default(),
@@ -128,6 +128,7 @@ impl Planning {
             bulk_status: None,
             bulk_priority: None,
             sort_control: None,
+            nav_popup: None,
             active_palette: None,
             save_form: None,
             preferences_dirty: false,
@@ -341,7 +342,7 @@ impl Tasks {
             ("triage", "未仕分け"),
             ("active", "アクティブ"),
             ("backlog", "バックログ"),
-            ("review", "レビュー待ち"),
+            ("review", Workflow::InReview.label()),
             ("done", "完了・キャンセル"),
             ("pinned", "ピン留め"),
         ] {
@@ -464,12 +465,67 @@ impl Tasks {
             .find(|e| e.key == self.planning.section)
             .map(|e| e.label.as_str())
             .unwrap_or("すべてのタスク");
-        self.tree.insert(
+        self.planning.nav_popup = None;
+        if self.narrow {
+            let at = entries
+                .iter()
+                .position(|e| e.key == self.planning.section)
+                .unwrap_or(0);
+            let popup = self.tree.insert(
+                Some(host),
+                PopUpButton::new(
+                    entries
+                        .iter()
+                        .map(|e| format!("{} · {} 件", e.label, e.count)),
+                )
+                .selected_index(at)
+                .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
+            );
+            self.tree.set_accessible_label(popup, "スマートリスト");
+            let keys = entries.iter().map(|e| e.key.clone()).collect();
+            self.planning.nav_popup = Some((popup, keys));
+        }
+        let total = self.planning_cards(false).len();
+        let section = (!self.narrow).then_some(label);
+        let hidden = total.saturating_sub(visible.len());
+        let (count, reason) = count_line(section, total, visible.len(), self.left_out(hidden));
+        // The smart lists' menu says the count already.
+        let said = self.narrow
+            && reason.is_none()
+            && entries
+                .iter()
+                .any(|e| e.key == self.planning.section && e.count == total);
+        let count_label = self.tree.insert(
             Some(host),
-            Label::new(format!("{label} · {} 件", visible.len()))
+            Label::new(count.clone())
                 .font_size(crate::appearance::font(12.0))
                 .weight(crate::chrome::text::STRONG),
         );
+        match reason {
+            Some(reason) => {
+                self.tree
+                    .set_accessible_label(count_label, format!("{count}（{reason}）"));
+                let slot = self.tree.insert(
+                    Some(host),
+                    Container::new(noa_gpui_core::Style {
+                        flex_shrink: 1.0,
+                        min_size: noa_gpui_core::style::Size {
+                            width: noa_gpui_core::style::length(0.0),
+                            height: noa_gpui_core::style::auto(),
+                        },
+                        ..Default::default()
+                    }),
+                );
+                self.tree.insert(
+                    Some(slot),
+                    crate::chrome::text::Text::Note
+                        .label(reason)
+                        .truncation(noa_gpui_core::widgets::Truncation::Tail),
+                );
+            }
+            None => self.tree.set_accessible_label(count_label, count),
+        }
+        self.tree.set_hidden(count_label, said);
         if !self.planning.checked.is_empty() {
             self.tree.insert(
                 Some(host),
@@ -518,11 +574,18 @@ impl Tasks {
                     .control_size(crate::chrome::controls::control_size(ControlSize::Small)),
             ),
         );
+        if let Some(sort) = self.planning.sort_control {
+            self.tree.set_accessible_label(sort, "並び順");
+        }
         if self.planning.workspace.can_undo() {
             let undo = self.tree.insert(
                 Some(host),
-                Button::new("取り消す").control_size(ControlSize::Small),
+                Button::new("取り消す")
+                    .control_size(ControlSize::Small)
+                    .tooltip("最後のプロパティ変更を取り消す (⌘Z)"),
             );
+            self.tree
+                .set_accessible_label(undo, "最後のプロパティ変更を取り消す");
             self.planning.toolbar_actions.push((undo, Command::Undo));
         }
     }
@@ -556,6 +619,26 @@ impl Tasks {
             self.planning.properties_host,
             !shown || self.detail.is_none(),
         );
+    }
+
+    /// Which tasks the current layout shows of those the filters let
+    /// through, when it leaves `hidden` of them out.
+    fn left_out(&self, hidden: usize) -> String {
+        match self.layout {
+            Layout::Board => format!(
+                "{} 日より前の完了 {hidden} 件はリストで表示",
+                super::DONE_DAYS
+            ),
+            Layout::Timeline => format!(
+                "直近 {} 日に実行・完了したもの",
+                super::views::TIMELINE_DAYS
+            ),
+            Layout::Calendar if self.calendar_undated => {
+                "この月の予定・実績と、期限のない未完了".to_owned()
+            }
+            Layout::Calendar => "この月の予定・実績（期限なしは見出しのボタンから）".to_owned(),
+            Layout::List => "表示中の行".to_owned(),
+        }
     }
 
     pub(super) fn mark_preferences_dirty(&mut self) {
@@ -611,6 +694,7 @@ impl Tasks {
         self.filter.source = None;
         self.filter.label = None;
         self.selected = None;
+        self.offscreen = None;
         if let Some(id) = section.strip_prefix("saved:")
             && let Some(view) = self
                 .planning
@@ -926,10 +1010,6 @@ impl Tasks {
             return true;
         }
         if message.downcast_ref::<ButtonClicked>().is_some() {
-            if message.source == self.planning.palette_button {
-                self.open_commands(None);
-                return true;
-            }
             if let Some((_, command)) = self
                 .planning
                 .toolbar_actions
@@ -942,6 +1022,17 @@ impl Tasks {
             }
         }
         if let Some(SelectionChanged(index)) = message.downcast_ref::<SelectionChanged>() {
+            if let Some((popup, keys)) = &self.planning.nav_popup
+                && *popup == message.source
+            {
+                if let Some(key) = keys.get(*index).cloned() {
+                    self.navigate(&key, text);
+                    if let Some((popup, _)) = &self.planning.nav_popup {
+                        self.tree.set_focus(Some(*popup));
+                    }
+                }
+                return true;
+            }
             if self.planning.sort_control == Some(message.source) {
                 if let Some(sort) = Sort::ALL.get(*index) {
                     self.run_command(Command::Sort(*sort), text);
@@ -1065,7 +1156,7 @@ impl Tasks {
         true
     }
 
-    fn open_commands(&mut self, only: Option<&str>) {
+    pub(super) fn open_commands(&mut self, only: Option<&str>) {
         let mut entries = Vec::new();
         let mut add = |label: String, keywords: &str, command: Command| {
             entries.push((PaletteCommand::new(label).keywords(keywords), command));
@@ -1273,13 +1364,15 @@ impl Tasks {
                 self.rebuild(text);
             }
             Command::ToggleSidebar => {
-                self.toggle_sidebar();
+                self.toggle_sidebar(text);
             }
-            Command::Help => {
-                self.own_notice = Some("⌘/Ctrl K: 操作検索 · C/N: 新規 · J/K: 移動 · S: 状態 · P: 優先度 · E: 属性 · Space: 複数選択 · X: 実行 · R: 再取得 · ⌘/Ctrl Z: 取り消し · 検索 is:ready is:waiting has:dependencies due:today due:overdue due:none due:>=2026-01-01 · -語句で除外".into());
-                self.show_notice();
-            }
+            Command::Help => self.show_help(),
         }
+    }
+
+    pub(super) fn show_help(&mut self) {
+        self.own_notice = Some("⌘/Ctrl K: 操作検索 · C/N: 新規 · J/K: 移動 · S: 状態 · P: 優先度 · E: 属性 · Space: 複数選択 · X: 実行 · D: 完了にする / 再開 · O: GitHub で開く · A: 関連を追加 · R: 再取得 · ⌘/Ctrl B: サイドバー · ⌘/Ctrl Z: 取り消し · V: 表示形式 · [ / ]: 前の月 / 次の月 · Esc: 閉じる · 検索 is:ready is:waiting has:dependencies due:today due:overdue due:none due:>=2026-01-01 · -語句で除外".into());
+        self.show_notice();
     }
 
     fn move_task(&mut self, by: isize, text: &mut TextStore) {
@@ -1373,6 +1466,26 @@ impl Tasks {
             self.planning.workspace.data(),
         )
     }
+}
+
+/// The filter line's count: how many tasks the section and the filters
+/// let through, and, when the layout shows fewer, how many it shows and
+/// which ones (the board leaves old done tasks to the list; the timeline
+/// and the calendar show dated ones).
+fn count_line(
+    section: Option<&str>,
+    total: usize,
+    shown: usize,
+    reason: String,
+) -> (String, Option<String>) {
+    let section = section.map_or_else(String::new, |s| format!("{s} · "));
+    if shown >= total {
+        return (format!("{section}{total} 件"), None);
+    }
+    (
+        format!("{section}{total} 件中 {shown} 件を表示"),
+        Some(reason),
+    )
 }
 
 fn query_context<'a>(task: &Task, graph: &TaskGraph<'_>, today: &'a str) -> QueryContext<'a> {

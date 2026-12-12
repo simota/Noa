@@ -15,21 +15,25 @@ use noa_gpui_core::style::{AlignItems, Rect as LayoutRect, Size as LayoutSize, a
 use noa_gpui_core::text_edit::TextEditor;
 use noa_gpui_core::widget::{MeasureCx, PaintCx, Widget};
 use noa_gpui_core::widgets::{
-    Button, Container, ControlSize, DisclosureGroup, Label, ScrollView, Tag, TagStyle, TextArea,
-    TextField, Tone, Truncation,
+    Container, ControlSize, DisclosureGroup, Label, ScrollView, TagStyle, TextArea, TextField,
+    Tone, Truncation,
 };
 use noa_gpui_core::{Key, MeasureInput, Modifiers, Role, Style, UiTree, WidgetId, accesskit};
 use noa_gpui_scene::{Point, Size};
 use noa_gpui_text::TextStore;
 
+use crate::chrome::destructive;
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::look::state_mark;
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 use crate::fleet::{Phase, State, Worker, minutes_text};
 
 use super::graph::mark;
-use super::list::{NO_TASK, RowAction, qualifiers, status_look, time_text};
-use super::style::{caption, fill_remaining, gap, phase_color, set_label, spacer};
+use super::list::{
+    END_PANE, END_PANE_ARMED, KEEP_PANE, NO_TASK, RowAction, qualifiers, status_look, time_text,
+};
+use super::style::{caption, fill_remaining, gap, phase_mark, set_label, spacer};
 use super::{Feed, Pulse, Registry};
 use crate::live::Link;
 
@@ -47,6 +51,10 @@ pub(super) const NEEDS_CONTROL: &str = "ペインへ移動するには Noa の s
 pub(super) const NEEDS_INPUT: &str = "送信するには Noa の server-scopes に input が必要です（例: server-scopes = read,control,input）";
 /// What the drawer and the notice line say of a worker whose pane is gone.
 pub(super) const CLOSED_PANE: &str = "ペインは閉じています（ctl の記録から表示）";
+/// The button that closes the drawer (the pane stays: that is ペインを終了).
+pub(super) const CLOSE_DETAIL: &str = "詳細を閉じる";
+/// The same, where the drawer took the list's place.
+pub(super) const BACK_TO_LIST: &str = "一覧に戻る";
 /// The button that opens the Repo Browser on the worker's worktree.
 pub(super) const DIFF: &str = "差分を見る";
 pub(super) const CLOSED_SEND_GUARD: &str = "ペインは閉じているため送信できません";
@@ -106,14 +114,14 @@ const NOT_REGULAR: &str = "通常のファイルではありません";
 
 /// The drawer's interactive controls.
 pub(super) struct DrawerButtons {
-    /// 開く (承認画面へ for an approval) and ペインを閉じる; neither for a
+    /// 開く (承認画面へ for an approval) and ペインを終了; neither for a
     /// closed worker.
     pub(super) open: Option<WidgetId>,
     /// 入力する, for a worker waiting for input.
     pub(super) start_send: Option<WidgetId>,
     pub(super) close_pane: Option<WidgetId>,
-    /// まとめて閉じる, when the filter shows ended workers.
-    pub(super) close_ended: Option<WidgetId>,
+    /// 取消 beside ペインを終了 while it waits for the press that confirms it.
+    pub(super) keep_pane: Option<WidgetId>,
     /// 差分を見る, when the worker's cwd is known.
     pub(super) diff: Option<WidgetId>,
     pub(super) close: WidgetId,
@@ -380,7 +388,7 @@ impl FitTag {
     }
 
     fn make(&self, text: &str) -> Tag {
-        Tag::new(text).tone(self.tone).style(self.look)
+        Tag::styled(text, self.look).tone(self.tone)
     }
 
     /// How wide `text` is as this tag.
@@ -577,10 +585,9 @@ pub(super) struct DrawerInput<'a> {
     pub(super) multiline: bool,
     pub(super) send_caret: usize,
     pub(super) confirm_close: bool,
-    /// How many ended workers the filter shows (a bulk close's targets),
-    /// and whether a first press armed their close; `None` when there are
-    /// none.
-    pub(super) close_ended: Option<(usize, bool)>,
+    /// Whether the drawer takes the list's place (a narrow window): its
+    /// close then says it goes back to the list.
+    pub(super) in_place_of_list: bool,
     /// Whether 指示と画面ログ and 実行情報 are expanded (`DISCLOSURES`).
     pub(super) expanded: [bool; 2],
 }
@@ -600,12 +607,12 @@ fn small_button(tree: &mut UiTree, parent: WidgetId, label: &str, emphasis: Emph
 }
 
 fn arming_button(tree: &mut UiTree, parent: WidgetId, label: &str, armed: bool) -> WidgetId {
-    tree.insert(
+    let button = tree.insert(
         Some(parent),
-        Button::new(label)
-            .control_size(ControlSize::Small)
-            .selected(armed),
-    )
+        destructive::button(label).control_size(ControlSize::Small),
+    );
+    destructive::set_armed(tree, button, armed);
+    button
 }
 
 /// A collapsible part of the drawer: a box like a section's holding a
@@ -634,8 +641,8 @@ fn disclosure(tree: &mut UiTree, parent: WidgetId, title: &str, expanded: bool) 
 /// Fills the drawer overlay `root` for `input.worker`, its result file
 /// shown as `input.preview` when one was read (dashboard-worker-list AC9):
 /// the head (mark, label, kind), then 状態, 操作, 結果・差分, and the
-/// collapsed 指示と画面ログ and 実行情報; まとめて閉じる, 引継ぎ and 閉じる stay
-/// below the scrolling content. What time changes registers `Pulse::Drawer` in
+/// collapsed 指示と画面ログ and 実行情報; 引継ぎ and 詳細を閉じる stay below
+/// the scrolling content. What time changes registers `Pulse::Drawer` in
 /// `reg.pulses`, each label with its [`Slot`].
 pub(super) fn build(
     tree: &mut UiTree,
@@ -651,7 +658,7 @@ pub(super) fn build(
         multiline,
         send_caret,
         confirm_close,
-        close_ended,
+        in_place_of_list,
         expanded,
     } = input;
     let pane = worker.pane;
@@ -675,7 +682,7 @@ pub(super) fn build(
             .align_items(AlignItems::CENTER)
             .gap(crate::appearance::space(8.0)),
     );
-    let (symbol, color) = mark(worker);
+    let (symbol, color) = mark(tree.theme(), worker);
     tree.insert(
         Some(head),
         Label::new(symbol)
@@ -737,10 +744,12 @@ pub(super) fn build(
     muted_line(tree, state, &parent, 2);
 
     // 2. 操作: the row's action where it does more than this drawer shows
-    // (承認画面へ in place of 開く, 入力する), 開く, ペインを閉じる, and the
-    // send field with its guards and hints.
+    // (承認画面へ in place of 開く, 入力する), 開く, the send field with its
+    // guards and hints, and last, on a row of its own away from 開く,
+    // ペインを終了.
     let actions = section(tree, scroll, "操作");
     let (mut open, mut start_send, mut close_pane) = (None, None, None);
+    let mut keep_pane = None;
     let mut multiline_button = None;
     if worker.is_closed() {
         muted_line(tree, actions, CLOSED_PANE, 2);
@@ -765,12 +774,6 @@ pub(super) fn build(
             Emphasis::Normal
         };
         open = Some(small_button(tree, row, open_label, emphasis));
-        let close_label = if confirm_close {
-            "本当に閉じる"
-        } else {
-            "ペインを閉じる"
-        };
-        close_pane = Some(arming_button(tree, row, close_label, confirm_close));
         if !multiline && worker.state != State::Permission {
             multiline_button = Some(small_button(tree, row, "複数行で編集", Emphasis::Normal));
         }
@@ -846,6 +849,29 @@ pub(super) fn build(
         }
         (Some(field), Some(send))
     };
+    if !worker.is_closed() {
+        let row = tree.insert(
+            Some(actions),
+            Container::row()
+                .align_items(AlignItems::CENTER)
+                .gap(crate::appearance::space(6.0)),
+        );
+        spacer(tree, row);
+        let label = if confirm_close {
+            END_PANE_ARMED
+        } else {
+            END_PANE
+        };
+        let id = arming_button(tree, row, label, confirm_close);
+        let name = one_line(&worker.label);
+        tree.set_accessible_label(id, format!("{name} の{label}"));
+        close_pane = Some(id);
+        if confirm_close {
+            let keep = small_button(tree, row, KEEP_PANE, Emphasis::Quiet);
+            tree.set_accessible_label(keep, format!("{name} のペイン終了を{KEEP_PANE}"));
+            keep_pane = Some(keep);
+        }
+    }
 
     // 3. 結果・差分: the result file and 差分を見る.
     let results = section(tree, scroll, "結果・差分");
@@ -916,7 +942,7 @@ pub(super) fn build(
                 } else {
                     one_line(&shown)
                 })
-                .font_size(crate::appearance::font(11.0))
+                .font_size(crate::appearance::font(12.0))
                 .wrap(true),
             );
         }
@@ -1003,31 +1029,13 @@ pub(super) fn build(
             Container::row()
                 .width(10.0)
                 .height(10.0)
-                .background(phase_color(phase))
+                .background(phase_mark(tree.theme(), phase))
                 .radius(2.0),
         );
         time_label(tree, row, &text);
         tree.set_hidden(row, !shown);
         pulse(reg, row, Slot::Phase(phase));
     }
-
-    // The bulk close acts on the filter's workers, not this one: a row of
-    // its own above the drawer's 閉じる.
-    let close_ended = close_ended.map(|(count, armed)| {
-        let row = tree.insert(
-            Some(root),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(8.0)),
-        );
-        spacer(tree, row);
-        let label = if armed {
-            format!("本当にまとめて閉じる（{count} 件）")
-        } else {
-            format!("完了・失敗をまとめて閉じる（{count} 件）")
-        };
-        arming_button(tree, row, &label, armed)
-    });
 
     // Both actions stay reachable while reading long instructions or
     // results; they add no rows to the worker's scrolling details.
@@ -1048,12 +1056,17 @@ pub(super) fn build(
     );
     let handoff = small_button(tree, buttons, "引継ぎを作成…", Emphasis::Normal);
     spacer(tree, buttons);
-    let close = small_button(tree, buttons, "閉じる", Emphasis::Normal);
+    let close_label = if in_place_of_list {
+        BACK_TO_LIST
+    } else {
+        CLOSE_DETAIL
+    };
+    let close = small_button(tree, buttons, close_label, Emphasis::Normal);
     DrawerButtons {
         open,
         start_send,
         close_pane,
-        close_ended,
+        keep_pane,
         diff,
         close,
         result,
@@ -1142,7 +1155,7 @@ fn screen_tail(
             tree.insert(
                 Some(screen),
                 Label::new(one_line(line))
-                    .font_size(crate::appearance::font(11.0))
+                    .font_size(crate::appearance::font(12.0))
                     .font_family("monospace")
                     .truncation(Truncation::Tail),
             );
@@ -1179,7 +1192,7 @@ fn result_section(
                 tree.insert(
                     Some(body),
                     Label::new(one_line(line))
-                        .font_size(crate::appearance::font(11.0))
+                        .font_size(crate::appearance::font(12.0))
                         .font_family("monospace")
                         .wrap(true),
                 );

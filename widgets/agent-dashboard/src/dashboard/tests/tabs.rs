@@ -164,7 +164,7 @@ fn the_analysis_switch_reaches_every_analysis_tab() {
 /// The grouping control orders the analysis views only: it is in their
 /// row, never in the header or the list.
 #[test]
-fn the_grouping_control_exists_only_in_analysis_tabs() {
+fn the_grouping_control_exists_only_on_the_timeline() {
     let (mut dashboard, mut text) = laid_out(Grouping::Orchestrator);
     let grouping_titles: Vec<String> = Grouping::ALL.iter().map(|g| g.title().into()).collect();
     let groupings = |dashboard: &Dashboard| -> Vec<WidgetId> {
@@ -184,14 +184,24 @@ fn the_grouping_control_exists_only_in_analysis_tabs() {
         "a grouping control on 一覧"
     );
     assert!(!caption(&dashboard), "グループ on 一覧");
-    for tab in Tab::ANALYSIS {
+    // The grouping orders the タイムライン's lanes only: 統計 and マップ do
+    // not offer what would change nothing there.
+    for tab in [Tab::Analytics, Tab::MindMap] {
         show_tab(&mut dashboard, &mut text, tab);
-        let control = dashboard.registry.grouping_control.expect("グループ");
-        assert_eq!(groupings(&dashboard), [control], "{tab:?}");
-        assert!(caption(&dashboard), "{tab:?}");
-        let row = dashboard.tree.children(dashboard.body)[0];
-        assert_eq!(dashboard.tree.parent(control), Some(row), "{tab:?}");
+        assert!(dashboard.registry.grouping_control.is_none(), "{tab:?}");
+        assert!(groupings(&dashboard).is_empty(), "{tab:?}");
     }
+    show_tab(&mut dashboard, &mut text, Tab::Timeline);
+    let control = dashboard.registry.grouping_control.expect("グループ");
+    assert_eq!(groupings(&dashboard), [control]);
+    assert!(caption(&dashboard));
+    let scale = dashboard.registry.scale_control.unwrap();
+    let group = dashboard.tree.parent(control).unwrap();
+    assert_eq!(
+        dashboard.tree.parent(group),
+        dashboard.tree.parent(scale),
+        "beside the scale"
+    );
     // It still groups: the last segment.
     let control = dashboard.registry.grouping_control.unwrap();
     pick_segment(&mut dashboard, &mut text, control, Grouping::ALL.len() - 1);
@@ -282,8 +292,8 @@ fn mindmap_switches_axes_and_detects_branch_conflict_and_opens_drawer_on_click()
     dashboard.change_view(view, &mut text);
     dashboard.prepare(window(), &mut text);
     let labels = labels_under(&dashboard.tree, dashboard.body);
-    assert!(labels.iter().any(|l| l == "判断待ち"));
-    assert!(labels.iter().any(|l| l == "作業中"));
+    assert!(labels.iter().any(|l| l == "承認・入力待ち"));
+    assert!(labels.iter().any(|l| l == "実行中"));
 }
 
 #[test]
@@ -307,7 +317,7 @@ fn gantt_computes_concurrency_and_switches_time_scales() {
         dashboard.prepare(window(), &mut text);
         let labels = labels_under(&dashboard.tree, dashboard.body);
         assert!(labels.iter().any(|l| l == "タイムライン・並列度"));
-        assert!(labels.iter().any(|l| l == "同時稼働数（作業中）"));
+        assert!(labels.iter().any(|l| l == "同時稼働数（実行中）"));
     }
 }
 
@@ -382,7 +392,7 @@ fn analytics_follows_a_live_snapshot_of_the_same_structure() {
     let refs: Vec<&Worker> = later.workers.iter().collect();
     let metrics = compute_metrics(&refs);
     let expected = format!(
-        "人待ち合計 {} / 延べ {}",
+        "累計待ち {} / 延べ {}",
         fleet::minutes_text(metrics.waited_minutes),
         fleet::minutes_text(metrics.total_minutes)
     );
@@ -449,5 +459,81 @@ fn the_map_prunes_unmatched_descendants_and_unmatched_orchestrator_panes() {
             .iter()
             .any(|(_, pane, _)| *pane == 16),
         "16 does not match state:running"
+    );
+}
+
+/// D-08: every lane's track starts and ends at the same x, whatever its
+/// worker's label or kind, at the smallest window and a wide one: one time
+/// scale holds across the lanes, and the axis above meets them.
+#[test]
+fn every_timeline_track_shares_one_scale() {
+    for size in [Size::new(720.0, 640.0), window()] {
+        let mut fleet = fleet::canned();
+        fleet.workers[0].label = "とても長いラベルのワーカー".repeat(4);
+        fleet.workers[1].kind = "a-very-long-kind".into();
+        let mut dashboard =
+            Dashboard::of_snapshot(Grouping::Orchestrator, live(fleet, 0)).with_tab(Tab::Timeline);
+        let mut text = TextStore::new(Default::default());
+        dashboard.prepare(size, &mut text);
+        let tree = &dashboard.tree;
+        let tracks: Vec<[f32; 4]> = dashboard
+            .registry
+            .marks
+            .iter()
+            .filter(|(_, _, mark)| matches!(mark, Mark::Lane))
+            .map(|(lane, ..)| rect(tree, tree.children(*lane)[1]))
+            .collect();
+        assert!(tracks.len() >= 9, "{size:?}");
+        for track in &tracks {
+            assert!(
+                (track[0] - tracks[0][0]).abs() <= 0.5,
+                "{size:?} {tracks:?}"
+            );
+            assert!(
+                (track[2] - tracks[0][2]).abs() <= 0.5,
+                "{size:?} {tracks:?}"
+            );
+            assert!(track[2] > 0.0, "{size:?}");
+        }
+    }
+}
+
+/// D-07: the ranking says why each worker is in it, in the list's words:
+/// waiting on a person now first, then a failure, a quiet one (出力なし, not
+/// a wait on a person), then those that waited before; one with nothing to
+/// rank is left out.
+#[test]
+fn the_ranking_tells_waiting_from_stalled() {
+    use crate::dashboard::analytics::{Rank, ranked};
+    let fleet = fleet::canned();
+    let refs: Vec<&Worker> = fleet.workers.iter().collect();
+    let ranked = ranked(&refs);
+    let ranks: Vec<Rank> = ranked.iter().map(|(_, rank, _)| *rank).collect();
+    let mut sorted = ranks.clone();
+    sorted.sort();
+    assert_eq!(ranks, sorted, "in order of why");
+    for (worker, rank, said) in &ranked {
+        let expected = match rank {
+            Rank::Waiting => "待ち ",
+            Rank::Failed => "失敗から ",
+            Rank::Quiet => "出力なし ",
+            Rank::Waited => "累計待ち ",
+        };
+        assert!(said.starts_with(expected), "{}: {said}", worker.label);
+    }
+    let quiet = ranked
+        .iter()
+        .find(|(w, ..)| w.pane == 13)
+        .expect("perf-probe");
+    assert_eq!(quiet.1, Rank::Quiet);
+    assert!(!quiet.2.contains("人待ち"), "{}", quiet.2);
+    let changelog = fleet
+        .workers
+        .iter()
+        .find(|w| w.label == "changelog")
+        .unwrap();
+    assert!(
+        ranked.iter().all(|(w, ..)| w.pane != changelog.pane),
+        "nothing to rank"
     );
 }

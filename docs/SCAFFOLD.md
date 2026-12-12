@@ -45,6 +45,14 @@ see [Agent workflow](AGENT_WORKFLOW.md).
 The initial **セットアップ** (Setup) tab shows six areas. Select a row to see
 the file-and-line evidence and a suggested next step.
 
+In a window shorter than about 760 px (more at larger text) the overview card
+keeps its counts, states and actions but closes its explanations, so the
+areas start inside the window; **説明を表示** opens them. The window narrows to
+720 × 640; when it is too narrow for the list and the details side by side, the
+details take the list's place until you close them (`Esc` or **詳細を閉じる**);
+the focus then returns to the row they were opened from, so Tab goes on down
+the list.
+
 | Area | Examples of recognized entry points |
 |---|---|
 | 導入手順 — Getting started | `README.md`, `CONTRIBUTING.md`, `SETUP.md`, `docs/setup.md`, `docs/getting-started.md` |
@@ -163,6 +171,10 @@ sources. Empty filtered lists offer a way to clear the filters.
 | `T` | Hand the selected registration candidate to Tasks |
 | `L` | Link a Verify session to the selected asset or registration candidate |
 | `Esc` | Close the form or preview, clear or leave focused search, or close details, depending on the active view |
+
+The result of a registration, a task creation or a refusal, and a scan
+problem, show under the tabs as a band that names the outcome in words
+(完了, 実行できませんでした, お知らせ, スキャンの問題) before the sentence.
 
 Single-letter shortcuts do not fire while you are editing text. Setup
 registration and setup-task creation use the preview's explicit confirmation

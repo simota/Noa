@@ -1,5 +1,6 @@
 //! App command dispatch and app-scoped toggles.
 
+use super::overview::{OverviewCommandRoute, overview_command_route};
 use super::*;
 use crate::theme_settings::ThemeSettingsMode;
 
@@ -55,8 +56,13 @@ impl App {
         {
             return;
         }
-        if overview_should_intercept_command(command, self.overview_visible, origin) {
-            return;
+        match overview_command_route(command, self.overview_visible, origin) {
+            OverviewCommandRoute::Run => {}
+            OverviewCommandRoute::Swallow => return,
+            OverviewCommandRoute::CloseSelectedTile => {
+                self.close_selected_overview_tile(event_loop);
+                return;
+            }
         }
         if self.handle_copy_mode_before_app_command(command) {
             return;

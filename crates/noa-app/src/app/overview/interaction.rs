@@ -118,16 +118,20 @@ impl App {
             return;
         }
         if let Some(command) = self.keybinds.resolve(&event.logical_key, self.modifiers) {
-            // The close-tab chord closes the selected tile's tab, the same
-            // as its ✕ (REQ-OV-13), so closing has a keyboard path.
-            if command == AppCommand::CloseTab {
-                let page_view = self.overview_page_view();
-                if let Some(&target) = page_view.slice.get(page_view.selected_in_page) {
-                    self.close_tab_from_overview(event_loop, target);
-                }
+            if event.repeat && !overview_key_may_repeat(command) {
                 return;
             }
             self.handle_app_command(event_loop, command, CommandOrigin::OverviewWindow);
+        }
+    }
+
+    /// The close-tab chord or menu item while the Overview is up closes the
+    /// selected tile's tab, the same as its ✕ (REQ-OV-13), so closing has a
+    /// keyboard path and the menu does what the key does.
+    pub(in crate::app) fn close_selected_overview_tile(&mut self, event_loop: &ActiveEventLoop) {
+        let page_view = self.overview_page_view();
+        if let Some(&target) = page_view.slice.get(page_view.selected_in_page) {
+            self.close_tab_from_overview(event_loop, target);
         }
     }
 
@@ -490,5 +494,75 @@ impl App {
             }
             _ => false,
         }
+    }
+}
+
+/// Whether a held key may run `command` again in the Overview: closing a
+/// tab may not, or the tile that moves into the selected slot would close
+/// on the next repeat.
+pub(in crate::app) fn overview_key_may_repeat(command: AppCommand) -> bool {
+    !matches!(command, AppCommand::CloseTab | AppCommand::CloseWindow)
+}
+
+/// What a command does while the Overview is up: the close-tab command,
+/// from a key or a menu, closes the selected tile's tab; other
+/// Overview-scoped commands do nothing (REQ-OV-7); the rest run as usual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum OverviewCommandRoute {
+    Run,
+    Swallow,
+    CloseSelectedTile,
+}
+
+pub(in crate::app) fn overview_command_route(
+    command: AppCommand,
+    overview_visible: bool,
+    origin: CommandOrigin,
+) -> OverviewCommandRoute {
+    if !overview_should_intercept_command(command, overview_visible, origin) {
+        return OverviewCommandRoute::Run;
+    }
+    if command == AppCommand::CloseTab {
+        OverviewCommandRoute::CloseSelectedTile
+    } else {
+        OverviewCommandRoute::Swallow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // R-3: holding the close-tab chord closes one tab, not the next tile
+    // that slides into the selected slot on each repeat.
+    #[test]
+    fn a_held_close_chord_does_not_repeat_in_the_overview() {
+        assert!(!overview_key_may_repeat(AppCommand::CloseTab));
+        assert!(!overview_key_may_repeat(AppCommand::CloseWindow));
+        assert!(overview_key_may_repeat(AppCommand::NextTab));
+    }
+
+    // R-7: Close Tab from the macOS menu while the Overview is up closes the
+    // selected tile, as the key does, instead of being swallowed.
+    #[test]
+    fn close_tab_from_the_menu_closes_the_selected_tile() {
+        for origin in [CommandOrigin::App, CommandOrigin::OverviewWindow] {
+            assert_eq!(
+                overview_command_route(AppCommand::CloseTab, true, origin),
+                OverviewCommandRoute::CloseSelectedTile
+            );
+        }
+        assert_eq!(
+            overview_command_route(AppCommand::NextTab, true, CommandOrigin::App),
+            OverviewCommandRoute::Swallow
+        );
+        assert_eq!(
+            overview_command_route(AppCommand::CloseTab, false, CommandOrigin::App),
+            OverviewCommandRoute::Run
+        );
+        assert_eq!(
+            overview_command_route(AppCommand::CloseTab, true, CommandOrigin::TerminalWindow),
+            OverviewCommandRoute::Run
+        );
     }
 }

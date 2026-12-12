@@ -5,9 +5,24 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use super::types::{Author, IssueState, MinuteSection, MsgKind, Position, Session};
+use super::types::{Author, IssueState, MinuteItem, MinuteSection, MsgKind, Position, Session};
 
-fn state_name(state: IssueState) -> &'static str {
+/// A minutes item as a person reads it. A debate verdict is recorded for
+/// the agents in English (`Debate on B (…): conditional — …`); people get
+/// it in Japanese with the outcome's own word.
+pub fn minute_text(item: &MinuteItem) -> String {
+    match (&item.verdict, item.issues.first()) {
+        (Some(verdict), Some(issue)) => format!(
+            "論点 {issue} の討論: {} — {}",
+            state_name(verdict.outcome),
+            verdict.rationale
+        ),
+        _ => item.text.clone(),
+    }
+}
+
+/// The word for an issue's state wherever a person reads it.
+pub fn state_name(state: IssueState) -> &'static str {
     match state {
         IssueState::Open => "未決",
         IssueState::Contested => "対立",
@@ -151,7 +166,7 @@ pub fn result_markdown(session: &Session) -> String {
             } else {
                 format!(" {}", issues.join(" "))
             };
-            let _ = writeln!(out, "- {}{tail}", item.text);
+            let _ = writeln!(out, "- {}{tail}", minute_text(item));
         }
     }
     out

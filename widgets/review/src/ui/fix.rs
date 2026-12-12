@@ -3,13 +3,14 @@
 //! or the selected one), in a new Noa tab in the review's workdir.
 
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Container, ControlSize};
+use noa_gpui_core::widgets::{Button, Container, ControlSize};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::types::AgentKind;
 
-use super::{Action, caption, card, note};
+use super::{Action, CardLook, caption, card, note};
 use crate::chrome::emphasis::{self, Emphasis};
+use crate::chrome::text::Text;
 
 /// Which findings a fix request takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,19 +44,31 @@ pub(super) enum FixOffer {
         /// the fix changes.
         running: bool,
         primary: bool,
+        /// The request waiting for its confirming press: the agent, the
+        /// scope and the findings it would take.
+        asking: Option<Asking>,
     },
     Unavailable(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Asking {
+    pub(super) agent: AgentKind,
+    pub(super) scope: FixScope,
+    pub(super) ids: Vec<String>,
+}
+
+/// A fix starts a coding agent that changes the work tree, so a press
+/// first says what will start and waits for 修正を始める (or やめる).
 pub(super) fn insert(
     tree: &mut UiTree,
     parent: WidgetId,
     offer: &FixOffer,
     actions: &mut Vec<(WidgetId, Action)>,
 ) {
-    let c = card(tree, parent, false);
-    caption(tree, c, "修正を依頼");
-    let (kinds, scopes, primary) = match offer {
+    let c = card(tree, parent, CardLook::Plain);
+    tree.insert(Some(c), Text::Heading.label("修正を依頼"));
+    let (kinds, scopes, primary, asking) = match offer {
         FixOffer::Unavailable(why) => {
             note(tree, c, why.clone());
             return;
@@ -65,6 +78,7 @@ pub(super) fn insert(
             scopes,
             running,
             primary,
+            asking,
         } => {
             if *running {
                 note(
@@ -73,7 +87,7 @@ pub(super) fn insert(
                     "レビューの実行中です。レビュアーは作業ツリーも参照するため、修正が見えることがあります（判定はスナップショットに基づきます）",
                 );
             }
-            (kinds, scopes, *primary)
+            (kinds, scopes, *primary, asking.as_ref())
         }
     };
     if scopes.is_empty() {
@@ -81,34 +95,45 @@ pub(super) fn insert(
         return;
     }
     for (scope, n) in scopes {
+        let label = scope.label(*n);
+        caption(tree, c, label.clone());
         let row = tree.insert(
             Some(c),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
         );
-        let label = scope.label(*n);
-        caption(tree, row, format!("{label}:"));
         for (index, &agent) in kinds.iter().enumerate() {
-            let lead = primary && index == 0 && *scope == FixScope::MustFix;
+            let lead = primary && asking.is_none() && index == 0 && *scope == FixScope::MustFix;
             let button = tree.insert(
                 Some(row),
                 emphasis::button(
-                    agent.command(),
+                    format!("{} で修正…", agent.command()),
                     if lead {
                         Emphasis::Primary
                     } else {
                         Emphasis::Normal
                     },
                 )
-                .control_size(ControlSize::Small),
+                .control_size(ControlSize::Small)
+                .selected(asking.is_some_and(|a| a.agent == agent && a.scope == *scope))
+                .tooltip(format!(
+                    "{} を新しいタブで起動して{label}を直します。押すと確認が出ます",
+                    agent.command()
+                )),
             );
-            tree.set_accessible_label(button, format!("{} に{label}の修正を依頼", agent.command()));
+            tree.set_accessible_label(
+                button,
+                format!("{} で{label}の修正を依頼（確認あり）", agent.command()),
+            );
             actions.push((
                 button,
-                Action::RequestFix {
+                Action::AskFix {
                     agent,
                     scope: scope.clone(),
                 },
             ));
+        }
+        if let Some(asking) = asking.filter(|a| a.scope == *scope) {
+            confirm(tree, c, asking, &label, actions);
         }
     }
     note(
@@ -116,4 +141,50 @@ pub(super) fn insert(
         c,
         "新しいタブでエージェントが起動します（自動承認なし）。依頼の内容は作業ディレクトリの .noa/reviews に残ります",
     );
+}
+
+/// What the request asked for will do, with 修正を始める and やめる.
+fn confirm(
+    tree: &mut UiTree,
+    parent: WidgetId,
+    asking: &Asking,
+    label: &str,
+    actions: &mut Vec<(WidgetId, Action)>,
+) {
+    let agent = asking.agent.command();
+    let box_ = card(tree, parent, CardLook::Raised);
+    tree.insert(
+        Some(box_),
+        Text::Body
+            .label(format!(
+                "{agent} を新しいタブで起動し、{label}（{}）の修正を始めます。作業ツリーが書き換わります。",
+                asking.ids.join(", ")
+            ))
+            .wrap(true),
+    );
+    let row = tree.insert(
+        Some(box_),
+        Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
+    );
+    let go = tree.insert(
+        Some(row),
+        emphasis::button(format!("{agent} で修正を始める"), Emphasis::Primary)
+            .control_size(ControlSize::Small),
+    );
+    tree.set_accessible_label(go, format!("{agent} で{label}の修正を始める"));
+    actions.push((
+        go,
+        Action::RequestFix {
+            agent: asking.agent,
+            scope: asking.scope.clone(),
+        },
+    ));
+    let cancel = tree.insert(
+        Some(row),
+        Button::new("やめる")
+            .control_size(ControlSize::Small)
+            .cancel_button(true),
+    );
+    tree.set_accessible_label(cancel, format!("{agent} への{label}の修正依頼をやめる"));
+    actions.push((cancel, Action::CancelFix));
 }

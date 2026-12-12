@@ -4,13 +4,14 @@
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
 };
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, ProgressBar, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, ProgressBar, Switch, Tone};
 use noa_gpui_core::{Role, Style, UiTree, WidgetId};
 
 use review::model::types::{Brief, Millis, Phase, Receipt, Round, Session};
 
 use super::{caption, gap, spacer, tag};
 use crate::chrome::look::{Look, state_mark};
+use crate::chrome::text::Text;
 
 const BAR_WIDTH: f32 = 140.0;
 
@@ -22,6 +23,16 @@ const STEPS: [(Phase, &str); 4] = [
     // The round's, not the review's: a held review shows it checked.
     (Phase::Closed, "ラウンド完了"),
 ];
+
+/// The step a round is on, in the words the strip and the status bar share.
+pub(super) fn phase_word(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Briefing => "配信中",
+        Phase::Reviewing => "レビュー中",
+        Phase::Consolidating => "取りまとめ中",
+        Phase::Closed => "ラウンド完了",
+    }
+}
 
 /// How far one brief got, as its badge shows it.
 pub(super) fn delivery(receipt: &Receipt) -> (&'static str, Tone) {
@@ -93,7 +104,8 @@ pub(super) fn insert(
     session: &Session,
     now: Millis,
     expanded: bool,
-) -> WidgetId {
+    hold: Option<bool>,
+) -> (WidgetId, Option<WidgetId>) {
     let strip = tree.insert(
         Some(host),
         Container::new(Style {
@@ -120,30 +132,17 @@ pub(super) fn insert(
     );
     let (done, max) = rounds_done(session);
     let current = session.current_round();
+    // The review's own state (進行中・停止中・終了) is the header's word; the
+    // strip says where the rounds are.
     let round_label = match current {
-        Some(r) if session.closed && r.outcome.is_none() => format!("終了 · R{} で中断", r.no),
-        _ if session.closed => format!("終了 · 全{}ラウンド", session.rounds.len()),
+        Some(r) if session.closed && r.outcome.is_none() => format!("R{} の途中で終了", r.no),
+        _ if session.closed => format!("全{}ラウンド", session.rounds.len()),
         Some(r) => format!("ラウンド {} / {}", r.no, session.max_rounds),
         None => "開始準備中".to_owned(),
     };
-    tree.insert(
-        Some(top),
-        Label::new(round_label)
-            .font_size(crate::appearance::font(13.0))
-            .weight(600),
-    );
+    tree.insert(Some(top), Text::Heading.label(round_label));
     if let Some(round) = current.filter(|_| !session.closed) {
-        let (phase, tone) = if session.waits_to_continue() {
-            ("一時停止中", Tone::Warning)
-        } else {
-            match round.phase {
-                Phase::Briefing => ("配信中", Tone::Neutral),
-                Phase::Reviewing => ("レビュー中", Tone::Neutral),
-                Phase::Consolidating => ("取りまとめ中", Tone::Neutral),
-                Phase::Closed => ("ラウンド完了", Tone::Success),
-            }
-        };
-        state_mark(tree, top, Look::new(tone, phase));
+        state_mark(tree, top, Look::new(Tone::Neutral, phase_word(round.phase)));
         let submitted = round
             .briefs
             .iter()
@@ -156,6 +155,18 @@ pub(super) fn insert(
         );
     }
     spacer(tree, top);
+    // Whether the review stops after each round: a round's setting, so it
+    // sits by the round, and the status bar keeps its room for the state.
+    let switch = hold.map(|on| {
+        let row = tree.insert(
+            Some(top),
+            Container::row()
+                .align_items(AlignItems::CENTER)
+                .gap(crate::appearance::space(6.0)),
+        );
+        caption(tree, row, "ラウンドごとに停止");
+        tree.insert(Some(row), Switch::new(on).control_size(ControlSize::Small))
+    });
     let toggle = tree.insert(
         Some(top),
         Button::new(if expanded {
@@ -204,7 +215,7 @@ pub(super) fn insert(
         }
     }
     if !expanded {
-        return toggle;
+        return (toggle, switch);
     }
 
     let detail = tree.insert(
@@ -229,7 +240,7 @@ pub(super) fn insert(
         caption(tree, rounds, format!("{value}/{max} ラウンド完了"));
     }
     let Some(round) = current else {
-        return toggle;
+        return (toggle, switch);
     };
     let phases = tree.insert(
         Some(detail),
@@ -257,7 +268,7 @@ pub(super) fn insert(
             session.closed,
         );
     }
-    toggle
+    (toggle, switch)
 }
 
 fn attention(tree: &mut UiTree, parent: WidgetId, label: &str, message: &str, tone: Tone) {
@@ -266,12 +277,7 @@ fn attention(tree: &mut UiTree, parent: WidgetId, label: &str, message: &str, to
         Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
     );
     tag(tree, row, label, tone);
-    tree.insert(
-        Some(row),
-        Label::new(message)
-            .font_size(crate::appearance::font(12.5))
-            .wrap(true),
-    );
+    tree.insert(Some(row), Text::Body.label(message).wrap(true));
 }
 
 fn steps(tree: &mut UiTree, parent: WidgetId, round: &Round, closed: bool) {
@@ -286,7 +292,7 @@ fn steps(tree: &mut UiTree, parent: WidgetId, round: &Round, closed: bool) {
         let (text, tone) = if i < at || round.phase == Phase::Closed {
             (format!("✓ {name}"), Tone::Success)
         } else if i == at && closed {
-            (format!("中断 {name}"), Tone::Warning)
+            (format!("{name}で終了"), Tone::Neutral)
         } else if i == at {
             (format!("● {name}"), Tone::Neutral)
         } else {
@@ -314,12 +320,7 @@ fn part_chip(
             .border(1.0, Role::Separator)
             .radius(6.0),
     );
-    tree.insert(
-        Some(chip),
-        Label::new(name.to_owned())
-            .font_size(crate::appearance::font(12.0))
-            .weight(600),
-    );
+    tree.insert(Some(chip), Text::Heading.label(name));
     let Some(brief) = brief else {
         state_mark(tree, chip, Look::new(Tone::Neutral, "取りまとめ待ち"));
         return;
@@ -340,6 +341,7 @@ fn part_chip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noa_gpui_core::widgets::Label;
 
     fn receipt(sent: Option<Millis>, replied: Option<Millis>, failed: bool) -> Receipt {
         Receipt {
@@ -405,7 +407,7 @@ mod tests {
         let shown = |session: &Session, now| {
             let mut tree = UiTree::new();
             let host = tree.insert(None, Container::column());
-            insert(&mut tree, host, session, now, true);
+            insert(&mut tree, host, session, now, true, None);
             let mut labels = Vec::new();
             let mut stack = vec![host];
             while let Some(id) = stack.pop() {

@@ -1,5 +1,6 @@
 //! The review start form's adapter to the shared assignment planner.
 
+use crate::chrome::text::Text;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
 
 use noa_gpui_core::widgets::{Button, ControlSize, Label, MenuItem, PullDownButton};
-use noa_gpui_core::{Role, UiTree, WidgetId};
+use noa_gpui_core::{UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use review::auto_assign::{
     self, Assignment, AutoRecord, Candidate, Job, Pick, PlanError, Planner, Planning, Request, Slot,
@@ -111,12 +112,7 @@ impl Auto {
         Self {
             spawn: Box::new(|job, wake| auto_assign::spawn(job, "review-assign", move || wake())),
             menu: tree.insert(Some(host), planner_menu(&[])),
-            status: tree.insert(
-                Some(host),
-                Label::new("")
-                    .font_size(crate::appearance::font(11.0))
-                    .color(Role::Muted),
-            ),
+            status: tree.insert(Some(host), Text::Note.label("")),
             cancel: tree.insert(
                 Some(host),
                 Button::new("中止").control_size(ControlSize::Small),
@@ -159,15 +155,19 @@ impl Review {
         let auto = &mut self.auto;
         let tree = &mut self.tree;
         let parts = &self.start;
+        let form = start::read(tree, parts);
+        start::name_controls(tree, parts);
+        start::show_checks(tree, parts, &form);
+        let target = form.target();
+        start::show_blocker(tree, parts, target.as_ref().err().map(String::as_str), text);
         tree.set_enabled(
             parts.start_button,
-            self.detection.startable() && !self.starting,
+            self.detection.startable() && !self.starting && target.is_ok(),
         );
         let had_focus = tree
             .focused()
             .is_some_and(|id| id == auto.menu || id == auto.cancel);
         clear_children(tree, parts.auto_note, text);
-        let form = start::read(tree, parts);
         let running = matches!(auto.state, State::Running(_));
         tree.set_hidden(auto.status, !running);
         tree.set_hidden(auto.cancel, !running);
@@ -193,6 +193,9 @@ impl Review {
                 None // The installed-agents note already explains this.
             } else if auto.planners.is_empty() {
                 Some(PlanError::NoPlanner.message(""))
+            } else if target.is_err() {
+                // The field and the start button already say what is wrong.
+                Some("自動で割り当てるには、先にレビュー対象を正しく指定してください".to_owned())
             } else {
                 plan_target(&form).err()
             };

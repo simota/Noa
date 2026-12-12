@@ -1,5 +1,7 @@
 //! The composer under the center pane: user instructions to everyone, the
-//! lead, or one reviewer.
+//! lead, or one reviewer. In a short window it folds to one line that opens
+//! it, so the findings keep their room; folding hides the editor and never
+//! drops the draft.
 
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
@@ -11,6 +13,7 @@ use noa_gpui_text::TextStore;
 use review::model::types::{LEAD_ID, PartId, Session};
 
 use super::{caption, clear_children, fill, gap, note};
+use crate::chrome::emphasis::{self, Emphasis};
 
 pub(super) struct Parts {
     pub(super) root: WidgetId,
@@ -23,7 +26,20 @@ pub(super) struct Parts {
     /// Whether the send button is the screen's default (Return) button.
     send_is_default: bool,
     built_for: Option<String>,
+    /// The editor's lines (recipients, text, send, and the note under them).
+    editor: [WidgetId; 2],
+    /// The folded composer: the button that opens it, and what it says.
+    folded: WidgetId,
+    pub(super) open: WidgetId,
+    /// Folds the opened composer again (shown only in a short window).
+    pub(super) fold: WidgetId,
+    /// The window is short: the composer is folded unless opened.
+    short: bool,
+    opened: bool,
 }
+
+const DELIVERY: &str =
+    "追加指示は次のラウンドのブリーフで宛先に届きます（リードには全員分が届きます）";
 
 pub(crate) fn choices(session: &Session) -> Vec<(String, Vec<PartId>)> {
     let mut out = vec![
@@ -84,11 +100,32 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         TextArea::new("追加指示を送る（例: 認可まわりを重点的に見てください）").min_lines(2),
     );
     let send = tree.insert(Some(row), send_button(true));
-    note(
-        tree,
-        root,
-        "追加指示は次のラウンドのブリーフで宛先に届きます（リードには全員分が届きます）",
+    let foot = tree.insert(
+        Some(root),
+        Container::row()
+            .align_items(AlignItems::CENTER)
+            .gap(crate::appearance::space(8.0)),
     );
+    let delivery = tree.insert(Some(foot), Container::new(fill()));
+    note(tree, delivery, DELIVERY);
+    let fold = tree.insert(
+        Some(foot),
+        emphasis::button("たたむ", Emphasis::Quiet).control_size(ControlSize::Small),
+    );
+    tree.set_accessible_label(fold, "追加指示の欄をたたむ（下書きは残ります）");
+    tree.set_hidden(fold, true);
+    let folded = tree.insert(
+        Some(root),
+        Container::wrapping_row(8.0, 4.0).align_items(AlignItems::CENTER),
+    );
+    let open = tree.insert(
+        Some(folded),
+        Button::new(OPEN_EMPTY)
+            .control_size(ControlSize::Small)
+            .tooltip(DELIVERY),
+    );
+    note(tree, folded, "次のラウンドのブリーフで宛先に届きます");
+    tree.set_hidden(folded, true);
     Parts {
         root,
         recipients_host,
@@ -98,6 +135,59 @@ pub(super) fn insert(tree: &mut UiTree, parent: WidgetId) -> Parts {
         row,
         send_is_default: true,
         built_for: None,
+        editor: [row, foot],
+        folded,
+        open,
+        fold,
+        short: false,
+        opened: false,
+    }
+}
+
+const OPEN_EMPTY: &str = "追加指示を書く…";
+const OPEN_DRAFT: &str = "追加指示の下書きを開く…";
+
+/// Folds the composer in a `short` window, unless the person opened it or
+/// is typing in it.
+pub(super) fn fit(tree: &mut UiTree, parts: &mut Parts, short: bool) {
+    if parts.short == short {
+        return;
+    }
+    let typing = tree.focused() == Some(parts.area);
+    parts.short = short;
+    if short && typing {
+        parts.opened = true;
+    }
+    show(tree, parts);
+}
+
+/// Opens the folded composer (focusing its text) or folds it again
+/// (focusing the button that opens it).
+pub(super) fn set_open(tree: &mut UiTree, parts: &mut Parts, open: bool) {
+    parts.opened = open;
+    show(tree, parts);
+    tree.set_focus(Some(if open { parts.area } else { parts.open }));
+}
+
+/// Whether the editor shows (the window is tall enough, or it was opened).
+pub(super) fn is_open(parts: &Parts) -> bool {
+    !parts.short || parts.opened
+}
+
+fn show(tree: &mut UiTree, parts: &Parts) {
+    let open = is_open(parts);
+    for id in parts.editor {
+        tree.set_hidden(id, !open);
+    }
+    tree.set_hidden(parts.folded, open);
+    tree.set_hidden(parts.fold, !(open && parts.short));
+    if !open {
+        let label = if text(tree, parts).is_empty() {
+            OPEN_EMPTY
+        } else {
+            OPEN_DRAFT
+        };
+        tree.update::<Button, _>(parts.open, |b, cx| b.set_label(cx, label));
     }
 }
 

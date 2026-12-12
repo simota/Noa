@@ -1,14 +1,15 @@
 //! The previous findings and the evidence from this run. A missing reply is
 //! visible as unverified; finding ids are never matched by name or location.
 
+use crate::chrome::text::Text;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Button, Container, ControlSize, Label, Tone};
+use noa_gpui_core::widgets::{Button, Container, ControlSize, Tone};
 use noa_gpui_core::{UiTree, WidgetId};
 
 use review::model::recheck::{self, Outcome};
-use review::model::types::{FileStatus, Session};
+use review::model::types::{FileStatus, Millis, Session};
 
-use super::{Action, caption, card, keep_scroll, note, scroll_column, tag};
+use super::{Action, CardLook, caption, card, keep_scroll, note, scroll_column, tag};
 use crate::chrome::look::{Look, state_mark};
 
 fn tone(outcome: Outcome) -> Tone {
@@ -18,6 +19,35 @@ fn tone(outcome: Outcome) -> Tone {
         Outcome::Unverified => Tone::Warning,
         Outcome::OutOfScope => Tone::Neutral,
     }
+}
+
+/// A snapshot version as a person compares it: the commit's short id and
+/// how long ago it was taken (`a71be09 · 3日前`). The whole version, which
+/// tells two captures of one commit apart, is the line's accessible name.
+fn short_version(version: &str, now: Millis) -> String {
+    let (head, rest) = version.split_once('@').unwrap_or((version, ""));
+    let head = if head == "snapshot" {
+        "スナップショット".to_owned()
+    } else {
+        head.chars().take(7).collect()
+    };
+    let taken = rest
+        .split_once('-')
+        .and_then(|(at, _)| at.parse::<Millis>().ok());
+    match taken {
+        Some(at) => format!("{head} · {}", super::start::age(now, at)),
+        None => head,
+    }
+}
+
+fn version_note(tree: &mut UiTree, parent: WidgetId, what: &str, version: &str, now: Millis) {
+    let line = tree.insert(
+        Some(parent),
+        Text::Note
+            .label(format!("{what} · 版 {}", short_version(version, now)))
+            .wrap(true),
+    );
+    tree.set_accessible_label(line, format!("{what} · 版 {version}"));
 }
 
 pub(super) fn insert(
@@ -47,24 +77,20 @@ pub(super) fn insert(
             comparison.findings.len()
         ),
     );
-    note(
-        tree,
-        list,
-        format!(
-            "前回: {} · {}",
-            comparison.baseline.manifest.label,
-            recheck::snapshot_version(&comparison.baseline.manifest)
-        ),
-    );
-    note(
-        tree,
-        list,
-        format!(
-            "今回: {} · {}",
-            session.manifest.label,
-            recheck::snapshot_version(&session.manifest)
-        ),
-    );
+    let now = super::system_now();
+    for (when, manifest) in [
+        ("前回", &comparison.baseline.manifest),
+        ("今回", &session.manifest),
+    ] {
+        let version = recheck::snapshot_version(manifest);
+        version_note(
+            tree,
+            list,
+            &format!("{when}: {}", manifest.label),
+            &version,
+            now,
+        );
+    }
     if !comparison
         .baseline
         .same_source(&session.target, &session.manifest)
@@ -117,7 +143,7 @@ pub(super) fn insert(
         }
         shown += 1;
         let previous = entry.previous;
-        let item = card(tree, list, false);
+        let item = card(tree, list, CardLook::Plain);
         let row = tree.insert(
             Some(item),
             Container::wrapping_row(6.0, 4.0).align_items(AlignItems::CENTER),
@@ -129,21 +155,16 @@ pub(super) fn insert(
         }
         tree.insert(
             Some(item),
-            Label::new(previous.claim.clone())
+            Text::Heading
+                .label(previous.claim.clone())
                 .wrap(true)
-                .selectable(true)
-                .font_size(crate::appearance::font(13.0))
-                .weight(600),
+                .selectable(true),
         );
         if let Some(location) = &previous.location {
             note(tree, item, format!("前回の場所: {location}"));
         }
         if !previous.source_version.is_empty() {
-            note(
-                tree,
-                item,
-                format!("指摘時の版: {}", previous.source_version),
-            );
+            version_note(tree, item, "指摘時", &previous.source_version, now);
         }
         note(tree, item, format!("前回の根拠: {}", previous.rationale));
         if let Some(fix) = &previous.fix {
@@ -245,5 +266,25 @@ pub(super) fn insert(
             actions.push((button, Action::RevealFinding(finding.id.clone())));
             note(tree, row, finding.claim.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::short_version;
+
+    #[test]
+    fn a_version_shows_its_commit_and_age() {
+        let day = 86_400_000;
+        let now = 10 * day;
+        assert_eq!(
+            short_version(&format!("a71be09d2c@{}-d4bed957825612b9", 7 * day), now),
+            "a71be09 · 3日前"
+        );
+        assert_eq!(
+            short_version(&format!("snapshot@{now}-00"), now),
+            "スナップショット · たった今"
+        );
+        assert_eq!(short_version("odd", now), "odd");
     }
 }

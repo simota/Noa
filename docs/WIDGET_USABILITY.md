@@ -129,14 +129,20 @@ sessions, and do not satisfy those widgets' evidence contracts. See
 
 Tasks and Review can be narrowed to 720 logical pixels. Tasks switches between
 its list and selected detail. Review shows one of its existing panes at a time:
-**対象・パネル**, **指摘・結果**, and **選択の詳細**. Selecting a finding reveals its
+**対象・パネル**, **指摘・結果**, and a third pane named by what it shows:
+**指摘 F2 の詳細** with a finding selected, **取りまとめ・修正依頼** when the lead's
+summary holds a fix request, else **取りまとめ**. Selecting a finding reveals its
 detail; choosing a center tab returns to the findings/results pane. Widening the
-window restores the split panes and their prior sizes.
+window restores the split panes and their prior sizes. A Review window shorter
+than 720 points at 100% text (taller at larger text) folds the instruction
+composer to one **追加指示を書く…** line; opening it keeps the draft.
 
 Changing the layout reuses the existing editor widgets. Resizing or changing
 panes does not recreate a search field, discard a draft, or change the selected
 item. Review's initial form and past-session cards stack vertically at a narrow
-width. Verify retains its existing compact pane navigation.
+width; when an interrupted review can be resumed, a line atop the form says so
+and **過去のレビューへ** brings the list into view. Verify retains its existing
+compact pane navigation.
 
 Repository widget rows wrap when their contents no longer fit. Text input widths
 follow their parent instead of retaining the old fixed 360-pixel width. A data

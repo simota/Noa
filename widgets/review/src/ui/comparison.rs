@@ -164,7 +164,7 @@ pub(super) fn insert(
             note(tree, item, format!("前回の場所: {location}"));
         }
         if !previous.source_version.is_empty() {
-            version_note(tree, item, "指摘時の版", &previous.source_version, now);
+            version_note(tree, item, "指摘時", &previous.source_version, now);
         }
         note(tree, item, format!("前回の根拠: {}", previous.rationale));
         if let Some(fix) = &previous.fix {

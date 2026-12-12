@@ -276,6 +276,11 @@ pub struct Discussion {
     /// The confirmation dialog asking to close every pane, and the
     /// discussion it asks about: an answer for another one closes nothing.
     close_panes_alert: Option<(WidgetId, SessionId)>,
+    /// Where the hold switch is: `None` in the status bar; in the 操作 panel
+    /// while the bar is too short for it, until the window is this wide.
+    hold_in_tools: Option<f32>,
+    /// The hold switch's row in the status bar, as last built.
+    status_hold: Option<WidgetId>,
     /// The system appearance changed: colours fixed when the panes were
     /// built (speaker names, the destructive button) are built again.
     restyle: bool,
@@ -434,6 +439,8 @@ impl Discussion {
             tools_open: false,
             close_panes_alert: None,
             restyle: false,
+            hold_in_tools: None,
+            status_hold: None,
             header,
             center_tabs: None,
             status,
@@ -1402,6 +1409,13 @@ impl Screen for Discussion {
         let mut changed = self.tree.prepare(viewport, text).is_some();
         if header::fit(&mut self.tree, &self.header) {
             changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        if self.fit_status(viewport.width, text) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+            // Back in the bar, it may still not fit (a longer state since).
+            if self.fit_status(viewport.width, text) {
+                changed |= self.tree.prepare(viewport, text).is_some();
+            }
         }
         changed
     }

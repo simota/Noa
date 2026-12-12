@@ -1534,6 +1534,49 @@ fn a_stored_discussion_another_window_runs_does_not_say_nothing_runs_it() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+fn status_shown_whole(screen: &Discussion) -> bool {
+    [screen.status.notice, screen.status.sentence]
+        .into_iter()
+        .map(|id| screen.tree.get::<Label>(id).unwrap())
+        .all(|label| label.shown_text() == label.text())
+}
+
+#[test]
+fn a_short_status_bar_moves_the_hold_switch_to_the_tools_and_takes_it_back() {
+    let (channel, feed) = test_channel();
+    let mut h = Harness::new(channel, feed);
+    h.deliver(Some(crate::demo::held()));
+    let in_bar = |screen: &Discussion| {
+        let (switch, _) = hold_switch(screen);
+        screen.within(switch, screen.status_trailing)
+    };
+    assert!(in_bar(&h.screen));
+    assert!(status_shown_whole(&h.screen));
+    // Too short for the round's state, the switch and the next step: the
+    // setting gives way, the state and the next round stay in the bar.
+    let short = Size::new(400.0, 640.0);
+    h.screen.prepare(short, &mut h.text);
+    assert!(status_shown_whole(&h.screen), "the state is shown whole");
+    assert!(has_widget_for(&h.screen, &Action::Continue));
+    let next = widget_for(&h.screen, &Action::Continue);
+    assert!(h.screen.within(next, h.screen.status_trailing));
+    let (switch, on) = hold_switch(&h.screen);
+    assert!(on);
+    assert!(h.screen.within(switch, h.screen.tools_host));
+    // Still there, and working, under 操作.
+    h.screen.tools_open = true;
+    h.screen.rebuild(&mut h.text);
+    h.screen.prepare(short, &mut h.text);
+    let (switch, _) = hold_switch(&h.screen);
+    assert!(!h.screen.tree.is_hidden(h.screen.tools_host));
+    click(&mut h.screen, &mut h.text, switch);
+    assert_eq!(h.drain(), vec![Command::SetHold { hold: false }]);
+    // A wide window has room for it again.
+    h.screen.prepare(window(), &mut h.text);
+    assert!(in_bar(&h.screen));
+    assert!(status_shown_whole(&h.screen));
+}
+
 #[test]
 fn a_held_discussion_offers_the_next_round_and_says_it_waits() {
     let (channel, feed) = test_channel();

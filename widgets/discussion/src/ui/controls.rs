@@ -1,8 +1,9 @@
 //! The footer keeps the current state and next step in view. Result tools
 //! and less frequent controls share an expandable panel above it.
 
+use noa_gpui_core::WidgetId;
 use noa_gpui_core::style::AlignItems;
-use noa_gpui_core::widgets::{Container, ControlSize, Switch, Tone};
+use noa_gpui_core::widgets::{Container, ControlSize, Label, Switch, Tone};
 use noa_gpui_text::TextStore;
 
 use super::{
@@ -87,6 +88,9 @@ impl Discussion {
             Container::wrapping_row(8.0, 6.0).align_items(AlignItems::CENTER),
         );
         caption(&mut self.tree, controls, "議論");
+        if self.hold_in_tools.is_some() && !session.closed && !read_only {
+            self.insert_hold(controls, session.hold);
+        }
         // A completed stored session can resume with more rounds; a
         // one-off snapshot cannot start the runner needed to do that.
         if session.extendable().is_ok() && (!read_only || (session.closed && navigates)) {
@@ -166,6 +170,61 @@ impl Discussion {
                 Status::Publish(PublishState::Pending) => {}
             };
         }
+    }
+
+    /// The hold switch with its caption, in `parent`; returns the row.
+    fn insert_hold(&mut self, parent: WidgetId, hold: bool) -> WidgetId {
+        let row = self.tree.insert(
+            Some(parent),
+            Container::row()
+                .align_items(AlignItems::CENTER)
+                .gap(crate::appearance::space(6.0)),
+        );
+        caption(&mut self.tree, row, "ラウンドごとに停止");
+        let switch = self.tree.insert(
+            Some(row),
+            Switch::new(hold).control_size(control_size(ControlSize::Small)),
+        );
+        self.tree
+            .set_accessible_label(switch, super::hold_label(hold));
+        self.actions.push((switch, Action::SetHold(!hold)));
+        row
+    }
+
+    /// Whether the status bar shows less than its current state: the notice
+    /// (round and phase) or the presence sentence cut short.
+    fn status_cut(&self) -> bool {
+        [self.status.notice, self.status.sentence]
+            .into_iter()
+            .filter_map(|id| self.tree.get::<Label>(id))
+            .any(|label| label.shown_text() != label.text())
+    }
+
+    /// Keeps the status bar's state whole after a layout at `width`: when
+    /// the trailing controls leave it too little room, the hold switch (a
+    /// setting, not the next step) moves into the 操作 panel, and comes
+    /// back once the window is wide enough for it again. True when it moved
+    /// and the screen was rebuilt.
+    pub(super) fn fit_status(&mut self, width: f32, text: &mut TextStore) -> bool {
+        match self.hold_in_tools {
+            None => {
+                let Some(row) = self.status_hold else {
+                    return false;
+                };
+                if !self.status_cut() {
+                    return false;
+                }
+                let room = self.tree.layout(row).map_or(0.0, |l| l.rect.width)
+                    + crate::appearance::space(8.0);
+                self.hold_in_tools = Some(width + room);
+            }
+            // As wide as the bar was with the switch moved out, plus the
+            // switch: what fitted then fits with it back.
+            Some(back_at) if width >= back_at => self.hold_in_tools = None,
+            Some(_) => return false,
+        }
+        self.rebuild(text);
+        true
     }
 
     pub(super) fn rebuild_status(&mut self, text: &mut TextStore) {
@@ -248,21 +307,13 @@ impl Discussion {
             Some(&presence),
             &notice.join(" · "),
         );
+        self.status_hold = None;
         if !session.closed && !self.read_only() {
-            let hold = self.tree.insert(
-                Some(self.status_trailing),
-                Container::row()
-                    .align_items(AlignItems::CENTER)
-                    .gap(crate::appearance::space(6.0)),
-            );
-            caption(&mut self.tree, hold, "ラウンドごとに停止");
-            let switch = self.tree.insert(
-                Some(hold),
-                Switch::new(session.hold).control_size(control_size(ControlSize::Small)),
-            );
-            self.tree
-                .set_accessible_label(switch, super::hold_label(session.hold));
-            self.actions.push((switch, Action::SetHold(!session.hold)));
+            // In the bar unless the bar is too short for it and the state
+            // beside it (see `Discussion::fit_status`).
+            if self.hold_in_tools.is_none() {
+                self.status_hold = Some(self.insert_hold(self.status_trailing, session.hold));
+            }
             if session.waits_to_continue() {
                 let go = self.tree.insert(
                     Some(self.status_trailing),

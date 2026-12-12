@@ -1095,6 +1095,7 @@ pub(crate) struct CommandPalette {
 impl CommandPalette {
     /// Open over `entries` with an empty query, every entry shown grouped by
     /// category, and the first entry highlighted.
+    #[cfg(test)]
     pub(crate) fn open(entries: Vec<PaletteEntry>) -> Self {
         Self::open_with_sessions(entries, Vec::new())
     }

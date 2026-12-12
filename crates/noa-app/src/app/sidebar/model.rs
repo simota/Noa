@@ -101,6 +101,33 @@ impl App {
         let palette = &theme.palette;
         let panel_bg = theme.default_bg;
         let ink = SidebarInk::on(panel_bg);
+        // Sessions that wait on the person but are scrolled out of view are
+        // counted in the toolbar, which never scrolls (SB-11).
+        let (above, below) =
+            layout_metrics.waiting_out_of_view(bounds, &ids, state.sidebar_scroll, |id| {
+                self.session_store
+                    .get(id)
+                    .is_some_and(|card| card.waiting_rank().is_some())
+            });
+        if above + below > 0 {
+            let toolbar = layout_metrics.bands(bounds).toolbar;
+            let pad = (12.0 * scale).round() as u32;
+            let mut cue = String::new();
+            if above > 0 {
+                cue.push_str(&format!("\u{2191} {above} "));
+            }
+            if below > 0 {
+                cue.push_str(&format!("\u{2193} {below} "));
+            }
+            cue.push_str("waiting");
+            let rect = SidebarRect::new(
+                toolbar.x + pad,
+                toolbar.y + toolbar.h.saturating_sub(cell_h as u32) / 2,
+                layout.new_button.x.saturating_sub(toolbar.x + 2 * pad),
+                toolbar.h,
+            );
+            runs.extend(window_run(&band_cell, rect, cue, ink.red, true));
+        }
         let mut cards: Vec<SidebarCardDraw> = Vec::new();
         // The card texture uses the same width as the laid-out row. The margin
         // is currently zero for a seamless list, but stays in the metric so the

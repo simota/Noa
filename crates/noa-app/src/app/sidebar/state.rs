@@ -568,7 +568,10 @@ impl App {
         let inset = crate::sidebar::sidebar_inset(
             self.window_sidebar_visible(window_id),
             self.window_sidebar_eligible(window_id),
-            self.config.sidebar_width * scale,
+            crate::sidebar::sidebar_width_for_window(
+                self.config.sidebar_width * scale,
+                state.window.inner_size().width,
+            ),
         );
         inset.round().max(0.0) as u32
     }

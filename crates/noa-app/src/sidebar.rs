@@ -273,6 +273,34 @@ impl SidebarMetrics {
         (card_count as u32).saturating_mul(self.card_stride)
     }
 
+    /// How many of the cards `waiting` picks have their state row out of
+    /// view, `(above, below)` the viewport after `scroll_offset` (SB-11): a
+    /// session that waits on the person must not sit unseen below the fold.
+    pub fn waiting_out_of_view(
+        &self,
+        bounds: SidebarRect,
+        ids: &[SessionCardId],
+        scroll_offset: u32,
+        waiting: impl Fn(&SessionCardId) -> bool,
+    ) -> (usize, usize) {
+        let vp = self.bands(bounds).viewport;
+        let scroll = clamp_scroll(scroll_offset, self.content_height(ids.len()), vp.h);
+        let state_row_bottom = self.s(CARD_META_Y + CARD_LINE_H) as i64;
+        let mut counts = (0, 0);
+        for (index, id) in ids.iter().enumerate() {
+            if !waiting(id) {
+                continue;
+            }
+            let top = vp.y as i64 + index as i64 * self.card_stride as i64 - scroll as i64;
+            if top < vp.y as i64 {
+                counts.0 += 1;
+            } else if top + state_row_bottom > vp.bottom() as i64 {
+                counts.1 += 1;
+            }
+        }
+        counts
+    }
+
     /// Lay out the sidebar: header/toolbar chrome plus every card at least
     /// partially visible after applying `scroll_offset` (clamped). Cards fully
     /// scrolled out are omitted; partly-visible cards are clipped to the
@@ -865,6 +893,16 @@ pub fn sidebar_inset(visible: bool, eligible: bool, width_px: f32) -> f32 {
     if visible && eligible { width_px } else { 0.0 }
 }
 
+/// The largest share of a window's width the sidebar takes (SB-11): at the
+/// default 360 points a 720-point window would otherwise give it half.
+pub const SIDEBAR_MAX_WINDOW_SHARE: f32 = 0.4;
+
+/// The configured sidebar width `width_px` held to
+/// [`SIDEBAR_MAX_WINDOW_SHARE`] of a window `window_w_px` wide.
+pub fn sidebar_width_for_window(width_px: f32, window_w_px: u32) -> f32 {
+    width_px.min(window_w_px as f32 * SIDEBAR_MAX_WINDOW_SHARE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1185,6 +1223,28 @@ mod tests {
             m1().hit_test(bounds, &ids, 0, Point::new(10_000, 10_000)),
             None
         );
+    }
+
+    // SB-11: waiting cards whose state row is scrolled out of view are
+    // counted on the side they went.
+    #[test]
+    fn waiting_cards_out_of_view_are_counted_by_side() {
+        let (bounds, ids) = six_id_bounds();
+        let m = m1();
+        let waiting = |id: &SessionCardId| [ids[0], ids[5]].contains(id);
+        assert_eq!(m.waiting_out_of_view(bounds, &ids, 0, waiting), (0, 1));
+        let bottom = m.content_height(ids.len());
+        assert_eq!(m.waiting_out_of_view(bounds, &ids, bottom, waiting), (1, 0));
+        assert_eq!(m.waiting_out_of_view(bounds, &ids[..1], 0, waiting), (0, 0));
+    }
+
+    // SB-11: the sidebar keeps its configured width in a wide window and
+    // takes at most 40% of a narrow one.
+    #[test]
+    fn the_sidebar_takes_at_most_two_fifths_of_the_window() {
+        assert_eq!(sidebar_width_for_window(360.0, 2000), 360.0);
+        assert_eq!(sidebar_width_for_window(360.0, 720), 288.0);
+        assert_eq!(sidebar_width_for_window(720.0, 1440), 576.0);
     }
 
     // FR-7: the card `…` menu popup lays out below its anchor, resolves an item

@@ -86,7 +86,7 @@ pub fn sources(now: Unix) -> Vec<UsageSource> {
             },
             window("codex-7d", "7d", 56.0, (4.2 * D as f64) as i64, 10_080, now),
         ],
-        notes: vec!["クレジット残高 42".into()],
+        notes: vec!["クレジット残高 42 クレジット".into()],
         last_updated: Some(now - 95),
         state: SourceState::Ok,
         origin: Origin::Live,

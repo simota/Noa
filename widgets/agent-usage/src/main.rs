@@ -10,6 +10,7 @@ mod keys;
 mod chrome {
     pub mod controls;
     pub mod header;
+    pub mod series;
     pub mod status;
     pub mod tag;
     pub mod text;
@@ -88,7 +89,7 @@ fn options() -> AppOptions {
     AppOptions {
         title: window_title().into(),
         size: (DEFAULT_SIZE.0 as f64, DEFAULT_SIZE.1 as f64),
-        min_size: Some((960.0, 640.0)),
+        min_size: Some((720.0, 640.0)),
         ..AppOptions::new("Noa Agent Usage")
     }
 }

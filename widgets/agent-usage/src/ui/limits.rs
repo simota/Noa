@@ -3,9 +3,8 @@
 //! limit history chart.
 
 use noa_gpui_core::style::{Rect as LayoutRect, length};
-use noa_gpui_core::widgets::{Chart, ChartSeries, Container, Label, Tone};
-use noa_gpui_core::{Paint, Role, Style, UiTree, WidgetId};
-use noa_gpui_scene::Color;
+use noa_gpui_core::widgets::{Chart, ChartSeries, Container, Tone};
+use noa_gpui_core::{Paint, Role, Style, Theme, UiTree, WidgetId};
 
 use agent_usage::history::Series;
 use agent_usage::model::{
@@ -16,24 +15,41 @@ use agent_usage::time::{Tz, local};
 
 use super::charts::{Dot, Gauge, bin_series, history_bins};
 use super::style::{
-    self, AGY, CLAUDE, CODEX, Faded, GREEN, ORANGE, RED, STALE_OPACITY, caption, cell, gap,
-    heading, severity_paint,
+    self, agent_series, caption, cell, gap, heading, note, severity_ink, severity_tone,
 };
+use crate::chrome::series;
 use crate::chrome::tag::Tag;
 use crate::chrome::text::{self, Text};
 
-const LABEL_W: f32 = 96.0;
-const PERCENT_W: f32 = 42.0;
+const LABEL_W: f32 = 108.0;
+const PERCENT_W: f32 = 48.0;
 const RESET_W: f32 = 96.0;
-const ROW_FONT: f32 = 12.0;
 /// A card's width before the row shares out what is left; under three of
 /// these side by side, the cards wrap.
-const CARD_BASIS: f32 = 340.0;
+const CARD_BASIS: f32 = 360.0;
+/// A history chart's width before two share a line; narrower, they stack.
+const CHART_BASIS: f32 = 420.0;
 
 /// The header of a card whose source has not answered yet.
 pub const FETCHING: &str = "取得中…";
 
 pub const NONE_RUNS_OUT: &str = "このペースで上限に達する枠はありません";
+
+/// The headline's label.
+pub const RUNS_OUT_FIRST: &str = "最初に上限に達する枠";
+
+/// What the bar and its tick mean, once under the cards.
+pub const GAUGE_KEY: &str =
+    "バー = 使用量 · ▼ = リセットまでの期間の経過位置（バーが ▼ を越えるとペース超過）";
+
+/// The column headings of a card's rows.
+pub const USED_HEADING: &str = "使用";
+pub const RESET_HEADING: &str = "リセット";
+
+/// The state word of a source that failed with no value to show, and of
+/// one that is not set up: both wait on a person.
+pub const FAILED: &str = "取得失敗";
+pub const UNCONFIGURED: &str = "未設定";
 
 pub struct Input<'a> {
     /// By [`Agent::index`]; `None` until the source's first answer.
@@ -44,6 +60,14 @@ pub struct Input<'a> {
     pub filter: AgentFilter,
     pub now: Unix,
     pub tz: &'a dyn Tz,
+}
+
+/// Whether the agent filter shows `agent`.
+pub fn shows(filter: AgentFilter, agent: Agent) -> bool {
+    match filter {
+        AgentFilter::All => true,
+        AgentFilter::One(one) => one == agent,
+    }
 }
 
 /// "Codex 7d 56% · このペースだと11/28(金)に上限", else
@@ -70,6 +94,76 @@ pub fn summary_text(sources: &[UsageSource], now: Unix, tz: &dyn Tz) -> String {
     }
 }
 
+/// The window among `sources` with values that are not current that would
+/// run out first at their old pace.
+fn stale_binding(sources: &[UsageSource], now: Unix) -> Option<(Agent, &UsageWindow)> {
+    let mut best: Option<(Agent, &UsageWindow)> = None;
+    for source in sources
+        .iter()
+        .filter(|s| !s.windows.is_empty() && !s.is_current(now))
+    {
+        for w in &source.windows {
+            if w.projected_exhaustion(now).is_some()
+                && best.is_none_or(|(_, b)| w.exhausts_before(b, now))
+            {
+                best = Some((source.agent, w));
+            }
+        }
+    }
+    best
+}
+
+/// The lines under the headline: what it leaves out. `shown` are the sources
+/// the filter shows, `all` every source that answered.
+/// - A shown source with old values: the headline judges by the current ones
+///   only, and an old value that would run out sooner is named.
+/// - A filter that hides the window that runs out first overall names it.
+pub fn summary_notes(
+    shown: &[UsageSource],
+    all: &[UsageSource],
+    filter: AgentFilter,
+    now: Unix,
+    tz: &dyn Tz,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let current = binding_window(shown, now);
+    let old: Vec<&str> = shown
+        .iter()
+        .filter(|s| !s.windows.is_empty() && !s.is_current(now))
+        .map(|s| s.agent.display())
+        .collect();
+    if !old.is_empty() {
+        let sooner = stale_binding(shown, now)
+            .filter(|(_, w)| current.is_none_or(|(_, c)| w.exhausts_before(c, now)));
+        notes.push(match sooner {
+            Some((agent, w)) => format!(
+                "取得できた値のみで判定。古い値の {} {} は、{}",
+                agent.display(),
+                w.label,
+                format::exhaustion(w, now, tz).unwrap_or_default()
+            ),
+            None => format!("取得できた値のみで判定（{} は古い値）", old.join("・")),
+        });
+    }
+    if let AgentFilter::One(agent) = filter
+        && let Some((other, w)) = binding_window(all, now)
+        && other != agent
+        && current.is_none_or(|(_, c)| w.exhausts_before(c, now))
+    {
+        let mut text = format!(
+            "絞り込み外の {} {} が先に上限に達します",
+            other.display(),
+            w.label
+        );
+        if let Some(ex) = format::exhaustion(w, now, tz) {
+            text.push_str(&format!("（{ex}）"));
+        }
+        text.push_str(" · 「全体」で表示");
+        notes.push(text);
+    }
+    notes
+}
+
 /// "ペース超過 +27% · このペースだと11/27(木)に上限" when over pace.
 pub fn pace_line(w: &UsageWindow, now: Unix, tz: &dyn Tz) -> Option<String> {
     let mut text = format::over_pace(w, now)?;
@@ -78,6 +172,25 @@ pub fn pace_line(w: &UsageWindow, now: Unix, tz: &dyn Tz) -> Option<String> {
         text.push_str(&ex);
     }
     Some(text)
+}
+
+/// What assistive technology reads for a gauge: "Codex 7d 56% 使用、
+/// リセット 11/28(土)、ペース超過 +16% · …".
+pub fn gauge_name(agent: Agent, label: &str, used: f64, reset: &str, pace: Option<&str>) -> String {
+    let mut name = format!(
+        "{} {} {} 使用",
+        agent.display(),
+        label,
+        format::percent(used)
+    );
+    if !reset.is_empty() {
+        name.push_str(&format!("、{RESET_HEADING} {reset}"));
+    }
+    if let Some(pace) = pace {
+        name.push('、');
+        name.push_str(pace);
+    }
+    name
 }
 
 fn setup_hint(agent: Agent) -> &'static str {
@@ -94,24 +207,61 @@ fn width(points: f32) -> f32 {
     crate::appearance::font(points)
 }
 
-/// Children of `parent`, in order: the summary row (its label second), the
-/// row of cards (one per agent, in `Agent::ALL` order) and the history card.
-pub fn build(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Option<WidgetId> {
+/// Children of `parent`, in order: the summary (its headline row first),
+/// the row of cards (one per agent the filter shows, in `Agent::ALL` order),
+/// the gauge key and the history card. Returns the history charts.
+pub fn build(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Vec<WidgetId> {
     let now = input.now;
     let answered: Vec<UsageSource> = input.sources.iter().flatten().cloned().collect();
-    let summary_row = tree.insert(Some(parent), Container::new(style::row(10.0)));
-    tree.insert(
-        Some(summary_row),
-        Label::new("最初に上限に達する枠")
-            .font_size(crate::appearance::font(12.0))
-            .color(Role::Muted),
+    let shown: Vec<UsageSource> = answered
+        .iter()
+        .filter(|s| shows(input.filter, s.agent))
+        .cloned()
+        .collect();
+    let summary = tree.insert(Some(parent), Container::new(style::column(4.0)));
+    let headline = tree.insert(
+        Some(summary),
+        Container::new(Style {
+            align_items: noa_gpui_core::style::AlignItems::BASELINE,
+            ..style::wrap_row(10.0)
+        }),
     );
+    let label = match input.filter {
+        AgentFilter::All => RUNS_OUT_FIRST.to_owned(),
+        AgentFilter::One(agent) => format!("{RUNS_OUT_FIRST}（{}）", agent.display()),
+    };
+    tree.insert(Some(headline), Text::Note.label(label));
     tree.insert(
-        Some(summary_row),
+        Some(headline),
         Text::Body
-            .label(summary_text(&answered, now, input.tz))
-            .weight(text::STRONG),
+            .label(summary_text(&shown, now, input.tz))
+            .weight(text::STRONG)
+            .wrap(true),
     );
+    for line in summary_notes(&shown, &answered, input.filter, now, input.tz) {
+        note(tree, summary, line);
+    }
+    // A source that has no value and needs a person (a failure, no setup)
+    // is named here too: its card may be below the fold.
+    let waiting: Vec<(Agent, &str, Tone)> = shown
+        .iter()
+        .filter(|s| s.windows.is_empty())
+        .filter_map(|s| match s.aged_state(now) {
+            SourceState::Error(_) => Some((s.agent, FAILED, Tone::Critical)),
+            SourceState::Unconfigured => Some((s.agent, UNCONFIGURED, Tone::Warning)),
+            _ => None,
+        })
+        .collect();
+    if !waiting.is_empty() {
+        let tags = tree.insert(Some(summary), Container::new(style::wrap_row(8.0)));
+        tree.insert(Some(tags), Text::Note.label("値がありません"));
+        for (agent, word, tone) in waiting {
+            tree.insert(
+                Some(tags),
+                Tag::new(format!("{} {word}", agent.display())).tone(tone),
+            );
+        }
+    }
 
     // Side by side where three fit, else wrapped two and one.
     let row = tree.insert(
@@ -121,12 +271,13 @@ pub fn build(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Option<Widge
             ..style::wrap_row(style::GUTTER)
         }),
     );
-    for agent in Agent::ALL {
+    for agent in Agent::ALL.into_iter().filter(|a| shows(input.filter, *a)) {
         match answered.iter().find(|s| s.agent == agent) {
             Some(source) => card(tree, row, source, now, input.tz),
             None => fetching_card(tree, row, agent),
         };
     }
+    note(tree, parent, GAUGE_KEY);
     history_card(tree, parent, input)
 }
 
@@ -159,7 +310,7 @@ fn card_head(
     tree: &mut UiTree,
     parent: WidgetId,
     agent: Agent,
-    mark: Paint,
+    tone: Tone,
     filled: bool,
 ) -> (WidgetId, WidgetId) {
     let card = style::card(
@@ -171,18 +322,15 @@ fn card_head(
         },
     );
     let header = tree.insert(Some(card), Container::new(style::row(8.0)));
+    tree.insert(Some(header), Dot { tone, filled });
+    // The name in its agent's series ink: the colour of its history lines.
+    let ink = series::ink(tree.theme(), agent_series(agent));
     tree.insert(
         Some(header),
-        Dot {
-            color: mark,
-            filled,
-        },
-    );
-    tree.insert(
-        Some(header),
-        Label::new(agent.display())
-            .font_size(crate::appearance::font(15.0))
-            .weight(text::STRONG),
+        Text::Body
+            .label(agent.display())
+            .weight(text::STRONG)
+            .color(Paint::Fixed(ink)),
     );
     (card, header)
 }
@@ -191,31 +339,35 @@ fn card_head(
 /// source can tell that it is unconfigured (L1-2.4), and a first answer can
 /// take a while (a CLI starting, a request timing out).
 fn fetching_card(tree: &mut UiTree, parent: WidgetId, agent: Agent) -> WidgetId {
-    let (card, header) = card_head(tree, parent, agent, Paint::Role(Role::Muted), false);
+    let (card, header) = card_head(tree, parent, agent, Tone::Neutral, false);
     style::spacer(tree, header);
-    tree.insert(
-        Some(header),
-        Label::new(FETCHING)
-            .font_size(crate::appearance::font(11.0))
-            .color(Role::Muted),
-    );
+    tree.insert(Some(header), Text::Note.label(FETCHING));
     card
 }
 
 fn card(tree: &mut UiTree, parent: WidgetId, s: &UsageSource, now: Unix, tz: &dyn Tz) -> WidgetId {
     let state = s.aged_state(now);
-    let (mark, filled) = match &state {
-        SourceState::Ok => (Paint::Fixed(GREEN), true),
-        SourceState::Stale { .. } => (Paint::Fixed(ORANGE), false),
-        SourceState::Error(_) => (Paint::Fixed(RED), true),
-        SourceState::Unconfigured => (Paint::Role(Role::Muted), false),
+    let (tone, filled) = match &state {
+        SourceState::Ok => (Tone::Success, true),
+        SourceState::Stale { .. } => (Tone::Warning, false),
+        SourceState::Error(_) => (Tone::Critical, true),
+        SourceState::Unconfigured => (Tone::Neutral, false),
     };
-    let (card, header) = card_head(tree, parent, s.agent, mark, filled);
+    let (card, header) = card_head(tree, parent, s.agent, tone, filled);
     if let Some(plan) = &s.plan {
         tree.insert(
             Some(header),
             Tag::new(capitalised(plan)).tone(Tone::Neutral),
         );
+    }
+    match &state {
+        SourceState::Error(_) => {
+            tree.insert(Some(header), Tag::new(FAILED).tone(Tone::Critical));
+        }
+        SourceState::Unconfigured => {
+            tree.insert(Some(header), Tag::new(UNCONFIGURED).tone(Tone::Warning));
+        }
+        SourceState::Ok | SourceState::Stale { .. } => {}
     }
     style::spacer(tree, header);
 
@@ -253,64 +405,47 @@ fn card(tree: &mut UiTree, parent: WidgetId, s: &UsageSource, now: Unix, tz: &dy
                 .filter(|_| !s.windows.is_empty())
                 .map(|t| format!("古い値 · {}", style::ago(t, now)))
         }
-        SourceState::Unconfigured => Some("未設定".to_owned()),
+        SourceState::Unconfigured => None,
     };
     if let Some(age) = age {
-        tree.insert(
-            Some(header),
-            Label::new(age)
-                .font_size(crate::appearance::font(11.0))
-                .color(Role::Muted),
-        );
+        tree.insert(Some(header), Text::Note.label(age));
     }
     let has_rows = !s.windows.is_empty() || !s.buckets.is_empty() || s.spend.is_some();
-    let reason_color = if matches!(state, SourceState::Error(_)) && !has_rows {
-        Paint::Fixed(RED)
+    let reason_ink = if matches!(state, SourceState::Error(_)) && !has_rows {
+        Paint::Fixed(crate::chrome::tag::tone_ink(tree.theme(), Tone::Critical))
     } else {
         Paint::Role(Role::Muted)
     };
     for reason in &reasons {
         tree.insert(
             Some(card),
-            Label::new(reason.clone())
-                .font_size(crate::appearance::font(11.5))
-                .color(reason_color)
+            Text::Note
+                .label(reason.clone())
+                .color(reason_ink)
                 .wrap(true),
         );
     }
     if state == SourceState::Unconfigured {
-        tree.insert(
-            Some(card),
-            Label::new(setup_hint(s.agent))
-                .font_size(crate::appearance::font(11.5))
-                .color(Role::Muted)
-                .wrap(true),
-        );
+        note(tree, card, setup_hint(s.agent));
         return card;
     }
     if !has_rows && reasons.is_empty() {
         caption(tree, card, "取得した枠はありません");
     }
+    if has_rows {
+        column_headings(tree, card, !s.windows.is_empty());
+    }
 
-    // Values that are not current: every row at half opacity (L1-2.4).
+    // Values that are not current: muted text, gauges filled in the muted
+    // colour (L1-2.4).
     let dimmed = state != SourceState::Ok;
-    let opacity = if dimmed { STALE_OPACITY } else { 1.0 };
+    let row = Row {
+        agent: s.agent,
+        dimmed,
+    };
     let bucket_rows = |tree: &mut UiTree, indent: f32| {
         for b in &s.buckets {
-            gauge_row(
-                tree,
-                card,
-                &b.label,
-                indent,
-                Gauge {
-                    used: b.used_percent,
-                    tick: None,
-                    color: severity_paint(Severity::from_used(b.used_percent)),
-                    dimmed,
-                },
-                "",
-                opacity,
-            );
+            row.gauge(tree, card, Value::plain(&b.label, indent, b.used_percent));
         }
     };
     // Scoped buckets go under the 7d row, else the last window; with no
@@ -322,28 +457,23 @@ fn card(tree: &mut UiTree, parent: WidgetId, s: &UsageSource, now: Unix, tz: &dy
         .or(s.windows.len().checked_sub(1));
     for (i, w) in s.windows.iter().enumerate() {
         let severity = w.severity(now);
-        gauge_row(
+        let pace = pace_line(w, now, tz);
+        let reset = format::resets_in(w.resets_at, now, tz);
+        row.gauge(
             tree,
             card,
-            &w.label,
-            0.0,
-            Gauge {
+            Value {
+                label: &w.label,
+                indent: 0.0,
                 used: w.used_percent,
                 tick: w.elapsed_fraction(now),
-                color: severity_paint(severity),
-                dimmed,
+                severity,
+                reset: &reset,
+                pace: pace.as_deref(),
             },
-            &format::resets_in(w.resets_at, now, tz),
-            opacity,
         );
-        if let Some(line) = pace_line(w, now, tz) {
-            sub_line(
-                tree,
-                card,
-                line,
-                if dimmed { None } else { Some(severity) },
-                opacity,
-            );
+        if let Some(line) = pace {
+            sub_line(tree, card, line, (!dimmed).then_some(severity));
         }
         if Some(i) == weekly {
             bucket_rows(tree, 12.0);
@@ -353,143 +483,178 @@ fn card(tree: &mut UiTree, parent: WidgetId, s: &UsageSource, now: Unix, tz: &dy
         bucket_rows(tree, 0.0);
     }
     if let Some(spend) = &s.spend {
-        gauge_row(
+        row.gauge(
             tree,
             card,
-            &spend.label,
-            0.0,
-            Gauge {
-                used: spend.used_percent,
-                tick: None,
-                color: severity_paint(Severity::from_used(spend.used_percent)),
-                dimmed,
-            },
-            "",
-            opacity,
+            Value::plain(&spend.label, 0.0, spend.used_percent),
         );
-        sub_line(tree, card, spend.detail.clone(), None, opacity);
+        sub_line(tree, card, format!("使用額 {}", spend.detail), None);
     }
     if !notes_shown {
         // A first failure's source may also put its reason among the notes:
         // the reason is on the card once.
-        for note in s.notes.iter().filter(|n| !reasons.contains(n)) {
-            tree.insert(
-                Some(card),
-                Label::new(note.clone())
-                    .font_size(crate::appearance::font(11.0))
-                    .color(Role::Muted)
-                    .wrap(true),
-            );
+        for line in s.notes.iter().filter(|n| !reasons.contains(n)) {
+            note(tree, card, line.clone());
         }
     }
     card
 }
 
-/// One window, bucket or spend: label, gauge, percent and reset, drawn at
-/// `opacity`.
-fn gauge_row(
-    tree: &mut UiTree,
-    parent: WidgetId,
-    label: &str,
-    indent: f32,
-    gauge: Gauge,
-    reset: &str,
-    opacity: f32,
-) {
-    let row = tree.insert(
-        Some(parent),
-        Faded {
-            style: style::row(8.0),
-            opacity,
-        },
-    );
-    let name = Label::new(label.to_owned())
-        .font_size(crate::appearance::font(ROW_FONT))
-        .color(if indent > 0.0 {
-            Role::Muted
-        } else {
-            Role::Text
-        });
-    if indent > 0.0 {
-        let host = tree.insert(
-            Some(row),
-            Container::new(Style {
-                padding: LayoutRect {
-                    left: length(indent),
-                    right: length(0.0),
-                    top: length(0.0),
-                    bottom: length(0.0),
-                },
-                ..Default::default()
-            }),
-        );
-        cell(tree, host, width(LABEL_W) - indent, false, name);
-    } else {
-        cell(tree, row, width(LABEL_W), false, name);
-    }
-    let used = gauge.used;
-    tree.insert(Some(row), gauge);
+/// The headings over a card's rows: "使用" over the percentages and, when
+/// the card has windows, "リセット" over their resets.
+fn column_headings(tree: &mut UiTree, card: WidgetId, resets: bool) {
+    let row = tree.insert(Some(card), Container::new(style::row(8.0)));
+    cell(tree, row, width(LABEL_W), false, Text::Note.label(""));
+    style::spacer(tree, row);
     cell(
         tree,
         row,
         width(PERCENT_W),
         true,
-        Label::new(format::percent(used))
-            .font_size(crate::appearance::font(ROW_FONT))
-            .weight(600),
+        Text::Note.label(USED_HEADING),
     );
     cell(
         tree,
         row,
         width(RESET_W),
         true,
-        Label::new(reset.to_owned())
-            .font_size(crate::appearance::font(11.5))
-            .color(Role::Muted),
+        Text::Note.label(if resets { RESET_HEADING } else { "" }),
     );
 }
 
-/// A line under a row, lined up with the gauge, drawn at `opacity`.
-fn sub_line(
-    tree: &mut UiTree,
-    parent: WidgetId,
-    text: String,
-    severity: Option<Severity>,
-    opacity: f32,
-) {
+/// The rows of one card.
+struct Row {
+    agent: Agent,
+    dimmed: bool,
+}
+
+/// One window, bucket or spend.
+struct Value<'a> {
+    label: &'a str,
+    /// Points the label is indented by (a scoped bucket).
+    indent: f32,
+    used: f64,
+    tick: Option<f64>,
+    severity: Severity,
+    /// The reset column's text; empty without a reset.
+    reset: &'a str,
+    pace: Option<&'a str>,
+}
+
+impl<'a> Value<'a> {
+    /// A bucket or spend: no tick, reset or pace.
+    fn plain(label: &'a str, indent: f32, used: f64) -> Value<'a> {
+        Value {
+            label,
+            indent,
+            used,
+            tick: None,
+            severity: Severity::from_used(used),
+            reset: "",
+            pace: None,
+        }
+    }
+}
+
+impl Row {
+    /// One value's row: label, gauge, percent and reset.
+    fn gauge(&self, tree: &mut UiTree, parent: WidgetId, value: Value) {
+        let Value {
+            label,
+            indent,
+            used,
+            tick,
+            severity,
+            reset,
+            pace,
+        } = value;
+        let row = tree.insert(Some(parent), Container::new(style::row(8.0)));
+        let ink = if indent > 0.0 || self.dimmed {
+            Role::Muted
+        } else {
+            Role::Text
+        };
+        let name = Text::Body.label(label.to_owned()).color(ink);
+        if indent > 0.0 {
+            let host = tree.insert(
+                Some(row),
+                Container::new(Style {
+                    padding: LayoutRect {
+                        left: length(indent),
+                        right: length(0.0),
+                        top: length(0.0),
+                        bottom: length(0.0),
+                    },
+                    ..Default::default()
+                }),
+            );
+            cell(tree, host, width(LABEL_W) - indent, false, name);
+        } else {
+            cell(tree, row, width(LABEL_W), false, name);
+        }
+        tree.insert(
+            Some(row),
+            Gauge {
+                used,
+                tick,
+                severity,
+                dimmed: self.dimmed,
+                name: gauge_name(self.agent, label, used, reset, pace),
+            },
+        );
+        cell(
+            tree,
+            row,
+            width(PERCENT_W),
+            true,
+            Text::Body
+                .label(format::percent(used))
+                .weight(text::STRONG)
+                .color(if self.dimmed { Role::Muted } else { Role::Text }),
+        );
+        cell(
+            tree,
+            row,
+            width(RESET_W),
+            true,
+            Text::Note.label(reset.to_owned()),
+        );
+    }
+}
+
+/// A line under a row, lined up with the gauge: in the severity's ink, or
+/// muted.
+fn sub_line(tree: &mut UiTree, parent: WidgetId, text: String, severity: Option<Severity>) {
     let host = tree.insert(
         Some(parent),
-        Faded {
-            style: Style {
-                padding: LayoutRect {
-                    left: length(width(LABEL_W) + crate::appearance::space(8.0)),
-                    right: length(0.0),
-                    top: length(0.0),
-                    bottom: length(0.0),
-                },
-                margin: LayoutRect {
-                    left: length(0.0),
-                    right: length(0.0),
-                    top: length(-4.0),
-                    bottom: length(0.0),
-                },
-                flex_shrink: 0.0,
-                ..Default::default()
+        Container::new(Style {
+            padding: LayoutRect {
+                left: length(width(LABEL_W) + crate::appearance::space(8.0)),
+                right: length(0.0),
+                top: length(0.0),
+                bottom: length(0.0),
             },
-            opacity,
-        },
+            margin: LayoutRect {
+                left: length(0.0),
+                right: length(0.0),
+                top: length(-4.0),
+                bottom: length(0.0),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        }),
     );
-    let color = match severity {
-        Some(s) => severity_paint(s),
+    let ink = match severity {
+        Some(s) => Paint::Fixed(severity_ink(tree.theme(), s)),
         None => Paint::Role(Role::Muted),
     };
-    tree.insert(
-        Some(host),
-        Label::new(text)
-            .font_size(crate::appearance::font(11.0))
-            .color(color)
-            .wrap(true),
-    );
+    let label = Text::Note.label(text).color(ink).wrap(true);
+    let label = if severity.is_some_and(|s| severity_tone(s) != Tone::Accent) {
+        label.weight(text::STRONG)
+    } else {
+        label
+    };
+    tree.insert(Some(host), label);
 }
 
 /// "max" → "Max".
@@ -501,30 +666,38 @@ fn capitalised(plan: &str) -> String {
     }
 }
 
-/// `c` mixed toward white by `f`.
-fn tint(c: Color, f: f32) -> Color {
-    Color::rgba(
-        c.r + (1.0 - c.r) * f,
-        c.g + (1.0 - c.g) * f,
-        c.b + (1.0 - c.b) * f,
-        c.a,
-    )
+/// Which window a history series follows: its last word ("5h", "7d").
+pub fn window_kind(label: &str) -> &str {
+    label.rsplit(' ').next().unwrap_or(label)
 }
 
-pub fn series_color(label: &str) -> Color {
-    let lower = label.to_ascii_lowercase();
-    let base = if lower.starts_with("claude") {
-        CLAUDE
-    } else if lower.starts_with("codex") {
-        CODEX
-    } else {
-        AGY
-    };
-    if lower.contains("5h") {
-        tint(base, 0.45)
-    } else {
-        base
+/// A history chart's title for a window kind.
+pub fn kind_title(kind: &str) -> String {
+    match kind {
+        "5h" => "5時間枠".to_owned(),
+        "7d" => "7日枠".to_owned(),
+        other => format!("{other} 枠"),
     }
+}
+
+/// The agent a history series ("Claude 5h", "Codex 7d", "agy Gemini 5h")
+/// belongs to.
+pub fn series_agent(label: &str) -> Agent {
+    let lower = label.to_ascii_lowercase();
+    Agent::ALL
+        .into_iter()
+        .find(|a| lower.starts_with(a.id()) || lower.starts_with(&a.display().to_ascii_lowercase()))
+        .unwrap_or(Agent::Agy)
+}
+
+/// The series colour index of each of `labels`, which share one chart (see
+/// [`style::distinct_hues`]).
+pub fn series_hues(labels: &[&str]) -> Vec<usize> {
+    let owners: Vec<usize> = labels
+        .iter()
+        .map(|l| agent_series(series_agent(l)))
+        .collect();
+    style::distinct_hues(&owners)
 }
 
 pub fn period_label(period: Period) -> &'static str {
@@ -580,46 +753,91 @@ pub fn bin_labels(bins: &[Unix], tz: &dyn Tz) -> Vec<String> {
         .collect()
 }
 
-fn history_card(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Option<WidgetId> {
+/// The limit history: one chart per window kind (5h, then 7d, then any
+/// other), side by side where two fit. The window is the chart, the agent the
+/// line's colour and its name in the legend.
+fn history_card(tree: &mut UiTree, parent: WidgetId, input: &Input) -> Vec<WidgetId> {
     let card = style::card(tree, parent, Style::default());
-    let head = tree.insert(Some(card), Container::new(style::row(10.0)));
+    let head = tree.insert(Some(card), Container::new(style::wrap_row(10.0)));
     heading(tree, head, "制限の推移");
     caption(
         tree,
         head,
         format!(
-            "{} · {} · 使用率 (%)",
+            "{} · {} · 使用率 (%) · 凡例をクリックで線の表示を切替",
             period_label(input.period),
             filter_label(input.filter)
         ),
     );
-    let bins = history_bins(input.range);
-    let series: Vec<ChartSeries> = input
+    let drawn: Vec<&Series> = input
         .series
         .iter()
         .filter(|s| s.points.iter().any(|(_, v)| v.is_finite()))
-        .map(|s| {
-            ChartSeries::new(
-                s.label.clone(),
-                bin_series(s, &bins, input.range.1, super::MAX_GAP),
-            )
-            .color(series_color(&s.label))
-        })
         .collect();
-    if series.is_empty() {
+    if drawn.is_empty() {
         caption(
             tree,
             card,
             "記録された値はまだありません（取得できた値を limits.jsonl に記録します）",
         );
-        return None;
+        return Vec::new();
     }
-    let mut chart = Chart::line(bin_labels(&bins, input.tz))
-        .range(0.0, 100.0)
-        .format(|v| format!("{v:.0}%"))
-        .height(HISTORY_MIN_HEIGHT);
-    for s in series {
-        chart = chart.series(s);
+    let mut kinds: Vec<&str> = Vec::new();
+    for s in &drawn {
+        let kind = window_kind(&s.label);
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
     }
-    Some(tree.insert(Some(card), chart))
+    let rank = |k: &str| match k {
+        "5h" => 0,
+        "7d" => 1,
+        _ => 2,
+    };
+    kinds.sort_by_key(|k| rank(k));
+    let bins = history_bins(input.range);
+    let labels = bin_labels(&bins, input.tz);
+    let theme: Theme = tree.theme().clone();
+    let charts_row = tree.insert(
+        Some(card),
+        Container::new(Style {
+            align_items: noa_gpui_core::style::AlignItems::START,
+            ..style::wrap_row(style::GUTTER)
+        }),
+    );
+    let mut charts = Vec::new();
+    for kind in kinds {
+        let of_kind: Vec<&&Series> = drawn
+            .iter()
+            .filter(|s| window_kind(&s.label) == kind)
+            .collect();
+        let names: Vec<&str> = of_kind.iter().map(|s| s.label.as_str()).collect();
+        let hues = series_hues(&names);
+        let column = tree.insert(
+            Some(charts_row),
+            Container::new(Style {
+                flex_direction: noa_gpui_core::style::FlexDirection::Column,
+                gap: gap(4.0),
+                ..style::wrap_item(width(CHART_BASIS), 1.0)
+            }),
+        );
+        heading(tree, column, kind_title(kind));
+        let mut chart = Chart::line(labels.clone())
+            .range(0.0, 100.0)
+            .format(|v| format!("{v:.0}%"))
+            .height(HISTORY_MIN_HEIGHT);
+        for (s, hue) in of_kind.iter().zip(hues) {
+            chart = chart.series(
+                ChartSeries::new(
+                    s.label.clone(),
+                    bin_series(s, &bins, input.range.1, super::MAX_GAP),
+                )
+                .color(series::mark(&theme, hue)),
+            );
+        }
+        let id = tree.insert(Some(column), chart);
+        tree.set_accessible_label(id, format!("制限の推移 {}", kind_title(kind)));
+        charts.push(id);
+    }
+    charts
 }

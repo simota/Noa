@@ -14,6 +14,7 @@ use noa_gpui_core::{Message, Role, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 
 use super::{stats, style};
+use crate::chrome::text::Text;
 
 pub const PAGE_SIZE: usize = 5;
 
@@ -96,10 +97,7 @@ impl Explorer {
         );
         let scope = tree.insert(
             Some(actions),
-            Label::new("対象: 全プロジェクト")
-                .font_size(crate::appearance::font(13.0))
-                .weight(600)
-                .wrap(true),
+            Text::Heading.label("対象: 全プロジェクト").wrap(true),
         );
         let toggle = tree.insert(Some(actions), Button::new("プロジェクトを選択 (/)"));
         let clear = tree.insert(Some(actions), Button::new("全プロジェクトに戻す"));
@@ -109,7 +107,7 @@ impl Explorer {
         let notice = tree.insert(
             Some(host),
             Label::new("")
-                .font_size(crate::appearance::font(11.0))
+                .font_size(Text::Note.size())
                 .color(Role::Muted)
                 .wrap(true),
         );
@@ -221,7 +219,7 @@ impl Explorer {
             tree.insert(
                 Some(name),
                 style::CellText::new(
-                    Label::new(project.key.clone()).font_size(crate::appearance::font(12.0)),
+                    Label::new(project.key.clone()).font_size(Text::Note.size()),
                     Truncation::Middle,
                 ),
             );
@@ -315,9 +313,7 @@ impl Explorer {
             }
             return None;
         }
-        if message.downcast_ref::<ButtonClicked>().is_none() {
-            return None;
-        }
+        message.downcast_ref::<ButtonClicked>()?;
         let source = message.source;
         if source == self.toggle {
             self.set_open(tree, !self.open);
@@ -349,17 +345,22 @@ fn partial(report: &StatsReport) -> bool {
         .any(|(_, _, availability)| *availability == Availability::NoTokens)
 }
 
-/// A zero baseline has no percentage denominator.
-pub fn delta(current: u64, previous: u64) -> String {
+/// The change from `previous` to `current`, its size written by `show`
+/// like the values themselves ("-9.32M (-6.7%)", "-22 (-6.0%)"). A zero
+/// baseline has no percentage denominator.
+pub fn delta(current: u64, previous: u64, show: fn(u64) -> String) -> String {
     if current == previous {
         return "変化なし".into();
     }
     if previous == 0 {
-        return format!("+{} · 前期間は0", style::count(current));
+        return format!("+{} · 前期間は0", show(current));
     }
+    let sign = if current > previous { '+' } else { '-' };
+    let size = current.abs_diff(previous);
     let difference = i128::from(current) - i128::from(previous);
     format!(
-        "{difference:+} ({:+.1}%)",
+        "{sign}{} ({:+.1}%)",
+        show(size),
         difference as f64 * 100.0 / previous as f64
     )
 }
@@ -401,26 +402,31 @@ pub fn comparison(
     tree.insert(Some(card), Label::new(format!(
         "今回: {}\n前回: {}\n同じ条件・完了したUTC時間帯を比較（集計は1時間単位）。上の現在値とは終端が異なります。",
         range_label(current.range, tz), range_label(previous.range, tz),
-    )).font_size(crate::appearance::font(11.0)).color(Role::Muted).wrap(true));
+    )).font_size(Text::Note.size()).color(Role::Muted).wrap(true));
     let metrics = tree.insert(Some(card), Container::new(style::wrap_row(16.0)));
-    for (title, current_value, previous_value, known) in [
+    let tokens: fn(u64) -> String = style::tokens;
+    let count: fn(u64) -> String = style::count;
+    for (title, current_value, previous_value, known, show) in [
         (
             "トークン",
             current.total.c.tokens.total(),
             previous.total.c.tokens.total(),
             stats::tokens_known(current) && stats::tokens_known(previous),
+            tokens,
         ),
         (
             "ターン",
             current.total.c.turns,
             previous.total.c.turns,
             stats::logs_known(current) && stats::logs_known(previous),
+            count,
         ),
         (
             "セッション",
             current.total.sessions,
             previous.total.sessions,
             stats::logs_known(current) && stats::logs_known(previous),
+            count,
         ),
     ] {
         let column = tree.insert(
@@ -439,22 +445,18 @@ pub fn comparison(
         tree.insert(
             Some(column),
             Label::new(if known {
-                format!(
-                    "{} → {}",
-                    style::count(previous_value),
-                    style::count(current_value)
-                )
+                format!("{} → {}", show(previous_value), show(current_value))
             } else {
                 "—".into()
             })
-            .font_size(crate::appearance::font(14.0))
-            .weight(600),
+            .font_size(Text::Body.size())
+            .weight(crate::chrome::text::STRONG),
         );
         style::caption(
             tree,
             column,
             if known {
-                delta(current_value, previous_value)
+                delta(current_value, previous_value, show)
             } else {
                 "比較に必要なログがありません".into()
             },
@@ -468,7 +470,7 @@ pub fn comparison(
     tree.insert(
         Some(card),
         Label::new(costs)
-            .font_size(crate::appearance::font(11.0))
+            .font_size(Text::Note.size())
             .color(Role::Muted)
             .wrap(true),
     );

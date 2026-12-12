@@ -555,7 +555,7 @@ fn minimum_width_and_large_text_keep_exploration_controls_accessible() {
             },
             None,
         );
-        h.size = Size::new(960.0, 640.0);
+        h.size = Size::new(720.0, 640.0);
         // The supported appearance presets stop at 1.5. Stress the scalable
         // controls at 1.6 without changing process-wide appearance settings.
         // GPUI 0.2.1 segments intentionally ignore CSS font-size.
@@ -767,4 +767,19 @@ fn the_notice_line_takes_no_room_until_it_has_something_to_say() {
         h.screen.tree.is_hidden(notice),
         "a new selection clears the notice"
     );
+}
+
+#[test]
+fn the_slash_that_opens_the_project_search_is_not_typed_into_it() {
+    let mut h = Harness::new(Prefs::default(), None);
+    // The platform sends the key, then the text it types.
+    h.key(Key::Char('/'));
+    h.dispatch(Event::Text("/".into()));
+    assert!(h.screen.explorer.open);
+    assert_eq!(h.screen.tree.focused(), Some(h.screen.explorer.search));
+    assert_eq!(h.search_field().text(), "");
+    // What is typed next lands in the search.
+    h.key(Key::Char('a'));
+    h.dispatch(Event::Text("a".into()));
+    assert_eq!(h.search_field().text(), "a");
 }

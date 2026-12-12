@@ -309,16 +309,17 @@ pub mod format {
         }
     }
 
-    /// "残り48分" / "残り3時間08分" / "11/28(金)まで" / "リセット済み" / "—".
+    /// When a window resets, for a column headed "リセット": "48分後" /
+    /// "3時間08分後" / "11/28(金)" / "リセット済み" / "—".
     pub fn resets_in(at: Option<Unix>, now: Unix, tz: &dyn Tz) -> String {
         let Some(at) = at else { return "—".into() };
         let s = at - now;
         if s <= 0 {
             "リセット済み".into()
         } else if s < 86_400 {
-            format!("残り{}", span(s))
+            format!("{}後", span(s))
         } else {
-            format!("{}まで", day(at, tz))
+            day(at, tz)
         }
     }
 
@@ -497,17 +498,17 @@ mod tests {
         assert_eq!(format::resets_in(Some(NOW - 5), NOW, &TZ), "リセット済み");
         assert_eq!(
             format::resets_in(Some(NOW + 48 * 60 + 30), NOW, &TZ),
-            "残り48分"
+            "48分後"
         );
         assert_eq!(
             format::resets_in(Some(NOW + 3 * 3600 + 8 * 60), NOW, &TZ),
-            "残り3時間08分"
+            "3時間08分後"
         );
         // 2027-01-15 09:00 UTC = 18:00 JST, a Friday.
         let at = crate::time::parse_rfc3339("2027-01-15T09:00:00Z").unwrap();
         assert_eq!(
             format::resets_in(Some(at), at - 3 * 86_400, &TZ),
-            "1/15(金)まで"
+            "1/15(金)"
         );
         assert_eq!(format::relative(Some(NOW - 12), NOW), "12秒前");
         assert_eq!(format::relative(Some(NOW - 300), NOW), "5分前");

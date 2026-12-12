@@ -664,7 +664,10 @@ mod tests {
         assert!(!settle_running(&mut listed));
         assert!(listed[0].running);
         drop(runner);
-        let listed = summaries(&root).unwrap();
+        // One look can still find the lock in a child another test is
+        // starting; the second look is what the list shows.
+        let mut listed = summaries(&root).unwrap();
+        settle_running(&mut listed);
         assert!(!listed[0].running);
         fs::remove_dir_all(&root).unwrap();
     }

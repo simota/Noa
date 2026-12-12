@@ -2103,12 +2103,13 @@ fn dialog_ask(lines: &[String]) -> Option<String> {
         .iter()
         .rfind(|line| line.starts_with("$ "))
         .or_else(|| {
-            let request = above
+            let asked = above
                 .iter()
-                .position(|line| *line == "Requesting permission for:")?;
-            above
-                .get(request + 1)
-                .filter(|line| Some(request + 1) != question)
+                .position(|line| *line == "Requesting permission for:")?
+                + 1;
+            (Some(asked) != question)
+                .then(|| above.get(asked))
+                .flatten()
         });
     match (question.map(|at| above[at]), command) {
         (Some(question), Some(command)) => Some(format!("{question} {command}")),

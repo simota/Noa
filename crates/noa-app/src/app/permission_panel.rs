@@ -31,6 +31,13 @@ impl PermissionPanelState {
     fn hides(&self, waiting: &[SessionCardId]) -> bool {
         self.dismissed.hides(waiting)
     }
+
+    /// Show Approval Panel: forget what closing dismissed, and look at the
+    /// waiting screens on the next tick.
+    fn reopen(&mut self) {
+        self.dismissed = Dismissed::default();
+        self.next_scan = None;
+    }
 }
 
 impl App {
@@ -116,9 +123,21 @@ impl App {
         Some(next)
     }
 
-    /// The panel's close button: stay hidden until another pane waits.
+    /// The panel's close button: stay hidden until another pane waits, or
+    /// until Show Approval Panel.
     pub(super) fn permission_panel_closed(&mut self) {
         self.permission_panel.close();
+    }
+
+    /// Whether any pane's agent waits for an approval the panel could show.
+    pub(super) fn approval_panel_has_waiting(&self) -> bool {
+        !self.panes_awaiting_permission().is_empty()
+    }
+
+    /// Show the panel again after its close button hid it (PERM-4); the
+    /// event loop's next tick shows it.
+    pub(super) fn reopen_permission_panel(&mut self) {
+        self.permission_panel.reopen();
     }
 
     /// 許可する on a card. With no dialog left on the pane's screen to answer

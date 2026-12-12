@@ -268,6 +268,31 @@ impl SidebarMetrics {
         SidebarRect::new(x, y, btn_w.min(toolbar.w), h)
     }
 
+    /// The scroll offset that keeps the view at `scroll_offset` where it can
+    /// and otherwise moves it the least to show the whole card at `index`
+    /// of `card_count`.
+    pub fn scroll_to_show(
+        &self,
+        bounds: SidebarRect,
+        card_count: usize,
+        index: usize,
+        scroll_offset: u32,
+    ) -> u32 {
+        let vp_h = self.bands(bounds).viewport.h;
+        let content_h = self.content_height(card_count);
+        let scroll = clamp_scroll(scroll_offset, content_h, vp_h);
+        let top = (index as u32).saturating_mul(self.card_stride);
+        let bottom = top.saturating_add(self.card_h);
+        let wanted = if top < scroll {
+            top
+        } else if bottom > scroll.saturating_add(vp_h) {
+            bottom.saturating_sub(vp_h)
+        } else {
+            scroll
+        };
+        clamp_scroll(wanted, content_h, vp_h)
+    }
+
     /// Total scrollable content height for `card_count` stacked cards.
     pub fn content_height(&self, card_count: usize) -> u32 {
         (card_count as u32).saturating_mul(self.card_stride)
@@ -1650,5 +1675,22 @@ mod tests {
             !source.contains(&needle),
             "sidebar.rs must not call `{needle}`"
         );
+    }
+
+    // SB-7: Rename Session… brings the current card into view, moving the
+    // list as little as it can.
+    #[test]
+    fn scroll_to_show_moves_the_list_the_least_to_show_a_card() {
+        let metrics = m1();
+        let bounds = SidebarRect::new(0, 0, 360, 600);
+        let vp = metrics.bands(bounds).viewport.h;
+        let stride = metrics.card_stride;
+        let count = 12;
+        assert_eq!(metrics.scroll_to_show(bounds, count, 0, 0), 0);
+        let last = metrics.scroll_to_show(bounds, count, count - 1, 0);
+        assert_eq!(last, (count as u32 - 1) * stride + metrics.card_h - vp);
+        assert_eq!(metrics.scroll_to_show(bounds, count, 1, last), stride);
+        let shown = metrics.scroll_to_show(bounds, count, count - 2, last);
+        assert_eq!(shown, last, "already in view: no move");
     }
 }

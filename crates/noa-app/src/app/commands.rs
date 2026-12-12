@@ -16,6 +16,8 @@ impl App {
             }
             AppCommand::NewSplitUp => self.can_create_split_in_window(window_id, Direction::Up),
             AppCommand::NewSplitDown => self.can_create_split_in_window(window_id, Direction::Down),
+            AppCommand::RenameSession => self.current_session_card(window_id).is_some(),
+            AppCommand::ShowApprovalPanel => self.approval_panel_can_show(),
             _ => true,
         }
     }
@@ -221,6 +223,8 @@ impl App {
             AppCommand::OpenSettings => self.open_theme_settings(ThemeSettingsMode::Settings),
             AppCommand::ToggleProcessMonitor => self.toggle_process_monitor(),
             AppCommand::NextNotification => self.focus_next_notification(),
+            AppCommand::RenameSession => self.rename_current_session(),
+            AppCommand::ShowApprovalPanel => self.show_approval_panel(),
             AppCommand::ComposePrompt => self.open_text_panel(true),
             AppCommand::ReadOutput => self.open_text_panel(false),
             AppCommand::ToggleFullscreen => self.toggle_fullscreen(),
@@ -423,6 +427,41 @@ impl App {
         if let Err(message) = started {
             self.show_error_toast(message);
         }
+    }
+
+    /// Whether Show Approval Panel has something to show: the panel is on
+    /// and an agent waits for an approval. Never off macOS, which has no
+    /// panel.
+    fn approval_panel_can_show(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.config.permission_panel && self.approval_panel_has_waiting()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Show Approval Panel (PERM-4): bring the panel back after its close
+    /// button hid it. When there is nothing it can show, say why.
+    fn show_approval_panel(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.config.permission_panel {
+            self.show_error_toast(
+                "The approval panel is off. Set permission-panel = true in the config to use it."
+                    .to_string(),
+            );
+        } else if !self.approval_panel_has_waiting() {
+            self.show_error_toast(
+                "No agent is waiting for an approval, so the approval panel has nothing to show."
+                    .to_string(),
+            );
+        } else {
+            self.reopen_permission_panel();
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.show_error_toast("The approval panel is available on macOS only.".to_string());
     }
 
     /// A failure message in the focused window (else any window), in the

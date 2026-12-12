@@ -151,6 +151,8 @@ pub(crate) fn command_palette_title(command: AppCommand) -> &'static str {
         AppCommand::OpenSettings => "Open Settings\u{2026}",
         AppCommand::ToggleProcessMonitor => "Open Process Monitor",
         AppCommand::NextNotification => "Go to Next Waiting or Unread Session",
+        AppCommand::RenameSession => "Rename Session\u{2026}",
+        AppCommand::ShowApprovalPanel => "Show Approval Panel",
         AppCommand::ComposePrompt => "Compose Prompt",
         AppCommand::ReadOutput => "Read Output Snapshot",
         AppCommand::Spawn(_) => "Run Command",
@@ -235,7 +237,9 @@ pub(crate) fn command_palette_description(command: AppCommand) -> &'static str {
         AppCommand::ToggleSplitZoom => "Toggle the zoom state of the current split.",
         AppCommand::ToggleTabOverview => "Toggle the session overview.",
         AppCommand::ToggleFullscreen => "Toggle the fullscreen state of the current window.",
-        AppCommand::CloseTab => "Close the current split, or the tab when it has no splits.",
+        AppCommand::CloseTab => {
+            "Close the current split (its session in the sidebar), or the tab when it has no splits."
+        }
         AppCommand::SelectTab(_) => "Go to the tab at this position.",
         AppCommand::NextTab => "Go to the next tab.",
         AppCommand::PrevTab => "Go to the previous tab.",
@@ -316,7 +320,13 @@ pub(crate) fn command_palette_description(command: AppCommand) -> &'static str {
         AppCommand::OpenThemePicker => "Choose a color theme.",
         AppCommand::ToggleProcessMonitor => "Show the processes running in each terminal.",
         AppCommand::NextNotification => {
-            "Go to the session that waits on you (approval, question, failure, notification), most urgent first, then to an unread bell."
+            "Go to the session that waits on you (approval, question, failure, notification), most urgent first, then to an unread bell, then to a response that ended unseen."
+        }
+        AppCommand::RenameSession => {
+            "Rename the current session's card in the sidebar. An empty name gives it back its automatic name."
+        }
+        AppCommand::ShowApprovalPanel => {
+            "Show the panel of agents waiting for an approval again after closing it."
         }
         AppCommand::ComposePrompt => "Write a prompt for the current pane in an editor.",
         AppCommand::ReadOutput => "Read the selection or the latest output in a separate view.",
@@ -383,7 +393,7 @@ pub(crate) fn command_palette_keywords_ja(command: AppCommand) -> &'static str {
         AppCommand::ToggleSplitZoom => "分割 ズーム 最大化",
         AppCommand::ToggleTabOverview => "一覧 オーバービュー セッション",
         AppCommand::ToggleFullscreen => "フルスクリーン 全画面",
-        AppCommand::CloseTab => "タブ 閉じる ペイン",
+        AppCommand::CloseTab => "タブ 閉じる ペイン セッション",
         AppCommand::SelectTab(_) => "タブ 移動 切り替え",
         AppCommand::NextTab => "タブ 次 切り替え",
         AppCommand::PrevTab => "タブ 前 切り替え",
@@ -423,7 +433,11 @@ pub(crate) fn command_palette_keywords_ja(command: AppCommand) -> &'static str {
         AppCommand::OpenWidgetHost => "ウィジェット カタログ",
         AppCommand::OpenThemePicker => "テーマ 配色 色",
         AppCommand::ToggleProcessMonitor => "プロセス モニタ 実行中",
-        AppCommand::NextNotification => "承認待ち 入力待ち 失敗 通知 待ち 要対応 移動",
+        AppCommand::NextNotification => {
+            "承認待ち 入力待ち 失敗 通知 待ち 要対応 移動 応答終了 未読"
+        }
+        AppCommand::RenameSession => "セッション 名前 変更 名前を変更 サイドバー",
+        AppCommand::ShowApprovalPanel => "承認待ち 承認 許可 パネル 表示",
         AppCommand::ComposePrompt => "プロンプト 作成 入力 エージェント",
         AppCommand::ReadOutput => "出力 読む 表示",
         AppCommand::Spawn(_) => "コマンド 実行 バックグラウンド",
@@ -450,6 +464,9 @@ pub(crate) fn command_palette_entries() -> &'static [AppCommand] {
         AppCommand::OpenSettings,
         AppCommand::ToggleProcessMonitor,
         AppCommand::NextNotification,
+        AppCommand::RenameSession,
+        #[cfg(target_os = "macos")]
+        AppCommand::ShowApprovalPanel,
         AppCommand::ComposePrompt,
         AppCommand::ReadOutput,
         AppCommand::ReloadConfig,
@@ -922,6 +939,7 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::OpenWidgetHost
         | AppCommand::OpenWidgetSettings => CommandCategory::View,
         AppCommand::NextNotification
+        | AppCommand::ShowApprovalPanel
         | AppCommand::ComposePrompt
         | AppCommand::ToggleAutoApprove
         | AppCommand::OpenAgentDashboard
@@ -948,6 +966,7 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::Float(_) => CommandCategory::Splits,
         AppCommand::NewTab
         | AppCommand::SetTabTitle
+        | AppCommand::RenameSession
         | AppCommand::CloseTab
         | AppCommand::NextTab
         | AppCommand::PrevTab

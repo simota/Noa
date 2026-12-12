@@ -30,7 +30,9 @@ use crate::chrome::text::Text;
 use crate::fleet::{Phase, State, Worker, minutes_text};
 
 use super::graph::mark;
-use super::list::{NO_TASK, RowAction, qualifiers, status_look, time_text};
+use super::list::{
+    END_PANE, END_PANE_ARMED, NO_TASK, RowAction, qualifiers, status_look, time_text,
+};
 use super::style::{caption, fill_remaining, gap, phase_color, set_label, spacer};
 use super::{Feed, Pulse, Registry};
 use crate::live::Link;
@@ -49,6 +51,8 @@ pub(super) const NEEDS_CONTROL: &str = "ペインへ移動するには Noa の s
 pub(super) const NEEDS_INPUT: &str = "送信するには Noa の server-scopes に input が必要です（例: server-scopes = read,control,input）";
 /// What the drawer and the notice line say of a worker whose pane is gone.
 pub(super) const CLOSED_PANE: &str = "ペインは閉じています（ctl の記録から表示）";
+/// The button that closes the drawer (the pane stays: that is ペインを終了).
+pub(super) const CLOSE_DETAIL: &str = "詳細を閉じる";
 /// The button that opens the Repo Browser on the worker's worktree.
 pub(super) const DIFF: &str = "差分を見る";
 pub(super) const CLOSED_SEND_GUARD: &str = "ペインは閉じているため送信できません";
@@ -108,14 +112,12 @@ const NOT_REGULAR: &str = "通常のファイルではありません";
 
 /// The drawer's interactive controls.
 pub(super) struct DrawerButtons {
-    /// 開く (承認画面へ for an approval) and ペインを閉じる; neither for a
+    /// 開く (承認画面へ for an approval) and ペインを終了; neither for a
     /// closed worker.
     pub(super) open: Option<WidgetId>,
     /// 入力する, for a worker waiting for input.
     pub(super) start_send: Option<WidgetId>,
     pub(super) close_pane: Option<WidgetId>,
-    /// まとめて閉じる, when the filter shows ended workers.
-    pub(super) close_ended: Option<WidgetId>,
     /// 差分を見る, when the worker's cwd is known.
     pub(super) diff: Option<WidgetId>,
     pub(super) close: WidgetId,
@@ -579,10 +581,6 @@ pub(super) struct DrawerInput<'a> {
     pub(super) multiline: bool,
     pub(super) send_caret: usize,
     pub(super) confirm_close: bool,
-    /// How many ended workers the filter shows (a bulk close's targets),
-    /// and whether a first press armed their close; `None` when there are
-    /// none.
-    pub(super) close_ended: Option<(usize, bool)>,
     /// Whether 指示と画面ログ and 実行情報 are expanded (`DISCLOSURES`).
     pub(super) expanded: [bool; 2],
 }
@@ -636,8 +634,8 @@ fn disclosure(tree: &mut UiTree, parent: WidgetId, title: &str, expanded: bool) 
 /// Fills the drawer overlay `root` for `input.worker`, its result file
 /// shown as `input.preview` when one was read (dashboard-worker-list AC9):
 /// the head (mark, label, kind), then 状態, 操作, 結果・差分, and the
-/// collapsed 指示と画面ログ and 実行情報; まとめて閉じる, 引継ぎ and 閉じる stay
-/// below the scrolling content. What time changes registers `Pulse::Drawer` in
+/// collapsed 指示と画面ログ and 実行情報; 引継ぎ and 詳細を閉じる stay below
+/// the scrolling content. What time changes registers `Pulse::Drawer` in
 /// `reg.pulses`, each label with its [`Slot`].
 pub(super) fn build(
     tree: &mut UiTree,
@@ -653,7 +651,6 @@ pub(super) fn build(
         multiline,
         send_caret,
         confirm_close,
-        close_ended,
         expanded,
     } = input;
     let pane = worker.pane;
@@ -739,8 +736,9 @@ pub(super) fn build(
     muted_line(tree, state, &parent, 2);
 
     // 2. 操作: the row's action where it does more than this drawer shows
-    // (承認画面へ in place of 開く, 入力する), 開く, ペインを閉じる, and the
-    // send field with its guards and hints.
+    // (承認画面へ in place of 開く, 入力する), 開く, the send field with its
+    // guards and hints, and last, on a row of its own away from 開く,
+    // ペインを終了.
     let actions = section(tree, scroll, "操作");
     let (mut open, mut start_send, mut close_pane) = (None, None, None);
     let mut multiline_button = None;
@@ -767,12 +765,6 @@ pub(super) fn build(
             Emphasis::Normal
         };
         open = Some(small_button(tree, row, open_label, emphasis));
-        let close_label = if confirm_close {
-            "本当に閉じる"
-        } else {
-            "ペインを閉じる"
-        };
-        close_pane = Some(arming_button(tree, row, close_label, confirm_close));
         if !multiline && worker.state != State::Permission {
             multiline_button = Some(small_button(tree, row, "複数行で編集", Emphasis::Normal));
         }
@@ -848,6 +840,23 @@ pub(super) fn build(
         }
         (Some(field), Some(send))
     };
+    if !worker.is_closed() {
+        let row = tree.insert(
+            Some(actions),
+            Container::row()
+                .align_items(AlignItems::CENTER)
+                .gap(crate::appearance::space(6.0)),
+        );
+        spacer(tree, row);
+        let label = if confirm_close {
+            END_PANE_ARMED
+        } else {
+            END_PANE
+        };
+        let id = arming_button(tree, row, label, confirm_close);
+        tree.set_accessible_label(id, format!("{} の{label}", one_line(&worker.label)));
+        close_pane = Some(id);
+    }
 
     // 3. 結果・差分: the result file and 差分を見る.
     let results = section(tree, scroll, "結果・差分");
@@ -1013,24 +1022,6 @@ pub(super) fn build(
         pulse(reg, row, Slot::Phase(phase));
     }
 
-    // The bulk close acts on the filter's workers, not this one: a row of
-    // its own above the drawer's 閉じる.
-    let close_ended = close_ended.map(|(count, armed)| {
-        let row = tree.insert(
-            Some(root),
-            Container::row()
-                .align_items(AlignItems::CENTER)
-                .gap(crate::appearance::space(8.0)),
-        );
-        spacer(tree, row);
-        let label = if armed {
-            format!("本当にまとめて閉じる（{count} 件）")
-        } else {
-            format!("完了・失敗をまとめて閉じる（{count} 件）")
-        };
-        arming_button(tree, row, &label, armed)
-    });
-
     // Both actions stay reachable while reading long instructions or
     // results; they add no rows to the worker's scrolling details.
     let buttons = tree.insert(
@@ -1050,12 +1041,11 @@ pub(super) fn build(
     );
     let handoff = small_button(tree, buttons, "引継ぎを作成…", Emphasis::Normal);
     spacer(tree, buttons);
-    let close = small_button(tree, buttons, "閉じる", Emphasis::Normal);
+    let close = small_button(tree, buttons, CLOSE_DETAIL, Emphasis::Normal);
     DrawerButtons {
         open,
         start_send,
         close_pane,
-        close_ended,
         diff,
         close,
         result,

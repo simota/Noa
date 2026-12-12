@@ -1110,8 +1110,8 @@ fn the_drawer_sections_come_in_order() {
         "親 release-0.9.7",
         "操作",
         "開く",
-        "ペインを閉じる",
         "送信",
+        "ペインを終了",
         "結果・差分",
         drawer::NO_RESULT_FILE,
         drawer::DIFF,
@@ -1126,7 +1126,7 @@ fn the_drawer_sections_come_in_order() {
         "ペイン ID 11",
         "/work/noa-api",
         "時間",
-        "閉じる",
+        "詳細を閉じる",
     ];
     let places: Vec<usize> = order.iter().map(|wanted| at(wanted)).collect();
     assert!(
@@ -1281,7 +1281,7 @@ fn the_state_section_ticks_in_place() {
     dashboard.set_detail(Some(13), &mut text);
     dashboard.prepare(window(), &mut text);
     assert!(
-        shows(&dashboard, "出力未変化 3 分"),
+        shows(&dashboard, "出力なし 3 分"),
         "{:?}",
         drawer_texts(&dashboard)
     );
@@ -1294,7 +1294,7 @@ fn the_state_section_ticks_in_place() {
     dashboard.apply(live(fleet, 0), &mut text);
     dashboard.prepare(window(), &mut text);
     assert_eq!(drawer(&dashboard), before, "no rebuild");
-    for wanted in ["出力未変化 5 分", "出力なし 5 分"] {
+    for wanted in ["出力なし 5 分"] {
         assert!(
             shows(&dashboard, wanted),
             "{wanted}: {:?}",

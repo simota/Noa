@@ -291,6 +291,9 @@ fn row_body(dashboard: &Dashboard, pane: u64) -> Point {
 
 /// Every text under `id`, depth first: labels, tags and buttons.
 fn texts_under(tree: &UiTree, id: WidgetId) -> Vec<String> {
+    if tree.is_hidden(id) {
+        return Vec::new();
+    }
     let own = tree
         .get::<Label>(id)
         .map(|l| l.text().to_owned())

@@ -198,7 +198,7 @@ fn close_pane_requires_two_step_confirmation_and_supports_cancel() {
     // Esc cancels confirmation.
     key(&mut dashboard, &mut text, Key::Escape);
     assert_eq!(dashboard.view.confirm_close, None);
-    assert_eq!(notice_of(&dashboard), "ペイン終了をキャンセルしました");
+    assert_eq!(notice_of(&dashboard), "ペインの終了を取り消しました");
 
     // Two X presses send Command::Close(17).
     key(&mut dashboard, &mut text, Key::Char('x'));
@@ -218,7 +218,7 @@ fn close_pane_requires_two_step_confirmation_and_supports_cancel() {
     key(&mut demo, &mut text, Key::Char('x'));
     key(&mut demo, &mut text, Key::Char('x'));
     assert!(demo.feed.fleet.worker(17).is_none());
-    assert_eq!(notice_of(&demo), "lint-pass のペインを閉じました");
+    assert_eq!(notice_of(&demo), "lint-pass のペインを終了しました");
 }
 
 #[test]

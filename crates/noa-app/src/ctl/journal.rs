@@ -278,6 +278,9 @@ pub(crate) struct Worker {
     pub(crate) last_outcome: Option<serde_json::Value>,
     pub(crate) answers: usize,
     pub(crate) closed: bool,
+    /// How many sends were not answers: the task and every follow-up,
+    /// keys included.
+    pub(crate) sends: usize,
 }
 
 fn pane_of(event: &serde_json::Value) -> Option<u64> {
@@ -343,6 +346,7 @@ pub(crate) fn workers(events: &[serde_json::Value]) -> Vec<Worker> {
                 if event["answer"].as_bool() == Some(true) {
                     worker.answers += 1;
                 } else {
+                    worker.sends += 1;
                     worker.last_task = TaskPreview::from_send(event);
                     let keys = event["raw"].as_bool() == Some(true);
                     let empty = event["bytes"].as_u64() == Some(0)
@@ -865,6 +869,20 @@ mod tests {
         let worker = &workers(&events)[0];
         assert_eq!(worker.task, None);
         assert_eq!(worker.last_task.as_ref().unwrap().text, "\u{1b}");
+    }
+
+    #[test]
+    fn sends_count_every_send_but_the_answers() {
+        let mut events = sample();
+        events.extend(parse_events(concat!(
+            r#"{"ev":"send","ts":7,"pane":4,"seqBefore":3,"text":"\u001b","bytes":1,"raw":true,"answer":false}"#,
+            "\n",
+            r#"{"ev":"send","ts":8,"pane":12,"seqBefore":0,"text":"hi","answer":false}"#,
+            "\n",
+        )));
+        let workers = workers(&events);
+        assert_eq!((workers[0].sends, workers[0].answers), (2, 1));
+        assert_eq!((workers[1].sends, workers[1].answers), (0, 0));
     }
 
     #[test]

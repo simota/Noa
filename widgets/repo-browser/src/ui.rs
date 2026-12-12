@@ -2681,9 +2681,17 @@ impl RepoBrowser {
         }
     }
 
+    /// Shows the search of the diff with the focus in it; a narrow window
+    /// shows the diff pane first, as the search sits on it.
     fn open_find_bar(&mut self) {
+        self.show_compact_pane(Pane::Diff);
         self.tree.set_hidden(self.find_bar, false);
         self.tree.set_focus(Some(self.find_bar));
+        // A pane just shown is still folded away until the next layout,
+        // which can take the focus only then.
+        if self.tree.focused() != Some(self.find_bar) {
+            self.pending_focus = Some(self.find_bar);
+        }
     }
 
     fn focus_selected_pane(&mut self) {
@@ -5795,6 +5803,34 @@ mod tests {
         h.deliver(snap);
         assert_eq!(h.screen.current_worktree().unwrap().cwd, CWD);
         assert_eq!(focused_kind(&h), Some(NodeKind::Worktree(0, 1)));
+    }
+
+    #[test]
+    fn find_from_the_list_or_the_panel_of_a_narrow_window_shows_the_diff_and_its_search() {
+        for pane in [Pane::List, Pane::Panel] {
+            let mut screen = RepoBrowser::demo();
+            let mut text = TextStore::new(Default::default());
+            let narrow = Size::new(720.0, 640.0);
+            screen.prepare(narrow, &mut text);
+            screen.show_compact_pane(pane);
+            screen.prepare(narrow, &mut text);
+            if pane == Pane::List {
+                screen.focus_browser_row(&NodeKind::File(0, 0, 0));
+            }
+            for event in crate::keys::parse_keys("<Cmd-f>protocol").unwrap() {
+                screen.dispatch(event, &mut text);
+                screen.prepare(narrow, &mut text);
+            }
+            assert_eq!(screen.pane, Pane::Diff, "{pane:?}");
+            assert!(!screen.tree().is_hidden(screen.find_bar), "{pane:?}");
+            assert_eq!(screen.tree().focused(), Some(screen.find_bar), "{pane:?}");
+            let query = screen
+                .tree()
+                .get::<FindBar>(screen.find_bar)
+                .unwrap()
+                .query();
+            assert_eq!(query, "protocol", "{pane:?}");
+        }
     }
 
     #[test]

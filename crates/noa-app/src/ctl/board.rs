@@ -591,6 +591,9 @@ pub(crate) struct Board {
     worker_view: View,
     /// What the timeline asked of the connection, for the run loop.
     tl_io: Vec<TlAction>,
+    /// What each worker's checkout changed, for the Matrix lens, from git
+    /// run off the drawing path.
+    worktrees: lens::Worktrees,
 }
 
 impl Board {
@@ -637,6 +640,7 @@ impl Board {
             timeline: timeline::Timeline::new(Lang::Ja, |_| 0),
             worker_view: View::List,
             tl_io: Vec::new(),
+            worktrees: lens::Worktrees::default(),
         }
     }
 
@@ -5067,6 +5071,7 @@ fn run_until_quit(
         }
         // Journals and result files, at most every few seconds (D18).
         dirty |= board.refresh_files(now);
+        dirty |= board.refresh_worktrees(now);
         // A connection opened again may reach a Noa that differs in what
         // it serves.
         board.timeline.unsupported = !client.supports_board_timeline();

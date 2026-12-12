@@ -2654,6 +2654,31 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// `parts` on lines of at most `width` columns, as many to a line as fit
+/// with a space between (none between a Japanese full stop and Japanese
+/// text); a part wider than a line is [`wrap`]ped.
+fn pack(parts: &[&str], width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in parts {
+        let gap = |line: &String| {
+            if line.ends_with('。') && !part.starts_with(|ch: char| ch.is_ascii()) {
+                ""
+            } else {
+                " "
+            }
+        };
+        match lines.last_mut() {
+            Some(line) if line.width() + gap(line).len() + part.width() <= width => {
+                line.push_str(gap(line));
+                line.push_str(part);
+            }
+            _ if part.width() <= width => lines.push(part.to_string()),
+            _ => lines.extend(wrap(part, width)),
+        }
+    }
+    lines
+}
+
 /// `s` fitted to exactly `width` columns: cut with `…`, or padded.
 fn pad(s: &str, width: usize) -> String {
     let s = fit(s, width);
@@ -3085,13 +3110,16 @@ impl Board {
             .listed()
             .filter(|panel| panel.parent_pane_id.is_some_and(|p| p.0 == pane))
             .count();
-        let kids = if kids > 0 {
-            self.lang.pick(
+        let kids = match kids {
+            0 => String::new(),
+            1 => self
+                .lang
+                .pick("ワーカーの子 1 件も閉じます。", "Its worker closes too.")
+                .to_string(),
+            kids => self.lang.pick(
                 format!("ワーカーの子 {kids} 件も閉じます。"),
-                format!("Its {kids} workers close too. "),
-            )
-        } else {
-            String::new()
+                format!("Its {kids} workers close too."),
+            ),
         };
         // The board only closes the pane: the worktree `spawn --worktree`
         // made for it stays, and its branch (U6).
@@ -3104,15 +3132,15 @@ impl Board {
             .map(|label| {
                 self.lang.pick(
                     format!("worktree とブランチ orch/{label} は残ります。"),
-                    format!("Its worktree and branch orch/{label} stay. "),
+                    format!("Its worktree and branch orch/{label} stay."),
                 )
             })
             .unwrap_or_default();
         let name = self.name(pane);
-        let what = self.lang.pick(
-            format!("{name} を閉じますか? {busy}{kids}{worktree}出力は消えます。"),
-            format!("Close {name}? {busy}{kids}{worktree}Its output is lost."),
-        );
+        let ask = self
+            .lang
+            .pick(format!("{name} を閉じますか?"), format!("Close {name}?"));
+        let lost = self.lang.pick("出力は消えます。", "Its output is lost.");
         // The keys are in the prompt: an opened worker covers the footer
         // that lists them (D10).
         let keys = self.lang.pick(
@@ -3120,15 +3148,22 @@ impl Board {
             "y closes · other keys cancel",
         );
         let room = cols.saturating_sub(2).max(1);
-        let joined = format!("{what} {keys}");
-        let mut parts = wrap(&joined, room);
+        // Sentence by sentence, so a line breaks between them where it can.
+        let what: Vec<&str> = [ask.as_str(), busy.trim_end(), &kids, &worktree, lost]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut parts = pack(
+            &what.iter().copied().chain([keys]).collect::<Vec<_>>(),
+            room,
+        );
         if parts.len() > max.max(2) {
-            let mut what = wrap(&what, room);
+            let mut what = pack(&what, room);
             what.truncate(max.max(2) - 1);
             if let Some(last) = what.last_mut() {
                 *last = fit(&format!("{last}…"), room);
             }
-            what.push(keys.to_string());
+            what.extend(wrap(keys, room));
             parts = what;
         }
         parts
@@ -3763,7 +3798,6 @@ impl Board {
     /// With no worker left: a note, and the closed section, which `j`/`k`
     /// scroll by `past`.
     fn empty_lines(&self, cols: usize, room: usize, now: Instant) -> Vec<String> {
-        let mut empty = Line::default();
         // No worker can come any more once the orchestrator closed; before
         // the first listing none is known not to be there (U12).
         let note = if !self.started || (self.foreign_board() && !self.timeline.context_known()) {
@@ -3794,8 +3828,16 @@ impl Board {
                 "No workers yet. They appear here once the orchestrator runs `+ctl spawn`.",
             )
         };
-        empty.plain(" ").fg(DIM, &fit(note, cols - 1));
-        let mut body = vec![empty.finish(cols)];
+        // The note whole, on as many lines as it takes: it says what to do.
+        let mut body: Vec<String> = wrap(note, cols - 2)
+            .iter()
+            .map(|part| {
+                let mut line = Line::default();
+                line.plain(" ").fg(DIM, part);
+                line.finish(cols)
+            })
+            .collect();
+        let note_lines = body.len();
         body.extend(self.gone_lines(cols, now));
         // The closed section scrolls by `past`; its entries start after
         // the note and the section title.
@@ -3803,7 +3845,7 @@ impl Board {
         let (mut above, mut below) = (false, false);
         let mut offset = 0;
         let gone_hidden = |offset: usize, avail: usize| {
-            let lines = 2..body.len();
+            let lines = note_lines + 1..body.len();
             let above = lines.clone().filter(|&line| line < offset).count();
             let below = lines.filter(|&line| line >= offset + avail).count();
             (above, below)
@@ -3879,6 +3921,9 @@ impl Board {
         // Each selectable row's line in `body`, and its worker's group.
         let mut spans: Vec<(usize, Group)> = Vec::new();
         let mut selected_line = None;
+        // Where the selected worker's lines end: a waiting worker's question
+        // can take lines under its row.
+        let mut selected_end = None;
         let mut last_section = None;
         for entry in &shown {
             let section = if entry.queued {
@@ -3893,14 +3938,17 @@ impl Board {
                 last_section = Some(section);
                 body.push(self.section_rule(section, &tree, space_on_subtree, cols));
             }
+            let selected = !entry.echo && Some(entry.node.panel.pane_id.0) == self.selected;
             if !entry.echo {
-                let pane = entry.node.panel.pane_id.0;
                 spans.push((body.len(), Status::of(entry.node.panel).group()));
-                if Some(pane) == self.selected {
+                if selected {
                     selected_line = Some(body.len());
                 }
             }
-            body.push(self.row(entry, tally(entry), &columns, cols, now));
+            body.extend(self.row(entry, tally(entry), &columns, cols, now));
+            if selected {
+                selected_end = Some(body.len());
+            }
         }
         // The finished and exited workers: counted on one line, listed
         // under it once opened, with the workers closed since the board
@@ -3921,7 +3969,10 @@ impl Board {
                 if Some(pane) == self.selected {
                     selected_line = Some(body.len());
                 }
-                body.push(self.row(entry, tally(entry), &columns, cols, now));
+                body.extend(self.row(entry, tally(entry), &columns, cols, now));
+                if Some(pane) == self.selected {
+                    selected_end = Some(body.len());
+                }
             }
             let gone = self.gone_lines(cols, now);
             if !gone.is_empty() {
@@ -3945,7 +3996,7 @@ impl Board {
         let sel_end = if Some(selected_line) == last_pick {
             body.len()
         } else {
-            selected_line + 1
+            selected_end.unwrap_or(selected_line + 1)
         };
         let hidden = |offset: usize, avail: usize| {
             let end = offset + avail;
@@ -4369,7 +4420,7 @@ impl Board {
         columns: &Columns,
         cols: usize,
         now: Instant,
-    ) -> String {
+    ) -> Vec<String> {
         let panel = entry.node.panel;
         let pane = panel.pane_id.0;
         let status = Status::of(panel);
@@ -4474,8 +4525,27 @@ impl Board {
                 };
                 detail = line.unwrap_or_default().to_string();
             }
+            let detail = clean(&detail);
+            // A narrow pane shows no preview: what a waiting worker asks
+            // goes on up to two lines under its row rather than be cut to
+            // a few columns.
+            if asks && cols < STACKED_COLS && detail.width() > room {
+                let width = cols.saturating_sub(ROW_INDENT + 1).max(1);
+                let mut parts = wrap(&detail, width);
+                if parts.len() > 2 {
+                    parts.truncate(2);
+                    parts[1] = fit(&format!("{}…", parts[1]), width);
+                }
+                let mut out = vec![line.finish(cols)];
+                for part in parts {
+                    let mut ask = Line::default();
+                    ask.plain(&" ".repeat(ROW_INDENT)).plain(&part);
+                    out.push(ask.finish(cols));
+                }
+                return out;
+            }
             if !detail.is_empty() {
-                let detail = fit(&clean(&detail), room);
+                let detail = fit(&detail, room);
                 line.plain("  ");
                 if asks {
                     line.plain(&detail);
@@ -4484,7 +4554,7 @@ impl Board {
                 }
             }
         }
-        line.finish(cols)
+        vec![line.finish(cols)]
     }
 
     fn render_detail(&self, pane: u64, cols: usize, rows: usize, now: Instant) -> Vec<String> {
@@ -11864,6 +11934,50 @@ mod tests {
             .filter(|n| all.contains(&format!("command line {n} ")))
             .count();
         assert!(shown <= 4, "{shown}: {all}");
+    }
+
+    // Rule 1 of the audit's design rules: at 40 columns what a waiting
+    // worker asks was cut to three columns beside its row.
+    #[test]
+    fn a_narrow_pane_shows_what_a_waiting_worker_asks_under_its_row() {
+        let now = Instant::now();
+        let mut ask = worker(3, 1, "ui", Some("input"), 5);
+        ask.agent.as_mut().unwrap().detail =
+            Some("Which colour scheme should the board use, light or dark?".to_string());
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(vec![ask, worker(2, 1, "api", Some("running"), 1)], now);
+        let lines = board.render(40, 24, now);
+        let all: String = lines
+            .iter()
+            .map(|line| visible(line).trim_end().to_string() + "\n")
+            .collect();
+        assert!(
+            all.contains("      Which colour scheme should the\n"),
+            "{all}"
+        );
+        assert!(all.contains("      board use, light or dark?"), "{all}");
+        // `j` from it goes to the next worker, past its question.
+        board.key(Key::Char('j'));
+        assert_eq!(board.selected(), Some(2));
+        // Wide enough for the preview, it stays on the row.
+        let all = rendered(&board, 80, 24, now);
+        assert!(line_with(&all, "? ui").contains("Which colour"), "{all}");
+    }
+
+    // A note that says what to do is wrapped, never cut.
+    #[test]
+    fn the_empty_board_says_its_note_whole_at_40_columns() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(1), Some(8));
+        board.update(vec![worker(1, 0, "lead", Some("running"), 1)], now);
+        let all = rendered(&board, 40, 24, now);
+        let note: String = all.lines().skip(3).take(4).collect::<Vec<_>>().join("");
+        assert!(!note.contains('…'), "{all}");
+        assert!(
+            note.replace(' ', "")
+                .contains("オーケストレーターが`+ctlspawn`すると、ここに並びます。"),
+            "{all}"
+        );
     }
 
     // BD-9: an agent that has not reported yet was drawn grey, as an

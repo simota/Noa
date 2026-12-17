@@ -59,7 +59,9 @@ impl App {
         }
     }
 
-    /// Scroll `tab`'s own row into view in the sidebar it paints.
+    /// Scroll `tab`'s own row into view in the sidebar it paints. For a tab
+    /// that came to the front and for a list whose shape changed; any other
+    /// relayout leaves the list where the wheel put it.
     pub(in crate::app) fn reveal_tab_row(&mut self, tab: WindowId) {
         if !self.tabs_in_sidebar(tab) {
             return;
@@ -73,6 +75,33 @@ impl App {
         if let Some(state) = self.windows.get_mut(&tab) {
             state.sidebar_scroll =
                 metrics.scroll_to_show(bounds, siblings.len(), index, state.sidebar_scroll);
+        }
+    }
+
+    /// [`Self::reveal_tab_row`] in every window.
+    pub(in crate::app) fn reveal_tab_rows(&mut self) {
+        for tab in self.window_order.clone() {
+            self.reveal_tab_row(tab);
+        }
+    }
+
+    /// `tab` is about to leave its window: keep the other rows its sidebar
+    /// shows on screen.
+    pub(in crate::app) fn drop_tab_row(&mut self, tab: WindowId) {
+        let siblings = self.tab_siblings(tab);
+        let Some(index) = siblings.iter().position(|id| *id == tab) else {
+            return;
+        };
+        for id in siblings.iter().copied().filter(|id| *id != tab) {
+            if !self.tabs_in_sidebar(id) {
+                continue;
+            }
+            let bounds = self.sidebar_layout_bounds(id, self.window_sidebar_inset_px(id));
+            let metrics = self.sidebar_metrics(id);
+            if let Some(state) = self.windows.get_mut(&id) {
+                state.sidebar_scroll =
+                    metrics.scroll_without_row(bounds, siblings.len(), index, state.sidebar_scroll);
+            }
         }
     }
 
@@ -401,5 +430,53 @@ mod tests {
             at("self.refresh_window_title(window_id)") < at("self.sidebar_draw_model(window_id)"),
             "the sidebar's tab rows read the title refresh_window_title applies"
         );
+    }
+
+    #[test]
+    fn only_a_change_to_the_front_row_scrolls_the_list_to_it() {
+        let reveals = |source: &str, name: &str| {
+            let body = &source[source.find(name).expect(name)..];
+            body[..body.find("\n    }\n").expect(name)].contains("reveal_tab_row")
+        };
+        assert!(
+            !reveals(
+                include_str!("../input_ops/layout.rs"),
+                "fn relayout_and_resize_window("
+            ),
+            "closing a background tab or splitting a pane relayouts the front tab too"
+        );
+        for (source, name) in [
+            (include_str!("../linux_tabs.rs"), "fn activate_tab("),
+            (include_str!("../lifecycle.rs"), "fn move_tab("),
+            (include_str!("../event_loop.rs"), "fn on_resize("),
+            (
+                include_str!("../event_loop.rs"),
+                "fn on_scale_factor_changed(",
+            ),
+            (include_str!("state.rs"), "fn set_group_sidebar_visible("),
+            (
+                include_str!("../config_reload.rs"),
+                "fn apply_reloaded_config(",
+            ),
+            (
+                include_str!("../input_ops/theme_settings.rs"),
+                "fn apply_live_sidebar_font_size(",
+            ),
+        ] {
+            assert!(reveals(source, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tab_gives_up_its_row_before_it_leaves_the_window() {
+        let source = include_str!("../lifecycle.rs");
+        for (name, leaves) in [
+            ("fn close_tab(", "self.windows.remove(&window_id)"),
+            ("fn move_tab_to_new_window(", "state.group = new_group"),
+        ] {
+            let body = &source[source.rfind(name).expect(name)..];
+            let dropped = body.find("self.drop_tab_row(").expect(name);
+            assert!(dropped < body.find(leaves).expect(leaves), "{name}");
+        }
     }
 }

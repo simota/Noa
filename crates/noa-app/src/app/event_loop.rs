@@ -1541,6 +1541,7 @@ impl App {
 
     pub(super) fn on_scale_factor_changed(&mut self, window_id: WindowId, scale_factor: f64) {
         self.refresh_redraw_floor(window_id);
+        self.reveal_tab_row(window_id);
         // Only THIS window's pixel size changes. Every other window keeps the
         // grid and the atlas set it is already on — which is the point: the
         // terminal font used to be app-wide and rebuilt at whichever window
@@ -1645,6 +1646,7 @@ impl App {
         });
         let window = state.window.clone();
         self.relayout_and_resize_window(window_id);
+        self.reveal_tab_row(window_id);
         // A host resize invalidates the Overview's shared scratch (sized to
         // the host surface); the next overview frame rebuilds it and
         // re-renders every tile into the new grid.

@@ -423,6 +423,9 @@ impl App {
             || tab_bar_moved
         {
             self.relayout_all_windows();
+            if sidebar_font_size_changed || tab_bar_moved {
+                self.reveal_tab_rows();
+            }
         } else if theme_changed
             || scrollbar_changed
             || glassmorphism_changed

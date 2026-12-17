@@ -93,6 +93,22 @@ impl SidebarMetrics {
         })
     }
 
+    /// The scroll offset once the row at `index` of `count` is gone: what it
+    /// took up above the viewport goes with it, so no other row in view leaves.
+    pub fn scroll_without_row(
+        &self,
+        bounds: SidebarRect,
+        count: usize,
+        index: usize,
+        scroll_offset: u32,
+    ) -> u32 {
+        let vp_h = self.bands(bounds).viewport.h;
+        let scroll = clamp_scroll(scroll_offset, self.content_height(count), vp_h);
+        let top = index as u32 * self.card_stride;
+        let cut = scroll.saturating_sub(top).min(self.card_stride);
+        clamp_scroll(scroll - cut, self.content_height(count - 1), vp_h)
+    }
+
     /// How many of the `waiting` rows are less than half in view, `(above,
     /// below)` the viewport.
     pub fn waiting_tab_rows_out_of_view(
@@ -210,5 +226,36 @@ mod tests {
             (last.index, last.bounds.h, last.cut_top),
             (9, metrics.card_h, 0)
         );
+    }
+
+    #[test]
+    fn a_row_leaving_the_list_keeps_the_rows_in_view() {
+        let metrics = metrics();
+        let count = 10;
+        let shown = |count, scroll| -> Vec<usize> {
+            metrics
+                .tab_rows(BOUNDS, count, scroll)
+                .into_iter()
+                .filter(|row| row.bounds.h == metrics.card_h)
+                .map(|row| row.index)
+                .collect()
+        };
+        for scroll in 0..=metrics.content_height(count) - 90 {
+            for closed in 0..count {
+                let after = metrics.scroll_without_row(BOUNDS, count, closed, scroll);
+                let now = shown(count - 1, after);
+                for row in shown(count, scroll)
+                    .into_iter()
+                    .filter(|row| *row != closed)
+                {
+                    let row = row - usize::from(row > closed);
+                    assert!(now.contains(&row), "{closed} closed at {scroll}: {now:?}");
+                }
+            }
+        }
+        assert_eq!(metrics.scroll_without_row(BOUNDS, count, 0, 90), 60);
+        assert_eq!(metrics.scroll_without_row(BOUNDS, count, 4, 90), 90);
+        assert_eq!(metrics.scroll_without_row(BOUNDS, count, 9, 210), 180);
+        assert_eq!(metrics.scroll_without_row(BOUNDS, 1, 0, 0), 0);
     }
 }

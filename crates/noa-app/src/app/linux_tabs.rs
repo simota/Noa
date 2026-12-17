@@ -173,6 +173,7 @@ impl App {
             self.os_focused = Some(tab);
         }
         self.relayout_and_resize_window(tab);
+        self.reveal_tab_row(tab);
         if let Some(prev) = prev {
             self.sync_pane_visibility(prev);
         }

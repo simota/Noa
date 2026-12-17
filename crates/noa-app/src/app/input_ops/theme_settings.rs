@@ -926,6 +926,7 @@ impl App {
             self.config.sidebar_font_size = previous;
         }
         self.relayout_all_windows();
+        self.reveal_tab_rows();
     }
 
     /// Preview the shape with the configured blink policy.

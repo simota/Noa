@@ -799,6 +799,7 @@ impl App {
         // resize before pty winsize).
         for window_id in &tabs {
             self.relayout_and_resize_window(*window_id);
+            self.reveal_tab_row(*window_id);
             if let Some(state) = self.windows.get(window_id) {
                 state.window.request_redraw();
             }

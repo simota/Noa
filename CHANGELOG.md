@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.40] - 2026-12-17
+
+A window's tabs can be listed in the sidebar instead of a tab bar, on
+macOS and Linux.
+
+### Added
+
+- `tab-bar-position = sidebar` lists a window's tabs in the sidebar, one
+  row per tab in tab order, in place of the session cards and the top tab
+  bar; new windows open with the sidebar shown, and hiding it brings a top
+  bar back. The default, `top`, keeps the tab bar where it was. (#370,
+  #371)
+- On macOS a window opened with `sidebar` holds its tabs in one window with
+  no native tab bar; a reload that changes the key applies to windows
+  opened afterwards. Off macOS a reload moves the tabs of open windows.
+  (#371)
+- `sidebar-tab-height` sets the height of one tab row in the sidebar,
+  `20..=80` points, default `30`. (#371)
+- Settings › Sidebar has rows for Tab Bar Position and Sidebar Tab Height.
+  (#371)
+
+### Fixed
+
+- Releasing a press taken by the top tab bar or the sidebar no longer
+  reaches a program with mouse reporting in the pane behind it. (#370)
 ## [0.9.39] - 2026-12-13
 
 The cursor takes Ghostty's colour, opacity and size keys, and three of

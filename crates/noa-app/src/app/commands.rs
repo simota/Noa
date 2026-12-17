@@ -17,7 +17,7 @@ impl App {
             }
             AppCommand::NewSplitUp => self.can_create_split_in_window(window_id, Direction::Up),
             AppCommand::NewSplitDown => self.can_create_split_in_window(window_id, Direction::Down),
-            AppCommand::RenameSession => self.current_session_card(window_id).is_some(),
+            AppCommand::RenameSession => self.can_rename_session(window_id),
             AppCommand::ShowApprovalPanel => self.approval_panel_can_show(),
             _ => true,
         }

@@ -38,6 +38,10 @@ impl App {
             self.close_sidebar_menu(window_id);
             return false;
         }
+        if self.tabs_in_sidebar(window_id) {
+            self.press_tab_row(event_loop, window_id, point);
+            return true;
+        }
         let metrics = self.sidebar_metrics(window_id);
 
         // An open card `…` menu takes the click first: an item hit runs the
@@ -107,18 +111,22 @@ impl App {
                 true
             }
             Some(crate::sidebar::SidebarHit::NewSession) => {
-                // `+`: new tab in the focused window, cwd inherited from the
-                // active session via the existing new-tab path (FR-6/AC-8). A
-                // spawn failure is surfaced (not silently swallowed) so a dead
-                // `+` click leaves a trace instead of looking like a no-op.
-                if let Err(err) = self.spawn_tab(event_loop, SpawnTarget::CurrentWindow) {
-                    log::warn!("sidebar +: failed to spawn new tab: {err:#}");
-                }
+                self.open_tab_from_sidebar(event_loop);
                 true
             }
             // Inside the band but not on any actionable target: consume it too,
             // since the band is not part of the terminal surface.
             None => true,
+        }
+    }
+
+    /// The toolbar `+`: new tab in the focused window, cwd inherited from the
+    /// active session via the existing new-tab path (FR-6/AC-8). A spawn
+    /// failure is surfaced (not silently swallowed) so a dead `+` click leaves
+    /// a trace instead of looking like a no-op.
+    pub(super) fn open_tab_from_sidebar(&mut self, event_loop: &ActiveEventLoop) {
+        if let Err(err) = self.spawn_tab(event_loop, SpawnTarget::CurrentWindow) {
+            log::warn!("sidebar +: failed to spawn new tab: {err:#}");
         }
     }
 
@@ -159,13 +167,28 @@ impl App {
             .then_some(card)
     }
 
+    /// Whether Rename Session… has something to rename in `window_id`.
+    pub(in crate::app) fn can_rename_session(&self, window_id: WindowId) -> bool {
+        rename_session_available(
+            self.sidebar_lists_tabs() && self.window_sidebar_eligible(window_id),
+            self.current_session_card(window_id).is_some(),
+        )
+    }
+
     /// Rename Session… (SB-7): open the inline rename on the focused
     /// session's card from the keyboard, showing the sidebar first when it
-    /// is hidden and scrolling the card into view.
+    /// is hidden and scrolling the card into view. A sidebar that lists tabs
+    /// has no card to rename on, so the tab's own title prompt opens.
     pub(in crate::app) fn rename_current_session(&mut self) {
         let Some(window_id) = self.focused else {
             return;
         };
+        if self.sidebar_lists_tabs() {
+            if self.can_rename_session(window_id) {
+                self.open_tab_title_prompt();
+            }
+            return;
+        }
         let Some(card) = self.current_session_card(window_id) else {
             return;
         };
@@ -419,7 +442,7 @@ impl App {
         let bounds = self.sidebar_layout_bounds(window_id, inset);
         let metrics = self.sidebar_metrics(window_id);
         let viewport_h = metrics.bands(bounds).viewport.h;
-        let content_h = metrics.content_height(self.sidebar_card_ids(window_id).len());
+        let content_h = metrics.content_height(self.sidebar_row_count(window_id));
         let step = metrics.card_stride as f32;
         let delta = (-lines * step).round() as i64;
         let Some(state) = self.windows.get_mut(&window_id) else {
@@ -532,6 +555,28 @@ impl App {
     }
 }
 
+fn rename_session_available(renames_tab: bool, has_card: bool) -> bool {
+    renames_tab || has_card
+}
+
+/// What took a mouse press before it could reach a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum PressTaker {
+    TabBar,
+    /// `starts_drag` when the press opened a card drag, whose own release
+    /// handling selects or drops the card.
+    Sidebar {
+        starts_drag: bool,
+    },
+}
+
+/// Whether the release of a press `taker` took must be kept from the panes
+/// as well: a program that reports the mouse would otherwise see a button
+/// come up that it never saw go down.
+pub(in crate::app) fn press_owes_release(taker: PressTaker) -> bool {
+    taker != PressTaker::Sidebar { starts_drag: true }
+}
+
 /// A session's palette title: a state that waits on the person leads it
 /// (`approval needed — noa (Claude Code)`), so a query for the state finds
 /// it first and a narrow palette keeps it; any other state follows the
@@ -629,5 +674,25 @@ mod tests {
         assert_eq!(committed_rename_name(""), "");
         assert_eq!(committed_rename_name("   "), "");
         assert_eq!(committed_rename_name("\t\n"), "");
+    }
+
+    #[test]
+    fn a_float_can_rename_while_the_sidebar_lists_tabs() {
+        let (tabs, cards) = (true, false);
+        let on_float = false;
+        assert!(rename_session_available(tabs, on_float));
+        assert!(!rename_session_available(cards, on_float));
+        assert!(rename_session_available(cards, true));
+    }
+
+    #[test]
+    fn the_release_of_a_press_on_a_tab_reaches_no_pane() {
+        assert!(press_owes_release(PressTaker::TabBar));
+        assert!(press_owes_release(PressTaker::Sidebar {
+            starts_drag: false
+        }));
+        assert!(!press_owes_release(PressTaker::Sidebar {
+            starts_drag: true
+        }));
     }
 }

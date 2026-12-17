@@ -91,7 +91,7 @@ For the type, allowed values, defaults, and clamp/fallback rules of every key, s
 | macOS | `macos-option-as-alt`, `macos-titlebar-style`, `macos-non-native-fullscreen`, `macos-titlebar-proxy-icon` |
 | Quick Terminal | `quick-terminal-hotkey/-size/-autohide` |
 | Scratch Terminal | `scratch-terminal-key/-size` |
-| Sidebar | `sidebar-enabled/-width/-hotkey/-preview-lines` |
+| Sidebar | `sidebar-enabled/-width/-hotkey/-preview-lines`, `tab-bar-position` (Linux) |
 
 - **Ghostty config import**: import with migration statistics
 - **Custom keybindings**: reassignment via `keybind = <chord>=<action>` / `unbind` / `clear`

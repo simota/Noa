@@ -117,7 +117,7 @@ impl App {
                 // A fresh logical window starts with the configured sidebar
                 // default; a tab joining an existing group inherits that
                 // group's current state by construction.
-                if self.config.sidebar_enabled {
+                if self.sidebar_starts_visible() {
                     self.sidebar_visible_groups.insert(group);
                 }
                 group
@@ -927,6 +927,7 @@ impl App {
         }
         // The window's own floats stay behind (floating-panes L2.3).
         self.rehome_window_floats_before_close(tab);
+        self.drop_tab_row(tab);
         let Some(state) = self.windows.get_mut(&tab) else {
             return;
         };
@@ -1044,6 +1045,7 @@ impl App {
             tabs.insert(to, moved);
         }
         reorder_group(&mut self.window_order, &tabs);
+        self.reveal_tab_row(window_id);
         // Tab order shows in the tab bar, the sidebar's cards and the
         // overview, and is what the session restores.
         self.request_window_redraw(window_id);
@@ -1847,6 +1849,7 @@ impl App {
         for pane_id in closing_panes {
             self.cleanup_ipc_attach_pane(window_id, pane_id);
         }
+        self.drop_tab_row(window_id);
         if let Some(mut state) = self.windows.remove(&window_id) {
             self.sent_ime_cursor_areas.clear(state.window.id());
             state.shutdown();

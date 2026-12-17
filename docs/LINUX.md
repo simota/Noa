@@ -100,6 +100,9 @@ inside the window:
 - Tabs: New Tab (`ctrl+shift+t`) adds a tab to the current window rather
   than opening a new one. A tab bar appears once a window has two or more tabs.
   Click a tab to select it, or click its close button to close it.
+  `tab-bar-position = sidebar` lists the tabs in the sidebar instead, one row
+  per tab in place of the session cards; the tab shortcuts below are the same,
+  and hiding the sidebar (`ctrl+shift+s`) brings the top bar back.
 - Right-click menu: right-click a pane to open it. Its items are:
   - Copy, Paste, Clear
   - Add Pane Left/Right/Up/Down, Equalize Splits, Toggle Split Zoom

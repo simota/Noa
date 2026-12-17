@@ -1541,6 +1541,7 @@ impl App {
 
     pub(super) fn on_scale_factor_changed(&mut self, window_id: WindowId, scale_factor: f64) {
         self.refresh_redraw_floor(window_id);
+        self.reveal_tab_row(window_id);
         // Only THIS window's pixel size changes. Every other window keeps the
         // grid and the atlas set it is already on — which is the point: the
         // terminal font used to be app-wide and rebuilt at whichever window
@@ -1645,6 +1646,7 @@ impl App {
         });
         let window = state.window.clone();
         self.relayout_and_resize_window(window_id);
+        self.reveal_tab_row(window_id);
         // A host resize invalidates the Overview's shared scratch (sized to
         // the host surface); the next overview frame rebuilds it and
         // re-renders every tile into the new grid.
@@ -1944,8 +1946,8 @@ impl App {
             .windows
             .get(&window_id)
             .and_then(|tab| self.script_target(tab));
-        // An open right-click menu owns the next press (see `context_menu`),
-        // and then that press's release.
+        // An open right-click menu owns the next press (see `context_menu`).
+        // A release whose press never reached a pane ends here.
         if scripted.is_none() {
             match state {
                 ElementState::Pressed
@@ -1953,7 +1955,7 @@ impl App {
                 {
                     return;
                 }
-                ElementState::Released if self.context_menu_swallows_release(button) => {
+                ElementState::Released if self.swallows_release(button) => {
                     return;
                 }
                 _ => {}
@@ -1970,6 +1972,7 @@ impl App {
                 .and_then(|s| s.last_mouse_point)
             && let Some(hit) = self.tab_bar_hit(window_id, point)
         {
+            self.take_press(button, sidebar::PressTaker::TabBar);
             match hit {
                 linux_tabs::TabBarHit::Select(tab) => self.focus_tab(tab),
                 linux_tabs::TabBarHit::Close(tab) => self.request_close_tab(event_loop, tab),
@@ -1988,6 +1991,11 @@ impl App {
                 .and_then(|s| s.last_mouse_point)
             && self.handle_sidebar_press(event_loop, window_id, point)
         {
+            let starts_drag = self
+                .windows
+                .get(&window_id)
+                .is_some_and(|tab| tab.sidebar_drag.is_some());
+            self.take_press(button, sidebar::PressTaker::Sidebar { starts_drag });
             return;
         }
         // The float layer sees every button first (floating-panes REQ-011):

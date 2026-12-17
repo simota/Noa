@@ -222,6 +222,9 @@ pub struct AppConfig {
     /// `scratch-terminal-size`: the scratch terminal popup's grid size in
     /// cells.
     pub scratch_terminal_size: noa_config::ScratchTerminalSize,
+    /// `tab-bar-position`: whether a window's tabs are listed in a bar across
+    /// its top or in the sidebar. Off macOS only.
+    pub tab_bar_position: noa_config::TabBarPosition,
     /// `sidebar-enabled`: app-wide initial visibility of the session sidebar,
     /// seeded into each window's per-window toggle at creation (FR-4/FR-13).
     pub sidebar_enabled: bool,
@@ -437,6 +440,7 @@ impl AppConfig {
             quick_terminal_animation_duration: config.quick_terminal_animation_duration,
             scratch_terminal_key: config.scratch_terminal_key,
             scratch_terminal_size: config.scratch_terminal_size,
+            tab_bar_position: config.tab_bar_position,
             sidebar_enabled: config.sidebar_enabled,
             sidebar_width: config.sidebar_width,
             sidebar_font_size: config.sidebar_font_size,

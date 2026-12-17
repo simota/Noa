@@ -36,6 +36,9 @@ impl App {
         &self,
         window_id: WindowId,
     ) -> Option<SidebarDrawModel> {
+        if self.tabs_in_sidebar(window_id) {
+            return self.tab_rows_draw_model(window_id);
+        }
         let inset = self.window_sidebar_inset_px(window_id);
         if inset == 0 {
             return None;
@@ -103,31 +106,21 @@ impl App {
         let ink = SidebarInk::on(panel_bg);
         // Sessions that wait on the person but are scrolled out of view are
         // counted in the toolbar, which never scrolls (SB-11).
-        let (above, below) =
+        let hidden_waits =
             layout_metrics.waiting_out_of_view(bounds, &ids, state.sidebar_scroll, |id| {
                 self.session_store
                     .get(id)
                     .is_some_and(|card| card.waiting_rank().is_some())
             });
-        if above + below > 0 {
-            let toolbar = layout_metrics.bands(bounds).toolbar;
-            let pad = (12.0 * scale).round() as u32;
-            let mut cue = String::new();
-            if above > 0 {
-                cue.push_str(&format!("\u{2191} {above} "));
-            }
-            if below > 0 {
-                cue.push_str(&format!("\u{2193} {below} "));
-            }
-            cue.push_str("waiting");
-            let rect = SidebarRect::new(
-                toolbar.x + pad,
-                toolbar.y + toolbar.h.saturating_sub(cell_h as u32) / 2,
-                layout.new_button.x.saturating_sub(toolbar.x + 2 * pad),
-                toolbar.h,
-            );
-            runs.extend(window_run(&band_cell, rect, cue, ink.red, true));
-        }
+        runs.extend(waiting_cue_run(
+            &band_cell,
+            layout_metrics.bands(bounds).toolbar,
+            layout.new_button,
+            cell_h,
+            scale,
+            hidden_waits,
+            ink.red,
+        ));
         let mut cards: Vec<SidebarCardDraw> = Vec::new();
         // The card texture uses the same width as the laid-out row. The margin
         // is currently zero for a seamless list, but stays in the metric so the
@@ -395,9 +388,41 @@ fn home_dir() -> Option<&'static str> {
     HOME.get_or_init(|| std::env::var("HOME").ok()).as_deref()
 }
 
+/// The toolbar's bold count of rows that wait on the person but are scrolled
+/// `(above, below)` the list, or `None` while there are none.
+pub(super) fn waiting_cue_run(
+    to_cell: &impl Fn(u32, u32) -> (u16, u16),
+    toolbar: SidebarRect,
+    new_button: SidebarRect,
+    cell_h: f32,
+    scale: f32,
+    (above, below): (usize, usize),
+    fg: Rgb,
+) -> Option<SidebarTextRun> {
+    if above + below == 0 {
+        return None;
+    }
+    let pad = (12.0 * scale).round() as u32;
+    let mut cue = String::new();
+    if above > 0 {
+        cue.push_str(&format!("\u{2191} {above} "));
+    }
+    if below > 0 {
+        cue.push_str(&format!("\u{2193} {below} "));
+    }
+    cue.push_str("waiting");
+    let rect = SidebarRect::new(
+        toolbar.x + pad,
+        toolbar.y + toolbar.h.saturating_sub(cell_h as u32) / 2,
+        new_button.x.saturating_sub(toolbar.x + 2 * pad),
+        toolbar.h,
+    );
+    window_run(to_cell, rect, cue, fg, true)
+}
+
 /// Pixel → cell for a synthetic sidebar grid whose `Renderer` places cell (0,0)
 /// at the padding origin, clamped into the grid.
-fn px_to_cell(
+pub(super) fn px_to_cell(
     x: u32,
     y: u32,
     pad_left: f32,
@@ -416,7 +441,7 @@ fn px_to_cell(
 
 /// A single-rect text run positioned via `to_cell`, or `None` for an empty rect
 /// or text (so callers can `extend`).
-fn window_run(
+pub(super) fn window_run(
     to_cell: &impl Fn(u32, u32) -> (u16, u16),
     rect: SidebarRect,
     text: String,

@@ -117,6 +117,7 @@ pub fn show_config(config: &StartupConfig) -> String {
         quick_terminal_animation_duration,
         scratch_terminal_key,
         scratch_terminal_size,
+        tab_bar_position,
         sidebar_enabled,
         sidebar_width,
         sidebar_font_size,
@@ -296,6 +297,7 @@ pub fn show_config(config: &StartupConfig) -> String {
             scratch_terminal_size.cols, scratch_terminal_size.rows
         ),
     );
+    out.line("tab-bar-position", tab_bar_position.keyword());
     out.line("sidebar-enabled", sidebar_enabled);
     out.line("sidebar-width", sidebar_width);
     out.line("sidebar-font-size", sidebar_font_size);
@@ -657,6 +659,7 @@ mod tests {
         ("sidebar-hotkey", "cmd+shift+e"),
         ("sidebar-preview-lines", "2"),
         ("sidebar-width", "300"),
+        ("tab-bar-position", "sidebar"),
         ("term", "xterm"),
         ("theme", "light:3024 Day,dark:3024 Night"),
         ("title-report", "true"),
@@ -871,6 +874,7 @@ mod tests {
         assert!(output.contains("quick-terminal-screen = mouse\n"));
         assert!(output.contains("quick-terminal-position = top\n"));
         assert!(output.contains("quick-terminal-animation-duration = 0.2\n"));
+        assert!(output.contains("tab-bar-position = top\n"));
         assert!(output.contains("sidebar-enabled = false\n"));
         assert!(output.contains("sidebar-width = 360\n"));
         assert!(output.contains("sidebar-font-size = 11.5\n"));

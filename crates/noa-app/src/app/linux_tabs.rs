@@ -802,6 +802,20 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_going_behind_resets_the_ime_even_with_nothing_marked() {
+        let source = include_str!("event_loop.rs");
+        let drop = &source[source
+            .find("fn drop_ime_composition(")
+            .expect("drop_ime_composition")..];
+        let drop = &drop[..drop.find("\n    }\n").expect("drop_ime_composition")];
+        assert!(
+            drop.contains("split_ops::reset_ime_for_focus_switch(&state.window, had_preedit)"),
+            "a lead surrogate has no preedit, so the reset must not wait for one"
+        );
+        assert!(!drop.contains("if had_preedit"));
+    }
+
+    #[test]
     fn a_tab_takes_its_chrome_off_a_window_it_leaves() {
         let source = include_str!("linux_tabs.rs");
         let activate = &source[source.find("fn activate_tab(").expect("activate_tab")..];

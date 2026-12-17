@@ -740,11 +740,10 @@ impl App {
             // The OS-level composition session survives the local clear (see
             // focus_pane); toggling IME off/on discards the marked text so
             // refocus starts clean instead of replaying the stale
-            // composition.
-            if had_preedit {
-                state.window.set_ime_allowed(false);
-                state.window.set_ime_allowed(true);
-            }
+            // composition. On macOS it also drops a Unicode Hex Input lead
+            // surrogate, which waits with no preedit and would pair with a
+            // trail typed into the tab brought forward.
+            split_ops::reset_ime_for_focus_switch(&state.window, had_preedit);
         }
     }
 

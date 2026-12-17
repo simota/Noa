@@ -654,6 +654,18 @@ pub enum MacosTitlebarProxyIcon {
     Hidden,
 }
 
+/// `tab-bar-position`: where the tabs of a window are listed. No-op on macOS,
+/// where AppKit draws the tab bar. noa-specific key (no Ghostty analog).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabBarPosition {
+    /// A bar across the top of the window.
+    #[default]
+    Top,
+    /// One row per tab in the sidebar, in place of the session cards. The
+    /// top bar comes back while the sidebar is hidden.
+    Sidebar,
+}
+
 /// `quick-terminal-screen`: which display the drop-down quick terminal
 /// appears on. Resolved fresh every time the quick terminal is shown (never
 /// cached), matching Ghostty. No-op outside macOS. Ghostty semantics:
@@ -1192,6 +1204,9 @@ pub struct StartupConfig {
     /// [`ScratchTerminalSize`]. Default [`DEFAULT_SCRATCH_TERMINAL_SIZE`]
     /// (100x25 cells), clamped to the focused window's inner size at spawn.
     pub scratch_terminal_size: ScratchTerminalSize,
+    /// `tab-bar-position`: where the tabs of a window are listed — see
+    /// [`TabBarPosition`].
+    pub tab_bar_position: TabBarPosition,
     /// `sidebar-enabled`: app-wide initial visibility of the session sidebar.
     /// Per-window visibility is toggled from this starting value at runtime.
     /// Default off. noa-specific key (no Ghostty analog).
@@ -1377,6 +1392,7 @@ impl Default for StartupConfig {
             quick_terminal_animation_duration: DEFAULT_QUICK_TERMINAL_ANIMATION_DURATION,
             scratch_terminal_key: Some(DEFAULT_SCRATCH_TERMINAL_KEY.to_string()),
             scratch_terminal_size: DEFAULT_SCRATCH_TERMINAL_SIZE,
+            tab_bar_position: TabBarPosition::default(),
             sidebar_enabled: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_font_size: DEFAULT_SIDEBAR_FONT_SIZE,
@@ -1502,6 +1518,7 @@ pub struct ConfigOverrides {
     pub quick_terminal_animation_duration: Option<f32>,
     pub scratch_terminal_key: Option<String>,
     pub scratch_terminal_size: Option<ScratchTerminalSize>,
+    pub tab_bar_position: Option<TabBarPosition>,
     pub sidebar_enabled: Option<bool>,
     pub sidebar_width: Option<f32>,
     pub sidebar_font_size: Option<f32>,
@@ -1642,6 +1659,7 @@ macro_rules! impl_redacted_config_debug {
                     )
                     .field("scratch_terminal_key", &self.scratch_terminal_key)
                     .field("scratch_terminal_size", &self.scratch_terminal_size)
+                    .field("tab_bar_position", &self.tab_bar_position)
                     .field("sidebar_enabled", &self.sidebar_enabled)
                     .field("sidebar_width", &self.sidebar_width)
                     .field("sidebar_font_size", &self.sidebar_font_size)
@@ -1860,6 +1878,7 @@ impl ConfigOverrides {
             scratch_terminal_size: higher_priority
                 .scratch_terminal_size
                 .or(self.scratch_terminal_size),
+            tab_bar_position: higher_priority.tab_bar_position.or(self.tab_bar_position),
             sidebar_enabled: higher_priority.sidebar_enabled.or(self.sidebar_enabled),
             sidebar_width: higher_priority.sidebar_width.or(self.sidebar_width),
             sidebar_font_size: higher_priority.sidebar_font_size.or(self.sidebar_font_size),
@@ -2066,6 +2085,7 @@ impl ConfigOverrides {
             scratch_terminal_size: self
                 .scratch_terminal_size
                 .unwrap_or(base.scratch_terminal_size),
+            tab_bar_position: self.tab_bar_position.unwrap_or(base.tab_bar_position),
             sidebar_enabled: self.sidebar_enabled.unwrap_or(base.sidebar_enabled),
             sidebar_width: self.sidebar_width.unwrap_or(base.sidebar_width),
             sidebar_font_size: self.sidebar_font_size.unwrap_or(base.sidebar_font_size),
@@ -2608,6 +2628,7 @@ mod tests {
                 quick_terminal_animation_duration: DEFAULT_QUICK_TERMINAL_ANIMATION_DURATION,
                 scratch_terminal_key: Some(DEFAULT_SCRATCH_TERMINAL_KEY.to_string()),
                 scratch_terminal_size: DEFAULT_SCRATCH_TERMINAL_SIZE,
+                tab_bar_position: TabBarPosition::Top,
                 sidebar_enabled: false,
                 sidebar_width: DEFAULT_SIDEBAR_WIDTH,
                 sidebar_font_size: DEFAULT_SIDEBAR_FONT_SIZE,

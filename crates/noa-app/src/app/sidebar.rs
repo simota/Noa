@@ -559,6 +559,7 @@ mod model;
 mod palette;
 mod render;
 mod state;
+mod tabs;
 
 pub(super) use palette::{ScrollThumb, draw_bell_flash, draw_scrollbar_thumbs};
 // The wgpu modal cards are the non-macOS fallback; macOS composites native

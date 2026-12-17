@@ -38,6 +38,10 @@ impl App {
             self.close_sidebar_menu(window_id);
             return false;
         }
+        if self.tabs_in_sidebar(window_id) {
+            self.press_tab_row(event_loop, window_id, point);
+            return true;
+        }
         let metrics = self.sidebar_metrics(window_id);
 
         // An open card `…` menu takes the click first: an item hit runs the
@@ -107,18 +111,22 @@ impl App {
                 true
             }
             Some(crate::sidebar::SidebarHit::NewSession) => {
-                // `+`: new tab in the focused window, cwd inherited from the
-                // active session via the existing new-tab path (FR-6/AC-8). A
-                // spawn failure is surfaced (not silently swallowed) so a dead
-                // `+` click leaves a trace instead of looking like a no-op.
-                if let Err(err) = self.spawn_tab(event_loop, SpawnTarget::CurrentWindow) {
-                    log::warn!("sidebar +: failed to spawn new tab: {err:#}");
-                }
+                self.open_tab_from_sidebar(event_loop);
                 true
             }
             // Inside the band but not on any actionable target: consume it too,
             // since the band is not part of the terminal surface.
             None => true,
+        }
+    }
+
+    /// The toolbar `+`: new tab in the focused window, cwd inherited from the
+    /// active session via the existing new-tab path (FR-6/AC-8). A spawn
+    /// failure is surfaced (not silently swallowed) so a dead `+` click leaves
+    /// a trace instead of looking like a no-op.
+    pub(super) fn open_tab_from_sidebar(&mut self, event_loop: &ActiveEventLoop) {
+        if let Err(err) = self.spawn_tab(event_loop, SpawnTarget::CurrentWindow) {
+            log::warn!("sidebar +: failed to spawn new tab: {err:#}");
         }
     }
 
@@ -161,8 +169,13 @@ impl App {
 
     /// Rename Session… (SB-7): open the inline rename on the focused
     /// session's card from the keyboard, showing the sidebar first when it
-    /// is hidden and scrolling the card into view.
+    /// is hidden and scrolling the card into view. A sidebar that lists tabs
+    /// has no card to rename on, so the tab's own title prompt opens.
     pub(in crate::app) fn rename_current_session(&mut self) {
+        if self.sidebar_lists_tabs() {
+            self.open_tab_title_prompt();
+            return;
+        }
         let Some(window_id) = self.focused else {
             return;
         };
@@ -419,7 +432,7 @@ impl App {
         let bounds = self.sidebar_layout_bounds(window_id, inset);
         let metrics = self.sidebar_metrics(window_id);
         let viewport_h = metrics.bands(bounds).viewport.h;
-        let content_h = metrics.content_height(self.sidebar_card_ids(window_id).len());
+        let content_h = metrics.content_height(self.sidebar_row_count(window_id));
         let step = metrics.card_stride as f32;
         let delta = (-lines * step).round() as i64;
         let Some(state) = self.windows.get_mut(&window_id) else {

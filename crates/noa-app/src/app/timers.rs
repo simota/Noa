@@ -488,7 +488,7 @@ impl App {
 
     /// Repaint visible sidebars once a minute so relative timestamps advance.
     pub(super) fn tick_sidebar_clock(&mut self) -> Option<Instant> {
-        if !self.any_sidebar_visible() {
+        if !self.any_session_cards_visible() {
             self.sidebar_clock_deadline = None;
             return None;
         }
@@ -514,7 +514,7 @@ impl App {
     /// [`App::sidebar_order_is_held`]) skips the refresh and retries next
     /// interval.
     pub(super) fn tick_sidebar_autosort(&mut self) -> Option<Instant> {
-        if !self.any_sidebar_visible() {
+        if !self.any_session_cards_visible() {
             self.sidebar_autosort_deadline = None;
             return None;
         }

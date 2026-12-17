@@ -6,7 +6,8 @@
 //! group) share a single OS window and its wgpu surface — Ghostty's GTK
 //! (libadwaita `TabView`) shape. Each tab keeps its own `WindowState` under a
 //! synthetic `WindowId`; `tab_hosts` maps the OS window to the tab in front,
-//! and that tab paints a tab bar across the top once there are two or more.
+//! and that tab paints a tab bar across the top once there are two or more,
+//! or a row per tab in the sidebar (`sidebar::tabs`).
 //!
 //! Tabs behind the front one reuse the occlusion machinery (`occluded`: no
 //! drawing, background pane-cache refresh, reveal fast path) and also set
@@ -118,6 +119,7 @@ impl App {
                     // see it without waiting for the next motion event.
                     state.last_mouse_point.take(),
                     state.last_mouse_physical_position.take(),
+                    state.sidebar_scroll,
                 ));
                 state.background_tab = true;
                 state.occluded = true;
@@ -133,6 +135,7 @@ impl App {
             }
         }
         self.adopt_window_floats(tab);
+        let lists_tabs = self.sidebar_lists_tabs();
         let Some(state) = self.windows.get_mut(&tab) else {
             return;
         };
@@ -144,6 +147,7 @@ impl App {
             key_modifiers,
             mouse_point,
             mouse_physical_position,
+            sidebar_scroll,
         )) = inherited
         {
             state.occluded = occluded;
@@ -152,6 +156,9 @@ impl App {
             state.key_modifiers = key_modifiers;
             state.last_mouse_point = mouse_point;
             state.last_mouse_physical_position = mouse_physical_position;
+            if lists_tabs {
+                state.sidebar_scroll = sidebar_scroll;
+            }
         }
         state.reveal_fast_path_pending = !state.occluded;
         // Force the OS window title to re-resolve from this tab.
@@ -210,8 +217,8 @@ impl App {
         }
     }
 
-    /// Height of the in-window tab bar `tab` paints: zero on macOS and while
-    /// the OS window holds a single tab.
+    /// Height of the in-window tab bar `tab` paints: zero on macOS, while the
+    /// OS window holds a single tab, and while the sidebar lists the tabs.
     pub(super) fn tab_bar_height_px(&self, tab: WindowId) -> u32 {
         #[cfg(target_os = "macos")]
         {
@@ -220,7 +227,7 @@ impl App {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            if self.tab_siblings(tab).len() < 2 {
+            if self.tab_siblings(tab).len() < 2 || self.tabs_in_sidebar(tab) {
                 return 0;
             }
             let (Some(gpu), Some(state)) = (self.gpu.as_ref(), self.windows.get(&tab)) else {
@@ -234,12 +241,16 @@ impl App {
     /// `tab` among them; `None` while there is no bar.
     pub(super) fn tab_bar_model(&self, tab: WindowId) -> Option<(Vec<BarTab>, usize)> {
         let siblings = self.tab_siblings(tab);
-        if cfg!(target_os = "macos") || siblings.len() < 2 {
+        if cfg!(target_os = "macos") || siblings.len() < 2 || self.tabs_in_sidebar(tab) {
             return None;
         }
         let active = siblings.iter().position(|id| *id == tab)?;
-        let titles = siblings
-            .iter()
+        Some((self.bar_tabs(&siblings), active))
+    }
+
+    /// `tabs` as a tab list shows them.
+    pub(super) fn bar_tabs(&self, tabs: &[WindowId]) -> Vec<BarTab> {
+        tabs.iter()
             .map(|id| {
                 let state = self.windows.get(id);
                 let title = state
@@ -253,8 +264,7 @@ impl App {
                     waiting,
                 }
             })
-            .collect();
-        Some((titles, active))
+            .collect()
     }
 
     /// What a pointer press at `point` (window pixels) inside `tab`'s tab

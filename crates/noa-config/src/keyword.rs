@@ -20,7 +20,7 @@ use crate::{
     FileLinkEditor, MacosOptionAsAlt, MacosTitlebarProxyIcon, MacosTitlebarStyle,
     MiddleClickAction, MouseShiftCapture, QuickTerminalPosition, QuickTerminalScreen,
     ResizeOverlay, RightClickAction, ScrollbackPersist, Scrollbar, SyntheticStyleMode,
-    WindowSaveState,
+    TabBarPosition, WindowSaveState,
 };
 
 /// A value written in the config as one keyword. See the module docs.
@@ -203,6 +203,11 @@ keywords!(MacosTitlebarProxyIcon {
     Hidden => "hidden" | "false",
 });
 
+keywords!(TabBarPosition {
+    Top => "top",
+    Sidebar => "sidebar",
+});
+
 keywords!(QuickTerminalScreen {
     Main => "main",
     Mouse => "mouse",
@@ -264,6 +269,7 @@ mod tests {
         round_trips::<MacosOptionAsAlt>();
         round_trips::<MacosTitlebarStyle>();
         round_trips::<MacosTitlebarProxyIcon>();
+        round_trips::<TabBarPosition>();
         round_trips::<QuickTerminalScreen>();
         round_trips::<QuickTerminalPosition>();
     }

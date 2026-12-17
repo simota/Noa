@@ -1884,6 +1884,24 @@ fn sidebar_enabled_and_width_parse_and_default() {
 }
 
 #[test]
+fn tab_bar_position_parses_defaults_to_top_and_rejects_others() {
+    use crate::TabBarPosition;
+    let (overrides, diagnostics) = parse_overrides(path(), "tab-bar-position = sidebar");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let resolved = overrides.apply_to(crate::StartupConfig::default());
+    assert_eq!(resolved.tab_bar_position, TabBarPosition::Sidebar);
+    assert_eq!(
+        crate::StartupConfig::default().tab_bar_position,
+        TabBarPosition::Top
+    );
+
+    let (overrides, diagnostics) = parse_overrides(path(), "tab-bar-position = left");
+    assert_eq!(overrides.tab_bar_position, None);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].message.contains("tab-bar-position"));
+}
+
+#[test]
 fn sidebar_width_rejects_invalid_and_out_of_range() {
     for value in ["-1", "wide", "100", "700"] {
         let (overrides, diagnostics) = parse_overrides(path(), &format!("sidebar-width = {value}"));

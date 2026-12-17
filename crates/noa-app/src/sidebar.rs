@@ -16,6 +16,10 @@ use crate::session_store::{
     AgentKind, IconKind, SessionCard, SessionCardId, WallClock, format_relative_time,
 };
 
+mod tab_rows;
+
+pub use tab_rows::TabRowHit;
+
 // All the `SIDEBAR_*`/`CARD_*` metrics below are the design values at scale
 // 1.0, tuned for the sidebar's dedicated small font (≈11.5pt), so cards read
 // compact and dense (mockup parity). `SidebarMetrics::new(scale)` multiplies

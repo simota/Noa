@@ -273,7 +273,12 @@ impl App {
             && !(applied.scrollback_persist.persists() && applied.window_save_state.restores());
 
         self.apply_ember_idle_after(applied.ember_idle_after_secs);
+        let listed_tabs = self.sidebar_lists_tabs();
         self.config = applied;
+        let tab_bar_moved = self.sidebar_lists_tabs() != listed_tabs;
+        if tab_bar_moved {
+            self.apply_tab_bar_position();
+        }
         if scrollbar_changed {
             self.clear_scrollbar_pointers();
         }
@@ -415,6 +420,7 @@ impl App {
             || padding_changed
             || self.config.sidebar_width != previous.sidebar_width
             || sidebar_font_size_changed
+            || tab_bar_moved
         {
             self.relayout_all_windows();
         } else if theme_changed

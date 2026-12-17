@@ -437,12 +437,13 @@ impl App {
             .is_some_and(|state| self.sidebar_visible_groups.contains(&state.group))
     }
 
-    /// Whether any eligible window is currently showing its sidebar: the
-    /// io-thread publish gate and the sidebar timers key off this.
-    pub(in crate::app) fn any_sidebar_visible(&self) -> bool {
-        self.windows.keys().any(|window_id| {
-            self.window_sidebar_visible(*window_id) && self.window_sidebar_eligible(*window_id)
-        })
+    /// Whether any eligible window is currently showing session cards: the
+    /// io-thread preview gate and the card timers key off this.
+    pub(in crate::app) fn any_session_cards_visible(&self) -> bool {
+        !self.sidebar_lists_tabs()
+            && self.windows.keys().any(|window_id| {
+                self.window_sidebar_visible(*window_id) && self.window_sidebar_eligible(*window_id)
+            })
     }
 
     /// Request a redraw of every window currently showing its sidebar. Cheap:
@@ -483,20 +484,30 @@ impl App {
         point: Option<split_tree::Point>,
     ) -> bool {
         let inset = self.window_sidebar_inset_px(window_id);
-        let hit = point
-            .filter(|point| inset != 0 && point.x < inset)
-            .and_then(|point| -> Option<crate::sidebar::SidebarHit> {
-                let state = self.windows.get(&window_id)?;
-                // No card hover feedback while a drag-reorder floats a card
-                // over the list — the float carries the emphasis.
-                if state.sidebar_drag.is_some_and(|drag| drag.active) {
-                    return None;
-                }
-                let metrics = self.sidebar_metrics(window_id);
-                let bounds = self.sidebar_layout_bounds(window_id, inset);
-                let ids = self.sidebar_card_ids(window_id);
-                metrics.hit_test(bounds, &ids, state.sidebar_scroll, point)
-            });
+        let point = point.filter(|point| inset != 0 && point.x < inset);
+        if self.tabs_in_sidebar(window_id) {
+            let hovered = point.and_then(|point| self.tab_row_hit(window_id, point))
+                == Some(crate::sidebar::TabRowHit::NewTab);
+            if let Some(state) = self.windows.get_mut(&window_id)
+                && state.sidebar_button_hover != hovered
+            {
+                state.sidebar_button_hover = hovered;
+                state.window.request_redraw();
+            }
+            return hovered;
+        }
+        let hit = point.and_then(|point| -> Option<crate::sidebar::SidebarHit> {
+            let state = self.windows.get(&window_id)?;
+            // No card hover feedback while a drag-reorder floats a card
+            // over the list — the float carries the emphasis.
+            if state.sidebar_drag.is_some_and(|drag| drag.active) {
+                return None;
+            }
+            let metrics = self.sidebar_metrics(window_id);
+            let bounds = self.sidebar_layout_bounds(window_id, inset);
+            let ids = self.sidebar_card_ids(window_id);
+            metrics.hit_test(bounds, &ids, state.sidebar_scroll, point)
+        });
         let hovered = matches!(hit, Some(crate::sidebar::SidebarHit::NewSession));
         let hovered_card = match hit {
             Some(crate::sidebar::SidebarHit::Card(id))
@@ -689,14 +700,17 @@ impl App {
             .get(&window_id)
             .map_or(1.0, |state| state.window.scale_factor() as f32)
             * self.sidebar_font_zoom();
+        if self.tabs_in_sidebar(window_id) {
+            return SidebarMetrics::for_tab_rows(scale);
+        }
         SidebarMetrics::new_with_preview_lines(scale, self.config.sidebar_preview_lines)
     }
 
     /// Recompute the app-wide io-thread gate: on while any eligible window
-    /// shows its sidebar (Omen T1 — a distinct flag from the overview gate).
+    /// shows session cards (Omen T1 — a distinct flag from the overview gate).
     pub(in crate::app) fn refresh_sidebar_visible_gate(&self) {
         self.sidebar_visible_gate.store(
-            self.any_sidebar_visible(),
+            self.any_session_cards_visible(),
             std::sync::atomic::Ordering::Relaxed,
         );
     }

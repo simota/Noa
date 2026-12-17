@@ -288,6 +288,7 @@ See [noa-server-protocol.md](api/noa-server-protocol.md) for scope and attach-ch
 | `quick-terminal-screen` | `main`, `mouse`, `macos-menu-bar` | `mouse` | Which display the quick terminal appears on, resolved fresh on every show. **Default deviates from Ghostty (`main`)** — see [Deviations from Ghostty defaults](#deviations-from-ghostty-defaults) |
 | `quick-terminal-position` | `top`, `bottom`, `left`, `right`, `center` | `top` | Screen edge the quick terminal slides in from. `center` neither slides nor fades: it appears and disappears in place |
 | `quick-terminal-animation-duration` | finite decimal seconds `>= 0` | `0.2` | How long the quick terminal takes to slide in or out. `0` shows and hides it instantly |
+| `tab-bar-position` | `top`, `sidebar` | `top` | Where a window lists its tabs. noa-specific key; no effect on macOS, where AppKit draws the tab bar. `sidebar` lists them in the sidebar, one row per tab in tab order, in place of the session cards, and opens new windows with the sidebar shown; while the sidebar is hidden the top bar comes back. A reload moves the tabs of open windows |
 | `sidebar-enabled` | `true`, `false` | `false` | Initial sidebar visibility for new windows |
 | `sidebar-width` | finite decimal `200..=600` | `360` | Sidebar width (points) |
 | `sidebar-font-size` | finite decimal `8..=20` | `11.5` | Session sidebar font size (points) |

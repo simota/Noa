@@ -100,6 +100,7 @@ pub(crate) fn build_overrides(
     let mut quick_terminal_animation_duration = None;
     let mut scratch_terminal_key = None;
     let mut scratch_terminal_size = None;
+    let mut tab_bar_position = None;
     let mut sidebar_enabled = None;
     let mut sidebar_width = None;
     let mut sidebar_font_size = None;
@@ -566,6 +567,9 @@ pub(crate) fn build_overrides(
                 scratch_terminal_size =
                     parse_scratch_terminal_size(path, directive, &mut diagnostics);
             }
+            "tab-bar-position" => {
+                tab_bar_position = parse_keyword(path, directive, &mut diagnostics);
+            }
             "sidebar-enabled" => {
                 sidebar_enabled = parse_bool_directive(path, directive, &mut diagnostics);
             }
@@ -762,6 +766,7 @@ pub(crate) fn build_overrides(
             quick_terminal_animation_duration,
             scratch_terminal_key,
             scratch_terminal_size,
+            tab_bar_position,
             sidebar_enabled,
             sidebar_width,
             sidebar_font_size,

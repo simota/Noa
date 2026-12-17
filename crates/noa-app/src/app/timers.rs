@@ -659,7 +659,9 @@ impl App {
         }
         self.native_tab_title_flush_deadline = None;
         for state in self.windows.values() {
-            if !state.title.is_empty() {
+            // A tab behind another in a shared OS window owns no NSWindow
+            // tab button; the tab in front pushes the window's.
+            if !state.title.is_empty() && !state.background_tab {
                 crate::macos_window::set_native_tab_title(
                     &state.window,
                     &tab_label(&state.title, state.title_zoom_mark, state.title_wait_mark),

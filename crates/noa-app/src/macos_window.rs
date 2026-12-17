@@ -326,6 +326,26 @@ pub(crate) fn move_native_tab(window: &Window, index: usize) -> bool {
     true
 }
 
+/// Keep `window` out of every native tab group for good
+/// (`NSWindowTabbingModeDisallowed`): AppKit neither tabs it automatically
+/// nor merges it into another window. Its tab bar could not be hidden once it
+/// joined one.
+#[cfg(target_os = "macos")]
+pub(crate) fn disallow_tabbing(window: &Window) {
+    use objc2::msg_send;
+
+    /// `NSWindowTabbingModeDisallowed`.
+    const TABBING_MODE_DISALLOWED: isize = 2;
+    let Some(ns_window) = ns_window_of(window) else {
+        return;
+    };
+    // SAFETY: main (window-owning) thread, right after winit created the
+    // window; the NSWindow is live and owned by winit.
+    unsafe {
+        let _: () = msg_send![ns_window, setTabbingMode: TABBING_MODE_DISALLOWED];
+    }
+}
+
 /// The live NSWindow behind `window`, if it can be reached.
 #[cfg(target_os = "macos")]
 fn ns_window_of(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {

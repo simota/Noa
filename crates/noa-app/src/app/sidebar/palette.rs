@@ -704,9 +704,9 @@ pub(in crate::app) fn tab_bar_geometry(metrics: noa_font::Metrics) -> (u32, u32)
     (interior.left as u32, block_px.h)
 }
 
-/// Paint the non-macOS in-window tab bar across the top of the surface,
-/// starting at `x` (right of the sidebar band). `tabs` are the OS window's
-/// tabs in order; `active` is the one being drawn.
+/// Paint the in-window tab bar across the top of the surface, from `x`
+/// (right of the sidebar band) at `y` (below the titlebar chrome). `tabs`
+/// are the OS window's tabs in order; `active` is the one being drawn.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn draw_tab_bar(
     gpu: &mut GpuState,
@@ -714,7 +714,7 @@ pub(in crate::app) fn draw_tab_bar(
     surface_format: wgpu::TextureFormat,
     view: &wgpu::TextureView,
     surface_size: PixelSize,
-    x: u32,
+    (x, y): (u32, u32),
     tabs: &[super::super::linux_tabs::BarTab],
     active: usize,
 ) {
@@ -798,7 +798,7 @@ pub(in crate::app) fn draw_tab_bar(
             &[CardTexturePlacement {
                 texture_view: &gpu.chrome_textures.tab_bar_scratch.as_ref().unwrap().2,
                 x,
-                y: 0,
+                y,
                 w: block_px.w,
                 h: block_px.h,
                 selected: false,

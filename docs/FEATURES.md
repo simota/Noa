@@ -36,7 +36,7 @@ A from-scratch DFA parser plus a `Handler` trait separating parsing from state.
 
 ## Windows, tabs, and splits (noa-app)
 
-- **Multiple windows / native tabs**: new / close / select-by-number / cycle forward-backward
+- **Multiple windows / native tabs**: new / close / select-by-number / cycle forward-backward. With `tab-bar-position = sidebar` the tabs are listed in the sidebar instead, also on macOS, where they then stay inside one window with no native tab bar
 - **Manual tab title**: Set Tab Title prompt (from the palette / Window menu). Masks shell-originated title updates (OSC 0/2) while editing; committing an empty value clears the override. Also shown on sidebar cards (an individual card rename takes priority). Preserved across session restore (equivalent to Ghostty's `prompt_surface_title`)
 - **Split tree (Splits)**: add panes left / right / up / down, max 3 panes per row/column and 9 panes overall (3x3 equivalent), directional focus movement, resizing, equalize, zoom toggle (animated: clip reveal, 400 ms; instant under Reduce Motion), zoom icon in the tab title
 - **Session overview**: a monitoring dashboard that live-tiles all tabs. Switch by key or click, incremental search, quick-look zoom
@@ -91,7 +91,7 @@ For the type, allowed values, defaults, and clamp/fallback rules of every key, s
 | macOS | `macos-option-as-alt`, `macos-titlebar-style`, `macos-non-native-fullscreen`, `macos-titlebar-proxy-icon` |
 | Quick Terminal | `quick-terminal-hotkey/-size/-autohide` |
 | Scratch Terminal | `scratch-terminal-key/-size` |
-| Sidebar | `sidebar-enabled/-width/-hotkey/-preview-lines`, `tab-bar-position` (Linux) |
+| Sidebar | `sidebar-enabled/-width/-hotkey/-preview-lines`, `tab-bar-position` |
 
 - **Ghostty config import**: import with migration statistics
 - **Custom keybindings**: reassignment via `keybind = <chord>=<action>` / `unbind` / `clear`

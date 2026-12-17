@@ -45,12 +45,9 @@ impl App {
             .and_then(|id| self.windows.get(id))
             .map(|state| capture_window_frame(&state.window));
         // App-wide focus only identifies the tab of the focused group; a
-        // background window's selected tab comes from its native tab group.
+        // background window's selected tab is the one in front of it.
         let focused_tab = saved_focused_tab(tabs, self.focused, |id| {
-            self.windows
-                .get(&id)
-                .and_then(|state| crate::macos_window::native_tab_is_selected(&state.window))
-                .unwrap_or(false)
+            self.tab_is_in_front(id).unwrap_or(false)
         });
         let tab_sessions = tabs
             .iter()
@@ -358,19 +355,22 @@ impl App {
 
         // Re-select each group's saved tab before restoring app-wide focus, so
         // background windows come back showing the tab they were left on.
-        #[cfg(target_os = "macos")]
         for (group, saved) in restored_groups.iter().zip(&state.windows) {
-            if saved.focused_tab == 0 || saved.focused_tab >= group.len() {
+            #[cfg(target_os = "macos")]
+            if group.first().and_then(|id| self.window_tab_hosting(*id))
+                == Some(sidebar::TabHosting::Native)
+            {
+                if saved.focused_tab != 0
+                    && saved.focused_tab < group.len()
+                    && let Some(state) = group.first().and_then(|id| self.windows.get(id))
+                {
+                    state.window.select_tab_at_index(saved.focused_tab);
+                }
                 continue;
             }
-            if let Some(state) = group.first().and_then(|id| self.windows.get(id)) {
-                state.window.select_tab_at_index(saved.focused_tab);
-            }
-        }
-        // Off macOS each spawned tab took the front of its shared OS window,
-        // leaving the group's last tab in front; bring the saved one forward.
-        #[cfg(not(target_os = "macos"))]
-        for (group, saved) in restored_groups.iter().zip(&state.windows) {
+            // Each spawned tab took the front of its shared OS window,
+            // leaving the group's last tab in front; bring the saved one
+            // forward.
             if let Some(&tab) = group.get(saved.focused_tab) {
                 self.activate_tab(tab);
             }

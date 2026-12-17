@@ -50,7 +50,13 @@ impl App {
     #[cfg(target_os = "macos")]
     pub(in crate::app) fn sync_ime_input_target(&mut self, window_id: WindowId) {
         let target = self.modal_ime_target(window_id);
-        let Some(state) = self.windows.get_mut(&window_id) else {
+        // A tab behind another in a shared OS window does not own its IME:
+        // resetting it would end the composition of the tab in front.
+        let Some(state) = self
+            .windows
+            .get_mut(&window_id)
+            .filter(|state| !state.background_tab)
+        else {
             return;
         };
         if state.ime_target != target {

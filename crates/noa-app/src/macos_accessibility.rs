@@ -198,6 +198,22 @@ impl WindowAx {
     pub(crate) fn modal_open(&self) -> bool {
         self.modal_open
     }
+
+    /// Take the elements off the window they hang from, for a tab that
+    /// leaves the front of an OS window it shares, closes, or moves to
+    /// another window. The next sync puts them on the tab's window again.
+    pub(crate) fn detach(&mut self) {
+        #[cfg(target_os = "macos")]
+        imp::detach(self);
+        self.layout.clear();
+        self.scale_factor = 0.0;
+    }
+}
+
+impl Drop for WindowAx {
+    fn drop(&mut self) {
+        self.detach();
+    }
 }
 
 /// Whether a terminal pane should report `AXFocused = true`. Any open modal
@@ -607,6 +623,17 @@ mod imp {
         unsafe {
             if !notification.is_null() {
                 NSAccessibilityPostNotification(ptr, notification);
+            }
+        }
+    }
+
+    pub(super) fn detach(ax: &mut WindowAx) {
+        ax.elements.clear();
+        if let Some(container) = ax.container.take() {
+            // SAFETY: main thread (a tab is torn down or moved there); the
+            // container is a live NSView, in a superview or not.
+            unsafe {
+                let _: () = msg_send![&*container, removeFromSuperview];
             }
         }
     }

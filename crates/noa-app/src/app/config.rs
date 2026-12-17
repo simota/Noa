@@ -223,7 +223,8 @@ pub struct AppConfig {
     /// cells.
     pub scratch_terminal_size: noa_config::ScratchTerminalSize,
     /// `tab-bar-position`: whether a window's tabs are listed in a bar across
-    /// its top or in the sidebar. Off macOS only.
+    /// its top or in the sidebar; on macOS also whether new windows use
+    /// native tabs (`sidebar::TabHosting`).
     pub tab_bar_position: noa_config::TabBarPosition,
     /// `sidebar-enabled`: app-wide initial visibility of the session sidebar,
     /// seeded into each window's per-window toggle at creation (FR-4/FR-13).
@@ -232,6 +233,9 @@ pub struct AppConfig {
     /// (FR-13). Multiplied by the window scale factor at the resize call site
     /// to get the pixel inset.
     pub sidebar_width: f32,
+    /// `sidebar-tab-height`: the height in points of one tab row in the
+    /// sidebar when `tab-bar-position = sidebar`.
+    pub sidebar_tab_height: f32,
     /// `sidebar-font-size`: the session sidebar's own font size in points,
     /// independent of the terminal grid's `font-size`.
     pub sidebar_font_size: f32,
@@ -443,6 +447,7 @@ impl AppConfig {
             tab_bar_position: config.tab_bar_position,
             sidebar_enabled: config.sidebar_enabled,
             sidebar_width: config.sidebar_width,
+            sidebar_tab_height: config.sidebar_tab_height,
             sidebar_font_size: config.sidebar_font_size,
             sidebar_hotkey: config.sidebar_hotkey,
             sidebar_preview_lines: config.sidebar_preview_lines,

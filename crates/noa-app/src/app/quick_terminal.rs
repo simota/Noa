@@ -857,7 +857,7 @@ impl App {
             state.shutdown();
         }
         if self.focused == Some(qt.window_id) {
-            self.focused = self.window_order.last().copied();
+            self.focused = self.window_order.last().map(|tab| self.front_tab(*tab));
             if let Some(window_id) = self.focused
                 && let Some(state) = self.windows.get(&window_id)
             {

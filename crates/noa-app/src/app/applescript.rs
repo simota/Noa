@@ -301,8 +301,9 @@ impl App {
                 .collect();
 
             let base_name = self.resolved_window_title(*window_id, None);
-            // A tab is `selected` when it is its window's front native tab.
-            let selected = crate::macos_window::native_tab_is_selected(&state.window)
+            // A tab is `selected` when it is its window's front tab.
+            let selected = self
+                .tab_is_in_front(*window_id)
                 .unwrap_or(self.focused == Some(*window_id));
             windows[win_pos].tabs.push(TabSnapshot {
                 id: state.tab_id,
@@ -401,6 +402,12 @@ impl App {
             Some(((session.window_id, session.pane_id), summary))
         });
         for (&window_id, state) in &mut self.windows {
+            // A tab behind another in a shared OS window has no elements
+            // (`leave_os_window_chrome`): they would sit over the front
+            // tab's panes in the same view.
+            if state.background_tab {
+                continue;
+            }
             let modal_open = window_modal_overlay_open(
                 confirm_win == Some(window_id),
                 title_win == Some(window_id),
@@ -603,15 +610,8 @@ impl App {
         let Some(window_id) = self.script_pane_window(pane_id) else {
             return false;
         };
-        self.focused = Some(window_id);
+        self.focus_tab(window_id);
         self.focus_pane(window_id, pane_id);
-        if let Some(window) = self
-            .windows
-            .get(&window_id)
-            .map(|state| state.window.clone())
-        {
-            window.focus_window();
-        }
         #[cfg(target_os = "macos")]
         if activate_app {
             crate::macos_window::activate_app();

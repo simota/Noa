@@ -348,6 +348,8 @@ impl App {
                 state.title_zoom_mark = zoomed;
                 state.title_wait_mark = waiting;
                 state.window.request_redraw();
+                // The sidebar's tab rows are read out by their labels.
+                self.mark_sidebar_ax_dirty();
                 return;
             }
             let label = tab_label(&title, zoomed, waiting);
@@ -361,6 +363,7 @@ impl App {
             state.title = title;
             state.title_zoom_mark = zoomed;
             state.title_wait_mark = waiting;
+            self.mark_sidebar_ax_dirty();
         }
     }
 
@@ -572,12 +575,17 @@ impl App {
         self.update_focused_ime_cursor_area(window_id);
         #[cfg(target_os = "macos")]
         let has_visible_background_image = self.background_image.has_visible_image();
-        // In-window tab bar (non-macOS): resolved before the borrows below
-        // because sibling titles live in other `WindowState`s.
-        #[cfg(not(target_os = "macos"))]
-        let tab_bar = self
-            .tab_bar_model(window_id)
-            .map(|model| (model, self.window_sidebar_inset_px(window_id)));
+        // In-window tab bar: resolved before the borrows below because
+        // sibling titles live in other `WindowState`s.
+        let tab_bar = self.tab_bar_model(window_id).map(|model| {
+            (
+                model,
+                (
+                    self.window_sidebar_inset_px(window_id),
+                    self.window_chrome_top_px(window_id),
+                ),
+            )
+        });
         let zoom_badge = self.zoom_badge(window_id);
         #[cfg(target_os = "macos")]
         let background_opacity = self.shown_background_opacity();
@@ -1496,8 +1504,7 @@ impl App {
                 state.window.scale_factor() as f32,
             );
         }
-        #[cfg(not(target_os = "macos"))]
-        if let Some(((tabs, active), x)) = tab_bar.as_ref() {
+        if let Some(((tabs, active), origin)) = tab_bar.as_ref() {
             let surface_size = PixelSize {
                 w: state.surface_config.width,
                 h: state.surface_config.height,
@@ -1508,7 +1515,7 @@ impl App {
                 state.surface_config.format,
                 &view,
                 surface_size,
-                *x,
+                *origin,
                 tabs,
                 *active,
             );

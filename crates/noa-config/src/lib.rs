@@ -104,6 +104,15 @@ pub const MIN_SIDEBAR_WIDTH: f32 = 200.0;
 /// Largest supported `sidebar-width` value. Wider widths crowd out the
 /// terminal viewport.
 pub const MAX_SIDEBAR_WIDTH: f32 = 600.0;
+/// `sidebar-tab-height` default: the height in points of one tab row in the
+/// sidebar when `tab-bar-position = sidebar`.
+pub const DEFAULT_SIDEBAR_TAB_HEIGHT: f32 = 30.0;
+/// Smallest supported `sidebar-tab-height` value. Shorter rows clip the
+/// title text.
+pub const MIN_SIDEBAR_TAB_HEIGHT: f32 = 20.0;
+/// Largest supported `sidebar-tab-height` value. Taller rows leave room for
+/// only a handful of tabs.
+pub const MAX_SIDEBAR_TAB_HEIGHT: f32 = 80.0;
 /// `sidebar-font-size` default: the session sidebar's own font size in
 /// points, independent of the terminal grid's `font-size`.
 pub const DEFAULT_SIDEBAR_FONT_SIZE: f32 = 11.5;
@@ -654,15 +663,18 @@ pub enum MacosTitlebarProxyIcon {
     Hidden,
 }
 
-/// `tab-bar-position`: where the tabs of a window are listed. No-op on macOS,
-/// where AppKit draws the tab bar. noa-specific key (no Ghostty analog).
+/// `tab-bar-position`: where the tabs of a window are listed. On macOS `top`
+/// keeps AppKit's native tab bar and `sidebar` opens windows whose tabs share
+/// one window and never join a native tab group; a reload there applies to
+/// windows opened afterwards. noa-specific key (no Ghostty analog).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabBarPosition {
     /// A bar across the top of the window.
     #[default]
     Top,
     /// One row per tab in the sidebar, in place of the session cards. The
-    /// top bar comes back while the sidebar is hidden.
+    /// top bar, drawn by noa also on macOS, comes back while the sidebar is
+    /// hidden.
     Sidebar,
 }
 
@@ -1215,6 +1227,10 @@ pub struct StartupConfig {
     /// converted to a grid inset during the grid-first resize. Default
     /// [`DEFAULT_SIDEBAR_WIDTH`].
     pub sidebar_width: f32,
+    /// `sidebar-tab-height`: the height in points of one tab row in the
+    /// sidebar when [`Self::tab_bar_position`] is
+    /// [`TabBarPosition::Sidebar`]. Default [`DEFAULT_SIDEBAR_TAB_HEIGHT`].
+    pub sidebar_tab_height: f32,
     /// `sidebar-font-size`: the session sidebar's own font size in points,
     /// independent of the terminal grid's [`Self::font_size`]. Default
     /// [`DEFAULT_SIDEBAR_FONT_SIZE`].
@@ -1395,6 +1411,7 @@ impl Default for StartupConfig {
             tab_bar_position: TabBarPosition::default(),
             sidebar_enabled: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_tab_height: DEFAULT_SIDEBAR_TAB_HEIGHT,
             sidebar_font_size: DEFAULT_SIDEBAR_FONT_SIZE,
             sidebar_hotkey: None,
             sidebar_preview_lines: DEFAULT_SIDEBAR_PREVIEW_LINES,
@@ -1521,6 +1538,7 @@ pub struct ConfigOverrides {
     pub tab_bar_position: Option<TabBarPosition>,
     pub sidebar_enabled: Option<bool>,
     pub sidebar_width: Option<f32>,
+    pub sidebar_tab_height: Option<f32>,
     pub sidebar_font_size: Option<f32>,
     pub sidebar_hotkey: Option<String>,
     pub sidebar_preview_lines: Option<usize>,
@@ -1662,6 +1680,7 @@ macro_rules! impl_redacted_config_debug {
                     .field("tab_bar_position", &self.tab_bar_position)
                     .field("sidebar_enabled", &self.sidebar_enabled)
                     .field("sidebar_width", &self.sidebar_width)
+                    .field("sidebar_tab_height", &self.sidebar_tab_height)
                     .field("sidebar_font_size", &self.sidebar_font_size)
                     .field("sidebar_hotkey", &self.sidebar_hotkey)
                     .field("sidebar_preview_lines", &self.sidebar_preview_lines)
@@ -1881,6 +1900,9 @@ impl ConfigOverrides {
             tab_bar_position: higher_priority.tab_bar_position.or(self.tab_bar_position),
             sidebar_enabled: higher_priority.sidebar_enabled.or(self.sidebar_enabled),
             sidebar_width: higher_priority.sidebar_width.or(self.sidebar_width),
+            sidebar_tab_height: higher_priority
+                .sidebar_tab_height
+                .or(self.sidebar_tab_height),
             sidebar_font_size: higher_priority.sidebar_font_size.or(self.sidebar_font_size),
             sidebar_hotkey: higher_priority.sidebar_hotkey.or(self.sidebar_hotkey),
             sidebar_preview_lines: higher_priority
@@ -2088,6 +2110,7 @@ impl ConfigOverrides {
             tab_bar_position: self.tab_bar_position.unwrap_or(base.tab_bar_position),
             sidebar_enabled: self.sidebar_enabled.unwrap_or(base.sidebar_enabled),
             sidebar_width: self.sidebar_width.unwrap_or(base.sidebar_width),
+            sidebar_tab_height: self.sidebar_tab_height.unwrap_or(base.sidebar_tab_height),
             sidebar_font_size: self.sidebar_font_size.unwrap_or(base.sidebar_font_size),
             sidebar_hotkey: self.sidebar_hotkey.or(base.sidebar_hotkey),
             sidebar_preview_lines: self
@@ -2476,6 +2499,13 @@ pub fn validate_startup_config(config: &StartupConfig, context: &str) -> anyhow:
             "invalid {context}: `sidebar-width` must be between {MIN_SIDEBAR_WIDTH} and {MAX_SIDEBAR_WIDTH}"
         );
     }
+    if !config.sidebar_tab_height.is_finite()
+        || !(MIN_SIDEBAR_TAB_HEIGHT..=MAX_SIDEBAR_TAB_HEIGHT).contains(&config.sidebar_tab_height)
+    {
+        bail!(
+            "invalid {context}: `sidebar-tab-height` must be between {MIN_SIDEBAR_TAB_HEIGHT} and {MAX_SIDEBAR_TAB_HEIGHT}"
+        );
+    }
     if !config.sidebar_font_size.is_finite()
         || !(MIN_SIDEBAR_FONT_SIZE..=MAX_SIDEBAR_FONT_SIZE).contains(&config.sidebar_font_size)
     {
@@ -2631,6 +2661,7 @@ mod tests {
                 tab_bar_position: TabBarPosition::Top,
                 sidebar_enabled: false,
                 sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+                sidebar_tab_height: DEFAULT_SIDEBAR_TAB_HEIGHT,
                 sidebar_font_size: DEFAULT_SIDEBAR_FONT_SIZE,
                 sidebar_hotkey: None,
                 sidebar_preview_lines: DEFAULT_SIDEBAR_PREVIEW_LINES,

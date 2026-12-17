@@ -4,10 +4,10 @@ use noa_core::{MetricModifier, Rgb, TerminalColor};
 
 use crate::{
     FontFeature, FontVariation, GlassLevel, MAX_SIDEBAR_FONT_SIZE, MAX_SIDEBAR_PREVIEW_LINES,
-    MAX_SIDEBAR_WIDTH, MIN_BACKGROUND_IMAGE_INTERVAL_SECS, MIN_SIDEBAR_FONT_SIZE,
-    MIN_SIDEBAR_WIDTH, MouseScrollMultiplier, PaletteOverride, QuickTerminalSize,
-    QuickTerminalSizeDim, ScratchTerminalSize, ThemeAppearancePair, ThemeSetting,
-    XtChecksumExtension,
+    MAX_SIDEBAR_TAB_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_BACKGROUND_IMAGE_INTERVAL_SECS,
+    MIN_SIDEBAR_FONT_SIZE, MIN_SIDEBAR_TAB_HEIGHT, MIN_SIDEBAR_WIDTH, MouseScrollMultiplier,
+    PaletteOverride, QuickTerminalSize, QuickTerminalSizeDim, ScratchTerminalSize,
+    ThemeAppearancePair, ThemeSetting, XtChecksumExtension,
 };
 
 use crate::keyword::ConfigKeyword;
@@ -358,6 +358,26 @@ pub(super) fn parse_sidebar_width(
         return None;
     };
     if !parsed.is_finite() || !(MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&parsed) {
+        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Parse `sidebar-tab-height`: the height in points of one sidebar tab row,
+/// bounded to [`MIN_SIDEBAR_TAB_HEIGHT`, `MAX_SIDEBAR_TAB_HEIGHT`] so rows
+/// never clip their title or crowd out the other tabs.
+pub(super) fn parse_sidebar_tab_height(
+    path: &Path,
+    directive: &Directive,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<f32> {
+    let value = directive.value.as_deref()?;
+    let Ok(parsed) = value.parse::<f32>() else {
+        diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
+        return None;
+    };
+    if !parsed.is_finite() || !(MIN_SIDEBAR_TAB_HEIGHT..=MAX_SIDEBAR_TAB_HEIGHT).contains(&parsed) {
         diagnostics.push(invalid_value_diagnostic(path, &directive.key, value));
         return None;
     }

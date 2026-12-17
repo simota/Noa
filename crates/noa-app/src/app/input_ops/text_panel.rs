@@ -154,9 +154,7 @@ impl App {
         }
         self.focus_pane(window_id, pane_id);
         self.snap_pane_viewport_to_bottom(window_id, pane_id);
-        if let Some(state) = self.windows.get(&window_id) {
-            state.window.focus_window();
-        }
+        self.focus_tab(window_id);
     }
 
     pub(in crate::app) fn open_text_panel(&mut self, editable: bool) {
@@ -328,9 +326,7 @@ impl App {
             panel.close();
         }
         self.focus_pane(window_id, pane_id);
-        if let Some(state) = self.windows.get(&window_id) {
-            state.window.focus_window();
-        }
+        self.focus_tab(window_id);
         self.paste_text_to_pane_with_confirm_window(window_id, window_id, pane_id, text, false);
     }
 }

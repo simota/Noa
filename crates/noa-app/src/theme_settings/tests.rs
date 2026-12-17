@@ -36,7 +36,9 @@ pub(crate) fn init() -> ThemeSettingsInit {
         macos_titlebar_style: MacosTitlebarStyle::Native,
         sidebar_preview_lines: noa_config::DEFAULT_SIDEBAR_PREVIEW_LINES,
         sidebar_width: noa_config::DEFAULT_SIDEBAR_WIDTH,
+        sidebar_tab_height: noa_config::DEFAULT_SIDEBAR_TAB_HEIGHT,
         sidebar_font_size: noa_config::DEFAULT_SIDEBAR_FONT_SIZE,
+        tab_bar_position: noa_config::TabBarPosition::Top,
         // Matches `noa_config::DEFAULT_QUICK_TERMINAL_SIZE`'s 40% primary —
         // this row only ever edits a plain fraction (see
         // `quick_terminal_height_fraction` at the `App` layer).
@@ -930,6 +932,44 @@ fn sidebar_preview_lines_row_adjusts_clamps_and_commits() {
     assert_eq!(
         updates.iter().find(|(k, _)| k == "sidebar-preview-lines"),
         Some(&("sidebar-preview-lines".to_string(), "0".to_string()))
+    );
+}
+
+#[test]
+fn sidebar_tab_height_row_adjusts_clamps_and_commits() {
+    let mut settings = ThemeSettings::open(settings_init());
+    move_to_row(&mut settings, SettingsRowKind::SidebarTabHeight);
+
+    let effect = settings.adjust(1, Instant::now());
+    assert_eq!(effect, RowEffect::SidebarTabHeight(32.0));
+    assert_eq!(
+        settings.rows()[row_index(SettingsRowKind::SidebarTabHeight)].draft,
+        RowDraft::SidebarTabHeight(32.0)
+    );
+    assert!(!settings.restart_note(SettingsRowKind::SidebarTabHeight));
+
+    for _ in 0..40 {
+        settings.adjust(1, Instant::now());
+    }
+    assert_eq!(
+        settings.rows()[row_index(SettingsRowKind::SidebarTabHeight)].draft,
+        RowDraft::SidebarTabHeight(noa_config::MAX_SIDEBAR_TAB_HEIGHT)
+    );
+    for _ in 0..50 {
+        settings.adjust(-1, Instant::now());
+    }
+    assert_eq!(
+        settings.rows()[row_index(SettingsRowKind::SidebarTabHeight)].draft,
+        RowDraft::SidebarTabHeight(noa_config::MIN_SIDEBAR_TAB_HEIGHT)
+    );
+
+    let updates = settings.commit_updates();
+    assert_eq!(
+        updates.iter().find(|(k, _)| k == "sidebar-tab-height"),
+        Some(&(
+            "sidebar-tab-height".to_string(),
+            format!("{}", noa_config::MIN_SIDEBAR_TAB_HEIGHT)
+        ))
     );
 }
 
@@ -2184,6 +2224,10 @@ fn liveness_downgrades_opaque_opacity_and_blur_to_on_launch() {
         Liveness::Live
     );
     assert_eq!(
+        settings.liveness(SettingsRowKind::SidebarTabHeight),
+        Liveness::Live
+    );
+    assert_eq!(
         settings.liveness(SettingsRowKind::SidebarFontSize),
         Liveness::Live
     );
@@ -2630,6 +2674,10 @@ fn default_for_maps_every_row_kind_to_its_documented_startup_default() {
         RowDraft::SidebarWidth(noa_config::DEFAULT_SIDEBAR_WIDTH)
     );
     assert_eq!(
+        RowDraft::default_for(SettingsRowKind::SidebarTabHeight),
+        RowDraft::SidebarTabHeight(noa_config::DEFAULT_SIDEBAR_TAB_HEIGHT)
+    );
+    assert_eq!(
         RowDraft::default_for(SettingsRowKind::SidebarFontSize),
         RowDraft::SidebarFontSize(noa_config::DEFAULT_SIDEBAR_FONT_SIZE)
     );
@@ -2701,11 +2749,12 @@ fn default_for_maps_every_row_kind_to_its_documented_startup_default() {
 // 33 (+1 on top of the scratch-terminal rows), and the `scrollback-persist`
 // row brings it to 34. File Link Editor and Agent Workflows add two rows.
 // The six cursor appearance rows (color, text color, opacity, unfocused
-// shape, unfocused color, animation) bring it to 43.
+// shape, unfocused color, animation) bring it to 43, and the
+// tab-bar-position row to 44, and the sidebar-tab-height row to 45.
 #[test]
 fn settings_row_kind_count_includes_remote_app_qr_action() {
-    assert_eq!(SettingsRowKind::COUNT, 43);
-    assert_eq!(SettingsRowKind::ALL.len(), 43);
+    assert_eq!(SettingsRowKind::COUNT, 45);
+    assert_eq!(SettingsRowKind::ALL.len(), 45);
     assert_eq!(
         row_index(SettingsRowKind::EmberIdleAfter),
         row_index(SettingsRowKind::SendSelectionSendEnter) + 1
@@ -3153,6 +3202,44 @@ fn macos_option_as_alt_row_is_genuinely_persist_only_and_cycles() {
     assert!(
         updates.contains(&("macos-option-as-alt".to_string(), "left".to_string())),
         "{updates:?}"
+    );
+}
+
+// tab-bar-position: a Sidebar-section row cycling top/sidebar. The config
+// reload moves the tabs (or, on macOS, opens later windows the new way), so a
+// touched edit shows no restart note and saves the keyword.
+#[test]
+fn tab_bar_position_row_cycles_and_saves_without_a_restart_note() {
+    let mut settings = ThemeSettings::open(settings_init());
+    let kind = SettingsRowKind::TabBarPosition;
+    assert_eq!(kind.section(), super::rows::SettingsSection::Sidebar);
+    assert_eq!(kind.label(), "Tab Bar Position");
+    assert_eq!(settings.liveness(kind), Liveness::OnSave);
+
+    move_to_row(&mut settings, kind);
+    let idx = row_index(kind);
+    assert_eq!(
+        settings.rows()[idx].draft,
+        RowDraft::TabBarPosition(noa_config::TabBarPosition::Top)
+    );
+
+    assert_eq!(settings.adjust(1, Instant::now()), RowEffect::None);
+    assert_eq!(
+        settings.rows()[idx].draft,
+        RowDraft::TabBarPosition(noa_config::TabBarPosition::Sidebar)
+    );
+    assert!(settings.rows()[idx].touched);
+    assert_eq!(settings.restart_reason(kind), RestartReason::None);
+    let updates = settings.commit_updates();
+    assert!(
+        updates.contains(&("tab-bar-position".to_string(), "sidebar".to_string())),
+        "{updates:?}"
+    );
+
+    settings.adjust(1, Instant::now());
+    assert_eq!(
+        settings.rows()[idx].draft,
+        RowDraft::TabBarPosition(noa_config::TabBarPosition::Top)
     );
 }
 
@@ -4758,6 +4845,10 @@ fn related_rows_sit_next_to_each_other() {
         ),
         (
             SettingsRowKind::SidebarWidth,
+            SettingsRowKind::SidebarTabHeight,
+        ),
+        (
+            SettingsRowKind::SidebarTabHeight,
             SettingsRowKind::SidebarFontSize,
         ),
         (

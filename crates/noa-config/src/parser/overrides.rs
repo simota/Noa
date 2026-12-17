@@ -103,6 +103,7 @@ pub(crate) fn build_overrides(
     let mut tab_bar_position = None;
     let mut sidebar_enabled = None;
     let mut sidebar_width = None;
+    let mut sidebar_tab_height = None;
     let mut sidebar_font_size = None;
     let mut sidebar_hotkey = None;
     let mut sidebar_preview_lines = None;
@@ -576,6 +577,9 @@ pub(crate) fn build_overrides(
             "sidebar-width" => {
                 sidebar_width = parse_sidebar_width(path, directive, &mut diagnostics);
             }
+            "sidebar-tab-height" => {
+                sidebar_tab_height = parse_sidebar_tab_height(path, directive, &mut diagnostics);
+            }
             "sidebar-font-size" => {
                 sidebar_font_size = parse_sidebar_font_size(path, directive, &mut diagnostics);
             }
@@ -769,6 +773,7 @@ pub(crate) fn build_overrides(
             tab_bar_position,
             sidebar_enabled,
             sidebar_width,
+            sidebar_tab_height,
             sidebar_font_size,
             sidebar_hotkey,
             sidebar_preview_lines,

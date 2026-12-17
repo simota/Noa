@@ -536,7 +536,9 @@ impl ApplicationHandler<UserEvent> for App {
                     })
                 {
                     self.modifiers = ModifiersState::empty();
-                    window.focus_window();
+                    // The target may sit behind another tab of a shared
+                    // OS window.
+                    self.focus_tab(window_id);
                     // AppKit's native-tab teardown drops first responder off
                     // winit's content view, so `focus_window` (already-key
                     // window) leaves `KeyboardInput` dead. Re-target first
@@ -619,7 +621,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Before the next key reaches winit: a modal this event opened or
         // closed must not inherit a held lead surrogate.
         #[cfg(target_os = "macos")]
-        self.sync_ime_input_target(window_id);
+        self.sync_ime_input_target(self.tab_hosts.get(&window_id).copied().unwrap_or(window_id));
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -711,16 +713,49 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
+    /// End a composition `window_id` has open, in a modal or its focused
+    /// pane, as it stops getting the keys: on a focus loss, or as it goes
+    /// behind another tab of its OS window. Left open, it keeps
+    /// `keyboard_preedit_should_swallow_key` swallowing every key once the
+    /// keys return, until the IME happens to emit another event — same
+    /// failure shape `focus_switch_plan` guards against for intra-window pane
+    /// switches — and its marked text would commit into the tab in front.
+    pub(super) fn drop_ime_composition(&mut self, window_id: WindowId) {
+        let modal_had_preedit = self
+            .modal_preedit
+            .as_ref()
+            .is_some_and(|preedit| preedit.window_id == window_id);
+        if modal_had_preedit {
+            self.modal_preedit = None;
+        }
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            let mut had_preedit = modal_had_preedit;
+            if let Some(surface) = state.focused_surface_mut()
+                && surface.ime_state.preedit_active()
+            {
+                had_preedit = true;
+                surface.ime_state.commit_preedit();
+                surface.auto_approve_guards.lock().ime_preedit_active = false;
+            }
+            // The OS-level composition session survives the local clear (see
+            // focus_pane); toggling IME off/on discards the marked text so
+            // refocus starts clean instead of replaying the stale
+            // composition. On macOS it also drops a Unicode Hex Input lead
+            // surrogate, which waits with no preedit and would pair with a
+            // trail typed into the tab brought forward.
+            split_ops::reset_ime_for_focus_switch(&state.window, had_preedit);
+        }
+    }
+
     fn on_window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        // Off macOS an OS window may host several tabs (`linux_tabs`): its
-        // events belong to the tab in front, and geometry changes reach the
-        // tabs behind it too.
-        #[cfg(not(target_os = "macos"))]
+        // An OS window may host several tabs (`linux_tabs`): its events
+        // belong to the tab in front, and geometry changes reach the tabs
+        // behind it too.
         let window_id = {
             let front = match self.tab_hosts.get(&window_id) {
                 Some(front) => *front,
@@ -829,12 +864,14 @@ impl App {
             WindowEvent::CloseRequested if self.is_scratch_terminal_window(window_id) => {
                 self.destroy_scratch_terminal();
             }
-            // The window's close button closes every tab it hosts off macOS;
-            // on macOS each native tab is its own window.
-            #[cfg(not(target_os = "macos"))]
+            // The window's close button closes every tab it hosts; a native
+            // macOS tab is its own window.
+            WindowEvent::CloseRequested
+                if self.window_tab_hosting(window_id) == Some(sidebar::TabHosting::Native) =>
+            {
+                self.request_close_tab(event_loop, window_id)
+            }
             WindowEvent::CloseRequested => self.request_close_window_of(event_loop, window_id),
-            #[cfg(target_os = "macos")]
-            WindowEvent::CloseRequested => self.request_close_tab(event_loop, window_id),
             WindowEvent::RedrawRequested => self.redraw(window_id),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.mark_sidebar_ax_dirty();
@@ -938,36 +975,7 @@ impl App {
                 if self.overview_host() == Some(window_id) {
                     self.cancel_overview_pane_drag();
                 }
-                // A live composition left open across a focus loss otherwise
-                // keeps `keyboard_preedit_should_swallow_key` swallowing every
-                // key once focus returns, until the IME happens to emit
-                // another event — same failure shape `focus_switch_plan`
-                // guards against for intra-window pane switches.
-                let modal_had_preedit = self
-                    .modal_preedit
-                    .as_ref()
-                    .is_some_and(|preedit| preedit.window_id == window_id);
-                if modal_had_preedit {
-                    self.modal_preedit = None;
-                }
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    let mut had_preedit = modal_had_preedit;
-                    if let Some(surface) = state.focused_surface_mut()
-                        && surface.ime_state.preedit_active()
-                    {
-                        had_preedit = true;
-                        surface.ime_state.commit_preedit();
-                        surface.auto_approve_guards.lock().ime_preedit_active = false;
-                    }
-                    // The OS-level composition session survives the local
-                    // clear (see focus_pane); toggling IME off/on discards
-                    // the marked text so refocus starts clean instead of
-                    // replaying the stale composition.
-                    if had_preedit {
-                        state.window.set_ime_allowed(false);
-                        state.window.set_ime_allowed(true);
-                    }
-                }
+                self.drop_ime_composition(window_id);
                 self.report_focus_event(window_id, false);
                 // Release Secure Keyboard Entry while backgrounded so it never
                 // blocks key input to the rest of the system; a matching
@@ -1961,7 +1969,7 @@ impl App {
                 _ => {}
             }
         }
-        // Off macOS a left press on the in-window tab bar selects or closes
+        // A left press on the in-window tab bar selects or closes
         // a tab and goes no further.
         if button == MouseButton::Left
             && state == ElementState::Pressed

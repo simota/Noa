@@ -204,10 +204,13 @@ pub struct App {
     gpu: Option<GpuState>,
     windows: HashMap<WindowId, WindowState>,
     window_order: Vec<WindowId>,
-    /// Off macOS, a logical window's tabs share one OS window: maps that OS
-    /// window's id to the tab currently shown in it (see `linux_tabs`). Empty
-    /// on macOS, where every tab is its own native window.
+    /// A logical window whose tabs share one OS window (`linux_tabs`): maps
+    /// that OS window's id to the tab currently shown in it. Holds no window
+    /// of a macOS group with native tabs, where every tab is its own window.
     tab_hosts: HashMap<WindowId, WindowId>,
+    /// The macOS groups whose tabs share one OS window, fixed when the group
+    /// opens (`sidebar::tabs::TabHosting`). Off macOS every group does.
+    shared_tab_groups: HashSet<WindowGroupId>,
     sent_ime_cursor_areas: SentImeCursorAreas,
     /// Counter behind the synthetic `WindowId`s minted for in-window tabs.
     next_tab_id: u64,
@@ -911,6 +914,7 @@ impl App {
             windows: HashMap::new(),
             window_order: Vec::new(),
             tab_hosts: HashMap::new(),
+            shared_tab_groups: HashSet::new(),
             sent_ime_cursor_areas: SentImeCursorAreas::default(),
             next_tab_id: 0,
             overview_window: None,

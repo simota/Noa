@@ -57,7 +57,7 @@ impl App {
                     && !self.is_quick_terminal_window(*id)
                     && !self.is_scratch_terminal_window(*id)
             })
-            .or_else(|| self.window_order.first().copied())
+            .or_else(|| self.window_order.first().map(|tab| self.front_tab(*tab)))
         else {
             return;
         };

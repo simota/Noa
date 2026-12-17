@@ -137,6 +137,7 @@ pub const KEYS: &[KeySpec] = &[
     KeySpec::new("sidebar-font-size", KeyKind::Scalar),
     KeySpec::new("sidebar-hotkey", KeyKind::Scalar),
     KeySpec::new("sidebar-preview-lines", KeyKind::Scalar),
+    KeySpec::new("sidebar-tab-height", KeyKind::Scalar),
     KeySpec::new("sidebar-width", KeyKind::Scalar),
     KeySpec::new("tab-bar-position", KeyKind::Scalar),
     KeySpec::new("term", KeyKind::Scalar),

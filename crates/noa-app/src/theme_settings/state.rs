@@ -80,6 +80,10 @@ const SIDEBAR_PREVIEW_LINES_STEP: i32 = 1;
 /// `noa_config::MIN_SIDEBAR_WIDTH`/`MAX_SIDEBAR_WIDTH` directly, so they
 /// never drift from the config-layer validation.
 const SIDEBAR_WIDTH_STEP: f32 = 10.0;
+/// Sidebar tab row height step per ←→ press, in points. Bounds are
+/// `noa_config::MIN_SIDEBAR_TAB_HEIGHT`/`MAX_SIDEBAR_TAB_HEIGHT` directly, so
+/// they never drift from the config-layer validation.
+const SIDEBAR_TAB_HEIGHT_STEP: f32 = 2.0;
 /// Sidebar font size step per ←→ press, in points. Bounds are
 /// `noa_config::MIN_SIDEBAR_FONT_SIZE`/`MAX_SIDEBAR_FONT_SIZE` directly, so
 /// they never drift from the config-layer validation.
@@ -318,6 +322,7 @@ impl ThemeSettings {
                     configured_background_blur_radius: init.configured_background_blur_radius,
                     sidebar_preview_lines: init.sidebar_preview_lines,
                     sidebar_width: init.sidebar_width,
+                    sidebar_tab_height: init.sidebar_tab_height,
                     sidebar_font_size: init.sidebar_font_size,
                     font_family: init.font_family.clone(),
                 },
@@ -1368,6 +1373,21 @@ impl ThemeSettings {
                 }
                 RowEffect::None
             }
+            SettingsRowKind::SidebarTabHeight => {
+                let RowDraft::SidebarTabHeight(current) = self.rows[idx].draft else {
+                    return RowEffect::None;
+                };
+                let new = (current + delta as f32 * SIDEBAR_TAB_HEIGHT_STEP).clamp(
+                    noa_config::MIN_SIDEBAR_TAB_HEIGHT,
+                    noa_config::MAX_SIDEBAR_TAB_HEIGHT,
+                );
+                if (new - current).abs() > f32::EPSILON {
+                    self.rows[idx].draft = RowDraft::SidebarTabHeight(new);
+                    self.rows[idx].touched = true;
+                    return RowEffect::SidebarTabHeight(new);
+                }
+                RowEffect::None
+            }
             SettingsRowKind::SidebarFontSize => {
                 let RowDraft::SidebarFontSize(current) = self.rows[idx].draft else {
                     return RowEffect::None;
@@ -1945,6 +1965,9 @@ impl ThemeSettings {
             (SettingsRowKind::SidebarWidth, RowDraft::SidebarWidth(value)) => {
                 RowEffect::SidebarWidth(value)
             }
+            (SettingsRowKind::SidebarTabHeight, RowDraft::SidebarTabHeight(value)) => {
+                RowEffect::SidebarTabHeight(value)
+            }
             (SettingsRowKind::SidebarFontSize, RowDraft::SidebarFontSize(value)) => {
                 RowEffect::SidebarFontSize(value)
             }
@@ -2309,6 +2332,9 @@ impl ThemeSettings {
                 RowDraft::SidebarWidth(w) => {
                     updates.push(("sidebar-width".to_string(), format!("{w}")));
                 }
+                RowDraft::SidebarTabHeight(h) => {
+                    updates.push(("sidebar-tab-height".to_string(), format!("{h}")));
+                }
                 RowDraft::SidebarFontSize(v) => {
                     updates.push(("sidebar-font-size".to_string(), format!("{v}")));
                 }
@@ -2587,6 +2613,7 @@ fn initial_row_draft(kind: SettingsRowKind, init: &ThemeSettingsInit) -> RowDraf
             RowDraft::SidebarPreviewLines(init.sidebar_preview_lines)
         }
         SettingsRowKind::SidebarWidth => RowDraft::SidebarWidth(init.sidebar_width),
+        SettingsRowKind::SidebarTabHeight => RowDraft::SidebarTabHeight(init.sidebar_tab_height),
         SettingsRowKind::SidebarFontSize => RowDraft::SidebarFontSize(init.sidebar_font_size),
         SettingsRowKind::TabBarPosition => RowDraft::TabBarPosition(init.tab_bar_position),
         SettingsRowKind::QuickTerminalHeight => {
@@ -2717,6 +2744,7 @@ fn hash_row_draft_value(draft: &RowDraft, hasher: &mut impl Hasher) {
         | RowDraft::BackgroundOpacity(v)
         | RowDraft::BackgroundImageOpacity(v)
         | RowDraft::SidebarWidth(v)
+        | RowDraft::SidebarTabHeight(v)
         | RowDraft::SidebarFontSize(v)
         | RowDraft::QuickTerminalHeight(v) => v.to_bits().hash(hasher),
         RowDraft::BackgroundBlurRadius(v) => v.hash(hasher),

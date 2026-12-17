@@ -721,7 +721,7 @@ impl App {
             .map_or(1.0, |state| state.window.scale_factor() as f32)
             * self.sidebar_font_zoom();
         if self.tabs_in_sidebar(window_id) {
-            return SidebarMetrics::for_tab_rows(scale);
+            return SidebarMetrics::for_tab_rows(scale, self.config.sidebar_tab_height);
         }
         SidebarMetrics::new_with_preview_lines(scale, self.config.sidebar_preview_lines)
     }

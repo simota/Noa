@@ -1927,6 +1927,49 @@ fn sidebar_width_accepts_boundary_values() {
 }
 
 #[test]
+fn sidebar_tab_height_parses_and_defaults() {
+    let (overrides, diagnostics) = parse_overrides(path(), "sidebar-tab-height = 44");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(overrides.sidebar_tab_height, Some(44.0));
+    let resolved = overrides.apply_to(crate::StartupConfig::default());
+    assert_eq!(resolved.sidebar_tab_height, 44.0);
+
+    let resolved = ConfigOverrides::default().apply_to(crate::StartupConfig::default());
+    assert_eq!(
+        resolved.sidebar_tab_height,
+        crate::DEFAULT_SIDEBAR_TAB_HEIGHT
+    );
+    assert_eq!(resolved.sidebar_tab_height, 30.0);
+}
+
+#[test]
+fn sidebar_tab_height_rejects_invalid_and_out_of_range() {
+    for value in ["-1", "tall", "10", "90", "NaN"] {
+        let (overrides, diagnostics) =
+            parse_overrides(path(), &format!("sidebar-tab-height = {value}"));
+
+        assert_eq!(overrides.sidebar_tab_height, None, "{value:?}");
+        assert_eq!(diagnostics.len(), 1, "{value:?}: {diagnostics:?}");
+        assert!(diagnostics[0].message.contains("sidebar-tab-height"));
+    }
+}
+
+#[test]
+fn sidebar_tab_height_accepts_boundary_values() {
+    for value in ["20", "80"] {
+        let (overrides, diagnostics) =
+            parse_overrides(path(), &format!("sidebar-tab-height = {value}"));
+
+        assert!(diagnostics.is_empty(), "{value:?}: {diagnostics:?}");
+        assert_eq!(
+            overrides.sidebar_tab_height,
+            Some(value.parse().unwrap()),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
 fn sidebar_font_size_rejects_invalid_and_out_of_range() {
     for value in ["-1", "big", "7", "21"] {
         let (overrides, diagnostics) =
@@ -2002,6 +2045,7 @@ fn sidebar_hotkey_none_disables_via_empty_sentinel() {
 fn sidebar_keys_are_supported_scalar_keys_for_import() {
     assert!(is_known_key("sidebar-enabled"));
     assert!(is_known_key("sidebar-width"));
+    assert!(is_known_key("sidebar-tab-height"));
     assert!(is_known_key("sidebar-font-size"));
     assert!(is_known_key("sidebar-hotkey"));
     assert!(is_known_key("sidebar-preview-lines"));

@@ -233,6 +233,9 @@ pub struct AppConfig {
     /// (FR-13). Multiplied by the window scale factor at the resize call site
     /// to get the pixel inset.
     pub sidebar_width: f32,
+    /// `sidebar-tab-height`: the height in points of one tab row in the
+    /// sidebar when `tab-bar-position = sidebar`.
+    pub sidebar_tab_height: f32,
     /// `sidebar-font-size`: the session sidebar's own font size in points,
     /// independent of the terminal grid's `font-size`.
     pub sidebar_font_size: f32,
@@ -444,6 +447,7 @@ impl AppConfig {
             tab_bar_position: config.tab_bar_position,
             sidebar_enabled: config.sidebar_enabled,
             sidebar_width: config.sidebar_width,
+            sidebar_tab_height: config.sidebar_tab_height,
             sidebar_font_size: config.sidebar_font_size,
             sidebar_hotkey: config.sidebar_hotkey,
             sidebar_preview_lines: config.sidebar_preview_lines,

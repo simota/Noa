@@ -416,6 +416,7 @@ impl App {
         if font_applied
             || padding_changed
             || self.config.sidebar_width != previous.sidebar_width
+            || self.config.sidebar_tab_height != previous.sidebar_tab_height
             || sidebar_font_size_changed
             || tab_bar_moved
         {

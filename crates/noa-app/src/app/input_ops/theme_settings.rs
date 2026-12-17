@@ -228,6 +228,7 @@ impl App {
             macos_titlebar_style: self.config.macos_titlebar_style,
             sidebar_preview_lines: self.config.sidebar_preview_lines,
             sidebar_width: self.config.sidebar_width,
+            sidebar_tab_height: self.config.sidebar_tab_height,
             sidebar_font_size: self.config.sidebar_font_size,
             tab_bar_position: self.config.tab_bar_position,
             quick_terminal_size: quick_terminal_height_fraction(self.config.quick_terminal_size),
@@ -613,6 +614,7 @@ impl App {
             }
             RowEffect::SidebarPreviewLines(lines) => self.apply_live_sidebar_preview_lines(lines),
             RowEffect::SidebarWidth(width) => self.apply_live_sidebar_width(width),
+            RowEffect::SidebarTabHeight(height) => self.apply_live_sidebar_tab_height(height),
             RowEffect::SidebarFontSize(size) => self.apply_live_sidebar_font_size(size),
             RowEffect::CopyServerToken => self.copy_server_token_to_clipboard(),
             RowEffect::ShowRemoteAppQr => self.show_remote_app_qr(),
@@ -775,6 +777,7 @@ impl App {
             self.apply_runtime_font_size(session.window_id, values.font_size);
             self.apply_live_sidebar_preview_lines(values.sidebar_preview_lines);
             self.apply_live_sidebar_width(values.sidebar_width);
+            self.apply_live_sidebar_tab_height(values.sidebar_tab_height);
             self.apply_live_sidebar_font_size(values.sidebar_font_size);
             self.apply_ember_idle_after(values.ember_idle_after_secs);
         }
@@ -907,6 +910,13 @@ impl App {
     /// reload triggers in `config_reload.rs`.
     fn apply_live_sidebar_width(&mut self, width: f32) {
         self.config.sidebar_width = width;
+        self.relayout_all_windows();
+    }
+
+    /// Sidebar-tab-height live apply: the same relayout a
+    /// `sidebar-tab-height` config reload triggers in `config_reload.rs`.
+    fn apply_live_sidebar_tab_height(&mut self, height: f32) {
+        self.config.sidebar_tab_height = height;
         self.relayout_all_windows();
     }
 
@@ -1287,6 +1297,7 @@ mod commit_theme_settings_tests {
             macos_titlebar_style: noa_config::MacosTitlebarStyle::Native,
             sidebar_preview_lines: noa_config::DEFAULT_SIDEBAR_PREVIEW_LINES,
             sidebar_width: noa_config::DEFAULT_SIDEBAR_WIDTH,
+            sidebar_tab_height: noa_config::DEFAULT_SIDEBAR_TAB_HEIGHT,
             sidebar_font_size: noa_config::DEFAULT_SIDEBAR_FONT_SIZE,
             tab_bar_position: noa_config::TabBarPosition::Top,
             quick_terminal_size: 0.4,

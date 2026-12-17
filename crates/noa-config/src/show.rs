@@ -120,6 +120,7 @@ pub fn show_config(config: &StartupConfig) -> String {
         tab_bar_position,
         sidebar_enabled,
         sidebar_width,
+        sidebar_tab_height,
         sidebar_font_size,
         sidebar_hotkey,
         sidebar_preview_lines,
@@ -300,6 +301,7 @@ pub fn show_config(config: &StartupConfig) -> String {
     out.line("tab-bar-position", tab_bar_position.keyword());
     out.line("sidebar-enabled", sidebar_enabled);
     out.line("sidebar-width", sidebar_width);
+    out.line("sidebar-tab-height", sidebar_tab_height);
     out.line("sidebar-font-size", sidebar_font_size);
     out.line("sidebar-hotkey", sidebar_hotkey.as_deref().unwrap_or(""));
     out.line("sidebar-preview-lines", sidebar_preview_lines);
@@ -658,6 +660,7 @@ mod tests {
         ("sidebar-font-size", "12"),
         ("sidebar-hotkey", "cmd+shift+e"),
         ("sidebar-preview-lines", "2"),
+        ("sidebar-tab-height", "40"),
         ("sidebar-width", "300"),
         ("tab-bar-position", "sidebar"),
         ("term", "xterm"),
@@ -877,6 +880,7 @@ mod tests {
         assert!(output.contains("tab-bar-position = top\n"));
         assert!(output.contains("sidebar-enabled = false\n"));
         assert!(output.contains("sidebar-width = 360\n"));
+        assert!(output.contains("sidebar-tab-height = 30\n"));
         assert!(output.contains("sidebar-font-size = 11.5\n"));
         assert!(output.contains("sidebar-hotkey = \n"));
         assert!(output.contains("sidebar-preview-lines = 5\n"));
@@ -968,6 +972,7 @@ mod tests {
             quick_terminal_animation_duration: 0.0,
             sidebar_enabled: true,
             sidebar_width: 280.0,
+            sidebar_tab_height: 44.0,
             sidebar_font_size: 12.5,
             sidebar_hotkey: Some("cmd+shift+s".to_string()),
             sidebar_preview_lines: 4,
@@ -1009,6 +1014,7 @@ mod tests {
         assert!(output.contains("quick-terminal-animation-duration = 0\n"));
         assert!(output.contains("sidebar-enabled = true\n"));
         assert!(output.contains("sidebar-width = 280\n"));
+        assert!(output.contains("sidebar-tab-height = 44\n"));
         assert!(output.contains("sidebar-font-size = 12.5\n"));
         assert!(output.contains("sidebar-hotkey = cmd+shift+s\n"));
         assert!(output.contains("sidebar-preview-lines = 4\n"));

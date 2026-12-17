@@ -4,8 +4,6 @@
 
 use super::{CARD_PAD, Point, SidebarMetrics, SidebarRect, clamp_scroll};
 
-/// Height of one tab row.
-const TAB_ROW_H: u32 = 30;
 /// Width of the close zone at a row's right end.
 const TAB_CLOSE_W: u32 = 34;
 
@@ -29,10 +27,11 @@ pub enum TabRowHit {
 
 impl SidebarMetrics {
     /// The metrics of a sidebar that lists tabs: the card dimensions hold one
-    /// tab row, so scrolling and content height follow the rows.
-    pub fn for_tab_rows(scale: f32) -> Self {
+    /// tab row, so scrolling and content height follow the rows. `row_height`
+    /// is one row's height in points (`sidebar-tab-height`).
+    pub fn for_tab_rows(scale: f32, row_height: f32) -> Self {
         let mut metrics = Self::new_with_preview_lines(scale, 0);
-        metrics.card_h = metrics.s(TAB_ROW_H).max(1);
+        metrics.card_h = ((row_height * scale).round() as u32).max(1);
         metrics.card_stride = metrics.card_h + metrics.card_gutter;
         metrics
     }
@@ -145,7 +144,7 @@ mod tests {
     };
 
     fn metrics() -> SidebarMetrics {
-        SidebarMetrics::for_tab_rows(1.0)
+        SidebarMetrics::for_tab_rows(1.0, noa_config::DEFAULT_SIDEBAR_TAB_HEIGHT)
     }
 
     #[test]
@@ -194,13 +193,32 @@ mod tests {
 
     #[test]
     fn rows_and_hits_scale_with_the_display() {
-        let metrics = SidebarMetrics::for_tab_rows(2.0);
+        let metrics = SidebarMetrics::for_tab_rows(2.0, noa_config::DEFAULT_SIDEBAR_TAB_HEIGHT);
         let bounds = SidebarRect::new(0, 0, 400, 240);
         let rows = metrics.tab_rows(bounds, 2, 0);
         assert_eq!(rows[1].bounds, SidebarRect::new(0, 120, 400, 60));
         assert_eq!(
             metrics.tab_row_hit(bounds, 2, 0, Point::new(332, 130)),
             Some(TabRowHit::Close(1))
+        );
+    }
+
+    #[test]
+    fn rows_and_hits_follow_a_non_default_height() {
+        let metrics = SidebarMetrics::for_tab_rows(1.0, 50.0);
+        let rows = metrics.tab_rows(BOUNDS, 2, 0);
+        assert_eq!(rows[0].bounds, SidebarRect::new(0, 30, 200, 50));
+        assert_eq!(rows[1].bounds, SidebarRect::new(0, 80, 200, 40));
+        assert_eq!(rows[1].cut_top, 0);
+        let hit = |x, y| metrics.tab_row_hit(BOUNDS, 3, 0, Point::new(x, y));
+        assert_eq!(hit(10, 79), Some(TabRowHit::Select(0)));
+        assert_eq!(hit(10, 80), Some(TabRowHit::Select(1)));
+        assert_eq!(hit(180, 100), Some(TabRowHit::Close(1)));
+        let scaled = SidebarMetrics::for_tab_rows(2.0, 50.0);
+        assert_eq!(scaled.card_h, 100);
+        assert_eq!(
+            metrics.content_height(4),
+            SidebarMetrics::for_tab_rows(1.0, 30.0).content_height(4) + 4 * 20
         );
     }
 

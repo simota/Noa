@@ -64,6 +64,7 @@ pub(crate) enum SettingsRowKind {
     MacosTitlebarStyle,
     SidebarPreviewLines,
     SidebarWidth,
+    SidebarTabHeight,
     SidebarFontSize,
     TabBarPosition,
     QuickTerminalHeight,
@@ -201,7 +202,7 @@ pub(crate) enum SettingsRowKind {
 }
 
 impl SettingsRowKind {
-    pub(crate) const COUNT: usize = 44;
+    pub(crate) const COUNT: usize = 45;
     pub(crate) const ALL: [SettingsRowKind; Self::COUNT] = [
         Self::FontSize,
         Self::FontFamily,
@@ -227,6 +228,7 @@ impl SettingsRowKind {
         Self::BackgroundImageInterval,
         Self::SidebarPreviewLines,
         Self::SidebarWidth,
+        Self::SidebarTabHeight,
         Self::SidebarFontSize,
         Self::TabBarPosition,
         Self::QuickTerminalHeight,
@@ -273,6 +275,7 @@ impl SettingsRowKind {
             | Self::BackgroundImageInterval => SettingsSection::BackgroundImage,
             Self::SidebarPreviewLines
             | Self::SidebarWidth
+            | Self::SidebarTabHeight
             | Self::SidebarFontSize
             | Self::TabBarPosition => SettingsSection::Sidebar,
             Self::QuickTerminalHeight | Self::ScratchTerminalKey | Self::ScratchTerminalSize => {
@@ -310,6 +313,7 @@ impl SettingsRowKind {
                 | Self::CursorStyle
                 | Self::SidebarPreviewLines
                 | Self::SidebarWidth
+                | Self::SidebarTabHeight
                 | Self::SidebarFontSize
                 | Self::EmberIdleAfter
                 | Self::ServerTokenCopy
@@ -351,6 +355,7 @@ impl SettingsRowKind {
             Self::MacosTitlebarStyle => "Titlebar Style",
             Self::SidebarPreviewLines => "Sidebar Preview Lines",
             Self::SidebarWidth => "Sidebar Width",
+            Self::SidebarTabHeight => "Sidebar Tab Height",
             Self::SidebarFontSize => "Sidebar Font Size",
             Self::TabBarPosition => "Tab Bar Position",
             Self::QuickTerminalHeight => "Quick Terminal Height",
@@ -410,6 +415,9 @@ impl SettingsRowKind {
             Self::MacosTitlebarStyle => "Native or transparent titlebar presentation.",
             Self::SidebarPreviewLines => "Trailing output rows shown in each sidebar card.",
             Self::SidebarWidth => "Session sidebar width in points. Applies live.",
+            Self::SidebarTabHeight => {
+                "Height of one tab row in points when the tab bar is in the sidebar. Applies live."
+            }
             Self::SidebarFontSize => "Session sidebar font size in points. Applies live.",
             Self::TabBarPosition => {
                 "Tabs in a bar across the top, or one row per tab in the sidebar. Applies on save; on macOS to windows opened afterwards."
@@ -665,6 +673,7 @@ pub(crate) enum RowDraft {
     MacosTitlebarStyle(MacosTitlebarStyle),
     SidebarPreviewLines(usize),
     SidebarWidth(f32),
+    SidebarTabHeight(f32),
     SidebarFontSize(f32),
     TabBarPosition(TabBarPosition),
     QuickTerminalHeight(f32),
@@ -783,6 +792,7 @@ impl RowDraft {
             RowDraft::MacosTitlebarStyle(style) => format!("{style:?}"),
             RowDraft::SidebarPreviewLines(lines) => lines.to_string(),
             RowDraft::SidebarWidth(w) => format!("{w:.0}"),
+            RowDraft::SidebarTabHeight(h) => format!("{h:.0}"),
             RowDraft::SidebarFontSize(v) => format!("{v:.1}"),
             RowDraft::TabBarPosition(position) => format!("{position:?}"),
             RowDraft::QuickTerminalHeight(size) => format!("{:.0}%", size * 100.0),
@@ -936,6 +946,7 @@ impl RowDraft {
                 RowDraft::SidebarPreviewLines(d.sidebar_preview_lines)
             }
             SettingsRowKind::SidebarWidth => RowDraft::SidebarWidth(d.sidebar_width),
+            SettingsRowKind::SidebarTabHeight => RowDraft::SidebarTabHeight(d.sidebar_tab_height),
             SettingsRowKind::SidebarFontSize => RowDraft::SidebarFontSize(d.sidebar_font_size),
             SettingsRowKind::TabBarPosition => RowDraft::TabBarPosition(d.tab_bar_position),
             SettingsRowKind::QuickTerminalHeight => {
@@ -1099,6 +1110,8 @@ pub(crate) enum RowEffect {
     SidebarPreviewLines(usize),
     /// Session sidebar width changed and should apply immediately.
     SidebarWidth(f32),
+    /// Sidebar tab row height changed and should apply immediately.
+    SidebarTabHeight(f32),
     /// Session sidebar font size changed and should apply immediately.
     SidebarFontSize(f32),
     /// The server-token row was activated; `App` must resolve the token
@@ -1126,6 +1139,7 @@ pub(crate) struct RevertValues {
     pub(crate) configured_background_blur_radius: u16,
     pub(crate) sidebar_preview_lines: usize,
     pub(crate) sidebar_width: f32,
+    pub(crate) sidebar_tab_height: f32,
     pub(crate) sidebar_font_size: f32,
     pub(crate) font_family: String,
 }
@@ -1235,6 +1249,7 @@ pub(crate) struct ThemeSettingsInit {
     pub(crate) macos_titlebar_style: MacosTitlebarStyle,
     pub(crate) sidebar_preview_lines: usize,
     pub(crate) sidebar_width: f32,
+    pub(crate) sidebar_tab_height: f32,
     pub(crate) sidebar_font_size: f32,
     pub(crate) tab_bar_position: TabBarPosition,
     pub(crate) quick_terminal_size: f32,

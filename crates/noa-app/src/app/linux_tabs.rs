@@ -1,19 +1,24 @@
-//! In-window tabs off macOS.
+//! In-window tabs: off macOS, and on macOS for a window opened with
+//! `tab-bar-position = sidebar`.
 //!
-//! macOS tabs are native: every tab is its own `NSWindow` and AppKit's
-//! tabbing groups them into one frame. winit offers nothing comparable
-//! elsewhere, so off macOS the tabs of a logical window (a `WindowState`
-//! group) share a single OS window and its wgpu surface — Ghostty's GTK
-//! (libadwaita `TabView`) shape. Each tab keeps its own `WindowState` under a
-//! synthetic `WindowId`; `tab_hosts` maps the OS window to the tab in front,
-//! and that tab paints a tab bar across the top once there are two or more,
-//! or a row per tab in the sidebar (`sidebar::tabs`).
+//! macOS tabs are native by default: every tab is its own `NSWindow` and
+//! AppKit's tabbing groups them into one frame. winit offers nothing
+//! comparable elsewhere, so off macOS the tabs of a logical window (a
+//! `WindowState` group) share a single OS window and its wgpu surface —
+//! Ghostty's GTK (libadwaita `TabView`) shape. A macOS window whose tabs the
+//! sidebar lists does the same, as AppKit's tab bar cannot be hidden once a
+//! window joins a tab group (`sidebar::tabs::TabHosting`). Each tab keeps its
+//! own `WindowState` under a synthetic `WindowId`; `tab_hosts` maps the OS
+//! window to the tab in front, and that tab paints a tab bar across the top
+//! once there are two or more, or a row per tab in the sidebar
+//! (`sidebar::tabs`).
 //!
 //! Tabs behind the front one reuse the occlusion machinery (`occluded`: no
 //! drawing, background pane-cache refresh, reveal fast path) and also set
 //! `background_tab`, because unlike a genuinely occluded window they do not
 //! own the surface they hold and must never (re)configure it.
 
+use super::sidebar::TabHosting;
 use super::*;
 
 /// Synthetic tab ids live far above anything a windowing backend hands out
@@ -38,8 +43,8 @@ impl App {
     }
 
     /// The OS window, surface and surface configuration a new tab joining
-    /// `group` shares. Always `None` on macOS, where every tab is its own
-    /// native window.
+    /// `group` shares. Always `None` for native macOS tabs, where every tab
+    /// is its own window.
     pub(super) fn shared_tab_host(
         &self,
         group: WindowGroupId,
@@ -48,7 +53,7 @@ impl App {
         Arc<wgpu::Surface<'static>>,
         wgpu::SurfaceConfiguration,
     )> {
-        if cfg!(target_os = "macos") {
+        if self.group_tab_hosting(group) == TabHosting::Native {
             return None;
         }
         let host = self
@@ -64,12 +69,12 @@ impl App {
     }
 
     /// Every tab sharing `tab`'s OS window, in tab order (`tab` included).
-    /// On macOS a tab is its own window, so that is just `tab`.
+    /// A native macOS tab is its own window, so that is just `tab`.
     pub(super) fn tab_siblings(&self, tab: WindowId) -> Vec<WindowId> {
         let Some(group) = self.windows.get(&tab).map(|state| state.group) else {
             return Vec::new();
         };
-        if cfg!(target_os = "macos") {
+        if self.group_tab_hosting(group) == TabHosting::Native {
             return vec![tab];
         }
         ids_in_group(
@@ -106,6 +111,8 @@ impl App {
             self.finish_scrollbar_drag(prev);
             self.interrupt_float_pointer(prev, floating::DragInterrupt::TabHidden);
             self.unfocus_float_on_tab_hide(prev);
+            #[cfg(target_os = "macos")]
+            self.clear_native_overlays(prev);
             if was_os_focused {
                 self.report_focus_event(prev, false);
             }
@@ -135,7 +142,7 @@ impl App {
             }
         }
         self.adopt_window_floats(tab);
-        let lists_tabs = self.sidebar_lists_tabs();
+        let lists_tabs = self.sidebar_lists_tabs(tab);
         let Some(state) = self.windows.get_mut(&tab) else {
             return;
         };
@@ -185,8 +192,26 @@ impl App {
         self.request_window_redraw(tab);
     }
 
-    /// Bring `tab` to the front of its OS window (off macOS) and give that
-    /// window OS focus.
+    /// Take `tab`'s AppKit overlay cards off the OS window it shares.
+    #[cfg(target_os = "macos")]
+    fn clear_native_overlays(&mut self, tab: WindowId) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let theme = active_theme(&gpu.theme, &gpu.preview_theme);
+        let style = noa_render::OverlayStyle::from_theme(theme);
+        let colors = crate::macos_overlay::OverlayColors::from_style(
+            &style,
+            crate::chrome::overlay_danger(theme, &style),
+        );
+        let Some(state) = self.windows.get_mut(&tab) else {
+            return;
+        };
+        crate::macos_overlay::clear_overlays(&state.window, &mut state.native_overlays, &colors);
+    }
+
+    /// Bring `tab` to the front of its OS window (when it shares one) and
+    /// give that window OS focus.
     pub(super) fn focus_tab(&mut self, tab: WindowId) {
         if self
             .windows
@@ -218,31 +243,35 @@ impl App {
         }
     }
 
-    /// Height of the in-window tab bar `tab` paints: zero on macOS, while the
-    /// OS window holds a single tab, and while the sidebar lists the tabs.
+    /// Whether `tab` is the one in front of its OS window; `None` when only
+    /// the window could tell and cannot be reached (off macOS, a tab in
+    /// front of its window).
+    pub(super) fn tab_is_in_front(&self, tab: WindowId) -> Option<bool> {
+        let state = self.windows.get(&tab)?;
+        if state.background_tab {
+            return Some(false);
+        }
+        crate::macos_window::native_tab_is_selected(&state.window)
+    }
+
+    /// Height of the in-window tab bar `tab` paints: zero for a native macOS
+    /// tab, while the OS window holds a single tab, and while the sidebar
+    /// lists the tabs.
     pub(super) fn tab_bar_height_px(&self, tab: WindowId) -> u32 {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = tab;
-            0
+        if self.tab_siblings(tab).len() < 2 || self.tabs_in_sidebar(tab) {
+            return 0;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            if self.tab_siblings(tab).len() < 2 || self.tabs_in_sidebar(tab) {
-                return 0;
-            }
-            let (Some(gpu), Some(state)) = (self.gpu.as_ref(), self.windows.get(&tab)) else {
-                return 0;
-            };
-            sidebar::tab_bar_geometry(gpu.fonts.get(state.font_px).metrics()).1
-        }
+        let (Some(gpu), Some(state)) = (self.gpu.as_ref(), self.windows.get(&tab)) else {
+            return 0;
+        };
+        sidebar::tab_bar_geometry(gpu.fonts.get(state.font_px).metrics()).1
     }
 
     /// `tab`'s siblings as the tab bar `tab` paints them, plus the index of
     /// `tab` among them; `None` while there is no bar.
     pub(super) fn tab_bar_model(&self, tab: WindowId) -> Option<(Vec<BarTab>, usize)> {
         let siblings = self.tab_siblings(tab);
-        if cfg!(target_os = "macos") || siblings.len() < 2 || self.tabs_in_sidebar(tab) {
+        if siblings.len() < 2 || self.tabs_in_sidebar(tab) {
             return None;
         }
         let active = siblings.iter().position(|id| *id == tab)?;
@@ -271,34 +300,39 @@ impl App {
     /// What a pointer press at `point` (window pixels) inside `tab`'s tab
     /// bar targets, if it lands on the bar at all.
     pub(super) fn tab_bar_hit(&self, tab: WindowId, point: split_tree::Point) -> Option<TabBarHit> {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = (tab, point);
-            None
+        let height = self.tab_bar_height_px(tab);
+        let top = self.window_chrome_top_px(tab);
+        let x0 = self.window_sidebar_inset_px(tab);
+        if point.y < top || point.y >= top + height || point.x < x0 {
+            return None;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let height = self.tab_bar_height_px(tab);
-            let x0 = self.window_sidebar_inset_px(tab);
-            if point.y >= height || point.x < x0 {
-                return None;
-            }
-            let gpu = self.gpu.as_ref()?;
-            let state = self.windows.get(&tab)?;
-            let metrics = gpu.fonts.get(state.font_px).metrics();
-            let (pad_x, _) = sidebar::tab_bar_geometry(metrics);
-            let width = state.surface_config.width.saturating_sub(x0);
-            let cols = tab_bar_cols(width, pad_x, metrics.cell_w);
-            let rel = (point.x - x0).checked_sub(pad_x)?;
-            let col = (rel as f32 / metrics.cell_w) as u16;
-            let siblings = self.tab_siblings(tab);
-            let active = siblings.iter().position(|id| *id == tab)?;
-            Some(match tab_bar_hit_at(siblings.len(), active, cols, col)? {
-                SegmentHit::Select(index) => TabBarHit::Select(siblings[index]),
-                SegmentHit::Close(index) => TabBarHit::Close(siblings[index]),
-            })
-        }
+        let gpu = self.gpu.as_ref()?;
+        let state = self.windows.get(&tab)?;
+        let metrics = gpu.fonts.get(state.font_px).metrics();
+        let (pad_x, _) = sidebar::tab_bar_geometry(metrics);
+        let width = state.surface_config.width.saturating_sub(x0);
+        let cols = tab_bar_cols(width, pad_x, metrics.cell_w);
+        let rel = (point.x - x0).checked_sub(pad_x)?;
+        let col = (rel as f32 / metrics.cell_w) as u16;
+        let siblings = self.tab_siblings(tab);
+        let active = siblings.iter().position(|id| *id == tab)?;
+        Some(match tab_bar_hit_at(siblings.len(), active, cols, col)? {
+            SegmentHit::Select(index) => TabBarHit::Select(siblings[index]),
+            SegmentHit::Close(index) => TabBarHit::Close(siblings[index]),
+        })
     }
+}
+
+/// Whether a new tab is keyed by its OS window's id rather than a minted
+/// one. Never a tab joining a shared window. Nor the first tab of a shared
+/// macOS window: a tab moved out of its window keeps its key, and AppKit can
+/// hand the address, which is the id, of a closed window to a new one.
+pub(super) fn tab_keyed_by_os_window(
+    macos: bool,
+    hosting: TabHosting,
+    joins_shared_window: bool,
+) -> bool {
+    !(joins_shared_window || (macos && hosting == TabHosting::Shared))
 }
 
 /// Columns of tab bar text that fit `width_px` after the side padding.
@@ -710,6 +744,15 @@ mod tests {
             ansi.contains(&format!("{bold_waiting}!\u{2039}")),
             "{ansi:?}"
         );
+    }
+
+    #[test]
+    fn only_a_window_never_shared_keys_its_tab_by_the_os_window() {
+        assert!(tab_keyed_by_os_window(false, TabHosting::Shared, false));
+        assert!(!tab_keyed_by_os_window(false, TabHosting::Shared, true));
+        assert!(tab_keyed_by_os_window(true, TabHosting::Native, false));
+        assert!(!tab_keyed_by_os_window(true, TabHosting::Shared, false));
+        assert!(!tab_keyed_by_os_window(true, TabHosting::Shared, true));
     }
 
     #[test]

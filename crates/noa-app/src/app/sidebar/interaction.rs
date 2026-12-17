@@ -170,7 +170,7 @@ impl App {
     /// Whether Rename Session… has something to rename in `window_id`.
     pub(in crate::app) fn can_rename_session(&self, window_id: WindowId) -> bool {
         rename_session_available(
-            self.sidebar_lists_tabs() && self.window_sidebar_eligible(window_id),
+            self.sidebar_lists_tabs(window_id) && self.window_sidebar_eligible(window_id),
             self.current_session_card(window_id).is_some(),
         )
     }
@@ -183,7 +183,7 @@ impl App {
         let Some(window_id) = self.focused else {
             return;
         };
-        if self.sidebar_lists_tabs() {
+        if self.sidebar_lists_tabs(window_id) {
             if self.can_rename_session(window_id) {
                 self.open_tab_title_prompt();
             }

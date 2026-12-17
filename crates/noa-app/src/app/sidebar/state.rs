@@ -334,10 +334,29 @@ impl App {
         let window_ids: Vec<WindowId> = self.windows.keys().copied().collect();
         self.sidebar_ax.retain(|id, _| window_ids.contains(id));
         for window_id in window_ids {
-            let inset = self.window_sidebar_inset_px(window_id);
             let Some(state) = self.windows.get(&window_id) else {
                 continue;
             };
+            // A tab behind another in a shared OS window shows no sidebar of
+            // its own; the tab in front speaks for the window.
+            let inset = if state.background_tab {
+                0
+            } else {
+                self.window_sidebar_inset_px(window_id)
+            };
+            if inset != 0 && self.tabs_in_sidebar(window_id) {
+                let (signature, sidebar) = self.tab_rows_ax(window_id, inset);
+                let ax = self.sidebar_ax.entry(window_id).or_default();
+                if ax.is_current(signature) {
+                    continue;
+                }
+                let scale = state.window.scale_factor();
+                let window = state.window.clone();
+                if let Some(ax) = self.sidebar_ax.get_mut(&window_id) {
+                    ax.sync(&window, scale, sidebar, &self.proxy);
+                }
+                continue;
+            }
             let ids = if inset == 0 {
                 Vec::new()
             } else {
@@ -440,10 +459,11 @@ impl App {
     /// Whether any eligible window is currently showing session cards: the
     /// io-thread preview gate and the card timers key off this.
     pub(in crate::app) fn any_session_cards_visible(&self) -> bool {
-        !self.sidebar_lists_tabs()
-            && self.windows.keys().any(|window_id| {
-                self.window_sidebar_visible(*window_id) && self.window_sidebar_eligible(*window_id)
-            })
+        self.windows.keys().any(|window_id| {
+            !self.sidebar_lists_tabs(*window_id)
+                && self.window_sidebar_visible(*window_id)
+                && self.window_sidebar_eligible(*window_id)
+        })
     }
 
     /// Request a redraw of every window currently showing its sidebar. Cheap:

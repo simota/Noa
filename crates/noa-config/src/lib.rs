@@ -654,15 +654,18 @@ pub enum MacosTitlebarProxyIcon {
     Hidden,
 }
 
-/// `tab-bar-position`: where the tabs of a window are listed. No-op on macOS,
-/// where AppKit draws the tab bar. noa-specific key (no Ghostty analog).
+/// `tab-bar-position`: where the tabs of a window are listed. On macOS `top`
+/// keeps AppKit's native tab bar and `sidebar` opens windows whose tabs share
+/// one window and never join a native tab group; a reload there applies to
+/// windows opened afterwards. noa-specific key (no Ghostty analog).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabBarPosition {
     /// A bar across the top of the window.
     #[default]
     Top,
     /// One row per tab in the sidebar, in place of the session cards. The
-    /// top bar comes back while the sidebar is hidden.
+    /// top bar, drawn by noa also on macOS, comes back while the sidebar is
+    /// hidden.
     Sidebar,
 }
 

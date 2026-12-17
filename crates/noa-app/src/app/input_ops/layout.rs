@@ -8,6 +8,12 @@ impl App {
     }
 
     pub(in crate::app) fn window_titlebar_inset_px(&self, window_id: WindowId) -> u32 {
+        self.window_chrome_top_px(window_id) + self.tab_bar_height_px(window_id)
+    }
+
+    /// The OS titlebar chrome over the top of `window_id`'s content, which
+    /// the in-window tab bar sits below.
+    pub(in crate::app) fn window_chrome_top_px(&self, window_id: WindowId) -> u32 {
         let Some(state) = self.windows.get(&window_id) else {
             return 0;
         };
@@ -16,7 +22,7 @@ impl App {
                 self.config.macos_titlebar_style,
                 state.window.scale_factor(),
             )
-        }) + self.tab_bar_height_px(window_id)
+        })
     }
 
     /// Physical left/right/bottom margin around the pane area — non-zero only

@@ -536,7 +536,9 @@ impl ApplicationHandler<UserEvent> for App {
                     })
                 {
                     self.modifiers = ModifiersState::empty();
-                    window.focus_window();
+                    // The target may sit behind another tab of a shared
+                    // OS window.
+                    self.focus_tab(window_id);
                     // AppKit's native-tab teardown drops first responder off
                     // winit's content view, so `focus_window` (already-key
                     // window) leaves `KeyboardInput` dead. Re-target first
@@ -619,7 +621,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Before the next key reaches winit: a modal this event opened or
         // closed must not inherit a held lead surrogate.
         #[cfg(target_os = "macos")]
-        self.sync_ime_input_target(window_id);
+        self.sync_ime_input_target(self.tab_hosts.get(&window_id).copied().unwrap_or(window_id));
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -717,10 +719,9 @@ impl App {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        // Off macOS an OS window may host several tabs (`linux_tabs`): its
-        // events belong to the tab in front, and geometry changes reach the
-        // tabs behind it too.
-        #[cfg(not(target_os = "macos"))]
+        // An OS window may host several tabs (`linux_tabs`): its events
+        // belong to the tab in front, and geometry changes reach the tabs
+        // behind it too.
         let window_id = {
             let front = match self.tab_hosts.get(&window_id) {
                 Some(front) => *front,
@@ -829,12 +830,14 @@ impl App {
             WindowEvent::CloseRequested if self.is_scratch_terminal_window(window_id) => {
                 self.destroy_scratch_terminal();
             }
-            // The window's close button closes every tab it hosts off macOS;
-            // on macOS each native tab is its own window.
-            #[cfg(not(target_os = "macos"))]
+            // The window's close button closes every tab it hosts; a native
+            // macOS tab is its own window.
+            WindowEvent::CloseRequested
+                if self.window_tab_hosting(window_id) == Some(sidebar::TabHosting::Native) =>
+            {
+                self.request_close_tab(event_loop, window_id)
+            }
             WindowEvent::CloseRequested => self.request_close_window_of(event_loop, window_id),
-            #[cfg(target_os = "macos")]
-            WindowEvent::CloseRequested => self.request_close_tab(event_loop, window_id),
             WindowEvent::RedrawRequested => self.redraw(window_id),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.mark_sidebar_ax_dirty();
@@ -1961,7 +1964,7 @@ impl App {
                 _ => {}
             }
         }
-        // Off macOS a left press on the in-window tab bar selects or closes
+        // A left press on the in-window tab bar selects or closes
         // a tab and goes no further.
         if button == MouseButton::Left
             && state == ElementState::Pressed

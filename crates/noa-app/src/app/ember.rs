@@ -43,17 +43,15 @@ impl App {
     /// is gone.
     pub(super) fn jump_to_pane(&mut self, id: SessionCardId) -> bool {
         let window_id = WindowId::from(id.window_id.0);
-        let Some(window) = self
+        if !self
             .windows
             .get(&window_id)
-            .filter(|state| state.contains_pane(id.pane_id))
-            .map(|state| state.window.clone())
-        else {
+            .is_some_and(|state| state.contains_pane(id.pane_id))
+        {
             return false;
-        };
-        self.focused = Some(window_id);
+        }
+        self.focus_tab(window_id);
         self.focus_pane(window_id, id.pane_id);
-        window.focus_window();
         true
     }
 

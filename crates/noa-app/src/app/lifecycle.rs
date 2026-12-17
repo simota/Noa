@@ -115,11 +115,12 @@ impl App {
             GroupChoice::Fresh => {
                 let group = self.allocate_group_id();
                 // A fresh logical window starts with the configured sidebar
-                // default; a tab joining an existing group inherits that
-                // group's current state by construction.
+                // default and tab hosting; a tab joining an existing group
+                // inherits that group's current state by construction.
                 if self.sidebar_starts_visible() {
                     self.sidebar_visible_groups.insert(group);
                 }
+                self.settle_tab_hosting(group);
                 group
             }
         };
@@ -185,20 +186,16 @@ impl App {
         // screen long before fonts/renderer are ready and never flashes
         // unpainted/system-default content.
         let early_show = first_window;
-        // Off macOS a tab joining a live group shares that group's OS window
-        // and surface instead of opening a window of its own (see
+        // A tab joining a live group whose tabs share one OS window shares
+        // its window and surface instead of opening a window of its own (see
         // `linux_tabs`).
         let shared_host = self.shared_tab_host(group);
         let joins_shared_window = shared_host.is_some();
         let window = match &shared_host {
             Some((window, _, _)) => window.clone(),
             None => {
-                let window_attrs = self
-                    .tab_window_attributes(inner_size, group)
-                    .with_visible(!early_show);
                 let window = Arc::new(
-                    event_loop
-                        .create_window(window_attrs)
+                    self.create_tab_window(event_loop, inner_size, group, !early_show)
                         .expect("failed to create window"),
                 );
                 crate::startup_trace::mark("window-created");
@@ -600,15 +597,19 @@ impl App {
             }
         }
 
-        let window_id = if joins_shared_window {
-            self.mint_tab_window_id()
-        } else {
+        let hosting = self.group_tab_hosting(group);
+        let window_id = if linux_tabs::tab_keyed_by_os_window(
+            cfg!(target_os = "macos"),
+            hosting,
+            joins_shared_window,
+        ) {
             window.id()
+        } else {
+            self.mint_tab_window_id()
         };
         let initial_pane = self.next_pane_id();
         // A joining tab means the shared window has at least two tabs, so
         // the tab bar is up; the relayout after activation settles the rest.
-        #[cfg(not(target_os = "macos"))]
         let tab_bar_px = if joins_shared_window {
             let gpu = self.gpu.as_ref().expect("gpu initialized");
             sidebar::tab_bar_geometry(
@@ -620,8 +621,6 @@ impl App {
         } else {
             0
         };
-        #[cfg(target_os = "macos")]
-        let tab_bar_px = 0;
         let initial_rect = content_inset_bounds(
             PaneRectApp::new(0, 0, surface_config.width, surface_config.height),
             crate::macos_window::top_chrome_inset_px(&window).unwrap_or_else(|| {
@@ -755,8 +754,9 @@ impl App {
             self.focused = Some(window_id);
             self.relayout_tab_siblings(window_id);
         } else {
-            #[cfg(not(target_os = "macos"))]
-            self.tab_hosts.insert(window.id(), window_id);
+            if hosting == sidebar::TabHosting::Shared {
+                self.tab_hosts.insert(window.id(), window_id);
+            }
             self.focused = Some(window_id);
         }
         if self.script_spawn.is_some() {
@@ -767,6 +767,33 @@ impl App {
         self.request_overview_redraw();
         self.persist_session();
         Ok(window_id)
+    }
+
+    /// Open the OS window for `group`'s first (or moved-out) tab. A macOS
+    /// window whose tabs the sidebar lists opens hidden and is shown only
+    /// once it can never join a native tab group, so AppKit's automatic
+    /// tabbing never gets to add it to one.
+    fn create_tab_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+        inner_size: LogicalSize<f64>,
+        group: WindowGroupId,
+        visible: bool,
+    ) -> Result<Window, winit::error::OsError> {
+        let shared = self.group_tab_hosting(group) == sidebar::TabHosting::Shared;
+        let shown_at_creation = visible && !(cfg!(target_os = "macos") && shared);
+        let window = event_loop.create_window(
+            self.tab_window_attributes(inner_size, group)
+                .with_visible(shown_at_creation),
+        )?;
+        #[cfg(target_os = "macos")]
+        if shared {
+            crate::macos_window::disallow_tabbing(&window);
+            if visible {
+                window.set_visible(true);
+            }
+        }
+        Ok(window)
     }
 
     fn tab_window_attributes(
@@ -785,10 +812,15 @@ impl App {
         {
             // Tabs in the same group share a `tabbingIdentifier`, so AppKit
             // tabs them into one window; a distinct group id yields a distinct
-            // identifier and thus a separate native window.
-            let attrs = attrs
-                .with_option_as_alt(macos_option_as_alt(self.config.macos_option_as_alt))
-                .with_tabbing_identifier(&self.tabbing_identifier(group));
+            // identifier and thus a separate native window. A group whose
+            // tabs share one window gets none: that window holds every tab.
+            let attrs =
+                attrs.with_option_as_alt(macos_option_as_alt(self.config.macos_option_as_alt));
+            let attrs = if self.group_tab_hosting(group) == sidebar::TabHosting::Native {
+                attrs.with_tabbing_identifier(&self.tabbing_identifier(group))
+            } else {
+                attrs
+            };
             apply_macos_titlebar_style(attrs, self.config.macos_titlebar_style)
         }
         #[cfg(not(target_os = "macos"))]
@@ -813,14 +845,25 @@ impl App {
     }
 
     /// Ghostty 1.4.0's `move_tab_to_new_window` for the focused tab: it moves
-    /// into a new logical window (fresh group, native window of its own). A
-    /// lone tab already is its own window, so it stays put, as in Ghostty.
-    /// The new window keeps the sidebar state the tab was laid out with.
-    #[cfg(target_os = "macos")]
-    pub(super) fn move_tab_to_new_window(&mut self, _event_loop: &ActiveEventLoop) {
-        let Some(window_id) = self.focused else {
+    /// into a new logical window (fresh group, OS window of its own) that
+    /// holds its tabs the way the old one does. A lone tab already is its
+    /// own window, so it stays put, as in Ghostty. The new window keeps the
+    /// sidebar state the tab was laid out with.
+    pub(super) fn move_tab_to_new_window(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(tab) = self.focused else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if self.window_tab_hosting(tab) == Some(sidebar::TabHosting::Native) {
+            self.move_native_tab_to_new_window(tab);
+            return;
+        }
+        self.move_shared_tab_to_new_window(event_loop, tab);
+    }
+
+    /// [`Self::move_tab_to_new_window`] for a native macOS tab.
+    #[cfg(target_os = "macos")]
+    fn move_native_tab_to_new_window(&mut self, window_id: WindowId) {
         let Some(group) = self.windows.get(&window_id).map(|state| state.group) else {
             return;
         };
@@ -851,15 +894,11 @@ impl App {
         self.finish_moving_tab_to_new_window(window_id, group, new_group, siblings);
     }
 
-    /// Off macOS a tab shares its OS window and surface with its siblings
-    /// (`linux_tabs`), so moving it out gives it an OS window and surface of
-    /// its own, sized like the one it leaves, and hands the old window to
-    /// its neighbour if it was in front. A tab alone in its window stays put.
-    #[cfg(not(target_os = "macos"))]
-    pub(super) fn move_tab_to_new_window(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(tab) = self.focused else {
-            return;
-        };
+    /// [`Self::move_tab_to_new_window`] for a tab sharing its OS window and
+    /// surface with its siblings (`linux_tabs`): it gets an OS window and
+    /// surface of its own, sized like the one it leaves, and hands the old
+    /// window to its neighbour if it was in front.
+    fn move_shared_tab_to_new_window(&mut self, event_loop: &ActiveEventLoop, tab: WindowId) {
         let order = self.tab_siblings(tab);
         let siblings: Vec<WindowId> = order.iter().copied().filter(|id| *id != tab).collect();
         if siblings.is_empty() {
@@ -872,12 +911,13 @@ impl App {
         let old_window = state.window.clone();
         let renderer_format = state.renderer.target_format();
         let new_group = self.allocate_group_id();
+        self.inherit_tab_hosting(new_group, sidebar::TabHosting::Shared);
         // The window and surface come first, so a failure leaves the tab
         // where it was.
         let size = old_window
             .inner_size()
             .to_logical::<f64>(old_window.scale_factor());
-        let window = match event_loop.create_window(self.tab_window_attributes(size, new_group)) {
+        let window = match self.create_tab_window(event_loop, size, new_group, true) {
             Ok(window) => Arc::new(window),
             Err(err) => {
                 log::warn!("move_tab_to_new_window: could not create a window: {err}");
@@ -995,9 +1035,9 @@ impl App {
     }
 
     /// Ghostty 1.4.0's `move_tab:amount`: move the focused tab `amount`
-    /// places along its window's tab bar. macOS moves the native tab and
-    /// stops at the ends; elsewhere the tab bar follows `window_order`, and a
-    /// move past an end wraps around.
+    /// places along its window's tab bar. A native macOS tab moves in its
+    /// tab group and stops at the ends; tabs sharing an OS window follow
+    /// `window_order`, and a move past an end wraps around.
     pub(super) fn move_tab(&mut self, amount: isize) {
         let Some(window_id) = self.focused else {
             return;
@@ -1010,8 +1050,9 @@ impl App {
             |id| self.windows.get(&id).map(|state| state.group),
             group,
         );
+        let native = self.group_tab_hosting(group) == sidebar::TabHosting::Native;
         #[cfg(target_os = "macos")]
-        {
+        if native {
             // The native order is the one on screen: a tab dragged in the
             // tab bar moves there without telling Noa.
             let Some(state) = self.windows.get(&window_id) else {
@@ -1032,8 +1073,7 @@ impl App {
                     .map_or(usize::MAX, |(index, _)| index)
             });
         }
-        #[cfg(not(target_os = "macos"))]
-        {
+        if !native {
             let Some(from) = tabs.iter().position(|id| *id == window_id) else {
                 return;
             };
@@ -1738,7 +1778,7 @@ impl App {
     pub(super) fn request_close_tab(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
         let running = self.tab_closing_running_panes(window_id, floating::CloseScope::Tab);
         if !running.is_empty() {
-            // Only the front tab of a shared OS window (off macOS) draws the
+            // Only the front tab of a shared OS window draws the
             // dialog and receives its keys, so a background tab closed from
             // the tab bar must come forward first.
             if self
@@ -1798,17 +1838,19 @@ impl App {
         // survive (a no-op when the host closed above, or when no drag exists —
         // including the `move_pane_to_tab_at` self-call after it took the drag).
         self.cancel_overview_pane_drag();
-        // Off macOS, closing the front tab of a shared window brings its
-        // neighbour (next, else previous) to the front first, so the focus
-        // repoint below lands inside the same OS window.
+        // Closing the front tab of a shared window brings its neighbour
+        // (next, else previous) to the front first, so the focus repoint
+        // below lands inside the same OS window.
         let siblings: Vec<WindowId> = self
             .tab_siblings(window_id)
             .into_iter()
             .filter(|id| *id != window_id)
             .collect();
         let os_window = self.windows.get(&window_id).map(|state| state.window.id());
-        let was_front_tab = !cfg!(target_os = "macos")
-            && os_window.is_some_and(|os| self.tab_hosts.get(&os) == Some(&window_id));
+        let was_front_tab = os_window.is_some_and(|os| self.tab_hosts.get(&os) == Some(&window_id));
+        // On macOS, AppKit moves key focus once a closing tab takes its
+        // NSWindow with it: a native tab, or the last tab of a shared window.
+        let appkit_moves_focus = cfg!(target_os = "macos") && siblings.is_empty();
         if was_front_tab {
             let index = self
                 .tab_siblings(window_id)
@@ -1877,14 +1919,14 @@ impl App {
             TabCloseOutcome::Continue { focused } => {
                 self.focused = focused;
                 let target_exists = self.focused_window().is_some();
-                match tab_close_focus_decision(cfg!(target_os = "macos"), focused, target_exists) {
+                match tab_close_focus_decision(appkit_moves_focus, focused, target_exists) {
                     TabCloseFocusDecision::Deferred(window_id) => {
                         // AppKit transfers key/firstResponder after native-tab
                         // teardown, so re-focus on the next event-loop turn.
                         let _ = self.proxy.send_event(UserEvent::RestoreFocus { window_id });
                     }
                     TabCloseFocusDecision::Immediate(window_id) => {
-                        // Off macOS the target may sit behind another tab of
+                        // The target may sit behind another tab of
                         // its own OS window.
                         self.focus_tab(window_id);
                         if let Some(state) = self.windows.get_mut(&window_id) {
@@ -1915,6 +1957,8 @@ impl App {
         let live_groups: HashSet<WindowGroupId> =
             self.windows.values().map(|state| state.group).collect();
         self.sidebar_visible_groups
+            .retain(|group| live_groups.contains(group));
+        self.shared_tab_groups
             .retain(|group| live_groups.contains(group));
         // A closed window may have been the only one showing a sidebar.
         self.refresh_sidebar_visible_gate();
@@ -2300,45 +2344,51 @@ impl App {
             return;
         }
         #[cfg(target_os = "macos")]
-        {
+        if self.focused_tabs_are_native() {
             if let Some(window) = self.focused_window() {
                 window.select_tab_at_index(index - 1);
             }
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let Some(focused) = self.focused else {
-                return;
-            };
-            if let Some(tab) = self.tab_siblings(focused).get(index - 1).copied() {
-                self.focus_tab(tab);
-            }
+        let Some(focused) = self.focused else {
+            return;
+        };
+        if let Some(tab) = self.tab_siblings(focused).get(index - 1).copied() {
+            self.focus_tab(tab);
         }
     }
 
     pub(super) fn select_next_tab(&mut self) {
         #[cfg(target_os = "macos")]
-        {
+        if self.focused_tabs_are_native() {
             if let Some(window) = self.focused_window() {
                 window.select_next_tab();
             }
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
         self.cycle_fallback_tab(1);
     }
 
     pub(super) fn select_previous_tab(&mut self) {
         #[cfg(target_os = "macos")]
-        {
+        if self.focused_tabs_are_native() {
             if let Some(window) = self.focused_window() {
                 window.select_previous_tab();
             }
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
         self.cycle_fallback_tab(-1);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    /// Whether the focused tab is a native macOS tab, which AppKit selects.
+    #[cfg(target_os = "macos")]
+    fn focused_tabs_are_native(&self) -> bool {
+        self.focused.and_then(|tab| self.window_tab_hosting(tab))
+            == Some(sidebar::TabHosting::Native)
+    }
+
+    /// Bring the tab `direction` places along the focused tab's shared OS
+    /// window to the front, wrapping around at the ends.
     fn cycle_fallback_tab(&mut self, direction: isize) {
         let Some(focused) = self.focused else {
             return;

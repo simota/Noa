@@ -223,7 +223,8 @@ pub struct AppConfig {
     /// cells.
     pub scratch_terminal_size: noa_config::ScratchTerminalSize,
     /// `tab-bar-position`: whether a window's tabs are listed in a bar across
-    /// its top or in the sidebar. Off macOS only.
+    /// its top or in the sidebar; on macOS also whether new windows use
+    /// native tabs (`sidebar::TabHosting`).
     pub tab_bar_position: noa_config::TabBarPosition,
     /// `sidebar-enabled`: app-wide initial visibility of the session sidebar,
     /// seeded into each window's per-window toggle at creation (FR-4/FR-13).

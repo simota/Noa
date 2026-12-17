@@ -273,12 +273,9 @@ impl App {
             && !(applied.scrollback_persist.persists() && applied.window_save_state.restores());
 
         self.apply_ember_idle_after(applied.ember_idle_after_secs);
-        let listed_tabs = self.sidebar_lists_tabs();
+        let listed_tabs = self.new_windows_list_tabs();
         self.config = applied;
-        let tab_bar_moved = self.sidebar_lists_tabs() != listed_tabs;
-        if tab_bar_moved {
-            self.apply_tab_bar_position();
-        }
+        let tab_bar_moved = self.tab_bar_moved(listed_tabs);
         if scrollbar_changed {
             self.clear_scrollbar_pointers();
         }

@@ -496,3 +496,22 @@ pub(crate) fn sync_child_exited_bars(
     cache.child_exited = hash;
     imp::rebuild_child_exited_bars(window, bars);
 }
+
+/// Take every card `cache` shows off `window`: for a tab that leaves the front
+/// of an OS window it shares with other tabs, as the cards hang off that
+/// window's view and the tab coming forward syncs its own.
+#[cfg(target_os = "macos")]
+pub(crate) fn clear_overlays(
+    window: &Window,
+    cache: &mut NativeOverlayCache,
+    colors: &OverlayColors,
+) {
+    sync_command_palette(window, cache, None, colors);
+    sync_theme_settings(window, cache, None, colors);
+    sync_process_monitor(window, cache, None, colors);
+    sync_confirm_dialog(window, cache, None, colors);
+    sync_title_prompt(window, cache, None, colors);
+    sync_toast(window, cache, None, colors);
+    sync_scratch_badge(window, cache, None, colors);
+    sync_child_exited_bars(window, cache, &[]);
+}

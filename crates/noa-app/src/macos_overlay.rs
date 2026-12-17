@@ -29,6 +29,8 @@ pub(crate) use model::{
     CaretPt, ChildExitedBar, NativeOverlayCache, OverlayColors, PaneRectPt, TITLE_PROMPT_HINT,
     ToastTone, palette_query_caret, theme_settings_caret, title_prompt_caret,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use sync::clear_overlays;
 pub(crate) use sync::{
     sync_child_exited_bars, sync_command_palette, sync_confirm_dialog, sync_process_monitor,
     sync_scratch_badge, sync_theme_settings, sync_title_prompt, sync_toast,

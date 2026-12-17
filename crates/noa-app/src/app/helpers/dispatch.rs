@@ -36,12 +36,14 @@ pub(crate) fn close_tab_outcome<Id: Copy + Eq>(
     }
 }
 
+/// Where focus goes once a tab closed. `appkit_moves_focus`: the tab took an
+/// NSWindow with it, and AppKit hands key focus on after that teardown.
 pub(crate) fn tab_close_focus_decision<Id: Copy>(
-    is_macos: bool,
+    appkit_moves_focus: bool,
     focused: Option<Id>,
     target_exists: bool,
 ) -> TabCloseFocusDecision<Id> {
-    match (focused, target_exists, is_macos) {
+    match (focused, target_exists, appkit_moves_focus) {
         (Some(window_id), true, true) => TabCloseFocusDecision::Deferred(window_id),
         (Some(window_id), true, false) => TabCloseFocusDecision::Immediate(window_id),
         _ => TabCloseFocusDecision::NoTarget,

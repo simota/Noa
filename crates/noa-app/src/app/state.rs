@@ -857,6 +857,7 @@ mod theme_settings_session_tests {
             sidebar_preview_lines: noa_config::DEFAULT_SIDEBAR_PREVIEW_LINES,
             sidebar_width: noa_config::DEFAULT_SIDEBAR_WIDTH,
             sidebar_font_size: noa_config::DEFAULT_SIDEBAR_FONT_SIZE,
+            tab_bar_position: noa_config::TabBarPosition::Top,
             quick_terminal_size: 0.4,
             glassmorphism: noa_config::GlassLevel::Off,
             confirm_quit: true,

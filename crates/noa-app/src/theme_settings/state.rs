@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use noa_config::{
     BackgroundImageFit, BackgroundImagePosition, CursorShape, GlassLevel, MacosOptionAsAlt,
-    MacosTitlebarStyle, ScrollbackPersist,
+    MacosTitlebarStyle, ScrollbackPersist, TabBarPosition,
 };
 use noa_core::{CursorAnimation, UnfocusedCursorStyle};
 
@@ -1383,6 +1383,21 @@ impl ThemeSettings {
                 }
                 RowEffect::None
             }
+            SettingsRowKind::TabBarPosition => {
+                let RowDraft::TabBarPosition(current) = self.rows[idx].draft else {
+                    return RowEffect::None;
+                };
+                let new = cycle(
+                    &[TabBarPosition::Top, TabBarPosition::Sidebar],
+                    current,
+                    delta,
+                );
+                if new != current {
+                    self.rows[idx].draft = RowDraft::TabBarPosition(new);
+                    self.rows[idx].touched = true;
+                }
+                RowEffect::None
+            }
             SettingsRowKind::QuickTerminalHeight => {
                 let RowDraft::QuickTerminalHeight(current) = self.rows[idx].draft else {
                     return RowEffect::None;
@@ -2297,6 +2312,12 @@ impl ThemeSettings {
                 RowDraft::SidebarFontSize(v) => {
                     updates.push(("sidebar-font-size".to_string(), format!("{v}")));
                 }
+                RowDraft::TabBarPosition(position) => {
+                    updates.push((
+                        "tab-bar-position".to_string(),
+                        position.keyword().to_string(),
+                    ));
+                }
                 RowDraft::QuickTerminalHeight(size) => {
                     updates.push(("quick-terminal-size".to_string(), format!("{size:.2}")));
                 }
@@ -2567,6 +2588,7 @@ fn initial_row_draft(kind: SettingsRowKind, init: &ThemeSettingsInit) -> RowDraf
         }
         SettingsRowKind::SidebarWidth => RowDraft::SidebarWidth(init.sidebar_width),
         SettingsRowKind::SidebarFontSize => RowDraft::SidebarFontSize(init.sidebar_font_size),
+        SettingsRowKind::TabBarPosition => RowDraft::TabBarPosition(init.tab_bar_position),
         SettingsRowKind::QuickTerminalHeight => {
             RowDraft::QuickTerminalHeight(init.quick_terminal_size)
         }
@@ -2636,6 +2658,7 @@ fn is_reload_exempt(row: SettingsRowKind) -> bool {
             | SettingsRowKind::FileLinkEditor
             | SettingsRowKind::SendSelectionSendEnter
             | SettingsRowKind::QuickTerminalHeight
+            | SettingsRowKind::TabBarPosition
             // R-9/Addendum D-1's FM-01 correction: these three are picked up
             // by `ConfigWatcher`'s 500ms poll (`app/config_reload.rs`'s
             // `terminal_policy_inputs_changed`/`cursor_inputs_changed`/
@@ -2718,6 +2741,7 @@ fn hash_row_draft_value(draft: &RowDraft, hasher: &mut impl Hasher) {
         RowDraft::MacosTitlebarStyle(style) => {
             style.keyword().hash(hasher);
         }
+        RowDraft::TabBarPosition(position) => position.keyword().hash(hasher),
         RowDraft::SidebarPreviewLines(v) => v.hash(hasher),
         RowDraft::ScrollbackLimit(v) => v.hash(hasher),
         RowDraft::CursorStyleBlink(v) => v.hash(hasher),

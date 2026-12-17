@@ -465,10 +465,6 @@ impl App {
         {
             return;
         }
-        // Build the sidebar's draw model up front (reads only the store + pure
-        // layout, AC-17) before borrowing `gpu`/`state` mutably, so the band can
-        // be composited inline after the panes without a second borrow.
-        let sidebar_model = self.sidebar_draw_model(window_id);
         let idle_ember_pose = self.idle_ember_for_draw(window_id);
         let copy_mode_pane = self.copy_mode_pane_for_redraw(window_id);
         let padding = self.padding;
@@ -566,6 +562,11 @@ impl App {
         // early-return below, so a background tab tracks its shell instead of
         // freezing at its last-foreground title (tab-close title-freeze fix).
         self.refresh_window_title(window_id);
+        // Build the sidebar's draw model up front (reads only the store + pure
+        // layout, AC-17) before borrowing `gpu`/`state` mutably, so the band can
+        // be composited inline after the panes without a second borrow. Its tab
+        // rows show the title just applied, so it follows the refresh.
+        let sidebar_model = self.sidebar_draw_model(window_id);
         // Redraws and IME events share the modal-aware anchor, including
         // frame requests caused by preedit or a card layout change.
         self.update_focused_ime_cursor_area(window_id);

@@ -389,4 +389,17 @@ mod tests {
         let waiting = &runs("! claude", true, false)[0];
         assert_eq!((waiting.fg, waiting.bold), (ink.red, true));
     }
+
+    #[test]
+    fn a_frame_lists_the_titles_it_just_resolved() {
+        let source = include_str!("../render.rs");
+        let redraw = &source[source
+            .find("pub(super) fn redraw(&mut self")
+            .expect("redraw must exist")..];
+        let at = |call: &str| redraw.find(call).expect(call);
+        assert!(
+            at("self.refresh_window_title(window_id)") < at("self.sidebar_draw_model(window_id)"),
+            "the sidebar's tab rows read the title refresh_window_title applies"
+        );
+    }
 }

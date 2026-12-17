@@ -310,8 +310,8 @@ impl App {
         // A second press of the armed button means its release landed in
         // another window; disarm so this press's own release goes through.
         // A different button pressed mid-hold leaves the arm alone.
-        if self.context_menu_swallowed_release == Some(button) {
-            self.context_menu_swallowed_release = None;
+        if self.swallowed_release == Some(button) {
+            self.swallowed_release = None;
         }
         let Some(menu) = self.context_menu.take() else {
             return false;
@@ -321,7 +321,7 @@ impl App {
             return false;
         }
         if button != MouseButton::Right {
-            self.context_menu_swallowed_release = Some(button);
+            self.swallowed_release = Some(button);
         }
         let point = self
             .windows
@@ -340,10 +340,17 @@ impl App {
         button != MouseButton::Right
     }
 
-    /// Whether this release pairs with a press the menu consumed.
-    pub(super) fn context_menu_swallows_release(&mut self, button: MouseButton) -> bool {
-        if self.context_menu_swallowed_release == Some(button) {
-            self.context_menu_swallowed_release = None;
+    /// Keep the release of a press `taker` took from the panes too.
+    pub(super) fn take_press(&mut self, button: MouseButton, taker: sidebar::PressTaker) {
+        if sidebar::press_owes_release(taker) {
+            self.swallowed_release = Some(button);
+        }
+    }
+
+    /// Whether this release pairs with a press that reached no pane.
+    pub(super) fn swallows_release(&mut self, button: MouseButton) -> bool {
+        if self.swallowed_release == Some(button) {
+            self.swallowed_release = None;
             return true;
         }
         false

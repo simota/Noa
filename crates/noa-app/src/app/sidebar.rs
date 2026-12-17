@@ -561,6 +561,7 @@ mod render;
 mod state;
 mod tabs;
 
+pub(super) use interaction::{PressTaker, press_owes_release};
 pub(super) use palette::{ScrollThumb, draw_bell_flash, draw_scrollbar_thumbs};
 // The wgpu modal cards are the non-macOS fallback; macOS composites native
 // AppKit cards instead (`crate::macos_overlay`).

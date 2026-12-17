@@ -167,18 +167,28 @@ impl App {
             .then_some(card)
     }
 
+    /// Whether Rename Session… has something to rename in `window_id`.
+    pub(in crate::app) fn can_rename_session(&self, window_id: WindowId) -> bool {
+        rename_session_available(
+            self.sidebar_lists_tabs() && self.window_sidebar_eligible(window_id),
+            self.current_session_card(window_id).is_some(),
+        )
+    }
+
     /// Rename Session… (SB-7): open the inline rename on the focused
     /// session's card from the keyboard, showing the sidebar first when it
     /// is hidden and scrolling the card into view. A sidebar that lists tabs
     /// has no card to rename on, so the tab's own title prompt opens.
     pub(in crate::app) fn rename_current_session(&mut self) {
-        if self.sidebar_lists_tabs() {
-            self.open_tab_title_prompt();
-            return;
-        }
         let Some(window_id) = self.focused else {
             return;
         };
+        if self.sidebar_lists_tabs() {
+            if self.can_rename_session(window_id) {
+                self.open_tab_title_prompt();
+            }
+            return;
+        }
         let Some(card) = self.current_session_card(window_id) else {
             return;
         };
@@ -545,6 +555,28 @@ impl App {
     }
 }
 
+fn rename_session_available(renames_tab: bool, has_card: bool) -> bool {
+    renames_tab || has_card
+}
+
+/// What took a mouse press before it could reach a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum PressTaker {
+    TabBar,
+    /// `starts_drag` when the press opened a card drag, whose own release
+    /// handling selects or drops the card.
+    Sidebar {
+        starts_drag: bool,
+    },
+}
+
+/// Whether the release of a press `taker` took must be kept from the panes
+/// as well: a program that reports the mouse would otherwise see a button
+/// come up that it never saw go down.
+pub(in crate::app) fn press_owes_release(taker: PressTaker) -> bool {
+    taker != PressTaker::Sidebar { starts_drag: true }
+}
+
 /// A session's palette title: a state that waits on the person leads it
 /// (`approval needed — noa (Claude Code)`), so a query for the state finds
 /// it first and a narrow palette keeps it; any other state follows the
@@ -642,5 +674,25 @@ mod tests {
         assert_eq!(committed_rename_name(""), "");
         assert_eq!(committed_rename_name("   "), "");
         assert_eq!(committed_rename_name("\t\n"), "");
+    }
+
+    #[test]
+    fn a_float_can_rename_while_the_sidebar_lists_tabs() {
+        let (tabs, cards) = (true, false);
+        let on_float = false;
+        assert!(rename_session_available(tabs, on_float));
+        assert!(!rename_session_available(cards, on_float));
+        assert!(rename_session_available(cards, true));
+    }
+
+    #[test]
+    fn the_release_of_a_press_on_a_tab_reaches_no_pane() {
+        assert!(press_owes_release(PressTaker::TabBar));
+        assert!(press_owes_release(PressTaker::Sidebar {
+            starts_drag: false
+        }));
+        assert!(!press_owes_release(PressTaker::Sidebar {
+            starts_drag: true
+        }));
     }
 }

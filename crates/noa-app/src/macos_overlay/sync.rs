@@ -497,6 +497,40 @@ pub(crate) fn sync_child_exited_bars(
     imp::rebuild_child_exited_bars(window, bars);
 }
 
+/// The cards [`clear_overlays`] takes down, each modal with the
+/// accessibility actions of its closing.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ClearedOverlays {
+    pub(super) palette: Option<ModalAxActions>,
+    pub(super) theme_settings: Option<ModalAxActions>,
+    pub(super) process_monitor: Option<ModalAxActions>,
+    pub(super) confirm: Option<ModalAxActions>,
+    pub(super) title_prompt: Option<ModalAxActions>,
+    pub(super) toast: bool,
+    pub(super) scratch_badge: bool,
+    pub(super) child_exited: bool,
+}
+
+/// The window-free half of [`clear_overlays`]: what `cache` shows, now
+/// recorded as shown no more.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn clear_overlays_decision(
+    cache: &mut NativeOverlayCache,
+    colors: &OverlayColors,
+) -> ClearedOverlays {
+    ClearedOverlays {
+        palette: palette_sync_decision(cache, None, colors),
+        theme_settings: theme_settings_sync_decision(cache, None, colors).map(|(_, ax)| ax),
+        process_monitor: process_monitor_sync_decision(cache, None, colors).map(|(_, ax)| ax),
+        confirm: confirm_sync_decision(cache, None, colors),
+        title_prompt: title_prompt_sync_decision(cache, None, colors),
+        toast: cache.toast.take().is_some(),
+        scratch_badge: cache.scratch_badge.take().is_some(),
+        child_exited: cache.child_exited.take().is_some(),
+    }
+}
+
 /// Take every card `cache` shows off `window`: for a tab that leaves the front
 /// of an OS window it shares with other tabs, as the cards hang off that
 /// window's view and the tab coming forward syncs its own.
@@ -506,12 +540,29 @@ pub(crate) fn clear_overlays(
     cache: &mut NativeOverlayCache,
     colors: &OverlayColors,
 ) {
-    sync_command_palette(window, cache, None, colors);
-    sync_theme_settings(window, cache, None, colors);
-    sync_process_monitor(window, cache, None, colors);
-    sync_confirm_dialog(window, cache, None, colors);
-    sync_title_prompt(window, cache, None, colors);
-    sync_toast(window, cache, None, colors);
-    sync_scratch_badge(window, cache, None, colors);
-    sync_child_exited_bars(window, cache, &[]);
+    let cleared = clear_overlays_decision(cache, colors);
+    if let Some(ax) = cleared.palette {
+        imp::rebuild_palette(window, None, colors, &ax);
+    }
+    if let Some(ax) = cleared.theme_settings {
+        imp::rebuild_theme_settings(window, None, colors, &ax);
+    }
+    if let Some(ax) = cleared.process_monitor {
+        imp::rebuild_process_monitor(window, None, colors, &ax);
+    }
+    if let Some(ax) = cleared.confirm {
+        imp::rebuild_confirm(window, None, colors, &ax);
+    }
+    if let Some(ax) = cleared.title_prompt {
+        imp::rebuild_title_prompt(window, None, colors, &ax);
+    }
+    if cleared.toast {
+        imp::rebuild_toast(window, None, colors);
+    }
+    if cleared.scratch_badge {
+        imp::rebuild_scratch_badge(window, None, colors);
+    }
+    if cleared.child_exited {
+        imp::rebuild_child_exited_bars(window, &[]);
+    }
 }

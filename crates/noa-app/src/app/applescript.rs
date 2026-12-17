@@ -402,6 +402,12 @@ impl App {
             Some(((session.window_id, session.pane_id), summary))
         });
         for (&window_id, state) in &mut self.windows {
+            // A tab behind another in a shared OS window has no elements
+            // (`leave_os_window_chrome`): they would sit over the front
+            // tab's panes in the same view.
+            if state.background_tab {
+                continue;
+            }
             let modal_open = window_modal_overlay_open(
                 confirm_win == Some(window_id),
                 title_win == Some(window_id),
@@ -411,12 +417,9 @@ impl App {
                 theme_win == Some(window_id),
                 monitor_win == Some(window_id),
             ) || state.native_overlays.has_modal();
-            // A tab behind another in a shared OS window has no elements:
-            // they would sit over the front tab's panes in the same view.
             let mut panes: Vec<crate::macos_accessibility::AxPane> = state
                 .surfaces
                 .iter()
-                .filter(|_| !state.background_tab)
                 .filter(|(pane, _)| {
                     if state.is_float(**pane) {
                         state.floats.laid_out(**pane)

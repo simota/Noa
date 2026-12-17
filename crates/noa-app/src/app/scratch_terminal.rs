@@ -563,9 +563,9 @@ impl App {
             return;
         }
         self.focused = if self.windows.contains_key(&state.anchor_window_id) {
-            Some(state.anchor_window_id)
+            Some(self.front_tab(state.anchor_window_id))
         } else {
-            self.window_order.last().copied()
+            self.window_order.last().map(|tab| self.front_tab(*tab))
         };
         if let Some(window_id) = self.focused
             && let Some(window_state) = self.windows.get(&window_id)

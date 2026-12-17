@@ -111,8 +111,8 @@ impl App {
             self.finish_scrollbar_drag(prev);
             self.interrupt_float_pointer(prev, floating::DragInterrupt::TabHidden);
             self.unfocus_float_on_tab_hide(prev);
-            #[cfg(target_os = "macos")]
-            self.clear_native_overlays(prev);
+            self.drop_ime_composition(prev);
+            self.leave_os_window_chrome(prev);
             if was_os_focused {
                 self.report_focus_event(prev, false);
             }
@@ -168,9 +168,12 @@ impl App {
             }
         }
         state.reveal_fast_path_pending = !state.occluded;
-        // Force the OS window title to re-resolve from this tab.
+        // Force the OS window title and proxy icon to re-resolve from this
+        // tab: the window still shows the ones of the tab it replaces.
         state.title.clear();
+        clear_proxy_icon(state);
         self.tab_hosts.insert(os_window, tab);
+        self.mark_sidebar_ax_dirty();
         self.dirty_occluded_windows.remove(&tab);
         self.sync_current_background_image_to_window(tab);
         if prev.is_none() || self.focused == prev {
@@ -190,6 +193,23 @@ impl App {
             self.report_focus_event(tab, true);
         }
         self.request_window_redraw(tab);
+    }
+
+    /// Take what `tab` hangs on its OS window's view off it, as the tab
+    /// goes behind another tab of that window or moves to another window:
+    /// its AppKit overlay cards and its accessibility elements, which the
+    /// tab puts back on whichever window shows it next.
+    pub(super) fn leave_os_window_chrome(&mut self, tab: WindowId) {
+        #[cfg(target_os = "macos")]
+        {
+            self.clear_native_overlays(tab);
+            self.sidebar_ax.remove(&tab);
+            if let Some(state) = self.windows.get_mut(&tab) {
+                state.ax.detach();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = tab;
     }
 
     /// Take `tab`'s AppKit overlay cards off the OS window it shares.
@@ -241,6 +261,16 @@ impl App {
         if let Some(state) = self.windows.get(&tab) {
             crate::macos_window::make_key_without_activating(&state.window);
         }
+    }
+
+    /// The tab in front of the OS window `tab` is in: `tab` itself unless it
+    /// is behind another tab of a shared window.
+    pub(super) fn front_tab(&self, tab: WindowId) -> WindowId {
+        self.windows
+            .get(&tab)
+            .and_then(|state| self.tab_hosts.get(&state.window.id()))
+            .copied()
+            .unwrap_or(tab)
     }
 
     /// Whether `tab` is the one in front of its OS window; `None` when only
@@ -300,10 +330,9 @@ impl App {
     /// What a pointer press at `point` (window pixels) inside `tab`'s tab
     /// bar targets, if it lands on the bar at all.
     pub(super) fn tab_bar_hit(&self, tab: WindowId, point: split_tree::Point) -> Option<TabBarHit> {
-        let height = self.tab_bar_height_px(tab);
-        let top = self.window_chrome_top_px(tab);
         let x0 = self.window_sidebar_inset_px(tab);
-        if point.y < top || point.y >= top + height || point.x < x0 {
+        let top = self.window_chrome_top_px(tab);
+        if !in_tab_bar(point, x0, top, self.tab_bar_height_px(tab)) {
             return None;
         }
         let gpu = self.gpu.as_ref()?;
@@ -321,6 +350,19 @@ impl App {
             SegmentHit::Close(index) => TabBarHit::Close(siblings[index]),
         })
     }
+}
+
+/// Whether `point` lands on a tab bar `height` tall drawn from `x0` across
+/// at `top`, below the titlebar chrome.
+fn in_tab_bar(point: split_tree::Point, x0: u32, top: u32, height: u32) -> bool {
+    point.x >= x0 && point.y >= top && point.y < top + height
+}
+
+/// Make `state`'s next frame set its OS window's titlebar proxy icon, which
+/// shows another tab's directory or that of a window `state` left.
+pub(super) fn clear_proxy_icon(state: &mut WindowState) {
+    crate::macos_window::set_represented_url(&state.window, None);
+    state.proxy_icon_cwd = None;
 }
 
 /// Whether a new tab is keyed by its OS window's id rather than a minted
@@ -744,6 +786,49 @@ mod tests {
             ansi.contains(&format!("{bold_waiting}!\u{2039}")),
             "{ansi:?}"
         );
+    }
+
+    #[test]
+    fn the_tab_bar_takes_presses_only_between_the_titlebar_and_the_panes() {
+        let hit = |x, y| in_tab_bar(split_tree::Point::new(x, y), 100, 56, 30);
+        assert!(!hit(150, 0), "on the titlebar");
+        assert!(!hit(150, 55), "on the titlebar's last row");
+        assert!(hit(150, 56));
+        assert!(hit(150, 85));
+        assert!(!hit(150, 86), "on the panes");
+        assert!(!hit(99, 70), "on the sidebar");
+        assert!(!in_tab_bar(split_tree::Point::new(150, 0), 0, 0, 0));
+        assert!(in_tab_bar(split_tree::Point::new(0, 0), 0, 0, 30));
+    }
+
+    #[test]
+    fn a_tab_takes_its_chrome_off_a_window_it_leaves() {
+        let source = include_str!("linux_tabs.rs");
+        let activate = &source[source.find("fn activate_tab(").expect("activate_tab")..];
+        let activate = &activate[..activate.find("\n    }\n").expect("activate_tab")];
+        for call in [
+            "self.drop_ime_composition(prev)",
+            "self.leave_os_window_chrome(prev)",
+            "clear_proxy_icon(state)",
+            "self.mark_sidebar_ax_dirty()",
+        ] {
+            assert!(activate.contains(call), "activate_tab: {call}");
+        }
+        let lifecycle = include_str!("lifecycle.rs");
+        let moved = &lifecycle[lifecycle
+            .find("fn move_shared_tab_to_new_window(")
+            .expect("move_shared_tab_to_new_window")..];
+        let left = moved
+            .find("self.leave_os_window_chrome(tab)")
+            .expect("the moved tab leaves its old window's chrome");
+        let swapped = moved.find("state.window = window.clone()").expect("swap");
+        assert!(left < swapped);
+        let after_swap = &moved[swapped..];
+        let cleared = after_swap
+            .find("clear_proxy_icon(state)")
+            .expect("proxy icon");
+        let shown = after_swap.find("self.activate_tab(tab)").expect("activate");
+        assert!(cleared < shown);
     }
 
     #[test]

@@ -519,6 +519,33 @@ mod tests {
     }
 
     #[test]
+    fn a_group_holds_its_tabs_one_way_from_opening_to_closing() {
+        let source = include_str!("../lifecycle.rs");
+        let body = |name: &str| {
+            let body = &source[source.find(name).expect(name)..];
+            &body[..body.find("\n    }\n").expect(name)]
+        };
+        let spawn = body("fn spawn_tab_with_initial_pane_in_group(");
+        let fresh = spawn.find("GroupChoice::Fresh => {").expect("fresh group");
+        let settled = spawn
+            .find("self.settle_tab_hosting(group)")
+            .expect("settle");
+        let created = spawn.find("self.create_tab_window(").expect("create");
+        assert!(fresh < settled && settled < created);
+
+        let moved = body("fn move_shared_tab_to_new_window(");
+        let inherited = moved
+            .find("self.inherit_tab_hosting(new_group, sidebar::TabHosting::Shared)")
+            .expect("the new group holds its tabs as the old one");
+        assert!(inherited < moved.find("self.create_tab_window(").expect("create"));
+
+        let close = body("fn close_tab(");
+        assert!(close.contains(
+            "self.shared_tab_groups\n            .retain(|group| live_groups.contains(group))"
+        ));
+    }
+
+    #[test]
     fn a_reload_moves_open_tabs_only_off_macos() {
         use TabBarPosition::{Sidebar, Top};
         assert!(reload_moves_open_tabs(false));

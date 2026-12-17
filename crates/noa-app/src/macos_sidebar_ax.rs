@@ -68,6 +68,11 @@ impl SidebarAx {
         if sidebar == self.shown && scale_factor == self.scale_factor {
             return;
         }
+        if sidebar.band.is_none() {
+            self.detach();
+            self.scale_factor = scale_factor;
+            return;
+        }
         #[cfg(target_os = "macos")]
         let synced = imp::sync(&mut self.imp, window, scale_factor, &sidebar, press);
         #[cfg(not(target_os = "macos"))]
@@ -76,6 +81,25 @@ impl SidebarAx {
             self.shown = sidebar;
             self.scale_factor = scale_factor;
         }
+    }
+
+    /// Take the list off the window it hangs from: while the sidebar is
+    /// hidden, and for a tab that leaves the front of an OS window it
+    /// shares, closes, or moves to another window. The next sync with a
+    /// shown sidebar puts it on the tab's window again.
+    pub(crate) fn detach(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(elements) = self.imp.take() {
+            imp::detach(elements);
+        }
+        self.shown = AxSidebar::default();
+        self.scale_factor = 0.0;
+    }
+}
+
+impl Drop for SidebarAx {
+    fn drop(&mut self) {
+        self.detach();
     }
 }
 
@@ -335,6 +359,14 @@ mod imp {
         rows: Vec<Retained<SidebarAxRow>>,
     }
 
+    pub(super) fn detach(elements: Elements) {
+        // SAFETY: main thread (the sidebar is synced or a tab torn down
+        // there); the container is a live NSView, in a superview or not.
+        unsafe {
+            let _: () = msg_send![&*elements.container, removeFromSuperview];
+        }
+    }
+
     /// Post `notification` for `element` (a no-op when AppKit lacks the
     /// constant).
     fn post(element: &AnyObject, notification: *const AnyObject) {
@@ -464,15 +496,10 @@ mod imp {
         if !same_rows {
             let children: Vec<&AnyObject> = rows.iter().map(|row| -> &AnyObject { row }).collect();
             let array = NSArray::from_slice(&children);
-            // SAFETY: NSView's NSAccessibility setters, on the main thread;
-            // the array retains every element. A hidden sidebar leaves the
-            // list empty and out of the tree.
+            // SAFETY: NSView's NSAccessibility setter, on the main thread;
+            // the array retains every element.
             unsafe {
                 let _: () = msg_send![&*elements.container, setAccessibilityChildren: &*array];
-                let _: () = msg_send![
-                    &*elements.container,
-                    setAccessibilityElement: sidebar.band.is_some()
-                ];
             }
         }
         // SAFETY (each `post`): reading AppKit's static notification names.

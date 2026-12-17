@@ -968,10 +968,12 @@ impl App {
         // The window's own floats stay behind (floating-panes L2.3).
         self.rehome_window_floats_before_close(tab);
         self.drop_tab_row(tab);
+        self.leave_os_window_chrome(tab);
         let Some(state) = self.windows.get_mut(&tab) else {
             return;
         };
         state.window = window.clone();
+        linux_tabs::clear_proxy_icon(state);
         state.surface = Arc::new(surface);
         state.surface_config = config;
         state.group = new_group;
@@ -1905,10 +1907,14 @@ impl App {
         {
             self.tab_hosts.remove(&os_window);
         }
-        // The tab bar may just have gone away (one tab left).
+        // The tab bar may just have gone away (one tab left), and the row of
+        // the closed tab leaves the list the tab in front draws, whether or
+        // not its window has focus.
         for sibling in siblings {
             self.relayout_and_resize_window(sibling);
+            self.request_window_redraw(sibling);
         }
+        self.mark_sidebar_ax_dirty();
 
         match outcome {
             TabCloseOutcome::Stale => {}
@@ -2321,7 +2327,7 @@ impl App {
         let Some(window_id) = self
             .focused
             .filter(|id| self.windows.contains_key(id))
-            .or_else(|| self.window_order.last().copied())
+            .or_else(|| self.window_order.last().map(|tab| self.front_tab(*tab)))
             .or_else(|| self.windows.keys().copied().next())
         else {
             event_loop.exit();

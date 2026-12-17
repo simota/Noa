@@ -348,6 +348,8 @@ impl App {
                 state.title_zoom_mark = zoomed;
                 state.title_wait_mark = waiting;
                 state.window.request_redraw();
+                // The sidebar's tab rows are read out by their labels.
+                self.mark_sidebar_ax_dirty();
                 return;
             }
             let label = tab_label(&title, zoomed, waiting);
@@ -361,6 +363,7 @@ impl App {
             state.title = title;
             state.title_zoom_mark = zoomed;
             state.title_wait_mark = waiting;
+            self.mark_sidebar_ax_dirty();
         }
     }
 

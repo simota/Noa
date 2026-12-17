@@ -338,12 +338,12 @@ impl App {
                 continue;
             };
             // A tab behind another in a shared OS window shows no sidebar of
-            // its own; the tab in front speaks for the window.
-            let inset = if state.background_tab {
-                0
-            } else {
-                self.window_sidebar_inset_px(window_id)
-            };
+            // its own (`leave_os_window_chrome`); the tab in front speaks for
+            // the window.
+            if state.background_tab {
+                continue;
+            }
+            let inset = self.window_sidebar_inset_px(window_id);
             if inset != 0 && self.tabs_in_sidebar(window_id) {
                 let (signature, sidebar) = self.tab_rows_ax(window_id, inset);
                 let ax = self.sidebar_ax.entry(window_id).or_default();

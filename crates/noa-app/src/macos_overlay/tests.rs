@@ -5,8 +5,8 @@ use super::model::{
     theme_settings_caret, theme_settings_view_model, title_prompt_caret,
 };
 use super::sync::{
-    confirm_sync_decision, palette_sync_decision, process_monitor_sync_decision,
-    theme_settings_sync_decision, title_prompt_sync_decision,
+    ClearedOverlays, clear_overlays_decision, confirm_sync_decision, palette_sync_decision,
+    process_monitor_sync_decision, theme_settings_sync_decision, title_prompt_sync_decision,
 };
 use crate::theme_settings::{Liveness, ThemeSettings, ThemeSettingsInit, ThemeSettingsMode};
 use noa_render::{CommandPaletteSnapshot, ConfirmDialogSnapshot, PaletteRow};
@@ -970,4 +970,42 @@ fn the_palette_card_stays_inside_a_narrow_pane() {
         &palette_snapshot(0),
     );
     assert_eq!(wide.card_w, PALETTE_WIDTH);
+}
+
+#[test]
+fn clearing_a_tab_that_goes_behind_takes_down_every_card_it_shows_once() {
+    let colors = test_colors();
+    let rect = test_rect();
+    let mut cache = NativeOverlayCache::default();
+    let quit = ConfirmDialogSnapshot {
+        message: "Quit Noa?".to_string(),
+        hint: "Enter: confirm    Esc: cancel".to_string(),
+    };
+    palette_sync_decision(&mut cache, Some((&palette_snapshot(3), rect)), &colors);
+    confirm_sync_decision(&mut cache, Some((&quit, rect)), &colors);
+    title_prompt_sync_decision(&mut cache, Some(("tab", rect)), &colors);
+    cache.toast = Some(1);
+    cache.scratch_badge = Some(2);
+    cache.child_exited = Some(3);
+    assert!(cache.has_modal());
+
+    let cleared = clear_overlays_decision(&mut cache, &colors);
+    assert!(cleared.palette.is_some());
+    assert!(cleared.confirm.is_some());
+    assert!(cleared.title_prompt.is_some());
+    assert_eq!(
+        (cleared.theme_settings, cleared.process_monitor),
+        (None, None)
+    );
+    assert!(cleared.toast && cleared.scratch_badge && cleared.child_exited);
+    assert!(!cache.has_modal());
+    assert_eq!(
+        (cache.toast, cache.scratch_badge, cache.child_exited),
+        (None, None, None)
+    );
+
+    assert_eq!(
+        clear_overlays_decision(&mut cache, &colors),
+        ClearedOverlays::default()
+    );
 }

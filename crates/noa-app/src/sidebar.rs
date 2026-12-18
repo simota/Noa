@@ -18,7 +18,7 @@ use crate::session_store::{
 
 mod tab_rows;
 
-pub use tab_rows::TabRowHit;
+pub use tab_rows::{TabListEntry, TabRowColumns, TabRowHit, tab_entry_span, tab_list_entries};
 
 // All the `SIDEBAR_*`/`CARD_*` metrics below are the design values at scale
 // 1.0, tuned for the sidebar's dedicated small font (≈11.5pt), so cards read
@@ -710,6 +710,16 @@ pub struct CardLines {
     pub remote_unsupported: bool,
 }
 
+/// The name a pane row under its tab shows: the card's rename, else its
+/// shell-driven name. The tab's title is on the tab row above, so it does not
+/// stand in for every pane under it as it does on a card.
+pub fn pane_row_name(card: &SessionCard) -> String {
+    match &card.name_override {
+        Some(_) => card.display_name().to_string(),
+        None => normalize_shell_name(&card.name, &card.cwd, card.branch.as_deref()),
+    }
+}
+
 /// Build a card's display lines from its state and the current wall clock.
 /// `home` (the viewer's home directory, if known) drives the cwd's `~`
 /// abbreviation; a parameter — like `now` — so the formatter stays pure.
@@ -1133,6 +1143,21 @@ mod tests {
         );
         card.name_override = None;
         assert_eq!(card_lines(&card, wall(10, 0), None, None).name, "shell");
+    }
+
+    #[test]
+    fn a_pane_row_is_named_by_its_rename_then_its_shell() {
+        let mut card = sample_card("shell", "/repo", None);
+        assert_eq!(pane_row_name(&card), "shell");
+        card.name_override = Some("my session".to_string());
+        assert_eq!(pane_row_name(&card), "my session");
+        card.name_override = None;
+        card.name = String::new();
+        assert_eq!(
+            pane_row_name(&card),
+            card_lines(&card, wall(10, 0), None, None).name
+        );
+        assert!(!pane_row_name(&card).is_empty());
     }
 
     // The cwd row abbreviates the home directory to `~` and middle-truncates

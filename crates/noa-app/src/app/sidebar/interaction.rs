@@ -448,7 +448,8 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return false;
         };
-        let next = (state.sidebar_scroll as i64 + delta).max(0) as u32;
+        let shown = crate::sidebar::clamp_scroll(state.sidebar_scroll, content_h, viewport_h);
+        let next = (shown as i64 + delta).max(0) as u32;
         state.sidebar_scroll = crate::sidebar::clamp_scroll(next, content_h, viewport_h);
         state.window.request_redraw();
         self.mark_sidebar_ax_dirty();

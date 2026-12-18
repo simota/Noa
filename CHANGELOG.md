@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A tab with several panes in the sidebar's tab list
+  (`tab-bar-position = sidebar`) shows its pane count and a `▸` mark;
+  clicking the mark lists the tab's panes under it, and clicking a pane row
+  brings that tab forward with the pane focused.
+
 ## [0.9.40] - 2026-12-17
 
 A window's tabs can be listed in the sidebar instead of a tab bar, on

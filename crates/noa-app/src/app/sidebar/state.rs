@@ -413,6 +413,7 @@ impl App {
                         let lines = card_lines(card, now, home.as_deref(), tab_title.as_deref());
                         Some(crate::macos_sidebar_ax::AxCard {
                             id: rects.id,
+                            tab_row: false,
                             label: sidebar_card_ax_label(card, &lines),
                             selected: rects.id == selected,
                             rect: rects.bounds,

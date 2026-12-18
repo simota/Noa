@@ -211,6 +211,8 @@ pub struct App {
     /// The macOS groups whose tabs share one OS window, fixed when the group
     /// opens (`sidebar::tabs::TabHosting`). Off macOS every group does.
     shared_tab_groups: HashSet<WindowGroupId>,
+    /// The tabs whose panes the sidebar's tab list shows under them.
+    sidebar_expanded_tabs: HashSet<WindowId>,
     sent_ime_cursor_areas: SentImeCursorAreas,
     /// Counter behind the synthetic `WindowId`s minted for in-window tabs.
     next_tab_id: u64,
@@ -915,6 +917,7 @@ impl App {
             window_order: Vec::new(),
             tab_hosts: HashMap::new(),
             shared_tab_groups: HashSet::new(),
+            sidebar_expanded_tabs: HashSet::new(),
             sent_ime_cursor_areas: SentImeCursorAreas::default(),
             next_tab_id: 0,
             overview_window: None,

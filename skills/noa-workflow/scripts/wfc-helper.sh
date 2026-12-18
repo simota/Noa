@@ -11,6 +11,12 @@ Usage:
   wfc-helper.sh make-start   --status-file FILE --objective TEXT --out FILE [--request-id ID]
   wfc-helper.sh make-approve --status-file FILE --node NODE_ID --out FILE [--request-id ID]
   wfc-helper.sh make-answer  --status-file FILE --node NODE_ID --answer TEXT --out FILE [--request-id ID]
+  wfc-helper.sh make-pause     --status-file FILE --out FILE [--request-id ID]
+  wfc-helper.sh make-resume    --status-file FILE --out FILE [--request-id ID]
+  wfc-helper.sh make-cancel    --status-file FILE --out FILE [--request-id ID]
+  wfc-helper.sh make-repair    --status-file FILE --out FILE [--request-id ID]
+  wfc-helper.sh make-retry     --status-file FILE --node NODE_ID --out FILE [--request-id ID]
+  wfc-helper.sh make-reconcile --status-file FILE --node NODE_ID --out FILE [--request-id ID]
   wfc-helper.sh submit       --repo REPO --file REQ_JSON
 
 Deterministic helper for Noa workflow-control.
@@ -308,6 +314,52 @@ cmd_make_answer() {
   printf '%s\t%s\n' "$rid" "$out"
 }
 
+# Run-level intents (pause, resume, cancel, repair) carry no fields; retry and
+# reconcile name one stage. All need a current run in the status snapshot.
+cmd_make_run_intent() {
+  kind=$1
+  shift
+  status_file=''
+  node=''
+  out=''
+  rid=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --status-file) status_file=$2; shift 2 ;;
+      --node) node=$2; shift 2 ;;
+      --out) out=$2; shift 2 ;;
+      --request-id) rid=$2; shift 2 ;;
+      -h | --help) usage; exit 0 ;;
+      *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+  done
+  [ -f "$status_file" ] || { echo "error: --status-file not found" >&2; exit 2; }
+  [ -n "$out" ] || { echo "error: --out is required" >&2; exit 2; }
+  case $kind in
+    retry | reconcile) [ -n "$node" ] || { echo "error: --node is required for $kind" >&2; exit 2; } ;;
+    *) [ -z "$node" ] || { echo "error: --node is not accepted for $kind" >&2; exit 2; } ;;
+  esac
+  [ -n "$rid" ] || rid=$(gen_request_id "$kind")
+  validate_request_id "$rid"
+
+  json=$(jq --arg id "$rid" --arg kind "$kind" --arg node "$node" '
+    if .view.run == null then error("no active run in status")
+    elif $node != "" and (.view.run.nodes[$node] // null) == null then error("node not found: " + $node)
+    else
+      {
+        schema_version: 1,
+        request_id: $id,
+        expected_version: .view.version,
+        expected_run_id: .view.run.id,
+        expected_planning_id: (.view.planning.id // null),
+        intent: (if $node == "" then {kind: $kind} else {kind: $kind, node_id: $node} end)
+      }
+    end
+  ' "$status_file")
+  write_atomic "$out" "$json"
+  printf '%s\t%s\n' "$rid" "$out"
+}
+
 cmd_submit() {
   repo= file=
   while [ $# -gt 0 ]; do
@@ -340,6 +392,12 @@ case $sub in
   make-start) cmd_make_start "$@" ;;
   make-approve) cmd_make_approve "$@" ;;
   make-answer) cmd_make_answer "$@" ;;
+  make-pause) cmd_make_run_intent pause "$@" ;;
+  make-resume) cmd_make_run_intent resume "$@" ;;
+  make-cancel) cmd_make_run_intent cancel "$@" ;;
+  make-repair) cmd_make_run_intent repair "$@" ;;
+  make-retry) cmd_make_run_intent retry "$@" ;;
+  make-reconcile) cmd_make_run_intent reconcile "$@" ;;
   submit) cmd_submit "$@" ;;
   -h | --help) usage ;;
   *) echo "unknown subcommand: $sub" >&2; usage >&2; exit 2 ;;

@@ -152,6 +152,23 @@ retry/dedup rules, see [reference.md](reference.md#board-timeline).
 Exit 2 = timeout/interrupted: inspect `noa ls --children` (check `agent.state`/
 `agent.seq`, not `busy`) and `noa read PANE`, then resume with `--after` or close.
 
+## Dashboard equivalents
+
+The Agent Dashboard widget's views, from the shell:
+
+| Dashboard | Shell |
+|---|---|
+| 要対応 (approval, input, failed) | `noa status` lines with `state` `permission`/`input`/`error` or a non-zero `exit.code`; `noa ls --children` for live `agent.state` |
+| 現在 / 終了 | `noa status` (live workers first, `gone:true` journaled ones last) |
+| Screen tail / result | `noa read PANE` / `noa result PANE` (works for closed workers too) |
+| Send / end / bulk-close | `noa send PANE --enter …` / `noa close PANE` / `noa close --children` |
+| 差分を見る | `repo.sh changes\|diff --worktree "<status .worktree>"` (noa-repo-browser skill) |
+| Hand-off report | Per chosen worker: label, branch, `lastOutcome`, `ahead`/`dirty` from `noa status`, then its `noa result PANE` |
+
+Workers you did not spawn need `--any-pane`, only for panes the human names.
+Focusing a pane or opening the approval screen is GUI-only: tell the human
+which pane needs them.
+
 ## Unattended mode ("Running without the human")
 
 Only when the human explicitly authorized unattended execution, and **only for

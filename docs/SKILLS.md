@@ -2,7 +2,9 @@
 
 `skills/` holds agent skills that teach Claude Code, Codex and agy how to use
 Noa: orchestrate worker panes, run a goal unattended, drive Workflow, work with
-repository tasks, and open or build repository widgets. Each skill is a
+repository tasks, open or build repository widgets, and do from the shell what
+the Tasks, Review, Verify, Competition, Discussion, Repo Browser, Agent Usage
+and Scaffold widgets do. Each skill is a
 directory with a `SKILL.md`, whose `description` tells the agent when to load
 it, and the reference files it reads on demand.
 
@@ -72,7 +74,14 @@ are listed there too, e.g. 並列で or タスクに積んで).
 | `noa-orchestration` | Delegates work to worker panes running Claude Code, Codex, agy or a plain command, each on a model tier sized to its task, optionally in its own git worktree, and checks their reports. The workers appear on the board, most urgent first | A Noa pane with the control server |
 | `noa-factory` | Runs a goal to completion as a design → implement → review → verify loop, delegating every step to [Workflow](WORKFLOW.md) runs driven by `workflow-control` and merging only what passes. Can run unattended | `workflow-control` ([BOT.md](BOT.md)), Noa's server, a signed-in agent CLI, and `noa-workflow` installed |
 | `noa-workflow` | Starts and follows a [Workflow](WORKFLOW.md) run (plan → implement → review → verify → approval → draft PR) through the headless `workflow-control` CLI. Acting as the bot, it approves the draft-PR gate and answers agent waits itself | `workflow-control` ([BOT.md](BOT.md)), Noa's server, a signed-in agent CLI and an authenticated `gh` |
-| `noa-tasks` | Lists, creates, takes and reports on a repository's tasks: local tasks in `.noa/tasks/*.md` together with its open GitHub issues, as the Tasks widget shows them ([TASKS.md](TASKS.md)). GitHub is read only | `gh` for issues; local tasks work without it |
+| `noa-tasks` | Lists, creates, edits, closes, reopens and runs a repository's tasks: local tasks in `.noa/tasks/*.md` together with its GitHub issues, as the Tasks widget shows them ([TASKS.md](TASKS.md)). Starts an agent on a task in its own worktree as the widget's 実行 does, hands a task to Workflow, drives `tasks-intake`, and breaks a goal into tasks. GitHub is read only | `gh` for issues; `python3` for `start`, `handoff` and `props`; a Noa pane for `start` |
+| `noa-review` | Runs a multi-agent code review as the Review widget does: reviewer workers with lenses, a lead that consolidates rounds into a verdict and `report.md`, re-review of earlier findings, and a fix request | A Noa pane with the control server |
+| `noa-verify` | Verifies a change against acceptance criteria as the Verify widget does: a judge drafts criteria, verifier workers collect evidence in their own worktrees, the judge rules under the evidence standard, and a fix request follows failures | A Noa pane with the control server |
+| `noa-competition` | Runs a multi-round competition as the Competition widget does: contestants build the same deliverable, 1–3 judges score each round, a panel combines scores, and the winner can be adopted | A Noa pane with the control server; the `competition` helper for snapshot checks |
+| `noa-discussion` | Runs a moderated discussion as the Discussion widget does: panelists answer the moderator round by round, issues, stances, minutes and debates are tracked, and the conclusion can be implemented or saved as tasks | A Noa pane with the control server |
+| `noa-repo-browser` | Shows worktrees, changed files, diffs, commits not in the base, files edited in two worktrees at once and predicted merge conflicts as the Repo Browser does, and quotes lines into a prompt for a worker | `git` (2.38 or later for conflicts); a Noa pane only to send the quote |
+| `noa-agent-usage` | Reports agent usage (tokens, cost, sessions, turns, tools, skills) per agent, model and project with the change against the previous period, and the last recorded rate-limit windows, as the Agent Usage widget does | The `agent-usage` helper; no server |
+| `noa-scaffold` | Checks a repository's six setup areas, registers assets and records lifecycle decisions in `dev/scaffold/registry.json`, runs the widget-registration checker, and creates a setup task, as the Scaffold widget does | `python3`; no server |
 | `noa-widgets` | Opens, updates and closes [repository widgets](REPOSITORY_WIDGETS.md) and handles their button events through `Noa +ctl widget` | The control server for live widgets; schema, validate and preview work offline |
 | `noa-widget-creator` | Creates or edits a repository widget's `widget.json`, data schema, fixtures and action docs, then validates and previews it offline | A `Noa` executable; no server |
 

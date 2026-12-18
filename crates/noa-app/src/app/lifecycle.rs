@@ -1966,6 +1966,8 @@ impl App {
             .retain(|group| live_groups.contains(group));
         self.shared_tab_groups
             .retain(|group| live_groups.contains(group));
+        self.sidebar_expanded_tabs
+            .retain(|tab| self.windows.contains_key(tab));
         // A closed window may have been the only one showing a sidebar.
         self.refresh_sidebar_visible_gate();
         self.persist_session();

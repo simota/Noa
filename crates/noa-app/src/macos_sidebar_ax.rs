@@ -18,6 +18,9 @@ use crate::split_tree::Rect;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AxCard {
     pub(crate) id: SessionCardId,
+    /// A tab's own row in the sidebar's tab list. Its `id` is its focused
+    /// pane's card, which that pane's row under the expanded tab also has.
+    pub(crate) tab_row: bool,
     pub(crate) label: String,
     /// The window's current session.
     pub(crate) selected: bool,
@@ -187,7 +190,7 @@ mod imp {
     /// so a row that stays in the sidebar stays the same object.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Press {
-        Card(SessionCardId),
+        Card { id: SessionCardId, tab_row: bool },
         NewSession,
     }
 
@@ -310,7 +313,7 @@ mod imp {
             fn perform_press(&self) -> bool {
                 let state = self.ivars().borrow();
                 let event = match state.press {
-                    Press::Card(id) => UserEvent::SidebarFocusCard(id),
+                    Press::Card { id, .. } => UserEvent::SidebarFocusCard(id),
                     Press::NewSession => UserEvent::AppCommand(AppCommand::NewTab),
                 };
                 state.proxy.send_event(event).is_ok()
@@ -437,7 +440,10 @@ mod imp {
                     card.label.clone(),
                     card.selected,
                     card.rect,
-                    Press::Card(card.id),
+                    Press::Card {
+                        id: card.id,
+                        tab_row: card.tab_row,
+                    },
                 ));
             }
         }

@@ -1,11 +1,34 @@
 //! `tab-bar-position = sidebar`: the sidebar lists the window's tabs, one row
 //! each, in place of the session cards and of the in-window tab bar
-//! (`linux_tabs`), whose labels, order and press behaviour it keeps.
+//! (`linux_tabs`), whose labels, order and press behaviour it keeps. A tab
+//! with several panes can be expanded to list its panes under it.
 
 use super::model::{px_to_cell, waiting_cue_run, window_run};
 use super::*;
 use crate::app::linux_tabs::BarTab;
-use crate::sidebar::TabRowHit;
+use crate::sidebar::{TabListEntry, TabRowColumns, TabRowHit};
+
+/// The rows a window's sidebar lists: its tabs in tab order, each with its
+/// split panes in tree order, and the rows they make.
+pub(in crate::app) struct TabList {
+    pub(in crate::app) tabs: Vec<WindowId>,
+    pub(in crate::app) panes: Vec<Vec<PaneId>>,
+    pub(in crate::app) entries: Vec<TabListEntry>,
+}
+
+impl TabList {
+    fn tab_span(&self, tab: WindowId) -> Option<(usize, usize)> {
+        let index = self.tabs.iter().position(|id| *id == tab)?;
+        crate::sidebar::tab_entry_span(&self.entries, index)
+    }
+}
+
+/// One pane row as the list shows it.
+struct PaneRow {
+    label: String,
+    waiting: bool,
+    focused: bool,
+}
 
 /// How a logical window holds its tabs. Fixed when the window opens: an
 /// NSWindow that joined a native tab group keeps AppKit's tab bar for good
@@ -146,10 +169,70 @@ impl App {
         self.refresh_sidebar_visible_gate();
     }
 
+    /// The rows `window_id`'s sidebar lists while it lists tabs.
+    pub(in crate::app) fn tab_list(&self, window_id: WindowId) -> TabList {
+        let tabs = self.tab_siblings(window_id);
+        let panes: Vec<Vec<PaneId>> = tabs
+            .iter()
+            .map(|tab| self.overview_pane_ids_for_window(*tab))
+            .collect();
+        let counts: Vec<usize> = panes.iter().map(Vec::len).collect();
+        let expanded: Vec<bool> = tabs
+            .iter()
+            .map(|tab| self.sidebar_expanded_tabs.contains(tab))
+            .collect();
+        let entries = crate::sidebar::tab_list_entries(&counts, &expanded);
+        TabList {
+            tabs,
+            panes,
+            entries,
+        }
+    }
+
+    /// Show or hide `tab`'s pane rows under it in its window's sidebar,
+    /// keeping each sibling's scroll within the list's new length.
+    pub(in crate::app) fn toggle_tab_panes(&mut self, tab: WindowId) {
+        if !self.sidebar_expanded_tabs.remove(&tab) {
+            self.sidebar_expanded_tabs.insert(tab);
+        }
+        let list = self.tab_list(tab);
+        for id in list.tabs.iter().copied() {
+            if !self.tabs_in_sidebar(id) {
+                continue;
+            }
+            let bounds = self.sidebar_layout_bounds(id, self.window_sidebar_inset_px(id));
+            let metrics = self.sidebar_metrics(id);
+            if let Some(state) = self.windows.get_mut(&id) {
+                state.sidebar_scroll =
+                    metrics.scroll_within_rows(bounds, list.entries.len(), state.sidebar_scroll);
+            }
+        }
+        self.mark_sidebar_ax_dirty();
+        if let Some(state) = self.windows.get(&tab) {
+            state.window.request_redraw();
+        }
+    }
+
+    fn pane_row(&self, tab: WindowId, pane: PaneId) -> PaneRow {
+        let card = self.session_store.get(&Self::session_card_id(tab, pane));
+        let label = card
+            .map(crate::sidebar::pane_row_name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Noa".to_string());
+        PaneRow {
+            label,
+            waiting: card.is_some_and(|card| card.agent_needs_attention()),
+            focused: self
+                .windows
+                .get(&tab)
+                .is_some_and(|state| state.split_focus() == pane),
+        }
+    }
+
     /// How many rows `window_id`'s sidebar scrolls over.
     pub(in crate::app) fn sidebar_row_count(&self, window_id: WindowId) -> usize {
         if self.tabs_in_sidebar(window_id) {
-            self.tab_siblings(window_id).len()
+            self.tab_list(window_id).entries.len()
         } else {
             self.sidebar_card_ids(window_id).len()
         }
@@ -162,15 +245,15 @@ impl App {
         if !self.tabs_in_sidebar(tab) {
             return;
         }
-        let siblings = self.tab_siblings(tab);
-        let Some(index) = siblings.iter().position(|id| *id == tab) else {
+        let list = self.tab_list(tab);
+        let Some((index, _)) = list.tab_span(tab) else {
             return;
         };
         let bounds = self.sidebar_layout_bounds(tab, self.window_sidebar_inset_px(tab));
         let metrics = self.sidebar_metrics(tab);
         if let Some(state) = self.windows.get_mut(&tab) {
             state.sidebar_scroll =
-                metrics.scroll_to_show(bounds, siblings.len(), index, state.sidebar_scroll);
+                metrics.scroll_to_show(bounds, list.entries.len(), index, state.sidebar_scroll);
         }
     }
 
@@ -184,19 +267,24 @@ impl App {
     /// `tab` is about to leave its window: keep the other rows its sidebar
     /// shows on screen.
     pub(in crate::app) fn drop_tab_row(&mut self, tab: WindowId) {
-        let siblings = self.tab_siblings(tab);
-        let Some(index) = siblings.iter().position(|id| *id == tab) else {
+        let list = self.tab_list(tab);
+        let Some((index, rows)) = list.tab_span(tab) else {
             return;
         };
-        for id in siblings.iter().copied().filter(|id| *id != tab) {
+        for id in list.tabs.iter().copied().filter(|id| *id != tab) {
             if !self.tabs_in_sidebar(id) {
                 continue;
             }
             let bounds = self.sidebar_layout_bounds(id, self.window_sidebar_inset_px(id));
             let metrics = self.sidebar_metrics(id);
             if let Some(state) = self.windows.get_mut(&id) {
-                state.sidebar_scroll =
-                    metrics.scroll_without_row(bounds, siblings.len(), index, state.sidebar_scroll);
+                state.sidebar_scroll = metrics.scroll_without_rows(
+                    bounds,
+                    list.entries.len(),
+                    index,
+                    rows,
+                    state.sidebar_scroll,
+                );
             }
         }
     }
@@ -210,7 +298,7 @@ impl App {
         let bounds = self.sidebar_layout_bounds(window_id, self.window_sidebar_inset_px(window_id));
         self.sidebar_metrics(window_id).tab_row_hit(
             bounds,
-            self.tab_siblings(window_id).len(),
+            &self.tab_list(window_id).entries,
             state.sidebar_scroll,
             point,
         )
@@ -233,6 +321,20 @@ impl App {
             Some(TabRowHit::Close(index)) => {
                 if let Some(tab) = tab_at(self, index) {
                     self.request_close_tab(event_loop, tab);
+                }
+            }
+            Some(TabRowHit::ToggleExpanded(index)) => {
+                if let Some(tab) = tab_at(self, index) {
+                    self.toggle_tab_panes(tab);
+                }
+            }
+            Some(TabRowHit::SelectPane { tab, pane }) => {
+                let list = self.tab_list(window_id);
+                if let (Some(&tab), Some(&pane)) = (
+                    list.tabs.get(tab),
+                    list.panes.get(tab).and_then(|panes| panes.get(pane)),
+                ) {
+                    self.focus_session_card(Self::session_card_id(tab, pane));
                 }
             }
             Some(TabRowHit::NewTab) => self.open_tab_from_sidebar(event_loop),
@@ -258,28 +360,60 @@ impl App {
             .windows
             .get(&window_id)
             .map_or(0, |state| state.sidebar_scroll);
-        let siblings = self.tab_siblings(window_id);
-        let tabs = self.bar_tabs(&siblings);
-        let cards: Vec<SessionCardId> = siblings
+        let list = self.tab_list(window_id);
+        let tabs = self.bar_tabs(&list.tabs);
+        let entries: Vec<(SessionCardId, String, bool)> = list
+            .entries
             .iter()
-            .map(|tab| Self::session_card_id(*tab, self.windows[tab].focused_pane))
+            .map(|entry| match *entry {
+                TabListEntry::Tab { tab, .. } => {
+                    let id = list.tabs[tab];
+                    (
+                        Self::session_card_id(id, self.windows[&id].focused_pane),
+                        tabs[tab].title.clone(),
+                        id == window_id,
+                    )
+                }
+                TabListEntry::Pane { tab, pane } => {
+                    let id = list.tabs[tab];
+                    let pane = list.panes[tab][pane];
+                    let row = self.pane_row(id, pane);
+                    (
+                        Self::session_card_id(id, pane),
+                        row.label,
+                        id == window_id && row.focused,
+                    )
+                }
+            })
             .collect();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (inset, scroll, height, window_id).hash(&mut hasher);
-        for (card, tab) in cards.iter().zip(&tabs) {
-            (card.window_id.0, card.pane_id.get(), &tab.title).hash(&mut hasher);
+        for (entry, (card, label, selected)) in list.entries.iter().zip(&entries) {
+            let tab_row = matches!(entry, TabListEntry::Tab { .. });
+            (
+                card.window_id.0,
+                card.pane_id.get(),
+                tab_row,
+                label,
+                selected,
+            )
+                .hash(&mut hasher);
         }
         let bounds = self.sidebar_layout_bounds(window_id, inset);
         let metrics = self.sidebar_metrics(window_id);
         let rows = metrics
-            .tab_rows(bounds, siblings.len(), scroll)
+            .tab_rows(bounds, entries.len(), scroll)
             .into_iter()
             .filter(|row| row.bounds.h > 0)
-            .map(|row| crate::macos_sidebar_ax::AxCard {
-                id: cards[row.index],
-                label: tabs[row.index].title.clone(),
-                selected: siblings[row.index] == window_id,
-                rect: row.bounds,
+            .map(|row| {
+                let (id, label, selected) = entries[row.index].clone();
+                crate::macos_sidebar_ax::AxCard {
+                    id,
+                    tab_row: matches!(list.entries[row.index], TabListEntry::Tab { .. }),
+                    label,
+                    selected,
+                    rect: row.bounds,
+                }
             })
             .collect();
         let sidebar = crate::macos_sidebar_ax::AxSidebar {
@@ -310,12 +444,19 @@ impl App {
         let grid =
             grid_size_for_pane_rect(PaneRectApp::new(0, 0, inset, height), font, self.padding);
         let bounds = self.sidebar_layout_bounds(window_id, inset);
-        let siblings = self.tab_siblings(window_id);
-        let tabs = self.bar_tabs(&siblings);
+        let list = self.tab_list(window_id);
+        let tabs = self.bar_tabs(&list.tabs);
         let panel_bg = active_theme(&gpu.theme, &gpu.preview_theme).default_bg;
         let ink = SidebarInk::on(panel_bg);
 
-        let waiting: Vec<bool> = tabs.iter().map(|tab| tab.waiting).collect();
+        let waiting: Vec<bool> = list
+            .entries
+            .iter()
+            .map(|entry| match *entry {
+                TabListEntry::Tab { tab, .. } => tabs[tab].waiting,
+                TabListEntry::Pane { .. } => false,
+            })
+            .collect();
         let hidden = metrics.waiting_tab_rows_out_of_view(bounds, &waiting, state.sidebar_scroll);
         let toolbar = metrics.bands(bounds).toolbar;
         let new_button = metrics.new_button_rect(toolbar);
@@ -339,11 +480,45 @@ impl App {
             self.padding,
         );
         let row_cell = CellPlacement::new(font, self.padding, row_grid);
+        let to_cell = |x| row_cell.at(x, texture.text_y);
         let cards = metrics
-            .tab_rows(bounds, tabs.len(), state.sidebar_scroll)
+            .tab_rows(bounds, list.entries.len(), state.sidebar_scroll)
             .into_iter()
             .map(|row| {
-                let front = siblings[row.index] == window_id;
+                let entry = list.entries[row.index];
+                let (front, runs) = match entry {
+                    TabListEntry::Tab {
+                        tab,
+                        panes,
+                        expanded,
+                    } => {
+                        let front = list.tabs[tab] == window_id;
+                        let disclosure = entry.discloses().then_some((panes, expanded));
+                        let columns = metrics.tab_row_columns(inset, disclosure.is_some());
+                        let runs = tab_row_runs(
+                            &tabs[tab],
+                            front,
+                            disclosure,
+                            columns,
+                            &to_cell,
+                            font.cell_w,
+                            &ink,
+                        );
+                        (front, runs)
+                    }
+                    TabListEntry::Pane { tab, pane } => {
+                        let id = list.tabs[tab];
+                        let pane = self.pane_row(id, list.panes[tab][pane]);
+                        let runs = pane_row_runs(
+                            &pane,
+                            id == window_id,
+                            metrics.pane_row_title(inset),
+                            &to_cell,
+                            &ink,
+                        );
+                        (false, runs)
+                    }
+                };
                 SidebarCardDraw {
                     rect: row.bounds,
                     grid: row_grid,
@@ -357,14 +532,7 @@ impl App {
                     attention: false,
                     status_rail: None,
                     progress_bar: None,
-                    runs: tab_row_runs(
-                        &tabs[row.index],
-                        front,
-                        metrics.tab_row_columns(inset),
-                        &|x| row_cell.at(x, texture.text_y),
-                        font.cell_w,
-                        &ink,
-                    ),
+                    runs,
                     src_uv: texture.slice(row.cut_top, row.bounds.h),
                 }
             })
@@ -454,16 +622,30 @@ impl TabRowTexture {
     }
 }
 
+/// The mark that expands a collapsed tab of `panes` panes or collapses an
+/// expanded one.
+fn disclosure_mark(panes: usize, expanded: bool) -> String {
+    format!("{panes}{}", if expanded { '▾' } else { '▸' })
+}
+
 /// One row's text: the label the top tab bar would show, cut with `…` before
-/// the close mark. The front tab is bold, a waiting one bold in red.
+/// the expand mark of a tab with several panes (`disclosure`, its pane count
+/// and whether it is expanded) and the close mark. The front tab is bold, a
+/// waiting one bold in red.
 fn tab_row_runs(
     tab: &BarTab,
     front: bool,
-    ((title_x, title_w), (close_x, close_w)): ((u32, u32), (u32, u32)),
+    disclosure: Option<(usize, bool)>,
+    columns: TabRowColumns,
     to_cell: &impl Fn(u32) -> (u16, u16),
     cell_w: f32,
     ink: &SidebarInk,
 ) -> Vec<SidebarTextRun> {
+    let TabRowColumns {
+        title: (title_x, title_w),
+        disclose: (disclose_x, disclose_w),
+        close: (close_x, close_w),
+    } = columns;
     let title_fg = match (tab.waiting, front) {
         (true, _) => ink.red,
         (false, true) => ink.fg,
@@ -480,12 +662,48 @@ fn tab_row_runs(
     )
     .into_iter()
     .collect();
+    if let Some((panes, expanded)) = disclosure
+        && disclose_w > 0
+    {
+        let mark = disclosure_mark(panes, expanded);
+        let mark_w = cell_w * mark.chars().count() as f32;
+        let mark_x = disclose_x + (disclose_w as f32 - mark_w).max(0.0) as u32 / 2;
+        let (col, row) = to_cell(mark_x);
+        runs.push(SidebarTextRun::new(col, row, mark, ink.dim));
+    }
     if close_w > 0 {
         let mark_x = close_x + (close_w as f32 - cell_w).max(0.0) as u32 / 2;
         let (col, row) = to_cell(mark_x);
         runs.push(SidebarTextRun::new(col, row, "×".to_string(), ink.dim));
     }
     runs
+}
+
+/// A pane row's text, indented under its tab. The pane that has focus in the
+/// front tab is bold, a waiting one bold in red.
+fn pane_row_runs(
+    pane: &PaneRow,
+    in_front_tab: bool,
+    (title_x, title_w): (u32, u32),
+    to_cell: &impl Fn(u32) -> (u16, u16),
+    ink: &SidebarInk,
+) -> Vec<SidebarTextRun> {
+    let current = in_front_tab && pane.focused;
+    let fg = match (pane.waiting, current) {
+        (true, _) => ink.red,
+        (false, true) => ink.fg,
+        (false, false) => ink.dim,
+    };
+    let label: String = pane.label.chars().filter(|c| !c.is_control()).collect();
+    window_run(
+        &|x: u32, _: u32| to_cell(x),
+        SidebarRect::new(title_x, 0, title_w, 1),
+        label,
+        fg,
+        current || pane.waiting,
+    )
+    .into_iter()
+    .collect()
 }
 
 #[cfg(test)]
@@ -612,7 +830,12 @@ mod tests {
                 waiting,
             };
             let to_cell = |x: u32| ((x / 10) as u16, 1);
-            tab_row_runs(&tab, front, ((10, 150), (160, 40)), &to_cell, 10.0, &ink)
+            let columns = TabRowColumns {
+                title: (10, 150),
+                disclose: (160, 0),
+                close: (160, 40),
+            };
+            tab_row_runs(&tab, front, None, columns, &to_cell, 10.0, &ink)
         };
         let resting = runs("a long title that\x1b cannot fit", false, false);
         assert_eq!(resting[0].text, "a long title t\u{2026}");
@@ -623,6 +846,54 @@ mod tests {
         assert_eq!((front.fg, front.bold), (ink.fg, true));
         let waiting = &runs("! claude", true, false)[0];
         assert_eq!((waiting.fg, waiting.bold), (ink.red, true));
+    }
+
+    #[test]
+    fn a_tab_with_several_panes_shows_its_count_and_whether_it_is_open() {
+        let ink = SidebarInk::on(Rgb::new(0, 0, 0));
+        let tab = BarTab {
+            title: "a long title that cannot fit".to_string(),
+            waiting: false,
+        };
+        let columns = TabRowColumns {
+            title: (10, 120),
+            disclose: (130, 30),
+            close: (160, 40),
+        };
+        let to_cell = |x: u32| ((x / 10) as u16, 1);
+        let runs = |disclosure| tab_row_runs(&tab, true, disclosure, columns, &to_cell, 10.0, &ink);
+        let collapsed = runs(Some((3, false)));
+        assert_eq!(collapsed[0].text, "a long titl\u{2026}");
+        assert_eq!((collapsed[1].text.as_str(), collapsed[1].col), ("3▸", 13));
+        assert_eq!(collapsed[1].fg, ink.dim);
+        assert_eq!(collapsed[2].text, "×");
+        assert_eq!(runs(Some((12, true)))[1].text, "12▾");
+        assert_eq!(runs(None).len(), 2);
+    }
+
+    #[test]
+    fn a_pane_row_marks_the_focused_pane_of_the_front_tab() {
+        let ink = SidebarInk::on(Rgb::new(0, 0, 0));
+        let to_cell = |x: u32| ((x / 10) as u16, 1);
+        let runs = |label: &str, waiting, focused, in_front_tab| {
+            let pane = PaneRow {
+                label: label.to_string(),
+                waiting,
+                focused,
+            };
+            pane_row_runs(&pane, in_front_tab, (30, 60), &to_cell, &ink)
+        };
+        let current = &runs("vim", false, true, true)[0];
+        assert_eq!((current.col, current.text.as_str()), (3, "vim"));
+        assert_eq!((current.fg, current.bold), (ink.fg, true));
+        let behind = &runs("vim", false, true, false)[0];
+        assert_eq!((behind.fg, behind.bold), (ink.dim, false));
+        let waiting = &runs("claude", true, false, false)[0];
+        assert_eq!((waiting.fg, waiting.bold), (ink.red, true));
+        assert_eq!(
+            runs("a pane named too long", false, false, true)[0].text,
+            "a pan\u{2026}"
+        );
     }
 
     #[test]
@@ -671,6 +942,34 @@ mod tests {
         ] {
             assert!(reveals(source, name), "{name}");
         }
+    }
+
+    #[test]
+    fn folding_a_tab_keeps_every_sibling_scroll_within_the_shorter_list() {
+        let source = include_str!("tabs.rs");
+        let body = &source[source
+            .find("fn toggle_tab_panes(")
+            .expect("toggle_tab_panes")..];
+        let body = &body[..body.find("\n    }\n").expect("toggle_tab_panes")];
+        let toggled = body.find("self.sidebar_expanded_tabs").expect("toggle");
+        let kept = body
+            .find("scroll_within_rows(")
+            .expect("the siblings' scroll is clamped to the new row count");
+        assert!(toggled < kept);
+        assert!(body.contains("for id in list.tabs"));
+    }
+
+    #[test]
+    fn the_wheel_turns_from_the_offset_the_shorter_list_shows() {
+        let source = include_str!("interaction.rs");
+        let body = &source[source
+            .find("fn handle_sidebar_wheel(")
+            .expect("handle_sidebar_wheel")..];
+        let body = &body[..body.find("\n    }\n").expect("handle_sidebar_wheel")];
+        let shown = body
+            .find("clamp_scroll(state.sidebar_scroll, content_h, viewport_h)")
+            .expect("a pane closing shortens the list without touching the stored offset");
+        assert!(shown < body.find("+ delta").expect("delta"));
     }
 
     #[test]

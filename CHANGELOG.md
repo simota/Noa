@@ -7,19 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.41] - 2026-12-19
+
+The sidebar's tab list reaches the panes inside a tab, agents can do from
+the shell what the widgets do, and a repository's Workflow runs share one
+board.
+
 ### Added
 
 - A tab with several panes in the sidebar's tab list
   (`tab-bar-position = sidebar`) shows its pane count and a `▸` mark;
   clicking the mark lists the tab's panes under it, and clicking a pane row
-  brings that tab forward with the pane focused.
+  brings that tab forward with the pane focused. (#374)
+- Skills let an agent in a Noa pane do what the Review, Verify, Competition,
+  Discussion, Repo Browser, Agent Usage and Scaffold widgets do:
+  `noa-review`, `noa-verify`, `noa-competition`, `noa-discussion`,
+  `noa-repo-browser`, `noa-agent-usage` and `noa-scaffold`. `noa-tasks` can
+  also edit, reopen and start tasks, and `noa-workflow` can pause, resume,
+  cancel and retry runs. (#373)
 
 ### Fixed
 
 - Workflow runs of one repository show their agents on one board: its
   worktrees (`noa-factory`'s lanes), the planner and a restarted controller
   reuse the open board instead of each opening a tab of its own. A second
-  board opens only while the first holds its 20 agents.
+  board opens only while the first holds its 20 agents. (#375)
+- A Workflow stage that fails before its agent starts can be retried. (#375)
+- The first wheel turn up in the sidebar is no longer swallowed after its
+  list shrinks. (#374)
 
 ## [0.9.40] - 2026-12-17
 

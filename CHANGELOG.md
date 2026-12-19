@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clicking the mark lists the tab's panes under it, and clicking a pane row
   brings that tab forward with the pane focused.
 
+### Fixed
+
+- Workflow runs of one repository show their agents on one board: its
+  worktrees (`noa-factory`'s lanes), the planner and a restarted controller
+  reuse the open board instead of each opening a tab of its own. A second
+  board opens only while the first holds its 20 agents.
+
 ## [0.9.40] - 2026-12-17
 
 A window's tabs can be listed in the sidebar instead of a tab bar, on

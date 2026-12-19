@@ -225,19 +225,24 @@ impl Lease {
         let directory = open_directory(parent, true).map_err(|e| e.to_string())?;
         let filename =
             name(path.file_name().ok_or("ロック名が不正です")?).map_err(|e| e.to_string())?;
-        // SAFETY: a single leaf under an opened, link-refusing parent.
-        let descriptor = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                filename.as_ptr(),
-                libc::O_RDWR
-                    | libc::O_CREAT
-                    | libc::O_NOFOLLOW
-                    | libc::O_CLOEXEC
-                    | libc::O_NONBLOCK,
-                0o600,
-            )
+        let open = |creation: libc::c_int| {
+            let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+            // SAFETY: a single leaf under an opened, link-refusing parent.
+            unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    filename.as_ptr(),
+                    flags | creation,
+                    0o600,
+                )
+            }
         };
+        let mut descriptor = open(libc::O_CREAT | libc::O_EXCL);
+        if descriptor < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists
+        {
+            descriptor = open(0);
+        }
         if descriptor < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -293,6 +298,24 @@ mod tests {
             assert!(!valid_id(bad));
         }
         assert!(valid_id("run-1700000000.node_2"));
+    }
+
+    #[test]
+    fn contenders_creating_one_lock_together_all_open_it() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        for round in 0..200 {
+            let lock = root.join(format!("{round}.lock"));
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        start.wait();
+                        Lease::try_acquire(&lock).unwrap();
+                    });
+                }
+            });
+        }
     }
 
     #[test]

@@ -195,9 +195,12 @@ impl Channel {
         };
         let engine = restore_stored(&stored, &repository)?;
         let presets = read_presets(&root)?;
-        let adapters = Adapters::new(repository.clone(), root.join("runs"))?;
+        let board_directory = shared_board_directory(&root, &repository)?;
+        let adapters = Adapters::new(repository.clone(), root.join("runs"))?
+            .sharing_board_in(board_directory.clone());
         let planning = read_planning(&root, &repository)?;
-        let planning_adapters = Adapters::new(repository.clone(), root.join("planning"))?;
+        let planning_adapters = Adapters::new(repository.clone(), root.join("planning"))?
+            .sharing_board_in(board_directory);
         let (commands, receive) = mpsc::sync_channel(MAX_PENDING_COMMANDS);
         let views = Arc::new(Mutex::new(None));
         let snapshot = Arc::new(Mutex::new(None));
@@ -372,6 +375,17 @@ pub(crate) fn data_root(repository: &std::path::Path) -> Result<PathBuf, String>
         .ok_or("Noaの保存先が不正です")?
         .join("workflows");
     Ok(data.join(fs::hash(repository.as_os_str().as_encoded_bytes())))
+}
+
+fn shared_board_directory(
+    root: &std::path::Path,
+    repository: &std::path::Path,
+) -> Result<PathBuf, String> {
+    let common = git::common_dir(repository)?;
+    Ok(root
+        .parent()
+        .ok_or("Noaの保存先が不正です")?
+        .join(fs::hash(common.as_os_str().as_encoded_bytes())))
 }
 
 fn read_presets(root: &std::path::Path) -> Result<Vec<AgentPreset>, String> {
@@ -1413,6 +1427,24 @@ mod tests {
         git::command(&repository, &["add", "README.md"]).unwrap();
         git::command(&repository, &["commit", "-qm", "fixture"]).unwrap();
         (directory, repository, path.join("state"))
+    }
+
+    #[test]
+    fn worktrees_of_one_repository_share_a_board_directory() {
+        let (directory, repository, _) = repository();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        let lane = base.join("lane");
+        git::command(
+            &repository,
+            &["worktree", "add", "-q", "--detach", lane.to_str().unwrap()],
+        )
+        .unwrap();
+        let shared = |root: &str, checkout| {
+            shared_board_directory(&base.join("workflows").join(root), checkout).unwrap()
+        };
+        assert_eq!(shared("a", &repository), shared("b", &lane));
+        let (_other, other, _) = self::repository();
+        assert_ne!(shared("a", &repository), shared("a", &other));
     }
 
     fn worker(repository: PathBuf, root: PathBuf, engine: Engine) -> Worker {

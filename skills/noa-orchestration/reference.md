@@ -186,9 +186,9 @@ Flags injected by `spawn --tier T`:
 
 | Tier | Claude Code | Codex | Antigravity CLI |
 |---|---|---|---|
-| `light` | Code: `--model sonnet --effort low` (Read-only manual: `--model haiku --effort low`) | `-m gpt-6-luna -c model_reasoning_effort=low` | `--model gemini-4-hydrogen-low` |
-| `standard` | `--model sonnet --effort medium` | `-m gpt-6.2-sol -c model_reasoning_effort=medium` | `--model gemini-4-argon-medium` |
-| `deep` | `--model opus --effort high` | `-m gpt-6.2-astra -c model_reasoning_effort=high` | `--model gemini-4-neon-high` |
+| `light` | Code: `--model sonnet --effort medium` (Read-only manual: `--model haiku --effort low`) | `-m gpt-6-luna -c model_reasoning_effort=xhigh` | `--model gemini-helium-medium` |
+| `standard` | `--model opus --effort medium` | `-m gpt-6.2-sol -c model_reasoning_effort=medium` | `--model gemini-4-neon-medium` |
+| `deep` | `--model opus --effort high` | `-m gpt-6.3-astra -c model_reasoning_effort=medium` | `--model gemini-4-neon-high` |
 
 Check locally available models when names change:
 - Codex: `codex debug models | jq -r '.models[] | [.slug, .description] | @tsv'`

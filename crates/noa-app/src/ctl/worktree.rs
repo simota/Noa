@@ -57,16 +57,18 @@ fn agent_of(program: &str) -> Option<Agent> {
 /// The flags that put `agent` on `tier`.
 fn tier_flags(agent: Agent, tier: Tier) -> &'static [&'static str] {
     match (agent, tier) {
-        (Agent::Claude, Tier::Light) => &["--model", "sonnet", "--effort", "low"],
-        (Agent::Claude, Tier::Standard) => &["--model", "sonnet", "--effort", "medium"],
+        (Agent::Claude, Tier::Light) => &["--model", "sonnet", "--effort", "medium"],
+        (Agent::Claude, Tier::Standard) => &["--model", "opus", "--effort", "medium"],
         (Agent::Claude, Tier::Deep) => &["--model", "opus", "--effort", "high"],
-        (Agent::Codex, Tier::Light) => &["-m", "gpt-6-luna", "-c", "model_reasoning_effort=low"],
+        (Agent::Codex, Tier::Light) => &["-m", "gpt-6-luna", "-c", "model_reasoning_effort=xhigh"],
         (Agent::Codex, Tier::Standard) => {
             &["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=medium"]
         }
-        (Agent::Codex, Tier::Deep) => &["-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=high"],
-        (Agent::Agy, Tier::Light) => &["--model", "gemini-4-hydrogen-low"],
-        (Agent::Agy, Tier::Standard) => &["--model", "gemini-4-argon-medium"],
+        (Agent::Codex, Tier::Deep) => {
+            &["-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=medium"]
+        }
+        (Agent::Agy, Tier::Light) => &["--model", "gemini-helium-medium"],
+        (Agent::Agy, Tier::Standard) => &["--model", "gemini-4-neon-medium"],
         (Agent::Agy, Tier::Deep) => &["--model", "gemini-4-neon-high"],
     }
 }
@@ -590,12 +592,12 @@ mod tests {
             (
                 "claude",
                 Tier::Light,
-                &["--model", "sonnet", "--effort", "low"][..],
+                &["--model", "sonnet", "--effort", "medium"][..],
             ),
             (
                 "/usr/bin/claude",
                 Tier::Standard,
-                &["--model", "sonnet", "--effort", "medium"],
+                &["--model", "opus", "--effort", "medium"],
             ),
             (
                 "claude",
@@ -605,7 +607,7 @@ mod tests {
             (
                 "codex",
                 Tier::Light,
-                &["-m", "gpt-6-luna", "-c", "model_reasoning_effort=low"],
+                &["-m", "gpt-6-luna", "-c", "model_reasoning_effort=xhigh"],
             ),
             (
                 "codex",
@@ -615,10 +617,10 @@ mod tests {
             (
                 "codex",
                 Tier::Deep,
-                &["-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=high"],
+                &["-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=medium"],
             ),
-            ("agy", Tier::Light, &["--model", "gemini-4-hydrogen-low"]),
-            ("agy", Tier::Standard, &["--model", "gemini-4-argon-medium"]),
+            ("agy", Tier::Light, &["--model", "gemini-helium-medium"]),
+            ("agy", Tier::Standard, &["--model", "gemini-4-neon-medium"]),
             ("agy", Tier::Deep, &["--model", "gemini-4-neon-high"]),
         ];
         for (program, tier, flags) in cases {
@@ -658,7 +660,7 @@ mod tests {
         }
         // Only the flags right after the program: the same words later on
         // stay.
-        let twice = strings(&["agy", "--model", "gemini-4-hydrogen-low", "--model", "x"]);
+        let twice = strings(&["agy", "--model", "gemini-helium-medium", "--model", "x"]);
         assert_eq!(
             remove_tier(&twice, Tier::Light).unwrap(),
             strings(&["agy", "--model", "x"])
@@ -670,7 +672,7 @@ mod tests {
         // Another tier's flags, flags moved later, the bare program.
         let light = apply_tier(&strings(&["claude"]), Tier::Light).unwrap();
         assert!(remove_tier(&light, Tier::Deep).is_err());
-        let later = strings(&["claude", "-p", "--model", "sonnet", "--effort", "low"]);
+        let later = strings(&["claude", "-p", "--model", "sonnet", "--effort", "medium"]);
         assert!(remove_tier(&later, Tier::Light).is_err());
         assert!(remove_tier(&strings(&["codex"]), Tier::Light).is_err());
         let other = remove_tier(&strings(&["vim", "--model", "x"]), Tier::Light).unwrap_err();

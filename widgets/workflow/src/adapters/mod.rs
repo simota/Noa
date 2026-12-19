@@ -141,6 +141,11 @@ struct BoardRequest {
     boards_before: Vec<u64>,
 }
 
+struct ReservedBoard {
+    pane: u64,
+    _until_the_worker_is_listed: fs::Lease,
+}
+
 #[cfg(not(test))]
 fn connect_to_noa() -> Result<ipc::Ipc, String> {
     ipc::Ipc::connect()
@@ -548,14 +553,14 @@ impl Adapters {
             return self.failed_before_start(job, message);
         }
         let instance = self.connection.as_ref().expect("connected").instance();
-        let board = match self.board_pane(&instance) {
-            Ok(pane) => pane,
+        let board = match self.reserve_board(&instance) {
+            Ok(board) => board,
             Err(why) => {
                 let message = format!("エージェントを置くボードを用意できませんでした: {why}");
                 return self.failed_before_start(job, message);
             }
         };
-        job.board_id = Some(board);
+        job.board_id = Some(board.pane);
         job.server_instance = Some(instance);
         job.phase = Phase::SpawnIntent;
         self.save(&job)?;
@@ -577,7 +582,7 @@ impl Adapters {
             .connection
             .as_mut()
             .expect("connected")
-            .spawn(board, &spec)
+            .spawn(board.pane, &spec)
         {
             Ok(pane) => {
                 job.phase = Phase::Running;
@@ -608,8 +613,8 @@ impl Adapters {
         }
     }
 
-    fn board_pane(&mut self, instance: &str) -> Result<u64, String> {
-        let _lock = self.lock_shared_board()?;
+    fn reserve_board(&mut self, instance: &str) -> Result<ReservedBoard, String> {
+        let lease = self.lock_shared_board()?;
         let record = self.board_directory.join("board.json");
         let mut shared = recorded_boards(&record, instance)?;
         if shared.requested.is_some() {
@@ -660,7 +665,10 @@ impl Adapters {
             }
         };
         fs::write_json(&record, &shared)?;
-        Ok(board)
+        Ok(ReservedBoard {
+            pane: board,
+            _until_the_worker_is_listed: lease,
+        })
     }
 
     fn settle_earlier_requests(&mut self) -> Result<(), String> {
@@ -1572,6 +1580,9 @@ mod tests {
             target: noa_ipc::SpawnTarget,
             params: noa_ipc::SpawnParams,
         ) -> Result<u64, noa_ipc::IpcError> {
+            if let noa_ipc::SpawnTarget::Float { pane: board } = target {
+                return self.spawn_worker(board, params);
+            }
             assert!(matches!(target, noa_ipc::SpawnTarget::BoardTab { .. }));
             let outcome = std::mem::take(&mut *self.board_outcome.lock().unwrap());
             let lost = || Err(noa_ipc::IpcError::OutcomeUnknown("request timed out".into()));
@@ -1598,6 +1609,34 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    impl CancellationBackend {
+        fn spawn_worker(
+            &self,
+            board: u64,
+            params: noa_ipc::SpawnParams,
+        ) -> Result<u64, noa_ipc::IpcError> {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let mut panels = self.panels.lock().unwrap();
+            let most = params.max_children.unwrap() as usize;
+            if workers_on(&panels, board) >= most {
+                return Err(noa_ipc::IpcError::LimitReached("board is full".into()));
+            }
+            let pane = 1000 + panels.len() as u64;
+            let mut worker = board_panel(pane, &params.config.unwrap().cwd.unwrap());
+            worker.label = params.label;
+            worker.parent_pane_id = params.parent_pane_id;
+            panels.push(worker);
+            Ok(pane)
+        }
+    }
+
+    fn workers_on(panels: &[noa_ipc::Panel], board: u64) -> usize {
+        panels
+            .iter()
+            .filter(|panel| panel.parent_pane_id == Some(noa_ipc::WireId(board)))
+            .count()
     }
 
     fn cancellation_server() -> (Arc<CancellationBackend>, noa_ipc::ServerHandle) {
@@ -1648,7 +1687,7 @@ mod tests {
 
     fn open_board(adapters: &mut Adapters) -> u64 {
         let instance = adapters.connection.as_ref().unwrap().instance();
-        adapters.board_pane(&instance).unwrap()
+        adapters.reserve_board(&instance).unwrap().pane
     }
 
     #[test]
@@ -1690,14 +1729,14 @@ mod tests {
         let root = std::fs::canonicalize(root.path()).unwrap();
         let (backend, server) = cancellation_server();
         let mut adapters = lane(&root, "lane-1", &server);
-        assert!(adapters.board_pane("earlier-noa").is_ok());
+        assert!(adapters.reserve_board("earlier-noa").is_ok());
         assert_eq!(open_board(&mut adapters), 101);
         assert_eq!(backend.boards.load(Ordering::SeqCst), 2);
     }
 
     fn try_board(adapters: &mut Adapters) -> Option<u64> {
         let instance = adapters.connection.as_ref().unwrap().instance();
-        adapters.board_pane(&instance).ok()
+        adapters.reserve_board(&instance).ok().map(|board| board.pane)
     }
 
     #[test]
@@ -1733,14 +1772,16 @@ mod tests {
         let mut adapters = lane(&root, "lane-1", &server);
         let instance = adapters.connection.as_ref().unwrap().instance();
         *backend.board_outcome.lock().unwrap() = BoardOutcome::Refused;
-        assert!(adapters.board_pane(&instance).is_err());
+        assert!(adapters.reserve_board(&instance).is_err());
         backend
             .panels
             .lock()
             .unwrap()
             .push(board_panel(50, adapters.repository.to_str().unwrap()));
         let connected = adapters.connected();
-        let next = lane(&root, "lane-2", &server).board_pane(&instance);
+        let next = lane(&root, "lane-2", &server)
+            .reserve_board(&instance)
+            .map(|board| board.pane);
         assert_eq!((connected, next), (true, Ok(100)));
     }
 
@@ -1889,6 +1930,40 @@ mod tests {
         assert_eq!(try_board(&mut first), Some(100));
         assert_eq!(try_board(&mut second), Some(100));
         assert_eq!(backend.boards.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn lanes_racing_for_the_last_slot_both_start_their_agents() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        assert_eq!(open_board(&mut lane(&root, "opener", &server)), 100);
+        backend
+            .panels
+            .lock()
+            .unwrap()
+            .extend((0..19).map(|n| held_open(200 + n, 100, false)));
+        let observed: Vec<Observation> = std::thread::scope(|scope| {
+            let lanes: Vec<_> = ["lane-1", "lane-2"]
+                .into_iter()
+                .map(|name| {
+                    let mut adapters = lane(&root, name, &server);
+                    let fixture = repository_fixture(&root.join(name));
+                    scope.spawn(move || {
+                        execute_stage(&fixture, &mut adapters, "verify", NodeKind::Verify)
+                    })
+                })
+                .collect();
+            lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
+        });
+        assert!(
+            observed
+                .iter()
+                .all(|seen| matches!(seen, Observation::Running { .. })),
+            "{observed:?}"
+        );
+        let panels = backend.panels.lock().unwrap();
+        assert_eq!((workers_on(&panels, 100), workers_on(&panels, 101)), (20, 1));
     }
 
     #[test]

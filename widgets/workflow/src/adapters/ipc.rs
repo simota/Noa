@@ -37,6 +37,8 @@ fn error(error: ClientError) -> Error {
     }
 }
 
+const MAX_WORKERS_PER_BOARD: u32 = 20;
+
 pub struct Ipc {
     client: Client,
 }
@@ -243,7 +245,7 @@ impl Ipc {
                     label: Some(spec.label.clone()),
                     parent_pane_id: Some(WireId(board)),
                     focus: Some(false),
-                    max_children: Some(20),
+                    max_children: Some(MAX_WORKERS_PER_BOARD),
                     ..Default::default()
                 },
             )
@@ -252,6 +254,14 @@ impl Ipc {
 
     pub fn focus(&mut self, pane: u64) -> Result<(), Error> {
         self.client.focus_pane(pane).map_err(error)
+    }
+
+    pub fn settle_earlier_requests(&mut self) -> Result<(), Error> {
+        const NO_SUCH_PANE: u64 = u64::MAX;
+        match self.focus(NO_SUCH_PANE) {
+            Ok(()) | Err(Error::Refused(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn close(&mut self, pane: u64) -> Result<(), Error> {
@@ -310,6 +320,36 @@ impl Ipc {
             )
             .map_err(error)
     }
+}
+
+pub fn open_boards(panels: &[Panel]) -> impl Iterator<Item = &Panel> {
+    panels.iter().filter(|panel| {
+        panel.exit.is_none() && panel.label == Some(format!("board:{}", panel.pane_id.0))
+    })
+}
+
+pub fn is_open_board(panels: &[Panel], pane: u64) -> bool {
+    open_boards(panels).any(|panel| panel.pane_id.0 == pane)
+}
+
+pub fn board_has_room(panels: &[Panel], board: u64) -> bool {
+    let children_of = |parent: WireId| {
+        panels
+            .iter()
+            .filter(move |panel| panel.parent_pane_id == Some(parent))
+    };
+    let workers = children_of(WireId(board))
+        .map(|worker| 1 + children_of(worker.pane_id).count())
+        .sum::<usize>();
+    workers < MAX_WORKERS_PER_BOARD as usize
+}
+
+pub fn board_opened_since(panels: &[Panel], directory: &Path, before: &[u64]) -> Option<u64> {
+    let directory = std::fs::canonicalize(directory).ok()?;
+    open_boards(panels)
+        .filter(|panel| !before.contains(&panel.pane_id.0))
+        .find(|panel| std::fs::canonicalize(&panel.cwd).is_ok_and(|cwd| cwd == directory))
+        .map(|panel| panel.pane_id.0)
 }
 
 pub fn matched<'a>(

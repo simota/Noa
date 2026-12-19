@@ -84,8 +84,9 @@ struct Job {
     awaiting_publication: bool,
     finish_blocked: Option<String>,
     prepare_publication: bool,
-    /// The agent of a read-only stage died before leaving a report: an
-    /// infrastructure failure the engine may retry, never a quality verdict.
+    /// The agent never started, or a read-only stage's agent died before
+    /// leaving a report: an infrastructure failure the engine may retry,
+    /// never a quality verdict.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     transient_failure: bool,
 }
@@ -123,11 +124,39 @@ pub struct AgentReport {
     pub checks: Vec<ReportCheck>,
 }
 
+const SHARED_BOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedBoards {
+    server_instance: String,
+    open: Vec<u64>,
+    requested: Option<BoardRequest>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardRequest {
+    directory: PathBuf,
+    boards_before: Vec<u64>,
+}
+
+#[cfg(not(test))]
+fn connect_to_noa() -> Result<ipc::Ipc, String> {
+    ipc::Ipc::connect()
+}
+
+#[cfg(test)]
+fn connect_to_noa() -> Result<ipc::Ipc, String> {
+    Err("テストは起動中のNoaへ接続しません".into())
+}
+
 pub struct Adapters {
     repository: PathBuf,
     root: PathBuf,
     connection: Option<ipc::Ipc>,
-    board: Option<(String, u64)>,
+    board_directory: PathBuf,
+    board_wait: std::time::Duration,
     jobs: BTreeMap<(String, String, u32), Job>,
     pub connection_message: Option<String>,
     reconnect_after: Option<std::time::Instant>,
@@ -139,14 +168,20 @@ impl Adapters {
         fs::plain_dirs(&root)?;
         Ok(Self {
             repository,
+            board_directory: root.clone(),
+            board_wait: SHARED_BOARD_WAIT,
             root,
             connection: None,
-            board: None,
             jobs: BTreeMap::new(),
             connection_message: None,
             reconnect_after: None,
             reconnect_attempts: 0,
         })
+    }
+
+    pub fn sharing_board_in(mut self, directory: PathBuf) -> Self {
+        self.board_directory = directory;
+        self
     }
 
     pub fn connected(&self) -> bool {
@@ -164,7 +199,7 @@ impl Adapters {
                     .clone()
                     .unwrap_or_else(|| "Noaへの再接続を待っています".into()));
             }
-            match ipc::Ipc::connect() {
+            match connect_to_noa() {
                 Ok(ipc) => {
                     self.connection = Some(ipc);
                     self.connection_message = None;
@@ -196,7 +231,6 @@ impl Adapters {
     fn lost(&mut self, error: &impl std::fmt::Display) {
         self.connection_message = Some(error.to_string());
         self.connection = None;
-        self.board = None;
         self.defer_reconnect();
     }
 
@@ -487,7 +521,11 @@ impl Adapters {
         if node.kind == NodeKind::Implement {
             // A completed worker is closed before this method returns its
             // Change. Any remaining writer blocks another attempt.
-            self.no_previous_writer(&job)?;
+            let panels = match self.panels() {
+                Ok(panels) => panels,
+                Err(message) => return self.failed_before_start(job, message),
+            };
+            no_previous_writer(&panels, &job)?;
         }
         job.agent = if job.node.agent.provider == "auto" {
             // Compatibility for a run saved before explicit assignments existed.
@@ -506,28 +544,16 @@ impl Adapters {
             &request,
             brief(run, &job, &local_inputs, &repair_context).as_bytes(),
         )?;
-        self.connect()?;
+        if let Err(message) = self.connect() {
+            return self.failed_before_start(job, message);
+        }
         let instance = self.connection.as_ref().expect("connected").instance();
-        let board = match self.board.clone() {
-            Some((known, pane)) if known == instance => pane,
-            _ => match self
-                .connection
-                .as_mut()
-                .expect("connected")
-                .board(&self.repository)
-            {
-                Ok(pane) => {
-                    self.board = Some((instance.clone(), pane));
-                    pane
-                }
-                Err(error) => {
-                    self.lost(&error);
-                    return Ok(Observation::Uncertain {
-                        external_ref: None,
-                        message: error.to_string(),
-                    });
-                }
-            },
+        let board = match self.board_pane(&instance) {
+            Ok(pane) => pane,
+            Err(why) => {
+                let message = format!("エージェントを置くボードを用意できませんでした: {why}");
+                return self.failed_before_start(job, message);
+            }
         };
         job.board_id = Some(board);
         job.server_instance = Some(instance);
@@ -582,17 +608,108 @@ impl Adapters {
         }
     }
 
-    fn no_previous_writer(&mut self, job: &Job) -> Result<(), String> {
-        let panels = self.panels()?;
-        let worktree = std::fs::canonicalize(&job.worktree).map_err(|e| e.to_string())?;
-        for panel in panels {
-            if std::fs::canonicalize(&panel.cwd).ok().as_ref() == Some(&worktree)
-                && panel.exit.is_none()
-            {
-                return Err("同じ実装worktreeで生存中のペインがあります。停止を確認してから再試行してください".into());
-            }
+    fn board_pane(&mut self, instance: &str) -> Result<u64, String> {
+        let _lock = self.lock_shared_board()?;
+        let record = self.board_directory.join("board.json");
+        let mut shared = recorded_boards(&record, instance)?;
+        if shared.requested.is_some() {
+            self.settle_earlier_requests()?;
         }
-        Ok(())
+        let panels = self.panels()?;
+        if let Some(request) = shared.requested.take() {
+            shared.open.extend(ipc::board_opened_since(
+                &panels,
+                &request.directory,
+                &request.boards_before,
+            ));
+        }
+        shared
+            .open
+            .retain(|board| ipc::is_open_board(&panels, *board));
+        let with_room = shared
+            .open
+            .iter()
+            .copied()
+            .find(|board| ipc::board_has_room(&panels, *board));
+        let board = match with_room {
+            Some(board) => board,
+            None => {
+                shared.requested = Some(BoardRequest {
+                    directory: self.repository.clone(),
+                    boards_before: ipc::open_boards(&panels)
+                        .map(|panel| panel.pane_id.0)
+                        .collect(),
+                });
+                fs::write_json(&record, &shared)?;
+                match self.request_board()? {
+                    Ok(board) => {
+                        shared.requested = None;
+                        shared.open.push(board);
+                        board
+                    }
+                    Err(ipc::Error::Refused(why)) => {
+                        shared.requested = None;
+                        fs::write_json(&record, &shared)?;
+                        return Err(why);
+                    }
+                    Err(error) => {
+                        self.lost(&error);
+                        return Err(error.to_string());
+                    }
+                }
+            }
+        };
+        fs::write_json(&record, &shared)?;
+        Ok(board)
+    }
+
+    fn settle_earlier_requests(&mut self) -> Result<(), String> {
+        let settled = self
+            .connection
+            .as_mut()
+            .ok_or("Noaへの接続がありません")?
+            .settle_earlier_requests();
+        settled.map_err(|error| {
+            self.lost(&error);
+            error.to_string()
+        })
+    }
+
+    fn request_board(&mut self) -> Result<Result<u64, ipc::Error>, String> {
+        Ok(self
+            .connection
+            .as_mut()
+            .ok_or("Noaへの接続がありません")?
+            .board(&self.repository))
+    }
+
+    fn lock_shared_board(&self) -> Result<fs::Lease, String> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(lock) = fs::Lease::try_acquire(&self.board_directory.join("board.lock"))? {
+                return Ok(lock);
+            }
+            if started.elapsed() >= self.board_wait {
+                return Err("別の実行がボードを開いている途中です".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn failed_before_start(
+        &mut self,
+        mut job: Job,
+        message: String,
+    ) -> Result<Observation, String> {
+        job.phase = Phase::Failed;
+        job.failure = Some(message.clone());
+        job.transient_failure = true;
+        self.save(&job)?;
+        Ok(Observation::Failed {
+            message,
+            retryable: true,
+            outputs: Vec::new(),
+        })
     }
 
     pub fn observe(&mut self, run: &str, node: &str, attempt: u32, reconcile: bool) -> Observation {
@@ -1097,6 +1214,29 @@ impl Adapters {
     }
 }
 
+fn recorded_boards(record: &Path, instance: &str) -> Result<SharedBoards, String> {
+    let recorded = fs::read(record, fs::MAX_REPORT_BYTES)?
+        .and_then(|bytes| serde_json::from_slice::<SharedBoards>(&bytes).ok())
+        .filter(|shared| shared.server_instance == instance);
+    Ok(recorded.unwrap_or_else(|| SharedBoards {
+        server_instance: instance.to_owned(),
+        open: Vec::new(),
+        requested: None,
+    }))
+}
+
+fn no_previous_writer(panels: &[noa_ipc::Panel], job: &Job) -> Result<(), String> {
+    let worktree = std::fs::canonicalize(&job.worktree).map_err(|e| e.to_string())?;
+    for panel in panels {
+        if std::fs::canonicalize(&panel.cwd).ok().as_ref() == Some(&worktree)
+            && panel.exit.is_none()
+        {
+            return Err("同じ実装worktreeで生存中のペインがあります。停止を確認してから再試行してください".into());
+        }
+    }
+    Ok(())
+}
+
 fn stage_paths(run_root: &Path, node: &Node, attempt: u32) -> (PathBuf, PathBuf) {
     let worktree = if matches!(node.kind, NodeKind::Implement | NodeKind::PullRequest) {
         run_root.join("implementation")
@@ -1367,7 +1507,7 @@ fn brief(run: &Run, job: &Job, inputs: &[Artifact], repair_context: &[Artifact])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
@@ -1375,6 +1515,17 @@ mod tests {
         panels: Mutex<Vec<noa_ipc::Panel>>,
         closed: Mutex<Vec<u64>>,
         uncertain_close: AtomicBool,
+        boards: AtomicU64,
+        board_outcome: Mutex<BoardOutcome>,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum BoardOutcome {
+        #[default]
+        Opened,
+        OpenedWithoutReply,
+        NeitherOpenedNorReplied,
+        Refused,
     }
 
     impl noa_ipc::IpcBackend for CancellationBackend {
@@ -1416,6 +1567,29 @@ mod tests {
         fn split(&self, _: u64, _: noa_ipc::SplitDirection) -> Result<u64, noa_ipc::IpcError> {
             panic!("cancellation must not spawn a split")
         }
+        fn spawn(
+            &self,
+            target: noa_ipc::SpawnTarget,
+            params: noa_ipc::SpawnParams,
+        ) -> Result<u64, noa_ipc::IpcError> {
+            assert!(matches!(target, noa_ipc::SpawnTarget::BoardTab { .. }));
+            let outcome = std::mem::take(&mut *self.board_outcome.lock().unwrap());
+            let lost = || Err(noa_ipc::IpcError::OutcomeUnknown("request timed out".into()));
+            if matches!(outcome, BoardOutcome::NeitherOpenedNorReplied) {
+                return lost();
+            }
+            if matches!(outcome, BoardOutcome::Refused) {
+                return Err(noa_ipc::IpcError::LimitReached("refused".into()));
+            }
+            let cwd = params.config.unwrap().cwd.unwrap();
+            let pane = 100 + self.boards.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            self.panels.lock().unwrap().push(board_panel(pane, &cwd));
+            if matches!(outcome, BoardOutcome::OpenedWithoutReply) {
+                return lost();
+            }
+            Ok(pane)
+        }
         fn close_pane(&self, pane: u64) -> Result<(), noa_ipc::IpcError> {
             self.panels.lock().unwrap().retain(|p| p.pane_id.0 != pane);
             self.closed.lock().unwrap().push(pane);
@@ -1433,7 +1607,7 @@ mod tests {
                 port: 0,
                 bind_addr: noa_ipc::ServerConfig::DEFAULT_BIND_ADDR,
                 token: "workflow-cancel-test".into(),
-                allowed_scopes: noa_ipc::ScopeSet::from_strings(["read", "control"]),
+                allowed_scopes: noa_ipc::ScopeSet::from_strings(["read", "control", "input"]),
                 hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
                 handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
             },
@@ -1449,10 +1623,314 @@ mod tests {
             noa_ipc::Client::connect(
                 &format!("ws://127.0.0.1:{}/", server.port()),
                 "workflow-cancel-test",
-                noa_ipc::ScopeSet::from_strings(["read", "control"]),
+                noa_ipc::ScopeSet::from_strings(["read", "control", "input"]),
             )
             .unwrap(),
         )
+    }
+
+    fn board_panel(pane: u64, cwd: &str) -> noa_ipc::Panel {
+        serde_json::from_value(serde_json::json!({
+            "windowGroupId": "1", "windowId": "1", "paneId": pane.to_string(),
+            "name": "board", "cwd": cwd, "label": format!("board:{pane}"),
+            "busy": false, "attention": false, "preview": []
+        }))
+        .unwrap()
+    }
+
+    fn lane(root: &Path, name: &str, server: &noa_ipc::ServerHandle) -> Adapters {
+        let mut adapters = Adapters::new(root.join(name), root.join(name).join("runs"))
+            .unwrap()
+            .sharing_board_in(root.join("shared"));
+        adapters.connection = Some(cancellation_connection(server));
+        adapters
+    }
+
+    fn open_board(adapters: &mut Adapters) -> u64 {
+        let instance = adapters.connection.as_ref().unwrap().instance();
+        adapters.board_pane(&instance).unwrap()
+    }
+
+    #[test]
+    fn lanes_starting_together_share_one_board_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let panes: Vec<u64> = std::thread::scope(|scope| {
+            let lanes: Vec<_> = ["lane-1", "lane-2", "lane-3"]
+                .into_iter()
+                .map(|name| {
+                    let (root, server) = (&root, &server);
+                    scope.spawn(move || open_board(&mut lane(root, name, server)))
+                })
+                .collect();
+            lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
+        });
+        assert_eq!(panes, [100, 100, 100]);
+        assert_eq!(open_board(&mut lane(&root, "lane-1", &server)), 100);
+        assert_eq!(backend.boards.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_closed_board_is_replaced_by_one_every_lane_uses() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut first = lane(&root, "lane-1", &server);
+        let mut second = lane(&root, "lane-2", &server);
+        assert_eq!(open_board(&mut first), 100);
+        backend.panels.lock().unwrap().clear();
+        assert_eq!(open_board(&mut first), 101);
+        assert_eq!(open_board(&mut second), 101);
+    }
+
+    #[test]
+    fn a_board_recorded_by_another_noa_is_not_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        assert!(adapters.board_pane("earlier-noa").is_ok());
+        assert_eq!(open_board(&mut adapters), 101);
+        assert_eq!(backend.boards.load(Ordering::SeqCst), 2);
+    }
+
+    fn try_board(adapters: &mut Adapters) -> Option<u64> {
+        let instance = adapters.connection.as_ref().unwrap().instance();
+        adapters.board_pane(&instance).ok()
+    }
+
+    #[test]
+    fn a_board_opened_without_a_reply_is_adopted_by_the_next_lane() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut first = lane(&root, "lane-1", &server);
+        let mut second = lane(&root, "lane-2", &server);
+        backend
+            .panels
+            .lock()
+            .unwrap()
+            .push(board_panel(50, second.repository.to_str().unwrap()));
+        backend
+            .panels
+            .lock()
+            .unwrap()
+            .push(board_panel(51, first.repository.to_str().unwrap()));
+        *backend.board_outcome.lock().unwrap() = BoardOutcome::OpenedWithoutReply;
+        assert_eq!(try_board(&mut first), None);
+        first.connection = Some(cancellation_connection(&server));
+        assert_eq!(try_board(&mut second), Some(100));
+        assert_eq!(try_board(&mut first), Some(100));
+        assert_eq!(backend.boards.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refused_board_request_keeps_the_connection_and_claims_no_later_board() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        let instance = adapters.connection.as_ref().unwrap().instance();
+        *backend.board_outcome.lock().unwrap() = BoardOutcome::Refused;
+        assert!(adapters.board_pane(&instance).is_err());
+        backend
+            .panels
+            .lock()
+            .unwrap()
+            .push(board_panel(50, adapters.repository.to_str().unwrap()));
+        let connected = adapters.connected();
+        let next = lane(&root, "lane-2", &server).board_pane(&instance);
+        assert_eq!((connected, next), (true, Ok(100)));
+    }
+
+    #[test]
+    fn a_board_request_that_never_ran_is_made_again() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        *backend.board_outcome.lock().unwrap() = BoardOutcome::NeitherOpenedNorReplied;
+        assert_eq!(try_board(&mut adapters), None);
+        adapters.connection = Some(cancellation_connection(&server));
+        assert_eq!(try_board(&mut adapters), Some(100));
+    }
+
+    fn execute_verify(root: &Path, adapters: &mut Adapters) -> Observation {
+        let fixture = repository_fixture(root);
+        execute_stage(&fixture, adapters, "verify", NodeKind::Verify)
+    }
+
+    fn execute_stage(
+        (repository, target): &(PathBuf, TargetSnapshot),
+        adapters: &mut Adapters,
+        id: &str,
+        kind: NodeKind,
+    ) -> Observation {
+        let mut run = Run::demo();
+        run.id = "run".into();
+        run.repository = repository.clone();
+        run.target = target.clone();
+        let mut node = Node::new(id, kind, 0.0, 0.0);
+        node.agent.provider = "claude".into();
+        let request = format!("run-{id}-1");
+        adapters.execute(&run, node, 1, request, Vec::new(), target.clone())
+    }
+
+    fn assert_failed_before_starting(observed: &Observation) {
+        assert!(
+            matches!(
+                observed,
+                Observation::Failed {
+                    retryable: true,
+                    ..
+                }
+            ),
+            "{observed:?}"
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_while_checking_the_shared_board_is_retryable() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (_backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        open_board(&mut adapters);
+        drop(server);
+        assert_failed_before_starting(&execute_verify(&root, &mut adapters));
+    }
+
+    #[test]
+    fn a_shared_board_another_lane_is_still_opening_is_retryable() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (_backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        adapters.board_wait = std::time::Duration::ZERO;
+        let _held = fs::Lease::acquire(&root.join("shared/board.lock")).unwrap();
+        assert_failed_before_starting(&execute_verify(&root, &mut adapters));
+    }
+
+    #[test]
+    fn an_unanswered_board_request_is_retryable() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        *backend.board_outcome.lock().unwrap() = BoardOutcome::OpenedWithoutReply;
+        assert_failed_before_starting(&execute_verify(&root, &mut adapters));
+    }
+
+    #[test]
+    fn an_unreadable_board_record_is_replaced_by_a_working_one() {
+        for damaged in [
+            "{",
+            r#"{"server_instance":"noa","state":{"moved":{}},"added_later":1}"#,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(root.path()).unwrap();
+            let (backend, server) = cancellation_server();
+            let mut first = lane(&root, "lane-1", &server);
+            let mut second = lane(&root, "lane-2", &server);
+            fs::atomic_write(&root.join("shared/board.json"), damaged.as_bytes()).unwrap();
+            assert_eq!(try_board(&mut first), Some(100), "{damaged}");
+            assert_eq!(try_board(&mut second), Some(100), "{damaged}");
+            assert_eq!(backend.boards.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a_board_record_that_is_not_a_plain_file_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("elsewhere"), "{}").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("shared/board.json")).unwrap();
+        assert_eq!(try_board(&mut adapters), None);
+        assert_eq!(backend.boards.load(Ordering::SeqCst), 0);
+    }
+
+    fn held_open(pane: u64, parent: u64, exited: bool) -> noa_ipc::Panel {
+        let mut panel = board_panel(pane, "/");
+        panel.label = Some(format!("wf:other:verify:{pane}"));
+        panel.parent_pane_id = Some(noa_ipc::WireId(parent));
+        panel.exit = exited.then_some(noa_ipc::PanelExit { code: Some(0) });
+        panel
+    }
+
+    #[test]
+    fn a_full_board_overflows_to_one_more_and_is_used_again_once_it_has_room() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut first = lane(&root, "lane-1", &server);
+        let mut second = lane(&root, "lane-2", &server);
+        assert_eq!(try_board(&mut first), Some(100));
+        {
+            let mut panels = backend.panels.lock().unwrap();
+            panels.extend((0..18).map(|n| held_open(200 + n, 100, n % 2 == 0)));
+        }
+        assert_eq!(try_board(&mut second), Some(100));
+        {
+            let mut panels = backend.panels.lock().unwrap();
+            panels.push(held_open(300, 100, false));
+            panels.push(held_open(301, 300, false));
+        }
+        assert_eq!(try_board(&mut second), Some(101));
+        assert_eq!(try_board(&mut first), Some(101));
+        backend
+            .panels
+            .lock()
+            .unwrap()
+            .retain(|panel| panel.pane_id.0 != 200);
+        assert_eq!(try_board(&mut first), Some(100));
+        assert_eq!(try_board(&mut second), Some(100));
+        assert_eq!(backend.boards.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn tests_never_reach_the_noa_the_developer_is_running() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let mut adapters = Adapters::new(root.join("repository"), root.join("runs")).unwrap();
+        assert!(adapters.connect().is_err());
+        assert!(adapters.reconnect().is_err());
+        assert!(!adapters.connected());
+    }
+
+    #[test]
+    fn stages_started_while_noa_is_unreachable_are_all_retryable() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let fixture = repository_fixture(&root);
+        let (backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        *backend.board_outcome.lock().unwrap() = BoardOutcome::OpenedWithoutReply;
+        for (id, kind) in [
+            ("review", NodeKind::Review),
+            ("verify", NodeKind::Verify),
+            ("implement", NodeKind::Implement),
+        ] {
+            let observed = execute_stage(&fixture, &mut adapters, id, kind);
+            assert_failed_before_starting(&observed);
+            assert!(!adapters.connected());
+        }
+    }
+
+    #[test]
+    fn a_stage_that_never_got_a_board_stays_retryable_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut adapters = lane(&root, "lane-1", &server);
+        *backend.board_outcome.lock().unwrap() = BoardOutcome::OpenedWithoutReply;
+        assert_failed_before_starting(&execute_verify(&root, &mut adapters));
+        drop(adapters);
+        let mut reopened = lane(&root, "lane-1", &server);
+        assert_failed_before_starting(&reopened.observe("run", "verify", 1, true));
     }
 
     fn worker_panel(job: &Job) -> noa_ipc::Panel {

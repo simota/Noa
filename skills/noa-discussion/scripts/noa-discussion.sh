@@ -187,6 +187,7 @@ Write your reply as a Markdown file at:
 $s/r$r/$p.md
 Write the whole file in one go when you are done: the file appearing is how your reply is collected. Do not answer in the terminal.
 Then write one line to the file named by \$NOA_RESULT: "replied $s/r$r/$p.md".
+Last, if this message starts with a [noa-timeline …] line, run the command in it with --from-result "$s/r$r/$p.md".
 
 The file starts with this header (every line in it is optional):
 ---
@@ -237,6 +238,7 @@ Summarize the round, update the issue tree and the minutes, and ask each panelis
 $s/r$r/moderator.json
 Write the whole file in one go when you are done. Do not answer in the terminal.
 Then write one line to the file named by \$NOA_RESULT: "moderated $s/r$r/moderator.json".
+Last, if this message starts with a [noa-timeline …] line, run the command in it with --from-result "\$NOA_RESULT" and the round's summary as --summary.
 
 { "summary": "…",
   "issue_ops": [{"op":"add","id":"C","parent":null,"title":"…"},

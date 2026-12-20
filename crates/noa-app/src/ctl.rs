@@ -16,6 +16,7 @@ mod ready;
 mod result;
 mod retry;
 mod run_attr;
+mod spool;
 mod timeline;
 mod widget;
 mod worktree;
@@ -1463,7 +1464,35 @@ pub(crate) fn run(args: &[String]) -> i32 {
             return EXIT_ERROR;
         }
     }
-    match Session::connect().and_then(|mut session| session.execute(command)) {
+    let connected = match (Session::connect(), &command) {
+        (Err(failure), Command::Timeline(timeline::TimelineCommand::Post(post)))
+            if failure.code == EXIT_UNAVAILABLE =>
+        {
+            let result_env = std::env::var_os(result::RESULT_ENV)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            let cwd = std::env::current_dir().ok();
+            match timeline::queue_unreachable(
+                post,
+                result_env.as_deref(),
+                cwd.as_deref(),
+                &mut std::io::stdout().lock(),
+            ) {
+                Some(Ok(())) => {
+                    eprintln!(
+                        "Noa +ctl: {}\nNoa +ctl: the post is queued and the orchestrator \
+                         publishes it; nothing more to do",
+                        failure.message
+                    );
+                    return EXIT_OK;
+                }
+                Some(Err(failure)) => Err(failure),
+                None => Err(failure),
+            }
+        }
+        (connected, _) => connected,
+    };
+    match connected.and_then(|mut session| session.execute_and_publish(command)) {
         Ok(code) => code,
         Err(failure) => {
             eprintln!("Noa +ctl: {}", failure.message);
@@ -1945,9 +1974,24 @@ pub(crate) fn connect_with<T>(
     }
 }
 
+pub(crate) fn config_blocked_message(path: &Path, error: std::io::Error) -> Option<String> {
+    (error.kind() == std::io::ErrorKind::PermissionDenied).then(|| {
+        format!(
+            "cannot read Noa's config {}: {error}; this shell's sandbox likely blocks it: run \
+             `Noa +ctl` outside the sandbox (or allow that path)",
+            path.display()
+        )
+    })
+}
+
 /// A control connection to the Noa this process's config names, with its
 /// token, and the port it is on.
 pub(crate) fn connect_client(retry: ConnectRetry) -> Result<(Client, u16), Failure> {
+    if let Some(message) = noa_config::default_config_path()
+        .and_then(|path| config_blocked_message(&path, std::fs::File::open(&path).err()?))
+    {
+        return Err(Failure::unavailable(message));
+    }
     let (config, _diagnostics) =
         noa_config::load_startup_config(noa_config::ConfigOverrides::default())
             .map_err(|err| Failure::error(format!("cannot load config: {err:#}")))?;
@@ -2194,6 +2238,59 @@ impl Session {
                 print_json(&line);
             },
         )
+    }
+
+    fn execute_and_publish(&mut self, command: Command) -> Result<i32, Failure> {
+        let before = matches!(
+            command,
+            Command::Close { .. }
+                | Command::Retry(_)
+                | Command::Status { .. }
+                | Command::Result { .. }
+        );
+        let after = matches!(
+            command,
+            Command::Wait(_) | Command::Spawn(_) | Command::Send(_) | Command::Retry(_)
+        );
+        if before {
+            self.publish_queued_posts();
+        }
+        let done = self.execute(command);
+        if after {
+            self.publish_queued_posts();
+        }
+        done
+    }
+
+    fn publish_queued_posts(&mut self) {
+        if !self.client.supports_board_timeline() {
+            return;
+        }
+        let outbox_dir = timeline::cli_outbox_dir();
+        for queued in spool::pending(&journal::workers(&self.journal.events())) {
+            let shown = queued.path.display();
+            match timeline::publish_queued(&mut self.client, &queued, outbox_dir.as_deref()) {
+                Ok(()) => {
+                    if let Err(err) = std::fs::remove_file(&queued.path) {
+                        eprintln!("Noa +ctl: cannot remove the published post {shown}: {err}");
+                    }
+                }
+                Err(err) if err.refused => {
+                    let kept = match spool::set_aside(&queued.path) {
+                        Ok(path) => format!("kept as {}", path.display()),
+                        Err(err) => format!("still at {shown}: {err}"),
+                    };
+                    eprintln!(
+                        "Noa +ctl: a worker's queued post was refused ({}); {kept}",
+                        err.failure.message
+                    );
+                }
+                Err(err) => eprintln!(
+                    "Noa +ctl: a worker's queued post {shown} is not published yet: {}",
+                    err.failure.message
+                ),
+            }
+        }
     }
 
     fn execute(&mut self, command: Command) -> Result<i32, Failure> {
@@ -2543,6 +2640,17 @@ impl Session {
                 }
                 result_path = env.get(result::RESULT_ENV).cloned();
                 started_in = cwd.clone();
+                let noa_bin = env
+                    .get("NOA_BIN")
+                    .cloned()
+                    .or_else(|| std::env::var("NOA_BIN").ok());
+                let command = worktree::with_shell_vars(
+                    command,
+                    &[
+                        ("NOA_BIN", noa_bin.as_deref()),
+                        (result::RESULT_ENV, result_path.as_deref()),
+                    ],
+                );
                 let params = SpawnParams {
                     config: Some(SpawnConfig {
                         command: (!command.is_empty()).then_some(command),
@@ -9265,5 +9373,16 @@ mod tests {
             log.last().map(String::as_str),
             Some("undo wt refused=false")
         );
+    }
+
+    #[test]
+    fn a_config_a_sandbox_hides_is_not_a_disabled_server() {
+        let path = Path::new("/home/me/.config/noa/config");
+        let denied = std::io::Error::from_raw_os_error(libc::EPERM);
+        let message = config_blocked_message(path, denied).unwrap();
+        assert!(message.contains("sandbox likely blocks it"), "{message}");
+        assert!(message.contains("/home/me/.config/noa/config"), "{message}");
+        let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
+        assert_eq!(config_blocked_message(path, missing), None);
     }
 }

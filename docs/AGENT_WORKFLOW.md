@@ -490,7 +490,7 @@ If the timeline is empty, distinguish registration from publication:
   no registered board.
 - A board is registered but has no posts: an agent-state report or writing
   `$NOA_RESULT` is not a timeline post. The worker publishes its summary with
-  `noa timeline post --run RUN_ID --file summary.json`; Tasks posts a result
+  the command in its `[noa-timeline …]` header; Tasks posts a result
   when you use 共有. The [worker summary example](../skills/noa-orchestration/reference.md#publishing-a-worker-summary)
   shows the JSON fields and how to retry safely.
 - Posts may be hidden by a search or filter: `F` clears them. To check the

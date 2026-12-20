@@ -198,16 +198,22 @@ fn drop_oldest_half(path: &Path) -> std::io::Result<()> {
     std::fs::rename(&temp, path)
 }
 
-/// The first [`TEXT_CHARS`] characters of a sent text.
+/// The first [`TEXT_CHARS`] characters of a sent text, after the whole of
+/// its timeline header.
 pub(crate) fn clip(text: &str) -> String {
-    text.chars().take(TEXT_CHARS).collect()
+    let body = super::run_attr::strip_header(text);
+    let header = &text[..text.len() - body.len()];
+    header
+        .chars()
+        .chain(body.chars().take(TEXT_CHARS))
+        .collect()
 }
 
 /// What a `send` event keeps as `full`: the whole text, when [`clip`] cut
 /// it and it is at most [`FULL_TEXT_BYTES`]. A text `clip` keeps whole
 /// needs no second copy; one over the bound is not kept whole at all.
 pub(crate) fn full(text: &str) -> Option<&str> {
-    (text.chars().nth(TEXT_CHARS).is_some() && text.len() <= FULL_TEXT_BYTES).then_some(text)
+    (clip(text).len() < text.len() && text.len() <= FULL_TEXT_BYTES).then_some(text)
 }
 
 /// The whole text a `send` event kept: `full`, else `text` when `bytes`
@@ -251,6 +257,12 @@ impl TaskPreview {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Run {
+    pub(crate) board: String,
+    pub(crate) run: String,
+}
+
 /// What the journal knows of one worker.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Worker {
@@ -272,6 +284,7 @@ pub(crate) struct Worker {
     pub(crate) retry_of: Option<u64>,
     /// Latest timeline run registered for this worker.
     pub(crate) run_id: Option<String>,
+    pub(crate) runs: Vec<Run>,
     /// The report count before the last send.
     pub(crate) last_sent_seq: Option<u64>,
     /// `{reason, seq, ts}` of the last wait outcome.
@@ -340,6 +353,14 @@ pub(crate) fn workers(events: &[serde_json::Value]) -> Vec<Worker> {
                     && noa_ipc::timeline::valid_id(noa_ipc::timeline::IdKind::Run, id)
                 {
                     worker.run_id = Some(id.to_owned());
+                    if let Some(board) = event["boardId"].as_str()
+                        && noa_ipc::timeline::valid_id(noa_ipc::timeline::IdKind::Board, board)
+                    {
+                        worker.runs.push(Run {
+                            board: board.to_owned(),
+                            run: id.to_owned(),
+                        });
+                    }
                 }
             }
             Some("send") => {
@@ -778,10 +799,9 @@ mod tests {
         assert_eq!(status(&events), "x");
         events.pop();
 
-        // A journal that retained only the original prefix has fewer body characters.
+        // A journal that kept no whole text still shows as much of the task.
         events[1].as_object_mut().unwrap().remove("full");
-        let prefix = clip(&sent);
-        assert_eq!(status(&events), crate::ctl::run_attr::strip_header(&prefix));
+        assert_eq!(status(&events), clip(&body));
     }
 
     // `retry` sends a worker's last task again, so the journal keeps it

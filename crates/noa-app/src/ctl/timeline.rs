@@ -458,7 +458,7 @@ pub(crate) fn execute(
     own: Option<u64>,
     cmd: TimelineCommand,
 ) -> Result<i32, Failure> {
-    let outbox_dir = noa_config::timeline_outbox_dir().map(|dir| dir.join("cli"));
+    let outbox_dir = cli_outbox_dir();
     let result_env = std::env::var(super::result::RESULT_ENV)
         .ok()
         .filter(|s| !s.is_empty());
@@ -508,7 +508,7 @@ fn execute_with(
             emit_json(out, &boards);
         }
         TimelineCommand::Post(args) => {
-            execute_post(api, own, args, outbox_dir, out)?;
+            execute_post(api, own, args, outbox_dir, out).map_err(|err| err.failure)?;
         }
         TimelineCommand::List {
             board,
@@ -671,13 +671,113 @@ fn resolve_board_id(
 // ---------------------------------------------------------------------------
 // Post
 
+#[derive(Debug)]
+pub(crate) struct PostError {
+    pub(crate) failure: Failure,
+    pub(crate) refused: bool,
+}
+
+impl From<Failure> for PostError {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            refused: false,
+        }
+    }
+}
+
+pub(crate) fn publish_queued(
+    api: &mut dyn TimelineApi,
+    queued: &super::spool::Queued,
+    outbox_dir: Option<&Path>,
+) -> Result<(), PostError> {
+    read_post_file(&queued.path).map_err(|failure| PostError {
+        failure,
+        refused: true,
+    })?;
+    let args = PostArgs {
+        board: Some(queued.board.clone()),
+        run: Some(queued.run.clone()),
+        producer: None,
+        request_id: None,
+        source: PostSource::File(queued.path.clone()),
+    };
+    execute_post(api, None, args, outbox_dir, &mut io::sink())
+}
+
+pub(crate) fn cli_outbox_dir() -> Option<PathBuf> {
+    noa_config::timeline_outbox_dir().map(|dir| dir.join("cli"))
+}
+
+pub(crate) fn queue_unreachable(
+    args: &PostArgs,
+    result_env: Option<&Path>,
+    cwd: Option<&Path>,
+    out: &mut dyn Write,
+) -> Option<Result<(), Failure>> {
+    let run = args.run.as_deref()?;
+    if args.producer.is_some() || args.request_id.is_some() {
+        return None;
+    }
+    let dir = super::spool::dirs(result_env, cwd).into_iter().next()?;
+    let post = match &args.source {
+        PostSource::File(path) => read_post_file(path),
+        PostSource::FromResult {
+            take_over: true, ..
+        } => return None,
+        source @ PostSource::FromResult { .. } => result_post(source, Some(run)),
+    };
+    Some(post.and_then(|post| {
+        let path = super::spool::queue(&dir, run, &post).map_err(|err| {
+            Failure::error(format!("cannot queue the post in {}: {err}", dir.display()))
+        })?;
+        emit_json(
+            out,
+            &serde_json::json!({ "queued": true, "runId": run, "path": path }),
+        );
+        Ok(())
+    }))
+}
+
+fn result_post(source: &PostSource, run_id: Option<&str>) -> Result<PostInput, Failure> {
+    let PostSource::FromResult {
+        path,
+        title,
+        summary,
+        outcome,
+        kind,
+        ..
+    } = source
+    else {
+        unreachable!("called for --from-result only");
+    };
+    let bytes = read_result_file(path, MAX_BODY_BYTES).map_err(|err| {
+        Failure::error(format!("cannot read result file {}: {err}", path.display()))
+    })?;
+    let body_markdown = String::from_utf8(bytes.clone()).map_err(|_| {
+        Failure::error(format!("result file {} is not valid UTF-8", path.display()))
+    })?;
+    build_result_post(
+        ResultPostSpec {
+            path,
+            raw_bytes: &bytes,
+            body_markdown,
+            title: title.clone(),
+            summary: summary.clone(),
+            outcome: *outcome,
+            kind: *kind,
+        },
+        run_id,
+    )
+}
+
 fn execute_post(
     api: &mut dyn TimelineApi,
     own: Option<u64>,
     args: PostArgs,
     outbox_dir: Option<&Path>,
     out: &mut dyn Write,
-) -> Result<(), Failure> {
+) -> Result<(), PostError> {
     let (board_id, run_id, producer_id, post, take_over) = match args.source {
         PostSource::File(path) => {
             let post = read_post_file(&path)?;
@@ -685,20 +785,8 @@ fn execute_post(
                 resolve_file_post_ids(api, own, args.board, args.run, args.producer, &post)?;
             (board_id, run_id, producer_id, post, false)
         }
-        PostSource::FromResult {
-            path,
-            title,
-            summary,
-            outcome,
-            kind,
-            take_over,
-        } => {
-            let bytes = read_result_file(&path, MAX_BODY_BYTES).map_err(|err| {
-                Failure::error(format!("cannot read result file {}: {err}", path.display()))
-            })?;
-            let body_markdown = String::from_utf8(bytes.clone()).map_err(|_| {
-                Failure::error(format!("result file {} is not valid UTF-8", path.display()))
-            })?;
+        ref source @ PostSource::FromResult { take_over, .. } => {
+            let post = result_post(source, args.run.as_deref())?;
             let (board_id, ctx) = resolve_board_context(api, own, args.board)?;
             let run_id = args.run;
             let producer_id = resolve_result_producer(
@@ -708,18 +796,6 @@ fn execute_post(
                 run_id.as_deref(),
                 args.producer,
                 take_over,
-            )?;
-            let post = build_result_post(
-                ResultPostSpec {
-                    path: &path,
-                    raw_bytes: &bytes,
-                    body_markdown,
-                    title,
-                    summary,
-                    outcome,
-                    kind,
-                },
-                run_id.as_deref(),
             )?;
             (board_id, run_id, producer_id, post, take_over)
         }
@@ -743,7 +819,8 @@ fn execute_post(
     if encoded_len > MAX_POST_PARAMS_BYTES {
         return Err(Failure::error(format!(
             "post payload is {encoded_len} bytes; the most is {MAX_POST_PARAMS_BYTES}"
-        )));
+        ))
+        .into());
     }
 
     let outbox_dir = outbox_dir
@@ -765,7 +842,7 @@ fn execute_post(
     if let Err(err) = outbox.stage(&envelope) {
         let kind =
             matches!(err, OutboxError::Conflict { .. }).then_some(TimelineErrorKind::Conflict);
-        return Err(Failure::error(format_publish_error(kind, &err.to_string())));
+        return Err(Failure::error(format_publish_error(kind, &err.to_string())).into());
     }
 
     if take_over {
@@ -832,10 +909,20 @@ fn execute_post(
         // The envelope stays staged either way, so every failure here is
         // exit 1: re-running the command resends it.
         PublishState::Failed { kind, message } => Err(match sink.unconfirmed {
-            Some(what) => unconfirmed_failure(&what, Some(&request_id)),
-            None => Failure::error(format_publish_error(kind, &message)),
+            Some(what) => unconfirmed_failure(&what, Some(&request_id)).into(),
+            None => PostError {
+                failure: Failure::error(format_publish_error(kind, &message)),
+                refused: matches!(
+                    kind,
+                    Some(
+                        TimelineErrorKind::InvalidParams
+                            | TimelineErrorKind::Conflict
+                            | TimelineErrorKind::NotFound
+                    )
+                ),
+            },
         }),
-        PublishState::Pending => Err(Failure::error("post was not acknowledged")),
+        PublishState::Pending => Err(Failure::error("post was not acknowledged").into()),
     }
 }
 
@@ -1194,7 +1281,7 @@ fn take_over_request_id(
     format!("cli-policy-{hash:016x}")
 }
 
-fn fnv1a64(chunks: &[&[u8]]) -> u64 {
+pub(crate) fn fnv1a64(chunks: &[&[u8]]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for chunk in chunks {
         for &byte in *chunk {
@@ -3572,5 +3659,117 @@ mod tests {
         .unwrap_err();
         assert_ne!(err.code, EXIT_OK);
         assert!(api.posted.is_empty());
+    }
+
+    fn from_result(path: &Path, take_over: bool) -> PostArgs {
+        PostArgs {
+            board: Some(BOARD.to_string()),
+            run: Some(RUN_1.to_string()),
+            producer: None,
+            request_id: None,
+            source: PostSource::FromResult {
+                path: path.to_path_buf(),
+                title: "Report".to_string(),
+                summary: "Done".to_string(),
+                outcome: Outcome::Succeeded,
+                kind: PostKind::Summary,
+                take_over,
+            },
+        }
+    }
+
+    #[test]
+    fn a_post_queued_without_noa_is_published_as_the_worker_would_have() {
+        let dir = TempDir::new("queued");
+        let report = dir.0.join(".noa/result-agy.md");
+        fs::create_dir_all(dir.0.join(".noa")).unwrap();
+        fs::write(&report, "# Report\n").unwrap();
+        let args = from_result(&report, false);
+        let mut out = Vec::new();
+        queue_unreachable(&args, Some(&report), None, &mut out)
+            .expect("queued")
+            .unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(line["queued"], true);
+        assert_eq!(line["runId"], RUN_1);
+        let queued = super::super::spool::Queued {
+            board: BOARD.to_string(),
+            run: RUN_1.to_string(),
+            path: PathBuf::from(line["path"].as_str().unwrap()),
+        };
+
+        let posting = || {
+            let mut api = FakeApi::new();
+            api.post_hook = Some(Box::new(|_: &PostParams| {
+                Ok(PostResult {
+                    created_at: "2026-12-20T00:00:00Z".to_string(),
+                    duplicate: false,
+                    post_id: POST_1.to_string(),
+                    seq: Seq(1),
+                })
+            }));
+            api
+        };
+        let outbox = dir.0.join("outbox");
+        let mut direct = posting();
+        execute_post(&mut direct, Some(7), args, Some(&outbox), &mut Vec::new()).unwrap();
+        let mut later = posting();
+        publish_queued(&mut later, &queued, Some(&outbox)).unwrap();
+        assert_eq!(later.posted, direct.posted);
+        assert_eq!(later.posted.len(), 1);
+    }
+
+    #[test]
+    fn only_a_workers_own_post_in_a_worker_directory_is_queued() {
+        let dir = TempDir::new("not-queued");
+        let report = dir.0.join("report.md");
+        fs::write(&report, "# Report\n").unwrap();
+        let queue = |args: &PostArgs| {
+            queue_unreachable(args, None, Some(&dir.0), &mut Vec::new()).is_some()
+        };
+        assert!(!queue(&from_result(&report, false)), "no .noa directory");
+        fs::create_dir(dir.0.join(".noa")).unwrap();
+        assert!(queue(&from_result(&report, false)));
+        assert!(!queue(&from_result(&report, true)));
+        let no_run = PostArgs {
+            run: None,
+            ..from_result(&report, false)
+        };
+        assert!(!queue(&no_run));
+        let own_producer = PostArgs {
+            producer: Some(WORKER.to_string()),
+            ..from_result(&report, false)
+        };
+        assert!(!queue(&own_producer));
+    }
+
+    #[test]
+    fn a_queued_post_is_refused_for_good_only_by_a_verdict_on_the_post() {
+        let dir = TempDir::new("queued-refused");
+        let path = dir.0.join("post.json");
+        let queued = super::super::spool::Queued {
+            board: BOARD.to_string(),
+            run: RUN_1.to_string(),
+            path: path.clone(),
+        };
+        let outbox = dir.0.join("outbox");
+        let refused = |code: i64| {
+            let mut api = FakeApi::new();
+            api.post_hook = Some(Box::new(move |_: &PostParams| {
+                Err(ClientError::Rpc {
+                    code,
+                    message: "no".to_string(),
+                })
+            }));
+            publish_queued(&mut api, &queued, Some(&outbox))
+                .unwrap_err()
+                .refused
+        };
+        fs::write(&path, serde_json::to_vec(&sample_post_json()).unwrap()).unwrap();
+        assert!(refused(TimelineErrorKind::Conflict.code().code()));
+        assert!(!refused(TimelineErrorKind::Busy.code().code()));
+        assert!(!refused(TimelineErrorKind::OutcomeUnknown.code().code()));
+        fs::write(&path, "{}").unwrap();
+        assert!(refused(TimelineErrorKind::Busy.code().code()));
     }
 }

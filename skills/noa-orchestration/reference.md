@@ -156,6 +156,11 @@ Inspect: `noa timeline context [--pane PANE]`, `noa timeline boards [--limit N]`
    1..128 bytes (`[A-Za-z0-9._:-/]`). Unknown top-level keys (such as `boardId`,
    `runId`, `producerId`, or a `post` wrapper) are rejected.
 
+- **Sandboxed workers**: with `--run` and no reachable Noa, the post is left in
+  the worker's `.noa/timeline/` (`{"queued":true,"runId":…,"path":…}`, exit 0).
+  The orchestrator's next `wait`, `send`, `spawn`, `status`, `result`, `retry`
+  or `close` publishes it; stderr names one Noa refused, kept as `*.refused`.
+  `--producer`, `--request-id` and `--take-over` posts are never queued.
 - **Retries & corrections**: retrying the identical payload/command returns the
   original post (`duplicate:true`). Never change payload under a reused
   `sourceRef.eventId` or `--request-id`; publish corrections with a new

@@ -144,7 +144,8 @@ does, and the widget shows the run as its own (実行中 → 確認待ち):
 4. Follow it as any worker (noa-orchestration): `noa wait PANE --settle 10
    --stall 300 --timeout 100`, then `noa result PANE`. Never close the task
    yourself; tell the human the report is ready. The worktree stays for review:
-   `git log -p HEAD..task-<run-id>`.
+   `git log -p HEAD..task-<run-id>`. Once you have read the report and no other
+   worker of yours is open, `noa close --children` closes the pane and the board.
 
 `--no-spawn` does steps 1–2 and prints the `spawn` argv instead, for a run
 outside Noa or with a different launcher. The run is still logged, so start

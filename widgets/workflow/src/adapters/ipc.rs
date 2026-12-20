@@ -344,6 +344,12 @@ pub fn board_has_room(panels: &[Panel], board: u64) -> bool {
     workers < MAX_WORKERS_PER_BOARD as usize
 }
 
+pub fn board_has_workers(panels: &[Panel], board: u64) -> bool {
+    panels
+        .iter()
+        .any(|panel| panel.parent_pane_id == Some(WireId(board)))
+}
+
 pub fn board_opened_since(panels: &[Panel], directory: &Path, before: &[u64]) -> Option<u64> {
     let directory = std::fs::canonicalize(directory).ok()?;
     open_boards(panels)

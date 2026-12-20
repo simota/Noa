@@ -156,7 +156,7 @@ SHA-256 in `evidence/r<N>/manifest.md`.
 
 ## 5. Clean up
 
-After reading everything: `noa close --children`, then
+After reading everything: `noa close --children` (workers and the board), then
 `"$vf" cleanup --session "$S"` — it removes only the worktrees
 `prepare-worktree` recorded, after checking each is still a detached worktree
 of this repository, and deletes their `orch/` branches with `git branch -d`

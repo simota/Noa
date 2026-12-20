@@ -100,6 +100,9 @@ Emits one JSON line per stopped pane:
 
 ### `close PANE...|--children [--any-pane] [--prune]`
 - Prints `{"paneId":"…","closed":true}` (`"gone":true` if already closed).
+- `--children` also closes your board once no worker is left, also when there was
+  none to close: `{"paneId":"…","closed":true,"board":true}`. The board stays
+  when a worker could not be closed. `close PANE` never closes it.
 - `--prune`: moves `.noa/result-*.md` from `<main>-wt/L` to `<main>/.noa/`, then
   runs safe `git worktree remove` + `git branch -d` (never forced). Prints
   `"worktree":{"path":…,"removed":…,"branchDeleted":…,"result":…,"moved":[…]}`
@@ -228,7 +231,7 @@ noa read "$t" --scrollback --max-bytes 65536 | tail -50
 noa close "$t"
 ```
 
-### Cleanup all children
+### Cleanup all children and the board
 ```sh
 noa close --children
 ```

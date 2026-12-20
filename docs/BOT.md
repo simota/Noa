@@ -122,6 +122,8 @@ workflow-control enqueue --repo /absolute/project \
 workflow-control integrate --repo /absolute/project \
   --branch factory/unit [--check-timeout-secs 3600] -- cargo test --locked
 workflow-control queue --repo /absolute/project --branch factory/unit
+
+workflow-control close-boards --repo /absolute/project
 ```
 
 Each subcommand accepts `--help`. A value beginning with `-` must use the

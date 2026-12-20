@@ -73,10 +73,9 @@ count=$(ctl ls --children | wc -l | tr -d ' ')
 [ "$count" = 2 ] || fail "expected 2 workers, found $count"
 ctl close --children
 [ -z "$(ctl ls --children)" ] || fail "workers still listed after close"
+if ctl ls | grep -q "\"paneId\":\"$board\""; then fail "the unused board is still open"; fi
 
 # 6. The guard refuses a pane this orchestrator did not spawn.
 if ctl send "$own" x 2>/dev/null; then fail "send to a non-worker was accepted"; fi
-
-ctl close --any-pane "$board" >/dev/null
 
 echo "agent-orchestration smoke: OK"

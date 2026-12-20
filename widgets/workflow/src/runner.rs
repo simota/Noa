@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::{Adapters, Observation, fs, git};
+use crate::adapters::{Adapters, BoardCleanup, Observation, fs, git};
 use crate::command::{
     CommandError, CommandErrorCode, CommandReceipt, CommandRequest, CommandStatus,
     MAX_COMMAND_RECEIPTS,
@@ -375,6 +375,15 @@ pub(crate) fn data_root(repository: &std::path::Path) -> Result<PathBuf, String>
         .ok_or("Noaの保存先が不正です")?
         .join("workflows");
     Ok(data.join(fs::hash(repository.as_os_str().as_encoded_bytes())))
+}
+
+pub fn close_unused_boards(repository: &std::path::Path) -> Result<BoardCleanup, String> {
+    let repository = git::repository(repository)?;
+    let root = data_root(&repository)?;
+    let boards = shared_board_directory(&root, &repository)?;
+    Adapters::new(repository, root.join("runs"))?
+        .sharing_board_in(boards)
+        .close_unused_boards()
 }
 
 fn shared_board_directory(

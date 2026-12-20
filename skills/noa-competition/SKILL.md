@@ -112,8 +112,9 @@ adoption instead — review it like any worker branch.
 
 ## 6. Clean up
 
-`noa close --children` after reading every result; `noa close --prune` each
-contestant worktree once merged or dropped, and report kept branches. Keep
+After reading every result, `noa close --prune` each contestant worktree once
+merged or dropped, and report kept branches. End with `noa close --children`,
+which closes the remaining workers and the board. Keep
 `$S` (the record); tell the human its path.
 
 ## Never

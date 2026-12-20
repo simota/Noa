@@ -7,29 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.42] - 2026-12-20
+
+agy and codex workers reach the board timeline from inside their own
+sandboxes, and orchestrators close their boards when the work is over.
+
 ### Added
 
 - `workflow-control close-boards` closes the boards a repository's Workflow
-  runs opened once no agent is on them.
+  runs opened once no agent is on them. (#377)
 
 ### Changed
 
 - `noa +ctl close --children` also closes the orchestrator's board once no
   worker is left, and the Noa skills close the boards they used when their
-  work is over.
+  work is over. (#377)
+- `+ctl spawn --tier` starts stronger models: `light`, `standard` and `deep`
+  each name newer Claude Code, Codex or Antigravity CLI models or efforts.
 - The `[noa-timeline …]` header names the whole `timeline post --from-result`
   command, and the journal's 200-character start of a sent text no longer
-  counts the header.
+  counts the header. (#378)
 
 ### Fixed
 
 - Workers whose sandbox blocks Noa (agy, codex) get their summaries onto the
   board timeline: `timeline post` queues them in the worker's `.noa/timeline/`
-  and the orchestrator's next `+ctl` command publishes them.
+  and the orchestrator's next `+ctl` command publishes them. (#378)
 - `+ctl` says a sandbox hides Noa's config instead of calling the control
-  server disabled.
+  server disabled. (#378)
 - `$NOA_RESULT` and `$NOA_BIN` reach codex workers whose
-  `shell_environment_policy` drops them.
+  `shell_environment_policy` drops them. (#378)
 
 ## [0.9.41] - 2026-12-19
 

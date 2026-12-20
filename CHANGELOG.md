@@ -17,6 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `noa +ctl close --children` also closes the orchestrator's board once no
   worker is left, and the Noa skills close the boards they used when their
   work is over.
+- The `[noa-timeline …]` header names the whole `timeline post --from-result`
+  command, and the journal's 200-character start of a sent text no longer
+  counts the header.
+
+### Fixed
+
+- Workers whose sandbox blocks Noa (agy, codex) get their summaries onto the
+  board timeline: `timeline post` queues them in the worker's `.noa/timeline/`
+  and the orchestrator's next `+ctl` command publishes them.
+- `+ctl` says a sandbox hides Noa's config instead of calling the control
+  server disabled.
+- `$NOA_RESULT` and `$NOA_BIN` reach codex workers whose
+  `shell_environment_policy` drops them.
 
 ## [0.9.41] - 2026-12-19
 

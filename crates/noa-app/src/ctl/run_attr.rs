@@ -174,6 +174,15 @@ pub(crate) fn header(attr: &RunAttr) -> String {
 fn header_line(board: &str, run: &str) -> String {
     format!(
         "[noa-timeline board={board} run={run}] When done, publish a summary: \
+         \"$NOA_BIN\" +ctl timeline post --board {board} --run {run} \
+         --from-result <report file> --title <title> --summary <summary> \
+         --outcome <succeeded|partial|failed>",
+    )
+}
+
+fn header_line_0_9_41(board: &str, run: &str) -> String {
+    format!(
+        "[noa-timeline board={board} run={run}] When done, publish a summary: \
          \"$NOA_BIN\" +ctl timeline post --run {run} --file <summary.json>",
     )
 }
@@ -219,7 +228,7 @@ pub(crate) fn strip_header(text: &str) -> &str {
         && let Some((run, _)) = tail.split_once(']')
         && valid_id(IdKind::Board, board)
         && valid_id(IdKind::Run, run)
-        && line == header_line(board, run)
+        && [header_line(board, run), header_line_0_9_41(board, run)].contains(&line.to_string())
     {
         return task;
     }
@@ -279,13 +288,22 @@ mod tests {
         assert_eq!(
             header(&attr()),
             "[noa-timeline board=bd-0123456789abcdef run=rn-0123456789abcdef] When done, \
-             publish a summary: \"$NOA_BIN\" +ctl timeline post --run rn-0123456789abcdef \
-             --file <summary.json>"
+             publish a summary: \"$NOA_BIN\" +ctl timeline post --board bd-0123456789abcdef \
+             --run rn-0123456789abcdef --from-result <report file> --title <title> \
+             --summary <summary> --outcome <succeeded|partial|failed>"
         );
         assert_eq!(
             with_header(Some(&attr()), "do it"),
             format!("{}\n\ndo it", header(&attr()))
         );
+    }
+
+    #[test]
+    fn both_the_current_and_the_0_9_41_header_are_stripped() {
+        let (board, run) = (attr().board_id, attr().run_id);
+        for line in [header(&attr()), header_line_0_9_41(&board, &run)] {
+            assert_eq!(strip_header(&format!("{line}\n\ndo it")), "do it");
+        }
     }
 
     #[test]

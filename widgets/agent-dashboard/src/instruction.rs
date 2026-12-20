@@ -146,11 +146,20 @@ fn strip_timeline_header(text: &str) -> &str {
     if !valid("bd-", board) || !valid("rn-", run) {
         return text;
     }
-    let expected = format!(
+    let start = format!(
         "[noa-timeline board={board} run={run}] When done, publish a summary: \
-         \"$NOA_BIN\" +ctl timeline post --run {run} --file <summary.json>"
+         \"$NOA_BIN\" +ctl timeline post"
     );
-    if line == expected { body } else { text }
+    let current = format!(
+        "{start} --board {board} --run {run} --from-result <report file> --title <title> \
+         --summary <summary> --outcome <succeeded|partial|failed>"
+    );
+    let until_0_9_41 = format!("{start} --run {run} --file <summary.json>");
+    if line == current || line == until_0_9_41 {
+        body
+    } else {
+        text
+    }
 }
 
 #[cfg(test)]
@@ -170,9 +179,21 @@ mod tests {
 
     fn header() -> String {
         "[noa-timeline board=bd-0123456789abcdef run=rn-0123456789abcdef] When done, \
-         publish a summary: \"$NOA_BIN\" +ctl timeline post --run rn-0123456789abcdef \
-         --file <summary.json>"
+         publish a summary: \"$NOA_BIN\" +ctl timeline post --board bd-0123456789abcdef \
+         --run rn-0123456789abcdef --from-result <report file> --title <title> \
+         --summary <summary> --outcome <succeeded|partial|failed>"
             .to_owned()
+    }
+
+    #[test]
+    fn the_header_of_noa_0_9_41_is_stripped_too() {
+        let header = "[noa-timeline board=bd-0123456789abcdef run=rn-0123456789abcdef] When \
+            done, publish a summary: \"$NOA_BIN\" +ctl timeline post --run \
+            rn-0123456789abcdef --file <summary.json>";
+        assert_eq!(
+            strip_timeline_header(&format!("{header}\n\ndo it")),
+            "do it"
+        );
     }
 
     #[test]

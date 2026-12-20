@@ -383,17 +383,16 @@ mod tests {
             }
         );
 
-        let text = "長".repeat(journal::TEXT_CHARS);
+        let text = "長".repeat(journal::TEXT_CHARS + 1);
         let clipped = journal::clip(&run_attr::with_longest_header(&text));
         let workers = journal::workers(&[
             serde_json::json!({"ev":"spawn", "pane":4}),
             serde_json::json!({"ev":"send", "pane":4, "text":clipped}),
         ]);
-        let shown_chars = journal::TEXT_CHARS - run_attr::with_longest_header("").len();
         assert_eq!(
             Task::from_worker(&workers[0]),
             Task::Sent {
-                text: "長".repeat(shown_chars),
+                text: "長".repeat(journal::TEXT_CHARS),
                 cut: true,
                 retry_of: None
             }

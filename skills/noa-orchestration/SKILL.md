@@ -134,7 +134,9 @@ writing `$NOA_RESULT`, prefer `--from-result`:
 
 Valid `--outcome`: `succeeded`, `partial`, `failed`, `cancelled`, `unknown`
 (optional `--kind summary|milestone|blocker|decision|handoff`; orchestrator
-fallback uses `--take-over`). For rich structured JSON posts (`--file`) and
+fallback uses `--take-over`). A worker whose sandbox blocks Noa (codex, agy)
+gets `{"queued":true,…}` and exit 0: your next `wait`, `status`, `result`,
+`retry` or `close` publishes it, so the worker needs no sandbox escape. For rich structured JSON posts (`--file`) and
 retry/dedup rules, see [reference.md](reference.md#board-timeline).
 
 ## Reading wait outcomes

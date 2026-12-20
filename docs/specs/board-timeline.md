@@ -433,7 +433,7 @@ pub(crate) fn choose_run<'a>(runs: &'a [RunInfo], explicit: Option<&'a str>) -> 
 Header (exactly one line, then a blank line; placed before retry's preface):
 
 ```text
-[noa-timeline board=bd-0123456789abcdef run=rn-0123456789abcdef] When done, publish a summary: "$NOA_BIN" +ctl timeline post --run rn-0123456789abcdef --file <summary.json>
+[noa-timeline board=bd-0123456789abcdef run=rn-0123456789abcdef] When done, publish a summary: "$NOA_BIN" +ctl timeline post --board bd-0123456789abcdef --run rn-0123456789abcdef --from-result <report file> --title <title> --summary <summary> --outcome <succeeded|partial|failed>
 ```
 
 U1's hooks in `ctl.rs`: `Session::spawn` (before `self.deliver`, only when a task is present) and the `send --new-run` path call `run_attr::register` and `with_header`; `Session::register_run` journals each registered run as its own `{"ev":"run","pane",…journal_fields}` event, and `spawn` also merges `journal_fields` into its printed line (the `spawn` journal event is unchanged; U6 folds `run` events into `Worker.run_id`). `send --new-run` goes through `ctl::new_run_text`, which runs `send_checks` (the pre-typing part of `send_steps`) on the text under a header of a run's length before it registers. `Session::retry` passes `NewRun::Retry { of_run: worker.run_id.clone() }`. With U1's no-op body (`Ok(None)`) the typed text is unchanged, so existing ctl tests keep passing until U6.

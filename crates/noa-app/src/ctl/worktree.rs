@@ -73,6 +73,28 @@ fn tier_flags(agent: Agent, tier: Tier) -> &'static [&'static str] {
     }
 }
 
+/// Codex hands its shell commands only the variables its
+/// `shell_environment_policy` inherits: `core` drops every `NOA_*` one.
+pub(crate) fn with_shell_vars(
+    mut command: Vec<String>,
+    vars: &[(&str, Option<&str>)],
+) -> Vec<String> {
+    if command.first().and_then(|program| agent_of(program)) != Some(Agent::Codex) {
+        return command;
+    }
+    let flags = vars
+        .iter()
+        .filter_map(|(name, value)| Some((name, serde_json::Value::from((*value)?))))
+        .flat_map(|(name, value)| {
+            [
+                "-c".to_string(),
+                format!("shell_environment_policy.set.{name}={value}"),
+            ]
+        });
+    command.splice(1..1, flags);
+    command
+}
+
 /// Whether `args` already choose a model or effort for `agent`.
 fn picks_model(agent: Agent, args: &[String]) -> bool {
     let long = |arg: &str, name: &str| arg == name || arg.starts_with(&format!("{name}="));
@@ -457,6 +479,14 @@ pub(crate) fn prune(
             "kept": NOT_IN_WORKTREE,
         }));
     }
+    if let Some(post) = super::spool::unpublished(&entry.path) {
+        return Some(serde_json::json!({
+            "path": entry.path.to_string_lossy(),
+            "removed": false,
+            "branchDeleted": false,
+            "kept": format!("a timeline post is not published: {}", post.display()),
+        }));
+    }
     // A worker's file, by name, when it is in this worktree's `.noa/`
     // (compared resolved, before the move takes it away).
     let noa_dir = entry.path.join(".noa").canonicalize().ok();
@@ -830,6 +860,27 @@ detached
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn prune_keeps_the_worktree_while_a_timeline_post_is_unpublished() {
+        let (base, repo) = repo("unpublished");
+        let made = add(&repo, "job").unwrap();
+        let spool = made.path.join(".noa/timeline");
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::write(made.path.join(".noa/.gitignore"), "*\n").unwrap();
+        for name in ["rn-0123456789abcdef.0123456789abcdef.json", "x.refused"] {
+            let post = spool.join(name);
+            std::fs::write(&post, "{}").unwrap();
+            let info = prune("job", &made.path, None, &[]).unwrap();
+            assert_eq!(info["removed"], false, "{info}");
+            assert!(info["kept"].as_str().unwrap().contains(name), "{info}");
+            assert!(post.is_file());
+            std::fs::remove_file(&post).unwrap();
+        }
+        let info = prune("job", &made.path, None, &[]).unwrap();
+        assert_eq!(info["removed"], true, "{info}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // Review finding #2: `close --prune` removed the worker's report with
     // its worktree, so `result PANE` found nothing.
     #[test]
@@ -1071,6 +1122,30 @@ detached
               worktree"
             ]
         );
+    }
+
+    #[test]
+    fn only_codex_is_told_which_variables_its_shell_commands_get() {
+        let vars = [
+            ("NOA_BIN", Some("/Noa")),
+            ("NOA_RESULT", Some("/a b/ト\"x.md")),
+            ("NOA_OTHER", None),
+        ];
+        assert_eq!(
+            with_shell_vars(strings(&["/opt/bin/codex", "-m", "x"]), &vars),
+            strings(&[
+                "/opt/bin/codex",
+                "-c",
+                r#"shell_environment_policy.set.NOA_BIN="/Noa""#,
+                "-c",
+                r#"shell_environment_policy.set.NOA_RESULT="/a b/ト\"x.md""#,
+                "-m",
+                "x"
+            ])
+        );
+        for command in [&["claude"][..], &["agy"], &["cargo", "test"], &[]] {
+            assert_eq!(with_shell_vars(strings(command), &vars), strings(command));
+        }
     }
 
     #[test]

@@ -637,7 +637,7 @@ cmd_brief() {
       + "{\"summary\":\"…\",\"ops\":[{\"op\":\"add\",\"id\":\"F1\",\"from\":[\"claude/1\"],\"claim\":\"…\",\"location\":{\"path\":\"…\",\"line\":1},\"severity\":\"high\",\"category\":\"correctness\",\"confidence\":\"high\",\"status\":\"open\",\"rationale\":\"…\",\"fix\":\"…\"},{\"op\":\"merge\",\"id\":\"F1\",\"from\":[\"codex/2\"]},{\"op\":\"update\",\"id\":\"F2\",\"status\":\"disputed\"},{\"op\":\"dismiss\",\"raw\":\"agy/5\",\"reason\":\"…\"}],\"questions\":{\"codex\":\"…\"},\"verdict\":{\"decision\":\"approve|approve_with_fixes|request_changes|reject\",\"rationale\":\"…\",\"must_fix\":[\"F1\"]},\"close\":false"
       + (if $sess.recheck then ",\"rechecks\":[{\"previous_id\":\"…\",\"outcome\":\"resolved\",\"rationale\":\"…\",\"evidence\":[{\"location\":{\"path\":\"…\",\"line\":1},\"note\":\"…\"}],\"current_findings\":[]}]" else "" end)
       + "}\n\nSeverity: critical|high|medium|low|info. Confidence: high|medium|low. Category: one of " + (($sess.reviewers | map(.lens)) + ["other"] | unique | join(", ")) + ".\n"
-      + "Then write one line to the file named by $NOA_RESULT: \"lead r\($round) written\".\n"
+      + "Then write one line to the file named by $NOA_RESULT: \"lead r\($round) written\".\nLast, if this message starts with a [noa-timeline …] line, run the command in it with --from-result \"$NOA_RESULT\" and your reply'"'"'s summary as --summary.\n"
     else
       ($sess.reviewers[] | select(.id == $part)) as $me
       | if $me == null then error("no reviewer \($part)") else
@@ -659,7 +659,7 @@ cmd_brief() {
       + (if $round > 1 then ",\"stances\":[{\"finding\":\"F1\",\"stance\":\"dispute\",\"note\":\"…\",\"evidence\":\"…\"}]" else "" end)
       + ",\"coverage\":{\"reviewed\":[\"src/x.rs\",\"src/dir/\"],\"skipped\":[{\"path\":\"…\",\"reason\":\"…\"}]}}\n\n"
       + "Rules: at most 50 findings; id 1-16 of [A-Za-z0-9_-], not reused from your earlier rounds; location null or a relative path (line within the snapshot file); severity critical|high|medium|low|info; confidence high|medium|low; category one of " + (($sess.reviewers | map(.lens)) + ["other"] | unique | join(", ")) + "; evidence required. Unknown fields are rejected.\n"
-      + "Then write one line to the file named by $NOA_RESULT: \"\($part) r\($round) written\".\n"
+      + "Then write one line to the file named by $NOA_RESULT: \"\($part) r\($round) written\".\nLast, if this message starts with a [noa-timeline …] line, run the command in it with --from-result \"$NOA_RESULT\" and your reply'"'"'s summary as --summary.\n"
       end
     end' > "$out"
   # Put the lead's question for this reviewer in place of the generic one.

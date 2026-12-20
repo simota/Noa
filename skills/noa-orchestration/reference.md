@@ -160,6 +160,7 @@ Inspect: `noa timeline context [--pane PANE]`, `noa timeline boards [--limit N]`
   the worker's `.noa/timeline/` (`{"queued":true,"runId":…,"path":…}`, exit 0).
   The orchestrator's next `wait`, `send`, `spawn`, `status`, `result`, `retry`
   or `close` publishes it; stderr names one Noa refused, kept as `*.refused`.
+  `close --prune` keeps a worktree that still holds either kind.
   `--producer`, `--request-id` and `--take-over` posts are never queued.
 - **Retries & corrections**: retrying the identical payload/command returns the
   original post (`duplicate:true`). Never change payload under a reused

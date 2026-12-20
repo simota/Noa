@@ -95,6 +95,17 @@ pub(crate) fn pending(workers: &[journal::Worker]) -> Vec<Queued> {
     found.into_iter().map(|(_, queued)| queued).collect()
 }
 
+pub(crate) fn unpublished(root: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(root.join(".noa/timeline"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "json" || ext == "refused")
+        })
+}
+
 pub(crate) fn set_aside(path: &Path) -> io::Result<PathBuf> {
     let refused = path.with_extension("refused");
     std::fs::rename(path, &refused)?;

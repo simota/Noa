@@ -479,6 +479,14 @@ pub(crate) fn prune(
             "kept": NOT_IN_WORKTREE,
         }));
     }
+    if let Some(post) = super::spool::unpublished(&entry.path) {
+        return Some(serde_json::json!({
+            "path": entry.path.to_string_lossy(),
+            "removed": false,
+            "branchDeleted": false,
+            "kept": format!("a timeline post is not published: {}", post.display()),
+        }));
+    }
     // A worker's file, by name, when it is in this worktree's `.noa/`
     // (compared resolved, before the move takes it away).
     let noa_dir = entry.path.join(".noa").canonicalize().ok();
@@ -849,6 +857,27 @@ detached
                 .trim()
                 .is_empty()
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_keeps_the_worktree_while_a_timeline_post_is_unpublished() {
+        let (base, repo) = repo("unpublished");
+        let made = add(&repo, "job").unwrap();
+        let spool = made.path.join(".noa/timeline");
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::write(made.path.join(".noa/.gitignore"), "*\n").unwrap();
+        for name in ["rn-0123456789abcdef.0123456789abcdef.json", "x.refused"] {
+            let post = spool.join(name);
+            std::fs::write(&post, "{}").unwrap();
+            let info = prune("job", &made.path, None, &[]).unwrap();
+            assert_eq!(info["removed"], false, "{info}");
+            assert!(info["kept"].as_str().unwrap().contains(name), "{info}");
+            assert!(post.is_file());
+            std::fs::remove_file(&post).unwrap();
+        }
+        let info = prune("job", &made.path, None, &[]).unwrap();
+        assert_eq!(info["removed"], true, "{info}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

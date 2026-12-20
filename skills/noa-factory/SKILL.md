@@ -420,7 +420,9 @@ Report in this order:
 
 Before reporting, stop every lane's controller with
 `"$wfc_sh" stop-serve --repo "$lane"`; it stops only a controller that
-`ensure-serve` started. Workflow does not prune its worktrees, the lanes, the
+`ensure-serve` started. Then close the board the lanes shared with
+`"$wfc" close-boards --repo "$REPO"`, as `noa-workflow` describes; never between
+units or passes. Workflow does not prune its worktrees, the lanes, the
 check worktree and the queue's included; removing them is a manual Git step
 (`git worktree remove`), and the report lists them.
 

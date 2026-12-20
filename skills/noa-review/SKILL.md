@@ -132,8 +132,9 @@ facts: spot-check high-severity findings against the code before relaying them.
 
 ## 5. Clean up
 
-Read every reply you need first, then `noa close --children` (and
-`noa close --prune PANE` for any `--worktree` reviewer). The session directory
+Read every reply you need first, then `noa close --prune PANE` for any
+`--worktree` reviewer, then `noa close --children`, which closes the remaining
+workers and the board. The session directory
 stays for the human; it is ignored by git (`.noa/.gitignore` is `*`).
 
 ## Safety

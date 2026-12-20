@@ -141,6 +141,12 @@ struct BoardRequest {
     boards_before: Vec<u64>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BoardCleanup {
+    pub closed: Vec<u64>,
+    pub in_use: Vec<u64>,
+}
+
 struct ReservedBoard {
     pane: u64,
     _until_the_worker_is_listed: fs::Lease,
@@ -616,21 +622,7 @@ impl Adapters {
     fn reserve_board(&mut self, instance: &str) -> Result<ReservedBoard, String> {
         let lease = self.lock_shared_board()?;
         let record = self.board_directory.join("board.json");
-        let mut shared = recorded_boards(&record, instance)?;
-        if shared.requested.is_some() {
-            self.settle_earlier_requests()?;
-        }
-        let panels = self.panels()?;
-        if let Some(request) = shared.requested.take() {
-            shared.open.extend(ipc::board_opened_since(
-                &panels,
-                &request.directory,
-                &request.boards_before,
-            ));
-        }
-        shared
-            .open
-            .retain(|board| ipc::is_open_board(&panels, *board));
+        let (mut shared, panels) = self.open_shared_boards(&record, instance)?;
         let with_room = shared
             .open
             .iter()
@@ -669,6 +661,49 @@ impl Adapters {
             pane: board,
             _until_the_worker_is_listed: lease,
         })
+    }
+
+    fn open_shared_boards(
+        &mut self,
+        record: &Path,
+        instance: &str,
+    ) -> Result<(SharedBoards, Vec<noa_ipc::Panel>), String> {
+        let mut shared = recorded_boards(record, instance)?;
+        if shared.requested.is_some() {
+            self.settle_earlier_requests()?;
+        }
+        let panels = self.panels()?;
+        if let Some(request) = shared.requested.take() {
+            shared.open.extend(ipc::board_opened_since(
+                &panels,
+                &request.directory,
+                &request.boards_before,
+            ));
+        }
+        shared
+            .open
+            .retain(|board| ipc::is_open_board(&panels, *board));
+        Ok((shared, panels))
+    }
+
+    pub fn close_unused_boards(&mut self) -> Result<BoardCleanup, String> {
+        self.connect()?;
+        let instance = self.connection.as_ref().expect("connected").instance();
+        let _no_lane_is_starting_an_agent = self.lock_shared_board()?;
+        let record = self.board_directory.join("board.json");
+        let (mut shared, panels) = self.open_shared_boards(&record, &instance)?;
+        let mut cleanup = BoardCleanup::default();
+        for board in std::mem::take(&mut shared.open) {
+            if ipc::board_has_workers(&panels, board) {
+                cleanup.in_use.push(board);
+            } else {
+                self.close_pane(board)?;
+                cleanup.closed.push(board);
+            }
+        }
+        shared.open = cleanup.in_use.clone();
+        fs::write_json(&record, &shared)?;
+        Ok(cleanup)
     }
 
     fn settle_earlier_requests(&mut self) -> Result<(), String> {
@@ -1930,6 +1965,61 @@ mod tests {
         assert_eq!(try_board(&mut first), Some(100));
         assert_eq!(try_board(&mut second), Some(100));
         assert_eq!(backend.boards.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn closing_unused_boards_keeps_the_ones_other_lanes_still_work_on() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut first = lane(&root, "lane-1", &server);
+        let mut second = lane(&root, "lane-2", &server);
+        assert_eq!(open_board(&mut first), 100);
+        {
+            let mut panels = backend.panels.lock().unwrap();
+            panels.push(held_open(200, 100, false));
+            panels.push(board_panel(50, first.repository.to_str().unwrap()));
+        }
+        assert_eq!(
+            second.close_unused_boards().unwrap(),
+            BoardCleanup {
+                closed: vec![],
+                in_use: vec![100],
+            }
+        );
+        backend
+            .panels
+            .lock()
+            .unwrap()
+            .retain(|panel| panel.pane_id.0 != 200);
+        assert_eq!(
+            second.close_unused_boards().unwrap(),
+            BoardCleanup {
+                closed: vec![100],
+                in_use: vec![],
+            }
+        );
+        assert_eq!(*backend.closed.lock().unwrap(), [100]);
+        assert_eq!(
+            second.close_unused_boards().unwrap(),
+            BoardCleanup::default()
+        );
+        assert_eq!(open_board(&mut first), 101);
+    }
+
+    #[test]
+    fn closing_unused_boards_finds_one_opened_without_a_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (backend, server) = cancellation_server();
+        let mut first = lane(&root, "lane-1", &server);
+        *backend.board_outcome.lock().unwrap() = BoardOutcome::OpenedWithoutReply;
+        std::fs::create_dir_all(&first.repository).unwrap();
+        assert_eq!(try_board(&mut first), None);
+        let cleanup = lane(&root, "lane-2", &server)
+            .close_unused_boards()
+            .unwrap();
+        assert_eq!(cleanup.closed, [100]);
     }
 
     #[test]

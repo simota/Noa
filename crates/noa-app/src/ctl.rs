@@ -230,6 +230,9 @@ Commands:
                                 whose file it was), and result and status read
                                 each there. One that cannot move keeps the
                                 worktree, with \"kept\" saying why.
+                                --children also closes this pane's board once
+                                no worker is left, on a line with
+                                \"board\":true; the next spawn opens one again.
   retry PANE [--tier light|standard|deep] [--task TEXT | --task-file F]
        [--ready SECS] [--timeout SECS] [--stall SECS] [--tail N]
        [--settle SECS] [--for LIST] [--all] [--no-board]
@@ -1810,6 +1813,16 @@ pub(crate) fn board_pane(panels: &[Panel], own: u64) -> Option<u64> {
         .map(|panel| panel.pane_id.0)
 }
 
+pub(crate) fn unused_board(panels: &[Panel], own: u64, closed_workers: &[u64]) -> Option<u64> {
+    let has_worker = panels.iter().any(|panel| {
+        panel.parent_pane_id == Some(WireId(own)) && !closed_workers.contains(&panel.pane_id.0)
+    });
+    if has_worker {
+        return None;
+    }
+    board_pane(panels, own)
+}
+
 /// This process's panel among `panels`, by its `NOA_SURFACE_ID`.
 pub(crate) fn own_pane(panels: &[Panel], surface_id: &str) -> Option<u64> {
     panels
@@ -2163,6 +2176,26 @@ impl Session {
         )
     }
 
+    fn close_unused_board(&mut self, closed_workers: &[u64]) -> Result<i32, Failure> {
+        let own = self.require_own()?;
+        let panels = self.client.list_panels()?;
+        let Some(board) = unused_board(&panels, own, closed_workers) else {
+            return Ok(EXIT_OK);
+        };
+        close_panes(
+            &mut self.client,
+            &[board],
+            None,
+            &[],
+            &mut |_, _, _| None,
+            &mut |line| {
+                let mut line = line.clone();
+                line["board"] = true.into();
+                print_json(&line);
+            },
+        )
+    }
+
     fn execute(&mut self, command: Command) -> Result<i32, Failure> {
         match command {
             Command::SelfPanel => {
@@ -2250,8 +2283,12 @@ impl Session {
                 any_pane,
                 prune,
             } => {
-                let panes = self.resolve(&panes)?;
-                return self.close(&panes, any_pane, prune);
+                let workers = self.resolve(&panes)?;
+                let code = self.close(&workers, any_pane, prune)?;
+                return match panes {
+                    PaneSet::Children if code == EXIT_OK => self.close_unused_board(&workers),
+                    _ => Ok(code),
+                };
             }
             Command::Board { of, open } => return self.board(of, open, board::Open::default()),
             Command::BoardTimeline { of, board_id } => {
@@ -6491,6 +6528,20 @@ mod tests {
             close_targets(&panels, &[5, 7], None),
             Ok(vec![(5, true), (7, false)])
         );
+    }
+
+    #[test]
+    fn a_board_is_unused_only_once_its_orchestrator_has_no_worker_left() {
+        let board_of = |own: u64, pane: u64| {
+            let mut board = with_pane(panel(0, None, false), pane);
+            board.label = Some(board_label(own));
+            board
+        };
+        let panels = vec![board_of(1, 7), worker(8, 1), worker(9, 1), board_of(2, 6)];
+        assert_eq!(unused_board(&panels, 1, &[8]), None);
+        assert_eq!(unused_board(&panels, 1, &[8, 9]), Some(7));
+        assert_eq!(unused_board(&panels, 2, &[]), Some(6));
+        assert_eq!(unused_board(&panels, 3, &[]), None);
     }
 
     // Only `permission` is refused: `input` also means an agent idle at its

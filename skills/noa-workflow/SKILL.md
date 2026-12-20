@@ -185,6 +185,20 @@ measures every saved run's lead time, rework, first-pass yield and approval
 waits; save a `--json` report before a change and pass it to `--compare`
 afterwards to show the delta. Neither starts or connects to a controller.
 
+## Close the board
+
+When the run you followed has `ended` and you start no other, close the board
+its agents were shown on:
+
+```sh
+"$wfc" close-boards --repo "$REPO"
+```
+
+It closes only boards that Workflow runs of this repository opened and no agent
+is on, so another run's agents keep theirs (`in_use`). Exit 2 means this
+`workflow-control` predates the command, exit 1 that Noa could not be reached
+or asked: say in the report that the board stays open, and go on.
+
 ## Report
 
 Report: submitted objective and `request_id`, receipt status and `run_id`, every

@@ -409,7 +409,8 @@ it on the same board, indented, with its row counting them (one that needs you
 is in the queue too, named after its parent); `Space` on a subtree of the work
 under way folds it, and anywhere else lists the finished and exited workers or
 folds them again. Closing a worker closes the workers it started. The board pane is not a worker: it does not count toward
-`--max-children` and `close --children` leaves it alone.
+`--max-children`. `close --children` closes it once no worker is left;
+`close PANE` leaves it open.
 
 ### Following the delegation flow
 

@@ -102,7 +102,8 @@ without one gets the default. Never edit a reply, `moderator.json` or
 
 ## 6. Clean up
 
-`noa close --children` after the last round (read results first). Keep `$S`;
+`noa close --children` after the last round (read results first) closes the
+participants and the board. Keep `$S`;
 give the human the report and the session path.
 
 ## Never

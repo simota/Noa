@@ -35,6 +35,7 @@ Usage:
   workflow-control integrate [--repo PATH] --branch BRANCH
       [--check-timeout-secs N] -- CMD [ARG...]
   workflow-control queue [--repo PATH] --branch BRANCH
+  workflow-control close-boards [--repo PATH]
 
 The repository defaults to the current directory. Status, submit and receipt
 connect to an existing owner; they do not start a runner. Serve stays in the
@@ -76,6 +77,11 @@ only when CMD exits 0 and left the candidate's files unchanged; otherwise the
 entry is returned with a reason. Outcomes merged, returned and idle all exit
 0. Rerun integrate after an interruption. Queue lists the entries and creates
 nothing.
+
+Close-boards closes the boards the Workflow runs of this repository (all its
+worktrees) opened in Noa and no agent is on any more, and prints their pane IDs
+as \"closed\"; one that still holds an agent stays and is listed as \"in_use\".
+It needs Noa, not a controller; a later run opens a board again.
 
 Submit reads one versioned CommandRequest with an explicit request_id,
 expected_version, expected_run_id and expected_planning_id. Approval still
@@ -122,6 +128,7 @@ enum Operation {
     Queue {
         branch: String,
     },
+    CloseBoards,
     Help,
 }
 
@@ -176,6 +183,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             | "enqueue"
             | "integrate"
             | "queue"
+            | "close-boards"
     ) {
         return Err(format!("不明な操作です: {name}"));
     }
@@ -411,6 +419,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let operation = match (name.as_str(), file, request_id, run_id) {
         ("serve", None, None, None) => Operation::Serve,
         ("status", None, None, None) => Operation::Status,
+        ("close-boards", None, None, None) => Operation::CloseBoards,
         ("submit", Some(file), None, None) => Operation::Submit(PathBuf::from(file)),
         ("submit", None, None, None) => return Err("submitには--fileが必要です".into()),
         ("receipt", None, Some(id), None) => Operation::Receipt(id),
@@ -632,6 +641,19 @@ fn execute(args: Args) -> Result<(), CommandError> {
         );
         return Ok(());
     }
+    if args.operation == Operation::CloseBoards {
+        let cleanup =
+            workflow::runner::close_unused_boards(&args.repository).map_err(unavailable)?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "closed": cleanup.closed,
+                "in_use": cleanup.in_use,
+            })
+        );
+        return Ok(());
+    }
     match &args.operation {
         Operation::Enqueue(EnqueueArgs {
             branch,
@@ -770,7 +792,8 @@ fn execute(args: Args) -> Result<(), CommandError> {
         | Operation::Metrics { .. }
         | Operation::Enqueue(_)
         | Operation::Integrate(_)
-        | Operation::Queue { .. } => unreachable!(),
+        | Operation::Queue { .. }
+        | Operation::CloseBoards => unreachable!(),
     };
     println!("{output}");
     Ok(())
@@ -928,12 +951,20 @@ mod tests {
         ] {
             assert_eq!(args(&[operation, "--help"]).unwrap().operation, Operation::Help);
         }
-        for operation in ["enqueue", "integrate", "queue"] {
+        for operation in ["enqueue", "integrate", "queue", "close-boards"] {
             assert_eq!(
                 args(&[operation, "--help"]).unwrap().operation,
                 Operation::Help
             );
         }
+    }
+
+    #[test]
+    fn close_boards_takes_only_a_repository() {
+        let parsed = args(&["close-boards", "--repo=/a repo"]).unwrap();
+        assert_eq!(parsed.repository, PathBuf::from("/a repo"));
+        assert_eq!(parsed.operation, Operation::CloseBoards);
+        assert!(args(&["close-boards", "--run-id=run-1"]).is_err());
     }
 
     #[test]

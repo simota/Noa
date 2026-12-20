@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `workflow-control close-boards` closes the boards a repository's Workflow
+  runs opened once no agent is on them.
+
+### Changed
+
+- `noa +ctl close --children` also closes the orchestrator's board once no
+  worker is left, and the Noa skills close the boards they used when their
+  work is over.
+
 ## [0.9.41] - 2026-12-19
 
 The sidebar's tab list reaches the panes inside a tab, agents can do from

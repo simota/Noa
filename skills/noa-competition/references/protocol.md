@@ -97,8 +97,9 @@ Contestant: 1 request and round (BLIND or PEER REVEAL, rounds left, final
 round notice, entry dir) · 2 rules (entry dir only, `index.html` for visual
 work, code changes on its branch, sources under version control, snapshot
 check command) plus the reveal or blind rule with peers' previous artifacts ·
-3 previous submission with private score, strengths, feedback and the lead's
-checklist · 5 interventions · 6 how to compete (`## Beyond feedback`) ·
+3 previous submission with every judge's private score, strengths and feedback
+(plus the combined mean for a panel) and the lead's checklist ·
+5 interventions · 6 how to compete (`## Beyond feedback`) ·
 7 how to submit (report path, then one line to `$NOA_RESULT`).
 
 Judge: 1 round, request, contestants, seat (lead / panel) · 2 each

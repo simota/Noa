@@ -1,6 +1,6 @@
 ---
 name: noa-verify
-description: Verify a change by running it from a Noa pane, as the Noa Verify widget (検証) does — a judge worker writes acceptance criteria (held for the human's confirmation by default), 1–6 verifier workers (claude, codex, agy), each with a strategy (conformance, falsify, regression, e2e, nonfunctional or custom) and its own git worktree holding the change, run builds, tests and the product and report pass/fail per criterion with stored evidence (command logs, files, SHA-256), deterministic commands are re-run to check exit codes, verifiers cross-check each other, and the judge rules each criterion under the widget's evidence standard into a verdict and report.md; then optionally a fix worker is started on failed criteria and defects. Use when asked to verify, acceptance-test or prove that a change or the current tree meets criteria or a spec, with evidence (検証して, 受け入れ基準で確認, 実際に動かして確かめて, 証跡付きで検証, 仕様どおりか確認). Needs NOA_BIN (a Noa pane with the control server). Not for reading a diff for defects (noa-review), not for comparing several implementations (noa-competition), not for an open design debate (noa-discussion), not for running one test command (just run it, or noa-orchestration), and not for the full design→implement→verify loop (noa-factory / noa-workflow).
+description: Verify a change or the current tree by running it, with stored evidence, from a Noa pane. Use when asked to verify, acceptance-test or prove that it meets criteria or a spec (検証して, 受け入れ基準で確認, 実際に動かして確かめて, 証跡付きで検証, 仕様どおりか確認). Not for reading a diff for defects (noa-review), comparing implementations (noa-competition), a design debate (noa-discussion), running one test command (just run it) or the full design→implement→verify loop (noa-factory, noa-workflow). As the Noa Verify widget does, a judge drafts acceptance criteria for the human to confirm, 1–6 verifier workers (claude, codex, agy) test in their own worktrees and cross-check each other, commands are re-run, and the judge rules each criterion into a verdict and report.md; then a fix worker can follow. Needs NOA_BIN (a Noa pane with the control server).
 ---
 
 # Multi-agent verification through `+ctl` workers
@@ -105,8 +105,11 @@ arrive frozen; skip this phase.
    note=$("$vf" ingest --session "$S" --round "$N" --verifier "$V") \
      || printf '%s\n' "$note" | noa send "$p" --enter -
    ```
-   A verifier with no valid reply after 2 corrections, or whose pane died
-   after `noa retry`, fails the round; tell the judge "no reply: <why>".
+   After 2 corrections without a valid reply, or when the pane died, run
+   `noa retry "$p" --tier <next> --task-file "$b"` once (`$b` = that verifier's
+   brief: without `--task-file` the new worker gets only the last text you sent,
+   such as a correction note). A verifier that still has none fails the
+   round; tell the judge "no reply: <why>".
 4. **Re-run** deterministic commands (`rerun: true`, ≤ 8 per verifier) in a
    separate command pane in that verifier's worktree (the widget runs them in
    the verifier's own pane; this skill does not, so environment set inside
@@ -140,8 +143,9 @@ Controls as your decisions: **intervention** — write the person's note to
 **hold** (ラウンドごとに停止) — when asked, show the judge's summary and wait
 for the human between rounds; **extend** (+1/+3) — only on request, raise
 `max_rounds` in `$S/session.json` (≤ 6) before cleanup; **end** (終了) — stop
-without a verdict and `report --ended-by-user`; **retry** — `noa retry PANE`
-one tier up, then resend the brief.
+without a verdict and `report --ended-by-user`; **retry** —
+`noa retry PANE --tier <next> --task-file BRIEF`, which types the brief itself;
+use the new `paneId` from then on.
 
 ## 4. Report and follow-ups
 

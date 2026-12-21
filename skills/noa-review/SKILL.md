@@ -1,6 +1,6 @@
 ---
 name: noa-review
-description: Run a multi-agent code review from a Noa pane, as the Noa Review widget (多角レビュー) does — a panel of 2–6 reviewer workers (claude, codex, agy) each with a lens (correctness, security, performance, design, tests, ux_docs or custom) reviews one captured snapshot of a git diff, a set of files or a plan document; a lead worker consolidates findings round by round (independent review, then cross-examination) into a verdict and report.md; then optionally a fix worker is started on the agreed findings, or the review is run again to check the fixes. Use when asked for a panel / multi-agent / multi-lens review of a change, branch or plan (多角レビューして, 複数エージェントでレビュー, レビューを並列で, 指摘を修正させて, 修正後に再レビュー). Needs NOA_BIN (a Noa pane with the control server). Not for a single-agent review of your own diff (just review it), not for running the change against acceptance criteria with evidence (noa-verify), not for picking the best of several implementations (noa-competition), not for an open-ended design debate (noa-discussion), and not for generic delegation (noa-orchestration).
+description: Panel code review from a Noa pane. Use when asked for a multi-agent or multi-lens review of a change, branch, files or plan (多角レビューして, 複数エージェントでレビュー, レビューを並列で, 指摘を修正させて, 修正後に再レビュー). Not for reviewing your own diff alone, running a change against acceptance criteria (noa-verify), picking the best of several implementations (noa-competition), a design debate (noa-discussion) or generic delegation (noa-orchestration). As the Noa Review widget does, 2–6 reviewer workers (claude, codex, agy), each with a lens, review one captured snapshot; a lead consolidates findings over rounds into a verdict and report.md; then a fix worker or a re-review can follow. Needs NOA_BIN (a Noa pane with the control server).
 ---
 
 # Multi-agent review through `+ctl` workers
@@ -79,9 +79,11 @@ every reviewer takes a stance on every live finding it did not raise.
    note=$("$rv" validate-reviewer --session "$S" --round "$N" --reviewer claude "$S/r$N/claude.json") \
      || printf '%s\n' "$note" | noa send "$PANE" --enter -
    ```
-   Exit 1 prints a correction note; send it verbatim as above and wait again. After 2 rejected corrections, or a dead/stuck pane after
-   `noa retry PANE`, count the reviewer as failed for this round: delete its
-   invalid file, tell the lead "no reply: <why>", and brief it again next round.
+   Exit 1 prints a correction note; send it verbatim as above and wait again. After 2 rejected corrections, or a dead/stuck pane, run
+   `noa retry PANE --tier <next> --task-file "$b"` once (`$b` = that reviewer's
+   brief: without `--task-file` the new worker gets only the last text you sent,
+   such as a correction note). If that also fails, count the reviewer as
+   failed for this round: delete its invalid file, tell the lead "no reply: <why>", and brief it again next round.
 3. **Consolidate.** Once every reviewer has an accepted reply or failed:
    ```sh
    b=$("$rv" brief --session "$S" --round "$N" --part lead)
@@ -106,8 +108,9 @@ Per-round controls the widget has, as your decisions:
   `$S/session.json` (≤ 10) before the round you add; a verdict already given
   stays with its round and the new last round needs a new one.
 - **End** (終了): stop without a verdict, then `"$rv" report --session "$S" --ended-by-user`.
-- **Retry** (再試行): `noa retry PANE` (one tier up) for a reviewer whose pane
-  died or stalled, then resend its brief.
+- **Retry** (再試行): the same `noa retry PANE --tier <next> --task-file BRIEF`
+  for a reviewer whose pane died or stalled; it types the brief itself. Use the
+  new `paneId` from then on.
 
 ## 3. Report
 

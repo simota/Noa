@@ -1,5 +1,5 @@
 //! Built-in API list prices (USD per million tokens), Anthropic first-party
-//! prices as published (cached 2026-11-03). Codex models have no table: their
+//! prices as published (cached 2026-12-22). Codex models have no table: their
 //! tokens count as unpriced. An estimate of what an API key would have paid,
 //! not a subscription bill.
 
@@ -14,8 +14,18 @@ pub struct Price {
     pub cache_read: f64,
 }
 
-/// Cache writes are 1.25× (5 min TTL) / 2× (1 h TTL) input, reads 0.1× input.
-const TABLE: [(&str, Price); 4] = [
+/// Haiku 5.5 holds the rates for prompts up to 100K tokens.
+const TABLE: [(&str, Price); 6] = [
+    (
+        "claude-opus-5-6",
+        Price {
+            input: 4.00,
+            output: 20.00,
+            cache_write_5m: 5.00,
+            cache_write_1h: 8.00,
+            cache_read: 0.20,
+        },
+    ),
     (
         "claude-opus-5-5",
         Price {
@@ -24,6 +34,16 @@ const TABLE: [(&str, Price); 4] = [
             cache_write_5m: 5.00,
             cache_write_1h: 8.00,
             cache_read: 0.20,
+        },
+    ),
+    (
+        "claude-sonnet-5-6",
+        Price {
+            input: 2.00,
+            output: 10.00,
+            cache_write_5m: 2.50,
+            cache_write_1h: 4.00,
+            cache_read: 0.10,
         },
     ),
     (
@@ -37,15 +57,13 @@ const TABLE: [(&str, Price); 4] = [
         },
     ),
     (
-        // derived: input/output are the ≤ 100K-prompt rates; the cache rows
-        // come from the standard multipliers.
         "claude-haiku-5-5",
         Price {
             input: 0.10,
             output: 0.50,
-            cache_write_5m: 0.125, // derived
-            cache_write_1h: 0.20,  // derived
-            cache_read: 0.01,      // derived
+            cache_write_5m: 0.125,
+            cache_write_1h: 0.20,
+            cache_read: 0.01,
         },
     ),
     (
@@ -127,6 +145,13 @@ mod tests {
             "",
         ] {
             assert_eq!(lookup(unpriced), None, "{unpriced}");
+        }
+        for (model, previous) in [
+            ("claude-opus-5-6", "claude-opus-5-5"),
+            ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+        ] {
+            assert!(lookup(model).is_some(), "{model}");
+            assert_eq!(lookup(model), lookup(previous), "{model}");
         }
         let t = Tokens {
             input: 1_000_000,

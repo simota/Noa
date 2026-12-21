@@ -1,6 +1,6 @@
 ---
 name: noa-discussion
-description: Run a moderated multi-round discussion between coding agents (claude, codex, agy) in Noa worker panes, as the Noa Discussion widget does: up to 6 panelists answer the moderator's questions each round, the moderator keeps an issue tree with stances and minutes, can propose a pro/con debate on one issue, and must reach a conclusion by the round limit; the outcome can be implemented by an agent or saved as local tasks. Use in a Noa pane when asked to have agents discuss, debate or reach a decision together before acting (議論させて, ディスカッションして, 複数のエージェントで相談して, 賛否を戦わせて, 設計を議論して決めて). Not for building competing deliverables (noa-competition), splitting work (noa-orchestration), reviewing a change (noa-review), checking acceptance criteria (noa-verify) or an implement-review loop (noa-factory, noa-workflow); not outside Noa (NOA_BIN unset).
+description: Have coding agents discuss a question in Noa worker panes and reach a conclusion. Use in a Noa pane when asked to have agents discuss, debate or decide something together before acting (議論させて, ディスカッションして, 複数のエージェントで相談して, 賛否を戦わせて, 設計を議論して決めて). Not for competing deliverables (noa-competition), splitting work (noa-orchestration), reviewing a change (noa-review), checking acceptance criteria (noa-verify) or an implement-review loop (noa-factory, noa-workflow); not outside Noa (NOA_BIN unset). As the Noa Discussion widget does, up to 6 panelists (claude, codex, agy) answer a moderator's questions each round; the moderator keeps an issue tree with stances and minutes, can propose a pro/con debate, and must conclude by the round limit; the outcome can be implemented by an agent or saved as local tasks.
 ---
 
 # Moderated discussion between agents
@@ -57,8 +57,9 @@ S=$("$ds" init --topic-file "$d/topic.md" --panel claude,codex,agy --moderator c
 2. `noa wait --children --after PANE=SEQ … --settle 10 --stall 300 --timeout 100`
    until each panelist is `finished`; then `"$ds" validate-reply "$S" N <part>`.
    Exit 1 prints the correction note: send it verbatim. Up to 2 corrections,
-   then `noa retry PANE` once; a panelist still without a reply is shown as
-   "(no reply)" to the moderator.
+   then `noa retry PANE --task-file "$d/p-<part>-N.md"` once (without
+   `--task-file` the new worker gets only the correction note); a panelist
+   still without a reply is shown as "(no reply)" to the moderator.
 3. Moderator: `"$ds" brief-moderator "$S" N` (it inlines this round's replies)
    → send → wait → `"$ds" apply "$S" N`. `apply` validates first; on exit 1
    send the printed note (same limit). On success it prints the new status.

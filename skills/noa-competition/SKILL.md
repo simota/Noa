@@ -1,6 +1,6 @@
 ---
 name: noa-competition
-description: Run a multi-round competition between coding agents (claude, codex, agy) in Noa worker panes, as the Noa Competition widget does: 2–6 contestants build the same deliverable in private entry directories, 1–3 judges score every round on 0–100 with private feedback, peer-reveal rounds share the previous round's entries, a panel combines scores by mean, and the winner can be adopted into the repository. Use in a Noa pane when asked to have several agents compete on one request or to pick the best of several attempts (コンペで, 複数案を競わせて, 競わせて一番良いのを採用して, ベストオブN). Not for splitting work into different parts (noa-orchestration), a reviewed implementation loop (noa-factory, noa-workflow), reviewing an existing change (noa-review), checking acceptance criteria (noa-verify) or an open-ended debate without a deliverable (noa-discussion); not outside Noa (NOA_BIN unset).
+description: Have several coding agents compete on one request in Noa worker panes and pick the best. Use in a Noa pane when asked for competing attempts or best-of-N (コンペで, 複数案を競わせて, 競わせて一番良いのを採用して, ベストオブN). Not for splitting work into different parts (noa-orchestration), a reviewed implementation loop (noa-factory, noa-workflow), reviewing an existing change (noa-review), checking acceptance criteria (noa-verify) or a debate without a deliverable (noa-discussion); not outside Noa (NOA_BIN unset). As the Noa Competition widget does, 2–6 contestants (claude, codex, agy) build the same deliverable in private entry directories, 1–3 judges score every round on 0–100 with private feedback, peer-reveal rounds share the previous entries, a panel's scores are averaged, and the winner can be adopted into the repository.
 ---
 
 # Competition between agents
@@ -72,8 +72,9 @@ round (they keep their context, as the widget's do).
    `Your previous output (rN/<part>) could not be accepted:` /
    `- the report is missing or empty` / blank line /
    `Please fix these issues and rewrite: <path>`. Up to 2 corrections, then
-   `noa retry PANE` once; still nothing → the contestant has no entry this
-   round (tell the judges nothing; the brief shows "no submission").
+   `noa retry PANE --task-file "$d/c-<part>-N.md"` once (without `--task-file`
+   the new worker gets only the correction note); still nothing → the
+   contestant has no entry this round (tell the judges nothing; the brief shows "no submission").
 3. `"$cs" snapshot "$S" N` copies each entry to `rN/artifacts/<part>/` and,
    when the Competition helper exists, runs its real snapshot check into
    `rN/checks/<part>/` (viewer copy, three viewport screenshots, manifest).

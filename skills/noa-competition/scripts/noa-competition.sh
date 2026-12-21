@@ -169,11 +169,19 @@ EOF
   if [ "$r" -gt 1 ] && [ -f "$s/r$((r - 1))/judge.json" ]; then
     local prev=$((r - 1))
     echo "Your last submission (R$prev): $s/r$prev/artifacts/$p (report: $s/r$prev/report-$p.md)"
-    strip_fence "$s/r$prev/judge.json" | jq -r --arg p "$p" '
-      "Score: \(.evaluations[$p].score // "—")/100",
-      "Strengths: \(.evaluations[$p].strengths // "")",
-      "Feedback: \(.evaluations[$p].feedback // "")",
-      (if (.checklist // []) | length > 0 then "Judge checklist:", (.checklist[] | "- \(.)") else empty end)'
+    if [ "$(jq '.judges | length' <<<"$j")" -gt 1 ]; then
+      cmd_aggregate "$s" "$prev" | jq -r --arg p "$p" '"Combined score (mean of the judges): \(.scores[$p].mean)/100"'
+    fi
+    local jid
+    for jid in $(jq -r '.judges[].id' <<<"$j"); do
+      strip_fence "$s/r$prev/$jid.json" | jq -r --arg p "$p" --arg jid "$jid" '
+        "From \($jid):",
+        "Score: \(.evaluations[$p].score // "—")/100",
+        "Strengths: \(.evaluations[$p].strengths // "")",
+        "Feedback: \(.evaluations[$p].feedback // "")"'
+    done
+    strip_fence "$s/r$prev/judge.json" | jq -r '
+      if (.checklist // []) | length > 0 then "Judge checklist:", (.checklist[] | "- \(.)") else empty end'
   else
     echo "(this is your first round; start fresh)"
   fi
@@ -229,13 +237,13 @@ EOF
   local iv; iv=$(interventions_for "$s" "$jid" judge)
   printf '%s\n\n' "${iv:-(none)}"
   if [ "$r" -gt 1 ] && [ -f "$s/r$((r - 1))/judge.json" ]; then
-    echo "Your published checklist from earlier rounds stays in force: $s/r$((r - 1))/judge.json"
+    echo "The checklist published in earlier rounds stays in force: $s/r$((r - 1))/judge.json"
     echo
   fi
   cat <<EOF
 ## 5. Judging rules
 - Inspect the actual artifact files and snapshot check output, not just the self-reports. Results in check output count as measured.
-- Publish in \`checklist\` the concrete checks you will apply for the rest of the competition.
+$(if [ "$jid" = "$lead" ]; then echo '- Publish in `checklist` the concrete checks you will apply for the rest of the competition.'; else echo '- Apply the checklist the lead judge publishes.'; fi)
 - When the request weights its criteria, fill each evaluation's \`breakdown\` (at most 32 axes, each max 1..100); the points must add up to \`score\`.
 - Score every contestant 0..100 against an absolute bar for the request (quality, completeness, craft, usability), not against the previous round. Reward bold, verified improvements named in \`## Beyond feedback\`.
 - BLIND RULE: each contestant's \`strengths\` and \`feedback\` are delivered privately. Do NOT reveal other contestants' ideas, scores, or identities, and do not suggest anything you saw only in a peer's work.
@@ -273,7 +281,7 @@ Last, if this message starts with a [noa-timeline …] line, run the command in 
     }
   },
   "ranking": ["<best_id>", "<second_id>"],
-  "checklist": ["<check>"],
+  "checklist": $([ "$jid" = "$lead" ] && echo '["<check>"]' || echo '[]'),
   "amendments": [],
   "winner": null,
   "final_verdict": null,

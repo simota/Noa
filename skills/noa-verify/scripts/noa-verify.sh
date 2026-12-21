@@ -96,7 +96,7 @@ correction() { printf 'Your %s JSON could not be used:\n%s\n\nFix it and write t
 
 strategy_text() {
   case $1 in
-    conformance) echo "Exercise each criterion's how as written; record the command and its output; stop at the first deviation and record it." ;;
+    conformance) echo "Exercise each criterion's how as written; record the command and its output; stop checking a criterion at the first deviation from what it states, record that as its result, and go on to the next criterion." ;;
     falsify) echo "Try to make each criterion fail: boundaries, invalid input, empty/huge data, concurrency, interrupted runs; write throwaway tests in your worktree; a criterion you could not break is a pass only with the attempts as evidence." ;;
     regression) echo "Run the repository's own checks (AGENTS.md / CLAUDE.md commands, CI scripts) and the tests of code the diff touches; compare with the base when a failure may be pre-existing (git stash is not allowed; check out the base in a second detached worktree of your own under your worktree's .noa/)." ;;
     e2e) echo "Build and run the product as a user would (GUI, CLI, server); capture screenshots or transcripts as file evidence." ;;

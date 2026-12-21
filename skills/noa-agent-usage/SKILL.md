@@ -1,6 +1,6 @@
 ---
 name: noa-agent-usage
-description: Report coding-agent usage the way the Noa Agent Usage widget shows it, from the shell — tokens, estimated cost, sessions, turns, active time, tools and skills per agent (claude, codex, agy), model and project for today/7d/30d/all with the change against the previous period, plus the last recorded 5-hour/7-day rate-limit windows and how stale they are. Use when asked how much an agent has been used, what it cost, which skills or tools ran most, or how much of a limit is left (使用量, どれくらい使った, コスト, レート制限, 残り, あと何%). Read-only. Not for live limit polling with credentials (open the widget), and not for orchestrating workers (noa-orchestration) or listing tasks (noa-tasks).
+description: Report coding-agent usage, cost and rate limits from the shell. Use when asked how much an agent has been used, what it cost, which skills or tools ran most, or how much of a limit is left (使用量, どれくらい使った, コスト, レート制限, 残り, あと何%). Read-only. Not for live limit polling with credentials (open the widget), orchestrating workers (noa-orchestration) or listing tasks (noa-tasks). As the Noa Agent Usage widget does, it gives tokens, estimated cost, sessions, turns, active time, tools and skills per agent (claude, codex, agy), model and project for today/7d/30d/all with the change against the previous period, plus the last recorded 5-hour/7-day rate-limit windows and how stale they are.
 ---
 
 # Agent usage from the shell

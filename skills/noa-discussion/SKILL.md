@@ -57,8 +57,9 @@ S=$("$ds" init --topic-file "$d/topic.md" --panel claude,codex,agy --moderator c
 2. `noa wait --children --after PANE=SEQ … --settle 10 --stall 300 --timeout 100`
    until each panelist is `finished`; then `"$ds" validate-reply "$S" N <part>`.
    Exit 1 prints the correction note: send it verbatim. Up to 2 corrections,
-   then `noa retry PANE` once; a panelist still without a reply is shown as
-   "(no reply)" to the moderator.
+   then `noa retry PANE --task-file "$d/p-<part>-N.md"` once (without
+   `--task-file` the new worker gets only the correction note); a panelist
+   still without a reply is shown as "(no reply)" to the moderator.
 3. Moderator: `"$ds" brief-moderator "$S" N` (it inlines this round's replies)
    → send → wait → `"$ds" apply "$S" N`. `apply` validates first; on exit 1
    send the printed note (same limit). On success it prints the new status.

@@ -72,8 +72,9 @@ round (they keep their context, as the widget's do).
    `Your previous output (rN/<part>) could not be accepted:` /
    `- the report is missing or empty` / blank line /
    `Please fix these issues and rewrite: <path>`. Up to 2 corrections, then
-   `noa retry PANE` once; still nothing → the contestant has no entry this
-   round (tell the judges nothing; the brief shows "no submission").
+   `noa retry PANE --task-file "$d/c-<part>-N.md"` once (without `--task-file`
+   the new worker gets only the correction note); still nothing → the
+   contestant has no entry this round (tell the judges nothing; the brief shows "no submission").
 3. `"$cs" snapshot "$S" N` copies each entry to `rN/artifacts/<part>/` and,
    when the Competition helper exists, runs its real snapshot check into
    `rN/checks/<part>/` (viewer copy, three viewport screenshots, manifest).

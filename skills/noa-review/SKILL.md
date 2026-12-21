@@ -79,9 +79,11 @@ every reviewer takes a stance on every live finding it did not raise.
    note=$("$rv" validate-reviewer --session "$S" --round "$N" --reviewer claude "$S/r$N/claude.json") \
      || printf '%s\n' "$note" | noa send "$PANE" --enter -
    ```
-   Exit 1 prints a correction note; send it verbatim as above and wait again. After 2 rejected corrections, or a dead/stuck pane after
-   `noa retry PANE`, count the reviewer as failed for this round: delete its
-   invalid file, tell the lead "no reply: <why>", and brief it again next round.
+   Exit 1 prints a correction note; send it verbatim as above and wait again. After 2 rejected corrections, or a dead/stuck pane, run
+   `noa retry PANE --tier <next> --task-file "$b"` once (`$b` = that reviewer's
+   brief: without `--task-file` the new worker gets only the last text you sent,
+   such as a correction note). If that also fails, count the reviewer as
+   failed for this round: delete its invalid file, tell the lead "no reply: <why>", and brief it again next round.
 3. **Consolidate.** Once every reviewer has an accepted reply or failed:
    ```sh
    b=$("$rv" brief --session "$S" --round "$N" --part lead)
@@ -106,8 +108,9 @@ Per-round controls the widget has, as your decisions:
   `$S/session.json` (≤ 10) before the round you add; a verdict already given
   stays with its round and the new last round needs a new one.
 - **End** (終了): stop without a verdict, then `"$rv" report --session "$S" --ended-by-user`.
-- **Retry** (再試行): `noa retry PANE` (one tier up) for a reviewer whose pane
-  died or stalled, then resend its brief.
+- **Retry** (再試行): the same `noa retry PANE --tier <next> --task-file BRIEF`
+  for a reviewer whose pane died or stalled; it types the brief itself. Use the
+  new `paneId` from then on.
 
 ## 3. Report
 

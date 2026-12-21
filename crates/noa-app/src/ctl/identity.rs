@@ -115,25 +115,18 @@ fn runs_without_the_server(panel: &Panel) -> bool {
         && args.iter().any(|arg| arg == "-c" || arg == "--no-daemon")
 }
 
-/// The surface id of the one codex pane that can be running a command of
-/// the session working in `session_cwd` (`None`: unknown), or every codex
-/// pane on that directory. Noa lists some panes with an empty `cwd`; such a
-/// pane can be on any directory.
+/// The surface id of the one codex pane at work, when it is on
+/// `session_cwd` (`None`: unknown), or every codex pane that is at work or on
+/// that directory. codex's session records name no pane, and a pane's `cwd`
+/// is its shell's, so another pane at work can be the caller wherever it is.
 pub(crate) fn codex_pane(panels: &[Panel], session_cwd: Option<&Path>) -> Result<String, Vec<u64>> {
     let canonical = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
     let session_cwd = session_cwd.map(canonical);
-    let here: Vec<&Panel> = panels
-        .iter()
-        .filter(|panel| {
-            let kind = panel.agent.as_ref().and_then(|agent| agent.kind.as_deref());
-            kind == Some("codex") && !runs_without_the_server(panel)
-        })
-        .filter(|panel| {
-            session_cwd
-                .as_ref()
-                .is_none_or(|cwd| panel.cwd.is_empty() || canonical(Path::new(&panel.cwd)) == *cwd)
-        })
-        .collect();
+    let on_directory = |panel: &Panel| {
+        session_cwd
+            .as_ref()
+            .is_none_or(|cwd| panel.cwd.is_empty() || canonical(Path::new(&panel.cwd)) == *cwd)
+    };
     let idle = |panel: &Panel| {
         let state = panel
             .agent
@@ -141,32 +134,73 @@ pub(crate) fn codex_pane(panels: &[Panel], session_cwd: Option<&Path>) -> Result
             .and_then(|agent| agent.state.as_deref());
         matches!(state, Some("finished" | "input" | "error"))
     };
-    let mut working = here.iter().filter(|panel| !idle(panel));
+    let codex: Vec<&Panel> = panels
+        .iter()
+        .filter(|panel| {
+            let kind = panel.agent.as_ref().and_then(|agent| agent.kind.as_deref());
+            kind == Some("codex") && !runs_without_the_server(panel)
+        })
+        .collect();
+    let mut working = codex.iter().filter(|panel| !idle(panel));
     match (working.next(), working.next()) {
         (
-            Some(Panel {
-                surface_id: Some(id),
-                ..
-            }),
+            Some(
+                panel @ Panel {
+                    surface_id: Some(id),
+                    ..
+                },
+            ),
             None,
-        ) => Ok(id.clone()),
-        _ => Err(here.iter().map(|panel| panel.pane_id.0).collect()),
+        ) if on_directory(panel) => Ok(id.clone()),
+        _ => Err(codex
+            .iter()
+            .filter(|panel| !idle(panel) || on_directory(panel))
+            .map(|panel| panel.pane_id.0)
+            .collect()),
     }
 }
 
-pub(crate) fn unclear_message(candidates: &[u64]) -> String {
-    let found = if candidates.is_empty() {
-        "no codex pane is on this session's directory".to_string()
-    } else {
-        let panes: Vec<String> = candidates.iter().map(u64::to_string).collect();
-        format!(
-            "not exactly one codex pane on this session's directory is working (panes {})",
-            panes.join(", ")
-        )
+/// A codex in a terminal that is not Noa's, which can share the server.
+fn is_client_outside_noa(start: &noa_pty::ProcessStart) -> bool {
+    let Some((program, args)) = start.args.split_first() else {
+        return false;
     };
+    let never_a_client = ["app-server", "mcp-server", "-c", "--no-daemon"];
+    Path::new(program).file_name() == Some("codex".as_ref())
+        && !args
+            .iter()
+            .any(|arg| never_a_client.contains(&arg.as_str()))
+        && start.var(super::SURFACE_ID_ENV).is_none()
+}
+
+/// The surface id of the codex pane this process belongs to, or why it
+/// cannot be told.
+pub(crate) fn own_codex_pane(panels: &[Panel]) -> Result<String, String> {
+    let found = codex_pane(panels, codex_session_cwd().as_deref());
+    let outside = noa_pty::ProcSnapshot::capture()
+        .procs
+        .iter()
+        .filter_map(|record| noa_pty::ProcessStart::of(record.pid))
+        .any(|start| is_client_outside_noa(&start));
+    match found {
+        Ok(id) if !outside => Ok(id),
+        Ok(_) => Err(unclear_message("a codex outside Noa can be its caller too")),
+        Err(candidates) => Err(unclear_message(&candidates_text(&candidates))),
+    }
+}
+
+fn candidates_text(candidates: &[u64]) -> String {
+    if candidates.is_empty() {
+        return "no codex pane is on its directory".to_string();
+    }
+    let panes: Vec<String> = candidates.iter().map(u64::to_string).collect();
+    format!("the codex panes {} do not single out one", panes.join(", "))
+}
+
+fn unclear_message(why: &str) -> String {
     format!(
         "cannot tell which pane this command belongs to: codex ran it in its shared background \
-         server, and {found}. Start codex with `codex --no-daemon` in the pane that orchestrates."
+         server, and {why}. Start codex with `codex --no-daemon` in the pane that orchestrates."
     )
 }
 
@@ -236,20 +270,18 @@ mod tests {
     }
 
     #[test]
-    fn the_codex_pane_is_the_working_one_on_the_sessions_directory() {
+    fn the_codex_pane_is_the_only_working_one_and_on_the_sessions_directory() {
         let panels = [
             panel(1, "claude", "running", "/r/a", None),
             panel(2, "codex", "running", "/r/a", None),
-            panel(3, "codex", "running", "/r/b", None),
-            panel(4, "codex", "running", "/r", None),
+            panel(3, "codex", "finished", "/r/b", None),
         ];
         let find = |cwd: &str| codex_pane(&panels, Some(Path::new(cwd)));
         assert_eq!(find("/r/a"), Ok("0x2".to_string()));
-        assert_eq!(find("/r/b"), Ok("0x3".to_string()));
-        assert_eq!(find("/r"), Ok("0x4".to_string()));
-        assert_eq!(find("/r/a/src"), Err(vec![]));
-        assert_eq!(find("/elsewhere"), Err(vec![]));
-        assert_eq!(codex_pane(&panels, None), Err(vec![2, 3, 4]));
+        assert_eq!(find("/r/b"), Err(vec![2, 3]));
+        assert_eq!(find("/r/a/src"), Err(vec![2]));
+        assert_eq!(codex_pane(&panels, None), Ok("0x2".to_string()));
+        assert_eq!(codex_pane(&panels[..1], None), Err(vec![]));
     }
 
     // Noa lists no cwd for a tab that started codex without a shell.
@@ -277,8 +309,8 @@ mod tests {
             Err(vec![1, 2, 3])
         );
         assert_eq!(codex_pane(&[idle.clone(), idle], cwd), Err(vec![1, 1]));
-        assert!(unclear_message(&[1, 2]).contains("panes 1, 2"));
-        assert!(unclear_message(&[]).contains("no codex pane"));
+        assert!(candidates_text(&[1, 2]).contains("panes 1, 2"));
+        assert!(candidates_text(&[]).contains("no codex pane"));
     }
 
     #[test]
@@ -365,5 +397,32 @@ mod tests {
         assert_eq!(find_rollout(&base, "-t1.jsonl", 3), Some(path));
         assert_eq!(find_rollout(&base, "-t2.jsonl", 3), None);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_working_codex_pane_on_another_directory_can_be_the_caller() {
+        // `codex -C /r/b` typed into a shell on /r/a: Noa lists the shell's cwd.
+        let caller = panel(1, "codex", "running", "/r/a", None);
+        let other = panel(2, "codex", "running", "/r/b", None);
+        let cwd = Some(Path::new("/r/b"));
+        assert_eq!(codex_pane(&[caller, other], cwd), Err(vec![1, 2]));
+    }
+
+    #[test]
+    fn a_codex_in_another_terminal_can_share_the_server() {
+        let client = |args: &[&str], env: &[&str]| {
+            let owned = |list: &[&str]| list.iter().map(|item| item.to_string()).collect();
+            is_client_outside_noa(&noa_pty::ProcessStart {
+                args: owned(args),
+                env: owned(env),
+            })
+        };
+        assert!(client(&["/opt/bin/codex", "fix it"], &["TERM=xterm"]));
+        assert!(!client(&["codex", "fix it"], &["NOA_SURFACE_ID=0x1"]));
+        assert!(!client(&["codex", "-c", "a=1"], &[]));
+        assert!(!client(&["codex", "--no-daemon"], &[]));
+        assert!(!client(&["codex", "app-server"], &[]));
+        assert!(!client(&["codex-code-mode-host"], &[]));
+        assert!(!client(&[], &[]));
     }
 }

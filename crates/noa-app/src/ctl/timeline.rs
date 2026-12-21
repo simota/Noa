@@ -64,6 +64,20 @@ pub(crate) enum TimelineCommand {
     },
 }
 
+impl TimelineCommand {
+    pub(crate) fn needs_own_pane(&self) -> bool {
+        match self {
+            Self::Context { pane } => pane.is_none(),
+            Self::Boards { .. } => false,
+            Self::Post(PostArgs { board, .. })
+            | Self::List { board, .. }
+            | Self::Show { board, .. }
+            | Self::Changes { board, .. }
+            | Self::Export { board, .. } => board.is_none(),
+        }
+    }
+}
+
 /// `timeline post`'s options (`--file F`, or `--from-result PATH` with
 /// `--title`/`--summary`/`--outcome`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1979,6 +1993,22 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // AC-2 parse tests
+
+    #[test]
+    fn a_command_that_names_no_board_or_pane_needs_its_own_pane() {
+        let parsed = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            parse(&args).unwrap()
+        };
+        const BOARD: &str = "bd-0123456789abcdef";
+        assert!(parsed(&["context"]).needs_own_pane());
+        assert!(!parsed(&["context", "--pane", "3"]).needs_own_pane());
+        assert!(!parsed(&["boards"]).needs_own_pane());
+        assert!(parsed(&["list"]).needs_own_pane());
+        assert!(!parsed(&["list", "--board", BOARD]).needs_own_pane());
+        assert!(parsed(&["post", "--file", "/x.json"]).needs_own_pane());
+        assert!(!parsed(&["post", "--board", BOARD, "--file", "/x.json"]).needs_own_pane());
+    }
 
     #[test]
     fn ac2_parse_context() {

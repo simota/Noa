@@ -2045,8 +2045,8 @@ pub(crate) fn connect_client(retry: ConnectRetry) -> Result<(Client, u16), Failu
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Surface {
     Known(String),
-    /// A codex command that could belong to any of these panes.
-    Unclear(Vec<u64>),
+    /// Why the pane of a codex command cannot be told.
+    Unclear(String),
     Outside,
 }
 
@@ -2075,10 +2075,9 @@ impl Session {
             identity::Origin::Pane(id) => Surface::Known(id),
             identity::Origin::Outside => Surface::Outside,
             identity::Origin::CodexServer => {
-                let cwd = identity::codex_session_cwd();
-                match identity::codex_pane(&session.client.list_panels()?, cwd.as_deref()) {
+                match identity::own_codex_pane(&session.client.list_panels()?) {
                     Ok(id) => Surface::Known(id),
-                    Err(candidates) => Surface::Unclear(candidates),
+                    Err(why) => Surface::Unclear(why),
                 }
             }
         };
@@ -2117,7 +2116,7 @@ impl Session {
 
     fn not_own_message(&self) -> String {
         match &self.surface {
-            Surface::Unclear(candidates) => identity::unclear_message(candidates),
+            Surface::Unclear(why) => why.clone(),
             surface => not_own_message(surface.id(), self.port, self.lacks_surface_ids),
         }
     }
@@ -2445,6 +2444,11 @@ impl Session {
                 path,
             } => return self.result(pane, max_bytes, path),
             Command::Timeline(command) => {
+                if let Surface::Unclear(why) = &self.surface
+                    && command.needs_own_pane()
+                {
+                    return Err(Failure::error(why.clone()));
+                }
                 return timeline::execute(&mut self.client, self.own, command);
             }
             Command::Widget(command) => {

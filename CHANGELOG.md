@@ -7,19 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.44] - 2026-12-21
+
+codex and agy can start and drive workers through the Noa skills, several codex
+at once included.
+
 ### Fixed
 
 - `Noa +ctl` finds its own pane when codex runs it. codex runs the shell
   commands of every pane in one shared background server, which lost
   `NOA_SURFACE_ID` or carried another pane's, so orchestration from codex failed
-  with `not running inside a Noa pane`. Several codex can
-  orchestrate at once when their commands begin with `export NOA_CALLER=` and
-  the session's id, which the skills have them do; without it `+ctl` refuses
-  when more than one could be the caller and prints the line to add.
+  with `not running inside a Noa pane`. Several codex can orchestrate at once
+  when their commands begin with `export NOA_CALLER=` and the session's id,
+  which the skills have them do; without it `+ctl` refuses when more than one
+  could be the caller and prints the line to add. (#382)
 - The Noa skills tell codex and agy to run `+ctl` outside their sandbox from the
   first call and how, and no longer stop when codex drops `NOA_BIN`. Two
   verifications or competitions in one repository no longer clash on their
-  worktree branches.
+  worktree branches. (#382)
 
 ## [0.9.43] - 2026-12-21
 

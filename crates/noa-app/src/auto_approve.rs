@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use noa_core::Point;
@@ -18,6 +19,32 @@ pub(crate) const APPROVAL_LIMIT: usize = 6;
 
 pub(crate) type RowText = String;
 
+/// `auto-approve-trust`, set from the config at launch and on every reload.
+static TRUST_IN_EVERY_TAB: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_trust_in_every_tab(enabled: bool) {
+    TRUST_IN_EVERY_TAB.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether a folder trust screen is answered in a tab whose auto approval is
+/// off.
+pub(crate) fn trust_in_every_tab() -> bool {
+    TRUST_IN_EVERY_TAB.load(Ordering::Relaxed)
+}
+
+/// The least time between two trust-only scans of one pane that tracks no
+/// prompt: a tab with auto approval off scanned nothing before, and a trust
+/// screen waits for its answer.
+pub(crate) const TRUST_SCAN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Which prompts a scan looks for: every one, or only the folder trust
+/// screens, in a tab whose auto approval is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    All,
+    TrustOnly,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PromptKind {
     Edit,
@@ -26,6 +53,7 @@ pub(crate) enum PromptKind {
     Command,
     AskUserQuestion,
     EnterConfirm,
+    Trust,
 }
 
 impl PromptKind {
@@ -37,6 +65,7 @@ impl PromptKind {
             Self::Command => "Command",
             Self::AskUserQuestion => "Question",
             Self::EnterConfirm => "Enter",
+            Self::Trust => "Trust",
         }
     }
 }
@@ -53,6 +82,8 @@ pub enum AutoApproveSignature {
     AgyAskUserQuestion,
     AgyCommand,
     AgySubagentApproval,
+    CodexTrust,
+    AgyTrust,
     /// A Claude Code permission dialog of any title offering `1. Yes`: only
     /// a person approves it ([`find_person_prompt`]).
     ClaudePermission,
@@ -197,6 +228,27 @@ const SIGNATURES: &[Signature] = &[
         bytes: b"\x0b",
         settle: Duration::ZERO,
     },
+    // The folder trust screens codex 0.179.0 and agy 1.6.1 open on start in
+    // a folder not yet trusted, captured from a real pty; `trust_prompt_region`
+    // checks the rest.
+    Signature {
+        id: AutoApproveSignature::CodexTrust,
+        agent: AgentKind::Codex,
+        kind: PromptKind::Trust,
+        anchors: &["folder access"],
+        yes_label: Some("1. Trust and continue"),
+        bytes: b"\r",
+        settle: CODEX_PROMPT_SETTLE,
+    },
+    Signature {
+        id: AutoApproveSignature::AgyTrust,
+        agent: AgentKind::Agy,
+        kind: PromptKind::Trust,
+        anchors: &["accessing workspace:"],
+        yes_label: Some("Yes, I trust this folder"),
+        bytes: b"\r",
+        settle: Duration::ZERO,
+    },
 ];
 
 /// The dialogs only a person approves: auto approval never scans for them.
@@ -329,11 +381,35 @@ pub(crate) struct AutoApproveState {
     pending_fire: Option<PendingPrompt>,
     awaiting_change: Option<ConsumedPrompt>,
     approvals: VecDeque<Instant>,
+    /// When the last trust-only scan ran, and when one skipped by
+    /// [`TRUST_SCAN_INTERVAL`] is due.
+    last_trust_scan: Option<Instant>,
+    trust_scan_due: Option<Instant>,
 }
 
 impl AutoApproveState {
     pub(crate) fn reset_for_mode_off(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether a trust-only scan may run at `now`; when not, the skipped
+    /// scan is due once [`TRUST_SCAN_INTERVAL`] has passed.
+    pub(crate) fn take_trust_scan(&mut self, now: Instant) -> bool {
+        let wait = self.last_match.is_none()
+            && self
+                .last_trust_scan
+                .is_some_and(|at| now.saturating_duration_since(at) < TRUST_SCAN_INTERVAL);
+        if wait {
+            self.trust_scan_due = self.last_trust_scan.map(|at| at + TRUST_SCAN_INTERVAL);
+            return false;
+        }
+        self.last_trust_scan = Some(now);
+        self.trust_scan_due = None;
+        true
+    }
+
+    pub(crate) fn trust_scan_due(&self) -> Option<Instant> {
+        self.trust_scan_due
     }
 
     pub(crate) fn needs_static_rescan(&self) -> bool {
@@ -431,15 +507,27 @@ pub(crate) fn detect(
     detect_inner(rows, cursor, Some(agent), ctx, state)
 }
 
-/// Detect and advance the two-match state machine in one pass. The viewport
-/// is scanned (lowercased + signature-matched) at most once per feed: the
-/// same `MatchedPrompt` observation feeds both the decision and the state
-/// update, instead of each re-running `find_prompt` on the same rows.
+#[cfg(test)]
 pub(crate) fn detect_and_update_any_agent(
     rows: &[RowText],
     cursor: Point,
     ctx: DetectContext,
     state: &mut AutoApproveState,
+) -> Decision {
+    detect_and_update(rows, cursor, ctx, state, Scope::All)
+}
+
+/// Detect the prompts `scope` names and advance the two-match state machine
+/// in one pass. The viewport is scanned (lowercased + signature-matched) at
+/// most once per feed: the same `MatchedPrompt` observation feeds both the
+/// decision and the state update, instead of each re-running `find_prompt`
+/// on the same rows.
+pub(crate) fn detect_and_update(
+    rows: &[RowText],
+    cursor: Point,
+    ctx: DetectContext,
+    state: &mut AutoApproveState,
+    scope: Scope,
 ) -> Decision {
     let (decision, matched) = match suppression(ctx) {
         Some(reason) => {
@@ -452,12 +540,12 @@ pub(crate) fn detect_and_update_any_agent(
                     | SuppressReason::PasteActive
                     | SuppressReason::ViewportNotLive
             )
-            .then(|| find_prompt(rows, cursor, None, ctx.agent_awaits_answer))
+            .then(|| find_prompt_in(rows, cursor, None, ctx.agent_awaits_answer, scope))
             .flatten();
             (Decision::Suppressed(reason), matched)
         }
         None => {
-            let matched = find_prompt(rows, cursor, None, ctx.agent_awaits_answer);
+            let matched = find_prompt_in(rows, cursor, None, ctx.agent_awaits_answer, scope);
             (decide(matched.as_ref(), ctx, state), matched)
         }
     };
@@ -702,11 +790,22 @@ thread_local! {
 /// `awaits_answer`: the agent reported that it waits on an answer, so a
 /// dialog it draws above its own status rows is live (see
 /// [`menu_has_live_tail`]).
+#[cfg(test)]
 fn find_prompt(
     rows: &[RowText],
     cursor: Point,
     agent: Option<AgentKind>,
     awaits_answer: bool,
+) -> Option<MatchedPrompt> {
+    find_prompt_in(rows, cursor, agent, awaits_answer, Scope::All)
+}
+
+fn find_prompt_in(
+    rows: &[RowText],
+    cursor: Point,
+    agent: Option<AgentKind>,
+    awaits_answer: bool,
+    scope: Scope,
 ) -> Option<MatchedPrompt> {
     #[cfg(test)]
     PROMPT_SCANS.with(|scans| scans.set(scans.get() + 1));
@@ -714,6 +813,7 @@ fn find_prompt(
     SIGNATURES
         .iter()
         .filter(|sig| agent.is_none_or(|agent| sig.agent == agent))
+        .filter(|sig| scope == Scope::All || sig.kind == PromptKind::Trust)
         .find_map(|sig| {
             find_signature_with_lowercase(
                 rows,
@@ -803,6 +903,18 @@ fn find_signature_with_lowercase(
             })
             .collect();
         if approver == Approver::Auto && denied(sig, &call) {
+            return None;
+        }
+        return Some(MatchedPrompt {
+            signature: sig.id,
+            region_hash: region_hash(rows, region.clone()),
+            region,
+        });
+    }
+
+    if sig.kind == PromptKind::Trust {
+        let region = trust_prompt_region(rows, lowercase_rows, sig)?;
+        if !trust_has_live_tail(rows, *region.end(), sig) {
             return None;
         }
         return Some(MatchedPrompt {
@@ -1089,6 +1201,9 @@ fn menu_prompt_region(
     if sig.id == AutoApproveSignature::AgySubagentApproval {
         return agy_subagent_notice(rows);
     }
+    if sig.kind == PromptKind::Trust {
+        return trust_prompt_region(rows, lowercase_rows, sig);
+    }
     if sig.id == AutoApproveSignature::AgyCommand {
         let run_command = Signature {
             anchors: &["requesting permission for:"],
@@ -1180,6 +1295,78 @@ fn match_menu_at(
         _ => false,
     };
     valid.then_some(anchor..=footer_end)
+}
+
+/// A folder trust screen: the heading, the folder path, the question, the
+/// trusting choice selected first, one other choice, and the footer. Returns
+/// the heading through the footer's last row.
+fn trust_prompt_region(
+    rows: &[RowText],
+    lowercase_rows: &[RowText],
+    sig: &Signature,
+) -> Option<RangeInclusive<usize>> {
+    let (asks, footer_text): (fn(&str) -> bool, &str) = match sig.id {
+        AutoApproveSignature::CodexTrust => (
+            |row| row == "Trust this folder?" || row.starts_with("Trust this folder? "),
+            "enter continue · esc back · ⌃c quit",
+        ),
+        AutoApproveSignature::AgyTrust => (
+            |row| row == "Do you trust the contents of this project?",
+            "↑/↓ Navigate · enter Confirm",
+        ),
+        _ => return None,
+    };
+    let yes = sig.yes_label?;
+    let heading = (0..rows.len())
+        .rev()
+        .find(|&idx| sig.anchors.contains(&lowercase_rows[idx].trim()))?;
+    let mut body = (heading + 1..rows.len()).filter(|&idx| !rows[idx].trim().is_empty());
+    // The path may wrap over several rows in a narrow pane.
+    let path = body.next()?;
+    if !rows[path].trim_start().starts_with('/') {
+        return None;
+    }
+    let question = body.find(|&idx| asks(rows[idx].trim()))?;
+    let path_end = (path..question)
+        .take_while(|&idx| !rows[idx].trim().is_empty())
+        .last()?;
+    if (path_end + 1..question).any(|idx| !rows[idx].trim().is_empty()) {
+        return None;
+    }
+    let option = (question + 1..rows.len()).find(|&idx| marked_choice(&rows[idx]))?;
+    let label = rows[option]
+        .trim_start()
+        .strip_prefix(['❯', '›', '>'])?
+        .trim();
+    if label != yes {
+        return None;
+    }
+    let (footer, footer_end) = (option + 1..rows.len())
+        .find_map(|start| wrapped_footer_end(rows, start, footer_text).map(|end| (start, end)))?;
+    let others: Vec<_> = rows[option + 1..footer]
+        .iter()
+        .map(|row| row.trim())
+        .filter(|row| !row.is_empty())
+        .collect();
+    let other_ok = match others.as_slice() {
+        [other] if sig.agent == AgentKind::Codex => {
+            numbered_choice(other).is_some_and(|(number, text)| number == 2 && !text.is_empty())
+        }
+        [other] => !marked_choice(other),
+        _ => false,
+    };
+    other_ok.then_some(heading..=footer_end)
+}
+
+/// Only blank rows may follow codex's trust screen. agy paints its status
+/// line below the footer (any text, as the status line is user-scriptable),
+/// but never another menu choice.
+fn trust_has_live_tail(rows: &[RowText], footer: usize, sig: &Signature) -> bool {
+    rows[footer + 1..]
+        .iter()
+        .map(|row| row.trim())
+        .filter(|row| !row.is_empty())
+        .all(|row| sig.agent == AgentKind::Agy && !marked_choice(row))
 }
 
 fn wrapped_footer_end(rows: &[RowText], start: usize, expected: &str) -> Option<usize> {
@@ -1841,6 +2028,168 @@ mod tests {
         ])
     }
 
+    /// codex 0.179.0's folder trust screen, rendered from a real pty at 120
+    /// columns.
+    fn codex_trust_prompt() -> Vec<RowText> {
+        rows(&[
+            "",
+            "  Folder access",
+            "  /private/var/folders/pz/T/noa-trust-zd42jvur",
+            "",
+            "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings",
+            "  can run code automatically, even without a model request. Continue only if you trust these files. Your trust",
+            "  decision will be saved.",
+            "",
+            "› 1. Trust and continue",
+            "  2. Back to Agent Command Center",
+            "",
+            "  enter continue · esc back · ⌃c quit",
+            "",
+            "",
+        ])
+    }
+
+    /// agy 1.6.1's folder trust screen, rendered from a real pty at 120
+    /// columns, with its status line below the footer.
+    fn agy_trust_prompt() -> Vec<RowText> {
+        rows(&[
+            "Accessing workspace:",
+            "",
+            "/private/var/folders/pz/T/noa-trust-6pqs82g4",
+            "",
+            "Do you trust the contents of this project?",
+            "",
+            "Antigravity CLI requires permission to read, edit, and execute files here.",
+            "",
+            "> Yes, I trust this folder",
+            "  No, exit",
+            "",
+            "  ↑/↓ Navigate · enter Confirm",
+            "⚡  initializing noa-trust-6pqs82g4 | no repo | Gemini Neon (High) [🛡️  Sandbox] | 󰊠 ░░░░░░░░░░ 0%(0/1.0M) | quota 100%",
+            "",
+        ])
+    }
+
+    #[test]
+    fn trust_screen_with_another_choice_selected_or_live_rows_below_is_left_to_the_user() {
+        let now = fixed_now();
+        let mut codex_back = codex_trust_prompt();
+        codex_back[8] = "  1. Trust and continue".to_string();
+        codex_back[9] = "› 2. Back to Agent Command Center".to_string();
+        let mut agy_exit = agy_trust_prompt();
+        agy_exit[8] = "  Yes, I trust this folder".to_string();
+        agy_exit[9] = "> No, exit".to_string();
+        let mut codex_below = codex_trust_prompt();
+        codex_below[13] = "› Ask Codex to do anything".to_string();
+        let mut agy_below = agy_trust_prompt();
+        agy_below[13] = "> 1. Yes".to_string();
+        let mut codex_extra = codex_trust_prompt();
+        codex_extra[10] = "  3. Quit".to_string();
+        for prompt in [codex_back, agy_exit, codex_below, agy_below, codex_extra] {
+            let mut state = AutoApproveState::default();
+            let ctx = base_ctx(now);
+            let cursor = cursor((prompt.len() - 1) as u16);
+            assert_eq!(
+                detect_and_update_any_agent(&prompt, cursor, ctx, &mut state),
+                Decision::Hold
+            );
+            assert_eq!(
+                detect_and_update_any_agent(&prompt, cursor, settled(ctx), &mut state),
+                Decision::Hold,
+                "must not approve {prompt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trust_only_scope_answers_trust_screens_and_nothing_else() {
+        let now = fixed_now();
+        for (prompt, expected) in [
+            (codex_trust_prompt(), Some(AutoApproveSignature::CodexTrust)),
+            (agy_trust_prompt(), Some(AutoApproveSignature::AgyTrust)),
+            (codex_command_prompt(), None),
+            (agy_command_prompt(), None),
+            (claude_edit_prompt_for("hello.txt"), None),
+        ] {
+            let mut state = AutoApproveState::default();
+            let ctx = base_ctx(now);
+            let cursor = cursor((prompt.len() - 1) as u16);
+            assert_eq!(
+                detect_and_update(&prompt, cursor, ctx, &mut state, Scope::TrustOnly),
+                Decision::Hold
+            );
+            let fired = match detect_and_update(
+                &prompt,
+                cursor,
+                settled(ctx),
+                &mut state,
+                Scope::TrustOnly,
+            ) {
+                Decision::Fire { signature, .. } => Some(signature),
+                _ => None,
+            };
+            assert_eq!(fired, expected, "{prompt:?}");
+        }
+    }
+
+    #[test]
+    fn trust_only_scans_wait_out_the_interval_unless_a_prompt_is_tracked() {
+        let now = fixed_now();
+        let mut state = AutoApproveState::default();
+        assert!(state.take_trust_scan(now));
+        assert_eq!(state.trust_scan_due(), None);
+        assert!(!state.take_trust_scan(now + Duration::from_millis(10)));
+        assert_eq!(state.trust_scan_due(), Some(now + TRUST_SCAN_INTERVAL));
+        assert!(state.take_trust_scan(now + TRUST_SCAN_INTERVAL));
+        assert_eq!(state.trust_scan_due(), None);
+
+        let prompt = codex_trust_prompt();
+        let cursor = cursor((prompt.len() - 1) as u16);
+        let ctx = base_ctx(now + TRUST_SCAN_INTERVAL);
+        assert_eq!(
+            detect_and_update(&prompt, cursor, ctx, &mut state, Scope::TrustOnly),
+            Decision::Hold
+        );
+        assert!(state.take_trust_scan(ctx.now + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn trust_screen_in_a_narrow_pane_wraps_path_and_footer() {
+        let now = fixed_now();
+        let prompt = rows(&[
+            "Accessing workspace:",
+            "",
+            "/private/var/folders/pz/",
+            "T/noa-trust-6pqs82g4",
+            "",
+            "Do you trust the contents of this project?",
+            "",
+            "Antigravity CLI requires",
+            "permission to read, edit, and",
+            "execute files here.",
+            "",
+            "> Yes, I trust this folder",
+            "  No, exit",
+            "",
+            "  ↑/↓ Navigate · enter",
+            "Confirm",
+        ]);
+        let mut state = AutoApproveState::default();
+        let ctx = base_ctx(now);
+        let cursor = cursor((prompt.len() - 1) as u16);
+        assert_eq!(
+            detect_and_update_any_agent(&prompt, cursor, ctx, &mut state),
+            Decision::Hold
+        );
+        assert!(matches!(
+            detect_and_update_any_agent(&prompt, cursor, settled(ctx), &mut state),
+            Decision::Fire {
+                signature: AutoApproveSignature::AgyTrust,
+                ..
+            }
+        ));
+    }
+
     fn agy_command_prompt() -> Vec<RowText> {
         rows(&[
             "Command",
@@ -2003,6 +2352,18 @@ mod tests {
                 AutoApproveSignature::AgyCommand,
                 AgentKind::Agy,
                 "Command",
+            ),
+            (
+                codex_trust_prompt(),
+                AutoApproveSignature::CodexTrust,
+                AgentKind::Codex,
+                "Trust",
+            ),
+            (
+                agy_trust_prompt(),
+                AutoApproveSignature::AgyTrust,
+                AgentKind::Agy,
+                "Trust",
             ),
         ] {
             let mut state = AutoApproveState::default();

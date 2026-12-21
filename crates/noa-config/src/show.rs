@@ -130,6 +130,7 @@ pub fn show_config(config: &StartupConfig) -> String {
         audible_bell_when_unfocused,
         audible_bell_dock_bounce,
         auto_approve,
+        auto_approve_trust,
         send_selection_send_enter,
         ember,
         permission_panel,
@@ -311,6 +312,7 @@ pub fn show_config(config: &StartupConfig) -> String {
     out.line("audible-bell-when-unfocused", audible_bell_when_unfocused);
     out.line("audible-bell-dock-bounce", audible_bell_dock_bounce);
     out.line("auto-approve", auto_approve);
+    out.line("auto-approve-trust", auto_approve_trust);
     out.line("send-selection-send-enter", send_selection_send_enter);
     out.line("ember", ember);
     out.line("permission-panel", permission_panel);
@@ -559,6 +561,7 @@ mod tests {
         ("audible-bell-dock-bounce", "true"),
         ("audible-bell-when-unfocused", "true"),
         ("auto-approve", "true"),
+        ("auto-approve-trust", "false"),
         ("background", "#102030"),
         ("background-blur-radius", "20"),
         ("background-image", "/tmp/noa background.png"),
@@ -981,6 +984,7 @@ mod tests {
             audible_bell_when_unfocused: true,
             audible_bell_dock_bounce: true,
             auto_approve: true,
+            auto_approve_trust: false,
             send_selection_send_enter: true,
             font: crate::FontConfig {
                 families: vec!["JetBrains Mono".to_string(), "Menlo".to_string()],

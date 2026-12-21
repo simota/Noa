@@ -39,6 +39,7 @@ pub const KEYS: &[KeySpec] = &[
     KeySpec::new("audible-bell-dock-bounce", KeyKind::Scalar),
     KeySpec::new("audible-bell-when-unfocused", KeyKind::Scalar),
     KeySpec::new("auto-approve", KeyKind::Scalar),
+    KeySpec::new("auto-approve-trust", KeyKind::Scalar),
     KeySpec::new("background", KeyKind::Scalar),
     KeySpec::new("background-blur-radius", KeyKind::Scalar),
     KeySpec::new("background-image", KeyKind::Scalar),

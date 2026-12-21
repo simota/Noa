@@ -844,6 +844,7 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         startup_tasks: StartupTasks,
     ) -> Self {
+        crate::auto_approve::set_trust_in_every_tab(config.auto_approve_trust);
         let padding = resolve_grid_padding(config.window_padding_x, config.window_padding_y);
         let background_image = load_background_image_runtime(&config);
         let (mut keybinds, keybind_diagnostics) =

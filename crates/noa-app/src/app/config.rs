@@ -264,6 +264,9 @@ pub struct AppConfig {
     /// `auto-approve`: seed new tabs with agent-CLI auto approval enabled.
     /// Runtime toggles are still per-tab.
     pub auto_approve: bool,
+    /// `auto-approve-trust`: answer codex's and agy's folder trust screen in
+    /// every tab, whatever its auto approval.
+    pub auto_approve_trust: bool,
     /// `send-selection-send-enter`: follow the send-selection picker's paste
     /// with an Enter write so the pasted text is submitted immediately.
     pub send_selection_send_enter: bool,
@@ -457,6 +460,7 @@ impl AppConfig {
             audible_bell_when_unfocused: config.audible_bell_when_unfocused,
             audible_bell_dock_bounce: config.audible_bell_dock_bounce,
             auto_approve: config.auto_approve,
+            auto_approve_trust: config.auto_approve_trust,
             send_selection_send_enter: config.send_selection_send_enter,
             ember: config.ember,
             permission_panel: config.permission_panel,

@@ -1,5 +1,7 @@
 use super::*;
-use crate::auto_approve::{self, Approval, AutoApproveSignature, DetectContext, MatchedPrompt};
+use crate::auto_approve::{
+    self, Approval, AutoApproveSignature, DetectContext, MatchedPrompt, PromptKind,
+};
 use crate::io_thread::{AutoApproveFeedback, QueueInputResult, set_tab_auto_approve_enabled};
 use crate::session_store::{AutoApproveAuditEntry, SessionDelta};
 use crate::sidebar::agent_display_name;
@@ -58,7 +60,9 @@ impl App {
                 accepted: false,
             });
         };
-        if !pane_live || !auto_enabled {
+        let trust_anyway =
+            signature.kind() == PromptKind::Trust && auto_approve::trust_in_every_tab();
+        if !pane_live || !(auto_enabled || trust_anyway) {
             reject(if pane_live { "mode off" } else { "pane gone" });
             return;
         }
@@ -134,7 +138,7 @@ impl App {
         self.auto_approve_flash_until
             .insert(id, Instant::now() + AUTO_APPROVE_FLASH_DURATION);
 
-        if disable_after {
+        if disable_after && auto_enabled {
             if let Some(state) = self.windows.get(&window_id) {
                 set_tab_auto_approve_enabled(
                     &state.auto_approve_enabled,

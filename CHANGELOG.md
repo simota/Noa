@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Noa answers the folder trust screen that codex (`Trust this folder?`) and
+  agy (`Do you trust the contents of this project?`) open on start in a
+  folder not yet trusted, choosing to trust it, in every tab whether or not
+  its auto approval is on. `auto-approve-trust = false` leaves the screen to
+  the user again.
+
 ## [0.9.42] - 2026-12-20
 
 agy and codex workers reach the board timeline from inside their own

@@ -273,6 +273,7 @@ impl App {
             && !(applied.scrollback_persist.persists() && applied.window_save_state.restores());
 
         self.apply_ember_idle_after(applied.ember_idle_after_secs);
+        crate::auto_approve::set_trust_in_every_tab(applied.auto_approve_trust);
         let listed_tabs = self.new_windows_list_tabs();
         self.config = applied;
         let tab_bar_moved = self.tab_bar_moved(listed_tabs);

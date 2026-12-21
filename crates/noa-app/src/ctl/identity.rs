@@ -64,11 +64,74 @@ pub(crate) fn of_this_process() -> Origin {
     origin(std::env::var(super::SURFACE_ID_ENV).ok(), ancestors)
 }
 
+const CALLER_ENV: &str = "NOA_CALLER";
+
+fn codex_thread() -> Option<String> {
+    std::env::var("CODEX_THREAD_ID").ok()
+}
+
+fn assignment(thread: &str) -> String {
+    format!("{CALLER_ENV}={thread}")
+}
+
+/// What the caller's pane shows while it runs this command: codex shows a
+/// command as written, so a command that sets [`CALLER_ENV`] to its session's
+/// id in full marks its own pane, however many codex work at once.
+pub(crate) fn marker() -> Option<String> {
+    let thread = codex_thread()?;
+    (std::env::var(CALLER_ENV).ok()? == thread).then(|| assignment(&thread))
+}
+
+/// Whether `screen` shows `marker`, which codex wraps at the pane's width.
+fn shows(screen: &str, marker: &str) -> bool {
+    screen
+        .split_whitespace()
+        .collect::<String>()
+        .contains(marker)
+}
+
+/// The surface id of the codex pane whose screen shows `marker`; `None`
+/// while none does.
+pub(crate) fn marked_pane<E>(
+    panels: &[Panel],
+    marker: &str,
+    mut screen: impl FnMut(u64) -> Result<Option<String>, E>,
+) -> Result<Option<Result<String, String>>, E> {
+    let mut marked = Vec::new();
+    for panel in panels.iter().filter(|panel| runs_codex(panel)) {
+        if screen(panel.pane_id.0)?.is_some_and(|text| shows(&text, marker)) {
+            marked.push(panel);
+        }
+    }
+    Ok(match marked.as_slice() {
+        [] => None,
+        [
+            Panel {
+                surface_id: Some(id),
+                ..
+            },
+        ] => Some(Ok(id.clone())),
+        several => {
+            let panes: Vec<u64> = several.iter().map(|panel| panel.pane_id.0).collect();
+            Some(Err(unclear_message(&candidates_text(&panes), None)))
+        }
+    })
+}
+
+pub(crate) fn unmarked_message() -> String {
+    unclear_message("no codex pane shows this command", None)
+}
+
+fn runs_codex(panel: &Panel) -> bool {
+    let kind = panel.agent.as_ref().and_then(|agent| agent.kind.as_deref());
+    kind == Some("codex")
+}
+
 /// Where the codex session that runs this process works, from the rollout
 /// file codex keeps for it. The process's own directory is the command's,
 /// which can be anywhere.
 pub(crate) fn codex_session_cwd() -> Option<PathBuf> {
-    let thread = std::env::var("CODEX_THREAD_ID").ok()?;
+    let thread = codex_thread()?;
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")))?;
@@ -136,10 +199,7 @@ pub(crate) fn codex_pane(panels: &[Panel], session_cwd: Option<&Path>) -> Result
     };
     let codex: Vec<&Panel> = panels
         .iter()
-        .filter(|panel| {
-            let kind = panel.agent.as_ref().and_then(|agent| agent.kind.as_deref());
-            kind == Some("codex") && !runs_without_the_server(panel)
-        })
+        .filter(|panel| runs_codex(panel) && !runs_without_the_server(panel))
         .collect();
     let mut working = codex.iter().filter(|panel| !idle(panel));
     match (working.next(), working.next()) {
@@ -182,11 +242,12 @@ pub(crate) fn own_codex_pane(panels: &[Panel]) -> Result<String, String> {
         .iter()
         .filter_map(|record| noa_pty::ProcessStart::of(record.pid))
         .any(|start| is_client_outside_noa(&start));
-    match found {
-        Ok(id) if !outside => Ok(id),
-        Ok(_) => Err(unclear_message("a codex outside Noa can be its caller too")),
-        Err(candidates) => Err(unclear_message(&candidates_text(&candidates))),
-    }
+    let why = match found {
+        Ok(id) if !outside => return Ok(id),
+        Ok(_) => "a codex outside Noa can be its caller too".to_string(),
+        Err(candidates) => candidates_text(&candidates),
+    };
+    Err(unclear_message(&why, codex_thread().as_deref()))
 }
 
 fn candidates_text(candidates: &[u64]) -> String {
@@ -197,10 +258,18 @@ fn candidates_text(candidates: &[u64]) -> String {
     format!("the codex panes {} do not single out one", panes.join(", "))
 }
 
-fn unclear_message(why: &str) -> String {
+fn unclear_message(why: &str, thread: Option<&str>) -> String {
+    let remedy = match thread {
+        Some(thread) => format!(
+            "Run it again in a shell command that begins with `export {};`, written out like \
+             that: +ctl finds the pane that shows it",
+            assignment(thread)
+        ),
+        None => "Start codex with `codex --no-daemon` in the pane that orchestrates".to_string(),
+    };
     format!(
         "cannot tell which pane this command belongs to: codex ran it in its shared background \
-         server, and {why}. Start codex with `codex --no-daemon` in the pane that orchestrates."
+         server, and {why}. {remedy}."
     )
 }
 
@@ -424,5 +493,35 @@ mod tests {
         assert!(!client(&["codex", "app-server"], &[]));
         assert!(!client(&["codex-code-mode-host"], &[]));
         assert!(!client(&[], &[]));
+    }
+
+    #[test]
+    fn working_codex_panes_are_told_apart_by_the_session_id_on_their_screens() {
+        let panels = [
+            panel(1, "codex", "running", "/r", None),
+            panel(2, "codex", "running", "/r", None),
+            panel(3, "claude", "running", "/r", None),
+        ];
+        let marker = assignment("01a2-7af3-t2");
+        let find = |screens: [&str; 3]| {
+            marked_pane(&panels, &marker, |pane| {
+                Ok::<_, ()>(Some(screens[pane as usize - 1].to_string()))
+            })
+            .unwrap()
+        };
+        let mine = "  $ export NOA_CALLER=01a2-7a\n    f3-t2; noa self";
+        let other = "  $ export NOA_CALLER=01a2-7af3-t1; noa self";
+        assert_eq!(find([other, mine, ""]), Some(Ok("0x2".to_string())));
+        assert_eq!(find([other, "01a2-7af3-t2", mine]), None);
+        let both = find([mine, mine, ""]).unwrap().unwrap_err();
+        assert!(both.contains("panes 1, 2"), "{both}");
+        assert!(both.contains("--no-daemon"), "{both}");
+    }
+
+    #[test]
+    fn an_unclear_pane_comes_with_the_command_that_clears_it() {
+        let message = unclear_message("x", Some("t1"));
+        assert!(message.contains("`export NOA_CALLER=t1;`"), "{message}");
+        assert!(unclear_message("x", None).contains("codex --no-daemon"));
     }
 }

@@ -2059,6 +2059,27 @@ impl Surface {
     }
 }
 
+/// The surface id of the codex pane that runs this command, or why it cannot
+/// be told. A marked command can start before codex has drawn it.
+fn codex_caller(client: &mut Client) -> Result<Result<String, String>, Failure> {
+    let Some(marker) = identity::marker() else {
+        return Ok(identity::own_codex_pane(&client.list_panels()?));
+    };
+    for look in 1..=OWN_WAIT_LOOKS {
+        let panels = client.list_panels()?;
+        let found = identity::marked_pane(&panels, &marker, |pane| {
+            client_text(client, pane, TextSource::Screen)
+        })?;
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        if look < OWN_WAIT_LOOKS {
+            std::thread::sleep(OWN_WAIT_PAUSE);
+        }
+    }
+    Ok(Err(identity::unmarked_message()))
+}
+
 impl Session {
     fn connect() -> Result<Self, Failure> {
         let (client, port) = connect_client(ConnectRetry::ForThreeSeconds)?;
@@ -2074,12 +2095,10 @@ impl Session {
         session.surface = match identity::of_this_process() {
             identity::Origin::Pane(id) => Surface::Known(id),
             identity::Origin::Outside => Surface::Outside,
-            identity::Origin::CodexServer => {
-                match identity::own_codex_pane(&session.client.list_panels()?) {
-                    Ok(id) => Surface::Known(id),
-                    Err(why) => Surface::Unclear(why),
-                }
-            }
+            identity::Origin::CodexServer => match codex_caller(&mut session.client)? {
+                Ok(id) => Surface::Known(id),
+                Err(why) => Surface::Unclear(why),
+            },
         };
         session.journal = journal::Journal::open(session.surface.id());
         session.own = session.find_own()?;

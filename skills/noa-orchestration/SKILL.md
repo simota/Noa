@@ -31,14 +31,23 @@ error-code edge cases (or run `"$NOA_BIN" +ctl --help` for live flags).
      rerun it with that argument. It is never a reason to do the work alone or
      with your own subagents instead. If the human declines the approval, stop
      and tell them the skill needs it.
+   - **codex: mark every call with your session id**, so that several codex can
+     orchestrate at once. All codex panes share one server, and `+ctl` finds
+     yours by the command it shows. Run `echo "$CODEX_THREAD_ID"` once, then
+     begin each shell call that uses `+ctl` with the id written out (a variable
+     there would not show on your screen):
+     `export NOA_CALLER=01a298c9-36a5-7af3-8e3b-80a384d4f203; "$NOA_BIN" +ctl self`.
+     Make these calls yourself, not from a codex subagent, whose commands your
+     pane does not show.
    - `NOA_BIN` unset: codex can drop it from its shells. Start each shell call
      with `export NOA_BIN="$(command -v Noa || echo /Applications/Noa.app/Contents/MacOS/Noa)"`
      and check again.
    - `not running inside a Noa pane`: stop; this skill does not apply. In a
      codex that does run in a Noa pane, the installed Noa predates pane lookup
      for codex: ask the human to update Noa.
-   - `cannot tell which pane`: more than one codex pane, or none, fits. Relay
-     the message to the human; never guess a pane.
+   - `cannot tell which pane`: do what the message says (mark the call as
+     above). When a marked call still gets it, relay it to the human; never
+     guess a pane.
    - Exit 3 otherwise: read stderr (`not listening`, missing scope). Ask the
      human to enable `server-enable = true` and `server-scopes = read,control,input`
      in their Noa config; never edit their config yourself.

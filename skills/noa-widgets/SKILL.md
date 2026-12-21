@@ -27,7 +27,9 @@ recovery, and lifecycle details.
    ```
    Run `noaw` outside your shell tool's sandbox (codex
    `sandbox_permissions: "require_escalated"`, agy `BypassSandbox: true`), which
-   blocks the control server.
+   blocks the control server. In codex, begin each of these calls with
+   `export NOA_CALLER=<your session id>;` written out (`echo "$CODEX_THREAD_ID"`
+   prints it), so that Noa finds your pane while other codex work.
    Check `noaw --help`; if unavailable, report that this binary lacks widget support.
 2. Keep the worktree (`$repo`) fixed for the session.
 3. Generate and durably save one `operation_id` and `consumer_id` (`$operation_id-agent`)

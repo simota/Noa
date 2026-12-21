@@ -359,7 +359,10 @@ mod tests {
         let unknown = panel(1, "codex", "running", "", None);
         let here = panel(2, "codex", "running", "/r", None);
         let cwd = Some(Path::new("/r"));
-        assert_eq!(codex_pane(&[unknown.clone()], cwd), Ok("0x1".to_string()));
+        assert_eq!(
+            codex_pane(std::slice::from_ref(&unknown), cwd),
+            Ok("0x1".to_string())
+        );
         assert_eq!(codex_pane(&[unknown, here], cwd), Err(vec![1, 2]));
     }
 

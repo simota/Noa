@@ -885,9 +885,13 @@ mod tests {
         let mut child = std::process::Command::new(exe)
             .args(["--exact", "pty::tests::sleeps_when_asked", "--nocapture"])
             .env("NOA_TEST_SLEEP", "0x7")
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        // Linux fills in /proc/<pid>/environ only after spawn has returned.
+        let mut printed = [0];
+        let mut stdout = child.stdout.take().unwrap();
+        std::io::Read::read_exact(&mut stdout, &mut printed).unwrap();
         let start = ProcessStart::of(child.id() as i32);
         child.kill().unwrap();
         child.wait().unwrap();

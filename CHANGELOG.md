@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.43] - 2026-12-21
+
+Workers spawned into a fresh worktree no longer stall on their agent's folder
+trust screen.
+
 ### Added
 
 - Noa answers the folder trust screen that Claude Code and codex (`Trust
@@ -14,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on start in a folder not yet trusted, choosing to trust it, in every tab
   whether or not its auto approval is on. Claude Code selects `No, exit`
   first, so Noa moves to `Yes, I trust this folder` before confirming.
-  `auto-approve-trust = false` leaves the screen to the user again.
+  `auto-approve-trust = false` leaves the screen to the user again. (#380)
 
 ## [0.9.42] - 2026-12-20
 

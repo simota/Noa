@@ -84,6 +84,10 @@ pub enum AutoApproveSignature {
     AgySubagentApproval,
     CodexTrust,
     AgyTrust,
+    /// Claude Code's trust screen with `No, exit` selected: the answer moves
+    /// the selection, and a person is not offered it.
+    ClaudeTrustSelect,
+    ClaudeTrust,
     /// A Claude Code permission dialog of any title offering `1. Yes`: only
     /// a person approves it ([`find_person_prompt`]).
     ClaudePermission,
@@ -245,6 +249,25 @@ const SIGNATURES: &[Signature] = &[
         agent: AgentKind::Agy,
         kind: PromptKind::Trust,
         anchors: &["accessing workspace:"],
+        yes_label: Some("Yes, I trust this folder"),
+        bytes: b"\r",
+        settle: Duration::ZERO,
+    },
+    // Claude Code 2.1.353, captured from a real pty.
+    Signature {
+        id: AutoApproveSignature::ClaudeTrustSelect,
+        agent: AgentKind::ClaudeCode,
+        kind: PromptKind::Trust,
+        anchors: &["trust this folder?"],
+        yes_label: Some("No, exit"),
+        bytes: b"\x1b[B",
+        settle: Duration::ZERO,
+    },
+    Signature {
+        id: AutoApproveSignature::ClaudeTrust,
+        agent: AgentKind::ClaudeCode,
+        kind: PromptKind::Trust,
+        anchors: &["trust this folder?"],
         yes_label: Some("Yes, I trust this folder"),
         bytes: b"\r",
         settle: Duration::ZERO,
@@ -842,6 +865,7 @@ pub(crate) fn find_person_prompt(
         .chain(PERSON_SIGNATURES)
         .filter(|sig| {
             sig.agent == agent
+                && sig.id != AutoApproveSignature::ClaudeTrustSelect
                 && !matches!(
                     sig.kind,
                     PromptKind::AskUserQuestion | PromptKind::EnterConfirm
@@ -1297,68 +1321,119 @@ fn match_menu_at(
     valid.then_some(anchor..=footer_end)
 }
 
-/// A folder trust screen: the heading, the folder path, the question, the
-/// trusting choice selected first, one other choice, and the footer. Returns
-/// the heading through the footer's last row.
+/// How one CLI paints its folder trust screen.
+struct TrustScreen {
+    /// A `─` rule from column 0 opens the dialog (Claude Code).
+    rule_above: bool,
+    /// The question is the heading itself, not the first body row.
+    question_is_heading: bool,
+    asks: fn(&str) -> bool,
+    /// The choice the answer expects selected, and the one other choice.
+    selected: &'static str,
+    other: fn(&str) -> bool,
+    footer: &'static str,
+}
+
+fn trust_screen(id: AutoApproveSignature) -> Option<TrustScreen> {
+    const CLAUDE_FOOTER: &str = "enter to confirm · esc to cancel";
+    const CLAUDE_YES: &str = "Yes, I trust this folder";
+    const CLAUDE_NO: &str = "No, exit";
+    let screen = match id {
+        AutoApproveSignature::CodexTrust => TrustScreen {
+            rule_above: false,
+            question_is_heading: false,
+            asks: |row| row == "Trust this folder?" || row.starts_with("Trust this folder? "),
+            selected: "1. Trust and continue",
+            other: |row| {
+                numbered_choice(row).is_some_and(|(number, text)| number == 2 && !text.is_empty())
+            },
+            footer: "enter continue · esc back · ⌃c quit",
+        },
+        AutoApproveSignature::AgyTrust => TrustScreen {
+            rule_above: false,
+            question_is_heading: false,
+            asks: |row| row == "Do you trust the contents of this project?",
+            selected: "Yes, I trust this folder",
+            other: |row| !row.is_empty(),
+            footer: "↑/↓ Navigate · enter Confirm",
+        },
+        // Claude Code selects `No, exit` first: one down arrow moves to the
+        // trusting choice, and `ClaudeTrust` confirms it once redrawn.
+        AutoApproveSignature::ClaudeTrustSelect => TrustScreen {
+            rule_above: true,
+            question_is_heading: true,
+            asks: |_| true,
+            selected: CLAUDE_NO,
+            other: |row| row == CLAUDE_YES,
+            footer: CLAUDE_FOOTER,
+        },
+        AutoApproveSignature::ClaudeTrust => TrustScreen {
+            rule_above: true,
+            question_is_heading: true,
+            asks: |_| true,
+            selected: CLAUDE_YES,
+            other: |row| row == CLAUDE_NO,
+            footer: CLAUDE_FOOTER,
+        },
+        _ => return None,
+    };
+    Some(screen)
+}
+
+/// A folder trust screen: the heading, the folder path, the question (the
+/// heading itself for Claude Code), the body, a block of exactly two
+/// choices with the expected one selected, and the footer. Returns the
+/// heading through the footer's last row.
 fn trust_prompt_region(
     rows: &[RowText],
     lowercase_rows: &[RowText],
     sig: &Signature,
 ) -> Option<RangeInclusive<usize>> {
-    let (asks, footer_text): (fn(&str) -> bool, &str) = match sig.id {
-        AutoApproveSignature::CodexTrust => (
-            |row| row == "Trust this folder?" || row.starts_with("Trust this folder? "),
-            "enter continue · esc back · ⌃c quit",
-        ),
-        AutoApproveSignature::AgyTrust => (
-            |row| row == "Do you trust the contents of this project?",
-            "↑/↓ Navigate · enter Confirm",
-        ),
-        _ => return None,
-    };
-    let yes = sig.yes_label?;
+    let screen = trust_screen(sig.id)?;
+    let blank = |idx: usize| rows[idx].trim().is_empty();
     let heading = (0..rows.len())
         .rev()
         .find(|&idx| sig.anchors.contains(&lowercase_rows[idx].trim()))?;
-    let mut body = (heading + 1..rows.len()).filter(|&idx| !rows[idx].trim().is_empty());
+    if screen.rule_above {
+        let above = (0..heading).rev().find(|&idx| !blank(idx))?;
+        if rows[above].starts_with(char::is_whitespace) || !rule_row(&rows[above]) {
+            return None;
+        }
+    }
     // The path may wrap over several rows in a narrow pane.
-    let path = body.next()?;
+    let path = (heading + 1..rows.len()).find(|&idx| !blank(idx))?;
     if !rows[path].trim_start().starts_with('/') {
         return None;
     }
-    let question = body.find(|&idx| asks(rows[idx].trim()))?;
-    let path_end = (path..question)
-        .take_while(|&idx| !rows[idx].trim().is_empty())
-        .last()?;
-    if (path_end + 1..question).any(|idx| !rows[idx].trim().is_empty()) {
+    let path_end = (path..rows.len()).take_while(|&idx| !blank(idx)).last()?;
+    let body = (path_end + 1..rows.len()).find(|&idx| !blank(idx))?;
+    if !screen.question_is_heading && !(screen.asks)(rows[body].trim()) {
         return None;
     }
-    let option = (question + 1..rows.len()).find(|&idx| marked_choice(&rows[idx]))?;
-    let label = rows[option]
+    let (footer, footer_end) = (body + 1..rows.len())
+        .find_map(|start| wrapped_footer_end(rows, start, screen.footer).map(|end| (start, end)))?;
+    let choices_end = (body + 1..footer).rev().find(|&idx| !blank(idx))?;
+    let choices_start = (body + 1..=choices_end)
+        .rev()
+        .take_while(|&idx| !blank(idx))
+        .last()?;
+    if choices_start <= body || choices_end - choices_start != 1 {
+        return None;
+    }
+    let (marked, unmarked): (Vec<_>, Vec<_>) =
+        (choices_start..=choices_end).partition(|&idx| marked_choice(&rows[idx]));
+    let ([selected], [other]) = (marked.as_slice(), unmarked.as_slice()) else {
+        return None;
+    };
+    let label = rows[*selected]
         .trim_start()
         .strip_prefix(['❯', '›', '>'])?
         .trim();
-    if label != yes {
-        return None;
-    }
-    let (footer, footer_end) = (option + 1..rows.len())
-        .find_map(|start| wrapped_footer_end(rows, start, footer_text).map(|end| (start, end)))?;
-    let others: Vec<_> = rows[option + 1..footer]
-        .iter()
-        .map(|row| row.trim())
-        .filter(|row| !row.is_empty())
-        .collect();
-    let other_ok = match others.as_slice() {
-        [other] if sig.agent == AgentKind::Codex => {
-            numbered_choice(other).is_some_and(|(number, text)| number == 2 && !text.is_empty())
-        }
-        [other] => !marked_choice(other),
-        _ => false,
-    };
-    other_ok.then_some(heading..=footer_end)
+    (label == screen.selected && (screen.other)(rows[*other].trim()))
+        .then_some(heading..=footer_end)
 }
 
-/// Only blank rows may follow codex's trust screen. agy paints its status
+/// Only blank rows may follow codex's and Claude Code's trust screen. agy paints its status
 /// line below the footer (any text, as the status line is user-scriptable),
 /// but never another menu choice.
 fn trust_has_live_tail(rows: &[RowText], footer: usize, sig: &Signature) -> bool {
@@ -2101,12 +2176,126 @@ mod tests {
         }
     }
 
+    /// Claude Code 2.1.353's folder trust screen, rendered from a real pty
+    /// at 120 columns, with `selected` marked.
+    fn claude_trust_prompt(yes_selected: bool) -> Vec<RowText> {
+        let (no, yes) = if yes_selected {
+            ("   No, exit", " ❯ Yes, I trust this folder")
+        } else {
+            (" ❯ No, exit", "   Yes, I trust this folder")
+        };
+        rows(&[
+            "",
+            "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+            " Trust this folder?",
+            "",
+            " /private/var/folders/pz/T/noa-trust-tpgpwvhd",
+            "",
+            " Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions",
+            "",
+            no,
+            yes,
+            "",
+            " enter to confirm · esc to cancel",
+            "",
+            "",
+        ])
+    }
+
+    /// Fires `prompt` once settled and returns what was fired, after
+    /// reporting it sent.
+    fn fire_settled(prompt: &[RowText], state: &mut AutoApproveState, now: Instant) -> Decision {
+        let cursor = cursor((prompt.len() - 1) as u16);
+        let ctx = base_ctx(now);
+        assert_eq!(
+            detect_and_update_any_agent(prompt, cursor, ctx, state),
+            Decision::Hold
+        );
+        let decision = detect_and_update_any_agent(prompt, cursor, settled(ctx), state);
+        if let Decision::Fire {
+            signature,
+            region_hash,
+            ..
+        } = decision
+        {
+            state.apply_feedback(signature, region_hash, true, settled(ctx).now);
+        }
+        decision
+    }
+
+    #[test]
+    fn claude_trust_screen_moves_to_yes_then_confirms() {
+        let now = fixed_now();
+        let mut state = AutoApproveState::default();
+        let Decision::Fire { signature, .. } =
+            fire_settled(&claude_trust_prompt(false), &mut state, now)
+        else {
+            panic!("the No-selected screen must move the selection");
+        };
+        assert_eq!(signature, AutoApproveSignature::ClaudeTrustSelect);
+        assert_eq!(signature.bytes(), b"\x1b[B");
+        assert_eq!(signature.label(), "Trust");
+
+        let later = now + Duration::from_secs(1);
+        let Decision::Fire { signature, .. } =
+            fire_settled(&claude_trust_prompt(true), &mut state, later)
+        else {
+            panic!("the Yes-selected screen must confirm");
+        };
+        assert_eq!(signature, AutoApproveSignature::ClaudeTrust);
+        assert_eq!(signature.bytes(), b"\r");
+    }
+
+    #[test]
+    fn claude_trust_screen_offers_a_person_only_the_confirming_step() {
+        let no = claude_trust_prompt(false);
+        let yes = claude_trust_prompt(true);
+        assert_eq!(
+            find_person_prompt(&no, cursor(0), AgentKind::ClaudeCode, false),
+            None
+        );
+        assert_eq!(
+            find_person_prompt(&yes, cursor(0), AgentKind::ClaudeCode, false)
+                .map(|matched| matched.signature),
+            Some(AutoApproveSignature::ClaudeTrust)
+        );
+    }
+
+    #[test]
+    fn claude_trust_screen_without_its_rule_or_with_rows_below_is_left_to_the_user() {
+        let now = fixed_now();
+        let mut no_rule = claude_trust_prompt(false);
+        no_rule[1] = String::new();
+        let mut below = claude_trust_prompt(true);
+        below[13] = "❯ ".to_string() + "hello";
+        let mut third = claude_trust_prompt(true);
+        third[10] = "   Maybe later".to_string();
+        let mut renamed = claude_trust_prompt(true);
+        renamed[9] = " ❯ Yes, trust everything".to_string();
+        for prompt in [no_rule, below, third, renamed] {
+            let mut state = AutoApproveState::default();
+            assert_eq!(
+                fire_settled(&prompt, &mut state, now),
+                Decision::Hold,
+                "must not answer {prompt:?}"
+            );
+        }
+    }
+
     #[test]
     fn trust_only_scope_answers_trust_screens_and_nothing_else() {
         let now = fixed_now();
         for (prompt, expected) in [
             (codex_trust_prompt(), Some(AutoApproveSignature::CodexTrust)),
             (agy_trust_prompt(), Some(AutoApproveSignature::AgyTrust)),
+            (
+                claude_trust_prompt(false),
+                Some(AutoApproveSignature::ClaudeTrustSelect),
+            ),
+            (
+                claude_trust_prompt(true),
+                Some(AutoApproveSignature::ClaudeTrust),
+            ),
             (codex_command_prompt(), None),
             (agy_command_prompt(), None),
             (claude_edit_prompt_for("hello.txt"), None),

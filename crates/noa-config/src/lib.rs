@@ -1265,8 +1265,8 @@ pub struct StartupConfig {
     /// `auto-approve`: seed new tabs with agent-CLI auto approval enabled.
     /// Runtime use is still per-tab opt-in; default off.
     pub auto_approve: bool,
-    /// `auto-approve-trust`: answer the folder trust screen codex and agy
-    /// open on start in a folder not yet trusted, in every tab whether or not
+    /// `auto-approve-trust`: answer the folder trust screen Claude Code,
+    /// codex and agy open on start in a folder not yet trusted, in every tab whether or not
     /// its auto approval is on. Default on.
     pub auto_approve_trust: bool,
     /// `send-selection-send-enter`: after the send-selection picker pastes

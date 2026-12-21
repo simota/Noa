@@ -9,11 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Noa answers the folder trust screen that codex (`Trust this folder?`) and
-  agy (`Do you trust the contents of this project?`) open on start in a
-  folder not yet trusted, choosing to trust it, in every tab whether or not
-  its auto approval is on. `auto-approve-trust = false` leaves the screen to
-  the user again.
+- Noa answers the folder trust screen that Claude Code and codex (`Trust
+  this folder?`) and agy (`Do you trust the contents of this project?`) open
+  on start in a folder not yet trusted, choosing to trust it, in every tab
+  whether or not its auto approval is on. Claude Code selects `No, exit`
+  first, so Noa moves to `Yes, I trust this folder` before confirming.
+  `auto-approve-trust = false` leaves the screen to the user again.
 
 ## [0.9.42] - 2026-12-20
 

@@ -1,6 +1,6 @@
 ---
 name: noa-scaffold
-description: Check a repository's development setup the way the Noa Scaffold widget does, from the shell — the six setup areas (導入手順, 作業ルール, 依存の定義, 実行環境の指定, 検証の入口, CI の設定) found, missing or unreadable with file:line evidence; register the detected assets and record lifecycle decisions (trial, evaluating, adopted, reviewing, retired) in dev/scaffold/registry.json; run Noa's widget-registration checker; and file one local task to fill the gaps. Use when asked how ready a repo is for a newcomer or an agent, what setup is missing, or to record a decision about a runbook or checker (足場, セットアップ状況, 開発環境が整っているか, 何が足りない, 資産を登録, 採用を記録). Static: runs no project command. Not for listing or running tasks (noa-tasks), verifying behaviour (noa-verify) or reviewing code (noa-review).
+description: Check how ready a repository's development setup is, from the shell. Use when asked how ready a repo is for a newcomer or an agent, what setup is missing, or to record a decision about a runbook or checker (足場, セットアップ状況, 開発環境が整っているか, 何が足りない, 資産を登録, 採用を記録). Static, runs no project command. Not for listing or running tasks (noa-tasks), verifying behaviour (noa-verify) or reviewing code (noa-review). As the Noa Scaffold widget does, it reports six setup areas (導入手順, 作業ルール, 依存の定義, 実行環境の指定, 検証の入口, CI の設定) as found, missing or unreadable with evidence; registers assets and lifecycle decisions in dev/scaffold/registry.json; runs Noa's widget-registration checker; and files one local task for the gaps.
 ---
 
 # Scaffold from the shell

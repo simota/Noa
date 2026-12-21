@@ -59,9 +59,8 @@ server-scopes = read,control,input
 ```
 
 Run the agent inside a Noa pane: Noa sets `NOA_BIN` there, and the skills that
-need a live Noa stop when it is unset. If your agent runs its shell in a
-sandbox, it may have to run `+ctl` outside it; the skill says so when the
-connection is refused.
+need a live Noa stop outside one. codex and agy run their shells in a sandbox
+that blocks `+ctl`, so they ask you to approve running it outside.
 
 ## The skills
 

@@ -18,6 +18,14 @@ panel's scores and renders the report. Session files live in
 `<repo>/.noa/competitions/skill-<millis>/`; the widget does not list these
 sessions, and nothing is written to Noa's data directory.
 
+Run every shell call that uses `+ctl` outside your shell tool's sandbox, from
+the first one (codex `sandbox_permissions: "require_escalated"`, agy
+`BypassSandbox: true`); a `sandbox likely blocks` error is never a reason to
+play the other agents yourself.
+In codex, begin each of them with `export NOA_CALLER=<your session id>;`
+written out (`echo "$CODEX_THREAD_ID"` prints it): several codex can then run
+this at once.
+
 ## 1. Set up
 
 ```sh
@@ -46,7 +54,7 @@ and adoption read, and that survives worktree cleanup). Where the panes run:
 | Request | Contestant pane |
 |---|---|
 | A standalone deliverable (page, design, doc, script) | Shared checkout, no `--worktree`: the brief confines writes to the entry dir |
-| A change to this repository's code | `--worktree --label cmp-<part>` each; they commit on `orch/cmp-<part>` and note the branch in their entry's README. Append `--add-dir "$S"` to the claude or codex command so the entry dir outside the worktree is writable; run agy contestants in the shared checkout instead |
+| A change to this repository's code | `--worktree --label "cmp-<part>-${S: -5}"` each (the session's last digits keep a second competition's branches apart); they commit on `orch/<label>` and note the branch in their entry's README. Append `--add-dir "$S"` to the claude or codex command so the entry dir outside the worktree is writable; run agy contestants in the shared checkout instead |
 
 Judges are read-only: shared checkout, never `--worktree` unless the run is
 unattended (orchestration rule). Spawn every pane with `--ready 30` and no
@@ -107,7 +115,7 @@ noa spawn --label adopt --tier standard --task "Read $task and integrate the win
 
 Use the human's choice of agent. The pane is attended (never pass
 auto-approve flags); review its result and diff yourself before reporting.
-For a code contest, merging the winner's `orch/cmp-<part>` branch is the
+For a code contest, merging the winner's `orch/<label>` branch is the
 adoption instead — review it like any worker branch.
 
 ## 6. Clean up

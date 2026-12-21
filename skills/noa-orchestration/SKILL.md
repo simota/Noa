@@ -1,6 +1,6 @@
 ---
 name: noa-orchestration
-description: Delegate work to other coding agents (claude, codex, agy) or long commands in Noa worker panes via `"$NOA_BIN" +ctl`, each on a model tier sized to its task. Use in a Noa pane when work splits into parallel parts, when a part suits codex, agy or a cheaper or faster model, or when asked to delegate, fan out or orchestrate (並列で, 別エージェントに任せて, codexに投げて). Not for a full multi-pass design→implement→review→verify loop (noa-factory), not for driving the native Workflow runner (noa-workflow), and not outside Noa (NOA_BIN unset).
+description: Delegate work to other coding agents (claude, codex, agy) or long commands in Noa worker panes via `"$NOA_BIN" +ctl`, each on a model tier sized to its task. Use in a Noa pane when work splits into parallel parts, when a part suits codex, agy or a cheaper or faster model, or when asked to delegate, fan out or orchestrate (並列で, 別エージェントに任せて, codexに投げて). Not for a full multi-pass design→implement→review→verify loop (noa-factory), not for driving the native Workflow runner (noa-workflow), and not outside a Noa pane.
 ---
 
 # Orchestrating worker panes in Noa
@@ -17,9 +17,37 @@ error-code edge cases (or run `"$NOA_BIN" +ctl --help` for live flags).
 
 1. Check connectivity: `"$NOA_BIN" +ctl self`. Define `noa() { "$NOA_BIN" +ctl "$@"; }`
    in each shell call that uses it (shell functions do not persist across calls).
-   - `NOA_BIN` unset: not in a Noa pane. Stop; this skill does not apply.
-   - Exit 3 with `sandbox likely blocks loopback` (`Operation not permitted`):
-     run all `+ctl` calls outside the sandbox and inform the human once.
+   - **Your shell tool has a sandbox (codex, agy, Claude Code)**: it blocks
+     `+ctl`, so run every shell call that uses `+ctl`, this check and helper
+     scripts that call it included, outside the sandbox from the first one:
+
+     | Agent | Shell tool argument |
+     |---|---|
+     | codex | `sandbox_permissions: "require_escalated"` with a `justification` |
+     | agy | `BypassSandbox: true` |
+     | Claude Code | `dangerouslyDisableSandbox: true` |
+
+     A `sandbox likely blocks` error (exit 3) means the call ran inside it:
+     rerun it with that argument. It is never a reason to do the work alone or
+     with your own subagents instead. If the human declines the approval, stop
+     and tell them the skill needs it.
+   - **codex: mark every call with your session id**, so that several codex can
+     orchestrate at once. All codex panes share one server, and `+ctl` finds
+     yours by the command it shows. Run `echo "$CODEX_THREAD_ID"` once, then
+     begin each shell call that uses `+ctl` with the id written out (a variable
+     there would not show on your screen):
+     `export NOA_CALLER=01a298c9-36a5-7af3-8e3b-80a384d4f203; "$NOA_BIN" +ctl self`.
+     Make these calls yourself, not from a codex subagent, whose commands your
+     pane does not show.
+   - `NOA_BIN` unset: codex can drop it from its shells. Start each shell call
+     with `export NOA_BIN="$(command -v Noa || echo /Applications/Noa.app/Contents/MacOS/Noa)"`
+     and check again.
+   - `not running inside a Noa pane`: stop; this skill does not apply. In a
+     codex that does run in a Noa pane, the installed Noa predates pane lookup
+     for codex: ask the human to update Noa.
+   - `cannot tell which pane`: do what the message says (mark the call as
+     above). When a marked call still gets it, relay it to the human; never
+     guess a pane.
    - Exit 3 otherwise: read stderr (`not listening`, missing scope). Ask the
      human to enable `server-enable = true` and `server-scopes = read,control,input`
      in their Noa config; never edit their config yourself.
@@ -64,6 +92,10 @@ noa spawn --worktree --label "$label" --tier standard --task-file "$d/$label.txt
   --settle 10 --stall 300 --timeout 80 -- claude
 ```
 
+- Another orchestrator can be at work in this repository: end each `--worktree`
+  label with a tag of your own run (`api-7f3a`). `orch/<label>` can exist once,
+  so a plain `api` fails when theirs is there. Never reuse or remove a worktree
+  or branch you did not make.
 - Always use `spawn --worktree` (never an agent's own worktree flag). Worktrees
   start from `HEAD` (uncommitted tracked files are absent; `spawn` warns) and
   have cold build caches (limit concurrent building worktrees).

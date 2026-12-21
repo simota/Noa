@@ -20,6 +20,14 @@ hand-off files. Session files live in `<repo>/.noa/discussions/skill-<millis>/`;
 the widget does not list these sessions, and nothing is written to Noa's data
 directory.
 
+Run every shell call that uses `+ctl` outside your shell tool's sandbox, from
+the first one (codex `sandbox_permissions: "require_escalated"`, agy
+`BypassSandbox: true`); a `sandbox likely blocks` error is never a reason to
+play the other agents yourself.
+In codex, begin each of them with `export NOA_CALLER=<your session id>;`
+written out (`echo "$CODEX_THREAD_ID"` prints it): several codex can then run
+this at once.
+
 ## 1. Set up
 
 ```sh

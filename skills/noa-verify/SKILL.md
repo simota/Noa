@@ -82,7 +82,8 @@ arrive frozen; skip this phase.
 
 1. **Worktrees (round 1, worktree isolation).** For each verifier:
    ```sh
-   j=$(noa spawn --worktree --label "vf-$V" --tier standard --ready 30 -- claude)
+   # The session's last digits keep a second verification's branches apart.
+   j=$(noa spawn --worktree --label "vf-$V-${S: -5}" --tier standard --ready 30 -- claude)
    p=$(jq -r .paneId <<<"$j"); wt=$(jq -r .cwd <<<"$j")    # with --worktree, cwd is the worktree
    "$vf" prepare-worktree --session "$S" --verifier "$V" --worktree "$wt"
    ```

@@ -54,7 +54,7 @@ and adoption read, and that survives worktree cleanup). Where the panes run:
 | Request | Contestant pane |
 |---|---|
 | A standalone deliverable (page, design, doc, script) | Shared checkout, no `--worktree`: the brief confines writes to the entry dir |
-| A change to this repository's code | `--worktree --label cmp-<part>` each; they commit on `orch/cmp-<part>` and note the branch in their entry's README. Append `--add-dir "$S"` to the claude or codex command so the entry dir outside the worktree is writable; run agy contestants in the shared checkout instead |
+| A change to this repository's code | `--worktree --label "cmp-<part>-${S: -5}"` each (the session's last digits keep a second competition's branches apart); they commit on `orch/<label>` and note the branch in their entry's README. Append `--add-dir "$S"` to the claude or codex command so the entry dir outside the worktree is writable; run agy contestants in the shared checkout instead |
 
 Judges are read-only: shared checkout, never `--worktree` unless the run is
 unattended (orchestration rule). Spawn every pane with `--ready 30` and no
@@ -115,7 +115,7 @@ noa spawn --label adopt --tier standard --task "Read $task and integrate the win
 
 Use the human's choice of agent. The pane is attended (never pass
 auto-approve flags); review its result and diff yourself before reporting.
-For a code contest, merging the winner's `orch/cmp-<part>` branch is the
+For a code contest, merging the winner's `orch/<label>` branch is the
 adoption instead — review it like any worker branch.
 
 ## 6. Clean up

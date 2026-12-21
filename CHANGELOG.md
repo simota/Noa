@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the session's id, which the skills have them do; without it `+ctl` refuses
   when more than one could be the caller and prints the line to add.
 - The Noa skills tell codex and agy to run `+ctl` outside their sandbox from the
-  first call and how, and no longer stop when codex drops `NOA_BIN`.
+  first call and how, and no longer stop when codex drops `NOA_BIN`. Two
+  verifications or competitions in one repository no longer clash on their
+  worktree branches.
 
 ## [0.9.43] - 2026-12-21
 

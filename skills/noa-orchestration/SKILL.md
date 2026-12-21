@@ -92,6 +92,10 @@ noa spawn --worktree --label "$label" --tier standard --task-file "$d/$label.txt
   --settle 10 --stall 300 --timeout 80 -- claude
 ```
 
+- Another orchestrator can be at work in this repository: end each `--worktree`
+  label with a tag of your own run (`api-7f3a`). `orch/<label>` can exist once,
+  so a plain `api` fails when theirs is there. Never reuse or remove a worktree
+  or branch you did not make.
 - Always use `spawn --worktree` (never an agent's own worktree flag). Worktrees
   start from `HEAD` (uncommitted tracked files are absent; `spawn` warns) and
   have cold build caches (limit concurrent building worktrees).

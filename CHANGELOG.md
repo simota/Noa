@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.45] - 2026-12-22
+
+Retried workers get their whole brief again, and Claude 5.6 usage has a cost.
+
+### Fixed
+
+- Agent Usage prices Claude Opus 5.6 and Sonnet 5.6. Their tokens counted as
+  unpriced and their cost was missing. (#384)
+- The review, verify, competition and discussion skills hand a retried worker
+  its full brief; after a correction note it got only that note. (#384)
+- Competition contestants see every judge's score and feedback and the mean,
+  not the lead judge's alone, and judges other than the lead are told to apply
+  the lead's checklist. (#384)
+- Noa skill descriptions say when to use the skill first, so Claude Code no
+  longer cuts that part off, and four of them are valid strict YAML again.
+  (#384)
+
 ## [0.9.44] - 2026-12-21
 
 codex and agy can start and drive workers through the Noa skills, several codex

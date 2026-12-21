@@ -353,16 +353,18 @@ Unit C calls only these. On each `wake`, C drains limits, offers each fresh sour
 - Active time: per session, events sorted by time; a gap ≤ 300 s adds to the hour bucket of the later event; the last event time per file is kept for resumes.
 - Index file `<own_dir>/index-v1.json` (`{"version":4, …}`; 4 added skill uses), written via temp file + rename at most every 30 s and at the end of a pass; another version or a damaged file is ignored and rebuilt. Interned model and project strings are stored once.
 - Projects: Claude `cwd`, Codex `session_meta.cwd` (or the latest `turn_context.cwd`), agy `workspace`; shown with `~` for the home directory.
-- Prices (`prices.rs`), USD per million tokens, Anthropic first-party list prices as published (cached 2026-11-03), matched on the exact model id or the id followed by `-<date>`:
+- Prices (`prices.rs`), USD per million tokens, Anthropic first-party list prices as published (cached 2026-12-22), matched on the exact model id or the id followed by `-<date>`:
 
 | model | input | output | cache write 5m | cache write 1h | cache read |
 |---|---|---|---|---|---|
+| claude-opus-5-6 | 4.00 | 20.00 | 5.00 | 8.00 | 0.20 |
 | claude-opus-5-5 | 4.00 | 20.00 | 5.00 | 8.00 | 0.20 |
+| claude-sonnet-5-6 | 2.00 | 10.00 | 2.50 | 4.00 | 0.10 |
 | claude-sonnet-5-5 | 2.00 | 10.00 | 2.50 | 4.00 | 0.10 |
 | claude-haiku-5-5 | 0.10 | 0.50 | 0.125 | 0.20 | 0.01 |
 | claude-fable-5-2 | 8.00 | 40.00 | 10.00 | 16.00 | 0.20 |
 
-Writes are 1.25× / 2× input. Haiku 5.5's cache rows are derived from those standard multipliers (input 0.1× for a read) and its input/output are its ≤ 100K-prompt rates; both are marked `// derived` in the table. Codex models (`gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.2-astra`, `codex-auto-review` here) have no table: their tokens count as unpriced.
+Writes are 1.25× / 2× input. Haiku 5.5's row is its published rates for prompts up to 100K tokens. Codex models (`gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.2-astra`, `codex-auto-review` here) have no table: their tokens count as unpriced.
 
 ### L2-7. Unit A internals
 

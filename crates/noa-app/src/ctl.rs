@@ -10,6 +10,7 @@
 mod board;
 pub(crate) use board::Lang;
 mod events;
+mod identity;
 mod journal;
 mod prompt;
 mod ready;
@@ -1647,6 +1648,7 @@ struct Session {
     waited_for_own: bool,
     /// Whether the last listing searched for this pane named no surface ids.
     lacks_surface_ids: bool,
+    surface: Surface,
     /// This pane's journal of what its commands did (AU-04).
     journal: journal::Journal,
 }
@@ -1671,6 +1673,10 @@ pub(crate) fn worker_env(
     env
 }
 
+/// The shell-tool argument each agent leaves its sandbox with.
+const OUTSIDE_SANDBOX_HOW: &str = ", with `sandbox_permissions: \"require_escalated\"` in codex, \
+     `BypassSandbox: true` in agy or `dangerouslyDisableSandbox: true` in Claude Code";
+
 /// Why connecting to `url` failed, with the likely cause when the socket
 /// error names one: a shell sandbox (Claude Code's, for one) refuses the
 /// loopback connect with `EPERM`, which looks like an unreachable Noa.
@@ -1684,7 +1690,7 @@ pub(crate) fn connect_failure_message(url: &str, error: &ClientError) -> String 
     let cause = if os_error(libc::EPERM) {
         format!(
             "; this shell's sandbox likely blocks loopback connections to {address}: run \
-             `Noa +ctl` outside the sandbox (or allow that address)"
+             `Noa +ctl` outside the sandbox{OUTSIDE_SANDBOX_HOW} (or allow that address)"
         )
     } else if os_error(libc::ECONNREFUSED) {
         format!(
@@ -1978,7 +1984,7 @@ pub(crate) fn config_blocked_message(path: &Path, error: std::io::Error) -> Opti
     (error.kind() == std::io::ErrorKind::PermissionDenied).then(|| {
         format!(
             "cannot read Noa's config {}: {error}; this shell's sandbox likely blocks it: run \
-             `Noa +ctl` outside the sandbox (or allow that path)",
+             `Noa +ctl` outside the sandbox{OUTSIDE_SANDBOX_HOW} (or allow that path)",
             path.display()
         )
     })
@@ -2036,6 +2042,23 @@ pub(crate) fn connect_client(retry: ConnectRetry) -> Result<(Client, u16), Failu
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Surface {
+    Known(String),
+    /// A codex command that could belong to any of these panes.
+    Unclear(Vec<u64>),
+    Outside,
+}
+
+impl Surface {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Known(id) => Some(id),
+            Self::Unclear(_) | Self::Outside => None,
+        }
+    }
+}
+
 impl Session {
     fn connect() -> Result<Self, Failure> {
         let (client, port) = connect_client(ConnectRetry::ForThreeSeconds)?;
@@ -2045,19 +2068,32 @@ impl Session {
             port,
             waited_for_own: false,
             lacks_surface_ids: false,
-            journal: journal::Journal::open(),
+            surface: Surface::Outside,
+            journal: journal::Journal::open(None),
         };
+        session.surface = match identity::of_this_process() {
+            identity::Origin::Pane(id) => Surface::Known(id),
+            identity::Origin::Outside => Surface::Outside,
+            identity::Origin::CodexServer => {
+                let cwd = identity::codex_session_cwd();
+                match identity::codex_pane(&session.client.list_panels()?, cwd.as_deref()) {
+                    Ok(id) => Surface::Known(id),
+                    Err(candidates) => Surface::Unclear(candidates),
+                }
+            }
+        };
+        session.journal = journal::Journal::open(session.surface.id());
         session.own = session.find_own()?;
         Ok(session)
     }
 
     fn find_own(&mut self) -> Result<Option<u64>, Failure> {
-        let Ok(surface_id) = std::env::var(SURFACE_ID_ENV) else {
+        let Some(surface_id) = self.surface.id() else {
             return Ok(None);
         };
         let panels = self.client.list_panels()?;
         self.lacks_surface_ids = lacks_surface_ids(&panels);
-        Ok(own_pane(&panels, &surface_id))
+        Ok(own_pane(&panels, surface_id))
     }
 
     /// This process's pane. When the first look missed it, wait up to
@@ -2066,11 +2102,11 @@ impl Session {
     fn own_now(&mut self) -> Result<Option<u64>, Failure> {
         if self.own.is_none() && !self.waited_for_own {
             self.waited_for_own = true;
-            if let Ok(surface_id) = std::env::var(SURFACE_ID_ENV) {
+            if let Some(surface_id) = self.surface.id() {
                 let client = &mut self.client;
                 (self.own, self.lacks_surface_ids) = wait_for_own(
                     || Ok(client.list_panels()?),
-                    &surface_id,
+                    surface_id,
                     OWN_WAIT_LOOKS,
                     || std::thread::sleep(OWN_WAIT_PAUSE),
                 )?;
@@ -2079,14 +2115,17 @@ impl Session {
         Ok(self.own)
     }
 
+    fn not_own_message(&self) -> String {
+        match &self.surface {
+            Surface::Unclear(candidates) => identity::unclear_message(candidates),
+            surface => not_own_message(surface.id(), self.port, self.lacks_surface_ids),
+        }
+    }
+
     fn require_own(&mut self) -> Result<u64, Failure> {
         let own = self.own_now()?;
         own.ok_or_else(|| {
-            let message = not_own_message(
-                std::env::var(SURFACE_ID_ENV).ok().as_deref(),
-                self.port,
-                self.lacks_surface_ids,
-            );
+            let message = self.not_own_message();
             own_missing_failure(message, self.lacks_surface_ids)
         })
     }
@@ -2159,11 +2198,7 @@ impl Session {
             let message = format!(
                 "{} Without a pane of its own there are no workers to target; pass \
                  --any-pane to target a pane anyway.",
-                not_own_message(
-                    std::env::var(SURFACE_ID_ENV).ok().as_deref(),
-                    self.port,
-                    self.lacks_surface_ids
-                )
+                self.not_own_message()
             );
             own_missing_failure(message, self.lacks_surface_ids)
         })
@@ -2413,8 +2448,7 @@ impl Session {
                 return timeline::execute(&mut self.client, self.own, command);
             }
             Command::Widget(command) => {
-                let own = if command.needs_own_pane() && std::env::var_os(SURFACE_ID_ENV).is_some()
-                {
+                let own = if command.needs_own_pane() && self.surface != Surface::Outside {
                     Some(self.require_own()?)
                 } else {
                     self.own
@@ -2643,7 +2677,11 @@ impl Session {
                 let noa_bin = env
                     .get("NOA_BIN")
                     .cloned()
-                    .or_else(|| std::env::var("NOA_BIN").ok());
+                    .or_else(|| std::env::var("NOA_BIN").ok())
+                    .or_else(|| {
+                        let exe = std::env::current_exe().ok()?;
+                        Some(exe.to_string_lossy().into_owned())
+                    });
                 let command = worktree::with_shell_vars(
                     command,
                     &[

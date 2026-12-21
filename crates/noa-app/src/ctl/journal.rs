@@ -48,12 +48,9 @@ pub(crate) fn now_secs() -> u64 {
 }
 
 impl Journal {
-    /// The journal of the pane this process runs in (`NOA_SURFACE_ID`).
-    pub(crate) fn open() -> Self {
-        let path = std::env::var(super::SURFACE_ID_ENV)
-            .ok()
-            .and_then(|surface_id| noa_config::ctl_journal_path(&surface_id));
-        match path {
+    /// The journal of the pane this process runs in.
+    pub(crate) fn open(surface_id: Option<&str>) -> Self {
+        match surface_id.and_then(noa_config::ctl_journal_path) {
             Some(path) => Self::at(path),
             None => Self {
                 path: None,

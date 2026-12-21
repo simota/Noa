@@ -611,6 +611,70 @@ fn foreground_process_args(pid: libc::pid_t) -> Option<Vec<String>> {
 
 #[cfg(target_os = "macos")]
 fn foreground_process_args(pid: libc::pid_t) -> Option<Vec<String>> {
+    parse_procargs2(&procargs2(pid)?)
+}
+
+/// What a process was started with. Another user's process, and on macOS a
+/// platform binary's environment, cannot be read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessStart {
+    pub args: Vec<String>,
+    /// `KEY=value` entries.
+    pub env: Vec<String>,
+}
+
+impl ProcessStart {
+    #[cfg(target_os = "macos")]
+    pub fn of(pid: i32) -> Option<Self> {
+        parse_process_start(&procargs2(pid)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn of(pid: i32) -> Option<Self> {
+        let read = |file: &str| {
+            let raw = std::fs::read(format!("/proc/{pid}/{file}")).ok()?;
+            Some(
+                raw.split(|&byte| byte == 0)
+                    .filter(|entry| !entry.is_empty())
+                    .map(|entry| String::from_utf8_lossy(entry).into_owned())
+                    .collect(),
+            )
+        };
+        Some(Self {
+            args: read("cmdline")?,
+            env: read("environ").unwrap_or_default(),
+        })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn of(_pid: i32) -> Option<Self> {
+        None
+    }
+
+    pub fn var(&self, key: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn parse_process_start(buf: &[u8]) -> Option<ProcessStart> {
+    let (argc, rest) = buf.split_first_chunk::<{ std::mem::size_of::<libc::c_int>() }>()?;
+    let argc = usize::try_from(libc::c_int::from_ne_bytes(*argc)).ok()?;
+    let path_end = rest.iter().position(|&byte| byte == 0)?;
+    let padding = rest[path_end..].iter().position(|&byte| byte != 0)?;
+    let mut entries = rest[path_end + padding..]
+        .split(|&byte| byte == 0)
+        .map(|entry| String::from_utf8_lossy(entry).into_owned());
+    Some(ProcessStart {
+        args: entries.by_ref().take(argc).collect(),
+        env: entries.take_while(|entry| !entry.is_empty()).collect(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn procargs2(pid: libc::pid_t) -> Option<Vec<u8>> {
     let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
     if arg_max <= 0 {
         return None;
@@ -632,7 +696,7 @@ fn foreground_process_args(pid: libc::pid_t) -> Option<Vec<String>> {
         return None;
     }
     buf.truncate(size);
-    parse_procargs2(&buf)
+    Some(buf)
 }
 
 fn canonical_process_name(name: &str, args: Option<&[String]>) -> String {
@@ -802,6 +866,42 @@ impl std::fmt::Debug for Pty {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_start_separates_arguments_from_the_environment() {
+        let mut buf = 3_i32.to_ne_bytes().to_vec();
+        buf.extend(b"/bin/codex\0\0\0\0codex\0\0--flag\0NOA_SURFACE_ID=0x1\0HOME=/h\0\0junk=1\0");
+        let start = parse_process_start(&buf).unwrap();
+        assert_eq!(start.args, ["codex", "", "--flag"]);
+        assert_eq!(start.env, ["NOA_SURFACE_ID=0x1", "HOME=/h"]);
+        assert_eq!(start.var("NOA_SURFACE_ID"), Some("0x1"));
+        assert_eq!(start.var("NOA_SURFACE"), None);
+    }
+
+    #[test]
+    fn a_running_child_shows_what_it_was_started_with() {
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", "pty::tests::sleeps_when_asked", "--nocapture"])
+            .env("NOA_TEST_SLEEP", "0x7")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = ProcessStart::of(child.id() as i32);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let start = start.unwrap();
+        assert_eq!(start.var("NOA_TEST_SLEEP"), Some("0x7"));
+        assert!(start.args.contains(&"--exact".to_string()), "{start:?}");
+    }
+
+    #[test]
+    fn sleeps_when_asked() {
+        if std::env::var_os("NOA_TEST_SLEEP").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
 
     fn login_shell_config(shell: &str) -> PtyConfig {
         PtyConfig {

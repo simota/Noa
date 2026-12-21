@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `Noa +ctl` finds its own pane when codex runs it. codex runs the shell
+  commands of every pane in one shared background server, which lost
+  `NOA_SURFACE_ID` or carried another pane's, so orchestration from codex failed
+  with `not running inside a Noa pane`. When that leaves more than one codex
+  pane it could be, `+ctl` names them instead of guessing.
+
 ## [0.9.43] - 2026-12-21
 
 Workers spawned into a fresh worktree no longer stall on their agent's folder

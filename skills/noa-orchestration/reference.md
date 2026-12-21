@@ -1,7 +1,8 @@
 # `Noa +ctl` reference
 
 Run as `"$NOA_BIN" +ctl <command> [options]` (live flag usage: `"$NOA_BIN" +ctl --help`).
-Noa sets `NOA_BIN` and `NOA_SURFACE_ID` in every pane. Pane IDs are strings in
+Noa sets `NOA_BIN` and `NOA_SURFACE_ID` in every pane; when codex drops the
+latter, `+ctl` finds the pane from its parent processes and the listing. Pane IDs are strings in
 JSON (`"paneId":"7"`) and plain integers on the CLI. Put `--` before any text
 starting with `--`.
 

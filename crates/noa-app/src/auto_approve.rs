@@ -22,8 +22,10 @@ pub(crate) type RowText = String;
 /// `auto-approve-trust`, set from the config at launch and on every reload.
 static TRUST_IN_EVERY_TAB: AtomicBool = AtomicBool::new(true);
 
-pub(crate) fn set_trust_in_every_tab(enabled: bool) {
-    TRUST_IN_EVERY_TAB.store(enabled, Ordering::Relaxed);
+/// The `auto-approve-trust` flag, switched like a tab's auto-approve flag
+/// (`set_tab_auto_approve_enabled`) so turning it on wakes every pane.
+pub(crate) fn trust_in_every_tab_flag() -> &'static AtomicBool {
+    &TRUST_IN_EVERY_TAB
 }
 
 /// Whether a folder trust screen is answered in a tab whose auto approval is

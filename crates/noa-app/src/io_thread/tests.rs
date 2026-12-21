@@ -2751,6 +2751,43 @@ fn trust_screen_fires_while_the_tab_auto_approve_is_off() {
     assert_eq!(candidate.signature.bytes(), b"\r");
 }
 
+#[test]
+fn turning_auto_approve_trust_on_answers_a_static_trust_screen_without_pty_output() {
+    // A pane whose trust scan was off holds a reset state and no deadline;
+    // the reload's wake must be enough to answer the screen already shown.
+    let terminal = Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24))));
+    noa_vt::Stream::new().feed(codex_trust_screen_bytes(), &mut *terminal.lock());
+    let trust_flag = AtomicBool::new(false);
+    let auto_approve = AutoApprovePublish {
+        enabled: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+        guards: Arc::new(Mutex::new(
+            crate::auto_approve::AutoApproveInputGuards::default(),
+        )),
+    };
+    let (handle, _feedback_tx, candidate_rx) = spawn_auto_approve_rescan_loop(
+        terminal,
+        auto_approve,
+        crate::auto_approve::AutoApproveState::default(),
+        None,
+    );
+    assert!(
+        candidate_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "nothing scans before the wake"
+    );
+
+    set_tab_auto_approve_enabled(&trust_flag, true, [&handle]);
+
+    let candidate = candidate_rx
+        .recv_timeout(Duration::from_millis(1500))
+        .expect("the wake must rescan and answer the static trust screen");
+    assert_eq!(
+        candidate.signature,
+        crate::auto_approve::AutoApproveSignature::CodexTrust
+    );
+}
+
 fn test_io_handle_with_rescan_rx() -> (IoThreadHandle, crossbeam_channel::Receiver<()>) {
     let (auto_approve_rescan_tx, auto_approve_rescan_rx) = crossbeam_channel::bounded::<()>(1);
     let handle = IoThreadHandle {

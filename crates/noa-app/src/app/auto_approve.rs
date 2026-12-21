@@ -157,6 +157,17 @@ impl App {
         self.request_window_redraw(window_id);
     }
 
+    /// Switch `auto-approve-trust`, waking every local pane when it turns on
+    /// so a trust screen already static on one is answered without waiting
+    /// for new pty output.
+    pub(super) fn apply_auto_approve_trust(&self, enabled: bool) {
+        set_tab_auto_approve_enabled(
+            auto_approve::trust_in_every_tab_flag(),
+            enabled,
+            self.windows.values().flat_map(local_io_threads),
+        );
+    }
+
     /// The permission dialog `id`'s pane shows that one press of Approve
     /// answers, with the screen's live rows it was found in. `None` for a
     /// remote pane, or one whose foreground program is not the agent the

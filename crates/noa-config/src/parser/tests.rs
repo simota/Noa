@@ -1873,6 +1873,14 @@ fn sidebar_enabled_and_width_parse_and_default() {
 
     // Absent width falls back to the default via `apply_to`.
     let resolved = ConfigOverrides::default().apply_to(crate::StartupConfig::default());
+    assert!(resolved.auto_approve_trust);
+    let (overrides, diagnostics) = parse_overrides(path(), "auto-approve-trust = false");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(
+        !overrides
+            .apply_to(crate::StartupConfig::default())
+            .auto_approve_trust
+    );
     assert!(!resolved.sidebar_enabled);
     assert_eq!(resolved.sidebar_width, crate::DEFAULT_SIDEBAR_WIDTH);
     assert_eq!(resolved.sidebar_width, 360.0);

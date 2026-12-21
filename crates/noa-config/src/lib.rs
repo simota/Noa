@@ -1265,6 +1265,10 @@ pub struct StartupConfig {
     /// `auto-approve`: seed new tabs with agent-CLI auto approval enabled.
     /// Runtime use is still per-tab opt-in; default off.
     pub auto_approve: bool,
+    /// `auto-approve-trust`: answer the folder trust screen Claude Code,
+    /// codex and agy open on start in a folder not yet trusted, in every tab whether or not
+    /// its auto approval is on. Default on.
+    pub auto_approve_trust: bool,
     /// `send-selection-send-enter`: after the send-selection picker pastes
     /// the selection into the target pane, also send Enter so the pasted
     /// text is submitted immediately. Default off. noa-specific key (no
@@ -1421,6 +1425,7 @@ impl Default for StartupConfig {
             audible_bell_when_unfocused: false,
             audible_bell_dock_bounce: false,
             auto_approve: false,
+            auto_approve_trust: true,
             send_selection_send_enter: false,
             ember: false,
             permission_panel: false,
@@ -1548,6 +1553,7 @@ pub struct ConfigOverrides {
     pub audible_bell_when_unfocused: Option<bool>,
     pub audible_bell_dock_bounce: Option<bool>,
     pub auto_approve: Option<bool>,
+    pub auto_approve_trust: Option<bool>,
     pub send_selection_send_enter: Option<bool>,
     pub ember: Option<bool>,
     pub permission_panel: Option<bool>,
@@ -1693,6 +1699,7 @@ macro_rules! impl_redacted_config_debug {
                     )
                     .field("audible_bell_dock_bounce", &self.audible_bell_dock_bounce)
                     .field("auto_approve", &self.auto_approve)
+                    .field("auto_approve_trust", &self.auto_approve_trust)
                     .field("send_selection_send_enter", &self.send_selection_send_enter)
                     .field("ember", &self.ember)
                     .field("permission_panel", &self.permission_panel)
@@ -1918,6 +1925,9 @@ impl ConfigOverrides {
                 .audible_bell_dock_bounce
                 .or(self.audible_bell_dock_bounce),
             auto_approve: higher_priority.auto_approve.or(self.auto_approve),
+            auto_approve_trust: higher_priority
+                .auto_approve_trust
+                .or(self.auto_approve_trust),
             send_selection_send_enter: higher_priority
                 .send_selection_send_enter
                 .or(self.send_selection_send_enter),
@@ -2126,6 +2136,7 @@ impl ConfigOverrides {
                 .audible_bell_dock_bounce
                 .unwrap_or(base.audible_bell_dock_bounce),
             auto_approve: self.auto_approve.unwrap_or(base.auto_approve),
+            auto_approve_trust: self.auto_approve_trust.unwrap_or(base.auto_approve_trust),
             send_selection_send_enter: self
                 .send_selection_send_enter
                 .unwrap_or(base.send_selection_send_enter),
@@ -2671,6 +2682,7 @@ mod tests {
                 audible_bell_when_unfocused: false,
                 audible_bell_dock_bounce: false,
                 auto_approve: false,
+                auto_approve_trust: true,
                 send_selection_send_enter: false,
                 ember: false,
                 permission_panel: false,

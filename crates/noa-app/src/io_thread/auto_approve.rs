@@ -59,8 +59,14 @@ pub(super) fn detect_auto_approve_candidate_at(
     state: &mut AutoApproveState,
     now: Instant,
 ) -> Option<AutoApproveCandidate> {
-    if !publish.enabled.lock().load(Ordering::Acquire) {
+    let Some(scope) = scan_scope(
+        publish.enabled.lock().load(Ordering::Acquire),
+        auto_approve::trust_in_every_tab(),
+    ) else {
         state.reset_for_mode_off();
+        return None;
+    };
+    if scope == auto_approve::Scope::TrustOnly && !state.take_trust_scan(now) {
         return None;
     }
     let ctx = DetectContext {
@@ -72,7 +78,7 @@ pub(super) fn detect_auto_approve_candidate_at(
     };
     let rows = auto_approve::live_rows_from_terminal(term);
     let cursor = term.active().cursor;
-    let decision = auto_approve::detect_and_update_any_agent(
+    let decision = auto_approve::detect_and_update(
         &rows,
         Point {
             x: cursor.x,
@@ -80,6 +86,7 @@ pub(super) fn detect_auto_approve_candidate_at(
         },
         ctx,
         state,
+        scope,
     );
     if auto_approve::trace_enabled()
         && (!matches!(decision, Decision::Hold) || state.needs_static_rescan())
@@ -104,13 +111,33 @@ pub(super) fn detect_auto_approve_candidate_at(
     }
 }
 
+/// What a tab scans for: every prompt with its auto approval on, only the
+/// folder trust screens with it off and `auto-approve-trust` on, else
+/// nothing.
+pub(super) fn scan_scope(
+    tab_enabled: bool,
+    trust_in_every_tab: bool,
+) -> Option<auto_approve::Scope> {
+    if tab_enabled {
+        Some(auto_approve::Scope::All)
+    } else if trust_in_every_tab {
+        Some(auto_approve::Scope::TrustOnly)
+    } else {
+        None
+    }
+}
+
 pub(super) fn auto_approve_rescan_deadline(
     state: &AutoApproveState,
     now: Instant,
 ) -> Option<Instant> {
-    state
+    let stability = state
         .needs_static_rescan()
-        .then_some(now + AUTO_APPROVE_STABILITY_RESCAN_DELAY)
+        .then_some(now + AUTO_APPROVE_STABILITY_RESCAN_DELAY);
+    match (stability, state.trust_scan_due()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Run one auto-approve scan against the locked terminal and recompute the

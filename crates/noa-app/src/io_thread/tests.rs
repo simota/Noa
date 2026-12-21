@@ -2661,6 +2661,133 @@ fn codex_command_dialog_bytes() -> &'static [u8] {
     .as_bytes()
 }
 
+fn codex_trust_screen_bytes() -> &'static [u8] {
+    concat!(
+        "\r\n",
+        "  Folder access\r\n",
+        "  /private/var/folders/pz/T/noa-trust-zd42jvur\r\n",
+        "\r\n",
+        "  Trust this folder? Codex can read, edit, and run files here, subject to\r\n",
+        "  your permission settings. Continue only if you trust these files.\r\n",
+        "\r\n",
+        "› 1. Trust and continue\r\n",
+        "  2. Back to Agent Command Center\r\n",
+        "\r\n",
+        "  enter continue · esc back · ⌃c quit",
+    )
+    .as_bytes()
+}
+
+#[test]
+fn scan_scope_follows_the_tab_flag_then_auto_approve_trust() {
+    use super::auto_approve::scan_scope;
+    use crate::auto_approve::Scope;
+    assert_eq!(scan_scope(true, true), Some(Scope::All));
+    assert_eq!(scan_scope(true, false), Some(Scope::All));
+    assert_eq!(scan_scope(false, true), Some(Scope::TrustOnly));
+    assert_eq!(scan_scope(false, false), None);
+}
+
+#[test]
+fn a_trust_scan_skipped_inside_the_interval_comes_due() {
+    let mut state = crate::auto_approve::AutoApproveState::default();
+    let now = Instant::now();
+    assert!(state.take_trust_scan(now));
+    assert!(!state.take_trust_scan(now));
+    assert_eq!(
+        auto_approve_rescan_deadline(&state, now),
+        Some(now + crate::auto_approve::TRUST_SCAN_INTERVAL)
+    );
+}
+
+#[test]
+fn trust_screen_fires_while_the_tab_auto_approve_is_off() {
+    let terminal = Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24))));
+    let mut stream = noa_vt::Stream::new();
+    let tab_flag = Arc::new(AtomicBool::new(false));
+    let auto_approve = AutoApprovePublish {
+        enabled: Arc::new(Mutex::new(tab_flag)),
+        guards: Arc::new(Mutex::new(
+            crate::auto_approve::AutoApproveInputGuards::default(),
+        )),
+    };
+    let mut auto_approve_state = crate::auto_approve::AutoApproveState::default();
+    let output = feed_terminal_batch(
+        &terminal,
+        &mut stream,
+        codex_trust_screen_bytes(),
+        std::iter::empty::<&[u8]>(),
+        &test_overview_publish(),
+        &mut None,
+        &test_sidebar_publish(false),
+        &mut None,
+        &auto_approve,
+        &mut auto_approve_state,
+        false,
+        &mut None,
+        &mut IpcRowCache::default(),
+        &RawAttachTap::default(),
+        None,
+    );
+    assert!(
+        output.auto_approve.is_none(),
+        "the first sighting only arms"
+    );
+    let rescan_at = auto_approve_rescan_deadline(&auto_approve_state, Instant::now());
+    assert!(
+        rescan_at.is_some(),
+        "the trust screen stays tracked with the tab flag off"
+    );
+
+    let (_handle, _feedback_tx, candidate_rx) =
+        spawn_auto_approve_rescan_loop(terminal, auto_approve, auto_approve_state, rescan_at);
+    let candidate = candidate_rx
+        .recv_timeout(Duration::from_millis(1500))
+        .expect("the static trust screen must fire with the tab's auto approval off");
+    assert_eq!(
+        candidate.signature,
+        crate::auto_approve::AutoApproveSignature::CodexTrust
+    );
+    assert_eq!(candidate.signature.bytes(), b"\r");
+}
+
+#[test]
+fn turning_auto_approve_trust_on_answers_a_static_trust_screen_without_pty_output() {
+    // A pane whose trust scan was off holds a reset state and no deadline;
+    // the reload's wake must be enough to answer the screen already shown.
+    let terminal = Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24))));
+    noa_vt::Stream::new().feed(codex_trust_screen_bytes(), &mut *terminal.lock());
+    let trust_flag = AtomicBool::new(false);
+    let auto_approve = AutoApprovePublish {
+        enabled: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+        guards: Arc::new(Mutex::new(
+            crate::auto_approve::AutoApproveInputGuards::default(),
+        )),
+    };
+    let (handle, _feedback_tx, candidate_rx) = spawn_auto_approve_rescan_loop(
+        terminal,
+        auto_approve,
+        crate::auto_approve::AutoApproveState::default(),
+        None,
+    );
+    assert!(
+        candidate_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "nothing scans before the wake"
+    );
+
+    set_tab_auto_approve_enabled(&trust_flag, true, [&handle]);
+
+    let candidate = candidate_rx
+        .recv_timeout(Duration::from_millis(1500))
+        .expect("the wake must rescan and answer the static trust screen");
+    assert_eq!(
+        candidate.signature,
+        crate::auto_approve::AutoApproveSignature::CodexTrust
+    );
+}
+
 fn test_io_handle_with_rescan_rx() -> (IoThreadHandle, crossbeam_channel::Receiver<()>) {
     let (auto_approve_rescan_tx, auto_approve_rescan_rx) = crossbeam_channel::bounded::<()>(1);
     let handle = IoThreadHandle {

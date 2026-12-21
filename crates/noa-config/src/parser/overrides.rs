@@ -113,6 +113,7 @@ pub(crate) fn build_overrides(
     let mut audible_bell_when_unfocused = None;
     let mut audible_bell_dock_bounce = None;
     let mut auto_approve = None;
+    let mut auto_approve_trust = None;
     let mut send_selection_send_enter = None;
     let mut ember = None;
     let mut permission_panel = None;
@@ -621,6 +622,9 @@ pub(crate) fn build_overrides(
             "auto-approve" => {
                 auto_approve = parse_bool_directive(path, directive, &mut diagnostics);
             }
+            "auto-approve-trust" => {
+                auto_approve_trust = parse_bool_directive(path, directive, &mut diagnostics);
+            }
             "send-selection-send-enter" => {
                 send_selection_send_enter = parse_bool_directive(path, directive, &mut diagnostics);
             }
@@ -783,6 +787,7 @@ pub(crate) fn build_overrides(
             audible_bell_when_unfocused,
             audible_bell_dock_bounce,
             auto_approve,
+            auto_approve_trust,
             send_selection_send_enter,
             ember,
             permission_panel,

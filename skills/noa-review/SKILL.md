@@ -24,6 +24,11 @@ rv="<skill-dir>/scripts/noa-review.sh"
 noa() { "$NOA_BIN" +ctl "$@"; }
 ```
 
+Run every shell call that uses `+ctl` outside your shell tool's sandbox, from
+the first one (codex `sandbox_permissions: "require_escalated"`, agy
+`BypassSandbox: true`); a `sandbox likely blocks` error is never a reason to
+play the other agents yourself.
+
 ## 1. Set up and capture (once)
 
 Agree with the human, or take the defaults: target, base, panel, rounds.

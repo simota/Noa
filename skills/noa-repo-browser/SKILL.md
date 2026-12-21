@@ -35,8 +35,9 @@ r="<skill-dir>/scripts/repo.sh"
 - `conflicts` statuses: `clean`, `conflict` (one line per conflicted path) or
   `unknown` (git could not tell). It predicts; it never merges or resolves.
 - `worktrees` fills `panes` only inside Noa (`NOA_BIN` set and `+ctl ls`
-  reachable); empty otherwise. Run `+ctl` outside the sandbox if loopback is
-  blocked.
+  reachable); empty otherwise. Run it and every `+ctl` call outside your shell
+  tool's sandbox from the first one (codex
+  `sandbox_permissions: "require_escalated"`, agy `BypassSandbox: true`).
 
 ## Quote lines into a fix prompt
 

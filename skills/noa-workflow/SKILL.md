@@ -26,6 +26,11 @@ REPO=$(git rev-parse --show-toplevel)
 d=$(mktemp -d)
 ```
 
+Run every `workflow-control` and `wfc-helper.sh` call outside your shell tool's
+sandbox, from the first one (codex `sandbox_permissions: "require_escalated"`,
+agy `BypassSandbox: true`): the sandbox blocks the controller's socket, and a
+`serve` started inside it cannot reach Noa or start agents.
+
 ## 1. Ensure a live controller
 
 ```sh

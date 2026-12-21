@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NOA_SURFACE_ID` or carried another pane's, so orchestration from codex failed
   with `not running inside a Noa pane`. When that leaves more than one codex
   pane it could be, `+ctl` names them instead of guessing.
+- The Noa skills tell codex and agy to run `+ctl` outside their sandbox from the
+  first call and how, and no longer stop when codex drops `NOA_BIN`.
 
 ## [0.9.43] - 2026-12-21
 

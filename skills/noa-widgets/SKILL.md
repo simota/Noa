@@ -25,6 +25,9 @@ recovery, and lifecycle details.
    noaw() { "$widget_noa" +ctl widget "$@"; }
    repo=$(git rev-parse --show-toplevel)
    ```
+   Run `noaw` outside your shell tool's sandbox (codex
+   `sandbox_permissions: "require_escalated"`, agy `BypassSandbox: true`), which
+   blocks the control server.
    Check `noaw --help`; if unavailable, report that this binary lacks widget support.
 2. Keep the worktree (`$repo`) fixed for the session.
 3. Generate and durably save one `operation_id` and `consumer_id` (`$operation_id-agent`)

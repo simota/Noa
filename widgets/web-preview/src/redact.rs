@@ -71,7 +71,14 @@ pub fn url(raw: &str) -> String {
     }
     if let Some(fragment) = fragment {
         shown.push('#');
-        shown.push_str(&without_secrets(fragment));
+        match fragment.split_once('?') {
+            Some((route, query)) if !route.contains('=') => {
+                shown.push_str(route);
+                shown.push('?');
+                shown.push_str(&without_secrets(query));
+            }
+            _ => shown.push_str(&without_secrets(fragment)),
+        }
     }
     shown
 }
@@ -91,20 +98,29 @@ fn without_user_info(address: &str) -> String {
 
 fn without_secrets(parameters: &str) -> String {
     parameters
-        .split_inclusive(['&', ';', '?'])
-        .map(|part| {
-            let (pair, separator) = match part.strip_suffix(['&', ';', '?']) {
-                Some(pair) => (pair, &part[pair.len()..]),
-                None => (part, ""),
-            };
-            match pair.split_once('=') {
-                Some((name, _)) if is_sensitive(&percent_decoded(name)) => {
-                    format!("{name}={HIDDEN}{separator}")
-                }
-                _ => part.to_owned(),
+        .split('&')
+        .map(without_secret)
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn without_secret(parameter: &str) -> String {
+    let mut value_start = None;
+    for (name_end, _) in parameter.match_indices('=') {
+        let name = match value_start {
+            None => &parameter[..name_end],
+            Some(start) => {
+                let value = &parameter[start..name_end];
+                let nested = value.rfind(['?', ';']).map_or(0, |at| at + 1);
+                &value[nested..]
             }
-        })
-        .collect()
+        };
+        if is_sensitive(&percent_decoded(name)) {
+            return format!("{}={HIDDEN}", &parameter[..name_end]);
+        }
+        value_start = Some(name_end + 1);
+    }
+    parameter.to_owned()
 }
 
 fn percent_decoded(name: &str) -> String {
@@ -335,7 +351,7 @@ mod tests {
             ),
             ("http://h/?a=1&API_KEY=x", "http://h/?a=1&API_KEY=[非表示]"),
             ("http://h/?%74oken=x", "http://h/?%74oken=[非表示]"),
-            ("http://h/?token=a=b;b=1", "http://h/?token=[非表示];b=1"),
+            ("http://h/?token=a=b", "http://h/?token=[非表示]"),
             (
                 "http://h/cb#id_token=x&state=1",
                 "http://h/cb#id_token=[非表示]&state=1",
@@ -345,6 +361,65 @@ mod tests {
             ("http://h/token/x?", "http://h/token/x?"),
         ] {
             assert_eq!(url(raw), shown);
+        }
+    }
+
+    #[test]
+    fn a_secret_parameter_loses_its_whole_value_up_to_the_next_ampersand() {
+        for (raw, shown) in [
+            (
+                "http://h/?token=prefix?tail&x=1",
+                "http://h/?token=[非表示]&x=1",
+            ),
+            (
+                "http://h/?password=prefix;tail&x=1",
+                "http://h/?password=[非表示]&x=1",
+            ),
+            (
+                "http://h/?token=prefix;b=tail&x=1",
+                "http://h/?token=[非表示]&x=1",
+            ),
+            (
+                "http://h/cb#id_token=prefix?tail&x=1",
+                "http://h/cb#id_token=[非表示]&x=1",
+            ),
+            (
+                "http://h/#/r?session=prefix?tail;tail&x=1",
+                "http://h/#/r?session=[非表示]&x=1",
+            ),
+        ] {
+            assert_eq!(url(raw), shown);
+            let header = headers(&serde_json::json!({ "Referer": raw }));
+            assert_eq!(header[0].value, shown);
+        }
+    }
+
+    #[test]
+    fn a_secret_parameter_inside_the_value_of_another_loses_its_value() {
+        for (raw, shown) in [
+            (
+                "http://h/?a=1;token=x;y&b=2",
+                "http://h/?a=1;token=[非表示]&b=2",
+            ),
+            (
+                "http://h/?next=/cb?token=x&b=2",
+                "http://h/?next=/cb?token=[非表示]&b=2",
+            ),
+            ("http://h/?a;token=x", "http://h/?a;token=[非表示]"),
+            ("http://h/?token?a=x", "http://h/?token?a=[非表示]"),
+        ] {
+            assert_eq!(url(raw), shown);
+        }
+    }
+
+    #[test]
+    fn a_route_named_like_a_secret_keeps_its_parameters() {
+        for raw in [
+            "http://h/#/session/list?page=2",
+            "http://h/#/r?page=2&next=/token/list?page=3",
+            "http://h/?next=/session/list?page=2",
+        ] {
+            assert_eq!(url(raw), raw);
         }
     }
 

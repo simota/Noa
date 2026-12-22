@@ -112,13 +112,7 @@ fn check_file(rest: &str, file_root: Option<&Path>) -> Result<()> {
             path.display()
         ))
     })?;
-    let root = root.canonicalize().map_err(|error| {
-        refused(format!(
-            "Git ワークツリーを確認できません: {}: {error}",
-            root.display()
-        ))
-    })?;
-    if !real.starts_with(&root) {
+    if !real.starts_with(root) {
         return Err(refused(format!(
             "Git ワークツリーの外のファイルは開けません: {}",
             path.display()
@@ -457,6 +451,33 @@ mod tests {
         assert_refused(&format!("{root}/system/hosts"), Some(&site.root));
         assert_refused(&format!("{root}/hosts.html"), Some(&site.root));
         assert_opens(&format!("{root}/home.html"), &site.root);
+    }
+
+    #[test]
+    fn a_worktree_replaced_by_a_link_opens_nothing_the_link_leads_to() {
+        let parent = scratch();
+        let parent = parent.path().canonicalize().unwrap();
+        let (site, moved, other) = (
+            parent.join("site"),
+            parent.join("moved"),
+            parent.join("other"),
+        );
+        git(
+            &parent,
+            &["init".as_ref(), "--quiet".as_ref(), site.as_os_str()],
+        );
+        let root = file_root_of(&site).unwrap().unwrap();
+        fs::write(site.join("page.html"), "").unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("page.html"), "").unwrap();
+        assert_opens(&file_url(&site.join("page.html")), &root);
+        assert_refused(&file_url(&other.join("page.html")), Some(&root));
+
+        fs::rename(&site, &moved).unwrap();
+        symlink(&other, &site).unwrap();
+        for directory in [&other, &site, &moved] {
+            assert_refused(&file_url(&directory.join("page.html")), Some(&root));
+        }
     }
 
     #[test]

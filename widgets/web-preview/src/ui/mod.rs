@@ -1,0 +1,1566 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
+use noa_gpui_core::widgets::{
+    Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
+    TabView, Tone,
+};
+use noa_gpui_core::{
+    Appearance, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
+};
+use noa_gpui_platform::Screen;
+use noa_gpui_scene::{ImageId, Size};
+use noa_gpui_text::TextStore;
+use web_preview::error::{Error, ErrorCode, Result};
+use web_preview::frame::Rgba;
+use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
+use web_preview::link::{HostLink, LinkEvent};
+use web_preview::model::{
+    ConsoleFilter, Feedback, Load, NetworkEntry, NetworkFilter, Phase, SessionView,
+};
+use web_preview::wire::{Reply, Request};
+
+use crate::chrome::controls::control_size;
+use crate::chrome::header::{self, Header};
+use crate::chrome::status::{Presence, StatusBar, show_status, status_bar};
+
+mod debug;
+mod feedback;
+mod geometry;
+pub(crate) mod panel;
+mod preview;
+mod surface;
+mod toolbar;
+
+use debug::DebugPanel;
+use feedback::FeedbackPanel;
+use panel::{Action, Mode, Panel, UiState};
+use preview::Preview;
+use toolbar::Toolbar;
+
+pub(crate) const MIN_WINDOW: (f64, f64) = (560.0, 480.0);
+
+const SCREEN_NAME: &str = "Web Preview";
+const TWO_PANES_MIN_WINDOW: f32 = 900.0;
+const PAGE_MIN: f32 = 320.0;
+const SIDE_MIN: f32 = 280.0;
+const SIDE_WIDTH: f32 = 380.0;
+const HEADER_FIT_PASSES: usize = 4;
+const PRESENCE_WIDTHS: (f32, f32) = (0.0, 420.0);
+const FEEDBACK_TAB: usize = 1;
+const SENT_NOTHING_IN_A_DEMO: &str = "デモ表示では操作を送信できません";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Demo {
+    Preview,
+    Debug,
+    Feedback,
+    Missing,
+    Crashed,
+    Failed,
+}
+
+impl Demo {
+    pub(crate) const ALL: [Demo; 6] = [
+        Demo::Preview,
+        Demo::Debug,
+        Demo::Feedback,
+        Demo::Missing,
+        Demo::Crashed,
+        Demo::Failed,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Demo::Preview => "preview",
+            Demo::Debug => "debug",
+            Demo::Feedback => "feedback",
+            Demo::Missing => "missing",
+            Demo::Crashed => "crashed",
+            Demo::Failed => "failed",
+        }
+    }
+
+    pub(crate) fn named(name: &str) -> Option<Demo> {
+        Demo::ALL.into_iter().find(|demo| demo.name() == name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Page,
+    Side,
+}
+
+impl Pane {
+    const ALL: [Pane; 2] = [Pane::Page, Pane::Side];
+
+    fn label(self) -> &'static str {
+        match self {
+            Pane::Page => "ページ",
+            Pane::Side => "パネル",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Both,
+    Only(Pane),
+}
+
+impl Layout {
+    fn shows(self, pane: Pane) -> bool {
+        self == Layout::Both || self == Layout::Only(pane)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting {
+    Console { after: Option<u64> },
+    Network { after: Option<u64> },
+    Feedback,
+    Prompt,
+    Freeze,
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct Counter {
+    seen: u64,
+    asking: bool,
+}
+
+impl Counter {
+    fn starts_asking(&mut self, counted: u64) -> bool {
+        let rose = !self.asking && counted > self.seen;
+        if rose {
+            self.seen = counted;
+            self.asking = true;
+        }
+        rose
+    }
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    console: Counter,
+    network: Counter,
+    feedback: Counter,
+}
+
+struct Panels {
+    toolbar: Toolbar,
+    preview: Preview,
+    debug: DebugPanel,
+    feedback: FeedbackPanel,
+}
+
+impl Panels {
+    fn each(&mut self) -> [&mut dyn Panel; 4] {
+        [
+            &mut self.toolbar,
+            &mut self.preview,
+            &mut self.debug,
+            &mut self.feedback,
+        ]
+    }
+}
+
+pub(crate) struct WebPreview {
+    tree: UiTree,
+    header: Header,
+    pane_switch: WidgetId,
+    split: WidgetId,
+    page_pane: WidgetId,
+    side_pane: WidgetId,
+    tabs: WidgetId,
+    status: StatusBar,
+    panels: Panels,
+    state: UiState,
+    link: Option<Box<dyn HostLink>>,
+    waiting: HashMap<u64, Waiting>,
+    newest_prompt: Option<u64>,
+    counters: Counters,
+    notice: String,
+    pane: Pane,
+    layout: Option<Layout>,
+    side_width: f32,
+    synced: bool,
+}
+
+impl WebPreview {
+    pub(crate) fn live(
+        identity: &Path,
+        link: Box<dyn HostLink>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let state = UiState {
+            view: None,
+            lost: None,
+            mode: Mode::Browse,
+            demo: false,
+            console: Vec::new(),
+            network: Vec::new(),
+            element: None,
+            feedback: Feedback::default(),
+            prompt: None,
+            selected: None,
+            wake,
+        };
+        Self::build(identity, state, Some(link))
+    }
+
+    pub(crate) fn demo(demo: Demo) -> Self {
+        let state = canned::state(demo);
+        let mut screen = Self::build(Path::new(canned::IDENTITY), state, None);
+        if let Some((meta, picture)) = canned::frame(demo) {
+            screen.panels.preview.frame(meta, picture);
+        }
+        if screen.state.mode == Mode::Annotate {
+            screen.show_tab(FEEDBACK_TAB);
+        }
+        screen
+    }
+
+    pub(crate) fn picture(&self) -> Option<Rgba> {
+        self.panels.preview.picture()
+    }
+
+    pub(crate) fn show_uploaded(&mut self, picture: ImageId) {
+        self.panels.preview.show_uploaded(&mut self.tree, picture);
+    }
+
+    fn build(identity: &Path, state: UiState, link: Option<Box<dyn HostLink>>) -> Self {
+        let mut tree = UiTree::new();
+        crate::appearance::install(&mut tree, Theme::dark());
+        let root = tree.insert(
+            None,
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                size: whole(),
+                ..Default::default()
+            })
+            .background(Role::Background),
+        );
+
+        let header = header::header(&mut tree, root, SCREEN_NAME);
+        header::set_context(&mut tree, &header, &identity.display().to_string());
+        let pane_switch = tree.insert(
+            Some(header.actions),
+            SegmentedControl::new(Pane::ALL.map(Pane::label), SegmentMode::SelectOne)
+                .control_size(control_size(ControlSize::Small))
+                .with_selected(&[0]),
+        );
+        tree.set_accessible_label(pane_switch, "表示するペイン");
+
+        let toolbar_row = tree.insert(
+            Some(root),
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            })
+            .background(Role::Surface),
+        );
+        let toolbar = Toolbar::build(&mut tree, toolbar_row, &state);
+
+        let body = tree.insert(
+            Some(root),
+            Container::new(Style {
+                flex_direction: FlexDirection::Row,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: length(0.0),
+                min_size: LayoutSize {
+                    width: length(0.0),
+                    height: length(0.0),
+                },
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        let split = tree.insert(Some(body), two_panes(SIDE_WIDTH));
+        let page_pane = tree.insert(Some(split), column());
+        let preview = Preview::build(&mut tree, page_pane, &state);
+        let side_pane = tree.insert(Some(split), column());
+        let tabs = tree.insert(
+            Some(side_pane),
+            TabView::new(["デバッグ", "フィードバック"]),
+        );
+        let mut full_height = StylePatch::default();
+        full_height.height = Some(Length::Percent(1.0));
+        tree.set_inline_style(tabs, full_height);
+        let debug_page = tree.insert(Some(tabs), column());
+        let debug = DebugPanel::build(&mut tree, debug_page, &state);
+        let feedback_page = tree.insert(Some(tabs), column());
+        let feedback = FeedbackPanel::build(&mut tree, feedback_page, &state);
+
+        let (status, _) = status_bar(&mut tree, root, PRESENCE_WIDTHS);
+        Self {
+            tree,
+            header,
+            pane_switch,
+            split,
+            page_pane,
+            side_pane,
+            tabs,
+            status,
+            panels: Panels {
+                toolbar,
+                preview,
+                debug,
+                feedback,
+            },
+            state,
+            link,
+            waiting: HashMap::new(),
+            newest_prompt: None,
+            counters: Counters::default(),
+            notice: String::new(),
+            pane: Pane::Page,
+            layout: None,
+            side_width: SIDE_WIDTH,
+            synced: false,
+        }
+    }
+
+    fn sync(&mut self, text: &mut TextStore) {
+        for panel in self.panels.each() {
+            panel.sync(&mut self.tree, text, &self.state);
+        }
+        let notice = if self.notice.is_empty() {
+            what_the_page_does(&self.state)
+        } else {
+            self.notice.clone()
+        };
+        let presence = presence(&self.state);
+        show_status(&mut self.tree, &self.status, Some(&presence), &notice);
+        self.synced = true;
+    }
+
+    fn adapt_layout(&mut self, viewport: Size) {
+        let layout = if viewport.width < TWO_PANES_MIN_WINDOW {
+            Layout::Only(self.pane)
+        } else {
+            Layout::Both
+        };
+        if self.layout == Some(layout) {
+            return;
+        }
+        if self.layout == Some(Layout::Both) {
+            let dragged = self
+                .tree
+                .get::<SplitView>(self.split)
+                .and_then(|split| split.sizes().get(1).copied().flatten());
+            self.side_width = dragged.unwrap_or(self.side_width);
+        }
+        self.layout = Some(layout);
+        let focused = self.tree.focused();
+        let view = match layout {
+            Layout::Both => two_panes(self.side_width),
+            Layout::Only(_) => Pane::ALL
+                .iter()
+                .fold(SplitView::horizontal(), |view, &pane| {
+                    view.pane(if layout.shows(pane) {
+                        SplitPane::flexible()
+                    } else {
+                        SplitPane::fixed(0.0).collapsed(true)
+                    })
+                }),
+        };
+        self.tree.update::<SplitView, _>(self.split, |split, cx| {
+            *split = view;
+            cx.request_layout();
+        });
+        self.tree
+            .set_hidden(self.page_pane, !layout.shows(Pane::Page));
+        self.tree
+            .set_hidden(self.side_pane, !layout.shows(Pane::Side));
+        self.tree
+            .set_hidden(self.pane_switch, layout == Layout::Both);
+        let chosen = usize::from(self.pane == Pane::Side);
+        self.tree
+            .update::<SegmentedControl, _>(self.pane_switch, |switch, cx| {
+                switch.set_selected(cx, &[chosen]);
+            });
+        if focused.is_some_and(|id| self.is_hidden_within(id)) {
+            self.tree.set_focus(Some(self.pane_switch));
+        }
+    }
+
+    fn is_hidden_within(&self, id: WidgetId) -> bool {
+        self.tree
+            .ancestors(id)
+            .any(|ancestor| self.tree.is_hidden(ancestor))
+    }
+
+    fn show_tab(&mut self, tab: usize) {
+        self.tree
+            .update::<TabView, _>(self.tabs, |tabs, cx| tabs.set_selected(cx, tab));
+    }
+
+    fn ask(&mut self, request: Request, waiting: Waiting) -> bool {
+        let Some(link) = &self.link else {
+            return false;
+        };
+        let id = link.request(request);
+        self.waiting.insert(id, waiting);
+        if waiting == Waiting::Prompt {
+            self.newest_prompt = Some(id);
+        }
+        true
+    }
+
+    fn ask_what_is_new(&mut self) {
+        let Some(view) = &self.state.view else {
+            return;
+        };
+        let (console, network, feedback) =
+            (view.console_seq, view.network_seq, view.feedback_revision);
+        if self.counters.console.starts_asking(console) {
+            let after = self.state.console.last().map(|entry| entry.seq);
+            let filter = ConsoleFilter {
+                after,
+                ..Default::default()
+            };
+            self.ask(Request::Console { filter }, Waiting::Console { after });
+        }
+        if self.counters.network.starts_asking(network) {
+            let after = last_settled(&self.state.network);
+            let filter = NetworkFilter {
+                after,
+                ..Default::default()
+            };
+            self.ask(Request::Network { filter }, Waiting::Network { after });
+        }
+        if self.counters.feedback.starts_asking(feedback) {
+            self.ask(Request::FeedbackList, Waiting::Feedback);
+        }
+    }
+
+    fn on_link(&mut self, event: LinkEvent) {
+        match event {
+            LinkEvent::Connected => {
+                self.forget_requests();
+                self.state.lost = None;
+                self.state.console.clear();
+                self.state.network.clear();
+                self.state.element = None;
+                self.state.feedback = Feedback::default();
+                self.state.prompt = None;
+                self.state.selected = None;
+            }
+            LinkEvent::Session(view) => self.on_view(*view),
+            LinkEvent::Frame(meta, bytes) => self.panels.preview.frame(meta, bytes),
+            LinkEvent::Reply { id, result } => self.on_reply(id, result),
+            LinkEvent::Lost { reason } => {
+                self.forget_requests();
+                self.state.lost = Some(reason);
+                self.state.mode = Mode::Browse;
+            }
+        }
+    }
+
+    fn forget_requests(&mut self) {
+        self.waiting.clear();
+        self.newest_prompt = None;
+        self.counters = Counters::default();
+    }
+
+    fn on_view(&mut self, view: SessionView) {
+        let was_frozen = self
+            .state
+            .view
+            .as_ref()
+            .is_some_and(|view| view.frozen.is_some());
+        let thawed = was_frozen && view.frozen.is_none();
+        let freezing = self
+            .waiting
+            .values()
+            .any(|&waiting| waiting == Waiting::Freeze);
+        if (thawed || view.phase != Phase::Ready) && !freezing {
+            self.state.mode = Mode::Browse;
+        }
+        self.state.view = Some(view);
+        self.ask_what_is_new();
+    }
+
+    fn on_reply(&mut self, id: u64, result: Result<Reply>) {
+        let Some(waiting) = self.waiting.remove(&id) else {
+            return;
+        };
+        match waiting {
+            Waiting::Console { .. } => self.counters.console.asking = false,
+            Waiting::Network { .. } => self.counters.network.asking = false,
+            Waiting::Feedback => self.counters.feedback.asking = false,
+            Waiting::Prompt | Waiting::Freeze | Waiting::Other => {}
+        }
+        match (waiting, result) {
+            (Waiting::Console { after }, Ok(Reply::Console(new))) => {
+                follow(&mut self.state.console, after, new, |e| e.seq, MAX_CONSOLE);
+            }
+            (Waiting::Network { after }, Ok(Reply::Network(new))) => {
+                follow(&mut self.state.network, after, new, |e| e.seq, MAX_NETWORK);
+            }
+            (Waiting::Feedback, Ok(Reply::Feedback(feedback))) => self.on_feedback(feedback),
+            (Waiting::Prompt, result) => {
+                if self.newest_prompt == Some(id) {
+                    self.state.prompt = Some(match result {
+                        Ok(Reply::Prompt(draft)) => Ok(draft),
+                        Ok(_) => Err(Error::new(
+                            ErrorCode::Unavailable,
+                            "プロンプトを受け取れませんでした",
+                        )),
+                        Err(error) => Err(error),
+                    });
+                }
+            }
+            (Waiting::Freeze, Err(error)) => {
+                self.state.mode = Mode::Browse;
+                self.notice = error.message;
+            }
+            (_, Ok(Reply::Element(element))) => self.state.element = Some(*element),
+            (_, Ok(Reply::Annotation(annotation))) => self.state.selected = Some(annotation.id),
+            (_, Ok(_)) => {}
+            (_, Err(error)) => self.notice = error.message,
+        }
+        self.ask_what_is_new();
+    }
+
+    fn on_feedback(&mut self, feedback: Feedback) {
+        let still_there = |id: &u64| {
+            feedback
+                .annotations
+                .iter()
+                .any(|annotation| annotation.id == *id)
+        };
+        self.state.selected = self.state.selected.filter(still_there);
+        self.state.feedback = feedback;
+    }
+
+    fn perform(&mut self, action: Action) {
+        match action {
+            Action::Request(request) => {
+                let waiting = match request {
+                    Request::FeedbackPrompt => Waiting::Prompt,
+                    _ => Waiting::Other,
+                };
+                if !self.ask(request, waiting) {
+                    self.notice = SENT_NOTHING_IN_A_DEMO.into();
+                }
+            }
+            Action::FrameTaken(seq) => {
+                if let Some(link) = &self.link {
+                    link.frame_taken(seq);
+                }
+            }
+            Action::SetMode(mode) => self.set_mode(mode),
+            Action::Select(annotation) => self.state.selected = annotation,
+            Action::Copy(copied) => {
+                self.tree.clipboard().write_text(&copied);
+                self.notice = "コピーしました".into();
+            }
+            Action::Notice(notice) => self.notice = notice,
+            Action::Reconnect => match &self.link {
+                Some(link) => link.reconnect(),
+                None => self.notice = SENT_NOTHING_IN_A_DEMO.into(),
+            },
+        }
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        if self.state.mode == mode {
+            return;
+        }
+        self.state.mode = mode;
+        match mode {
+            Mode::Annotate => {
+                self.show_tab(FEEDBACK_TAB);
+                self.ask(Request::Freeze, Waiting::Freeze);
+            }
+            Mode::Browse => {
+                self.ask(Request::Unfreeze, Waiting::Other);
+            }
+        }
+    }
+}
+
+impl Screen for WebPreview {
+    fn tree(&self) -> &UiTree {
+        &self.tree
+    }
+
+    fn tree_mut(&mut self) -> &mut UiTree {
+        &mut self.tree
+    }
+
+    fn set_system_appearance(&mut self, appearance: Appearance) {
+        crate::appearance::system(&mut self.tree, appearance);
+    }
+
+    fn handle(&mut self, message: Message, text: &mut TextStore) {
+        if message.source == self.pane_switch
+            && let Some(SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>()
+            && let Some(&pane) = Pane::ALL.get(*chosen)
+        {
+            self.pane = pane;
+            return;
+        }
+        let mut actions = Vec::new();
+        for panel in self.panels.each() {
+            actions.extend(panel.handle(&message, &mut self.tree, &self.state));
+        }
+        if !actions.is_empty() {
+            self.notice.clear();
+        }
+        for action in actions {
+            self.perform(action);
+        }
+        self.sync(text);
+    }
+
+    fn woken(&mut self, text: &mut TextStore) {
+        let events = self.link.as_ref().map(|link| link.poll());
+        for event in events.into_iter().flatten() {
+            self.on_link(event);
+        }
+        let mut actions = Vec::new();
+        for panel in self.panels.each() {
+            actions.extend(panel.woken(&mut self.tree, &self.state));
+        }
+        for action in actions {
+            self.perform(action);
+        }
+        self.sync(text);
+    }
+
+    fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        if !self.synced {
+            self.sync(text);
+        }
+        self.adapt_layout(viewport);
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        for _ in 0..HEADER_FIT_PASSES {
+            if !header::fit(&mut self.tree, &self.header) {
+                break;
+            }
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        for panel in self.panels.each() {
+            panel.placed(&self.tree);
+        }
+        changed
+    }
+}
+
+fn whole() -> LayoutSize<noa_gpui_core::style::Dimension> {
+    LayoutSize {
+        width: percent(1.0),
+        height: percent(1.0),
+    }
+}
+
+fn column() -> Container {
+    Container::new(Style {
+        flex_direction: FlexDirection::Column,
+        flex_grow: 1.0,
+        size: whole(),
+        ..Default::default()
+    })
+    .clip(true)
+}
+
+fn two_panes(side_width: f32) -> SplitView {
+    SplitView::horizontal()
+        .pane(SplitPane::flexible().min(PAGE_MIN))
+        .pane(SplitPane::fixed(side_width).min(SIDE_MIN))
+}
+
+fn last_settled(entries: &[NetworkEntry]) -> Option<u64> {
+    entries
+        .iter()
+        .take_while(|entry| entry.duration_ms.is_some() || entry.failure.is_some())
+        .last()
+        .map(|entry| entry.seq)
+}
+
+fn follow<T>(
+    entries: &mut Vec<T>,
+    after: Option<u64>,
+    new: Vec<T>,
+    seq: impl Fn(&T) -> u64,
+    most: usize,
+) {
+    entries.retain(|entry| after.is_some_and(|after| seq(entry) <= after));
+    entries.extend(new);
+    entries.drain(..entries.len().saturating_sub(most));
+}
+
+fn presence(state: &UiState) -> Presence {
+    if state.demo {
+        return Presence::demo("サンプルデータ。ブラウザは起動しません");
+    }
+    if let Some(reason) = &state.lost {
+        return Presence::new("接続が切れました", Tone::Critical, reason);
+    }
+    let Some(view) = &state.view else {
+        return Presence::new("接続中…", Tone::Neutral, "");
+    };
+    let browser = view.browser.as_deref().unwrap_or_default();
+    match &view.phase {
+        Phase::Starting => Presence::new("起動中…", Tone::Neutral, browser),
+        Phase::Ready => Presence::new("プレビュー中", Tone::Neutral, browser),
+        Phase::NoBrowser { .. } => Presence::new("ブラウザなし", Tone::Warning, ""),
+        Phase::Crashed { .. } => Presence::new("異常終了", Tone::Critical, browser),
+        Phase::Closed { .. } => Presence::new("終了", Tone::Neutral, ""),
+    }
+}
+
+fn what_the_page_does(state: &UiState) -> String {
+    let Some(view) = &state.view else {
+        return String::new();
+    };
+    match (&view.phase, &view.load) {
+        (Phase::NoBrowser { searched }, _) => {
+            format!(
+                "ブラウザが見つかりません。探した場所: {}",
+                searched.join("、")
+            )
+        }
+        (Phase::Crashed { reason }, _) => format!("ブラウザが異常終了しました: {reason}"),
+        (Phase::Closed { reason }, _) => format!("プレビューを終了しました: {reason}"),
+        (Phase::Starting, _) => "ブラウザを起動しています".into(),
+        (Phase::Ready, Load::Failed { reason }) => {
+            format!("ページを読み込めませんでした: {reason}")
+        }
+        (Phase::Ready, Load::Loading) => "ページを読み込んでいます".into(),
+        (Phase::Ready, _) if state.mode == Mode::Annotate => {
+            "注釈モード: ページは止まっています".into()
+        }
+        (Phase::Ready, Load::Blank) => "アドレスを入力してください".into(),
+        (Phase::Ready, Load::Loaded) => view.title.clone(),
+    }
+}
+
+mod canned {
+    use std::sync::Arc;
+
+    use web_preview::model::{
+        Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, Feedback, FrameMeta,
+        FrozenFrame, Header, ImageFormat, Level, Load, Mark, NetworkEntry, Phase, PromptDraft,
+        SessionView, Viewport,
+    };
+
+    use super::Demo;
+    use super::panel::{Mode, UiState};
+
+    pub(super) const IDENTITY: &str = "/Users/demo/src/shop";
+    const URL: &str = "http://localhost:3000/items";
+    const TITLE: &str = "サンプルストア";
+    const FROZEN: u64 = 1;
+    const BUTTON: CssRect = CssRect {
+        x: 80.0,
+        y: 420.0,
+        width: 240.0,
+        height: 56.0,
+    };
+    const CARDS: CssRect = CssRect {
+        x: 80.0,
+        y: 540.0,
+        width: 1120.0,
+        height: 200.0,
+    };
+
+    pub(super) fn state(demo: Demo) -> UiState {
+        let shows_a_page = matches!(demo, Demo::Preview | Demo::Debug | Demo::Feedback);
+        let annotates = demo == Demo::Feedback;
+        UiState {
+            view: Some(view(demo)),
+            lost: None,
+            mode: if annotates {
+                Mode::Annotate
+            } else {
+                Mode::Browse
+            },
+            demo: true,
+            console: if shows_a_page { console() } else { Vec::new() },
+            network: match demo {
+                Demo::Failed => vec![refused_page()],
+                _ if shows_a_page => network(),
+                _ => Vec::new(),
+            },
+            element: (demo == Demo::Debug).then(button),
+            feedback: if annotates {
+                feedback()
+            } else {
+                Feedback::default()
+            },
+            prompt: annotates.then(|| Ok(prompt())),
+            selected: annotates.then_some(1),
+            wake: Arc::new(|| {}),
+        }
+    }
+
+    fn view(demo: Demo) -> SessionView {
+        let phase = match demo {
+            Demo::Missing => Phase::NoBrowser {
+                searched: vec!["/Applications".into(), "~/Applications".into()],
+            },
+            Demo::Crashed => Phase::Crashed {
+                reason: "シグナル 9 で終了しました".into(),
+            },
+            _ => Phase::Ready,
+        };
+        let load = match demo {
+            Demo::Missing => Load::Blank,
+            Demo::Failed => Load::Failed {
+                reason: "net::ERR_CONNECTION_REFUSED（接続を拒否されました）".into(),
+            },
+            _ => Load::Loaded,
+        };
+        let missing = demo == Demo::Missing;
+        SessionView {
+            revision: 1,
+            identity: IDENTITY.into(),
+            phase,
+            browser: (!missing).then(|| "Chrome/159.0.8154.113".into()),
+            url: if missing { "" } else { URL }.into(),
+            title: if matches!(demo, Demo::Missing | Demo::Failed) {
+                ""
+            } else {
+                TITLE
+            }
+            .into(),
+            load,
+            can_go_back: !missing,
+            can_go_forward: false,
+            viewport: Viewport::DESKTOP,
+            frozen: (demo == Demo::Feedback).then(frozen),
+            console_seq: 4,
+            network_seq: 4,
+            feedback_revision: 2,
+        }
+    }
+
+    fn console() -> Vec<ConsoleEntry> {
+        [
+            (
+                Level::Info,
+                ConsoleSource::Console,
+                "商品を 12 件読み込みました",
+                18,
+                9,
+            ),
+            (
+                Level::Debug,
+                ConsoleSource::Console,
+                "cache hit: /api/items",
+                31,
+                5,
+            ),
+            (
+                Level::Warning,
+                ConsoleSource::Browser,
+                "画像に width と height がありません",
+                44,
+                1,
+            ),
+            (
+                Level::Error,
+                ConsoleSource::Exception,
+                "TypeError: Cannot read properties of undefined (reading 'price')",
+                72,
+                21,
+            ),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|((level, source, text, line, column), seq)| ConsoleEntry {
+            seq,
+            level,
+            source,
+            text: text.into(),
+            url: Some("http://localhost:3000/assets/app.js".into()),
+            line: Some(line),
+            column: Some(column),
+            at_ms: 1_798_000_000_000 + seq * 40,
+        })
+        .collect()
+    }
+
+    fn request(seq: u64, path: &str, kind: &str, mime: &str, status: u16) -> NetworkEntry {
+        NetworkEntry {
+            seq,
+            method: "GET".into(),
+            url: format!("http://localhost:3000{path}"),
+            kind: kind.into(),
+            status: Some(status),
+            mime: Some(mime.into()),
+            started_ms: 1_798_000_000_000 + seq * 15,
+            duration_ms: Some(12.5 * seq as f64),
+            size: Some(2_480 * seq),
+            failure: None,
+            request_headers: vec![Header {
+                name: "Accept".into(),
+                value: "*/*".into(),
+            }],
+            response_headers: vec![Header {
+                name: "Content-Type".into(),
+                value: mime.into(),
+            }],
+        }
+    }
+
+    fn network() -> Vec<NetworkEntry> {
+        vec![
+            request(1, "/items", "Document", "text/html", 200),
+            request(2, "/assets/app.js", "Script", "text/javascript", 200),
+            request(3, "/api/items", "Fetch", "application/json", 200),
+            request(4, "/api/recommendations", "Fetch", "application/json", 500),
+        ]
+    }
+
+    fn refused_page() -> NetworkEntry {
+        NetworkEntry {
+            status: None,
+            mime: None,
+            size: None,
+            failure: Some("net::ERR_CONNECTION_REFUSED".into()),
+            response_headers: Vec::new(),
+            ..request(1, "/items", "Document", "text/html", 200)
+        }
+    }
+
+    fn button() -> ElementInfo {
+        ElementInfo {
+            selector: "#buy".into(),
+            tag: "button".into(),
+            text: "カートに入れる".into(),
+            html: r#"<button id="buy" class="primary">カートに入れる</button>"#.into(),
+            rect: BUTTON,
+            styles: [
+                ("display", "inline-flex"),
+                ("color", "rgb(255, 255, 255)"),
+                ("background-color", "rgb(37, 99, 235)"),
+                ("font-size", "16px"),
+                ("padding-left", "24px"),
+            ]
+            .map(|(name, value)| (name.into(), value.into()))
+            .into(),
+        }
+    }
+
+    fn frozen() -> FrozenFrame {
+        FrozenFrame {
+            id: FROZEN,
+            url: URL.into(),
+            title: TITLE.into(),
+            viewport: Viewport::DESKTOP,
+            css_width: f64::from(Viewport::DESKTOP.width),
+            css_height: f64::from(Viewport::DESKTOP.height),
+            path: "/Users/demo/shots/1.png".into(),
+        }
+    }
+
+    fn feedback() -> Feedback {
+        Feedback {
+            revision: 2,
+            frames: vec![frozen()],
+            annotations: vec![
+                Annotation {
+                    id: 1,
+                    frame: FROZEN,
+                    mark: Mark::Element(Box::new(button())),
+                    comment: "ボタンの高さを 48px にそろえてください".into(),
+                },
+                Annotation {
+                    id: 2,
+                    frame: FROZEN,
+                    mark: Mark::Region(CARDS),
+                    comment: "カードの間隔を広げてください".into(),
+                },
+            ],
+        }
+    }
+
+    fn prompt() -> PromptDraft {
+        PromptDraft {
+            text: "次のページの見た目を直してください。\n\n1. ボタンの高さを 48px にそろえてください\n2. カードの間隔を広げてください\n".into(),
+            screenshots: vec!["/Users/demo/shots/1-annotated.png".into()],
+            shortened: false,
+        }
+    }
+
+    pub(super) fn frame(demo: Demo) -> Option<(FrameMeta, Vec<u8>)> {
+        let frozen = match demo {
+            Demo::Preview | Demo::Debug => None,
+            Demo::Feedback => Some(FROZEN),
+            Demo::Missing | Demo::Crashed | Demo::Failed => return None,
+        };
+        let meta = FrameMeta {
+            seq: 1,
+            format: ImageFormat::Png,
+            css_width: f64::from(Viewport::DESKTOP.width),
+            css_height: f64::from(Viewport::DESKTOP.height),
+            frozen,
+        };
+        Some((meta, picture()))
+    }
+
+    fn picture() -> Vec<u8> {
+        const WHITE: [u8; 3] = [255, 255, 255];
+        let area = |x: f64, y: f64, width: f64, height: f64| CssRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let mut shapes = vec![
+            (area(0.0, 0.0, 1280.0, 72.0), [24, 34, 56]),
+            (area(80.0, 26.0, 160.0, 20.0), WHITE),
+            (area(80.0, 140.0, 620.0, 44.0), [30, 41, 59]),
+            (area(80.0, 212.0, 520.0, 18.0), [148, 163, 184]),
+            (area(80.0, 246.0, 460.0, 18.0), [148, 163, 184]),
+            (area(760.0, 120.0, 440.0, 360.0), [191, 219, 254]),
+            (BUTTON, [37, 99, 235]),
+            (area(120.0, 440.0, 160.0, 16.0), WHITE),
+        ];
+        for column in 0..4 {
+            let x = CARDS.x + 290.0 * f64::from(column);
+            shapes.push((area(x, CARDS.y, 250.0, CARDS.height), [226, 232, 240]));
+            shapes.push((area(x + 16.0, CARDS.y + 150.0, 140.0, 16.0), [71, 85, 105]));
+        }
+        let (width, height) = (Viewport::DESKTOP.width, Viewport::DESKTOP.height);
+        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let (x, y) = (f64::from(x), f64::from(y));
+                let covers = |rect: &CssRect| {
+                    (rect.x..rect.x + rect.width).contains(&x)
+                        && (rect.y..rect.y + rect.height).contains(&y)
+                };
+                let color = shapes
+                    .iter()
+                    .rfind(|(rect, _)| covers(rect))
+                    .map_or(WHITE, |(_, color)| *color);
+                pixels.extend_from_slice(&color);
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&pixels))
+            .expect("a picture of the stated size is written to memory");
+        bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use noa_gpui_core::{Event, Key};
+    use web_preview::model::{
+        Annotation, ConsoleEntry, ConsoleSource, CssRect, FrozenFrame, Level, Mark, PromptDraft,
+        Viewport,
+    };
+
+    use super::*;
+
+    const WIDE: Size = Size::new(1280.0, 860.0);
+    const NARROW: Size = Size::new(720.0, 640.0);
+
+    #[derive(Default)]
+    struct Peer {
+        requests: RefCell<Vec<Request>>,
+        events: RefCell<Vec<LinkEvent>>,
+        taken: RefCell<Vec<u64>>,
+        reconnects: RefCell<usize>,
+    }
+
+    struct FakeLink(Rc<Peer>);
+
+    impl HostLink for FakeLink {
+        fn request(&self, request: Request) -> u64 {
+            let mut requests = self.0.requests.borrow_mut();
+            requests.push(request);
+            requests.len() as u64
+        }
+
+        fn frame_taken(&self, seq: u64) {
+            self.0.taken.borrow_mut().push(seq);
+        }
+
+        fn poll(&self) -> Vec<LinkEvent> {
+            self.0.events.take()
+        }
+
+        fn reconnect(&self) {
+            *self.0.reconnects.borrow_mut() += 1;
+        }
+    }
+
+    struct Window {
+        screen: WebPreview,
+        peer: Rc<Peer>,
+        text: TextStore,
+    }
+
+    impl Window {
+        fn open() -> Self {
+            let peer = Rc::new(Peer::default());
+            let mut window = Self {
+                screen: WebPreview::live(
+                    Path::new("/repo"),
+                    Box::new(FakeLink(peer.clone())),
+                    Arc::new(|| {}),
+                ),
+                peer,
+                text: TextStore::new(Default::default()),
+            };
+            window.receive([LinkEvent::Connected]);
+            window
+        }
+
+        fn receive(&mut self, events: impl IntoIterator<Item = LinkEvent>) {
+            self.peer.events.borrow_mut().extend(events);
+            self.screen.woken(&mut self.text);
+        }
+
+        fn last_id(&self) -> u64 {
+            self.peer.requests.borrow().len() as u64
+        }
+
+        fn reply(&mut self, id: u64, result: Result<Reply>) {
+            self.receive([LinkEvent::Reply { id, result }]);
+        }
+
+        fn answer(&mut self, asked: &Request, result: Result<Reply>) {
+            let newest = self
+                .peer
+                .requests
+                .borrow()
+                .iter()
+                .rposition(|request| request == asked)
+                .unwrap();
+            self.reply(newest as u64 + 1, result);
+        }
+
+        fn requests(&self) -> Vec<Request> {
+            let mut requests = self.peer.requests.borrow().clone();
+            requests.retain(|request| *request != Request::FeedbackPrompt);
+            requests
+        }
+
+        fn state(&self) -> &UiState {
+            &self.screen.state
+        }
+    }
+
+    fn view(change: impl FnOnce(&mut SessionView)) -> LinkEvent {
+        let mut view = SessionView {
+            revision: 1,
+            identity: "/repo".into(),
+            phase: Phase::Ready,
+            browser: None,
+            url: "http://localhost:3000/".into(),
+            title: "Fixture".into(),
+            load: Load::Loaded,
+            can_go_back: false,
+            can_go_forward: false,
+            viewport: Viewport::DESKTOP,
+            frozen: None,
+            console_seq: 0,
+            network_seq: 0,
+            feedback_revision: 0,
+        };
+        change(&mut view);
+        LinkEvent::Session(Box::new(view))
+    }
+
+    fn frozen() -> FrozenFrame {
+        FrozenFrame {
+            id: 7,
+            url: "http://localhost:3000/".into(),
+            title: "Fixture".into(),
+            viewport: Viewport::DESKTOP,
+            css_width: 1280.0,
+            css_height: 800.0,
+            path: "/shots/7.png".into(),
+        }
+    }
+
+    fn console(seq: u64) -> ConsoleEntry {
+        ConsoleEntry {
+            seq,
+            level: Level::Info,
+            source: ConsoleSource::Console,
+            text: seq.to_string(),
+            url: None,
+            line: None,
+            column: None,
+            at_ms: 0,
+        }
+    }
+
+    fn network(seq: u64, duration_ms: Option<f64>) -> NetworkEntry {
+        NetworkEntry {
+            seq,
+            method: "GET".into(),
+            url: "http://localhost:3000/".into(),
+            kind: "Document".into(),
+            status: None,
+            mime: None,
+            started_ms: 0,
+            duration_ms,
+            size: None,
+            failure: None,
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+        }
+    }
+
+    fn seqs_after(after: Option<u64>) -> Request {
+        Request::Console {
+            filter: ConsoleFilter {
+                after,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn requests_after(after: Option<u64>) -> Request {
+        Request::Network {
+            filter: NetworkFilter {
+                after,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn refusal(code: ErrorCode) -> Error {
+        Error::new(code, "理由")
+    }
+
+    #[test]
+    fn the_console_is_asked_for_what_follows_the_last_entry() {
+        let mut window = Window::open();
+        window.receive([view(|_| {})]);
+        assert_eq!(window.requests(), []);
+        window.receive([view(|v| v.console_seq = 2)]);
+        assert_eq!(window.requests(), [seqs_after(None)]);
+        window.receive([view(|v| v.console_seq = 3)]);
+        assert_eq!(window.requests().len(), 1, "one question at a time");
+
+        window.answer(
+            &seqs_after(None),
+            Ok(Reply::Console(vec![console(1), console(2)])),
+        );
+        assert_eq!(window.requests()[1..], [seqs_after(Some(2))]);
+        window.answer(&seqs_after(Some(2)), Ok(Reply::Console(vec![console(3)])));
+        let seqs: Vec<u64> = window.state().console.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+        window.receive([view(|v| v.console_seq = 3)]);
+        assert_eq!(window.requests().len(), 2);
+    }
+
+    #[test]
+    fn an_unfinished_request_is_asked_for_again() {
+        let mut window = Window::open();
+        window.receive([view(|v| v.network_seq = 2)]);
+        let entries = vec![
+            network(1, Some(4.0)),
+            network(2, None),
+            network(3, Some(1.0)),
+        ];
+        window.answer(&requests_after(None), Ok(Reply::Network(entries)));
+        window.receive([view(|v| v.network_seq = 4)]);
+        assert_eq!(
+            window.requests(),
+            [requests_after(None), requests_after(Some(1))]
+        );
+        let settled = vec![network(2, Some(9.0)), network(3, Some(1.0))];
+        window.answer(
+            &requests_after(Some(1)),
+            Ok(Reply::Network(settled.clone())),
+        );
+        assert_eq!(window.state().network[0], network(1, Some(4.0)));
+        assert_eq!(window.state().network[1..], settled);
+    }
+
+    #[test]
+    fn a_list_keeps_its_newest_entries_within_the_limit() {
+        let mut entries = vec![1, 2, 3];
+        follow(&mut entries, Some(2), vec![3, 4, 5], |seq| *seq, 4);
+        assert_eq!(entries, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn feedback_is_asked_for_when_its_revision_rises_and_a_lost_selection_ends() {
+        let mut window = Window::open();
+        window.screen.perform(Action::Select(Some(4)));
+        window.receive([view(|v| v.feedback_revision = 1)]);
+        assert_eq!(window.requests(), [Request::FeedbackList]);
+        let mut feedback = Feedback {
+            revision: 1,
+            frames: vec![frozen()],
+            annotations: vec![Annotation {
+                id: 4,
+                frame: 7,
+                mark: Mark::Region(CssRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                }),
+                comment: "広げる".into(),
+            }],
+        };
+        window.answer(
+            &Request::FeedbackList,
+            Ok(Reply::Feedback(feedback.clone())),
+        );
+        assert_eq!(window.state().feedback, feedback);
+        assert_eq!(window.state().selected, Some(4));
+        window.receive([view(|v| v.feedback_revision = 2)]);
+        feedback.annotations.clear();
+        window.answer(&Request::FeedbackList, Ok(Reply::Feedback(feedback)));
+        assert_eq!(window.state().selected, None);
+    }
+
+    #[test]
+    fn a_refused_question_shows_its_cause_and_is_not_repeated() {
+        let mut window = Window::open();
+        window.receive([view(|v| v.console_seq = 1)]);
+        window.answer(&seqs_after(None), Err(refusal(ErrorCode::Timeout)));
+        assert_eq!(window.screen.notice, "理由");
+        assert_eq!(window.requests().len(), 1);
+        window.receive([view(|v| v.console_seq = 2)]);
+        assert_eq!(window.requests().len(), 2);
+    }
+
+    #[test]
+    fn a_new_connection_starts_over() {
+        let mut window = Window::open();
+        window.receive([view(|v| v.console_seq = 5)]);
+        window.answer(&seqs_after(None), Ok(Reply::Console(vec![console(5)])));
+        window.receive([LinkEvent::Lost {
+            reason: "終了しました".into(),
+        }]);
+        assert_eq!(window.state().lost.as_deref(), Some("終了しました"));
+        window.screen.perform(Action::Reconnect);
+        assert_eq!(*window.peer.reconnects.borrow(), 1);
+        window.receive([LinkEvent::Connected, view(|v| v.console_seq = 1)]);
+        assert_eq!(window.state().lost, None);
+        assert_eq!(window.state().console, []);
+        assert_eq!(window.requests()[1..], [seqs_after(None)]);
+    }
+
+    #[test]
+    fn annotating_freezes_the_page_and_browsing_releases_it() {
+        let mut window = Window::open();
+        window.receive([view(|_| {})]);
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        assert_eq!(window.requests(), [Request::Freeze]);
+        window.answer(&Request::Freeze, Ok(Reply::Done));
+        window.receive([view(|_| {}), view(|v| v.frozen = Some(frozen()))]);
+        assert_eq!(window.state().mode, Mode::Annotate);
+        window.screen.perform(Action::SetMode(Mode::Browse));
+        assert_eq!(window.requests()[1..], [Request::Unfreeze]);
+    }
+
+    #[test]
+    fn a_refused_freeze_returns_to_browsing_with_its_cause() {
+        let mut window = Window::open();
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        window.answer(&Request::Freeze, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().mode, Mode::Browse);
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn annotating_ends_when_the_host_releases_the_page_or_the_browser_is_gone() {
+        for ending in [
+            view(|_| {}),
+            view(|v| {
+                v.phase = Phase::Crashed {
+                    reason: "signal 9".into(),
+                }
+            }),
+        ] {
+            let mut window = Window::open();
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.answer(&Request::Freeze, Ok(Reply::Done));
+            window.receive([view(|v| v.frozen = Some(frozen()))]);
+            window.receive([ending]);
+            assert_eq!(window.state().mode, Mode::Browse);
+            assert_eq!(window.requests(), [Request::Freeze]);
+        }
+    }
+
+    #[test]
+    fn only_the_newest_prompt_is_kept_and_a_refusal_is_its_reason() {
+        let draft = |text: &str| PromptDraft {
+            text: text.into(),
+            screenshots: Vec::new(),
+            shortened: false,
+        };
+        let mut window = Window::open();
+        for _ in 0..2 {
+            window
+                .screen
+                .perform(Action::Request(Request::FeedbackPrompt));
+        }
+        let newest = window.last_id();
+        window.reply(newest, Ok(Reply::Prompt(draft("new"))));
+        window.reply(newest - 1, Ok(Reply::Prompt(draft("old"))));
+        assert_eq!(window.state().prompt, Some(Ok(draft("new"))));
+        window
+            .screen
+            .perform(Action::Request(Request::FeedbackPrompt));
+        window.answer(&Request::FeedbackPrompt, Err(refusal(ErrorCode::TooLarge)));
+        assert_eq!(
+            window.state().prompt,
+            Some(Err(refusal(ErrorCode::TooLarge)))
+        );
+        assert_eq!(window.screen.notice, "");
+    }
+
+    #[test]
+    fn actions_reach_the_link_and_the_clipboard() {
+        let mut window = Window::open();
+        window.screen.perform(Action::FrameTaken(9));
+        assert_eq!(*window.peer.taken.borrow(), [9]);
+        window.screen.perform(Action::Copy("本文".into()));
+        assert_eq!(
+            window.screen.tree.clipboard().read_text().as_deref(),
+            Some("本文")
+        );
+        window.screen.perform(Action::Notice("保存しました".into()));
+        assert_eq!(window.screen.notice, "保存しました");
+    }
+
+    fn shown(screen: &WebPreview) -> [bool; 2] {
+        [screen.page_pane, screen.side_pane].map(|pane| screen.tree.visible_rect(pane).is_some())
+    }
+
+    #[test]
+    fn a_narrow_window_shows_one_pane_at_a_time() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Preview);
+        screen.prepare(WIDE, &mut text);
+        assert_eq!(shown(&screen), [true, true]);
+        assert!(screen.tree.is_hidden(screen.pane_switch));
+
+        screen.tree.set_focus(Some(screen.tabs));
+        assert_eq!(screen.tree.focused(), Some(screen.tabs));
+        screen.prepare(NARROW, &mut text);
+        assert_eq!(shown(&screen), [true, false]);
+        assert_eq!(screen.tree.focused(), Some(screen.pane_switch));
+
+        for key in [Key::ArrowRight, Key::Space] {
+            let press = Event::KeyDown {
+                key,
+                modifiers: Default::default(),
+            };
+            screen.dispatch(press, &mut text);
+        }
+        screen.prepare(NARROW, &mut text);
+        assert_eq!(shown(&screen), [false, true]);
+
+        screen.prepare(WIDE, &mut text);
+        assert_eq!(shown(&screen), [true, true]);
+    }
+
+    #[test]
+    fn a_page_of_the_side_panel_fills_its_height() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Feedback);
+        for size in [WIDE, Size::new(1280.0, 500.0)] {
+            screen.prepare(size, &mut text);
+            let pane = screen.tree.window_rect(screen.side_pane).unwrap();
+            let page = screen
+                .tree
+                .visible_rect(TabView::page(&screen.tree, screen.tabs, FEEDBACK_TAB).unwrap())
+                .unwrap();
+            let below = pane.y + pane.height - (page.y + page.height);
+            assert!((0.0..24.0).contains(&below), "{page:?} in {pane:?}");
+        }
+    }
+
+    #[test]
+    fn two_panes_start_at_900_points() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Debug);
+        screen.prepare(Size::new(899.0, 640.0), &mut text);
+        assert_eq!(shown(&screen), [true, false]);
+        screen.prepare(Size::new(900.0, 640.0), &mut text);
+        assert_eq!(shown(&screen), [true, true]);
+    }
+
+    #[test]
+    fn every_demo_shows_its_own_state_without_a_link() {
+        let mut text = TextStore::new(Default::default());
+        for (demo, words) in [
+            (Demo::Preview, "サンプルストア"),
+            (Demo::Debug, "サンプルストア"),
+            (Demo::Feedback, "注釈モード"),
+            (Demo::Missing, "ブラウザが見つかりません"),
+            (Demo::Crashed, "異常終了"),
+            (Demo::Failed, "読み込めませんでした"),
+        ] {
+            let mut screen = WebPreview::demo(demo);
+            for size in [WIDE, NARROW] {
+                screen.prepare(size, &mut text);
+            }
+            assert!(screen.link.is_none());
+            let notice = screen.tree.accessible_label(screen.status.notice).unwrap();
+            assert!(notice.contains(words), "{demo:?}: {notice}");
+            screen.perform(Action::Request(Request::Close));
+            assert_eq!(screen.notice, SENT_NOTHING_IN_A_DEMO);
+        }
+    }
+
+    #[test]
+    fn a_demo_that_shows_a_page_has_its_picture() {
+        for demo in Demo::ALL {
+            let shows_a_page = matches!(demo, Demo::Preview | Demo::Debug | Demo::Feedback);
+            let frame = canned::frame(demo);
+            assert_eq!(frame.is_some(), shows_a_page, "{demo:?}");
+            let Some((meta, bytes)) = frame else {
+                continue;
+            };
+            let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            assert_eq!(
+                (
+                    f64::from(reader.info().width),
+                    f64::from(reader.info().height)
+                ),
+                (meta.css_width, meta.css_height)
+            );
+            assert_eq!(
+                meta.frozen,
+                canned::state(demo)
+                    .view
+                    .and_then(|view| view.frozen)
+                    .map(|frozen| frozen.id)
+            );
+        }
+    }
+}

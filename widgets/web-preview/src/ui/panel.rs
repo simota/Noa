@@ -1,0 +1,53 @@
+use std::sync::Arc;
+
+use noa_gpui_core::{Message, UiTree, WidgetId};
+use noa_gpui_text::TextStore;
+use web_preview::error::Result;
+use web_preview::model::{
+    ConsoleEntry, ElementInfo, Feedback, FrameMeta, NetworkEntry, PromptDraft, SessionView,
+};
+use web_preview::wire::Request;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Browse,
+    Annotate,
+}
+
+pub(crate) struct UiState {
+    pub view: Option<SessionView>,
+    pub lost: Option<String>,
+    pub mode: Mode,
+    pub demo: bool,
+    pub console: Vec<ConsoleEntry>,
+    pub network: Vec<NetworkEntry>,
+    pub element: Option<ElementInfo>,
+    pub feedback: Feedback,
+    pub prompt: Option<Result<PromptDraft>>,
+    pub selected: Option<u64>,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Action {
+    Request(Request),
+    FrameTaken(u64),
+    SetMode(Mode),
+    Select(Option<u64>),
+    Copy(String),
+    Notice(String),
+    Reconnect,
+}
+
+pub(crate) trait Panel {
+    fn build(tree: &mut UiTree, parent: WidgetId, state: &UiState) -> Self
+    where
+        Self: Sized;
+    fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState);
+    fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action>;
+    fn woken(&mut self, _tree: &mut UiTree, _state: &UiState) -> Vec<Action> {
+        Vec::new()
+    }
+    fn frame(&mut self, _meta: FrameMeta, _bytes: Vec<u8>) {}
+    fn placed(&mut self, _tree: &UiTree) {}
+}

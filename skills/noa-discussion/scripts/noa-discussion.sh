@@ -138,7 +138,7 @@ replies_of_round() { # session round -> inline replies
   for p in $(jq -r '.panelists[].id' "$s/session.json"); do
     f="$s/r$r/$p.md"
     printf '### [r%s/%s] R%s · %s\n' "$r" "$p" "$r" "$p"
-    if [ -s "$f" ]; then head -c 8192 "$f"; echo; else echo "(no reply)"; fi
+    if [ -s "$f" ]; then cat "$f"; echo; else echo "(no reply)"; fi
     echo
   done
 }

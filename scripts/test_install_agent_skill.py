@@ -198,5 +198,37 @@ class InstallAgentSkillTests(unittest.TestCase):
         self.assertTrue(other.is_symlink())
 
 
+class DiscussionBriefTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def discussion(self, *args):
+        result = subprocess.run(
+            ["bash", str(SKILLS / "noa-discussion/scripts/noa-discussion.sh"), *args],
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_the_moderator_brief_carries_a_long_japanese_reply_whole(self):
+        topic = self.repo / "topic.md"
+        topic.write_text("topic\n", encoding="utf-8")
+        session = Path(
+            self.discussion(
+                "init", "--topic-file", str(topic), "--panel", "claude",
+                "--moderator", "claude", "--repo", str(self.repo),
+            ).decode().strip()
+        )
+        reply = "あ" * 5000 + "結び"
+        (session / "r1").mkdir(exist_ok=True)
+        (session / "r1/claude.md").write_text(reply + "\n", encoding="utf-8")
+        brief = self.discussion("brief-moderator", str(session), "1").decode("utf-8")
+        self.assertIn(reply, brief)
+
+
 if __name__ == "__main__":
     unittest.main()

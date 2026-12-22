@@ -124,6 +124,8 @@ enum Waiting {
     Feedback,
     Prompt,
     Freeze,
+    Element,
+    Annotation,
     Other,
 }
 
@@ -182,7 +184,6 @@ pub(crate) struct WebPreview {
     state: UiState,
     link: Option<Box<dyn HostLink>>,
     waiting: HashMap<u64, Waiting>,
-    newest_prompt: Option<u64>,
     counters: Counters,
     notice: String,
     pane: Pane,
@@ -324,7 +325,6 @@ impl WebPreview {
             state,
             link,
             waiting: HashMap::new(),
-            newest_prompt: None,
             counters: Counters::default(),
             notice: String::new(),
             pane: Pane::Page,
@@ -414,10 +414,21 @@ impl WebPreview {
             return false;
         };
         let id = link.request(request);
-        self.waiting.insert(id, waiting);
-        if waiting == Waiting::Prompt {
-            self.newest_prompt = Some(id);
+        match waiting {
+            Waiting::Prompt | Waiting::Freeze | Waiting::Element => {
+                self.waiting.retain(|_, earlier| *earlier != waiting);
+            }
+            Waiting::Annotation => {
+                for earlier in self.waiting.values_mut().filter(|w| **w == waiting) {
+                    *earlier = Waiting::Other;
+                }
+            }
+            Waiting::Console { .. }
+            | Waiting::Network { .. }
+            | Waiting::Feedback
+            | Waiting::Other => {}
         }
+        self.waiting.insert(id, waiting);
         true
     }
 
@@ -473,7 +484,6 @@ impl WebPreview {
 
     fn forget_requests(&mut self) {
         self.waiting.clear();
-        self.newest_prompt = None;
         self.counters = Counters::default();
     }
 
@@ -503,7 +513,11 @@ impl WebPreview {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
             Waiting::Feedback => self.counters.feedback.asking = false,
-            Waiting::Prompt | Waiting::Freeze | Waiting::Other => {}
+            Waiting::Prompt
+            | Waiting::Freeze
+            | Waiting::Element
+            | Waiting::Annotation
+            | Waiting::Other => {}
         }
         match (waiting, result) {
             (Waiting::Console { after }, Ok(Reply::Console(new))) => {
@@ -514,23 +528,25 @@ impl WebPreview {
             }
             (Waiting::Feedback, Ok(Reply::Feedback(feedback))) => self.on_feedback(feedback),
             (Waiting::Prompt, result) => {
-                if self.newest_prompt == Some(id) {
-                    self.state.prompt = Some(match result {
-                        Ok(Reply::Prompt(draft)) => Ok(draft),
-                        Ok(_) => Err(Error::new(
-                            ErrorCode::Unavailable,
-                            "プロンプトを受け取れませんでした",
-                        )),
-                        Err(error) => Err(error),
-                    });
-                }
+                self.state.prompt = Some(match result {
+                    Ok(Reply::Prompt(draft)) => Ok(draft),
+                    Ok(_) => Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "プロンプトを受け取れませんでした",
+                    )),
+                    Err(error) => Err(error),
+                });
             }
             (Waiting::Freeze, Err(error)) => {
                 self.state.mode = Mode::Browse;
                 self.notice = error.message;
             }
-            (_, Ok(Reply::Element(element))) => self.state.element = Some(*element),
-            (_, Ok(Reply::Annotation(annotation))) => self.state.selected = Some(annotation.id),
+            (Waiting::Element, Ok(Reply::Element(element))) => {
+                self.state.element = Some(*element);
+            }
+            (Waiting::Annotation, Ok(Reply::Annotation(annotation))) => {
+                self.state.selected = Some(annotation.id);
+            }
             (_, Ok(_)) => {}
             (_, Err(error)) => self.notice = error.message,
         }
@@ -553,6 +569,10 @@ impl WebPreview {
             Action::Request(request) => {
                 let waiting = match request {
                     Request::FeedbackPrompt => Waiting::Prompt,
+                    Request::Inspect { .. } => Waiting::Element,
+                    Request::FeedbackAdd { .. } | Request::FeedbackEdit { .. } => {
+                        Waiting::Annotation
+                    }
                     _ => Waiting::Other,
                 };
                 if !self.ask(request, waiting) {
@@ -1074,9 +1094,10 @@ mod tests {
 
     use noa_gpui_core::{Event, Key};
     use web_preview::model::{
-        Annotation, ConsoleEntry, ConsoleSource, CssRect, FrozenFrame, Level, Mark, PromptDraft,
-        Viewport,
+        Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
+        PromptDraft, Target, Viewport,
     };
+    use web_preview::wire::MarkRequest;
 
     use super::*;
 
@@ -1438,6 +1459,113 @@ mod tests {
             Some(Err(refusal(ErrorCode::TooLarge)))
         );
         assert_eq!(window.screen.notice, "");
+    }
+
+    fn inspect(selector: &str) -> Request {
+        Request::Inspect {
+            target: Target::Selector(selector.into()),
+        }
+    }
+
+    fn element(selector: &str) -> Result<Reply> {
+        Ok(Reply::Element(Box::new(ElementInfo {
+            selector: selector.into(),
+            tag: "div".into(),
+            text: String::new(),
+            html: String::new(),
+            rect: CssRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            styles: Vec::new(),
+        })))
+    }
+
+    #[test]
+    fn only_the_newest_inspection_is_shown() {
+        let late: [Result<Reply>; 2] = [element("#a"), Err(refusal(ErrorCode::NotFound))];
+        for late in late {
+            for late_comes_first in [false, true] {
+                let mut window = Window::open();
+                for selector in ["#a", "#b"] {
+                    window.screen.perform(Action::Request(inspect(selector)));
+                }
+                let mut replies = vec![(2, element("#b")), (1, late.clone())];
+                if late_comes_first {
+                    replies.reverse();
+                }
+                for (id, result) in replies {
+                    window.reply(id, result);
+                    let shown = window.state().element.as_ref();
+                    assert_ne!(shown.map(|element| element.selector.as_str()), Some("#a"));
+                }
+                assert_eq!(window.state().element.as_ref().unwrap().selector, "#b");
+                assert_eq!(window.screen.notice, "");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_inspection_keeps_the_element_shown_and_says_why() {
+        let mut window = Window::open();
+        window.screen.perform(Action::Request(inspect("#a")));
+        window.answer(&inspect("#a"), element("#a"));
+        window.screen.perform(Action::Request(inspect("#b")));
+        window.answer(&inspect("#b"), Err(refusal(ErrorCode::NotFound)));
+        assert_eq!(window.state().element.as_ref().unwrap().selector, "#a");
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn the_newest_annotation_stays_selected_and_every_refusal_is_shown() {
+        let add = |comment: &str| {
+            Action::Request(Request::FeedbackAdd {
+                frame: 7,
+                mark: MarkRequest::Element(Target::Selector("#a".into())),
+                comment: comment.into(),
+            })
+        };
+        let added = |id: u64| {
+            Ok(Reply::Annotation(Box::new(Annotation {
+                id,
+                frame: 7,
+                mark: Mark::Region(CssRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                }),
+                comment: String::new(),
+            })))
+        };
+        let mut window = Window::open();
+        window.screen.perform(add("1"));
+        window.screen.perform(add("2"));
+        window.reply(2, added(12));
+        window.reply(1, added(11));
+        assert_eq!(window.state().selected, Some(12));
+
+        window.screen.perform(add("3"));
+        window.screen.perform(add("4"));
+        window.reply(4, added(14));
+        window.reply(3, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().selected, Some(14));
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn a_late_refusal_of_an_earlier_freeze_does_not_end_the_newest() {
+        let mut window = Window::open();
+        for mode in [Mode::Annotate, Mode::Browse, Mode::Annotate] {
+            window.screen.perform(Action::SetMode(mode));
+        }
+        window.reply(1, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().mode, Mode::Annotate);
+        window.reply(3, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().mode, Mode::Browse);
+        assert_eq!(window.screen.notice, "理由");
     }
 
     #[test]

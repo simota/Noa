@@ -136,6 +136,7 @@ fn current_user() -> libc::uid_t {
 }
 
 pub fn private_dir(path: &Path) -> Result<()> {
+    let path = path.components().as_path();
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -441,6 +442,12 @@ mod tests {
         let link = base.path().join("link");
         symlink(&real, &link).unwrap();
         assert_eq!(private_dir(&link).unwrap_err().code, ErrorCode::Storage);
+        for suffix in ["", "."] {
+            assert_eq!(
+                private_dir(&link.join(suffix)).unwrap_err().code,
+                ErrorCode::Storage
+            );
+        }
         assert_eq!(private_dir(&real), Ok(()));
     }
 

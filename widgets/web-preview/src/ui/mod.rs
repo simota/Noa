@@ -125,8 +125,79 @@ enum Waiting {
     Prompt,
     Freeze,
     Element,
-    Annotation,
+    Annotation { after: u64, editing: Option<u64> },
     Other,
+}
+
+#[derive(Default)]
+struct Pending {
+    replies: HashMap<u64, Waiting>,
+    freeze_after: Option<u64>,
+    selection_after: Option<u64>,
+}
+
+impl Pending {
+    fn has(&self, kind: Waiting) -> bool {
+        self.replies.values().any(|waiting| *waiting == kind)
+    }
+
+    fn supersede(&mut self, action: &Action) {
+        self.replies.retain(|_, waiting| {
+            match (*waiting, action) {
+                (Waiting::Freeze, Action::SetMode(_))
+                | (Waiting::Prompt, Action::Request(Request::FeedbackPrompt))
+                | (Waiting::Element, Action::Request(Request::Inspect { .. })) => return false,
+                (
+                    Waiting::Annotation {
+                        editing: Some(target),
+                        ..
+                    },
+                    Action::Request(Request::FeedbackDelete { id }),
+                ) if target == *id => *waiting = Waiting::Other,
+                (Waiting::Annotation { .. }, Action::Select(_))
+                | (
+                    Waiting::Annotation { .. },
+                    Action::Request(
+                        Request::FeedbackAdd { .. }
+                        | Request::FeedbackEdit { .. }
+                        | Request::FeedbackClear,
+                    ),
+                ) => *waiting = Waiting::Other,
+                _ => {}
+            }
+            true
+        });
+    }
+
+    fn reconcile(&mut self, state: &mut UiState, previous_feedback: u64) {
+        let latest = feedback_revision(state);
+        if latest > previous_feedback {
+            self.replies
+                .retain(|_, waiting| *waiting != Waiting::Prompt);
+            state.prompt = None;
+        }
+        if state.feedback.revision == latest
+            && self.selection_after.is_some_and(|after| latest > after)
+        {
+            state.selected = state
+                .selected
+                .filter(|id| state.feedback.annotations.iter().any(|a| a.id == *id));
+            self.selection_after = Some(latest);
+        }
+        if let Some(view) = &state.view
+            && state.mode == Mode::Annotate
+            && self.freeze_after.is_none_or(|after| view.revision > after)
+            && !self.has(Waiting::Freeze)
+            && (view.phase != Phase::Ready || view.frozen.is_none())
+        {
+            state.mode = Mode::Browse;
+        }
+    }
+}
+
+fn feedback_revision(state: &UiState) -> u64 {
+    let announced = state.view.as_ref().map_or(0, |view| view.feedback_revision);
+    state.feedback.revision.max(announced)
 }
 
 #[derive(Debug, Default)]
@@ -150,7 +221,7 @@ impl Counter {
 struct Counters {
     console: Counter,
     network: Counter,
-    feedback: Counter,
+    feedback: u64,
 }
 
 struct Panels {
@@ -183,7 +254,7 @@ pub(crate) struct WebPreview {
     panels: Panels,
     state: UiState,
     link: Option<Box<dyn HostLink>>,
-    waiting: HashMap<u64, Waiting>,
+    pending: Pending,
     counters: Counters,
     notice: String,
     pane: Pane,
@@ -324,7 +395,7 @@ impl WebPreview {
             },
             state,
             link,
-            waiting: HashMap::new(),
+            pending: Pending::default(),
             counters: Counters::default(),
             notice: String::new(),
             pane: Pane::Page,
@@ -414,21 +485,7 @@ impl WebPreview {
             return false;
         };
         let id = link.request(request);
-        match waiting {
-            Waiting::Prompt | Waiting::Freeze | Waiting::Element => {
-                self.waiting.retain(|_, earlier| *earlier != waiting);
-            }
-            Waiting::Annotation => {
-                for earlier in self.waiting.values_mut().filter(|w| **w == waiting) {
-                    *earlier = Waiting::Other;
-                }
-            }
-            Waiting::Console { .. }
-            | Waiting::Network { .. }
-            | Waiting::Feedback
-            | Waiting::Other => {}
-        }
-        self.waiting.insert(id, waiting);
+        self.pending.replies.insert(id, waiting);
         true
     }
 
@@ -454,15 +511,18 @@ impl WebPreview {
             };
             self.ask(Request::Network { filter }, Waiting::Network { after });
         }
-        if self.counters.feedback.starts_asking(feedback) {
+        if feedback > self.counters.feedback && !self.pending.has(Waiting::Feedback) {
+            self.counters.feedback = feedback;
             self.ask(Request::FeedbackList, Waiting::Feedback);
         }
     }
 
     fn on_link(&mut self, event: LinkEvent) {
+        let previous_feedback = feedback_revision(&self.state);
         match event {
             LinkEvent::Connected => {
                 self.forget_requests();
+                self.notice.clear();
                 self.state.lost = None;
                 self.state.console.clear();
                 self.state.network.clear();
@@ -471,52 +531,49 @@ impl WebPreview {
                 self.state.prompt = None;
                 self.state.selected = None;
             }
-            LinkEvent::Session(view) => self.on_view(*view),
-            LinkEvent::Frame(meta, bytes) => self.panels.preview.frame(meta, bytes),
-            LinkEvent::Reply { id, result } => self.on_reply(id, result),
             LinkEvent::Lost { reason } => {
                 self.forget_requests();
                 self.state.lost = Some(reason);
-                self.state.mode = Mode::Browse;
             }
+            _ if self.state.lost.is_some() => return,
+            LinkEvent::Session(view) => self.on_view(*view),
+            LinkEvent::Frame(meta, bytes) => return self.panels.preview.frame(meta, bytes),
+            LinkEvent::Reply { id, result } => self.on_reply(id, result),
         }
-    }
-
-    fn forget_requests(&mut self) {
-        self.waiting.clear();
-        self.counters = Counters::default();
-    }
-
-    fn on_view(&mut self, view: SessionView) {
-        let was_frozen = self
-            .state
-            .view
-            .as_ref()
-            .is_some_and(|view| view.frozen.is_some());
-        let thawed = was_frozen && view.frozen.is_none();
-        let freezing = self
-            .waiting
-            .values()
-            .any(|&waiting| waiting == Waiting::Freeze);
-        if (thawed || view.phase != Phase::Ready) && !freezing {
-            self.state.mode = Mode::Browse;
-        }
-        self.state.view = Some(view);
+        self.pending.reconcile(&mut self.state, previous_feedback);
         self.ask_what_is_new();
     }
 
+    fn forget_requests(&mut self) {
+        self.pending = Pending::default();
+        self.counters = Counters::default();
+        self.state.view = None;
+        self.state.mode = Mode::Browse;
+    }
+
+    fn on_view(&mut self, view: SessionView) {
+        if self
+            .state
+            .view
+            .as_ref()
+            .is_none_or(|last| view.revision > last.revision)
+        {
+            self.state.view = Some(view);
+        }
+    }
+
     fn on_reply(&mut self, id: u64, result: Result<Reply>) {
-        let Some(waiting) = self.waiting.remove(&id) else {
+        let Some(waiting) = self.pending.replies.remove(&id) else {
             return;
         };
         match waiting {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
-            Waiting::Feedback => self.counters.feedback.asking = false,
-            Waiting::Prompt
+            Waiting::Feedback
+            | Waiting::Prompt
             | Waiting::Freeze
             | Waiting::Element
-            | Waiting::Annotation
+            | Waiting::Annotation { .. }
             | Waiting::Other => {}
         }
         match (waiting, result) {
@@ -526,7 +583,12 @@ impl WebPreview {
             (Waiting::Network { after }, Ok(Reply::Network(new))) => {
                 follow(&mut self.state.network, after, new, |e| e.seq, MAX_NETWORK);
             }
-            (Waiting::Feedback, Ok(Reply::Feedback(feedback))) => self.on_feedback(feedback),
+            (Waiting::Feedback, Ok(Reply::Feedback(feedback))) => {
+                if feedback.revision >= feedback_revision(&self.state) {
+                    self.counters.feedback = feedback.revision;
+                    self.state.feedback = feedback;
+                }
+            }
             (Waiting::Prompt, result) => {
                 self.state.prompt = Some(match result {
                     Ok(Reply::Prompt(draft)) => Ok(draft),
@@ -544,35 +606,35 @@ impl WebPreview {
             (Waiting::Element, Ok(Reply::Element(element))) => {
                 self.state.element = Some(*element);
             }
-            (Waiting::Annotation, Ok(Reply::Annotation(annotation))) => {
+            (Waiting::Annotation { after, .. }, Ok(Reply::Annotation(annotation))) => {
                 self.state.selected = Some(annotation.id);
+                self.pending.selection_after = Some(after);
             }
+            (_, Ok(Reply::Session(view))) => self.on_view(*view),
             (_, Ok(_)) => {}
             (_, Err(error)) => self.notice = error.message,
         }
-        self.ask_what_is_new();
-    }
-
-    fn on_feedback(&mut self, feedback: Feedback) {
-        let still_there = |id: &u64| {
-            feedback
-                .annotations
-                .iter()
-                .any(|annotation| annotation.id == *id)
-        };
-        self.state.selected = self.state.selected.filter(still_there);
-        self.state.feedback = feedback;
     }
 
     fn perform(&mut self, action: Action) {
+        if matches!(action, Action::SetMode(mode) if mode == self.state.mode) {
+            return;
+        }
+        self.pending.supersede(&action);
         match action {
             Action::Request(request) => {
                 let waiting = match request {
+                    Request::FeedbackList => Waiting::Feedback,
                     Request::FeedbackPrompt => Waiting::Prompt,
                     Request::Inspect { .. } => Waiting::Element,
-                    Request::FeedbackAdd { .. } | Request::FeedbackEdit { .. } => {
-                        Waiting::Annotation
-                    }
+                    Request::FeedbackAdd { .. } => Waiting::Annotation {
+                        after: feedback_revision(&self.state),
+                        editing: None,
+                    },
+                    Request::FeedbackEdit { id, .. } => Waiting::Annotation {
+                        after: feedback_revision(&self.state),
+                        editing: Some(id),
+                    },
                     _ => Waiting::Other,
                 };
                 if !self.ask(request, waiting) {
@@ -585,7 +647,10 @@ impl WebPreview {
                 }
             }
             Action::SetMode(mode) => self.set_mode(mode),
-            Action::Select(annotation) => self.state.selected = annotation,
+            Action::Select(annotation) => {
+                self.state.selected = annotation;
+                self.pending.selection_after = Some(self.state.feedback.revision);
+            }
             Action::Copy(copied) => {
                 self.tree.clipboard().write_text(&copied);
                 self.notice = "コピーしました".into();
@@ -599,12 +664,10 @@ impl WebPreview {
     }
 
     fn set_mode(&mut self, mode: Mode) {
-        if self.state.mode == mode {
-            return;
-        }
         self.state.mode = mode;
         match mode {
             Mode::Annotate => {
+                self.pending.freeze_after = self.state.view.as_ref().map(|view| view.revision);
                 self.show_tab(FEEDBACK_TAB);
                 self.ask(Request::Freeze, Waiting::Freeze);
             }
@@ -764,9 +827,10 @@ fn what_the_page_does(state: &UiState) -> String {
             format!("ページを読み込めませんでした: {reason}")
         }
         (Phase::Ready, Load::Loading) => "ページを読み込んでいます".into(),
-        (Phase::Ready, _) if state.mode == Mode::Annotate => {
+        (Phase::Ready, _) if state.mode == Mode::Annotate && view.frozen.is_some() => {
             "注釈モード: ページは止まっています".into()
         }
+        (Phase::Ready, _) if state.mode == Mode::Annotate => "ページの停止を待っています".into(),
         (Phase::Ready, Load::Blank) => "アドレスを入力してください".into(),
         (Phase::Ready, Load::Loaded) => view.title.clone(),
     }
@@ -1191,9 +1255,9 @@ mod tests {
         }
     }
 
-    fn view(change: impl FnOnce(&mut SessionView)) -> LinkEvent {
+    fn view(revision: u64, change: impl FnOnce(&mut SessionView)) -> LinkEvent {
         let mut view = SessionView {
-            revision: 1,
+            revision,
             identity: "/repo".into(),
             phase: Phase::Ready,
             browser: None,
@@ -1279,11 +1343,11 @@ mod tests {
     #[test]
     fn the_console_is_asked_for_what_follows_the_last_entry() {
         let mut window = Window::open();
-        window.receive([view(|_| {})]);
+        window.receive([version(1, false)]);
         assert_eq!(window.requests(), []);
-        window.receive([view(|v| v.console_seq = 2)]);
+        window.receive([view(2, |v| v.console_seq = 2)]);
         assert_eq!(window.requests(), [seqs_after(None)]);
-        window.receive([view(|v| v.console_seq = 3)]);
+        window.receive([view(3, |v| v.console_seq = 3)]);
         assert_eq!(window.requests().len(), 1, "one question at a time");
 
         window.answer(
@@ -1294,21 +1358,21 @@ mod tests {
         window.answer(&seqs_after(Some(2)), Ok(Reply::Console(vec![console(3)])));
         let seqs: Vec<u64> = window.state().console.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, [1, 2, 3]);
-        window.receive([view(|v| v.console_seq = 3)]);
+        window.receive([view(3, |v| v.console_seq = 3)]);
         assert_eq!(window.requests().len(), 2);
     }
 
     #[test]
     fn an_unfinished_request_is_asked_for_again() {
         let mut window = Window::open();
-        window.receive([view(|v| v.network_seq = 2)]);
+        window.receive([view(2, |v| v.network_seq = 2)]);
         let entries = vec![
             network(1, Some(4.0)),
             network(2, None),
             network(3, Some(1.0)),
         ];
         window.answer(&requests_after(None), Ok(Reply::Network(entries)));
-        window.receive([view(|v| v.network_seq = 4)]);
+        window.receive([view(4, |v| v.network_seq = 4)]);
         assert_eq!(
             window.requests(),
             [requests_after(None), requests_after(Some(1))]
@@ -1333,7 +1397,7 @@ mod tests {
     fn feedback_is_asked_for_when_its_revision_rises_and_a_lost_selection_ends() {
         let mut window = Window::open();
         window.screen.perform(Action::Select(Some(4)));
-        window.receive([view(|v| v.feedback_revision = 1)]);
+        window.receive([view(1, |v| v.feedback_revision = 1)]);
         assert_eq!(window.requests(), [Request::FeedbackList]);
         let mut feedback = Feedback {
             revision: 1,
@@ -1356,7 +1420,8 @@ mod tests {
         );
         assert_eq!(window.state().feedback, feedback);
         assert_eq!(window.state().selected, Some(4));
-        window.receive([view(|v| v.feedback_revision = 2)]);
+        window.receive([view(2, |v| v.feedback_revision = 2)]);
+        feedback.revision = 2;
         feedback.annotations.clear();
         window.answer(&Request::FeedbackList, Ok(Reply::Feedback(feedback)));
         assert_eq!(window.state().selected, None);
@@ -1365,18 +1430,18 @@ mod tests {
     #[test]
     fn a_refused_question_shows_its_cause_and_is_not_repeated() {
         let mut window = Window::open();
-        window.receive([view(|v| v.console_seq = 1)]);
+        window.receive([view(1, |v| v.console_seq = 1)]);
         window.answer(&seqs_after(None), Err(refusal(ErrorCode::Timeout)));
         assert_eq!(window.screen.notice, "理由");
         assert_eq!(window.requests().len(), 1);
-        window.receive([view(|v| v.console_seq = 2)]);
+        window.receive([view(2, |v| v.console_seq = 2)]);
         assert_eq!(window.requests().len(), 2);
     }
 
     #[test]
     fn a_new_connection_starts_over() {
         let mut window = Window::open();
-        window.receive([view(|v| v.console_seq = 5)]);
+        window.receive([view(5, |v| v.console_seq = 5)]);
         window.answer(&seqs_after(None), Ok(Reply::Console(vec![console(5)])));
         window.receive([LinkEvent::Lost {
             reason: "終了しました".into(),
@@ -1384,7 +1449,7 @@ mod tests {
         assert_eq!(window.state().lost.as_deref(), Some("終了しました"));
         window.screen.perform(Action::Reconnect);
         assert_eq!(*window.peer.reconnects.borrow(), 1);
-        window.receive([LinkEvent::Connected, view(|v| v.console_seq = 1)]);
+        window.receive([LinkEvent::Connected, view(1, |v| v.console_seq = 1)]);
         assert_eq!(window.state().lost, None);
         assert_eq!(window.state().console, []);
         assert_eq!(window.requests()[1..], [seqs_after(None)]);
@@ -1393,12 +1458,12 @@ mod tests {
     #[test]
     fn annotating_freezes_the_page_and_browsing_releases_it() {
         let mut window = Window::open();
-        window.receive([view(|_| {})]);
+        window.receive([version(1, false)]);
         window.screen.perform(Action::SetMode(Mode::Annotate));
         window.screen.perform(Action::SetMode(Mode::Annotate));
         assert_eq!(window.requests(), [Request::Freeze]);
         window.answer(&Request::Freeze, Ok(Reply::Done));
-        window.receive([view(|_| {}), view(|v| v.frozen = Some(frozen()))]);
+        window.receive([version(1, false), version(2, true)]);
         assert_eq!(window.state().mode, Mode::Annotate);
         window.screen.perform(Action::SetMode(Mode::Browse));
         assert_eq!(window.requests()[1..], [Request::Unfreeze]);
@@ -1416,8 +1481,8 @@ mod tests {
     #[test]
     fn annotating_ends_when_the_host_releases_the_page_or_the_browser_is_gone() {
         for ending in [
-            view(|_| {}),
-            view(|v| {
+            version(2, false),
+            view(2, |v| {
                 v.phase = Phase::Crashed {
                     reason: "signal 9".into(),
                 }
@@ -1426,7 +1491,7 @@ mod tests {
             let mut window = Window::open();
             window.screen.perform(Action::SetMode(Mode::Annotate));
             window.answer(&Request::Freeze, Ok(Reply::Done));
-            window.receive([view(|v| v.frozen = Some(frozen()))]);
+            window.receive([version(1, true)]);
             window.receive([ending]);
             assert_eq!(window.state().mode, Mode::Browse);
             assert_eq!(window.requests(), [Request::Freeze]);
@@ -1459,6 +1524,359 @@ mod tests {
             Some(Err(refusal(ErrorCode::TooLarge)))
         );
         assert_eq!(window.screen.notice, "");
+    }
+
+    fn version(revision: u64, stopped: bool) -> LinkEvent {
+        view(revision, |v| {
+            v.frozen = stopped.then(frozen);
+        })
+    }
+
+    #[test]
+    fn a_coalesced_thaw_settles_a_freeze_on_either_side_of_its_reply() {
+        use web_preview::outbox::{Outbox, Outgoing};
+
+        for reply_first in [true, false] {
+            let mut window = Window::open();
+            window.receive([version(1, false)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            let outbox = Outbox::new();
+            for event in [version(2, true), version(3, false)] {
+                let LinkEvent::Session(view) = event else {
+                    unreachable!()
+                };
+                outbox.put_session(*view);
+            }
+            let Some(Outgoing::Session(latest)) = outbox.next(std::time::Duration::ZERO) else {
+                panic!("missing coalesced session");
+            };
+            assert_eq!(latest.revision, 3);
+            let mut events = [
+                LinkEvent::Reply {
+                    id: 1,
+                    result: Ok(Reply::Done),
+                },
+                LinkEvent::Session(latest),
+            ];
+            if !reply_first {
+                events.reverse();
+            }
+            window.receive(events);
+            assert_eq!(window.state().mode, Mode::Browse);
+            assert!(!what_the_page_does(window.state()).contains("止まっています"));
+            window.receive([version(2, true)]);
+            assert_eq!(window.state().view.as_ref().unwrap().revision, 3);
+        }
+    }
+
+    #[test]
+    fn only_a_frozen_view_confirms_the_latest_freeze() {
+        for reply_first in [true, false] {
+            let mut window = Window::open();
+            window.receive([version(3, false)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            assert!(!what_the_page_does(window.state()).contains("止まっています"));
+            if reply_first {
+                window.reply(1, Ok(Reply::Done));
+            }
+            window.receive([version(3, false), version(4, true), version(2, false)]);
+            if !reply_first {
+                window.reply(1, Ok(Reply::Done));
+            }
+            assert_eq!(window.state().mode, Mode::Annotate);
+            assert!(what_the_page_does(window.state()).contains("止まっています"));
+            window.receive([version(5, false)]);
+            assert_eq!(window.state().mode, Mode::Browse);
+        }
+    }
+
+    fn annotation(id: u64) -> Annotation {
+        Annotation {
+            id,
+            frame: 7,
+            mark: Mark::Region(CssRect {
+                x: 1.0,
+                y: 1.0,
+                width: 2.0,
+                height: 2.0,
+            }),
+            comment: "広げる".into(),
+        }
+    }
+
+    fn edit() -> Request {
+        Request::FeedbackEdit {
+            id: 1,
+            comment: "広げる".into(),
+        }
+    }
+
+    fn add() -> Request {
+        Request::FeedbackAdd {
+            frame: 7,
+            mark: MarkRequest::Element(Target::Selector("#a".into())),
+            comment: "広げる".into(),
+        }
+    }
+
+    fn list(revision: u64, ids: &[u64]) -> Result<Reply> {
+        Ok(Reply::Feedback(Feedback {
+            revision,
+            frames: vec![frozen()],
+            annotations: ids.iter().copied().map(annotation).collect(),
+        }))
+    }
+
+    fn feedback_view(revision: u64) -> LinkEvent {
+        view(revision, |v| {
+            v.feedback_revision = revision;
+        })
+    }
+
+    #[test]
+    fn manual_selection_supersedes_a_pending_edit_or_add_but_keeps_its_error() {
+        for request in [edit(), add()] {
+            for selected in [Some(2), None] {
+                for refused in [false, true] {
+                    let mut window = Window::open();
+                    window.screen.perform(Action::Request(request.clone()));
+                    window.screen.perform(Action::Select(selected));
+                    if refused {
+                        window.reply(1, Err(refusal(ErrorCode::Conflict)));
+                        assert_eq!(window.screen.notice, "理由");
+                    } else {
+                        window.reply(1, Ok(Reply::Annotation(Box::new(annotation(1)))));
+                    }
+                    assert_eq!(window.state().selected, selected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_from_before_an_add_cannot_clear_its_selection() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut window = Window::open();
+            window.receive([feedback_view(1)]);
+            window.screen.perform(Action::Request(add()));
+            for event in order {
+                match event {
+                    0 => window.receive([feedback_view(2)]),
+                    1 => window.reply(2, Ok(Reply::Annotation(Box::new(annotation(2))))),
+                    _ => window.reply(1, list(1, &[1])),
+                }
+            }
+            assert_eq!(window.state().selected, Some(2), "{order:?}");
+            assert_eq!(window.requests().last(), Some(&Request::FeedbackList));
+            window.reply(3, list(2, &[1, 2]));
+            assert_eq!(window.state().feedback.revision, 2);
+            assert_eq!(window.state().selected, Some(2));
+            window.receive([feedback_view(3)]);
+            window.reply(4, list(3, &[1]));
+            assert_eq!(window.state().selected, None);
+        }
+    }
+
+    #[test]
+    fn a_deleted_annotation_stays_deleted_when_its_edit_arrives_last() {
+        let mut window = Window::open();
+        window.receive([feedback_view(1)]);
+        window.reply(1, list(1, &[1]));
+        window.screen.perform(Action::Select(Some(1)));
+        window.screen.perform(Action::Request(edit()));
+        window.receive([feedback_view(3)]);
+        window.reply(3, list(3, &[]));
+        assert_eq!(window.state().selected, None);
+        window.reply(2, Ok(Reply::Annotation(Box::new(annotation(1)))));
+        assert_eq!(window.state().selected, None);
+    }
+
+    #[test]
+    fn deleting_the_edit_target_or_clearing_the_list_supersedes_an_edit() {
+        for (next, selected) in [
+            (Request::FeedbackDelete { id: 1 }, None),
+            (Request::FeedbackClear, None),
+            (Request::FeedbackDelete { id: 2 }, Some(1)),
+        ] {
+            let mut window = Window::open();
+            window.screen.perform(Action::Request(edit()));
+            window.screen.perform(Action::Request(next));
+            window.reply(1, Ok(Reply::Annotation(Box::new(annotation(1)))));
+            assert_eq!(window.state().selected, selected);
+        }
+    }
+
+    #[test]
+    fn a_newer_list_can_precede_its_notification_and_an_earlier_list() {
+        let mut window = Window::open();
+        window.receive([feedback_view(1)]);
+        window
+            .screen
+            .perform(Action::Request(Request::FeedbackList));
+        window.reply(2, list(2, &[1, 2]));
+        window.screen.perform(Action::Select(Some(2)));
+        window.reply(1, list(1, &[1]));
+        assert_eq!(window.state().feedback.revision, 2);
+        assert_eq!(window.state().selected, Some(2));
+        window.receive([feedback_view(2)]);
+        assert_eq!(window.last_id(), 2);
+    }
+
+    fn all_pending() -> Window {
+        let mut window = Window::open();
+        window.receive([view(5, |v| {
+            v.console_seq = 1;
+            v.network_seq = 1;
+            v.feedback_revision = 1;
+        })]);
+        for request in [
+            Request::FeedbackPrompt,
+            inspect("#a"),
+            edit(),
+            Request::Status,
+        ] {
+            window.screen.perform(Action::Request(request));
+        }
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        assert_eq!(window.last_id(), 8);
+        window
+    }
+
+    #[test]
+    fn only_the_matching_reply_settles_each_request() {
+        let mut window = all_pending();
+        let pending = window.screen.pending.replies.clone();
+        assert_eq!(pending.len(), 8);
+        let (meta, _) = canned::frame(Demo::Preview).unwrap();
+        window.receive([
+            LinkEvent::Frame(meta, vec![]),
+            view(6, |v| {
+                v.console_seq = 2;
+                v.network_seq = 2;
+                v.feedback_revision = 1;
+                v.frozen = Some(frozen());
+            }),
+            feedback_view(4),
+        ]);
+        window.reply(99, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.screen.pending.replies, pending);
+        assert_eq!(window.state().view.as_ref().unwrap().revision, 6);
+        assert_eq!(window.screen.notice, "");
+        for id in (1..=8).rev() {
+            window.reply(id, Err(refusal(ErrorCode::Timeout)));
+            for other in 1..=8 {
+                assert_eq!(
+                    window.screen.pending.replies.contains_key(&other),
+                    other < id
+                );
+            }
+        }
+        assert_eq!(window.state().mode, Mode::Browse);
+        assert_eq!(
+            window.state().prompt,
+            Some(Err(refusal(ErrorCode::Timeout)))
+        );
+        assert_eq!(window.screen.notice, "理由");
+        assert_eq!(
+            window.requests()[7..],
+            [requests_after(None), seqs_after(None)]
+        );
+    }
+
+    #[test]
+    fn changing_connections_invalidates_every_pending_request_and_revision() {
+        for lost in [true, false] {
+            let mut window = all_pending();
+            if lost {
+                window.receive([
+                    LinkEvent::Lost {
+                        reason: "終了".into(),
+                    },
+                    version(7, true),
+                ]);
+            } else {
+                window.receive([LinkEvent::Connected]);
+            }
+            assert!(window.screen.pending.replies.is_empty());
+            assert!(window.state().view.is_none());
+            for id in 1..=8 {
+                window.reply(id, Err(refusal(ErrorCode::Conflict)));
+            }
+            assert_eq!(window.screen.notice, "");
+            assert!(window.state().prompt.is_none());
+            assert_eq!(window.state().mode, Mode::Browse);
+            if lost {
+                window.receive([LinkEvent::Connected]);
+            }
+            window.receive([feedback_view(1)]);
+            assert_eq!(window.state().view.as_ref().unwrap().revision, 1);
+            assert_eq!(window.last_id(), 9);
+        }
+    }
+
+    #[test]
+    fn a_session_reply_and_a_notification_share_one_revision_order() {
+        for reply_first in [true, false] {
+            let mut window = Window::open();
+            window.screen.perform(Action::Request(Request::Status));
+            let LinkEvent::Session(view) = version(4, false) else {
+                unreachable!()
+            };
+            let mut events = [
+                LinkEvent::Reply {
+                    id: 1,
+                    result: Ok(Reply::Session(view)),
+                },
+                version(3, true),
+            ];
+            if !reply_first {
+                events.reverse();
+            }
+            window.receive(events);
+            assert_eq!(window.state().view.as_ref().unwrap().revision, 4);
+        }
+    }
+
+    #[test]
+    fn a_new_feedback_revision_invalidates_an_older_prompt_in_either_order() {
+        for reply_first in [false, true] {
+            let mut window = Window::open();
+            window
+                .screen
+                .perform(Action::Request(Request::FeedbackPrompt));
+            let mut events = [
+                LinkEvent::Reply {
+                    id: 1,
+                    result: Err(refusal(ErrorCode::TooLarge)),
+                },
+                feedback_view(2),
+            ];
+            if !reply_first {
+                events.reverse();
+            }
+            window.receive(events);
+            assert!(window.state().prompt.is_none());
+        }
+    }
+
+    #[test]
+    fn returning_to_browse_cancels_a_freeze_even_before_its_reply() {
+        for reply in [Ok(Reply::Done), Err(refusal(ErrorCode::Conflict))] {
+            let mut window = Window::open();
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.screen.perform(Action::SetMode(Mode::Browse));
+            window.receive([version(1, true)]);
+            window.reply(1, reply);
+            assert_eq!(window.state().mode, Mode::Browse);
+            assert!(window.screen.notice.is_empty());
+        }
     }
 
     fn inspect(selector: &str) -> Request {

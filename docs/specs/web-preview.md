@@ -19,7 +19,7 @@ Contents: [1 Architecture](#1-architecture) · [2 Modules and signatures](#2-mod
 
 ### 0.2 Measured on this machine
 
-Throwaway probes against Google Chrome 159.0.8154.113 and noa-gpui 0.4.0 on macOS, 2026-12-22. `wp-join` turns the Chrome rows into the end-to-end test.
+Throwaway probes against Google Chrome 159.0.8154.113 and noa-gpui 0.4.0 on macOS, 2026-12-22; the row on ways to a file also against the installed Microsoft Edge. `wp-join` turns the Chrome rows into the end-to-end test.
 
 | Question | Result | Consequence |
 |---|---|---|
@@ -34,9 +34,13 @@ Throwaway probes against Google Chrome 159.0.8154.113 and noa-gpui 0.4.0 on macO
 | Page without a viewport meta tag on a 390-wide mobile viewport | `pageScaleFactor` 0.325, `deviceWidth` 390; clicks, `DOM.getNodeForLocation` and `DOM.getBoxModel` all use CSS px (1200 wide) | `css = fraction × deviceWidth ÷ pageScaleFactor` |
 | `metadata.deviceWidth` against the configured width | Can differ (756 against 768, a scrollbar) | Map with each frame's own metadata, never the configured viewport |
 | `Fetch.enable` with `file://*` | Pauses documents, iframes, images and link clicks; `failRequest` stops them | Enforces the worktree limit |
+| Ways from a page inside the file root to a file outside it, with `Fetch.enable` on `file://*` on the page and every child session | Image, style, preload, `object`, `embed` and `video` are paused and fail; images in `blob:`, `data:` and sandboxed frames load nothing. `importScripts` in a `blob:` worker and a `blob:` `SharedWorker` load no `file:` script, inside the root or outside. Without the `Fetch` rule the first six load | The rule on these sessions is the whole boundary (1.11) |
+| `data:` and `blob:` content of an HTTP page under the same rule | Never paused. Images, a style sheet, a worker, child frames, `srcdoc` and a sandboxed frame work | Page-made content needs no rule |
+| A page moves its main frame itself | To `data:`: Chrome refuses. To `blob:`: commits, and `Page.navigate` to `about:blank` then works; the `blob:` entry stays in the history | The host returns the page (1.11); 戻る skips such entries (1.8) |
+| A failed load of the main frame | `Page.frameNavigated` arrives with the `url` `chrome-error://chromewebdata/` and the address in `unreachableUrl` | It is a failed load, not a move to another scheme |
 | HTTP redirect to `file://` | Chrome refuses: `net::ERR_UNSAFE_REDIRECT` | |
 | A popup opens | The original page sends no frames until the popup is closed | Close every popup |
-| Browser-level `Target.setAutoAttach` | Also attaches service workers of built-in extensions, paused | Disable extensions; release every target that is not a page |
+| Browser-level `Target.setAutoAttach` | Also attaches service workers of built-in extensions, paused, and the page the host has attached already. Does not reach iframes of another process: those arrive only when the page's session sets it too, and an iframe inside one only when that child session does | Disable extensions; release every target that is not a page; keep one session per target; set it on the browser, the page and every child session |
 | `Page.setWebLifecycleState frozen` | Timers, `requestAnimationFrame` and CSS animations stop; DOM queries, evaluation and screenshots still work; `active` resumes timers | Freezes the page while annotating; evaluation still changes the DOM, so the host refuses it meanwhile (1.8). `Animation.setPlaybackRate` is not used: after 0 → 1 the CSS animation did not resume |
 | A renderer is killed | `Target.targetCrashed` arrives | Distinguishes a page crash from a browser exit |
 | `CALayer` added to the winit view's layer | The view is flipped (`isGeometryFlipped` is true), so a frame in logical points from the top left matches noa-gpui; the only sibling is wgpu's `RawWindowMetalLayer`; replacing a 640×400 image took 1.3 ms in a debug build | Confirms 1.6. The pixels on screen were not captured: a person confirms them |
@@ -184,7 +188,7 @@ The host's `SessionView` is the only source of truth; clients never derive the s
 | `Crashed { reason }` | pipe EOF, guard report, `Target.targetCrashed` | `Restart`, or `Open` |
 | `Closed { reason }` | 1.2 | final |
 
-`Load` is `Blank`, `Loading`, `Loaded` or `Failed { reason }`. `Restart` returns to the last URL and viewport.
+`Load` is `Blank`, `Loading`, `Loaded` or `Failed { reason }`. `SessionView::url` is the last main-frame address that `policy::check` allowed, also when its load failed or the page has left it for another scheme (1.11). `Restart` and 再試行 return to it, `Restart` with the last viewport. Back and forward go to the nearest history entry that `policy::check` allows, and `can_go_back` and `can_go_forward` say whether there is one.
 
 Console, network and annotations live in the host in bounded rings with a rising `seq`. The widget asks for what follows the last `seq` it has. `frozen` is set from `Freeze` until `Unfreeze`; a crash, `Restart` and the last widget detaching clear it too. Annotations survive `Unfreeze` and reloads, because each belongs to its own stored frame.
 
@@ -198,7 +202,7 @@ While the page is frozen, no client can change it, so an annotation describes th
 
 - Console: `Runtime.consoleAPICalled`, `Runtime.exceptionThrown`, `Log.entryAdded`. The source is the top stack frame, one-based.
 - Network: `requestWillBeSent`, `responseReceived`, `loadingFinished`, `loadingFailed` joined by request ID; a redirect closes one entry and opens the next. The `ExtraInfo` events, which carry the raw cookies, are not consumed. Bodies are never fetched.
-- Iframes in another process are attached as child sessions, so their console and network entries are listed too.
+- Iframes in another process are attached as child sessions, at any depth: `Target.setAutoAttach` is set on the browser, on the page's session and on every child session (0.2). So their console and network entries are listed too.
 - Inspection: `DOM.getNodeForLocation` or `DOM.querySelector`, then `DOM.getBoxModel`, `CSS.getComputedStyleForNode` reduced to `STYLE_PROPERTIES`, and `DOM.getOuterHTML`. The selector is the shortest of: a unique `#id`, a unique `[data-testid]`, a path of `tag:nth-of-type` from the nearest unique ancestor. It is checked with `querySelectorAll`.
 
 ### 1.10 Feedback and sending
@@ -213,7 +217,7 @@ Send steps, in order; the first refusal ends it with its reason and leaves the p
 1. Connect with scopes `read, control, input`, as `IpcConnect::connect` in `widgets/verify/src/live/ipc.rs` does, including its minimum version for `refuse_shell`.
 2. The server instance (`Client::server_instance_id`) is the one the pane was chosen from.
 3. The pane exists, has not exited, and holds `claude`, `codex` or `agy`.
-4. The agent reports that it is ready: `input` without `blocked`, or `finished` (the rule of `Pane::reports_ready`). An agent that has reported nothing yet is not ready. With `scripts/noa-agent-hook.py` Claude Code is one until its first turn, because the hook reports `SessionStart` as `clear`.
+4. The agent reports that it is ready: `input` without `blocked`, or `finished` (the rule of `Pane::reports_ready`). An agent that has reported nothing yet is not ready. Only the state that the pane reports counts, not whether the agent has had a first turn: `report` in `scripts/noa-agent-hook.py` gives `input` for Claude Code's `idle_prompt` notification and `finished` for `Stop`.
 5. The input line on the screen is empty. The tail of the screen is read with `noa.getGrid`, whose spans keep their attributes (`Attr::Faint` in `crates/noa-ipc/src/protocol.rs`). `noa_ipc::Client` has no method for it, so it goes over a second read-only connection with tungstenite, as `server_version` in `widgets/verify/src/live/ipc.rs` does. Text after the prompt sign that is entirely faint is a placeholder and counts as empty. Any other text is a draft. An input line that is not found or cannot be read is refused too.
 6. Paste through `Client::send_text_with` with `require_paste_mode` and `refuse_shell`.
 7. Wait 150 ms (`SUBMIT_DELAY` in `widgets/repo-browser/src/live.rs`), then read the panes again. Go on only if the pane has not exited, holds the same agent as in step 3, and that agent still passes step 4, so it is neither blocked nor asking permission. `send_steps` in `crates/noa-app/src/ctl.rs` makes its recheck, `awaits_answer`, at the same point.
@@ -232,7 +236,10 @@ Over `MAX_PROMPT_BYTES`, HTML is shortened first, then styles. Comments are neve
 | Boundary | Rule |
 |---|---|
 | Page → host | CDP strings are data: bounded, never used as a path or a command. File names come from counters |
-| Page → files | `policy::check` allows `http`, `https`, and `file` inside the file root (1.1). Without a file root only `http` and `https` are allowed, for navigation and for subresources. `Fetch.enable` on `file://*` applies it to every document and subresource; `data:` and `blob:` subresources carry their own content and are not paused. A main frame that ends anywhere else is sent to `about:blank` with a stated reason |
+| Address → page | An address that a person or an agent enters is `http`, `https`, or `file` inside the file root (1.1). `policy::normalize` refuses everything else before anything goes to Chrome |
+| Page → files | No `file:` URL outside the file root loads, and none at all without a file root. `Fetch.enable` on `file://*`, set on the page's session and on every child session before it is resumed, applies `policy::check` to every `file:` document and subresource, whoever asked for it |
+| Page → its own content | `data:`, `blob:`, `about:blank` and `srcdoc` read no local file. In subresources and child frames they work as in a normal browser: the host neither refuses nor changes them |
+| Page → its main frame | A page may move its main frame to another scheme, and that may commit. When `Page.frameNavigated` of the main frame names a URL that `policy::check` refuses, the host navigates to `about:blank`, sets `Load::Failed` with a reason that names the scheme, and notes it in the console. The reason stays until the next navigation. `about:blank` itself and a failed load (`unreachableUrl`, 0.2) are left as they are |
 | Page → person | Popups are closed and listed in the console with their URL. JavaScript dialogs are dismissed and listed. Downloads are denied |
 | Page → agent | CLI output puts page-derived values under `"page"`; the skill and the prompt say that it is untrusted |
 | Secrets | `redact` replaces the values of `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, and any header whose name contains `token`, `secret`, `api-key`, `apikey`, `password`, `session` or `csrf`, before an entry is stored. URLs lose user info and the values of query parameters with such names. HTML excerpts lose the `value` of password and hidden inputs |
@@ -248,6 +255,7 @@ Over `MAX_PROMPT_BYTES`, HTML is shortened first, then styles. Comments are neve
 | Page crash | ページがクラッシュしました | 再読み込み |
 | Load failure | The `errorText` of `Page.navigate` or `Network.loadingFailed`, with a Japanese explanation for the common ones | 再試行 |
 | Refused URL | Which rule refused it; without a file root, that `file:` needs a Git worktree | The address field keeps the text |
+| The page moved its main frame to another scheme (1.11) | ページが表示できない種類のアドレスへ移動しました, with the scheme | 再試行 opens the last address; 戻る |
 | Host not reachable | 接続が切れました | Reconnects once by itself, then 再接続 |
 | Evaluation or screenshot takes over 10 s | `timeout`; `outcome_unknown` where the page may have changed | |
 | Noa server off | Only sending is disabled, with the setting to change; copying works | |
@@ -473,8 +481,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()>;  // atomic, 0600
 pub struct Lease;
 impl Lease { pub fn try_acquire(path: &Path) -> Result<Option<Lease>>; }
 
-pub fn normalize(input: &str, file_root: Option<&Path>) -> Result<String>;   // what a person types → a checked URL
-pub fn check(url: &str, file_root: Option<&Path>) -> Result<()>;             // None refuses every file: URL
+pub fn normalize(input: &str, file_root: Option<&Path>) -> Result<String>;   // what a person or an agent enters → a checked URL
+pub fn check(url: &str, file_root: Option<&Path>) -> Result<()>;             // http, https, file inside the root; None: no file: URL
 
 pub fn headers(raw: &serde_json::Value) -> Vec<Header>;
 pub fn url(raw: &str) -> String;
@@ -756,7 +764,7 @@ ran-ui() {
   - `bash -n scripts/verify.sh && bash -n scripts/bundle-macos.sh`
   - `python3 -I -B scripts/check-diff-guards.py`
   - No package is new: `python3 -c 'import re,glob; p=lambda f:set(re.findall(r"name = \"([^\"]+)\"\nversion = \"([^\"]+)\"",open(f).read())); m="widgets/web-preview/Cargo.lock"; known=set().union(*(p(f) for f in glob.glob("widgets/*/Cargo.lock") if f!=m)); new={x for x in p(m)-known if x[0]!="web-preview"}; print(sorted(new)); raise SystemExit(bool(new))'`
-- **Test cases that must exist**: a length over the limit is refused before allocation; a truncated message is an error and a clean EOF is not; a second frame replaces the first and is held until `frame_taken`; `file:///etc/hosts`, `file://host/x`, `..`, percent-encoded `..`, a symlink leaving the worktree, `javascript:`, `data:`, `chrome:` and `view-source:` are refused; `localhost:3000` becomes `http://localhost:3000`; without a file root `normalize` and `check` refuse every `file:` URL and take `http` and `https`; `file_root_of` is `None` for `/` and for a temporary directory without `.git` that stands for HOME, while `identity_of` is the canonical directory itself, and with this file root `file:///etc/hosts` and a file under that directory are refused, once for each of the two; a file inside a real worktree opens, and its file root is found from a subdirectory, with a `.git` directory and with the `.git` file of a linked worktree; header names are matched without regard to case.
+- **Test cases that must exist**: a length over the limit is refused before allocation; a truncated message is an error and a clean EOF is not; a second frame replaces the first and is held until `frame_taken`; `file:///etc/hosts`, `file://host/x`, `..`, percent-encoded `..`, a symlink leaving the worktree, `javascript:`, `data:`, `blob:`, `about:blank`, `chrome:` and `view-source:` are refused as addresses; `localhost:3000` becomes `http://localhost:3000`; without a file root `normalize` and `check` refuse every `file:` URL and take `http` and `https`; `file_root_of` is `None` for `/` and for a temporary directory without `.git` that stands for HOME, while `identity_of` is the canonical directory itself, and with this file root `file:///etc/hosts` and a file under that directory are refused, once for each of the two; a file inside a real worktree opens, and its file root is found from a subdirectory, with a `.git` directory and with the `.git` file of a linked worktree; header names are matched without regard to case.
 
 ### 3.2 wp-browser
 
@@ -780,15 +788,15 @@ ran-ui() {
 - **Files**: `widgets/web-preview/src/session/host.rs`, `widgets/web-preview/src/session/page.rs`, `widgets/web-preview/src/session/devtools.rs`, `widgets/web-preview/src/session/inspect.rs`
 - **Steps**:
   1. `host`: one thread owns the `Cdp`, the state and the watchers. It takes requests from a bounded queue (64) and signals from `Cdp::next`. Navigation, evaluation and screenshots use `send` and answer the request later, so frames continue meanwhile. Nothing in the loop blocks for more than 2 s.
-  2. Start: pick the target of type `page`, attach flat, enable `Page`, `Runtime`, `Network`, `DOM`, `CSS`, `Log`, `Fetch` on `file://*`, browser-level auto-attach, deny downloads.
-  3. Attached targets: a child `iframe` gets the same domains; a popup is closed and noted; anything else is released with `Runtime.runIfWaitingForDebugger` and detached.
-  4. `page`: `policy::normalize` before navigation, `policy::check` in `Fetch.requestPaused` and after `Page.frameNavigated`, each with `Config::file_root`; history from `Page.getNavigationHistory`; `Emulation.setDeviceMetricsOverride`; input of 1.7; `Freeze` and `Unfreeze` of 1.10; dialogs dismissed (`beforeunload` accepted) and noted.
+  2. Start: pick the target of type `page`, attach flat, enable `Page`, `Runtime`, `Network`, `DOM`, `CSS`, `Log`, `Fetch` on `file://*`, auto-attach on the browser and on the page's session, deny downloads.
+  3. Attached targets. The browser reports the page itself again, so a second session for a `targetId` that has one is detached and nothing else; `Target.detachedFromTarget` forgets the session, and the same `targetId` may come back later; a child `iframe` gets the same domains, `Fetch` included, and auto-attach before it is resumed; a popup is closed and noted; anything else is released with `Runtime.runIfWaitingForDebugger` and detached.
+  4. `page`: `policy::normalize` before navigation, `policy::check` in `Fetch.requestPaused` of every session and after `Page.frameNavigated` of the main frame, as 1.11 says, each with `Config::file_root`; child frames are not checked after they commit; history from `Page.getNavigationHistory`, as 1.8 says; `Emulation.setDeviceMetricsOverride`; input of 1.7; `Freeze` and `Unfreeze` of 1.10; dialogs dismissed (`beforeunload` accepted) and noted.
   5. `devtools`: 1.9 with `redact` applied before an entry is stored.
   6. `inspect`: 1.9. A point is given in CSS px of the viewport and rounded for `DOM.getNodeForLocation`.
   7. Feedback requests: IDs as in 1.8, at most 20 annotations; `FeedbackAdd` for another picture than the frozen one is a `conflict` (1.8). `FeedbackPrompt` calls `frame::decode`, `annotate::draw`, `frame::encode_png` and `prompt::compose`.
   8. The lifetime rules of 1.2, with the lease from `Config`.
-- **Acceptance**: `ran session:: 38`
-- **Test cases that must exist** (against `FakeCdp`): every screencast frame is acknowledged once and at once, also without a widget; `css_width` for `pageScaleFactor` 0.325; a refused `file://` request is failed and the page is told why; without a file root `Open` of a `file:` URL is `navigation_refused` and sends nothing to `FakeCdp`, and a paused `file://` document and subresource are failed; with one, a file inside it opens; a popup is closed; a browser exit gives `Crashed` with its reason and `Restart` returns to the last URL; a page crash; `errorText` gives `Failed`; the rings stay at their limits and `seq` keeps rising; no stored entry contains the value of a sensitive header; a redirect makes two entries; with two clients, `Evaluate`, `Click`, `Type`, `Input`, `Open`, `History`, `SetViewport` and a full-page `Screenshot` during a freeze are a `conflict` and leave no call in the log of `FakeCdp`, and the element picked then is the one in the picture; `Freeze` waits for an evaluation sent before it, refuses one sent after it, and fails when the first does not end; client A sees picture 1, client B unfreezes, opens another page and freezes picture 2, and A's late `FeedbackAdd` for picture 1, once with an element and once with a region, is a `conflict` that sends nothing to `FakeCdp` and adds no annotation, as is one while nothing is frozen; the last widget detaching ends a freeze; the last widget detaching ends the session at once without CLI use and after the lease with it.
+- **Acceptance**: `ran session:: 45`
+- **Test cases that must exist** (against `FakeCdp`): every screencast frame is acknowledged once and at once, also without a widget; `css_width` for `pageScaleFactor` 0.325; a refused `file://` request is failed and the page is told why; without a file root `Open` of a `file:` URL is `navigation_refused` and sends nothing to `FakeCdp`, and a paused `file://` document and subresource are failed; with one, a file inside it opens; the page's session and a child `iframe`, also one inside another, get `Fetch.enable` and `Target.setAutoAttach`, the child ones before `Runtime.runIfWaitingForDebugger`; a `file://` request paused on a child session is failed there; the page reported again by the browser is not closed; an iframe that is detached and attached again under the same `targetId` gets the same calls and is resumed; a main frame that commits a `blob:` URL is sent to `about:blank` once, with `Failed`, a notice and the last address kept, and one that commits `about:blank` or has an `unreachableUrl` is not; a child frame that commits `data:`, `blob:`, `about:blank` or `about:srcdoc` causes no call; back skips a `blob:` entry; a popup is closed; a browser exit gives `Crashed` with its reason and `Restart` returns to the last URL; a page crash; `errorText` gives `Failed`; the rings stay at their limits and `seq` keeps rising; no stored entry contains the value of a sensitive header; a redirect makes two entries; with two clients, `Evaluate`, `Click`, `Type`, `Input`, `Open`, `History`, `SetViewport` and a full-page `Screenshot` during a freeze are a `conflict` and leave no call in the log of `FakeCdp`, and the element picked then is the one in the picture; `Freeze` waits for an evaluation sent before it, refuses one sent after it, and fails when the first does not end; client A sees picture 1, client B unfreezes, opens another page and freezes picture 2, and A's late `FeedbackAdd` for picture 1, once with an element and once with a region, is a `conflict` that sends nothing to `FakeCdp` and adds no annotation, as is one while nothing is frozen; the last widget detaching ends a freeze; the last widget detaching ends the session at once without CLI use and after the lease with it.
 
 ### 3.4 wp-control
 
@@ -848,14 +856,14 @@ ran-ui() {
 - **Prerequisites**: wp-foundation, wp-browser, wp-session, wp-control, wp-preview, wp-feedback.
 - **Files**:
   - `widgets/web-preview/Cargo.toml` (the `[[test]]` entry), `widgets/web-preview/src/ui/mod.rs`
-  - `widgets/web-preview/tests/e2e.rs`, `widgets/web-preview/tests/fixture/index.html`, `widgets/web-preview/tests/fixture/wide.html`
+  - `widgets/web-preview/tests/e2e.rs`, `widgets/web-preview/tests/fixture/index.html`, `widgets/web-preview/tests/fixture/wide.html`, `widgets/web-preview/tests/fixture/inline.html`
   - `docs/FEATURES.md`, `docs/SKILLS.md`
   - `docs/specs/web-preview.md` (deleted)
   - any file of the units before it, to repair what fails when the parts meet
 - **Steps**:
   1. Merge units 2 to 6 and make the whole crate build without a warning.
   2. `tests/e2e.rs` with `harness = false`, so its output is not captured. When `find` finds no browser it prints `e2e: SKIPPED: no Chrome, Chromium, Edge or Brave found` with the paths searched and exits 0. After the last scenario has passed it prints `e2e: ok`. `NOA_WEB_PREVIEW_E2E_ROOTS`, read by this test only, replaces the search roots, so the skip itself can be checked. A browser that is there but does not start is a failure. It runs the real `web-preview-control` binary against a local HTTP server written in the test, with state and runtime directories made with `tempfile`.
-  3. Scenarios: load and title; click by selector and by point, on `wide.html` too (`pageScaleFactor` below 1); `日本語` typed into a field; a console error with its line; a failed request with its cause; a `Set-Cookie` value that appears in no output; a screenshot of the expected size; an element pick with selector and box; `file:///etc/hosts` refused by `open`, by a link and in an iframe; a page file inside a temporary worktree (a directory with `.git`) opens, and a page file under `--repo` is refused where that is a temporary directory without `.git` or `/`; a popup that does not stop the frames; at least three frames and the final state of an animation over an attached connection; `close`, SIGKILL of the host, SIGKILL of the guard, and SIGKILL of both, each with no process of the group and no profile left within 10 s (after SIGKILL of both, the profile is gone after the next start).
+  3. Scenarios: load and title; click by selector and by point, on `wide.html` too (`pageScaleFactor` below 1); `日本語` typed into a field; a console error with its line; a failed request with its cause; a `Set-Cookie` value that appears in no output; a screenshot of the expected size; an element pick with selector and box; `file:///etc/hosts` refused by `open`, by a link and in an iframe; a page file inside a temporary worktree (a directory with `.git`) opens, and a page file under `--repo` is refused where that is a temporary directory without `.git` or `/`; `inline.html` over HTTP, with a worktree and with such a directory as `--repo`: its `data:` and `blob:` images, `data:` style sheet, `blob:` worker, and `data:`, `blob:`, `srcdoc` and sandboxed frames work, and a click on its link to a `blob:` page ends at `about:blank` with the reason in `status`; a console message from an iframe of another site inside an iframe of another site (`127.0.0.1` and `localhost`); a popup that does not stop the frames; at least three frames and the final state of an animation over an attached connection; `close`, SIGKILL of the host, SIGKILL of the guard, and SIGKILL of both, each with no process of the group and no profile left within 10 s (after SIGKILL of both, the profile is gone after the next start).
   4. Bundle and start the widget from Noa's View menu and from the palette.
   5. `docs/FEATURES.md`: one entry beside Repo Browser. `docs/SKILLS.md`: one table row for `noa-web-preview`, and Web Preview in the opening list. Delete this plan.
 - **Acceptance**:
@@ -873,7 +881,7 @@ ran-ui() {
 | AC | Units | Automatic check | Only a person can confirm |
 |---|---|---|---|
 | AC1 Launch and registration | wp-foundation, wp-join | Registration checker, `noa-app` tests, bundle contents | The window opens from the View menu and the palette on the focused worktree |
-| AC2 Browser session | wp-foundation, wp-browser, wp-session, wp-preview, wp-join | `policy::`, `paths::`, `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup and `file://` refusals | The wording of the failure cards |
+| AC2 Browser session | wp-foundation, wp-browser, wp-session, wp-preview, wp-join | `policy::`, `paths::`, `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup, `file:` refusals, page-made content and the return to `about:blank` | The wording of the failure cards |
 | AC3 Preview | wp-session, wp-preview, wp-join | `ui::geometry`, `ui::preview`, `outbox::`, e2e clicks and frames | The picture is sharp, in place and fluid; resizing, moving between displays of different scale; menus over the page; IME with a real input method |
 | AC4 Debugging | wp-session, wp-feedback, wp-join | `redact::`, `session::`, `ui::debug`, e2e console, failed request and cookie value | The tables are easy to read |
 | AC5 Design feedback | wp-session, wp-preview, wp-feedback, wp-join | `feedback::`, `ui::feedback`, `session::` (freeze), e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft; the look of the marks |

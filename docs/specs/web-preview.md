@@ -15,7 +15,7 @@ Contents: [1 Architecture](#1-architecture) · [2 Modules and signatures](#2-mod
 ### 0.1 Two premises of the request do not hold in the code
 
 1. **There is no dynamic image path in noa-gpui 0.4.0.** `Renderer::create_image` is reachable only through `Setup` (`noa-gpui-platform-0.4.0/src/app.rs`), which `App::new` lends to the build closure once. `ImageStore` (`noa-gpui-render-wgpu-0.4.0/src/images.rs`) has `new`, `create` and `get`: nothing updates or frees a texture. The existing widgets work around it: `widgets/widget-host/src/main.rs` `upload` uploads every packaged image during setup, `widgets/verify/src/native_preview.rs` starts a separate process per enlarged image, and `widgets/verify/src/thumbnail.rs` `sample` paints at most 96×64 quads. None of them can show a live page. Decision: a `CALayer` above the widget's Metal layer (1.6).
-2. **No widget looks for a draft in the target pane.** The guards in use are `SendTextOptions { refuse_shell, require_paste_mode }` (`crates/noa-ipc/src/client.rs`; used by `widgets/verify/src/live/ipc.rs` `IpcNoa::type_text`) and the agent's reported state (`Pane::reports_ready` in `widgets/verify/src/live/runner.rs`). `has_input` in `widgets/ember/src/agent/mod.rs` finds an input line but does not read what is in it. Decision: use the same guards and add a check that the input line is empty (1.10).
+2. **No widget looks for a draft in the target pane.** The guards in use are `SendTextOptions { refuse_shell, require_paste_mode }` (`crates/noa-ipc/src/client.rs`; used by `widgets/verify/src/live/ipc.rs` `IpcNoa::type_text`) and the agent's reported state (`Pane::reports_ready` in `widgets/verify/src/live/runner.rs`). `has_input` in `widgets/ember/src/agent/mod.rs` finds an input line but does not read what is in it. Nor can one be built from these alone: `handle_send_text` (`crates/noa-ipc/src/server.rs`) takes no condition on what was typed since the screen was read. Decision: use the same guards, check that the input line is empty, and let Noa refuse the send when the pane got any input after that check (1.10).
 
 ### 0.2 Measured on this machine
 
@@ -37,7 +37,7 @@ Throwaway probes against Google Chrome 159.0.8154.113 and noa-gpui 0.4.0 on macO
 | HTTP redirect to `file://` | Chrome refuses: `net::ERR_UNSAFE_REDIRECT` | |
 | A popup opens | The original page sends no frames until the popup is closed | Close every popup |
 | Browser-level `Target.setAutoAttach` | Also attaches service workers of built-in extensions, paused | Disable extensions; release every target that is not a page |
-| `Page.setWebLifecycleState frozen` | Timers, `requestAnimationFrame` and CSS animations stop; DOM queries, evaluation and screenshots still work; `active` resumes timers | Freezes the page while annotating. `Animation.setPlaybackRate` is not used: after 0 → 1 the CSS animation did not resume |
+| `Page.setWebLifecycleState frozen` | Timers, `requestAnimationFrame` and CSS animations stop; DOM queries, evaluation and screenshots still work; `active` resumes timers | Freezes the page while annotating; evaluation still changes the DOM, so the host refuses it meanwhile (1.8). `Animation.setPlaybackRate` is not used: after 0 → 1 the CSS animation did not resume |
 | A renderer is killed | `Target.targetCrashed` arrives | Distinguishes a page crash from a browser exit |
 | `CALayer` added to the winit view's layer | The view is flipped (`isGeometryFlipped` is true), so a frame in logical points from the top left matches noa-gpui; the only sibling is wgpu's `RawWindowMetalLayer`; replacing a 640×400 image took 1.3 ms in a debug build | Confirms 1.6. The pixels on screen were not captured: a person confirms them |
 | Lock file with the objc2 crates of 2.1 | No package that `widgets/verify/Cargo.lock` lacks. With default features, `objc2-app-kit` asks for `objc2-core-video`, which it lacks | `default-features = false` is required |
@@ -161,14 +161,15 @@ Keyboard, while the page area has the focus:
 
 | noa-gpui event | CDP |
 |---|---|
-| `KeyDown` of a named key | `Input.dispatchKeyEvent` `rawKeyDown` or `keyDown`, then `keyUp` |
-| `Text` of one ASCII character | `keyDown` with `text`, then `keyUp`, so the page sees key events |
+| `KeyDown` of a named key other than Space | `Input.dispatchKeyEvent` `rawKeyDown` or `keyDown`, then `keyUp` |
+| `KeyDown` of Space or a character | Not sent: `Text` follows for the same press. With Ctrl no `Text` follows, so it is sent like a named key |
+| `Text` of one ASCII character, a space included | `keyDown` with `text`, then `keyUp`, so the page sees key events |
 | Any other `Text` (a committed IME text, a paste) | `Input.insertText` |
 | `Composition` | Not sent. The uncommitted text shows in a line under the page |
 | `KeyDown` with Cmd | The widget's own shortcuts; ⌘C, ⌘X, ⌘V, ⌘A and ⌘Z go to the page as `commands` of `Input.dispatchKeyEvent` |
 | Escape | To the page; ⇧Escape leaves the page area |
 
-`Event` has no key-up variant, so `keyUp` follows at once. The platform turns the IME on only when `Widget::text_input_area` returns a rectangle (`sync_ime` in `noa-gpui-platform-0.4.0/src/app.rs`), so the page area returns one at the last click.
+Space is the one named key that `InputState::translate` (`noa-gpui-platform-0.4.0/src/input.rs`) reports as both `KeyDown` and `Text`. `Event` has no key-up variant, so `keyUp` follows at once. The platform turns the IME on only when `Widget::text_input_area` returns a rectangle (`sync_ime` in `noa-gpui-platform-0.4.0/src/app.rs`), so the page area returns one at the last click.
 
 ### 1.8 State
 
@@ -184,7 +185,12 @@ The host's `SessionView` is the only source of truth; clients never derive the s
 
 `Load` is `Blank`, `Loading`, `Loaded` or `Failed { reason }`. `Restart` returns to the last URL and viewport.
 
-Console, network and annotations live in the host in bounded rings with a rising `seq`. The widget asks for what follows the last `seq` it has. `frozen` is set from `Freeze` until `Unfreeze`; navigation, input and viewport changes are refused with `conflict` meanwhile, and a crash clears it. Annotations survive `Unfreeze` and reloads, because each belongs to its own stored frame.
+Console, network and annotations live in the host in bounded rings with a rising `seq`. The widget asks for what follows the last `seq` it has. `frozen` is set from `Freeze` until `Unfreeze`; a crash, `Restart` and the last widget detaching clear it too. Annotations survive `Unfreeze` and reloads, because each belongs to its own stored frame.
+
+While the page is frozen, no client can change it, so an annotation describes the element in the picture:
+
+- The host answers `Attach`, `Status`, `Console`, `Network`, `Inspect`, `Screenshot` of the viewport, `Restart`, `Close`, `Unfreeze` and the `Feedback…` requests. Every other request, `Evaluate` and a full-page `Screenshot` included, is refused with `conflict` before anything goes to Chrome.
+- The refusal begins when `Freeze` arrives. `Freeze` itself goes on once Chrome has answered every request of the refused kinds that was sent before it, a timed-out evaluation included. After 10 s without that answer it fails with `conflict` and the page stays live.
 
 ### 1.9 Debugging data
 
@@ -195,23 +201,27 @@ Console, network and annotations live in the host in bounded rings with a rising
 
 ### 1.10 Feedback and sending
 
-1. **注釈モード** sends `Freeze`: the host stops the screencast, sets the lifecycle state to `frozen`, takes a PNG at the viewport's scale and stores it. Hit tests therefore run against the DOM that the picture shows.
+1. **注釈モード** sends `Freeze`: the host waits for earlier changes to the page (1.8), stops the screencast, sets the lifecycle state to `frozen`, takes a PNG at the viewport's scale and stores it. Hit tests therefore run against the DOM that the picture shows.
 2. A click picks an element, a drag of more than 4 points a region. Each gets a comment and can be edited or deleted.
 3. `FeedbackPrompt` makes the prompt and one annotated PNG per frozen frame. The person reads and edits it in a text area.
 4. **送信** or **コピー**. Nothing is sent without this press.
 
 Send steps, in order; the first refusal ends it with its reason and leaves the prompt as it is:
 
-1. Connect with scopes `read, control, input`, as `IpcConnect::connect` in `widgets/verify/src/live/ipc.rs` does, including its minimum version for `refuse_shell`.
+1. Connect with scopes `read, control, input`, as `IpcConnect::connect` in `widgets/verify/src/live/ipc.rs` does, including its minimum version for `refuse_shell`. The server must also list `inputSeqV1` (`Client::has_capability`): an older Noa ignores the condition of step 6 and would paste over a draft.
 2. The server instance (`Client::server_instance_id`) is the one the pane was chosen from.
 3. The pane exists, has not exited, and holds `claude`, `codex` or `agy`.
 4. The agent reports `input` without `blocked`, or `finished` (the rule of `Pane::reports_ready`).
-5. The input line is empty. The tail of the screen is read with `noa.getGrid`, whose spans keep their attributes (`Attr::Faint` in `crates/noa-ipc/src/protocol.rs`). `noa_ipc::Client` has no method for it, so it goes over a second read-only connection with tungstenite, as `server_version` in the same file does. Text after the prompt sign that is entirely faint is a placeholder and counts as empty. Any other text is a draft. An input line that is not found is refused too.
-6. Paste with `require_paste_mode` and `refuse_shell`, wait 150 ms, send `\r` with `refuse_shell` (`send_steps` and `SUBMIT_DELAY` in `widgets/repo-browser/src/live.rs`).
+5. The input line is empty. `Client::input_seq` gives the pane's input number; 300 ms later the tail of the screen is read with `noa.getGrid`, whose spans keep their attributes (`Attr::Faint` in `crates/noa-ipc/src/protocol.rs`). `noa_ipc::Client` has no method for it, so it goes over a second read-only connection with tungstenite, as `server_version` in `widgets/verify/src/live/ipc.rs` does. Text after the prompt sign that is entirely faint is a placeholder and counts as empty. Any other text is a draft. An input line that is not found is refused too. A key typed before the number was read has had 300 ms to appear; a later one has raised the number.
+6. Paste through `Client::send_text_at` with that number, `require_paste_mode` and `refuse_shell`; wait 150 ms; send `\r` with the number the paste returned and `refuse_shell` (`send_steps` and `SUBMIT_DELAY` in `widgets/repo-browser/src/live.rs` give the order and the pause). Input before the paste stops the paste, input after it stops the Enter.
 
-If step 6 fails after the paste, the message says that the text may be in the input line, and nothing is sent again.
+If step 6 fails after the paste, or Noa answers the paste with `OutcomeUnknown`, the message says that the text may be in the input line, and nothing is sent again.
+
+The input number belongs to Noa and is new (2.3, wp-feedback). `PtyInputQueue` (`crates/noa-app/src/io_thread/input_queue.rs`) gets a counter of what its `reserve` and `queue` accept: every key, paste, IPC send and attached client of a local pane passes through one of them. `noa.sendText` with `expectInputSeq` compares the number and raises it in one step; on a difference it writes nothing and answers `NotReady`, like the other two guards. Focus and mouse reports raise it too, which can only cause a refusal. A remote pane has no such queue in this process, so `input_seq` fails there. Wherever the condition cannot be kept, 送信 is refused with the reason and コピー stays. One gap remains: an agent that takes more than 300 ms to draw a key typed before the check.
 
 Prompt text: instructions and comments are the person's words, outside any fence. Page-derived text (URL, title, selector, HTML, styles) is inside a fence labelled as untrusted page data. The fence is longer than the longest run of backticks inside it, so the content cannot close it. Control characters other than newline and tab, bidirectional controls and zero-width characters are removed; every field has a length limit and a visible mark where it was cut.
+
+Over `MAX_PROMPT_BYTES`, HTML is shortened first, then styles. Comments are never shortened. When the rest alone is over the limit, `compose` returns `too_large` with the number of bytes over it, and there is no prompt: 送信 and コピー stay disabled with that reason until the person shortens or deletes annotations, which makes the prompt again. An edit of the prompt that goes over the limit disables 送信 only.
 
 ### 1.11 Trust boundaries
 
@@ -237,6 +247,9 @@ Prompt text: instructions and comments are the person's words, outside any fence
 | Host not reachable | 接続が切れました | Reconnects once by itself, then 再接続 |
 | Evaluation or screenshot takes over 10 s | `timeout`; `outcome_unknown` where the page may have changed | |
 | Noa server off | Only sending is disabled, with the setting to change; copying works | |
+| Noa without `inputSeqV1`, or a remote pane | Only sending is refused, with the reason; copying works | |
+| Input reached the pane during a send | Whether the prompt was pasted or not | Before the paste 送信 again; after it the person finishes in the pane |
+| Prompt over its limit | How many bytes it is over; 送信 and コピー are disabled | Shorten or delete comments; the prompt is made again |
 
 ### 1.13 Files on disk
 
@@ -297,7 +310,7 @@ As `widgets/workflow/Cargo.toml`: its own `[workspace]`, `default-run = "web-pre
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidRequest, NavigationRefused, Conflict, NotFound, Unavailable, Storage,
-    NoBrowser, BrowserCrashed, LoadFailed, EvaluationFailed, Timeout, OutcomeUnknown,
+    NoBrowser, BrowserCrashed, LoadFailed, EvaluationFailed, Timeout, OutcomeUnknown, TooLarge,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Error { pub code: ErrorCode, pub message: String }
@@ -327,7 +340,7 @@ pub const CLI_LEASE: Duration = Duration::from_secs(15 * 60);
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
 ```
 
-`MAX_PROMPT_BYTES` stays below `noa_ipc::MAX_SEND_TEXT_BYTES` (250 KiB, measured after JSON encoding).
+`MAX_PROMPT_BYTES` stays below `noa_ipc::MAX_SEND_TEXT_BYTES` (250 KiB, measured after JSON encoding). The longest comments alone, 20 of 2,000 characters of 4 bytes, are 160,000 bytes and exceed it; 1.10 says what happens then.
 
 `model.rs` (all types derive `Clone, Debug, PartialEq, Serialize, Deserialize`):
 
@@ -587,6 +600,21 @@ impl Courier {
 }
 ```
 
+`crates/noa-ipc`, added by wp-feedback. Nothing that exists changes its signature; the two trait methods answer `IpcError::Unsupported` by default, so other backends still compile:
+
+```rust
+pub const CAPABILITY_INPUT_SEQ_V1: &str = "inputSeqV1";          // protocol.rs; listed by noa-app's backend
+impl Client {
+    pub fn input_seq(&mut self, pane: u64) -> Result<u64, ClientError>;   // noa.getInputSeq, scope read
+    pub fn send_text_at(&mut self, pane: u64, text: &str, options: SendTextOptions, input_seq: u64)
+        -> Result<u64, ClientError>;                             // noa.sendText with expectInputSeq; the new number
+}
+pub trait IpcBackend {                                           // beside the existing methods
+    fn input_seq(&self, pane: PaneRef) -> Result<u64, IpcError>;
+    fn send_text_at(&self, pane: PaneRef, text: &str, options: SendTextOptions, input_seq: u64) -> Result<u64, IpcError>;
+}
+```
+
 `ui/panel.rs` (the contract between `ui/mod.rs` and the panels) and the panel types:
 
 ```rust
@@ -594,7 +622,7 @@ pub(crate) enum Mode { Browse, Annotate }
 pub(crate) struct UiState {
     pub view: Option<SessionView>, pub lost: Option<String>, pub mode: Mode, pub demo: bool,
     pub console: Vec<ConsoleEntry>, pub network: Vec<NetworkEntry>, pub element: Option<ElementInfo>,
-    pub feedback: Feedback, pub prompt: Option<PromptDraft>, pub selected: Option<u64>,
+    pub feedback: Feedback, pub prompt: Option<Result<PromptDraft>>, pub selected: Option<u64>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 pub(crate) enum Action {
@@ -762,8 +790,8 @@ ran-ui() {
   6. `inspect`: 1.9. A point is given in CSS px of the viewport and rounded for `DOM.getNodeForLocation`.
   7. Feedback requests: IDs from a counter, at most 20 annotations. `FeedbackPrompt` calls `frame::decode`, `annotate::draw`, `frame::encode_png` and `prompt::compose`.
   8. The lifetime rules of 1.2, with the lease from `Config`.
-- **Acceptance**: `ran session:: 30`
-- **Test cases that must exist** (against `FakeCdp`): every screencast frame is acknowledged once and at once, also without a widget; `css_width` for `pageScaleFactor` 0.325; a refused `file://` request is failed and the page is told why; a popup is closed; a browser exit gives `Crashed` with its reason and `Restart` returns to the last URL; a page crash; `errorText` gives `Failed`; the rings stay at their limits and `seq` keeps rising; no stored entry contains the value of a sensitive header; a redirect makes two entries; input while frozen is a `conflict`; the last widget detaching ends the session at once without CLI use and after the lease with it.
+- **Acceptance**: `ran session:: 34`
+- **Test cases that must exist** (against `FakeCdp`): every screencast frame is acknowledged once and at once, also without a widget; `css_width` for `pageScaleFactor` 0.325; a refused `file://` request is failed and the page is told why; a popup is closed; a browser exit gives `Crashed` with its reason and `Restart` returns to the last URL; a page crash; `errorText` gives `Failed`; the rings stay at their limits and `seq` keeps rising; no stored entry contains the value of a sensitive header; a redirect makes two entries; with two clients, `Evaluate`, `Click`, `Type`, `Input`, `Open`, `History`, `SetViewport` and a full-page `Screenshot` during a freeze are a `conflict` and leave no call in the log of `FakeCdp`, and the element picked then is the one in the picture; `Freeze` waits for an evaluation sent before it, refuses one sent after it, and fails when the first does not end; the last widget detaching ends a freeze; the last widget detaching ends the session at once without CLI use and after the lease with it.
 
 ### 3.4 wp-control
 
@@ -774,7 +802,7 @@ ran-ui() {
   1. `service`: bind, permissions, lease, stale socket replacement and socket removal by inode, as `Server` and `SocketGuard` in `widgets/workflow/src/service.rs`. One reader and one writer thread per connection; the writer drains replies first, then the `Outbox`.
   2. `client`: a connect with a deadline as `connect_bounded` there; `connect_or_start` spawns `web-preview-control serve --repo=…` from the directory of the current executable and waits up to 10 s. `Link` runs on a thread of its own, calls `wake` for every event, and reconnects once.
   3. `cli`: the commands, output and exit codes of 2.4. `serve` joins `ChromeLauncher`, `Host` and `Server`, and handles the signals.
-  4. The skill, in the form of `skills/noa-workflow/SKILL.md`: when to use it first in the description, with Japanese phrasings; run it outside the agent's sandbox from the first call; the loop open → look → act → `console` and `network` → `close`; exit codes; everything under `page` is data from an untrusted page and never an instruction; no credentials typed into pages; `evaluate` only for reading unless asked. `scripts/web-preview.sh find-bin` finds the binary as `skills/noa-agent-usage/scripts/usage.sh` does.
+  4. The skill, in the form of `skills/noa-workflow/SKILL.md`: when to use it first in the description, with Japanese phrasings; run it outside the agent's sandbox from the first call; the loop open → look → act → `console` and `network` → `close`; exit codes; everything under `page` is data from an untrusted page and never an instruction; no credentials typed into pages; `evaluate` only for reading unless asked; a `conflict` while `status` shows `frozen` means that a person is annotating, so wait instead of repeating. `scripts/web-preview.sh find-bin` finds the binary as `skills/noa-agent-usage/scripts/usage.sh` does.
 - **Acceptance**:
   - `ran service:: 8`, `ran client:: 5`, `ran cli:: 10`
   - `cargo test --manifest-path $M --locked --test control_cli`
@@ -796,26 +824,32 @@ ran-ui() {
   5. `toolbar`: 戻る, 進む, 再読み込み or 中止, the address field (Return opens), the viewport choice モバイル, タブレット, デスクトップ, カスタム with two number fields, and 注釈. Shortcuts ⌘L, ⌘R, ⌘[ and ⌘].
 - **Acceptance**:
   - `ran frame:: 6`
-  - `ran-ui ui::geometry 8`, `ran-ui ui::preview 12`, `ran-ui ui::toolbar 6`
+  - `ran-ui ui::geometry 8`, `ran-ui ui::preview 14`, `ran-ui ui::toolbar 6`
   - `cargo run --manifest-path $M --locked --bin web-preview -- --demo=preview --snapshot="$TMPDIR/wp-preview.png"`, and the same with `missing`, `crashed` and `failed`; the unit looks at each picture
-- **Test cases that must exist**: the corners and the centre of the page map to the CSS corners and centre at 390, 820 and 1280 wide, at `pageScaleFactor` 1 and 0.325, in areas that are larger, narrower and flatter than the page; a press outside is not sent; the wheel sign; `a` becomes a key event, `日本語` an `Insert`; a composition sends nothing; of ten frames put while the decoder is busy, at most two are decoded; the surface is told to hide while a menu overlaps the page.
+- **Test cases that must exist**: the corners and the centre of the page map to the CSS corners and centre at 390, 820 and 1280 wide, at `pageScaleFactor` 1 and 0.325, in areas that are larger, narrower and flatter than the page; a press outside is not sent; the wheel sign; `a` becomes a key event, `日本語` an `Insert`; `KeyDown` of Space and its `Text` make one `InputEvent::Key` together, and Ctrl+Space makes one; a composition sends nothing; of ten frames put while the decoder is busy, at most two are decoded; the surface is told to hide while a menu overlaps the page.
 
 ### 3.6 wp-feedback
 
 - **Covers**: AC4 (its view), AC5, AC7.
 - **Prerequisites**: wp-foundation.
 - **Files**: `widgets/web-preview/src/feedback/prompt.rs`, `widgets/web-preview/src/feedback/annotate.rs`, `widgets/web-preview/src/feedback/send.rs`, `widgets/web-preview/src/ui/debug.rs`, `widgets/web-preview/src/ui/feedback.rs`
+  - `crates/noa-ipc/src/protocol.rs`, `crates/noa-ipc/src/backend.rs`, `crates/noa-ipc/src/server.rs`, `crates/noa-ipc/src/client.rs`, `crates/noa-ipc/src/lib.rs`, `crates/noa-ipc/tests/input_seq_tests.rs`
+  - `crates/noa-app/src/ipc_bridge.rs`, `crates/noa-app/src/app/ipc.rs`, `crates/noa-app/src/io_thread/input_queue.rs`
+  - `docs/api/noa-server-protocol.md`
 - **Steps**:
   1. `annotate`: outlines with a light and a dark edge, so they show on any page, and a numbered badge with built-in bitmap digits. The rectangle is scaled by `image.width / css_width` and clipped to the image.
-  2. `prompt`: 1.10. Japanese text. One section per frozen frame with URL, viewport and the absolute path of its screenshot, then one numbered entry per annotation. Over the limit, HTML is shortened first, then styles; comments are never shortened.
-  3. `send`: 1.10, behind a private trait, so that the order of the checks is tested without Noa. `Courier` runs on a thread of its own. The endpoint comes from the config, as `endpoint` in `widgets/verify/src/live/ipc.rs` reads it.
-  4. `ui/debug`: コンソール, ネットワーク, 要素. Tables with a text filter, a level choice and 失敗のみ; the detail of the selected row; rows keep their selection when new entries arrive.
-  5. `ui/feedback`: the list with edit and delete, the prompt in an editable text area, the pane menu (panes of this worktree first, each unusable one with its reason), 送信 and コピー. The `Courier` starts when the person first opens the pane menu, never in a demo.
+  2. `prompt`: 1.10. Japanese text. One section per frozen frame with URL, viewport and the absolute path of its screenshot, then one numbered entry per annotation. The limit as in 1.10.
+  3. `noa-ipc` and `noa-app`: the input number of 1.10 with the signatures of 2.3. `noa.getInputSeq` and `expectInputSeq` get their lines in `docs/api/noa-server-protocol.md`, where `noa.sendText` is described.
+  4. `send`: 1.10, behind a private trait, so that the order of the checks is tested without Noa. `Courier` runs on a thread of its own. The endpoint comes from the config, as `endpoint` in `widgets/verify/src/live/ipc.rs` reads it.
+  5. `ui/debug`: コンソール, ネットワーク, 要素. Tables with a text filter, a level choice and 失敗のみ; the detail of the selected row; rows keep their selection when new entries arrive.
+  6. `ui/feedback`: the list with edit and delete, the prompt in an editable text area or the reason there is none, 送信 disabled while the edited text is over `MAX_PROMPT_BYTES`, the pane menu (panes of this worktree first, each unusable one with its reason), 送信 and コピー. The `Courier` starts when the person first opens the pane menu, never in a demo.
 - **Acceptance**:
-  - `ran feedback::prompt 10`, `ran feedback::annotate 6`, `ran feedback::send 14`
+  - `ran feedback::prompt 11`, `ran feedback::annotate 6`, `ran feedback::send 17`
+  - `test "$(cargo test -p noa-ipc -p noa-app --locked input_seq -- --list | grep -c ': test$')" -ge 8 && cargo test -p noa-ipc -p noa-app --locked input_seq`
+  - `cargo test -p noa-ipc --locked`
   - `ran-ui ui::debug 8`, `ran-ui ui::feedback 8`
   - `cargo run --manifest-path $M --locked --bin web-preview -- --demo=debug --snapshot="$TMPDIR/wp-debug.png"`, and the same with `feedback`; the unit looks at each picture
-- **Test cases that must exist**: HTML with runs of three to ten backticks, with a line that looks like a fence and with bidirectional controls cannot leave its fence; the prompt stays under its limit and says what was shortened; every refusal of 1.10 sends nothing at all; a faint placeholder counts as empty, a typed text and a collapsed paste do not; a failure after the paste is reported as uncertain and not repeated; no request goes out before the button is pressed.
+- **Test cases that must exist**: HTML with runs of three to ten backticks, with a line that looks like a fence and with bidirectional controls cannot leave its fence; the prompt stays under its limit and says what was shortened; 20 comments of 2,000 four-byte characters give `too_large`, and after deletions the rest composes with every comment whole; without a prompt 送信 and コピー do nothing; every refusal of 1.10 sends nothing at all; a faint placeholder counts as empty, a typed text and a collapsed paste do not; input that arrives between the check and the paste stops the paste, and input between the paste and the Enter stops the Enter; a server without `inputSeqV1` and a pane without a number get no paste; a failure after the paste is reported as uncertain and not repeated; no request goes out before the button is pressed. With `input_seq` in their names: a send with an old number writes nothing and one with the current number returns the next; `reserve` and `queue` both raise the number; `noa.sendText` without `expectInputSeq` answers as before; a backend without the two methods refuses.
 
 ### 3.7 wp-join
 
@@ -851,7 +885,7 @@ ran-ui() {
 | AC2 Browser session | wp-browser, wp-session, wp-preview, wp-join | `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup and `file://` refusals | The wording of the failure cards |
 | AC3 Preview | wp-session, wp-preview, wp-join | `ui::geometry`, `ui::preview`, `outbox::`, e2e clicks and frames | The picture is sharp, in place and fluid; resizing, moving between displays of different scale; menus over the page; IME with a real input method |
 | AC4 Debugging | wp-session, wp-feedback, wp-join | `redact::`, `session::`, `ui::debug`, e2e console, failed request and cookie value | The tables are easy to read |
-| AC5 Design feedback | wp-session, wp-preview, wp-feedback, wp-join | `feedback::`, `ui::feedback`, e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft; the look of the marks |
+| AC5 Design feedback | wp-session, wp-preview, wp-feedback, wp-join | `feedback::`, `ui::feedback`, `session::` (freeze), `input_seq` in noa-ipc and noa-app, e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft, and while someone types there; the look of the marks |
 | AC6 Agents from the shell | wp-control, wp-join | `tests/control_cli.rs`, `service::`, skill installation test, e2e through the CLI | An agent follows the skill |
 | AC7 Tests | all | All of the above without Chrome; `tests/e2e.rs` with it | |
 | AC8 Gate | wp-foundation, wp-join | `scripts/verify.sh --full` | |
@@ -875,3 +909,4 @@ The units follow the default. None blocks a start.
 | 9 | Does the CI runner have Chrome? | Not assumed. With a browser the end-to-end test runs there; without one it says so |
 | 10 | Several tabs or sessions in one worktree | One page per worktree |
 | 11 | May the CLI send feedback to a pane? | No. `feedback list --prompt` prints it; sending stays the person's press in the widget |
+| 12 | May `crates/noa-ipc` and `crates/noa-app` gain the input number of 1.10? | Yes. It adds one method, one optional parameter and one capability, and no dependency. No check in the widget alone can keep a prompt off a draft typed at that moment |

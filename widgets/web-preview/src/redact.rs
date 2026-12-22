@@ -21,8 +21,41 @@ const SENSITIVE: &[&str] = &[
 
 const ADDRESS_HEADERS: &[&str] = &[":path", "content-location", "location", "referer"];
 
-const TAG_OPENINGS: &[&str] = &["<", "&lt;"];
-const QUOTES: &[&str] = &["\"", "'", "&quot;", "\\\"", "\\'"];
+const VISIBLE_TYPES: &[&str] = &[
+    "",
+    "button",
+    "checkbox",
+    "color",
+    "date",
+    "datetime-local",
+    "email",
+    "file",
+    "image",
+    "month",
+    "number",
+    "radio",
+    "range",
+    "reset",
+    "search",
+    "submit",
+    "tel",
+    "text",
+    "time",
+    "url",
+    "week",
+];
+
+const NAMED_CHARACTERS: &[(&str, u8)] = &[
+    ("lt", b'<'),
+    ("gt", b'>'),
+    ("quot", b'"'),
+    ("apos", b'\''),
+    ("equals", b'='),
+    ("sol", b'/'),
+    ("tab", b'\t'),
+    ("newline", b'\n'),
+];
+
 const MAX_READS_PER_BYTE: usize = 16;
 
 fn is_sensitive(name: &str) -> bool {
@@ -152,57 +185,224 @@ fn percent_decoded(name: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+#[derive(Clone, Copy, Default)]
+struct Escapes {
+    slashes: u32,
+    percents: u32,
+    references: u32,
+}
+
+impl Escapes {
+    const ANY: Escapes = Escapes {
+        slashes: u32::MAX,
+        percents: u32::MAX,
+        references: u32::MAX,
+    };
+
+    fn within(self, most: Escapes) -> bool {
+        self.slashes <= most.slashes
+            && self.percents <= most.percents
+            && self.references <= most.references
+    }
+}
+
+struct Character {
+    symbol: u8,
+    escapes: Escapes,
+    end: usize,
+}
+
+impl Character {
+    fn is_space(&self) -> bool {
+        self.symbol.is_ascii_whitespace()
+    }
+
+    fn is_quote(&self) -> bool {
+        matches!(self.symbol, b'"' | b'\'')
+    }
+}
+
+fn character(html: &str, at: usize) -> Character {
+    let bytes = html.as_bytes();
+    let slashes = bytes[at..]
+        .iter()
+        .take_while(|&&byte| byte == b'\\')
+        .count();
+    let after = at + slashes;
+    let coded = |digits: usize| {
+        let end = after + 1 + digits;
+        Some((byte_of(html.get(after + 1..end)?, 16)?, end))
+    };
+    let escaped = match (slashes, bytes.get(after)) {
+        (0, Some(b'%')) | (1.., Some(b'x')) => coded(2),
+        (1.., Some(b'u')) => coded(4),
+        (1.., Some(b'n' | b'r' | b't' | b'f')) => Some((b' ', after + 1)),
+        (1.., Some(&symbol @ (b'"' | b'\'' | b'/'))) => Some((symbol, after + 1)),
+        (1.., Some(b'&')) if reference(html, after + 1).is_some_and(|named| named.is_quote()) => {
+            Some((b'&', after + 1))
+        }
+        _ => None,
+    };
+    let read = match escaped {
+        Some((symbol, end)) => Character {
+            symbol,
+            escapes: Escapes {
+                slashes: usize::BITS - slashes.leading_zeros(),
+                percents: u32::from(slashes == 0),
+                references: 0,
+            },
+            end,
+        },
+        None if slashes > 0 => Character {
+            symbol: b'\\',
+            escapes: Escapes::default(),
+            end: after,
+        },
+        None => Character {
+            symbol: bytes.get(at).copied().unwrap_or_default(),
+            escapes: Escapes::default(),
+            end: bytes.len().min(at + 1),
+        },
+    };
+    match (read.symbol == b'&')
+        .then(|| reference(html, read.end))
+        .flatten()
+    {
+        Some(named) => Character {
+            escapes: Escapes {
+                references: named.escapes.references,
+                ..read.escapes
+            },
+            ..named
+        },
+        None => read,
+    }
+}
+
+fn reference(html: &str, start: usize) -> Option<Character> {
+    let mut name = &html[start..];
+    let mut references = 1;
+    while let Some(inner) = name.strip_prefix("amp;") {
+        name = inner;
+        references += 1;
+    }
+    let length = name
+        .bytes()
+        .position(|byte| !(byte.is_ascii_alphanumeric() || byte == b'#'))?;
+    let end = html.len() - name.len() + length + 1;
+    let name = name[length..].starts_with(';').then(|| &name[..length])?;
+    let symbol = match name.strip_prefix('#') {
+        Some(number) => match number.strip_prefix('x') {
+            Some(digits) => byte_of(digits, 16)?,
+            None => byte_of(number, 10)?,
+        },
+        None => NAMED_CHARACTERS
+            .iter()
+            .find_map(|&(known, symbol)| (known == name).then_some(symbol))?,
+    };
+    Some(Character {
+        symbol,
+        escapes: Escapes {
+            references,
+            ..Default::default()
+        },
+        end,
+    })
+}
+
+fn byte_of(digits: &str, radix: u32) -> Option<u8> {
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    u8::try_from(code).ok()
+}
+
 struct Attribute<'a> {
     name: &'a str,
+    first_word: Range<usize>,
     value: Range<usize>,
 }
 
-fn attributes(html: &str, mut at: usize) -> (Vec<Attribute<'_>>, usize) {
-    let bytes = html.as_bytes();
-    let run = |from: usize, stop: &dyn Fn(u8) -> bool| {
-        bytes[from..]
-            .iter()
-            .position(|&byte| stop(byte))
-            .map_or(bytes.len(), |length| from + length)
+fn attributes(
+    html: &str,
+    mut at: usize,
+    tag_escapes: Escapes,
+    quote_escapes: Escapes,
+    least_end: usize,
+) -> (Vec<Attribute<'_>>, usize) {
+    let skip = |mut at: usize, stops: &dyn Fn(&Character) -> bool| {
+        while at < html.len() {
+            let next = character(html, at);
+            if stops(&next) {
+                break;
+            }
+            at = next.end;
+        }
+        at
+    };
+    let ends_word = |next: &Character| next.is_space() || next.symbol == b'>';
+    let ends_tag = |next: &Character| {
+        next.symbol == b'>' && next.escapes.within(tag_escapes) && next.end > least_end
     };
     let mut found = Vec::new();
+    let mut value_end = 0;
     loop {
-        at = run(at, &|byte| !(byte.is_ascii_whitespace() || byte == b'/'));
-        if bytes.get(at).is_none_or(|&byte| byte == b'>') {
+        at = skip(at, &|next| {
+            ends_tag(next) || !(ends_word(next) || next.symbol == b'/')
+        });
+        let first = character(html, at);
+        if at == html.len() || ends_tag(&first) {
             return (found, at);
         }
-        let name_end = run(at + 1, &|byte| {
-            byte.is_ascii_whitespace() || matches!(byte, b'=' | b'>' | b'/')
+        let name_end = skip(first.end, &|next| {
+            ends_word(next) || matches!(next.symbol, b'=' | b'/')
         });
         let name = &html[at..name_end];
-        let equals = run(name_end, &|byte| !byte.is_ascii_whitespace());
-        if bytes.get(equals) != Some(&b'=') {
+        let equals = character(html, skip(name_end, &|next| !next.is_space()));
+        if equals.symbol != b'=' {
             found.push(Attribute {
                 name,
+                first_word: name_end..name_end,
                 value: name_end..name_end,
             });
             at = name_end;
             continue;
         }
-        let start = run(equals + 1, &|byte| !byte.is_ascii_whitespace());
-        let quote = QUOTES
-            .iter()
-            .find(|quote| html[start..].starts_with(**quote));
-        let (value, next) = match quote {
-            Some(quote) => {
-                let start = start + quote.len();
-                match html[start..].find(quote) {
-                    Some(length) => (start..start + length, start + length + quote.len()),
-                    None => (start..html.len(), html.len()),
-                }
+        let mut start = skip(equals.end, &|next| !next.is_space());
+        let quote = character(html, start);
+        let mark = quote.is_quote().then(|| &html[start..quote.end]);
+        if let Some(mark) = mark
+            && quote.escapes.within(quote_escapes)
+        {
+            start = quote.end;
+            let end = html[start..]
+                .find(mark)
+                .map_or(html.len(), |length| start + length);
+            found.push(Attribute {
+                name,
+                first_word: start..end,
+                value: start..end,
+            });
+            at = html.len().min(end + mark.len());
+            continue;
+        }
+        at = skip(start, &ends_word);
+        if value_end < start {
+            value_end = skip(start, &|next| {
+                ends_word(next) && next.escapes.within(tag_escapes)
+            });
+        }
+        let without_quotes = |end: usize| match mark {
+            Some(mark) if end > start => {
+                let value = &html[quote.end..end];
+                let length = value.strip_suffix(mark).unwrap_or(value).len();
+                quote.end..quote.end + length
             }
-            None => {
-                let end = run(start, &|byte| byte.is_ascii_whitespace() || byte == b'>');
-                (start..end, end)
-            }
+            _ => start..end,
         };
-        found.push(Attribute { name, value });
-        at = next;
+        found.push(Attribute {
+            name,
+            first_word: without_quotes(at),
+            value: without_quotes(value_end),
+        });
     }
 }
 
@@ -211,31 +411,38 @@ fn secret_values(html: &str) -> Vec<Range<usize>> {
     let html = html.to_ascii_lowercase();
     let mut secret = Vec::new();
     let mut unread = html.len().saturating_mul(MAX_READS_PER_BYTE);
-    for (name_start, _) in html.match_indices(NAME) {
-        let name_end = name_start + NAME.len();
-        let is_input = TAG_OPENINGS
-            .iter()
-            .any(|opening| html[..name_start].ends_with(opening))
-            && html[name_end..]
-                .bytes()
-                .next()
-                .is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'));
-        if !is_input {
+    let mut at = 0;
+    while let Some(length) = html[at..].find(['<', '&', '\\', '%']) {
+        let opening = character(&html, at + length);
+        at = opening.end;
+        if opening.symbol != b'<' || !html[at..].starts_with(NAME) {
             continue;
         }
-        let (attributes, end) = attributes(&html, name_end);
-        if attributes.iter().any(|attribute| {
-            attribute.name == "type"
-                && matches!(&html[attribute.value.clone()], "password" | "hidden")
-        }) {
-            secret.extend(
-                attributes
-                    .into_iter()
-                    .filter(|attribute| attribute.name == "value" && !attribute.value.is_empty())
-                    .map(|attribute| attribute.value),
-            );
+        let name_end = at + NAME.len();
+        let after = character(&html, name_end);
+        if name_end < html.len() && !after.is_space() && !matches!(after.symbol, b'/' | b'>') {
+            continue;
         }
-        unread = unread.saturating_sub(end - name_end);
+        let mut tag_end = name_end;
+        for quote_escapes in [Escapes::ANY, opening.escapes] {
+            let (attributes, end) =
+                attributes(&html, name_end, opening.escapes, quote_escapes, tag_end);
+            tag_end = end;
+            if attributes.iter().any(|attribute| {
+                attribute.name == "type"
+                    && !VISIBLE_TYPES.contains(&&html[attribute.first_word.clone()])
+            }) {
+                secret.extend(
+                    attributes
+                        .into_iter()
+                        .filter(|attribute| {
+                            attribute.name == "value" && !attribute.value.is_empty()
+                        })
+                        .map(|attribute| attribute.value),
+                );
+            }
+            unread = unread.saturating_sub(end - name_end);
+        }
         if unread == 0 {
             secret.push(name_end..html.len());
             break;
@@ -526,6 +733,101 @@ mod tests {
     }
 
     #[test]
+    fn an_escaped_input_ends_at_its_own_escaped_bracket() {
+        for kind in ["hidden", "password"] {
+            for value in ["value=dummy", "value=&quot;dummy&quot;"] {
+                for attributes in [
+                    format!("{value} type={kind}"),
+                    format!("type={kind} {value}"),
+                    format!("{value} type={kind} disabled"),
+                ] {
+                    let page = |attributes: &str| {
+                        format!(
+                            r#"<iframe srcdoc="&lt;input {attributes}&gt;&lt;p title=x&gt;value=shown&lt;/p&gt;"></iframe><p>text</p>"#
+                        )
+                    };
+                    assert_eq!(
+                        html(&page(&attributes)),
+                        page(&attributes.replace("dummy", HIDDEN))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_input_loses_its_value_however_its_tag_is_escaped() {
+        for (raw, shown) in [
+            (
+                r#"<iframe srcdoc="&lt;iframe srcdoc=&quot;&amp;lt;input value=dummy type=hidden&amp;gt;&amp;lt;p&amp;gt;&quot;&gt;"></iframe>"#,
+                r#"<iframe srcdoc="&lt;iframe srcdoc=&quot;&amp;lt;input value=[非表示] type=hidden&amp;gt;&amp;lt;p&amp;gt;&quot;&gt;"></iframe>"#,
+            ),
+            (
+                r#"<iframe srcdoc="&#60;input value=&#x22;my dummy&#x22;&#10;type=hidden&#62;text"></iframe>"#,
+                r#"<iframe srcdoc="&#60;input value=&#x22;[非表示]&#x22;&#10;type=hidden&#62;text"></iframe>"#,
+            ),
+            (
+                r#"<div data-props="{&quot;html&quot;:&quot;&lt;input value=\&quot;my dummy\&quot; type=\&quot;hidden\&quot;&gt;text&quot;}"></div>"#,
+                r#"<div data-props="{&quot;html&quot;:&quot;&lt;input value=\&quot;[非表示]\&quot; type=\&quot;hidden\&quot;&gt;text&quot;}"></div>"#,
+            ),
+            (
+                r#"<script>{"html":"\u003cinput\n value\u003d\"my dummy\"\n type\u003d\"hidden\"\u003etext"}</script>"#,
+                r#"<script>{"html":"\u003cinput\n value\u003d\"[非表示]\"\n type\u003d\"hidden\"\u003etext"}</script>"#,
+            ),
+            (
+                r#"<script>const t = "<input\n value=dummy\n type=hidden\n>text";</script>"#,
+                r#"<script>const t = "<input\n value=[非表示] type=hidden\n>text";</script>"#,
+            ),
+            (
+                r#"<iframe src="data:text/html,%3Cinput%20value=%22my%20dummy%22%20type=hidden%3Etext"></iframe>"#,
+                r#"<iframe src="data:text/html,%3Cinput%20value=%22[非表示]%22%20type=hidden%3Etext"></iframe>"#,
+            ),
+        ] {
+            assert_eq!(html(raw), shown);
+        }
+    }
+
+    #[test]
+    fn an_escape_inside_a_value_neither_ends_the_tag_nor_the_value() {
+        for (raw, shown) in [
+            (
+                r#"<iframe srcdoc="&lt;input value=a&amp;gt;dummy type=hidden&gt;"></iframe>"#,
+                r#"<iframe srcdoc="&lt;input value=[非表示] type=hidden&gt;"></iframe>"#,
+            ),
+            (
+                r#"<iframe srcdoc="&lt;input value=&amp;quot;dummy type=hidden&gt;text"></iframe>"#,
+                r#"<iframe srcdoc="&lt;input value=&amp;quot;[非表示] type=hidden&gt;text"></iframe>"#,
+            ),
+            (
+                r#"<iframe srcdoc="&lt;input value=C:\new%20dummy type=hidden&gt;text"></iframe>"#,
+                r#"<iframe srcdoc="&lt;input value=[非表示] type=hidden&gt;text"></iframe>"#,
+            ),
+            (
+                r#"<input value=C:\new%20dummy type=hidden>text"#,
+                r#"<input value=[非表示] type=hidden>text"#,
+            ),
+            (
+                r#"<script>const t = "<input title=\"a > b\" value=&quot;dummy type=hidden>";</script>"#,
+                r#"<script>const t = "<input title=\"a > b\" value=&quot;[非表示] type=hidden>";</script>"#,
+            ),
+            (
+                r#"<input value=%22dummy type=hidden>text"#,
+                r#"<input value=%22[非表示] type=hidden>text"#,
+            ),
+        ] {
+            assert_eq!(html(raw), shown);
+        }
+    }
+
+    #[test]
+    fn a_type_that_is_not_known_to_be_visible_hides_the_value() {
+        for kind in ["${kind}", "hid&#100;en", "'hidden", "hidden/"] {
+            let shown = html(&format!("<input value=dummy type={kind}>"));
+            assert!(!shown.contains("dummy"), "{shown}");
+        }
+    }
+
+    #[test]
     fn tags_inside_one_another_without_an_end_are_read_a_bounded_number_of_times() {
         let shown = html(&format!(
             r#"{}type="hidden" value="dummy">"#,
@@ -543,6 +845,9 @@ mod tests {
             r#"<input type="hidden" value="">"#,
             r#"<button type="hidden" value="x">送信</button>"#,
             r#"<input-field type="hidden" value="x"></input-field>"#,
+            r#"<iframe srcdoc="&lt;input value=x type=text&gt;&lt;input type=&quot;email&quot; value=&quot;x&quot;&gt;"></iframe>"#,
+            r#"<iframe srcdoc="<input type=&quot;text&quot; value=&quot;a b&quot;>"></iframe>"#,
+            r#"<script>const t = "<input type=\"text\" value=\"a b\">";</script>"#,
             "a < b <",
             "",
         ] {

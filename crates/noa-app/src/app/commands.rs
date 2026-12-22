@@ -250,6 +250,9 @@ impl App {
             AppCommand::OpenRepoBrowser => {
                 self.open_helper_program(crate::helper_program::REPO_BROWSER)
             }
+            AppCommand::OpenWebPreview => {
+                self.open_helper_program(crate::helper_program::WEB_PREVIEW)
+            }
             AppCommand::OpenDiscussion => {
                 self.open_helper_program(crate::helper_program::DISCUSSION)
             }

@@ -412,6 +412,12 @@ impl MacosMenu {
                     None,
                 ),
                 &MenuItem::with_id(
+                    AppCommand::OpenWebPreview.menu_id(),
+                    "Web Preview",
+                    true,
+                    None,
+                ),
+                &MenuItem::with_id(
                     AppCommand::OpenDiscussion.menu_id(),
                     "Discussion",
                     true,

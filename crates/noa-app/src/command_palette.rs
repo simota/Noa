@@ -131,6 +131,7 @@ pub(crate) fn command_palette_title(command: AppCommand) -> &'static str {
         AppCommand::ToggleEmber => "Toggle Ember in Menu Bar",
         AppCommand::OpenAgentDashboard => "Open Agent Dashboard",
         AppCommand::OpenRepoBrowser => "Open Repo Browser",
+        AppCommand::OpenWebPreview => "Open Web Preview",
         AppCommand::OpenDiscussion => "Open Discussion",
         AppCommand::OpenCompetition => "Open Competition",
         AppCommand::OpenReview => "Open Review",
@@ -284,6 +285,9 @@ pub(crate) fn command_palette_description(command: AppCommand) -> &'static str {
         AppCommand::OpenRepoBrowser => {
             "リポジトリ ブランチ 作業ツリー 変更. Review each worktree's changed files and diffs next to its panes, in a window of their own."
         }
+        AppCommand::OpenWebPreview => {
+            "ウェブ プレビュー ブラウザ 表示確認 デザイン. Preview a web page, inspect its console, network and elements, and turn visual feedback into a prompt for an agent, in a window of its own."
+        }
         AppCommand::OpenDiscussion => {
             "議論 相談 ディスカッション. Hold a moderated discussion between agents running in Noa's panes, in a window of its own."
         }
@@ -420,6 +424,7 @@ pub(crate) fn command_palette_keywords_ja(command: AppCommand) -> &'static str {
         AppCommand::ToggleEmber => "エンバー メニューバー",
         AppCommand::OpenAgentDashboard => "エージェント ダッシュボード 状況",
         AppCommand::OpenRepoBrowser => "リポジトリ ブランチ 変更",
+        AppCommand::OpenWebPreview => "ウェブ プレビュー ブラウザ 表示確認 デザイン",
         AppCommand::OpenDiscussion => "議論 相談",
         AppCommand::OpenCompetition => "比較 コンペ",
         AppCommand::OpenReview => "レビュー",
@@ -537,6 +542,7 @@ pub(crate) fn command_palette_entries() -> &'static [AppCommand] {
         AppCommand::ToggleEmber,
         AppCommand::OpenAgentDashboard,
         AppCommand::OpenRepoBrowser,
+        AppCommand::OpenWebPreview,
         AppCommand::OpenDiscussion,
         AppCommand::OpenCompetition,
         AppCommand::OpenReview,
@@ -936,6 +942,7 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::ToggleFullscreen
         | AppCommand::ToggleProcessMonitor
         | AppCommand::OpenRepoBrowser
+        | AppCommand::OpenWebPreview
         | AppCommand::OpenWidgetHost
         | AppCommand::OpenWidgetSettings => CommandCategory::View,
         AppCommand::NextNotification
@@ -1406,6 +1413,7 @@ mod tests {
             AppCommand::ToggleEmber,
             AppCommand::OpenAgentDashboard,
             AppCommand::OpenRepoBrowser,
+            AppCommand::OpenWebPreview,
             AppCommand::OpenDiscussion,
             AppCommand::OpenCompetition,
             AppCommand::OpenReview,
@@ -2137,6 +2145,18 @@ mod widget_discovery_tests {
                 command_palette_matches(&default_palette_entries(), query)
                     .iter()
                     .any(|m| m.command == expected),
+                "{query}"
+            );
+        }
+    }
+    #[test]
+    fn web_preview_is_found_by_each_of_its_japanese_words() {
+        for query in ["プレビュー", "ウェブ", "ブラウザ", "表示確認", "デザイン"]
+        {
+            assert!(
+                command_palette_matches(&default_palette_entries(), query)
+                    .iter()
+                    .any(|m| m.command == AppCommand::OpenWebPreview),
                 "{query}"
             );
         }

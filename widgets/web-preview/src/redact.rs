@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::limits::MAX_TEXT_CHARS;
 use crate::model::Header;
 
@@ -18,6 +20,10 @@ const SENSITIVE: &[&str] = &[
 ];
 
 const ADDRESS_HEADERS: &[&str] = &[":path", "content-location", "location", "referer"];
+
+const TAG_OPENINGS: &[&str] = &["<", "&lt;"];
+const QUOTES: &[&str] = &["\"", "'", "&quot;", "\\\"", "\\'"];
+const MAX_READS_PER_BYTE: usize = 16;
 
 fn is_sensitive(name: &str) -> bool {
     let name = name.to_ascii_lowercase().replace('_', "-");
@@ -146,12 +152,12 @@ fn percent_decoded(name: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-struct Attribute {
-    name: String,
-    value: std::ops::Range<usize>,
+struct Attribute<'a> {
+    name: &'a str,
+    value: Range<usize>,
 }
 
-fn attributes(html: &str, mut at: usize) -> (Vec<Attribute>, usize) {
+fn attributes(html: &str, mut at: usize) -> (Vec<Attribute<'_>>, usize) {
     let bytes = html.as_bytes();
     let run = |from: usize, stop: &dyn Fn(u8) -> bool| {
         bytes[from..]
@@ -168,7 +174,7 @@ fn attributes(html: &str, mut at: usize) -> (Vec<Attribute>, usize) {
         let name_end = run(at + 1, &|byte| {
             byte.is_ascii_whitespace() || matches!(byte, b'=' | b'>' | b'/')
         });
-        let name = html[at..name_end].to_ascii_lowercase();
+        let name = &html[at..name_end];
         let equals = run(name_end, &|byte| !byte.is_ascii_whitespace());
         if bytes.get(equals) != Some(&b'=') {
             found.push(Attribute {
@@ -179,12 +185,18 @@ fn attributes(html: &str, mut at: usize) -> (Vec<Attribute>, usize) {
             continue;
         }
         let start = run(equals + 1, &|byte| !byte.is_ascii_whitespace());
-        let (value, next) = match bytes.get(start) {
-            Some(&quote @ (b'"' | b'\'')) => {
-                let end = run(start + 1, &|byte| byte == quote);
-                (start + 1..end, (end + 1).min(bytes.len()))
+        let quote = QUOTES
+            .iter()
+            .find(|quote| html[start..].starts_with(**quote));
+        let (value, next) = match quote {
+            Some(quote) => {
+                let start = start + quote.len();
+                match html[start..].find(quote) {
+                    Some(length) => (start..start + length, start + length + quote.len()),
+                    None => (start..html.len(), html.len()),
+                }
             }
-            _ => {
+            None => {
                 let end = run(start, &|byte| byte.is_ascii_whitespace() || byte == b'>');
                 (start..end, end)
             }
@@ -194,39 +206,54 @@ fn attributes(html: &str, mut at: usize) -> (Vec<Attribute>, usize) {
     }
 }
 
-pub fn html(raw: &str) -> String {
-    const INPUT: &[u8] = b"<input";
-    let bytes = raw.as_bytes();
-    let mut shown = String::with_capacity(raw.len());
-    let mut copied = 0;
-    let mut at = 0;
-    while let Some(found) = raw[at..].find('<').map(|offset| at + offset) {
-        let name_end = found + INPUT.len();
-        let is_input = bytes
-            .get(found..name_end)
-            .is_some_and(|name| name.eq_ignore_ascii_case(INPUT))
-            && bytes
-                .get(name_end)
-                .is_none_or(|&byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'));
+fn secret_values(html: &str) -> Vec<Range<usize>> {
+    const NAME: &str = "input";
+    let html = html.to_ascii_lowercase();
+    let mut secret = Vec::new();
+    let mut unread = html.len().saturating_mul(MAX_READS_PER_BYTE);
+    for (name_start, _) in html.match_indices(NAME) {
+        let name_end = name_start + NAME.len();
+        let is_input = TAG_OPENINGS
+            .iter()
+            .any(|opening| html[..name_start].ends_with(opening))
+            && html[name_end..]
+                .bytes()
+                .next()
+                .is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'));
         if !is_input {
-            at = found + 1;
             continue;
         }
-        let (attributes, end) = attributes(raw, name_end);
-        let is_secret = attributes.iter().any(|attribute| {
+        let (attributes, end) = attributes(&html, name_end);
+        if attributes.iter().any(|attribute| {
             attribute.name == "type"
-                && ["password", "hidden"]
-                    .iter()
-                    .any(|kind| raw[attribute.value.clone()].eq_ignore_ascii_case(kind))
-        });
-        for attribute in attributes {
-            if is_secret && attribute.name == "value" && !attribute.value.is_empty() {
-                shown.push_str(&raw[copied..attribute.value.start]);
-                shown.push_str(HIDDEN);
-                copied = attribute.value.end;
-            }
+                && matches!(&html[attribute.value.clone()], "password" | "hidden")
+        }) {
+            secret.extend(
+                attributes
+                    .into_iter()
+                    .filter(|attribute| attribute.name == "value" && !attribute.value.is_empty())
+                    .map(|attribute| attribute.value),
+            );
         }
-        at = end;
+        unread = unread.saturating_sub(end - name_end);
+        if unread == 0 {
+            secret.push(name_end..html.len());
+            break;
+        }
+    }
+    secret.sort_by_key(|value| value.start);
+    secret
+}
+
+pub fn html(raw: &str) -> String {
+    let mut shown = String::with_capacity(raw.len());
+    let mut copied = 0;
+    for value in secret_values(raw) {
+        if value.start >= copied {
+            shown.push_str(&raw[copied..value.start]);
+            shown.push_str(HIDDEN);
+        }
+        copied = copied.max(value.end);
     }
     shown.push_str(&raw[copied..]);
     shown
@@ -445,6 +472,67 @@ mod tests {
         ] {
             assert_eq!(html(raw), shown);
         }
+    }
+
+    #[test]
+    fn an_input_loses_its_value_whatever_text_stands_before_it() {
+        for kind in ["hidden", "password"] {
+            let input = format!(r#"<input type="{kind}" value="dummy">"#);
+            for before in [
+                r#"<script>const template = '<input value="';</script>"#,
+                r#"<script>const template = "<input value='";</script>"#,
+                r#"<script>const template = '<input type="text" value="';</script>"#,
+                r#"<script><!-- <script> </script> <input value=" --></script>"#,
+                r#"<!-- <input value=" -->"#,
+                r#"<style>/* <input value=" */</style>"#,
+                r#"<p title='<input value="'>"#,
+                r#"<input value="a" placeholder='<input value="'>"#,
+                "<input <input value='",
+            ] {
+                assert_eq!(
+                    html(&format!("<div>{before}{input}</div>")),
+                    format!("<div>{before}{}</div>", input.replace("dummy", HIDDEN)),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tag_cut_off_inside_a_script_hides_too_much_rather_than_too_little() {
+        for kind in ["hidden", "password"] {
+            let shown = html(&format!(
+                r#"<script>const t = '<input type="{kind}" value="';</script><input type="{kind}" value="dummy"><p>text</p>"#
+            ));
+            assert!(!shown.contains("dummy"), "{shown}");
+            assert!(shown.starts_with("<script>const t = '<input"), "{shown}");
+            assert!(shown.ends_with("<p>text</p>"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn an_input_written_inside_an_attribute_or_a_script_loses_its_value() {
+        for raw in [
+            r#"<iframe srcdoc="<input type=&quot;hidden&quot; value=&quot;dummy&quot;>"></iframe>"#,
+            r#"<iframe srcdoc="&lt;input type=&quot;password&quot; value=&quot;dummy&quot;&gt;"></iframe>"#,
+            r#"<iframe srcdoc="&lt;input type=hidden value=dummy&gt;"></iframe>"#,
+            r#"<script>const t = "<input type=\"hidden\" value=\"dummy\">";</script>"#,
+            r#"<script>const t = '<input type="hidden" value="dummy">';</script>"#,
+            r#"<!-- <input type="hidden" value="dummy"> -->"#,
+        ] {
+            let shown = html(raw);
+            assert!(!shown.contains("dummy"), "{shown}");
+            assert!(shown.contains(HIDDEN), "{shown}");
+        }
+    }
+
+    #[test]
+    fn tags_inside_one_another_without_an_end_are_read_a_bounded_number_of_times() {
+        let shown = html(&format!(
+            r#"{}type="hidden" value="dummy">"#,
+            "<input ".repeat(200_000)
+        ));
+        assert!(!shown.contains("dummy"));
+        assert!(shown.starts_with("<input <input "));
     }
 
     #[test]

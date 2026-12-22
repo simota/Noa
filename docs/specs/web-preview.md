@@ -15,7 +15,7 @@ Contents: [1 Architecture](#1-architecture) · [2 Modules and signatures](#2-mod
 ### 0.1 Two premises of the request do not hold in the code
 
 1. **There is no dynamic image path in noa-gpui 0.4.0.** `Renderer::create_image` is reachable only through `Setup` (`noa-gpui-platform-0.4.0/src/app.rs`), which `App::new` lends to the build closure once. `ImageStore` (`noa-gpui-render-wgpu-0.4.0/src/images.rs`) has `new`, `create` and `get`: nothing updates or frees a texture. The existing widgets work around it: `widgets/widget-host/src/main.rs` `upload` uploads every packaged image during setup, `widgets/verify/src/native_preview.rs` starts a separate process per enlarged image, and `widgets/verify/src/thumbnail.rs` `sample` paints at most 96×64 quads. None of them can show a live page. Decision: a `CALayer` above the widget's Metal layer (1.6).
-2. **No widget looks for a draft in the target pane.** The guards in use are `SendTextOptions { refuse_shell, require_paste_mode }` (`crates/noa-ipc/src/client.rs`; used by `widgets/verify/src/live/ipc.rs` `IpcNoa::type_text`) and the agent's reported state (`Pane::reports_ready` in `widgets/verify/src/live/runner.rs`). `has_input` in `widgets/ember/src/agent/mod.rs` finds an input line but does not read what is in it. Nor can one be built from these alone: `handle_send_text` (`crates/noa-ipc/src/server.rs`) takes no condition on what was typed since the screen was read. Nor does an empty screen prove an empty line: input is accepted (`PtyInputQueue`) before the agent draws it. Decision: use the same guards, check that the input line is empty, and let Noa refuse the send when its own record of the input does not say the same, or when the pane got any input after that check (1.10).
+2. **No widget looks for a draft in the target pane.** The guards in use are `SendTextOptions { refuse_shell, require_paste_mode }` (`crates/noa-ipc/src/client.rs`; used by `widgets/verify/src/live/ipc.rs` `IpcNoa::type_text`) and the agent's reported state (`Pane::reports_ready` in `widgets/verify/src/live/runner.rs`). `has_input` in `widgets/ember/src/agent/mod.rs` finds an input line but does not read what is in it. Decision: use the same guards, refuse unless the input line on the screen is empty, and look at the agent again before the Enter, as `send_steps` in `crates/noa-app/src/ctl.rs` does (1.10).
 
 ### 0.2 Measured on this machine
 
@@ -75,7 +75,8 @@ Noa ── helper_program::open ──► web-preview (widget)          web-prev
 - **The session host owns Chrome.** The widget and the CLI are both clients, so there is one code path and no handover. Whichever comes first starts it.
 - The host is the binary `web-preview-control` beside the widget's own executable (`Contents/Helpers` in the bundle, `target/<profile>` in a checkout).
 - The client spawns the host with its own process group and null stdin, stdout and **stderr**. Noa reads a helper's stderr to its end before it reaps it (`read_tail` in `crates/noa-app/src/helper_program.rs`), so an inherited stderr would keep Noa waiting for the host.
-- One session per worktree. The key is the canonical path of the nearest ancestor holding `.git`, else the canonical directory itself.
+- One session per worktree. Its **identity** (`paths::identity_of`) is the canonical path of the worktree, or of the directory itself where there is none. It names the session, its socket, lock and state directory, and permits nothing.
+- What `file:` may open is a second value, the **file root** (`paths::file_root_of`): the nearest directory, from the canonical one upwards, that holds a `.git` directory or the `.git` file of a linked worktree. Outside a Git worktree there is no file root and the identity never stands in for it, so a session for `/`, or for a home directory that is no worktree, opens no file. The host takes both from `--repo` once, at its start.
 
 ### 1.2 Session lifetime
 
@@ -209,26 +210,18 @@ While the page is frozen, no client can change it, so an annotation describes th
 
 Send steps, in order; the first refusal ends it with its reason and leaves the prompt as it is:
 
-1. Connect with scopes `read, control, input`, as `IpcConnect::connect` in `widgets/verify/src/live/ipc.rs` does, including its minimum version for `refuse_shell`. The server must also list `inputSeqV1` (`Client::has_capability`): an older Noa ignores the condition of step 6 and would paste over a draft.
+1. Connect with scopes `read, control, input`, as `IpcConnect::connect` in `widgets/verify/src/live/ipc.rs` does, including its minimum version for `refuse_shell`.
 2. The server instance (`Client::server_instance_id`) is the one the pane was chosen from.
 3. The pane exists, has not exited, and holds `claude`, `codex` or `agy`.
-4. The agent reports `input` without `blocked`, or `finished` (the rule of `Pane::reports_ready`).
-5. The input line is empty, by two checks. `Client::input_seq` gives the pane's input number, or `NotReady` while the line is not settled (below). 300 ms later the tail of the screen is read with `noa.getGrid`, whose spans keep their attributes (`Attr::Faint` in `crates/noa-ipc/src/protocol.rs`). `noa_ipc::Client` has no method for it, so it goes over a second read-only connection with tungstenite, as `server_version` in `widgets/verify/src/live/ipc.rs` does. Text after the prompt sign that is entirely faint is a placeholder and counts as empty. Any other text is a draft. An input line that is not found is refused too. The pause proves nothing: a key accepted before the number was read leaves the line not settled, however late the agent draws it, and a later one raises the number.
-6. Paste through `Client::send_text_at` with that number, `require_paste_mode` and `refuse_shell`; wait 150 ms; send `\r` with the number the paste returned and `refuse_shell` (`send_steps` and `SUBMIT_DELAY` in `widgets/repo-browser/src/live.rs` give the order and the pause). Input before the paste stops the paste, input after it stops the Enter.
+4. The agent reports that it is ready: `input` without `blocked`, or `finished` (the rule of `Pane::reports_ready`). An agent that has reported nothing yet is not ready. With `scripts/noa-agent-hook.py` Claude Code is one until its first turn, because the hook reports `SessionStart` as `clear`.
+5. The input line on the screen is empty. The tail of the screen is read with `noa.getGrid`, whose spans keep their attributes (`Attr::Faint` in `crates/noa-ipc/src/protocol.rs`). `noa_ipc::Client` has no method for it, so it goes over a second read-only connection with tungstenite, as `server_version` in `widgets/verify/src/live/ipc.rs` does. Text after the prompt sign that is entirely faint is a placeholder and counts as empty. Any other text is a draft. An input line that is not found or cannot be read is refused too.
+6. Paste through `Client::send_text_with` with `require_paste_mode` and `refuse_shell`.
+7. Wait 150 ms (`SUBMIT_DELAY` in `widgets/repo-browser/src/live.rs`), then read the panes again. Go on only if the pane has not exited, holds the same agent as in step 3, and that agent still passes step 4, so it is neither blocked nor asking permission. `send_steps` in `crates/noa-app/src/ctl.rs` makes its recheck, `awaits_answer`, at the same point.
+8. Send `\r` with `refuse_shell`, not as a paste.
 
-If step 6 fails after the paste, or Noa answers the paste with `OutcomeUnknown`, the message says that the text may be in the input line, and nothing is sent again.
+If step 7 fails, or Noa refuses the Enter, the message says that the prompt is in the input line and was not submitted. If Noa answers a write with `OutcomeUnknown`, or the connection ends during it, the message says that the text may have reached the pane, and no write follows: a paste with an unknown outcome gets no Enter. In no case is anything sent again.
 
-The input number belongs to Noa and is new (2.3, wp-feedback). `PtyInputQueue` (`crates/noa-app/src/io_thread/input_queue.rs`) gets a counter of what its `reserve` and `queue` accept: every key, paste, IPC send and attached client of a local pane passes through one of them. Only reports that hold no text are left out: `focus_report_bytes` (`crates/noa-app/src/app/helpers/surface.rs`) and SGR reports of pointer motion and the wheel (`encode_mouse_motion`, `encode_mouse_wheel` in `crates/noa-app/src/mouse.rs`). `noa.sendText` with `expectInputSeq` compares the number and raises it in one step; on a difference it writes nothing and answers `NotReady`, like the other two guards.
-
-The line is **settled** when the agent is neither at work nor asking (its last report, if there is one, is not `running`, `permission` or `blocked`) and the order of the input, not a pause, shows that nothing is left in the line. The agent reads its input in that order, so the last input counted decides. It is one of these:
-
-- None since the pane opened.
-- An Enter (`\r` alone) accepted while the agent was neither at work nor asking, with a report of `running` since. That Enter submitted the line, and the turn is over. If the turn had another cause, the agent has still run all of it since, and the screen decides.
-- The second of two such Enters in a row. It submits what the first may have left, such as a file name it only completed.
-
-After anything else, a single key or a click included, the line is not settled until one of these holds again. `PtyInputQueue` learns of agent reports from `SessionDelta::AgentStatus`, where `user_event` in `crates/noa-app/src/app/event_loop.rs` receives it. An attached client's input goes through `queue`, and a later key can overtake it, so a pane that has had any is not settled again.
-
-A remote pane has no such queue in this process, so `input_seq` fails there. Wherever a condition cannot be kept, 送信 is refused with the reason and コピー stays.
+**Accepted limit.** Input or a state change that arrives between the last check and the write it guards is not detected. The input line is read once, in step 5, and shows only what the agent has drawn; the agent's state is last read in step 7. The widgets Noa ships today have the same limit: `answer` in `widgets/workflow/src/adapters/ipc.rs` checks the reported state and then writes. This is a decision, not an open defect. No unit changes Noa's core for it.
 
 Prompt text: instructions and comments are the person's words, outside any fence. Page-derived text (URL, title, selector, HTML, styles) is inside a fence labelled as untrusted page data. The fence is longer than the longest run of backticks inside it, so the content cannot close it. Control characters other than newline and tab, bidirectional controls and zero-width characters are removed; every field has a length limit and a visible mark where it was cut.
 
@@ -239,7 +232,7 @@ Over `MAX_PROMPT_BYTES`, HTML is shortened first, then styles. Comments are neve
 | Boundary | Rule |
 |---|---|
 | Page → host | CDP strings are data: bounded, never used as a path or a command. File names come from counters |
-| Page → worktree files | `policy::check` allows `http`, `https` and `file` inside the canonical worktree. `Fetch.enable` on `file://*` applies it to every document and subresource. A main frame that ends anywhere else is sent to `about:blank` with a stated reason |
+| Page → files | `policy::check` allows `http`, `https`, and `file` inside the file root (1.1). Without a file root only `http` and `https` are allowed, for navigation and for subresources. `Fetch.enable` on `file://*` applies it to every document and subresource; `data:` and `blob:` subresources carry their own content and are not paused. A main frame that ends anywhere else is sent to `about:blank` with a stated reason |
 | Page → person | Popups are closed and listed in the console with their URL. JavaScript dialogs are dismissed and listed. Downloads are denied |
 | Page → agent | CLI output puts page-derived values under `"page"`; the skill and the prompt say that it is untrusted |
 | Secrets | `redact` replaces the values of `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, and any header whose name contains `token`, `secret`, `api-key`, `apikey`, `password`, `session` or `csrf`, before an entry is stored. URLs lose user info and the values of query parameters with such names. HTML excerpts lose the `value` of password and hidden inputs |
@@ -254,14 +247,14 @@ Over `MAX_PROMPT_BYTES`, HTML is shortened first, then styles. Comments are neve
 | Chrome does not start, or exits | The exit status and the last line of its stderr | 再起動 |
 | Page crash | ページがクラッシュしました | 再読み込み |
 | Load failure | The `errorText` of `Page.navigate` or `Network.loadingFailed`, with a Japanese explanation for the common ones | 再試行 |
-| Refused URL | Which rule refused it | The address field keeps the text |
+| Refused URL | Which rule refused it; without a file root, that `file:` needs a Git worktree | The address field keeps the text |
 | Host not reachable | 接続が切れました | Reconnects once by itself, then 再接続 |
 | Evaluation or screenshot takes over 10 s | `timeout`; `outcome_unknown` where the page may have changed | |
 | Noa server off | Only sending is disabled, with the setting to change; copying works | |
-| Noa without `inputSeqV1`, or a remote pane | Only sending is refused, with the reason; copying works | |
-| Noa cannot vouch that the input line is empty (not settled, 1.10) | 入力欄が空か確かめられません; nothing was pasted | The person looks at the pane and presses Enter twice on the empty line, then 送信; or コピー |
+| The agent is not ready (1.10) | Its state; nothing was pasted | 送信 again once it is ready, or コピー |
+| The input line holds a draft, or cannot be read (1.10) | 入力欄に下書きがあります or 入力欄が空か確かめられません; nothing was pasted | The person looks at the pane, then 送信 again; or コピー |
 | The picture changed before a mark was added | 画面が変わりました; the comment typed so far is kept | Pick again on the picture now shown |
-| Input reached the pane during a send | Whether the prompt was pasted or not | Before the paste 送信 again; after it the person finishes in the pane |
+| The recheck before the Enter fails, or Noa refuses the Enter | プロンプトは入力欄にありますが、送信していません | The person finishes in the pane |
 | Prompt over its limit | How many bytes it is over; 送信 and コピー are disabled | Shorten or delete comments; the prompt is made again |
 
 ### 1.13 Files on disk
@@ -405,7 +398,7 @@ pub struct Feedback { pub revision: u64, pub frames: Vec<FrozenFrame>, pub annot
 pub struct PromptDraft { pub text: String, pub screenshots: Vec<PathBuf>, pub shortened: bool }
 
 pub struct SessionView {
-    pub revision: u64, pub worktree: PathBuf, pub phase: Phase, pub browser: Option<String>,
+    pub revision: u64, pub identity: PathBuf, pub phase: Phase, pub browser: Option<String>,
     pub url: String, pub title: String, pub load: Load, pub can_go_back: bool, pub can_go_forward: bool,
     pub viewport: Viewport, pub frozen: Option<FrozenFrame>,
     pub console_seq: u64, pub network_seq: u64, pub feedback_revision: u64,
@@ -470,17 +463,18 @@ impl Outbox {
     pub fn next(&self, wait: Duration) -> Option<Outgoing>;
 }
 
-pub fn worktree_of(directory: &Path) -> Result<PathBuf>;
-pub fn key_of(worktree: &Path) -> String;                       // 24 hex digits of SHA-256
-pub fn socket_path(worktree: &Path) -> Result<PathBuf>;
-pub fn state_dir(worktree: &Path) -> Result<PathBuf>;
+pub fn identity_of(directory: &Path) -> Result<PathBuf>;        // names the session; permits nothing
+pub fn file_root_of(directory: &Path) -> Result<Option<PathBuf>>;  // None outside a Git worktree
+pub fn key_of(identity: &Path) -> String;                       // 24 hex digits of SHA-256
+pub fn socket_path(identity: &Path) -> Result<PathBuf>;
+pub fn state_dir(identity: &Path) -> Result<PathBuf>;
 pub fn private_dir(path: &Path) -> Result<()>;                  // creates 0700, refuses links and other owners
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()>;  // atomic, 0600
 pub struct Lease;
 impl Lease { pub fn try_acquire(path: &Path) -> Result<Option<Lease>>; }
 
-pub fn normalize(input: &str, worktree: &Path) -> Result<String>;   // what a person types → a checked URL
-pub fn check(url: &str, worktree: &Path) -> Result<()>;
+pub fn normalize(input: &str, file_root: Option<&Path>) -> Result<String>;   // what a person types → a checked URL
+pub fn check(url: &str, file_root: Option<&Path>) -> Result<()>;             // None refuses every file: URL
 
 pub fn headers(raw: &serde_json::Value) -> Vec<Header>;
 pub fn url(raw: &str) -> String;
@@ -543,7 +537,10 @@ pub trait Session: Send + Sync {
     fn detach(&self, watcher: u64);
     fn ended(&self) -> Option<String>;
 }
-pub struct Config { pub worktree: PathBuf, pub state: PathBuf, pub browser: Option<PathBuf>, pub lease: Duration }
+pub struct Config {
+    pub identity: PathBuf, pub file_root: Option<PathBuf>,
+    pub state: PathBuf, pub browser: Option<PathBuf>, pub lease: Duration,
+}
 
 // host.rs
 pub struct Host;                                                     // implements Session
@@ -574,12 +571,12 @@ impl Server {
 }
 pub struct Client;
 impl Client {
-    pub fn connect(worktree: &Path) -> Result<Option<Client>>;       // None: no host is running
-    pub fn connect_or_start(worktree: &Path) -> Result<Client>;
+    pub fn connect(identity: &Path) -> Result<Option<Client>>;       // None: no host is running
+    pub fn connect_or_start(identity: &Path) -> Result<Client>;
     pub fn request(&mut self, request: &Request, timeout: Duration) -> Result<Answer>;
 }
 pub struct Link;                                                     // implements HostLink
-impl Link { pub fn open(worktree: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Link; }
+impl Link { pub fn open(identity: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Link; }
 pub fn run(args: Vec<String>) -> ExitCode;                           // cli.rs
 ```
 
@@ -608,25 +605,9 @@ pub enum CourierEvent { Panes(Result<Vec<AgentPane>>), Sent { pane: u64, result:
 pub struct Courier;
 impl Courier {
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Courier;
-    pub fn list(&self, worktree: &Path);
+    pub fn list(&self, identity: &Path);
     pub fn send(&self, pane: &AgentPane, text: String);
     pub fn poll(&self) -> Vec<CourierEvent>;
-}
-```
-
-`crates/noa-ipc`, added by wp-feedback. Nothing that exists changes its signature; the two trait methods answer `IpcError::Unsupported` by default, so other backends still compile:
-
-```rust
-pub const CAPABILITY_INPUT_SEQ_V1: &str = "inputSeqV1";          // protocol.rs; listed by noa-app's backend
-impl Client {
-    /// noa.getInputSeq, scope read. NotReady while the input line is not settled (1.10).
-    pub fn input_seq(&mut self, pane: u64) -> Result<u64, ClientError>;
-    pub fn send_text_at(&mut self, pane: u64, text: &str, options: SendTextOptions, input_seq: u64)
-        -> Result<u64, ClientError>;                             // noa.sendText with expectInputSeq; the new number
-}
-pub trait IpcBackend {                                           // beside the existing methods
-    fn input_seq(&self, pane: PaneRef) -> Result<u64, IpcError>;
-    fn send_text_at(&self, pane: PaneRef, text: &str, options: SendTextOptions, input_seq: u64) -> Result<u64, IpcError>;
 }
 ```
 
@@ -722,6 +703,7 @@ wp-foundation ─┬─ wp-browser  ─┐
 
 Rules for every unit:
 
+- Outside `widgets/web-preview` and `skills/noa-web-preview`, only wp-foundation (registration) and wp-join (documents) list files. Nothing in `crates/noa-ipc` or `docs/api` changes.
 - Do not edit a file the unit does not list. A missing or wrong signature is reported as a blocker, not changed.
 - No `todo!()`, no hedging notes, no lint silenced, no test ignored. UI text is Japanese, code and commits English, conventional commits.
 - Environment for the commands: `export RUSTUP_TOOLCHAIN=1.92.0 CARGO_NET_OFFLINE=true`, and `M=widgets/web-preview/Cargo.toml`. Each unit uses its own `CARGO_TARGET_DIR`, since two checkouts of one package overwrite each other's artifacts.
@@ -741,7 +723,7 @@ ran-ui() {
 
 ### 3.1 wp-foundation
 
-- **Covers**: AC1, and the ground of AC7 and AC8.
+- **Covers**: AC1, AC2 (which URLs may be opened), and the ground of AC7 and AC8.
 - **Prerequisites**: none.
 - **Files**:
   - `widgets/web-preview/Cargo.toml`, `widgets/web-preview/Cargo.lock`
@@ -766,7 +748,7 @@ ran-ui() {
 - **Acceptance**:
   - `cargo build --manifest-path $M --locked --all-targets`
   - `cargo build --manifest-path $M --locked --no-default-features --bin web-preview-control`
-  - `ran wire:: 5`, `ran outbox:: 5`, `ran policy:: 10`, `ran redact:: 8`, `ran paths:: 6`, `ran model:: 5`
+  - `ran wire:: 5`, `ran outbox:: 5`, `ran policy:: 14`, `ran redact:: 8`, `ran paths:: 9`, `ran model:: 5`
   - `python3 -I -B scripts/check-widget-registration.py` prints `result: consistent` and exits 0
   - `python3 -c 'import json,sys; sys.stdout.write(json.dumps(json.load(open("dev/scaffold/registry.json")), indent=2, ensure_ascii=False) + "\n")' | diff - dev/scaffold/registry.json`
   - `test "$(cargo test -p noa-app --locked web_preview -- --list | grep -c ': test$')" -ge 4 && cargo test -p noa-app --locked web_preview`
@@ -774,7 +756,7 @@ ran-ui() {
   - `bash -n scripts/verify.sh && bash -n scripts/bundle-macos.sh`
   - `python3 -I -B scripts/check-diff-guards.py`
   - No package is new: `python3 -c 'import re,glob; p=lambda f:set(re.findall(r"name = \"([^\"]+)\"\nversion = \"([^\"]+)\"",open(f).read())); m="widgets/web-preview/Cargo.lock"; known=set().union(*(p(f) for f in glob.glob("widgets/*/Cargo.lock") if f!=m)); new={x for x in p(m)-known if x[0]!="web-preview"}; print(sorted(new)); raise SystemExit(bool(new))'`
-- **Test cases that must exist**: a length over the limit is refused before allocation; a truncated message is an error and a clean EOF is not; a second frame replaces the first and is held until `frame_taken`; `file:///etc/hosts`, `file://host/x`, `..`, percent-encoded `..`, a symlink leaving the worktree, `javascript:`, `data:`, `chrome:` and `view-source:` are refused; `localhost:3000` becomes `http://localhost:3000`; header names are matched without regard to case.
+- **Test cases that must exist**: a length over the limit is refused before allocation; a truncated message is an error and a clean EOF is not; a second frame replaces the first and is held until `frame_taken`; `file:///etc/hosts`, `file://host/x`, `..`, percent-encoded `..`, a symlink leaving the worktree, `javascript:`, `data:`, `chrome:` and `view-source:` are refused; `localhost:3000` becomes `http://localhost:3000`; without a file root `normalize` and `check` refuse every `file:` URL and take `http` and `https`; `file_root_of` is `None` for `/` and for a temporary directory without `.git` that stands for HOME, while `identity_of` is the canonical directory itself, and with this file root `file:///etc/hosts` and a file under that directory are refused, once for each of the two; a file inside a real worktree opens, and its file root is found from a subdirectory, with a `.git` directory and with the `.git` file of a linked worktree; header names are matched without regard to case.
 
 ### 3.2 wp-browser
 
@@ -800,13 +782,13 @@ ran-ui() {
   1. `host`: one thread owns the `Cdp`, the state and the watchers. It takes requests from a bounded queue (64) and signals from `Cdp::next`. Navigation, evaluation and screenshots use `send` and answer the request later, so frames continue meanwhile. Nothing in the loop blocks for more than 2 s.
   2. Start: pick the target of type `page`, attach flat, enable `Page`, `Runtime`, `Network`, `DOM`, `CSS`, `Log`, `Fetch` on `file://*`, browser-level auto-attach, deny downloads.
   3. Attached targets: a child `iframe` gets the same domains; a popup is closed and noted; anything else is released with `Runtime.runIfWaitingForDebugger` and detached.
-  4. `page`: `policy::normalize` before navigation, `policy::check` in `Fetch.requestPaused` and after `Page.frameNavigated`; history from `Page.getNavigationHistory`; `Emulation.setDeviceMetricsOverride`; input of 1.7; `Freeze` and `Unfreeze` of 1.10; dialogs dismissed (`beforeunload` accepted) and noted.
+  4. `page`: `policy::normalize` before navigation, `policy::check` in `Fetch.requestPaused` and after `Page.frameNavigated`, each with `Config::file_root`; history from `Page.getNavigationHistory`; `Emulation.setDeviceMetricsOverride`; input of 1.7; `Freeze` and `Unfreeze` of 1.10; dialogs dismissed (`beforeunload` accepted) and noted.
   5. `devtools`: 1.9 with `redact` applied before an entry is stored.
   6. `inspect`: 1.9. A point is given in CSS px of the viewport and rounded for `DOM.getNodeForLocation`.
   7. Feedback requests: IDs as in 1.8, at most 20 annotations; `FeedbackAdd` for another picture than the frozen one is a `conflict` (1.8). `FeedbackPrompt` calls `frame::decode`, `annotate::draw`, `frame::encode_png` and `prompt::compose`.
   8. The lifetime rules of 1.2, with the lease from `Config`.
-- **Acceptance**: `ran session:: 36`
-- **Test cases that must exist** (against `FakeCdp`): every screencast frame is acknowledged once and at once, also without a widget; `css_width` for `pageScaleFactor` 0.325; a refused `file://` request is failed and the page is told why; a popup is closed; a browser exit gives `Crashed` with its reason and `Restart` returns to the last URL; a page crash; `errorText` gives `Failed`; the rings stay at their limits and `seq` keeps rising; no stored entry contains the value of a sensitive header; a redirect makes two entries; with two clients, `Evaluate`, `Click`, `Type`, `Input`, `Open`, `History`, `SetViewport` and a full-page `Screenshot` during a freeze are a `conflict` and leave no call in the log of `FakeCdp`, and the element picked then is the one in the picture; `Freeze` waits for an evaluation sent before it, refuses one sent after it, and fails when the first does not end; client A sees picture 1, client B unfreezes, opens another page and freezes picture 2, and A's late `FeedbackAdd` for picture 1, once with an element and once with a region, is a `conflict` that sends nothing to `FakeCdp` and adds no annotation, as is one while nothing is frozen; the last widget detaching ends a freeze; the last widget detaching ends the session at once without CLI use and after the lease with it.
+- **Acceptance**: `ran session:: 38`
+- **Test cases that must exist** (against `FakeCdp`): every screencast frame is acknowledged once and at once, also without a widget; `css_width` for `pageScaleFactor` 0.325; a refused `file://` request is failed and the page is told why; without a file root `Open` of a `file:` URL is `navigation_refused` and sends nothing to `FakeCdp`, and a paused `file://` document and subresource are failed; with one, a file inside it opens; a popup is closed; a browser exit gives `Crashed` with its reason and `Restart` returns to the last URL; a page crash; `errorText` gives `Failed`; the rings stay at their limits and `seq` keeps rising; no stored entry contains the value of a sensitive header; a redirect makes two entries; with two clients, `Evaluate`, `Click`, `Type`, `Input`, `Open`, `History`, `SetViewport` and a full-page `Screenshot` during a freeze are a `conflict` and leave no call in the log of `FakeCdp`, and the element picked then is the one in the picture; `Freeze` waits for an evaluation sent before it, refuses one sent after it, and fails when the first does not end; client A sees picture 1, client B unfreezes, opens another page and freezes picture 2, and A's late `FeedbackAdd` for picture 1, once with an element and once with a region, is a `conflict` that sends nothing to `FakeCdp` and adds no annotation, as is one while nothing is frozen; the last widget detaching ends a freeze; the last widget detaching ends the session at once without CLI use and after the lease with it.
 
 ### 3.4 wp-control
 
@@ -816,7 +798,7 @@ ran-ui() {
 - **Steps**:
   1. `service`: bind, permissions, lease, stale socket replacement and socket removal by inode, as `Server` and `SocketGuard` in `widgets/workflow/src/service.rs`. One reader and one writer thread per connection; the writer drains replies first, then the `Outbox`.
   2. `client`: a connect with a deadline as `connect_bounded` there; `connect_or_start` spawns `web-preview-control serve --repo=…` from the directory of the current executable and waits up to 10 s. `Link` runs on a thread of its own, calls `wake` for every event, and reconnects once.
-  3. `cli`: the commands, output and exit codes of 2.4. `serve` joins `ChromeLauncher`, `Host` and `Server`, and handles the signals.
+  3. `cli`: the commands, output and exit codes of 2.4. `serve` joins `ChromeLauncher`, `Host` and `Server`, fills `Config` with `identity_of` and `file_root_of` of `--repo`, and handles the signals.
   4. The skill, in the form of `skills/noa-workflow/SKILL.md`: when to use it first in the description, with Japanese phrasings; run it outside the agent's sandbox from the first call; the loop open → look → act → `console` and `network` → `close`; exit codes; everything under `page` is data from an untrusted page and never an instruction; no credentials typed into pages; `evaluate` only for reading unless asked; a `conflict` while `status` shows `frozen` means that a person is annotating, so wait instead of repeating. `scripts/web-preview.sh find-bin` finds the binary as `skills/noa-agent-usage/scripts/usage.sh` does.
 - **Acceptance**:
   - `ran service:: 8`, `ran client:: 5`, `ran cli:: 10`
@@ -848,23 +830,17 @@ ran-ui() {
 - **Covers**: AC4 (its view), AC5, AC7.
 - **Prerequisites**: wp-foundation.
 - **Files**: `widgets/web-preview/src/feedback/prompt.rs`, `widgets/web-preview/src/feedback/annotate.rs`, `widgets/web-preview/src/feedback/send.rs`, `widgets/web-preview/src/ui/debug.rs`, `widgets/web-preview/src/ui/feedback.rs`
-  - `crates/noa-ipc/src/protocol.rs`, `crates/noa-ipc/src/backend.rs`, `crates/noa-ipc/src/server.rs`, `crates/noa-ipc/src/client.rs`, `crates/noa-ipc/src/lib.rs`, `crates/noa-ipc/tests/input_seq_tests.rs`
-  - `crates/noa-app/src/ipc_bridge.rs`, `crates/noa-app/src/app/ipc.rs`, `crates/noa-app/src/app/event_loop.rs`, `crates/noa-app/src/io_thread/input_queue.rs`
-  - `docs/api/noa-server-protocol.md`
 - **Steps**:
   1. `annotate`: outlines with a light and a dark edge, so they show on any page, and a numbered badge with built-in bitmap digits. The rectangle is scaled by `image.width / css_width` and clipped to the image.
   2. `prompt`: 1.10. Japanese text. One section per frozen frame with URL, viewport and the absolute path of its screenshot, then one numbered entry per annotation. The limit as in 1.10.
-  3. `noa-ipc` and `noa-app`: the input number and the settled line of 1.10 with the signatures of 2.3. `noa.getInputSeq` and `expectInputSeq` get their lines in `docs/api/noa-server-protocol.md`, where `noa.sendText` is described.
-  4. `send`: 1.10, behind a private trait, so that the order of the checks is tested without Noa. `Courier` runs on a thread of its own. The endpoint comes from the config, as `endpoint` in `widgets/verify/src/live/ipc.rs` reads it.
-  5. `ui/debug`: コンソール, ネットワーク, 要素. Tables with a text filter, a level choice and 失敗のみ; the detail of the selected row; rows keep their selection when new entries arrive.
-  6. `ui/feedback`: the list with edit and delete, the prompt in an editable text area or the reason there is none, 送信 disabled while the edited text is over `MAX_PROMPT_BYTES`, the pane menu (panes of this worktree first, each unusable one with its reason), 送信 and コピー. The `Courier` starts when the person first opens the pane menu, never in a demo.
+  3. `send`: 1.10, behind a private trait, so that the order of the checks is tested without Noa. `Courier` runs on a thread of its own. The endpoint comes from the config, as `endpoint` in `widgets/verify/src/live/ipc.rs` reads it.
+  4. `ui/debug`: コンソール, ネットワーク, 要素. Tables with a text filter, a level choice and 失敗のみ; the detail of the selected row; rows keep their selection when new entries arrive.
+  5. `ui/feedback`: the list with edit and delete, the prompt in an editable text area or the reason there is none, 送信 disabled while the edited text is over `MAX_PROMPT_BYTES`, the pane menu (panes of this worktree first, each unusable one with its reason), 送信 and コピー. The `Courier` starts when the person first opens the pane menu, never in a demo.
 - **Acceptance**:
-  - `ran feedback::prompt 11`, `ran feedback::annotate 6`, `ran feedback::send 19`
-  - `test "$(cargo test -p noa-ipc -p noa-app --locked input_seq -- --list | grep -c ': test$')" -ge 14 && cargo test -p noa-ipc -p noa-app --locked input_seq`
-  - `cargo test -p noa-ipc --locked`
+  - `ran feedback::prompt 11`, `ran feedback::annotate 6`, `ran feedback::send 20`
   - `ran-ui ui::debug 8`, `ran-ui ui::feedback 8`
   - `cargo run --manifest-path $M --locked --bin web-preview -- --demo=debug --snapshot="$TMPDIR/wp-debug.png"`, and the same with `feedback`; the unit looks at each picture
-- **Test cases that must exist**: HTML with runs of three to ten backticks, with a line that looks like a fence and with bidirectional controls cannot leave its fence; the prompt stays under its limit and says what was shortened; 20 comments of 2,000 four-byte characters give `too_large`, and after deletions the rest composes with every comment whole; without a prompt 送信 and コピー do nothing; every refusal of 1.10 sends nothing at all; a faint placeholder counts as empty, a typed text and a collapsed paste do not; a key accepted just before the number is read and drawn 350 ms, 1 s or 60 s later gets neither paste nor Enter, although every screen read shows an empty line; input that arrives between the check and the paste stops the paste, and input between the paste and the Enter stops the Enter; a server without `inputSeqV1` and a pane without a number get no paste; a failure after the paste is reported as uncertain and not repeated; no request goes out before the button is pressed. With `input_seq` in their names: a send with an old number writes nothing and one with the current number returns the next; `reserve` and `queue` both raise the number; the line is settled in an untouched pane, after an Enter and `running`, also for the first prompt of an agent that has reported nothing yet, and after two such Enters; it is not settled after a key, a paste, a click, text that ends in `\r`, an Enter with no `running` since, Enters that answer a permission prompt, or any input of an attached client, nor while the turn still runs; focus, motion and wheel reports change neither the number nor the answer; `noa.sendText` without `expectInputSeq` answers as before; a backend without the two methods refuses.
+- **Test cases that must exist**: HTML with runs of three to ten backticks, with a line that looks like a fence and with bidirectional controls cannot leave its fence; the prompt stays under its limit and says what was shortened; 20 comments of 2,000 four-byte characters give `too_large`, and after deletions the rest composes with every comment whole; without a prompt 送信 and コピー do nothing; a send that passes makes the calls of 1.10 in their order, with their options and the pause; each refusal of steps 2 to 5 sends nothing at all: another server instance, a pane that is gone or has exited, an unsupported agent, an agent that is not ready (`running`, `permission`, `input` with `blocked`, `error`, no report), a typed text, a collapsed paste, an input line that is not found; a faint placeholder counts as empty; a refused paste gets no Enter; after the paste, an agent that is now `running`, asks permission, is blocked, is another one or whose pane has exited gets no Enter, nor does a pane list that cannot be read, and each says that the prompt is in the input line and was not submitted; an Enter that Noa refuses says the same; an `OutcomeUnknown` for the paste is reported as uncertain and gets no Enter; one for the Enter is reported as uncertain; none of these is repeated; no request goes out before the button is pressed.
 
 ### 3.7 wp-join
 
@@ -879,7 +855,7 @@ ran-ui() {
 - **Steps**:
   1. Merge units 2 to 6 and make the whole crate build without a warning.
   2. `tests/e2e.rs` with `harness = false`, so its output is not captured. When `find` finds no browser it prints `e2e: SKIPPED: no Chrome, Chromium, Edge or Brave found` with the paths searched and exits 0. After the last scenario has passed it prints `e2e: ok`. `NOA_WEB_PREVIEW_E2E_ROOTS`, read by this test only, replaces the search roots, so the skip itself can be checked. A browser that is there but does not start is a failure. It runs the real `web-preview-control` binary against a local HTTP server written in the test, with state and runtime directories made with `tempfile`.
-  3. Scenarios: load and title; click by selector and by point, on `wide.html` too (`pageScaleFactor` below 1); `日本語` typed into a field; a console error with its line; a failed request with its cause; a `Set-Cookie` value that appears in no output; a screenshot of the expected size; an element pick with selector and box; `file:///etc/hosts` refused by `open`, by a link and in an iframe; a popup that does not stop the frames; at least three frames and the final state of an animation over an attached connection; `close`, SIGKILL of the host, SIGKILL of the guard, and SIGKILL of both, each with no process of the group and no profile left within 10 s (after SIGKILL of both, the profile is gone after the next start).
+  3. Scenarios: load and title; click by selector and by point, on `wide.html` too (`pageScaleFactor` below 1); `日本語` typed into a field; a console error with its line; a failed request with its cause; a `Set-Cookie` value that appears in no output; a screenshot of the expected size; an element pick with selector and box; `file:///etc/hosts` refused by `open`, by a link and in an iframe; a page file inside a temporary worktree (a directory with `.git`) opens, and a page file under `--repo` is refused where that is a temporary directory without `.git` or `/`; a popup that does not stop the frames; at least three frames and the final state of an animation over an attached connection; `close`, SIGKILL of the host, SIGKILL of the guard, and SIGKILL of both, each with no process of the group and no profile left within 10 s (after SIGKILL of both, the profile is gone after the next start).
   4. Bundle and start the widget from Noa's View menu and from the palette.
   5. `docs/FEATURES.md`: one entry beside Repo Browser. `docs/SKILLS.md`: one table row for `noa-web-preview`, and Web Preview in the opening list. Delete this plan.
 - **Acceptance**:
@@ -897,10 +873,10 @@ ran-ui() {
 | AC | Units | Automatic check | Only a person can confirm |
 |---|---|---|---|
 | AC1 Launch and registration | wp-foundation, wp-join | Registration checker, `noa-app` tests, bundle contents | The window opens from the View menu and the palette on the focused worktree |
-| AC2 Browser session | wp-browser, wp-session, wp-preview, wp-join | `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup and `file://` refusals | The wording of the failure cards |
+| AC2 Browser session | wp-foundation, wp-browser, wp-session, wp-preview, wp-join | `policy::`, `paths::`, `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup and `file://` refusals | The wording of the failure cards |
 | AC3 Preview | wp-session, wp-preview, wp-join | `ui::geometry`, `ui::preview`, `outbox::`, e2e clicks and frames | The picture is sharp, in place and fluid; resizing, moving between displays of different scale; menus over the page; IME with a real input method |
 | AC4 Debugging | wp-session, wp-feedback, wp-join | `redact::`, `session::`, `ui::debug`, e2e console, failed request and cookie value | The tables are easy to read |
-| AC5 Design feedback | wp-session, wp-preview, wp-feedback, wp-join | `feedback::`, `ui::feedback`, `session::` (freeze), `input_seq` in noa-ipc and noa-app, e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft, and while someone types there; the look of the marks |
+| AC5 Design feedback | wp-session, wp-preview, wp-feedback, wp-join | `feedback::`, `ui::feedback`, `session::` (freeze), e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft; the look of the marks |
 | AC6 Agents from the shell | wp-control, wp-join | `tests/control_cli.rs`, `service::`, skill installation test, e2e through the CLI | An agent follows the skill |
 | AC7 Tests | all | All of the above without Chrome; `tests/e2e.rs` with it | |
 | AC8 Gate | wp-foundation, wp-join | `scripts/verify.sh --full` | |
@@ -916,7 +892,7 @@ The units follow the default. None blocks a start.
 | 1 | Should logins survive a session? | No. The profile is deleted, so no cookie stays on disk. A kept profile would be a later, explicit choice |
 | 2 | How long may a session without a widget live? | 15 minutes after the last CLI request |
 | 3 | Is a `CALayer` above the noa-gpui surface acceptable? | Yes, inside `ui/surface.rs` only. It is the one way to show live frames within the agreed dependencies |
-| 4 | What if an agent's input line cannot be read with certainty, or is not settled? | Refuse with the reason. The person can copy the prompt |
+| 4 | What if an agent has reported nothing yet, or its input line cannot be read with certainty? | Refuse with the reason. The person can copy the prompt |
 | 5 | Press Enter after pasting the prompt? | Yes, as Repo Browser does. The person has read the prompt and pressed 送信 |
 | 6 | Popups | Closed and listed with their URL. Not opened in place, since that would lose the page's state |
 | 7 | JavaScript dialogs | Dismissed and listed. An unanswered dialog would block the page and every agent command |
@@ -924,4 +900,3 @@ The units follow the default. None blocks a start.
 | 9 | Does the CI runner have Chrome? | Not assumed. With a browser the end-to-end test runs there; without one it says so |
 | 10 | Several tabs or sessions in one worktree | One page per worktree |
 | 11 | May the CLI send feedback to a pane? | No. `feedback list --prompt` prints it; sending stays the person's press in the widget |
-| 12 | May `crates/noa-ipc` and `crates/noa-app` gain the input number of 1.10? | Yes. It adds one method, one optional parameter and one capability, and no dependency. No check in the widget alone can keep a prompt off a draft typed at that moment, or typed before it and not drawn yet |

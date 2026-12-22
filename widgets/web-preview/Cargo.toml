@@ -1,0 +1,32 @@
+[package]
+name = "web-preview"
+description = "Web page preview for Noa: shows a page from an installed Chrome, Chromium, Edge or Brave driven over the DevTools Protocol, its console, network and elements, and turns visual feedback into a prompt for an agent"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+name = "web_preview"
+path = "src/lib.rs"
+
+[[bin]]
+name = "web-preview-control"
+path = "src/bin/web-preview-control.rs"
+
+[dependencies]
+noa-ipc = { path = "../../crates/noa-ipc" }
+noa-config = { path = "../../crates/noa-config" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+dirs = "6"
+base64 = "0.23"
+png = "0.18"
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+tungstenite = "0.24"
+
+[dev-dependencies]
+tempfile = "3"

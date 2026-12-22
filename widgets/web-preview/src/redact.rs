@@ -80,11 +80,12 @@ pub fn headers(raw: &serde_json::Value) -> Vec<Header> {
                 let is_address = ADDRESS_HEADERS
                     .iter()
                     .any(|header| header.eq_ignore_ascii_case(name));
-                clip(
-                    &if is_address { url(&value) } else { value },
-                    MAX_TEXT_CHARS,
-                )
-                .0
+                let shown = if is_address {
+                    value.split('\n').map(url).collect::<Vec<_>>().join("\n")
+                } else {
+                    value
+                };
+                clip(&shown, MAX_TEXT_CHARS).0
             };
             Header {
                 name: clip(name, MAX_NAME_CHARS).0,
@@ -123,9 +124,18 @@ pub fn url(raw: &str) -> String {
 }
 
 fn without_user_info(address: &str) -> String {
-    let Some(start) = address.find("//").map(|at| at + 2) else {
+    let rest = if let Some((scheme, rest)) = address.split_once(':')
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        rest
+    } else if let Some((_, rest)) = address.split_once("//") {
+        rest
+    } else if address.starts_with(r"\\") {
+        address
+    } else {
         return address.to_owned();
     };
+    let start = address.len() - rest.trim_start_matches(['/', '\\']).len();
     let end = address[start..]
         .find(['/', '\\'])
         .map_or(address.len(), |at| start + at);
@@ -185,7 +195,7 @@ fn percent_decoded(name: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Escapes {
     slashes: u32,
     percents: u32,
@@ -315,10 +325,27 @@ fn byte_of(digits: &str, radix: u32) -> Option<u8> {
     u8::try_from(code).ok()
 }
 
+fn name_end(html: &str, mut at: usize, expected: &str) -> Option<usize> {
+    for byte in expected.bytes() {
+        let next = character(html, at);
+        if next.symbol.to_ascii_lowercase() != byte {
+            return None;
+        }
+        at = next.end;
+    }
+    Some(at)
+}
+
 struct Attribute<'a> {
     name: &'a str,
     first_word: Range<usize>,
     value: Range<usize>,
+}
+
+impl Attribute<'_> {
+    fn named(&self, expected: &str) -> bool {
+        name_end(self.name, 0, expected) == Some(self.name.len())
+    }
 }
 
 fn attributes(
@@ -373,15 +400,21 @@ fn attributes(
             && quote.escapes.within(quote_escapes)
         {
             start = quote.end;
-            let end = html[start..]
-                .find(mark)
-                .map_or(html.len(), |length| start + length);
+            let end = if mark.len() == 1 {
+                html[start..]
+                    .find(mark)
+                    .map_or(html.len(), |length| start + length)
+            } else {
+                skip(start, &|next| {
+                    next.symbol == quote.symbol && next.escapes == quote.escapes
+                })
+            };
             found.push(Attribute {
                 name,
                 first_word: start..end,
                 value: start..end,
             });
-            at = html.len().min(end + mark.len());
+            at = character(html, end).end;
             continue;
         }
         at = skip(start, &ends_word);
@@ -415,10 +448,12 @@ fn secret_values(html: &str) -> Vec<Range<usize>> {
     while let Some(length) = html[at..].find(['<', '&', '\\', '%']) {
         let opening = character(&html, at + length);
         at = opening.end;
-        if opening.symbol != b'<' || !html[at..].starts_with(NAME) {
+        if opening.symbol != b'<' {
             continue;
         }
-        let name_end = at + NAME.len();
+        let Some(name_end) = name_end(&html, at, NAME) else {
+            continue;
+        };
         let after = character(&html, name_end);
         if name_end < html.len() && !after.is_space() && !matches!(after.symbol, b'/' | b'>') {
             continue;
@@ -429,15 +464,13 @@ fn secret_values(html: &str) -> Vec<Range<usize>> {
                 attributes(&html, name_end, opening.escapes, quote_escapes, tag_end);
             tag_end = end;
             if attributes.iter().any(|attribute| {
-                attribute.name == "type"
+                attribute.named("type")
                     && !VISIBLE_TYPES.contains(&&html[attribute.first_word.clone()])
             }) {
                 secret.extend(
                     attributes
                         .into_iter()
-                        .filter(|attribute| {
-                            attribute.name == "value" && !attribute.value.is_empty()
-                        })
+                        .filter(|attribute| attribute.named("value") && !attribute.value.is_empty())
                         .map(|attribute| attribute.value),
                 );
             }
@@ -565,6 +598,8 @@ mod tests {
     #[test]
     fn an_address_loses_its_user_info() {
         for (raw, shown) in [
+            ("https:///me:pw@example.com/a", "https:///example.com/a"),
+            (r"https:\\me:pw@example.com/a", r"https:\\example.com/a"),
             ("https://me:pw@example.com/a", "https://example.com/a"),
             ("https://me@example.com", "https://example.com"),
             ("https://a@b:c@example.com?x=1", "https://example.com?x=1"),
@@ -574,6 +609,17 @@ mod tests {
         ] {
             assert_eq!(url(raw), shown);
         }
+    }
+
+    #[test]
+    fn every_address_in_a_repeated_header_is_redacted() {
+        let raw = serde_json::json!({
+            "Location": "https://one.example/a#top\nhttps://me:pw@two.example/b?token=dummy"
+        });
+        assert_eq!(
+            headers(&raw)[0].value,
+            "https://one.example/a#top\nhttps://two.example/b?token=[非表示]"
+        );
     }
 
     #[test]
@@ -678,6 +724,29 @@ mod tests {
             ),
         ] {
             assert_eq!(html(raw), shown);
+        }
+    }
+
+    #[test]
+    fn escaped_names_in_embedded_inputs_still_hide_their_values() {
+        for raw in [
+            r#"<iframe srcdoc="&lt;&#105;nput type=hidden value=dummy&gt;"></iframe>"#,
+            r#"<iframe srcdoc="&lt;input t&#121;pe=password valu&#101;=dummy&gt;"></iframe>"#,
+            r#"<iframe src="data:text/html,%3C%69nput%20type=hidden%20%76alue=dummy%3E"></iframe>"#,
+            r#"<script>const t = "\u003cinput \u0074ype=hidden \u0076alue=dummy>";</script>"#,
+        ] {
+            assert_eq!(html(raw), raw.replace("dummy", HIDDEN));
+        }
+    }
+
+    #[test]
+    fn equivalent_quote_references_delimit_the_same_attribute() {
+        for raw in [
+            r#"<iframe srcdoc="&lt;input type=&quot;hidden&#34; value=&#x22;dummy&quot;&gt;"></iframe>"#,
+            r#"<iframe srcdoc="&lt;input value=&quot;dummy&#34; type=password&gt;"></iframe>"#,
+            r#"<input type="hidden" value="a&quot;dummy">"#,
+        ] {
+            assert!(!html(raw).contains("dummy"), "{raw}");
         }
     }
 

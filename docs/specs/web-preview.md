@@ -94,7 +94,7 @@ Stop sequence: `Browser.close`; after 3 s close the pipes; the guard then sends 
 | Guard | The host sees EOF on the guard's report pipe, closes the CDP pipes (Chrome exits by itself) and kills the group if it is still there after 5 s |
 | Host and guard together | Both pipe ends are closed, so Chrome exits by itself (0.2). The next host start deletes any profile whose lock is free |
 
-`serve` takes an exclusive `flock` on `<socket>.lock` before it binds, as `Server::start_at` in `widgets/workflow/src/service.rs` does. The loser of a race exits 0 and both clients connect to the winner.
+`serve` takes an exclusive `flock` on the socket's path with the extension `lock` before it binds, as `Server::start_at` in `widgets/workflow/src/service.rs` does. The loser of a race exits 0 and both clients connect to the winner.
 
 ### 1.3 Chrome launch
 
@@ -719,14 +719,14 @@ ran-ui() {
   7. `scripts/verify.sh`: `web_preview=widgets/web-preview/Cargo.toml`, `in_part widgets && run web-preview widget_check "$web_preview"`, the changed-path case `widgets/web-preview/* | skills/noa-web-preview/*`, the `widget_uses` block and the changed-run line.
   8. `scripts/bundle-macos.sh`: the widget as in the runbook, and `web-preview-control` handled exactly as `WORKFLOW_CONTROL_BIN` is: variable, `-x` check, `cp` to `Contents/Helpers/web-preview-control`, `codesign`.
   9. `dev/scaffold/registry.json`: `"web-preview": { "ships": ["macos"], "reason": "Linux の GUI は未確認。Linux ではビルドと headless のロジックのみ確認し、配布は GUI の確認後に判断する。" }`, sorted by name.
-  10. Tests in `noa-app`: action and menu ID both ways, the palette finds it by `プレビュー`, `launch_args` passes the focused directory, `locate` finds the binary by its own name.
+  10. Tests in `noa-app`, at least four with `web_preview` in their names: action and menu ID both ways, the palette finds it by `プレビュー`, `launch_args` passes the focused directory, `locate` finds the binary by its own name.
 - **Acceptance**:
   - `cargo build --manifest-path $M --locked --all-targets`
   - `cargo build --manifest-path $M --locked --no-default-features --bin web-preview-control`
   - `ran wire:: 5`, `ran outbox:: 5`, `ran policy:: 10`, `ran redact:: 8`, `ran paths:: 6`, `ran model:: 5`
   - `python3 -I -B scripts/check-widget-registration.py` prints `result: consistent` and exits 0
   - `python3 -c 'import json,sys; sys.stdout.write(json.dumps(json.load(open("dev/scaffold/registry.json")), indent=2, ensure_ascii=False) + "\n")' | diff - dev/scaffold/registry.json`
-  - `cargo test -p noa-app --locked web_preview`
+  - `test "$(cargo test -p noa-app --locked web_preview -- --list | grep -c ': test$')" -ge 4 && cargo test -p noa-app --locked web_preview`
   - `cargo test --manifest-path widgets/scaffold/Cargo.toml --locked`
   - `bash -n scripts/verify.sh && bash -n scripts/bundle-macos.sh`
   - `python3 -I -B scripts/check-diff-guards.py`
@@ -829,7 +829,7 @@ ran-ui() {
   - any file of the units before it, to repair what fails when the parts meet
 - **Steps**:
   1. Merge units 2 to 6 and make the whole crate build without a warning.
-  2. `tests/e2e.rs` with `harness = false`, so its output is not captured. When `find` finds no browser it prints `e2e: SKIPPED: no Chrome, Chromium, Edge or Brave found` with the paths searched and exits 0. `NOA_WEB_PREVIEW_E2E_ROOTS`, read by this test only, replaces the search roots, so the skip itself can be checked. A browser that is there but does not start is a failure. It runs the real `web-preview-control` binary against a local HTTP server written in the test, in temporary state and runtime directories.
+  2. `tests/e2e.rs` with `harness = false`, so its output is not captured. When `find` finds no browser it prints `e2e: SKIPPED: no Chrome, Chromium, Edge or Brave found` with the paths searched and exits 0. After the last scenario has passed it prints `e2e: ok`. `NOA_WEB_PREVIEW_E2E_ROOTS`, read by this test only, replaces the search roots, so the skip itself can be checked. A browser that is there but does not start is a failure. It runs the real `web-preview-control` binary against a local HTTP server written in the test, in temporary state and runtime directories.
   3. Scenarios: load and title; click by selector and by point, on `wide.html` too (`pageScaleFactor` below 1); `日本語` typed into a field; a console error with its line; a failed request with its cause; a `Set-Cookie` value that appears in no output; a screenshot of the expected size; an element pick with selector and box; `file:///etc/hosts` refused by `open`, by a link and in an iframe; a popup that does not stop the frames; at least three frames and the final state of an animation over an attached connection; `close`, SIGKILL of the host, SIGKILL of the guard, and SIGKILL of both, each with no process of the group and no profile left within 10 s (after SIGKILL of both, the profile is gone after the next start).
   4. Bundle and start the widget from Noa's View menu and from the palette.
   5. `docs/FEATURES.md`: one entry beside Repo Browser. `docs/SKILLS.md`: one table row for `noa-web-preview`, and Web Preview in the opening list. Delete this plan.
@@ -838,9 +838,9 @@ ran-ui() {
   - `cargo test --manifest-path $M --locked --test e2e | tee "$TMPDIR/wp-e2e.log"; grep -q '^e2e: ok' "$TMPDIR/wp-e2e.log"` on a machine with a browser
   - `NOA_WEB_PREVIEW_E2E_ROOTS=/nonexistent cargo test --manifest-path $M --locked --test e2e | grep -q 'e2e: SKIPPED'`
   - `python3 -I -B scripts/check-widget-registration.py`
-  - `NOA_PGO=0 scripts/bundle-macos.sh debug && test -x "target/debug/Noa.app/Contents/Helpers/web-preview-control" && test -x "target/debug/Noa.app/Contents/Helpers/Noa Web Preview"`
+  - `NOA_PGO=0 scripts/bundle-macos.sh debug && test -x "${CARGO_TARGET_DIR:-target}/debug/Noa.app/Contents/Helpers/web-preview-control" && test -x "${CARGO_TARGET_DIR:-target}/debug/Noa.app/Contents/Helpers/Noa Web Preview"`
   - `scripts/verify.sh --full`
-  - `git diff --quiet main -- Cargo.toml Cargo.lock vendor .github scripts/release.sh AGENTS.md ':(glob)widgets/*/Cargo.lock' ':!widgets/web-preview/Cargo.lock'`
+  - `git diff --quiet "$(git merge-base HEAD main)" -- Cargo.toml Cargo.lock vendor .github scripts/release.sh AGENTS.md ':(glob)widgets/*/Cargo.lock' ':!widgets/web-preview/Cargo.lock'`
   - `test ! -e docs/specs/web-preview.md && ! git grep -q 'specs/web-preview'`
 
 ## 4. AC coverage

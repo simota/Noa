@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_HTML_CHARS, MAX_PROMPT_BYTES, MAX_URL_CHARS};
-use crate::model::{Annotation, Feedback, FrozenFrame, Mark, PromptDraft, STYLE_PROPERTIES};
+use crate::model::{
+    Annotation, ElementInfo, Feedback, FrozenFrame, Mark, PromptDraft, STYLE_PROPERTIES,
+};
 use crate::redact;
 
 const MAX_TITLE_CHARS: usize = 200;
@@ -29,6 +31,28 @@ const FULL: Room = Room {
     styles: STYLE_PROPERTIES.len(),
 };
 
+const NONE: Room = Room {
+    html_chars: 0,
+    styles: 0,
+};
+
+impl Room {
+    fn each_field_whole_or_cut(self) -> [Self; 4] {
+        [
+            FULL,
+            Self {
+                styles: FULL.styles,
+                ..self
+            },
+            Self {
+                html_chars: FULL.html_chars,
+                ..self
+            },
+            self,
+        ]
+    }
+}
+
 struct Section<'a> {
     frame: &'a FrozenFrame,
     screenshot: PathBuf,
@@ -48,7 +72,7 @@ pub fn compose(feedback: &Feedback, shots: &[(u64, PathBuf)]) -> Result<PromptDr
     })
 }
 
-fn sections<'a>(feedback: &'a Feedback, shots: &'a [(u64, PathBuf)]) -> Result<Vec<Section<'a>>> {
+fn sections<'a>(feedback: &'a Feedback, shots: &[(u64, PathBuf)]) -> Result<Vec<Section<'a>>> {
     let mut sections: Vec<Section<'a>> = Vec::new();
     for annotation in &feedback.annotations {
         if let Some(section) = sections
@@ -101,18 +125,11 @@ fn within_limit(sections: &[Section<'_>]) -> Result<(String, bool)> {
     if let Some(draft) = shorter_html {
         return Ok(draft);
     }
-    let fewer_styles = most_that_fits(FULL.styles, |styles| {
-        fitting(Room {
-            html_chars: 0,
-            styles,
-        })
+    let fewer_styles = [0, FULL.html_chars].into_iter().find_map(|html_chars| {
+        most_that_fits(FULL.styles, |styles| fitting(Room { html_chars, styles }))
     });
     fewer_styles.ok_or_else(|| {
-        let least = Room {
-            html_chars: 0,
-            styles: 0,
-        };
-        let over = render(sections, least).0.len() - MAX_PROMPT_BYTES;
+        let over = least_bytes(sections) - MAX_PROMPT_BYTES;
         Error::new(
             ErrorCode::TooLarge,
             format!(
@@ -120,6 +137,14 @@ fn within_limit(sections: &[Section<'_>]) -> Result<(String, bool)> {
             ),
         )
     })
+}
+
+fn least_bytes(sections: &[Section<'_>]) -> usize {
+    NONE.each_field_whole_or_cut()
+        .into_iter()
+        .map(|room| render(sections, room).0.len())
+        .min()
+        .unwrap_or_default()
 }
 
 fn most_that_fits<T>(all: usize, fitting: impl Fn(usize) -> Option<T>) -> Option<T> {
@@ -213,28 +238,50 @@ fn entry(annotation: &Annotation, number: usize, room: Room, cuts: &mut Cuts) ->
     match &annotation.mark {
         Mark::Region(_) => entry.push_str(&format!("対象: 範囲 {place}\n")),
         Mark::Element(element) => {
-            let mut page = format!(
-                "セレクター: {}\n",
-                cuts.line("セレクター", &element.selector, MAX_SELECTOR_CHARS)
-            );
-            page.push_str("スタイル:\n");
-            for (name, value) in element.styles.iter().take(room.styles) {
-                let style = format!("{name}: {value}");
-                page.push_str(&cuts.line("スタイル", &style, MAX_STYLE_CHARS));
-                page.push('\n');
-            }
-            if element.styles.len() > room.styles {
-                cuts.note("スタイル");
-                page.push_str(CUT);
-                page.push('\n');
-            }
-            let html = redact::html(&visible(&element.html));
-            page.push_str("HTML:\n");
-            page.push_str(&cuts.clip("HTML", &html, room.html_chars));
-            entry.push_str(&format!("対象: 要素 {place}\n\n{}", fenced(&page)));
+            let page = shortest_page(element, room, cuts);
+            entry.push_str(&format!("対象: 要素 {place}\n\n{page}"));
         }
     }
     entry
+}
+
+fn shortest_page(element: &ElementInfo, room: Room, cuts: &mut Cuts) -> String {
+    let html = redact::html(&visible(&element.html));
+    let mut shortest: Option<(String, Cuts)> = None;
+    for room in room.each_field_whole_or_cut() {
+        let mut cuts = Cuts::default();
+        let page = fenced(&element_page(element, &html, room, &mut cuts));
+        if shortest
+            .as_ref()
+            .is_none_or(|(found, _)| page.len() < found.len())
+        {
+            shortest = Some((page, cuts));
+        }
+    }
+    let (page, used) = shortest.unwrap_or_default();
+    used.0.into_iter().for_each(|field| cuts.note(field));
+    page
+}
+
+fn element_page(element: &ElementInfo, html: &str, room: Room, cuts: &mut Cuts) -> String {
+    let mut page = format!(
+        "セレクター: {}\n",
+        cuts.line("セレクター", &element.selector, MAX_SELECTOR_CHARS)
+    );
+    page.push_str("スタイル:\n");
+    for (name, value) in element.styles.iter().take(room.styles) {
+        let style = format!("{name}: {value}");
+        page.push_str(&cuts.line("スタイル", &style, MAX_STYLE_CHARS));
+        page.push('\n');
+    }
+    if element.styles.len() > room.styles {
+        cuts.note("スタイル");
+        page.push_str(CUT);
+        page.push('\n');
+    }
+    page.push_str("HTML:\n");
+    page.push_str(&cuts.clip("HTML", html, room.html_chars));
+    page
 }
 
 fn quoted(comment: &str) -> String {
@@ -597,17 +644,69 @@ mod tests {
         let (all, shots) = feedback(&[1], annotations.clone());
         let error = compose(&all, &shots).unwrap_err();
         assert_eq!(error.code, ErrorCode::TooLarge);
-        let least = Room {
-            html_chars: 0,
-            styles: 0,
-        };
-        let over = render(&sections(&all, &shots).unwrap(), least).0.len() - MAX_PROMPT_BYTES;
+        let over = render(&sections(&all, &shots).unwrap(), NONE).0.len() - MAX_PROMPT_BYTES;
         assert!(error.message.contains(&format!("{over} バイト")));
 
         annotations.truncate(14);
         let draft = composed(annotations);
         assert!(draft.text.len() <= MAX_PROMPT_BYTES);
         assert_eq!(draft.text.matches(&comment).count(), 14);
+    }
+
+    #[test]
+    fn a_field_is_cut_only_when_that_makes_the_prompt_shorter() {
+        let long_style: &str = &"s".repeat(200);
+        let html_saving_less_than_its_name_costs = "<hr id=\"abcdef\">";
+        let html_with_a_costly_fence = "`".repeat(10);
+        for (html, style, cut) in [
+            ("<hr>", long_style, Some("スタイル")),
+            (
+                html_saving_less_than_its_name_costs,
+                long_style,
+                Some("スタイル"),
+            ),
+            (
+                &html_with_a_costly_fence,
+                long_style,
+                Some("スタイル、HTML"),
+            ),
+            (&"h".repeat(200), "red", Some("HTML")),
+            ("<hr>", "red", None),
+        ] {
+            let mut picked = element(html);
+            picked.styles = vec![("color".into(), style.into())];
+            let commented = |length: usize| {
+                let (feedback, shots) =
+                    feedback(&[1], vec![on(1, picked.clone(), &"c".repeat(length))]);
+                compose(&feedback, &shots)
+            };
+            let error = commented(MAX_PROMPT_BYTES).unwrap_err();
+            assert_eq!(error.code, ErrorCode::TooLarge);
+            let over: usize = error
+                .message
+                .split(' ')
+                .find_map(|word| word.parse().ok())
+                .unwrap();
+            let longest = MAX_PROMPT_BYTES - over;
+
+            let draft = commented(longest).unwrap();
+            assert_eq!(draft.text.len(), MAX_PROMPT_BYTES, "{html}");
+            assert!(draft.text.contains(&"c".repeat(longest)), "{html}");
+            let told = draft
+                .text
+                .lines()
+                .find_map(|line| line.split_once("短くした項目: "))
+                .map(|(_, fields)| fields);
+            assert_eq!(told, cut, "{html}");
+            assert_eq!(draft.shortened, cut.is_some(), "{html}");
+            let html_is_cut = cut.is_some_and(|fields| fields.contains("HTML"));
+            assert_eq!(draft.text.contains(html), !html_is_cut, "{html}");
+            assert_eq!(
+                commented(longest + 1).unwrap_err().code,
+                ErrorCode::TooLarge,
+                "{html}"
+            );
+        }
     }
 
     #[test]

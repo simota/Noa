@@ -219,7 +219,7 @@ struct Awaited {
 
 enum Arrival {
     Page(Value),
-    Overtaken(Value),
+    Overtaken,
 }
 
 struct Navigation {
@@ -313,7 +313,7 @@ impl Navigation {
         self.is_loaded = false;
     }
 
-    fn on_commit(&mut self, commit: Value, is_refused: impl Fn(&Value) -> bool) -> Option<Arrival> {
+    fn on_commit(&mut self, commit: Value, is_refused: bool) -> Option<Arrival> {
         self.on_start();
         self.is_loaded = is_restored(&commit);
         self.has_document_loaded = self.is_loaded;
@@ -322,16 +322,15 @@ impl Navigation {
             ..Default::default()
         });
         awaited.committed.remember(loader_in(&commit));
+        if is_refused {
+            awaited.newest = None;
+            return Some(Arrival::Page(commit));
+        }
         awaited.newest = Some(commit);
-        self.arrived(is_refused)
+        self.arrived()
     }
 
-    fn on_answer(
-        &mut self,
-        request: u64,
-        loader: Option<&str>,
-        is_refused: impl Fn(&Value) -> bool,
-    ) -> Option<Arrival> {
+    fn on_answer(&mut self, request: u64, loader: Option<&str>) -> Option<Arrival> {
         self.unanswered -= 1;
         if let Some(loader) = loader {
             if request != self.request {
@@ -340,10 +339,10 @@ impl Navigation {
                 awaited.loader = Some(loader.to_owned());
             }
         }
-        self.arrived(is_refused)
+        self.arrived()
     }
 
-    fn arrived(&mut self, is_refused: impl Fn(&Value) -> bool) -> Option<Arrival> {
+    fn arrived(&mut self) -> Option<Arrival> {
         let awaited = self.awaited.as_mut()?;
         let commit = awaited.newest.as_ref()?;
         let newest = loader_in(commit);
@@ -358,9 +357,10 @@ impl Navigation {
                 return None;
             }
             awaited.ending = Some(Ending::Failed);
-            return awaited.newest.take().map(Arrival::Overtaken);
+            awaited.newest = None;
+            return Some(Arrival::Overtaken);
         }
-        let is_of_the_page = is_restored(commit) || self.unanswered == 0 || is_refused(commit);
+        let is_of_the_page = is_restored(commit) || self.unanswered == 0;
         let is_ignored = has_failed && is_blank(&committed_url(commit));
         if !is_own && (is_ignored || !is_of_the_page) {
             return None;
@@ -372,11 +372,11 @@ impl Navigation {
         self.awaited.take()?.newest
     }
 
-    fn on_failure(&mut self, request: u64) -> Option<Value> {
-        let is_newest = request == self.request;
-        let awaited = self.awaited.as_mut().filter(|_| is_newest)?;
-        awaited.ending = Some(Ending::Failed);
-        awaited.newest.take()
+    fn on_failure(&mut self) {
+        if let Some(awaited) = &mut self.awaited {
+            awaited.ending = Some(Ending::Failed);
+            awaited.newest = None;
+        }
     }
 
     fn on_address(&mut self, url: &str) -> bool {
@@ -426,6 +426,7 @@ pub(super) struct Page {
     scrolled_in_picture: Option<Scrolled>,
     navigation: Navigation,
     left_for_blank: bool,
+    refused_page: Option<String>,
     main_request: Option<String>,
     refusal: Option<String>,
     failure: Option<String>,
@@ -558,6 +559,7 @@ impl Page {
                 scrolled_in_picture: None,
                 navigation: Navigation::of_a_loaded_page(),
                 left_for_blank: false,
+                refused_page: None,
                 main_request: None,
                 refusal: None,
                 failure: None,
@@ -1554,9 +1556,7 @@ impl Page {
             Ok(answer) => answer["loaderId"].as_str(),
             Err(_) => None,
         };
-        let arrival = self
-            .navigation
-            .on_answer(request, loader, |commit| is_refused(state, commit));
+        let arrival = self.navigation.on_answer(request, loader);
         self.show_arrival(state, arrival);
         if request != self.navigation.request {
             return;
@@ -1592,10 +1592,10 @@ impl Page {
             reason: reason.clone(),
         };
         answered(self, Err(Error::new(ErrorCode::LoadFailed, reason)));
-        if let Some(commit) = self.navigation.on_failure(request)
-            && is_refused(state, &commit)
-        {
-            self.show_commit(state, &commit);
+        self.navigation.on_failure();
+        if let Some(reason) = self.refused_page.clone().filter(|_| !self.left_for_blank) {
+            state.load = Load::Failed { reason };
+            self.go_to_blank(state);
         }
     }
 
@@ -1764,14 +1764,14 @@ impl Page {
         text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.release(state, "ページが別のアドレスへ移動しました");
         self.stop_looking("ページが別のアドレスへ移動したため、要素を調べられませんでした");
-        let arrival = self
-            .navigation
-            .on_commit(params.clone(), |commit| is_refused(state, commit));
+        self.refused_page = None;
+        let is_refused = is_refused(state, params);
+        let arrival = self.navigation.on_commit(params.clone(), is_refused);
         if arrival.is_some() {
             return self.show_arrival(state, arrival);
         }
         if self.navigation.has_failed() {
-            self.keep_failure(state, params);
+            self.show_history();
         } else if state.load == Load::Loaded {
             state.load = Load::Loading;
         }
@@ -1780,23 +1780,15 @@ impl Page {
     fn show_arrival(&mut self, state: &mut State, arrival: Option<Arrival>) {
         match arrival {
             Some(Arrival::Page(commit)) => self.show_commit(state, &commit),
-            Some(Arrival::Overtaken(commit)) => {
+            Some(Arrival::Overtaken) => {
                 if !matches!(state.load, Load::Failed { .. }) {
                     state.load = Load::Failed {
                         reason: OVERTAKEN.to_owned(),
                     };
                 }
-                self.keep_failure(state, &commit);
+                self.show_history();
             }
             None => {}
-        }
-    }
-
-    fn keep_failure(&mut self, state: &mut State, commit: &Value) {
-        if is_refused(state, commit) {
-            self.show_commit(state, commit);
-        } else {
-            self.show_history();
         }
     }
 
@@ -1842,6 +1834,7 @@ impl Page {
                         )
                     };
                     self.leave(state, &reason);
+                    self.refused_page = Some(reason);
                 }
             }
         }
@@ -1854,11 +1847,14 @@ impl Page {
             reason: reason.to_owned(),
         };
         state.recorder.note(Level::Error, reason);
-        let is_on_its_way =
-            std::mem::replace(&mut self.left_for_blank, true) && self.navigation.is_unanswered();
-        if !is_on_its_way {
-            self.navigate(state, BLANK, None);
+        if !self.left_for_blank || !self.navigation.is_unanswered() {
+            self.go_to_blank(state);
         }
+    }
+
+    fn go_to_blank(&mut self, state: &State) {
+        self.left_for_blank = true;
+        self.navigate(state, BLANK, None);
     }
 
     fn on_paused(&mut self, state: &mut State, from: Option<&str>, params: &Value) {
@@ -3415,12 +3411,6 @@ mod tests {
                     bench.settle();
                 }
                 bench.commit(BLOB);
-                bench.load();
-                bench.settle();
-                if moves_before_the_newer_answer {
-                    assert_eq!(bench.left_for_blank(), 0);
-                    bench.navigated(1, second);
-                }
                 let is_left = |bench: &Bench| {
                     let notices = bench.state.recorder.console(&Default::default());
                     assert_eq!(notices.len(), 1);
@@ -3431,6 +3421,12 @@ mod tests {
                     assert!(matches!(load, Load::Failed { reason } if reason.contains("blob:")));
                 };
                 is_left(&bench);
+                bench.load();
+                bench.settle();
+                if moves_before_the_newer_answer {
+                    bench.navigated(1, second);
+                }
+                is_left(&bench);
                 bench.navigated(2, json!({"loaderId": loader_of(BLANK)}));
                 bench.commit(BLANK);
                 bench.load();
@@ -3439,6 +3435,49 @@ mod tests {
                 bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
                 bench.settle();
                 is_left(&bench);
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_moves_to_a_blob_is_left_before_its_own_open_is_answered() {
+        for committed in [[FIRST, SECOND, BLOB].as_slice(), &[FIRST, BLOB], &[BLOB]] {
+            for is_answered_before_blank in [true, false] {
+                let mut bench = Bench::new();
+                let opened = bench.open(FIRST);
+                for url in committed {
+                    bench.commit(url);
+                    bench.load();
+                }
+                assert_eq!(bench.left_for_blank(), 1);
+                let error = opened.try_recv().unwrap().unwrap_err();
+                assert_eq!(error.code, ErrorCode::LoadFailed);
+                assert!(error.message.contains("blob:"), "{}", error.message);
+                let answer = json!({"loaderId": loader_of(FIRST)});
+                if is_answered_before_blank {
+                    bench.navigated(0, answer.clone());
+                }
+                bench.navigated(1, json!({"loaderId": loader_of(BLANK)}));
+                bench.commit(BLANK);
+                bench.load();
+                bench.settle();
+                if !is_answered_before_blank {
+                    bench.navigated(0, answer);
+                }
+                bench.settle();
+                assert_eq!(bench.left_for_blank(), 1);
+                let notices = bench.state.recorder.console(&Default::default());
+                assert_eq!(notices.len(), 1);
+                assert!(
+                    matches!(bench.shows(), (FIRST, Load::Failed { reason }) if reason.contains("blob:"))
+                );
+
+                drop(bench.open(SECOND));
+                bench.navigated(2, json!({"loaderId": loader_of(SECOND)}));
+                bench.commit(SECOND);
+                bench.load();
+                bench.settle();
+                assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
             }
         }
     }
@@ -3559,29 +3598,22 @@ mod tests {
 
     #[test]
     fn an_older_page_changes_nothing_when_a_newer_open_fails() {
-        let refused = json!({"loaderId": loader_of(SECOND), "errorText": "net::ERR_ABORTED"});
-        for (older, blanked) in [(FIRST, 0), (BLOB, 1)] {
-            let mut bench = Bench::new();
-            drop(bench.open(FIRST));
-            let newer = bench.open(SECOND);
-            bench.commit(older);
-            bench.load();
-            bench.settle();
-            assert_eq!(bench.shows(), (SECOND, &Load::Loading));
-            assert_eq!(bench.left_for_blank(), 0);
-            bench.navigated(1, refused.clone());
-            let error = newer.try_recv().unwrap().unwrap_err();
-            assert_eq!(error.code, ErrorCode::LoadFailed);
-            assert!(error.message.contains("ERR_ABORTED"), "{error}");
-            bench.settle();
-            assert_eq!(bench.left_for_blank(), blanked);
-            let (url, load) = bench.shows();
-            assert_eq!(url, SECOND);
-            assert!(
-                matches!(load, Load::Failed { reason } if reason.contains("blob:") == (blanked == 1)),
-                "{load:?}"
-            );
-        }
+        let mut bench = Bench::new();
+        drop(bench.open(FIRST));
+        let newer = bench.open(SECOND);
+        bench.commit(FIRST);
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        let aborted = json!({"loaderId": loader_of(SECOND), "errorText": "net::ERR_ABORTED"});
+        bench.navigated(1, aborted);
+        let error = newer.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::LoadFailed);
+        assert!(error.message.contains("ERR_ABORTED"), "{error}");
+        bench.settle();
+        assert_eq!(bench.left_for_blank(), 0);
+        let reason = error.message;
+        assert_eq!(bench.shows(), (SECOND, &Load::Failed { reason }));
     }
 
     #[test]
@@ -3744,16 +3776,23 @@ mod tests {
             drop(bench.open(FIRST));
             if commits_before_the_newer_open {
                 bench.commit(BLOB);
-            }
-            drop(bench.open(SECOND));
-            bench.navigated(1, aborted.clone());
-            if !commits_before_the_newer_open {
+                assert_eq!(bench.left_for_blank(), 1);
+                drop(bench.open(SECOND));
+                bench.navigated(2, aborted.clone());
+                assert_eq!(bench.left_for_blank(), 2);
+                bench.navigated(3, aborted.clone());
+                assert_eq!(bench.left_for_blank(), 2);
+            } else {
+                drop(bench.open(SECOND));
+                bench.navigated(1, aborted.clone());
                 bench.commit(BLOB);
+                assert_eq!(bench.left_for_blank(), 1);
             }
-            assert_eq!(bench.left_for_blank(), 1);
             let (url, load) = bench.shows();
             assert_eq!(url, SECOND);
             assert!(matches!(load, Load::Failed { reason } if reason.contains("blob:")));
+            let notices = bench.state.recorder.console(&Default::default());
+            assert_eq!(notices.len(), 1);
         }
     }
 

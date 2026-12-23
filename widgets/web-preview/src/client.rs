@@ -380,31 +380,34 @@ impl Worker {
     }
 
     fn establish(&mut self) {
-        let attached = (self.connect)().and_then(|client| {
-            let attach = next_id(&self.last_id);
-            send(&client.stream, &request_message(attach, &Request::Attach))?;
-            Ok((Arc::new(client.stream), attach))
-        });
-        match attached {
-            Ok((stream, attach)) => {
-                self.connections += 1;
-                self.stream = Some(stream.clone());
-                self.events.put(LinkEvent::Connected);
-                let reader = Reader {
-                    stream,
-                    attach,
-                    events: self.events.clone(),
-                };
-                let (connection, orders) = (self.connections, self.orders.clone());
-                thread::spawn(move || {
-                    let ending = reader.run();
-                    let _ = orders.send(Order::Ended { connection, ending });
-                });
-            }
-            Err(error) => self.events.put(LinkEvent::Lost {
+        while let Err(error) = self.attach() {
+            self.events.put(LinkEvent::Lost {
                 reason: error.message,
-            }),
+            });
+            if !std::mem::take(&mut self.may_reconnect_by_itself) {
+                break;
+            }
         }
+    }
+
+    fn attach(&mut self) -> Result<()> {
+        let stream = Arc::new((self.connect)()?.stream);
+        let attach = next_id(&self.last_id);
+        send(&stream, &request_message(attach, &Request::Attach))?;
+        self.connections += 1;
+        self.stream = Some(stream.clone());
+        self.events.put(LinkEvent::Connected);
+        let reader = Reader {
+            stream,
+            attach,
+            events: self.events.clone(),
+        };
+        let (connection, orders) = (self.connections, self.orders.clone());
+        thread::spawn(move || {
+            let ending = reader.run();
+            let _ = orders.send(Order::Ended { connection, ending });
+        });
+        Ok(())
     }
 
     fn on_ended(&mut self, ending: Ending) {
@@ -799,6 +802,33 @@ mod tests {
     }
 
     #[test]
+    fn a_first_connection_that_fails_is_made_again_once() {
+        let refused = || Err(unavailable("no host is running"));
+        let hangs_up_before_the_attach = || {
+            let (stream, _) = UnixStream::pair().unwrap();
+            Ok(Client { stream, last_id: 0 })
+        };
+        for fail in [
+            refused as fn() -> Result<Client>,
+            hangs_up_before_the_attach,
+        ] {
+            let (mut connect, hosts) = hosts();
+            let mut has_failed = false;
+            let mut watched = Watched::over(Box::new(move || {
+                if std::mem::replace(&mut has_failed, true) {
+                    connect()
+                } else {
+                    fail()
+                }
+            }));
+            watched.expect_a_loss();
+            drop(take_a_session(&mut watched, &hosts));
+            assert_eq!(watched.expect_a_loss(), LOST);
+            nobody_connects(&hosts);
+        }
+    }
+
+    #[test]
     fn a_session_that_ended_is_not_started_again() {
         let (connect, hosts) = hosts();
         let mut watched = Watched::over(connect);
@@ -822,7 +852,9 @@ mod tests {
     #[test]
     fn without_a_connection_a_request_is_refused() {
         let mut watched = Watched::over(Box::new(|| Err(unavailable("no host is running"))));
-        assert_eq!(watched.expect_a_loss(), "no host is running");
+        for _ in ["the first attempt", "the one made by itself"] {
+            assert_eq!(watched.expect_a_loss(), "no host is running");
+        }
         let id = watched.link.request(Request::Status);
         match watched.next() {
             LinkEvent::Reply {

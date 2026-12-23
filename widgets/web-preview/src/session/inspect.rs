@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::devtools::{short, text_of};
+use super::devtools::{short, shown_exception, text_of};
 use crate::browser::Cdp;
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_HTML_CHARS, MAX_TEXT_CHARS};
@@ -17,6 +18,7 @@ const TIME_FOR_ONE_LOOK: Duration = Duration::from_millis(1_900);
 const WORLD: &str = "noa-web-preview";
 const MAX_TAG_CHARS: usize = 64;
 const MAX_STYLE_CHARS: usize = 512;
+const MAX_LISTED_CHARS: u64 = 16 * 1024 * 1024;
 
 const DESCRIBE: &str = r#"function () {
   const getter = (type, name) => {
@@ -80,6 +82,49 @@ const DESCRIBE: &str = r#"function () {
 
 const OWNER_OF_PSEUDO: &str =
     "function () { return this.element ?? this.parentElement ?? this.parentNode; }";
+
+const HOLD: &str = r#"function () {
+  const held = (globalThis[Symbol.for('held')] ??= []);
+  const roots = [this.document ?? this];
+  let size = 0;
+  for (const root of roots) {
+    for (const element of root.querySelectorAll('*')) {
+      size += 500;
+      for (const { value } of element.attributes) size += value.length;
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+      if (element instanceof SVGSVGElement && !element.animationsPaused()) {
+        element.pauseAnimations();
+        held.push(() => element.unpauseAnimations());
+      }
+    }
+    for (const animation of root.getAnimations()) {
+      const rate = animation.playbackRate;
+      const isMoving = animation.playState === 'running' && rate !== 0;
+      if (isMoving && animation.timeline instanceof DocumentTimeline) {
+        animation.playbackRate = 0;
+        held.push(() => { animation.playbackRate = rate; });
+      }
+    }
+  }
+  return size;
+}"#;
+
+const LET_GO: &str = r#"function () {
+  for (const go of globalThis[Symbol.for('held')]?.splice(0) ?? []) go();
+}"#;
+
+const SCROLLED_ELEMENTS: &str = r#"function () {
+  const roots = [document];
+  const scrolled = [];
+  for (const root of roots) {
+    for (const element of root.querySelectorAll('*')) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+      const { scrollLeft, scrollTop } = element;
+      if (scrollLeft || scrollTop) scrolled.push(scrollLeft, scrollTop);
+    }
+  }
+  return scrolled.join();
+}"#;
 
 pub(super) fn keeping_cause(error: Error, otherwise: ErrorCode, message: &str) -> Error {
     match error.code {
@@ -184,6 +229,40 @@ struct Look(Arc<Mutex<Exchange>>);
 struct Found {
     node: i64,
     frame: Option<String>,
+}
+
+enum On<'a> {
+    Object(&'a Value),
+    World(&'a Value),
+}
+
+struct HeldFrame {
+    frame: String,
+    world: Value,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Held(Arc<Mutex<Vec<Value>>>);
+
+impl Held {
+    fn worlds(&self) -> MutexGuard<'_, Vec<Value>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn let_go(&self) -> Vec<Command> {
+        std::mem::take(&mut *self.worlds())
+            .into_iter()
+            .map(|world| Command {
+                method: "Runtime.callFunctionOn",
+                params: json!({"executionContextId": world, "functionDeclaration": LET_GO, "silent": true}),
+            })
+            .collect()
+    }
+}
+
+pub(super) struct Taken {
+    pub metrics: Value,
+    pub picture: Value,
 }
 
 impl Look {
@@ -318,47 +397,114 @@ impl Look {
                 self.call("Page.getFrameTree", json!({})).await?["frameTree"]["frame"]["id"].clone()
             }
         };
+        let world = self.world_in(&frame).await?;
+        let element = self
+            .object_in(&world, json!({"nodeId": found.node}))
+            .await?;
+        let described = self.run(DESCRIBE, On::Object(&element)).await;
+        self.forget_objects().await;
+        described
+            .map_err(|error| keeping_cause(error, ErrorCode::Unavailable, "要素を特定できません"))
+    }
+
+    async fn run(&self, function: &str, on: On<'_>) -> Result<Value> {
+        let mut params = json!({
+            "functionDeclaration": function,
+            "returnByValue": true,
+            "silent": true,
+        });
+        match on {
+            On::Object(id) => params["objectId"] = id.clone(),
+            On::World(id) => params["executionContextId"] = id.clone(),
+        }
+        let answer = self.call("Runtime.callFunctionOn", params).await?;
+        let thrown = &answer["exceptionDetails"];
+        if thrown.is_object() {
+            return Err(Error::new(ErrorCode::Unavailable, shown_exception(thrown)));
+        }
+        Ok(answer["result"]["value"].clone())
+    }
+
+    async fn forget_objects(&self) {
+        let _ = self
+            .call("Runtime.releaseObjectGroup", json!({"objectGroup": WORLD}))
+            .await;
+    }
+
+    async fn world_in(&self, frame: &Value) -> Result<Value> {
         let world = self
             .call(
                 "Page.createIsolatedWorld",
                 json!({"frameId": frame, "worldName": WORLD}),
             )
             .await?;
-        let element = self
-            .call(
-                "DOM.resolveNode",
-                json!({
-                    "nodeId": found.node,
-                    "executionContextId": world["executionContextId"],
-                    "objectGroup": WORLD,
-                }),
-            )
-            .await?;
-        let answer = self
-            .call(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": element["object"]["objectId"],
-                    "functionDeclaration": DESCRIBE,
-                    "returnByValue": true,
-                    "silent": true,
-                }),
-            )
-            .await;
-        let _ = self
-            .call("Runtime.releaseObjectGroup", json!({"objectGroup": WORLD}))
-            .await;
-        let answer = answer?;
-        if answer["exceptionDetails"].is_object() {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                format!(
-                    "要素を特定できません: {}",
-                    super::devtools::shown_exception(&answer["exceptionDetails"])
-                ),
-            ));
+        Ok(world["executionContextId"].clone())
+    }
+
+    async fn object_in(&self, world: &Value, mut node: Value) -> Result<Value> {
+        node["executionContextId"] = world.clone();
+        node["objectGroup"] = json!(WORLD);
+        Ok(self.call("DOM.resolveNode", node).await?["object"]["objectId"].clone())
+    }
+
+    async fn hold_frame(&self, frame: &str, held: &Held) -> Result<(HeldFrame, u64)> {
+        let world = self.world_in(&json!(frame)).await?;
+        held.worlds().push(world.clone());
+        let size = self.run(HOLD, On::World(&world)).await?;
+        let frame = HeldFrame {
+            frame: frame.to_owned(),
+            world,
+        };
+        Ok((frame, size.as_u64().unwrap_or_default()))
+    }
+
+    async fn hold_frames(&self, held: &Held) -> Result<Vec<HeldFrame>> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let mut names = Vec::new();
+        add_frames(&tree["frameTree"], &mut names);
+        let mut frames = Vec::new();
+        let mut size = 0;
+        for name in names {
+            match self.hold_frame(name, held).await {
+                Ok((frame, its_size)) => {
+                    frames.push(frame);
+                    size += its_size;
+                }
+                Err(error) if frames.is_empty() => return Err(error),
+                Err(_) => {}
+            }
         }
-        Ok(answer["result"]["value"].clone())
+        if size <= MAX_LISTED_CHARS {
+            self.hold_closed_roots(&frames).await;
+        }
+        Ok(frames)
+    }
+
+    async fn hold_closed_roots(&self, frames: &[HeldFrame]) {
+        let listed = self
+            .call(
+                "DOM.getFlattenedDocument",
+                json!({"depth": -1, "pierce": true}),
+            )
+            .await
+            .unwrap_or_default();
+        let _ = self.call("DOM.getDocument", json!({"depth": 0})).await;
+        for (frame, root) in closed_roots(&listed) {
+            if let Some(HeldFrame { world, .. }) = frames.iter().find(|held| held.frame == frame)
+                && let Ok(root) = self.object_in(world, json!({"backendNodeId": root})).await
+            {
+                let _ = self.run(HOLD, On::Object(&root)).await;
+            }
+        }
+        self.forget_objects().await;
+    }
+
+    async fn scrolled_elements(&self, frames: &[HeldFrame]) -> Result<Vec<Value>> {
+        let mut scrolled = Vec::new();
+        for HeldFrame { world, .. } in frames {
+            scrolled.push(self.run(SCROLLED_ELEMENTS, On::World(world)).await?);
+        }
+        Ok(scrolled)
     }
 
     async fn styles(&self, node: i64) -> Result<Vec<(String, String)>> {
@@ -384,6 +530,53 @@ fn too_slow() -> Error {
         ErrorCode::Timeout,
         "ページが時間内に応答しませんでした。もう一度試してください",
     )
+}
+
+fn add_frames<'a>(tree: &'a Value, frames: &mut Vec<&'a str>) {
+    frames.push(text_of(&tree["frame"], "id"));
+    for child in tree["childFrames"].as_array().into_iter().flatten() {
+        add_frames(child, frames);
+    }
+}
+
+fn shadow_roots(host: &Value) -> impl Iterator<Item = &Value> {
+    host["shadowRoots"].as_array().into_iter().flatten()
+}
+
+fn closed_roots(listed: &Value) -> Vec<(&str, i64)> {
+    let nodes = listed["nodes"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut by_id: HashMap<Option<i64>, &Value> = HashMap::new();
+    for node in nodes {
+        by_id.insert(node["nodeId"].as_i64(), node);
+        by_id.extend(shadow_roots(node).map(|root| (root["nodeId"].as_i64(), node)));
+    }
+    let mut roots = Vec::new();
+    for host in nodes {
+        for root in shadow_roots(host) {
+            let is_out_of_reach = match text_of(root, "shadowRootType") {
+                "closed" => true,
+                "user-agent" => host["nodeName"] == "MARQUEE",
+                _ => false,
+            };
+            if is_out_of_reach
+                && let Some(frame) = frame_around(host, &by_id)
+                && let Some(root) = root["backendNodeId"].as_i64()
+            {
+                roots.push((frame, root));
+            }
+        }
+    }
+    roots
+}
+
+fn frame_around<'a>(
+    mut node: &'a Value,
+    by_id: &HashMap<Option<i64>, &'a Value>,
+) -> Option<&'a str> {
+    while node["frameId"].is_null() {
+        node = by_id.get(&Some(node["parentId"].as_i64()?))?;
+    }
+    node["frameId"].as_str()
 }
 
 fn bounds(quad: &Value) -> Option<CssRect> {
@@ -413,6 +606,27 @@ pub(super) fn rect_of(cdp: &mut dyn Cdp, session: &str, node: i64) -> Result<Opt
 
 pub(super) fn inquire(target: Target, scrolled: Option<Scrolled>) -> Inquiry<ElementInfo> {
     Inquiry::new(|look| describe_element(look, target, scrolled))
+}
+
+pub(super) fn hold(held: Held) -> Inquiry<Option<Taken>> {
+    Inquiry::new(|look| async move { look.hold_frames(&held).await.map(|_| None) })
+}
+
+pub(super) fn hold_and_take_a_picture(held: Held) -> Inquiry<Option<Taken>> {
+    Inquiry::new(|look| async move {
+        let frames = look.hold_frames(&held).await?;
+        let mut scrolled = look.scrolled_elements(&frames).await?;
+        loop {
+            let metrics = look.call("Page.getLayoutMetrics", json!({})).await?;
+            let picture = look
+                .call("Page.captureScreenshot", json!({"format": "png"}))
+                .await?;
+            let before = std::mem::replace(&mut scrolled, look.scrolled_elements(&frames).await?);
+            if scrolled == before {
+                return Ok(Some(Taken { metrics, picture }));
+            }
+        }
+    })
 }
 
 pub fn inspect(cdp: &mut dyn Cdp, session: &str, target: &Target) -> Result<ElementInfo> {
@@ -636,5 +850,131 @@ pub(super) mod tests {
         );
         assert!(started.elapsed() >= TIME_FOR_ONE_LOOK);
         assert_eq!(cdp.calls_of("DOM.getOuterHTML"), []);
+    }
+
+    fn held_by(cdp: &FakeCdp) -> Held {
+        let held = Held::default();
+        let taken = hold(held.clone()).end_at_once(&mut cdp.clone(), "page");
+        assert!(taken.unwrap().is_none());
+        held
+    }
+
+    #[test]
+    fn every_frame_is_held_in_a_world_of_its_own_and_let_go_there() {
+        let cdp = FakeCdp::new();
+        cdp.answer(
+            "Page.getFrameTree",
+            Ok(
+                json!({"frameTree": {"frame": {"id": "main"}, "childFrames": [
+                    {"frame": {"id": "gone"}},
+                    {"frame": {"id": "left"}, "childFrames": [{"frame": {"id": "inner"}}]}
+                ]}}),
+            ),
+        );
+        cdp.answer_with(
+            "Page.createIsolatedWorld",
+            |call| match call.params["frameId"].as_str().unwrap() {
+                "main" => Ok(json!({"executionContextId": 1})),
+                "left" => Ok(json!({"executionContextId": 2})),
+                "inner" => Ok(json!({"executionContextId": 3})),
+                _ => Err(Error::new(ErrorCode::Unavailable, "No frame")),
+            },
+        );
+        let held = held_by(&cdp);
+        let worlds = |calls: Vec<Value>| -> Vec<Value> {
+            let world = |params: Value| params["executionContextId"].clone();
+            calls.into_iter().map(world).collect()
+        };
+        let holding = cdp.calls_of("Runtime.callFunctionOn");
+        assert!(
+            holding
+                .iter()
+                .all(|c| c.params["functionDeclaration"] == HOLD)
+        );
+        let holding = holding.into_iter().map(|call| call.params).collect();
+        assert_eq!(worlds(holding), [1, 2, 3]);
+        let letting_go: Vec<Value> = held.let_go().into_iter().map(|c| c.params).collect();
+        assert!(
+            letting_go
+                .iter()
+                .all(|p| p["functionDeclaration"] == LET_GO)
+        );
+        assert_eq!(worlds(letting_go), [1, 2, 3]);
+        assert!(held.let_go().is_empty());
+    }
+
+    #[test]
+    fn roots_a_script_cannot_reach_are_held_in_the_world_of_their_frame() {
+        let cdp = FakeCdp::new();
+        cdp.answer(
+            "Page.getFrameTree",
+            Ok(json!({"frameTree": {"frame": {"id": "main"},
+                "childFrames": [{"frame": {"id": "inner"}}]}})),
+        );
+        cdp.answer_with("Page.createIsolatedWorld", |call| {
+            let is_main = call.params["frameId"] == "main";
+            Ok(json!({"executionContextId": if is_main { 1 } else { 2 }}))
+        });
+        let host = |id: u64, parent: u64, name: &str, kind: &str| {
+            json!({"nodeId": id, "parentId": parent, "nodeName": name, "shadowRoots": [
+                {"nodeId": id + 1, "backendNodeId": 100 + id, "shadowRootType": kind}]})
+        };
+        cdp.answer(
+            "DOM.getFlattenedDocument",
+            Ok(json!({"nodes": [
+                host(30, 21, "X-INNER", "closed"),
+                host(20, 11, "X-OPEN", "open"),
+                host(22, 21, "X-DEEP", "closed"),
+                host(10, 3, "DIV", "open"),
+                host(12, 3, "INPUT", "user-agent"),
+                host(14, 3, "MARQUEE", "user-agent"),
+                host(50, 43, "DIV", "closed"),
+                {"nodeId": 43, "parentId": 42, "nodeName": "BODY"},
+                {"nodeId": 42, "parentId": 41, "nodeName": "HTML", "frameId": "inner"},
+                {"nodeId": 40, "parentId": 3, "nodeName": "IFRAME", "frameId": "inner"},
+                {"nodeId": 3, "parentId": 2, "nodeName": "BODY"},
+                {"nodeId": 2, "parentId": 1, "nodeName": "HTML", "frameId": "main"},
+                {"nodeId": 1, "nodeName": "#document"}
+            ]})),
+        );
+        cdp.answer_with("DOM.resolveNode", |call| {
+            Ok(json!({"object": {"objectId": call.params["backendNodeId"].to_string()}}))
+        });
+        held_by(&cdp);
+        let resolved: Vec<(Value, Value)> = cdp
+            .calls_of("DOM.resolveNode")
+            .into_iter()
+            .map(|call| {
+                let part = |name: &str| call.params[name].clone();
+                (part("backendNodeId"), part("executionContextId"))
+            })
+            .collect();
+        let expected = [(130, 1), (122, 1), (114, 1), (150, 2)];
+        assert_eq!(
+            resolved,
+            expected.map(|(node, world)| (json!(node), json!(world)))
+        );
+        let mut held = cdp.calls_of("Runtime.callFunctionOn");
+        held.retain(|call| call.params["objectId"].is_string());
+        let held: Vec<&Value> = held.iter().map(|call| &call.params["objectId"]).collect();
+        assert_eq!(held, ["130", "122", "114", "150"]);
+        assert_eq!(cdp.calls_of("DOM.getDocument").len(), 1);
+    }
+
+    #[test]
+    fn a_page_too_large_to_list_and_one_that_cannot_be_listed_are_held_all_the_same() {
+        for (size, listed) in [(MAX_LISTED_CHARS, 1), (MAX_LISTED_CHARS + 1, 0)] {
+            let cdp = FakeCdp::new();
+            cdp.answer(
+                "Runtime.callFunctionOn",
+                Ok(json!({"result": {"value": size}})),
+            );
+            cdp.answer(
+                "DOM.getFlattenedDocument",
+                Err(Error::new(ErrorCode::Unavailable, "not supported")),
+            );
+            assert_eq!(held_by(&cdp).let_go().len(), 1);
+            assert_eq!(cdp.calls_of("DOM.getFlattenedDocument").len(), listed);
+        }
     }
 }

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::Answer;
 use super::devtools::{shown_exception, shown_title, shown_url, text_of};
 use super::host::State;
-use super::inspect::{self, Command, Inquiry, Scrolled, Turn, keeping_cause};
+use super::inspect::{self, Command, Held, Inquiry, Scrolled, Taken, Turn, keeping_cause};
 use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
@@ -21,7 +21,6 @@ pub(super) type Answers = mpsc::Sender<Result<Answer>>;
 
 const TIME_TO_PREPARE: Duration = Duration::from_secs(10);
 const PAGE_LOOK_INTERVAL: Duration = Duration::from_millis(50);
-const WAKE_INTERVAL: Duration = Duration::from_millis(50);
 const JPEG_QUALITY: u32 = 80;
 const MAX_CLICKS: u32 = 3;
 const MAX_JOBS: usize = 256;
@@ -126,13 +125,6 @@ struct Job {
     when_late: WhenLate,
 }
 
-enum PictureStep {
-    Hidden,
-    Frozen,
-    Measured,
-    Captured { page_scale: f64, scrolled: Scrolled },
-}
-
 enum Then {
     Nothing,
     Guarded(String),
@@ -152,10 +144,10 @@ enum Then {
     Submit,
     CaptureAll,
     Captured,
-    Picture(PictureStep),
+    Hold(u64),
+    LetGo,
     Look,
     Resized(Viewport),
-    Woken(u64, WakeStep),
 }
 
 struct Step {
@@ -187,16 +179,11 @@ struct Looking {
     purpose: Purpose,
 }
 
-enum WakeStep {
-    Active,
-    Shown,
-}
-
-struct Waking {
+struct Hold {
     number: u64,
-    until: Instant,
-    again: Option<Instant>,
-    is_given_up: bool,
+    session: String,
+    held: Held,
+    course: Inquiry<Option<Taken>>,
 }
 
 struct Child {
@@ -446,7 +433,7 @@ pub(super) struct Page {
     title_seen: String,
     history: HistoryView,
     freezing: Option<Freezing>,
-    waking: Option<Waking>,
+    holds: Vec<Hold>,
     casting: bool,
     asked_viewport: Viewport,
 }
@@ -578,7 +565,7 @@ impl Page {
                 title_seen: String::new(),
                 history: HistoryView::default(),
                 freezing: None,
-                waking: None,
+                holds: Vec::new(),
                 casting: false,
                 asked_viewport: viewport,
             }),
@@ -712,6 +699,12 @@ impl Page {
             }
             _ => {}
         }
+        if matches!(request, Request::Screenshot { full_page: false })
+            && let Some(png) = state.frozen_picture()
+        {
+            let shot = measured(png.to_vec()).and_then(|picture| shot_of(state, picture));
+            return reply(answer, shot);
+        }
         let place = match self.reserve() {
             Ok([place]) => place,
             Err(error) => return reply(answer, Err(error)),
@@ -767,7 +760,8 @@ impl Page {
         let is_clicking = |step: &Step| {
             matches!(step.then, Then::Click { .. }) && step.job.is_some_and(|j| self.is_wanted(j))
         };
-        self.looking.is_some() || self.steps.values().any(is_clicking)
+        let is_holding = self.freezing.as_ref().is_some_and(|f| f.is_taking);
+        self.looking.is_some() || is_holding || self.steps.values().any(is_clicking)
     }
 
     fn start_waiting(&mut self) {
@@ -1226,9 +1220,10 @@ impl Page {
         self.advance_freeze(state);
     }
 
-    fn advance_freeze(&mut self, state: &State) {
-        let is_changing =
-            self.navigation.is_unanswered() || self.jobs.values().any(|job| job.changes_page);
+    fn advance_freeze(&mut self, state: &mut State) {
+        let is_changing = self.navigation.is_unanswered()
+            || self.is_using_nodes()
+            || self.jobs.values().any(|job| job.changes_page);
         let Some(freezing) = self
             .freezing
             .as_mut()
@@ -1238,161 +1233,115 @@ impl Page {
         };
         freezing.until = Instant::now() + self.limits.answer;
         freezing.is_taking = true;
-        let job = Some(freezing.job);
-        self.waking = None;
         self.follow_watchers(state);
-        self.keep_shown(false, job, Then::Picture(PictureStep::Hidden));
+        self.hold_still(state);
     }
 
-    fn keep_shown(&mut self, enabled: bool, job: Option<u64>, then: Then) {
-        self.send(
-            "Emulation.setFocusEmulationEnabled",
-            json!({"enabled": enabled}),
-            job,
-            then,
-        );
+    fn hold_still(&mut self, state: &mut State) {
+        let page = self.session.clone();
+        let is_running = |(_, child): &(&String, &Child)| child.guarding.is_none();
+        let children = self.children.iter().filter(is_running);
+        let children: Vec<String> = children.map(|(session, _)| session.clone()).collect();
+        self.hold(state, page, inspect::hold_and_take_a_picture);
+        for child in children {
+            self.hold(state, child, inspect::hold);
+        }
     }
 
-    fn set_lifecycle(&mut self, to: &str, job: Option<u64>, then: Then) {
-        self.send("Page.setWebLifecycleState", json!({"state": to}), job, then);
-    }
-
-    fn wake(&mut self, until: Instant) {
+    fn hold(
+        &mut self,
+        state: &mut State,
+        session: String,
+        begin: impl FnOnce(Held) -> Inquiry<Option<Taken>>,
+    ) {
+        self.tell(Some(&session), "Page.waitForDebugger", json!({}));
         let number = self.number();
-        self.waking = Some(Waking {
+        let held = Held::default();
+        self.holds.push(Hold {
             number,
-            until,
-            again: None,
-            is_given_up: false,
+            session,
+            course: begin(held.clone()),
+            held,
         });
-        self.set_lifecycle("active", None, Then::Woken(number, WakeStep::Active));
+        self.go_on_holding(state, number, None);
     }
 
-    fn on_woken(&mut self, state: &mut State, number: u64, step: WakeStep, answer: Result<Value>) {
-        let Some(waking) = self.waking.as_mut().filter(|w| w.number == number) else {
+    fn go_on_holding(&mut self, state: &mut State, number: u64, answer: Option<Result<Value>>) {
+        let Some(hold) = self.holds.iter_mut().find(|hold| hold.number == number) else {
             return;
         };
-        let now = Instant::now();
-        match answer {
-            Err(_) if waking.is_given_up => {}
-            Err(_) if now < waking.until => waking.again = Some(now + WAKE_INTERVAL),
-            Err(error) => {
-                let error = keeping_cause(
-                    error,
-                    ErrorCode::Unavailable,
-                    "ページの固定を解除できませんでした。ブラウザを再起動してください",
-                );
-                self.give_up_waking(state, &error.message);
+        let is_page = hold.session == self.session;
+        match hold.course.go_on(answer) {
+            Turn::Asks(Command { method, params }) => {
+                let session = hold.session.clone();
+                let freezing = self.freezing.as_ref().filter(|_| is_page);
+                let step = Step {
+                    job: freezing.map(|freezing| freezing.job),
+                    then: Then::Hold(number),
+                };
+                self.send_to(Some(&session), method, params, step);
             }
-            Ok(_) => match step {
-                WakeStep::Active => {
-                    self.keep_shown(true, None, Then::Woken(number, WakeStep::Shown));
-                }
-                WakeStep::Shown => {
-                    self.waking = None;
-                    self.cast(false);
-                    self.follow_watchers(state);
-                }
-            },
+            Turn::Ends(Ok(Some(taken))) => self.show_picture(state, &taken),
+            Turn::Ends(Err(error)) if is_page => {
+                let failed = "ページを固定できませんでした";
+                let error = keeping_cause(error, ErrorCode::Unavailable, failed);
+                self.fail_freeze(state, error);
+            }
+            Turn::Ends(_) => {}
         }
     }
 
-    fn give_up_waking(&mut self, state: &mut State, reason: &str) {
-        if let Some(waking) = &mut self.waking {
-            waking.is_given_up = true;
+    fn let_go(&mut self, state: &State) {
+        for Hold { session, held, .. } in std::mem::take(&mut self.holds) {
+            for Command { method, params } in held.let_go() {
+                self.tell(Some(&session), method, params);
+            }
+            let step = Step {
+                job: None,
+                then: Then::LetGo,
+            };
+            let goes_on = "Runtime.runIfWaitingForDebugger";
+            self.send_to(Some(&session), goes_on, json!({}), step);
         }
-        state.recorder.note(Level::Error, reason);
         self.follow_watchers(state);
     }
 
-    fn fail_freeze(&mut self, error: Error) {
+    fn show_picture(&mut self, state: &mut State, taken: &Taken) {
+        let css_scale = f64::from(state.viewport.scale) * page_scale_in(&taken.metrics);
+        let stored =
+            picture_in(&taken.picture).and_then(|picture| store_frozen(state, picture, css_scale));
+        if let Err(error) = stored {
+            return self.fail_freeze(state, error);
+        }
+        self.scrolled_in_picture = Some(Scrolled::in_metrics(&taken.metrics));
+        if let Some(freezing) = self.freezing.take() {
+            reply(freezing.answer, Ok(plain(Reply::Done)));
+        }
+    }
+
+    fn fail_freeze(&mut self, state: &State, error: Error) {
         let Some(freezing) = self.freezing.take() else {
             return;
         };
         if freezing.is_taking {
-            self.wake(Instant::now() + self.limits.answer);
+            self.let_go(state);
         }
         self.settle(freezing.job);
         reply(freezing.answer, Err(error));
     }
 
     pub(super) fn release(&mut self, state: &mut State, reason: &str) {
-        self.fail_freeze(Error::new(ErrorCode::Conflict, reason));
-        let is_still_asleep = self.waking.as_ref().is_some_and(|w| w.is_given_up);
-        let was_frozen = state.thaw();
-        if was_frozen {
+        self.fail_freeze(state, Error::new(ErrorCode::Conflict, reason));
+        if state.thaw() {
             self.scrolled_in_picture = None;
             self.stop_looking("画面が変わりました。今の画面でもう一度選んでください");
-        }
-        if was_frozen || is_still_asleep {
-            self.wake(Instant::now() + self.limits.answer);
-        }
-    }
-
-    fn on_picture(
-        &mut self,
-        state: &mut State,
-        job: u64,
-        step: PictureStep,
-        answer: Result<Value>,
-    ) {
-        let is_awaited = |freezing: &Freezing| freezing.is_taking && freezing.job == job;
-        if !self.freezing.as_ref().is_some_and(is_awaited) {
-            return;
-        }
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(error) => {
-                let error = keeping_cause(
-                    error,
-                    ErrorCode::Unavailable,
-                    "ページを固定できませんでした",
-                );
-                return self.fail_freeze(error);
-            }
-        };
-        match step {
-            PictureStep::Hidden => {
-                self.set_lifecycle("frozen", Some(job), Then::Picture(PictureStep::Frozen));
-            }
-            PictureStep::Frozen => self.send(
-                "Page.getLayoutMetrics",
-                json!({}),
-                Some(job),
-                Then::Picture(PictureStep::Measured),
-            ),
-            PictureStep::Measured => {
-                let captured = PictureStep::Captured {
-                    page_scale: page_scale_in(&answer),
-                    scrolled: Scrolled::in_metrics(&answer),
-                };
-                let params = json!({"format": "png"});
-                self.capture(params, Some(job), Then::Picture(captured));
-            }
-            PictureStep::Captured {
-                page_scale,
-                scrolled,
-            } => {
-                let css_scale = f64::from(state.viewport.scale) * page_scale;
-                match picture_in(&answer)
-                    .and_then(|picture| store_frozen(state, picture, css_scale))
-                {
-                    Ok(()) => {
-                        self.scrolled_in_picture = Some(scrolled);
-                        if let Some(freezing) = self.freezing.take() {
-                            reply(freezing.answer, Ok(plain(Reply::Done)));
-                        }
-                    }
-                    Err(error) => self.fail_freeze(error),
-                }
-            }
+            self.let_go(state);
         }
     }
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
         let taking = self.freezing.as_ref().is_some_and(|f| f.is_taking);
-        let is_waking = self.waking.as_ref().is_some_and(|w| !w.is_given_up);
-        let is_live = state.frozen.is_none() && !taking && !is_waking;
+        let is_live = state.frozen.is_none() && !taking;
         self.cast(is_live && !state.watchers.is_empty());
     }
 
@@ -1422,22 +1371,6 @@ impl Page {
         let is_late = |child: &Child| child.guarding.as_ref().is_some_and(|g| now >= g.until);
         if self.children.values().any(is_late) {
             self.leave_unguarded(state);
-        }
-        if let Some(&Waking {
-            until,
-            again,
-            is_given_up: false,
-            ..
-        }) = self.waking.as_ref()
-        {
-            match again {
-                Some(again) if now >= again => self.wake(until),
-                None if now >= until => self.give_up_waking(
-                    state,
-                    "ページの固定の解除にブラウザが応答しません。もう一度解除するか、ブラウザを再起動してください",
-                ),
-                _ => {}
-            }
         }
         let late: Vec<u64> = self
             .jobs
@@ -1475,7 +1408,7 @@ impl Page {
                     "前の操作が終わらないため、ページを固定できませんでした",
                 )
             };
-            self.fail_freeze(error);
+            self.fail_freeze(state, error);
         }
         self.start_waiting();
         self.drop_late_look();
@@ -1496,8 +1429,14 @@ impl Page {
         match (then, job) {
             (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
-            (Then::Woken(number, step), _) => self.on_woken(state, number, step, answer),
-            (Then::Picture(part), Some(job)) => self.on_picture(state, job, part, answer),
+            (Then::Hold(number), _) => self.go_on_holding(state, number, Some(answer)),
+            (Then::LetGo, _) => {
+                if let Err(error) = answer {
+                    let failed = "ページの固定を解除できませんでした。ブラウザを再起動してください";
+                    let error = keeping_cause(error, ErrorCode::Unavailable, failed);
+                    state.recorder.note(Level::Error, &error.message);
+                }
+            }
             (Then::Look, Some(job)) => self.on_look(state, job, answer),
             (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
             (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
@@ -1556,28 +1495,17 @@ impl Page {
                 self.capture(params, Some(job), Then::Captured);
             }
             Then::Captured => {
-                let shot = picture_in(answer).and_then(|picture| {
-                    let id = state.shots.next_id();
-                    let path = state.store_shot(id, "page", &picture.png)?;
-                    Ok(Answer {
-                        reply: Reply::Shot(Shot {
-                            path,
-                            width: picture.width,
-                            height: picture.height,
-                        }),
-                        blob: picture.png,
-                    })
-                });
+                let shot = picture_in(answer).and_then(|picture| shot_of(state, picture));
                 self.finish(job, shot);
             }
             Then::Nothing
             | Then::Guarded(_)
             | Then::ShowHistory(_)
             | Then::Navigated(_)
-            | Then::Picture(_)
+            | Then::Hold(_)
+            | Then::LetGo
             | Then::Look
-            | Then::Resized(_)
-            | Then::Woken(..) => {}
+            | Then::Resized(_) => {}
         }
     }
 
@@ -1988,6 +1916,7 @@ impl Page {
 
     fn forget_child(&mut self, session: &str) {
         self.children.remove(session);
+        self.holds.retain(|hold| hold.session != session);
         let inside: Vec<String> = self
             .children
             .iter()
@@ -2070,6 +1999,19 @@ fn is_refused(state: &State, commit: &Value) -> bool {
 fn committed_url(commit: &Value) -> String {
     let frame = &commit["frame"];
     format!("{}{}", text_of(frame, "url"), text_of(frame, "urlFragment"))
+}
+
+fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
+    let id = state.shots.next_id();
+    let path = state.store_shot(id, "page", &picture.png)?;
+    Ok(Answer {
+        reply: Reply::Shot(Shot {
+            path,
+            width: picture.width,
+            height: picture.height,
+        }),
+        blob: picture.png,
+    })
 }
 
 fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<()> {
@@ -2184,12 +2126,17 @@ struct Picture {
     height: u32,
 }
 
+fn unreadable() -> Error {
+    unavailable("ブラウザから画像を受け取れませんでした")
+}
+
 fn picture_in(answer: &Value) -> Result<Picture> {
+    let png = STANDARD.decode(text_of(answer, "data"));
+    measured(png.map_err(|_| unreadable())?)
+}
+
+fn measured(png: Vec<u8>) -> Result<Picture> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-    let unreadable = || unavailable("ブラウザから画像を受け取れませんでした");
-    let png = STANDARD
-        .decode(text_of(answer, "data"))
-        .map_err(|_| unreadable())?;
     if png.len() > MAX_BLOB {
         return Err(Error::new(
             ErrorCode::TooLarge,
@@ -3883,11 +3830,11 @@ mod tests {
         stage.wait_for_calls("Page.navigate", 2);
         let freeze = stage.later(Request::Freeze);
         stage.settle();
-        assert_eq!(lifecycle(&stage), [""; 0]);
+        assert_eq!(holds(&stage), [""; 0]);
         assert!(freeze.try_recv().is_err());
         stage.browser.cdp.release("Page.navigate");
         wait_for(&freeze).unwrap();
-        assert_eq!(lifecycle(&stage), ["frozen"]);
+        assert_eq!(holds(&stage), ["held"]);
     }
 
     #[test]
@@ -4222,14 +4169,19 @@ mod tests {
             methods(&calls),
             [
                 "Page.stopScreencast",
-                "Emulation.setFocusEmulationEnabled",
-                "Page.setWebLifecycleState",
+                "Page.waitForDebugger",
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.callFunctionOn",
+                "DOM.getFlattenedDocument",
+                "DOM.getDocument",
+                "Runtime.releaseObjectGroup",
+                "Runtime.callFunctionOn",
                 "Page.getLayoutMetrics",
-                "Page.captureScreenshot"
+                "Page.captureScreenshot",
+                "Runtime.callFunctionOn"
             ]
         );
-        assert_eq!(calls[1].params["enabled"], false);
-        assert_eq!(calls[2].params["state"], "frozen");
         let frozen = frozen.unwrap();
         assert!((frozen.css_width - 1200.0).abs() < 1e-6, "{frozen:?}");
         assert_eq!(std::fs::read(&frozen.path).unwrap(), png(780, 1688));
@@ -4252,21 +4204,21 @@ mod tests {
         assert_eq!(
             methods(&calls),
             [
-                "Page.setWebLifecycleState",
-                "Emulation.setFocusEmulationEnabled",
+                "Runtime.callFunctionOn",
+                "Runtime.runIfWaitingForDebugger",
                 "Page.startScreencast"
             ]
         );
-        assert_eq!(calls[0].params["state"], "active");
-        assert_eq!(calls[1].params["enabled"], true);
         assert_eq!(stage.view().frozen, None);
     }
 
     #[test]
-    fn a_picture_is_taken_only_once_the_page_is_frozen_and_measured() {
-        const STEPS: [&str; 4] = [
-            "Emulation.setFocusEmulationEnabled",
-            "Page.setWebLifecycleState",
+    fn a_picture_is_taken_only_once_the_page_is_held_and_measured() {
+        const STEPS: [&str; 6] = [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "DOM.getFlattenedDocument",
+            "DOM.getDocument",
             "Page.getLayoutMetrics",
             "Page.captureScreenshot",
         ];
@@ -4279,7 +4231,10 @@ mod tests {
         for (at, method) in STEPS.into_iter().enumerate() {
             stage.settle();
             let calls = stage.browser.cdp.calls().split_off(before);
-            assert_eq!(methods(&calls), STEPS[..=at]);
+            let mut steps = methods(&calls);
+            assert_eq!(steps[0], "Page.waitForDebugger");
+            steps.retain(|method| STEPS.contains(method));
+            assert_eq!(steps, STEPS[..=at]);
             assert!(freeze.try_recv().is_err());
             assert_eq!(stage.view().frozen, None);
             stage.browser.cdp.release(method);
@@ -4289,10 +4244,11 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_is_not_frozen_or_measured_shows_no_picture_and_stays_live() {
+    fn a_page_that_is_not_held_or_measured_shows_no_picture_and_stays_live() {
         for refused in [
-            "Emulation.setFocusEmulationEnabled",
-            "Page.setWebLifecycleState",
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "Runtime.callFunctionOn",
             "Page.getLayoutMetrics",
         ] {
             let stage = Stage::opened();
@@ -4315,8 +4271,7 @@ mod tests {
             assert_eq!(stage.view().frozen, None);
             let calls = stage.browser.cdp.calls();
             assert!(!methods(&calls).contains(&"Page.captureScreenshot"));
-            let states = stage.browser.cdp.calls_of("Page.setWebLifecycleState");
-            assert_eq!(states.last().unwrap().params["state"], "active");
+            assert_eq!(holds(&stage), ["held", "let go"], "{refused}");
         }
     }
 
@@ -4378,7 +4333,38 @@ mod tests {
             target: selector("#save"),
         };
         assert!(matches!(stage.ask(inspected), Ok(Reply::Element(_))));
-        stage.ask(Request::Screenshot { full_page: false }).unwrap();
+    }
+
+    #[test]
+    fn a_picture_of_the_viewport_is_the_frozen_one_until_the_page_goes_on() {
+        let stage = Stage::opened();
+        let picture = |stage: &Stage| {
+            let answer = wait_for(&stage.later(Request::Screenshot { full_page: false })).unwrap();
+            let Reply::Shot(shot) = answer.reply else {
+                panic!("no picture")
+            };
+            assert_eq!(std::fs::read(&shot.path).unwrap(), answer.blob);
+            (shot, answer.blob)
+        };
+        let answer_with = |png: Vec<u8>| {
+            let data = STANDARD.encode(png);
+            let taken = Ok(json!({ "data": data }));
+            stage.browser.cdp.answer("Page.captureScreenshot", taken);
+        };
+        answer_with(png(780, 1688));
+        let frozen = stage.freeze();
+        answer_with(png(20, 10));
+        let calls = stage.calls_during(|| {
+            for _ in 0..2 {
+                let (shot, blob) = picture(&stage);
+                assert_eq!((shot.width, shot.height), (780, 1688));
+                assert_eq!(blob, std::fs::read(&frozen.path).unwrap());
+                assert_ne!(shot.path, frozen.path);
+            }
+        });
+        assert_eq!(calls, []);
+        stage.ask(Request::Unfreeze).unwrap();
+        assert_eq!(picture(&stage).1, png(20, 10));
     }
 
     #[test]
@@ -4427,13 +4413,7 @@ mod tests {
         let evaluation = stage.later(evaluate("forever()"));
         assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Conflict);
         assert_eq!(stage.view().frozen, None);
-        assert!(
-            stage
-                .browser
-                .cdp
-                .calls_of("Page.setWebLifecycleState")
-                .is_empty()
-        );
+        assert_eq!(holds(&stage), [""; 0]);
         assert!(stage.browser.cdp.calls_of("Page.stopScreencast").is_empty());
         stage.browser.cdp.release("Runtime.evaluate");
         wait_for(&evaluation).unwrap();
@@ -4454,8 +4434,7 @@ mod tests {
             .answer_once("Page.captureScreenshot", Err(unavailable("no surface")));
         assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Unavailable);
         assert_eq!(stage.view().frozen, None);
-        let states = stage.browser.cdp.calls_of("Page.setWebLifecycleState");
-        assert_eq!(states.last().unwrap().params["state"], "active");
+        assert_eq!(holds(&stage), ["held", "let go"]);
         stage.wait_for_calls("Page.startScreencast", 2);
 
         stage.browser.cdp.hold("Page.captureScreenshot");
@@ -4482,86 +4461,255 @@ mod tests {
         assert_eq!(code(stage.ask(late)), ErrorCode::Conflict);
     }
 
-    fn refuse_to_wake(stage: &Stage, mut times: usize) {
-        let method = "Page.setWebLifecycleState";
-        stage.browser.cdp.answer_with(method, move |call| {
-            if call.params["state"] == "active" && times > 0 {
-                times -= 1;
-                return Err(unavailable("Not attached to an active page"));
-            }
-            Ok(json!({}))
-        });
+    fn holds(stage: &Stage) -> Vec<&'static str> {
+        let what = |call: &Call| match call.method.as_str() {
+            "Page.waitForDebugger" => Some("held"),
+            "Runtime.runIfWaitingForDebugger" => Some("let go"),
+            _ => None,
+        };
+        let mut calls = stage.browser.cdp.calls();
+        calls.retain(|call| call.session.as_deref() == PAGE);
+        calls.iter().filter_map(what).collect()
     }
 
-    fn lifecycle(stage: &Stage) -> Vec<String> {
-        let calls = stage.browser.cdp.calls_of("Page.setWebLifecycleState");
-        let state = |call: &Call| call.params["state"].as_str().unwrap().to_owned();
-        calls.iter().map(state).collect()
+    fn functions(calls: &[Call]) -> Vec<(&'static str, Value)> {
+        let what = |call: &Call| {
+            let function = call.params["functionDeclaration"].as_str()?;
+            let name = match function {
+                _ if function.contains("held.push") => "hold",
+                _ if function.contains("splice") => "let go",
+                _ if function.contains("scrollLeft") => "scrolled",
+                _ => return None,
+            };
+            Some((name, call.params["executionContextId"].clone()))
+        };
+        calls.iter().filter_map(what).collect()
     }
 
     #[test]
-    fn a_page_that_moves_while_it_is_frozen_is_woken_until_the_browser_agrees() {
+    fn a_page_that_moves_while_it_is_frozen_is_let_go_at_once() {
         let stage = Stage::opened();
-        refuse_to_wake(&stage, 2);
+        stage.host.attach(Outbox::new());
         stage.freeze();
         stage.commit("http://localhost:3000/late");
-        stage.wait_for_calls("Page.setWebLifecycleState", 4);
-        std::thread::sleep(3 * WAKE_INTERVAL);
-        stage.settle();
-        assert_eq!(lifecycle(&stage), ["frozen", "active", "active", "active"]);
+        stage.wait_for_calls("Page.startScreencast", 2);
+        assert_eq!(holds(&stage), ["held", "let go"]);
         assert_eq!(stage.notices(), [""; 0]);
+        stage.ask(Request::Unfreeze).unwrap();
+        stage.settle();
+        assert_eq!(holds(&stage), ["held", "let go"]);
     }
 
     #[test]
-    fn a_page_that_stays_hidden_is_woken_again() {
+    fn a_page_that_cannot_be_let_go_is_reported() {
         let stage = Stage::opened();
         stage.freeze();
         stage.browser.cdp.answer_once(
-            "Emulation.setFocusEmulationEnabled",
-            Err(unavailable("Not attached to an active page")),
+            "Runtime.runIfWaitingForDebugger",
+            Err(unavailable("not supported")),
         );
         stage.ask(Request::Unfreeze).unwrap();
-        let shown = stage.wait_for_calls("Emulation.setFocusEmulationEnabled", 3);
-        let shown: Vec<&Value> = shown.iter().map(|call| &call.params["enabled"]).collect();
-        assert_eq!(shown, [false, true, true]);
-        std::thread::sleep(3 * WAKE_INTERVAL);
-        stage.settle();
-        assert_eq!(lifecycle(&stage), ["frozen", "active", "active"]);
-        assert_eq!(stage.notices(), [""; 0]);
+        stage.until(|view| view.console_seq > 0);
+        let notices = stage.notices();
+        assert!(notices[0].contains("not supported"), "{notices:?}");
+        assert!(notices[0].contains("再起動"), "{notices:?}");
     }
 
     #[test]
-    fn a_page_that_cannot_be_woken_is_reported_after_a_bounded_time() {
+    fn a_page_can_be_frozen_again_and_each_hold_is_let_go() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        for round in 1..=3 {
+            stage.freeze();
+            let calls = stage.calls_during(|| {
+                stage.ask(Request::Unfreeze).unwrap();
+            });
+            assert_eq!(functions(&calls), [("let go", json!(3))]);
+            assert_eq!(holds(&stage).len(), 2 * round);
+            stage.wait_for_calls("Page.startScreencast", round + 1);
+        }
+        assert_eq!(holds(&stage)[..4], ["held", "let go", "held", "let go"]);
+    }
+
+    #[test]
+    fn a_page_let_go_while_it_is_being_held_keeps_nothing_held() {
+        let stage = Stage::opened();
+        for held_back in ["Page.createIsolatedWorld", "Runtime.callFunctionOn"] {
+            stage.browser.cdp.hold(held_back);
+            let before = stage.browser.cdp.calls_of(held_back).len();
+            let freeze = stage.later(Request::Freeze);
+            stage.wait_for_calls(held_back, before + 1);
+            let calls = stage.calls_during(|| {
+                stage.ask(Request::Unfreeze).unwrap();
+                assert_eq!(wait_for(&freeze).unwrap_err().code, ErrorCode::Conflict);
+                stage.browser.cdp.release(held_back);
+            });
+            let expected = if held_back == "Runtime.callFunctionOn" {
+                vec![("let go", json!(3))]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(functions(&calls), expected, "{held_back}");
+            let last = calls.last().unwrap();
+            assert_eq!(last.method, "Runtime.runIfWaitingForDebugger");
+        }
+        stage.freeze();
+    }
+
+    #[test]
+    fn a_picture_is_taken_again_until_nothing_scrolls_any_more() {
+        let stage = Stage::opened();
+        let mut places = ["0,517", "0,685", "0,900", "0,900"].into_iter();
+        let mut pictures = 0;
+        stage
+            .browser
+            .cdp
+            .answer_with("Page.getLayoutMetrics", move |_| {
+                pictures += 1;
+                Ok(json!({"cssVisualViewport": {"pageY": 100 * pictures}}))
+            });
+        stage
+            .browser
+            .cdp
+            .answer_with("Runtime.callFunctionOn", move |call| {
+                let function = call.params["functionDeclaration"].as_str().unwrap();
+                let is_place = function.contains("scrollLeft");
+                let value = is_place.then(|| places.next().unwrap());
+                Ok(json!({"result": {"value": value}}))
+            });
+        stage.freeze();
+        let taken = stage.browser.cdp.calls_of("Page.captureScreenshot");
+        assert_eq!(taken.len(), 3);
+        show_a_page(&stage.browser);
+        let target = Target::Point { x: 1.0, y: 1.0 };
+        stage.ask(Request::Inspect { target }).unwrap();
+        let looked = stage.browser.cdp.calls_of("DOM.getNodeForLocation");
+        assert_eq!(looked[0].params["y"], 301);
+    }
+
+    #[test]
+    fn a_page_that_never_stops_scrolling_is_let_go_after_a_bounded_time() {
         let stage = Stage::set(Setting {
-            limits: Limits {
-                answer: 2 * WAKE_INTERVAL,
-                ..Default::default()
-            },
+            limits: at_once(),
             ..Default::default()
         });
         stage.open(HOME);
-        refuse_to_wake(&stage, usize::MAX);
-        stage.freeze();
-        stage.ask(Request::Unfreeze).unwrap();
-        stage.until(|view| view.console_seq > 0);
-        assert!(stage.notices()[0].contains("Not attached to an active page"));
-        let tried = lifecycle(&stage).len();
-        std::thread::sleep(3 * WAKE_INTERVAL);
-        assert_eq!(lifecycle(&stage).len(), tried);
+        let mut place = 0;
+        stage
+            .browser
+            .cdp
+            .answer_with("Runtime.callFunctionOn", move |_| {
+                place += 1;
+                Ok(json!({"result": {"value": place}}))
+            });
+        assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Timeout);
+        assert_eq!(holds(&stage), ["held", "let go"]);
+        assert_eq!(stage.view().frozen, None);
     }
 
     #[test]
-    fn a_page_frozen_again_is_no_longer_woken() {
+    fn frames_of_another_process_are_held_and_let_go_with_the_page() {
         let stage = Stage::opened();
-        refuse_to_wake(&stage, usize::MAX);
+        stage.emit(PAGE, "Target.attachedToTarget", child("other", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        stage.browser.cdp.hold("Fetch.enable");
+        stage.emit(PAGE, "Target.attachedToTarget", child("new", "frame-2"));
+        stage.wait_for_calls("Fetch.enable", 3);
+        stage
+            .browser
+            .cdp
+            .answer_with("Page.createIsolatedWorld", |call| {
+                let is_page = call.session.as_deref() == PAGE;
+                Ok(json!({"executionContextId": if is_page { 3 } else { 8 }}))
+            });
+        let in_order = |calls: &[Call], wanted: &[&str]| -> Vec<(String, String)> {
+            let calls = calls.iter().filter(|c| wanted.contains(&c.method.as_str()));
+            calls
+                .map(|c| (c.session.clone().unwrap(), c.method.clone()))
+                .collect()
+        };
+        let pair = |session: &str, method: &str| (session.to_owned(), method.to_owned());
+        let calls = stage.calls_during(|| {
+            stage.freeze();
+        });
+        assert_eq!(
+            in_order(&calls, &["Page.waitForDebugger"]),
+            [
+                pair("page", "Page.waitForDebugger"),
+                pair("other", "Page.waitForDebugger")
+            ]
+        );
+        let mut held = functions(&calls);
+        held.retain(|(what, _)| *what == "hold");
+        assert_eq!(held.len(), 2);
+        assert!(held.contains(&("hold", json!(8))));
+        let taken = in_order(&calls, &["Page.captureScreenshot"]);
+        assert_eq!(taken, [pair("page", "Page.captureScreenshot")]);
+
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Unfreeze).unwrap();
+        });
+        let ends = ["Runtime.callFunctionOn", "Runtime.runIfWaitingForDebugger"];
+        assert_eq!(
+            in_order(&calls, &ends),
+            [
+                pair("page", ends[0]),
+                pair("page", ends[1]),
+                pair("other", ends[0]),
+                pair("other", ends[1])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_of_another_process_that_is_not_held_does_not_stop_the_freeze() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("other", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        stage
+            .browser
+            .cdp
+            .answer_with("Page.getFrameTree", |call| match call.session.as_deref() {
+                PAGE => Ok(json!({"frameTree": {"frame": {"id": "main"}}})),
+                _ => Err(unavailable("not supported")),
+            });
         stage.freeze();
-        stage.ask(Request::Unfreeze).unwrap();
-        stage.freeze();
-        let woken = lifecycle(&stage).len();
-        std::thread::sleep(3 * WAKE_INTERVAL);
+        stage.emit(
+            PAGE,
+            "Target.detachedFromTarget",
+            json!({"sessionId": "other"}),
+        );
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Unfreeze).unwrap();
+        });
+        assert!(on("other", &calls).is_empty());
+        assert_eq!(holds(&stage), ["held", "let go"]);
+    }
+
+    #[test]
+    fn a_look_waits_until_the_picture_is_taken_and_a_freeze_until_the_look_has_ended() {
+        let stage = Stage::opened();
+        let inspect = || Request::Inspect {
+            target: selector("#save"),
+        };
+        stage.browser.cdp.hold("DOM.getOuterHTML");
+        let looked = stage.later(inspect());
+        stage.wait_for_calls("DOM.getOuterHTML", 1);
+        let freeze = stage.later(Request::Freeze);
         stage.settle();
-        assert_eq!(lifecycle(&stage).len(), woken);
-        assert_eq!(lifecycle(&stage).last().unwrap(), "frozen");
+        assert_eq!(holds(&stage), [""; 0]);
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        stage.browser.cdp.release("DOM.getOuterHTML");
+        wait_for(&looked).unwrap();
+        stage.wait_for_calls("Page.captureScreenshot", 1);
+
+        let looked = stage.later(inspect());
+        stage.settle();
+        assert_eq!(stage.browser.cdp.calls_of("DOM.querySelector").len(), 1);
+        stage.browser.cdp.release("Page.captureScreenshot");
+        wait_for(&freeze).unwrap();
+        wait_for(&looked).unwrap();
+        assert_eq!(stage.browser.cdp.calls_of("DOM.querySelector").len(), 2);
     }
 
     #[test]
@@ -4576,8 +4724,7 @@ mod tests {
         assert!(stage.view().frozen.is_some());
         stage.host.detach(second);
         stage.until(|view| view.frozen.is_none());
-        let states = stage.browser.cdp.calls_of("Page.setWebLifecycleState");
-        assert_eq!(states.last().unwrap().params["state"], "active");
+        assert_eq!(holds(&stage), ["held", "let go"]);
         assert!(stage.browser.cdp.calls_of("Page.startScreencast").len() == 1);
     }
 
@@ -4683,27 +4830,19 @@ mod tests {
     #[test]
     fn freezing_again_and_again_a_page_that_does_not_answer_ends_at_the_limit() {
         let stage = Stage::opened();
-        let hides = "Emulation.setFocusEmulationEnabled";
-        stage.browser.cdp.hold(hides);
+        let holding = "Page.getFrameTree";
+        stage.browser.cdp.hold(holding);
         for _ in 0..MAX_JOBS {
             let freeze = stage.later(Request::Freeze);
             stage.ask(Request::Unfreeze).unwrap();
             assert_eq!(wait_for(&freeze).unwrap_err().code, ErrorCode::Conflict);
         }
-        let is_waking = |call: &Call| call.params["enabled"] == true;
-        stage.until(|_| {
-            stage
-                .browser
-                .cdp
-                .calls_of(hides)
-                .last()
-                .is_some_and(is_waking)
-        });
+        assert_eq!(holds(&stage).last(), Some(&"let go"));
         let calls = stage.calls_during(|| {
             assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Unavailable);
         });
-        assert!(!methods(&calls).contains(&hides));
-        stage.browser.cdp.release(hides);
+        assert_eq!(calls, []);
+        stage.browser.cdp.release(holding);
         let logged = stage.view().console_seq;
         stage.emit(
             PAGE,
@@ -5159,7 +5298,7 @@ mod tests {
         let evaluation = stage.later(evaluate("x"));
         let freeze = stage.later(Request::Freeze);
         stage.settle();
-        assert_eq!(lifecycle(&stage), [""; 0]);
+        assert_eq!(holds(&stage), [""; 0]);
         stage.browser.cdp.release("DOM.focus");
         for answer in [typing, evaluation, freeze] {
             wait_for(&answer).unwrap();
@@ -5167,7 +5306,7 @@ mod tests {
         let calls = stage.browser.cdp.calls();
         let at = |method: &str| calls.iter().position(|call| call.method == method);
         assert!(at("Input.insertText") < at("Runtime.evaluate"));
-        assert!(at("Runtime.evaluate") < at("Page.setWebLifecycleState"));
+        assert!(at("Runtime.evaluate") < at("Page.waitForDebugger"));
     }
 
     #[test]
@@ -5201,51 +5340,6 @@ mod tests {
                 (shown_url, shown_title)
             );
             stage.ask(Request::Unfreeze).unwrap();
-        }
-    }
-
-    #[test]
-    fn a_page_whose_waking_is_not_answered_is_reported_and_can_be_woken_again() {
-        for held in [
-            "Page.setWebLifecycleState",
-            "Emulation.setFocusEmulationEnabled",
-        ] {
-            let stage = Stage::set(Setting {
-                limits: at_once(),
-                ..Default::default()
-            });
-            stage.open(HOME);
-            stage.host.attach(Outbox::new());
-            stage.freeze();
-            let casts = || stage.browser.cdp.calls_of("Page.startScreencast").len();
-            stage.browser.cdp.hold(held);
-            stage.ask(Request::Unfreeze).unwrap();
-            stage.settle();
-            let casts_so_far = casts();
-            let is_reported = stage.view().console_seq > 0;
-            assert!(casts_so_far == 1 || is_reported, "{held}");
-            stage.until(|view| view.console_seq > 0);
-            assert!(stage.notices()[0].contains("応答しません"), "{held}");
-            stage.wait_for_calls("Page.startScreencast", 2);
-
-            let woken = lifecycle(&stage).len();
-            stage.ask(Request::Unfreeze).unwrap();
-            stage.settle();
-            assert_eq!(lifecycle(&stage).len(), woken + 1, "{held}");
-            stage.until(|view| view.console_seq > 1);
-
-            stage.browser.cdp.release(held);
-            stage.settle();
-            let shown = stage
-                .browser
-                .cdp
-                .calls_of("Emulation.setFocusEmulationEnabled");
-            assert_eq!(shown.last().unwrap().params["enabled"], true, "{held}");
-            assert_eq!(casts(), 3, "{held}");
-            stage.ask(Request::Unfreeze).unwrap();
-            stage.settle();
-            assert_eq!(lifecycle(&stage).len(), woken + 1, "{held}");
-            assert_eq!(stage.notices().len(), 2, "{held}");
         }
     }
 }

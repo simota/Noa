@@ -343,6 +343,11 @@ impl State {
         self.publish();
     }
 
+    pub(super) fn frozen_picture(&self) -> Option<Arc<Vec<u8>>> {
+        let (_, png) = self.picture.as_ref().filter(|_| self.frozen.is_some())?;
+        Some(png.clone())
+    }
+
     pub(super) fn thaw(&mut self) -> bool {
         let was_frozen = self.frozen.take().is_some();
         if was_frozen {

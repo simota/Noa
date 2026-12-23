@@ -109,8 +109,8 @@ fn without_named_secrets(text: &str, is_cut: bool) -> String {
                 at = secret.end;
                 continue;
             }
-        } else if rest.starts_with('\\') {
-            kept += rest[1..].chars().next().map_or(0, char::len_utf8);
+        } else if let Some(escaped) = rest.strip_prefix('\\') {
+            kept += escaped.chars().next().map_or(0, char::len_utf8);
         } else if let Some((json, end)) = json_without_secrets(text, here, is_cut) {
             shown.push_str(&json);
             at = end;

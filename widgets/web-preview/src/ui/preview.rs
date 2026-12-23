@@ -253,6 +253,7 @@ struct Begun {
     pressed_at: Point,
     pressed: Vec<PointerButton>,
     pressed_earlier: Vec<PointerButton>,
+    outlasts_a_release: bool,
 }
 
 impl Begun {
@@ -269,6 +270,10 @@ impl Begun {
         for pressed in [&mut self.pressed, &mut self.pressed_earlier] {
             pressed.retain(|pressed| *pressed != button);
         }
+    }
+
+    fn has_a_button_down(&self) -> bool {
+        !(self.pressed.is_empty() && self.pressed_earlier.is_empty())
     }
 }
 
@@ -384,6 +389,7 @@ impl Widget for PageArea {
             Event::PointerUp { pos, button } => {
                 self.flush(cx);
                 self.begun.release(*button);
+                self.begun.outlasts_a_release = self.begun.has_a_button_down();
                 cx.emit(PageInput::Released {
                     pos: *pos,
                     button: mouse_button(*button),
@@ -392,6 +398,10 @@ impl Widget for PageArea {
                 cx.set_handled();
             }
             Event::CaptureLost => {
+                if std::mem::take(&mut self.begun.outlasts_a_release) {
+                    cx.capture_pointer();
+                    return;
+                }
                 self.flush(cx);
                 self.begun.pressed.clear();
                 if !self.begun.pressed_earlier.is_empty() {
@@ -1834,6 +1844,8 @@ mod tests {
     const WINDOW: Size = Size::new(900.0, 700.0);
     const LONGEST_WAIT: Duration = Duration::from_secs(20);
     const PRIMARY: PointerButton = PointerButton::Primary;
+    const SECONDARY: PointerButton = PointerButton::Secondary;
+    const MIDDLE: PointerButton = PointerButton::Middle;
     const NO_MODS: Mods = Mods {
         shift: false,
         ctrl: false,
@@ -2191,17 +2203,28 @@ mod tests {
         }
 
         fn press(&mut self, pos: Point) -> Vec<Action> {
-            self.send(Event::PointerDown {
-                pos,
-                button: PRIMARY,
-            })
+            self.hold(PRIMARY, pos)
         }
 
         fn release(&mut self, pos: Point) -> Vec<Action> {
-            self.send(Event::PointerUp {
-                pos,
-                button: PRIMARY,
-            })
+            self.let_go(PRIMARY, pos)
+        }
+
+        fn hold(&mut self, button: PointerButton, pos: Point) -> Vec<Action> {
+            self.send(Event::PointerDown { pos, button })
+        }
+
+        fn let_go(&mut self, button: PointerButton, pos: Point) -> Vec<Action> {
+            self.send(Event::PointerUp { pos, button })
+        }
+
+        fn held_in_a_move(&mut self, pos: Point) -> Option<MouseButton> {
+            self.move_to(pos);
+            let events = inputs(&self.wait(0.02));
+            let [InputEvent::Move { held, .. }] = events[..] else {
+                panic!("{events:?}");
+            };
+            held
         }
 
         fn click(&mut self, pos: Point) -> Vec<Action> {
@@ -2569,6 +2592,110 @@ mod tests {
         bench.tree.set_hidden(bench.preview.area, true);
         let events = inputs(&bench.send(Event::PointerLeave));
         assert!(matches!(events[..], [InputEvent::Release { .. }]));
+    }
+
+    #[test]
+    fn each_button_is_released_where_it_was_let_go_and_only_then() {
+        for order in [
+            [PRIMARY, SECONDARY, MIDDLE],
+            [SECONDARY, PRIMARY, MIDDLE],
+            [MIDDLE, SECONDARY, PRIMARY],
+        ] {
+            let mut bench = Bench::browsing();
+            let start = bench.at(150.0, 60.0);
+            for button in [PRIMARY, SECONDARY, MIDDLE] {
+                assert_eq!(inputs(&bench.hold(button, start)).len(), 1);
+            }
+            let mut down = vec![PRIMARY, SECONDARY, MIDDLE];
+            for (at, button) in order.into_iter().enumerate() {
+                let css = (200.0 + 50.0 * at as f64, 100.0);
+                let pos = bench.at(css.0 as f32, css.1 as f32);
+                let last = down.last().copied().map(mouse_button);
+                assert_eq!(bench.held_in_a_move(pos), last, "{order:?} {button:?}");
+                let events = inputs(&bench.let_go(button, pos));
+                let [
+                    InputEvent::Release {
+                        x,
+                        y,
+                        button: released,
+                        ..
+                    },
+                ] = events[..]
+                else {
+                    panic!("{order:?} {button:?} {events:?}");
+                };
+                assert_eq!(released, mouse_button(button), "{order:?}");
+                near((x, y), css);
+                down.retain(|held| *held != button);
+            }
+            assert_eq!(bench.held_in_a_move(start), None, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_goes_on_beyond_the_window_after_another_button_was_clicked() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.press(pos);
+        bench.hold(SECONDARY, pos);
+        assert_eq!(inputs(&bench.let_go(SECONDARY, pos)).len(), 1);
+        let outside = Point::new(-50.0, pos.y);
+        assert_eq!(bench.held_in_a_move(outside), Some(MouseButton::Left));
+        let events = inputs(&bench.release(outside));
+        let [
+            InputEvent::Release {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            },
+        ] = events[..]
+        else {
+            panic!("{events:?}");
+        };
+        near((x, y), (0.0, 60.0));
+    }
+
+    #[test]
+    fn a_button_still_held_is_released_when_the_page_loses_the_pointer_later() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.press(pos);
+        bench.hold(SECONDARY, pos);
+        bench.let_go(SECONDARY, pos);
+        bench.tree.set_hidden(bench.preview.area, true);
+        let events = inputs(&bench.send(Event::PointerLeave));
+        assert!(
+            matches!(
+                events[..],
+                [InputEvent::Release {
+                    button: MouseButton::Left,
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_region_is_dragged_on_after_another_button_was_clicked() {
+        let mut bench = Bench::annotating(1);
+        bench.press(bench.at(100.0, 50.0));
+        let halfway = bench.at(200.0, 70.0);
+        bench.move_to(halfway);
+        bench.hold(SECONDARY, halfway);
+        bench.let_go(SECONDARY, halfway);
+        bench.release(bench.at(300.0, 90.0));
+        let drawn = bench
+            .preview
+            .display
+            .draft
+            .as_ref()
+            .map(|draft| &draft.mark);
+        let Some(MarkRequest::Region(rect)) = drawn else {
+            panic!("{drawn:?}");
+        };
+        assert!(is_same_place(rect, &BOX), "{rect:?}");
     }
 
     #[test]
@@ -3216,7 +3343,6 @@ mod tests {
 
     #[test]
     fn a_pointer_pressed_before_input_ended_moves_over_the_page_once_it_is_released() {
-        const SECONDARY: PointerButton = PointerButton::Secondary;
         for end in INPUT_ENDS {
             for pressed in [&[PRIMARY][..], &[PRIMARY, SECONDARY]] {
                 for released_meanwhile in [false, true] {
@@ -3226,12 +3352,12 @@ mod tests {
                         for button in pressed.iter().copied() {
                             bench.move_to(pos);
                             assert_eq!(bench.wait(0.02), [], "{end:?} {pressed:?}");
-                            let released = bench.send(Event::PointerUp { pos, button });
+                            let released = bench.let_go(button, pos);
                             assert_eq!(released, [], "{end:?} {pressed:?}");
                         }
                     };
                     for button in pressed.iter().copied() {
-                        bench.send(Event::PointerDown { pos, button });
+                        bench.hold(button, pos);
                     }
                     bench.end_input(end);
                     if released_meanwhile {
@@ -3269,6 +3395,26 @@ mod tests {
                 "{end:?} {events:?}"
             );
             assert_eq!(inputs(&bench.release(pos)).len(), 1, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_button_pressed_anew_stays_down_when_the_one_held_since_before_is_released() {
+        for end in INPUT_ENDS {
+            let mut bench = Bench::browsing();
+            let pos = bench.at(150.0, 60.0);
+            bench.press(pos);
+            bench.end_input(end);
+            bench.resume_input(end);
+            assert_eq!(inputs(&bench.hold(SECONDARY, pos)).len(), 1, "{end:?}");
+            assert_eq!(bench.release(pos), [], "{end:?}");
+            assert_eq!(
+                bench.held_in_a_move(pos),
+                Some(MouseButton::Right),
+                "{end:?}"
+            );
+            assert_eq!(inputs(&bench.let_go(SECONDARY, pos)).len(), 1, "{end:?}");
+            assert_eq!(bench.held_in_a_move(pos), None, "{end:?}");
         }
     }
 

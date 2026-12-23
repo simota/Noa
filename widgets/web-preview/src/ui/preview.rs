@@ -456,6 +456,13 @@ struct Picture {
     shown: Option<Marks>,
 }
 
+impl Picture {
+    fn has_the_scale_of(&self, other: &Picture) -> bool {
+        let scale = |of: &Picture| (of.size, of.meta.css_width, of.meta.css_height);
+        scale(self) == scale(other)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Marks {
     annotations: Vec<Annotation>,
@@ -553,19 +560,33 @@ impl Display {
             Some(frame) => frame.shows,
             None => Shows::of(&meta),
         };
-        if self.picture.as_ref().map(|last| last.shows) != Some(shows) {
-            self.leave();
-        }
         let size = (image.width, image.height);
-        self.picture = Some(Picture {
+        let next = Picture {
             meta,
             shows,
             size,
             natural: (size.0.into(), size.1.into()),
             image: Some(image),
             shown: None,
-        });
+        };
+        match &self.picture {
+            Some(last) if last.shows == shows => {
+                if !last.has_the_scale_of(&next) {
+                    self.change_scale();
+                }
+            }
+            _ => self.leave(),
+        }
+        self.picture = Some(next);
         self.decide();
+    }
+
+    fn change_scale(&mut self) {
+        let Touch { held, last_css, .. } = std::mem::take(&mut self.touch);
+        self.let_go();
+        self.touch.held = held;
+        self.touch.last_css = last_css;
+        self.map = None;
     }
 
     fn end_live(&mut self) {
@@ -1021,9 +1042,7 @@ impl Preview {
     }
 
     fn forward(&mut self, page_input: &PageInput) -> Vec<Action> {
-        let Some(map) = self.display.map else {
-            return self.release_all(Mods::default());
-        };
+        let map = self.display.map;
         match page_input {
             PageInput::Pressed {
                 pos,
@@ -1031,7 +1050,7 @@ impl Preview {
                 count,
                 mods,
             } => {
-                let Some((x, y)) = map.to_css(*pos) else {
+                let Some((x, y)) = map.and_then(|map| map.to_css(*pos)) else {
                     return Vec::new();
                 };
                 let count = count - self.display.touch.clicks_before;
@@ -1047,10 +1066,10 @@ impl Preview {
             }
             PageInput::Moved { pos, mods } => {
                 let held = self.display.touch.held.last().map(|(button, _)| *button);
-                let at = match held {
+                let at = map.and_then(|map| match held {
                     Some(_) => Some(map.to_css_clamped(*pos)),
                     None => map.to_css(*pos),
-                };
+                });
                 let Some((x, y)) = at else {
                     return Vec::new();
                 };
@@ -1072,13 +1091,15 @@ impl Preview {
                 else {
                     return Vec::new();
                 };
-                self.display.touch.last_css = map.to_css_clamped(*pos);
+                if let Some(map) = map {
+                    self.display.touch.last_css = map.to_css_clamped(*pos);
+                }
                 let (button, count) = self.display.touch.held.remove(at);
                 vec![self.release(button, count, *mods)]
             }
             PageInput::CaptureLost => self.release_all(Mods::default()),
             PageInput::Wheeled { pos, delta, mods } => {
-                let Some((x, y)) = map.to_css(*pos) else {
+                let Some((map, (x, y))) = map.and_then(|map| Some((map, map.to_css(*pos)?))) else {
                     return Vec::new();
                 };
                 let scrolled = |delta: f32| -f64::from(delta) * map.css_per_point();
@@ -1800,11 +1821,12 @@ mod tests {
         Annotate,
         Browse,
         LiveArrives,
+        WideArrives,
         FrozenArrives,
         Decoded,
     }
 
-    const STEPS: [Step; 11] = [
+    const STEPS: [Step; 12] = [
         Step::Freeze,
         Step::Thaw,
         Step::Crash,
@@ -1814,10 +1836,12 @@ mod tests {
         Step::Annotate,
         Step::Browse,
         Step::LiveArrives,
+        Step::WideArrives,
         Step::FrozenArrives,
         Step::Decoded,
     ];
     const LIVE_SHOWN: &[Step] = &[Step::LiveArrives, Step::Decoded];
+    const WIDE_SHOWN: &[Step] = &[Step::WideArrives, Step::Decoded];
     const FROZEN_SHOWN: &[Step] = &[Step::FrozenArrives, Step::Decoded];
     const MARKING: &[Step] = &[
         Step::Annotate,
@@ -1828,7 +1852,10 @@ mod tests {
 
     impl Step {
         fn is_an_arrival(self) -> bool {
-            matches!(self, Step::LiveArrives | Step::FrozenArrives)
+            matches!(
+                self,
+                Step::LiveArrives | Step::WideArrives | Step::FrozenArrives
+            )
         }
     }
 
@@ -1838,7 +1865,7 @@ mod tests {
         page: Option<bool>,
         annotating: bool,
         is_of_a_new_connection: bool,
-        arrived: Option<u64>,
+        arrived: Option<(Option<u64>, f64)>,
     }
 
     fn arrival_of_the_picture(log: &[Seen]) -> Option<usize> {
@@ -1965,11 +1992,12 @@ mod tests {
                 Step::Browse => state.mode = Mode::Browse,
                 Step::Lose => (state.view, state.lost) = (None, Some("終了しました".into())),
                 Step::Connect => (state.view, state.lost) = (Some(view()), None),
-                Step::LiveArrives => self.arrive(None),
+                Step::LiveArrives => self.arrive(None, CSS),
+                Step::WideArrives => self.arrive(None, WIDE_CSS),
                 Step::FrozenArrives => {
                     let named = self.state.view.as_ref().and_then(|v| v.frozen.as_ref());
                     let id = named.map_or(self.freezes + 1, |frozen| frozen.id);
-                    self.arrive(Some(id));
+                    self.arrive(Some(id), CSS);
                 }
                 Step::Decoded => {
                     if let Some(meta) = self.arrived.take() {
@@ -2006,13 +2034,20 @@ mod tests {
                 page: ready.map(|view| view.frozen.is_some()),
                 annotating: self.state.mode == Mode::Annotate,
                 is_of_a_new_connection,
-                arrived: self.arrived.as_ref().and_then(|meta| meta.frozen),
+                arrived: self
+                    .arrived
+                    .as_ref()
+                    .map(|meta| (meta.frozen, meta.css_width)),
             }
         }
 
-        fn arrive(&mut self, frozen: Option<u64>) {
+        fn arrive(&mut self, frozen: Option<u64>, (css_width, css_height): (f64, f64)) {
             self.last_seq += 1;
-            let meta = meta(self.last_seq, frozen);
+            let meta = FrameMeta {
+                css_width,
+                css_height,
+                ..meta(self.last_seq, frozen)
+            };
             self.preview.display.arrive(&meta);
             self.arrived = Some(meta);
         }
@@ -2158,6 +2193,7 @@ mod tests {
     }
 
     const CSS: (f64, f64) = (780.0, 400.0);
+    const WIDE_CSS: (f64, f64) = (1560.0, 800.0);
     const BOX: CssRect = CssRect {
         x: 100.0,
         y: 50.0,
@@ -2626,7 +2662,7 @@ mod tests {
             .iter()
             .map(std::slice::from_ref)
             .filter(|event| *event != [Step::Decoded])
-            .chain([LIVE_SHOWN, FROZEN_SHOWN]);
+            .chain([LIVE_SHOWN, WIDE_SHOWN, FROZEN_SHOWN]);
         let orders = events
             .clone()
             .flat_map(|first| events.clone().map(move |second| [first, second]));
@@ -2765,6 +2801,106 @@ mod tests {
             assert_eq!(bench.woken(), []);
             assert!(bench.preview.display.picture.is_none());
         }
+    }
+
+    #[test]
+    fn what_was_held_back_at_one_scale_of_the_page_is_not_sent_at_the_next() {
+        let mut bench = Bench::browsing();
+        bench.focus_page();
+        let pos = bench.at(150.0, 60.0);
+        let wheel = Event::Wheel {
+            pos,
+            delta: Point::new(0.0, 10.0),
+        };
+        let wide = |seq: u64| FrameMeta {
+            css_width: WIDE_CSS.0,
+            css_height: WIDE_CSS.1,
+            ..meta(seq, None)
+        };
+        bench.press(pos);
+        bench.release(pos);
+        bench.press(pos);
+        bench.move_to(pos);
+        bench.send(wheel.clone());
+        bench.preview.receive(Ok((wide(2), picture())));
+        assert_eq!(inputs(&bench.write("a")).len(), 1);
+        assert_eq!(bench.wait(0.02), []);
+
+        bench.move_to(pos);
+        bench.send(wheel.clone());
+        bench.preview.receive(Ok((wide(3), picture())));
+        bench.settle();
+        let events = inputs(&bench.wait(0.02));
+        let [
+            InputEvent::Move { x, y, held, .. },
+            InputEvent::Wheel {
+                x: wheel_x,
+                y: wheel_y,
+                dy,
+                ..
+            },
+        ] = events[..]
+        else {
+            panic!("{events:?}");
+        };
+        near((x, y), (300.0, 120.0));
+        near((wheel_x, wheel_y), (300.0, 120.0));
+        near((0.0, dy), (0.0, -40.0));
+        assert_eq!(held, Some(MouseButton::Left));
+        let events = inputs(&bench.release(pos));
+        let [InputEvent::Release { x, y, count, .. }] = events[..] else {
+            panic!("{events:?}");
+        };
+        near((x, y), (300.0, 120.0));
+        assert_eq!(count, 2);
+        let events = inputs(&bench.press(pos));
+        assert!(matches!(events[..], [InputEvent::Press { count: 1, .. }]));
+    }
+
+    #[test]
+    fn a_picture_with_more_pixels_or_more_of_the_page_gets_nothing_held_on_the_last_one() {
+        for ((css_width, css_height), (width, height)) in
+            [(CSS, (780, 400)), (WIDE_CSS, (390, 200)), (CSS, (390, 200))]
+        {
+            let mut bench = Bench::browsing();
+            let pos = bench.at(150.0, 60.0);
+            bench.move_to(pos);
+            let delta = Point::new(0.0, 10.0);
+            bench.send(Event::Wheel { pos, delta });
+            let next = FrameMeta {
+                css_width,
+                css_height,
+                ..meta(2, None)
+            };
+            let image = Rgba {
+                width,
+                height,
+                pixels: vec![200; (width * height * 4) as usize],
+            };
+            bench.preview.receive(Ok((next, image)));
+            bench.settle();
+            let is_alike = (css_width, width) == (CSS.0, 390);
+            let sent = if is_alike { 2 } else { 0 };
+            assert_eq!(bench.wait(0.02).len(), sent, "{css_width} {width}");
+        }
+    }
+
+    #[test]
+    fn a_button_is_released_where_it_was_last_seen_before_the_next_scale_is_placed() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.press(pos);
+        let wide = FrameMeta {
+            css_width: WIDE_CSS.0,
+            css_height: WIDE_CSS.1,
+            ..meta(2, None)
+        };
+        bench.preview.receive(Ok((wide, picture())));
+        let events = inputs(&bench.release(pos));
+        let [InputEvent::Release { x, y, .. }] = events[..] else {
+            panic!("{events:?}");
+        };
+        near((x, y), (150.0, 60.0));
     }
 
     #[test]

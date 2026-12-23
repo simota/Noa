@@ -399,6 +399,40 @@ fn killing_the_guard_ends_the_browser_and_its_profile() {
 }
 
 #[test]
+fn a_restart_after_the_guard_was_killed_waits_until_the_old_browser_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let browser = script(
+        directory.path(),
+        &format!(
+            r#"if mkdir "$HERE/first" 2>/dev/null; then
+            trap '' TERM
+            {WITH_A_CHILD}
+            {ANSWER_VERSION}
+            wait
+            exit
+            fi
+            read -r _ old < "$HERE/pids"
+            kill -0 $old 2>/dev/null && found=overlap || found=alone
+            IFS= read -r -d '' request <&3
+            printf '{{"id":1,"result":{{"product":"%s"}}}}\0' "$found" >&4"#
+        ),
+    );
+    let _alone = no_other_test_forks();
+    let mut launcher = ChromeLauncher::new(CONTROL.into(), directory.path().join("state"));
+    let mut first = launcher.launch(Some(&browser)).unwrap();
+    let [guard, ..] = pids(directory.path());
+    assert!(signal(guard, libc::SIGKILL));
+    assert!(matches!(
+        first.cdp.next(LONG),
+        Some(CdpSignal::Closed { .. })
+    ));
+    assert!(first.process.exited().is_some());
+    drop(first);
+    let second = launcher.launch(Some(&browser)).unwrap();
+    assert_eq!(second.product, "alone");
+}
+
+#[test]
 fn killing_the_host_ends_the_browser_and_its_profile() {
     if let Some(directory) = std::env::var_os(HOST_STATE) {
         let _launched = launch(

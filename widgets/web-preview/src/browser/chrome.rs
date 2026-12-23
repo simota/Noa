@@ -41,6 +41,7 @@ const SETTINGS: &str = "settings.json";
 const START_LIMIT: Duration = Duration::from_secs(15);
 const PROFILE_RELEASE_LIMIT: Duration = Duration::from_secs(5);
 const ORPHAN_LIMIT: Duration = Duration::from_secs(5);
+const PREVIOUS_LIMIT: Duration = ORPHAN_LIMIT.saturating_add(PROFILE_RELEASE_LIMIT);
 const STOP_LIMIT: Duration = Duration::from_secs(15);
 const REPORT_DELAY: Duration = Duration::from_secs(1);
 const STDERR_DELAY: Duration = Duration::from_millis(500);
@@ -52,6 +53,7 @@ pub struct ChromeLauncher {
     guard: PathBuf,
     state: PathBuf,
     held_numbers: Vec<File>,
+    previous: Option<Arc<Progress>>,
 }
 
 impl ChromeLauncher {
@@ -60,6 +62,7 @@ impl ChromeLauncher {
             guard,
             state,
             held_numbers: Vec::new(),
+            previous: None,
         };
         let _ = launcher.hold_browser_numbers();
         launcher
@@ -72,6 +75,15 @@ impl ChromeLauncher {
                 return Ok(());
             }
             self.held_numbers.push(file);
+        }
+    }
+
+    fn wait_for_previous(&self, limit: Duration) -> Result<()> {
+        match &self.previous {
+            Some(previous) => previous
+                .wait_for(limit, |ended| ended.finished.as_ref().map(drop))
+                .ok_or_else(previous_still_runs),
+            None => Ok(()),
         }
     }
 
@@ -131,6 +143,10 @@ impl ChromeLauncher {
     }
 }
 
+fn previous_still_runs() -> Error {
+    Error::new(ErrorCode::Conflict, "前のブラウザがまだ終了していません")
+}
+
 fn above_browser_numbers(fd: OwnedFd) -> io::Result<OwnedFd> {
     // SAFETY: fcntl accesses no memory of this process and returns a new descriptor or -1.
     unsafe {
@@ -151,6 +167,7 @@ fn duplicate((from, to): (RawFd, RawFd)) -> io::Result<()> {
 
 impl Launcher for ChromeLauncher {
     fn launch(&mut self, browser: Option<&Path>) -> Result<Launched> {
+        self.wait_for_previous(PREVIOUS_LIMIT)?;
         delete_abandoned_profiles(&self.state)?;
         let browser = self.browser(browser)?;
         let failed = |error: io::Error| {
@@ -170,6 +187,7 @@ impl Launcher for ChromeLauncher {
         };
         let mut cdp = PipeCdp::new(OwnedFd::from(started.input), OwnedFd::from(started.output))?;
         let progress = Arc::new(Progress::default());
+        self.previous = Some(progress.clone());
         let stderr = Arc::new(Tail::default());
         let (tail, pipe) = (stderr.clone(), started.stderr);
         thread::spawn(move || tail.follow(pipe));
@@ -260,10 +278,7 @@ fn fresh_profile(state: &Path, pid: u32) -> Result<PathBuf> {
     let deadline = Instant::now() + PROFILE_RELEASE_LIMIT;
     while !guard::delete_if_free(&profile)? {
         if Instant::now() >= deadline {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "前のブラウザがまだ終了していません",
-            ));
+            return Err(previous_still_runs());
         }
         thread::sleep(POLL);
     }
@@ -539,6 +554,19 @@ mod tests {
         let mut said = Vec::new();
         reader.read_to_end(&mut said).unwrap();
         assert_eq!(said, b"x");
+    }
+
+    #[test]
+    fn the_previous_browser_counts_until_its_cleanup_is_finished() {
+        let mut launcher = ChromeLauncher::new("guard".into(), "state".into());
+        assert_eq!(launcher.wait_for_previous(Duration::ZERO), Ok(()));
+        let previous = Arc::new(Progress::default());
+        launcher.previous = Some(previous.clone());
+        previous.change(|ended| ended.exit = Some("signal 9".into()));
+        let refused = launcher.wait_for_previous(Duration::ZERO).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        previous.change(|ended| ended.finished = Some(Ok(())));
+        assert_eq!(launcher.wait_for_previous(Duration::ZERO), Ok(()));
     }
 
     #[test]

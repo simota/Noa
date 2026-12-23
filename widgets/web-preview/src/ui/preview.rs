@@ -17,7 +17,9 @@ use web_preview::error::Result;
 use web_preview::feedback::annotate::{Overlay, draw};
 use web_preview::frame::{Decoder, Rgba, decode};
 use web_preview::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS};
-use web_preview::model::{Annotation, CssRect, ElementInfo, FrameMeta, Load, Mark, Phase, Target};
+use web_preview::model::{
+    Annotation, CssRect, ElementInfo, FrameMeta, Load, Mark, Phase, SessionView, Target,
+};
 use web_preview::wire::{
     Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods, Request,
 };
@@ -437,12 +439,15 @@ enum Page {
 
 impl Page {
     fn of(state: &UiState) -> Self {
-        match &state.view {
-            Some(view) if state.lost.is_none() && view.phase == Phase::Ready => match view.frozen {
-                Some(_) => Page::Frozen,
-                None => Page::Live,
-            },
-            _ => Page::Gone,
+        let has_a_page = |view: &&SessionView| {
+            state.lost.is_none()
+                && view.phase == Phase::Ready
+                && matches!(view.load, Load::Loading | Load::Loaded)
+        };
+        match state.view.as_ref().filter(has_a_page) {
+            Some(view) if view.frozen.is_some() => Page::Frozen,
+            Some(_) => Page::Live,
+            None => Page::Gone,
         }
     }
 }
@@ -1784,9 +1789,7 @@ mod tests {
 
     use noa_gpui_core::{OverlayOptions, Placement};
     use web_preview::frame::encode_png;
-    use web_preview::model::{
-        ElementInfo, Feedback, FrozenFrame, ImageFormat, Mark, SessionView, Viewport,
-    };
+    use web_preview::model::{ElementInfo, Feedback, FrozenFrame, ImageFormat, Mark, Viewport};
 
     use super::*;
 
@@ -1835,6 +1838,8 @@ mod tests {
         Restart,
         Lose,
         Connect,
+        FailToLoad,
+        LoadAgain,
         Annotate,
         Browse,
         LiveArrives,
@@ -1843,13 +1848,15 @@ mod tests {
         Decoded,
     }
 
-    const STEPS: [Step; 12] = [
+    const STEPS: [Step; 14] = [
         Step::Freeze,
         Step::Thaw,
         Step::Crash,
         Step::Restart,
         Step::Lose,
         Step::Connect,
+        Step::FailToLoad,
+        Step::LoadAgain,
         Step::Annotate,
         Step::Browse,
         Step::LiveArrives,
@@ -2021,9 +2028,16 @@ mod tests {
                         self.preview.receive(Ok((meta, picture())));
                     }
                 }
-                Step::Freeze | Step::Thaw | Step::Crash | Step::Restart => {
+                Step::Freeze
+                | Step::Thaw
+                | Step::Crash
+                | Step::Restart
+                | Step::FailToLoad
+                | Step::LoadAgain => {
                     if let Some(view) = &mut state.view {
                         match step {
+                            Step::FailToLoad => view.load = refused(),
+                            Step::LoadAgain => view.load = Load::Loading,
                             Step::Freeze if view.phase == Phase::Ready => {
                                 self.freezes += 1;
                                 view.frozen = Some(frozen(self.freezes));
@@ -2045,10 +2059,12 @@ mod tests {
                 self.arrived = None;
             }
             let view = self.state.view.as_ref();
-            let ready = view.filter(|view| view.phase == Phase::Ready);
+            let has_a_page = |view: &&SessionView| {
+                view.phase == Phase::Ready && [Load::Loading, Load::Loaded].contains(&view.load)
+            };
             Seen {
                 step,
-                page: ready.map(|view| view.frozen.is_some()),
+                page: view.filter(has_a_page).map(|view| view.frozen.is_some()),
                 annotating: self.state.mode == Mode::Annotate,
                 is_of_a_new_connection,
                 arrived: self
@@ -2234,6 +2250,12 @@ mod tests {
             console_seq: 0,
             network_seq: 0,
             feedback_revision: 0,
+        }
+    }
+
+    fn refused() -> Load {
+        Load::Failed {
+            reason: "net::ERR_CONNECTION_REFUSED".into(),
         }
     }
 
@@ -3132,9 +3154,7 @@ mod tests {
         bench.tree.set_hidden(root, false);
         bench.settle();
         assert!(bench.preview.surface.placed().is_some());
-        bench.view().load = Load::Failed {
-            reason: "net::ERR".into(),
-        };
+        bench.view().load = refused();
         bench.settle();
         assert_eq!(bench.preview.surface.placed(), None);
     }
@@ -3655,9 +3675,7 @@ mod tests {
     #[test]
     fn a_failed_load_shows_its_cause_and_can_be_tried_again_or_left() {
         let mut bench = Bench::browsing();
-        bench.view().load = Load::Failed {
-            reason: "net::ERR_CONNECTION_REFUSED".into(),
-        };
+        bench.view().load = refused();
         bench.settle();
         let widgets = &bench.preview.card_widgets;
         let ways = widgets.ways;
@@ -3673,7 +3691,46 @@ mod tests {
         assert!(bench.tree.is_hidden(ways[1]));
         bench.view().load = Load::Loading;
         bench.settle();
+        bench.receive(None);
         assert!(bench.tree.is_hidden(bench.preview.card_widgets.panel));
+    }
+
+    #[test]
+    fn a_picture_that_a_card_took_the_place_of_is_neither_shown_nor_used_again() {
+        for covered in [refused(), Load::Blank] {
+            let mut bench = Bench::browsing();
+            let pos = bench.at(150.0, 60.0);
+            let act = |bench: &mut Bench| {
+                bench.focus_page();
+                let mut actions = bench.click(pos);
+                actions.extend(bench.write("a"));
+                let delta = Point::new(0.0, 10.0);
+                bench.send(Event::Wheel { pos, delta });
+                actions.extend(bench.wait(0.02));
+                inputs(&actions).len()
+            };
+            assert_eq!(act(&mut bench), 4);
+            bench.preview.frame(meta(2, None), b"broken".to_vec());
+            bench.view().url = "http://localhost:3000/next".into();
+            bench.view().load = covered;
+            assert_eq!(bench.woken(), [Action::FrameTaken(2)]);
+            bench.settle();
+            bench.preview.frame(meta(3, None), b"broken".to_vec());
+            assert_eq!(bench.woken(), [Action::FrameTaken(3)]);
+            for load in [Load::Loading, Load::Loaded] {
+                bench.view().load = load;
+                assert_eq!(bench.woken(), []);
+                bench.settle();
+                assert_eq!(bench.preview.picture(), None);
+                assert_eq!(bench.preview.surface.placed(), None);
+                let title = bench.preview.card_widgets.title;
+                assert_eq!(bench.label(title), "ページの表示を待っています");
+                assert_eq!(act(&mut bench), 0);
+            }
+            bench.receive(None);
+            assert!(bench.preview.surface.placed().is_some());
+            assert_eq!(act(&mut bench), 4);
+        }
     }
 
     #[test]

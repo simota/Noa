@@ -627,6 +627,13 @@ fn input(event: InputEvent) -> Action {
     Action::Request(Request::Input { event })
 }
 
+fn has_browser(state: &UiState) -> bool {
+    state
+        .view
+        .as_ref()
+        .is_some_and(|view| view.phase == Phase::Ready)
+}
+
 fn say(tree: &mut UiTree, label: WidgetId, text: &str) {
     tree.update::<Label, _>(label, |label, cx| label.set_text(cx, text));
 }
@@ -654,12 +661,29 @@ impl Preview {
         self.picture.as_ref()?.meta.frozen
     }
 
+    fn leave_picture(&mut self) {
+        self.pointer = None;
+        self.asked = None;
+        self.marking = None;
+        self.draft = None;
+    }
+
+    fn drop_picture(&mut self) {
+        self.leave_picture();
+        self.picture = None;
+        self.map = None;
+        self.held.clear();
+    }
+
+    fn drop_undecoded(&mut self, state: &UiState) -> Option<Action> {
+        let seq = self.decoding.take()?;
+        self.decoder = Some(Decoder::start(state.wake.clone()));
+        Some(Action::FrameTaken(seq))
+    }
+
     fn adopt(&mut self, meta: FrameMeta, image: Rgba) {
         if self.picture.is_none() || self.frozen_frame() != meta.frozen {
-            self.pointer = None;
-            self.asked = None;
-            self.marking = None;
-            self.draft = None;
+            self.leave_picture();
         }
         let size = (image.width, image.height);
         self.picture = Some(Picture {
@@ -1427,9 +1451,8 @@ impl Panel for Preview {
     }
 
     fn sync(&mut self, tree: &mut UiTree, _text: &mut TextStore, state: &UiState) {
-        if state.view.is_none() {
-            self.picture = None;
-            self.draft = None;
+        if !has_browser(state) {
+            self.drop_picture();
         }
         if let Some(picture) = &mut self.picture {
             picture.natural = Self::natural_size(picture, state);
@@ -1485,6 +1508,9 @@ impl Panel for Preview {
     }
 
     fn woken(&mut self, _tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+        if !has_browser(state) {
+            return self.drop_undecoded(state).into_iter().collect();
+        }
         let Some(decoded) = self.decoder.as_ref().and_then(Decoder::take) else {
             return Vec::new();
         };
@@ -1492,6 +1518,9 @@ impl Panel for Preview {
             Ok((meta, _)) => Some(meta.seq),
             Err(_) => self.decoding,
         };
+        if taken == self.decoding {
+            self.decoding = None;
+        }
         self.receive(decoded);
         self.show(state);
         taken.map(Action::FrameTaken).into_iter().collect()
@@ -1637,6 +1666,15 @@ mod tests {
         fn receive(&mut self, frozen: Option<u64>) {
             self.preview.receive(Ok((meta(1, frozen), picture())));
             self.settle();
+        }
+
+        fn enter(&mut self, phase: Phase) {
+            self.view().phase = phase;
+            self.settle();
+        }
+
+        fn woken(&mut self) -> Vec<Action> {
+            self.preview.woken(&mut self.tree, &self.state)
         }
 
         fn settle(&mut self) {
@@ -2214,6 +2252,35 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_started_again_gets_no_input_until_its_own_picture_is_shown() {
+        for ended in [
+            Phase::Crashed {
+                reason: "シグナル 9".into(),
+            },
+            Phase::Starting,
+        ] {
+            let mut bench = Bench::browsing();
+            bench.focus_page();
+            let pos = bench.at(600.0, 100.0);
+            bench.press(pos);
+            bench.enter(ended);
+            bench.view().load = Load::Loading;
+            bench.enter(Phase::Ready);
+            assert_eq!(bench.preview.surface.placed(), None);
+            let title = bench.preview.card_widgets.title;
+            assert_eq!(bench.label(title), "ページの表示を待っています");
+            bench.focus_page();
+            assert_eq!(bench.release(pos), []);
+            assert_eq!(bench.click(pos), []);
+            assert_eq!(bench.write("a"), []);
+            assert_eq!(bench.key(Key::Enter, Modifiers::on_apple()), []);
+
+            bench.receive(None);
+            assert_eq!(inputs(&bench.click(pos)).len(), 2);
+        }
+    }
+
+    #[test]
     fn the_page_is_placed_inside_its_area_at_its_natural_size_or_less() {
         let mut bench = Bench::browsing();
         let area = bench.tree.window_rect(bench.preview.area).unwrap();
@@ -2296,6 +2363,31 @@ mod tests {
         }
         bench.settle();
         assert!(bench.page().width > 0.0);
+    }
+
+    #[test]
+    fn a_frame_of_a_browser_that_ended_is_taken_and_never_shown() {
+        let (woken, wakes) = mpsc::channel();
+        let mut bench = Bench::new(false, Arc::new(move || woken.send(()).unwrap()));
+        let png = encode_png(&picture()).unwrap();
+        bench.preview.frame(meta(7, None), png.clone());
+        bench.view().phase = Phase::Crashed {
+            reason: "シグナル 9".into(),
+        };
+        assert_eq!(bench.woken(), [Action::FrameTaken(7)]);
+        bench.settle();
+        assert!(bench.preview.picture.is_none());
+        bench.enter(Phase::Ready);
+        bench.preview.frame(meta(8, None), png);
+        let taken = loop {
+            wakes.recv_timeout(Duration::from_secs(20)).unwrap();
+            let actions = bench.woken();
+            if !actions.is_empty() {
+                break actions;
+            }
+        };
+        assert_eq!(taken, [Action::FrameTaken(8)]);
+        assert_eq!(bench.preview.picture.as_ref().unwrap().meta.seq, 8);
     }
 
     #[test]

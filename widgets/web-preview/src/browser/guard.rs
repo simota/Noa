@@ -1,8 +1,8 @@
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt, parent_id};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{Sender, channel};
@@ -88,6 +88,14 @@ fn is_pipe(fd: RawFd) -> bool {
 }
 
 fn start(browser: &OsStr, args: impl Iterator<Item = OsString>) -> Result<Child> {
+    let failed = |error: io::Error| {
+        Error::new(
+            ErrorCode::BrowserCrashed,
+            format!("{}: {error}", Path::new(browser).display()),
+        )
+    };
+    let reports = File::from(io::stdout().as_fd().try_clone_to_owned().map_err(failed)?);
+    let guard = std::process::id();
     let mut command = Command::new(browser);
     command
         .args(args)
@@ -100,13 +108,14 @@ fn start(browser: &OsStr, args: impl Iterator<Item = OsString>) -> Result<Child>
             command.env(name, value);
         }
     }
-    // SAFETY: sigemptyset and sigprocmask are async-signal-safe and only touch `none`.
+    // SAFETY: sigemptyset, sigprocmask and the write and getppid of `hand_over` are
+    // async-signal-safe, and nothing here allocates unless the start has failed.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             let mut none: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut none);
             match libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()) {
-                0 => Ok(()),
+                0 => hand_over(&reports, guard),
                 _ => Err(io::Error::last_os_error()),
             }
         });
@@ -116,12 +125,22 @@ fn start(browser: &OsStr, args: impl Iterator<Item = OsString>) -> Result<Child>
         // SAFETY: `supervise` found an open pipe here, and nothing else in this process owns it.
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
     }
-    started.map_err(|error| {
-        Error::new(
-            ErrorCode::BrowserCrashed,
-            format!("{}: {error}", Path::new(browser).display()),
-        )
-    })
+    started.map_err(failed)
+}
+
+fn hand_over(mut reports: &File, guard: u32) -> io::Result<()> {
+    let pid = std::process::id();
+    let mut line = [0; 64];
+    let mut rest = line.as_mut_slice();
+    serde_json::to_writer(&mut rest, &Report::Started { pid })?;
+    rest.write_all(b"\n")?;
+    let unused = rest.len();
+    reports.write_all(&line[..line.len() - unused])?;
+    if parent_id() == guard {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(libc::ESRCH))
+    }
 }
 
 enum Ending {
@@ -132,7 +151,6 @@ enum Ending {
 fn attend(mut browser: Child, signals: EndingSignals) {
     let pid = browser.id();
     let group = Group::led_by(pid);
-    report(Report::Started { pid });
     let (tell, told) = channel();
     let owner_gone = tell.clone();
     thread::spawn(move || {

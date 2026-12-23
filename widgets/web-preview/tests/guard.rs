@@ -84,6 +84,31 @@ fn no_other_test_forks() -> MutexGuard<'static, ()> {
     FORKING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn fill(pipe: &mut PipeWriter) -> usize {
+    let set_flags = |flags: libc::c_int| {
+        // SAFETY: fcntl with F_SETFL accesses no memory of this process.
+        assert_eq!(
+            unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags) },
+            0
+        );
+    };
+    set_flags(libc::O_NONBLOCK);
+    let filled = std::iter::repeat_with(|| (&*pipe).write(b" "))
+        .take_while(Result::is_ok)
+        .count();
+    set_flags(0);
+    filled
+}
+
+fn child_of(parent: u32) -> Option<i32> {
+    let _alone = no_other_test_forks();
+    let found = Command::new("pgrep")
+        .args(["-P", &parent.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8(found.stdout).unwrap().trim().parse().ok()
+}
+
 struct Guarded {
     directory: TempDir,
     profile: PathBuf,
@@ -96,6 +121,10 @@ struct Guarded {
 
 impl Guarded {
     fn start(body: &str) -> Guarded {
+        Guarded::reporting_to(io::pipe().unwrap(), body)
+    }
+
+    fn reporting_to((reports, guard_reports): (PipeReader, PipeWriter), body: &str) -> Guarded {
         let _alone = no_other_test_forks();
         hold_low_numbers();
         let directory = tempfile::tempdir().unwrap();
@@ -104,7 +133,6 @@ impl Guarded {
         private_dir(&profile).unwrap();
         fs::write(profile.join("Cookies"), "x").unwrap();
         let (guard_lifetime, lifetime) = io::pipe().unwrap();
-        let (reports, guard_reports) = io::pipe().unwrap();
         let (browser_input, to_browser) = io::pipe().unwrap();
         let (from_browser, browser_output) = io::pipe().unwrap();
         let ends = [
@@ -170,6 +198,32 @@ fn killing_the_holder_of_the_lifetime_pipe_ends_everything() {
     assert_gone(&[browser, child], &guarded.profile);
     assert!(guarded.guard.wait().unwrap().success());
     drop((guarded.to_browser, guarded.from_browser));
+}
+
+#[test]
+fn a_guard_killed_before_its_report_is_out_starts_no_browser() {
+    let (mut reports, mut guard_reports) = io::pipe().unwrap();
+    let filled = fill(&mut guard_reports);
+    let mut guarded = Guarded::reporting_to(
+        (reports.try_clone().unwrap(), guard_reports),
+        &format!("trap '' TERM\n{WITH_A_CHILD}\nwait"),
+    );
+    let mut browser = None;
+    wait_until(LONG, "the guard has a child", || {
+        browser = child_of(guarded.guard.id());
+        browser.is_some()
+    });
+    let browser = browser.unwrap();
+    thread::sleep(Duration::from_millis(300));
+    guarded.guard.kill().unwrap();
+    guarded.guard.wait().unwrap();
+    reports.read_exact(&mut vec![0; filled]).unwrap();
+    assert_eq!(
+        guarded.report(),
+        json!({"event": "started", "pid": browser})
+    );
+    wait_until(GONE_LIMIT, "the browser is gone", || !signal(browser, 0));
+    assert!(!guarded.directory.path().join("pids").exists());
 }
 
 #[test]

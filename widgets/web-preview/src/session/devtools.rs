@@ -124,16 +124,6 @@ fn name_within(text: &str) -> Option<&'static str> {
         .find(|name| text.contains(name))
 }
 
-fn is_only_a_label(text: &str) -> bool {
-    let Some(name) = text.trim_end().strip_suffix([':', '=']).map(str::trim) else {
-        return false;
-    };
-    let is_one_word = name
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    is_one_word || NAMES_OF_SECRETS.contains(&as_header_name(name).as_str())
-}
-
 fn as_header_name(text: &str) -> String {
     text.to_ascii_lowercase().replace(['_', ' '], "-")
 }
@@ -316,17 +306,13 @@ fn written(object: &Value, shows_every_part: bool) -> String {
 }
 
 fn shown_arguments(arguments: &[Value]) -> String {
-    let mut shown = Vec::with_capacity(arguments.len());
-    let mut label = None;
-    for argument in arguments {
-        let whole = written(argument, true);
-        let own_name = name_of_a_secret(&whole);
-        shown.push(match own_name.or(label) {
+    let shown = arguments.iter().map(
+        |argument| match name_of_a_secret(&written(argument, true)) {
             Some(name) => hidden_as(name),
             None => shown_title(&written(argument, false)),
-        });
-        label = own_name.filter(|_| is_only_a_label(&whole));
-    }
+        },
+    );
+    let shown: Vec<String> = shown.collect();
     short(&shown.join(" "), MAX_TEXT_CHARS)
 }
 
@@ -976,34 +962,39 @@ mod tests {
     }
 
     #[test]
-    fn only_what_follows_a_bare_name_is_hidden_with_it() {
+    fn what_follows_a_hidden_argument_is_judged_by_itself() {
         let mut recorder = Recorder::new();
-        let mut shown = |arguments: &[&str]| {
-            let arguments: Vec<Value> = arguments.iter().map(|text| string(text)).collect();
-            log(&mut recorder, "warning", Value::from(arguments)).text
-        };
-        for (label, name) in [
-            ("Authorization:", "authorization"),
-            ("Cookie: ", "cookie"),
-            ("X_TOKEN = ", "token"),
-            ("API Key:", "api-key"),
+        let number = |value: u64| json!({"type": "number", "value": value});
+        for (label, second, name, shown) in [
+            ("sessionCount:", number(42), "session", "42"),
+            ("tokenCount=", number(128), "token", "128"),
+            ("Session expired:", number(401), "session", "401"),
+            ("sessionState:", string("active"), "session", "active"),
+            (
+                "Authorization: Basic Zg==",
+                string("HTTP 401"),
+                "authorization",
+                "HTTP 401",
+            ),
+            (
+                "Cookie:",
+                string("Accept: text/html"),
+                "cookie",
+                "Accept: text/html",
+            ),
         ] {
+            let arguments = json!([string(label), second, string("retry")]);
+            let entry = log(&mut recorder, "warning", arguments);
             let hidden = hidden_as(name);
-            let expected = format!("{hidden} {hidden} retry");
-            assert_eq!(shown(&[label, "dummy=", "retry"]), expected, "{label}");
+            assert_eq!(entry.text, format!("{hidden} {shown} retry"), "{label}");
         }
-        for (first, name) in [
-            ("Authorization: Basic Zg==", "authorization"),
-            ("Authorization: Basic Zm9v", "authorization"),
-            ("token=Zg==", "token"),
-            ("Session expired:", "session"),
-            ("Failed to refresh the token:", "token"),
-        ] {
-            let expected = format!("{} HTTP 401 retry", hidden_as(name));
-            assert_eq!(shown(&[first, "HTTP 401", "retry"]), expected, "{first}");
-        }
-        assert_eq!(shown(&["Accept:", "text/html"]), "Accept: text/html");
-        assert_eq!(shown(&["the token is", "fresh"]), "the token is fresh");
+        let both = json!([string("Cookie:"), string("token=dummy")]);
+        let entry = log(&mut recorder, "warning", both);
+        let expected = format!("{} {}", hidden_as("cookie"), hidden_as("token"));
+        assert_eq!(entry.text, expected);
+        let plain = json!([string("Accept:"), string("text/html")]);
+        let entry = log(&mut recorder, "warning", plain);
+        assert_eq!(entry.text, "Accept: text/html");
     }
 
     #[test]

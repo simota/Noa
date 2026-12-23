@@ -333,13 +333,11 @@ fn boxed_input(lines: &[Line]) -> Option<Vec<Line>> {
     if below.count() > LINES_BELOW_BOX {
         return None;
     }
-    let mut edges = (0..bottom).rev().filter(|&edge| lines[edge].is_box_edge());
-    let starts_input = |edge: usize| {
-        lines[edge + 1].indent() <= 1 && lines[edge + 1].after_sign(&['❯', '>']).is_some()
-    };
-    let top = edges.find(|&edge| starts_input(edge))?;
-    let is_inside_a_draft = edges.next().is_some_and(starts_input);
-    if is_inside_a_draft {
+    let mut tops = (0..bottom)
+        .filter(|&edge| lines[edge].is_box_edge() && lines[edge + 1].starts_input(&['❯', '>']));
+    let top = tops.next()?;
+    let may_be_inside_a_draft = tops.next().is_some();
+    if may_be_inside_a_draft {
         return None;
     }
     let mut input = vec![lines[top + 1].after_sign(&['❯', '>'])?];
@@ -348,9 +346,11 @@ fn boxed_input(lines: &[Line]) -> Option<Vec<Line>> {
 }
 
 fn codex_input(lines: &[Line]) -> Option<Vec<Line>> {
-    let start = lines
-        .iter()
-        .rposition(|line| line.indent() <= 1 && line.after_sign(&['›']).is_some())?;
+    let mut starts = (0..lines.len())
+        .rev()
+        .filter(|&at| lines[at].starts_input(&['›']));
+    let start = starts.next()?;
+    let previous_start = starts.next();
     let end = lines[start..]
         .iter()
         .position(Line::is_blank)
@@ -365,7 +365,11 @@ fn codex_input(lines: &[Line]) -> Option<Vec<Line>> {
     let mut input = vec![lines[start].after_sign(&['›'])?];
     input.extend_from_slice(&lines[start + 1..end]);
     let shows_no_placeholder = input.iter().all(Line::is_blank);
-    if shows_no_placeholder && !below.iter().all(|line| line.is_untyped()) {
+    let may_be_inside_a_draft = previous_start.is_some_and(|previous| {
+        shows_no_placeholder || !lines[previous..start].iter().any(Line::is_blank)
+    });
+    let may_be_above_a_draft = shows_no_placeholder && !below.iter().all(|line| line.is_untyped());
+    if may_be_inside_a_draft || may_be_above_a_draft {
         return None;
     }
     (!input[0].is_choice()).then_some(input)
@@ -420,6 +424,10 @@ impl Line {
         signs
             .contains(sign)
             .then(|| Line(self.0[at + 1..].to_vec()))
+    }
+
+    fn starts_input(&self, signs: &[char]) -> bool {
+        self.indent() <= 1 && self.after_sign(signs).is_some()
     }
 
     fn is_choice(&self) -> bool {
@@ -1015,26 +1023,48 @@ mod tests {
             FakeNoa::ready().showing(boxed(two_rules)),
             "下書きがあります",
         );
-        let unindented = boxed(plain(&["> 途中の文", RULE, "> "]));
-        sends_nothing(FakeNoa::ready().showing(unindented), "確かめられません");
+        for unindented in [
+            ["> 途中の文", RULE, "> "].as_slice(),
+            &["> 途中の文", RULE, "本文", RULE, "> "],
+            &["❯ 途中の文", RULE, "", RULE, "本文", RULE, " ❯ "],
+            &["> 途中の文", RULE, "> ", RULE, "本文"],
+        ] {
+            let screen = boxed(plain(unindented));
+            sends_nothing(FakeNoa::ready().showing(screen), "確かめられません");
+        }
     }
 
     #[test]
-    fn a_box_left_over_from_an_earlier_run_does_not_hide_the_empty_one() {
+    fn a_second_box_on_the_screen_leaves_the_input_line_unsure() {
         let mut screen = boxed(plain(&["❯ 前の下書き"]));
+        screen.extend(boxed(plain(&["❯ "])));
+        sends_nothing(FakeNoa::ready().showing(screen), "確かめられません");
+    }
+
+    #[test]
+    fn a_rule_in_the_output_above_the_box_does_not_hide_the_empty_one() {
+        let mut screen = plain(&["● 結果", RULE, "本文", RULE, ""]);
         screen.extend(boxed(plain(&["❯ "])));
         assert_eq!(input_line(&screen, "claude"), InputLine::Empty);
     }
 
     #[test]
-    fn a_draft_of_codex_after_empty_lines_is_never_pasted_over() {
-        for lines in [
-            ["› ", "", "  途中の文"].as_slice(),
-            &["› ", "", "", "  途中の文", ""],
-            &["› ", "", "  gpt-5 · 100% left"],
+    fn a_draft_of_codex_that_looks_like_an_empty_line_is_never_pasted_over() {
+        let faint_after_a_draft = vec![
+            row(&[("› 途中の文", false)]),
+            row(&[(" › ", false), ("続き", true)]),
+        ];
+        for rows in [
+            plain(&["› ", "", "  途中の文"]),
+            plain(&["› ", "", "", "  途中の文", ""]),
+            plain(&["› ", "", "  gpt-5 · 100% left"]),
+            plain(&["› 途中の文", " › "]),
+            plain(&["› 途中の文", "  二行目", "› "]),
+            plain(&["› 途中の文", "", " › "]),
+            faint_after_a_draft,
         ] {
             let mut noa = FakeNoa::ready()
-                .showing(plain(lines))
+                .showing(rows)
                 .listing(|panel| agent(panel).kind = Some("codex".into()));
             let pane = AgentPane {
                 kind: "codex".into(),

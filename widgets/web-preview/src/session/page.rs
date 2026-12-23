@@ -853,11 +853,12 @@ impl Page {
         state.load = Load::Loading;
         state.url.clone_from(&url);
         let job = self.begin(place, answer, true, WhenLate::ShowSession);
-        self.navigate(&url, Some(job));
+        self.navigate(state, &url, Some(job));
         self.settle(job);
     }
 
-    fn navigate(&mut self, url: &str, job: Option<u64>) {
+    fn navigate(&mut self, state: &State, url: &str, job: Option<u64>) {
+        self.answer_replaced_opens(state, job);
         self.main_request = None;
         self.refusal = None;
         self.failure = None;
@@ -868,6 +869,24 @@ impl Page {
             job,
             Then::Navigated(request),
         );
+    }
+
+    fn answer_replaced_opens(&mut self, state: &State, newest: Option<u64>) {
+        let error = match &state.load {
+            Load::Failed { reason } => Error::new(ErrorCode::LoadFailed, reason),
+            _ => Error::new(
+                ErrorCode::Conflict,
+                "別のアドレスが開かれたため、この読み込みは中止されました",
+            ),
+        };
+        for (&number, job) in &mut self.jobs {
+            if job.when_late == WhenLate::ShowSession
+                && Some(number) != newest
+                && let Some(answer) = job.answer.take()
+            {
+                reply(answer, Err(error.clone()));
+            }
+        }
     }
 
     pub(super) fn set_viewport(
@@ -1487,23 +1506,14 @@ impl Page {
         request: u64,
         answer: Result<Value>,
     ) {
+        if request != self.navigation.request {
+            return;
+        }
         let answered = |page: &mut Self, result| {
             if let Some(job) = job {
                 page.finish(job, result);
             }
         };
-        if request != self.navigation.request {
-            let error = match &state.load {
-                Load::Failed { reason } if self.left_for_blank => {
-                    Error::new(ErrorCode::LoadFailed, reason)
-                }
-                _ => Error::new(
-                    ErrorCode::Conflict,
-                    "別のアドレスが開かれたため、この読み込みは中止されました",
-                ),
-            };
-            return answered(self, Err(error));
-        }
         let (loader, failed) = match answer {
             Ok(answer) => {
                 let loader = answer["loaderId"].as_str().map(str::to_owned);
@@ -1769,7 +1779,7 @@ impl Page {
         let is_on_its_way =
             std::mem::replace(&mut self.left_for_blank, true) && self.navigation.is_unanswered();
         if !is_on_its_way {
-            self.navigate(BLANK, None);
+            self.navigate(state, BLANK, None);
         }
     }
 
@@ -3263,6 +3273,29 @@ mod tests {
         let reason = error.message;
         assert_eq!(bench.shows(), (FIRST, &Load::Failed { reason }));
         assert_eq!(bench.left_for_blank(), 1);
+    }
+
+    #[test]
+    fn a_replaced_open_is_told_so_at_once_and_only_a_late_one_gets_its_own_loading_page() {
+        let commit = Duration::from_millis(300);
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                commit,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.browser.cdp.hold("Page.navigate");
+        let started = Instant::now();
+        let older = stage.later(open(FIRST));
+        let newer = stage.later(open(SECOND));
+        assert_eq!(wait_for(&older).unwrap_err().code, ErrorCode::Conflict);
+        assert!(started.elapsed() < commit);
+        let Reply::Session(view) = wait_for(&newer).unwrap().reply else {
+            panic!("no session")
+        };
+        assert!(started.elapsed() >= commit);
+        assert_eq!((view.url.as_str(), view.load), (SECOND, Load::Loading));
     }
 
     #[test]

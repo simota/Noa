@@ -152,7 +152,18 @@ fn strings_in(argument: &Value) -> Vec<Cow<'_, str>> {
             add_strings(part, &mut strings);
         }
     }
+    let description = text_of(argument, "description");
+    strings.retain(|text| text == description || !is_shortened_from(description, text));
     strings
+}
+
+fn is_shortened_from(whole: &str, text: &str) -> bool {
+    before_abbreviation(text).is_some_and(|start| {
+        let end = &text[start.len() + CUT.len_utf8()..];
+        whole
+            .split_once(start)
+            .is_some_and(|(_, after)| after.contains(end))
+    })
 }
 
 fn name_in_argument(argument: &Value, name_before: Option<&'static str>) -> Option<&'static str> {
@@ -1336,6 +1347,48 @@ mod tests {
         ] {
             let mut recorder = Recorder::new();
             assert_eq!(log(&mut recorder, "log", json!([argument])).text, shown);
+        }
+    }
+
+    #[test]
+    fn a_shortened_copy_of_the_description_adds_no_name_to_it() {
+        let message = "Failed to execute 'add' on 'DOMTokenList': The token provided ('a b') contains HTML space characters, which are not valid in tokens.";
+        let stack = format!("InvalidCharacterError: {message}\n    at <anonymous>:1:89");
+        let error = |message: &str| {
+            let copies = json!([
+                part(
+                    "stack",
+                    "InvalidCharacterError: Failed to execute 'add' on … are not valid in tokens.\n    at <anonymous>:1:89"
+                ),
+                part("message", message),
+            ]);
+            let plain = logged_as("error", "DOMException", copies, json!([]));
+            let described = with(plain, "/description", json!(stack));
+            with(described, "/preview/description", json!(stack))
+        };
+        let copy = "Failed to execute 'add' on 'DOMTokenList': The tok… space characters, which are not valid in tokens.";
+        let other = "Failed to execute 'add' on 'DOMTokenList': The tok… space characters, which are not valid in token=x";
+        for (message, shown) in [(copy, stack.clone()), (other, hidden_as("token"))] {
+            assert_eq!(before_abbreviation(message).map(str::len), Some(50));
+            let mut recorder = Recorder::new();
+            let logged = log(&mut recorder, "log", json!([error(message)]));
+            assert_eq!(logged.text, shown);
+            let thrown =
+                json!({"exceptionDetails": {"text": "Uncaught", "exception": error(message)}});
+            recorder.on_event(&event("Runtime.exceptionThrown", thrown));
+            assert_eq!(recorder.console(&ConsoleFilter::default())[1].text, shown);
+        }
+    }
+
+    #[test]
+    fn a_description_that_looks_shortened_is_still_judged() {
+        let description = format!("{:x<50}…{:x<49}", "token=dummy ", "");
+        assert!(before_abbreviation(&description).is_some());
+        for kind in ["object", "function", "symbol"] {
+            let argument = json!({"type": kind, "description": description});
+            let mut recorder = Recorder::new();
+            let logged = log(&mut recorder, "log", json!([argument]));
+            assert_eq!(logged.text, hidden_as("token"), "{kind}");
         }
     }
 

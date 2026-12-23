@@ -184,16 +184,32 @@ fn free_place(image: &Rgba, outlined: Area, (width, height): (u32, u32), taken: 
         width,
         height,
     );
-    let below = (first.top..image.height).step_by(height as usize);
-    below
-        .flat_map(|top| {
-            (first.left..image.width)
-                .step_by(width as usize)
-                .map(move |left| Area::sized(left, top, width, height))
-        })
-        .filter(|place| place.right <= image.width && place.bottom <= image.height)
-        .find(|place| !taken.iter().any(|badge| badge.meets(place)))
-        .unwrap_or(first)
+    let lefts = [first.left, 0].into_iter().chain(
+        taken
+            .iter()
+            .flat_map(|badge| [Some(badge.right), badge.left.checked_sub(width)])
+            .flatten(),
+    );
+    let tops = [first.top, 0].into_iter().chain(
+        taken
+            .iter()
+            .flat_map(|badge| [Some(badge.bottom), badge.top.checked_sub(height)])
+            .flatten(),
+    );
+    tops.flat_map(|top| {
+        lefts
+            .clone()
+            .map(move |left| Area::sized(left, top, width, height))
+    })
+    .filter(|place| place.right <= image.width && place.bottom <= image.height)
+    .filter(|place| !taken.iter().any(|badge| badge.meets(place)))
+    .min_by_key(|place| {
+        (
+            place.top.abs_diff(first.top),
+            place.left.abs_diff(first.left),
+        )
+    })
+    .unwrap_or(first)
 }
 
 fn badge(image: &mut Rgba, area: Area, number: u32, dot: u32) {
@@ -214,6 +230,7 @@ fn badge(image: &mut Rgba, area: Area, number: u32, dot: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::MAX_ANNOTATIONS;
     use crate::model::Mark;
 
     const GREY: Color = [128, 128, 128];
@@ -387,6 +404,47 @@ mod tests {
             let shown = number_shown(&together, Area::sized(left, 0, width, height), 3);
             assert_eq!(shown, [DIGITS[number]]);
         }
+    }
+
+    #[test]
+    fn badges_in_every_corner_of_a_full_size_picture_stay_readable() {
+        let (width, height) = (390, 844);
+        for (x, y) in [(0.0, 0.0), (370.0, 0.0), (0.0, 824.0), (370.0, 824.0)] {
+            let marks = vec![region(rect(x, y, 20.0, 20.0)); MAX_ANNOTATIONS];
+            let mut picture = image(width, height, GREY);
+            draw(&mut picture, f64::from(width), &noted(&marks));
+            let mut places = Vec::new();
+            for number in 1..=MAX_ANNOTATIONS as u32 {
+                let (across, down) = badge_size(number, 3);
+                let expected: Vec<_> = digits(number).into_iter().map(|d| DIGITS[d]).collect();
+                let found = (0..=height - down)
+                    .flat_map(|top| (0..=width - across).map(move |left| (left, top)))
+                    .map(|(left, top)| Area::sized(left, top, across, down))
+                    .find(|place| {
+                        is_whole_badge(&picture, *place, 3)
+                            && number_shown(&picture, *place, 3) == expected
+                    });
+                places.push(found.unwrap_or_else(|| panic!("{number} at {x}, {y}")));
+            }
+            while let Some(place) = places.pop() {
+                assert!(!places.iter().any(|other| other.meets(&place)));
+            }
+        }
+    }
+
+    fn is_whole_badge(image: &Rgba, area: Area, dot: u32) -> bool {
+        let inner = area.shrunk(dot);
+        let (right, bottom) = (area.right - 1, area.bottom - 1);
+        at(image, area.left, area.top) == LIGHT
+            && at(image, right, bottom) == LIGHT
+            && (area.left..=right)
+                .all(|x| [area.top, bottom].map(|y| at(image, x, y)) == [LIGHT; 2])
+            && (area.top..=bottom)
+                .all(|y| [area.left, right].map(|x| at(image, x, y)) == [LIGHT; 2])
+            && (inner.left..inner.right)
+                .all(|x| [inner.top, inner.bottom - 1].map(|y| at(image, x, y)) == [NOTED; 2])
+            && (inner.top..inner.bottom)
+                .all(|y| [inner.left, inner.right - 1].map(|x| at(image, x, y)) == [NOTED; 2])
     }
 
     #[test]

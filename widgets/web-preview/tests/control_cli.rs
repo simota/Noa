@@ -489,6 +489,26 @@ fn status_reads_the_session_of_the_named_worktree() {
 }
 
 #[test]
+fn status_names_the_size_and_whether_it_is_a_custom_one() {
+    let custom = Viewport::custom(1280, 800).unwrap();
+    for (viewport, mobile, is_custom) in [
+        (Viewport::MOBILE, true, false),
+        (Viewport::DESKTOP, false, false),
+        (custom, false, true),
+    ] {
+        let mut shown = view(Load::Loaded);
+        shown.viewport = viewport;
+        let preview = Preview::replying(Reply::Session(Box::new(shown)));
+        let (result, _) = preview.succeeds(&["status"]);
+        assert_eq!(
+            result["viewport"],
+            json!({"width": viewport.width, "height": viewport.height,
+                "mobile": mobile, "custom": is_custom})
+        );
+    }
+}
+
+#[test]
 fn a_screenshot_is_a_path_and_never_replaces_a_file() {
     let place = Place::new();
     let shot = place.repo.join("shot.png");

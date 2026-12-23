@@ -8,31 +8,32 @@ use crate::error::{Error, ErrorCode, Result};
 pub struct Viewport {
     pub width: u32,
     pub height: u32,
-    pub scale: f32,
     pub mobile: bool,
+    pub custom: bool,
 }
 
 const WIDTHS: std::ops::RangeInclusive<u32> = 200..=3840;
 const HEIGHTS: std::ops::RangeInclusive<u32> = 200..=2160;
 
 impl Viewport {
+    pub const SCALE: u32 = 2;
     pub const MOBILE: Viewport = Viewport {
         width: 390,
         height: 844,
-        scale: 2.0,
         mobile: true,
+        custom: false,
     };
     pub const TABLET: Viewport = Viewport {
         width: 820,
         height: 1180,
-        scale: 2.0,
         mobile: true,
+        custom: false,
     };
     pub const DESKTOP: Viewport = Viewport {
         width: 1280,
         height: 800,
-        scale: 2.0,
         mobile: false,
+        custom: false,
     };
 
     pub fn custom(width: u32, height: u32) -> Result<Viewport> {
@@ -51,7 +52,8 @@ impl Viewport {
         Ok(Viewport {
             width,
             height,
-            ..Viewport::DESKTOP
+            mobile: false,
+            custom: true,
         })
     }
 
@@ -402,7 +404,7 @@ mod tests {
         assert_eq!(Viewport::parse("desktop"), Ok(Viewport::DESKTOP));
         let custom = Viewport::parse("1024x768").unwrap();
         assert_eq!((custom.width, custom.height), (1024, 768));
-        assert!(!custom.mobile);
+        assert!(!custom.mobile && custom.custom);
         for bad in ["", "phone", "1024", "x", "1024x", "-1x600", "1024x768x2"] {
             assert_eq!(
                 Viewport::parse(bad).unwrap_err().code,
@@ -423,6 +425,31 @@ mod tests {
                 ErrorCode::InvalidRequest
             );
         }
+    }
+
+    #[test]
+    fn a_custom_viewport_with_the_size_of_a_preset_is_still_custom() {
+        for preset in [Viewport::MOBILE, Viewport::TABLET, Viewport::DESKTOP] {
+            let custom = Viewport::custom(preset.width, preset.height).unwrap();
+            assert_ne!(custom, preset);
+            assert_eq!((custom.width, custom.height), (preset.width, preset.height));
+            let sent = serde_json::json!({
+                "width": preset.width, "height": preset.height,
+                "mobile": false, "custom": true,
+            });
+            assert_eq!(serde_json::to_value(custom).unwrap(), sent);
+        }
+    }
+
+    #[test]
+    fn a_scale_sent_with_a_viewport_is_not_read() {
+        let sent = serde_json::json!({
+            "width": 390, "height": 844, "scale": 3.0, "mobile": true, "custom": false,
+        });
+        assert_eq!(
+            serde_json::from_value::<Viewport>(sent).unwrap(),
+            Viewport::MOBILE
+        );
     }
 
     #[test]

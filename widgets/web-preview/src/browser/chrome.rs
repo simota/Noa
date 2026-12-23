@@ -18,6 +18,7 @@ use super::pipe::{Connection, PipeCdp};
 use super::{BrowserProcess, Cdp, Launched, Launcher};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::STOP_GRACE;
+use crate::model::Viewport;
 use crate::paths;
 use crate::redact;
 
@@ -231,7 +232,8 @@ fn browser_arguments(profile: &Path) -> Vec<OsString> {
     let mut data_dir = OsString::from("--user-data-dir=");
     data_dir.push(profile);
     let mut arguments: Vec<OsString> = FLAGS.iter().map(OsString::from).collect();
-    arguments.extend([data_dir, FIRST_PAGE.into()]);
+    let scale = format!("--force-device-scale-factor={}", Viewport::SCALE);
+    arguments.extend([scale.into(), data_dir, FIRST_PAGE.into()]);
     arguments
 }
 
@@ -512,6 +514,17 @@ mod tests {
         }
         assert_eq!(arguments.last().unwrap(), "about:blank");
         assert!(!arguments.iter().any(|given| given == "--no-sandbox"));
+    }
+
+    #[test]
+    fn the_browser_starts_with_the_one_device_scale() {
+        let arguments = browser_arguments(Path::new("/state/profile-1"));
+        let scales: Vec<&OsString> = arguments
+            .iter()
+            .filter(|given| given.to_string_lossy().contains("scale-factor"))
+            .collect();
+        assert_eq!(scales, ["--force-device-scale-factor=2"]);
+        assert_eq!(Viewport::SCALE, 2);
     }
 
     #[test]

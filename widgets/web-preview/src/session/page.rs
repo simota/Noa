@@ -466,6 +466,7 @@ pub(super) struct Page {
     arriving: HashMap<String, Arriving>,
     casting: bool,
     asked_viewport: Viewport,
+    unanswered_resizes: usize,
 }
 
 fn guards() -> [(&'static str, Value); 2] {
@@ -501,7 +502,7 @@ fn metrics_of(viewport: Viewport) -> Value {
     json!({
         "width": viewport.width,
         "height": viewport.height,
-        "deviceScaleFactor": viewport.scale,
+        "deviceScaleFactor": Viewport::SCALE,
         "mobile": viewport.mobile,
     })
 }
@@ -604,6 +605,7 @@ impl Page {
                 arriving: HashMap::new(),
                 casting: false,
                 asked_viewport: viewport,
+                unanswered_resizes: 0,
             }),
             Err(error) => Err(Unprepared { cdp, error }),
         }
@@ -1001,7 +1003,7 @@ impl Page {
         }
         let place = match viewport.filter(|&wanted| wanted != self.asked_viewport) {
             Some(viewport) => self.reserve().map(|[for_size, for_page]| {
-                self.resize(for_size, viewport, None);
+                self.resize(state, for_size, viewport, None);
                 for_page
             }),
             None => self.reserve().map(|[for_page]| for_page),
@@ -1061,13 +1063,15 @@ impl Page {
             return;
         }
         match self.reserve() {
-            Ok([place]) => self.resize(place, viewport, answer),
+            Ok([place]) => self.resize(state, place, viewport, answer),
             Err(error) => refuse(state, answer, error),
         }
     }
 
-    fn resize(&mut self, place: Place, viewport: Viewport, answer: Option<Answers>) {
+    fn resize(&mut self, state: &State, place: Place, viewport: Viewport, answer: Option<Answers>) {
         self.asked_viewport = viewport;
+        self.unanswered_resizes += 1;
+        self.follow_watchers(state);
         let job = self.begin(place, answer, true, WhenLate::Unknown);
         self.send(
             "Emulation.setDeviceMetricsOverride",
@@ -1090,13 +1094,16 @@ impl Page {
         viewport: Viewport,
         answer: Result<Value>,
     ) {
-        let Err(error) = answer else {
+        self.unanswered_resizes -= 1;
+        if answer.is_ok() {
             state.viewport = viewport;
-            return;
-        };
-        if self.asked_viewport == viewport {
+        } else if self.asked_viewport == viewport {
             self.asked_viewport = state.viewport;
         }
+        self.follow_watchers(state);
+        let Err(error) = answer else {
+            return;
+        };
         let error = keeping_cause(
             error,
             ErrorCode::Unavailable,
@@ -1504,7 +1511,7 @@ impl Page {
     }
 
     fn show_picture(&mut self, state: &mut State, taken: &Taken) {
-        let css_scale = f64::from(state.viewport.scale) * page_scale_in(&taken.metrics);
+        let css_scale = f64::from(Viewport::SCALE) * page_scale_in(&taken.metrics);
         let stored =
             picture_in(&taken.picture).and_then(|picture| store_frozen(state, picture, css_scale));
         if let Err(error) = stored {
@@ -1543,10 +1550,11 @@ impl Page {
     }
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
-        self.cast(!self.is_still(state) && !state.watchers.is_empty());
+        let is_wanted = !self.is_still(state) && !state.watchers.is_empty();
+        self.cast(is_wanted && self.unanswered_resizes == 0, state.viewport);
     }
 
-    fn cast(&mut self, wanted: bool) {
+    fn cast(&mut self, wanted: bool, viewport: Viewport) {
         if wanted == self.casting {
             return;
         }
@@ -1556,8 +1564,8 @@ impl Page {
             let params = json!({
                 "format": "jpeg",
                 "quality": JPEG_QUALITY,
-                "maxWidth": MAX_FRAME_SIDE,
-                "maxHeight": MAX_FRAME_SIDE,
+                "maxWidth": viewport.width.min(MAX_FRAME_SIDE),
+                "maxHeight": viewport.height.min(MAX_FRAME_SIDE),
             });
             self.tell(Some(&session), "Page.startScreencast", params);
         } else {
@@ -1695,8 +1703,7 @@ impl Page {
                 let size = &answer["cssContentSize"];
                 let width = positive(&size["width"]).unwrap_or(state.viewport.width.into());
                 let height = positive(&size["height"]).unwrap_or(state.viewport.height.into());
-                let page_scale = page_scale_in(answer);
-                let pixels = width.max(height) * f64::from(state.viewport.scale) * page_scale;
+                let pixels = width.max(height) * f64::from(Viewport::SCALE);
                 let params = json!({
                     "format": "png",
                     "captureBeyondViewport": true,
@@ -2726,7 +2733,7 @@ mod tests {
         let first = stage.host.attach(Outbox::new());
         let second = stage.host.attach(Outbox::new());
         let started = stage.wait_for_calls("Page.startScreencast", 1);
-        assert_eq!(started[0].params["maxWidth"], MAX_FRAME_SIDE);
+        assert_eq!(started[0].params["maxWidth"], 1280);
         assert_eq!(started[0].params["quality"], 80);
         stage.host.detach(first);
         stage.settle();
@@ -2735,6 +2742,91 @@ mod tests {
         stage.wait_for_calls("Page.stopScreencast", 1);
         stage.settle();
         assert_eq!(stage.browser.cdp.calls_of("Page.startScreencast").len(), 1);
+    }
+
+    fn bounds(started: &Call) -> (u64, u64) {
+        let side = |name: &str| started.params[name].as_u64().unwrap();
+        (side("maxWidth"), side("maxHeight"))
+    }
+
+    const CAST_AND_SIZE: [&str; 3] = [
+        "Page.stopScreencast",
+        "Emulation.setDeviceMetricsOverride",
+        "Page.startScreencast",
+    ];
+
+    #[test]
+    fn a_cast_is_bounded_by_the_viewport_and_by_the_largest_frame() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        let started = stage.wait_for_calls("Page.startScreencast", 1);
+        assert_eq!(bounds(&started[0]), (1280, 800));
+        let largest = Viewport::custom(3840, 2160).unwrap();
+        for (viewport, bounded) in [(Viewport::MOBILE, (390, 844)), (largest, (2560, 2160))] {
+            let calls = stage.calls_during(|| {
+                stage.ask(Request::SetViewport { viewport }).unwrap();
+            });
+            assert_eq!(methods(&calls), CAST_AND_SIZE);
+            assert_eq!(calls[1].params["width"], viewport.width);
+            assert_eq!(bounds(&calls[2]), bounded);
+        }
+    }
+
+    #[test]
+    fn no_cast_starts_before_the_browser_has_answered_every_resize() {
+        let stage = Stage::opened();
+        let first = stage.host.attach(Outbox::new());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        let resizes = "Emulation.setDeviceMetricsOverride";
+        stage.browser.cdp.hold(resizes);
+        let calls = stage.calls_during(|| {
+            for viewport in [Viewport::MOBILE, Viewport::TABLET] {
+                drop(stage.later(Request::SetViewport { viewport }));
+            }
+            stage.host.attach(Outbox::new());
+            stage.host.detach(first);
+        });
+        assert_eq!(methods(&calls), ["Page.stopScreencast", resizes, resizes]);
+        let calls = stage.calls_during(|| stage.browser.cdp.release(resizes));
+        assert_eq!(methods(&calls), ["Page.startScreencast"]);
+        assert_eq!(bounds(&calls[0]), (820, 1180));
+    }
+
+    #[test]
+    fn a_widget_that_attaches_during_a_resize_gets_a_cast_of_the_new_size() {
+        let stage = Stage::opened();
+        let resizes = "Emulation.setDeviceMetricsOverride";
+        stage.browser.cdp.hold(resizes);
+        let resized = stage.later(Request::SetViewport {
+            viewport: Viewport::MOBILE,
+        });
+        let calls = stage.calls_during(|| {
+            stage.host.attach(Outbox::new());
+        });
+        assert!(!methods(&calls).contains(&"Page.startScreencast"));
+        stage.browser.cdp.release(resizes);
+        wait_for(&resized).unwrap();
+        let started = stage.wait_for_calls("Page.startScreencast", 1);
+        assert_eq!(bounds(&started[0]), (390, 844));
+    }
+
+    #[test]
+    fn a_cast_goes_on_with_its_old_bounds_after_a_refused_resize() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        stage.browser.cdp.answer_once(
+            "Emulation.setDeviceMetricsOverride",
+            Err(unavailable("not supported")),
+        );
+        let calls = stage.calls_during(|| {
+            let refused = stage.ask(Request::SetViewport {
+                viewport: Viewport::MOBILE,
+            });
+            assert_eq!(code(refused), ErrorCode::Unavailable);
+        });
+        assert_eq!(methods(&calls), CAST_AND_SIZE);
+        assert_eq!(bounds(&calls[2]), (1280, 800));
     }
 
     #[test]
@@ -4550,6 +4642,41 @@ mod tests {
             assert_eq!(params["captureBeyondViewport"], true);
             assert_eq!(params["clip"]["height"], height);
             assert_eq!(params["clip"]["scale"], scale);
+        }
+    }
+
+    #[test]
+    fn a_full_page_is_measured_in_css_pixels_whatever_the_scale_of_the_page() {
+        let stage = Stage::opened();
+        stage.browser.cdp.answer(
+            "Page.getLayoutMetrics",
+            Ok(
+                json!({"cssContentSize": {"width": 1200.0, "height": 10000.0},
+                "cssVisualViewport": {"scale": 0.325}}),
+            ),
+        );
+        stage.ask(Request::Screenshot { full_page: true }).unwrap();
+        let taken = stage.browser.cdp.calls_of("Page.captureScreenshot");
+        assert_eq!(
+            taken[0].params["clip"],
+            json!({"x": 0, "y": 0, "width": 1200.0, "height": 10000.0, "scale": 0.4096})
+        );
+    }
+
+    #[test]
+    fn every_size_is_asked_for_with_the_scale_the_browser_was_started_with() {
+        let stage = Stage::opened();
+        let custom = Viewport::custom(600, 700).unwrap();
+        for viewport in [Viewport::MOBILE, Viewport::TABLET, custom] {
+            stage.ask(Request::SetViewport { viewport }).unwrap();
+        }
+        let asked = stage
+            .browser
+            .cdp
+            .calls_of("Emulation.setDeviceMetricsOverride");
+        assert_eq!(asked.len(), 4);
+        for call in asked {
+            assert_eq!(call.params["deviceScaleFactor"], Viewport::SCALE);
         }
     }
 

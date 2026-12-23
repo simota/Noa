@@ -33,7 +33,6 @@ const WAIT_AT_REST: Duration = Duration::from_millis(30);
 const IN_USE_AFTER_A_MESSAGE: Duration = Duration::from_secs(2);
 const TIME_FOR_AN_EXIT_REPORT: Duration = Duration::from_millis(500);
 const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
-const SCALES: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 const PNG: &str = "png";
 
 enum Message {
@@ -506,17 +505,14 @@ fn ended_error(reason: &str) -> Error {
 }
 
 fn checked_viewport(viewport: Viewport) -> Result<Viewport> {
-    Viewport::custom(viewport.width, viewport.height)?;
-    if SCALES.contains(&viewport.scale) {
+    let presets = [Viewport::MOBILE, Viewport::TABLET, Viewport::DESKTOP];
+    if presets.contains(&viewport) || Viewport::custom(viewport.width, viewport.height)? == viewport
+    {
         Ok(viewport)
     } else {
         Err(Error::new(
             ErrorCode::InvalidRequest,
-            format!(
-                "表示倍率は {}〜{} で指定してください",
-                SCALES.start(),
-                SCALES.end()
-            ),
+            "画面サイズは mobile、tablet、desktop または独自の幅と高さで指定してください",
         ))
     }
 }
@@ -1953,11 +1949,7 @@ mod tests {
                     ..Viewport::DESKTOP
                 },
                 Viewport {
-                    scale: 40.0,
-                    ..Viewport::DESKTOP
-                },
-                Viewport {
-                    scale: f32::NAN,
+                    mobile: true,
                     ..Viewport::DESKTOP
                 },
             ] {

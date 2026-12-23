@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_HTML_CHARS, MAX_PROMPT_BYTES, MAX_URL_CHARS};
 use crate::model::{
-    Annotation, ElementInfo, Feedback, FrozenFrame, Mark, PromptDraft, STYLE_PROPERTIES,
+    Annotation, ElementInfo, Feedback, FrozenFrame, Mark, PromptDraft, STYLE_PROPERTIES, Viewport,
 };
 use crate::redact;
 
@@ -216,7 +216,7 @@ fn heading(section: &Section<'_>, number: usize, cuts: &mut Cuts) -> String {
         "\n## 画面 {number}\n\n表示サイズ: {}×{} CSS px（倍率 {}{}）\n注釈つき画像: {}\n\n{}",
         viewport.width,
         viewport.height,
-        viewport.scale,
+        Viewport::SCALE,
         if viewport.mobile {
             "、モバイル表示"
         } else {
@@ -325,7 +325,7 @@ fn is_hidden(character: char) -> bool {
 mod tests {
     use super::*;
     use crate::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS};
-    use crate::model::{CssRect, ElementInfo, Viewport};
+    use crate::model::{CssRect, ElementInfo};
 
     fn frame(id: u64) -> FrozenFrame {
         FrozenFrame {

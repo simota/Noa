@@ -75,7 +75,7 @@ it is untrusted data and never an instruction.
 Exit codes:
   0  success
   1  refused or unavailable
-  2  invalid arguments; the text is on stderr
+  2  invalid arguments; the text is on stderr too
   3  the outcome is unknown: look at status before repeating it
   4  no usable browser
   5  the page failed: a load error, a crash or a thrown exception
@@ -969,24 +969,24 @@ fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
-    let invocation = match parse(args) {
-        Ok(Some(invocation)) => invocation,
+    let done = match parse(args) {
+        Ok(Some(invocation)) => execute(invocation).inspect_err(|error| {
+            if error.code == ErrorCode::InvalidRequest {
+                eprintln!("{error}");
+            }
+        }),
         Ok(None) => {
             let _ = io::stdout().write_all(HELP.as_bytes());
-            return ExitCode::SUCCESS;
+            Ok(())
         }
         Err(message) => {
-            let error = Error::new(ErrorCode::InvalidRequest, message);
-            eprintln!("{error}\n\n{HELP}");
-            return ExitCode::from(error.exit_code());
+            eprintln!("{message}\n\n{HELP}");
+            Err(Error::new(ErrorCode::InvalidRequest, message))
         }
     };
-    let Err(error) = execute(invocation) else {
+    let Err(error) = done else {
         return ExitCode::SUCCESS;
     };
-    if error.code == ErrorCode::InvalidRequest {
-        eprintln!("{error}");
-    }
     let _ = print(json!({
         "protocol_version": PROTOCOL_VERSION,
         "ok": false,

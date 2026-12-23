@@ -117,11 +117,11 @@ and `error.code` with `error.message`.
 | 1 | `conflict` | See below |
 | 1 | `navigation_refused` | The address is not allowed; the message names the rule. Do not look for a way around it |
 | 1 | `not_found` | Nothing matches: look at the page again |
-| 1 | `timeout` | A slow page: `status`, then a longer `--timeout-secs` |
+| 1 | `timeout` | `open` was not done in time, and the page may still be loading: `status`, then a longer `--timeout-secs` |
 | 1 | `storage` | The file of `--out` exists, or a file cannot be written |
 | 1 | `too_large` | Ask for less, for example with `--limit` |
-| 2 | `invalid_request` | Wrong arguments; the text is on stderr |
-| 3 | `outcome_unknown` | It may have happened. Look at `status` and a screenshot before you repeat it |
+| 2 | `invalid_request` | Wrong arguments; the text is on stderr too |
+| 3 | `outcome_unknown` | It may have happened. Look at `status` and a screenshot before you repeat it; after `close`, `status` says whether the session still runs |
 | 4 | `no_browser` | Report it with the places searched. After an install, `close`, then `open` |
 | 5 | `load_failed`, `browser_crashed`, `evaluation_failed` | The page or your expression failed: read the message, then `console` and `network` |
 
@@ -129,7 +129,8 @@ and `error.code` with `error.message`.
 annotating the frozen page. Wait, and look at `status` every 30 seconds or so;
 do not repeat the command in a loop and do not `close` the session. Reading
 (`status`, `console`, `network`, `inspect`, `screenshot` without `--full-page`)
-works meanwhile.
+works meanwhile. `feedback list --prompt` answers `conflict` while a person keeps
+editing the annotations: wait for them in the same way.
 
 ## Report
 

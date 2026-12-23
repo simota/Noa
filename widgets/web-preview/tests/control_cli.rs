@@ -320,7 +320,7 @@ fn the_skill_finds_the_binary_it_is_told_to_use() {
 }
 
 #[test]
-fn invalid_arguments_are_told_on_stderr_with_exit_two() {
+fn invalid_arguments_are_told_in_the_output_and_on_stderr_with_exit_two() {
     let place = Place::new();
     for line in [
         [].as_slice(),
@@ -340,11 +340,13 @@ fn invalid_arguments_are_told_on_stderr_with_exit_two() {
         &["serve", "--browser"],
     ] {
         let output = place.run(line);
-        assert_eq!(output.status.code(), Some(2), "{line:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{line:?}: {output:?}");
+        let told = String::from_utf8(output.stderr.clone()).unwrap();
+        let error = failed(line, output, 2);
+        assert_eq!(error["code"], "invalid_request", "{line:?}");
+        assert!(told.contains("Usage:"), "{line:?}: {told}");
         assert!(
-            String::from_utf8(output.stderr).unwrap().contains("Usage:"),
-            "{line:?}"
+            told.starts_with(error["message"].as_str().unwrap()),
+            "{line:?}: {told}"
         );
     }
 }

@@ -43,12 +43,15 @@ pub(super) fn short(text: &str, most: usize) -> String {
 }
 
 fn authority(address: &str) -> Range<usize> {
-    let head = &address[..address.find(['?', '#']).unwrap_or(address.len())];
-    let after_scheme = head.find(':').map_or(0, |colon| colon + 1);
-    let start = head.len() - head[after_scheme..].trim_start_matches(['/', '\\']).len();
-    let end = head[start..]
-        .find(['/', '\\'])
-        .map_or(head.len(), |length| start + length);
+    let after_scheme = address
+        .find([':', '?', '#'])
+        .filter(|&at| address[at..].starts_with(':'))
+        .map_or(0, |colon| colon + 1);
+    let host = address[after_scheme..].trim_start_matches(['/', '\\']);
+    let start = address.len() - host.len();
+    let end = host
+        .find(['/', '\\', '?', '#'])
+        .map_or(address.len(), |length| start + length);
     start..end
 }
 
@@ -111,7 +114,9 @@ fn without_named_secrets(text: &str, is_cut: bool) -> String {
 }
 
 fn secret_of_line(text: &str, colon: usize) -> Option<(Range<usize>, String)> {
-    let mark = mark_if_secret(name_at_end(&text[..colon]))?;
+    let name = text[..colon].trim_end();
+    let mark =
+        mark_if_secret(token_at_end(name)).or_else(|| mark_if_secret(quoted_at_end(name)))?;
     let value = text[colon + 1..].trim_start();
     let is_hidden_already = value
         .strip_prefix(&mark)
@@ -124,18 +129,30 @@ fn secret_of_line(text: &str, colon: usize) -> Option<(Range<usize>, String)> {
     Some((start..end, mark))
 }
 
-fn name_at_end(text: &str) -> &str {
-    let is_separator = |c: char| "()<>@,;:\\\"/[]?={}'`".contains(c);
-    let text = text.trim_end();
-    if let Some(quote @ ('"' | '\'' | '`')) = text.chars().next_back() {
-        let inside = text[..text.len() - 1].trim_end_matches('\\');
-        return inside.rsplit([quote, '\n', '\r']).next().unwrap_or(inside);
-    }
+fn token_at_end(text: &str) -> &str {
+    let is_separator = |c: char| "()<>@,;:\\\"/[]?={}".contains(c);
     let before = text.trim_end_matches(|c: char| c.is_ascii_graphic() && !is_separator(c));
     if before.ends_with('/') {
         return "";
     }
     &text[before.len()..]
+}
+
+fn quoted_at_end(text: &str) -> &str {
+    let Some(quote @ ('"' | '\'' | '`')) = text.chars().next_back() else {
+        return "";
+    };
+    let without_slashes = |text: &str| text.trim_end_matches('\\').len();
+    let text = &text[..text.len() - 1];
+    let end = without_slashes(text);
+    let slashes = text.len() - end;
+    let start = text[..end]
+        .rmatch_indices([quote, '\n', '\r'])
+        .find(|&(at, found)| {
+            !found.starts_with(quote) || at - without_slashes(&text[..at]) == slashes
+        })
+        .map_or(0, |(at, _)| at + 1);
+    &text[start..end]
 }
 
 enum Unread {
@@ -382,8 +399,25 @@ fn scheme_start(word: &str) -> Option<usize> {
     })
 }
 
+fn without_user_info(text: &str, is_cut: bool) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = scheme_start(rest) {
+        let Range { start: from, end } = authority(&rest[start..]);
+        let (from, end) = (start + from, start + end);
+        shown.push_str(&rest[..from]);
+        if is_cut && end == rest.len() {
+            return shown;
+        }
+        let host = rest[from..end].rfind('@').map_or(from, |at| from + at + 1);
+        rest = &rest[host..];
+    }
+    shown.push_str(rest);
+    shown
+}
+
 fn with_shown_urls(text: &str, is_cut: bool) -> String {
-    let ends_an_address = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
+    let ends_an_address = |c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>');
     let mut shown = String::with_capacity(text.len());
     for word in text.split_inclusive(ends_an_address) {
         let (word, after) = word.split_at(word.find(ends_an_address).unwrap_or(word.len()));
@@ -392,12 +426,8 @@ fn with_shown_urls(text: &str, is_cut: bool) -> String {
             .unwrap_or(word.len());
         let (before, address) = word.split_at(start);
         shown.push_str(before);
-        let authority = authority(address);
-        if is_cut && after.is_empty() && authority.end == address.len() {
-            shown.push_str(&address[..authority.start]);
-        } else {
-            shown.push_str(&redact::url(address));
-        }
+        let address = redact::url(address);
+        shown.push_str(&without_user_info(&address, is_cut && after.is_empty()));
         shown.push_str(after);
     }
     shown
@@ -1327,6 +1357,30 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_judged_with_every_character_a_header_may_have() {
+        for symbol in "!#$%&'*+-.^_`|~".chars() {
+            for name in [
+                format!("X-Token{symbol}Id"),
+                format!("X-Token{symbol}Id{symbol}"),
+            ] {
+                assert_eq!(
+                    shown_text(&format!("{name}: dummy\nAccept: text/html")),
+                    format!("{name}: [非表示]\nAccept: text/html")
+                );
+            }
+        }
+        for (raw, shown) in [
+            (
+                r"{ 'x-token\'id': 'dummy', accept: '*/*' }",
+                r"{ 'x-token\'id': [非表示]",
+            ),
+            (r#"it's X-Trace'Id: 7"#, r#"it's X-Trace'Id: 7"#),
+        ] {
+            assert_eq!(shown_text(raw), shown);
+        }
+    }
+
+    #[test]
     fn json_without_a_secret_is_kept_as_it_was_written() {
         for text in [
             "{ \"a\" : 1.0,\n\t\"big\": 123456789012345678901234567890, \"u\": \"\\u00e9\\/\" }",
@@ -1385,6 +1439,13 @@ mod tests {
             "[\"token\",",
             "{\"token\":",
             "[{\"name\":\"token\",\"value\":[",
+            "{\"value\":",
+            "[{\"value\":1,\"n\":",
+            "'token':",
+            "\\':\"",
+            "\"{",
+            "https://a@",
+            "a://",
         ] {
             let text = part.repeat(READ_AHEAD * MAX_TEXT_CHARS / part.len());
             for text in [text.clone(), Value::from(text).to_string()] {
@@ -1412,6 +1473,24 @@ mod tests {
             (
                 "GET /api?access_token=dummy&page=2 500",
                 "GET /api?access_token=[非表示]&page=2 500",
+            ),
+            ("https://o'neil:dummy@h.test/ x", "https://h.test/ x"),
+            ("'https://o`neil:dummy@h.test/a'", "'https://h.test/a'"),
+            (
+                "https://h.test/?token=dummy'dummy`dummy x",
+                "https://h.test/?token=[非表示] x",
+            ),
+            (
+                "https://a.test/,https://u:dummy@b.test/,https://v:dummy@c.test/d",
+                "https://a.test/,https://b.test/,https://c.test/d",
+            ),
+            (
+                "['https://a.test','https://u:dummy@b.test']",
+                "['https://a.test','https://b.test']",
+            ),
+            (
+                "https://a.test/?next=https://u:dummy@b.test/&token=dummy",
+                "https://a.test/?next=https://b.test/&token=[非表示]",
             ),
             (
                 "what? a#b 1:2 C:\\\\dir\\\\x",

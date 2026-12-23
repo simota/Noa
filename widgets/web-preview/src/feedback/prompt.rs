@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_HTML_CHARS, MAX_PROMPT_BYTES, MAX_URL_CHARS};
@@ -31,7 +31,7 @@ const FULL: Room = Room {
 
 struct Section<'a> {
     frame: &'a FrozenFrame,
-    screenshot: &'a Path,
+    screenshot: PathBuf,
     annotations: Vec<&'a Annotation>,
 }
 
@@ -41,8 +41,8 @@ pub fn compose(feedback: &Feedback, shots: &[(u64, PathBuf)]) -> Result<PromptDr
     Ok(PromptDraft {
         text,
         screenshots: sections
-            .iter()
-            .map(|section| section.screenshot.to_owned())
+            .into_iter()
+            .map(|section| section.screenshot)
             .collect(),
         shortened,
     })
@@ -69,6 +69,12 @@ fn sections<'a>(feedback: &'a Feedback, shots: &'a [(u64, PathBuf)]) -> Result<V
                 "注釈を付けた画面の画像がありません",
             ));
         };
+        let screenshot = std::path::absolute(screenshot).map_err(|error| {
+            Error::new(
+                ErrorCode::Storage,
+                format!("注釈つき画像の絶対パスを求められません: {error}"),
+            )
+        })?;
         sections.push(Section {
             frame,
             screenshot,
@@ -602,6 +608,25 @@ mod tests {
         let draft = composed(annotations);
         assert!(draft.text.len() <= MAX_PROMPT_BYTES);
         assert_eq!(draft.text.matches(&comment).count(), 14);
+    }
+
+    #[test]
+    fn a_relative_screenshot_is_named_by_its_absolute_path_everywhere() {
+        let (feedback, _) = feedback(&[1], vec![on(1, element("<p></p>"), "直す")]);
+        let draft = compose(&feedback, &[(1, "shots/1.png".into())]).unwrap();
+        let absolute = std::env::current_dir().unwrap().join("shots/1.png");
+        assert!(
+            draft
+                .text
+                .contains(&format!("注釈つき画像: {}\n", absolute.display())),
+            "{}",
+            draft.text
+        );
+        assert_eq!(draft.screenshots, [absolute]);
+        assert_eq!(
+            compose(&feedback, &[(1, PathBuf::new())]).unwrap_err().code,
+            ErrorCode::Storage
+        );
     }
 
     #[test]

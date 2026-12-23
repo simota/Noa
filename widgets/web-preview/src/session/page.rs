@@ -101,6 +101,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         Request::Open { .. }
         | Request::History { .. }
         | Request::SetViewport { .. }
+        | Request::Resize { .. }
         | Request::Input { .. }
         | Request::Click { .. }
         | Request::Type { .. }
@@ -1053,6 +1054,10 @@ impl Page {
         }
     }
 
+    pub(super) fn asked_viewport(&self) -> Viewport {
+        self.asked_viewport
+    }
+
     pub(super) fn set_viewport(
         &mut self,
         state: &mut State,
@@ -1097,12 +1102,14 @@ impl Page {
         self.unanswered_resizes -= 1;
         if answer.is_ok() {
             state.viewport = viewport;
-        } else if self.asked_viewport == viewport {
+        }
+        if self.unanswered_resizes == 0 {
             self.asked_viewport = state.viewport;
         }
         self.follow_watchers(state);
         let Err(error) = answer else {
-            return;
+            let view = Box::new(state.view());
+            return self.finish(job, Ok(plain(Reply::Session(view))));
         };
         let error = keeping_cause(
             error,
@@ -4835,6 +4842,10 @@ mod tests {
                 Request::SetViewport {
                     viewport: Viewport::MOBILE,
                 },
+                Request::Resize {
+                    width: Some(500),
+                    height: None,
+                },
                 Request::Screenshot { full_page: true },
                 Request::Freeze,
             ]
@@ -5900,6 +5911,10 @@ mod tests {
                     step: HistoryStep::Back,
                 },
                 resize(Viewport::TABLET),
+                Request::Resize {
+                    width: None,
+                    height: Some(600),
+                },
                 evaluate("x"),
                 click(selector("#a"), 1),
                 typed("A", "#a", true),

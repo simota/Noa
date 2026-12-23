@@ -868,17 +868,17 @@ impl Worker {
             Request::FeedbackPrompt => return self.order_prompt(answer),
             Request::Restart { browser } => return self.restart(browser, answer),
             Request::Open { url, viewport } => return self.open(&url, viewport, answer),
-            Request::SetViewport { viewport } => match checked_viewport(viewport) {
-                Ok(viewport) => {
-                    if let Some(live) = &mut self.live {
-                        let state = &mut self.state;
-                        return live.page.set_viewport(state, viewport, Some(answer));
-                    }
-                    self.state.viewport = viewport;
-                    Ok(Reply::Done)
-                }
-                Err(error) => Err(error),
-            },
+            Request::SetViewport { viewport } => {
+                return self.resize(checked_viewport(viewport), answer);
+            }
+            Request::Resize { width, height } => {
+                let last = match &self.live {
+                    Some(live) => live.page.asked_viewport(),
+                    None => self.state.viewport,
+                };
+                let (width, height) = (width.unwrap_or(last.width), height.unwrap_or(last.height));
+                return self.resize(Viewport::custom(width, height), answer);
+            }
             Request::Unfreeze if self.live.is_none() => Ok(Reply::Done),
             request => match &mut self.live {
                 Some(live) => return live.page.request(&mut self.state, request, answer),
@@ -886,6 +886,20 @@ impl Worker {
             },
         };
         reply(answer, result.map(plain));
+    }
+
+    fn resize(&mut self, viewport: Result<Viewport>, answer: Answers) {
+        let viewport = match viewport {
+            Ok(viewport) => viewport,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        if let Some(live) = &mut self.live {
+            let state = &mut self.state;
+            return live.page.set_viewport(state, viewport, Some(answer));
+        }
+        self.state.viewport = viewport;
+        let view = Box::new(self.state.view());
+        reply(answer, Ok(plain(Reply::Session(view))));
     }
 
     fn restart(&mut self, browser: Option<PathBuf>, answer: Answers) {
@@ -1956,9 +1970,148 @@ mod tests {
                 let request = Request::SetViewport { viewport };
                 assert_eq!(code(stage.ask(request)), ErrorCode::InvalidRequest);
             }
+            for (width, height) in [(Some(199), None), (None, Some(2161))] {
+                let request = Request::Resize { width, height };
+                assert_eq!(code(stage.ask(request)), ErrorCode::InvalidRequest);
+            }
         });
         assert_eq!(calls, []);
         assert_eq!(stage.view().viewport, Viewport::DESKTOP);
+    }
+
+    const RESIZES: &str = "Emulation.setDeviceMetricsOverride";
+
+    fn width(width: u32) -> Request {
+        Request::Resize {
+            width: Some(width),
+            height: None,
+        }
+    }
+
+    fn height(height: u32) -> Request {
+        Request::Resize {
+            width: None,
+            height: Some(height),
+        }
+    }
+
+    fn shown_size(reply: Result<Reply>) -> Viewport {
+        let Ok(Reply::Session(view)) = reply else {
+            panic!("{reply:?}")
+        };
+        view.viewport
+    }
+
+    fn sizes_asked(stage: &Stage) -> Vec<(u64, u64)> {
+        let asked = stage.browser.cdp.calls_of(RESIZES);
+        let side = |params: &serde_json::Value, name: &str| params[name].as_u64().unwrap();
+        asked
+            .iter()
+            .map(|call| (side(&call.params, "width"), side(&call.params, "height")))
+            .collect()
+    }
+
+    #[test]
+    fn a_change_of_size_is_answered_with_the_session_that_has_it() {
+        let stage = Stage::opened();
+        let before = stage.view().revision;
+        let reply = stage.ask(Request::SetViewport {
+            viewport: Viewport::MOBILE,
+        });
+        assert_eq!(shown_size(reply), Viewport::MOBILE);
+        let Ok(Reply::Session(view)) = stage.ask(width(500)) else {
+            panic!("no session")
+        };
+        assert_eq!(view.viewport, Viewport::custom(500, 844).unwrap());
+        assert!(view.revision > before);
+    }
+
+    #[test]
+    fn a_width_and_a_height_changed_before_any_answer_both_count() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold(RESIZES);
+        let changes = [stage.later(width(500)), stage.later(height(600))];
+        stage.settle();
+        assert_eq!(sizes_asked(&stage)[1..], [(500, 800), (500, 600)]);
+        stage.browser.cdp.release(RESIZES);
+        let [_, last] = changes.map(|change| wait_for(&change).map(|answer| answer.reply));
+        let size = Viewport::custom(500, 600).unwrap();
+        assert_eq!(shown_size(last), size);
+        assert_eq!(stage.view().viewport, size);
+    }
+
+    #[test]
+    fn a_side_that_a_window_did_not_touch_stays_as_another_window_set_it() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold(RESIZES);
+        let changes = [width(500), width(520), width(700), height(600)];
+        let changes = changes.map(|change| stage.later(change));
+        stage.settle();
+        assert_eq!(sizes_asked(&stage).last(), Some(&(700, 600)));
+        stage.browser.cdp.release(RESIZES);
+        for change in changes {
+            wait_for(&change).unwrap();
+        }
+        assert_eq!(stage.view().viewport, Viewport::custom(700, 600).unwrap());
+    }
+
+    #[test]
+    fn a_resize_without_a_side_makes_the_present_size_a_custom_one() {
+        let stage = Stage::opened();
+        let viewport = Viewport::MOBILE;
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        let reply = stage.ask(Request::Resize {
+            width: None,
+            height: None,
+        });
+        let shown = shown_size(reply);
+        assert_eq!((shown.width, shown.height), (390, 844));
+        assert!(shown.custom && !shown.mobile);
+        let asked = stage.browser.cdp.calls_of(RESIZES);
+        assert_eq!(asked.last().unwrap().params["mobile"], false);
+    }
+
+    #[test]
+    fn a_resize_after_a_refusal_goes_on_from_the_size_the_browser_has() {
+        let stage = Stage::opened();
+        refuse_the_next_viewport(&stage.browser);
+        assert_eq!(code(stage.ask(width(500))), ErrorCode::Unavailable);
+        assert_eq!(
+            shown_size(stage.ask(height(600))),
+            Viewport::custom(1280, 600).unwrap()
+        );
+
+        stage.browser.cdp.hold(RESIZES);
+        refuse_the_next_viewport(&stage.browser);
+        let refused = stage.later(width(700));
+        let taken = stage.later(width(700));
+        stage.settle();
+        stage.browser.cdp.release(RESIZES);
+        assert_eq!(wait_for(&refused).unwrap_err().code, ErrorCode::Unavailable);
+        wait_for(&taken).unwrap();
+        assert_eq!(
+            shown_size(stage.ask(height(500))),
+            Viewport::custom(700, 500).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_size_changed_without_a_running_page_is_kept_for_the_next_start() {
+        let stage = Stage::opened();
+        stage.browser.process.exit("killed");
+        stage.until(|view| matches!(view.phase, Phase::Crashed { .. }));
+        assert_eq!(
+            shown_size(stage.ask(width(500))),
+            Viewport::custom(500, 800).unwrap()
+        );
+        let size = Viewport::custom(500, 600).unwrap();
+        assert_eq!(shown_size(stage.ask(height(600))), size);
+        let next = stage.launcher.add();
+        show_a_page(&next);
+        stage.ask(Request::Restart { browser: None }).unwrap();
+        assert_eq!(metrics(&next), [500]);
+        assert_eq!(next.cdp.calls_of(RESIZES)[0].params["height"], 600);
+        assert_eq!(stage.view().viewport, size);
     }
 
     fn metrics(browser: &FakeBrowser) -> Vec<u64> {

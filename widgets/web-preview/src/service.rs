@@ -1084,8 +1084,8 @@ mod tests {
         attach.send(plain(Reply::Done)).unwrap();
         assert_eq!(caller.hear_reply().0, 1);
         session.end("closed");
-        eventually(|| !place.socket.exists());
-        assert!(Claim::take(&place.socket).unwrap().is_some());
+        eventually(|| Claim::take(&place.socket).unwrap().is_some());
+        assert!(!place.socket.exists());
         close.send(plain(Reply::Done)).unwrap();
         assert_eq!(caller.hear_reply(), (2, Ok(Reply::Done)));
         let ended = Event::Ended {

@@ -45,7 +45,8 @@ Throwaway probes against Google Chrome 159.0.8154.113 and noa-gpui 0.4.0 on macO
 | A page moves its main frame itself | To `data:`: Chrome refuses. To `blob:`: commits, and `Page.navigate` to `about:blank` then works; the `blob:` entry stays in the history | The host returns the page (1.11); 戻る skips such entries (1.8) |
 | A failed load of the main frame | `Page.frameNavigated` arrives with the `url` `chrome-error://chromewebdata/` and the address in `unreachableUrl` | It is a failed load, not a move to another scheme |
 | HTTP redirect to `file://` | Chrome refuses: `net::ERR_UNSAFE_REDIRECT` | |
-| Which page a live frame shows around a navigation | A frame does not say. One frame of the old page arrived after `Page.frameNavigated` in 1 of 120 navigations, none after the first paint. When the cast is stopped and started again once the new document is shown (first paint, end of loading, or the commit of a page restored from the back/forward cache), every frame after the answer to the stop is of the new page and at least one comes, also from a page that stands still: 0 wrong of 200 navigations, 50 of them restored | A frame carries the number of its page (1.8) |
+| Which page a live frame shows around a navigation | A frame does not say. One frame of the old page arrived after `Page.frameNavigated` in 1 of 120 navigations, none after the first paint. When the cast is stopped and started again once the new document is shown (first paint, end of loading, or the commit of a page restored from the back/forward cache), every frame after the answer to the stop is of the new page and at least one comes, also from a page that stands still: 0 wrong of 200 navigations, 50 of them restored. A frame also came each time after `Page.stopLoading` before the answer to a navigation and a new start of the cast, 40 of 40 | A frame carries the number of its live stretch (1.8) |
+| `buttons` of `Input.dispatchMouseEvent` | The page sees exactly the bits sent with each event. With one bit per press and 0 at a release, a right click during a left drag tells the page `buttons` 2 and then 0, as if the left button were up; a wheel turn without the field says 0. With the bits of all buttons that stay down it sees 1, 3, 1 | Every mouse event names the other buttons that the page holds (1.7) |
 | A second `DOM.getDocument` | Ends every `nodeId` of the session (`Could not find node with given id`); a `backendNodeId` stays valid | Lookups and clicks by selector use the page one after the other, as `is_using_nodes` on the session branch does |
 | A popup opens | The original page sends no frames until the popup is closed | Close every popup |
 | Browser-level `Target.setAutoAttach` | Also attaches service workers of built-in extensions, paused, and the page the host has attached already. Does not reach iframes of another process: those arrive only when the page's session sets it too, and an iframe inside one only when that child session does | Disable extensions; release every target that is not a page; keep one session per target; set it on the browser, the page and every child session |
@@ -67,7 +68,7 @@ Throwaway probes against Google Chrome 159.0.8154.113 and noa-gpui 0.4.0 on macO
 
 `wp-preview`, 31 commits up to `54f04cd4`. The tests passed each time, because each replayed the sequence that a review had found; the one test with a model of its own (`what_the_log_allows`) covers which picture takes input, not what happens to a press.
 
-1. **The right to input has two owners.** `PageArea::begun` holds `pressed`, `pressed_earlier`, `outlasts_a_release`, `moved` and `wheeled`; `Display::touch` holds `held`, `last_click`, `last_css`, `pointer`, `asked` and `marking`. Each ends in its own way, and copied values (`takes`, `turn`) keep the two in step. After `1feb5790` had made one state say which input a picture takes, ten more commits (`ee3d3f5c`, `29c50e79`, `ab6e78e4`, `799764a0`, `8a261f7e`, `debe5e51`, `c325b865`, `421555b0`, `be29eb96`, `567a741f`) each ended one more field at one more event. The open finding is of the same kind: `pressed_earlier` holds back every move until it is empty, also those of a button pressed since. Cure: one value with one table (1.7).
+1. **The right to input has two owners.** `PageArea::begun` holds `pressed`, `pressed_earlier`, `outlasts_a_release`, `moved` and `wheeled`; `Display::touch` holds `held`, `last_click`, `last_css`, `pointer`, `asked` and `marking`. Each ends in its own way, and copied values (`takes`, `turn`) keep the two in step. After `1feb5790` had made one state say which input a picture takes, ten more commits (`ee3d3f5c`, `29c50e79`, `ab6e78e4`, `799764a0`, `8a261f7e`, `debe5e51`, `c325b865`, `421555b0`, `be29eb96`, `567a741f`) each ended one more field at one more event. The open finding is of the same kind: `pressed_earlier` holds back every move until it is empty, also those of a button pressed since. The area also learns of a press only when the toolkit delivers it, so a press spent on closing a menu left a button down that no field knew of. Cure: one value with one table, which sees every press of the window (1.7).
 2. **A window infers from the session's content which change is its own answer.** Session views are coalesced (`Outbox::put_session`), so the content cannot tell. `Toolbar::asked`, `SentMark::resembles`, `outdated_element`, and `minimum_feedback_revision` in `ui/mod.rs` are four such guesses. Cure: a request says only what the person changed and the host merges it (1.8), and the window is told what became of its own request, by the number of that request (2.3, `Asked`).
 
 `wp-session`, 48 commits up to `9a2c46e9`:
@@ -92,6 +93,10 @@ Throwaway probes against Google Chrome 159.0.8154.113 and noa-gpui 0.4.0 on macO
 | A custom size as a request with both sides | The side that the person did not touch overwrites what another window set |
 | Naming a frame's page by `Page.frameNavigated` alone | A frame of the old page can follow it (0.2) |
 | Naming it by the first paint without a new cast | The only frame of a page that stands still can come before that event, and no later one would carry the new number |
+| Seeing a freeze, 中止 or a restart by the state in the view | Views and frames are coalesced, so a window can miss the state and see only what came after it |
+| Taking the click count of the toolkit | It also counts presses that the page never got |
+| The host keeps which buttons are down | A second owner of what the window's pointer state owns; it would keep a button whose release is never sent, as after a freeze |
+| Reading the highest ID back from the pictures in `shots/` | Annotations take IDs too and leave no picture |
 
 ## 1. Architecture
 
@@ -198,54 +203,57 @@ css_y = (pointer.y - P.y) / P.height * css_height
 - The host computes `css_width` and `css_height` once, into `FrameMeta`. The window's backing scale never enters, because noa-gpui events and layer frames are both in logical points.
 - A press outside `P` is not sent. A drag that began inside is clamped to `P`.
 - Wheel: `Event::Wheel` counts positive `y` as content moving down, CDP counts positive `deltaY` as scrolling down, so the sign is inverted. The delta is scaled by `css_width / P.width`.
-- Pointer moves keep only the newest position and wheel deltas are summed until the next frame of the event loop. Every other event sends what waits before it is handled.
+- Pointer moves keep only the newest position and wheel deltas are summed until the next frame of the event loop. Whatever the person does next (a press, a release, a key, leaving the area) and a lost capture send what waits first. The end of a period sends nothing: it drops what waits (row 18).
 
 **Pointer state.** One value, `Pointer` in `ui/preview.rs` (2.3), owns everything the person began on the page area. `PageArea` and `Preview` share it, so nothing is copied between them.
+
+*Every press and release of the window reaches it first.* The toolkit does not tell the area of a press that it spends on closing a menu or gives to another widget (`dismiss_overlays_outside` and the hit test in `noa-gpui-core-0.4.0/src/tree.rs`), yet the moves that follow can reach the area. `WebPreview` therefore overrides `Screen::dispatch` and hands each `PointerDown` and `PointerUp` to `Panel::pointer` before the tree has it. A press is *given* when the tree then delivers it to the area. Releases are handled here alone, wherever the tree delivers them.
 
 A *period* is the time in which one picture on display takes one kind of input. In `Input` it is a live picture in browse mode, in `Marks` a frozen one while annotating, else `Nothing`. A period ends, also when the next one is of the same kind, at each of these:
 
 | Ends a period | Next period |
 |---|---|
-| The page is frozen or goes on, by this or another window | `Nothing`, because the picture still shows the page as it was |
-| Another picture: the frozen one, or the first live one after a freeze | by picture and mode |
+| The view is frozen, by this or another window | `Nothing`, because the live picture is older than the frozen one |
+| The view names another live stretch (1.8): a freeze has ended, 中止 was pressed or a browser was launched, in any window and also when no view in between arrived; from `wp-join` on also another document | `Nothing` until the first picture of that stretch |
+| Another picture: a frozen one, or the first live one of a stretch | by picture and mode |
 | Another scale: the frame has other pixels, `css_width` or `css_height` than the one before | by the picture |
 | Load `Failed` or `Blank`; phase `Starting`, `NoBrowser`, `Crashed` or `Closed` | `Nothing`; the picture is dropped |
 | Connection lost, or a frame of a new connection | `Nothing` until its first picture |
 | The mode changes | by picture and mode |
-| From `wp-join` on: the view names another page than the picture (1.8) | `Nothing` until the first frame of that page |
 
-中止 of a load, a frame of the same page at the same scale, and a move or resize of the page area end nothing.
+A load that ends by itself, a frame of the same stretch at the same scale, and a move or resize of the page area end nothing.
 
 Each button is *up* or down, and a button that is down has exactly one of three rights: *page* (the page got its press in this period, with the click count sent), *mark* (it began a mark in this period), *none*. "Inside" means on the page rectangle `P`. While the page area is hidden or not placed yet there is no inside, and a `Release` goes to the last point. "Last point" is the last CSS point sent in this period.
 
 | # | Event | Condition | Sent or done | The button afterwards |
 |---|---|---|---|---|
-| 1 | Press of b | `Input`, inside | `Press` with the count below. When b had *page*, because its release was never seen, a `Release` at the last point goes first | *page* |
-| 2 | Press of b | `Input`, outside | Nothing, or that `Release` when b had *page* | *none* |
-| 3 | Press of Left | `Marks`, inside | A mark begins; an earlier one of Left is dropped | *mark* |
-| 4 | Press of b | Every other case | Nothing | *none* |
-| 5 | Move | Some button has *page* | `Move`, clamped to `P`, with `held` = the one of them pressed last | unchanged |
+| 1 | Press of b, anywhere in the window | Before the tree has it | What waits. Then, when b had *page*, because its release was never seen, a `Release` at the last point | *none* |
+| 2 | That press is given | `Input`, inside | `Press` with the count below | *page* |
+| 3 | That press is given | `Marks`, inside, b is Left | A mark begins | *mark* |
+| 4 | That press is given in any other case, or not given | | Nothing | stays *none* |
+| 5 | Move | Some button has *page* | `Move`, clamped to `P`, with `held` = all buttons with *page* | unchanged |
 | 6 | Move | Left has *mark* | The drag follows, clamped to `P` | unchanged |
 | 7 | Move | Buttons are down, all *none* | Nothing: no hover and no question about an element | unchanged |
-| 8 | Move | All up, inside | `Input`: `Move` with `held` = `None`. `Marks`: the point for the hover question. `Nothing`: nothing | |
+| 8 | Move | All up, inside | `Input`: `Move` with `held` empty. `Marks`: the point for the hover question. `Nothing`: nothing | |
 | 9 | Move | All up, outside | Nothing; in `Marks` the hover outline ends | |
-| 10 | Release of b | b has *page* | `Release`, clamped to `P`, with the count of its press | up |
-| 11 | Release of b | b has *mark* | The element or the region is picked | up |
-| 12 | Release of b | b has *none*, or is up because its press went elsewhere | Nothing | up |
-| 13 | Capture lost | Directly after a release, while other buttons are down | Nothing; the area captures the pointer again | unchanged |
-| 14 | Capture lost | Otherwise | For each button with *page*, in the order of the presses, a `Release` at the last point; a mark is dropped. The area captures again while a button is down | *none* |
+| 10 | Release of b, anywhere in the window | b has *page* | What waits, then `Release`, clamped to `P`, with the count of its press | up |
+| 11 | Release of b | b has *mark* | What waits, then the element or the region is picked | up |
+| 12 | Release of b | b has *none* or is up | What waits, and nothing for b | up |
+| 13 | Capture lost | Directly after a release | Nothing; the area captures the pointer again when a button still has *page* or *mark* | unchanged |
+| 14 | Capture lost | Otherwise (the area was hidden, another widget took the pointer) | What waits, then for each button with *page*, in the order of the presses, a `Release` at the last point; a mark is dropped | *none* |
 | 15 | Wheel | `Input` | The turns made inside, whatever the buttons are | unchanged |
 | 16 | Wheel | Else | Nothing | unchanged |
-| 17 | The pointer leaves the area | | The waiting move is sent; in `Marks` the hover outline ends | unchanged |
+| 17 | The pointer leaves the area | | What waits; in `Marks` the hover outline ends | unchanged |
 | 18 | A period ends | | Nothing is sent. What waits, the click series, the hover question, the drag and the composition are dropped | every button that is down: *none* |
 
-- Rows 1 to 12 change only the button they name. A button with *none* therefore never yields a release, a drag or a hover, and it holds back no other button: with an old right button still down, a new left drag sends its moves with `held` = `Left`.
-- Row 13 is needed because the tree ends a capture at every release (`PointerUp` in `noa-gpui-core-0.4.0/src/tree.rs`) and reports the loss within the same dispatch, so the loss that directly follows a release is that one.
-- **Click count.** A press that the page gets continues the series when the tree's own count is one more than at the last press the page got, and that press was at most `UiTree::multi_click` away in time and in place; then the count is one more than the last one sent. Else it is 1. Rows 2 and 4 and a period's end end the series, so a click in the margin or on another picture never counts.
-- **Focus.** The tree gives the area the focus at every press. When a period begins or ends, the area gives up the focus it holds, so keys reach a page only after a press or a Tab on the picture now shown. The one exception is a change of the page number alone (1.8). The IME is on only in `Input`, at the last press the page got. The comment field keeps its focus and its text.
-- **Accepted limit.** A press that began outside the page area, or that the toolkit spent on closing a menu, never reaches the area. Until its release the area takes the pointer for one without a button and sends its moves as a hover.
+- Rows 1 to 12 change only the button they name. A button with *none* therefore never yields a release, a drag or a hover, and it holds back no other button: with an old right button still down, a new left drag sends its moves with `held` = `[Left]`.
+- **What the page holds.** `held` of `Move` and `Wheel` lists the buttons with *page* in the order of their presses, `held` of `Press` and `Release` those besides the one named. The host makes the arguments of `Input.dispatchMouseEvent` from the event alone: `buttons` is the bits of `held`, for a press with the bit of its button, and the `button` of a move is the last of `held`, else `none`. So a right click during a left drag gives `buttons` 1, 3, 1, 1.
+- Row 13 is needed because the tree ends a capture at every release (`PointerUp` in `tree.rs`) and reports the loss within the same dispatch, so the loss that directly follows a release is that one.
+- **Click count.** `Pointer` counts by itself. A press that the page gets continues the series when the press before it, anywhere in the window, was one that the page got in this period, of the same button, and at most `UiTree::multi_click` away in time and in place; then the count is one more than that one's. Else it is 1. So a press on a menu, in the margin or on another widget breaks the series: presses at 14, at 20 to close a menu and at 17, each 0.1 s after the last, count 1, nothing, 1.
+- **Focus.** The tree gives the area the focus at every press that is given. When a period begins or ends, the area gives up the focus it holds, so keys reach a page only after a press or a Tab on the picture now shown. The one exception is a change of the number of the live stretch alone (1.8). The IME is on only in `Input`, at the last press the page got. The comment field keeps its focus and its text.
+- **Accepted limit.** The toolkit drops a release while it has no pointer position (`translate` in `noa-gpui-platform-0.4.0/src/input.rs`). That is so when a button is let go outside the window after the pointer has left it and before it has moved again. Nothing in the widget can see such a release, so the button counts as down until its next press, which sends the missing `Release` first (row 1), or until the period ends.
 
-The table was walked as a program against the rules in its bullets, read off the log of events alone: every sequence of up to 5 of 16 events with two buttons, and 4,000 random ones of 60 events with three. They agree. With the rule of `54f04cd4`, that a button without a right holds back every move, or with a capture loss that forgets the buttons, they differ within 5 events.
+The table was walked as a program behind a copy of the toolkit's capture, with presses that are given, spent on a menu or taken by another widget, against the rules in its bullets, read off the log of events alone: every sequence of up to 5 of 22 events with two buttons, and 4,000 random ones of up to 60 events with three. They agree. With a hover during a press that was not given, or with the toolkit's click count, they differ. A second program puts a window behind an outbox that keeps only the newest view and the newest frame: in 60,000 random orders of freeze, end of a freeze, 中止, crash, launch and delivery no right outlived an end that the window had been told of, and input always came back.
 
 Keyboard, while the page area has the focus:
 
@@ -277,14 +285,18 @@ The host's `SessionView` is the only source of truth; clients never derive the s
 
 **Size.** `SetViewport` names a preset as a whole. A custom size goes through `Resize { width, height }`, which carries only the side that the person changed; `Resize` with neither makes the present size a custom one. The host fills in the missing side from the size it last asked of the browser, which can be newer than the one in the view, or from the view when no browser runs. So a width and a height that are changed one after the other before any answer both count, and the side that nobody touched here stays as another window set it. The merged size passes `Viewport::custom`. Both requests are answered once the browser has answered, with the session or with the error, so a window that has the answer has a view that is at least as new as its change. `Viewport::custom` is set for every size that is not a preset, so 1280×800 as a custom size is not the desktop preset, and every window shows what the session says.
 
-**Page number**, from `wp-join` on. `SessionView::page` rises by one when a browser is launched and when the main frame commits another document; a move within a document does not count. `FrameMeta::page` is the page that the frame shows. When a new document of the main frame is shown (first paint, end of loading, or the commit of a restored page), the host stops the cast, and from the answer on the frames carry the new number (0.2). A live picture takes input only while its number is the view's. A view in which `Crashed`, `Starting` and `Ready` were coalesced still names a higher page, so no picture of the ended browser stays valid. When nothing but the number has changed, the area keeps its focus, so that a person can type on in the page that a Return or a click has opened; what is typed before its first picture is not sent. What the view does not know yet, a window cannot refuse: an input that is on its way when the page changes reaches the new page.
+**Live stretch.** `SessionView::live` is the number of the present stretch of live pictures. It rises when a browser is launched, when a freeze ends and when a `History` request with `Stop` (中止) arrives, and from `wp-join` on when the main frame commits another document; a move within a document does not count. `FrameMeta::live` is the stretch that the frame belongs to. A live picture takes input only while its number is the view's. A window that never saw the freeze, the crash or the 中止 in between, because views and frames are coalesced, still sees a higher number, so nothing begun before it goes on.
+
+Each rise comes with a new cast, so that a picture of the new stretch follows also from a page that stands still (0.2): after a launch and a freeze the cast starts anyway; at 中止 the host stops it and starts it again; for a document it does so when the new document is shown (first paint, end of loading, or the commit of a restored page). From the rise until the browser has answered the stop, frames are dropped; those after it carry the new number.
+
+When nothing but the number has changed for a window, the area keeps its focus, so that a person can type on in the page that a Return or a click has opened; what is typed before the first picture of the stretch is not sent. What the view does not know yet, a window cannot refuse: an input that is on its way when the stretch ends reaches the page.
 
 Console, network and annotations live in the host in bounded rings with a rising `seq`. The widget asks for what follows the last `seq` it has. `frozen` is set from `Freeze` until `Unfreeze`; a crash, `Restart` and the last widget detaching clear it too. Annotations survive `Unfreeze` and reloads, because each belongs to its own stored frame.
 
 While the page is frozen, no client can change it, so an annotation describes the element in the picture:
 
 - The host answers `Attach`, `Status`, `Console`, `Network`, `Inspect`, `Screenshot` of the viewport, `Restart`, `Close`, `Unfreeze` and the `Feedback…` requests. Every other request, `Evaluate` and a full-page `Screenshot` included, is refused with `conflict` before anything goes to Chrome. The `Screenshot` of the viewport is the frozen picture itself.
-- A mark names its picture. `FeedbackAdd` carries the `FrozenFrame::id` of the picture that was on display when the person pressed, taken from its `FrameMeta::frozen` and not from the newest `SessionView`. When the page is not frozen, or frozen as another picture, the host answers `conflict` before it looks up an element or stores anything, so a late mark cannot land on a picture frozen since by another widget. IDs start at the host's start time in milliseconds, or above the highest ID among the pictures in `shots/` when that is higher, and rise from there, so neither `Restart` nor a new host uses one again, also when the clock was set back.
+- A mark names its picture. `FeedbackAdd` carries the `FrozenFrame::id` of the picture that was on display when the person pressed, taken from its `FrameMeta::frozen` and not from the newest `SessionView`. When the page is not frozen, or frozen as another picture, the host answers `conflict` before it looks up an element or stores anything, so a late mark cannot land on a picture frozen since by another widget. Pictures, annotations and screenshots take their IDs from one counter. It starts at the host's start time in milliseconds, or at the number in `<state>/<key>/last-id` when that is higher, and every ID is written to that file before it is given out. So neither `Restart` nor a new host uses one again, whatever the clock says and whether or not the ID has left a picture. When the file cannot be written, the request fails with `storage` and gives out nothing; when it holds no number, the host does not start and names the file.
 - The refusal begins when `Freeze` arrives. `Freeze` itself goes on once Chrome has answered every request of the refused kinds that was sent before it, a timed-out evaluation included. After 10 s without that answer it fails with `conflict` and the page stays live.
 
 ### 1.9 Debugging data
@@ -386,7 +398,7 @@ Over `MAX_PROMPT_BYTES`, HTML is shortened first, then styles. Comments are neve
 
 ### 1.13 Files on disk
 
-`<state>` is `dirs::data_dir()/noa/web-preview`, 0700. `<state>/settings.json` holds the browser override. `<state>/<key>/profile-<pid>/` is deleted when the session ends. `<state>/<key>/shots/` keeps the newest 100 PNGs, because prompts already sent point to them.
+`<state>` is `dirs::data_dir()/noa/web-preview`, 0700. `<state>/settings.json` holds the browser override. `<state>/<key>/profile-<pid>/` is deleted when the session ends. `<state>/<key>/shots/` keeps the newest 100 PNGs, because prompts already sent point to them. `<state>/<key>/last-id` holds the last ID given out (1.8).
 
 `NOA_WEB_PREVIEW_STATE_DIR` and `NOA_WEB_PREVIEW_RUNTIME_DIR` replace `<state>` and the socket's base directory `/tmp`, for tests. Socket paths are at most 103 bytes, the limit `socket_path` in `widgets/workflow/src/service.rs` keeps for macOS.
 
@@ -530,12 +542,12 @@ pub struct SessionView {
     pub url: String, pub title: String, pub load: Load, pub can_go_back: bool, pub can_go_forward: bool,
     pub viewport: Viewport, pub frozen: Option<FrozenFrame>,
     pub console_seq: u64, pub network_seq: u64, pub feedback_revision: u64,
-    pub page: u64,                                                 // wp-join (1.8)
+    pub live: u64,                                                 // wp-preview: the live stretch (1.8)
 }
 pub enum ImageFormat { Jpeg, Png }
 pub struct FrameMeta {
     pub seq: u64, pub format: ImageFormat, pub css_width: f64, pub css_height: f64, pub frozen: Option<u64>,
-    pub page: u64,                                                 // wp-join (1.8)
+    pub live: u64,                                                 // wp-preview: the live stretch (1.8)
 }
 ```
 
@@ -545,11 +557,11 @@ pub struct FrameMeta {
 pub enum HistoryStep { Back, Forward, Reload, Stop }
 pub enum Button { Left, Middle, Right }
 pub struct Mods { pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool }
-pub enum InputEvent {
-    Move { x: f64, y: f64, held: Option<Button>, mods: Mods },
-    Press { x: f64, y: f64, button: Button, count: u32, mods: Mods },
-    Release { x: f64, y: f64, button: Button, count: u32, mods: Mods },
-    Wheel { x: f64, y: f64, dx: f64, dy: f64, mods: Mods },
+pub enum InputEvent {                                              // held, wp-preview: the other buttons that the page holds (1.7)
+    Move { x: f64, y: f64, held: Vec<Button>, mods: Mods },
+    Press { x: f64, y: f64, button: Button, count: u32, held: Vec<Button>, mods: Mods },
+    Release { x: f64, y: f64, button: Button, count: u32, held: Vec<Button>, mods: Mods },
+    Wheel { x: f64, y: f64, dx: f64, dy: f64, held: Vec<Button>, mods: Mods },
     Key { key: String, code: String, key_code: u32, text: Option<String>, command: Option<String>, mods: Mods },
     Insert { text: String },
 }
@@ -768,18 +780,22 @@ pub(crate) trait Panel {
     fn woken(&mut self, _tree: &mut UiTree, _state: &UiState) -> Vec<Action> { Vec::new() }
     fn frame(&mut self, _meta: FrameMeta, _bytes: Vec<u8>) {}
     fn placed(&mut self, _tree: &UiTree) {}                         // after each layout
+    /// wp-preview: every PointerDown and PointerUp of the window, before the tree has it (1.7).
+    fn pointer(&mut self, _event: &Event, _tree: &mut UiTree, _state: &UiState) -> Vec<Action> { Vec::new() }
 }
 // ui/preview.rs (wp-preview): the pointer state of 1.7
-enum Period { Input, Marks(u64), Nothing }                              // Marks: the frozen picture
+enum Period { Input(u64), Marks(u64), Nothing }                         // the live stretch, the frozen picture
 enum Right { Page { count: u32 }, Mark(Marking), Nothing }
 struct Down { button: MouseButton, right: Right }
-struct Pointer { period: Period, map: Option<PageMap>, down: Vec<Down>, /* last point, click series, what waits */ }
+struct Seen { at: Point, now: f64, multi_click: (f64, f32), mods: Mods }
+struct Pointer { period: Period, map: Option<PageMap>, down: Vec<Down>, /* last point, last press, what waits */ }
 impl Pointer {
     fn begin(&mut self, period: Period);                                // row 18, then the new period
     fn place(&mut self, map: Option<PageMap>);
-    fn press(&mut self, at: Point, button: MouseButton, mods: Mods, click: ClickSeen) -> Vec<Told>;
+    fn pressed(&mut self, button: MouseButton, seen: Seen) -> Vec<Told>;    // row 1, from Panel::pointer
+    fn given(&mut self) -> Vec<Told>;                                   // rows 2 to 4, from the area, for the last `pressed`
+    fn released(&mut self, button: MouseButton, seen: Seen) -> Vec<Told>;   // rows 10 to 12, from Panel::pointer
     fn move_to(&mut self, at: Point, mods: Mods) -> bool;               // true when it waits for the next frame
-    fn release(&mut self, at: Point, button: MouseButton, mods: Mods) -> Vec<Told>;
     fn capture_lost(&mut self) -> (Vec<Told>, bool);                    // true: capture again
     fn wheel(&mut self, turn: WheelTurn) -> bool;
     fn flush(&mut self) -> Vec<Told>;
@@ -856,7 +872,7 @@ Seven units. Four are merged. The three open ones run one after the other, becau
 | 2 | wp-preview | open: finished on its branch but for 3.5 |
 | 3 | wp-join | open |
 
-`wp-session` and `wp-preview` share no file. `wp-join` starts when both are merged and may touch the files of all.
+`wp-preview` starts when `wp-session` is merged, and changes some of its files (3.5). `wp-join` starts when both are merged and may touch the files of all.
 
 Rules for every unit:
 
@@ -1004,34 +1020,48 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 - **Covers**: AC2 (showing the cause and the retry), AC3, AC5 (picking on the frozen frame), AC7.
 - **State**: open. Everything but steps 2 and 3 is written and reviewed on `noa-workflow/run-1798010907061-178` (`54f04cd4`). Why it failed three times: 0.3, points 1 and 2.
 - **Prerequisites**: wp-foundation, wp-session merged.
-- **Files**: `widgets/web-preview/src/frame.rs`, `widgets/web-preview/src/ui/toolbar.rs`, `widgets/web-preview/src/ui/preview.rs`, `widgets/web-preview/src/ui/geometry.rs`, `widgets/web-preview/src/ui/surface.rs`. Steps 2 and 3 change only `preview.rs` and `toolbar.rs`.
+- **Files**:
+  - from its branch: `widgets/web-preview/src/frame.rs`, `widgets/web-preview/src/ui/toolbar.rs`, `widgets/web-preview/src/ui/preview.rs`, `widgets/web-preview/src/ui/geometry.rs`, `widgets/web-preview/src/ui/surface.rs`
+  - merged files that step 2 changes, because the table of 1.7 needs what they know: `widgets/web-preview/src/model.rs` (`live`), `widgets/web-preview/src/wire.rs` (`held`), `widgets/web-preview/src/session/host.rs` and `widgets/web-preview/src/session/page.rs` (the number, the cast at 中止, `input_calls`), `widgets/web-preview/src/ui/panel.rs` (`Panel::pointer`), `widgets/web-preview/src/ui/mod.rs` (`Screen::dispatch`)
+  - only where they build a `SessionView` or a `FrameMeta`: `widgets/web-preview/src/testkit.rs`, `widgets/web-preview/src/client.rs`, `widgets/web-preview/src/outbox.rs`, `widgets/web-preview/src/service.rs`, `widgets/web-preview/src/cli.rs`, `widgets/web-preview/src/ui/feedback.rs`, `widgets/web-preview/tests/control_cli.rs`
 - **Steps**:
   1. `git merge --no-edit noa-workflow/run-1798010907061-178`. It merges without a conflict. Give the `UiState` in the two test benches its `resized`, and run the crate's tests before anything else.
-  2. `preview`: `Pointer` with the table of 1.7. `PageArea` and `Preview` hold the same `Rc<RefCell<Pointer>>`. The widget passes each toolkit event to it, emits what it returns, and captures the pointer as it says; `Preview` calls `begin` in the one place that decides what the picture takes (`Display::decide`), at another scale and at another picture, and `place` after each layout. `Begun`, `Touch`, `Click`, `PageArea::takes`, `PageArea::turn`, `Display::turn`, `serve` and `count_click` go. The composition and the hover question belong to the period and are dropped by `begin`. Write the test of the random sequences first and see it fail on the code of the branch.
+  2. The pointer, three commits in this order:
+     - *What the page holds.* `held` in `wire.rs`, and `input_calls` in `page.rs` as 1.7 says. `Click` of the command line sends it empty.
+     - *The live stretch.* The number of 1.8 without its documents: `State::live` rises in `State::thaw`, at `on_ready` and at `HistoryStep::Stop` in `Page::walk`, which also starts the cast again; `show_frame` writes it into `FrameMeta`. While a resize is unanswered (3.3), 中止 starts no cast of its own.
+     - *One owner.* `Pointer` with the table of 1.7. `PageArea` and `Preview` hold the same `Rc<RefCell<Pointer>>`. `WebPreview::dispatch` calls `Panel::pointer` for a `PointerDown` or `PointerUp`, carries out its actions and syncs as `handle` does, and then does what the trait's own `dispatch` does. The area passes on moves, wheel turns, the loss of the capture and that a press was given, emits what comes back, and captures as it is told. `Preview` calls `begin` in the one place that decides what the picture takes (`Display::decide`), at another scale and at another picture, and `place` after each layout. `Begun`, `Touch`, `Click`, `PageArea::takes`, `PageArea::turn`, `Display::turn`, `serve` and `count_click` go. The number says which live picture is past; `Shows::PastLive` stays only for a picture that a frame of a new connection has ended. The composition and the hover question belong to the period and are dropped by `begin`. Write the test of the random sequences first and see it fail on the code of the branch.
   3. `toolbar`: the size as 1.8 says, with no memory of requests.
      - The segment and the visibility of the two fields follow `SessionView::viewport` alone. A preset sends `SetViewport`, カスタム sends `Resize` with neither side.
      - A `ValueChanged` of a field sends `Resize` with that side only.
      - A field takes the session's side whenever it differs, except while `resized` is `Open` or the person is editing that field (`NumberInput::is_editing`). At `Refused`, and when the fields are hidden or disabled, both take it at once.
      - `asked`, `is_custom`, `shown_viewport`, `Side::settled` and `Side::is_behind` go.
-- **Left to wp-join, not findings here**: input on the old picture during an ordinary navigation, the outline of the same element after a second freeze, the ways to know one's own mark (3.7).
+- **Left to wp-join, not findings here**: input on the old picture during an ordinary navigation (J10), the outline of the same element after a second freeze, the ways to know one's own mark (3.7).
 - **Acceptance**:
   - `ran frame:: 9`
-  - `ran-ui ui::geometry 10`, `ran-ui ui::preview 83`, `ran-ui ui::toolbar 19`
+  - `ran-ui ui::geometry 10`, `ran-ui ui::preview 88`, `ran-ui ui::toolbar 19`, `ran-ui ui::tests 47`
+  - `ran session:: 203`, `ran wire:: 8`
   - `cargo test --manifest-path $M --locked`
-  - `! git grep -nE 'pressed_earlier|outlasts_a_release|is_an_answer|is_behind' -- widgets/web-preview/src/ui`
+  - `! git grep -nE 'pressed_earlier|outlasts_a_release|cx\.click_count|is_an_answer|is_behind' -- widgets/web-preview/src/ui`
   - `for d in preview missing crashed failed; do cargo run --manifest-path $M --locked --bin web-preview -- --demo=$d --snapshot="$TMPDIR/wp-$d.png" || exit 1; done`; the unit looks at each picture
 - **Test cases that must exist**, new, each failing on the code of the branch or with its rule taken out:
-  - **Random sequences against a second model.** The test drives the real widget tree of the bench, so that captures and focus are the toolkit's. Steps: press and release of three buttons at two places close together, one far away and one in the margin; move inside, in the margin and outside the window; wheel inside and in the margin; hide the page area; wait longer than a double click; and each end of a period in 1.7, followed by its next picture. At least 500 fixed seeds of 60 steps, from a small generator in the test (no new dependency), and a failure prints the seed and the steps. The model keeps only the list of what happened and reads each answer off it, without a type or a field of `Pointer`:
-    - a button counts for the page when its last event is a press inside, in the present period, with no loss of the capture since that was not due to a release;
-    - a move is a drag of the button pressed last among those, else nothing when any button is down, else a hover when inside;
-    - a release, and a loss that is not due to one, gives a `Release` for exactly the buttons that count;
-    - the count of a press is the length of the unbroken run of presses that the page got, of one button, each close enough to the one before.
+  - **Random sequences against a second model.** The test drives the real widget tree of the bench, so that captures, menus and focus are the toolkit's, and its `send` does what `WebPreview::dispatch` does. Steps: press and release of three buttons at two places close together, one far away, one in the margin and one on another widget; a press with a menu open over the page area, which closes it; move inside, in the margin and outside the window; wheel inside and in the margin; hide the page area; wait 0.1 s, or longer than a double click; and each end of a period in 1.7, followed by its next picture, some of them with a move still waiting. At least 500 fixed seeds of 60 steps, from a small generator in the test (no new dependency), and a failure prints the seed and the steps. The model keeps only the list of what happened and reads each answer off it, without a type or a field of `Pointer`:
+    - a button counts for the page when its last event is a press inside that the area was given, in the present period, with no loss of the capture since that was not due to a release;
+    - a move is a drag with exactly those buttons as `held`, else nothing when any button is down, wherever it was pressed, else a hover when inside; one that waits when the period ends is never sent;
+    - a release, and a loss that is not due to one, gives a `Release` for exactly the buttons that count, each with those that remain as `held`;
+    - the count of a press is the length of the run of presses that the page got, of one button, each close enough to the one before and with no other press of the window in between.
     After every step the requests sent, the open mark, and whether the area has the focus and the IME are the model's.
-  - With an old right button held over each end of a period: a new left drag sends every move with `held` = `Left` and its release; the release of the right one sends nothing and ends nothing; and after the left release, moves send nothing until the right one is up.
-  - A press in the margin, then moves inside while it is held, send nothing.
+  - With an old right button held over each end of a period: a new left drag sends every move with `held` = `[Left]` and its release; the release of the right one sends nothing and ends nothing; and after the left release, moves send nothing until the right one is up.
+  - A press in the margin, on another widget, and one that closes a menu over the page: moves inside while it is held send nothing, and after its release they hover again.
+  - On the real tree, 0.1 s apart and each released: presses at 14, at 20 to close a menu, and at 17 give the counts 1, nothing and 1. The same with the middle press in the margin.
+  - **A freeze that a window never saw.** Two windows, each behind a real `Outbox`, and the host's `State`. B holds the right button on the live picture; A freezes and goes on, and a live frame of the same size follows, before B takes anything from its outbox. B then sends nothing for the right button, neither a drag nor a release, and a new left press drags with `held` = `[Left]`. The same with 中止, and with a crash and a new launch, in place of the freeze; and with only the frame, or only the view, delivered first.
+  - 中止 by this window while a button is held: the move after the new view sends nothing, and input comes back with the first picture of the new stretch.
+  - A move and a wheel turn that wait when the page is frozen, by this window's button or by another window, are not sent after it; the press on the button 注釈 itself sends what waited before it.
+  - Session: `live` rises at a launch, at the end of a freeze and at 中止, and at nothing else; at 中止 the order is stop, answer, start, a frame before the answer is dropped, and the next one carries the new number.
+  - Session: the arguments sent to Chrome for left down, right down, right up, left drag, a wheel turn and left up have `buttons` 1, 3, 1, 1, 1 and 0; both buttons in the other order; a click of the command line 1 and 0.
+  - In the window (`ui::tests`): a press through `Screen::dispatch` that closes a real menu reaches `Panel::pointer`, and the page gets neither it nor the moves until its release.
   - **Random sizes with two windows.** Two toolbars, a host of a few lines that merges as 1.8 says, answers in order, and views of which any may be left out except the last. Steps: step or type either side in either window, choose a preset or カスタム, deliver a view or an answer, leave a field. At the end, with everything delivered and the fields left, each side is the one that reached the host last, and both windows show it. At least 500 fixed seeds.
   - By name: A steps the width up and down, one view arrives, B changes the width, A steps the height, and B's width stays. A changes the width and then the height before any view arrives, and both count. An answer to an earlier step does not undo later ones. After a refusal the fields show the session's size.
-- **Changed tests**: those of the toolbar that expect a `SetViewport` with both sides expect a `Resize` with one. `a_custom_size_is_typed_into_two_fields` expects `Resize` with neither side for カスタム. No test is removed; each keeps its sequence.
+- **Changed tests**: those of the toolbar that expect a `SetViewport` with both sides expect a `Resize` with one. `a_custom_size_is_typed_into_two_fields` expects `Resize` with neither side for カスタム; before the answer the segment is still デスクトップ and the fields are hidden; then it delivers the answer, 1280×800 with `custom`, and `resized` as `Done`, sees カスタム and the two fields, and goes on as before. `the_controls_stay_inside_the_narrowest_window` gets that answer too before it measures. The tests of `preview.rs` that count on the toolkit's click count, on `held` as one button or on a live picture without a number give the same sequences the new values; `input_becomes_the_events_of_the_browser` gets the lists. No test is removed; each keeps its sequence.
 - **Test cases on the branch that stay**: the page's corners and centre at 390, 820 and 1280 wide, at `pageScaleFactor` 1 and 0.325; a press outside is not sent; the wheel sign; `a` a key event and `日本語` an `Insert`; one key for Space; a composition sends nothing; of ten frames put while the decoder is busy, at most two are decoded; the surface hides under a menu; a press on picture 1 gives `FeedbackAdd` with the ID of picture 1; a `conflict` keeps the comment; and every sequence that a review reported.
 
 ### 3.6 wp-feedback
@@ -1060,7 +1090,7 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 - **Files**:
   - `widgets/web-preview/Cargo.toml` (the `[[test]]` entry)
   - `widgets/web-preview/tests/e2e.rs`, `widgets/web-preview/tests/fixture/index.html`, `widgets/web-preview/tests/fixture/wide.html`, `widgets/web-preview/tests/fixture/inline.html`, `widgets/web-preview/tests/fixture/pane-samples.json`
-  - the files named in the table below. `SessionView::page` and `FrameMeta::page` also need their value where tests build these types: `testkit.rs`, `client.rs`, `outbox.rs`, `service.rs`, `cli.rs`, `wire.rs`, `frame.rs`, `ui/feedback.rs`, `tests/control_cli.rs`; `PromptDraft::revision` in `wire.rs`, `ui/feedback.rs`, `tests/control_cli.rs` and `session/host.rs`
+  - the files named in the table below. `PromptDraft::revision` also needs its value where tests build that type: `wire.rs`, `ui/feedback.rs`, `tests/control_cli.rs` and `session/host.rs`
   - `docs/FEATURES.md`, `docs/SKILLS.md`
   - `docs/specs/web-preview.md` (deleted)
   - any file of the units before it, to repair what fails when the parts meet
@@ -1077,8 +1107,8 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | J7 | The live picture was checked by structure, never on screen | none | Open the bundled widget in a window on a Retina display, look, and attach a picture: the page is in its place and not upside down, it follows a resize and a move of the split, a menu lies over it, a card replaces it. When macOS does not let the agent take the picture, the report says so and a person looks | Column "Only a person can confirm" in 4 |
 | J8 | Window A freezes and closes, window B has no way to go on | `ui/toolbar.rs` | While the page is frozen and this window is in browse mode, the button 注釈 reads 再開, is enabled, and sends `Unfreeze` | A view frozen by another window: 再開 sends `Unfreeze` once; afterwards the button is 注釈 again. e2e: two attached connections, the one that froze ends, the other sends `Unfreeze`, and live frames come |
 | J9 | A page crash is announced as a browser crash | `ui/mod.rs`, `ui/preview.rs` | The host's reasons already name it: ページがクラッシュしました, ブラウザが終了しました with exit status and last line, ブラウザを起動できません. `what_the_page_does` puts ブラウザが異常終了しました before each of them; it shows the reason alone, and so does the card, whose title stays 異常終了しました | Unit: status line and card for each reason. e2e: kill the renderer, then the browser; `status` names the page, then the browser |
-| J10 | Coalesced views hide a restart, and during a navigation the old picture still takes input | `model.rs`, `session/host.rs`, `session/page.rs`, `ui/preview.rs` | The page number of 1.8. The host counts at each launch and in `on_commit`, and restarts the cast in `on_arrival` of the main frame, or at the commit when `is_restored`. In the window a picture with another number than the view's ends the period (1.7) and keeps the focus | Host: launch, commit and restored page raise it, a move within the document does not; stop, start and the new number come in this order, and a frame before the answer to the stop is dropped. Window: a press between the commit and the first frame of the new page sends nothing, after it sends; keys go on without a new click; one view that merges crash, start and ready ends the old picture. The random test of 3.5 gets this end too. e2e: a link to a page that answers after 1 s and paints late; a press on the old place after the commit reaches neither page |
-| J11 | IDs must be higher after a new host | `session/host.rs` | `Shots` starts above the highest ID in `shots/` and the clock (1.8) | Unit: a directory with a picture from the future. e2e: freeze, mark, `close`, start again, freeze and mark: both IDs are higher |
+| J10 | Coalesced views hide a restart, and during a navigation the old picture still takes input | `session/page.rs`, `ui/preview.rs` | The number of the live stretch (1.8), which `wp-preview` brings for launches, freezes and 中止, also rises in `on_commit` of the main frame. The cast starts again in `on_arrival` of the main frame, or at the commit when `is_restored`, by the way that 中止 uses. The window needs no new rule; its random test gets this end too | Host: a commit and a restored page raise it, a move within the document does not; stop, start and the new number come in this order, and a frame before the answer to the stop is dropped. Window: a press between the commit and the first frame of the new page sends nothing, after it sends; keys go on without a new click; one view that merges crash, start and ready ends the old picture. e2e: a link to a page that answers after 1 s and paints late; a press on the old place after the commit reaches neither page |
+| J11 | IDs must be higher after a new host | `session/host.rs`, `session/page.rs` | `last-id` of 1.8: `Shots` opens with the directory and the time, reads the file, and `next_id` writes it through `paths::write_private` before it returns the ID, as a `Result` that its four callers pass on | Unit: a host at the time 1000 freezes (1001) and adds three marks (1002 to 1004), makes no prompt and ends; the next one, at the time 900, freezes as 1005 and marks as 1006. The same after SIGKILL in place of the end, played by dropping the counter. A file that cannot be written gives `storage` and no ID; one that holds no number refuses the start. e2e: freeze, three marks, `close`; the test then raises the number in the file by a day, so that the clock lies behind it; start again, freeze and mark: both IDs are higher than every one before and than the raised number |
 | J12 | `send.rs` refuses every real pane | `feedback/send.rs`, `tests/fixture/pane-samples.json` | The screens of 1.10. The fixture holds the two samples below as rows of spans | See below |
 | J13 | After a second freeze the outline of the same element does not come back | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `UiState::inspected`: an element is outlined when the question asked in this period is `Done`. `outdated_element` goes | Freeze, rest, answer, unfreeze, freeze, rest at the same place, an equal answer: outlined, and not before the answer |
 | J14 | `a_missing_guard_leaves_no_profile` failed once with `BrowserCrashed` for `Unavailable` | `browser/chrome.rs`, `browser/guard.rs`, `tests/guard.rs` | Cause, reproduced in a small program (29 of 3,000 starts with three threads that open files, 0 without): `pre_exec` puts the CDP pipes on 3 and 4 with `dup2`. `std::process::Command` reports a failed exec over a pipe of its own, and when another thread frees 3 or 4 after `hold_browser_numbers` has looked, that pipe gets the number and is overwritten, so the failed start counts as a start. The host stops using the two numbers: `pre_exec` only clears `FD_CLOEXEC` on the two ends, which lie above 4, and the guard gets their numbers as arguments, `guard PROFILE IN OUT BROWSER …`. The guard, which has one thread then, moves them to 3 and 4 and closes the originals before it starts the browser. `held_numbers` and `hold_browser_numbers` go | 1,000 launches with a missing guard while four threads open and close files: each is `Unavailable` and leaves no profile. `tests/guard.rs` hands the numbers over in the same way, and the browser has no other open descriptor than 0 to 4 |
@@ -1120,7 +1150,7 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | AC | Units merged | Units open | Automatic check | Only a person can confirm |
 |---|---|---|---|---|
 | AC1 Launch and registration | wp-foundation | wp-join | Registration checker, `noa-app` tests, bundle contents | The window opens from the View menu and the palette on the focused worktree |
-| AC2 Browser session | wp-foundation, wp-browser | wp-session (session, scale flag), wp-preview (cards), wp-join (J4, J9, J10, J14) | `policy::`, `paths::`, `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup, crash reasons, `file:` refusals, page-made content and the return to `about:blank` | The wording of the failure cards |
+| AC2 Browser session | wp-foundation, wp-browser | wp-session (session, scale flag), wp-preview (cards, live stretch), wp-join (J4, J9, J10, J14) | `policy::`, `paths::`, `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup, crash reasons, `file:` refusals, page-made content and the return to `about:blank` | The wording of the failure cards |
 | AC3 Preview | wp-foundation (`outbox`) | wp-session (scale, live frames, `Resize`), wp-preview (pointer, custom size), wp-join (J5, J7, J8, J10) | `ui::geometry`, `ui::preview` with random sequences, `ui::toolbar` with two windows, `outbox::`, `session::`, e2e clicks, frames, sizes and navigation | The picture is sharp, in place and fluid; resizing, moving between displays of different scale; menus over the page; IME with a real input method |
 | AC4 Debugging | wp-foundation (`redact`), wp-feedback | wp-session (console secrets), wp-join (J3) | `redact::`, `session::`, `ui::debug`, e2e console, failed request, cookie and logged secrets | The tables are easy to read |
 | AC5 Design feedback | wp-feedback | wp-session (freeze, iframes at scale 2), wp-preview (picking), wp-join (J1, J2, J6, J11, J12, J13) | `feedback::`, `ui::feedback`, `session::` (freeze), the live program of 3.3, e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft; the look of the marks |
@@ -1128,7 +1158,7 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | AC7 Tests | all four | all three | All of the above without Chrome; `tests/e2e.rs` with it | |
 | AC8 Gate | wp-foundation | wp-join | `scripts/verify.sh --full` | |
 
-What would prove the plan wrong, cheapest first: the live program of 3.3 still finds a wrong pick at the one scale (the flag alone, added to a copy of `9a2c46e9`, gave 30 of 30 right); the random test of 3.5 finds a sequence in which the toolkit loses a capture without a release and without hiding the area (row 14 then still releases, but the cause needs a name); the layer is not visible above wgpu's (J7, by eye); a codex or agy placeholder is not faint (sending is refused and copying remains, see question 4).
+What would prove the plan wrong, cheapest first: the live program of 3.3 still finds a wrong pick at the one scale (the flag alone, added to a copy of `9a2c46e9`, gave 30 of 30 right); the random test of 3.5 finds a sequence in which the toolkit loses a capture without a release, without hiding the area and without another widget taking the pointer (row 14 then still releases, but the cause needs a name); the layer is not visible above wgpu's (J7, by eye); a codex or agy placeholder is not faint (sending is refused and copying remains, see question 4).
 
 ## 5. Open questions
 

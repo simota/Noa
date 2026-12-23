@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ const WAKE_INTERVAL: Duration = Duration::from_millis(50);
 const JPEG_QUALITY: u32 = 80;
 const MAX_CLICKS: u32 = 3;
 const MAX_JOBS: usize = 256;
+const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
 const BLANK: &str = "about:blank";
 
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +98,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhenLate {
+    NotStarted,
     Unknown,
     Timeout,
     ShowSession,
@@ -106,6 +108,7 @@ struct Job {
     answer: Option<Answers>,
     outcome: Reply,
     changes_page: bool,
+    may_move_focus: bool,
     unanswered: usize,
     until: Instant,
     when_late: WhenLate,
@@ -134,6 +137,7 @@ enum Then {
         text: String,
         submit: bool,
     },
+    Submit,
     CaptureAll,
     Captured,
     Picture(u64, PictureStep),
@@ -191,6 +195,8 @@ pub(super) struct Page {
     steps: HashMap<CallId, Step>,
     unsent: Vec<(Step, Error)>,
     jobs: HashMap<u64, Job>,
+    waiting: VecDeque<(u64, Request)>,
+    typing: Option<u64>,
     last_number: u64,
     navigation: u64,
     awaits_commit: bool,
@@ -322,6 +328,8 @@ impl Page {
                 steps: HashMap::new(),
                 unsent: Vec::new(),
                 jobs: HashMap::new(),
+                waiting: VecDeque::new(),
+                typing: None,
                 last_number: 0,
                 navigation: 0,
                 awaits_commit: false,
@@ -404,7 +412,7 @@ impl Page {
         let job = self.number();
         let wait = match when_late {
             WhenLate::ShowSession => self.limits.commit,
-            WhenLate::Unknown | WhenLate::Timeout => self.limits.answer,
+            WhenLate::NotStarted | WhenLate::Unknown | WhenLate::Timeout => self.limits.answer,
         };
         self.jobs.insert(
             job,
@@ -412,6 +420,7 @@ impl Page {
                 answer,
                 outcome: Reply::Done,
                 changes_page,
+                may_move_focus: false,
                 unanswered: 0,
                 until: Instant::now() + wait,
                 when_late,
@@ -451,6 +460,14 @@ impl Page {
             );
         }
         let job = match request {
+            Request::Input { .. }
+            | Request::Click { .. }
+            | Request::Type { .. }
+            | Request::Evaluate { .. } => {
+                let job = self.begin(Some(answer), true, WhenLate::NotStarted);
+                self.waiting.push_back((job, request));
+                return self.start_waiting();
+            }
             Request::History {
                 step: HistoryStep::Reload,
             } if self.left_for_blank => {
@@ -458,23 +475,6 @@ impl Page {
                 return self.open(state, last_address, Some(answer));
             }
             Request::History { step } => self.walk(step, answer),
-            Request::Input { event } => {
-                let job = self.begin(Some(answer), true, WhenLate::Unknown);
-                for (method, params) in input_calls(&event) {
-                    self.send(method, params, Some(job), Then::Nothing);
-                }
-                job
-            }
-            Request::Click {
-                target,
-                button,
-                count,
-            } => self.click(target, button, count, answer),
-            Request::Type {
-                text,
-                target,
-                submit,
-            } => self.type_text(text, target, submit, answer),
             Request::Inspect { target } => {
                 let element = self.inspect(&target);
                 return reply(
@@ -482,7 +482,6 @@ impl Page {
                     element.map(|element| plain(Reply::Element(Box::new(element)))),
                 );
             }
-            Request::Evaluate { expression } => self.evaluate(&expression, answer),
             Request::Screenshot { full_page } => self.screenshot(full_page, answer),
             Request::Freeze => return self.freeze(state, answer),
             Request::Unfreeze => {
@@ -502,11 +501,99 @@ impl Page {
         self.settle(job);
     }
 
+    fn must_wait(&self, request: &Request) -> bool {
+        let is_typing = self.typing.is_some_and(|job| self.jobs.contains_key(&job));
+        let may_lose_focus = || {
+            self.jobs
+                .values()
+                .any(|job| job.may_move_focus && job.answer.is_some())
+        };
+        is_typing || matches!(request, Request::Type { .. }) && may_lose_focus()
+    }
+
+    fn start_waiting(&mut self) {
+        let started = Instant::now();
+        while started.elapsed() < STARTS_TAKE_AT_MOST
+            && let Some((job, request)) = self.waiting.pop_front()
+        {
+            if !self.is_wanted(job) {
+                self.settle(job);
+                continue;
+            }
+            if self.must_wait(&request) {
+                self.waiting.push_front((job, request));
+                return;
+            }
+            if let Some(job) = self.jobs.get_mut(&job) {
+                job.may_move_focus = true;
+                job.until = Instant::now() + self.limits.answer;
+                job.when_late = WhenLate::Unknown;
+            }
+            self.start(job, request);
+            self.settle(job);
+        }
+    }
+
+    fn start(&mut self, job: u64, request: Request) {
+        match request {
+            Request::Input { event } => {
+                for (method, params) in input_calls(&event) {
+                    self.send(method, params, Some(job), Then::Nothing);
+                }
+            }
+            Request::Click {
+                target,
+                button,
+                count,
+            } => self.click(job, target, button, count),
+            Request::Type {
+                text,
+                target,
+                submit,
+            } => {
+                self.typing = Some(job);
+                self.type_text(job, text, target, submit);
+            }
+            Request::Evaluate { expression } => self.evaluate(job, &expression),
+            _ => {}
+        }
+    }
+
+    fn stop_acting(&mut self) {
+        for (job, _) in std::mem::take(&mut self.waiting) {
+            let error = Error::new(
+                ErrorCode::Conflict,
+                "ページが別のアドレスへ移動するため、この操作は実行しませんでした",
+            );
+            self.finish(job, Err(error));
+            self.settle(job);
+        }
+        let Some(typing) = self.typing else {
+            return;
+        };
+        let next = self.steps.values().find_map(|step| match step.then {
+            _ if step.job != Some(typing) => None,
+            Then::Insert { .. } => Some(Error::new(
+                ErrorCode::Conflict,
+                "ページが別のアドレスへ移動するため、入力を中止しました",
+            )),
+            Then::Submit => Some(Error::new(
+                ErrorCode::OutcomeUnknown,
+                "ページが別のアドレスへ移動するため、入力を中止しました。文字は入力された可能性がありますが、Enter は送っていません",
+            )),
+            _ => None,
+        });
+        if let Some(error) = next {
+            self.finish(typing, Err(error));
+        }
+    }
+
     pub(super) fn inspect(&mut self, target: &Target) -> Result<ElementInfo> {
         inspect::inspect(self.cdp.as_mut(), &self.session, target)
     }
 
     pub(super) fn open(&mut self, state: &mut State, url: String, answer: Option<Answers>) {
+        self.stop_acting();
         self.navigation += 1;
         self.awaits_commit = true;
         self.ends_with_history = false;
@@ -570,6 +657,9 @@ impl Page {
     }
 
     fn walk(&mut self, step: HistoryStep, answer: Answers) -> u64 {
+        if step != HistoryStep::Stop {
+            self.stop_acting();
+        }
         let job = self.begin(Some(answer), true, WhenLate::Unknown);
         match step {
             HistoryStep::Back | HistoryStep::Forward => self.send(
@@ -586,17 +676,15 @@ impl Page {
         job
     }
 
-    fn click(&mut self, target: Target, button: Button, count: u32, answer: Answers) -> u64 {
-        let job = self.begin(Some(answer), true, WhenLate::Unknown);
+    fn click(&mut self, job: u64, target: Target, button: Button, count: u32) {
         if !(1..=MAX_CLICKS).contains(&count) {
-            self.finish(
+            return self.finish(
                 job,
                 Err(Error::new(
                     ErrorCode::InvalidRequest,
                     format!("クリック回数は 1〜{MAX_CLICKS} で指定してください"),
                 )),
             );
-            return job;
         }
         match target {
             Target::Point { x, y } => self.click_at(job, (x, y), button, count),
@@ -619,7 +707,6 @@ impl Page {
                 }
             }
         }
-        job
     }
 
     fn click_at(&mut self, job: u64, (x, y): (f64, f64), button: Button, count: u32) {
@@ -651,17 +738,9 @@ impl Page {
         }
     }
 
-    fn type_text(
-        &mut self,
-        text: String,
-        target: Option<Target>,
-        submit: bool,
-        answer: Answers,
-    ) -> u64 {
-        let job = self.begin(Some(answer), true, WhenLate::Unknown);
+    fn type_text(&mut self, job: u64, text: String, target: Option<Target>, submit: bool) {
         let Some(target) = target else {
-            self.insert(job, text, submit);
-            return job;
+            return self.insert(job, text, submit);
         };
         match Look::new(self.cdp.as_mut(), &self.session).find(&target) {
             Ok(found) => self.send(
@@ -672,31 +751,36 @@ impl Page {
             ),
             Err(error) => self.finish(job, Err(error)),
         }
-        job
     }
 
     fn insert(&mut self, job: u64, text: String, submit: bool) {
-        let mut events = Vec::new();
-        if !text.is_empty() {
-            events.push(InputEvent::Insert { text });
+        if text.is_empty() {
+            if submit {
+                self.press_enter(job);
+            }
+            return;
         }
-        if submit {
-            events.push(InputEvent::Key {
-                key: "Enter".into(),
-                code: "Enter".into(),
-                key_code: 13,
-                text: None,
-                command: None,
-                mods: Mods::default(),
-            });
+        for (method, params) in input_calls(&InputEvent::Insert { text }) {
+            let then = if submit { Then::Submit } else { Then::Nothing };
+            self.send(method, params, Some(job), then);
         }
-        for (method, params) in events.iter().flat_map(input_calls) {
+    }
+
+    fn press_enter(&mut self, job: u64) {
+        let enter = InputEvent::Key {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            key_code: 13,
+            text: None,
+            command: None,
+            mods: Mods::default(),
+        };
+        for (method, params) in input_calls(&enter) {
             self.send(method, params, Some(job), Then::Nothing);
         }
     }
 
-    fn evaluate(&mut self, expression: &str, answer: Answers) -> u64 {
-        let job = self.begin(Some(answer), true, WhenLate::Unknown);
+    fn evaluate(&mut self, job: u64, expression: &str) {
         self.send(
             "Runtime.evaluate",
             json!({
@@ -708,7 +792,6 @@ impl Page {
             Some(job),
             Then::Evaluated,
         );
-        job
     }
 
     fn screenshot(&mut self, full_page: bool, answer: Answers) -> u64 {
@@ -949,6 +1032,10 @@ impl Page {
             .collect();
         for number in late {
             let result = match self.jobs[&number].when_late {
+                WhenLate::NotStarted => Err(Error::new(
+                    ErrorCode::Conflict,
+                    "前の操作が終わらないため、この操作は実行しませんでした",
+                )),
                 WhenLate::ShowSession => Ok(plain(Reply::Session(Box::new(state.view())))),
                 WhenLate::Timeout => Err(Error::new(
                     ErrorCode::Timeout,
@@ -975,6 +1062,8 @@ impl Page {
             };
             self.fail_freeze(error);
         }
+        self.start_waiting();
+        self.advance_freeze(state);
     }
 
     pub(super) fn on_answer(&mut self, state: &mut State, id: CallId, answer: Result<Value>) {
@@ -1029,6 +1118,7 @@ impl Page {
                 Err(error) => self.finish(job, Err(error)),
             },
             Then::Insert { text, submit } => self.insert(job, text, submit),
+            Then::Submit => self.press_enter(job),
             Then::CaptureAll => {
                 let size = &answer["cssContentSize"];
                 let width = positive(&size["width"]).unwrap_or(state.viewport.width.into());
@@ -1291,6 +1381,8 @@ impl Page {
     }
 
     fn on_commit(&mut self, state: &mut State, params: &Value) {
+        self.stop_acting();
+        self.typing = None;
         let frame = &params["frame"];
         self.main_frame = text_of(frame, "id").to_owned();
         let url = format!("{}{}", text_of(frame, "url"), text_of(frame, "urlFragment"));
@@ -1585,6 +1677,10 @@ fn refusal(then: &Then, error: Error) -> Error {
             "要素が表示されていないため、操作できません",
         ),
         Then::Insert { .. } => (ErrorCode::NotFound, "要素にフォーカスできません"),
+        Then::Submit => (
+            ErrorCode::Unavailable,
+            "文字を入力できませんでした。Enter は送っていません",
+        ),
         Then::CaptureAll | Then::Captured => (ErrorCode::Unavailable, "画面を撮影できませんでした"),
         _ => (
             ErrorCode::Unavailable,
@@ -1786,7 +1882,7 @@ mod tests {
     use crate::browser::{Launched, Launcher};
     use crate::model::{CssRect, Phase};
     use crate::outbox::{Outbox, Outgoing};
-    use crate::session::Session as _;
+    use crate::session::{Origin, Session as _};
     use crate::testkit::{Call, FakeBrowser, FakeCdp, scratch};
     use crate::wire::MarkRequest;
     use std::path::Path;
@@ -3247,6 +3343,265 @@ mod tests {
         stage.browser.cdp.release("Input.insertText");
         assert!(waiting.iter().all(|answered| wait_for(answered).is_ok()));
     }
+
+    fn typed(text: &str, field: &str, submit: bool) -> Request {
+        Request::Type {
+            text: text.into(),
+            target: Some(selector(field)),
+            submit,
+        }
+    }
+
+    fn with_two_fields(limits: Limits) -> Stage {
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage.browser.cdp.answer_with("DOM.querySelector", |call| {
+            Ok(json!({"nodeId": if call.params["selector"] == "#a" { 11 } else { 22 }}))
+        });
+        stage
+    }
+
+    fn acts(calls: &[Call]) -> Vec<String> {
+        calls
+            .iter()
+            .filter_map(|call| match call.method.as_str() {
+                "DOM.focus" => Some(format!("focus {}", call.params["nodeId"])),
+                "Input.insertText" => Some(format!("insert {}", call.params["text"])),
+                "Input.dispatchKeyEvent" => Some(format!("key {}", call.params["key"])),
+                "Input.dispatchMouseEvent" => Some(format!("mouse {}", call.params["type"])),
+                "Runtime.evaluate" => Some("evaluate".to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn at_once() -> Limits {
+        Limits {
+            answer: Duration::from_millis(100),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn two_clients_that_type_at_once_each_reach_their_own_field() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("DOM.focus");
+        let calls = stage.calls_during(|| {
+            let first = stage.later(typed("A", "#a", true));
+            stage.wait_for_calls("DOM.focus", 1);
+            let second = stage.host.submit(typed("B", "#b", false), Origin::Cli);
+            stage.settle();
+            stage.browser.cdp.release("DOM.focus");
+            wait_for(&first).unwrap();
+            wait_for(&second).unwrap();
+        });
+        assert_eq!(
+            acts(&calls),
+            [
+                "focus 11",
+                "insert \"A\"",
+                "key \"Enter\"",
+                "key \"Enter\"",
+                "focus 22",
+                "insert \"B\""
+            ]
+        );
+    }
+
+    #[test]
+    fn what_may_move_the_focus_waits_in_order_until_the_typing_has_ended() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("Input.insertText");
+        let press = InputEvent::Press {
+            x: 1.0,
+            y: 1.0,
+            button: Button::Left,
+            count: 1,
+            mods: Mods::default(),
+        };
+        let calls = stage.calls_during(|| {
+            let mut answers = vec![stage.later(typed("A", "#a", true))];
+            stage.wait_for_calls("Input.insertText", 1);
+            answers.push(stage.later(Request::Input { event: press }));
+            answers.push(stage.later(evaluate("other.focus()")));
+            answers.push(stage.later(click(Target::Point { x: 1.0, y: 1.0 }, 1)));
+            stage.settle();
+            assert_eq!(
+                acts(&stage.browser.cdp.calls()),
+                ["focus 11", "insert \"A\""]
+            );
+            stage.browser.cdp.release("Input.insertText");
+            for answer in answers {
+                wait_for(&answer).unwrap();
+            }
+        });
+        assert_eq!(
+            acts(&calls)[2..],
+            [
+                "key \"Enter\"",
+                "key \"Enter\"",
+                "mouse \"mousePressed\"",
+                "evaluate",
+                "mouse \"mouseMoved\"",
+                "mouse \"mousePressed\"",
+                "mouse \"mouseReleased\""
+            ]
+        );
+    }
+
+    #[test]
+    fn typing_waits_for_an_earlier_click() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("DOM.scrollIntoViewIfNeeded");
+        let calls = stage.calls_during(|| {
+            let clicked = stage.later(click(selector("#b"), 1));
+            stage.wait_for_calls("DOM.scrollIntoViewIfNeeded", 1);
+            let typed = stage.later(typed("A", "#a", false));
+            stage.settle();
+            stage.browser.cdp.release("DOM.scrollIntoViewIfNeeded");
+            wait_for(&clicked).unwrap();
+            wait_for(&typed).unwrap();
+        });
+        assert_eq!(
+            acts(&calls),
+            [
+                "mouse \"mouseMoved\"",
+                "mouse \"mousePressed\"",
+                "mouse \"mouseReleased\"",
+                "focus 11",
+                "insert \"A\""
+            ]
+        );
+    }
+
+    #[test]
+    fn what_waits_too_long_for_a_typing_is_refused_and_never_sent() {
+        let stage = with_two_fields(at_once());
+        stage.browser.cdp.hold("DOM.focus");
+        let calls = stage.calls_during(|| {
+            let typing = stage.later(typed("A", "#a", true));
+            assert_eq!(code(stage.ask(evaluate("x"))), ErrorCode::Conflict);
+            assert_eq!(
+                wait_for(&typing).unwrap_err().code,
+                ErrorCode::OutcomeUnknown
+            );
+            stage.browser.cdp.release("DOM.focus");
+        });
+        assert_eq!(acts(&calls), ["focus 11"]);
+        stage.ask(typed("B", "#b", false)).unwrap();
+        stage.ask(evaluate("x")).unwrap();
+    }
+
+    #[test]
+    fn typing_goes_on_once_an_earlier_evaluation_has_run_out_of_time() {
+        let stage = with_two_fields(at_once());
+        stage.browser.cdp.hold("Runtime.evaluate");
+        let evaluation = stage.later(evaluate("new Promise(() => {})"));
+        stage.wait_for_calls("Runtime.evaluate", 1);
+        assert_eq!(
+            wait_for(&evaluation).unwrap_err().code,
+            ErrorCode::OutcomeUnknown
+        );
+        assert_eq!(stage.ask(typed("A", "#a", false)), Ok(Reply::Done));
+    }
+
+    #[test]
+    fn a_text_that_is_not_inserted_is_not_submitted() {
+        let stage = with_two_fields(at_once());
+        stage
+            .browser
+            .cdp
+            .answer_once("Input.insertText", Err(unavailable("no focused frame")));
+        let calls = stage.calls_during(|| {
+            let refused = stage.ask(typed("A", "#a", true)).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Unavailable);
+            assert!(refused.message.contains("Enter は送っていません"));
+            stage.browser.cdp.hold("Input.insertText");
+            assert_eq!(
+                code(stage.ask(typed("B", "#b", true))),
+                ErrorCode::OutcomeUnknown
+            );
+            stage.browser.cdp.release("Input.insertText");
+        });
+        assert_eq!(
+            acts(&calls),
+            ["focus 11", "insert \"A\"", "focus 22", "insert \"B\""]
+        );
+    }
+
+    #[test]
+    fn a_page_that_moves_gets_nothing_meant_for_the_one_before() {
+        let moves: [fn(&Stage); 3] = [
+            |stage| stage.commit("http://localhost:3000/next"),
+            |stage| drop(stage.later(open("http://localhost:3000/next"))),
+            |stage| {
+                let step = HistoryStep::Reload;
+                drop(stage.later(Request::History { step }));
+            },
+        ];
+        for moves in moves {
+            for (held, expected, sent) in [
+                ("DOM.focus", ErrorCode::Conflict, &["focus 11"][..]),
+                (
+                    "Input.insertText",
+                    ErrorCode::OutcomeUnknown,
+                    &["focus 11", "insert \"A\""][..],
+                ),
+            ] {
+                let stage = with_two_fields(Limits::default());
+                stage.browser.cdp.hold(held);
+                let calls = stage.calls_during(|| {
+                    let typing = stage.later(typed("A", "#a", true));
+                    stage.wait_for_calls(held, 1);
+                    let waiting = stage.later(evaluate("x"));
+                    stage.settle();
+                    moves(&stage);
+                    assert_eq!(wait_for(&typing).unwrap_err().code, expected);
+                    assert_eq!(wait_for(&waiting).unwrap_err().code, ErrorCode::Conflict);
+                    stage.browser.cdp.release(held);
+                });
+                assert_eq!(acts(&calls), sent);
+                stage.ask(evaluate("x")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_that_moves_the_page_has_succeeded() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("Input.dispatchKeyEvent");
+        let typing = stage.later(typed("A", "#a", true));
+        stage.wait_for_calls("Input.dispatchKeyEvent", 2);
+        stage.commit("http://localhost:3000/next");
+        stage.settle();
+        assert_eq!(stage.ask(evaluate("x")), Ok(Reply::Value(Value::Null)));
+        stage.browser.cdp.release("Input.dispatchKeyEvent");
+        assert_eq!(wait_for(&typing).unwrap().reply, Reply::Done);
+    }
+
+    #[test]
+    fn a_freeze_comes_after_what_still_waits_for_a_typing() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("DOM.focus");
+        let typing = stage.later(typed("A", "#a", false));
+        stage.wait_for_calls("DOM.focus", 1);
+        let evaluation = stage.later(evaluate("x"));
+        let freeze = stage.later(Request::Freeze);
+        stage.settle();
+        assert_eq!(lifecycle(&stage), [""; 0]);
+        stage.browser.cdp.release("DOM.focus");
+        for answer in [typing, evaluation, freeze] {
+            wait_for(&answer).unwrap();
+        }
+        let calls = stage.browser.cdp.calls();
+        let at = |method: &str| calls.iter().position(|call| call.method == method);
+        assert!(at("Input.insertText") < at("Runtime.evaluate"));
+        assert!(at("Runtime.evaluate") < at("Page.setWebLifecycleState"));
+    }
+
     #[test]
     fn no_secret_of_an_address_is_shown_in_a_title_or_after_a_long_user_info() {
         let stage = Stage::opened();
@@ -3278,12 +3633,6 @@ mod tests {
                 (shown_url, shown_title)
             );
             stage.ask(Request::Unfreeze).unwrap();
-        }
-    }
-    fn at_once() -> Limits {
-        Limits {
-            answer: Duration::from_millis(100),
-            ..Default::default()
         }
     }
 

@@ -303,10 +303,70 @@ enum InputLine {
     Unseen,
 }
 
-const SHORTEST_RULE: usize = 20;
-const LINES_BELOW_BOX: usize = 12;
-const LINES_BELOW_CODEX_INPUT: usize = 1;
+const SHORTEST_EDGE: usize = 20;
 const PASTED_BLOCKS: [&str; 2] = ["[Pasted", "[Image"];
+
+type EmptyScreen = &'static [Part];
+
+#[derive(Clone, Copy)]
+enum Part {
+    Blank,
+    Edge,
+    Input { sign: char, may_be_bare: bool },
+    Footer(&'static str),
+}
+
+const NAME: &str = "{name}";
+const PERCENT: &str = "{percent}";
+
+const CLAUDE: &[EmptyScreen] = &[
+    &[
+        Part::Blank,
+        Part::Edge,
+        Part::Input {
+            sign: '❯',
+            may_be_bare: true,
+        },
+        Part::Edge,
+        Part::Footer("  ? for shortcuts"),
+    ],
+    &[
+        Part::Blank,
+        Part::Edge,
+        Part::Input {
+            sign: '❯',
+            may_be_bare: false,
+        },
+    ],
+];
+const CODEX: &[EmptyScreen] = &[&[
+    Part::Blank,
+    Part::Input {
+        sign: '›',
+        may_be_bare: false,
+    },
+    Part::Blank,
+    Part::Footer("  {name} {name} · {name} · Context {percent} left"),
+    Part::Footer("  ← for agents · ? for shortcuts"),
+]];
+const AGY: &[EmptyScreen] = &[&[
+    Part::Edge,
+    Part::Input {
+        sign: '>',
+        may_be_bare: false,
+    },
+    Part::Edge,
+    Part::Footer("♊ Idle {name}"),
+]];
+
+fn empty_screens(agent: &str) -> &'static [EmptyScreen] {
+    match agent {
+        "claude" => CLAUDE,
+        "codex" => CODEX,
+        "agy" => AGY,
+        _ => &[],
+    }
+}
 
 fn input_line(rows: &[Row], agent: &str) -> InputLine {
     let lines: Vec<Line> = rows.iter().map(Line::of).collect();
@@ -314,65 +374,61 @@ fn input_line(rows: &[Row], agent: &str) -> InputLine {
         .iter()
         .rposition(|line| !line.is_blank())
         .map_or(0, |last| last + 1);
-    let lines = &lines[..end];
-    let input = if agent == "codex" {
-        codex_input(lines)
+    empty_screens(agent)
+        .iter()
+        .find_map(|screen| input_in(&lines[..end], screen))
+        .unwrap_or(InputLine::Unseen)
+}
+
+fn input_in(lines: &[Line], screen: EmptyScreen) -> Option<InputLine> {
+    let top = lines.len().checked_sub(screen.len())?;
+    let (above, tail) = lines.split_at(top);
+    let mut named = tail.iter().zip(screen);
+    if !named.all(|(line, part)| part.names(line)) || !holds_one_frame(above, tail) {
+        return None;
+    }
+    let input = tail
+        .iter()
+        .zip(screen)
+        .find_map(|(line, part)| part.input_of(line))?;
+    Some(if input.is_untyped() {
+        InputLine::Empty
     } else {
-        boxed_input(lines)
-    };
-    match input {
-        None => InputLine::Unseen,
-        Some(input) if input.iter().all(Line::is_untyped) => InputLine::Empty,
-        Some(_) => InputLine::Draft,
-    }
+        InputLine::Draft
+    })
 }
 
-fn boxed_input(lines: &[Line]) -> Option<Vec<Line>> {
-    let bottom = lines.iter().rposition(Line::is_box_edge)?;
-    let below = lines[bottom + 1..].iter().filter(|line| !line.is_blank());
-    if below.count() > LINES_BELOW_BOX {
-        return None;
-    }
-    let mut tops = (0..bottom)
-        .filter(|&edge| lines[edge].is_box_edge() && lines[edge + 1].starts_input(&['❯', '>']));
-    let top = tops.next()?;
-    let may_be_inside_a_draft = tops.next().is_some();
-    if may_be_inside_a_draft {
-        return None;
-    }
-    let mut input = vec![lines[top + 1].after_sign(&['❯', '>'])?];
-    input.extend_from_slice(&lines[top + 2..bottom]);
-    (!input[0].is_choice()).then_some(input)
-}
-
-fn codex_input(lines: &[Line]) -> Option<Vec<Line>> {
-    let mut starts = (0..lines.len())
-        .rev()
-        .filter(|&at| lines[at].starts_input(&['›']));
-    let start = starts.next()?;
-    let previous_start = starts.next();
-    let end = lines[start..]
+fn holds_one_frame(above: &[Line], tail: &[Line]) -> bool {
+    let edges: Vec<String> = tail
         .iter()
-        .position(Line::is_blank)
-        .map_or(lines.len(), |length| start + length);
-    let below: Vec<&Line> = lines[end..]
-        .iter()
-        .filter(|line| !line.is_blank())
+        .filter(|line| line.is_edge())
+        .map(Line::text)
         .collect();
-    if below.len() > LINES_BELOW_CODEX_INPUT {
-        return None;
+    let another_starts_above = above
+        .windows(2)
+        .any(|pair| pair[0].is_edge() && pair[1].starts_with_a_sign())
+        || (above.last().is_some_and(Line::is_edge) && tail[0].is_edge());
+    edges.windows(2).all(|pair| pair[0] == pair[1]) && !another_starts_above
+}
+
+impl Part {
+    fn names(self, line: &Line) -> bool {
+        match self {
+            Self::Blank => line.is_blank(),
+            Self::Edge => line.is_edge(),
+            Self::Input { sign, may_be_bare } => line
+                .after_sign(sign)
+                .is_some_and(|input| may_be_bare || !input.is_blank()),
+            Self::Footer(footer) => line.is_footer(footer),
+        }
     }
-    let mut input = vec![lines[start].after_sign(&['›'])?];
-    input.extend_from_slice(&lines[start + 1..end]);
-    let shows_no_placeholder = input.iter().all(Line::is_blank);
-    let may_be_inside_a_draft = previous_start.is_some_and(|previous| {
-        shows_no_placeholder || !lines[previous..start].iter().any(Line::is_blank)
-    });
-    let may_be_above_a_draft = shows_no_placeholder && !below.iter().all(|line| line.is_untyped());
-    if may_be_inside_a_draft || may_be_above_a_draft {
-        return None;
+
+    fn input_of(self, line: &Line) -> Option<Line> {
+        match self {
+            Self::Input { sign, .. } => line.after_sign(sign),
+            Self::Blank | Self::Edge | Self::Footer(_) => None,
+        }
     }
-    (!input[0].is_choice()).then_some(input)
 }
 
 #[derive(Clone, Debug)]
@@ -391,50 +447,41 @@ impl Line {
     }
 
     fn text(&self) -> String {
-        self.0.iter().map(|(character, _)| character).collect()
+        let text: String = self.0.iter().map(|(character, _)| character).collect();
+        text.trim_end().to_owned()
     }
 
     fn is_blank(&self) -> bool {
-        self.0
-            .iter()
-            .all(|(character, _)| character.is_whitespace())
+        self.text().is_empty()
     }
 
-    fn indent(&self) -> usize {
-        self.0
-            .iter()
-            .take_while(|(character, _)| character.is_whitespace())
-            .count()
-    }
-
-    fn is_rule(&self) -> bool {
+    fn is_edge(&self) -> bool {
         let text = self.text();
-        let text = text.trim();
-        let is_line = |character: char| matches!(character, '─' | '━' | '═');
-        text.starts_with(is_line) && text.matches(is_line).count() >= SHORTEST_RULE
+        text.chars().count() >= SHORTEST_EDGE && text.chars().all(|character| character == '─')
     }
 
-    fn is_box_edge(&self) -> bool {
-        self.indent() == 0 && self.is_rule()
-    }
-
-    fn after_sign(&self, signs: &[char]) -> Option<Line> {
-        let at = self.indent();
-        let (sign, _) = self.0.get(at)?;
-        signs
-            .contains(sign)
-            .then(|| Line(self.0[at + 1..].to_vec()))
-    }
-
-    fn starts_input(&self, signs: &[char]) -> bool {
-        self.indent() <= 1 && self.after_sign(signs).is_some()
-    }
-
-    fn is_choice(&self) -> bool {
+    fn is_footer(&self, footer: &str) -> bool {
         let text = self.text();
-        let text = text.trim_start();
-        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-        digits > 0 && text[digits..].starts_with('.')
+        let words: Vec<&str> = text.split(' ').collect();
+        let expected: Vec<&str> = footer.split(' ').collect();
+        words.len() == expected.len()
+            && words
+                .iter()
+                .zip(expected)
+                .all(|(word, expected)| match expected {
+                    NAME => is_name(word),
+                    PERCENT => word.strip_suffix('%').is_some_and(is_number),
+                    _ => *word == expected,
+                })
+    }
+
+    fn after_sign(&self, sign: char) -> Option<Line> {
+        let ((first, _), input) = self.0.split_first()?;
+        (*first == sign).then(|| Line(input.to_vec()))
+    }
+
+    fn starts_with_a_sign(&self) -> bool {
+        self.text().trim_start().starts_with(['❯', '>', '›'])
     }
 
     fn is_untyped(&self) -> bool {
@@ -442,6 +489,17 @@ impl Line {
         let typed = |(character, faint): &(char, bool)| !faint && !character.is_whitespace();
         !self.0.iter().any(typed) && !PASTED_BLOCKS.iter().any(|block| text.contains(block))
     }
+}
+
+fn is_name(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
+}
+
+fn is_number(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 struct RunningNoa {
@@ -663,6 +721,8 @@ mod tests {
     use crate::testkit;
 
     const RULE: &str = "────────────────────────────────";
+    const CODEX_MODEL: &str = "  GPT-6.2-Sol medium · Standard · Context 100% left";
+    const CODEX_KEYS: &str = "  ← for agents · ? for shortcuts";
     const PROMPT: &str = "ここを直してください\n\n1. 余白";
     const PANE: u64 = 7;
 
@@ -689,6 +749,24 @@ mod tests {
         rows.extend(input);
         rows.extend(plain(&[RULE, "  ? for shortcuts", "", ""]));
         rows
+    }
+
+    fn codex(input: Vec<Row>) -> Vec<Row> {
+        let mut rows = plain(&["› 前の依頼", "", "• 直しました", ""]);
+        rows.extend(input);
+        rows.extend(plain(&["", CODEX_MODEL, CODEX_KEYS, "", ""]));
+        rows
+    }
+
+    fn agy(input: Vec<Row>) -> Vec<Row> {
+        let mut rows = plain(&["直しました", RULE]);
+        rows.extend(input);
+        rows.extend(plain(&[RULE, "♊ Idle project"]));
+        rows
+    }
+
+    fn placeholder(sign: &str, text: &str) -> Row {
+        row(&[(sign, false), (text, true)])
     }
 
     fn panel(state: Option<&str>) -> Panel {
@@ -910,12 +988,9 @@ mod tests {
             let mut held = panel(Some("finished"));
             agent(&mut held).kind = Some(kind.into());
             let screen = match kind {
-                "codex" => {
-                    let mut rows = vec![row(&[("› ", false), ("Ask Codex to do anything", true)])];
-                    rows.extend(plain(&["", "  gpt-5 · 100% left"]));
-                    rows
-                }
-                _ => boxed(plain(&["> "])),
+                "claude" => boxed(plain(&["❯ "])),
+                "codex" => codex(vec![placeholder("› ", "Ask Codex to do anything")]),
+                _ => agy(vec![placeholder("> ", "Auto mode: edits auto-approved")]),
             };
             let mut noa = FakeNoa::ready().showing(screen);
             noa.listings = [Ok(vec![held.clone()]), Ok(vec![held])].into();
@@ -995,42 +1070,200 @@ mod tests {
     #[test]
     fn a_typed_text_is_never_pasted_over() {
         for input in [
-            plain(&["❯ 途中の文"]),
+            row(&[("❯ 途中の文", false)]),
+            row(&[("❯ ", false), ("打", false), ("った後の候補", true)]),
+        ] {
+            let screen = boxed(vec![input]);
+            sends_nothing(FakeNoa::ready().showing(screen), "下書きがあります");
+        }
+        for input in [
             plain(&["❯ ", "  二行目だけの下書き"]),
             plain(&["❯ ", "", "  空行の後の下書き"]),
             plain(&["❯ ", RULE, "  罫線の後の下書き"]),
-            vec![row(&[("❯ ", false), ("打", false), ("った後の候補", true)])],
         ] {
-            sends_nothing(FakeNoa::ready().showing(boxed(input)), "下書きがあります");
+            let screen = boxed(input);
+            sends_nothing(FakeNoa::ready().showing(screen), "確かめられません");
         }
     }
 
     #[test]
     fn a_draft_with_a_rule_and_a_quote_sign_of_its_own_is_never_pasted_over() {
         let indented = format!("  {RULE}");
-        for (first, rule, quote) in [
-            ("❯ 途中の文", indented.as_str(), "  >"),
-            ("❯ 途中の文", indented.as_str(), "  > "),
-            ("❯ ", indented.as_str(), "  ❯ "),
-            ("> 途中の文", indented.as_str(), "  > "),
-            ("❯ 途中の文", RULE, "  > "),
-        ] {
-            let screen = boxed(plain(&[first, rule, quote]));
-            sends_nothing(FakeNoa::ready().showing(screen), "下書きがあります");
-        }
-        let two_rules = plain(&["❯ 途中の文", &indented, "  > ", &indented]);
-        sends_nothing(
-            FakeNoa::ready().showing(boxed(two_rules)),
-            "下書きがあります",
-        );
-        for unindented in [
-            ["> 途中の文", RULE, "> "].as_slice(),
+        for draft in [
+            ["❯ 途中の文", &indented, "  >"].as_slice(),
+            &["❯ 途中の文", &indented, "  > "],
+            &["❯ ", &indented, "  ❯ "],
+            &["> 途中の文", &indented, "  > "],
+            &["❯ 途中の文", RULE, "  > "],
+            &["❯ 途中の文", &indented, "  > ", &indented],
+            &["> 途中の文", RULE, "> "],
             &["> 途中の文", RULE, "本文", RULE, "> "],
             &["❯ 途中の文", RULE, "", RULE, "本文", RULE, " ❯ "],
             &["> 途中の文", RULE, "> ", RULE, "本文"],
+            &["❯ 途中の文", RULE, "❯ "],
+            &["❯ 途中の文", "", RULE, "❯ "],
         ] {
-            let screen = boxed(plain(unindented));
+            let screen = boxed(plain(draft));
             sends_nothing(FakeNoa::ready().showing(screen), "確かめられません");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_box_below_an_empty_one_leaves_the_input_line_unsure() {
+        let screen = plain(&["● 直しました", "", RULE, "❯ ", RULE, "❯ 下書き"]);
+        sends_nothing(FakeNoa::ready().showing(screen), "確かめられません");
+    }
+
+    #[test]
+    fn a_collapsed_paste_below_the_placeholder_of_codex_leaves_the_input_line_unsure() {
+        let screen = |below: &[&str]| {
+            let mut rows = plain(&["• 直しました", ""]);
+            rows.push(placeholder("› ", "Ask Codex to do anything"));
+            rows.extend(plain(below));
+            rows
+        };
+        let paste = "  [Pasted text #1 +20 lines]";
+        for below in [
+            ["", paste].as_slice(),
+            &["", paste, CODEX_KEYS],
+            &["", CODEX_MODEL, paste],
+            &["", CODEX_MODEL, CODEX_KEYS, paste],
+        ] {
+            assert_eq!(input_line(&screen(below), "codex"), InputLine::Unseen);
+        }
+        let empty = screen(&["", CODEX_MODEL, CODEX_KEYS]);
+        assert_eq!(input_line(&empty, "codex"), InputLine::Empty);
+    }
+
+    fn known_empty_screens() -> [(&'static str, usize, Vec<Row>); 4] {
+        let mut short = plain(&["  (ctrl+o to expand)", "", RULE]);
+        short.push(placeholder("❯ ", "Try \"write a test for <filepath>\""));
+        [
+            ("claude", 1, boxed(plain(&["❯ "]))),
+            ("claude", 1, short),
+            (
+                "codex",
+                3,
+                codex(vec![placeholder("› ", "Ask Codex to do anything")]),
+            ),
+            (
+                "agy",
+                1,
+                agy(vec![placeholder("> ", "Auto mode: edits auto-approved")]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn one_more_row_anywhere_in_a_known_empty_screen_leaves_it_unsure() {
+        for (agent, top, empty) in known_empty_screens() {
+            assert_eq!(input_line(&empty, agent), InputLine::Empty, "{agent}");
+            for stray in [
+                "❯ 下書き",
+                "❯ ",
+                "› 下書き",
+                "› ",
+                "> ",
+                "  下書き",
+                RULE,
+                "[Pasted text #1 +20 lines]",
+                "  [Image #1]",
+            ] {
+                for at in top + 1..=empty.len() {
+                    let mut rows = empty.clone();
+                    rows.insert(at, plain(&[stray]).remove(0));
+                    let read = input_line(&rows, agent);
+                    assert_ne!(read, InputLine::Empty, "{agent}: {stray:?} as row {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_known_empty_screen_without_one_of_its_rows_is_unsure() {
+        for (agent, top, empty) in known_empty_screens() {
+            let last = empty.iter().rposition(|row| !Line::of(row).is_blank());
+            for at in top..=last.unwrap() {
+                let mut rows = empty.clone();
+                rows.remove(at);
+                let read = input_line(&rows, agent);
+                assert_ne!(read, InputLine::Empty, "{agent}: no row {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_empty_screen_of_one_agent_says_nothing_about_another() {
+        for (drawn_by, _, empty) in known_empty_screens() {
+            for agent in ["claude", "codex", "agy", "gemini"] {
+                let expected = if agent == drawn_by {
+                    InputLine::Empty
+                } else {
+                    InputLine::Unseen
+                };
+                assert_eq!(input_line(&empty, agent), expected, "{drawn_by} as {agent}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_of_another_width_leaves_the_input_line_unsure() {
+        let mut screen = boxed(plain(&["❯ "]));
+        screen[2] = plain(&[&format!("{RULE}──")]).remove(0);
+        sends_nothing(FakeNoa::ready().showing(screen), "確かめられません");
+    }
+
+    #[test]
+    fn a_footer_holds_a_name_and_a_number_only_where_its_agent_draws_them() {
+        for (footer, drawn) in [
+            (CODEX_MODEL, true),
+            ("  gpt-5.1 high · Fast · Context 7% left", true),
+            ("  gpt-5.1 [Pasted · Standard · Context 7% left", false),
+            ("  gpt-5.1 high · Standard · Context % left", false),
+            ("  gpt-5.1 high · Standard · Context 7% left 続き", false),
+            ("  gpt-5.1  · Standard · Context 7% left", false),
+            ("gpt-5.1 high · Standard · Context 7% left", false),
+        ] {
+            let mut screen = codex(vec![placeholder("› ", "Ask Codex to do anything")]);
+            screen[6] = plain(&[footer]).remove(0);
+            let read = input_line(&screen, "codex");
+            assert_eq!(read == InputLine::Empty, drawn, "{footer:?}");
+        }
+    }
+
+    #[test]
+    fn the_real_screens_recorded_in_this_repository_are_recognised() {
+        let rule = "─".repeat(40);
+        let short_rule = "─".repeat(38);
+        for (oracle, agent, above, input, below) in [
+            (
+                "crates/noa-app/src/ctl/ready.rs a_task_is_typed_into_codexs_input_line",
+                "codex",
+                ["  >_ OpenAI Codex (v0.171.0)", "     /tmp/x", "", "", ""].as_slice(),
+                ("› ", "Ask Codex to do anything"),
+                ["", CODEX_MODEL, CODEX_KEYS, "", "", ""].as_slice(),
+            ),
+            (
+                "widgets/discussion/src/live/runner.rs input_is_an_input_box_or_codexs_input_line",
+                "claude",
+                &["  (ctrl+o to expand)", "", &short_rule],
+                ("❯ ", "Try \"write a test for <filepath>\""),
+                &[""],
+            ),
+            (
+                "widgets/discussion/src/live/runner.rs input_is_an_input_box_or_codexs_input_line",
+                "agy",
+                &[&rule],
+                ("> ", "Auto mode: edits & safe commands auto-approved"),
+                &[&rule, "♊ Idle discussions"],
+            ),
+        ] {
+            for (faint, expected) in [(true, InputLine::Empty), (false, InputLine::Draft)] {
+                let mut screen = plain(above);
+                screen.push(row(&[(input.0, false), (input.1, faint)]));
+                screen.extend(plain(below));
+                assert_eq!(input_line(&screen, agent), expected, "{oracle}: {faint}");
+            }
         }
     }
 
@@ -1054,17 +1287,17 @@ mod tests {
             row(&[("› 途中の文", false)]),
             row(&[(" › ", false), ("続き", true)]),
         ];
-        for rows in [
+        for input in [
+            plain(&["› "]),
             plain(&["› ", "", "  途中の文"]),
             plain(&["› ", "", "", "  途中の文", ""]),
-            plain(&["› ", "", "  gpt-5 · 100% left"]),
             plain(&["› 途中の文", " › "]),
             plain(&["› 途中の文", "  二行目", "› "]),
             plain(&["› 途中の文", "", " › "]),
             faint_after_a_draft,
         ] {
             let mut noa = FakeNoa::ready()
-                .showing(rows)
+                .showing(codex(input))
                 .listing(|panel| agent(panel).kind = Some("codex".into()));
             let pane = AgentPane {
                 kind: "codex".into(),
@@ -1105,7 +1338,7 @@ mod tests {
             sends_nothing(FakeNoa::ready().showing(rows), "確かめられません");
         }
         let mut far = boxed(plain(&["❯ "]));
-        far.extend(plain(&["output"; LINES_BELOW_BOX]));
+        far.extend(plain(&["output"]));
         sends_nothing(FakeNoa::ready().showing(far), "確かめられません");
     }
 
@@ -1121,25 +1354,14 @@ mod tests {
 
     #[test]
     fn the_input_line_of_codex_ends_at_a_blank_line() {
-        let footer = "  gpt-5 · 100% left";
-        let placeholder = row(&[("› ", false), ("Ask Codex to do anything", true)]);
-        let mut empty = plain(&["› 前の依頼", "", "• 直しました", ""]);
-        empty.push(placeholder);
-        empty.extend(plain(&["", footer, ""]));
-        assert_eq!(input_line(&empty, "codex"), InputLine::Empty);
-        let mut faint_footer = plain(&["› ", ""]);
-        faint_footer.push(row(&[("  ", false), ("gpt-5 · 100% left", true)]));
-        assert_eq!(input_line(&faint_footer, "codex"), InputLine::Empty);
         for (rows, expected) in [
-            (plain(&["› 下書き", "", footer]), InputLine::Draft),
-            (plain(&["› ", "  二行目", "", footer]), InputLine::Draft),
-            (
-                plain(&["› ", "", "  三行目", "", footer]),
-                InputLine::Unseen,
-            ),
+            (codex(plain(&["› 下書き"])), InputLine::Draft),
+            (codex(plain(&["› ", "  二行目"])), InputLine::Unseen),
+            (codex(plain(&["› ", "", "  三行目"])), InputLine::Unseen),
+            (codex(plain(&["› 1. Yes", "  2. No"])), InputLine::Unseen),
+            (codex(plain(&["  › 引用"])), InputLine::Unseen),
             (plain(&["› 1. Yes", "  2. No"]), InputLine::Unseen),
-            (plain(&["  › 引用", footer]), InputLine::Unseen),
-            (boxed(plain(&["❯ "])), InputLine::Unseen),
+            (plain(&["  › 引用", CODEX_MODEL]), InputLine::Unseen),
         ] {
             assert_eq!(input_line(&rows, "codex"), expected, "{rows:?}");
         }

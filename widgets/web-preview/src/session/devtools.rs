@@ -1,8 +1,9 @@
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::browser::CdpEvent;
 use crate::limits::{MAX_CONSOLE, MAX_HOST_JSON, MAX_NETWORK, MAX_TEXT_CHARS, MAX_URL_CHARS};
@@ -46,7 +47,95 @@ pub(super) fn shown_url(raw: &str) -> String {
 
 pub(super) fn shown_text(raw: &str) -> String {
     let (raw, _) = redact::clip(raw, READ_AHEAD * MAX_TEXT_CHARS);
-    short(&with_shown_urls(&raw), MAX_TEXT_CHARS)
+    short(
+        &with_shown_urls(&without_named_secrets(&raw)),
+        MAX_TEXT_CHARS,
+    )
+}
+
+fn mark_if_secret(name: &str) -> Option<String> {
+    let header = redact::headers(&json!({ name: "" })).pop()?;
+    (!header.value.is_empty()).then_some(header.value)
+}
+
+fn without_named_secrets(text: &str) -> String {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(colon) = rest.find(':') {
+        let (before, after) = rest.split_at(colon + 1);
+        shown.push_str(before);
+        rest = after;
+        let quoted = before[..colon].trim_end();
+        let named = quoted.trim_end_matches(['"', '\'', '`', '\\']);
+        let name = &named[named.trim_end_matches(in_name).len()..];
+        let in_a_path = named[..named.len() - name.len()].ends_with('/');
+        let Some(mark) = mark_if_secret(name).filter(|_| !in_a_path) else {
+            continue;
+        };
+        let value = after.trim_start_matches([' ', '\t']);
+        let secret = secret_in(value, &quoted[named.len()..]);
+        if secret.is_empty() || value.starts_with(&mark) {
+            continue;
+        }
+        shown.push_str(&after[..after.len() - value.len()]);
+        shown.push_str(&value[..secret.start]);
+        shown.push_str(&mark);
+        rest = &value[secret.end..];
+    }
+    shown.push_str(rest);
+    shown
+}
+
+fn secret_in(value: &str, quote_of_name: &str) -> Range<usize> {
+    let up_to = |ends: &[char]| 0..value.find(ends).unwrap_or(value.len());
+    let slashes = value.len() - value.trim_start_matches('\\').len();
+    match value[slashes..].chars().next() {
+        Some(quote @ ('"' | '\'' | '`')) => {
+            let start = slashes + 1;
+            start..closing_quote(value, start, quote, slashes)
+        }
+        Some('[' | '{') if quote_of_name.contains('\\') => 0..value.len(),
+        Some('[' | '{') => 0..end_of_group(value),
+        _ if quote_of_name.is_empty() => up_to(&['\n', '\r']),
+        _ => up_to(&[',', '}', ']', '\n', '\r']),
+    }
+}
+
+fn closing_quote(value: &str, start: usize, quote: char, slashes: usize) -> usize {
+    let content = &value[start..];
+    content
+        .match_indices(quote)
+        .find_map(|(at, _)| {
+            let before = content[..at].trim_end_matches('\\').len();
+            ((at - before) % (2 * (slashes + 1)) == slashes).then_some(start + at - slashes)
+        })
+        .unwrap_or(value.len())
+}
+
+fn end_of_group(value: &str) -> usize {
+    let mut depth = 0;
+    let mut quote = None;
+    let mut characters = value.char_indices();
+    while let Some((at, character)) = characters.next() {
+        match (quote, character) {
+            (_, '\\') => {
+                characters.next();
+            }
+            (Some(open), _) if open == character => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(character),
+            (None, '[' | '{') => depth += 1,
+            (None, ']' | '}') => {
+                depth -= 1;
+                if depth == 0 {
+                    return at + 1;
+                }
+            }
+            (None, _) => {}
+        }
+    }
+    value.len()
 }
 
 fn with_shown_urls(text: &str) -> String {
@@ -98,6 +187,9 @@ impl Source {
 }
 
 fn shown_property(property: &Value) -> String {
+    if let Some(mark) = mark_if_secret(text_of(property, "name")) {
+        return mark;
+    }
     let value = text_of(property, "value");
     match text_of(property, "type") {
         "string" => format!("{value:?}"),
@@ -755,6 +847,88 @@ mod tests {
         let stored = serde_json::to_string(&entries).unwrap();
         assert!(!stored.contains(secret), "{stored}");
         assert!(stored.contains("text/html"));
+    }
+
+    #[test]
+    fn a_logged_header_object_loses_its_secrets_and_keeps_the_rest() {
+        let property =
+            |name: &str, value: &str| json!({"name": name, "type": "string", "value": value});
+        let preview = |description: &str| {
+            json!({"type": "object", "description": description, "preview": {"description": description,
+            "properties": [
+                property("Authorization", "Bearer dummy"),
+                property("cookie", "a=dummy; b=\"dummy\""),
+                property("X-Shop-Token", "dummy"),
+                {"name": "sessionId", "type": "number", "value": "31337"},
+                property("Referer", "http://h/?token=dummy"),
+                property("Accept", "text/html")
+            ]}})
+        };
+        let mut recorder = Recorder::new();
+        for description in ["Object", "AxiosHeaders"] {
+            let entry = log(&mut recorder, "log", json!([preview(description)]));
+            assert!(!entry.text.contains("dummy"), "{}", entry.text);
+            assert!(!entry.text.contains("31337"), "{}", entry.text);
+            assert!(entry.text.ends_with("Accept: \"text/html\"}"));
+        }
+        recorder.on_event(&event(
+            "Runtime.exceptionThrown",
+            json!({"exceptionDetails": {"text": "Uncaught", "exception": preview("Object")}}),
+        ));
+        let stored = serde_json::to_string(&recorder.console(&ConsoleFilter::default())).unwrap();
+        assert!(!stored.contains("dummy"), "{stored}");
+    }
+
+    #[test]
+    fn a_logged_header_line_or_json_loses_its_secrets() {
+        for (raw, shown) in [
+            ("Authorization: Bearer dummy", "Authorization: [非表示]"),
+            (
+                "> Host: h\n> set-cookie:a=dummy; Path=/\n> Accept: */*",
+                "> Host: h\n> set-cookie:[非表示]\n> Accept: */*",
+            ),
+            (
+                r#"{"Authorization":"Bearer \"dummy\" dummy","Accept":"*/*"}"#,
+                r#"{"Authorization":"[非表示]","Accept":"*/*"}"#,
+            ),
+            (
+                "{\n  \"set-cookie\": [\n    \"a=dummy]\",\n    \"b=dummy\"\n  ],\n  \"age\": 5\n}",
+                "{\n  \"set-cookie\": [非表示],\n  \"age\": 5\n}",
+            ),
+            (
+                r#"{"token":12345,"page":2}"#,
+                r#"{"token":[非表示],"page":2}"#,
+            ),
+            (
+                "{ 'x-api-key': 'dummy', accept: 'text/html' }",
+                "{ 'x-api-key': '[非表示]', accept: 'text/html' }",
+            ),
+            (
+                r#"body: "{\"csrf_token\":\"dummy\",\"page\":2}""#,
+                r#"body: "{\"csrf_token\":\"[非表示]\",\"page\":2}""#,
+            ),
+            (r#"{"cookie":"a=dummy"#, r#"{"cookie":"[非表示]"#),
+        ] {
+            assert_eq!(shown_text(raw), shown);
+        }
+        let mut recorder = Recorder::new();
+        let parts = json!([{"type": "string", "value": "Authorization:"}, {"type": "string", "value": "Bearer dummy"}]);
+        let entry = log(&mut recorder, "log", parts);
+        assert_eq!(entry.text, "Authorization: [非表示]");
+    }
+
+    #[test]
+    fn a_text_without_a_named_secret_is_kept() {
+        for text in [
+            "SyntaxError: Unexpected token '<', \"<!DOCTYPE \"... is not valid JSON",
+            "Refused to set unsafe header \"Cookie\"",
+            "GET http://token-service:8080/session:1 now",
+            "at load (http://localhost/src/session:12:5)",
+            "authorization:",
+            "ダイアログを閉じました（confirm）: ok?",
+        ] {
+            assert_eq!(shown_text(text), text);
+        }
     }
 
     #[test]

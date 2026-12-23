@@ -328,17 +328,20 @@ fn input_line(rows: &[Row], agent: &str) -> InputLine {
 }
 
 fn boxed_input(lines: &[Line]) -> Option<Vec<Line>> {
-    let bottom = lines.iter().rposition(Line::is_rule)?;
+    let bottom = lines.iter().rposition(Line::is_box_edge)?;
     let below = lines[bottom + 1..].iter().filter(|line| !line.is_blank());
     if below.count() > LINES_BELOW_BOX {
         return None;
     }
-    let top = (0..bottom).rev().find(|&top| {
-        let next = &lines[top + 1];
-        lines[top].is_rule()
-            && next.indent() <= lines[top].indent() + 1
-            && next.after_sign(&['❯', '>']).is_some()
-    })?;
+    let mut edges = (0..bottom).rev().filter(|&edge| lines[edge].is_box_edge());
+    let starts_input = |edge: usize| {
+        lines[edge + 1].indent() <= 1 && lines[edge + 1].after_sign(&['❯', '>']).is_some()
+    };
+    let top = edges.find(|&edge| starts_input(edge))?;
+    let is_inside_a_draft = edges.next().is_some_and(starts_input);
+    if is_inside_a_draft {
+        return None;
+    }
     let mut input = vec![lines[top + 1].after_sign(&['❯', '>'])?];
     input.extend_from_slice(&lines[top + 2..bottom]);
     (!input[0].is_choice()).then_some(input)
@@ -352,12 +355,19 @@ fn codex_input(lines: &[Line]) -> Option<Vec<Line>> {
         .iter()
         .position(Line::is_blank)
         .map_or(lines.len(), |length| start + length);
-    let below = lines[end..].iter().filter(|line| !line.is_blank());
-    if below.count() > LINES_BELOW_CODEX_INPUT {
+    let below: Vec<&Line> = lines[end..]
+        .iter()
+        .filter(|line| !line.is_blank())
+        .collect();
+    if below.len() > LINES_BELOW_CODEX_INPUT {
         return None;
     }
     let mut input = vec![lines[start].after_sign(&['›'])?];
     input.extend_from_slice(&lines[start + 1..end]);
+    let shows_no_placeholder = input.iter().all(Line::is_blank);
+    if shows_no_placeholder && !below.iter().all(|line| line.is_untyped()) {
+        return None;
+    }
     (!input[0].is_choice()).then_some(input)
 }
 
@@ -398,6 +408,10 @@ impl Line {
         let text = text.trim();
         let is_line = |character: char| matches!(character, '─' | '━' | '═');
         text.starts_with(is_line) && text.matches(is_line).count() >= SHORTEST_RULE
+    }
+
+    fn is_box_edge(&self) -> bool {
+        self.indent() == 0 && self.is_rule()
     }
 
     fn after_sign(&self, signs: &[char]) -> Option<Line> {
@@ -888,7 +902,11 @@ mod tests {
             let mut held = panel(Some("finished"));
             agent(&mut held).kind = Some(kind.into());
             let screen = match kind {
-                "codex" => plain(&["› ", "", "  gpt-5 · 100% left"]),
+                "codex" => {
+                    let mut rows = vec![row(&[("› ", false), ("Ask Codex to do anything", true)])];
+                    rows.extend(plain(&["", "  gpt-5 · 100% left"]));
+                    rows
+                }
                 _ => boxed(plain(&["> "])),
             };
             let mut noa = FakeNoa::ready().showing(screen);
@@ -980,6 +998,55 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_with_a_rule_and_a_quote_sign_of_its_own_is_never_pasted_over() {
+        let indented = format!("  {RULE}");
+        for (first, rule, quote) in [
+            ("❯ 途中の文", indented.as_str(), "  >"),
+            ("❯ 途中の文", indented.as_str(), "  > "),
+            ("❯ ", indented.as_str(), "  ❯ "),
+            ("> 途中の文", indented.as_str(), "  > "),
+            ("❯ 途中の文", RULE, "  > "),
+        ] {
+            let screen = boxed(plain(&[first, rule, quote]));
+            sends_nothing(FakeNoa::ready().showing(screen), "下書きがあります");
+        }
+        let two_rules = plain(&["❯ 途中の文", &indented, "  > ", &indented]);
+        sends_nothing(
+            FakeNoa::ready().showing(boxed(two_rules)),
+            "下書きがあります",
+        );
+        let unindented = boxed(plain(&["> 途中の文", RULE, "> "]));
+        sends_nothing(FakeNoa::ready().showing(unindented), "確かめられません");
+    }
+
+    #[test]
+    fn a_box_left_over_from_an_earlier_run_does_not_hide_the_empty_one() {
+        let mut screen = boxed(plain(&["❯ 前の下書き"]));
+        screen.extend(boxed(plain(&["❯ "])));
+        assert_eq!(input_line(&screen, "claude"), InputLine::Empty);
+    }
+
+    #[test]
+    fn a_draft_of_codex_after_empty_lines_is_never_pasted_over() {
+        for lines in [
+            ["› ", "", "  途中の文"].as_slice(),
+            &["› ", "", "", "  途中の文", ""],
+            &["› ", "", "  gpt-5 · 100% left"],
+        ] {
+            let mut noa = FakeNoa::ready()
+                .showing(plain(lines))
+                .listing(|panel| agent(panel).kind = Some("codex".into()));
+            let pane = AgentPane {
+                kind: "codex".into(),
+                ..chosen()
+            };
+            let error = deliver(&mut noa, &pane, PROMPT).unwrap_err();
+            assert!(error.message.contains("確かめられません"), "{error:?}");
+            assert_eq!(texts(&noa.calls.borrow()), []);
+        }
+    }
+
+    #[test]
     fn a_collapsed_paste_is_a_draft_even_when_it_is_faint() {
         for faint in [false, true] {
             let input = vec![row(&[("❯ ", false), ("[Pasted text #1 +20 lines]", faint)])];
@@ -1030,6 +1097,9 @@ mod tests {
         empty.push(placeholder);
         empty.extend(plain(&["", footer, ""]));
         assert_eq!(input_line(&empty, "codex"), InputLine::Empty);
+        let mut faint_footer = plain(&["› ", ""]);
+        faint_footer.push(row(&[("  ", false), ("gpt-5 · 100% left", true)]));
+        assert_eq!(input_line(&faint_footer, "codex"), InputLine::Empty);
         for (rows, expected) in [
             (plain(&["› 下書き", "", footer]), InputLine::Draft),
             (plain(&["› ", "  二行目", "", footer]), InputLine::Draft),

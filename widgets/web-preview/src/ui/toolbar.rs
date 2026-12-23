@@ -91,6 +91,13 @@ impl Side {
                 .is_some_and(|input| !input.is_editing() && input.value() == self.settled)
     }
 
+    fn shows(&self, tree: &UiTree, viewport: Viewport) -> bool {
+        let side = (self.of)(viewport);
+        tree.get::<NumberInput>(self.field).is_some_and(|input| {
+            input.value() == f64::from(side) && input.text() == side.to_string()
+        })
+    }
+
     fn follow(&mut self, tree: &mut UiTree, viewport: Viewport) {
         self.is_behind = false;
         tree.update::<NumberInput, _>(self.field, |input, cx| {
@@ -186,12 +193,16 @@ impl Toolbar {
             .find(|side| side.field == field)
     }
 
-    fn follow_sides(&mut self, tree: &mut UiTree) {
+    fn follow_sides(&mut self, tree: &mut UiTree, state: &UiState) {
         let Some(viewport) = self.shown_viewport else {
             return;
         };
+        let are_taken_away = !is_live(state) || tree.is_hidden(self.sides);
+        if are_taken_away {
+            self.asked.clear();
+        }
         for side in [&mut self.width, &mut self.height] {
-            if side.can_follow(tree) {
+            if side.can_follow(tree) || (are_taken_away && !side.shows(tree, viewport)) {
                 side.follow(tree, viewport);
             }
         }
@@ -416,7 +427,7 @@ impl Panel for Toolbar {
             self.follow_url(tree, &view.url);
             self.follow_viewport(tree, view.viewport);
         }
-        self.follow_sides(tree);
+        self.follow_sides(tree, state);
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -903,6 +914,45 @@ mod tests {
         bench.change(|view| view.viewport = size(900, 700));
         bench.click(width);
         assert_eq!(bench.shown_size(), ["900", "700"]);
+    }
+
+    #[test]
+    fn a_side_that_another_window_takes_away_while_it_is_typed_sends_nothing() {
+        let taken_away: [fn(&mut SessionView); 2] = [
+            |view| view.viewport = Viewport::MOBILE,
+            |view| view.frozen = Some(frozen()),
+        ];
+        for (way, take_away) in taken_away.into_iter().enumerate() {
+            for moves_meanwhile in [false, true] {
+                let mut bench = Bench::custom(600, 800);
+                let [width, height] = bench.sides();
+                bench.write(width, "70");
+                bench.change(take_away);
+                if moves_meanwhile {
+                    assert_eq!(bench.send(Event::PointerLeave), [], "{way}");
+                }
+                bench.change(|view| {
+                    view.frozen = None;
+                    view.viewport = size(600, 800);
+                });
+                assert_eq!(bench.send(Event::PointerLeave), [], "{way}");
+                assert_eq!(bench.shown_size(), ["600", "800"], "{way}");
+                assert_eq!(bench.step_up(height), resize(size(600, 801)), "{way}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_size_that_was_refused_during_a_freeze_does_not_stay_in_the_fields() {
+        let mut bench = Bench::custom(600, 800);
+        let [width, _] = bench.sides();
+        bench.write(width, "700");
+        assert_eq!(bench.press(Key::Enter), resize(size(700, 800)));
+        bench.change(|view| view.frozen = Some(frozen()));
+        assert_eq!(bench.shown_size(), ["600", "800"]);
+        bench.change(|view| view.frozen = None);
+        bench.change(|view| view.viewport = size(700, 800));
+        assert_eq!(bench.shown_size(), ["700", "800"]);
     }
 
     #[test]

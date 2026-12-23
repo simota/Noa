@@ -132,6 +132,10 @@ struct Job {
 enum Then {
     Nothing,
     Guarded(String),
+    Released {
+        parent: Option<String>,
+        session: String,
+    },
     ShowHistory(Option<u64>),
     Navigated(u64),
     Walk(HistoryStep),
@@ -1527,6 +1531,10 @@ impl Page {
         }
         match (then, job) {
             (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
+            (Then::Released { parent, session }, _) => {
+                let params = json!({"sessionId": session});
+                self.tell(parent.as_deref(), "Target.detachFromTarget", params);
+            }
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
             (Then::Hold(number), _) => self.go_on_holding(state, number, Some(answer)),
             (Then::LetGo, _) => {
@@ -1599,6 +1607,7 @@ impl Page {
             }
             Then::Nothing
             | Then::Guarded(_)
+            | Then::Released { .. }
             | Then::ShowHistory(_)
             | Then::Navigated(_)
             | Then::Hold(_)
@@ -2096,8 +2105,15 @@ impl Page {
                 }
             }
             _ => {
-                self.tell(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
-                self.tell(from, "Target.detachFromTarget", detach);
+                let step = Step {
+                    job: None,
+                    then: Then::Released {
+                        parent: from.map(str::to_owned),
+                        session: session.to_owned(),
+                    },
+                };
+                let goes_on = "Runtime.runIfWaitingForDebugger";
+                self.send_to(Some(session), goes_on, json!({}), step);
             }
         }
     }
@@ -2959,6 +2975,37 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("http://localhost:3000/help"));
         assert!(!notices[0].contains("s3cret"));
+    }
+
+    #[test]
+    fn a_worker_is_detached_only_once_it_has_been_resumed() {
+        for resumed in [Ok(json!({})), Err(unavailable("gone"))] {
+            let stage = Stage::opened();
+            let resuming = "Runtime.runIfWaitingForDebugger";
+            stage.browser.cdp.hold(resuming);
+            stage.browser.cdp.answer(resuming, resumed);
+            let worker = json!({"targetId": "worker", "type": "service_worker", "url": "x"});
+            for (parent, session) in [(PAGE, "of the page"), (None, "of the browser")] {
+                stage.emit(
+                    parent,
+                    "Target.attachedToTarget",
+                    json!({"sessionId": session, "waitingForDebugger": true, "targetInfo": worker}),
+                );
+            }
+            stage.wait_for_calls(resuming, 2);
+            stage.settle();
+            assert_eq!(stage.browser.cdp.calls_of("Target.detachFromTarget"), []);
+            stage.browser.cdp.release(resuming);
+            let detached = stage.wait_for_calls("Target.detachFromTarget", 2);
+            let detached: Vec<(Option<&str>, &str)> = detached
+                .iter()
+                .map(|call| {
+                    let session = text_of(&call.params, "sessionId");
+                    (call.session.as_deref(), session)
+                })
+                .collect();
+            assert_eq!(detached, [(PAGE, "of the page"), (None, "of the browser")]);
+        }
     }
 
     #[test]

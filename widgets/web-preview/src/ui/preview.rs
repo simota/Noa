@@ -245,32 +245,30 @@ fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Option<InputEvent> 
     })
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Press {
-    #[default]
-    Up,
-    OnThisPicture,
-    OnAnEarlierOne,
-}
-
 #[derive(Default)]
 struct Begun {
     moved: Option<(Point, Mods)>,
     wheeled: Vec<WheelTurn>,
     hover_is_due: bool,
     pressed_at: Point,
-    press: Press,
+    pressed: Vec<PointerButton>,
+    pressed_earlier: Vec<PointerButton>,
 }
 
 impl Begun {
     fn let_go(&mut self) {
+        let mut pressed_earlier = std::mem::take(&mut self.pressed_earlier);
+        pressed_earlier.append(&mut self.pressed);
         *self = Self {
-            press: match self.press {
-                Press::OnThisPicture => Press::OnAnEarlierOne,
-                press => press,
-            },
+            pressed_earlier,
             ..Self::default()
         };
+    }
+
+    fn release(&mut self, button: PointerButton) {
+        for pressed in [&mut self.pressed, &mut self.pressed_earlier] {
+            pressed.retain(|pressed| *pressed != button);
+        }
     }
 }
 
@@ -356,7 +354,7 @@ impl Widget for PageArea {
     fn event(&mut self, cx: &mut EventCx, event: &Event) {
         match event {
             Event::PointerMove { .. }
-                if self.takes == Takes::Nothing || self.begun.press == Press::OnAnEarlierOne =>
+                if self.takes == Takes::Nothing || !self.begun.pressed_earlier.is_empty() =>
             {
                 cx.set_handled();
             }
@@ -371,7 +369,8 @@ impl Widget for PageArea {
             }
             Event::PointerDown { pos, button } => {
                 self.flush(cx);
-                self.begun.press = Press::OnThisPicture;
+                self.begun.release(*button);
+                self.begun.pressed.push(*button);
                 self.begun.pressed_at = cx.local(*pos);
                 cx.capture_pointer();
                 cx.emit(PageInput::Pressed {
@@ -384,7 +383,7 @@ impl Widget for PageArea {
             }
             Event::PointerUp { pos, button } => {
                 self.flush(cx);
-                self.begun.press = Press::Up;
+                self.begun.release(*button);
                 cx.emit(PageInput::Released {
                     pos: *pos,
                     button: mouse_button(*button),
@@ -394,7 +393,10 @@ impl Widget for PageArea {
             }
             Event::CaptureLost => {
                 self.flush(cx);
-                self.begun.press = Press::Up;
+                self.begun.pressed.clear();
+                if !self.begun.pressed_earlier.is_empty() {
+                    cx.capture_pointer();
+                }
                 cx.emit(PageInput::CaptureLost);
             }
             Event::HoverChanged(false) => {
@@ -3171,7 +3173,13 @@ mod tests {
                     bench.press(pos);
                     bench.move_to(Point::new(pos.x + 20.0, pos.y))
                 },
-                |bench, pos| bench.release(pos),
+                |bench, pos| {
+                    bench.move_to(Point::new(pos.x + 40.0, pos.y));
+                    let mut actions = bench.wait(0.02);
+                    bench.move_to(Point::new(pos.x + 60.0, pos.y));
+                    actions.extend(bench.release(pos));
+                    actions
+                },
             ),
             ("capture", press, |bench, _| {
                 bench.tree.set_hidden(bench.preview.area, true);
@@ -3208,18 +3216,147 @@ mod tests {
 
     #[test]
     fn a_pointer_pressed_before_input_ended_moves_over_the_page_once_it_is_released() {
+        const SECONDARY: PointerButton = PointerButton::Secondary;
+        for end in INPUT_ENDS {
+            for pressed in [&[PRIMARY][..], &[PRIMARY, SECONDARY]] {
+                for released_meanwhile in [false, true] {
+                    let mut bench = Bench::browsing();
+                    let pos = bench.at(150.0, 60.0);
+                    let release_all = |bench: &mut Bench| {
+                        for button in pressed.iter().copied() {
+                            bench.move_to(pos);
+                            assert_eq!(bench.wait(0.02), [], "{end:?} {pressed:?}");
+                            let released = bench.send(Event::PointerUp { pos, button });
+                            assert_eq!(released, [], "{end:?} {pressed:?}");
+                        }
+                    };
+                    for button in pressed.iter().copied() {
+                        bench.send(Event::PointerDown { pos, button });
+                    }
+                    bench.end_input(end);
+                    if released_meanwhile {
+                        release_all(&mut bench);
+                    }
+                    bench.resume_input(end);
+                    if !released_meanwhile {
+                        release_all(&mut bench);
+                    }
+                    bench.move_to(pos);
+                    let events = inputs(&bench.wait(0.02));
+                    assert!(
+                        matches!(events[..], [InputEvent::Move { held: None, .. }]),
+                        "{end:?} {pressed:?} {released_meanwhile} {events:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_pressed_anew_drags_on_the_picture_it_was_pressed_on() {
+        for end in INPUT_ENDS {
+            let mut bench = Bench::browsing();
+            let pos = bench.at(150.0, 60.0);
+            bench.press(pos);
+            bench.end_input(end);
+            bench.resume_input(end);
+            assert_eq!(inputs(&bench.press(pos)).len(), 1, "{end:?}");
+            bench.move_to(pos);
+            let events = inputs(&bench.wait(0.02));
+            let left = Some(MouseButton::Left);
+            assert!(
+                matches!(events[..], [InputEvent::Move { held, .. }] if held == left),
+                "{end:?} {events:?}"
+            );
+            assert_eq!(inputs(&bench.release(pos)).len(), 1, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_button_released_while_the_page_was_out_of_sight_holds_nothing_back() {
         let mut bench = Bench::browsing();
         let pos = bench.at(150.0, 60.0);
         bench.press(pos);
+        bench.tree.set_hidden(bench.preview.area, true);
+        assert_eq!(inputs(&bench.release(pos)).len(), 1);
+        bench.tree.set_hidden(bench.preview.area, false);
+        bench.settle();
         bench.end_input(InputEnd::Freeze);
         bench.resume_input(InputEnd::Freeze);
         bench.move_to(pos);
-        assert_eq!(bench.wait(0.02), []);
-        bench.move_to(pos);
-        assert_eq!(bench.release(pos), []);
-        bench.move_to(pos);
         let events = inputs(&bench.wait(0.02));
         assert!(matches!(events[..], [InputEvent::Move { held: None, .. }]));
+    }
+
+    #[test]
+    fn a_card_takes_clicks_after_the_button_held_since_before_it_is_released() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.press(pos);
+        bench.end_input(InputEnd::Crash);
+        assert_eq!(bench.release(pos), []);
+        let restart = bench.preview.card_widgets.ways[0];
+        assert_eq!(
+            bench.click_on(restart),
+            [Action::Request(Request::Restart { browser: None })]
+        );
+    }
+
+    #[test]
+    fn what_was_begun_on_a_frozen_picture_marks_nothing_on_the_next_one() {
+        let acts: [(&str, Act, Act); 4] = [
+            (
+                "pick",
+                |bench, pos| bench.press(pos),
+                |bench, pos| bench.release(pos),
+            ),
+            (
+                "region",
+                |bench, pos| {
+                    bench.press(pos);
+                    bench.move_to(Point::new(pos.x + 40.0, pos.y));
+                    bench.wait(0.02)
+                },
+                |bench, pos| {
+                    bench.move_to(Point::new(pos.x + 60.0, pos.y));
+                    let mut actions = bench.wait(0.1);
+                    actions.extend(bench.release(pos));
+                    actions
+                },
+            ),
+            (
+                "move",
+                |bench, pos| bench.move_to(pos),
+                |bench, _| bench.wait(0.1),
+            ),
+            (
+                "hover",
+                |bench, pos| {
+                    bench.move_to(pos);
+                    bench.wait(0.02)
+                },
+                |bench, _| bench.wait(0.1),
+            ),
+        ];
+        for end in INPUT_ENDS {
+            for (name, begin, finish) in acts {
+                let mut bench = Bench::annotating(1);
+                let pos = bench.at(150.0, 60.0);
+                begin(&mut bench, pos);
+                bench.end_input(end);
+                if end != InputEnd::Scale {
+                    (bench.state.view, bench.state.lost) = (Some(view()), None);
+                    bench.name_picture(2);
+                    bench.receive(Some(2));
+                }
+                assert_eq!(bench.preview.display.takes, Takes::Marks);
+                assert_eq!(finish(&mut bench, pos), [], "{end:?} {name}");
+                assert_eq!(bench.preview.marks, Marks::default(), "{end:?} {name}");
+                assert!(bench.preview.display.draft.is_none(), "{end:?} {name}");
+                bench.click(pos);
+                assert!(bench.preview.display.draft.is_some(), "{end:?} {name}");
+            }
+        }
     }
 
     #[test]

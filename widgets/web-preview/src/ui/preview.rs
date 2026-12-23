@@ -253,24 +253,6 @@ enum Press {
     OnAnEarlierOne,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Composing {
-    #[default]
-    Nothing,
-    ForThisPicture,
-    ForAnEarlierOne,
-    EndedForAnEarlierOne,
-}
-
-impl Composing {
-    fn is_for_an_earlier_picture(self) -> bool {
-        matches!(
-            self,
-            Composing::ForAnEarlierOne | Composing::EndedForAnEarlierOne
-        )
-    }
-}
-
 #[derive(Default)]
 struct Begun {
     moved: Option<(Point, Mods)>,
@@ -278,19 +260,14 @@ struct Begun {
     hover_is_due: bool,
     pressed_at: Point,
     press: Press,
-    composing: Composing,
 }
 
 impl Begun {
-    fn let_go(&mut self, press_goes_on: bool) {
+    fn let_go(&mut self) {
         *self = Self {
             press: match self.press {
-                Press::OnThisPicture if !press_goes_on => Press::OnAnEarlierOne,
+                Press::OnThisPicture => Press::OnAnEarlierOne,
                 press => press,
-            },
-            composing: match self.composing {
-                Composing::ForThisPicture => Composing::ForAnEarlierOne,
-                composing => composing,
             },
             ..Self::default()
         };
@@ -301,7 +278,7 @@ impl Begun {
 struct PageArea {
     annotating: bool,
     takes: Takes,
-    turn: Turn,
+    turn: u64,
     uploaded: Option<(ImageId, Rect)>,
     begun: Begun,
 }
@@ -310,11 +287,12 @@ impl PageArea {
     fn serve(&mut self, display: &Display) -> bool {
         self.annotating = display.annotating;
         self.takes = display.takes;
-        let last = std::mem::replace(&mut self.turn, display.turn);
-        if last != display.turn {
-            self.begun.let_go(!display.touch.held.is_empty());
+        let has_ended = self.turn != display.turn;
+        if has_ended {
+            self.turn = display.turn;
+            self.begun.let_go();
         }
-        last.input != display.turn.input
+        has_ended
     }
 
     fn flush(&mut self, cx: &mut EventCx) {
@@ -325,37 +303,6 @@ impl PageArea {
             let turns = std::mem::take(&mut self.begun.wheeled);
             cx.emit(PageInput::Wheeled(turns));
         }
-    }
-
-    fn takes_composition(&self) -> bool {
-        self.takes == Takes::Input && !self.begun.composing.is_for_an_earlier_picture()
-    }
-
-    fn compose(&mut self, cx: &mut EventCx, text: &str) {
-        let is_over = text.is_empty();
-        if self.takes_composition() {
-            self.begun.composing = if is_over {
-                Composing::Nothing
-            } else {
-                Composing::ForThisPicture
-            };
-            cx.emit(PageInput::Composed(text.into()));
-        } else if is_over {
-            self.begun.composing = Composing::EndedForAnEarlierOne;
-            cx.request_animation_frame();
-        } else {
-            self.begun.composing = Composing::ForAnEarlierOne;
-        }
-    }
-
-    fn write(&mut self, cx: &mut EventCx, text: &str) {
-        if self.begun.composing.is_for_an_earlier_picture() {
-            self.compose(cx, "");
-            return;
-        }
-        self.flush(cx);
-        self.compose(cx, "");
-        cx.emit(PageInput::Typed(typed(text, cx.modifiers())));
     }
 
     fn key(&mut self, cx: &mut EventCx, key: Key, held: Modifiers) {
@@ -464,12 +411,7 @@ impl Widget for PageArea {
                 cx.request_animation_frame();
                 cx.set_handled();
             }
-            Event::AnimationFrame { .. } => {
-                if self.begun.composing == Composing::EndedForAnEarlierOne {
-                    self.begun.composing = Composing::Nothing;
-                }
-                self.flush(cx);
-            }
+            Event::AnimationFrame { .. } => self.flush(cx),
             Event::Timer { .. } => {
                 self.begun.hover_is_due = false;
                 self.flush(cx);
@@ -477,16 +419,17 @@ impl Widget for PageArea {
             }
             Event::KeyDown { key, modifiers } if !self.annotating => self.key(cx, *key, *modifiers),
             Event::Text(text) if !self.annotating => {
-                self.write(cx, text);
+                self.flush(cx);
+                cx.emit(PageInput::Composed(String::new()));
+                cx.emit(PageInput::Typed(typed(text, cx.modifiers())));
                 cx.set_handled();
             }
             Event::Composition { text, .. } if !self.annotating => {
-                self.compose(cx, text);
+                cx.emit(PageInput::Composed(text.clone()));
                 cx.set_handled();
             }
             Event::FocusChanged(focused) => {
                 if !focused {
-                    self.begun.composing = Composing::Nothing;
                     cx.emit(PageInput::Composed(String::new()));
                 }
                 cx.emit(PageInput::FocusMoved);
@@ -505,8 +448,7 @@ impl Widget for PageArea {
 
     fn text_input_area(&self) -> Option<Rect> {
         let Point { x, y } = self.begun.pressed_at;
-        self.takes_composition()
-            .then(|| Rect::new(x, y, 1.0, CARET_HEIGHT))
+        (self.takes == Takes::Input).then(|| Rect::new(x, y, 1.0, CARET_HEIGHT))
     }
 
     fn accessibility_role(&self) -> Option<accesskit::Role> {
@@ -623,18 +565,6 @@ struct Draft {
     outline: Option<CssRect>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Turn {
-    input: u64,
-    scale: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ends {
-    Input,
-    Scale,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Click {
     at: f64,
@@ -660,7 +590,7 @@ struct Display {
     undecoded: Option<Undecoded>,
     picture: Option<Picture>,
     takes: Takes,
-    turn: Turn,
+    turn: u64,
     touch: Touch,
     draft: Option<Draft>,
     map: Option<PageMap>,
@@ -714,7 +644,7 @@ impl Display {
         match &self.picture {
             Some(last) if last.shows == shows => {
                 if !last.has_the_scale_of(&next) {
-                    self.let_go(Ends::Scale);
+                    self.let_go();
                     self.map = None;
                 }
             }
@@ -745,20 +675,13 @@ impl Display {
         };
         if self.takes != takes {
             self.takes = takes;
-            self.let_go(Ends::Input);
+            self.let_go();
         }
     }
 
-    fn let_go(&mut self, ends: Ends) {
-        let Touch { held, last_css, .. } = std::mem::take(&mut self.touch);
-        match ends {
-            Ends::Input => self.turn.input += 1,
-            Ends::Scale => {
-                self.turn.scale += 1;
-                self.touch.held = held;
-                self.touch.last_css = last_css;
-            }
-        }
+    fn let_go(&mut self) {
+        self.touch = Touch::default();
+        self.turn += 1;
     }
 
     fn count_click(&mut self, at: f64, counted: u32, longest_pause: f64) -> u32 {
@@ -770,7 +693,7 @@ impl Display {
     }
 
     fn leave(&mut self) {
-        self.let_go(Ends::Input);
+        self.let_go();
         self.draft = None;
         self.map = None;
     }
@@ -1553,9 +1476,8 @@ impl Preview {
     }
 
     fn serve_area(&self, tree: &mut UiTree) {
-        let input_ended =
-            tree.update::<PageArea, _>(self.area, |area, _| area.serve(&self.display));
-        if input_ended == Some(true) && tree.focused() == Some(self.area) {
+        let has_ended = tree.update::<PageArea, _>(self.area, |area, _| area.serve(&self.display));
+        if has_ended == Some(true) && tree.focused() == Some(self.area) {
             tree.set_focus(None);
         }
     }
@@ -2058,6 +1980,8 @@ mod tests {
         InputEnd::Scale,
     ];
 
+    type Act = fn(&mut Bench, Point) -> Vec<Action>;
+
     impl Bench {
         fn new(demo: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
             let mut tree = UiTree::new();
@@ -2345,12 +2269,8 @@ mod tests {
                     self.state.lost = Some("終了しました".into());
                 }
                 InputEnd::Scale => {
-                    let wide = FrameMeta {
-                        css_width: WIDE_CSS.0,
-                        css_height: WIDE_CSS.1,
-                        ..meta(2, None)
-                    };
-                    self.preview.receive(Ok((wide, picture())));
+                    let frozen = self.preview.display.frozen_frame();
+                    self.preview.receive(Ok((wide(2, frozen), picture())));
                 }
             }
             self.settle();
@@ -2459,6 +2379,14 @@ mod tests {
             css_width: CSS.0,
             css_height: CSS.1,
             path: "/shots/1.png".into(),
+        }
+    }
+
+    fn wide(seq: u64, frozen: Option<u64>) -> FrameMeta {
+        FrameMeta {
+            css_width: WIDE_CSS.0,
+            css_height: WIDE_CSS.1,
+            ..meta(seq, frozen)
         }
     }
 
@@ -2946,10 +2874,6 @@ mod tests {
             let after = order.map(|event| take(&mut bench, event)).concat();
 
             let is_the_same_picture = after.iter().all(|seen| *seen == before);
-            let takes_input_throughout = [before]
-                .iter()
-                .chain(&after)
-                .all(|(takes, _)| *takes == Takes::Input);
             let held_back = bench.wait(0.1);
             let is_dragging = bench.preview.marks.drag.is_some();
             let expected = match before.0 {
@@ -2958,8 +2882,9 @@ mod tests {
                 _ => (0, true),
             };
             assert_eq!((held_back.len(), is_dragging), expected, "{order:?}");
+            let is_released = is_the_same_picture && before.0 == Takes::Input;
             let released = bench.release(pos).len();
-            assert_eq!(released, usize::from(takes_input_throughout), "{order:?}");
+            assert_eq!(released, usize::from(is_released), "{order:?}");
 
             bench.click_on(bench.preview.editor.cancel);
             bench.focus_page();
@@ -3052,29 +2977,22 @@ mod tests {
     #[test]
     fn what_was_held_back_at_one_scale_of_the_page_is_not_sent_at_the_next() {
         let mut bench = Bench::browsing();
-        bench.focus_page();
         let pos = bench.at(150.0, 60.0);
-        let wheel = Event::Wheel {
-            pos,
-            delta: Point::new(0.0, 10.0),
-        };
-        let wide = |seq: u64| FrameMeta {
-            css_width: WIDE_CSS.0,
-            css_height: WIDE_CSS.1,
-            ..meta(seq, None)
-        };
-        bench.press(pos);
-        bench.release(pos);
+        bench.click(pos);
         bench.press(pos);
         bench.move_to(pos);
-        bench.send(wheel.clone());
-        bench.preview.receive(Ok((wide(2), picture())));
-        assert_eq!(inputs(&bench.write("a")).len(), 1);
+        bench.wheel(pos);
+        bench.preview.receive(Ok((wide(2, None), picture())));
+        bench.settle();
         assert_eq!(bench.wait(0.02), []);
+        bench.move_to(pos);
+        assert_eq!(bench.wait(0.02), []);
+        assert_eq!(bench.release(pos), []);
+        assert_eq!(bench.write("a"), []);
 
         bench.move_to(pos);
-        bench.send(wheel.clone());
-        bench.preview.receive(Ok((wide(3), picture())));
+        bench.wheel(pos);
+        bench.preview.receive(Ok((wide(3, None), picture())));
         bench.settle();
         let events = inputs(&bench.wait(0.02));
         let [
@@ -3092,15 +3010,17 @@ mod tests {
         near((x, y), (300.0, 120.0));
         near((wheel_x, wheel_y), (300.0, 120.0));
         near((0.0, dy), (0.0, -40.0));
-        assert_eq!(held, Some(MouseButton::Left));
-        let events = inputs(&bench.release(pos));
-        let [InputEvent::Release { x, y, count, .. }] = events[..] else {
+        assert_eq!(held, None);
+        let events = inputs(&bench.click(pos));
+        let [
+            InputEvent::Press { count: 1, .. },
+            InputEvent::Release { x, y, count: 1, .. },
+        ] = events[..]
+        else {
             panic!("{events:?}");
         };
         near((x, y), (300.0, 120.0));
-        assert_eq!(count, 2);
-        let events = inputs(&bench.press(pos));
-        assert!(matches!(events[..], [InputEvent::Press { count: 1, .. }]));
+        assert_eq!(inputs(&bench.write("a")).len(), 1);
     }
 
     #[test]
@@ -3132,21 +3052,13 @@ mod tests {
     }
 
     #[test]
-    fn a_button_is_released_where_it_was_last_seen_before_the_next_scale_is_placed() {
+    fn a_button_is_not_released_at_the_next_scale_even_before_it_is_placed() {
         let mut bench = Bench::browsing();
         let pos = bench.at(150.0, 60.0);
         bench.press(pos);
-        let wide = FrameMeta {
-            css_width: WIDE_CSS.0,
-            css_height: WIDE_CSS.1,
-            ..meta(2, None)
-        };
-        bench.preview.receive(Ok((wide, picture())));
-        let events = inputs(&bench.release(pos));
-        let [InputEvent::Release { x, y, .. }] = events[..] else {
-            panic!("{events:?}");
-        };
-        near((x, y), (150.0, 60.0));
+        bench.preview.receive(Ok((wide(2, None), picture())));
+        assert_eq!(bench.release(pos), []);
+        assert_eq!(bench.click_counts(pos), [1, 1]);
     }
 
     #[test]
@@ -3236,13 +3148,11 @@ mod tests {
 
     #[test]
     fn what_was_begun_before_input_ended_does_not_reach_the_page_that_takes_it_again() {
-        type Act = fn(&mut Bench, Point) -> Vec<Action>;
         let begin_text: Act = |bench, _| {
             bench.focus_page();
             bench.compose("にほん")
         };
         let press: Act = |bench, pos| bench.press(pos);
-        let release: Act = |bench, pos| bench.release(pos);
         let next_frame: Act = |bench, _| bench.wait(0.1);
         let acts: [(&str, Act, Act); 9] = [
             ("click", |bench, pos| bench.click(pos), |_, _| Vec::new()),
@@ -3254,14 +3164,14 @@ mod tests {
             }),
             ("move", |bench, pos| bench.move_to(pos), next_frame),
             ("wheel", |bench, pos| bench.wheel(pos), next_frame),
-            ("press", press, release),
+            ("press", press, |bench, pos| bench.release(pos)),
             (
                 "drag",
                 |bench, pos| {
                     bench.press(pos);
                     bench.move_to(Point::new(pos.x + 20.0, pos.y))
                 },
-                release,
+                |bench, pos| bench.release(pos),
             ),
             ("capture", press, |bench, _| {
                 bench.tree.set_hidden(bench.preview.area, true);
@@ -3290,13 +3200,7 @@ mod tests {
                 begin(&mut bench, pos);
                 bench.end_input(end);
                 bench.resume_input(end);
-                let sent = inputs(&finish(&mut bench, pos)).len();
-                let expected = match (end, name) {
-                    (InputEnd::Scale, "press" | "drag" | "capture") => 1,
-                    (InputEnd::Scale, "focus") => 2,
-                    _ => 0,
-                };
-                assert_eq!(sent, expected, "{end:?} {name}");
+                assert_eq!(finish(&mut bench, pos), [], "{end:?} {name}");
                 assert_eq!(bench.click_counts(pos), [1, 1], "{end:?} {name}");
             }
         }
@@ -3331,10 +3235,7 @@ mod tests {
             bench.end_input(end);
             assert_eq!(bench.tree.text_input_area(), None, "{end:?}");
             assert!(!bench.hint().contains("変換中"), "{end:?}");
-            if end == InputEnd::Scale {
-                bench.compose("");
-                bench.wait(0.02);
-            } else {
+            if end != InputEnd::Scale {
                 bench.focus_page();
                 assert_eq!(bench.tree.text_input_area(), None, "{end:?}");
                 bench.compose("あ");

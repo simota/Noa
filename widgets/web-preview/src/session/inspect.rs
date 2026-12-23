@@ -94,7 +94,9 @@ const OWNER_OF_PSEUDO: &str =
     "function () { return this.element ?? this.parentElement ?? this.parentNode; }";
 
 const HOLD: &str = r#"function () {
-  const { held, closed } = (globalThis[Symbol.for('kept')] ??= { held: [], closed: [] });
+  const { held, animations, closed } = (globalThis[Symbol.for('kept')] ??= {
+    held: [], animations: [], closed: [],
+  });
   const start = this.document ?? this;
   if (start !== document) closed.push(start);
   const roots = [start];
@@ -114,11 +116,18 @@ const HOLD: &str = r#"function () {
       const isMoving = animation.playState === 'running' && rate !== 0;
       if (isMoving && animation.timeline instanceof DocumentTimeline) {
         animation.playbackRate = 0;
+        animations.push(animation);
         held.push(() => { animation.playbackRate = rate; });
       }
     }
   }
   return size;
+}"#;
+
+const SHOW_HELD_PLACES: &str = r#"function () {
+  const { animations } = globalThis[Symbol.for('kept')];
+  for (const animation of animations) animation.currentTime += 0.001;
+  return animations.length > 0;
 }"#;
 
 const LET_GO: &str = r#"function () {
@@ -716,6 +725,14 @@ impl Spot {
     }
 }
 
+async fn show_held_places(frames: &[HeldFrame]) -> Result<bool> {
+    let mut is_any_held = false;
+    for HeldFrame { look, world, .. } in frames {
+        is_any_held |= look.run(SHOW_HELD_PLACES, On::World(world)).await? == true;
+    }
+    Ok(is_any_held)
+}
+
 async fn scrolled_elements(frames: &[HeldFrame]) -> Result<Vec<Value>> {
     let mut scrolled = Vec::new();
     for HeldFrame { look, world, .. } in frames {
@@ -825,6 +842,11 @@ pub(super) fn hold_and_take_a_picture(held: Held, children: Vec<String>) -> Inqu
                 frames.extend(inner);
                 held_sessions.push(session);
             }
+        }
+        if show_held_places(&frames).await? {
+            page.call("Page.captureScreenshot", json!({"format": "png"}))
+                .await?;
+            show_held_places(&frames).await?;
         }
         let mut scrolled = scrolled_elements(&frames).await?;
         loop {

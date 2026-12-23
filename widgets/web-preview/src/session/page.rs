@@ -3604,6 +3604,12 @@ mod tests {
                 bench.load();
                 bench.settle();
                 assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
+                drop(bench.open(THIRD));
+                bench.navigated(3, json!({"errorText": "net::ERR_ABORTED"}));
+                assert_eq!(bench.left_for_blank(), 1);
+                assert!(
+                    matches!(bench.shows(), (THIRD, Load::Failed { reason }) if reason.contains("ERR_ABORTED"))
+                );
             }
         }
     }
@@ -4343,6 +4349,7 @@ mod tests {
                 "DOM.getDocument",
                 "Runtime.releaseObjectGroup",
                 "Runtime.callFunctionOn",
+                "Runtime.callFunctionOn",
                 "Page.getLayoutMetrics",
                 "Page.captureScreenshot",
                 "Runtime.callFunctionOn"
@@ -4645,6 +4652,7 @@ mod tests {
                 _ if function.contains("held.push") => "hold",
                 _ if function.contains("delete globalThis") => "let go",
                 _ if function.contains("scrollLeft") => "scrolled",
+                _ if function.contains("animations.length") => "shown",
                 _ => return None,
             };
             Some((name, call.params["executionContextId"].clone()))
@@ -4772,6 +4780,47 @@ mod tests {
         stage.ask(Request::Inspect { target }).unwrap();
         let looked = stage.browser.cdp.calls_of("DOM.getNodeForLocation");
         assert_eq!(looked[0].params["y"], 301);
+    }
+
+    #[test]
+    fn a_held_animation_is_shown_where_it_stands_before_the_picture_is_taken() {
+        for (is_any_held, expected, taken) in [
+            (
+                true,
+                ["hold", "shown", "shown", "scrolled", "scrolled"].as_slice(),
+                2,
+            ),
+            (false, &["hold", "shown", "scrolled", "scrolled"], 1),
+        ] {
+            let stage = Stage::opened();
+            stage
+                .browser
+                .cdp
+                .answer_with("Runtime.callFunctionOn", move |call| {
+                    let function = call.params["functionDeclaration"].as_str().unwrap();
+                    let value = function
+                        .contains("animations.length")
+                        .then_some(is_any_held);
+                    Ok(json!({"result": {"value": value}}))
+                });
+            let mut pictures = [png(100, 50), png(200, 50)].into_iter();
+            let mut last = Value::Null;
+            stage
+                .browser
+                .cdp
+                .answer_with("Page.captureScreenshot", move |_| {
+                    if let Some(picture) = pictures.next() {
+                        last = json!({"data": STANDARD.encode(picture)});
+                    }
+                    Ok(last.clone())
+                });
+            let mut frozen = None;
+            let calls = stage.calls_during(|| frozen = Some(stage.freeze()));
+            let done: Vec<&str> = functions(&calls).iter().map(|(what, _)| *what).collect();
+            assert_eq!(done, expected);
+            let shown = std::fs::read(frozen.unwrap().path).unwrap();
+            assert_eq!(shown, png(100 * taken, 50));
+        }
     }
 
     #[test]

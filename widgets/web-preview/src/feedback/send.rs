@@ -324,10 +324,16 @@ type EmptyScreen = &'static [Part];
 enum Part {
     Blank,
     Edge,
-    Input { sign: char, may_be_bare: bool },
+    Input {
+        sign: char,
+        may_be_bare: bool,
+    },
     StatusLine,
     ClaudeMode,
-    Footer(&'static str),
+    Footer {
+        text: &'static str,
+        more_after: Option<&'static str>,
+    },
 }
 
 const NAME: &str = "{name}";
@@ -361,8 +367,14 @@ const CODEX: &[EmptyScreen] = &[&[
         may_be_bare: false,
     },
     Part::Blank,
-    Part::Footer("  {name} {name} · {name} · Context {percent} left"),
-    Part::Footer("  ← for agents · ? for shortcuts"),
+    Part::Footer {
+        text: "  {name} {name} · {name} · Context {percent} left",
+        more_after: Some(" · "),
+    },
+    Part::Footer {
+        text: "  ← for agents · ? for shortcuts",
+        more_after: Some("  "),
+    },
 ]];
 const AGY: &[EmptyScreen] = &[&[
     Part::Edge,
@@ -371,7 +383,10 @@ const AGY: &[EmptyScreen] = &[&[
         may_be_bare: false,
     },
     Part::Edge,
-    Part::Footer("♊ Idle {name}"),
+    Part::Footer {
+        text: "♊ Idle {name}",
+        more_after: None,
+    },
 ]];
 
 fn empty_screens(agent: &str) -> &'static [EmptyScreen] {
@@ -452,7 +467,7 @@ impl Part {
                 .is_some_and(|input| may_be_bare || !input.is_blank()),
             Self::StatusLine => !line.is_edge(),
             Self::ClaudeMode => line.is_claude_mode(),
-            Self::Footer(footer) => line.is_footer(footer),
+            Self::Footer { text, more_after } => line.is_footer(text, more_after),
         }
     }
 
@@ -464,9 +479,11 @@ impl Part {
     fn input_of(self, line: &Line) -> Option<Line> {
         match self {
             Self::Input { sign, .. } => line.after_sign(sign),
-            Self::Blank | Self::Edge | Self::StatusLine | Self::ClaudeMode | Self::Footer(_) => {
-                None
-            }
+            Self::Blank
+            | Self::Edge
+            | Self::StatusLine
+            | Self::ClaudeMode
+            | Self::Footer { .. } => None,
         }
     }
 }
@@ -500,11 +517,16 @@ impl Line {
         text.chars().count() >= SHORTEST_EDGE && text.chars().all(|character| character == '─')
     }
 
-    fn is_footer(&self, footer: &str) -> bool {
+    fn is_footer(&self, footer: &str, more_after: Option<&str>) -> bool {
         let text = self.text();
-        let words: Vec<&str> = text.split(' ').collect();
         let expected: Vec<&str> = footer.split(' ').collect();
-        words.len() == expected.len()
+        let end = text
+            .match_indices(' ')
+            .nth(expected.len() - 1)
+            .map_or(text.len(), |(at, _)| at);
+        let (drawn, more) = text.split_at(end);
+        let words: Vec<&str> = drawn.split(' ').collect();
+        let is_drawn = words.len() == expected.len()
             && words
                 .iter()
                 .zip(expected)
@@ -512,7 +534,8 @@ impl Line {
                     NAME => is_name(word),
                     PERCENT => word.strip_suffix('%').is_some_and(is_number),
                     _ => *word == expected,
-                })
+                });
+        is_drawn && (more.is_empty() || more_after.is_some_and(|gap| more.starts_with(gap)))
     }
 
     fn is_claude_mode(&self) -> bool {
@@ -916,6 +939,16 @@ mod tests {
             rows.push(self.mode);
             rows
         }
+    }
+
+    const CODEX_INPUT: usize = 1;
+    const CODEX_MODEL_ROW: usize = 3;
+    const CODEX_KEYS_ROW: usize = 4;
+
+    fn codex_sample_typed(text: &str, faint: bool) -> Vec<Row> {
+        let mut rows = sample("codex");
+        rows[CODEX_INPUT].spans[2] = row(&[(text, faint)]).spans.remove(0);
+        rows
     }
 
     fn panel(state: Option<&str>) -> Panel {
@@ -1830,6 +1863,55 @@ mod tests {
     fn the_visual_modes_of_vim_get_nothing() {
         refuses_the_vim_mode("VISUAL");
         refuses_the_vim_mode("VISUAL LINE");
+    }
+
+    #[test]
+    fn the_sample_of_codex_takes_the_prompt() {
+        takes_the_prompt("codex", sample("codex"));
+    }
+
+    #[test]
+    fn codex_without_a_thread_name_or_a_warning_takes_the_prompt() {
+        let mut unnamed = sample("codex");
+        unnamed[CODEX_MODEL_ROW].spans.truncate(6);
+        takes_the_prompt("codex", unnamed.clone());
+        unnamed[CODEX_KEYS_ROW].spans.truncate(5);
+        takes_the_prompt("codex", unnamed);
+    }
+
+    #[test]
+    fn a_text_typed_into_the_sample_of_codex_is_a_draft() {
+        refuses("codex", codex_sample_typed("途中の文", false), DRAFT);
+    }
+
+    #[test]
+    fn a_faint_pasted_text_in_the_sample_of_codex_is_a_draft() {
+        refuses("codex", codex_sample_typed(PASTED_TEXT, true), DRAFT);
+    }
+
+    #[test]
+    fn a_model_row_of_codex_that_goes_on_without_its_separator_is_unsure() {
+        for separator in ["", " ", "  ", "·", " ·", "· ", " - ", "\u{a0}·\u{a0}"] {
+            let mut rows = sample("codex");
+            let spans = &mut rows[CODEX_MODEL_ROW].spans;
+            assert_eq!(spans[6].text, " · ");
+            spans[6].text = separator.into();
+            refuses("codex", rows, UNSURE);
+        }
+        let mut nameless = sample("codex");
+        nameless[CODEX_MODEL_ROW].spans.remove(7);
+        refuses("codex", nameless, UNSURE);
+    }
+
+    #[test]
+    fn a_keys_row_of_codex_that_goes_on_without_its_separator_is_unsure() {
+        for separator in ["", " ", " · ", "\u{a0}\u{a0}"] {
+            let mut rows = sample("codex");
+            let spans = &mut rows[CODEX_KEYS_ROW].spans;
+            assert_eq!(spans[5].text.trim(), "");
+            spans[5].text = separator.into();
+            refuses("codex", rows, UNSURE);
+        }
     }
 
     #[test]

@@ -221,6 +221,7 @@ fn typed(text: &str, held: Modifiers) -> InputEvent {
 #[derive(Default)]
 struct PageArea {
     annotating: bool,
+    live: bool,
     uploaded: Option<(ImageId, Rect)>,
     moved: Option<(Point, Mods)>,
     wheeled: Option<(Point, Point, Mods)>,
@@ -229,6 +230,15 @@ struct PageArea {
 }
 
 impl PageArea {
+    fn serve(&mut self, annotating: bool, live: bool) {
+        if (self.annotating, self.live) != (annotating, live) {
+            self.annotating = annotating;
+            self.live = live;
+            self.moved = None;
+            self.wheeled = None;
+        }
+    }
+
     fn flush(&mut self, cx: &mut EventCx) {
         if let Some((pos, mods)) = self.moved.take() {
             cx.emit(PageInput::Moved { pos, mods });
@@ -288,6 +298,7 @@ impl Widget for PageArea {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) {
         match event {
+            Event::PointerMove { .. } if !self.annotating && !self.live => cx.set_handled(),
             Event::PointerMove { pos } => {
                 self.moved = Some((*pos, mods(cx.modifiers())));
                 cx.request_animation_frame();
@@ -326,6 +337,7 @@ impl Widget for PageArea {
                 self.flush(cx);
                 cx.emit(PageInput::Left);
             }
+            Event::Wheel { .. } if !self.live => cx.set_handled(),
             Event::Wheel { pos, delta } => {
                 let before = self.wheeled.map_or(Point::default(), |(_, sum, _)| sum);
                 let sum = Point::new(before.x + delta.x, before.y + delta.y);
@@ -717,6 +729,14 @@ impl Preview {
         (viewport.width.into(), viewport.height.into())
     }
 
+    fn takes_input(&self, state: &UiState) -> bool {
+        is_live(state)
+            && self
+                .picture
+                .as_ref()
+                .is_some_and(|picture| picture.meta.frozen.is_none())
+    }
+
     fn page_is_the_picture(&self, state: &UiState) -> bool {
         let frozen = state.view.as_ref().and_then(|view| view.frozen.as_ref());
         frozen.map(|frozen| frozen.id) == self.frozen_frame()
@@ -843,7 +863,7 @@ impl Preview {
                 self.held.clear();
                 self.mark(page_input, tree, state)
             }
-            _ if is_live(state) && self.frozen_frame().is_none() => self.forward(page_input),
+            _ if self.takes_input(state) => self.forward(page_input),
             _ => {
                 self.held.clear();
                 Vec::new()
@@ -1464,7 +1484,8 @@ impl Panel for Preview {
         let hint = self.hint(tree, state);
         say(tree, self.hint, &hint);
         let annotating = state.mode == Mode::Annotate;
-        tree.update::<PageArea, _>(self.area, |area, _| area.annotating = annotating);
+        let live = self.takes_input(state);
+        tree.update::<PageArea, _>(self.area, |area, _| area.serve(annotating, live));
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -2249,6 +2270,32 @@ mod tests {
             [InputEvent::Press { .. }, InputEvent::Release { .. }]
         ));
         assert!(bench.guidance().contains("届きます"));
+    }
+
+    #[test]
+    fn what_was_done_on_a_frozen_picture_does_not_reach_the_live_page() {
+        let mut bench = Bench::annotating(1);
+        let wheel = Event::Wheel {
+            pos: bench.at(50.0, 60.0),
+            delta: Point::new(0.0, 10.0),
+        };
+        for mode in [Mode::Annotate, Mode::Browse] {
+            bench.state.mode = mode;
+            bench.view().frozen = (mode == Mode::Annotate).then(|| frozen(1));
+            bench.receive(Some(1));
+            bench.move_to(bench.at(40.0, 60.0));
+            bench.send(wheel.clone());
+            bench.state.mode = Mode::Browse;
+            bench.view().frozen = None;
+            bench.receive(None);
+            assert_eq!(bench.wait(0.02), [], "{mode:?}");
+        }
+        bench.send(wheel);
+        let events = inputs(&bench.wait(0.02));
+        let [InputEvent::Wheel { dy, .. }] = events[..] else {
+            panic!("{events:?}");
+        };
+        near((0.0, dy), (0.0, -20.0));
     }
 
     #[test]

@@ -26,6 +26,8 @@ const JPEG_QUALITY: u32 = 80;
 const MAX_CLICKS: u32 = 3;
 const MAX_JOBS: usize = 256;
 const MAX_LOADERS: usize = 64;
+const OVERTAKEN: &str =
+    "先に開いた別のページに置き換わったため、このアドレスを表示できませんでした";
 const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
 const BLANK: &str = "about:blank";
 
@@ -214,12 +216,23 @@ struct HistoryView {
     stale: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Shown,
+    Failed,
+}
+
 #[derive(Default)]
 struct Awaited {
     loader: Option<String>,
-    has_failed: bool,
+    ending: Option<Ending>,
     committed: VecDeque<String>,
     newest: Option<Value>,
+}
+
+enum Arrival {
+    Page(Value),
+    Overtaken(Value),
 }
 
 struct Navigation {
@@ -237,6 +250,10 @@ fn remember(loaders: &mut VecDeque<String>, loader: &str) {
         loaders.pop_front();
     }
     loaders.push_back(loader.to_owned());
+}
+
+fn loader_in(commit: &Value) -> &str {
+    text_of(&commit["frame"], "loaderId")
 }
 
 fn is_restored(commit: &Value) -> bool {
@@ -265,7 +282,7 @@ impl Navigation {
         }
         self.awaited = Some(Awaited {
             loader: None,
-            has_failed: false,
+            ending: None,
             ..before
         });
         self.request
@@ -274,7 +291,7 @@ impl Navigation {
     fn is_unanswered(&self) -> bool {
         self.awaited
             .as_ref()
-            .is_some_and(|awaited| awaited.loader.is_none() && !awaited.has_failed)
+            .is_some_and(|awaited| awaited.loader.is_none() && awaited.ending.is_none())
     }
 
     fn is_shown(&self) -> bool {
@@ -282,7 +299,9 @@ impl Navigation {
     }
 
     fn has_failed(&self) -> bool {
-        self.awaited.as_ref().is_some_and(|a| a.has_failed)
+        self.awaited
+            .as_ref()
+            .is_some_and(|awaited| awaited.ending == Some(Ending::Failed))
     }
 
     fn on_start(&mut self) {
@@ -290,22 +309,20 @@ impl Navigation {
         self.is_loaded = false;
     }
 
-    fn on_commit(&mut self, commit: Value) -> Option<Value> {
+    fn on_commit(&mut self, commit: Value) -> Option<Arrival> {
         self.on_start();
         self.is_loaded = is_restored(&commit);
         self.has_document_loaded = self.is_loaded;
-        let Some(awaited) = &mut self.awaited else {
-            return Some(commit);
-        };
-        remember(
-            &mut awaited.committed,
-            text_of(&commit["frame"], "loaderId"),
-        );
+        let awaited = self.awaited.get_or_insert_with(|| Awaited {
+            ending: Some(Ending::Shown),
+            ..Default::default()
+        });
+        remember(&mut awaited.committed, loader_in(&commit));
         awaited.newest = Some(commit);
         self.arrived()
     }
 
-    fn on_answer(&mut self, request: u64, loader: Option<&str>) -> Option<Value> {
+    fn on_answer(&mut self, request: u64, loader: Option<&str>) -> Option<Arrival> {
         self.unanswered -= 1;
         if let Some(loader) = loader {
             if request != self.request {
@@ -317,23 +334,29 @@ impl Navigation {
         self.arrived()
     }
 
-    fn arrived(&mut self) -> Option<Value> {
-        let awaited = self.awaited.as_ref()?;
-        let is_here = awaited
-            .loader
-            .as_ref()
-            .is_some_and(|loader| awaited.committed.contains(loader));
-        let has_moved_on = awaited.has_failed
-            && self.unanswered == 0
-            && awaited.newest.as_ref().is_some_and(|commit| {
-                let loader = text_of(&commit["frame"], "loaderId");
-                let is_replaced = self.replaced.iter().any(|replaced| replaced == loader);
-                (is_restored(commit) || !is_replaced) && !is_blank(&committed_url(commit))
-            });
-        if is_here || has_moved_on {
-            return self.stop_waiting();
+    fn arrived(&mut self) -> Option<Arrival> {
+        let awaited = self.awaited.as_mut()?;
+        let commit = awaited.newest.as_ref()?;
+        let newest = loader_in(commit);
+        let own = awaited.loader.as_ref();
+        if awaited.ending.is_none() && !own.is_some_and(|own| awaited.committed.contains(own)) {
+            return None;
         }
-        None
+        let has_failed = awaited.ending == Some(Ending::Failed);
+        if !is_restored(commit) && self.replaced.iter().any(|replaced| replaced == newest) {
+            if has_failed {
+                return None;
+            }
+            awaited.ending = Some(Ending::Failed);
+            return awaited.newest.take().map(Arrival::Overtaken);
+        }
+        let is_own = own.is_some_and(|own| own == newest);
+        let is_of_the_page = is_restored(commit) || self.unanswered == 0;
+        let is_ignored = has_failed && is_blank(&committed_url(commit));
+        if !is_own && (is_ignored || !is_of_the_page) {
+            return None;
+        }
+        self.stop_waiting().map(Arrival::Page)
     }
 
     fn stop_waiting(&mut self) -> Option<Value> {
@@ -343,15 +366,16 @@ impl Navigation {
     fn on_failure(&mut self, request: u64) -> Option<Value> {
         let is_newest = request == self.request;
         let awaited = self.awaited.as_mut().filter(|_| is_newest)?;
-        awaited.has_failed = true;
+        awaited.ending = Some(Ending::Failed);
         awaited.newest.take()
     }
 
     fn on_address(&mut self, url: &str) -> bool {
+        let has_failed = self.has_failed();
         let Some(awaited) = &mut self.awaited else {
             return true;
         };
-        if awaited.has_failed && self.unanswered == 0 && self.has_document_loaded {
+        if has_failed && self.unanswered == 0 && self.has_document_loaded {
             self.awaited = None;
             return true;
         }
@@ -1576,10 +1600,8 @@ impl Page {
             Ok(answer) => answer["loaderId"].as_str(),
             Err(_) => None,
         };
-        let arrived = self.navigation.on_answer(request, loader);
-        if let Some(commit) = &arrived {
-            self.show_commit(state, commit);
-        }
+        let arrival = self.navigation.on_answer(request, loader);
+        self.show_arrival(state, arrival);
         if request != self.navigation.request {
             return;
         }
@@ -1590,7 +1612,7 @@ impl Page {
         };
         let failed = match answer {
             Ok(answer) => match text_of(&answer, "errorText") {
-                "" => None,
+                "" => self.navigation.has_failed().then(|| OVERTAKEN.to_owned()),
                 _ if answer["isDownload"] == true => {
                     Some("ダウンロードは許可していないため、開けませんでした".to_owned())
                 }
@@ -1786,11 +1808,37 @@ impl Page {
         text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.release(state, "ページが別のアドレスへ移動しました");
         self.stop_looking("ページが別のアドレスへ移動したため、要素を調べられませんでした");
-        match self.navigation.on_commit(params.clone()) {
-            Some(commit) => self.show_commit(state, &commit),
-            None if !self.navigation.has_failed() => {}
-            None if self.is_refused(state, params) => self.show_commit(state, params),
-            None => self.show_history(),
+        let arrival = self.navigation.on_commit(params.clone());
+        if arrival.is_some() {
+            return self.show_arrival(state, arrival);
+        }
+        if self.navigation.has_failed() {
+            self.keep_failure(state, params);
+        } else if state.load == Load::Loaded {
+            state.load = Load::Loading;
+        }
+    }
+
+    fn show_arrival(&mut self, state: &mut State, arrival: Option<Arrival>) {
+        match arrival {
+            Some(Arrival::Page(commit)) => self.show_commit(state, &commit),
+            Some(Arrival::Overtaken(commit)) => {
+                if !matches!(state.load, Load::Failed { .. }) {
+                    state.load = Load::Failed {
+                        reason: OVERTAKEN.to_owned(),
+                    };
+                }
+                self.keep_failure(state, &commit);
+            }
+            None => {}
+        }
+    }
+
+    fn keep_failure(&mut self, state: &mut State, commit: &Value) {
+        if self.is_refused(state, commit) {
+            self.show_commit(state, commit);
+        } else {
+            self.show_history();
         }
     }
 
@@ -3247,6 +3295,137 @@ mod tests {
             }
         });
         assert_eq!(tried, 2 * 2520);
+    }
+
+    #[test]
+    fn in_every_order_an_older_page_that_commits_last_is_never_the_page_opened() {
+        enum Event {
+            Commit(&'static str),
+            Load,
+        }
+        use Event::{Commit, Load as Loaded};
+        let mut tried = 0;
+        for events in [
+            vec![Commit(SECOND), Commit(FIRST), Loaded],
+            vec![Commit(SECOND), Loaded, Commit(FIRST), Loaded],
+            vec![Commit(FIRST), Commit(SECOND), Commit(FIRST), Loaded],
+        ] {
+            orders(
+                &mut [1, 1, events.len(), 3],
+                &mut Vec::new(),
+                &mut |order| {
+                    tried += 1;
+                    let mut bench = Bench::new();
+                    let (older, newer) = (bench.open(FIRST), bench.open(SECOND));
+                    let mut left = events.iter();
+                    let mut is_second_there = false;
+                    for &track in order {
+                        match track {
+                            0 | 1 => {
+                                let loader = loader_of([FIRST, SECOND][track]);
+                                bench.navigated(track, json!({"loaderId": loader}));
+                            }
+                            2 => match left.next() {
+                                Some(Commit(url)) => {
+                                    is_second_there = *url == SECOND;
+                                    bench.commit(url);
+                                }
+                                _ => bench.load(),
+                            },
+                            _ => {
+                                bench.answer_a_history();
+                            }
+                        }
+                        let (url, load) = bench.shows();
+                        assert_eq!(url, SECOND, "{order:?}");
+                        assert!(is_second_there || *load != Load::Loaded, "{order:?}");
+                        assert_ne!(bench.state.title, FIRST, "{order:?}");
+                        match newer.try_recv() {
+                            Ok(Ok(replied)) => {
+                                let Reply::Session(view) = replied.reply else {
+                                    panic!("no session")
+                                };
+                                assert_eq!(view.url, SECOND, "{order:?}");
+                                assert!(is_second_there || view.load == Load::Loading);
+                            }
+                            Ok(Err(error)) => assert_eq!(error.code, ErrorCode::LoadFailed),
+                            Err(_) => {}
+                        }
+                    }
+                    bench.settle();
+                    assert!(matches!(bench.shows(), (SECOND, Load::Failed { .. })));
+                    let replied = older.try_recv().unwrap();
+                    assert_eq!(replied.unwrap_err().code, ErrorCode::Conflict);
+
+                    bench.commit(THIRD);
+                    bench.load();
+                    bench.settle();
+                    assert_eq!(bench.shows(), (THIRD, &Load::Loaded), "{order:?}");
+                },
+            );
+        }
+        assert_eq!(tried, 1_120 + 2_520 + 2_520);
+    }
+
+    #[test]
+    fn a_newer_open_answered_after_an_older_page_took_its_place_is_told_so() {
+        let mut bench = Bench::new();
+        let (older, newer) = (bench.open(FIRST), bench.open(SECOND));
+        assert!(older.try_recv().unwrap().is_err());
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        bench.commit(SECOND);
+        bench.commit(FIRST);
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        bench.navigated(1, json!({"loaderId": loader_of(SECOND)}));
+        let error = newer.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::LoadFailed);
+        bench.settle();
+        let reason = error.message;
+        assert_eq!(bench.shows(), (SECOND, &Load::Failed { reason }));
+    }
+
+    #[test]
+    fn an_older_page_with_a_refused_address_is_left_also_when_it_commits_last() {
+        let mut bench = Bench::new();
+        drop((bench.open(FIRST), bench.open(SECOND)));
+        for (number, url) in [FIRST, SECOND].into_iter().enumerate() {
+            bench.navigated(number, json!({"loaderId": loader_of(url)}));
+        }
+        bench.commit(SECOND);
+        assert_eq!(bench.left_for_blank(), 0);
+        bench.emit(
+            "Page.frameNavigated",
+            json!({"frame": {"id": "main", "loaderId": loader_of(FIRST), "url": BLOB}}),
+        );
+        assert_eq!(bench.left_for_blank(), 1);
+        assert!(
+            matches!(bench.shows(), (SECOND, Load::Failed { reason }) if reason.contains("blob:"))
+        );
+    }
+
+    #[test]
+    fn a_page_that_moves_on_is_shown_once_every_older_open_is_answered() {
+        for is_loaded_before in [true, false] {
+            let mut bench = Bench::new();
+            drop((bench.open(FIRST), bench.open(SECOND)));
+            bench.navigated(1, json!({"loaderId": loader_of(SECOND)}));
+            bench.commit(SECOND);
+            if is_loaded_before {
+                bench.load();
+                bench.settle();
+                assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
+            }
+            bench.commit(THIRD);
+            bench.load();
+            bench.settle();
+            assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+            bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+            bench.settle();
+            assert_eq!(bench.shows(), (THIRD, &Load::Loaded));
+            assert_eq!(bench.state.title, THIRD);
+        }
     }
 
     #[test]

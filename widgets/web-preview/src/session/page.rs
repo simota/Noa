@@ -50,6 +50,13 @@ pub(super) fn reply(answer: Answers, result: Result<Answer>) {
     let _ = answer.send(result);
 }
 
+fn refuse(state: &mut State, answer: Option<Answers>, error: Error) {
+    match answer {
+        Some(answer) => reply(answer, Err(error)),
+        None => state.recorder.note(Level::Error, &error.message),
+    }
+}
+
 pub(super) fn plain(reply: Reply) -> Answer {
     Answer {
         reply,
@@ -105,6 +112,8 @@ enum WhenLate {
     ShowSession,
 }
 
+struct Place;
+
 struct Job {
     answer: Option<Answers>,
     outcome: Reply,
@@ -141,7 +150,7 @@ enum Then {
     Submit,
     CaptureAll,
     Captured,
-    Picture(u64, PictureStep),
+    Picture(PictureStep),
     Resized(Viewport),
     Woken(u64, WakeStep),
 }
@@ -154,7 +163,8 @@ struct Step {
 struct Freezing {
     answer: Answers,
     until: Instant,
-    taking: Option<u64>,
+    job: u64,
+    is_taking: bool,
 }
 
 enum WakeStep {
@@ -493,7 +503,20 @@ impl Page {
         self.send_to(session, method, params, step);
     }
 
-    fn begin(&mut self, answer: Option<Answers>, changes_page: bool, when_late: WhenLate) -> u64 {
+    fn reserve<const JOBS: usize>(&self) -> Result<[Place; JOBS]> {
+        if self.jobs.len() + JOBS > MAX_JOBS {
+            return Err(unavailable("ページが前の操作にまだ応答していません"));
+        }
+        Ok([const { Place }; JOBS])
+    }
+
+    fn begin(
+        &mut self,
+        _place: Place,
+        answer: Option<Answers>,
+        changes_page: bool,
+        when_late: WhenLate,
+    ) -> u64 {
         let job = self.number();
         let wait = match when_late {
             WhenLate::ShowSession => self.limits.commit,
@@ -534,32 +557,17 @@ impl Page {
     }
 
     pub(super) fn request(&mut self, state: &mut State, request: Request, answer: Answers) {
-        let needs_no_job = matches!(
-            request,
-            Request::Freeze | Request::Unfreeze | Request::Inspect { .. }
-        );
-        if self.jobs.len() >= MAX_JOBS && !needs_no_job {
-            return reply(
-                answer,
-                Err(unavailable("ページが前の操作にまだ応答していません")),
-            );
-        }
-        let job = match request {
-            Request::Input { .. }
-            | Request::Click { .. }
-            | Request::Type { .. }
-            | Request::Evaluate { .. } => {
-                let job = self.begin(Some(answer), true, WhenLate::NotStarted);
-                self.waiting.push_back((job, request));
-                return self.start_waiting();
+        match request {
+            Request::Unfreeze => {
+                self.release(state, "注釈モードを終了しました");
+                return reply(answer, Ok(plain(Reply::Done)));
             }
             Request::History {
                 step: HistoryStep::Reload,
             } if self.left_for_blank => {
                 let last_address = state.url.clone();
-                return self.open(state, last_address, Some(answer));
+                return self.open(state, last_address, None, Some(answer));
             }
-            Request::History { step } => self.walk(step, answer),
             Request::Inspect { target } => {
                 let element = self.inspect(&target);
                 return reply(
@@ -567,12 +575,24 @@ impl Page {
                     element.map(|element| plain(Reply::Element(Box::new(element)))),
                 );
             }
-            Request::Screenshot { full_page } => self.screenshot(full_page, answer),
-            Request::Freeze => return self.freeze(state, answer),
-            Request::Unfreeze => {
-                self.release(state, "注釈モードを終了しました");
-                return reply(answer, Ok(plain(Reply::Done)));
+            _ => {}
+        }
+        let place = match self.reserve() {
+            Ok([place]) => place,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        let job = match request {
+            Request::Input { .. }
+            | Request::Click { .. }
+            | Request::Type { .. }
+            | Request::Evaluate { .. } => {
+                let job = self.begin(place, Some(answer), true, WhenLate::NotStarted);
+                self.waiting.push_back((job, request));
+                return self.start_waiting();
             }
+            Request::History { step } => self.walk(place, step, answer),
+            Request::Screenshot { full_page } => self.screenshot(place, full_page, answer),
+            Request::Freeze => return self.freeze(place, state, answer),
             other => {
                 return reply(
                     answer,
@@ -677,12 +697,29 @@ impl Page {
         inspect::inspect(self.cdp.as_mut(), &self.session, target)
     }
 
-    pub(super) fn open(&mut self, state: &mut State, url: String, answer: Option<Answers>) {
+    pub(super) fn open(
+        &mut self,
+        state: &mut State,
+        url: String,
+        viewport: Option<Viewport>,
+        answer: Option<Answers>,
+    ) {
+        let place = match viewport.filter(|&wanted| wanted != self.asked_viewport) {
+            Some(viewport) => self.reserve().map(|[for_size, for_page]| {
+                self.resize(for_size, viewport, None);
+                for_page
+            }),
+            None => self.reserve().map(|[for_page]| for_page),
+        };
+        let place = match place {
+            Ok(place) => place,
+            Err(error) => return refuse(state, answer, error),
+        };
         self.stop_acting();
         self.left_for_blank = false;
         state.load = Load::Loading;
         state.url.clone_from(&url);
-        let job = self.begin(answer, true, WhenLate::ShowSession);
+        let job = self.begin(place, answer, true, WhenLate::ShowSession);
         self.navigate(&url, Some(job));
         self.settle(job);
     }
@@ -700,12 +737,24 @@ impl Page {
         );
     }
 
-    pub(super) fn set_viewport(&mut self, viewport: Viewport, answer: Option<Answers>) {
+    pub(super) fn set_viewport(
+        &mut self,
+        state: &mut State,
+        viewport: Viewport,
+        answer: Option<Answers>,
+    ) {
         if self.asked_viewport == viewport && answer.is_none() {
             return;
         }
+        match self.reserve() {
+            Ok([place]) => self.resize(place, viewport, answer),
+            Err(error) => refuse(state, answer, error),
+        }
+    }
+
+    fn resize(&mut self, place: Place, viewport: Viewport, answer: Option<Answers>) {
         self.asked_viewport = viewport;
-        let job = self.begin(answer, true, WhenLate::Unknown);
+        let job = self.begin(place, answer, true, WhenLate::Unknown);
         self.send(
             "Emulation.setDeviceMetricsOverride",
             metrics_of(viewport),
@@ -717,7 +766,7 @@ impl Page {
 
     pub(super) fn keep_viewport(&mut self, state: &mut State) {
         let wanted = std::mem::replace(&mut state.viewport, self.asked_viewport);
-        self.set_viewport(wanted, None);
+        self.set_viewport(state, wanted, None);
     }
 
     fn on_resized(
@@ -746,11 +795,11 @@ impl Page {
         }
     }
 
-    fn walk(&mut self, step: HistoryStep, answer: Answers) -> u64 {
+    fn walk(&mut self, place: Place, step: HistoryStep, answer: Answers) -> u64 {
         if step != HistoryStep::Stop {
             self.stop_acting();
         }
-        let job = self.begin(Some(answer), true, WhenLate::Unknown);
+        let job = self.begin(place, Some(answer), true, WhenLate::Unknown);
         match step {
             HistoryStep::Back | HistoryStep::Forward => self.send(
                 "Page.getNavigationHistory",
@@ -884,8 +933,8 @@ impl Page {
         );
     }
 
-    fn screenshot(&mut self, full_page: bool, answer: Answers) -> u64 {
-        let job = self.begin(Some(answer), full_page, WhenLate::Timeout);
+    fn screenshot(&mut self, place: Place, full_page: bool, answer: Answers) -> u64 {
+        let job = self.begin(place, Some(answer), full_page, WhenLate::Timeout);
         if full_page {
             self.send(
                 "Page.getLayoutMetrics",
@@ -903,48 +952,45 @@ impl Page {
         self.send("Page.captureScreenshot", params, job, then);
     }
 
-    fn freeze(&mut self, state: &mut State, answer: Answers) {
+    fn freeze(&mut self, place: Place, state: &mut State, answer: Answers) {
         self.freezing = Some(Freezing {
             answer,
             until: Instant::now() + self.limits.freeze,
-            taking: None,
+            job: self.begin(place, None, false, WhenLate::Timeout),
+            is_taking: false,
         });
         self.advance_freeze(state);
     }
 
     fn advance_freeze(&mut self, state: &State) {
-        let waits = self.freezing.as_ref().is_some_and(|f| f.taking.is_none());
         let is_changing =
             self.navigation.is_unanswered() || self.jobs.values().any(|job| job.changes_page);
-        if !waits || is_changing {
+        let Some(freezing) = self
+            .freezing
+            .as_mut()
+            .filter(|freezing| !freezing.is_taking && !is_changing)
+        else {
             return;
-        }
-        let number = self.number();
-        if let Some(freezing) = &mut self.freezing {
-            freezing.until = Instant::now() + self.limits.answer;
-            freezing.taking = Some(number);
-        }
+        };
+        freezing.until = Instant::now() + self.limits.answer;
+        freezing.is_taking = true;
+        let job = Some(freezing.job);
         self.waking = None;
         self.follow_watchers(state);
-        self.keep_shown(false, Then::Picture(number, PictureStep::Hidden));
+        self.keep_shown(false, job, Then::Picture(PictureStep::Hidden));
     }
 
-    fn keep_shown(&mut self, enabled: bool, then: Then) {
+    fn keep_shown(&mut self, enabled: bool, job: Option<u64>, then: Then) {
         self.send(
             "Emulation.setFocusEmulationEnabled",
             json!({"enabled": enabled}),
-            None,
+            job,
             then,
         );
     }
 
-    fn set_lifecycle(&mut self, to: &str, then: Then) {
-        self.send(
-            "Page.setWebLifecycleState",
-            json!({"state": to}),
-            None,
-            then,
-        );
+    fn set_lifecycle(&mut self, to: &str, job: Option<u64>, then: Then) {
+        self.send("Page.setWebLifecycleState", json!({"state": to}), job, then);
     }
 
     fn wake(&mut self, until: Instant) {
@@ -955,7 +1001,7 @@ impl Page {
             again: None,
             is_given_up: false,
         });
-        self.set_lifecycle("active", Then::Woken(number, WakeStep::Active));
+        self.set_lifecycle("active", None, Then::Woken(number, WakeStep::Active));
     }
 
     fn on_woken(&mut self, state: &mut State, number: u64, step: WakeStep, answer: Result<Value>) {
@@ -975,7 +1021,9 @@ impl Page {
                 self.give_up_waking(state, &error.message);
             }
             Ok(_) => match step {
-                WakeStep::Active => self.keep_shown(true, Then::Woken(number, WakeStep::Shown)),
+                WakeStep::Active => {
+                    self.keep_shown(true, None, Then::Woken(number, WakeStep::Shown));
+                }
                 WakeStep::Shown => {
                     self.waking = None;
                     self.cast(false);
@@ -997,9 +1045,10 @@ impl Page {
         let Some(freezing) = self.freezing.take() else {
             return;
         };
-        if freezing.taking.is_some() {
+        if freezing.is_taking {
             self.wake(Instant::now() + self.limits.answer);
         }
+        self.settle(freezing.job);
         reply(freezing.answer, Err(error));
     }
 
@@ -1014,11 +1063,12 @@ impl Page {
     fn on_picture(
         &mut self,
         state: &mut State,
-        number: u64,
+        job: u64,
         step: PictureStep,
         answer: Result<Value>,
     ) {
-        if self.freezing.as_ref().and_then(|f| f.taking) != Some(number) {
+        let is_awaited = |freezing: &Freezing| freezing.is_taking && freezing.job == job;
+        if !self.freezing.as_ref().is_some_and(is_awaited) {
             return;
         }
         let answer = match answer {
@@ -1034,21 +1084,20 @@ impl Page {
         };
         match step {
             PictureStep::Hidden => {
-                self.set_lifecycle("frozen", Then::Picture(number, PictureStep::Frozen));
+                self.set_lifecycle("frozen", Some(job), Then::Picture(PictureStep::Frozen));
             }
             PictureStep::Frozen => self.send(
                 "Page.getLayoutMetrics",
                 json!({}),
-                None,
-                Then::Picture(number, PictureStep::Measured),
+                Some(job),
+                Then::Picture(PictureStep::Measured),
             ),
             PictureStep::Measured => {
-                let page_scale = page_scale_in(&answer);
-                self.capture(
-                    json!({"format": "png"}),
-                    None,
-                    Then::Picture(number, PictureStep::Captured { page_scale }),
-                );
+                let captured = PictureStep::Captured {
+                    page_scale: page_scale_in(&answer),
+                };
+                let params = json!({"format": "png"});
+                self.capture(params, Some(job), Then::Picture(captured));
             }
             PictureStep::Captured { page_scale } => {
                 let css_scale = f64::from(state.viewport.scale) * page_scale;
@@ -1067,7 +1116,7 @@ impl Page {
     }
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
-        let taking = self.freezing.as_ref().is_some_and(|f| f.taking.is_some());
+        let taking = self.freezing.as_ref().is_some_and(|f| f.is_taking);
         let is_waking = self.waking.as_ref().is_some_and(|w| !w.is_given_up);
         let is_live = state.frozen.is_none() && !taking && !is_waking;
         self.cast(is_live && !state.watchers.is_empty());
@@ -1141,7 +1190,7 @@ impl Page {
             self.finish(number, result);
         }
         if let Some(freezing) = self.freezing.as_ref().filter(|f| now >= f.until) {
-            let error = if freezing.taking.is_some() {
+            let error = if freezing.is_taking {
                 Error::new(
                     ErrorCode::Timeout,
                     "ページの画像を時間内に取得できませんでした",
@@ -1172,7 +1221,7 @@ impl Page {
             (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
             (Then::Woken(number, step), _) => self.on_woken(state, number, step, answer),
-            (Then::Picture(number, part), _) => self.on_picture(state, number, part, answer),
+            (Then::Picture(part), Some(job)) => self.on_picture(state, job, part, answer),
             (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
             (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
             (then, Some(job)) => match answer {
@@ -1247,7 +1296,7 @@ impl Page {
             | Then::Guarded(_)
             | Then::ShowHistory(_)
             | Then::Navigated(_)
-            | Then::Picture(..)
+            | Then::Picture(_)
             | Then::Resized(_)
             | Then::Woken(..) => {}
         }
@@ -2832,7 +2881,7 @@ mod tests {
         fn open(&mut self, url: &str) -> mpsc::Receiver<Result<Answer>> {
             let (answer, answered) = mpsc::channel();
             self.page
-                .open(&mut self.state, url.to_owned(), Some(answer));
+                .open(&mut self.state, url.to_owned(), None, Some(answer));
             answered
         }
 
@@ -3786,6 +3835,122 @@ mod tests {
         assert_eq!(code(stage.ask(insert())), ErrorCode::Unavailable);
         stage.browser.cdp.release("Input.insertText");
         assert!(waiting.iter().all(|answered| wait_for(answered).is_ok()));
+    }
+
+    fn resize(viewport: Viewport) -> Request {
+        Request::SetViewport { viewport }
+    }
+
+    #[test]
+    fn every_path_that_waits_for_the_page_shares_one_limit() {
+        let stage = Stage::opened();
+        let resizes = "Emulation.setDeviceMetricsOverride";
+        stage.browser.cdp.hold(resizes);
+        let before = stage.browser.cdp.calls_of(resizes).len();
+        let waiting: Vec<_> = (0..MAX_JOBS + 44)
+            .map(|_| stage.later(resize(Viewport::MOBILE)))
+            .collect();
+        stage.settle();
+        let sent = stage.browser.cdp.calls_of(resizes).len() - before;
+        assert_eq!(sent, MAX_JOBS);
+        let refused = &waiting[MAX_JOBS..];
+        assert!(
+            refused
+                .iter()
+                .all(|answered| wait_for(answered).unwrap_err().code == ErrorCode::Unavailable)
+        );
+        let view = stage.view();
+        let calls = stage.calls_during(|| {
+            for request in [
+                open(HOME),
+                Request::History {
+                    step: HistoryStep::Back,
+                },
+                resize(Viewport::TABLET),
+                evaluate("x"),
+                click(selector("#a"), 1),
+                typed("A", "#a", true),
+                Request::Input {
+                    event: InputEvent::Insert { text: "x".into() },
+                },
+                Request::Screenshot { full_page: false },
+                Request::Screenshot { full_page: true },
+                Request::Freeze,
+            ] {
+                let reply = stage.ask(request.clone());
+                assert_eq!(code(reply), ErrorCode::Unavailable, "{request:?}");
+            }
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.view(), view);
+        stage.browser.cdp.release(resizes);
+        assert!(
+            waiting[..MAX_JOBS]
+                .iter()
+                .all(|answered| wait_for(answered).is_ok())
+        );
+        stage.ask(evaluate("x")).unwrap();
+    }
+
+    #[test]
+    fn an_open_that_is_refused_sends_nothing_not_even_its_size() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Input.insertText");
+        let insert = || Request::Input {
+            event: InputEvent::Insert { text: "x".into() },
+        };
+        let waiting: Vec<_> = (1..MAX_JOBS).map(|_| stage.later(insert())).collect();
+        stage.wait_for_calls("Input.insertText", waiting.len());
+        let before = stage.view();
+        let url = "http://localhost:3000/next";
+        let calls = stage.calls_during(|| {
+            let open = Request::Open {
+                url: url.into(),
+                viewport: Some(Viewport::TABLET),
+            };
+            assert_eq!(code(stage.ask(open)), ErrorCode::Unavailable);
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.view(), before);
+        let calls = stage.calls_during(|| {
+            stage.ask(open(url)).unwrap();
+        });
+        assert_eq!(methods(&calls), ["Page.navigate"]);
+        stage.browser.cdp.release("Input.insertText");
+        assert!(waiting.iter().all(|answered| wait_for(answered).is_ok()));
+    }
+
+    #[test]
+    fn freezing_again_and_again_a_page_that_does_not_answer_ends_at_the_limit() {
+        let stage = Stage::opened();
+        let hides = "Emulation.setFocusEmulationEnabled";
+        stage.browser.cdp.hold(hides);
+        for _ in 0..MAX_JOBS {
+            let freeze = stage.later(Request::Freeze);
+            stage.ask(Request::Unfreeze).unwrap();
+            assert_eq!(wait_for(&freeze).unwrap_err().code, ErrorCode::Conflict);
+        }
+        let calls = stage.calls_during(|| {
+            assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Unavailable);
+        });
+        assert!(!methods(&calls).contains(&hides));
+        stage.browser.cdp.release(hides);
+        stage.settle();
+        stage.freeze();
+    }
+
+    #[test]
+    fn a_page_that_answers_nothing_is_still_left_when_it_moves_to_a_blob() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Input.insertText");
+        let insert = || Request::Input {
+            event: InputEvent::Insert { text: "x".into() },
+        };
+        let _waiting: Vec<_> = (0..MAX_JOBS).map(|_| stage.later(insert())).collect();
+        stage.wait_for_calls("Input.insertText", MAX_JOBS);
+        stage.commit(BLOB);
+        let navigations = stage.wait_for_calls("Page.navigate", 2);
+        assert_eq!(navigations[1].params["url"], BLANK);
     }
 
     fn typed(text: &str, field: &str, submit: bool) -> Request {

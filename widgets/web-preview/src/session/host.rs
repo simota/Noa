@@ -677,7 +677,7 @@ impl Worker {
         let last_address = self.state.url.clone();
         if !last_address.is_empty() {
             live.page
-                .open(&mut self.state, last_address, launching.open);
+                .open(&mut self.state, last_address, None, launching.open);
         }
         if let Some(answer) = launching.restart {
             let view = Box::new(self.state.view());
@@ -829,7 +829,8 @@ impl Worker {
             Request::SetViewport { viewport } => match checked_viewport(viewport) {
                 Ok(viewport) => {
                     if let Some(live) = &mut self.live {
-                        return live.page.set_viewport(viewport, Some(answer));
+                        let state = &mut self.state;
+                        return live.page.set_viewport(state, viewport, Some(answer));
                     }
                     self.state.viewport = viewport;
                     Ok(Reply::Done)
@@ -876,10 +877,8 @@ impl Worker {
             return reply(answer, Err(not_ready(&self.state.phase)));
         }
         if let Some(live) = &mut self.live {
-            if let Some(viewport) = viewport {
-                live.page.set_viewport(viewport, None);
-            }
-            return live.page.open(&mut self.state, url, Some(answer));
+            let state = &mut self.state;
+            return live.page.open(state, url, viewport, Some(answer));
         }
         if let Some(viewport) = viewport {
             self.state.viewport = viewport;

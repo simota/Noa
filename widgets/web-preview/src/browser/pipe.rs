@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn a_message_over_the_limit_is_refused_before_its_end() {
         let mut messages = Messages::new(4);
-        let mut input: &[u8] = b"1234\012";
+        let mut input: &[u8] = b"1234\x0012";
         assert_eq!(messages.take(&mut input), Ok(Some(b"1234".to_vec())));
         assert_eq!(messages.take(&mut input), Ok(None));
         assert_eq!(messages.take(&mut b"345".as_slice()), Err(TooLong));
@@ -608,11 +608,19 @@ mod tests {
     fn a_browser_that_stops_reading_closes_the_connection() {
         let (mut cdp, browser) = Browser::connect();
         drop(browser.input);
-        let sent = cdp.send(None, "Page.enable", json!({})).unwrap();
-        assert!(matches!(
-            cdp.next(LONG),
-            Some(CdpSignal::Answer { id, result: Err(_) }) if id == sent
-        ));
+        let deadline = Instant::now() + LONG;
+        let mut sent = Vec::new();
+        while let Ok(id) = cdp.send(None, "Page.enable", json!({})) {
+            assert!(Instant::now() < deadline);
+            sent.push(id);
+            thread::sleep(Duration::from_millis(5));
+        }
+        for expected in sent {
+            assert!(matches!(
+                cdp.next(LONG),
+                Some(CdpSignal::Answer { id, result: Err(_) }) if id == expected
+            ));
+        }
         assert!(matches!(cdp.next(LONG), Some(CdpSignal::Closed { .. })));
     }
 

@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,11 @@ fn hold_low_numbers() {
     });
 }
 
+fn no_other_test_forks() -> MutexGuard<'static, ()> {
+    static FORKING: Mutex<()> = Mutex::new(());
+    FORKING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Guarded {
     directory: TempDir,
     profile: PathBuf,
@@ -91,6 +96,7 @@ struct Guarded {
 
 impl Guarded {
     fn start(body: &str) -> Guarded {
+        let _alone = no_other_test_forks();
         hold_low_numbers();
         let directory = tempfile::tempdir().unwrap();
         let browser = script(directory.path(), body);
@@ -150,11 +156,13 @@ fn killing_the_holder_of_the_lifetime_pipe_ends_everything() {
         guarded.report(),
         json!({"event": "started", "pid": browser})
     );
+    let alone = no_other_test_forks();
     let mut holder = Command::new("/bin/sleep")
         .arg("300")
         .stdout(guarded.lifetime)
         .spawn()
         .unwrap();
+    drop(alone);
     thread::sleep(Duration::from_millis(300));
     assert!(signal(browser, 0) && signal(child, 0));
     holder.kill().unwrap();
@@ -213,6 +221,7 @@ fn a_guard_without_its_pipes_starts_and_deletes_nothing() {
     let profile = directory.path().join("profile-1");
     private_dir(&profile).unwrap();
     for arguments in [vec![], vec![&profile, &browser]] {
+        let _alone = no_other_test_forks();
         let output = Command::new(CONTROL)
             .arg("guard")
             .args(arguments)
@@ -228,6 +237,7 @@ fn a_guard_without_its_pipes_starts_and_deletes_nothing() {
 
 fn launch(directory: &Path, body: &str) -> web_preview::error::Result<Launched> {
     let browser = script(directory, body);
+    let _alone = no_other_test_forks();
     ChromeLauncher::new(CONTROL.into(), directory.join("state")).launch(Some(&browser))
 }
 
@@ -289,6 +299,7 @@ fn a_browser_that_does_not_start_is_an_error_with_its_cause() {
 
     let not_a_program = directory.path().join("browser");
     fs::write(&not_a_program, "#!/nonexistent/interpreter\n").unwrap();
+    let _alone = no_other_test_forks();
     let error = ChromeLauncher::new(CONTROL.into(), directory.path().join("state"))
         .launch(Some(&not_a_program))
         .err()
@@ -333,6 +344,7 @@ fn killing_the_host_ends_the_browser_and_its_profile() {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
+    let alone = no_other_test_forks();
     let mut host = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -342,6 +354,7 @@ fn killing_the_host_ends_the_browser_and_its_profile() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    drop(alone);
     let pids = pids(directory.path());
     let profile = profile_of(directory.path(), host.id());
     assert!(profile.exists());

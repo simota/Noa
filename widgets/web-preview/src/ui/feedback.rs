@@ -609,14 +609,18 @@ impl Delivery {
             .collect::<Vec<_>>()
         {
             match event {
-                CourierEvent::Panes(_) if self.listing == Listing::Closed => {}
                 CourierEvent::Panes(Ok(panes)) => {
                     if let Some(chosen) = &self.chosen {
                         self.chosen = panes.iter().find(|pane| same_pane(pane, chosen)).cloned();
                     }
-                    self.show(Listing::Listed(panes));
+                    if self.listing != Listing::Closed {
+                        self.show(Listing::Listed(panes));
+                    }
                 }
-                CourierEvent::Panes(Err(error)) => self.show(Listing::Failed(error.message)),
+                CourierEvent::Panes(Err(error)) => {
+                    self.chosen = None;
+                    self.show(Listing::Failed(error.message));
+                }
                 CourierEvent::Sent { pane, result } => {
                     if self.sending == Some(pane) {
                         self.sending = None;
@@ -1277,6 +1281,47 @@ mod tests {
         };
         bench.receive(CourierEvent::Panes(Ok(vec![restarted])));
         assert_eq!(bench.panel.delivery.chosen, None);
+        assert!(!bench.tree.is_enabled(bench.panel.delivery.send));
+    }
+
+    #[test]
+    fn a_pane_list_that_fails_disables_sending_and_leaves_copying() {
+        for closed_while_waiting in [false, true] {
+            let mut bench = Bench::new();
+            bench.choose(vec![pane(1, None)], 0);
+            let (menu, send, copy) = (
+                bench.panel.delivery.menu,
+                bench.panel.delivery.send,
+                bench.panel.delivery.copy,
+            );
+            assert!(bench.tree.is_enabled(send));
+            bench.press(menu);
+            if closed_while_waiting {
+                bench.press(menu);
+            }
+            let off = Error::new(ErrorCode::Unavailable, "Noa の設定でサーバーが無効です");
+            bench.receive(CourierEvent::Panes(Err(off.clone())));
+
+            assert!(!bench.tree.is_enabled(send));
+            let message = click(&mut bench, send);
+            bench.panel.handle(&message, &mut bench.tree, &bench.state);
+            assert!(bench.letters.borrow().sent.is_empty());
+            let panes = bench.panel.delivery.panes;
+            assert!(!bench.tree.is_hidden(panes));
+            assert_eq!(bench.label(bench.tree.children(panes)[0]), off.message);
+            assert_eq!(bench.press(copy), [Action::Copy("本文".into())]);
+        }
+    }
+
+    #[test]
+    fn a_list_that_arrives_after_the_menu_closed_still_forgets_a_pane_that_is_gone() {
+        let mut bench = Bench::new();
+        bench.choose(vec![pane(1, None)], 0);
+        bench.press(bench.panel.delivery.menu);
+        bench.press(bench.panel.delivery.menu);
+        bench.receive(CourierEvent::Panes(Ok(vec![pane(2, None)])));
+        assert_eq!(bench.panel.delivery.chosen, None);
+        assert!(bench.tree.is_hidden(bench.panel.delivery.panes));
         assert!(!bench.tree.is_enabled(bench.panel.delivery.send));
     }
 

@@ -1,0 +1,2537 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
+use noa_gpui_core::widgets::{
+    Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
+    TabView, Tone,
+};
+use noa_gpui_core::{
+    Appearance, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
+};
+use noa_gpui_platform::Screen;
+use noa_gpui_scene::{ImageId, Size};
+use noa_gpui_text::TextStore;
+use web_preview::error::{Error, ErrorCode, Result};
+use web_preview::frame::Rgba;
+use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
+use web_preview::link::{HostLink, LinkEvent};
+use web_preview::model::{
+    ConsoleFilter, Feedback, Load, NetworkEntry, NetworkFilter, Phase, SessionView,
+};
+use web_preview::wire::{Reply, Request};
+
+use crate::chrome::controls::control_size;
+use crate::chrome::header::{self, Header};
+use crate::chrome::status::{Presence, StatusBar, show_status, status_bar};
+
+mod debug;
+mod feedback;
+mod geometry;
+pub(crate) mod panel;
+mod preview;
+mod surface;
+mod toolbar;
+
+use debug::DebugPanel;
+use feedback::FeedbackPanel;
+use panel::{Action, Mode, Panel, UiState};
+use preview::Preview;
+use toolbar::Toolbar;
+
+pub(crate) const MIN_WINDOW: (f64, f64) = (560.0, 480.0);
+
+const SCREEN_NAME: &str = "Web Preview";
+const TWO_PANES_MIN_WINDOW: f32 = 900.0;
+const PAGE_MIN: f32 = 320.0;
+const SIDE_MIN: f32 = 280.0;
+const SIDE_WIDTH: f32 = 380.0;
+const HEADER_FIT_PASSES: usize = 4;
+const PRESENCE_WIDTHS: (f32, f32) = (0.0, 420.0);
+const FEEDBACK_TAB: usize = 1;
+const SENT_NOTHING_IN_A_DEMO: &str = "デモ表示では操作を送信できません";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Demo {
+    Preview,
+    Debug,
+    Feedback,
+    Missing,
+    Crashed,
+    Failed,
+}
+
+impl Demo {
+    pub(crate) const ALL: [Demo; 6] = [
+        Demo::Preview,
+        Demo::Debug,
+        Demo::Feedback,
+        Demo::Missing,
+        Demo::Crashed,
+        Demo::Failed,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Demo::Preview => "preview",
+            Demo::Debug => "debug",
+            Demo::Feedback => "feedback",
+            Demo::Missing => "missing",
+            Demo::Crashed => "crashed",
+            Demo::Failed => "failed",
+        }
+    }
+
+    pub(crate) fn named(name: &str) -> Option<Demo> {
+        Demo::ALL.into_iter().find(|demo| demo.name() == name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Page,
+    Side,
+}
+
+impl Pane {
+    const ALL: [Pane; 2] = [Pane::Page, Pane::Side];
+
+    fn label(self) -> &'static str {
+        match self {
+            Pane::Page => "ページ",
+            Pane::Side => "パネル",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Both,
+    Only(Pane),
+}
+
+impl Layout {
+    fn shows(self, pane: Pane) -> bool {
+        self == Layout::Both || self == Layout::Only(pane)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting {
+    Console {
+        after: Option<u64>,
+    },
+    Network {
+        after: Option<u64>,
+    },
+    Feedback,
+    FeedbackBeforeAdd,
+    Prompt,
+    RefreshPrompt,
+    Freeze,
+    FreezeStatus,
+    Element,
+    Annotation {
+        after: u64,
+        editing: Option<u64>,
+        select: bool,
+    },
+    Other,
+}
+
+#[derive(Default)]
+struct Pending {
+    replies: HashMap<u64, Waiting>,
+    freeze_after: Option<u64>,
+    minimum_feedback_revision: u64,
+}
+
+impl Pending {
+    fn has(&self, kind: Waiting) -> bool {
+        self.replies.values().any(|waiting| *waiting == kind)
+    }
+
+    fn supersede(&mut self, action: &Action) {
+        self.replies.retain(|_, waiting| {
+            match (waiting, action) {
+                (Waiting::Freeze | Waiting::FreezeStatus, Action::SetMode(_))
+                | (
+                    Waiting::Prompt | Waiting::RefreshPrompt,
+                    Action::Request(Request::FeedbackPrompt),
+                )
+                | (Waiting::Element, Action::Request(Request::Inspect { .. })) => return false,
+                (
+                    Waiting::Annotation {
+                        editing: Some(target),
+                        select,
+                        ..
+                    },
+                    Action::Request(Request::FeedbackDelete { id }),
+                ) if *target == *id => *select = false,
+                (
+                    Waiting::Annotation { select, .. },
+                    Action::Select(_)
+                    | Action::Request(
+                        Request::FeedbackAdd { .. }
+                        | Request::FeedbackEdit { .. }
+                        | Request::FeedbackClear,
+                    ),
+                ) => *select = false,
+                _ => {}
+            }
+            true
+        });
+    }
+
+    fn annotation_succeeded(
+        &mut self,
+        state: &mut UiState,
+        id: u64,
+        editing: Option<u64>,
+        after: u64,
+        select: bool,
+    ) -> Option<Request> {
+        if editing.is_none() {
+            self.minimum_feedback_revision =
+                self.minimum_feedback_revision.max(after.saturating_add(1));
+        }
+        let listed = contains_annotation(&state.feedback, id);
+        if !select || (editing.is_some() && state.feedback.revision > after && !listed) {
+            return None;
+        }
+        state.selected = Some(id);
+        if editing.is_some() || listed {
+            return None;
+        }
+        for waiting in self.replies.values_mut() {
+            if *waiting == Waiting::Feedback {
+                *waiting = Waiting::FeedbackBeforeAdd;
+            }
+        }
+        Some(Request::FeedbackList)
+    }
+
+    fn reconcile_list(state: &mut UiState, waiting: Waiting, feedback: Feedback) {
+        if let Some(id) = state.selected
+            && (waiting == Waiting::Feedback || contains_annotation(&state.feedback, id))
+            && !contains_annotation(&feedback, id)
+        {
+            state.selected = None;
+        }
+        state.feedback = feedback;
+    }
+
+    fn feedback_revision(&self, state: &UiState) -> u64 {
+        let announced = state.view.as_ref().map_or(0, |view| view.feedback_revision);
+        state
+            .feedback
+            .revision
+            .max(announced)
+            .max(self.minimum_feedback_revision)
+    }
+
+    fn reconcile(&mut self, state: &mut UiState, previous_feedback: u64) -> Option<Request> {
+        self.reconcile_freeze(state);
+        if self.feedback_revision(state) <= previous_feedback {
+            return None;
+        }
+        let refresh = self.has(Waiting::Prompt);
+        state.prompt = self.has(Waiting::RefreshPrompt).then(|| {
+            Err(Error::new(
+                ErrorCode::Conflict,
+                "注釈が再び変更されました。プロンプトを作り直してください",
+            ))
+        });
+        self.replies
+            .retain(|_, waiting| !matches!(waiting, Waiting::Prompt | Waiting::RefreshPrompt));
+        refresh.then_some(Request::FeedbackPrompt)
+    }
+
+    fn reconcile_freeze(&self, state: &mut UiState) {
+        if self.has(Waiting::Freeze) {
+            return;
+        }
+        let Some(view) = &state.view else {
+            return;
+        };
+        if self.has(Waiting::FreezeStatus) {
+            let can_have_thawed = self
+                .freeze_after
+                .is_none_or(|after| view.revision.saturating_sub(after) >= 2);
+            state.mode =
+                if view.phase == Phase::Ready && (view.frozen.is_some() || !can_have_thawed) {
+                    Mode::Annotate
+                } else {
+                    Mode::Browse
+                };
+        } else if view.phase != Phase::Ready || view.frozen.is_none() {
+            state.mode = Mode::Browse;
+        }
+    }
+}
+
+fn contains_annotation(feedback: &Feedback, id: u64) -> bool {
+    feedback.annotations.iter().any(|a| a.id == id)
+}
+
+#[derive(Debug, Default)]
+struct Counter {
+    seen: u64,
+    asking: bool,
+}
+
+impl Counter {
+    fn starts_asking(&mut self, counted: u64) -> bool {
+        let rose = !self.asking && counted > self.seen;
+        if rose {
+            self.seen = counted;
+            self.asking = true;
+        }
+        rose
+    }
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    console: Counter,
+    network: Counter,
+    feedback: u64,
+}
+
+struct Panels {
+    toolbar: Toolbar,
+    preview: Preview,
+    debug: DebugPanel,
+    feedback: FeedbackPanel,
+}
+
+impl Panels {
+    fn each(&mut self) -> [&mut dyn Panel; 4] {
+        [
+            &mut self.toolbar,
+            &mut self.preview,
+            &mut self.debug,
+            &mut self.feedback,
+        ]
+    }
+}
+
+pub(crate) struct WebPreview {
+    tree: UiTree,
+    header: Header,
+    pane_switch: WidgetId,
+    split: WidgetId,
+    page_pane: WidgetId,
+    side_pane: WidgetId,
+    tabs: WidgetId,
+    status: StatusBar,
+    panels: Panels,
+    state: UiState,
+    link: Option<Box<dyn HostLink>>,
+    pending: Pending,
+    counters: Counters,
+    notice: String,
+    pane: Pane,
+    layout: Option<Layout>,
+    side_width: f32,
+    synced: bool,
+}
+
+impl WebPreview {
+    pub(crate) fn live(
+        identity: &Path,
+        link: Box<dyn HostLink>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let state = UiState {
+            view: None,
+            lost: None,
+            mode: Mode::Browse,
+            demo: false,
+            console: Vec::new(),
+            network: Vec::new(),
+            element: None,
+            feedback: Feedback::default(),
+            prompt: None,
+            selected: None,
+            wake,
+        };
+        Self::build(identity, state, Some(link))
+    }
+
+    pub(crate) fn demo(demo: Demo) -> Self {
+        let state = canned::state(demo);
+        let mut screen = Self::build(Path::new(canned::IDENTITY), state, None);
+        if let Some((meta, picture)) = canned::frame(demo) {
+            screen.panels.preview.frame(meta, picture);
+        }
+        if screen.state.mode == Mode::Annotate {
+            screen.show_tab(FEEDBACK_TAB);
+        }
+        screen
+    }
+
+    pub(crate) fn picture(&self) -> Option<Rgba> {
+        self.panels.preview.picture()
+    }
+
+    pub(crate) fn show_uploaded(&mut self, picture: ImageId) {
+        self.panels.preview.show_uploaded(&mut self.tree, picture);
+    }
+
+    fn build(identity: &Path, state: UiState, link: Option<Box<dyn HostLink>>) -> Self {
+        let mut tree = UiTree::new();
+        crate::appearance::install(&mut tree, Theme::dark());
+        let root = tree.insert(
+            None,
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                size: whole(),
+                ..Default::default()
+            })
+            .background(Role::Background),
+        );
+
+        let header = header::header(&mut tree, root, SCREEN_NAME);
+        header::set_context(&mut tree, &header, &identity.display().to_string());
+        let pane_switch = tree.insert(
+            Some(header.actions),
+            SegmentedControl::new(Pane::ALL.map(Pane::label), SegmentMode::SelectOne)
+                .control_size(control_size(ControlSize::Small))
+                .with_selected(&[0]),
+        );
+        tree.set_accessible_label(pane_switch, "表示するペイン");
+
+        let toolbar_row = tree.insert(
+            Some(root),
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            })
+            .background(Role::Surface),
+        );
+        let toolbar = Toolbar::build(&mut tree, toolbar_row, &state);
+
+        let body = tree.insert(
+            Some(root),
+            Container::new(Style {
+                flex_direction: FlexDirection::Row,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: length(0.0),
+                min_size: LayoutSize {
+                    width: length(0.0),
+                    height: length(0.0),
+                },
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
+        let split = tree.insert(Some(body), two_panes(SIDE_WIDTH));
+        let page_pane = tree.insert(Some(split), column());
+        let preview = Preview::build(&mut tree, page_pane, &state);
+        let side_pane = tree.insert(Some(split), column());
+        let tabs = tree.insert(
+            Some(side_pane),
+            TabView::new(["デバッグ", "フィードバック"]),
+        );
+        let mut full_height = StylePatch::default();
+        full_height.height = Some(Length::Percent(1.0));
+        tree.set_inline_style(tabs, full_height);
+        let debug_page = tree.insert(Some(tabs), column());
+        let debug = DebugPanel::build(&mut tree, debug_page, &state);
+        let feedback_page = tree.insert(Some(tabs), column());
+        let feedback = FeedbackPanel::build(&mut tree, feedback_page, &state);
+
+        let (status, _) = status_bar(&mut tree, root, PRESENCE_WIDTHS);
+        Self {
+            tree,
+            header,
+            pane_switch,
+            split,
+            page_pane,
+            side_pane,
+            tabs,
+            status,
+            panels: Panels {
+                toolbar,
+                preview,
+                debug,
+                feedback,
+            },
+            state,
+            link,
+            pending: Pending::default(),
+            counters: Counters::default(),
+            notice: String::new(),
+            pane: Pane::Page,
+            layout: None,
+            side_width: SIDE_WIDTH,
+            synced: false,
+        }
+    }
+
+    fn sync(&mut self, text: &mut TextStore) {
+        for panel in self.panels.each() {
+            panel.sync(&mut self.tree, text, &self.state);
+        }
+        let notice = if self.notice.is_empty() {
+            what_the_page_does(&self.state)
+        } else {
+            self.notice.clone()
+        };
+        let presence = presence(&self.state);
+        show_status(&mut self.tree, &self.status, Some(&presence), &notice);
+        self.synced = true;
+    }
+
+    fn adapt_layout(&mut self, viewport: Size) {
+        let layout = if viewport.width < TWO_PANES_MIN_WINDOW {
+            Layout::Only(self.pane)
+        } else {
+            Layout::Both
+        };
+        if self.layout == Some(layout) {
+            return;
+        }
+        if self.layout == Some(Layout::Both) {
+            let dragged = self
+                .tree
+                .get::<SplitView>(self.split)
+                .and_then(|split| split.sizes().get(1).copied().flatten());
+            self.side_width = dragged.unwrap_or(self.side_width);
+        }
+        self.layout = Some(layout);
+        let focused = self.tree.focused();
+        let view = match layout {
+            Layout::Both => two_panes(self.side_width),
+            Layout::Only(_) => Pane::ALL
+                .iter()
+                .fold(SplitView::horizontal(), |view, &pane| {
+                    view.pane(if layout.shows(pane) {
+                        SplitPane::flexible()
+                    } else {
+                        SplitPane::fixed(0.0).collapsed(true)
+                    })
+                }),
+        };
+        self.tree.update::<SplitView, _>(self.split, |split, cx| {
+            *split = view;
+            cx.request_layout();
+        });
+        self.tree
+            .set_hidden(self.page_pane, !layout.shows(Pane::Page));
+        self.tree
+            .set_hidden(self.side_pane, !layout.shows(Pane::Side));
+        self.tree
+            .set_hidden(self.pane_switch, layout == Layout::Both);
+        let chosen = usize::from(self.pane == Pane::Side);
+        self.tree
+            .update::<SegmentedControl, _>(self.pane_switch, |switch, cx| {
+                switch.set_selected(cx, &[chosen]);
+            });
+        if focused.is_some_and(|id| self.is_hidden_within(id)) {
+            self.tree.set_focus(Some(self.pane_switch));
+        }
+    }
+
+    fn is_hidden_within(&self, id: WidgetId) -> bool {
+        self.tree
+            .ancestors(id)
+            .any(|ancestor| self.tree.is_hidden(ancestor))
+    }
+
+    fn show_tab(&mut self, tab: usize) {
+        self.tree
+            .update::<TabView, _>(self.tabs, |tabs, cx| tabs.set_selected(cx, tab));
+    }
+
+    fn ask(&mut self, request: Request, waiting: Waiting) -> bool {
+        let Some(link) = &self.link else {
+            return false;
+        };
+        let id = link.request(request);
+        self.pending.replies.insert(id, waiting);
+        true
+    }
+
+    fn ask_what_is_new(&mut self) {
+        let Some(view) = &self.state.view else {
+            return;
+        };
+        let (console, network, feedback) =
+            (view.console_seq, view.network_seq, view.feedback_revision);
+        if self.counters.console.starts_asking(console) {
+            let after = self.state.console.last().map(|entry| entry.seq);
+            let filter = ConsoleFilter {
+                after,
+                ..Default::default()
+            };
+            self.ask(Request::Console { filter }, Waiting::Console { after });
+        }
+        if self.counters.network.starts_asking(network) {
+            let after = last_settled(&self.state.network);
+            let filter = NetworkFilter {
+                after,
+                ..Default::default()
+            };
+            self.ask(Request::Network { filter }, Waiting::Network { after });
+        }
+        if feedback > self.counters.feedback && !self.pending.has(Waiting::Feedback) {
+            self.counters.feedback = feedback;
+            self.ask(Request::FeedbackList, Waiting::Feedback);
+        }
+    }
+
+    fn on_link(&mut self, event: LinkEvent) {
+        let previous_feedback = self.pending.feedback_revision(&self.state);
+        match event {
+            LinkEvent::Connected => {
+                self.forget_requests();
+                self.notice.clear();
+                self.state.lost = None;
+                self.state.console.clear();
+                self.state.network.clear();
+                self.state.element = None;
+                self.state.feedback = Feedback::default();
+                self.state.prompt = None;
+                self.state.selected = None;
+            }
+            LinkEvent::Lost { reason } => {
+                self.forget_requests();
+                self.state.lost = Some(reason);
+            }
+            _ if self.state.lost.is_some() => return,
+            LinkEvent::Session(view) => self.on_view(*view),
+            LinkEvent::Frame(meta, bytes) => return self.panels.preview.frame(meta, bytes),
+            LinkEvent::Reply { id, result } => self.on_reply(id, result),
+        }
+        if let Some(request) = self.pending.reconcile(&mut self.state, previous_feedback) {
+            self.ask(request, Waiting::RefreshPrompt);
+        }
+        self.ask_what_is_new();
+    }
+
+    fn forget_requests(&mut self) {
+        self.pending = Pending::default();
+        self.counters = Counters::default();
+        self.state.view = None;
+        self.state.mode = Mode::Browse;
+    }
+
+    fn on_view(&mut self, view: SessionView) {
+        if self
+            .state
+            .view
+            .as_ref()
+            .is_none_or(|last| view.revision > last.revision)
+        {
+            self.state.view = Some(view);
+        }
+    }
+
+    fn on_reply(&mut self, id: u64, result: Result<Reply>) {
+        let Some(waiting) = self.pending.replies.remove(&id) else {
+            return;
+        };
+        match waiting {
+            Waiting::Console { .. } => self.counters.console.asking = false,
+            Waiting::Network { .. } => self.counters.network.asking = false,
+            Waiting::Feedback
+            | Waiting::FeedbackBeforeAdd
+            | Waiting::Prompt
+            | Waiting::RefreshPrompt
+            | Waiting::Freeze
+            | Waiting::FreezeStatus
+            | Waiting::Element
+            | Waiting::Annotation { .. }
+            | Waiting::Other => {}
+        }
+        match (waiting, result) {
+            (Waiting::Console { after }, Ok(Reply::Console(new))) => {
+                follow(&mut self.state.console, after, new, |e| e.seq, MAX_CONSOLE);
+            }
+            (Waiting::Network { after }, Ok(Reply::Network(new))) => {
+                follow(&mut self.state.network, after, new, |e| e.seq, MAX_NETWORK);
+            }
+            (Waiting::Feedback | Waiting::FeedbackBeforeAdd, Ok(Reply::Feedback(feedback))) => {
+                if feedback.revision >= self.pending.feedback_revision(&self.state) {
+                    self.counters.feedback = feedback.revision;
+                    Pending::reconcile_list(&mut self.state, waiting, feedback);
+                }
+            }
+            (Waiting::Prompt | Waiting::RefreshPrompt, result) => {
+                self.state.prompt = Some(match result {
+                    Ok(Reply::Prompt(draft)) => Ok(draft),
+                    Ok(_) => Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "プロンプトを受け取れませんでした",
+                    )),
+                    Err(error) => Err(error),
+                });
+            }
+            (Waiting::Freeze, Ok(Reply::Done)) => {
+                self.ask(Request::Status, Waiting::FreezeStatus);
+            }
+            (Waiting::FreezeStatus, Ok(Reply::Session(view))) => {
+                self.on_view(*view);
+                if self.state.view.as_ref().is_some_and(|v| v.frozen.is_some()) {
+                    self.state.mode = Mode::Annotate;
+                }
+            }
+            (Waiting::Freeze, Err(error)) => {
+                self.state.mode = Mode::Browse;
+                self.notice = error.message;
+            }
+            (Waiting::Element, Ok(Reply::Element(element))) => {
+                self.state.element = Some(*element);
+            }
+            (
+                Waiting::Annotation {
+                    after,
+                    editing,
+                    select,
+                },
+                Ok(Reply::Annotation(annotation)),
+            ) => {
+                if let Some(request) = self.pending.annotation_succeeded(
+                    &mut self.state,
+                    annotation.id,
+                    editing,
+                    after,
+                    select,
+                ) {
+                    self.ask(request, Waiting::Feedback);
+                }
+            }
+            (_, Ok(Reply::Session(view))) => self.on_view(*view),
+            (_, Ok(_)) => {}
+            (_, Err(error)) => self.notice = error.message,
+        }
+    }
+
+    fn perform(&mut self, action: Action) {
+        if let Action::SetMode(mode) = action
+            && mode == self.state.mode
+            && (mode == Mode::Annotate || !self.pending.has(Waiting::FreezeStatus))
+        {
+            return;
+        }
+        self.pending.supersede(&action);
+        match action {
+            Action::Request(request) => {
+                let waiting = match request {
+                    Request::FeedbackList => Waiting::Feedback,
+                    Request::FeedbackPrompt => Waiting::Prompt,
+                    Request::Inspect { .. } => Waiting::Element,
+                    Request::FeedbackAdd { .. } => Waiting::Annotation {
+                        after: self.pending.feedback_revision(&self.state),
+                        editing: None,
+                        select: true,
+                    },
+                    Request::FeedbackEdit { id, .. } => Waiting::Annotation {
+                        after: self.pending.feedback_revision(&self.state),
+                        editing: Some(id),
+                        select: true,
+                    },
+                    _ => Waiting::Other,
+                };
+                if !self.ask(request, waiting) {
+                    self.notice = SENT_NOTHING_IN_A_DEMO.into();
+                }
+            }
+            Action::FrameTaken(seq) => {
+                if let Some(link) = &self.link {
+                    link.frame_taken(seq);
+                }
+            }
+            Action::SetMode(mode) => self.set_mode(mode),
+            Action::Select(annotation) => self.state.selected = annotation,
+            Action::Copy(copied) => {
+                self.tree.clipboard().write_text(&copied);
+                self.notice = "コピーしました".into();
+            }
+            Action::Notice(notice) => self.notice = notice,
+            Action::Reconnect => match &self.link {
+                Some(link) => link.reconnect(),
+                None => self.notice = SENT_NOTHING_IN_A_DEMO.into(),
+            },
+        }
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.state.mode = mode;
+        match mode {
+            Mode::Annotate => {
+                self.pending.freeze_after = self.state.view.as_ref().map(|view| view.revision);
+                self.show_tab(FEEDBACK_TAB);
+                self.ask(Request::Freeze, Waiting::Freeze);
+            }
+            Mode::Browse => {
+                self.ask(Request::Unfreeze, Waiting::Other);
+            }
+        }
+    }
+}
+
+impl Screen for WebPreview {
+    fn tree(&self) -> &UiTree {
+        &self.tree
+    }
+
+    fn tree_mut(&mut self) -> &mut UiTree {
+        &mut self.tree
+    }
+
+    fn set_system_appearance(&mut self, appearance: Appearance) {
+        crate::appearance::system(&mut self.tree, appearance);
+    }
+
+    fn handle(&mut self, message: Message, text: &mut TextStore) {
+        if message.source == self.pane_switch
+            && let Some(SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>()
+            && let Some(&pane) = Pane::ALL.get(*chosen)
+        {
+            self.pane = pane;
+            return;
+        }
+        let mut actions = Vec::new();
+        for panel in self.panels.each() {
+            actions.extend(panel.handle(&message, &mut self.tree, &self.state));
+        }
+        if !actions.is_empty() {
+            self.notice.clear();
+        }
+        for action in actions {
+            self.perform(action);
+        }
+        self.sync(text);
+    }
+
+    fn woken(&mut self, text: &mut TextStore) {
+        let events = self.link.as_ref().map(|link| link.poll());
+        for event in events.into_iter().flatten() {
+            self.on_link(event);
+        }
+        let mut actions = Vec::new();
+        for panel in self.panels.each() {
+            actions.extend(panel.woken(&mut self.tree, &self.state));
+        }
+        for action in actions {
+            self.perform(action);
+        }
+        self.sync(text);
+    }
+
+    fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        if !self.synced {
+            self.sync(text);
+        }
+        self.adapt_layout(viewport);
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        for _ in 0..HEADER_FIT_PASSES {
+            if !header::fit(&mut self.tree, &self.header) {
+                break;
+            }
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        for panel in self.panels.each() {
+            panel.placed(&self.tree);
+        }
+        changed
+    }
+}
+
+fn whole() -> LayoutSize<noa_gpui_core::style::Dimension> {
+    LayoutSize {
+        width: percent(1.0),
+        height: percent(1.0),
+    }
+}
+
+fn column() -> Container {
+    Container::new(Style {
+        flex_direction: FlexDirection::Column,
+        flex_grow: 1.0,
+        size: whole(),
+        ..Default::default()
+    })
+    .clip(true)
+}
+
+fn two_panes(side_width: f32) -> SplitView {
+    SplitView::horizontal()
+        .pane(SplitPane::flexible().min(PAGE_MIN))
+        .pane(SplitPane::fixed(side_width).min(SIDE_MIN))
+}
+
+fn last_settled(entries: &[NetworkEntry]) -> Option<u64> {
+    entries
+        .iter()
+        .take_while(|entry| entry.duration_ms.is_some() || entry.failure.is_some())
+        .last()
+        .map(|entry| entry.seq)
+}
+
+fn follow<T>(
+    entries: &mut Vec<T>,
+    after: Option<u64>,
+    new: Vec<T>,
+    seq: impl Fn(&T) -> u64,
+    most: usize,
+) {
+    entries.retain(|entry| after.is_some_and(|after| seq(entry) <= after));
+    entries.extend(new);
+    entries.drain(..entries.len().saturating_sub(most));
+}
+
+fn presence(state: &UiState) -> Presence {
+    if state.demo {
+        return Presence::demo("サンプルデータ。ブラウザは起動しません");
+    }
+    if let Some(reason) = &state.lost {
+        return Presence::new("接続が切れました", Tone::Critical, reason);
+    }
+    let Some(view) = &state.view else {
+        return Presence::new("接続中…", Tone::Neutral, "");
+    };
+    let browser = view.browser.as_deref().unwrap_or_default();
+    match &view.phase {
+        Phase::Starting => Presence::new("起動中…", Tone::Neutral, browser),
+        Phase::Ready => Presence::new("プレビュー中", Tone::Neutral, browser),
+        Phase::NoBrowser { .. } => Presence::new("ブラウザなし", Tone::Warning, ""),
+        Phase::Crashed { .. } => Presence::new("異常終了", Tone::Critical, browser),
+        Phase::Closed { .. } => Presence::new("終了", Tone::Neutral, ""),
+    }
+}
+
+fn what_the_page_does(state: &UiState) -> String {
+    let Some(view) = &state.view else {
+        return String::new();
+    };
+    match (&view.phase, &view.load) {
+        (Phase::NoBrowser { searched }, _) => {
+            format!(
+                "ブラウザが見つかりません。探した場所: {}",
+                searched.join("、")
+            )
+        }
+        (Phase::Crashed { reason }, _) => format!("ブラウザが異常終了しました: {reason}"),
+        (Phase::Closed { reason }, _) => format!("プレビューを終了しました: {reason}"),
+        (Phase::Starting, _) => "ブラウザを起動しています".into(),
+        (Phase::Ready, Load::Failed { reason }) => {
+            format!("ページを読み込めませんでした: {reason}")
+        }
+        (Phase::Ready, Load::Loading) => "ページを読み込んでいます".into(),
+        (Phase::Ready, _) if state.mode == Mode::Annotate && view.frozen.is_some() => {
+            "注釈モード: ページは止まっています".into()
+        }
+        (Phase::Ready, _) if state.mode == Mode::Annotate => "ページの停止を待っています".into(),
+        (Phase::Ready, Load::Blank) => "アドレスを入力してください".into(),
+        (Phase::Ready, Load::Loaded) => view.title.clone(),
+    }
+}
+
+mod canned {
+    use std::sync::Arc;
+
+    use web_preview::model::{
+        Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, Feedback, FrameMeta,
+        FrozenFrame, Header, ImageFormat, Level, Load, Mark, NetworkEntry, Phase, PromptDraft,
+        SessionView, Viewport,
+    };
+
+    use super::Demo;
+    use super::panel::{Mode, UiState};
+
+    pub(super) const IDENTITY: &str = "/Users/demo/src/shop";
+    const URL: &str = "http://localhost:3000/items";
+    const TITLE: &str = "サンプルストア";
+    const FROZEN: u64 = 1;
+    const BUTTON: CssRect = CssRect {
+        x: 80.0,
+        y: 420.0,
+        width: 240.0,
+        height: 56.0,
+    };
+    const CARDS: CssRect = CssRect {
+        x: 80.0,
+        y: 540.0,
+        width: 1120.0,
+        height: 200.0,
+    };
+
+    pub(super) fn state(demo: Demo) -> UiState {
+        let shows_a_page = matches!(demo, Demo::Preview | Demo::Debug | Demo::Feedback);
+        let annotates = demo == Demo::Feedback;
+        UiState {
+            view: Some(view(demo)),
+            lost: None,
+            mode: if annotates {
+                Mode::Annotate
+            } else {
+                Mode::Browse
+            },
+            demo: true,
+            console: if shows_a_page { console() } else { Vec::new() },
+            network: match demo {
+                Demo::Failed => vec![refused_page()],
+                _ if shows_a_page => network(),
+                _ => Vec::new(),
+            },
+            element: (demo == Demo::Debug).then(button),
+            feedback: if annotates {
+                feedback()
+            } else {
+                Feedback::default()
+            },
+            prompt: annotates.then(|| Ok(prompt())),
+            selected: annotates.then_some(1),
+            wake: Arc::new(|| {}),
+        }
+    }
+
+    fn view(demo: Demo) -> SessionView {
+        let phase = match demo {
+            Demo::Missing => Phase::NoBrowser {
+                searched: vec!["/Applications".into(), "~/Applications".into()],
+            },
+            Demo::Crashed => Phase::Crashed {
+                reason: "シグナル 9 で終了しました".into(),
+            },
+            _ => Phase::Ready,
+        };
+        let load = match demo {
+            Demo::Missing => Load::Blank,
+            Demo::Failed => Load::Failed {
+                reason: "net::ERR_CONNECTION_REFUSED（接続を拒否されました）".into(),
+            },
+            _ => Load::Loaded,
+        };
+        let missing = demo == Demo::Missing;
+        SessionView {
+            revision: 1,
+            identity: IDENTITY.into(),
+            phase,
+            browser: (!missing).then(|| "Chrome/159.0.8154.113".into()),
+            url: if missing { "" } else { URL }.into(),
+            title: if matches!(demo, Demo::Missing | Demo::Failed) {
+                ""
+            } else {
+                TITLE
+            }
+            .into(),
+            load,
+            can_go_back: !missing,
+            can_go_forward: false,
+            viewport: Viewport::DESKTOP,
+            frozen: (demo == Demo::Feedback).then(frozen),
+            console_seq: 4,
+            network_seq: 4,
+            feedback_revision: 2,
+        }
+    }
+
+    fn console() -> Vec<ConsoleEntry> {
+        [
+            (
+                Level::Info,
+                ConsoleSource::Console,
+                "商品を 12 件読み込みました",
+                18,
+                9,
+            ),
+            (
+                Level::Debug,
+                ConsoleSource::Console,
+                "cache hit: /api/items",
+                31,
+                5,
+            ),
+            (
+                Level::Warning,
+                ConsoleSource::Browser,
+                "画像に width と height がありません",
+                44,
+                1,
+            ),
+            (
+                Level::Error,
+                ConsoleSource::Exception,
+                "TypeError: Cannot read properties of undefined (reading 'price')",
+                72,
+                21,
+            ),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|((level, source, text, line, column), seq)| ConsoleEntry {
+            seq,
+            level,
+            source,
+            text: text.into(),
+            url: Some("http://localhost:3000/assets/app.js".into()),
+            line: Some(line),
+            column: Some(column),
+            at_ms: 1_798_000_000_000 + seq * 40,
+        })
+        .collect()
+    }
+
+    fn request(seq: u64, path: &str, kind: &str, mime: &str, status: u16) -> NetworkEntry {
+        NetworkEntry {
+            seq,
+            method: "GET".into(),
+            url: format!("http://localhost:3000{path}"),
+            kind: kind.into(),
+            status: Some(status),
+            mime: Some(mime.into()),
+            started_ms: 1_798_000_000_000 + seq * 15,
+            duration_ms: Some(12.5 * seq as f64),
+            size: Some(2_480 * seq),
+            failure: None,
+            request_headers: vec![Header {
+                name: "Accept".into(),
+                value: "*/*".into(),
+            }],
+            response_headers: vec![Header {
+                name: "Content-Type".into(),
+                value: mime.into(),
+            }],
+        }
+    }
+
+    fn network() -> Vec<NetworkEntry> {
+        vec![
+            request(1, "/items", "Document", "text/html", 200),
+            request(2, "/assets/app.js", "Script", "text/javascript", 200),
+            request(3, "/api/items", "Fetch", "application/json", 200),
+            request(4, "/api/recommendations", "Fetch", "application/json", 500),
+        ]
+    }
+
+    fn refused_page() -> NetworkEntry {
+        NetworkEntry {
+            status: None,
+            mime: None,
+            size: None,
+            failure: Some("net::ERR_CONNECTION_REFUSED".into()),
+            response_headers: Vec::new(),
+            ..request(1, "/items", "Document", "text/html", 200)
+        }
+    }
+
+    fn button() -> ElementInfo {
+        ElementInfo {
+            selector: "#buy".into(),
+            tag: "button".into(),
+            text: "カートに入れる".into(),
+            html: r#"<button id="buy" class="primary">カートに入れる</button>"#.into(),
+            rect: BUTTON,
+            styles: [
+                ("display", "inline-flex"),
+                ("color", "rgb(255, 255, 255)"),
+                ("background-color", "rgb(37, 99, 235)"),
+                ("font-size", "16px"),
+                ("padding-left", "24px"),
+            ]
+            .map(|(name, value)| (name.into(), value.into()))
+            .into(),
+        }
+    }
+
+    fn frozen() -> FrozenFrame {
+        FrozenFrame {
+            id: FROZEN,
+            url: URL.into(),
+            title: TITLE.into(),
+            viewport: Viewport::DESKTOP,
+            css_width: f64::from(Viewport::DESKTOP.width),
+            css_height: f64::from(Viewport::DESKTOP.height),
+            path: "/Users/demo/shots/1.png".into(),
+        }
+    }
+
+    fn feedback() -> Feedback {
+        Feedback {
+            revision: 2,
+            frames: vec![frozen()],
+            annotations: vec![
+                Annotation {
+                    id: 1,
+                    frame: FROZEN,
+                    mark: Mark::Element(Box::new(button())),
+                    comment: "ボタンの高さを 48px にそろえてください".into(),
+                },
+                Annotation {
+                    id: 2,
+                    frame: FROZEN,
+                    mark: Mark::Region(CARDS),
+                    comment: "カードの間隔を広げてください".into(),
+                },
+            ],
+        }
+    }
+
+    fn prompt() -> PromptDraft {
+        PromptDraft {
+            text: "次のページの見た目を直してください。\n\n1. ボタンの高さを 48px にそろえてください\n2. カードの間隔を広げてください\n".into(),
+            screenshots: vec!["/Users/demo/shots/1-annotated.png".into()],
+            shortened: false,
+        }
+    }
+
+    pub(super) fn frame(demo: Demo) -> Option<(FrameMeta, Vec<u8>)> {
+        let frozen = match demo {
+            Demo::Preview | Demo::Debug => None,
+            Demo::Feedback => Some(FROZEN),
+            Demo::Missing | Demo::Crashed | Demo::Failed => return None,
+        };
+        let meta = FrameMeta {
+            seq: 1,
+            format: ImageFormat::Png,
+            css_width: f64::from(Viewport::DESKTOP.width),
+            css_height: f64::from(Viewport::DESKTOP.height),
+            frozen,
+        };
+        Some((meta, picture()))
+    }
+
+    fn picture() -> Vec<u8> {
+        const WHITE: [u8; 3] = [255, 255, 255];
+        let area = |x: f64, y: f64, width: f64, height: f64| CssRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let mut shapes = vec![
+            (area(0.0, 0.0, 1280.0, 72.0), [24, 34, 56]),
+            (area(80.0, 26.0, 160.0, 20.0), WHITE),
+            (area(80.0, 140.0, 620.0, 44.0), [30, 41, 59]),
+            (area(80.0, 212.0, 520.0, 18.0), [148, 163, 184]),
+            (area(80.0, 246.0, 460.0, 18.0), [148, 163, 184]),
+            (area(760.0, 120.0, 440.0, 360.0), [191, 219, 254]),
+            (BUTTON, [37, 99, 235]),
+            (area(120.0, 440.0, 160.0, 16.0), WHITE),
+        ];
+        for column in 0..4 {
+            let x = CARDS.x + 290.0 * f64::from(column);
+            shapes.push((area(x, CARDS.y, 250.0, CARDS.height), [226, 232, 240]));
+            shapes.push((area(x + 16.0, CARDS.y + 150.0, 140.0, 16.0), [71, 85, 105]));
+        }
+        let (width, height) = (Viewport::DESKTOP.width, Viewport::DESKTOP.height);
+        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let (x, y) = (f64::from(x), f64::from(y));
+                let covers = |rect: &CssRect| {
+                    (rect.x..rect.x + rect.width).contains(&x)
+                        && (rect.y..rect.y + rect.height).contains(&y)
+                };
+                let color = shapes
+                    .iter()
+                    .rfind(|(rect, _)| covers(rect))
+                    .map_or(WHITE, |(_, color)| *color);
+                pixels.extend_from_slice(&color);
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&pixels))
+            .expect("a picture of the stated size is written to memory");
+        bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use noa_gpui_core::{Event, Key};
+    use web_preview::model::{
+        Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
+        PromptDraft, Target, Viewport,
+    };
+    use web_preview::wire::MarkRequest;
+
+    use super::*;
+
+    const WIDE: Size = Size::new(1280.0, 860.0);
+    const NARROW: Size = Size::new(720.0, 640.0);
+
+    #[derive(Default)]
+    struct Peer {
+        requests: RefCell<Vec<Request>>,
+        events: RefCell<Vec<LinkEvent>>,
+        taken: RefCell<Vec<u64>>,
+        reconnects: RefCell<usize>,
+    }
+
+    struct FakeLink(Rc<Peer>);
+
+    impl HostLink for FakeLink {
+        fn request(&self, request: Request) -> u64 {
+            let mut requests = self.0.requests.borrow_mut();
+            requests.push(request);
+            requests.len() as u64
+        }
+
+        fn frame_taken(&self, seq: u64) {
+            self.0.taken.borrow_mut().push(seq);
+        }
+
+        fn poll(&self) -> Vec<LinkEvent> {
+            self.0.events.take()
+        }
+
+        fn reconnect(&self) {
+            *self.0.reconnects.borrow_mut() += 1;
+        }
+    }
+
+    struct Window {
+        screen: WebPreview,
+        peer: Rc<Peer>,
+        text: TextStore,
+    }
+
+    impl Window {
+        fn open() -> Self {
+            let peer = Rc::new(Peer::default());
+            let mut window = Self {
+                screen: WebPreview::live(
+                    Path::new("/repo"),
+                    Box::new(FakeLink(peer.clone())),
+                    Arc::new(|| {}),
+                ),
+                peer,
+                text: TextStore::new(Default::default()),
+            };
+            window.receive([LinkEvent::Connected]);
+            window
+        }
+
+        fn receive(&mut self, events: impl IntoIterator<Item = LinkEvent>) {
+            self.peer.events.borrow_mut().extend(events);
+            self.screen.woken(&mut self.text);
+        }
+
+        fn last_id(&self) -> u64 {
+            self.peer.requests.borrow().len() as u64
+        }
+
+        fn reply(&mut self, id: u64, result: Result<Reply>) {
+            self.receive([LinkEvent::Reply { id, result }]);
+        }
+
+        fn answer(&mut self, asked: &Request, result: Result<Reply>) {
+            let newest = self
+                .peer
+                .requests
+                .borrow()
+                .iter()
+                .rposition(|request| request == asked)
+                .unwrap();
+            self.reply(newest as u64 + 1, result);
+        }
+
+        fn requests(&self) -> Vec<Request> {
+            let mut requests = self.peer.requests.borrow().clone();
+            requests.retain(|request| *request != Request::FeedbackPrompt);
+            requests
+        }
+
+        fn state(&self) -> &UiState {
+            &self.screen.state
+        }
+    }
+
+    fn view(revision: u64, change: impl FnOnce(&mut SessionView)) -> LinkEvent {
+        let mut view = SessionView {
+            revision,
+            identity: "/repo".into(),
+            phase: Phase::Ready,
+            browser: None,
+            url: "http://localhost:3000/".into(),
+            title: "Fixture".into(),
+            load: Load::Loaded,
+            can_go_back: false,
+            can_go_forward: false,
+            viewport: Viewport::DESKTOP,
+            frozen: None,
+            console_seq: 0,
+            network_seq: 0,
+            feedback_revision: 0,
+        };
+        change(&mut view);
+        LinkEvent::Session(Box::new(view))
+    }
+
+    fn frozen() -> FrozenFrame {
+        FrozenFrame {
+            id: 7,
+            url: "http://localhost:3000/".into(),
+            title: "Fixture".into(),
+            viewport: Viewport::DESKTOP,
+            css_width: 1280.0,
+            css_height: 800.0,
+            path: "/shots/7.png".into(),
+        }
+    }
+
+    fn console(seq: u64) -> ConsoleEntry {
+        ConsoleEntry {
+            seq,
+            level: Level::Info,
+            source: ConsoleSource::Console,
+            text: seq.to_string(),
+            url: None,
+            line: None,
+            column: None,
+            at_ms: 0,
+        }
+    }
+
+    fn network(seq: u64, duration_ms: Option<f64>) -> NetworkEntry {
+        NetworkEntry {
+            seq,
+            method: "GET".into(),
+            url: "http://localhost:3000/".into(),
+            kind: "Document".into(),
+            status: None,
+            mime: None,
+            started_ms: 0,
+            duration_ms,
+            size: None,
+            failure: None,
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+        }
+    }
+
+    fn seqs_after(after: Option<u64>) -> Request {
+        Request::Console {
+            filter: ConsoleFilter {
+                after,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn requests_after(after: Option<u64>) -> Request {
+        Request::Network {
+            filter: NetworkFilter {
+                after,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn refusal(code: ErrorCode) -> Error {
+        Error::new(code, "理由")
+    }
+
+    #[test]
+    fn the_console_is_asked_for_what_follows_the_last_entry() {
+        let mut window = Window::open();
+        window.receive([version(1, false)]);
+        assert_eq!(window.requests(), []);
+        window.receive([view(2, |v| v.console_seq = 2)]);
+        assert_eq!(window.requests(), [seqs_after(None)]);
+        window.receive([view(3, |v| v.console_seq = 3)]);
+        assert_eq!(window.requests().len(), 1, "one question at a time");
+
+        window.answer(
+            &seqs_after(None),
+            Ok(Reply::Console(vec![console(1), console(2)])),
+        );
+        assert_eq!(window.requests()[1..], [seqs_after(Some(2))]);
+        window.answer(&seqs_after(Some(2)), Ok(Reply::Console(vec![console(3)])));
+        let seqs: Vec<u64> = window.state().console.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+        window.receive([view(3, |v| v.console_seq = 3)]);
+        assert_eq!(window.requests().len(), 2);
+    }
+
+    #[test]
+    fn an_unfinished_request_is_asked_for_again() {
+        let mut window = Window::open();
+        window.receive([view(2, |v| v.network_seq = 2)]);
+        let entries = vec![
+            network(1, Some(4.0)),
+            network(2, None),
+            network(3, Some(1.0)),
+        ];
+        window.answer(&requests_after(None), Ok(Reply::Network(entries)));
+        window.receive([view(4, |v| v.network_seq = 4)]);
+        assert_eq!(
+            window.requests(),
+            [requests_after(None), requests_after(Some(1))]
+        );
+        let settled = vec![network(2, Some(9.0)), network(3, Some(1.0))];
+        window.answer(
+            &requests_after(Some(1)),
+            Ok(Reply::Network(settled.clone())),
+        );
+        assert_eq!(window.state().network[0], network(1, Some(4.0)));
+        assert_eq!(window.state().network[1..], settled);
+    }
+
+    #[test]
+    fn a_list_keeps_its_newest_entries_within_the_limit() {
+        let mut entries = vec![1, 2, 3];
+        follow(&mut entries, Some(2), vec![3, 4, 5], |seq| *seq, 4);
+        assert_eq!(entries, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn feedback_is_asked_for_when_its_revision_rises_and_a_lost_selection_ends() {
+        let mut window = Window::open();
+        window.screen.perform(Action::Select(Some(4)));
+        window.receive([view(1, |v| v.feedback_revision = 1)]);
+        assert_eq!(window.requests(), [Request::FeedbackList]);
+        let mut feedback = Feedback {
+            revision: 1,
+            frames: vec![frozen()],
+            annotations: vec![Annotation {
+                id: 4,
+                frame: 7,
+                mark: Mark::Region(CssRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                }),
+                comment: "広げる".into(),
+            }],
+        };
+        window.answer(
+            &Request::FeedbackList,
+            Ok(Reply::Feedback(feedback.clone())),
+        );
+        assert_eq!(window.state().feedback, feedback);
+        assert_eq!(window.state().selected, Some(4));
+        window.receive([view(2, |v| v.feedback_revision = 2)]);
+        feedback.revision = 2;
+        feedback.annotations.clear();
+        window.answer(&Request::FeedbackList, Ok(Reply::Feedback(feedback)));
+        assert_eq!(window.state().selected, None);
+    }
+
+    #[test]
+    fn a_refused_question_shows_its_cause_and_is_not_repeated() {
+        let mut window = Window::open();
+        window.receive([view(1, |v| v.console_seq = 1)]);
+        window.answer(&seqs_after(None), Err(refusal(ErrorCode::Timeout)));
+        assert_eq!(window.screen.notice, "理由");
+        assert_eq!(window.requests().len(), 1);
+        window.receive([view(2, |v| v.console_seq = 2)]);
+        assert_eq!(window.requests().len(), 2);
+    }
+
+    #[test]
+    fn a_new_connection_starts_over() {
+        let mut window = Window::open();
+        window.receive([view(5, |v| v.console_seq = 5)]);
+        window.answer(&seqs_after(None), Ok(Reply::Console(vec![console(5)])));
+        window.receive([LinkEvent::Lost {
+            reason: "終了しました".into(),
+        }]);
+        assert_eq!(window.state().lost.as_deref(), Some("終了しました"));
+        window.screen.perform(Action::Reconnect);
+        assert_eq!(*window.peer.reconnects.borrow(), 1);
+        window.receive([LinkEvent::Connected, view(1, |v| v.console_seq = 1)]);
+        assert_eq!(window.state().lost, None);
+        assert_eq!(window.state().console, []);
+        assert_eq!(window.requests()[1..], [seqs_after(None)]);
+    }
+
+    #[test]
+    fn annotating_freezes_the_page_and_browsing_releases_it() {
+        let mut window = Window::open();
+        window.receive([version(1, false)]);
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        assert_eq!(window.requests(), [Request::Freeze]);
+        window.answer(&Request::Freeze, Ok(Reply::Done));
+        window.receive([version(1, false), version(2, true)]);
+        assert_eq!(window.state().mode, Mode::Annotate);
+        window.screen.perform(Action::SetMode(Mode::Browse));
+        assert_eq!(window.requests()[1..], [Request::Status, Request::Unfreeze]);
+    }
+
+    #[test]
+    fn a_refused_freeze_returns_to_browsing_with_its_cause() {
+        let mut window = Window::open();
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        window.answer(&Request::Freeze, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().mode, Mode::Browse);
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn annotating_ends_when_the_host_releases_the_page_or_the_browser_is_gone() {
+        for ending in [
+            version(2, false),
+            view(2, |v| {
+                v.phase = Phase::Crashed {
+                    reason: "signal 9".into(),
+                }
+            }),
+        ] {
+            let mut window = Window::open();
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.answer(&Request::Freeze, Ok(Reply::Done));
+            window.receive([version(1, true)]);
+            window.receive([ending]);
+            assert_eq!(window.state().mode, Mode::Browse);
+            assert_eq!(window.requests(), [Request::Freeze, Request::Status]);
+        }
+    }
+
+    #[test]
+    fn only_the_newest_prompt_is_kept_and_a_refusal_is_its_reason() {
+        let draft = |text: &str| PromptDraft {
+            text: text.into(),
+            screenshots: Vec::new(),
+            shortened: false,
+        };
+        let mut window = Window::open();
+        for _ in 0..2 {
+            window
+                .screen
+                .perform(Action::Request(Request::FeedbackPrompt));
+        }
+        let newest = window.last_id();
+        window.reply(newest, Ok(Reply::Prompt(draft("new"))));
+        window.reply(newest - 1, Ok(Reply::Prompt(draft("old"))));
+        assert_eq!(window.state().prompt, Some(Ok(draft("new"))));
+        window
+            .screen
+            .perform(Action::Request(Request::FeedbackPrompt));
+        window.answer(&Request::FeedbackPrompt, Err(refusal(ErrorCode::TooLarge)));
+        assert_eq!(
+            window.state().prompt,
+            Some(Err(refusal(ErrorCode::TooLarge)))
+        );
+        assert_eq!(window.screen.notice, "");
+    }
+
+    fn version(revision: u64, stopped: bool) -> LinkEvent {
+        view(revision, |v| {
+            v.frozen = stopped.then(frozen);
+        })
+    }
+
+    fn status(revision: u64, stopped: bool) -> Result<Reply> {
+        let LinkEvent::Session(view) = version(revision, stopped) else {
+            unreachable!()
+        };
+        Ok(Reply::Session(view))
+    }
+
+    #[test]
+    fn an_update_before_freeze_succeeds_is_not_a_thaw() {
+        for reenter in [false, true] {
+            for view_first in [false, true] {
+                let mut window = Window::open();
+                window.receive([version(1, false)]);
+                window.screen.perform(Action::SetMode(Mode::Annotate));
+                let mut revision = 2;
+                if reenter {
+                    window.answer(&Request::Freeze, Ok(Reply::Done));
+                    window.receive([version(2, true)]);
+                    window.screen.perform(Action::SetMode(Mode::Browse));
+                    window.screen.perform(Action::SetMode(Mode::Annotate));
+                    window.answer(&Request::Unfreeze, Ok(Reply::Done));
+                    revision = 3;
+                }
+                window.receive([version(revision, false)]);
+                if view_first {
+                    window.receive([version(revision + 1, true)]);
+                }
+                window.answer(&Request::Freeze, Ok(Reply::Done));
+                assert_eq!(window.state().mode, Mode::Annotate);
+                if !view_first {
+                    window.receive([version(revision + 1, true)]);
+                }
+                assert_eq!(window.state().mode, Mode::Annotate);
+                assert!(what_the_page_does(window.state()).contains("止まっています"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_freeze_check_obeys_the_newest_view_and_the_last_mode_change() {
+        for (later, expected) in [
+            (None, Mode::Annotate),
+            (Some(version(5, false)), Mode::Browse),
+            (Some(version(5, true)), Mode::Annotate),
+        ] {
+            let mut window = Window::open();
+            window.receive([version(1, false)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.receive([version(3, false)]);
+            window.answer(&Request::Freeze, Ok(Reply::Done));
+            assert_eq!(window.requests(), [Request::Freeze, Request::Status]);
+            window.receive(later);
+            window.answer(&Request::Status, status(4, true));
+            assert_eq!(window.state().mode, expected);
+            window.receive([version(6, false)]);
+            assert_eq!(window.state().mode, Mode::Browse);
+        }
+
+        let mut window = Window::open();
+        window.receive([version(1, false)]);
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        window.receive([version(3, false)]);
+        window.answer(&Request::Freeze, Ok(Reply::Done));
+        window.screen.perform(Action::SetMode(Mode::Browse));
+        window.answer(&Request::Status, status(4, true));
+        window.receive([version(4, true)]);
+        assert_eq!(window.state().mode, Mode::Browse);
+        assert_eq!(window.requests().last(), Some(&Request::Unfreeze));
+    }
+
+    #[test]
+    fn a_freeze_check_can_fail_or_be_superseded() {
+        for cancel in [false, true] {
+            let mut window = Window::open();
+            window.receive([version(1, false)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.answer(&Request::Freeze, Ok(Reply::Done));
+            if cancel {
+                window.screen.perform(Action::SetMode(Mode::Browse));
+                window.screen.perform(Action::SetMode(Mode::Annotate));
+            }
+            window.answer(&Request::Status, Err(refusal(ErrorCode::Timeout)));
+            if cancel {
+                assert_eq!(window.state().mode, Mode::Annotate);
+                assert!(window.screen.notice.is_empty());
+            } else {
+                assert_eq!(window.state().mode, Mode::Browse);
+                assert_eq!(window.screen.notice, "理由");
+            }
+        }
+    }
+
+    #[test]
+    fn a_coalesced_thaw_settles_a_freeze_on_either_side_of_its_reply() {
+        use web_preview::outbox::{Outbox, Outgoing};
+
+        for reply_first in [true, false] {
+            let mut window = Window::open();
+            window.receive([version(1, false)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            let outbox = Outbox::new();
+            for event in [version(2, true), version(3, false)] {
+                let LinkEvent::Session(view) = event else {
+                    unreachable!()
+                };
+                outbox.put_session(*view);
+            }
+            let Some(Outgoing::Session(latest)) = outbox.next(std::time::Duration::ZERO) else {
+                panic!("missing coalesced session");
+            };
+            assert_eq!(latest.revision, 3);
+            let mut events = [
+                LinkEvent::Reply {
+                    id: 1,
+                    result: Ok(Reply::Done),
+                },
+                LinkEvent::Session(latest),
+            ];
+            if !reply_first {
+                events.reverse();
+            }
+            window.receive(events);
+            assert_eq!(window.state().mode, Mode::Browse);
+            assert!(!what_the_page_does(window.state()).contains("止まっています"));
+            window.receive([version(2, true)]);
+            assert_eq!(window.state().view.as_ref().unwrap().revision, 3);
+            window.answer(&Request::Status, status(3, false));
+            window.receive([version(4, true)]);
+            assert_eq!(window.state().mode, Mode::Browse);
+        }
+    }
+
+    #[test]
+    fn only_a_frozen_view_confirms_the_latest_freeze() {
+        for reply_first in [true, false] {
+            let mut window = Window::open();
+            window.receive([version(3, false)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            assert!(!what_the_page_does(window.state()).contains("止まっています"));
+            if reply_first {
+                window.reply(1, Ok(Reply::Done));
+            }
+            window.receive([version(3, false), version(4, true), version(2, false)]);
+            if !reply_first {
+                window.reply(1, Ok(Reply::Done));
+            }
+            assert_eq!(window.state().mode, Mode::Annotate);
+            assert!(what_the_page_does(window.state()).contains("止まっています"));
+            window.receive([version(5, false)]);
+            assert_eq!(window.state().mode, Mode::Browse);
+        }
+    }
+
+    fn annotation(id: u64) -> Annotation {
+        Annotation {
+            id,
+            frame: 7,
+            mark: Mark::Region(CssRect {
+                x: 1.0,
+                y: 1.0,
+                width: 2.0,
+                height: 2.0,
+            }),
+            comment: "広げる".into(),
+        }
+    }
+
+    fn edit() -> Request {
+        Request::FeedbackEdit {
+            id: 1,
+            comment: "広げる".into(),
+        }
+    }
+
+    fn add() -> Request {
+        Request::FeedbackAdd {
+            frame: 7,
+            mark: MarkRequest::Element(Target::Selector("#a".into())),
+            comment: "広げる".into(),
+        }
+    }
+
+    fn list(revision: u64, ids: &[u64]) -> Result<Reply> {
+        Ok(Reply::Feedback(Feedback {
+            revision,
+            frames: vec![frozen()],
+            annotations: ids.iter().copied().map(annotation).collect(),
+        }))
+    }
+
+    fn feedback_view(revision: u64) -> LinkEvent {
+        view(revision, |v| {
+            v.feedback_revision = revision;
+        })
+    }
+
+    fn added(id: u64) -> Result<Reply> {
+        Ok(Reply::Annotation(Box::new(annotation(id))))
+    }
+
+    #[test]
+    fn a_list_between_two_adds_cannot_deselect_the_second_annotation() {
+        for notice_first in [false, true] {
+            for list_first in [false, true] {
+                let mut window = Window::open();
+                window.receive([feedback_view(1)]);
+                window.reply(1, list(1, &[]));
+                window.screen.perform(Action::Request(add()));
+                window.screen.perform(Action::Request(add()));
+                window.reply(2, added(1));
+                window.receive([feedback_view(2)]);
+                let between = window.last_id();
+                if list_first {
+                    window.reply(between, list(2, &[1]));
+                }
+                if notice_first {
+                    window.receive([feedback_view(3)]);
+                }
+                window.reply(3, added(2));
+                if !list_first {
+                    window.reply(between, list(2, &[1]));
+                }
+                assert_eq!(window.state().selected, Some(2));
+                if !notice_first {
+                    window.receive([feedback_view(3)]);
+                }
+                window.answer(&Request::FeedbackList, list(3, &[1, 2]));
+                assert_eq!(window.state().feedback.revision, 3);
+                assert_eq!(window.state().selected, Some(2));
+                window.receive([feedback_view(4)]);
+                window.answer(&Request::FeedbackList, list(4, &[1]));
+                assert_eq!(window.state().selected, None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_add_checks_for_deletion_even_if_the_list_arrived_before_success() {
+        let mut window = Window::open();
+        window.receive([feedback_view(1)]);
+        window.reply(1, list(1, &[1]));
+        window.screen.perform(Action::Request(add()));
+        window.receive([feedback_view(3)]);
+        window.reply(3, list(3, &[1]));
+        window.reply(2, added(2));
+        assert_eq!(window.state().selected, Some(2));
+        assert_eq!(window.requests()[3..], [Request::FeedbackList]);
+        window.reply(4, list(3, &[1]));
+        assert_eq!(window.state().selected, None);
+    }
+
+    #[test]
+    fn a_failed_list_after_an_add_does_not_turn_an_older_list_into_a_deletion() {
+        let mut window = Window::open();
+        window.receive([feedback_view(1)]);
+        window.screen.perform(Action::Request(add()));
+        window.receive([feedback_view(2)]);
+        window.reply(2, added(2));
+        let check = window.last_id();
+        window.reply(1, list(2, &[1]));
+        window.reply(check, Err(refusal(ErrorCode::Timeout)));
+        assert_eq!(window.screen.notice, "理由");
+        assert_eq!(window.state().selected, Some(2));
+        window.receive([feedback_view(3)]);
+        window.answer(&Request::FeedbackList, list(3, &[1]));
+        assert_eq!(window.state().selected, None);
+    }
+
+    #[test]
+    fn manual_selection_supersedes_a_pending_edit_or_add_but_keeps_its_error() {
+        for request in [edit(), add()] {
+            for selected in [Some(2), None] {
+                for refused in [false, true] {
+                    let mut window = Window::open();
+                    window.screen.perform(Action::Request(request.clone()));
+                    window.screen.perform(Action::Select(selected));
+                    if refused {
+                        window.reply(1, Err(refusal(ErrorCode::Conflict)));
+                        assert_eq!(window.screen.notice, "理由");
+                    } else {
+                        window.reply(1, Ok(Reply::Annotation(Box::new(annotation(1)))));
+                    }
+                    assert_eq!(window.state().selected, selected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_from_before_an_add_cannot_clear_its_selection() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut window = Window::open();
+            window.receive([feedback_view(1)]);
+            window.screen.perform(Action::Request(add()));
+            for event in order {
+                match event {
+                    0 => window.receive([feedback_view(2)]),
+                    1 => window.reply(2, Ok(Reply::Annotation(Box::new(annotation(2))))),
+                    _ => window.reply(1, list(1, &[1])),
+                }
+            }
+            assert_eq!(window.state().selected, Some(2), "{order:?}");
+            assert_eq!(window.requests().last(), Some(&Request::FeedbackList));
+            window.reply(3, list(2, &[1, 2]));
+            assert_eq!(window.state().feedback.revision, 2);
+            assert_eq!(window.state().selected, Some(2));
+            window.receive([feedback_view(3)]);
+            window.reply(4, list(3, &[1]));
+            assert_eq!(window.state().selected, None);
+        }
+    }
+
+    #[test]
+    fn a_deleted_annotation_stays_deleted_when_its_edit_arrives_last() {
+        let mut window = Window::open();
+        window.receive([feedback_view(1)]);
+        window.reply(1, list(1, &[1]));
+        window.screen.perform(Action::Select(Some(1)));
+        window.screen.perform(Action::Request(edit()));
+        window.receive([feedback_view(3)]);
+        window.reply(3, list(3, &[]));
+        assert_eq!(window.state().selected, None);
+        window.reply(2, Ok(Reply::Annotation(Box::new(annotation(1)))));
+        assert_eq!(window.state().selected, None);
+    }
+
+    #[test]
+    fn deleting_the_edit_target_or_clearing_the_list_supersedes_an_edit() {
+        for (next, selected) in [
+            (Request::FeedbackDelete { id: 1 }, None),
+            (Request::FeedbackClear, None),
+            (Request::FeedbackDelete { id: 2 }, Some(1)),
+        ] {
+            let mut window = Window::open();
+            window.screen.perform(Action::Request(edit()));
+            window.screen.perform(Action::Request(next));
+            window.reply(1, Ok(Reply::Annotation(Box::new(annotation(1)))));
+            assert_eq!(window.state().selected, selected);
+        }
+    }
+
+    #[test]
+    fn a_newer_list_can_precede_its_notification_and_an_earlier_list() {
+        let mut window = Window::open();
+        window.receive([feedback_view(1)]);
+        window
+            .screen
+            .perform(Action::Request(Request::FeedbackList));
+        window.reply(2, list(2, &[1, 2]));
+        window.screen.perform(Action::Select(Some(2)));
+        window.reply(1, list(1, &[1]));
+        assert_eq!(window.state().feedback.revision, 2);
+        assert_eq!(window.state().selected, Some(2));
+        window.receive([feedback_view(2)]);
+        assert_eq!(window.last_id(), 2);
+    }
+
+    fn all_pending() -> Window {
+        let mut window = Window::open();
+        window.receive([view(5, |v| {
+            v.console_seq = 1;
+            v.network_seq = 1;
+            v.feedback_revision = 1;
+        })]);
+        for request in [
+            Request::FeedbackPrompt,
+            inspect("#a"),
+            edit(),
+            Request::Status,
+        ] {
+            window.screen.perform(Action::Request(request));
+        }
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        assert_eq!(window.last_id(), 8);
+        window
+    }
+
+    #[test]
+    fn only_the_matching_reply_settles_each_request() {
+        let mut window = all_pending();
+        let pending = window.screen.pending.replies.clone();
+        assert_eq!(pending.len(), 8);
+        let (meta, _) = canned::frame(Demo::Preview).unwrap();
+        window.receive([
+            LinkEvent::Frame(meta, vec![]),
+            view(6, |v| {
+                v.console_seq = 2;
+                v.network_seq = 2;
+                v.feedback_revision = 1;
+                v.frozen = Some(frozen());
+            }),
+            feedback_view(4),
+        ]);
+        window.reply(99, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.screen.pending.replies, pending);
+        assert_eq!(window.state().view.as_ref().unwrap().revision, 6);
+        assert_eq!(window.screen.notice, "");
+        for id in (1..=8).rev() {
+            window.reply(id, Err(refusal(ErrorCode::Timeout)));
+            for other in 1..=8 {
+                assert_eq!(
+                    window.screen.pending.replies.contains_key(&other),
+                    other < id
+                );
+            }
+        }
+        assert_eq!(window.state().mode, Mode::Browse);
+        assert_eq!(
+            window.state().prompt,
+            Some(Err(refusal(ErrorCode::Timeout)))
+        );
+        assert_eq!(window.screen.notice, "理由");
+        assert_eq!(
+            window.requests()[7..],
+            [requests_after(None), seqs_after(None)]
+        );
+    }
+
+    #[test]
+    fn changing_connections_invalidates_every_pending_request_and_revision() {
+        for lost in [true, false] {
+            let mut window = all_pending();
+            if lost {
+                window.receive([
+                    LinkEvent::Lost {
+                        reason: "終了".into(),
+                    },
+                    version(7, true),
+                ]);
+            } else {
+                window.receive([LinkEvent::Connected]);
+            }
+            assert!(window.screen.pending.replies.is_empty());
+            assert!(window.state().view.is_none());
+            for id in 1..=8 {
+                window.reply(id, Err(refusal(ErrorCode::Conflict)));
+            }
+            assert_eq!(window.screen.notice, "");
+            assert!(window.state().prompt.is_none());
+            assert_eq!(window.state().mode, Mode::Browse);
+            if lost {
+                window.receive([LinkEvent::Connected]);
+            }
+            window.receive([feedback_view(1)]);
+            assert_eq!(window.state().view.as_ref().unwrap().revision, 1);
+            assert_eq!(window.last_id(), 9);
+        }
+    }
+
+    #[test]
+    fn a_session_reply_and_a_notification_share_one_revision_order() {
+        for reply_first in [true, false] {
+            let mut window = Window::open();
+            window.screen.perform(Action::Request(Request::Status));
+            let LinkEvent::Session(view) = version(4, false) else {
+                unreachable!()
+            };
+            let mut events = [
+                LinkEvent::Reply {
+                    id: 1,
+                    result: Ok(Reply::Session(view)),
+                },
+                version(3, true),
+            ];
+            if !reply_first {
+                events.reverse();
+            }
+            window.receive(events);
+            assert_eq!(window.state().view.as_ref().unwrap().revision, 4);
+        }
+    }
+
+    #[test]
+    fn a_new_feedback_revision_invalidates_an_older_prompt_in_either_order() {
+        for reply_first in [false, true] {
+            let mut window = Window::open();
+            window
+                .screen
+                .perform(Action::Request(Request::FeedbackPrompt));
+            let mut events = [
+                LinkEvent::Reply {
+                    id: 1,
+                    result: Err(refusal(ErrorCode::TooLarge)),
+                },
+                feedback_view(2),
+            ];
+            if !reply_first {
+                events.reverse();
+            }
+            window.receive(events);
+            assert!(window.state().prompt.is_none());
+        }
+    }
+
+    fn draft(text: &str) -> PromptDraft {
+        PromptDraft {
+            text: text.into(),
+            screenshots: Vec::new(),
+            shortened: false,
+        }
+    }
+
+    #[test]
+    fn a_prompt_requested_after_an_add_survives_its_delayed_notice() {
+        for reply_first in [false, true] {
+            for list_first in [false, true] {
+                let mut window = Window::open();
+                window.receive([feedback_view(1)]);
+                window.reply(1, list(1, &[]));
+                window.screen.perform(Action::Request(add()));
+                window.reply(2, added(1));
+                window
+                    .screen
+                    .perform(Action::Request(Request::FeedbackPrompt));
+                let prompt = window.last_id();
+                let result = Ok(Reply::Prompt(draft("with a")));
+                if reply_first {
+                    window.reply(prompt, result.clone());
+                }
+                if list_first {
+                    window.answer(&Request::FeedbackList, list(2, &[1]));
+                }
+                window.receive([feedback_view(2)]);
+                if !reply_first {
+                    window.reply(prompt, result);
+                }
+                if !list_first {
+                    window.answer(&Request::FeedbackList, list(2, &[1]));
+                }
+                assert_eq!(window.state().prompt, Some(Ok(draft("with a"))));
+                assert_eq!(window.last_id(), prompt);
+                window.receive([feedback_view(3)]);
+                assert!(window.state().prompt.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_crossing_a_change_is_requested_once_more() {
+        for refused in [false, true] {
+            let mut window = Window::open();
+            window
+                .screen
+                .perform(Action::Request(Request::FeedbackPrompt));
+            window.receive([feedback_view(1)]);
+            window.reply(1, Ok(Reply::Prompt(draft("old"))));
+            assert!(window.state().prompt.is_none());
+            let expected = if refused {
+                Err(refusal(ErrorCode::TooLarge))
+            } else {
+                Ok(draft("new"))
+            };
+            window.answer(
+                &Request::FeedbackPrompt,
+                expected.clone().map(Reply::Prompt),
+            );
+            assert_eq!(window.state().prompt, Some(expected));
+            assert_eq!(window.last_id(), 3);
+        }
+    }
+
+    #[test]
+    fn another_change_during_prompt_refresh_gives_a_reason_and_stops() {
+        let mut window = Window::open();
+        window
+            .screen
+            .perform(Action::Request(Request::FeedbackPrompt));
+        window.receive([feedback_view(1), feedback_view(2)]);
+        window.answer(&Request::FeedbackPrompt, Ok(Reply::Prompt(draft("old"))));
+        let Some(Err(error)) = &window.state().prompt else {
+            panic!("expected a reason to request a new prompt");
+        };
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(!error.message.is_empty());
+        assert_eq!(window.last_id(), 3);
+        window
+            .screen
+            .perform(Action::Request(Request::FeedbackPrompt));
+        window.answer(&Request::FeedbackPrompt, Ok(Reply::Prompt(draft("new"))));
+        assert_eq!(window.state().prompt, Some(Ok(draft("new"))));
+    }
+
+    #[test]
+    fn connection_changes_clear_checks_and_refreshes_together() {
+        for lost in [true, false] {
+            let mut window = Window::open();
+            window.receive([feedback_view(1)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.answer(&Request::Freeze, Ok(Reply::Done));
+            let status_id = window.last_id();
+            window.screen.perform(Action::Request(add()));
+            window
+                .screen
+                .perform(Action::Request(Request::FeedbackPrompt));
+            window.reply(status_id + 1, added(2));
+            let refresh_id = window.last_id();
+            let pending = window.screen.pending.replies.clone();
+            for kind in [
+                Waiting::FeedbackBeforeAdd,
+                Waiting::Feedback,
+                Waiting::FreezeStatus,
+                Waiting::RefreshPrompt,
+            ] {
+                assert!(window.screen.pending.has(kind));
+            }
+            let (meta, bytes) = canned::frame(Demo::Preview).unwrap();
+            window.receive([LinkEvent::Frame(meta, bytes), feedback_view(2)]);
+            window.reply(100, status(10, false));
+            assert_eq!(window.screen.pending.replies, pending);
+            if lost {
+                window.receive([LinkEvent::Lost {
+                    reason: "終了".into(),
+                }]);
+                assert!(window.screen.pending.replies.is_empty());
+            }
+            window.receive([LinkEvent::Connected, feedback_view(1)]);
+            window.reply(status_id, status(10, true));
+            window.reply(1, list(2, &[2]));
+            window.reply(refresh_id - 1, list(2, &[2]));
+            window.reply(refresh_id, Ok(Reply::Prompt(draft("old"))));
+            window.answer(&Request::FeedbackList, list(1, &[3]));
+            assert_eq!(window.state().view.as_ref().unwrap().revision, 1);
+            assert_eq!(window.state().feedback.revision, 1);
+            assert_eq!(window.state().mode, Mode::Browse);
+            assert!(window.state().selected.is_none());
+            assert!(window.state().prompt.is_none());
+            assert!(window.screen.pending.replies.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_manual_prompt_request_supersedes_an_automatic_refresh() {
+        let mut window = Window::open();
+        window
+            .screen
+            .perform(Action::Request(Request::FeedbackPrompt));
+        window.receive([feedback_view(1)]);
+        window
+            .screen
+            .perform(Action::Request(Request::FeedbackPrompt));
+        window.answer(&Request::FeedbackPrompt, Ok(Reply::Prompt(draft("new"))));
+        window.reply(2, Err(refusal(ErrorCode::Timeout)));
+        assert_eq!(window.state().prompt, Some(Ok(draft("new"))));
+        assert!(window.screen.notice.is_empty());
+    }
+
+    #[test]
+    fn returning_to_browse_cancels_a_freeze_even_before_its_reply() {
+        for reply in [Ok(Reply::Done), Err(refusal(ErrorCode::Conflict))] {
+            let mut window = Window::open();
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.screen.perform(Action::SetMode(Mode::Browse));
+            window.receive([version(1, true)]);
+            window.reply(1, reply);
+            assert_eq!(window.state().mode, Mode::Browse);
+            assert!(window.screen.notice.is_empty());
+        }
+    }
+
+    fn inspect(selector: &str) -> Request {
+        Request::Inspect {
+            target: Target::Selector(selector.into()),
+        }
+    }
+
+    fn element(selector: &str) -> Result<Reply> {
+        Ok(Reply::Element(Box::new(ElementInfo {
+            selector: selector.into(),
+            tag: "div".into(),
+            text: String::new(),
+            html: String::new(),
+            rect: CssRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            styles: Vec::new(),
+        })))
+    }
+
+    #[test]
+    fn only_the_newest_inspection_is_shown() {
+        let late: [Result<Reply>; 2] = [element("#a"), Err(refusal(ErrorCode::NotFound))];
+        for late in late {
+            for late_comes_first in [false, true] {
+                let mut window = Window::open();
+                for selector in ["#a", "#b"] {
+                    window.screen.perform(Action::Request(inspect(selector)));
+                }
+                let mut replies = vec![(2, element("#b")), (1, late.clone())];
+                if late_comes_first {
+                    replies.reverse();
+                }
+                for (id, result) in replies {
+                    window.reply(id, result);
+                    let shown = window.state().element.as_ref();
+                    assert_ne!(shown.map(|element| element.selector.as_str()), Some("#a"));
+                }
+                assert_eq!(window.state().element.as_ref().unwrap().selector, "#b");
+                assert_eq!(window.screen.notice, "");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_inspection_keeps_the_element_shown_and_says_why() {
+        let mut window = Window::open();
+        window.screen.perform(Action::Request(inspect("#a")));
+        window.answer(&inspect("#a"), element("#a"));
+        window.screen.perform(Action::Request(inspect("#b")));
+        window.answer(&inspect("#b"), Err(refusal(ErrorCode::NotFound)));
+        assert_eq!(window.state().element.as_ref().unwrap().selector, "#a");
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn the_newest_annotation_stays_selected_and_every_refusal_is_shown() {
+        let add = |comment: &str| {
+            Action::Request(Request::FeedbackAdd {
+                frame: 7,
+                mark: MarkRequest::Element(Target::Selector("#a".into())),
+                comment: comment.into(),
+            })
+        };
+        let added = |id: u64| {
+            Ok(Reply::Annotation(Box::new(Annotation {
+                id,
+                frame: 7,
+                mark: Mark::Region(CssRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                }),
+                comment: String::new(),
+            })))
+        };
+        let mut window = Window::open();
+        window.screen.perform(add("1"));
+        window.screen.perform(add("2"));
+        window.reply(2, added(12));
+        window.reply(1, added(11));
+        assert_eq!(window.state().selected, Some(12));
+
+        window.screen.perform(add("3"));
+        let third = window.last_id();
+        window.screen.perform(add("4"));
+        window.reply(window.last_id(), added(14));
+        window.reply(third, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().selected, Some(14));
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn a_late_refusal_of_an_earlier_freeze_does_not_end_the_newest() {
+        let mut window = Window::open();
+        for mode in [Mode::Annotate, Mode::Browse, Mode::Annotate] {
+            window.screen.perform(Action::SetMode(mode));
+        }
+        window.reply(1, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().mode, Mode::Annotate);
+        window.reply(3, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().mode, Mode::Browse);
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn actions_reach_the_link_and_the_clipboard() {
+        let mut window = Window::open();
+        window.screen.perform(Action::FrameTaken(9));
+        assert_eq!(*window.peer.taken.borrow(), [9]);
+        window.screen.perform(Action::Copy("本文".into()));
+        assert_eq!(
+            window.screen.tree.clipboard().read_text().as_deref(),
+            Some("本文")
+        );
+        window.screen.perform(Action::Notice("保存しました".into()));
+        assert_eq!(window.screen.notice, "保存しました");
+    }
+
+    fn shown(screen: &WebPreview) -> [bool; 2] {
+        [screen.page_pane, screen.side_pane].map(|pane| screen.tree.visible_rect(pane).is_some())
+    }
+
+    #[test]
+    fn a_narrow_window_shows_one_pane_at_a_time() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Preview);
+        screen.prepare(WIDE, &mut text);
+        assert_eq!(shown(&screen), [true, true]);
+        assert!(screen.tree.is_hidden(screen.pane_switch));
+
+        screen.tree.set_focus(Some(screen.tabs));
+        assert_eq!(screen.tree.focused(), Some(screen.tabs));
+        screen.prepare(NARROW, &mut text);
+        assert_eq!(shown(&screen), [true, false]);
+        assert_eq!(screen.tree.focused(), Some(screen.pane_switch));
+
+        for key in [Key::ArrowRight, Key::Space] {
+            let press = Event::KeyDown {
+                key,
+                modifiers: Default::default(),
+            };
+            screen.dispatch(press, &mut text);
+        }
+        screen.prepare(NARROW, &mut text);
+        assert_eq!(shown(&screen), [false, true]);
+
+        screen.prepare(WIDE, &mut text);
+        assert_eq!(shown(&screen), [true, true]);
+    }
+
+    #[test]
+    fn a_page_of_the_side_panel_fills_its_height() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Feedback);
+        for size in [WIDE, Size::new(1280.0, 500.0)] {
+            screen.prepare(size, &mut text);
+            let pane = screen.tree.window_rect(screen.side_pane).unwrap();
+            let page = screen
+                .tree
+                .visible_rect(TabView::page(&screen.tree, screen.tabs, FEEDBACK_TAB).unwrap())
+                .unwrap();
+            let below = pane.y + pane.height - (page.y + page.height);
+            assert!((0.0..24.0).contains(&below), "{page:?} in {pane:?}");
+        }
+    }
+
+    #[test]
+    fn two_panes_start_at_900_points() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Debug);
+        screen.prepare(Size::new(899.0, 640.0), &mut text);
+        assert_eq!(shown(&screen), [true, false]);
+        screen.prepare(Size::new(900.0, 640.0), &mut text);
+        assert_eq!(shown(&screen), [true, true]);
+    }
+
+    #[test]
+    fn every_demo_shows_its_own_state_without_a_link() {
+        let mut text = TextStore::new(Default::default());
+        for (demo, words) in [
+            (Demo::Preview, "サンプルストア"),
+            (Demo::Debug, "サンプルストア"),
+            (Demo::Feedback, "注釈モード"),
+            (Demo::Missing, "ブラウザが見つかりません"),
+            (Demo::Crashed, "異常終了"),
+            (Demo::Failed, "読み込めませんでした"),
+        ] {
+            let mut screen = WebPreview::demo(demo);
+            for size in [WIDE, NARROW] {
+                screen.prepare(size, &mut text);
+            }
+            assert!(screen.link.is_none());
+            let notice = screen.tree.accessible_label(screen.status.notice).unwrap();
+            assert!(notice.contains(words), "{demo:?}: {notice}");
+            screen.perform(Action::Request(Request::Close));
+            assert_eq!(screen.notice, SENT_NOTHING_IN_A_DEMO);
+        }
+    }
+
+    #[test]
+    fn a_demo_that_shows_a_page_has_its_picture() {
+        for demo in Demo::ALL {
+            let shows_a_page = matches!(demo, Demo::Preview | Demo::Debug | Demo::Feedback);
+            let frame = canned::frame(demo);
+            assert_eq!(frame.is_some(), shows_a_page, "{demo:?}");
+            let Some((meta, bytes)) = frame else {
+                continue;
+            };
+            let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            assert_eq!(
+                (
+                    f64::from(reader.info().width),
+                    f64::from(reader.info().height)
+                ),
+                (meta.css_width, meta.css_height)
+            );
+            assert_eq!(
+                meta.frozen,
+                canned::state(demo)
+                    .view
+                    .and_then(|view| view.frozen)
+                    .map(|frozen| frozen.id)
+            );
+        }
+    }
+}

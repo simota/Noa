@@ -65,7 +65,7 @@ package_of() {
 # alacritty_terminal: scripts/check-boundaries.py.
 boundaries() { python3 -I -B scripts/check-boundaries.py --cargo; }
 
-# widgets/agent-dashboard, widgets/repo-browser, widgets/discussion,
+# widgets/agent-dashboard, widgets/repo-browser, widgets/web-preview, widgets/discussion,
 # widgets/competition, widgets/review, widgets/verify, widgets/tasks,
 # widgets/scaffold, widgets/workflow, widgets/ember, widgets/agent-usage and widgets/widget-host are crates of their own, outside the
 # workspace. Each is built with its tests everywhere; the tests run on macOS
@@ -76,6 +76,7 @@ boundaries() { python3 -I -B scripts/check-boundaries.py --cargo; }
 # checker.
 dashboard=widgets/agent-dashboard/Cargo.toml
 browser=widgets/repo-browser/Cargo.toml
+web_preview=widgets/web-preview/Cargo.toml
 discussion=widgets/discussion/Cargo.toml
 competition=widgets/competition/Cargo.toml
 review=widgets/review/Cargo.toml
@@ -135,6 +136,7 @@ if [ "$full" = 1 ]; then
   in_part core && run test cargo test --workspace --locked
   in_part core && run dashboard widget_check "$dashboard"
   in_part widgets && run browser widget_check "$browser"
+  in_part widgets && run web-preview widget_check "$web_preview"
   in_part widgets && run discussion widget_check "$discussion"
   in_part widgets && run competition widget_check "$competition"
   in_part widgets && run review widget_check "$review"
@@ -155,11 +157,12 @@ if [ "$full" = 1 ]; then
       appstreamcli validate --no-net dist/linux/com.simota.noa.metainfo.xml'
   fi
 elif [ "${#changed[@]}" -gt 0 ]; then
-  pkgs=() hook=0 skill=0 reg=0 bnd=0 dgd=0 dash=0 rb=0 disc=0 comp=0 rev=0 ver=0 tsk=0 scf=0 wf=0 emb=0 use=0 wgh=0
+  pkgs=() hook=0 skill=0 reg=0 bnd=0 dgd=0 dash=0 rb=0 wp=0 disc=0 comp=0 rev=0 ver=0 tsk=0 scf=0 wf=0 emb=0 use=0 wgh=0
   for path in "${changed[@]}"; do
     p=$(package_of "$path"); [ -n "$p" ] && pkgs+=("$p")
     case $path in widgets/agent-dashboard/*) dash=1 ;; esac
     case $path in widgets/repo-browser/*) rb=1 ;; esac
+    case $path in widgets/web-preview/* | skills/noa-web-preview/*) wp=1 ;; esac
     case $path in widgets/discussion/*) disc=1 ;; esac
     case $path in widgets/competition/*) comp=1 ;; esac
     case $path in widgets/review/*) rev=1 ;; esac
@@ -200,6 +203,12 @@ elif [ "${#changed[@]}" -gt 0 ]; then
     else
       echo "verify: cannot list the repo browser's packages; checking it anyway"
       rb=1
+    fi
+    if uses=$(widget_uses "$web_preview"); then
+      for p in "${pkgs[@]}"; do grep -qx "$p" <<<"$uses" && wp=1; done
+    else
+      echo "verify: cannot list the web preview's packages; checking it anyway"
+      wp=1
     fi
     if uses=$(widget_uses "$discussion"); then
       for p in "${pkgs[@]}"; do grep -qx "$p" <<<"$uses" && disc=1; done
@@ -264,6 +273,7 @@ elif [ "${#changed[@]}" -gt 0 ]; then
   fi
   [ "$dash" = 1 ] && run dashboard widget_check "$dashboard"
   [ "$rb" = 1 ] && run browser widget_check "$browser"
+  [ "$wp" = 1 ] && run web-preview widget_check "$web_preview"
   [ "$disc" = 1 ] && run discussion widget_check "$discussion"
   [ "$comp" = 1 ] && run competition widget_check "$competition"
   [ "$rev" = 1 ] && run review widget_check "$review"

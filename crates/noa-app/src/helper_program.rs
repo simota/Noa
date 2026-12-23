@@ -1,7 +1,8 @@
 //! Start a noa-gpui widget program (`widgets/<crate>`, with its own event
 //! loop) beside Noa: the agent dashboard (`agent-dashboard.open`), the repo
-//! browser (`repo-browser.open`), the discussion (`discussion.open`), the
-//! competition (`competition.open`), the review (`review.open`), the verify
+//! browser (`repo-browser.open`), the web preview (`web-preview.open`), the
+//! discussion (`discussion.open`), the competition
+//! (`competition.open`), the review (`review.open`), the verify
 //! (`verify.open`), the tasks (`tasks.open`), the scaffold
 //! (`scaffold.open`), the workflow editor (`workflow.open`), Ember
 //! (`ember.open`) and the agent
@@ -39,6 +40,12 @@ pub(crate) const REPO_BROWSER: HelperProgram = HelperProgram {
     title: "Repo Browser",
     bundled: "Noa Repo Browser",
     crate_name: "repo-browser",
+};
+
+pub(crate) const WEB_PREVIEW: HelperProgram = HelperProgram {
+    title: "Web Preview",
+    bundled: "Noa Web Preview",
+    crate_name: "web-preview",
 };
 
 pub(crate) const DISCUSSION: HelperProgram = HelperProgram {
@@ -111,6 +118,7 @@ pub(crate) fn launch_args(helper: HelperProgram, focused_cwd: Option<&str>) -> V
         Some(cwd)
             if (helper.crate_name == REVIEW.crate_name
                 || helper.crate_name == REPO_BROWSER.crate_name
+                || helper.crate_name == WEB_PREVIEW.crate_name
                 || helper.crate_name == VERIFY.crate_name
                 || helper.crate_name == TASKS.crate_name
                 || helper.crate_name == SCAFFOLD.crate_name
@@ -343,6 +351,7 @@ mod tests {
         for helper in [
             AGENT_DASHBOARD,
             REPO_BROWSER,
+            WEB_PREVIEW,
             DISCUSSION,
             COMPETITION,
             REVIEW,
@@ -633,6 +642,7 @@ mod tests {
     fn repository_helpers_are_given_the_focused_panes_directory() {
         for helper in [
             REPO_BROWSER,
+            WEB_PREVIEW,
             REVIEW,
             VERIFY,
             TASKS,
@@ -682,6 +692,43 @@ mod tests {
         }
         for cwd in [None, Some(""), Some("relative/dir")] {
             assert!(launch_args(REPO_BROWSER, cwd).is_empty());
+        }
+    }
+
+    #[test]
+    fn web_preview_receives_the_focused_directory_as_one_argument() {
+        for cwd in ["/Users/me/src/noa", "/repo with spaces/日本語;literal"] {
+            assert_eq!(
+                launch_args(WEB_PREVIEW, Some(cwd)),
+                [format!("--repo={cwd}")]
+            );
+        }
+        for cwd in [None, Some(""), Some("relative/dir")] {
+            assert!(launch_args(WEB_PREVIEW, cwd).is_empty());
+        }
+    }
+
+    #[test]
+    fn web_preview_is_found_by_its_own_binary_name() {
+        let exe_dir = scratch_dir("web-preview-exe");
+        let dev = scratch_dir("web-preview-dev");
+        std::fs::write(dev.join(REPO_BROWSER.crate_name), "").unwrap();
+        assert_eq!(
+            locate(WEB_PREVIEW, Some(&exe_dir), std::slice::from_ref(&dev)),
+            None
+        );
+        std::fs::write(dev.join("web-preview"), "").unwrap();
+        assert_eq!(
+            locate(WEB_PREVIEW, Some(&exe_dir), std::slice::from_ref(&dev)),
+            Some(dev.join("web-preview"))
+        );
+        std::fs::write(exe_dir.join("Noa Web Preview"), "").unwrap();
+        assert_eq!(
+            locate(WEB_PREVIEW, Some(&exe_dir), std::slice::from_ref(&dev)),
+            Some(exe_dir.join("Noa Web Preview"))
+        );
+        for dir in [exe_dir, dev] {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

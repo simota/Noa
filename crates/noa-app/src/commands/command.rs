@@ -100,6 +100,7 @@ pub enum AppCommand {
     /// Start the repo browser (`widgets/repo-browser`), the cross-worktree
     /// diff review window, as a program of its own beside Noa.
     OpenRepoBrowser,
+    OpenWebPreview,
     /// Start the discussion (`widgets/discussion`), a moderated discussion
     /// between agents running in Noa's panes, as a program of its own beside
     /// Noa.
@@ -324,6 +325,7 @@ impl AppCommand {
     pub(crate) const TOGGLE_EMBER_MENU_ID: &'static str = "noa.view.toggle-ember";
     pub(crate) const OPEN_AGENT_DASHBOARD_MENU_ID: &'static str = "noa.view.open-agent-dashboard";
     pub(crate) const OPEN_REPO_BROWSER_MENU_ID: &'static str = "noa.view.open-repo-browser";
+    pub(crate) const OPEN_WEB_PREVIEW_MENU_ID: &'static str = "noa.view.open-web-preview";
     pub(crate) const OPEN_DISCUSSION_MENU_ID: &'static str = "noa.view.open-discussion";
     pub(crate) const OPEN_COMPETITION_MENU_ID: &'static str = "noa.view.open-competition";
     pub(crate) const OPEN_REVIEW_MENU_ID: &'static str = "noa.view.open-review";
@@ -421,6 +423,7 @@ impl AppCommand {
             AppCommand::ToggleEmber => Self::TOGGLE_EMBER_MENU_ID,
             AppCommand::OpenAgentDashboard => Self::OPEN_AGENT_DASHBOARD_MENU_ID,
             AppCommand::OpenRepoBrowser => Self::OPEN_REPO_BROWSER_MENU_ID,
+            AppCommand::OpenWebPreview => Self::OPEN_WEB_PREVIEW_MENU_ID,
             AppCommand::OpenDiscussion => Self::OPEN_DISCUSSION_MENU_ID,
             AppCommand::OpenCompetition => Self::OPEN_COMPETITION_MENU_ID,
             AppCommand::OpenReview => Self::OPEN_REVIEW_MENU_ID,
@@ -505,6 +508,7 @@ impl AppCommand {
             Self::TOGGLE_EMBER_MENU_ID => Some(Self::ToggleEmber),
             Self::OPEN_AGENT_DASHBOARD_MENU_ID => Some(Self::OpenAgentDashboard),
             Self::OPEN_REPO_BROWSER_MENU_ID => Some(Self::OpenRepoBrowser),
+            Self::OPEN_WEB_PREVIEW_MENU_ID => Some(Self::OpenWebPreview),
             Self::OPEN_DISCUSSION_MENU_ID => Some(Self::OpenDiscussion),
             Self::OPEN_COMPETITION_MENU_ID => Some(Self::OpenCompetition),
             Self::OPEN_REVIEW_MENU_ID => Some(Self::OpenReview),
@@ -643,6 +647,7 @@ impl AppCommand {
             Self::ToggleEmber => "ember.toggle",
             Self::OpenAgentDashboard => "agent-dashboard.open",
             Self::OpenRepoBrowser => "repo-browser.open",
+            Self::OpenWebPreview => "web-preview.open",
             Self::OpenDiscussion => "discussion.open",
             Self::OpenCompetition => "competition.open",
             Self::OpenReview => "review.open",
@@ -752,6 +757,7 @@ impl AppCommand {
             "agent-dashboard.open" => Some(Self::OpenAgentDashboard),
             // `repo-theater.open` is the name 0.9.10 shipped it under.
             "repo-browser.open" | "repo-theater.open" => Some(Self::OpenRepoBrowser),
+            "web-preview.open" => Some(Self::OpenWebPreview),
             "discussion.open" => Some(Self::OpenDiscussion),
             "competition.open" => Some(Self::OpenCompetition),
             "review.open" => Some(Self::OpenReview),

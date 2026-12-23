@@ -63,14 +63,14 @@ case "$MODE" in
   *) echo "usage: $0 [release|debug]" >&2; exit 2 ;;
 esac
 
-# The agent dashboard, the repo browser, the discussion, the competition, the
+# The agent dashboard, the repo browser, the web preview, the discussion, the competition, the
 # review, the verify, the tasks, the scaffold, the workflow, Ember and the agent usage (widgets/agent-dashboard,
-# widgets/repo-browser, widgets/discussion, widgets/competition, widgets/review,
+# widgets/repo-browser, widgets/web-preview, widgets/discussion, widgets/competition, widgets/review,
 # widgets/verify, widgets/tasks, widgets/scaffold, widgets/workflow, widgets/ember and widgets/agent-usage, crates outside the workspace) ship in
 # Noa.app's Contents/Helpers; Noa starts them from View
-# > Agent Dashboard, View > Repo Browser, View > Discussion, View > Competition
+# > Agent Dashboard, View > Repo Browser, View > Web Preview, View > Discussion, View > Competition
 # View > Review, View > Verify, View > Tasks, View > Scaffold, View > Workflow, View > Ember and View > Agent Usage (or the command palette).
-for widget in agent-dashboard repo-browser discussion competition review verify tasks scaffold workflow ember agent-usage widget-host; do
+for widget in agent-dashboard repo-browser web-preview discussion competition review verify tasks scaffold workflow ember agent-usage widget-host; do
   if [ "$PROFILE" = release ]; then
     cargo build --manifest-path "$ROOT/widgets/$widget/Cargo.toml" --locked --release
   else
@@ -85,6 +85,8 @@ CONTENTS="$APP/Contents"
 
 DASHBOARD_BIN="$TARGET_DIR/agent-dashboard"
 BROWSER_BIN="$TARGET_DIR/repo-browser"
+WEB_PREVIEW_BIN="$TARGET_DIR/web-preview"
+WEB_PREVIEW_CONTROL_BIN="$TARGET_DIR/web-preview-control"
 DISCUSSION_BIN="$TARGET_DIR/discussion"
 COMPETITION_BIN="$TARGET_DIR/competition"
 REVIEW_BIN="$TARGET_DIR/review"
@@ -100,6 +102,8 @@ WIDGET_HOST_BIN="$TARGET_DIR/widget-host"
 [ -x "$BIN" ] || { echo "error: binary not found at $BIN" >&2; exit 1; }
 [ -x "$DASHBOARD_BIN" ] || { echo "error: binary not found at $DASHBOARD_BIN" >&2; exit 1; }
 [ -x "$BROWSER_BIN" ] || { echo "error: binary not found at $BROWSER_BIN" >&2; exit 1; }
+[ -x "$WEB_PREVIEW_BIN" ] || { echo "error: binary not found at $WEB_PREVIEW_BIN" >&2; exit 1; }
+[ -x "$WEB_PREVIEW_CONTROL_BIN" ] || { echo "error: binary not found at $WEB_PREVIEW_CONTROL_BIN" >&2; exit 1; }
 [ -x "$DISCUSSION_BIN" ] || { echo "error: binary not found at $DISCUSSION_BIN" >&2; exit 1; }
 [ -x "$COMPETITION_BIN" ] || { echo "error: binary not found at $COMPETITION_BIN" >&2; exit 1; }
 [ -x "$REVIEW_BIN" ] || { echo "error: binary not found at $REVIEW_BIN" >&2; exit 1; }
@@ -126,6 +130,8 @@ cp "$BIN" "$CONTENTS/MacOS/Noa"
 # name in the menu bar and Dock (crates/noa-app/src/helper_program.rs looks for it).
 cp "$DASHBOARD_BIN" "$CONTENTS/Helpers/Noa Agent Dashboard"
 cp "$BROWSER_BIN" "$CONTENTS/Helpers/Noa Repo Browser"
+cp "$WEB_PREVIEW_BIN" "$CONTENTS/Helpers/Noa Web Preview"
+cp "$WEB_PREVIEW_CONTROL_BIN" "$CONTENTS/Helpers/web-preview-control"
 cp "$DISCUSSION_BIN" "$CONTENTS/Helpers/Noa Discussion"
 cp "$COMPETITION_BIN" "$CONTENTS/Helpers/Noa Competition"
 cp "$REVIEW_BIN" "$CONTENTS/Helpers/Noa Review"
@@ -204,6 +210,12 @@ if [ -n "${NOA_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp \
     --entitlements "$ROOT/assets/macos.entitlements.plist" \
     --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/Noa Repo Browser"
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/assets/macos.entitlements.plist" \
+    --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/Noa Web Preview"
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/assets/macos.entitlements.plist" \
+    --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/web-preview-control"
   codesign --force --options runtime --timestamp \
     --entitlements "$ROOT/assets/macos.entitlements.plist" \
     --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/Noa Discussion"

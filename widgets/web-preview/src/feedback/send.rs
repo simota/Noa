@@ -313,6 +313,8 @@ enum InputLine {
 const SHORTEST_EDGE: usize = 20;
 const EMPTY_CELL: char = ' ';
 const SEPARATORS: [char; 2] = [EMPTY_CELL, '\u{a0}'];
+const PROMPT_SIGNS: [char; 3] = ['❯', '>', '›'];
+const MENU_KEYS: [&str; 2] = ["Esc to ", "Enter to "];
 const PASTED_BLOCKS: [&str; 2] = ["[Pasted", "[Image"];
 const SHORTCUTS_HINT: &str = "? for shortcuts";
 const MODE_HINT: &str = "(shift+tab to cycle)";
@@ -465,7 +467,7 @@ impl Part {
             Self::Input { sign, may_be_bare } => line
                 .after_sign(sign)
                 .is_some_and(|input| may_be_bare || !input.is_blank()),
-            Self::StatusLine => !line.is_edge(),
+            Self::StatusLine => !line.is_edge() && !line.offers_a_choice(),
             Self::ClaudeMode => line.is_claude_mode(),
             Self::Footer { text, more_after } => line.is_footer(text, more_after),
         }
@@ -547,7 +549,7 @@ impl Line {
             return mode.starts_with("-- ") && vim_mode(mode).is_some();
         }
         let is_mode_text = mode.ends_with(MODE_HINT) && !mode.starts_with(EMPTY_CELL);
-        mode == SHORTCUTS_HINT || (is_mode_text && !self.starts_with_a_sign())
+        mode == SHORTCUTS_HINT || (is_mode_text && !self.offers_a_choice())
     }
 
     fn after_sign(&self, sign: char) -> Option<Line> {
@@ -560,7 +562,21 @@ impl Line {
     }
 
     fn starts_with_a_sign(&self) -> bool {
-        self.text().trim_start().starts_with(['❯', '>', '›'])
+        self.text().trim_start().starts_with(PROMPT_SIGNS)
+    }
+
+    fn offers_a_choice(&self) -> bool {
+        let text = self.text();
+        let option = text.trim_start_matches(|character: char| {
+            character.is_whitespace() || is_box_drawing(character)
+        });
+        let is_chosen = option
+            .strip_prefix(PROMPT_SIGNS)
+            .is_some_and(|chosen| !chosen.trim().is_empty());
+        let is_numbered = option.split_once(['.', ')']).is_some_and(|(number, name)| {
+            is_number(number) && name.starts_with(char::is_whitespace)
+        });
+        is_chosen || is_numbered || MENU_KEYS.iter().any(|key| text.contains(key))
     }
 
     fn is_untyped(&self) -> bool {
@@ -580,6 +596,10 @@ fn is_name(word: &str) -> bool {
         && word
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
+}
+
+fn is_box_drawing(character: char) -> bool {
+    ('\u{2500}'..='\u{257f}').contains(&character)
 }
 
 fn is_number(word: &str) -> bool {
@@ -1755,15 +1775,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_permission_question_in_place_of_claudes_input_leaves_it_unsure() {
-        let question = plain(&[
+    fn permission_question() -> Vec<Row> {
+        plain(&[
             " Bash command",
             "   cargo test",
             " Do you want to proceed?",
             " ❯ 1. Yes",
             "   2. No",
-        ]);
+        ])
+    }
+
+    fn command_menu() -> Vec<Row> {
+        plain(&[
+            "  /help     Show help",
+            "❯ /model    Set the model",
+            "  /memory   Edit the memory",
+        ])
+    }
+
+    #[test]
+    fn a_permission_question_in_place_of_claudes_input_leaves_it_unsure() {
+        let question = permission_question();
         refuses(
             "claude",
             ClaudeSample::new().rows_around(question.clone()),
@@ -1778,11 +1810,7 @@ mod tests {
 
     #[test]
     fn a_menu_below_claudes_input_leaves_it_unsure() {
-        let menu = plain(&[
-            "  /help     Show help",
-            "❯ /model    Set the model",
-            "  /memory   Edit the memory",
-        ]);
+        let menu = command_menu();
         let mut in_place_of_the_mode_row = ClaudeSample::new().rows();
         in_place_of_the_mode_row.pop();
         in_place_of_the_mode_row.extend(menu.clone());
@@ -1792,6 +1820,72 @@ mod tests {
         refuses("claude", below_the_mode_row, UNSURE);
         let chosen_last = ClaudeSample::new().last("  ❯ 2. Yes (shift+tab to cycle)");
         refuses("claude", chosen_last.rows(), UNSURE);
+    }
+
+    #[track_caller]
+    fn refuses_between_claudes_box_and_its_last_row(drawn: &[Row]) {
+        for at in 0..=2 {
+            let mut status = ClaudeSample::new().status;
+            status.splice(at..at, drawn.iter().cloned());
+            refuses("claude", ClaudeSample::new().status(status).rows(), UNSURE);
+        }
+        let alone = ClaudeSample::new().status(drawn.to_vec());
+        refuses("claude", alone.rows(), UNSURE);
+        let mut below_the_mode_row = ClaudeSample::new().rows();
+        below_the_mode_row.extend(drawn.iter().cloned());
+        below_the_mode_row.extend(plain(&["  ? for shortcuts"]));
+        refuses("claude", below_the_mode_row, UNSURE);
+    }
+
+    #[test]
+    fn a_menu_between_claudes_box_and_its_last_row_leaves_it_unsure() {
+        refuses_between_claudes_box_and_its_last_row(&command_menu());
+    }
+
+    #[test]
+    fn a_permission_question_between_claudes_box_and_its_last_row_leaves_it_unsure() {
+        refuses_between_claudes_box_and_its_last_row(&permission_question());
+    }
+
+    #[test]
+    fn one_row_of_a_choice_between_claudes_box_and_its_last_row_leaves_it_unsure() {
+        for text in [
+            "❯ Yes",
+            "❯\u{a0}Yes",
+            "❯Yes",
+            "> Yes",
+            "   › Yes",
+            "│ ❯ Yes │",
+            "  2. No",
+            "  2) No",
+            "│   2. No │",
+            " Esc to cancel · Tab to amend",
+            " Enter to select · ↑/↓ to navigate",
+        ] {
+            for faint in [false, true] {
+                refuses_between_claudes_box_and_its_last_row(&[row(&[(text, faint)])]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_line_with_a_sign_or_a_number_inside_it_takes_the_prompt() {
+        for text in [
+            "project ❯ main",
+            "➜  project",
+            "5.6 high",
+            "30% left",
+            "->12:00",
+        ] {
+            let claude = ClaudeSample::new().status(plain(&[text]));
+            takes_the_prompt("claude", claude.rows());
+        }
+    }
+
+    #[test]
+    fn a_numbered_option_that_names_the_mode_key_is_no_mode_row_of_claude() {
+        let option = ClaudeSample::new().last("  2. Yes, allow all edits (shift+tab to cycle)");
+        refuses("claude", option.rows(), UNSURE);
     }
 
     #[test]

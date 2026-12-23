@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +32,13 @@ const NAMES_OF_SECRETS: [&str; 9] = [
     "session",
     "csrf",
 ];
+const NAMES_THAT_HIDE_THE_NEXT: [&str; 4] = [
+    "Authorization",
+    "Proxy-Authorization",
+    "Cookie",
+    "Set-Cookie",
+];
+const WORDED_BY_THE_PROTOCOL: [&str; 4] = ["type", "subtype", "objectId", "overflow"];
 const WELL_KNOWN_PHRASES: [&str; 7] = [
     "Invalid or unexpected token",
     "Unexpected token",
@@ -105,16 +113,71 @@ fn hidden_as(name: &str) -> String {
 }
 
 fn name_of_a_secret(text: &str) -> Option<&'static str> {
-    let is_structured = text.contains([':', '=', '[', '{', '"', '\'', '\n', '\r']);
-    if !is_structured || name_within(text).is_none() {
-        return None;
-    }
+    is_structured(text).then(|| name_held_by(text)).flatten()
+}
+
+fn is_structured(text: &str) -> bool {
+    text.contains([':', '=', '[', '{', '"', '\'', '\n', '\r'])
+}
+
+fn name_held_by(text: &str) -> Option<&'static str> {
+    name_within(text)?;
     let judged = WELL_KNOWN_PHRASES
         .iter()
         .fold(text.to_owned(), |text, phrase| {
             without_phrase(&text, phrase)
         });
     name_within(&judged)
+}
+
+fn add_strings<'a>(sent: &'a Value, strings: &mut Vec<Cow<'a, str>>) {
+    match sent {
+        Value::String(text) => strings.push(Cow::Borrowed(text)),
+        Value::Array(parts) => parts.iter().for_each(|part| add_strings(part, strings)),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(field, _)| !WORDED_BY_THE_PROTOCOL.contains(&field.as_str()))
+            .for_each(|(_, part)| add_strings(part, strings)),
+        _ => {}
+    }
+}
+
+fn strings_in(argument: &Value) -> Vec<Cow<'_, str>> {
+    let mut strings = Vec::new();
+    for (field, part) in argument.as_object().into_iter().flatten() {
+        let is_a_value_of_the_page = field == "value" && !part.is_string();
+        if is_a_value_of_the_page {
+            strings.push(Cow::Owned(part.to_string()));
+        } else if !WORDED_BY_THE_PROTOCOL.contains(&field.as_str()) {
+            add_strings(part, &mut strings);
+        }
+    }
+    strings
+}
+
+fn name_in_argument(argument: &Value, name_before: Option<&'static str>) -> Option<&'static str> {
+    let strings = strings_in(argument);
+    let is_judged = name_before.is_some()
+        || matches!(text_of(argument, "type"), "object" | "function")
+        || strings.iter().any(|text| is_structured(text));
+    if !is_judged {
+        return None;
+    }
+    let held: Vec<&str> = strings.iter().filter_map(|s| name_held_by(s)).collect();
+    NAMES_OF_SECRETS
+        .into_iter()
+        .find(|name| held.contains(name))
+        .or(name_before)
+}
+
+fn name_on_its_own(argument: &Value) -> Option<&'static str> {
+    let text = argument["value"].as_str()?.trim();
+    let name = text.strip_suffix([':', '=']).unwrap_or(text);
+    NAMES_THAT_HIDE_THE_NEXT
+        .iter()
+        .any(|hiding| hiding.eq_ignore_ascii_case(name))
+        .then(|| name_within(name))
+        .flatten()
 }
 
 fn name_within(text: &str) -> Option<&'static str> {
@@ -248,10 +311,10 @@ fn before_abbreviation(value: &str) -> Option<&str> {
     is_abbreviated.then_some(start)
 }
 
-fn shown_property(property: &Value, shows_every_part: bool) -> String {
+fn shown_property(property: &Value) -> String {
     let value = text_of(property, "value");
     match text_of(property, "type") {
-        "string" => match before_abbreviation(value).filter(|_| !shows_every_part) {
+        "string" => match before_abbreviation(value) {
             Some(start) => format!("{:?}", format!("{start}{CUT}")),
             None => format!("{value:?}"),
         },
@@ -260,13 +323,13 @@ fn shown_property(property: &Value, shows_every_part: bool) -> String {
     }
 }
 
-fn shown_preview(preview: &Value, shows_every_part: bool) -> Option<String> {
+fn shown_preview(preview: &Value) -> Option<String> {
     let properties = preview["properties"].as_array()?;
     let array = text_of(preview, "subtype") == "array";
     let mut parts: Vec<String> = properties
         .iter()
         .map(|property| {
-            let value = shown_property(property, shows_every_part);
+            let value = shown_property(property);
             if array {
                 value
             } else {
@@ -285,7 +348,7 @@ fn shown_preview(preview: &Value, shows_every_part: bool) -> Option<String> {
     })
 }
 
-fn written(object: &Value, shows_every_part: bool) -> String {
+fn written(object: &Value) -> String {
     if let Some(value) = object.get("value") {
         return match value {
             Value::String(text) => text.clone(),
@@ -296,7 +359,7 @@ fn written(object: &Value, shows_every_part: bool) -> String {
         return text.to_owned();
     }
     let plain = matches!(text_of(object, "subtype"), "" | "array") && object["type"] == "object";
-    if plain && let Some(shown) = shown_preview(&object["preview"], shows_every_part) {
+    if plain && let Some(shown) = shown_preview(&object["preview"]) {
         return shown;
     }
     match object["description"].as_str() {
@@ -306,13 +369,15 @@ fn written(object: &Value, shows_every_part: bool) -> String {
 }
 
 fn shown_arguments(arguments: &[Value]) -> String {
-    let shown = arguments.iter().map(
-        |argument| match name_of_a_secret(&written(argument, true)) {
+    let mut name_before = None;
+    let mut shown = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        shown.push(match name_in_argument(argument, name_before) {
             Some(name) => hidden_as(name),
-            None => shown_title(&written(argument, false)),
-        },
-    );
-    let shown: Vec<String> = shown.collect();
+            None => shown_title(&written(argument)),
+        });
+        name_before = name_on_its_own(argument);
+    }
     short(&shown.join(" "), MAX_TEXT_CHARS)
 }
 
@@ -321,14 +386,15 @@ pub(super) fn shown_exception(details: &Value) -> String {
     if exception.is_null() {
         return shown_text(text_of(details, "text"));
     }
-    match exception["description"].as_str() {
-        Some(description) => shown_text(description),
-        None => {
-            let thrown = shown_arguments(std::slice::from_ref(exception));
-            let text = shown_text(text_of(details, "text"));
-            short(&format!("{text} {thrown}"), MAX_TEXT_CHARS)
-        }
+    if let Some(description) = exception["description"].as_str() {
+        return match name_in_argument(exception, None) {
+            Some(name) => hidden_as(name),
+            None => shown_title(description),
+        };
     }
+    let text = shown_text(text_of(details, "text"));
+    let thrown = shown_arguments(std::slice::from_ref(exception));
+    short(&format!("{text} {thrown}"), MAX_TEXT_CHARS)
 }
 
 trait Numbered {
@@ -976,12 +1042,6 @@ mod tests {
                 "authorization",
                 "HTTP 401",
             ),
-            (
-                "Cookie:",
-                string("Accept: text/html"),
-                "cookie",
-                "Accept: text/html",
-            ),
         ] {
             let arguments = json!([string(label), second, string("retry")]);
             let entry = log(&mut recorder, "warning", arguments);
@@ -995,6 +1055,350 @@ mod tests {
         let plain = json!([string("Accept:"), string("text/html")]);
         let entry = log(&mut recorder, "warning", plain);
         assert_eq!(entry.text, "Accept: text/html");
+    }
+
+    fn part(name: &str, value: &str) -> Value {
+        json!({"name": name, "type": "string", "value": value})
+    }
+
+    fn word(text: &str) -> Value {
+        json!({"type": "string", "description": text, "overflow": false, "properties": []})
+    }
+
+    fn logged_as(subtype: &str, class: &str, properties: Value, entries: Value) -> Value {
+        json!({"type": "object", "subtype": subtype, "className": class, "description": class,
+            "objectId": "1.token.1", "preview": {"type": "object", "subtype": subtype,
+                "description": class, "overflow": false, "properties": properties, "entries": entries}})
+    }
+
+    fn with(mut argument: Value, place: &str, value: Value) -> Value {
+        *argument.pointer_mut(place).unwrap() = value;
+        argument
+    }
+
+    fn arguments_with_a_name() -> Vec<(&'static str, Value, &'static str)> {
+        let dummy = || json!([part("0", "dummy")]);
+        let entry = |key: &str, value: &str| json!([{"key": word(key), "value": word(value)}]);
+        let nested = |preview: Value| {
+            let inner =
+                json!({"name": "a", "type": "object", "value": "Object", "valuePreview": preview});
+            logged_as("", "Object", json!([inner]), json!([]))
+        };
+        let array = |properties| logged_as("array", "Array", properties, json!([]));
+        let bytes = |properties| logged_as("typedarray", "Uint8Array", properties, json!([]));
+        let map = |properties, entries| logged_as("map", "Map", properties, entries);
+        let set = |properties, entries| logged_as("set", "Set", properties, entries);
+        let object = |properties| logged_as("", "Object", properties, json!([]));
+        let error = |properties| logged_as("error", "Error", properties, json!([]));
+        let mut rows = vec![
+            (
+                "Object.assign([1], {Authorization: 'x'})",
+                array(
+                    json!([{"name": "0", "type": "number", "value": "1"}, part("Authorization", "dummy")]),
+                ),
+                "authorization",
+            ),
+            (
+                "Object.assign([], {sessionId: 'x'})",
+                array(json!([part("sessionId", "dummy")])),
+                "session",
+            ),
+            (
+                "a value of an array",
+                array(json!([part("0", "Cookie"), part("1", "dummy")])),
+                "cookie",
+            ),
+            (
+                "a property of a typed array",
+                bytes(
+                    json!([{"name": "0", "type": "number", "value": "1"}, part("api_key", "dummy")]),
+                ),
+                "api-key",
+            ),
+            (
+                "a value on a typed array",
+                bytes(json!([part("note", "password dummy")])),
+                "password",
+            ),
+            (
+                "a property of a map",
+                map(json!([part("csrf", "dummy")]), json!([])),
+                "csrf",
+            ),
+            (
+                "a value on a map",
+                map(json!([part("a", "secret dummy")]), json!([])),
+                "secret",
+            ),
+            (
+                "a key of a map",
+                map(json!([]), entry("Authorization", "dummy")),
+                "authorization",
+            ),
+            (
+                "a value of a map",
+                map(json!([]), entry("a", "Cookie dummy")),
+                "cookie",
+            ),
+            (
+                "a property of a set",
+                set(json!([part("apiKey", "dummy")]), json!([])),
+                "apikey",
+            ),
+            (
+                "a value on a set",
+                set(json!([part("a", "token dummy")]), json!([])),
+                "token",
+            ),
+            (
+                "a value of a set",
+                set(
+                    json!([]),
+                    json!([{"value": word("Cookie")}, {"value": word("dummy")}]),
+                ),
+                "cookie",
+            ),
+            (
+                "a property of an object",
+                object(json!([part("Authorization", "dummy")])),
+                "authorization",
+            ),
+            (
+                "a value of an object",
+                object(json!([part("name", "Cookie"), part("value", "dummy")])),
+                "cookie",
+            ),
+            (
+                "a property of an error",
+                error(json!([part("token", "dummy")])),
+                "token",
+            ),
+            (
+                "a value of an error",
+                error(json!([part("header", "Cookie dummy")])),
+                "cookie",
+            ),
+            (
+                "a nested property",
+                nested(
+                    json!({"type": "object", "overflow": false, "properties": [part("Cookie", "dummy")]}),
+                ),
+                "cookie",
+            ),
+            (
+                "a nested value",
+                nested(
+                    json!({"type": "object", "overflow": false, "properties": [part("a", "token dummy")]}),
+                ),
+                "token",
+            ),
+            (
+                "a nested key",
+                nested(
+                    json!({"type": "object", "subtype": "map", "properties": [], "entries": entry("Cookie", "dummy")}),
+                ),
+                "cookie",
+            ),
+            (
+                "a nested value of an entry",
+                nested(
+                    json!({"type": "object", "subtype": "map", "properties": [], "entries": entry("a", "secret dummy")}),
+                ),
+                "secret",
+            ),
+            (
+                "a nested description",
+                nested(
+                    json!({"type": "object", "description": "SessionStore", "properties": dummy()}),
+                ),
+                "session",
+            ),
+            (
+                "a property before what is left out",
+                with(
+                    array(json!([part("0", "a"), part("Cookie", "dummy")])),
+                    "/preview/overflow",
+                    json!(true),
+                ),
+                "cookie",
+            ),
+            (
+                "a value before what is left out",
+                with(
+                    array(json!([part("0", "token"), part("1", "dummy")])),
+                    "/preview/overflow",
+                    json!(true),
+                ),
+                "token",
+            ),
+            (
+                "a description without a preview",
+                json!({"type": "object", "className": "Object", "description": "SessionStore dummy"}),
+                "session",
+            ),
+            (
+                "a class name without a preview",
+                json!({"type": "object", "className": "SessionStore", "description": "dummy"}),
+                "session",
+            ),
+            (
+                "a function without a preview",
+                json!({"type": "function", "className": "Function", "description": "token => dummy"}),
+                "token",
+            ),
+            (
+                "a name in an object given by its value",
+                json!({"type": "object", "value": {"type": "dummy", "a": [{"Authorization": "dummy"}]}}),
+                "authorization",
+            ),
+            (
+                "a value in an object given by its value",
+                json!({"type": "object", "value": {"type": "Cookie", "value": "dummy"}}),
+                "cookie",
+            ),
+            (
+                "a text",
+                json!({"type": "string", "value": "Cookie: dummy"}),
+                "cookie",
+            ),
+            (
+                "a symbol",
+                json!({"type": "symbol", "description": "Symbol(token=dummy)"}),
+                "token",
+            ),
+        ];
+        for (subtype, class) in [
+            ("array", "TokenList"),
+            ("typedarray", "TokenBytes"),
+            ("map", "TokenMap"),
+            ("set", "TokenSet"),
+            ("", "TokenStore"),
+            ("error", "TokenError"),
+        ] {
+            let plain = logged_as(subtype, "Plain", dummy(), json!([]));
+            for place in ["/className", "/description", "/preview/description"] {
+                rows.push((class, with(plain.clone(), place, json!(class)), "token"));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_name_anywhere_in_what_the_browser_sent_hides_the_whole_argument() {
+        for (case, argument, name) in arguments_with_a_name() {
+            let mut recorder = Recorder::new();
+            let arguments = json!([string("before"), argument, string("after")]);
+            let entry = log(&mut recorder, "log", arguments);
+            let hidden = hidden_as(name);
+            assert_eq!(entry.text, format!("before {hidden} after"), "{case}");
+            recorder.on_event(&event(
+                "Runtime.exceptionThrown",
+                json!({"exceptionDetails": {"text": "Uncaught", "exception": argument}}),
+            ));
+            let entries = recorder.console(&ConsoleFilter::default());
+            assert!(entries[1].text.ends_with(&hidden), "{case}: {entries:?}");
+            let stored = serde_json::to_string(&entries).unwrap();
+            assert!(!stored.contains("dummy"), "{case}: {stored}");
+        }
+    }
+
+    #[test]
+    fn an_argument_without_a_name_is_shown_as_before() {
+        let number =
+            |name: &str, value: &str| json!({"name": name, "type": "number", "value": value});
+        let two = || json!([number("0", "1"), number("1", "2")]);
+        let words = json!([{"key": word("a"), "value": word("b")}]);
+        let array = logged_as("array", "Array", two(), json!([]));
+        let message = "Unexpected token '<', \"<!DOCTYPE \"... is not valid JSON";
+        let stack = format!("SyntaxError: {message}\n    at JSON.parse (<anonymous>)");
+        let abbreviated: String = stack.chars().take(50).chain(['…']).collect();
+        let error = json!([part("stack", &abbreviated), part("message", message)]);
+        for (argument, shown) in [
+            (array.clone(), "[1, 2]"),
+            (with(array, "/preview/overflow", json!(true)), "[1, 2, …]"),
+            (
+                logged_as("typedarray", "Uint8Array(2)", two(), json!([])),
+                "Uint8Array(2)",
+            ),
+            (logged_as("map", "Map(1)", json!([]), words), "Map(1)"),
+            (
+                logged_as("", "Object", json!([number("a", "1")]), json!([])),
+                "{a: 1}",
+            ),
+            (
+                with(
+                    logged_as("error", "SyntaxError", error, json!([])),
+                    "/description",
+                    json!(stack),
+                ),
+                &stack,
+            ),
+        ] {
+            let mut recorder = Recorder::new();
+            assert_eq!(log(&mut recorder, "log", json!([argument])).text, shown);
+        }
+    }
+
+    #[test]
+    fn a_name_on_its_own_hides_the_next_argument_and_only_that_one() {
+        let mut recorder = Recorder::new();
+        let mut shown = |arguments: Value| log(&mut recorder, "log", arguments).text;
+        for (name, word) in [
+            ("Authorization", "authorization"),
+            ("Proxy-Authorization", "authorization"),
+            ("Cookie", "cookie"),
+            ("Set-Cookie", "cookie"),
+        ] {
+            let hidden = hidden_as(word);
+            for name in [name.to_owned(), name.to_lowercase(), name.to_uppercase()] {
+                for (label, before) in [
+                    (name.clone(), name.clone()),
+                    (format!("  {name} "), format!("  {name} ")),
+                    (format!("{name}:"), hidden.clone()),
+                    (format!("{name}="), hidden.clone()),
+                    (format!(" {name}: "), hidden.clone()),
+                ] {
+                    for next in [
+                        string("dummy"),
+                        json!({"type": "number", "value": 42}),
+                        object("Object", json!([part("a", "dummy")])),
+                    ] {
+                        let arguments = json!([string(&label), next, string("kept")]);
+                        assert_eq!(
+                            shown(arguments),
+                            format!("{before} {hidden} kept"),
+                            "{label:?}"
+                        );
+                    }
+                    let last = json!([string("sent"), string(&label)]);
+                    assert_eq!(shown(last), format!("sent {before}"), "{label:?}");
+                }
+            }
+        }
+        let cookie = hidden_as("cookie");
+        let labelled = json!([
+            string("Cookie:"),
+            string("Accept: text/html"),
+            string("retry")
+        ]);
+        assert_eq!(shown(labelled), format!("{cookie} {cookie} retry"));
+        let with_a_word = json!([string("Cookie"), string("my token"), string("kept")]);
+        let token = hidden_as("token");
+        assert_eq!(shown(with_a_word), format!("Cookie {token} kept"));
+        let chained = json!([
+            string("Authorization"),
+            string("Cookie"),
+            string("dummy"),
+            string("kept")
+        ]);
+        assert_eq!(
+            shown(chained),
+            format!("Authorization {cookie} {cookie} kept")
+        );
+        for label in ["Cookies", "X-Authorization", "the cookie", "Cookie dummy"] {
+            let arguments = json!([string(label), string("kept")]);
+            assert_eq!(shown(arguments), format!("{label} kept"));
+        }
     }
 
     #[test]

@@ -384,19 +384,22 @@ impl Prompt {
             .filter(|text| text.len() <= MAX_PROMPT_BYTES)
     }
 
+    fn forget_a_request_without_its_list(&mut self, state: &UiState) {
+        if !has_a_list(state) {
+            self.asked_for = None;
+        }
+    }
+
     fn wanted_now(&mut self, state: &UiState) -> bool {
         let revision = state.feedback.revision;
         let announced = state.view.as_ref().map(|view| view.feedback_revision);
-        if state.lost.is_some() || state.feedback.annotations.is_empty() {
-            self.asked_for = None;
-            return false;
-        }
         let outdated = match &state.prompt {
             None => true,
             Some(Err(error)) => error.code == ErrorCode::Conflict,
             Some(Ok(_)) => false,
         };
         let wanted = !state.demo
+            && has_a_list(state)
             && outdated
             && announced.is_some_and(|announced| announced <= revision)
             && self.asked_for != Some(revision);
@@ -405,6 +408,10 @@ impl Prompt {
         }
         wanted
     }
+}
+
+fn has_a_list(state: &UiState) -> bool {
+    state.lost.is_none() && !state.feedback.annotations.is_empty()
 }
 
 fn about_prompt(bytes: usize, draft: &PromptDraft) -> String {
@@ -779,6 +786,7 @@ impl Panel for FeedbackPanel {
 
     fn woken(&mut self, _tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         let mut actions = self.delivery.woken();
+        self.prompt.forget_a_request_without_its_list(state);
         if self.on_screen && self.prompt.wanted_now(state) {
             actions.push(Action::Request(Request::FeedbackPrompt));
         }
@@ -834,13 +842,17 @@ mod tests {
     use std::sync::Mutex;
 
     use noa_gpui_core::{Event, Key};
+    use noa_gpui_platform::Screen;
     use noa_gpui_scene::Size;
     use web_preview::error::Error;
+    use web_preview::link::{HostLink, LinkEvent};
     use web_preview::model::{
         CssRect, ElementInfo, FrozenFrame, Load, Phase, SessionView, Viewport,
     };
+    use web_preview::wire::Reply;
 
     use super::*;
+    use crate::ui::{FEEDBACK_TAB, WebPreview};
 
     #[derive(Default)]
     struct Letters {
@@ -1435,6 +1447,126 @@ mod tests {
         bench.state.prompt = draft("本文");
         bench.state.feedback.revision = 3;
         assert_eq!(bench.wake(), [], "the prompt is newer than the list");
+    }
+
+    #[test]
+    fn a_list_lost_while_the_panel_is_hidden_is_asked_about_again() {
+        const ASK: Action = Action::Request(Request::FeedbackPrompt);
+        type Loss = fn(&mut UiState);
+        let losses: [Loss; 2] = [
+            |state| state.lost = Some("切断".into()),
+            |state| state.feedback.annotations.clear(),
+        ];
+        for lose in losses {
+            let mut bench = Bench::new();
+            bench.state.prompt = None;
+            bench.panel.placed(&bench.tree);
+            assert_eq!(bench.wake(), [ASK]);
+
+            bench.panel.on_screen = false;
+            lose(&mut bench.state);
+            assert_eq!(bench.wake(), []);
+            bench.state.lost = None;
+            bench.state.feedback = feedback();
+            assert_eq!(bench.wake(), [], "nothing is asked for while hidden");
+
+            bench.panel.on_screen = true;
+            assert_eq!(bench.wake(), [ASK]);
+            assert_eq!(bench.wake(), []);
+        }
+    }
+
+    #[derive(Default)]
+    struct Host {
+        requests: RefCell<Vec<Request>>,
+        events: RefCell<Vec<LinkEvent>>,
+    }
+
+    struct HostedBy(Rc<Host>);
+
+    impl HostLink for HostedBy {
+        fn request(&self, request: Request) -> u64 {
+            let mut requests = self.0.requests.borrow_mut();
+            requests.push(request);
+            requests.len() as u64
+        }
+
+        fn frame_taken(&self, _: u64) {}
+
+        fn poll(&self) -> Vec<LinkEvent> {
+            self.0.events.take()
+        }
+
+        fn reconnect(&self) {}
+    }
+
+    #[test]
+    fn a_reconnect_behind_the_debug_tab_makes_the_prompt_again_once() {
+        const DEBUG_TAB: usize = 0;
+        for reconnected_at_once in [false, true] {
+            let host = Rc::new(Host::default());
+            let link = Box::new(HostedBy(host.clone()));
+            let mut window = WebPreview::live(Path::new("/repo"), link, Arc::new(|| {}));
+            let mut text = TextStore::new(Default::default());
+            let wake = |window: &mut WebPreview, text: &mut TextStore, events: Vec<LinkEvent>| {
+                host.events.borrow_mut().extend(events);
+                window.woken(text);
+            };
+            let show = |window: &mut WebPreview, text: &mut TextStore, tab: usize| {
+                window.show_tab(tab);
+                window.prepare(Size::new(1280.0, 860.0), text);
+            };
+            let answer = |asked: Request, reply: Reply| {
+                let requests = host.requests.borrow();
+                let last = requests.iter().rposition(|request| *request == asked);
+                LinkEvent::Reply {
+                    id: last.unwrap() as u64 + 1,
+                    result: Ok(reply),
+                }
+            };
+            let prompts = || {
+                let requests = host.requests.borrow();
+                let asks = |request: &&Request| **request == Request::FeedbackPrompt;
+                requests.iter().filter(asks).count()
+            };
+            let connected = || vec![LinkEvent::Connected, LinkEvent::Session(Box::new(view()))];
+            let composed = || Reply::Prompt(draft("本文").unwrap().unwrap());
+            let lost = LinkEvent::Lost {
+                reason: "切断".into(),
+            };
+
+            show(&mut window, &mut text, FEEDBACK_TAB);
+            wake(&mut window, &mut text, connected());
+            let list = answer(Request::FeedbackList, Reply::Feedback(feedback()));
+            wake(&mut window, &mut text, vec![list]);
+            assert_eq!(prompts(), 1);
+            let made = answer(Request::FeedbackPrompt, composed());
+            wake(&mut window, &mut text, vec![made]);
+            assert!(matches!(window.state.prompt, Some(Ok(_))));
+
+            show(&mut window, &mut text, DEBUG_TAB);
+            if reconnected_at_once {
+                let mut events = vec![lost];
+                events.extend(connected());
+                wake(&mut window, &mut text, events);
+            } else {
+                wake(&mut window, &mut text, vec![lost]);
+                wake(&mut window, &mut text, connected());
+            }
+            let list = answer(Request::FeedbackList, Reply::Feedback(feedback()));
+            wake(&mut window, &mut text, vec![list]);
+            assert_eq!(window.state.prompt, None);
+            assert_eq!(prompts(), 1, "nothing is asked for while hidden");
+
+            show(&mut window, &mut text, FEEDBACK_TAB);
+            for _ in 0..3 {
+                wake(&mut window, &mut text, Vec::new());
+            }
+            assert_eq!(prompts(), 2);
+            let made = answer(Request::FeedbackPrompt, composed());
+            wake(&mut window, &mut text, vec![made]);
+            assert!(matches!(window.state.prompt, Some(Ok(_))));
+        }
     }
 
     #[test]

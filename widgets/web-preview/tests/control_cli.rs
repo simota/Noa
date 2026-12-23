@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use web_preview::error::{Error, ErrorCode, Result};
+use web_preview::limits::MAX_CLIENT_JSON;
 use web_preview::model::{
     Annotation, ConsoleEntry, ConsoleFilter, ConsoleSource, CssRect, ElementInfo, Feedback,
     FrozenFrame, Level, Load, Mark, NetworkEntry, NetworkFilter, Phase, PromptDraft, SessionView,
@@ -20,7 +22,7 @@ use web_preview::outbox::Outbox;
 use web_preview::paths;
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
-use web_preview::wire::{Button, Reply, Request, Shot};
+use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
 const COMMANDS: [&str; 12] = [
@@ -743,6 +745,23 @@ fn a_prompt_for_annotations_deleted_meanwhile_is_not_an_error() {
     let (result, _) = preview.succeeds(&["feedback", "list", "--prompt"]);
     assert_eq!(result["annotations"], json!([]));
     assert_eq!(result["prompt"], Value::Null);
+}
+
+#[test]
+fn a_lost_connection_does_not_say_that_the_session_is_closed() {
+    let place = Place::new();
+    let socket = place.socket();
+    paths::private_dir(socket.parent().unwrap()).unwrap();
+    let host = UnixListener::bind(&socket).unwrap();
+    let hangs_up = thread::spawn(move || {
+        let (mut stream, _) = host.accept().unwrap();
+        wire::read_message::<ClientMessage>(&mut stream, MAX_CLIENT_JSON).unwrap();
+        host
+    });
+    let line = ["close"].as_slice();
+    let error = failed(line, place.run(line), 3);
+    assert_eq!(error["code"], "outcome_unknown");
+    drop(hangs_up.join().unwrap());
 }
 
 #[test]

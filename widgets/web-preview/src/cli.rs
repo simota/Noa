@@ -782,10 +782,8 @@ fn feedback_with_prompt(identity: &Path) -> Result<Output> {
 
 fn close(identity: &Path) -> Result<Output> {
     let mut client = Client::connect(identity)?.ok_or_else(no_session)?;
-    match client.request(&Request::Close, CLOSE_LIMIT) {
-        Err(error) if error.code != ErrorCode::OutcomeUnknown => return Err(error),
-        _ => client.wait_until_closed(CLOSE_LIMIT)?,
-    }
+    client.request(&Request::Close, CLOSE_LIMIT)?;
+    client.wait_until_closed(CLOSE_LIMIT)?;
     Ok(Output {
         result: json!({ "running": false }),
         page: Value::Null,

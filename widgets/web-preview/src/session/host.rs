@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::devtools::{Recorder, now_ms, short};
+use super::devtools::{Recorder, now_ms, shown_text, shown_url};
 use super::page::{
     Answers, Limits, Page, Unprepared, held_for_annotating, is_answered_while_frozen, plain, reply,
 };
@@ -14,9 +14,7 @@ use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
 use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate::{self, Overlay};
 use crate::feedback::prompt;
-use crate::limits::{
-    MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_SHOTS, MAX_TEXT_CHARS, MAX_URL_CHARS, STOP_GRACE,
-};
+use crate::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_SHOTS, STOP_GRACE};
 use crate::model::{
     Annotation, CssRect, Feedback, FrameMeta, FrozenFrame, ImageFormat, Level, Load, Mark, Phase,
     PromptDraft, SessionView, Viewport,
@@ -289,7 +287,7 @@ impl State {
             identity: self.identity.clone(),
             phase: self.phase.clone(),
             browser: self.browser.clone(),
-            url: short(&self.url, MAX_URL_CHARS),
+            url: shown_url(&self.url),
             title: self.title.clone(),
             load: self.load.clone(),
             can_go_back: self.can_go_back,
@@ -615,7 +613,7 @@ impl Worker {
     }
 
     fn crash(&mut self, reason: &str) {
-        let reason = short(reason, MAX_TEXT_CHARS);
+        let reason = shown_text(reason);
         self.retire_page(&Error::new(ErrorCode::BrowserCrashed, reason.clone()));
         self.state.recorder.note(Level::Error, &reason);
         self.state.phase = Phase::Crashed { reason };
@@ -659,7 +657,7 @@ impl Worker {
                         }
                     } else {
                         Phase::Crashed {
-                            reason: short(&error.message, MAX_TEXT_CHARS),
+                            reason: shown_text(&error.message),
                         }
                     };
                 }
@@ -861,8 +859,15 @@ impl Worker {
     }
 
     fn open(&mut self, entered: &str, viewport: Option<Viewport>, answer: Answers) {
-        let checked = policy::normalize(entered, self.state.file_root.as_deref())
-            .and_then(|url| Ok((url, viewport.map(checked_viewport).transpose()?)));
+        let file_root = self.state.file_root.as_deref();
+        let last_address = &self.state.url;
+        let is_last_address = !last_address.is_empty() && entered == shown_url(last_address);
+        let url = if is_last_address {
+            policy::check(last_address, file_root).map(|()| last_address.clone())
+        } else {
+            policy::normalize(entered, file_root)
+        };
+        let checked = url.and_then(|url| Ok((url, viewport.map(checked_viewport).transpose()?)));
         let (url, viewport) = match checked {
             Ok(checked) => checked,
             Err(error) => return reply(answer, Err(error)),
@@ -1776,5 +1781,49 @@ mod tests {
         });
         assert_eq!(calls, []);
         assert_eq!(stage.view().viewport, Viewport::DESKTOP);
+    }
+
+    #[test]
+    fn the_address_shown_has_no_secret_and_stands_for_the_real_one() {
+        let real = "http://me:pw-dummy@localhost:3000/?token=tok-dummy&page=2";
+        let stage = Stage::opened();
+        let outbox = Outbox::new();
+        stage.host.attach(outbox.clone());
+        let open = |url: &str| {
+            let url = url.to_owned();
+            match stage.ask(Request::Open {
+                url,
+                viewport: None,
+            }) {
+                Ok(Reply::Session(view)) => *view,
+                other => panic!("{other:?}"),
+            }
+        };
+        let replied = open(real);
+        stage.commit(real);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        let shown = stage.until(|view| view.load == Load::Loaded);
+        let sent = std::iter::from_fn(|| outbox.next(Duration::ZERO));
+        let mut views = vec![replied, shown.clone()];
+        views.extend(sent.filter_map(|outgoing| match outgoing {
+            Outgoing::Session(view) => Some(*view),
+            _ => None,
+        }));
+        assert!(views.len() > 2);
+        for view in &views {
+            let json = serde_json::to_string(view).unwrap();
+            assert!(!json.contains("dummy"), "{json}");
+        }
+        assert!(shown.url.contains("page=2"), "{}", shown.url);
+
+        open(&shown.url);
+        let navigations = stage.browser.cdp.calls_of("Page.navigate");
+        assert_eq!(navigations.last().unwrap().params["url"], real);
+
+        let second = stage.launcher.add();
+        show_a_page(&second);
+        stage.ask(Request::Restart { browser: None }).unwrap();
+        let navigations = second.cdp.wait_for_calls("Page.navigate", 1, SOON);
+        assert_eq!(navigations[0].params["url"], real);
     }
 }

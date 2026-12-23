@@ -23,6 +23,8 @@ const LONGEST_ESCAPE: usize = "\\ud83d\\ude00".len();
 const V8_ABBREVIATED_UNITS: usize = 100;
 const V8_UNITS_BEFORE_ELLIPSIS: usize = 50;
 const CUT: char = '…';
+// https://url.spec.whatwg.org/#special-scheme: these need no slashes before their host.
+const SPECIAL_SCHEMES: [&str; 5] = ["http", "https", "ws", "wss", "ftp"];
 
 const _: () = assert!(MAX_RING_BYTES + MAX_ENTRY_BYTES < MAX_HOST_JSON);
 
@@ -48,7 +50,7 @@ pub(super) fn short(text: &str, most: usize) -> String {
 
 fn authority(address: &str) -> Range<usize> {
     let after_scheme = address
-        .find([':', '?', '#'])
+        .find([':', '/', '\\', '?', '#'])
         .filter(|&at| address[at..].starts_with(':'))
         .map_or(0, |colon| colon + 1);
     let host = address[after_scheme..].trim_start_matches(['/', '\\']);
@@ -499,28 +501,44 @@ fn end_of_lines(text: &str, from: usize, indent: usize) -> usize {
     }
 }
 
-fn scheme_start(word: &str) -> Option<usize> {
+fn address_start(text: &str) -> Option<usize> {
+    let is_slash = |c: char| matches!(c, '/' | '\\');
     let in_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
-    word.match_indices(':').find_map(|(colon, _)| {
-        let (before, after) = (&word[..colon], &word[colon + 1..]);
-        let slashes = after.len() - after.trim_start_matches(['/', '\\']).len();
-        let run = &before[before.trim_end_matches(in_scheme).len()..];
-        let scheme = run.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
-        (slashes >= 2 && !scheme.is_empty()).then_some(colon - scheme.len())
-    })
+    let in_path = |c: char| in_scheme(c) || is_slash(c) || matches!(c, '_' | '~' | '%');
+    text.match_indices([':', '/', '\\'])
+        .find_map(|(at, found)| {
+            let before = &text[..at];
+            let has_two_slashes =
+                |text: &str| text.chars().take(2).filter(|&c| is_slash(c)).count() == 2;
+            if found != ":" {
+                let is_start = !before.ends_with(in_path) && has_two_slashes(&text[at..]);
+                return is_start.then_some(at);
+            }
+            let run = &before[before.trim_end_matches(in_scheme).len()..];
+            let scheme = run.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+            let needs_no_slashes = SPECIAL_SCHEMES
+                .iter()
+                .any(|special| special.eq_ignore_ascii_case(scheme));
+            let is_start =
+                !scheme.is_empty() && (needs_no_slashes || has_two_slashes(&text[at + 1..]));
+            is_start.then_some(at - scheme.len())
+        })
 }
 
 fn without_user_info(text: &str, is_cut: bool) -> String {
     let mut shown = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = scheme_start(rest) {
+    while let Some(start) = address_start(rest) {
         let Range { start: from, end } = authority(&rest[start..]);
         let (from, end) = (start + from, start + end);
         shown.push_str(&rest[..from]);
         if is_cut && end == rest.len() {
             return shown;
         }
-        let host = rest[from..end].rfind('@').map_or(from, |at| from + at + 1);
+        let host = match rest[from..end].rfind('@') {
+            Some(at) if at > 0 => from + at + 1,
+            _ => from,
+        };
         rest = &rest[host..];
     }
     shown.push_str(rest);
@@ -532,13 +550,13 @@ fn with_shown_urls(text: &str, is_cut: bool) -> String {
     let mut shown = String::with_capacity(text.len());
     for word in text.split_inclusive(ends_an_address) {
         let (word, after) = word.split_at(word.find(ends_an_address).unwrap_or(word.len()));
-        let start = scheme_start(word)
-            .or_else(|| word.contains(['?', '#']).then_some(0))
-            .unwrap_or(word.len());
-        let (before, address) = word.split_at(start);
-        shown.push_str(before);
-        let address = redact::url(address);
-        shown.push_str(&without_user_info(&address, is_cut && after.is_empty()));
+        let has_parameters = word.contains(['?', '#']);
+        let word = if has_parameters {
+            redact::url(word)
+        } else {
+            word.to_owned()
+        };
+        shown.push_str(&without_user_info(&word, is_cut && after.is_empty()));
         shown.push_str(after);
     }
     shown
@@ -1694,6 +1712,47 @@ mod tests {
             assert!(!long.contains("dummy"), "{long}");
             assert!(long.starts_with(r#"{body: ""#), "{long}");
             assert!(long.contains('…') && !long.contains("Host"), "{long}");
+        }
+    }
+
+    #[test]
+    fn an_address_in_a_text_loses_its_user_however_it_begins() {
+        for (raw, shown) in [
+            ("//alice:dummy@h.test/a", "//h.test/a"),
+            ("see //dummy@h.test now", "see //h.test now"),
+            ("'//alice:dummy@h.test/a'", "'//h.test/a'"),
+            ("url(//alice:dummy@h.test/a.png)", "url(//h.test/a.png)"),
+            ("接続先//alice:dummy@h.test/", "接続先//h.test/"),
+            ("//a.test/,//alice:dummy@h.test/", "//a.test/,//h.test/"),
+            (r"\\alice:dummy@h.test\a", r"\\h.test\a"),
+            (r"/\alice:dummy@h.test/a", r"/\h.test/a"),
+            ("https:/alice:dummy@h.test/a", "https:/h.test/a"),
+            ("(HTTP:alice:dummy@h.test/a)", "(HTTP:h.test/a)"),
+            ("ftp:alice:dummy@h.test", "ftp:h.test"),
+            (
+                "//alice:dummy@h.test/?token=dummy&a=1",
+                "//h.test/?token=[非表示]&a=1",
+            ),
+            (
+                "/login?token=dummy&next=https://h.test/",
+                "/login?token=[非表示]&next=https://h.test/",
+            ),
+            ("/login?next=//alice:dummy@h.test/", "/login?next=//h.test/"),
+            (
+                r#"{"next":"\/\/alice:dummy@h.test\/a"}"#,
+                r#"{"next":"//h.test/a"}"#,
+            ),
+        ] {
+            assert_eq!(shown_text(raw), shown);
+            assert!(!shown_title(raw).contains("dummy"), "{raw}");
+        }
+        for text in [
+            "//@ts-ignore //# sourceMappingURL=a.js.map",
+            "node_modules//pkg@1.2/x //cdn.test/pkg@1.2/x.js src/a@2x.png",
+            "mail alice@h.test or mailto:alice@h.test; ssh git@h.test:a/b",
+            "at 12:30:01 a::b http: https:",
+        ] {
+            assert_eq!(shown_text(text), text);
         }
     }
 

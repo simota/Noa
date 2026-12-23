@@ -7,9 +7,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ const FIRST_MESSAGE_LIMIT: Duration = Duration::from_secs(2);
 const CONNECT_LIMIT: Duration = Duration::from_secs(2);
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
 const LAST_REPLIES_LIMIT: Duration = Duration::from_secs(10);
+const END_NOTICE_LIMIT: Duration = Duration::from_secs(10);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const POLL_AT_REST: Duration = Duration::from_millis(25);
 const POLL_WITH_A_REPLY_DUE: Duration = Duration::from_millis(2);
@@ -368,6 +369,13 @@ struct Connection {
     thread: JoinHandle<()>,
 }
 
+fn wait_until_all_are_finished(connections: &[Connection], limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline && connections.iter().any(|c| !c.thread.is_finished()) {
+        thread::sleep(ACCEPT_POLL);
+    }
+}
+
 fn hang_up(stream: &UnixStream) {
     for side in [Shutdown::Read, Shutdown::Write] {
         let _ = stream.shutdown(side);
@@ -403,11 +411,9 @@ impl Endpoint {
         for connection in &connections {
             let _ = connection.stream.shutdown(Shutdown::Read);
         }
-        let deadline = Instant::now() + LAST_REPLIES_LIMIT;
-        while Instant::now() < deadline && connections.iter().any(|c| !c.thread.is_finished()) {
-            thread::sleep(ACCEPT_POLL);
-        }
+        wait_until_all_are_finished(&connections, LAST_REPLIES_LIMIT);
         is_overdue.store(true, Ordering::Release);
+        wait_until_all_are_finished(&connections, END_NOTICE_LIMIT);
         for connection in connections {
             hang_up(&connection.stream);
             let _ = connection.thread.join();
@@ -416,11 +422,7 @@ impl Endpoint {
 
     fn connect(&self, stream: UnixStream, is_overdue: &Arc<AtomicBool>) -> Option<Connection> {
         let stream = Arc::new(stream);
-        let peer = Peer {
-            session: self.session.clone(),
-            stream: stream.clone(),
-            is_overdue: is_overdue.clone(),
-        };
+        let peer = Peer::new(self.session.clone(), stream.clone(), is_overdue.clone());
         let thread = thread::Builder::new()
             .name("web-preview-reader".into())
             .spawn(move || peer.run())
@@ -464,13 +466,85 @@ fn understood(message: Value) -> std::result::Result<ClientMessage, Option<(u64,
     })
 }
 
+struct Owed {
+    dues: Receiver<Due>,
+    replies: Vec<Due>,
+    events: Option<Arc<Outbox>>,
+    is_reading: bool,
+}
+
+impl Owed {
+    fn new(dues: Receiver<Due>) -> Self {
+        Self {
+            dues,
+            replies: Vec::new(),
+            events: None,
+            is_reading: true,
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        !self.is_reading && self.replies.is_empty()
+    }
+
+    fn accept(&mut self, due: std::result::Result<Due, TryRecvError>) -> bool {
+        match due {
+            Ok(Due::Events(outbox)) => self.events = Some(outbox),
+            Ok(due) => self.replies.push(due),
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.is_reading = false;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn wait(&mut self) -> Option<Outgoing> {
+        let is_at_rest = self.replies.is_empty();
+        match &self.events {
+            Some(outbox) if is_at_rest => outbox.next(POLL_AT_REST),
+            Some(outbox) => outbox.next(POLL_WITH_A_REPLY_DUE),
+            None if is_at_rest => {
+                let due = self.dues.recv().map_err(|_| TryRecvError::Disconnected);
+                self.accept(due);
+                None
+            }
+            None => {
+                thread::sleep(POLL_WITH_A_REPLY_DUE);
+                None
+            }
+        }
+    }
+}
+
 struct Peer {
     session: Arc<dyn Session>,
     stream: Arc<UnixStream>,
     is_overdue: Arc<AtomicBool>,
+    handing_over: Mutex<()>,
 }
 
 impl Peer {
+    fn new(
+        session: Arc<dyn Session>,
+        stream: Arc<UnixStream>,
+        is_overdue: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            session,
+            stream,
+            is_overdue,
+            handing_over: Mutex::default(),
+        }
+    }
+
+    fn handing_over(&self) -> MutexGuard<'_, ()> {
+        self.handing_over
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn run(&self) {
         let is_usable = same_user(&self.stream)
             && self.stream.set_nonblocking(false).is_ok()
@@ -500,6 +574,7 @@ impl Peer {
         };
         while let Ok(Some((message, _))) = wire::read_message(&mut input, MAX_CLIENT_JSON) {
             input.deadline = None;
+            let _until_it_is_due = self.handing_over();
             let next = match understood(message) {
                 Ok(ClientMessage::FrameTaken { seq }) => {
                     if let Some((_, outbox)) = &attached {
@@ -536,53 +611,58 @@ impl Peer {
     }
 
     fn write(&self, dues: Receiver<Due>) -> io::Result<()> {
-        let mut replies = Vec::new();
-        let mut events: Option<Arc<Outbox>> = None;
-        let mut is_reading = true;
-        loop {
-            loop {
-                let is_at_rest = is_reading && replies.is_empty() && events.is_none();
-                let next = if is_at_rest {
-                    dues.recv().map_err(|_| TryRecvError::Disconnected)
-                } else {
-                    dues.try_recv()
-                };
-                match next {
-                    Ok(Due::Events(outbox)) => events = Some(outbox),
-                    Ok(due) => replies.push(due),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        is_reading = false;
-                        break;
-                    }
+        let mut owed = Owed::new(dues);
+        let mut ending = None;
+        let mut answer_by = None;
+        while !owed.is_settled() {
+            match owed.wait() {
+                Some(Outgoing::Ended { reason }) => {
+                    ending = Some(reason);
+                    answer_by = Some(Instant::now() + LAST_REPLIES_LIMIT);
+                    let _ = self.stream.shutdown(Shutdown::Read);
                 }
+                Some(event) => self.forward(event, &mut owed)?,
+                None => self.send_ready_replies(&mut owed)?,
             }
-            for due in std::mem::take(&mut replies) {
-                replies.extend(self.settle(due)?);
-            }
-            if !is_reading && (replies.is_empty() || self.is_overdue.load(Ordering::Acquire)) {
+            if self.is_overdue.load(Ordering::Acquire)
+                || answer_by.is_some_and(|limit| Instant::now() >= limit)
+            {
                 break;
             }
-            let wait = if replies.is_empty() {
-                POLL_AT_REST
-            } else {
-                POLL_WITH_A_REPLY_DUE
-            };
-            match events.as_ref().map(|outbox| (outbox, outbox.next(wait))) {
-                Some((outbox, Some(outgoing))) => {
-                    if self.forward(outbox, outgoing)? {
-                        events = None;
-                    }
-                }
-                Some((_, None)) => {}
-                None => thread::sleep(POLL_WITH_A_REPLY_DUE),
+        }
+        let Some(outbox) = owed.events.clone() else {
+            return Ok(());
+        };
+        if let Some(reason) = self.session.ended() {
+            outbox.end(&reason);
+        }
+        let view_and_end = [(); 2].map(|()| outbox.next(Duration::ZERO));
+        for last in view_and_end.into_iter().flatten() {
+            match last {
+                Outgoing::Session(_) => self.forward(last, &mut owed)?,
+                Outgoing::Frame(..) => {}
+                Outgoing::Ended { reason } => ending = Some(reason),
             }
         }
-        match (events, self.session.ended()) {
-            (Some(_), Some(reason)) => {
-                self.send(&ServerMessage::Event(Event::Ended { reason }), &[])
+        match ending {
+            Some(reason) => self.forward(Outgoing::Ended { reason }, &mut owed),
+            None => Ok(()),
+        }
+    }
+
+    fn send_ready_replies(&self, owed: &mut Owed) -> io::Result<()> {
+        loop {
+            {
+                let _every_request_taken_is_due = self.handing_over();
+                while owed.accept(owed.dues.try_recv()) {}
             }
-            _ => Ok(()),
+            let due = owed.replies.len();
+            for reply in std::mem::take(&mut owed.replies) {
+                owed.replies.extend(self.settle(reply)?);
+            }
+            if owed.replies.len() == due {
+                return Ok(());
+            }
         }
     }
 
@@ -623,23 +703,24 @@ impl Peer {
         Ok(None)
     }
 
-    fn forward(&self, outbox: &Outbox, outgoing: Outgoing) -> io::Result<bool> {
+    fn forward(&self, outgoing: Outgoing, owed: &mut Owed) -> io::Result<()> {
+        self.send_ready_replies(owed)?;
         match outgoing {
-            Outgoing::Session(view) => {
-                self.send(&ServerMessage::Event(Event::Session(view)), &[])?;
-                Ok(false)
-            }
+            Outgoing::Session(view) => self.send(&ServerMessage::Event(Event::Session(view)), &[]),
             Outgoing::Frame(meta, bytes) => {
                 let seq = meta.seq;
                 match self.send(&ServerMessage::Event(Event::Frame(meta)), &bytes) {
-                    Err(error) if error.kind() == ErrorKind::InvalidData => outbox.frame_taken(seq),
-                    sent => sent?,
+                    Err(error) if error.kind() == ErrorKind::InvalidData => {
+                        if let Some(outbox) = &owed.events {
+                            outbox.frame_taken(seq);
+                        }
+                        Ok(())
+                    }
+                    sent => sent,
                 }
-                Ok(false)
             }
             Outgoing::Ended { reason } => {
-                self.send(&ServerMessage::Event(Event::Ended { reason }), &[])?;
-                Ok(true)
+                self.send(&ServerMessage::Event(Event::Ended { reason }), &[])
             }
         }
     }
@@ -767,8 +848,19 @@ mod tests {
     #[derive(Default)]
     struct HeldState {
         answers: Vec<mpsc::Sender<Result<Answer>>>,
+        outbox: Option<Arc<Outbox>>,
+        has_been_left: bool,
         ended: Option<String>,
     }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Told {
+        ByTheOutbox,
+        ByTheSession,
+        ByBoth,
+    }
+
+    const EVERY_WAY_TO_END: [Told; 3] = [Told::ByTheOutbox, Told::ByTheSession, Told::ByBoth];
 
     impl Held {
         fn take(&self, index: usize) -> mpsc::Sender<Result<Answer>> {
@@ -776,8 +868,30 @@ mod tests {
             self.0.lock().unwrap().answers.remove(index)
         }
 
-        fn end(&self, reason: &str) {
-            self.0.lock().unwrap().ended = Some(reason.into());
+        fn outbox(&self) -> Arc<Outbox> {
+            self.0.lock().unwrap().outbox.clone().unwrap()
+        }
+
+        fn has_been_left(&self) -> bool {
+            self.0.lock().unwrap().has_been_left
+        }
+
+        fn end(&self, told: Told) {
+            let mut state = self.0.lock().unwrap();
+            if !matches!(told, Told::ByTheOutbox) {
+                state.ended = Some("closed".into());
+            }
+            if !matches!(told, Told::ByTheSession) {
+                state.outbox.as_ref().unwrap().end("closed");
+            }
+        }
+
+        fn watched_from(&self, place: &Place) -> Caller {
+            let caller = place.call();
+            caller.ask(1, Request::Attach);
+            self.take(0).send(plain(Reply::Done)).unwrap();
+            assert_eq!(caller.hear(), Some(reply_to(1)));
+            caller
         }
     }
 
@@ -788,11 +902,14 @@ mod tests {
             answered
         }
 
-        fn attach(&self, _outbox: Arc<Outbox>) -> u64 {
+        fn attach(&self, outbox: Arc<Outbox>) -> u64 {
+            self.0.lock().unwrap().outbox = Some(outbox);
             1
         }
 
-        fn detach(&self, _watcher: u64) {}
+        fn detach(&self, _watcher: u64) {
+            self.0.lock().unwrap().has_been_left = true;
+        }
 
         fn ended(&self) -> Option<String> {
             self.0.lock().unwrap().ended.clone()
@@ -804,6 +921,30 @@ mod tests {
             reply,
             blob: Vec::new(),
         })
+    }
+
+    type Heard = (ServerMessage, Vec<u8>);
+
+    fn reply_to(id: u64) -> Heard {
+        let result = Ok(Reply::Done);
+        (ServerMessage::Reply { id, result }, Vec::new())
+    }
+
+    fn the_view() -> Heard {
+        let view = Event::Session(Box::new(session_view()));
+        (ServerMessage::Event(view), Vec::new())
+    }
+
+    fn the_frame(seq: u64, bytes: &[u8]) -> Heard {
+        let frame = Event::Frame(frame(seq));
+        (ServerMessage::Event(frame), bytes.to_vec())
+    }
+
+    fn the_end() -> Heard {
+        let ended = Event::Ended {
+            reason: "closed".into(),
+        };
+        (ServerMessage::Event(ended), Vec::new())
     }
 
     #[test]
@@ -1081,29 +1222,161 @@ mod tests {
 
     #[test]
     fn the_end_of_a_session_reaches_the_widget_after_the_last_reply() {
-        let place = Place::new();
-        let session = Held::default();
-        let server = place.serve(session.clone());
-        let caller = place.call();
-        caller.ask(1, Request::Attach);
-        caller.ask(2, Request::Close);
-        let (attach, close) = (session.take(0), session.take(0));
-        attach.send(plain(Reply::Done)).unwrap();
-        assert_eq!(caller.hear_reply().0, 1);
-        session.end("closed");
-        eventually(|| Claim::take(&place.socket).unwrap().is_some());
-        assert!(!place.socket.exists());
-        close.send(plain(Reply::Done)).unwrap();
-        assert_eq!(caller.hear_reply(), (2, Ok(Reply::Done)));
-        let ended = Event::Ended {
-            reason: "closed".into(),
-        };
-        assert_eq!(
-            caller.hear(),
-            Some((ServerMessage::Event(ended), Vec::new()))
-        );
-        assert_eq!(caller.hear(), None);
-        server.stop().unwrap();
+        for told in EVERY_WAY_TO_END {
+            let place = Place::new();
+            let session = Held::default();
+            let server = place.serve(session.clone());
+            let caller = session.watched_from(&place);
+            caller.ask(2, Request::FeedbackClear);
+            caller.ask(3, Request::Close);
+            let (clear, close) = (session.take(0), session.take(0));
+            session.end(told);
+            eventually(|| session.has_been_left());
+            if !matches!(told, Told::ByTheOutbox) {
+                eventually(|| Claim::take(&place.socket).unwrap().is_some());
+                assert!(!place.socket.exists());
+            }
+            close.send(plain(Reply::Done)).unwrap();
+            assert_eq!(caller.hear(), Some(reply_to(3)), "{told:?}");
+            clear.send(plain(Reply::Done)).unwrap();
+            assert_eq!(caller.hear(), Some(reply_to(2)), "{told:?}");
+            assert_eq!(caller.hear(), Some(the_end()), "{told:?}");
+            assert_eq!(caller.hear(), None, "{told:?}");
+            server.stop().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_ready_reply_goes_before_a_view_a_frame_and_the_end() {
+        const ROUNDS: u64 = 20;
+        for _ in 0..ROUNDS {
+            let place = Place::new();
+            let session = Held::default();
+            let _server = place.serve(session.clone());
+            let caller = session.watched_from(&place);
+            let outbox = session.outbox();
+            let reply_and_then = |id, speak: &dyn Fn(), expected| {
+                caller.ask(id, Request::FeedbackClear);
+                let answer = session.take(0);
+                answer.send(plain(Reply::Done)).unwrap();
+                speak();
+                assert_eq!(caller.hear(), Some(reply_to(id)));
+                assert_eq!(caller.hear(), Some(expected));
+            };
+            reply_and_then(2, &|| outbox.put_session(session_view()), the_view());
+            let bytes = Arc::new(vec![1]);
+            let show = || outbox.put_frame(frame(1), bytes.clone());
+            reply_and_then(3, &show, the_frame(1, &bytes));
+            reply_and_then(4, &|| session.end(Told::ByBoth), the_end());
+            assert_eq!(caller.hear(), None);
+        }
+    }
+
+    struct Hasty {
+        held: Held,
+        speak: fn(&Held),
+    }
+
+    impl Session for Hasty {
+        fn submit(&self, request: Request, origin: Origin) -> Receiver<Result<Answer>> {
+            const LONG_ENOUGH_TO_BE_OVERTAKEN: Duration = Duration::from_millis(100);
+            let is_attach = request == Request::Attach;
+            let answered = self.held.submit(request, origin);
+            self.held.take(0).send(plain(Reply::Done)).unwrap();
+            if !is_attach {
+                (self.speak)(&self.held);
+                thread::sleep(LONG_ENOUGH_TO_BE_OVERTAKEN);
+            }
+            answered
+        }
+
+        fn attach(&self, outbox: Arc<Outbox>) -> u64 {
+            self.held.attach(outbox)
+        }
+
+        fn detach(&self, watcher: u64) {
+            self.held.detach(watcher);
+        }
+
+        fn ended(&self) -> Option<String> {
+            self.held.ended()
+        }
+    }
+
+    #[test]
+    fn a_reply_that_is_ready_before_its_request_is_handed_over_goes_first_too() {
+        let cases: [(fn(&Held), Heard); 3] = [
+            (|held| held.outbox().put_session(session_view()), the_view()),
+            (
+                |held| held.outbox().put_frame(frame(1), Arc::new(vec![1])),
+                the_frame(1, &[1]),
+            ),
+            (|held| held.end(Told::ByBoth), the_end()),
+        ];
+        for (speak, expected) in cases {
+            let place = Place::new();
+            let held = Held::default();
+            let _server = place.serve(Hasty { held, speak });
+            let caller = place.call();
+            caller.ask(1, Request::Attach);
+            assert_eq!(caller.hear(), Some(reply_to(1)));
+            caller.ask(2, Request::FeedbackClear);
+            assert_eq!(caller.hear(), Some(reply_to(2)));
+            assert_eq!(caller.hear(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn all_that_waits_goes_out_in_order_when_the_connection_closes() {
+        for told in EVERY_WAY_TO_END {
+            let session = Held::default();
+            let outbox = Outbox::new();
+            session.attach(outbox.clone());
+            let (due, dues) = mpsc::channel();
+            due.send(Due::Events(outbox.clone())).unwrap();
+            let (answer, answered) = mpsc::channel();
+            answer.send(plain(Reply::Done)).unwrap();
+            due.send(Due::Reply {
+                id: 1,
+                may_have_changed: true,
+                answered,
+            })
+            .unwrap();
+            drop(due);
+            outbox.put_frame(frame(1), Arc::new(vec![1]));
+            outbox.put_session(session_view());
+            session.end(told);
+
+            let (stream, other_end) = UnixStream::pair().unwrap();
+            let peer = Peer::new(Arc::new(session), Arc::new(stream), Arc::default());
+            peer.write(dues).unwrap();
+            drop(peer);
+            let caller = Caller { stream: other_end };
+            for expected in [Some(reply_to(1)), Some(the_view()), Some(the_end()), None] {
+                assert_eq!(caller.hear(), expected, "{told:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_waits_no_longer_than_its_limit_for_an_answer() {
+        let ending = EVERY_WAY_TO_END.map(|told| {
+            let place = Place::new();
+            let session = Held::default();
+            let server = place.serve(session.clone());
+            let caller = session.watched_from(&place);
+            caller.ask(2, Request::Status);
+            let never_answered = session.take(0);
+            let asked = Instant::now();
+            session.end(told);
+            (told, place, server, caller, never_answered, asked)
+        });
+        for (told, _place, server, caller, _never_answered, asked) in ending {
+            assert_eq!(caller.hear(), Some(the_end()), "{told:?}");
+            assert!(asked.elapsed() >= LAST_REPLIES_LIMIT, "{told:?}");
+            assert_eq!(caller.hear(), None, "{told:?}");
+            server.stop().unwrap();
+        }
     }
 
     fn stop_while_a_client_reads_only_every(pause: Option<Duration>) -> Duration {

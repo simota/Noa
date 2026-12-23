@@ -757,6 +757,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_answer_reaches_the_link_before_the_end_of_the_session() {
+        const ROUNDS: usize = 20;
+        for _ in 0..ROUNDS {
+            let place = Place::new();
+            let session = attached();
+            let _server = place.serve(&session);
+            let mut watched = Watched::over(place.connect());
+            watched.expect_a_session();
+            let id = watched.link.request(Request::FeedbackClear);
+            eventually(|| session.requests().len() == 2);
+            session.end("closed");
+            let reply = LinkEvent::Reply {
+                id,
+                result: Ok(Reply::Done),
+            };
+            assert_eq!(watched.next(), reply);
+            assert_eq!(watched.expect_a_loss(), "closed");
+        }
+    }
+
     fn hosts() -> (Connect, Receiver<UnixStream>) {
         let (hosts, connected) = mpsc::channel();
         let connect = Box::new(move || {

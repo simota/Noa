@@ -1296,9 +1296,10 @@ impl Page {
             for Command { method, params } in held.let_go() {
                 self.tell(Some(&session), method, params);
             }
+            let is_page = session == self.session;
             let step = Step {
                 job: None,
-                then: Then::LetGo,
+                then: if is_page { Then::LetGo } else { Then::Nothing },
             };
             let goes_on = "Runtime.runIfWaitingForDebugger";
             self.send_to(Some(&session), goes_on, json!({}), step);
@@ -4513,6 +4514,27 @@ mod tests {
         let notices = stage.notices();
         assert!(notices[0].contains("not supported"), "{notices:?}");
         assert!(notices[0].contains("再起動"), "{notices:?}");
+    }
+
+    #[test]
+    fn a_frame_that_goes_with_a_page_that_moves_is_not_reported() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("other", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        stage.freeze();
+        stage
+            .browser
+            .cdp
+            .answer_with("Runtime.runIfWaitingForDebugger", |call| {
+                match call.session.as_deref() {
+                    PAGE => Ok(json!({})),
+                    _ => Err(unavailable("Session with given id not found.")),
+                }
+            });
+        stage.commit("http://localhost:3000/late");
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 3);
+        stage.settle();
+        assert_eq!(stage.notices(), [""; 0]);
     }
 
     #[test]

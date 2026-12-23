@@ -4517,7 +4517,7 @@ mod tests {
             let function = call.params["functionDeclaration"].as_str()?;
             let name = match function {
                 _ if function.contains("held.push") => "hold",
-                _ if function.contains("splice") => "let go",
+                _ if function.contains("delete globalThis") => "let go",
                 _ if function.contains("scrollLeft") => "scrolled",
                 _ => return None,
             };

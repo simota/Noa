@@ -84,8 +84,10 @@ const OWNER_OF_PSEUDO: &str =
     "function () { return this.element ?? this.parentElement ?? this.parentNode; }";
 
 const HOLD: &str = r#"function () {
-  const held = (globalThis[Symbol.for('held')] ??= []);
-  const roots = [this.document ?? this];
+  const { held, closed } = (globalThis[Symbol.for('kept')] ??= { held: [], closed: [] });
+  const start = this.document ?? this;
+  if (start !== document) closed.push(start);
+  const roots = [start];
   let size = 0;
   for (const root of roots) {
     for (const element of root.querySelectorAll('*')) {
@@ -110,11 +112,13 @@ const HOLD: &str = r#"function () {
 }"#;
 
 const LET_GO: &str = r#"function () {
-  for (const go of globalThis[Symbol.for('held')]?.splice(0) ?? []) go();
+  const { held } = globalThis[Symbol.for('kept')] ?? { held: [] };
+  delete globalThis[Symbol.for('kept')];
+  for (const go of held) go();
 }"#;
 
 const SCROLLED_ELEMENTS: &str = r#"function () {
-  const roots = [document];
+  const roots = [document, ...(globalThis[Symbol.for('kept')]?.closed ?? [])];
   const scrolled = [];
   for (const root of roots) {
     for (const element of root.querySelectorAll('*')) {

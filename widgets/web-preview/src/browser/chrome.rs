@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -98,6 +98,8 @@ impl ChromeLauncher {
     fn start(&self, browser: &Path, profile: &Path) -> io::Result<Started> {
         let (browser_input, input) = io::pipe()?;
         let (output, browser_output) = io::pipe()?;
+        let browser_input = above_browser_numbers(browser_input.into())?;
+        let browser_output = above_browser_numbers(browser_output.into())?;
         let (guard_lifetime, lifetime) = io::pipe()?;
         let (reports, guard_reports) = io::pipe()?;
         let (stderr, guard_stderr) = io::pipe()?;
@@ -126,6 +128,16 @@ impl ChromeLauncher {
             reports,
             stderr,
         })
+    }
+}
+
+fn above_browser_numbers(fd: OwnedFd) -> io::Result<OwnedFd> {
+    // SAFETY: fcntl accesses no memory of this process and returns a new descriptor or -1.
+    unsafe {
+        match libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, BROWSER_OUTPUT + 1) {
+            -1 => Err(io::Error::last_os_error()),
+            moved => Ok(OwnedFd::from_raw_fd(moved)),
+        }
     }
 }
 
@@ -454,6 +466,7 @@ impl BrowserProcess for ChromeProcess {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -515,6 +528,17 @@ mod tests {
         assert_eq!(profile, state.join("profile-1"));
         assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
         assert_eq!(names_in(&state), ["profile-1", "shots"]);
+    }
+
+    #[test]
+    fn a_pipe_end_for_the_browser_never_has_a_number_of_the_browser() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let moved = above_browser_numbers(writer.into()).unwrap();
+        assert!(moved.as_raw_fd() > BROWSER_OUTPUT);
+        File::from(moved).write_all(b"x").unwrap();
+        let mut said = Vec::new();
+        reader.read_to_end(&mut said).unwrap();
+        assert_eq!(said, b"x");
     }
 
     #[test]

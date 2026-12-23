@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -79,6 +79,16 @@ fn hold_low_numbers() {
     });
 }
 
+fn above_low_numbers(fd: impl Into<OwnedFd>) -> OwnedFd {
+    let fd = fd.into();
+    // SAFETY: fcntl accesses no memory of this process; the assertion keeps -1 out.
+    unsafe {
+        let moved = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5);
+        assert!(moved >= 5);
+        OwnedFd::from_raw_fd(moved)
+    }
+}
+
 fn no_other_test_forks() -> MutexGuard<'static, ()> {
     static FORKING: Mutex<()> = Mutex::new(());
     FORKING.lock().unwrap_or_else(PoisonError::into_inner)
@@ -135,6 +145,8 @@ impl Guarded {
         let (guard_lifetime, lifetime) = io::pipe().unwrap();
         let (browser_input, to_browser) = io::pipe().unwrap();
         let (from_browser, browser_output) = io::pipe().unwrap();
+        let browser_input = above_low_numbers(browser_input);
+        let browser_output = above_low_numbers(browser_output);
         let ends = [
             (browser_input.as_raw_fd(), 3),
             (browser_output.as_raw_fd(), 4),

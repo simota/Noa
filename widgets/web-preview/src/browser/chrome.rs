@@ -30,6 +30,7 @@ const FLAGS: &[&str] = &[
     "--disable-extensions",
     "--disable-component-extensions-with-background-pages",
     "--disable-background-networking",
+    "--disable-renderer-backgrounding",
     "--disable-sync",
     "--hide-scrollbars",
     "--mute-audio",
@@ -504,6 +505,7 @@ mod tests {
             "--headless=new",
             "--remote-debugging-pipe",
             "--disable-extensions",
+            "--disable-renderer-backgrounding",
             "--user-data-dir=/state/profile-1",
         ] {
             assert!(arguments.iter().any(|given| given == expected));

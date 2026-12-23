@@ -106,7 +106,7 @@ Stop sequence: `Browser.close`; after 3 s close the pipes; the guard then sends 
 
 Search order: `serve --browser=PATH`, `NOA_WEB_PREVIEW_BROWSER`, `browser` in `<state>/settings.json`, then Google Chrome, Chromium, Microsoft Edge, Brave Browser in `/Applications` and `~/Applications` (on Linux, the usual executable names on `PATH`). An override must be an absolute path to an executable regular file. A bad override is an error, never a silent fallback.
 
-Flags: `--headless=new --remote-debugging-pipe --user-data-dir=<profile> --no-first-run --no-default-browser-check --disable-breakpad --disable-extensions --disable-component-extensions-with-background-pages --disable-background-networking --disable-sync --hide-scrollbars --mute-audio --use-mock-keychain --password-store=basic about:blank`. Chrome's own sandbox stays on: `--no-sandbox` is never passed.
+Flags: `--headless=new --remote-debugging-pipe --user-data-dir=<profile> --no-first-run --no-default-browser-check --disable-breakpad --disable-extensions --disable-component-extensions-with-background-pages --disable-background-networking --disable-renderer-backgrounding --disable-sync --hide-scrollbars --mute-audio --use-mock-keychain --password-store=basic about:blank`. Chrome's own sandbox stays on: `--no-sandbox` is never passed.
 
 The environment is cleared and only `HOME`, `PATH`, `TMPDIR`, `LANG`, `LC_ALL` and `USER` are passed on, so API keys and `NOA_*` do not reach the browser.
 

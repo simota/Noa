@@ -15,7 +15,7 @@ use web_preview::error::Result;
 use web_preview::feedback::annotate::{Overlay, draw};
 use web_preview::frame::{Decoder, Rgba, decode};
 use web_preview::limits::MAX_COMMENT_CHARS;
-use web_preview::model::{Annotation, CssRect, ElementInfo, FrameMeta, Load, Phase, Target};
+use web_preview::model::{Annotation, CssRect, ElementInfo, FrameMeta, Load, Mark, Phase, Target};
 use web_preview::wire::{
     Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods, Request,
 };
@@ -36,6 +36,7 @@ const CARD_WIDTH: f32 = 460.0;
 const CARD_LINES: u32 = 8;
 const HINT_HEIGHT: f32 = 22.0;
 const LEAST_REGION_SIDE: f64 = 1.0;
+const SAME_POSITION: f64 = 0.01;
 
 const PICTURE_CHANGED: &str =
     "画面が変わりました。コメントは残っています。今の画面でもう一度選んでください";
@@ -422,10 +423,34 @@ struct Draft {
     outline: Option<CssRect>,
 }
 
-struct Submitted {
+struct SentMark {
     frame: u64,
+    mark: MarkRequest,
     comment: String,
-    listed_before: Vec<u64>,
+}
+
+impl SentMark {
+    fn resembles(&self, annotation: &Annotation) -> bool {
+        self.frame == annotation.frame
+            && self.comment == annotation.comment
+            && match (&self.mark, &annotation.mark) {
+                (MarkRequest::Region(sent), Mark::Region(listed)) => is_same_place(sent, listed),
+                (MarkRequest::Element(_), Mark::Element(_)) => true,
+                _ => false,
+            }
+    }
+
+    fn lies_on(&self, annotation: &Annotation) -> bool {
+        match self.mark {
+            MarkRequest::Element(Target::Point { x, y }) => covers(&annotation.mark.rect(), (x, y)),
+            MarkRequest::Element(Target::Selector(_)) | MarkRequest::Region(_) => true,
+        }
+    }
+}
+
+struct Submitted {
+    sent: SentMark,
+    selected_before: Option<u64>,
     replaced: bool,
 }
 
@@ -436,6 +461,17 @@ fn between(a: (f64, f64), b: (f64, f64)) -> CssRect {
         width: (a.0 - b.0).abs().max(LEAST_REGION_SIDE),
         height: (a.1 - b.1).abs().max(LEAST_REGION_SIDE),
     }
+}
+
+fn is_same_place(a: &CssRect, b: &CssRect) -> bool {
+    [
+        (a.x, b.x),
+        (a.y, b.y),
+        (a.width, b.width),
+        (a.height, b.height),
+    ]
+    .iter()
+    .all(|(a, b)| (a - b).abs() < SAME_POSITION)
 }
 
 fn covers(rect: &CssRect, (x, y): (f64, f64)) -> bool {
@@ -583,6 +619,8 @@ pub(crate) struct Preview {
     marking: Option<Marking>,
     draft: Option<Draft>,
     submitted: Option<Submitted>,
+    sent_earlier: Vec<SentMark>,
+    listed: Vec<u64>,
 }
 
 fn input(event: InputEvent) -> Action {
@@ -1010,18 +1048,28 @@ impl Preview {
         let Some(draft) = &self.draft else {
             return Vec::new();
         };
+        let (frame, mark) = (draft.frame, draft.mark.clone());
         let comment = self.comment(tree).to_owned();
+        self.let_go_of_the_sent_mark();
         self.submitted = Some(Submitted {
-            frame: draft.frame,
-            comment: comment.clone(),
-            listed_before: state.feedback.annotations.iter().map(|a| a.id).collect(),
+            sent: SentMark {
+                frame,
+                mark: mark.clone(),
+                comment: comment.clone(),
+            },
+            selected_before: state.selected,
             replaced: false,
         });
         vec![Action::Request(Request::FeedbackAdd {
-            frame: draft.frame,
-            mark: draft.mark.clone(),
+            frame,
+            mark,
             comment,
         })]
+    }
+
+    fn let_go_of_the_sent_mark(&mut self) {
+        let sent = self.submitted.take().map(|submitted| submitted.sent);
+        self.sent_earlier.extend(sent);
     }
 
     fn clear_comment(&mut self, tree: &mut UiTree) {
@@ -1031,21 +1079,53 @@ impl Preview {
         }
     }
 
-    fn finish_listed_add(&mut self, tree: &mut UiTree, state: &UiState) {
-        let is_listed = |submitted: &mut Submitted| {
-            state.feedback.annotations.iter().any(|annotation| {
-                annotation.frame == submitted.frame
-                    && annotation.comment == submitted.comment
-                    && !submitted.listed_before.contains(&annotation.id)
-            })
-        };
-        let Some(added) = self.submitted.take_if(is_listed) else {
+    fn finish_listed_adds(&mut self, tree: &mut UiTree, state: &UiState) {
+        for annotation in &state.feedback.annotations {
+            if self.listed.contains(&annotation.id) {
+                continue;
+            }
+            self.listed.push(annotation.id);
+            if self.answer_selected(annotation, state.selected) {
+                self.finish_submitted(tree);
+                continue;
+            }
+            let earlier = self
+                .sent_earlier
+                .iter()
+                .position(|sent| sent.resembles(annotation));
+            match earlier {
+                Some(place) if self.sent_earlier[place].lies_on(annotation) => {
+                    self.sent_earlier.remove(place);
+                }
+                Some(_) => {}
+                None if self.submitted_is(annotation) => self.finish_submitted(tree),
+                None => {}
+            }
+        }
+    }
+
+    fn answer_selected(&self, annotation: &Annotation, selected: Option<u64>) -> bool {
+        self.submitted.as_ref().is_some_and(|submitted| {
+            selected == Some(annotation.id)
+                && submitted.selected_before != selected
+                && submitted.sent.resembles(annotation)
+        })
+    }
+
+    fn submitted_is(&self, annotation: &Annotation) -> bool {
+        self.submitted.as_ref().is_some_and(|submitted| {
+            submitted.sent.resembles(annotation) && submitted.sent.lies_on(annotation)
+        })
+    }
+
+    fn finish_submitted(&mut self, tree: &mut UiTree) {
+        let Some(Submitted { sent, replaced, .. }) = self.submitted.take() else {
             return;
         };
-        if !added.replaced {
+        if !replaced {
             self.draft = None;
         }
-        if self.comment(tree) == added.comment {
+        if self.comment(tree) == sent.comment {
             self.clear_comment(tree);
         }
     }
@@ -1341,6 +1421,8 @@ impl Panel for Preview {
             marking: None,
             draft: None,
             submitted: None,
+            sent_earlier: Vec::new(),
+            listed: Vec::new(),
         }
     }
 
@@ -1352,7 +1434,7 @@ impl Panel for Preview {
         if let Some(picture) = &mut self.picture {
             picture.natural = Self::natural_size(picture, state);
         }
-        self.finish_listed_add(tree, state);
+        self.finish_listed_adds(tree, state);
         self.sync_card(tree, state);
         self.sync_editor(tree, state);
         self.show(state);
@@ -1392,7 +1474,7 @@ impl Panel for Preview {
         }
         if source == editor.cancel {
             self.draft = None;
-            self.submitted = None;
+            self.let_go_of_the_sent_mark();
             self.clear_comment(tree);
             return Vec::new();
         }
@@ -1657,12 +1739,12 @@ mod tests {
             self.tree.get::<Label>(id).unwrap().text()
         }
 
-        fn list(&mut self, id: u64, frame: u64, comment: &str) {
+        fn list(&mut self, id: u64, frame: u64, mark: Mark, comment: &str) {
             self.state.feedback.revision += 1;
             self.state.feedback.annotations.push(Annotation {
                 id,
                 frame,
-                mark: Mark::Region(BOX),
+                mark,
                 comment: comment.into(),
             });
             self.settle();
@@ -1671,6 +1753,20 @@ mod tests {
         fn answer(&mut self, rect: CssRect) {
             self.state.element = Some(element(rect));
             self.settle();
+        }
+
+        fn add_region(&mut self, comment: &str) {
+            self.press(self.at(100.0, 50.0));
+            self.release(self.at(300.0, 90.0));
+            self.write(comment);
+            let added = adds(self.key(Key::Enter, Modifiers::on_apple()));
+            assert!(matches!(added[..], [(_, MarkRequest::Region(_), _)]));
+        }
+
+        fn add_element(&mut self, css_x: f32, css_y: f32) {
+            self.click(self.at(css_x, css_y));
+            let added = adds(self.key(Key::Enter, Modifiers::on_apple()));
+            assert!(matches!(added[..], [(_, MarkRequest::Element(_), _)]));
         }
     }
 
@@ -1744,6 +1840,10 @@ mod tests {
             rect,
             styles: Vec::new(),
         }
+    }
+
+    fn marked_element(rect: CssRect) -> Mark {
+        Mark::Element(Box::new(element(rect)))
     }
 
     const PAGE: CssRect = CssRect {
@@ -2284,15 +2384,15 @@ mod tests {
     #[test]
     fn a_comment_is_sent_once_and_cleared_when_it_is_listed() {
         let mut bench = Bench::annotating(1);
-        bench.list(4, 1, "同じ文");
+        bench.list(4, 1, marked_element(BOX), "同じ文");
         bench.click(bench.at(150.0, 60.0));
         bench.write("同じ文");
         assert_eq!(adds(bench.key(Key::Enter, Modifiers::on_apple())).len(), 1);
         assert_eq!(adds(bench.key(Key::Enter, Modifiers::on_apple())), []);
         assert_eq!(bench.comment(), "同じ文");
-        bench.list(5, 1, "別の人の注釈");
+        bench.list(5, 1, marked_element(BOX), "別の人の注釈");
         assert_eq!(bench.comment(), "同じ文");
-        bench.list(6, 1, "同じ文");
+        bench.list(6, 1, marked_element(BOX), "同じ文");
         assert_eq!(bench.comment(), "");
         assert!(bench.preview.draft.is_none());
         assert!(bench.tree.is_hidden(bench.preview.editor.row));
@@ -2305,9 +2405,85 @@ mod tests {
         bench.write("一つ目");
         bench.key(Key::Enter, Modifiers::on_apple());
         bench.click(bench.at(10.0, 10.0));
-        bench.list(1, 1, "一つ目");
+        bench.list(1, 1, marked_element(BOX), "一つ目");
         assert_eq!(bench.comment(), "");
         assert!(bench.preview.draft.is_some());
+    }
+
+    #[test]
+    fn an_earlier_mark_that_is_listed_leaves_the_next_one_with_the_same_comment() {
+        let mut bench = Bench::annotating(1);
+        bench.add_region("余白");
+        bench.add_element(500.0, 200.0);
+        bench.list(1, 1, Mark::Region(BOX), "余白");
+        assert_eq!(bench.comment(), "余白");
+        assert!(bench.preview.draft.is_some());
+        assert!(!bench.tree.is_hidden(bench.preview.editor.row));
+
+        bench.name_picture(2);
+        bench.receive(Some(2));
+        assert_eq!(bench.comment(), "余白");
+        assert_eq!(bench.guidance(), PICTURE_CHANGED);
+        bench.add_element(500.0, 200.0);
+        bench.list(2, 2, marked_element(PAGE), "余白");
+        assert_eq!(bench.comment(), "");
+        assert!(bench.preview.draft.is_none());
+    }
+
+    #[test]
+    fn marks_with_one_comment_on_nested_elements_are_told_apart_by_their_order() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(10.0, 10.0));
+        bench.write("余白");
+        bench.key(Key::Enter, Modifiers::on_apple());
+        bench.add_element(150.0, 60.0);
+        bench.list(1, 1, marked_element(PAGE), "余白");
+        assert_eq!(bench.comment(), "余白");
+        bench.list(2, 1, marked_element(BOX), "余白");
+        assert_eq!(bench.comment(), "");
+        assert!(bench.preview.draft.is_none());
+    }
+
+    #[test]
+    fn a_mark_added_after_a_refused_one_is_known_by_the_answer_that_selects_it() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(150.0, 60.0));
+        bench.write("余白");
+        bench.key(Key::Enter, Modifiers::on_apple());
+        bench.add_element(150.0, 60.0);
+        bench.state.selected = Some(7);
+        bench.list(7, 1, marked_element(BOX), "余白");
+        assert_eq!(bench.comment(), "");
+        assert!(bench.preview.draft.is_none());
+    }
+
+    #[test]
+    fn an_answer_that_came_before_the_next_mark_was_sent_does_not_finish_it() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(10.0, 10.0));
+        bench.write("余白");
+        bench.key(Key::Enter, Modifiers::on_apple());
+        bench.state.selected = Some(7);
+        bench.settle();
+        bench.add_element(150.0, 60.0);
+        bench.list(7, 1, marked_element(PAGE), "余白");
+        assert_eq!(bench.comment(), "余白");
+        assert!(bench.preview.draft.is_some());
+    }
+
+    #[test]
+    fn a_mark_given_up_after_it_was_sent_does_not_finish_the_next_one() {
+        let mut bench = Bench::annotating(1);
+        bench.add_region("余白");
+        bench.click_on(bench.preview.editor.cancel);
+        bench.press(bench.at(100.0, 50.0));
+        bench.release(bench.at(300.0, 90.0));
+        bench.write("余白");
+        bench.key(Key::Enter, Modifiers::on_apple());
+        bench.list(1, 1, Mark::Region(BOX), "余白");
+        assert_eq!(bench.comment(), "余白");
+        bench.list(2, 1, Mark::Region(BOX), "余白");
+        assert_eq!(bench.comment(), "");
     }
 
     #[test]
@@ -2442,8 +2618,8 @@ mod tests {
     #[test]
     fn a_picture_shows_only_the_annotations_made_on_it() {
         let mut bench = Bench::annotating(2);
-        bench.list(1, 1, "前の画面");
-        bench.list(2, 2, "今の画面");
+        bench.list(1, 1, Mark::Region(BOX), "前の画面");
+        bench.list(2, 2, Mark::Region(BOX), "今の画面");
         let shown: Vec<u64> = bench
             .preview
             .marks

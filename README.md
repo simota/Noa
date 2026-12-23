@@ -103,8 +103,24 @@ server-scopes = read,control,input
 
 See [docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md#orchestrating-worker-panes)
 for the commands and a full round, and for attention tracking and pane-scoped
-notifications. [docs/SKILLS.md](docs/SKILLS.md) covers installing the agent
-skills that teach Claude Code, Codex and agy to drive Noa.
+notifications.
+
+### Agent skills
+
+Noa has built-in agent skills that teach Claude Code, Codex and agy to
+delegate work, run reviews and verifications, and manage tasks through it.
+Install them from a Noa pane, without a checkout of this repository:
+
+```bash
+"$NOA_BIN" +skills install     # for every agent found on this machine
+"$NOA_BIN" +skills update      # after upgrading Noa
+"$NOA_BIN" +skills status      # what is installed, outdated or edited
+"$NOA_BIN" +skills uninstall
+```
+
+Add `--agent claude`, `codex` or `agy` to pick one agent, or `--dir DIR` for a
+project's own skills directory. Skills you edited or linked yourself are left
+alone. See [docs/SKILLS.md](docs/SKILLS.md) for what each skill does and needs.
 
 ## Workflow
 
@@ -147,7 +163,7 @@ From a Homebrew install, the executable is
 
 One-shot actions run without opening a window: `+version`, `+list-themes`,
 `+list-keybinds`, `+list-fonts`, `+show-config`, `+explain-config`,
-`+list-actions`, `+help`, and `+ctl`.
+`+list-actions`, `+help`, `+ctl`, and `+skills`.
 
 ### Keybindings
 

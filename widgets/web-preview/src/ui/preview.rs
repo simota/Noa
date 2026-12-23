@@ -635,10 +635,17 @@ enum Ends {
     Scale,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Click {
+    at: f64,
+    counted: u32,
+    sent: u32,
+}
+
 #[derive(Default)]
 struct Touch {
     composition: String,
-    clicks_before: Option<u32>,
+    last_click: Option<Click>,
     held: Vec<(MouseButton, u32)>,
     last_css: (f64, f64),
     pointer: Option<(f64, f64)>,
@@ -754,13 +761,12 @@ impl Display {
         }
     }
 
-    fn clicks_on_this_picture(&mut self, count: u32) -> u32 {
-        let before = self.touch.clicks_before.get_or_insert(count - 1);
-        let is_a_new_series = count <= *before;
-        if is_a_new_series {
-            *before = 0;
-        }
-        count - *before
+    fn count_click(&mut self, at: f64, counted: u32, longest_pause: f64) -> u32 {
+        let goes_on = |last: &Click| last.counted + 1 == counted && at - last.at <= longest_pause;
+        let last = self.touch.last_click.filter(goes_on);
+        let sent = last.map_or(1, |last| last.sent + 1);
+        self.touch.last_click = Some(Click { at, counted, sent });
+        sent
     }
 
     fn leave(&mut self) {
@@ -1159,14 +1165,14 @@ impl Preview {
                 Vec::new()
             }
             _ => match self.display.takes {
-                Takes::Input => self.forward(page_input),
+                Takes::Input => self.forward(page_input, tree),
                 Takes::Marks => self.mark(page_input, tree, state),
                 Takes::Nothing => Vec::new(),
             },
         }
     }
 
-    fn forward(&mut self, page_input: &PageInput) -> Vec<Action> {
+    fn forward(&mut self, page_input: &PageInput, tree: &UiTree) -> Vec<Action> {
         let map = self.display.map;
         match page_input {
             PageInput::Pressed {
@@ -1176,10 +1182,10 @@ impl Preview {
                 mods,
             } => {
                 let Some((x, y)) = map.and_then(|map| map.to_css(*pos)) else {
-                    self.display.touch.clicks_before = None;
                     return Vec::new();
                 };
-                let count = self.display.clicks_on_this_picture(*count);
+                let (longest_pause, _) = tree.multi_click();
+                let count = self.display.count_click(tree.now(), *count, longest_pause);
                 self.display.touch.last_css = (x, y);
                 self.display.touch.held.push((*button, count));
                 vec![input(InputEvent::Press {
@@ -1234,11 +1240,10 @@ impl Preview {
                 self.display.touch.composition.clone_from(text);
                 Vec::new()
             }
-            PageInput::Left => {
-                self.display.touch.clicks_before = None;
-                Vec::new()
-            }
-            PageInput::Rested | PageInput::FocusMoved | PageInput::FocusLeaves => Vec::new(),
+            PageInput::Rested
+            | PageInput::Left
+            | PageInput::FocusMoved
+            | PageInput::FocusLeaves => Vec::new(),
         }
     }
 
@@ -3175,40 +3180,46 @@ mod tests {
 
     #[test]
     fn a_press_that_the_page_did_not_get_does_not_count_on_the_next_one() {
-        for has_clicked_before in [false, true] {
+        for pause_after_a_click in [None, Some(0.0), Some(1.0)] {
             let mut bench = Bench::browsing();
             let page = bench.page();
             let beside = Point::new(page.x - 1.0, page.y + 60.0);
             let inside = Point::new(page.x + 1.0, page.y + 60.0);
-            if has_clicked_before {
+            if let Some(pause) = pause_after_a_click {
                 assert_eq!(bench.click_counts(inside), [1, 1]);
-                bench.now += 1.0;
+                bench.now += pause;
                 bench.tree.set_now(bench.now);
             }
             assert_eq!(bench.click(beside), []);
             for count in 1..=3 {
                 let counted = bench.click_counts(inside);
-                assert_eq!(counted, [count, count], "{has_clicked_before}");
+                assert_eq!(counted, [count, count], "{pause_after_a_click:?}");
             }
         }
     }
 
     #[test]
     fn a_press_that_closed_a_menu_does_not_count_on_the_page() {
-        let mut bench = Bench::browsing();
-        let pos = bench.at(150.0, 60.0);
-        assert_eq!(bench.click_counts(pos), [1, 1]);
-        bench.now += 1.0;
-        bench.tree.set_now(bench.now);
-        bench.send(Event::PointerLeave);
-        let menu = Container::column().width(60.0).height(60.0);
-        let corner = Placement::At(Point::new(0.0, 0.0));
-        bench.tree.open_overlay(menu, corner, OverlayOptions::MENU);
-        bench.settle();
-        assert_eq!(bench.click(pos), []);
-        assert_eq!(bench.tree.overlays().count(), 0);
-        assert_eq!(bench.click_counts(pos), [1, 1]);
-        assert_eq!(bench.click_counts(pos), [2, 2]);
+        for pointer_left_for_the_menu in [true, false] {
+            let mut bench = Bench::browsing();
+            let pos = bench.at(150.0, 60.0);
+            assert_eq!(bench.click_counts(pos), [1, 1]);
+            bench.now += 1.0;
+            bench.tree.set_now(bench.now);
+            if pointer_left_for_the_menu {
+                bench.send(Event::PointerLeave);
+            }
+            let menu = Container::column().width(60.0).height(60.0);
+            let corner = Placement::At(Point::new(0.0, 0.0));
+            bench.tree.open_overlay(menu, corner, OverlayOptions::MENU);
+            bench.settle();
+            assert_eq!(bench.click(pos), []);
+            assert_eq!(bench.tree.overlays().count(), 0);
+            for count in 1..=2 {
+                let counted = bench.click_counts(pos);
+                assert_eq!(counted, [count, count], "{pointer_left_for_the_menu}");
+            }
+        }
     }
 
     #[test]

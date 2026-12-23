@@ -267,7 +267,7 @@ fn lock_of(profile: &Path) -> PathBuf {
     profile.with_extension("lock")
 }
 
-pub(super) fn abandoned_profiles(session: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) fn profiles_in(session: &Path) -> io::Result<Vec<PathBuf>> {
     let mut profiles = Vec::new();
     for entry in fs::read_dir(session)? {
         let path = entry?.path();
@@ -378,7 +378,7 @@ mod tests {
             fs::write(session.path().join(name), "").unwrap();
         }
         assert_eq!(
-            abandoned_profiles(session.path()).unwrap(),
+            profiles_in(session.path()).unwrap(),
             [
                 profile_of(session.path(), 1),
                 profile_of(session.path(), 22)

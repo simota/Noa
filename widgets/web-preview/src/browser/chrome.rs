@@ -139,6 +139,7 @@ fn duplicate((from, to): (RawFd, RawFd)) -> io::Result<()> {
 
 impl Launcher for ChromeLauncher {
     fn launch(&mut self, browser: Option<&Path>) -> Result<Launched> {
+        delete_abandoned_profiles(&self.state)?;
         let browser = self.browser(browser)?;
         let failed = |error: io::Error| {
             Error::new(
@@ -224,18 +225,26 @@ fn saved_browser(state: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn fresh_profile(state: &Path, pid: u32) -> Result<PathBuf> {
+fn delete_abandoned_profiles(state: &Path) -> Result<()> {
+    if fs::symlink_metadata(state).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
     paths::private_dir(state)?;
-    let profile = guard::profile_of(state, pid);
-    let abandoned = guard::abandoned_profiles(state).map_err(|error| {
+    let profiles = guard::profiles_in(state).map_err(|error| {
         Error::new(
             ErrorCode::Storage,
             format!("ディレクトリを読み取れません: {}: {error}", state.display()),
         )
     })?;
-    for other in abandoned.iter().filter(|other| **other != profile) {
-        guard::delete_if_free(other)?;
+    for profile in profiles {
+        guard::delete_if_free(&profile)?;
     }
+    Ok(())
+}
+
+fn fresh_profile(state: &Path, pid: u32) -> Result<PathBuf> {
+    paths::private_dir(state)?;
+    let profile = guard::profile_of(state, pid);
     let deadline = Instant::now() + PROFILE_RELEASE_LIMIT;
     while !guard::delete_if_free(&profile)? {
         if Instant::now() >= deadline {
@@ -448,7 +457,17 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::paths::Lease;
     use crate::testkit::scratch;
+
+    fn names_in(directory: &Path) -> Vec<OsString> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
 
     #[test]
     fn the_browser_gets_its_own_profile_and_keeps_its_sandbox() {
@@ -483,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_profile_replaces_the_abandoned_ones() {
+    fn a_fresh_profile_is_empty_and_the_abandoned_ones_are_gone() {
         let base = scratch();
         let state = base.path().join("key");
         for name in ["profile-1", "profile-2", "shots"] {
@@ -491,15 +510,11 @@ mod tests {
         }
         fs::write(state.join("profile-1/Cookies"), "old").unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        delete_abandoned_profiles(&state).unwrap();
         let profile = fresh_profile(&state, 1).unwrap();
         assert_eq!(profile, state.join("profile-1"));
         assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
-        let mut left: Vec<_> = fs::read_dir(&state)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        left.sort();
-        assert_eq!(left, ["profile-1", "shots"]);
+        assert_eq!(names_in(&state), ["profile-1", "shots"]);
     }
 
     #[test]
@@ -521,6 +536,25 @@ mod tests {
         let error = launcher.launch(Some(Path::new("chrome"))).err().unwrap();
         assert_eq!(error.code, ErrorCode::NoBrowser);
         assert!(!state.exists());
+    }
+
+    #[test]
+    fn a_bad_browser_still_deletes_the_abandoned_profiles() {
+        let base = scratch();
+        let state = base.path().join("key");
+        for name in ["profile-1", "profile-2"] {
+            fs::create_dir_all(state.join(name)).unwrap();
+            fs::write(state.join(name).join("Cookies"), "old").unwrap();
+        }
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let _used = Lease::try_acquire(&state.join("profile-2.lock"))
+            .unwrap()
+            .unwrap();
+        let mut launcher = ChromeLauncher::new(base.path().join("guard"), state.clone());
+        let error = launcher.launch(Some(Path::new("chrome"))).err().unwrap();
+        assert_eq!(error.code, ErrorCode::NoBrowser);
+        assert_eq!(names_in(&state), ["profile-2", "profile-2.lock"]);
+        assert!(state.join("profile-2/Cookies").exists());
     }
 
     #[test]

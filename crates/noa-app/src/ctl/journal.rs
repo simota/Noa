@@ -105,14 +105,7 @@ impl Journal {
         }
         let mut line = event.to_string();
         line.push('\n');
-        let written = path
-            .parent()
-            .map_or(Ok(()), |dir| {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)
-            })
+        let written = make_dir_of(&path)
             .and_then(|()| lock(&path))
             .and_then(|_lock| {
                 std::fs::OpenOptions::new()
@@ -124,6 +117,24 @@ impl Journal {
             });
         if let Err(err) = written {
             self.warn(&path, &err);
+        }
+    }
+
+    /// Held by one command of this orchestrator at a time, from looking for
+    /// its board until its worker is on it: spawns run at once would each
+    /// find no board and open their own.
+    pub(crate) fn lock_board(&self) -> Option<std::fs::File> {
+        let path = self.path.as_ref()?.with_extension("board");
+        match make_dir_of(&path).and_then(|()| lock(&path)) {
+            Ok(held) => Some(held),
+            Err(err) => {
+                eprintln!(
+                    "Noa +ctl: warning: cannot lock {}: {err}; spawns run at once may each open \
+                     a board",
+                    path.display()
+                );
+                None
+            }
         }
     }
 
@@ -145,6 +156,15 @@ pub(crate) fn parse_events(text: &str) -> Vec<serde_json::Value> {
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|event| event.get("ev").is_some_and(serde_json::Value::is_string))
         .collect()
+}
+
+fn make_dir_of(path: &Path) -> std::io::Result<()> {
+    path.parent().map_or(Ok(()), |dir| {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    })
 }
 
 /// An exclusive `flock` on `<path>.lock` (made `0600`), held until the

@@ -463,6 +463,7 @@ impl SentMark {
 struct Submitted {
     sent: SentMark,
     selected_before: Option<u64>,
+    listed_before: u64,
     replaced: bool,
 }
 
@@ -1102,6 +1103,7 @@ impl Preview {
                 comment: comment.clone(),
             },
             selected_before: state.selected,
+            listed_before: self.newest_listed,
             replaced: false,
         });
         vec![Action::Request(Request::FeedbackAdd {
@@ -1124,12 +1126,18 @@ impl Preview {
     }
 
     fn finish_listed_adds(&mut self, tree: &mut UiTree, state: &UiState) {
-        let listed_before = self.newest_listed;
         let annotations = &state.feedback.annotations;
+        let answer = annotations
+            .iter()
+            .find(|annotation| self.answer_selected(annotation, state.selected))
+            .map(|annotation| annotation.id);
+        if answer.is_some() {
+            self.finish_submitted(tree);
+        }
+        let listed_before = self.newest_listed;
         for annotation in annotations.iter().filter(|a| a.id > listed_before) {
             self.newest_listed = self.newest_listed.max(annotation.id);
-            if self.answer_selected(annotation, state.selected) {
-                self.finish_submitted(tree);
+            if answer == Some(annotation.id) {
                 continue;
             }
             let earlier = self
@@ -1164,6 +1172,7 @@ impl Preview {
         self.submitted.as_ref().is_some_and(|submitted| {
             selected == Some(annotation.id)
                 && submitted.selected_before != selected
+                && annotation.id > submitted.listed_before
                 && submitted.sent.resembles(annotation)
         })
     }
@@ -2597,15 +2606,35 @@ mod tests {
 
     #[test]
     fn a_mark_added_after_a_refused_one_is_known_by_the_answer_that_selects_it() {
+        for list_comes_first in [false, true] {
+            let mut bench = Bench::annotating(1);
+            bench.click(bench.at(150.0, 60.0));
+            bench.write("余白");
+            bench.key(Key::Enter, Modifiers::on_apple());
+            bench.add_element(150.0, 60.0);
+            if !list_comes_first {
+                bench.state.selected = Some(7);
+            }
+            bench.list(7, 1, marked_element(BOX), "余白");
+            bench.state.selected = Some(7);
+            bench.settle();
+            assert_eq!(bench.comment(), "", "{list_comes_first}");
+            assert!(bench.preview.draft.is_none());
+            assert!(!bench.preview.awaits_an_add());
+        }
+    }
+
+    #[test]
+    fn an_annotation_listed_before_a_mark_was_sent_does_not_finish_it() {
         let mut bench = Bench::annotating(1);
+        bench.list(4, 1, marked_element(BOX), "余白");
         bench.click(bench.at(150.0, 60.0));
         bench.write("余白");
         bench.key(Key::Enter, Modifiers::on_apple());
-        bench.add_element(150.0, 60.0);
-        bench.state.selected = Some(7);
-        bench.list(7, 1, marked_element(BOX), "余白");
-        assert_eq!(bench.comment(), "");
-        assert!(bench.preview.draft.is_none());
+        bench.state.selected = Some(4);
+        bench.settle();
+        assert_eq!(bench.comment(), "余白");
+        assert!(bench.preview.draft.is_some());
     }
 
     #[test]

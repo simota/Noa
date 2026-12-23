@@ -124,6 +124,7 @@ enum Waiting {
     Feedback,
     Prompt,
     Freeze,
+    FreezeStatus,
     Element,
     Annotation { after: u64, editing: Option<u64> },
     Other,
@@ -144,7 +145,7 @@ impl Pending {
     fn supersede(&mut self, action: &Action) {
         self.replies.retain(|_, waiting| {
             match (*waiting, action) {
-                (Waiting::Freeze, Action::SetMode(_))
+                (Waiting::Freeze | Waiting::FreezeStatus, Action::SetMode(_))
                 | (Waiting::Prompt, Action::Request(Request::FeedbackPrompt))
                 | (Waiting::Element, Action::Request(Request::Inspect { .. })) => return false,
                 (
@@ -184,12 +185,27 @@ impl Pending {
                 .filter(|id| state.feedback.annotations.iter().any(|a| a.id == *id));
             self.selection_after = Some(latest);
         }
-        if let Some(view) = &state.view
-            && state.mode == Mode::Annotate
-            && self.freeze_after.is_none_or(|after| view.revision > after)
-            && !self.has(Waiting::Freeze)
-            && (view.phase != Phase::Ready || view.frozen.is_none())
-        {
+        self.reconcile_freeze(state);
+    }
+
+    fn reconcile_freeze(&self, state: &mut UiState) {
+        if self.has(Waiting::Freeze) {
+            return;
+        }
+        let Some(view) = &state.view else {
+            return;
+        };
+        if self.has(Waiting::FreezeStatus) {
+            let can_have_thawed = self
+                .freeze_after
+                .is_none_or(|after| view.revision.saturating_sub(after) >= 2);
+            state.mode =
+                if view.phase == Phase::Ready && (view.frozen.is_some() || !can_have_thawed) {
+                    Mode::Annotate
+                } else {
+                    Mode::Browse
+                };
+        } else if view.phase != Phase::Ready || view.frozen.is_none() {
             state.mode = Mode::Browse;
         }
     }
@@ -572,6 +588,7 @@ impl WebPreview {
             Waiting::Feedback
             | Waiting::Prompt
             | Waiting::Freeze
+            | Waiting::FreezeStatus
             | Waiting::Element
             | Waiting::Annotation { .. }
             | Waiting::Other => {}
@@ -599,6 +616,15 @@ impl WebPreview {
                     Err(error) => Err(error),
                 });
             }
+            (Waiting::Freeze, Ok(Reply::Done)) => {
+                self.ask(Request::Status, Waiting::FreezeStatus);
+            }
+            (Waiting::FreezeStatus, Ok(Reply::Session(view))) => {
+                self.on_view(*view);
+                if self.state.view.as_ref().is_some_and(|v| v.frozen.is_some()) {
+                    self.state.mode = Mode::Annotate;
+                }
+            }
             (Waiting::Freeze, Err(error)) => {
                 self.state.mode = Mode::Browse;
                 self.notice = error.message;
@@ -617,7 +643,10 @@ impl WebPreview {
     }
 
     fn perform(&mut self, action: Action) {
-        if matches!(action, Action::SetMode(mode) if mode == self.state.mode) {
+        if let Action::SetMode(mode) = action
+            && mode == self.state.mode
+            && (mode == Mode::Annotate || !self.pending.has(Waiting::FreezeStatus))
+        {
             return;
         }
         self.pending.supersede(&action);
@@ -1466,7 +1495,7 @@ mod tests {
         window.receive([version(1, false), version(2, true)]);
         assert_eq!(window.state().mode, Mode::Annotate);
         window.screen.perform(Action::SetMode(Mode::Browse));
-        assert_eq!(window.requests()[1..], [Request::Unfreeze]);
+        assert_eq!(window.requests()[1..], [Request::Status, Request::Unfreeze]);
     }
 
     #[test]
@@ -1494,7 +1523,7 @@ mod tests {
             window.receive([version(1, true)]);
             window.receive([ending]);
             assert_eq!(window.state().mode, Mode::Browse);
-            assert_eq!(window.requests(), [Request::Freeze]);
+            assert_eq!(window.requests(), [Request::Freeze, Request::Status]);
         }
     }
 
@@ -1532,6 +1561,98 @@ mod tests {
         })
     }
 
+    fn status(revision: u64, stopped: bool) -> Result<Reply> {
+        let LinkEvent::Session(view) = version(revision, stopped) else {
+            unreachable!()
+        };
+        Ok(Reply::Session(view))
+    }
+
+    #[test]
+    fn an_update_before_freeze_succeeds_is_not_a_thaw() {
+        for reenter in [false, true] {
+            for view_first in [false, true] {
+                let mut window = Window::open();
+                window.receive([version(1, false)]);
+                window.screen.perform(Action::SetMode(Mode::Annotate));
+                let mut revision = 2;
+                if reenter {
+                    window.answer(&Request::Freeze, Ok(Reply::Done));
+                    window.receive([version(2, true)]);
+                    window.screen.perform(Action::SetMode(Mode::Browse));
+                    window.screen.perform(Action::SetMode(Mode::Annotate));
+                    window.answer(&Request::Unfreeze, Ok(Reply::Done));
+                    revision = 3;
+                }
+                window.receive([version(revision, false)]);
+                if view_first {
+                    window.receive([version(revision + 1, true)]);
+                }
+                window.answer(&Request::Freeze, Ok(Reply::Done));
+                assert_eq!(window.state().mode, Mode::Annotate);
+                if !view_first {
+                    window.receive([version(revision + 1, true)]);
+                }
+                assert_eq!(window.state().mode, Mode::Annotate);
+                assert!(what_the_page_does(window.state()).contains("止まっています"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_freeze_check_obeys_the_newest_view_and_the_last_mode_change() {
+        for (later, expected) in [
+            (None, Mode::Annotate),
+            (Some(version(5, false)), Mode::Browse),
+            (Some(version(5, true)), Mode::Annotate),
+        ] {
+            let mut window = Window::open();
+            window.receive([version(1, false)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.receive([version(3, false)]);
+            window.answer(&Request::Freeze, Ok(Reply::Done));
+            assert_eq!(window.requests(), [Request::Freeze, Request::Status]);
+            window.receive(later);
+            window.answer(&Request::Status, status(4, true));
+            assert_eq!(window.state().mode, expected);
+            window.receive([version(6, false)]);
+            assert_eq!(window.state().mode, Mode::Browse);
+        }
+
+        let mut window = Window::open();
+        window.receive([version(1, false)]);
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        window.receive([version(3, false)]);
+        window.answer(&Request::Freeze, Ok(Reply::Done));
+        window.screen.perform(Action::SetMode(Mode::Browse));
+        window.answer(&Request::Status, status(4, true));
+        window.receive([version(4, true)]);
+        assert_eq!(window.state().mode, Mode::Browse);
+        assert_eq!(window.requests().last(), Some(&Request::Unfreeze));
+    }
+
+    #[test]
+    fn a_freeze_check_can_fail_or_be_superseded() {
+        for cancel in [false, true] {
+            let mut window = Window::open();
+            window.receive([version(1, false)]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            window.answer(&Request::Freeze, Ok(Reply::Done));
+            if cancel {
+                window.screen.perform(Action::SetMode(Mode::Browse));
+                window.screen.perform(Action::SetMode(Mode::Annotate));
+            }
+            window.answer(&Request::Status, Err(refusal(ErrorCode::Timeout)));
+            if cancel {
+                assert_eq!(window.state().mode, Mode::Annotate);
+                assert!(window.screen.notice.is_empty());
+            } else {
+                assert_eq!(window.state().mode, Mode::Browse);
+                assert_eq!(window.screen.notice, "理由");
+            }
+        }
+    }
+
     #[test]
     fn a_coalesced_thaw_settles_a_freeze_on_either_side_of_its_reply() {
         use web_preview::outbox::{Outbox, Outgoing};
@@ -1566,6 +1687,9 @@ mod tests {
             assert!(!what_the_page_does(window.state()).contains("止まっています"));
             window.receive([version(2, true)]);
             assert_eq!(window.state().view.as_ref().unwrap().revision, 3);
+            window.answer(&Request::Status, status(3, false));
+            window.receive([version(4, true)]);
+            assert_eq!(window.state().mode, Mode::Browse);
         }
     }
 

@@ -1,6 +1,6 @@
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorCode, Result};
@@ -100,15 +100,22 @@ fn unusable(path: &Path) -> Option<String> {
     match fs::metadata(path) {
         Err(error) => Some(error.to_string()),
         Ok(metadata) if !metadata.is_file() => Some("ファイルではありません".into()),
-        Ok(metadata) if metadata.permissions().mode() & 0o111 == 0 => {
-            Some("実行できるファイルではありません".into())
-        }
+        Ok(_) if !may_execute(path) => Some("実行できるファイルではありません".into()),
         Ok(_) => None,
     }
 }
 
+fn may_execute(path: &Path) -> bool {
+    CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::testkit::scratch;
 
@@ -149,12 +156,14 @@ mod tests {
         let good = install(&base.path().join("good"), 0o755);
         install(&base.path().join(EXECUTABLES[0]), 0o755);
         let plain = install(&base.path().join("plain"), 0o644);
+        let for_others = install(&base.path().join("for-others"), 0o601);
         let roots = [base.path().to_owned()];
         for bad in [
             Path::new("good"),
             Path::new(""),
             base.path(),
             &plain,
+            &for_others,
             &base.path().join("missing"),
         ] {
             for (origin, result) in [
@@ -185,8 +194,13 @@ mod tests {
             find(None, None, None, &roots).unwrap().browser,
             Some(earlier.clone())
         );
-        fs::set_permissions(&earlier, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(find(None, None, None, &roots).unwrap().browser, Some(later));
+        for unusable in [0o644, 0o601] {
+            fs::set_permissions(&earlier, fs::Permissions::from_mode(unusable)).unwrap();
+            assert_eq!(
+                find(None, None, None, &roots).unwrap().browser.as_ref(),
+                Some(&later)
+            );
+        }
     }
 
     #[test]

@@ -43,6 +43,13 @@ const SAME_POSITION: f64 = 0.01;
 const PICTURE_CHANGED: &str =
     "画面が変わりました。コメントは残っています。今の画面でもう一度選んでください";
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WheelTurn {
+    pos: Point,
+    delta: Point,
+    mods: Mods,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum PageInput {
     Pressed {
@@ -60,11 +67,7 @@ enum PageInput {
         pos: Point,
         mods: Mods,
     },
-    Wheeled {
-        pos: Point,
-        delta: Point,
-        mods: Mods,
-    },
+    Wheeled(Vec<WheelTurn>),
     Typed(InputEvent),
     Composed(String),
     Rested,
@@ -220,6 +223,26 @@ fn typed(text: &str, held: Modifiers) -> InputEvent {
     InputEvent::Insert { text: text.into() }
 }
 
+fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Option<InputEvent> {
+    let mut sum = Point::default();
+    let mut newest = None;
+    for turn in turns {
+        if let Some(css) = map.to_css(turn.pos) {
+            sum = Point::new(sum.x + turn.delta.x, sum.y + turn.delta.y);
+            newest = Some((css, turn.mods));
+        }
+    }
+    let ((x, y), mods) = newest?;
+    let scrolled = |delta: f32| -f64::from(delta) * map.css_per_point();
+    Some(InputEvent::Wheel {
+        x,
+        y,
+        dx: scrolled(sum.x),
+        dy: scrolled(sum.y),
+        mods,
+    })
+}
+
 #[derive(Default)]
 struct PageArea {
     annotating: bool,
@@ -227,7 +250,7 @@ struct PageArea {
     turn: u64,
     uploaded: Option<(ImageId, Rect)>,
     moved: Option<(Point, Mods)>,
-    wheeled: Option<(Point, Point, Mods)>,
+    wheeled: Vec<WheelTurn>,
     hover_is_due: bool,
     pressed_at: Point,
 }
@@ -239,7 +262,7 @@ impl PageArea {
         if self.turn != display.turn {
             self.turn = display.turn;
             self.moved = None;
-            self.wheeled = None;
+            self.wheeled.clear();
         }
     }
 
@@ -247,8 +270,8 @@ impl PageArea {
         if let Some((pos, mods)) = self.moved.take() {
             cx.emit(PageInput::Moved { pos, mods });
         }
-        if let Some((pos, delta, mods)) = self.wheeled.take() {
-            cx.emit(PageInput::Wheeled { pos, delta, mods });
+        if !self.wheeled.is_empty() {
+            cx.emit(PageInput::Wheeled(std::mem::take(&mut self.wheeled)));
         }
     }
 
@@ -343,9 +366,11 @@ impl Widget for PageArea {
             }
             Event::Wheel { .. } if self.takes != Takes::Input => cx.set_handled(),
             Event::Wheel { pos, delta } => {
-                let before = self.wheeled.map_or(Point::default(), |(_, sum, _)| sum);
-                let sum = Point::new(before.x + delta.x, before.y + delta.y);
-                self.wheeled = Some((*pos, sum, mods(cx.modifiers())));
+                self.wheeled.push(WheelTurn {
+                    pos: *pos,
+                    delta: *delta,
+                    mods: mods(cx.modifiers()),
+                });
                 cx.request_animation_frame();
                 cx.set_handled();
             }
@@ -1098,19 +1123,11 @@ impl Preview {
                 vec![self.release(button, count, *mods)]
             }
             PageInput::CaptureLost => self.release_all(Mods::default()),
-            PageInput::Wheeled { pos, delta, mods } => {
-                let Some((map, (x, y))) = map.and_then(|map| Some((map, map.to_css(*pos)?))) else {
-                    return Vec::new();
-                };
-                let scrolled = |delta: f32| -f64::from(delta) * map.css_per_point();
-                vec![input(InputEvent::Wheel {
-                    x,
-                    y,
-                    dx: scrolled(delta.x),
-                    dy: scrolled(delta.y),
-                    mods: *mods,
-                })]
-            }
+            PageInput::Wheeled(turns) => map
+                .and_then(|map| wheel_over_the_page(map, turns))
+                .map(input)
+                .into_iter()
+                .collect(),
             PageInput::Typed(event) => vec![input(event.clone())],
             PageInput::Rested
             | PageInput::Left
@@ -2474,6 +2491,31 @@ mod tests {
         for text in ["日本語", "é", "two words"] {
             let inserted = InputEvent::Insert { text: text.into() };
             assert_eq!(inputs(&bench.write(text)), [inserted]);
+        }
+    }
+
+    #[test]
+    fn a_wheel_counts_only_where_it_was_turned_over_the_page() {
+        let mut bench = Bench::browsing();
+        let (inside, beside) = (bench.at(2.0, 60.0), bench.at(-2.0, 60.0));
+        let area = bench.tree.window_rect(bench.preview.area).unwrap();
+        assert!(area.contains(beside));
+        for turns in [
+            &[(inside, 1.0)][..],
+            &[(beside, 10.0), (inside, 1.0)],
+            &[(inside, 1.0), (beside, 10.0)],
+            &[(inside, 3.0), (beside, 10.0), (inside, -2.0)],
+        ] {
+            for (pos, down) in turns {
+                let (pos, delta) = (*pos, Point::new(0.0, *down));
+                assert_eq!(bench.send(Event::Wheel { pos, delta }), []);
+            }
+            let events = inputs(&bench.wait(0.02));
+            let [InputEvent::Wheel { x, y, dx, dy, .. }] = events[..] else {
+                panic!("{turns:?}: {events:?}");
+            };
+            near((x, y), (2.0, 60.0));
+            near((dx, dy), (0.0, -2.0));
         }
     }
 

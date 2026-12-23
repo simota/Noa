@@ -1,6 +1,7 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -367,6 +368,12 @@ struct Connection {
     thread: JoinHandle<()>,
 }
 
+fn hang_up(stream: &UnixStream) {
+    for side in [Shutdown::Read, Shutdown::Write] {
+        let _ = stream.shutdown(side);
+    }
+}
+
 struct Endpoint {
     session: Arc<dyn Session>,
     listener: UnixListener,
@@ -394,7 +401,7 @@ impl Endpoint {
         drop(self.guard);
         drop(self.lease);
         for connection in &connections {
-            let _ = connection.stream.shutdown(std::net::Shutdown::Read);
+            let _ = connection.stream.shutdown(Shutdown::Read);
         }
         let deadline = Instant::now() + LAST_REPLIES_LIMIT;
         while Instant::now() < deadline && connections.iter().any(|c| !c.thread.is_finished()) {
@@ -402,7 +409,7 @@ impl Endpoint {
         }
         is_overdue.store(true, Ordering::Release);
         for connection in connections {
-            let _ = connection.stream.shutdown(std::net::Shutdown::Both);
+            hang_up(&connection.stream);
             let _ = connection.thread.join();
         }
     }
@@ -475,14 +482,14 @@ impl Peer {
                     .name("web-preview-writer".into())
                     .spawn_scoped(scope, move || {
                         let _ = self.write(dues);
-                        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                        hang_up(&self.stream);
                     });
                 if writer.is_ok() {
                     self.read(due);
                 }
             });
         }
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        hang_up(&self.stream);
     }
 
     fn read(&self, due: Sender<Due>) {
@@ -1097,5 +1104,47 @@ mod tests {
         );
         assert_eq!(caller.hear(), None);
         server.stop().unwrap();
+    }
+
+    fn stop_while_a_client_reads_only_every(pause: Option<Duration>) -> Duration {
+        let place = Place::new();
+        let session = done();
+        let server = place.serve(session.clone());
+        let caller = place.call();
+        caller.ask(1, Request::Attach);
+        assert_eq!(caller.hear_reply(), (1, Ok(Reply::Done)));
+        let far_more_than_is_read = Arc::new(vec![0; 16 * 1024 * 1024]);
+        session.watchers()[0].put_frame(frame(1), far_more_than_is_read);
+        wait_for(&caller.stream, libc::POLLIN, Instant::now() + LONG).unwrap();
+        session.end("closed");
+        let is_stopped = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut stream = &caller.stream;
+                while let Some(pause) = pause
+                    && !is_stopped.load(Ordering::Acquire)
+                {
+                    let _ = stream.read(&mut [0; 4096]);
+                    thread::sleep(pause);
+                }
+            });
+            let asked = Instant::now();
+            server.stop().unwrap();
+            is_stopped.store(true, Ordering::Release);
+            asked.elapsed()
+        })
+    }
+
+    #[test]
+    fn a_client_that_reads_nothing_or_too_slowly_cannot_hold_the_stop() {
+        const FAR_LONGER_THAN_A_STOP: Duration = Duration::from_secs(120);
+        thread::scope(|scope| {
+            for pause in [None, Some(Duration::from_millis(500))] {
+                scope.spawn(move || {
+                    let taken = stop_while_a_client_reads_only_every(pause);
+                    assert!(taken < FAR_LONGER_THAN_A_STOP, "{pause:?}: {taken:?}");
+                });
+            }
+        });
     }
 }

@@ -638,8 +638,9 @@ mod tests {
                 place.serve(&session)
             });
             let script = format!(
-                "echo \"$# $1 $2 $(($(ps -o pgid= -p $$) == $$))\" >> '{}'; sleep 1",
-                log.display()
+                "echo \"$# $1 $2 $(($(ps -o pgid= -p $$) == $$))\" >> '{log}'
+                while [ -e '{log}' ]; do sleep 0.1; done",
+                log = log.display()
             );
             let mut client = place.start(&script, LONG).unwrap();
             assert!(client.request(&Request::Status, LONG).is_ok());

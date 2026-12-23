@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.46] - 2026-12-24
+
+The agent skills now come with Noa, and workers started in parallel share one
+board.
+
+### Added
+
+- `Noa +skills` installs, updates, lists and uninstalls the agent skills for
+  Claude Code, Codex and agy without a checkout of the repository. Skills you
+  edited or linked yourself are left alone. After upgrading Noa, run
+  `"$NOA_BIN" +skills update`. (#386)
+
+### Fixed
+
+- Several `+ctl spawn` commands run at once by one orchestrator open one board.
+  Each opened its own, and `close --children` closed only one of them. (#387)
+- A `+ctl spawn` whose answer is lost no longer takes the worker of another
+  spawn running at the same time and sends it its task. (#387)
+- The discussion skill gives the moderator each reply whole. Replies were cut
+  at 8192 bytes, which dropped their end or, inside a Japanese character, made
+  the brief fail to send.
+
 ## [0.9.45] - 2026-12-22
 
 Retried workers get their whole brief again, and Claude 5.6 usage has a cost.

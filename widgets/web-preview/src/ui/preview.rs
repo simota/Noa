@@ -493,6 +493,7 @@ struct Draft {
 
 #[derive(Default)]
 struct Touch {
+    clicks_before: u32,
     held: Vec<(MouseButton, u32)>,
     last_css: (f64, f64),
     pointer: Option<(f64, f64)>,
@@ -508,6 +509,7 @@ struct Display {
     picture: Option<Picture>,
     takes: Takes,
     turn: u64,
+    clicks: u32,
     touch: Touch,
     draft: Option<Draft>,
     map: Option<PageMap>,
@@ -588,8 +590,19 @@ impl Display {
     }
 
     fn let_go(&mut self) {
-        self.touch = Touch::default();
+        self.touch = Touch {
+            clicks_before: self.clicks,
+            ..Default::default()
+        };
         self.turn += 1;
+    }
+
+    fn count_a_click(&mut self, count: u32) {
+        self.clicks = count;
+        let is_a_new_series = count <= self.touch.clicks_before;
+        if is_a_new_series {
+            self.touch.clicks_before = 0;
+        }
     }
 
     fn leave(&mut self) {
@@ -976,6 +989,9 @@ impl Preview {
         tree: &mut UiTree,
         state: &UiState,
     ) -> Vec<Action> {
+        if let PageInput::Pressed { count, .. } = page_input {
+            self.display.count_a_click(*count);
+        }
         match page_input {
             PageInput::Composed(text) => {
                 self.composition.clone_from(text);
@@ -1008,13 +1024,14 @@ impl Preview {
                 let Some((x, y)) = map.to_css(*pos) else {
                     return Vec::new();
                 };
+                let count = count - self.display.touch.clicks_before;
                 self.display.touch.last_css = (x, y);
-                self.display.touch.held.push((*button, *count));
+                self.display.touch.held.push((*button, count));
                 vec![input(InputEvent::Press {
                     x,
                     y,
                     button: *button,
-                    count: *count,
+                    count,
                     mods: *mods,
                 })]
             }
@@ -2673,6 +2690,36 @@ mod tests {
         assert_eq!(bench.preview.display.takes, Takes::Nothing);
         bench.take(Step::Decoded);
         assert_eq!(bench.preview.display.takes, Takes::Input);
+    }
+
+    #[test]
+    fn clicks_on_an_earlier_picture_do_not_count_on_the_next_one() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        let counts = |bench: &mut Bench| -> Vec<u32> {
+            inputs(&bench.click(pos))
+                .iter()
+                .map(|event| match event {
+                    InputEvent::Press { count, .. } | InputEvent::Release { count, .. } => *count,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(counts(&mut bench), [1, 1]);
+        for clicks_while_frozen in 0..3 {
+            bench.name_picture(2);
+            for _ in 0..clicks_while_frozen {
+                assert!(counts(&mut bench).is_empty());
+            }
+            bench.view().frozen = None;
+            bench.settle();
+            bench.receive(None);
+            assert_eq!(counts(&mut bench), [1, 1]);
+            assert_eq!(counts(&mut bench), [2, 2]);
+        }
+        bench.now += 60.0;
+        bench.tree.set_now(bench.now);
+        assert_eq!(counts(&mut bench), [1, 1]);
     }
 
     #[test]

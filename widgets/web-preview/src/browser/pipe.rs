@@ -17,12 +17,17 @@ use crate::redact;
 
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_QUEUED: usize = 1024;
+const MAX_UNREAD: usize = 2 * MAX_MESSAGE;
 const CHUNK: usize = 64 * 1024;
 
 pub struct PipeCdp(Arc<Connection>);
 
 impl PipeCdp {
     pub fn new(input: OwnedFd, output: OwnedFd) -> Result<PipeCdp> {
+        Self::with_unread_limit(input, output, MAX_UNREAD)
+    }
+
+    fn with_unread_limit(input: OwnedFd, output: OwnedFd, limit: usize) -> Result<PipeCdp> {
         let failed = |error: io::Error| {
             Error::new(
                 ErrorCode::Unavailable,
@@ -40,7 +45,7 @@ impl PipeCdp {
                 }),
                 waiting: BTreeMap::new(),
                 answers: BTreeMap::new(),
-                signals: VecDeque::new(),
+                unread: Unread::new(limit),
                 closed: None,
             }),
             changed: Condvar::new(),
@@ -97,7 +102,7 @@ impl Cdp for PipeCdp {
     }
 
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
-        self.0.wait_until(wait, |state| state.signals.pop_front())
+        self.0.wait_until(wait, |state| state.unread.pop())
     }
 }
 
@@ -128,26 +133,65 @@ struct Closed {
     at: Instant,
 }
 
+struct Unread {
+    signals: VecDeque<(CdpSignal, usize)>,
+    size: usize,
+    limit: usize,
+}
+
+impl Unread {
+    fn new(limit: usize) -> Self {
+        Self {
+            signals: VecDeque::new(),
+            size: 0,
+            limit,
+        }
+    }
+
+    fn has_room_for(&self, size: usize) -> bool {
+        self.signals.is_empty() || self.size + size <= self.limit
+    }
+
+    fn push(&mut self, signal: CdpSignal, size: usize) {
+        self.size += size;
+        self.signals.push_back((signal, size));
+    }
+
+    fn pop(&mut self) -> Option<CdpSignal> {
+        let (signal, size) = self.signals.pop_front()?;
+        self.size -= size;
+        Some(signal)
+    }
+}
+
 struct State {
     last_id: CallId,
     open: Option<Open>,
     waiting: BTreeMap<CallId, Waiting>,
     answers: BTreeMap<CallId, Result<Value>>,
-    signals: VecDeque<CdpSignal>,
+    unread: Unread,
     closed: Option<Closed>,
 }
 
 impl State {
-    fn answer(&mut self, id: CallId, result: impl FnOnce(&str) -> Result<Value>) {
+    fn answer(&mut self, id: CallId, size: usize, result: impl FnOnce(&str) -> Result<Value>) {
         if let Some(waiting) = self.waiting.remove(&id) {
             let result = result(&waiting.method);
             match waiting.to {
-                AnswerTo::Signals => self.signals.push_back(CdpSignal::Answer { id, result }),
+                AnswerTo::Signals => self.unread.push(CdpSignal::Answer { id, result }, size),
                 AnswerTo::Caller => {
                     self.answers.insert(id, result);
                 }
             }
         }
+    }
+
+    fn becomes_unread(&self, id: Option<CallId>) -> bool {
+        id.is_none_or(|id| {
+            self.waiting
+                .get(&id)
+                .is_some_and(|waiting| waiting.to == AnswerTo::Signals)
+        })
     }
 }
 
@@ -240,32 +284,44 @@ impl Connection {
         state.open = None;
         let waiting: Vec<CallId> = state.waiting.keys().copied().collect();
         for id in waiting {
-            state.answer(id, |_| Err(Error::new(ErrorCode::BrowserCrashed, reason)));
+            state.answer(id, 0, |_| {
+                Err(Error::new(ErrorCode::BrowserCrashed, reason))
+            });
         }
-        state.signals.push_back(CdpSignal::Closed {
-            reason: reason.to_owned(),
-        });
+        let reason = reason.to_owned();
+        state.unread.push(CdpSignal::Closed { reason }, 0);
         self.changed.notify_all();
     }
 
-    fn deliver(&self, bytes: &[u8]) -> std::result::Result<(), serde_json::Error> {
-        let incoming = Incoming::parse(bytes)?;
+    fn deliver(&self, bytes: &[u8]) -> std::result::Result<(), String> {
+        let incoming = Incoming::parse(bytes)
+            .map_err(|error| format!("ブラウザの応答を読み取れません: {error}"))?;
+        let size = bytes.len() + incoming.overhead();
         let mut state = self.state();
         if state.closed.is_some() {
             return Ok(());
         }
+        if state.becomes_unread(incoming.id) && !state.unread.has_room_for(size) {
+            return Err(format!(
+                "ブラウザからの未処理の通知が上限の {} MiB を超えました",
+                state.unread.limit / 1024 / 1024
+            ));
+        }
         match (incoming.id, incoming.method) {
-            (Some(id), _) => state.answer(id, |method| {
+            (Some(id), _) => state.answer(id, size, |method| {
                 incoming.answer.map_err(|refusal| {
                     let (text, _) = redact::clip(&refusal.message, MAX_TEXT_CHARS);
                     Error::new(refusal.code, format!("{method}: {text}"))
                 })
             }),
-            (None, Some(method)) => state.signals.push_back(CdpSignal::Event(CdpEvent {
-                session: incoming.session,
-                method,
-                params: incoming.params,
-            })),
+            (None, Some(method)) => {
+                let event = CdpEvent {
+                    session: incoming.session,
+                    method,
+                    params: incoming.params,
+                };
+                state.unread.push(CdpSignal::Event(event), size);
+            }
             (None, None) => {}
         }
         self.changed.notify_all();
@@ -302,8 +358,8 @@ fn read_messages(mut output: File, interrupted: &PipeReader, connection: &Connec
             match messages.take(&mut rest) {
                 Ok(None) => break,
                 Ok(Some(message)) => {
-                    if let Err(error) = connection.deliver(&message) {
-                        return format!("ブラウザの応答を読み取れません: {error}");
+                    if let Err(reason) = connection.deliver(&message) {
+                        return reason;
                     }
                 }
                 Err(TooLong) => {
@@ -378,6 +434,11 @@ struct Incoming {
 }
 
 impl Incoming {
+    fn overhead(&self) -> usize {
+        let values = values_in(&self.params) + self.answer.as_ref().map_or(0, values_in);
+        size_of::<CdpSignal>() + values * size_of::<(String, Value)>()
+    }
+
     fn parse(bytes: &[u8]) -> std::result::Result<Incoming, serde_json::Error> {
         #[derive(Deserialize)]
         struct Head {
@@ -431,6 +492,14 @@ impl Incoming {
     }
 }
 
+fn values_in(value: &Value) -> usize {
+    1 + match value {
+        Value::Array(items) => items.iter().map(values_in).sum(),
+        Value::Object(fields) => fields.values().map(values_in).sum(),
+        _ => 0,
+    }
+}
+
 fn replace_lone_surrogates(json: &[u8]) -> Vec<u8> {
     let mut json = json.to_vec();
     let mut at = 0;
@@ -477,9 +546,14 @@ mod tests {
 
     impl Browser {
         fn connect() -> (PipeCdp, Browser) {
+            Browser::connect_with_unread_limit(MAX_UNREAD)
+        }
+
+        fn connect_with_unread_limit(limit: usize) -> (PipeCdp, Browser) {
             let (input, to_browser) = io::pipe().unwrap();
             let (from_browser, output) = io::pipe().unwrap();
-            let cdp = PipeCdp::new(to_browser.into(), from_browser.into()).unwrap();
+            let cdp =
+                PipeCdp::with_unread_limit(to_browser.into(), from_browser.into(), limit).unwrap();
             let input = BufReader::new(input);
             (cdp, Browser { input, output })
         }
@@ -602,6 +676,68 @@ mod tests {
             code(cdp.send(None, "D", json!({}))),
             Some(ErrorCode::BrowserCrashed)
         );
+    }
+
+    fn long_event() -> Vec<u8> {
+        let text = "x".repeat(100 * 1024);
+        format!("{{\"method\":\"A\",\"params\":\"{text}\"}}\0").into_bytes()
+    }
+
+    #[test]
+    fn a_flood_of_events_ends_the_waiting_call_with_its_cause() {
+        let (mut cdp, mut browser) = Browser::connect_with_unread_limit(1024 * 1024);
+        let peer = thread::spawn(move || {
+            browser.asked();
+            while browser.output.write_all(&long_event()).is_ok() {}
+        });
+        let error = cdp.call(None, "Page.enable", json!({}), LONG).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BrowserCrashed);
+        assert!(error.message.contains("上限の 1 MiB"), "{error}");
+        peer.join().unwrap();
+        let mut events = 0;
+        let reason = loop {
+            match cdp.next(LONG).unwrap() {
+                CdpSignal::Closed { reason } => break reason,
+                _ => events += 1,
+            }
+        };
+        assert_eq!((events, reason), (10, error.message));
+    }
+
+    #[test]
+    fn events_that_are_read_make_room_for_more() {
+        let (mut cdp, mut browser) = Browser::connect_with_unread_limit(1024 * 1024);
+        for _ in 0..5 {
+            for _ in 0..8 {
+                browser.say(&long_event());
+            }
+            for _ in 0..8 {
+                assert!(matches!(cdp.next(LONG), Some(CdpSignal::Event(_))));
+            }
+        }
+        assert_eq!(cdp.0.state().unread.size, 0);
+    }
+
+    #[test]
+    fn a_full_queue_still_lets_the_awaited_answer_through() {
+        let (mut cdp, mut browser) = Browser::connect_with_unread_limit(1);
+        let peer = thread::spawn(move || {
+            let id = browser.asked()["id"].clone();
+            browser.say(&long_event());
+            browser.say(format!("{{\"id\":{id},\"result\":7}}\0").as_bytes());
+            browser
+        });
+        assert_eq!(cdp.call(None, "Page.enable", json!({}), LONG), Ok(json!(7)));
+        assert!(matches!(cdp.next(LONG), Some(CdpSignal::Event(_))));
+        assert_eq!(cdp.next(SOON), None);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn many_small_values_count_with_what_they_take_in_memory() {
+        let zeros = format!("{{\"method\":\"A\",\"params\":[0{}]}}", ",0".repeat(999));
+        let incoming = Incoming::parse(zeros.as_bytes()).unwrap();
+        assert!(incoming.overhead() >= 1000 * size_of::<Value>());
     }
 
     #[test]

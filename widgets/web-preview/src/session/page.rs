@@ -112,11 +112,10 @@ struct Job {
     when_late: WhenLate,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PicturePart {
-    Held,
+enum PictureStep {
+    Frozen,
     Measured,
-    Captured,
+    Captured { page_scale: f64 },
 }
 
 enum Then {
@@ -137,7 +136,7 @@ enum Then {
     },
     CaptureAll,
     Captured,
-    Picture(u64, PicturePart),
+    Picture(u64, PictureStep),
     Resized(Viewport),
 }
 
@@ -146,15 +145,10 @@ struct Step {
     then: Then,
 }
 
-struct Taking {
-    number: u64,
-    page_scale: f64,
-}
-
 struct Freezing {
     answer: Answers,
     until: Instant,
-    taking: Option<Taking>,
+    taking: Option<u64>,
 }
 
 struct Child {
@@ -738,21 +732,10 @@ impl Page {
         let number = self.number();
         if let Some(freezing) = &mut self.freezing {
             freezing.until = Instant::now() + self.limits.answer;
-            freezing.taking = Some(Taking {
-                number,
-                page_scale: 1.0,
-            });
+            freezing.taking = Some(number);
         }
         self.follow_watchers(state);
-        let part = |part| Then::Picture(number, part);
-        self.set_lifecycle("frozen", part(PicturePart::Held));
-        self.send(
-            "Page.getLayoutMetrics",
-            json!({}),
-            None,
-            part(PicturePart::Measured),
-        );
-        self.capture(json!({"format": "png"}), None, part(PicturePart::Captured));
+        self.set_lifecycle("frozen", Then::Picture(number, PictureStep::Frozen));
     }
 
     fn set_lifecycle(&mut self, to: &str, then: Then) {
@@ -787,15 +770,12 @@ impl Page {
         &mut self,
         state: &mut State,
         number: u64,
-        part: PicturePart,
+        step: PictureStep,
         answer: Result<Value>,
     ) {
-        let Some(freezing) = &mut self.freezing else {
+        if self.freezing.as_ref().and_then(|f| f.taking) != Some(number) {
             return;
-        };
-        let Some(taking) = freezing.taking.as_mut().filter(|t| t.number == number) else {
-            return;
-        };
+        }
         let answer = match answer {
             Ok(answer) => answer,
             Err(error) => {
@@ -807,15 +787,25 @@ impl Page {
                 return self.fail_freeze(state, error);
             }
         };
-        match part {
-            PicturePart::Held => {}
-            PicturePart::Measured => {
-                taking.page_scale = positive(&answer["cssVisualViewport"]["scale"]).unwrap_or(1.0);
+        match step {
+            PictureStep::Frozen => self.send(
+                "Page.getLayoutMetrics",
+                json!({}),
+                None,
+                Then::Picture(number, PictureStep::Measured),
+            ),
+            PictureStep::Measured => {
+                let page_scale = page_scale_in(&answer);
+                self.capture(
+                    json!({"format": "png"}),
+                    None,
+                    Then::Picture(number, PictureStep::Captured { page_scale }),
+                );
             }
-            PicturePart::Captured => {
-                let css_scale = f64::from(state.viewport.scale) * taking.page_scale;
+            PictureStep::Captured { page_scale } => {
+                let css_scale = f64::from(state.viewport.scale) * page_scale;
                 match picture_in(&answer)
-                    .and_then(|picture| self.store_frozen(state, picture, css_scale))
+                    .and_then(|picture| store_frozen(state, picture, css_scale))
                 {
                     Ok(()) => {
                         if let Some(freezing) = self.freezing.take() {
@@ -826,22 +816,6 @@ impl Page {
                 }
             }
         }
-    }
-
-    fn store_frozen(&self, state: &mut State, picture: Picture, css_scale: f64) -> Result<()> {
-        let id = state.shots.next_id();
-        let path = state.store_shot(id, "frozen", &picture.png)?;
-        let frame = FrozenFrame {
-            id,
-            url: shown_url(&state.url),
-            title: state.title.clone(),
-            viewport: state.viewport,
-            css_width: f64::from(picture.width) / css_scale,
-            css_height: f64::from(picture.height) / css_scale,
-            path,
-        };
-        state.freeze(frame, Arc::new(picture.png));
-        Ok(())
     }
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
@@ -964,7 +938,7 @@ impl Page {
                 let size = &answer["cssContentSize"];
                 let width = positive(&size["width"]).unwrap_or(state.viewport.width.into());
                 let height = positive(&size["height"]).unwrap_or(state.viewport.height.into());
-                let page_scale = positive(&answer["cssVisualViewport"]["scale"]).unwrap_or(1.0);
+                let page_scale = page_scale_in(answer);
                 let pixels = width.max(height) * f64::from(state.viewport.scale) * page_scale;
                 let params = json!({
                     "format": "png",
@@ -1421,6 +1395,26 @@ impl Page {
 fn is_blank(url: &str) -> bool {
     url.strip_prefix(BLANK)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '?']))
+}
+
+fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<()> {
+    let id = state.shots.next_id();
+    let path = state.store_shot(id, "frozen", &picture.png)?;
+    let frame = FrozenFrame {
+        id,
+        url: shown_url(&state.url),
+        title: state.title.clone(),
+        viewport: state.viewport,
+        css_width: f64::from(picture.width) / css_scale,
+        css_height: f64::from(picture.height) / css_scale,
+        path,
+    };
+    state.freeze(frame, Arc::new(picture.png));
+    Ok(())
+}
+
+fn page_scale_in(metrics: &Value) -> f64 {
+    positive(&metrics["cssVisualViewport"]["scale"]).unwrap_or(1.0)
 }
 
 fn positive(value: &Value) -> Option<f64> {
@@ -2817,6 +2811,59 @@ mod tests {
         );
         assert_eq!(calls[0].params["state"], "active");
         assert_eq!(stage.view().frozen, None);
+    }
+
+    #[test]
+    fn a_picture_is_taken_only_once_the_page_is_frozen_and_measured() {
+        const STEPS: [&str; 3] = [
+            "Page.setWebLifecycleState",
+            "Page.getLayoutMetrics",
+            "Page.captureScreenshot",
+        ];
+        let stage = Stage::opened();
+        for method in STEPS {
+            stage.browser.cdp.hold(method);
+        }
+        let before = stage.browser.cdp.calls().len();
+        let freeze = stage.later(Request::Freeze);
+        for (at, method) in STEPS.into_iter().enumerate() {
+            stage.settle();
+            let calls = stage.browser.cdp.calls().split_off(before);
+            assert_eq!(methods(&calls), STEPS[..=at]);
+            assert!(freeze.try_recv().is_err());
+            assert_eq!(stage.view().frozen, None);
+            stage.browser.cdp.release(method);
+        }
+        wait_for(&freeze).unwrap();
+        assert!(stage.view().frozen.is_some());
+    }
+
+    #[test]
+    fn a_page_that_is_not_frozen_or_measured_shows_no_picture_and_stays_live() {
+        for refused in ["Page.setWebLifecycleState", "Page.getLayoutMetrics"] {
+            let stage = Stage::opened();
+            stage.host.attach(Outbox::new());
+            stage.wait_for_calls("Page.startScreencast", 1);
+            stage.browser.cdp.hold(refused);
+            stage
+                .browser
+                .cdp
+                .answer_once(refused, Err(unavailable("not supported")));
+            let freeze = stage.later(Request::Freeze);
+            stage.wait_for_calls(refused, 1);
+            stage.settle();
+            assert!(freeze.try_recv().is_err(), "{refused}");
+            stage.browser.cdp.release(refused);
+            let error = wait_for(&freeze).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable, "{refused}");
+            stage.wait_for_calls("Page.startScreencast", 2);
+            stage.settle();
+            assert_eq!(stage.view().frozen, None);
+            let calls = stage.browser.cdp.calls();
+            assert!(!methods(&calls).contains(&"Page.captureScreenshot"));
+            let states = stage.browser.cdp.calls_of("Page.setWebLifecycleState");
+            assert_eq!(states.last().unwrap().params["state"], "active");
+        }
     }
 
     #[test]

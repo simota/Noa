@@ -884,7 +884,10 @@ mod tests {
             } else {
                 (bench.click(height), size(700, 800))
             };
-            assert_eq!(actions.last(), resize(asked).last());
+            assert!(!actions.is_empty());
+            for action in actions {
+                assert_eq!([action], resize(asked)[..]);
+            }
             assert_eq!(bench.shown_size()[0], "700");
             bench.change(|view| view.viewport = asked);
             assert_eq!(

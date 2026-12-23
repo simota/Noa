@@ -769,7 +769,7 @@ impl Preview {
                 self.held.clear();
                 self.mark(page_input, tree, state)
             }
-            _ if is_live(state) => self.forward(page_input),
+            _ if is_live(state) && self.frozen_frame().is_none() => self.forward(page_input),
             _ => {
                 self.held.clear();
                 Vec::new()
@@ -1056,6 +1056,8 @@ impl Preview {
             let frozen = state.view.as_ref().is_some_and(|v| v.frozen.is_some());
             return if frozen {
                 "ページは注釈のために止まっています"
+            } else if self.frozen_frame().is_some() {
+                "再開したページの表示を待っています"
             } else if tree.focused() == Some(self.area) {
                 "入力はページに届きます。⇧Esc で終えます"
             } else {
@@ -2053,6 +2055,34 @@ mod tests {
         assert_eq!(bench.click(bench.at(10.0, 10.0)), []);
         assert_eq!(bench.write("a"), []);
         assert!(bench.guidance().contains("止まっています"));
+    }
+
+    #[test]
+    fn a_page_that_goes_on_gets_input_only_once_its_live_picture_is_shown() {
+        let mut bench = Bench::annotating(1);
+        bench.state.mode = Mode::Browse;
+        bench.view().frozen = None;
+        bench.view().viewport = Viewport::DESKTOP;
+        bench.settle();
+        bench.focus_page();
+        assert_eq!(bench.click(bench.at(600.0, 100.0)), []);
+        assert_eq!(bench.write("a"), []);
+        assert_eq!(bench.key(Key::Enter, Modifiers::on_apple()), []);
+        let wheel = Event::Wheel {
+            pos: bench.at(50.0, 60.0),
+            delta: Point::new(0.0, 10.0),
+        };
+        bench.send(wheel);
+        assert_eq!(bench.wait(0.02), []);
+        assert!(bench.guidance().contains("待っています"));
+
+        bench.receive(None);
+        let events = inputs(&bench.click(bench.at(600.0, 100.0)));
+        assert!(matches!(
+            events[..],
+            [InputEvent::Press { .. }, InputEvent::Release { .. }]
+        ));
+        assert!(bench.guidance().contains("届きます"));
     }
 
     #[test]

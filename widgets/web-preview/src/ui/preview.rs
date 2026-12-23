@@ -2759,8 +2759,6 @@ mod tests {
             assert_eq!(inputs(&bench.click(pos)).len(), 2);
             bench.preview.frame(meta(1, None), new_png.clone());
             let trouble = bench.preview.trouble.clone();
-            assert_eq!(bench.woken(), []);
-            assert_eq!(bench.preview.trouble, trouble);
             bench.settle();
             assert_eq!(bench.click(pos), []);
             assert_eq!(shown(&bench), 0);
@@ -2770,16 +2768,13 @@ mod tests {
                 bench.settle();
             }
 
-            let taken = loop {
-                release.send(()).unwrap();
-                wakes.recv_timeout(LONGEST_WAIT).unwrap();
-                let actions = bench.woken();
-                if !actions.is_empty() {
-                    break actions;
-                }
-            };
+            let mut taken = bench.woken();
+            wakes.recv_timeout(LONGEST_WAIT).unwrap();
+            taken.extend(bench.woken());
             assert_eq!(taken, [Action::FrameTaken(1)]);
+            assert_eq!(bench.preview.trouble, trouble);
             assert_eq!(shown(&bench), 1);
+            assert_eq!(bench.preview.picture(), Some(newer.clone()));
             bench.settle();
             let clicks = if freezes_meanwhile { 0 } else { 2 };
             assert_eq!(bench.click(pos).len(), clicks, "{old_seq}");

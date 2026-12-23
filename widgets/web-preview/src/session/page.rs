@@ -156,6 +156,17 @@ struct Freezing {
     taking: Option<Taking>,
 }
 
+struct Child {
+    parent: Option<String>,
+    target: String,
+    guarding: Option<Guarding>,
+}
+
+struct Guarding {
+    unconfirmed: usize,
+    until: Instant,
+}
+
 #[derive(Default)]
 struct HistoryView {
     asked: bool,
@@ -168,8 +179,9 @@ pub(super) struct Page {
     session: String,
     target: String,
     main_frame: String,
-    children: HashMap<String, String>,
+    children: HashMap<String, Child>,
     steps: HashMap<CallId, Step>,
+    unsent: Vec<(Step, Error)>,
     jobs: HashMap<u64, Job>,
     last_number: u64,
     navigation: u64,
@@ -299,6 +311,7 @@ impl Page {
                 target,
                 children: HashMap::new(),
                 steps: HashMap::new(),
+                unsent: Vec::new(),
                 jobs: HashMap::new(),
                 last_number: 0,
                 navigation: 0,
@@ -348,18 +361,18 @@ impl Page {
     }
 
     fn send_to(&mut self, session: Option<&str>, method: &str, params: Value, step: Step) {
-        let job = step.job;
+        if let Some(job) = step.job.and_then(|job| self.jobs.get_mut(&job)) {
+            job.unanswered += 1;
+        }
         match self.cdp.send(session, method, params) {
             Ok(id) => {
-                if let Some(job) = job.and_then(|job| self.jobs.get_mut(&job)) {
-                    job.unanswered += 1;
-                }
                 self.steps.insert(id, step);
             }
             Err(error) => {
-                if let Some(job) = job {
-                    self.finish(job, Err(error));
+                if let Some(job) = step.job {
+                    self.finish(job, Err(error.clone()));
                 }
+                self.unsent.push((step, error));
             }
         }
     }
@@ -821,6 +834,13 @@ impl Page {
     }
 
     pub(super) fn tick(&mut self, state: &mut State, now: Instant) {
+        for (step, error) in std::mem::take(&mut self.unsent) {
+            self.on_step(state, step, Err(error));
+        }
+        let is_late = |child: &Child| child.guarding.as_ref().is_some_and(|g| now >= g.until);
+        if self.children.values().any(is_late) {
+            self.leave_unguarded(state);
+        }
         let late: Vec<u64> = self
             .jobs
             .iter()
@@ -858,21 +878,17 @@ impl Page {
     }
 
     pub(super) fn on_answer(&mut self, state: &mut State, id: CallId, answer: Result<Value>) {
-        let Some(Step { job, then }) = self.steps.remove(&id) else {
-            return;
-        };
+        if let Some(step) = self.steps.remove(&id) {
+            self.on_step(state, step, answer);
+        }
+    }
+
+    fn on_step(&mut self, state: &mut State, Step { job, then }: Step, answer: Result<Value>) {
         if let Some(job) = job.and_then(|job| self.jobs.get_mut(&job)) {
             job.unanswered -= 1;
         }
         match (then, job) {
-            (Then::Guarded(child), _) => {
-                if answer.is_err() && self.children.contains_key(&child) {
-                    self.leave(
-                        state,
-                        "フレームのファイルアクセスを制限できないため、ページを閉じました",
-                    );
-                }
-            }
+            (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
             (Then::ShowHistory, _) => self.on_history(state, answer),
             (Then::Picture(number, part), _) => self.on_picture(state, number, part, answer),
             (Then::Navigated(navigation), Some(job)) => {
@@ -1088,7 +1104,7 @@ impl Page {
             "Target.attachedToTarget" => self.on_attached(state, from, params),
             "Target.detachedFromTarget" => {
                 let gone = text_of(params, "sessionId");
-                self.children.remove(gone);
+                self.forget_child(gone);
                 if gone == self.session {
                     return Some("ページが閉じられました".into());
                 }
@@ -1272,6 +1288,46 @@ impl Page {
         );
     }
 
+    fn on_guarded(&mut self, state: &mut State, session: &str, answer: &Result<Value>) {
+        let Some(child) = self.children.get_mut(session) else {
+            return;
+        };
+        let Some(guarding) = &mut child.guarding else {
+            return;
+        };
+        if answer.is_err() {
+            return self.leave_unguarded(state);
+        }
+        guarding.unconfirmed -= 1;
+        if guarding.unconfirmed == 0 {
+            child.guarding = None;
+            self.tell(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
+        }
+    }
+
+    fn leave_unguarded(&mut self, state: &mut State) {
+        for child in self.children.values_mut() {
+            child.guarding = None;
+        }
+        self.leave(
+            state,
+            "フレームのファイルアクセスを制限できないため、ページを閉じました",
+        );
+    }
+
+    fn forget_child(&mut self, session: &str) {
+        self.children.remove(session);
+        let inside: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, child)| child.parent.as_deref() == Some(session))
+            .map(|(inner, _)| inner.clone())
+            .collect();
+        for inner in inside {
+            self.forget_child(&inner);
+        }
+    }
+
     fn on_attached(&mut self, state: &mut State, from: Option<&str>, params: &Value) {
         let info = &params["targetInfo"];
         let (session, target) = (text_of(params, "sessionId"), text_of(info, "targetId"));
@@ -1279,13 +1335,23 @@ impl Page {
             return;
         }
         let detach = json!({"sessionId": session});
-        if target == self.target || self.children.values().any(|known| known == target) {
+        if target == self.target || self.children.values().any(|known| known.target == target) {
             return self.tell(from, "Target.detachFromTarget", detach);
         }
         match text_of(info, "type") {
             "iframe" => {
-                self.children.insert(session.to_owned(), target.to_owned());
-                for (method, params) in guards() {
+                let guards = guards();
+                let guarding = Guarding {
+                    unconfirmed: guards.len(),
+                    until: Instant::now() + self.limits.answer,
+                };
+                let child = Child {
+                    parent: from.map(str::to_owned),
+                    target: target.to_owned(),
+                    guarding: Some(guarding),
+                };
+                self.children.insert(session.to_owned(), child);
+                for (method, params) in guards {
                     let step = Step {
                         job: None,
                         then: Then::Guarded(session.to_owned()),
@@ -1295,7 +1361,6 @@ impl Page {
                 for method in DOMAINS {
                     self.tell(Some(session), method, json!({}));
                 }
-                self.tell(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
             }
             "page" => {
                 self.tell(None, "Target.closeTarget", json!({"targetId": target}));
@@ -1594,11 +1659,13 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
 mod tests {
     use super::super::host::stage::*;
     use super::*;
+    use crate::browser::{Launched, Launcher};
     use crate::model::{CssRect, Phase};
     use crate::outbox::{Outbox, Outgoing};
     use crate::session::Session as _;
-    use crate::testkit::{Call, scratch};
+    use crate::testkit::{Call, FakeBrowser, FakeCdp, scratch};
     use crate::wire::MarkRequest;
+    use std::path::Path;
 
     fn code(reply: Result<Reply>) -> ErrorCode {
         reply.unwrap_err().code
@@ -1883,17 +1950,160 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_child_frame_that_cannot_be_guarded_ends_the_page() {
-        let stage = Stage::opened();
+    const GUARDS: [&str; 2] = ["Fetch.enable", "Target.setAutoAttach"];
+
+    fn resumed(stage: &Stage) -> Vec<String> {
         stage
             .browser
             .cdp
-            .answer("Fetch.enable", Err(unavailable("not supported")));
+            .calls_of("Runtime.runIfWaitingForDebugger")
+            .into_iter()
+            .filter_map(|call| call.session)
+            .collect()
+    }
+
+    fn blanked(stage: &Stage) -> usize {
+        let navigations = stage.browser.cdp.calls_of("Page.navigate");
+        navigations
+            .iter()
+            .filter(|call| call.params["url"] == BLANK)
+            .count()
+    }
+
+    #[test]
+    fn a_child_frame_waits_until_both_its_guards_are_confirmed() {
+        for late in GUARDS {
+            let stage = Stage::opened();
+            stage.browser.cdp.hold(late);
+            stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+            stage.wait_for_calls("Log.enable", 2);
+            stage.settle();
+            assert_eq!(resumed(&stage), [""; 0], "{late}");
+            stage.browser.cdp.release(late);
+            stage.settle();
+            assert_eq!(resumed(&stage), ["inner"], "{late}");
+        }
+    }
+
+    #[test]
+    fn a_child_frame_that_cannot_be_guarded_ends_the_page_and_never_runs() {
+        for refused in GUARDS {
+            let stage = Stage::opened();
+            stage
+                .browser
+                .cdp
+                .answer(refused, Err(unavailable("not supported")));
+            stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+            stage.wait_for_calls("Page.navigate", 2);
+            stage.settle();
+            assert_eq!((blanked(&stage), resumed(&stage)), (1, vec![]), "{refused}");
+            assert!(matches!(stage.view().load, Load::Failed { .. }));
+        }
+    }
+
+    #[test]
+    fn a_child_frame_whose_guard_is_not_confirmed_in_time_never_runs() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                answer: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage.browser.cdp.hold("Fetch.enable");
         stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
-        let left = stage.wait_for_calls("Page.navigate", 2);
-        assert_eq!(left[1].params["url"], BLANK);
+        stage.wait_for_calls("Page.navigate", 2);
+        stage.browser.cdp.release("Fetch.enable");
+        stage.settle();
+        assert_eq!((blanked(&stage), resumed(&stage)), (1, vec![]));
         assert!(matches!(stage.view().load, Load::Failed { .. }));
+    }
+
+    #[test]
+    fn a_late_guard_of_a_frame_that_is_gone_resumes_no_other() {
+        let stage = Stage::opened();
+        let gone = |session: &str| {
+            let params = json!({"sessionId": session});
+            stage.emit(PAGE, "Target.detachedFromTarget", params);
+        };
+        stage.emit(PAGE, "Target.attachedToTarget", child("outer", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        stage.browser.cdp.hold("Fetch.enable");
+        for (parent, session, target) in [("page", "a", "frame-2"), ("outer", "b", "frame-3")] {
+            stage.emit(
+                Some(parent),
+                "Target.attachedToTarget",
+                child(session, target),
+            );
+        }
+        stage.wait_for_calls("Fetch.enable", 4);
+        gone("a");
+        gone("outer");
+        stage.settle();
+        stage.browser.cdp.release("Fetch.enable");
+        stage.browser.cdp.hold("Fetch.enable");
+        for session in ["c", "d"] {
+            let target = format!("frame-{}", if session == "c" { 2 } else { 3 });
+            stage.emit(PAGE, "Target.attachedToTarget", child(session, &target));
+        }
+        stage.wait_for_calls("Fetch.enable", 6);
+        stage.settle();
+        assert_eq!(resumed(&stage), ["outer"]);
+        stage.browser.cdp.release("Fetch.enable");
+        stage.settle();
+        assert_eq!(resumed(&stage), ["outer", "c", "d"]);
+        assert_eq!(blanked(&stage), 0);
+    }
+
+    struct WithoutGuards(FakeCdp);
+
+    impl Cdp for WithoutGuards {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            if GUARDS.contains(&method) {
+                return Err(unavailable("not sent"));
+            }
+            self.0.send(session, method, params)
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.0.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            self.0.next(wait)
+        }
+    }
+
+    struct LaunchedWithoutGuards(FakeBrowser);
+
+    impl Launcher for LaunchedWithoutGuards {
+        fn launch(&mut self, _browser: Option<&Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(WithoutGuards(self.0.cdp.clone())),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_child_frame_whose_guard_cannot_be_sent_never_runs() {
+        let browser = FakeBrowser::default();
+        show_a_page(&browser);
+        let launcher = LaunchedWithoutGuards(browser.clone());
+        let stage = Stage::raise_with(Box::new(launcher), browser, Setting::default());
+        stage.open(HOME);
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.wait_for_calls("Page.navigate", 2);
+        stage.settle();
+        assert_eq!((blanked(&stage), resumed(&stage)), (1, vec![]));
     }
 
     #[test]

@@ -1195,6 +1195,18 @@ pub(super) mod stage {
         }
 
         pub fn raise(launcher: FakeLauncher, browser: FakeBrowser, setting: Setting) -> Self {
+            let handed = Box::new(launcher.clone());
+            Self {
+                launcher,
+                ..Self::raise_with(handed, browser, setting)
+            }
+        }
+
+        pub fn raise_with(
+            launcher: Box<dyn Launcher>,
+            browser: FakeBrowser,
+            setting: Setting,
+        ) -> Self {
             let files = scratch();
             let config = Config {
                 identity: "/repo".into(),
@@ -1203,11 +1215,10 @@ pub(super) mod stage {
                 browser: None,
                 lease: setting.lease,
             };
-            let host =
-                Host::start_within(config, Box::new(launcher.clone()), setting.limits).unwrap();
+            let host = Host::start_within(config, launcher, setting.limits).unwrap();
             Self {
                 host,
-                launcher,
+                launcher: FakeLauncher::new(),
                 browser,
                 files,
             }

@@ -1292,12 +1292,18 @@ impl Page {
 
     fn hold_still(&mut self, state: &mut State) {
         let children: Vec<String> = self.running_frames().into_values().collect();
-        let page = self.session.clone();
-        for session in std::iter::once(&page).chain(&children) {
-            self.tell(Some(session), "Page.waitForDebugger", json!({}));
+        let (held, stopped) = match self.hold.take() {
+            Some(Hold { held, children, .. }) => (held, children),
+            None => {
+                let page = self.session.clone();
+                self.tell(Some(&page), "Page.waitForDebugger", json!({}));
+                (Held::default(), Vec::new())
+            }
+        };
+        for child in children.iter().filter(|child| !stopped.contains(child)) {
+            self.tell(Some(child), "Page.waitForDebugger", json!({}));
         }
         let number = self.number();
-        let held = Held::default();
         self.hold = Some(Hold {
             number,
             course: inspect::hold_and_take_a_picture(held.clone(), children.clone()),
@@ -1351,7 +1357,7 @@ impl Page {
         }
     }
 
-    fn undo_hold(&mut self) {
+    fn start_what_was_held(&mut self) {
         let Some(Hold { held, children, .. }) = self.hold.take() else {
             return;
         };
@@ -1372,11 +1378,11 @@ impl Page {
     }
 
     fn let_go(&mut self, state: &State) {
-        self.undo_hold();
         for Withheld { session, request } in std::mem::take(&mut self.withheld) {
             let params = json!({"requestId": request});
             self.tell(session.as_deref(), "Fetch.continueRequest", params);
         }
+        self.start_what_was_held();
         self.start_guarded_children();
         self.follow_watchers(state);
     }
@@ -1400,7 +1406,6 @@ impl Page {
             self.release(state, reason);
             state.recorder.note(Level::Warning, reason);
         } else if self.is_still(state) {
-            self.undo_hold();
             self.hold_still(state);
         }
     }
@@ -5143,9 +5148,13 @@ mod tests {
         pause(&stage, "page", "sent", "Image", "http://localhost:3000/a");
         expected.push(of("page", "sent"));
         assert_eq!(continued(&stage), expected);
-        stage.ask(Request::Unfreeze).unwrap();
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Unfreeze).unwrap();
+        });
         expected.extend([of("page", "early"), of("inner", "late")]);
         assert_eq!(continued(&stage), expected);
+        let first: Vec<&str> = methods(&calls)[..2].to_vec();
+        assert_eq!(first, ["Fetch.continueRequest"; 2], "while the page waits");
 
         stage.freeze();
         answered(&stage, "gone", "within", "of nobody");
@@ -5210,10 +5219,16 @@ mod tests {
         stage.browser.cdp.release("Page.captureScreenshot");
         wait_for(&freeze).unwrap();
         assert!(stage.view().frozen.is_some());
-        assert_eq!(holds(&stage), ["held", "let go", "held"]);
         assert_eq!(stage.notices(), [""; 0]);
-        stage.ask(Request::Unfreeze).unwrap();
-        assert_eq!(holds(&stage), ["held", "let go", "held", "let go"]);
+        let stopped = stage.browser.cdp.calls_of("Page.waitForDebugger");
+        assert_eq!(stopped.len(), 2, "nothing runs in between");
+        assert_eq!(resumed(&stage), ["inner"]);
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Unfreeze).unwrap();
+        });
+        assert_eq!(resumed(&stage), ["inner", "page", "inner"]);
+        let first = functions(&calls);
+        assert!(first.iter().all(|(what, _)| *what == "let go"), "{first:?}");
     }
 
     #[test]

@@ -73,10 +73,20 @@ const DESCRIBE: &str = r#"function () {
     const outer = root.host ?? root.defaultView?.frameElement;
     return outer ? selectorOf(outer) + ' >>> ' + selector : selector;
   };
+  const style = getComputedStyle(this);
+  const px = (name) => parseFloat(style.getPropertyValue(name)) || 0;
+  const content = (size, ...sides) => {
+    const edges = sides.flatMap((side) => ['padding-' + side, 'border-' + side + '-width']);
+    const isWithEdges = style.boxSizing === 'border-box';
+    return px(size) - (isWithEdges ? edges.reduce((sum, edge) => sum + px(edge), 0) : 0);
+  };
   return {
     selector: selectorOf(this),
     tag: nameOf(this),
     text: String(this.innerText ?? this.textContent ?? '').trim().slice(0, 8192),
+    contentWidth: content('width', 'left', 'right'),
+    contentHeight: content('height', 'top', 'bottom'),
+    zoom: this.currentCSSZoom ?? 1,
   };
 }"#;
 
@@ -160,7 +170,10 @@ impl Scrolled {
     }
 }
 
+pub(super) type SessionsOfFrames = HashMap<String, String>;
+
 pub(super) struct Command {
+    pub session: Option<String>,
     pub method: &'static str,
     pub params: Value,
 }
@@ -203,7 +216,11 @@ impl<T> Inquiry<T> {
         let until = Instant::now() + TIME_FOR_ONE_LOOK;
         let mut answer = None;
         loop {
-            let Command { method, params } = match self.go_on(answer) {
+            let Command {
+                session: inner,
+                method,
+                params,
+            } = match self.go_on(answer) {
                 Turn::Asks(command) => command,
                 Turn::Ends(result) => return result,
             };
@@ -211,11 +228,16 @@ impl<T> Inquiry<T> {
             answer = Some(if left.is_zero() {
                 Err(too_slow())
             } else {
-                cdp.call(Some(session), method, params, left)
-                    .map_err(|error| match error.code {
-                        ErrorCode::Timeout => too_slow(),
-                        _ => error,
-                    })
+                cdp.call(
+                    Some(inner.as_deref().unwrap_or(session)),
+                    method,
+                    params,
+                    left,
+                )
+                .map_err(|error| match error.code {
+                    ErrorCode::Timeout => too_slow(),
+                    _ => error,
+                })
             });
         }
     }
@@ -228,11 +250,78 @@ struct Exchange {
 }
 
 #[derive(Clone, Default)]
-struct Look(Arc<Mutex<Exchange>>);
+struct Look {
+    exchange: Arc<Mutex<Exchange>>,
+    session: Option<String>,
+}
 
 struct Found {
     node: i64,
     frame: Option<String>,
+    shown_frame: Option<String>,
+}
+
+type Point = (f64, f64);
+
+#[derive(Clone, Copy)]
+struct Placement {
+    origin: Point,
+    right: Point,
+    down: Point,
+}
+
+impl Placement {
+    fn of_frame(content: [Point; 4], described: &Value, zoom: f64) -> Option<Self> {
+        let length = |name: &str| described[name].as_f64().filter(|&length| length > 0.0);
+        let scale = zoom / length("zoom")?;
+        let [origin, top_right, _, bottom_left] = content;
+        let step = |end: Point, length: f64| {
+            let part = scale / length;
+            ((end.0 - origin.0) * part, (end.1 - origin.1) * part)
+        };
+        Some(Self {
+            origin,
+            right: step(top_right, length("contentWidth")?),
+            down: step(bottom_left, length("contentHeight")?),
+        })
+    }
+
+    fn outwards(&self, (x, y): Point) -> Point {
+        let Self {
+            origin,
+            right,
+            down,
+        } = self;
+        (
+            origin.0 + x * right.0 + y * down.0,
+            origin.1 + x * right.1 + y * down.1,
+        )
+    }
+
+    fn inwards(&self, (x, y): Point) -> Option<Point> {
+        let Self {
+            origin,
+            right,
+            down,
+        } = self;
+        let (x, y) = (x - origin.0, y - origin.1);
+        let area = right.0 * down.1 - right.1 * down.0;
+        let (x, y) = (
+            (x * down.1 - y * down.0) / area,
+            (y * right.0 - x * right.1) / area,
+        );
+        let is_within = |along: f64| along.is_finite() && along >= 0.0;
+        (is_within(x) && is_within(y)).then_some((x, y))
+    }
+}
+
+struct Spot {
+    look: Look,
+    found: Found,
+    described: Value,
+    selector: String,
+    placements: Vec<Placement>,
+    zoom: f64,
 }
 
 enum On<'a> {
@@ -241,24 +330,31 @@ enum On<'a> {
 }
 
 struct HeldFrame {
+    look: Look,
     frame: String,
     world: Value,
 }
 
+struct World {
+    session: Option<String>,
+    id: Value,
+}
+
 #[derive(Clone, Default)]
-pub(super) struct Held(Arc<Mutex<Vec<Value>>>);
+pub(super) struct Held(Arc<Mutex<Vec<World>>>);
 
 impl Held {
-    fn worlds(&self) -> MutexGuard<'_, Vec<Value>> {
+    fn worlds(&self) -> MutexGuard<'_, Vec<World>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn let_go(&self) -> Vec<Command> {
-        std::mem::take(&mut *self.worlds())
-            .into_iter()
-            .map(|world| Command {
+    pub(super) fn let_go(&self, session: Option<&str>) -> Vec<Command> {
+        self.worlds()
+            .extract_if(.., |world| world.session.as_deref() == session)
+            .map(|World { session, id }| Command {
+                session,
                 method: "Runtime.callFunctionOn",
-                params: json!({"executionContextId": world, "functionDeclaration": LET_GO, "silent": true}),
+                params: json!({"executionContextId": id, "functionDeclaration": LET_GO, "silent": true}),
             })
             .collect()
     }
@@ -267,15 +363,27 @@ impl Held {
 pub(super) struct Taken {
     pub metrics: Value,
     pub picture: Value,
+    pub held_sessions: Vec<String>,
 }
 
 impl Look {
     fn exchange(&self) -> MutexGuard<'_, Exchange> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.exchange.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn within(&self, session: &str) -> Self {
+        Self {
+            exchange: self.exchange.clone(),
+            session: Some(session.to_owned()),
+        }
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
-        self.exchange().command = Some(Command { method, params });
+        self.exchange().command = Some(Command {
+            session: self.session.clone(),
+            method,
+            params,
+        });
         poll_fn(|_| match self.exchange().answer.take() {
             Some(answer) => Poll::Ready(answer),
             None => Poll::Pending,
@@ -309,13 +417,17 @@ impl Look {
                             ),
                         )
                     })?;
-                Ok(Found { node, frame: None })
+                Ok(Found {
+                    node,
+                    frame: None,
+                    shown_frame: None,
+                })
             }
             Target::Point { x, y } => self.find_at((*x, *y), scrolled).await,
         }
     }
 
-    async fn find_at(&self, (x, y): (f64, f64), scrolled: Option<Scrolled>) -> Result<Found> {
+    async fn find_at(&self, (x, y): Point, scrolled: Option<Scrolled>) -> Result<Found> {
         let nothing_there = "この位置に要素はありません";
         let scrolled = match scrolled {
             Some(known) => known,
@@ -354,7 +466,11 @@ impl Look {
         } else {
             node
         };
-        Ok(Found { node, frame })
+        Ok(Found {
+            node,
+            frame,
+            shown_frame: described["node"]["frameId"].as_str().map(str::to_owned),
+        })
     }
 
     async fn owner_of_pseudo(&self, node: i64) -> Result<i64> {
@@ -384,9 +500,9 @@ impl Look {
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "擬似要素の親を特定できません"))
     }
 
-    async fn rect(&self, node: i64) -> Result<Option<CssRect>> {
+    async fn quad(&self, node: i64, part: &str) -> Result<Option<[Point; 4]>> {
         match self.call("DOM.getBoxModel", json!({"nodeId": node})).await {
-            Ok(result) => Ok(bounds(&result["model"]["border"])),
+            Ok(result) => Ok(corners(&result["model"][part])),
             Err(error) if matches!(error.code, ErrorCode::Timeout | ErrorCode::BrowserCrashed) => {
                 Err(error)
             }
@@ -453,9 +569,13 @@ impl Look {
 
     async fn hold_frame(&self, frame: &str, held: &Held) -> Result<(HeldFrame, u64)> {
         let world = self.world_in(&json!(frame)).await?;
-        held.worlds().push(world.clone());
+        held.worlds().push(World {
+            session: self.session.clone(),
+            id: world.clone(),
+        });
         let size = self.run(HOLD, On::World(&world)).await?;
         let frame = HeldFrame {
+            look: self.clone(),
             frame: frame.to_owned(),
             world,
         };
@@ -503,14 +623,6 @@ impl Look {
         self.forget_objects().await;
     }
 
-    async fn scrolled_elements(&self, frames: &[HeldFrame]) -> Result<Vec<Value>> {
-        let mut scrolled = Vec::new();
-        for HeldFrame { world, .. } in frames {
-            scrolled.push(self.run(SCROLLED_ELEMENTS, On::World(world)).await?);
-        }
-        Ok(scrolled)
-    }
-
     async fn styles(&self, node: i64) -> Result<Vec<(String, String)>> {
         let answer = self
             .call("CSS.getComputedStyleForNode", json!({"nodeId": node}))
@@ -529,7 +641,90 @@ impl Look {
     }
 }
 
-fn too_slow() -> Error {
+impl Spot {
+    async fn on_page(look: Look, target: &Target, scrolled: Option<Scrolled>) -> Result<Self> {
+        let found = look.find(target, scrolled).await?;
+        let described = look.describe(&found).await?;
+        Ok(Self {
+            selector: text_of(&described, "selector").to_owned(),
+            look,
+            found,
+            described,
+            placements: Vec::new(),
+            zoom: 1.0,
+        })
+    }
+
+    async fn deeper(
+        &self,
+        point: Point,
+        sessions: &SessionsOfFrames,
+    ) -> Result<Option<(Self, Point)>> {
+        let Some(session) = self
+            .found
+            .shown_frame
+            .as_ref()
+            .and_then(|frame| sessions.get(frame))
+        else {
+            return Ok(None);
+        };
+        match self.enter(self.look.within(session), point).await {
+            Err(error) if !matches!(error.code, ErrorCode::Timeout | ErrorCode::BrowserCrashed) => {
+                Ok(None)
+            }
+            entered => entered,
+        }
+    }
+
+    async fn enter(&self, look: Look, point: Point) -> Result<Option<(Self, Point)>> {
+        let metrics = look.call("Page.getLayoutMetrics", json!({})).await?;
+        let zoom = metrics["cssVisualViewport"]["zoom"].as_f64().unwrap_or(1.0);
+        let content = self.look.quad(self.found.node, "content").await?;
+        let Some(placement) = content
+            .and_then(|content| Placement::of_frame(content, &self.described, zoom / self.zoom))
+        else {
+            return Ok(None);
+        };
+        let Some((x, y)) = placement.inwards(point) else {
+            return Ok(None);
+        };
+        let target = Target::Point { x, y };
+        let found = look
+            .find(&target, Some(Scrolled::in_metrics(&metrics)))
+            .await?;
+        let described = look.describe(&found).await?;
+        let mut placements = self.placements.clone();
+        placements.push(placement);
+        let inner = Self {
+            selector: format!("{} >>> {}", self.selector, text_of(&described, "selector")),
+            look,
+            found,
+            described,
+            placements,
+            zoom,
+        };
+        Ok(Some((inner, (x, y))))
+    }
+
+    async fn rect(&self) -> Result<Option<CssRect>> {
+        let outwards = |corner: Point| {
+            let placements = self.placements.iter().rev();
+            placements.fold(corner, |corner, placement| placement.outwards(corner))
+        };
+        let quad = self.look.quad(self.found.node, "border").await?;
+        Ok(quad.map(|quad| bounds(quad.map(outwards))))
+    }
+}
+
+async fn scrolled_elements(frames: &[HeldFrame]) -> Result<Vec<Value>> {
+    let mut scrolled = Vec::new();
+    for HeldFrame { look, world, .. } in frames {
+        scrolled.push(look.run(SCROLLED_ELEMENTS, On::World(world)).await?);
+    }
+    Ok(scrolled)
+}
+
+pub(super) fn too_slow() -> Error {
     Error::new(
         ErrorCode::Timeout,
         "ページが時間内に応答しませんでした。もう一度試してください",
@@ -583,20 +778,24 @@ fn frame_around<'a>(
     node["frameId"].as_str()
 }
 
-fn bounds(quad: &Value) -> Option<CssRect> {
-    let corners: Vec<f64> = quad.as_array()?.iter().filter_map(Value::as_f64).collect();
-    let [x1, y1, x2, y2, x3, y3, x4, y4] = corners[..] else {
+fn corners(quad: &Value) -> Option<[Point; 4]> {
+    let numbers: Vec<f64> = quad.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let [x1, y1, x2, y2, x3, y3, x4, y4] = numbers[..] else {
         return None;
     };
+    Some([(x1, y1), (x2, y2), (x3, y3), (x4, y4)])
+}
+
+fn bounds(corners: [Point; 4]) -> CssRect {
     let least = |values: [f64; 4]| values.into_iter().fold(f64::INFINITY, f64::min);
     let most = |values: [f64; 4]| values.into_iter().fold(f64::NEG_INFINITY, f64::max);
-    let (xs, ys) = ([x1, x2, x3, x4], [y1, y2, y3, y4]);
-    Some(CssRect {
+    let (xs, ys) = (corners.map(|(x, _)| x), corners.map(|(_, y)| y));
+    CssRect {
         x: least(xs),
         y: least(ys),
         width: most(xs) - least(xs),
         height: most(ys) - least(ys),
-    })
+    }
 }
 
 pub(super) fn node_of(cdp: &mut dyn Cdp, session: &str, target: Target) -> Result<i64> {
@@ -605,57 +804,82 @@ pub(super) fn node_of(cdp: &mut dyn Cdp, session: &str, target: Target) -> Resul
 }
 
 pub(super) fn rect_of(cdp: &mut dyn Cdp, session: &str, node: i64) -> Result<Option<CssRect>> {
-    Inquiry::new(|look| async move { look.rect(node).await }).end_at_once(cdp, session)
+    Inquiry::new(|look| async move { Ok(look.quad(node, "border").await?.map(bounds)) })
+        .end_at_once(cdp, session)
 }
 
-pub(super) fn inquire(target: Target, scrolled: Option<Scrolled>) -> Inquiry<ElementInfo> {
-    Inquiry::new(|look| describe_element(look, target, scrolled))
+pub(super) fn inquire(
+    target: Target,
+    scrolled: Option<Scrolled>,
+    sessions: SessionsOfFrames,
+) -> Inquiry<ElementInfo> {
+    Inquiry::new(|look| describe_element(look, target, scrolled, sessions))
 }
 
-pub(super) fn hold(held: Held) -> Inquiry<Option<Taken>> {
-    Inquiry::new(|look| async move { look.hold_frames(&held).await.map(|_| None) })
-}
-
-pub(super) fn hold_and_take_a_picture(held: Held) -> Inquiry<Option<Taken>> {
-    Inquiry::new(|look| async move {
-        let frames = look.hold_frames(&held).await?;
-        let mut scrolled = look.scrolled_elements(&frames).await?;
+pub(super) fn hold_and_take_a_picture(held: Held, children: Vec<String>) -> Inquiry<Taken> {
+    Inquiry::new(|page| async move {
+        let mut frames = page.hold_frames(&held).await?;
+        let mut held_sessions = Vec::new();
+        for session in children {
+            if let Ok(inner) = page.within(&session).hold_frames(&held).await {
+                frames.extend(inner);
+                held_sessions.push(session);
+            }
+        }
+        let mut scrolled = scrolled_elements(&frames).await?;
         loop {
-            let metrics = look.call("Page.getLayoutMetrics", json!({})).await?;
-            let picture = look
+            let metrics = page.call("Page.getLayoutMetrics", json!({})).await?;
+            let picture = page
                 .call("Page.captureScreenshot", json!({"format": "png"}))
                 .await?;
-            let before = std::mem::replace(&mut scrolled, look.scrolled_elements(&frames).await?);
+            let before = std::mem::replace(&mut scrolled, scrolled_elements(&frames).await?);
             if scrolled == before {
-                return Ok(Some(Taken { metrics, picture }));
+                return Ok(Taken {
+                    metrics,
+                    picture,
+                    held_sessions,
+                });
             }
         }
     })
 }
 
 pub fn inspect(cdp: &mut dyn Cdp, session: &str, target: &Target) -> Result<ElementInfo> {
-    inquire(target.clone(), None).end_at_once(cdp, session)
+    inquire(target.clone(), None, SessionsOfFrames::new()).end_at_once(cdp, session)
 }
 
 async fn describe_element(
     look: Look,
     target: Target,
     scrolled: Option<Scrolled>,
+    sessions: SessionsOfFrames,
 ) -> Result<ElementInfo> {
-    let found = look.find(&target, scrolled).await?;
-    let described = look.describe(&found).await?;
-    let rect = look.rect(found.node).await?.unwrap_or(CssRect {
+    let mut spot = Spot::on_page(look, &target, scrolled).await?;
+    if let Target::Point { x, y } = target {
+        let mut point = (x, y);
+        while let Some(deeper) = spot.deeper(point, &sessions).await? {
+            (spot, point) = deeper;
+        }
+    }
+    let rect = spot.rect().await?.unwrap_or(CssRect {
         x: 0.0,
         y: 0.0,
         width: 0.0,
         height: 0.0,
     });
+    let Spot {
+        look,
+        found,
+        described,
+        selector,
+        ..
+    } = spot;
     let styles = look.styles(found.node).await?;
     let html = look
         .call("DOM.getOuterHTML", json!({"nodeId": found.node}))
         .await?;
     Ok(ElementInfo {
-        selector: short(text_of(&described, "selector"), MAX_TEXT_CHARS),
+        selector: short(&selector, MAX_TEXT_CHARS),
         tag: short(text_of(&described, "tag"), MAX_TAG_CHARS),
         text: short(text_of(&described, "text"), MAX_TEXT_CHARS),
         html: short(&redact::html(text_of(&html, "outerHTML")), MAX_HTML_CHARS),
@@ -772,6 +996,145 @@ pub(super) mod tests {
         );
     }
 
+    pub(in crate::session) fn show_a_frame_of_another_process(cdp: &FakeCdp) {
+        show_a_button(cdp);
+        cdp.answer_with("DOM.describeNode", |call| {
+            let shown = match call.session.as_deref() {
+                Some("page") => json!({"nodeName": "IFRAME", "frameId": "frame-1"}),
+                Some("outer") => json!({"nodeName": "IFRAME", "frameId": "frame-2"}),
+                _ => json!({"nodeName": "BUTTON"}),
+            };
+            Ok(json!({"node": shown}))
+        });
+        cdp.answer_with("Runtime.callFunctionOn", |call| {
+            let described = match call.session.as_deref() {
+                Some("page") => json!({"selector": "#f", "tag": "iframe",
+                    "contentWidth": 200, "contentHeight": 100, "zoom": 1.5}),
+                Some("outer") => json!({"selector": "#g", "tag": "iframe",
+                    "contentWidth": 50, "contentHeight": 50, "zoom": 1}),
+                _ => json!({"selector": "#save", "tag": "button"}),
+            };
+            Ok(json!({"result": {"value": described}}))
+        });
+        cdp.answer_with("DOM.getBoxModel", |call| {
+            Ok(match call.session.as_deref() {
+                Some("page") => json!({"model": {"border": [10, 20, 330, 20, 330, 190, 10, 190],
+                    "content": [20, 30, 320, 30, 320, 180, 20, 180]}}),
+                Some("outer") => json!({"model": {"border": [38, 38, 92, 38, 92, 92, 38, 92],
+                    "content": [90, 40, 40, 40, 40, 90, 90, 90]}}),
+                _ => json!({"model": {"border": [10, 5, 30, 5, 30, 15, 10, 15]}}),
+            })
+        });
+        cdp.answer_with("Page.getLayoutMetrics", |call| {
+            Ok(match call.session.as_deref() {
+                Some("page") => json!({"cssVisualViewport": {"pageY": 100, "zoom": 1}}),
+                _ => json!({"cssVisualViewport": {"pageY": 500, "zoom": 1.5}}),
+            })
+        });
+    }
+
+    fn pick(cdp: &FakeCdp, x: f64, y: f64, sessions: &[(&str, &str)]) -> Result<ElementInfo> {
+        let sessions = sessions.iter();
+        let sessions = sessions.map(|&(frame, session)| (frame.to_owned(), session.to_owned()));
+        inquire(Target::Point { x, y }, None, sessions.collect())
+            .end_at_once(&mut cdp.clone(), "page")
+    }
+
+    fn hits(cdp: &FakeCdp) -> Vec<(String, Value)> {
+        let hits = cdp.calls_of("DOM.getNodeForLocation").into_iter();
+        hits.map(|call| (call.session.unwrap(), call.params))
+            .collect()
+    }
+
+    #[test]
+    fn an_element_in_a_frame_of_another_process_is_found_there_and_placed_on_the_page() {
+        let cdp = FakeCdp::new();
+        show_a_frame_of_another_process(&cdp);
+        let element = pick(&cdp, 50.0, 45.0, &[("frame-1", "inner")]).unwrap();
+        assert_eq!(
+            hits(&cdp),
+            [
+                ("page".to_owned(), json!({"x": 50, "y": 145})),
+                ("inner".to_owned(), json!({"x": 20, "y": 510}))
+            ]
+        );
+        assert_eq!(element.selector, "#f >>> #save");
+        assert_eq!(element.tag, "button");
+        let rect = CssRect {
+            x: 35.0,
+            y: 37.5,
+            width: 30.0,
+            height: 15.0,
+        };
+        assert_eq!(element.rect, rect);
+        for method in ["DOM.getOuterHTML", "CSS.getComputedStyleForNode"] {
+            assert_eq!(cdp.calls_of(method)[0].session.as_deref(), Some("inner"));
+        }
+    }
+
+    #[test]
+    fn an_element_in_a_mirrored_frame_within_a_frame_is_placed_through_both() {
+        let cdp = FakeCdp::new();
+        show_a_frame_of_another_process(&cdp);
+        let sessions = [("frame-1", "outer"), ("frame-2", "inner")];
+        let element = pick(&cdp, 125.0, 105.0, &sessions).unwrap();
+        let last = hits(&cdp).pop().unwrap();
+        assert_eq!(last, ("inner".to_owned(), json!({"x": 20, "y": 510})));
+        assert_eq!(element.selector, "#f >>> #g >>> #save");
+        let rect = CssRect {
+            x: 110.0,
+            y: 97.5,
+            width: 30.0,
+            height: 15.0,
+        };
+        assert_eq!(element.rect, rect);
+    }
+
+    #[test]
+    fn a_frame_stands_for_itself_where_nothing_inside_it_can_be_picked() {
+        let inner = [("frame-1", "inner")];
+        let cdp = FakeCdp::new();
+        show_a_frame_of_another_process(&cdp);
+        for (x, y, sessions) in [
+            (12.0, 45.0, &inner[..]),
+            (50.0, 25.0, &inner[..]),
+            (50.0, 45.0, &[]),
+        ] {
+            assert_eq!(pick(&cdp, x, y, sessions).unwrap().selector, "#f");
+        }
+        assert!(hits(&cdp).iter().all(|(session, _)| session == "page"));
+
+        cdp.answer_with("DOM.getNodeForLocation", |call| {
+            if call.session.as_deref() == Some("page") {
+                return Ok(json!({"backendNodeId": 70, "nodeId": 7, "frameId": "main"}));
+            }
+            Err(Error::new(ErrorCode::Unavailable, "No node found"))
+        });
+        let element = pick(&cdp, 50.0, 45.0, &inner).unwrap();
+        assert_eq!(element.selector, "#f");
+        assert_eq!((element.rect.x, element.rect.width), (10.0, 320.0));
+
+        cdp.answer_with("Page.getLayoutMetrics", |call| {
+            if call.session.as_deref() == Some("page") {
+                return Ok(json!({}));
+            }
+            Err(Error::new(ErrorCode::Timeout, "too slow"))
+        });
+        let error = pick(&cdp, 50.0, 45.0, &inner).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn a_selector_that_names_a_frame_describes_the_frame() {
+        let cdp = FakeCdp::new();
+        show_a_frame_of_another_process(&cdp);
+        let sessions = [("frame-1".to_owned(), "inner".to_owned())];
+        let element = inquire(Target::Selector("#f".into()), None, sessions.into())
+            .end_at_once(&mut cdp.clone(), "page")
+            .unwrap();
+        assert_eq!(element.selector, "#f");
+    }
+
     #[test]
     fn a_pseudo_element_stands_for_its_owner() {
         let cdp = FakeCdp::new();
@@ -858,8 +1221,10 @@ pub(super) mod tests {
 
     fn held_by(cdp: &FakeCdp) -> Held {
         let held = Held::default();
-        let taken = hold(held.clone()).end_at_once(&mut cdp.clone(), "page");
-        assert!(taken.unwrap().is_none());
+        let holding = held.clone();
+        Inquiry::new(|look| async move { look.hold_frames(&holding).await.map(drop) })
+            .end_at_once(&mut cdp.clone(), "page")
+            .unwrap();
         held
     }
 
@@ -897,14 +1262,14 @@ pub(super) mod tests {
         );
         let holding = holding.into_iter().map(|call| call.params).collect();
         assert_eq!(worlds(holding), [1, 2, 3]);
-        let letting_go: Vec<Value> = held.let_go().into_iter().map(|c| c.params).collect();
+        let letting_go: Vec<Value> = held.let_go(None).into_iter().map(|c| c.params).collect();
         assert!(
             letting_go
                 .iter()
                 .all(|p| p["functionDeclaration"] == LET_GO)
         );
         assert_eq!(worlds(letting_go), [1, 2, 3]);
-        assert!(held.let_go().is_empty());
+        assert!(held.let_go(None).is_empty());
     }
 
     #[test]
@@ -977,7 +1342,7 @@ pub(super) mod tests {
                 "DOM.getFlattenedDocument",
                 Err(Error::new(ErrorCode::Unavailable, "not supported")),
             );
-            assert_eq!(held_by(&cdp).let_go().len(), 1);
+            assert_eq!(held_by(&cdp).let_go(None).len(), 1);
             assert_eq!(cdp.calls_of("DOM.getFlattenedDocument").len(), listed);
         }
     }

@@ -1701,17 +1701,21 @@ mod tests {
             "{long}"
         );
         assert_eq!(shown("wait… done".into()), r#"{body: "wait… done"}"#);
-        for (start, tail) in [
-            (r#"{"title":"…"#, r#"d":"dummy","suffix":""#),
-            ("… 😀 ", "dummy"),
-            ("…\nAuthorization: Bearer ", "dummy\nHost: h"),
+        for (start, tail, last) in [
+            (r#"{"title":"…"#, r#"d":"dummy","suffix":""#, "aaa…\"}"),
+            ("… 😀 ", "dummy", "aaa…\"}"),
+            (
+                "…\nAuthorization: Bearer ",
+                "dummy\nHost: h",
+                "Authorization: [非表示]",
+            ),
         ] {
             let kept = V8_UNITS_BEFORE_ELLIPSIS - start.encode_utf16().count();
             let head = format!("{start}{}", "a".repeat(kept));
             let long = shown(format!("{head}…{tail:x>49}"));
             assert!(!long.contains("dummy"), "{long}");
             assert!(long.starts_with(r#"{body: ""#), "{long}");
-            assert!(long.contains('…') && !long.contains("Host"), "{long}");
+            assert!(long.contains(last) && !long.contains("Host"), "{long}");
         }
     }
 

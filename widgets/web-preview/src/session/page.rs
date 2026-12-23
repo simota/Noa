@@ -3646,6 +3646,20 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_page_after_a_failed_open_leaves_its_reason() {
+        let mut bench = Bench::new();
+        drop(bench.open(FIRST));
+        bench.navigated(0, json!({"errorText": "net::ERR_ABORTED"}));
+        let failed = bench.state.load.clone();
+        assert!(matches!(failed, Load::Failed { .. }));
+        bench.commit(BLANK);
+        bench.begin_loading();
+        bench.stop_loading();
+        bench.settle();
+        assert_eq!(bench.shows(), (FIRST, &failed));
+    }
+
+    #[test]
     fn the_error_page_of_a_failed_open_is_shown_with_its_reason() {
         let mut bench = Bench::new();
         drop((bench.open(FIRST), bench.open(SECOND)));

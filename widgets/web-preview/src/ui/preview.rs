@@ -1221,6 +1221,7 @@ impl Preview {
                     .iter()
                     .position(|(held, _)| held == button)
                 else {
+                    self.display.touch.last_click = None;
                     return Vec::new();
                 };
                 if let Some(map) = map {
@@ -3180,32 +3181,43 @@ mod tests {
 
     #[test]
     fn a_press_that_the_page_did_not_get_does_not_count_on_the_next_one() {
-        for pause_after_a_click in [None, Some(0.0), Some(1.0)] {
+        for (clicked_before, pause) in [
+            (None, 0.0),
+            (Some(1.0), 0.0),
+            (Some(1.0), 0.1),
+            (Some(1.0), 1.0),
+            (Some(4.0), 0.1),
+            (Some(12.0), 0.1),
+        ] {
             let mut bench = Bench::browsing();
             let page = bench.page();
-            let beside = Point::new(page.x - 1.0, page.y + 60.0);
-            let inside = Point::new(page.x + 1.0, page.y + 60.0);
-            if let Some(pause) = pause_after_a_click {
-                assert_eq!(bench.click_counts(inside), [1, 1]);
-                bench.now += pause;
-                bench.tree.set_now(bench.now);
+            let from_the_edge = |x: f32| Point::new(page.x + x, page.y + 60.0);
+            if let Some(x) = clicked_before {
+                assert_eq!(bench.click_counts(from_the_edge(x)), [1, 1]);
+                bench.wait(pause);
             }
-            assert_eq!(bench.click(beside), []);
+            assert_eq!(bench.click(from_the_edge(-1.0)), []);
+            bench.wait(pause.min(0.1));
             for count in 1..=3 {
-                let counted = bench.click_counts(inside);
-                assert_eq!(counted, [count, count], "{pause_after_a_click:?}");
+                let counted = bench.click_counts(from_the_edge(1.0));
+                assert_eq!(counted, [count, count], "{clicked_before:?} {pause}");
             }
         }
     }
 
     #[test]
     fn a_press_that_closed_a_menu_does_not_count_on_the_page() {
-        for pointer_left_for_the_menu in [true, false] {
+        for (pointer_left_for_the_menu, moved, pause) in [
+            (true, 0.0, 1.0),
+            (false, 0.0, 1.0),
+            (false, 0.0, 0.1),
+            (false, 40.0, 0.1),
+        ] {
             let mut bench = Bench::browsing();
             let pos = bench.at(150.0, 60.0);
-            assert_eq!(bench.click_counts(pos), [1, 1]);
-            bench.now += 1.0;
-            bench.tree.set_now(bench.now);
+            let clicked_before = Point::new(pos.x + moved, pos.y);
+            assert_eq!(bench.click_counts(clicked_before), [1, 1]);
+            bench.wait(pause);
             if pointer_left_for_the_menu {
                 bench.send(Event::PointerLeave);
             }
@@ -3217,7 +3229,7 @@ mod tests {
             assert_eq!(bench.tree.overlays().count(), 0);
             for count in 1..=2 {
                 let counted = bench.click_counts(pos);
-                assert_eq!(counted, [count, count], "{pointer_left_for_the_menu}");
+                assert_eq!(counted, [count, count], "{moved} {pause}");
             }
         }
     }

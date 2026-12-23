@@ -2,9 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::de::{IgnoredAny, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::browser::CdpEvent;
 use crate::limits::{MAX_CONSOLE, MAX_HOST_JSON, MAX_NETWORK, MAX_TEXT_CHARS, MAX_URL_CHARS};
@@ -17,12 +16,30 @@ const MAX_RING_BYTES: usize = 3 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 256 * 1024;
 const MAX_NAME_CHARS: usize = 128;
 const READ_AHEAD: usize = 4;
-const MAX_JSON_DEPTH: usize = 64;
-const LONGEST_ESCAPE: usize = "\\ud83d\\ude00".len();
 // v8/src/inspector/value-mirror.cc, abbreviateString: the first 50 units, an ellipsis, the last 49.
 const V8_ABBREVIATED_UNITS: usize = 100;
 const V8_UNITS_BEFORE_ELLIPSIS: usize = 50;
 const CUT: char = '…';
+const NAMES_OF_SECRETS: [&str; 9] = [
+    "authorization",
+    "cookie",
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "password",
+    "session",
+    "csrf",
+];
+const WELL_KNOWN_PHRASES: [&str; 7] = [
+    "Invalid or unexpected token",
+    "Unexpected token",
+    "on 'DOMTokenList': The token provided",
+    "which are not valid in tokens",
+    "Refused to set unsafe header \"Cookie\"",
+    "the 'cookie' property from",
+    "the 'sessionStorage' property from",
+];
 // https://url.spec.whatwg.org/#special-scheme: these need no slashes before their host.
 const SPECIAL_SCHEMES: [&str; 5] = ["http", "https", "ws", "wss", "ftp"];
 
@@ -72,8 +89,10 @@ pub(super) fn shown_url(raw: &str) -> String {
 }
 
 pub(super) fn shown_text(raw: &str) -> String {
-    let (raw, is_cut) = redact::clip(raw, READ_AHEAD * MAX_TEXT_CHARS);
-    short(&without_secrets(&raw, is_cut), MAX_TEXT_CHARS)
+    match name_of_a_secret(raw) {
+        Some(name) => hidden_as(name),
+        None => shown_title(raw),
+    }
 }
 
 pub(super) fn shown_title(raw: &str) -> String {
@@ -81,424 +100,45 @@ pub(super) fn shown_title(raw: &str) -> String {
     short(&with_shown_urls(&raw, is_cut), MAX_TEXT_CHARS)
 }
 
-fn mark_of_a_secret() -> String {
-    mark_if_secret("cookie").unwrap_or_default()
+fn hidden_as(name: &str) -> String {
+    format!("（機密の可能性があるため非表示: {name}）")
 }
 
-fn mark_if_secret(name: &str) -> Option<String> {
-    let header = redact::headers(&json!({ name: "" })).pop()?;
-    (!header.value.is_empty()).then_some(header.value)
-}
-
-fn without_secrets(text: &str, is_cut: bool) -> String {
-    with_shown_urls(&without_named_secrets(text, is_cut), is_cut)
-}
-
-fn without_named_secrets(text: &str, is_cut: bool) -> String {
-    let mut shown = String::with_capacity(text.len());
-    let mut at = 0;
-    while let Some(length) = text[at..].find([':', '"', '{', '[', '\\']) {
-        let here = at + length;
-        shown.push_str(&text[at..here]);
-        let rest = &text[here..];
-        let mut kept = 1;
-        if rest.starts_with(':') {
-            if let Some((secret, mark)) = secret_of_line(text, here) {
-                shown.push_str(&text[here..secret.start]);
-                shown.push_str(&mark);
-                at = secret.end;
-                continue;
-            }
-        } else if let Some(escaped) = rest.strip_prefix('\\') {
-            kept += escaped.chars().next().map_or(0, char::len_utf8);
-        } else if let Some((json, end)) = json_without_secrets(text, here, is_cut) {
-            shown.push_str(&json);
-            at = end;
-            continue;
-        }
-        shown.push_str(&rest[..kept]);
-        at = here + kept;
-    }
-    shown.push_str(&text[at..]);
-    shown
-}
-
-fn secret_of_line(text: &str, colon: usize) -> Option<(Range<usize>, String)> {
-    let name = text[..colon].trim_end();
-    let mark =
-        mark_if_secret(token_at_end(name)).or_else(|| mark_if_secret(quoted_at_end(name)))?;
-    let value = text[colon + 1..].trim_start();
-    let is_hidden_already = value
-        .strip_prefix(&mark)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['"', ',', '}', ']', '\n', '\r']));
-    if value.is_empty() || is_hidden_already {
+fn name_of_a_secret(text: &str) -> Option<&'static str> {
+    let is_structured = text.contains([':', '=', '[', '{', '"', '\'', '\n', '\r']);
+    if !is_structured || name_within(text).is_none() {
         return None;
     }
-    let start = text.len() - value.len();
-    let end = start + end_of_lines(value, 0, indent_at(text, colon));
-    Some((start..end, mark))
-}
-
-fn token_at_end(text: &str) -> &str {
-    let is_separator = |c: char| "()<>@,;:\\\"/[]?={}".contains(c);
-    let before = text.trim_end_matches(|c: char| c.is_ascii_graphic() && !is_separator(c));
-    if before.ends_with('/') {
-        return "";
-    }
-    &text[before.len()..]
-}
-
-fn quoted_at_end(text: &str) -> &str {
-    let Some(quote @ ('"' | '\'' | '`')) = text.chars().next_back() else {
-        return "";
-    };
-    let without_slashes = |text: &str| text.trim_end_matches('\\').len();
-    let text = &text[..text.len() - 1];
-    let end = without_slashes(text);
-    let slashes = text.len() - end;
-    let start = text[..end]
-        .rmatch_indices([quote, '\n', '\r'])
-        .find(|&(at, found)| {
-            !found.starts_with(quote) || at - without_slashes(&text[..at]) == slashes
-        })
-        .map_or(0, |(at, _)| at + 1);
-    &text[start..end]
-}
-
-enum Unread {
-    Cut,
-    NotJson,
-}
-
-type Read<T> = std::result::Result<T, Unread>;
-
-struct JsonCopy<'a> {
-    rest: &'a str,
-    is_cut: bool,
-    shown: String,
-    open_secret: Option<OpenSecret>,
-}
-
-struct Place {
-    quote: &'static str,
-    shown: usize,
-    rest: usize,
-}
-
-struct OpenSecret {
-    mark: String,
-    shown: usize,
-    rest: usize,
-}
-
-fn json_without_secrets(text: &str, start: usize, is_cut: bool) -> Option<(String, usize)> {
-    let mut copy = JsonCopy {
-        rest: &text[start..],
-        is_cut: is_cut || !text[start..].starts_with('"'),
-        shown: String::new(),
-        open_secret: None,
-    };
-    let read = copy.value(0);
-    if matches!(&read, Ok(Some(quoted)) if opens_more_than_it_closes(quoted)) {
-        return None;
-    }
-    let mut shown = copy.shown;
-    let mut end = text.len() - copy.rest.len();
-    if let (Err(Unread::NotJson), Some(secret)) = (read, copy.open_secret) {
-        shown.truncate(secret.shown);
-        shown.push_str(&secret.mark);
-        let from = text.len() - secret.rest;
-        end = from + end_of_lines(&text[from..], 0, indent_at(text, from));
-    }
-    (end > start).then_some((shown, end))
-}
-
-fn depths(json: &str) -> impl Iterator<Item = (usize, usize)> {
-    let (mut depth, mut is_quoted, mut is_escaped) = (0_usize, false, false);
-    json.char_indices().map(move |(at, character)| {
-        match character {
-            _ if is_escaped => is_escaped = false,
-            '\\' => is_escaped = is_quoted,
-            '"' => is_quoted = !is_quoted,
-            '{' | '[' if !is_quoted => depth += 1,
-            '}' | ']' if !is_quoted => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        (at, depth)
-    })
-}
-
-fn opens_more_than_it_closes(text: &str) -> bool {
-    depths(text).last().is_some_and(|(_, depth)| depth > 0)
-}
-
-impl JsonCopy<'_> {
-    fn keep(&mut self, length: usize) {
-        let (kept, rest) = self.rest.split_at(length);
-        self.shown.push_str(kept);
-        self.rest = rest;
-    }
-
-    fn next(&mut self) -> Read<char> {
-        let token = self.rest.trim_start_matches([' ', '\t', '\n', '\r']);
-        self.keep(self.rest.len() - token.len());
-        self.rest.chars().next().ok_or(Unread::Cut)
-    }
-
-    fn value(&mut self, depth: usize) -> Read<Option<String>> {
-        match self.next()? {
-            '"' => self.string(depth > 0).map(Some),
-            '{' | '[' if depth == MAX_JSON_DEPTH => self.leave_out().map(|()| None),
-            '{' => self.object(depth + 1).map(|()| None),
-            '[' => self.array(depth + 1).map(|()| None),
-            _ => self.number_or_word().map(|()| None),
-        }
-    }
-
-    fn number_or_word(&mut self) -> Read<()> {
-        let in_token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
-        let length = self.rest.len() - self.rest.trim_start_matches(in_token).len();
-        let is_whole = serde_json::from_str::<IgnoredAny>(&self.rest[..length]).is_ok();
-        let is_at_the_end = length == self.rest.len();
-        if !is_whole && !is_at_the_end {
-            return Err(Unread::NotJson);
-        }
-        self.keep(length);
-        if is_whole { Ok(()) } else { Err(Unread::Cut) }
-    }
-
-    fn leave_out(&mut self) -> Read<()> {
-        self.shown.push(CUT);
-        let end = depths(self.rest).find_map(|(at, depth)| (depth == 0).then_some(at + 1));
-        self.rest = &self.rest[end.unwrap_or(self.rest.len())..];
-        end.map(|_| ()).ok_or(Unread::Cut)
-    }
-
-    fn string(&mut self, is_inside: bool) -> Read<String> {
-        let mut is_escaped = false;
-        for (at, character) in self.rest.char_indices().skip(1) {
-            match character {
-                _ if is_escaped => is_escaped = false,
-                '\\' => is_escaped = true,
-                '"' => {
-                    let (raw, rest) = self.rest.split_at(at + 1);
-                    let next = rest
-                        .trim_start_matches([' ', '\t', '\n', '\r'])
-                        .chars()
-                        .next();
-                    if is_inside && next.is_some_and(|next| !",:]}".contains(next)) {
-                        return Err(Unread::NotJson);
-                    }
-                    let text = string_in(raw).ok_or(Unread::NotJson)?;
-                    self.shown.push_str(&shown_string(raw, &text, false, "\""));
-                    self.rest = rest;
-                    return Ok(text);
-                }
-                '\0'..='\u{1f}' => return Err(Unread::NotJson),
-                _ => {}
-            }
-        }
-        let text = beginning_of_string(self.rest).ok_or(Unread::NotJson)?;
-        let shown = shown_string(self.rest, &text, self.is_cut, "");
-        self.shown.push_str(&shown);
-        self.rest = "";
-        Err(Unread::Cut)
-    }
-
-    fn hide(&mut self, mark: &str, depth: usize) -> Read<Option<String>> {
-        let from = self.place()?;
-        let read = self.value(depth);
-        self.hide_since(&from, mark);
-        let text = read?;
-        self.shown.push_str(from.quote);
-        Ok(text)
-    }
-
-    fn place(&mut self) -> Read<Place> {
-        let quote = if self.next()? == '"' { "\"" } else { "" };
-        Ok(Place {
-            quote,
-            shown: self.shown.len(),
-            rest: self.rest.len(),
-        })
-    }
-
-    fn hide_since(&mut self, from: &Place, mark: &str) {
-        self.open_secret = Some(OpenSecret {
-            mark: mark.to_owned(),
-            shown: from.shown,
-            rest: from.rest,
+    let judged = WELL_KNOWN_PHRASES
+        .iter()
+        .fold(text.to_owned(), |text, phrase| {
+            without_phrase(&text, phrase)
         });
-        self.shown.truncate(from.shown);
-        self.shown.push_str(from.quote);
-        self.shown.push_str(mark);
-    }
-
-    fn hide_shown(&mut self, values: &mut Vec<Range<usize>>, mark: &str) {
-        let hidden = format!("\"{mark}\"");
-        for value in values.drain(..).rev() {
-            if let Some(secret) = &mut self.open_secret {
-                secret.shown = secret.shown - value.len() + hidden.len();
-            }
-            self.shown.replace_range(value, &hidden);
-        }
-    }
-
-    fn opens_empty(&mut self, end: char) -> Read<bool> {
-        self.keep(1);
-        let is_empty = self.next()? == end;
-        if is_empty {
-            self.keep(1);
-        }
-        Ok(is_empty)
-    }
-
-    fn goes_on(&mut self, end: char) -> Read<bool> {
-        let next = self.next()?;
-        if next != ',' && next != end {
-            return Err(Unread::NotJson);
-        }
-        self.open_secret = None;
-        self.keep(1);
-        Ok(next == ',')
-    }
-
-    fn array(&mut self, depth: usize) -> Read<()> {
-        let mut has_items = !self.opens_empty(']')?;
-        let mut is_after_a_name = false;
-        while has_items {
-            let text = if is_after_a_name {
-                self.hide(&mark_of_a_secret(), depth)?
-            } else {
-                self.value(depth)?
-            };
-            is_after_a_name = text
-                .filter(|text| !is_after_a_name || !text.contains('='))
-                .is_some_and(|name| mark_if_secret(&name).is_some());
-            has_items = self.goes_on(']')?;
-        }
-        Ok(())
-    }
-
-    fn object(&mut self, depth: usize) -> Read<()> {
-        let mut shown_values = Vec::new();
-        let read = self.members(depth, &mut shown_values);
-        if read.is_err() {
-            self.hide_shown(&mut shown_values, &mark_of_a_secret());
-        }
-        read
-    }
-
-    fn members(&mut self, depth: usize, shown_values: &mut Vec<Range<usize>>) -> Read<()> {
-        let mut has_members = !self.opens_empty('}')?;
-        let mut mark_of_value = None;
-        while has_members {
-            if self.next()? != '"' {
-                return Err(Unread::NotJson);
-            }
-            let key = self.string(true)?;
-            if self.next()? != ':' {
-                return Err(Unread::NotJson);
-            }
-            self.keep(1);
-            let is_value = key.eq_ignore_ascii_case("value");
-            let mark_of_key = mark_if_secret(&key);
-            if let Some(mark) = mark_of_key.or_else(|| mark_of_value.clone().filter(|_| is_value)) {
-                self.hide(&mark, depth)?;
-            } else if is_value {
-                let from = self.place()?;
-                if let Err(unread) = self.value(depth) {
-                    self.hide_since(&from, &mark_of_a_secret());
-                    return Err(unread);
-                }
-                shown_values.push(from.shown..self.shown.len());
-            } else {
-                let text = self.value(depth)?;
-                if ["name", "key"].iter().any(|n| key.eq_ignore_ascii_case(n)) {
-                    let mark = text.and_then(|name| mark_if_secret(&name));
-                    mark_of_value = mark.or(mark_of_value);
-                    if let Some(mark) = &mark_of_value {
-                        self.hide_shown(shown_values, mark);
-                    }
-                }
-            }
-            has_members = self.goes_on('}')?;
-        }
-        Ok(())
-    }
+    name_within(&judged)
 }
 
-struct AnyString(String);
+fn name_within(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase().replace(['_', ' '], "-");
+    NAMES_OF_SECRETS
+        .into_iter()
+        .find(|name| text.contains(name))
+}
 
-impl<'de> Deserialize<'de> for AnyString {
-    fn deserialize<D: Deserializer<'de>>(json: D) -> std::result::Result<Self, D::Error> {
-        struct Bytes;
-
-        impl Visitor<'_> for Bytes {
-            type Value = AnyString;
-
-            fn expecting(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
-                to.write_str("a string")
-            }
-
-            fn visit_bytes<E>(self, bytes: &[u8]) -> std::result::Result<AnyString, E> {
-                Ok(AnyString(String::from_utf8_lossy(bytes).into_owned()))
-            }
+fn without_phrase(text: &str, phrase: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(phrase) {
+        kept.push_str(before);
+        let is_part_of_a_word =
+            after.starts_with(|next: char| next.is_alphanumeric() || matches!(next, '_' | '-'));
+        let is_a_label = after.trim_start().starts_with([':', '=']);
+        if is_part_of_a_word || is_a_label {
+            kept.push_str(phrase);
         }
-
-        json.deserialize_bytes(Bytes)
+        rest = after;
     }
-}
-
-fn string_in(json: &str) -> Option<String> {
-    let AnyString(text) = serde_json::from_str(json).ok()?;
-    Some(text)
-}
-
-fn beginning_of_string(cut: &str) -> Option<String> {
-    (0..=LONGEST_ESCAPE).find_map(|left_out| {
-        let kept = cut.get(..cut.len().checked_sub(left_out)?)?;
-        string_in(&format!("{kept}\""))
-    })
-}
-
-fn shown_string(raw: &str, text: &str, is_cut: bool, end: &str) -> String {
-    let shown = without_secrets(text, is_cut);
-    if shown == text {
-        return raw.to_owned();
-    }
-    let json = Value::from(shown).to_string();
-    format!("{}{end}", &json[..json.len() - 1])
-}
-
-fn indent_of(line: &str) -> usize {
-    line.len() - line.trim_start_matches([' ', '\t']).len()
-}
-
-fn indent_at(text: &str, at: usize) -> usize {
-    let line = text[..at].rfind(['\n', '\r']).map_or(0, |end| end + 1);
-    indent_of(&text[line..])
-}
-
-fn end_of_lines(text: &str, from: usize, indent: usize) -> usize {
-    let line_end = |start: usize| {
-        text[start..]
-            .find(['\n', '\r'])
-            .map_or(text.len(), |length| start + length)
-    };
-    let mut end = line_end(from);
-    loop {
-        let rest = &text[end..];
-        let line = rest.strip_prefix('\r').unwrap_or(rest);
-        let line = line.strip_prefix('\n').unwrap_or(line);
-        let depth = indent_of(line);
-        let content = &line[depth..];
-        let is_stack_frame = content.starts_with("at ");
-        if depth <= indent || content.is_empty() || is_stack_frame {
-            return end;
-        }
-        end = line_end(text.len() - content.len());
-    }
+    kept.push_str(rest);
+    kept
 }
 
 fn address_start(text: &str) -> Option<usize> {
@@ -604,28 +244,25 @@ fn before_abbreviation(value: &str) -> Option<&str> {
     is_abbreviated.then_some(start)
 }
 
-fn shown_property(property: &Value) -> String {
-    if let Some(mark) = mark_if_secret(text_of(property, "name")) {
-        return mark;
-    }
+fn shown_property(property: &Value, shows_every_part: bool) -> String {
     let value = text_of(property, "value");
     match text_of(property, "type") {
-        "string" => match before_abbreviation(value) {
-            Some(start) => format!("{:?}", format!("{}{CUT}", without_secrets(start, true))),
-            None => format!("{:?}", without_secrets(value, false)),
+        "string" => match before_abbreviation(value).filter(|_| !shows_every_part) {
+            Some(start) => format!("{:?}", format!("{start}{CUT}")),
+            None => format!("{value:?}"),
         },
         "function" => "ƒ".to_owned(),
         _ => value.to_owned(),
     }
 }
 
-fn shown_preview(preview: &Value) -> Option<String> {
+fn shown_preview(preview: &Value, shows_every_part: bool) -> Option<String> {
     let properties = preview["properties"].as_array()?;
     let array = text_of(preview, "subtype") == "array";
     let mut parts: Vec<String> = properties
         .iter()
         .map(|property| {
-            let value = shown_property(property);
+            let value = shown_property(property, shows_every_part);
             if array {
                 value
             } else {
@@ -644,7 +281,7 @@ fn shown_preview(preview: &Value) -> Option<String> {
     })
 }
 
-pub(super) fn shown_value(object: &Value) -> String {
+fn written(object: &Value, shows_every_part: bool) -> String {
     if let Some(value) = object.get("value") {
         return match value {
             Value::String(text) => text.clone(),
@@ -655,13 +292,28 @@ pub(super) fn shown_value(object: &Value) -> String {
         return text.to_owned();
     }
     let plain = matches!(text_of(object, "subtype"), "" | "array") && object["type"] == "object";
-    if plain && let Some(shown) = shown_preview(&object["preview"]) {
+    if plain && let Some(shown) = shown_preview(&object["preview"], shows_every_part) {
         return shown;
     }
     match object["description"].as_str() {
         Some(description) => description.to_owned(),
         None => text_of(object, "type").to_owned(),
     }
+}
+
+fn shown_arguments(arguments: &[Value]) -> String {
+    let mut shown = Vec::with_capacity(arguments.len());
+    let mut label = None;
+    for argument in arguments {
+        let whole = written(argument, true);
+        let own_name = name_of_a_secret(&whole);
+        shown.push(match own_name.or(label) {
+            Some(name) => hidden_as(name),
+            None => shown_title(&written(argument, false)),
+        });
+        label = own_name.filter(|_| whole.trim_end().ends_with([':', '=']));
+    }
+    short(&shown.join(" "), MAX_TEXT_CHARS)
 }
 
 pub(super) fn shown_exception(details: &Value) -> String {
@@ -671,11 +323,11 @@ pub(super) fn shown_exception(details: &Value) -> String {
     }
     match exception["description"].as_str() {
         Some(description) => shown_text(description),
-        None => shown_text(&format!(
-            "{} {}",
-            text_of(details, "text"),
-            shown_value(exception)
-        )),
+        None => {
+            let thrown = shown_arguments(std::slice::from_ref(exception));
+            let text = shown_text(text_of(details, "text"));
+            short(&format!("{text} {thrown}"), MAX_TEXT_CHARS)
+        }
     }
 }
 
@@ -821,7 +473,7 @@ impl Recorder {
         self.log(
             level,
             ConsoleSource::Preview,
-            shown_text(text),
+            shown_title(text),
             Source::default(),
             None,
         );
@@ -878,16 +530,11 @@ impl Recorder {
             "debug" => Level::Debug,
             _ => Level::Info,
         };
-        let parts: Vec<String> = params["args"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(shown_value)
-            .collect();
+        let arguments = params["args"].as_array().map_or(&[][..], Vec::as_slice);
         self.log(
             level,
             ConsoleSource::Console,
-            shown_text(&parts.join(" ")),
+            shown_arguments(arguments),
             Source::of(params),
             params["timestamp"].as_f64(),
         );
@@ -1144,14 +791,14 @@ mod tests {
         let mut recorder = Recorder::new();
         assert!(recorder.on_event(&event(
             "Log.entryAdded",
-            json!({"entry": {"level": "error", "text": "Failed to load https://user:pw@h/a?api_key=k1#x now",
+            json!({"entry": {"level": "error", "text": "Failed to load https://user:pw@h/a?page=1#x now",
                 "url": "http://localhost/a?password=hunter2"}}),
         )));
         recorder.note(Level::Warning, "ポップアップを閉じました");
         let entries = recorder.console(&ConsoleFilter::default());
         assert_eq!(entries[0].source, ConsoleSource::Browser);
         let stored = serde_json::to_string(&entries).unwrap();
-        for secret in ["pw@", "k1", "hunter2"] {
+        for secret in ["pw@", "hunter2"] {
             assert!(!stored.contains(secret), "{secret} in {stored}");
         }
         assert!(entries[0].text.ends_with(" now"));
@@ -1270,453 +917,196 @@ mod tests {
         assert!(stored.contains("text/html"));
     }
 
+    fn string(value: &str) -> Value {
+        json!({"type": "string", "value": value})
+    }
+
+    fn object(description: &str, properties: Value) -> Value {
+        json!({"type": "object", "description": description,
+            "preview": {"description": description, "properties": properties}})
+    }
+
     #[test]
-    fn a_logged_header_object_loses_its_secrets_and_keeps_the_rest() {
+    fn an_argument_with_the_name_of_a_secret_is_hidden_and_the_others_stay() {
         let property =
             |name: &str, value: &str| json!({"name": name, "type": "string", "value": value});
-        let preview = |description: &str| {
-            json!({"type": "object", "description": description, "preview": {"description": description,
-            "properties": [
-                property("Authorization", "Bearer dummy"),
-                property("cookie", "a=dummy; b=\"dummy\""),
-                property("X-Shop-Token", "dummy"),
-                {"name": "sessionId", "type": "number", "value": "31337"},
-                property("Referer", "http://h/?token=dummy"),
-                property("Accept", "text/html")
-            ]}})
+        let headers = json!([
+            property("Accept", "text/html"),
+            property("cookie", "a=dummy; b=\"dummy\""),
+            {"name": "sessionId", "type": "number", "value": "31337"}
+        ]);
+        let pair = json!([property("name", "Cookie"), property("value", "dummy")]);
+        let mut recorder = Recorder::new();
+        for (hidden, name) in [
+            (object("Object", headers.clone()), "cookie"),
+            (object("AxiosHeaders", headers), "cookie"),
+            (object("Object", pair), "cookie"),
+            (string("Authorization: Bearer dummy"), "authorization"),
+            (string("{\"X-Shop-Token\":\"dummy\"}"), "token"),
+        ] {
+            let arguments = json!([
+                string("sent: 1"),
+                hidden,
+                {"type": "number", "value": 42},
+                string("Accept: text/html")
+            ]);
+            let entry = log(&mut recorder, "warning", arguments);
+            assert_eq!(
+                entry.text,
+                format!("sent: 1 （機密の可能性があるため非表示: {name}） 42 Accept: text/html")
+            );
+            assert_eq!(entry.level, Level::Warning);
+            assert_eq!(entry.source, ConsoleSource::Console);
+            assert_eq!((entry.line, entry.column), (Some(10), Some(5)));
+        }
+    }
+
+    #[test]
+    fn a_value_logged_behind_its_label_is_hidden_with_it() {
+        let mut recorder = Recorder::new();
+        let mut shown = |arguments: &[&str]| {
+            let arguments: Vec<Value> = arguments.iter().map(|text| string(text)).collect();
+            log(&mut recorder, "log", Value::from(arguments)).text
         };
-        let mut recorder = Recorder::new();
-        for description in ["Object", "AxiosHeaders"] {
-            let entry = log(&mut recorder, "log", json!([preview(description)]));
-            assert!(!entry.text.contains("dummy"), "{}", entry.text);
-            assert!(!entry.text.contains("31337"), "{}", entry.text);
-            assert!(entry.text.ends_with("Accept: \"text/html\"}"));
-        }
-        recorder.on_event(&event(
-            "Runtime.exceptionThrown",
-            json!({"exceptionDetails": {"text": "Uncaught", "exception": preview("Object")}}),
-        ));
-        let stored = serde_json::to_string(&recorder.console(&ConsoleFilter::default())).unwrap();
-        assert!(!stored.contains("dummy"), "{stored}");
-    }
-
-    #[test]
-    fn a_logged_header_line_or_json_loses_its_secrets() {
-        for (raw, shown) in [
-            ("Authorization: Bearer dummy", "Authorization: [非表示]"),
-            (
-                "> Host: h\n> set-cookie:a=dummy; Path=/\n> Accept: */*",
-                "> Host: h\n> set-cookie:[非表示]\n> Accept: */*",
-            ),
-            (
-                r#"{"Authorization":"Bearer \"dummy\" dummy","Accept":"*/*"}"#,
-                r#"{"Authorization":"[非表示]","Accept":"*/*"}"#,
-            ),
-            (
-                "{\n  \"set-cookie\": [\n    \"a=dummy]\",\n    \"b=dummy\"\n  ],\n  \"age\": 5\n}",
-                "{\n  \"set-cookie\": [非表示],\n  \"age\": 5\n}",
-            ),
-            (
-                r#"{"token":12345,"page":2}"#,
-                r#"{"token":[非表示],"page":2}"#,
-            ),
-            (
-                "{ 'x-api-key': 'dummy', accept: 'text/html' }",
-                "{ 'x-api-key': [非表示]",
-            ),
-            (
-                r#"body: "{\"csrf_token\":\"dummy\",\"page\":2}""#,
-                r#"body: "{\"csrf_token\":\"[非表示]\",\"page\":2}""#,
-            ),
-            (r#"{"cookie":"a=dummy"#, r#"{"cookie":"[非表示]"#),
-        ] {
-            assert_eq!(shown_text(raw), shown);
-        }
-        let mut recorder = Recorder::new();
-        let parts = json!([{"type": "string", "value": "Authorization:"}, {"type": "string", "value": "Bearer dummy"}]);
-        let entry = log(&mut recorder, "log", parts);
-        assert_eq!(entry.text, "Authorization: [非表示]");
-    }
-
-    #[test]
-    fn a_secret_is_hidden_as_far_as_its_value_reaches() {
-        for (raw, shown) in [
-            (
-                "{\"Authorization\":\n  \"Bearer dummy\", \"Accept\":\r\n\t\"*/*\"}",
-                "{\"Authorization\":\n  \"[非表示]\", \"Accept\":\r\n\t\"*/*\"}",
-            ),
-            (
-                "{\n  authorization:\n    'Bearer dummy' +\n    'dummy',\n  accept: '*/*'\n}",
-                "{\n  authorization:\n    [非表示]\n  accept: '*/*'\n}",
-            ),
-            (
-                "Cookie: 'one'; id=dummy\nHost: h",
-                "Cookie: [非表示]\nHost: h",
-            ),
-            (
-                "Cookie: \"one\", id=dummy\nHost: h",
-                "Cookie: [非表示]\nHost: h",
-            ),
-            (
-                "GET {id}\nCookie: [a] id=dummy\r\n\tid2=dummy\r\nHost: h",
-                "GET {id}\nCookie: [非表示]\r\nHost: h",
-            ),
-            (r#"{"Cookie": "one"; id=dummy}"#, r#"{"Cookie": [非表示]"#),
-            (r#"{"cookie": a=1, id=dummy}"#, r#"{"cookie": [非表示]"#),
-            (
-                r#"body: "{\"token\":\n \"a, dummy\"}""#,
-                r#"body: "{\"token\":\n \"[非表示]\"}""#,
-            ),
-            ("{token: null, page: 2}", "{token: [非表示]"),
-            (
-                "Error: bad token: dummy\n    at load (http://h/a.js:1:2)",
-                "Error: bad token: [非表示]\n    at load (http://h/a.js:1:2)",
-            ),
-        ] {
-            assert_eq!(shown_text(raw), shown);
-        }
-    }
-
-    #[test]
-    fn the_whole_name_of_a_header_line_is_judged() {
-        for (raw, shown) in [
-            ("X-Token.Id: dummy", "X-Token.Id: [非表示]"),
-            ("X-Secret!Key+1:dummy", "X-Secret!Key+1:[非表示]"),
-            (
-                "< x-session.a.b : dummy\n< Server: nginx/1.2",
-                "< x-session.a.b : [非表示]\n< Server: nginx/1.2",
-            ),
-            (
-                "'X Api-Key Id': 'dummy'\nHost: h",
-                "'X Api-Key Id': [非表示]\nHost: h",
-            ),
-            (
-                r#"sent "Cookie: a=dummy; b=dummy" to h"#,
-                r#"sent "Cookie: [非表示]" to h"#,
-            ),
-            (
-                "X-Trace.Id: 7\nContent-Type: text/html",
-                "X-Trace.Id: 7\nContent-Type: text/html",
-            ),
-        ] {
-            assert_eq!(shown_text(raw), shown);
-        }
-    }
-
-    #[test]
-    fn json_loses_its_secrets_by_key_and_by_pair_at_any_depth() {
-        for (raw, shown) in [
-            (
-                r#"{"X-Secret.Key":"dummy","X-Trace.Key":"t"}"#,
-                r#"{"X-Secret.Key":"[非表示]","X-Trace.Key":"t"}"#,
-            ),
-            (
-                r#"[["authorization","Bearer dummy"],["accept","*/*"],["cookie","id=dummy"]]"#,
-                r#"[["authorization","[非表示]"],["accept","*/*"],["cookie","[非表示]"]]"#,
-            ),
-            (
-                r#"["Host","h","Set-Cookie",["a=dummy","b=dummy"],"Accept","*/*"]"#,
-                r#"["Host","h","Set-Cookie",[非表示],"Accept","*/*"]"#,
-            ),
-            (
-                r#"{"headers":[{"name":"Cookie","value":"a=dummy"},{"value":"dummy","name":"X-Token.Id"},{"name":"Accept","value":"*/*"}]}"#,
-                r#"{"headers":[{"name":"Cookie","value":"[非表示]"},{"value":"[非表示]","name":"X-Token.Id"},{"name":"Accept","value":"*/*"}]}"#,
-            ),
-            (
-                r#"sent {"a":[{"b":{"token" : {"c":["dummy"]}, "n": 1.50}}]} and {"password":"dummy"} now"#,
-                r#"sent {"a":[{"b":{"token" : [非表示], "n": 1.50}}]} and {"password":"[非表示]"} now"#,
-            ),
-            (
-                r#"{"\u0063ookie":"dummy","body":"{\"pairs\":[[\"x-csrf\",\"dummy\"]],\"n\":1}"}"#,
-                r#"{"\u0063ookie":"[非表示]","body":"{\"pairs\":[[\"x-csrf\",\"[非表示]\"]],\"n\":1}"}"#,
-            ),
-            (
-                r#"{"raw":"GET / HTTP/1.1\r\nCookie: a=dummy\r\nHost: h","next":"http://h/?a=1\u0026token=dummy"}"#,
-                r#"{"raw":"GET / HTTP/1.1\r\nCookie: [非表示]\r\nHost: h","next":"http://h/?a=1&token=[非表示]"}"#,
-            ),
-        ] {
-            assert_eq!(shown_text(raw), shown);
-        }
-    }
-
-    #[test]
-    fn a_value_is_hidden_wherever_its_name_stands_among_the_members() {
-        let members = [
-            r#""value":"dummy""#,
-            r#""key":"row-1""#,
-            r#""name":"Authorization""#,
-            r#""n":{"value":"x","name":"y"}"#,
-            r#""Value":["dummy"]"#,
-        ];
-        let mut tried = 0;
-        for order in 0..members.len().pow(5) {
-            let order: Vec<usize> = (0..5).map(|place| order / 5_usize.pow(place) % 5).collect();
-            if (0..5).any(|member| !order.contains(&member)) {
-                continue;
-            }
-            tried += 1;
-            let object: Vec<&str> = order.iter().map(|&member| members[member]).collect();
-            let shown = shown_text(&format!("{{{}}} ok", object.join(",")));
-            assert!(!shown.contains("dummy"), "{shown}");
-            for kept in [members[1], members[2], members[3], "} ok"] {
-                assert!(shown.contains(kept), "{shown}");
-            }
-        }
-        assert_eq!(tried, 120);
-    }
-
-    #[test]
-    fn a_list_of_names_and_values_shows_no_value_of_a_secret() {
-        for (raw, shown) in [
-            (
-                r#"["Vary","Cookie","Authorization","dummy"]"#,
-                r#"["Vary","Cookie","[非表示]","[非表示]"]"#,
-            ),
-            (
-                r#"["Accept","application/token","Cookie","dummy","Host","h"]"#,
-                r#"["Accept","application/token","[非表示]","[非表示]","Host","h"]"#,
-            ),
-            (
-                r#"["Cookie","session=dummy","Host","h","token",["dummy"],"n",1]"#,
-                r#"["Cookie","[非表示]","Host","h","token",[非表示],"n",1]"#,
-            ),
-            (
-                r#"["sent","Cookie","session id","dummy","end"]"#,
-                r#"["sent","Cookie","[非表示]","[非表示]","end"]"#,
-            ),
-            (
-                r#"["set-cookie","session","dummy"]"#,
-                r#"["set-cookie","[非表示]","[非表示]"]"#,
-            ),
-            (
-                r#"[["session id","dummy"],["Vary","Cookie"],["user id","u"]]"#,
-                r#"[["session id","[非表示]"],["Vary","Cookie"],["user id","u"]]"#,
-            ),
-        ] {
-            assert_eq!(shown_text(raw), shown);
-        }
-        let pairs = [
-            r#""Vary","Cookie""#,
-            r#""Accept","application/token""#,
-            r#""Authorization","dummy""#,
-            r#""Cookie","session=dummy""#,
-            r#""Set-Cookie",["session","dummy"]"#,
-            r#""Host","h""#,
-        ];
-        for order in 0..pairs.len().pow(4) {
-            let list: Vec<&str> = (0..4)
-                .map(|at| pairs[order / 6_usize.pow(at) % 6])
-                .collect();
-            let list = list.join(",");
-            for text in [
-                format!("[{list}] ok"),
-                format!(r#"["sent",{list}] ok"#),
-                format!(r#"["sent",{list},"end"] ok"#),
-                format!(r#"["sent",{list},"ok""#),
-            ] {
-                let shown = shown_text(&text);
-                assert!(!shown.contains("dummy"), "{text} became {shown}");
-            }
-        }
-    }
-
-    #[test]
-    fn json_that_is_cut_off_or_broken_shows_no_secret() {
-        for (raw, shown) in [
-            (
-                r#"[["accept","*/*"],["cookie","a=dummy; b=dum"#,
-                r#"[["accept","*/*"],["cookie","[非表示]"#,
-            ),
-            (r#"{"token":{"a":["dummy","#, r#"{"token":[非表示]"#),
-            (
-                r#"{"n":1,"body":"{\"token\":\"dummy"#,
-                r#"{"n":1,"body":"{\"token\":\"[非表示]"#,
-            ),
-            (r#"{"n":1,"body":"abc\u30"#, r#"{"n":1,"body":"abc\u30"#),
-            (
-                r#"{"a":"\"[[\\\"cookie\\\",\\\"dummy \\\\\\"#,
-                r#"{"a":"\"[[\\\"cookie\\\",\\\"[非表示]"#,
-            ),
-            (
-                r#"it is 5" wide at http://h.test"#,
-                r#"it is 5" wide at http://h.test"#,
-            ),
-            (r#"say "Cookie: a=dummy; b"#, r#"say "Cookie: [非表示]"#),
-            (
-                r#"[["authorization","Bearer dummy"],["n","1"],]"#,
-                r#"[["authorization","[非表示]"],["n","1"],]"#,
-            ),
-            (
-                "{\"n\": 1, \"token\": \"dummy\", x}\nHost: h",
-                "{\"n\": 1, \"token\": \"[非表示]\", x}\nHost: h",
-            ),
-            (
-                "[1, [\"cookie\", \"a=dummy\"; dummy]\nHost: h",
-                "[1, [\"cookie\", [非表示]\nHost: h",
-            ),
-            (
-                "{\"token\": {\"a\": [\"dummy\" dummy]}}\nHost: h",
-                "{\"token\": [非表示]\nHost: h",
-            ),
-        ] {
-            assert_eq!(shown_text(raw), shown);
-        }
-        let deep_secret = format!(
-            r#"["cookie",{}"dummy"{}]"#,
-            "[".repeat(2 * MAX_JSON_DEPTH),
-            "]".repeat(2 * MAX_JSON_DEPTH)
-        );
-        assert_eq!(shown_text(&deep_secret), r#"["cookie",[非表示]]"#);
+        let (cookie, token) = (hidden_as("cookie"), hidden_as("token"));
         assert_eq!(
-            shown_text(r#"body "{\"m\":\"[\",\"name\":\"cookie\",\"value\":\"dummy\"}" sent"#),
-            r#"body "{\"m\":\"[\",\"name\":\"cookie\",\"value\":\"[非表示]\"}" sent"#
+            shown(&["Cookie:", "id=dummy", "sent"]),
+            format!("{cookie} {cookie} sent")
         );
-        let nested = |depth: usize| {
-            let (open, close) = ("[".repeat(depth), "]".repeat(depth));
-            format!(r#"{open}["cookie","dummy"]{close}"#)
-        };
-        for depth in [MAX_JSON_DEPTH - 1, MAX_JSON_DEPTH, 5 * MAX_JSON_DEPTH] {
-            let shown = shown_text(&nested(depth));
-            assert!(!shown.contains("dummy"), "{shown}");
-        }
-        let long = format!(
-            r#"[["n","{}"],["cookie","dummy"]]"#,
-            "x".repeat(READ_AHEAD * MAX_TEXT_CHARS)
+        assert_eq!(
+            shown(&["X_TOKEN = ", "dummy=", "sent"]),
+            format!("{token} {token} sent")
         );
-        assert!(!shown_text(&long).contains("dummy"));
+        assert_eq!(shown(&["Accept:", "text/html"]), "Accept: text/html");
+        assert_eq!(shown(&["the token is", "fresh"]), "the token is fresh");
     }
 
     #[test]
-    fn a_name_is_judged_with_every_character_a_header_may_have() {
-        for symbol in "!#$%&'*+-.^_`|~".chars() {
+    fn every_name_of_a_secret_header_hides_a_text_and_no_other_name_does() {
+        for name in NAMES_OF_SECRETS {
             for name in [
-                format!("X-Token{symbol}Id"),
-                format!("X-Token{symbol}Id{symbol}"),
+                name.to_owned(),
+                name.to_uppercase(),
+                name.replace('-', "_"),
+                format!("X-Shop.{name}'Id"),
             ] {
-                assert_eq!(
-                    shown_text(&format!("{name}: dummy\nAccept: text/html")),
-                    format!("{name}: [非表示]\nAccept: text/html")
-                );
+                let header = redact::headers(&json!({ name.as_str(): "dummy" }));
+                assert_ne!(header[0].value, "dummy", "{name}");
+                let shown = shown_text(&format!("{name}: dummy"));
+                assert!(shown.starts_with("（機密の可能性がある"), "{shown}");
             }
         }
-        for (raw, shown) in [
-            (
-                r"{ 'x-token\'id': 'dummy', accept: '*/*' }",
-                r"{ 'x-token\'id': [非表示]",
-            ),
-            (r#"it's X-Trace'Id: 7"#, r#"it's X-Trace'Id: 7"#),
-        ] {
-            assert_eq!(shown_text(raw), shown);
+        for name in ["Accept", "X-Trace.Id", "ETag", "Key", "Host"] {
+            let header = redact::headers(&json!({ name: "kept" }));
+            assert_eq!(header[0].value, "kept");
+            assert_eq!(
+                shown_text(&format!("{name}: kept")),
+                format!("{name}: kept")
+            );
         }
     }
 
     #[test]
-    fn an_object_that_is_not_read_to_its_end_does_not_show_its_value() {
-        let long = "a".repeat(READ_AHEAD * MAX_TEXT_CHARS);
-        let shown = shown_text(&format!(
-            r#"{{"headers":[{{"name":"Accept","value":"*/*"}},{{"value":"dummy","meta":"{long}","name":"Cookie"}}]}}"#
-        ));
-        let start =
-            r#"{"headers":[{"name":"Accept","value":"*/*"},{"value":"[非表示]","meta":"aaa"#;
-        assert!(shown.starts_with(start), "{shown}");
-        for value in [
-            format!("\"dummy{long}\""),
-            format!("[\"dummy\",\"{long}\"]"),
+    fn a_text_with_a_name_and_any_structure_is_hidden_as_a_whole() {
+        for raw in [
+            "Authorization: Bearer dummy",
+            "Cookie: [非表示], id=dummy",
+            "> Host: h\n> set-cookie:a=dummy; Path=/\n> Accept: */*",
+            "Cookie\n\tdummy",
+            "Cookie\rdummy",
+            "token=dummy",
+            "'X Api-Key Id' 'dummy'",
+            "API Key: dummy",
+            "the password is \"dummy\"",
+            "cookie [dummy]",
+            "session {dummy}",
+            r#"{"Authorization":"Bearer \"dummy\" dummy","Accept":"*/*"}"#,
+            r#"{"value":"dummy","name":"X-Token.Id"}"#,
+            r#"["Vary","Cookie","Authorization","dummy"]"#,
+            r#"["Vary","Cookie","session=id","dummy"]"#,
+            r#"[["accept","*/*"],["cookie","a=dummy; b=dum"#,
+            r#"body: "{\"csrf_token\":\"dummy\",\"page\":2}""#,
+            r#"{"a":"\"[[\\\"cookie\\\",\\\"dummy \\\\\\"#,
+            r"{ 'x-token\'id': 'dummy', accept: '*/*' }",
+            "Error: bad token: dummy\n    at load (http://h/a.js:1:2)",
+            "to HTTPS://h.test/?token=dummy now",
+            "Unexpected token: dummy",
+            "Unexpected token = dummy",
+            "Unexpected tokenValue=dummy",
+            "SyntaxError: Unexpected token 'o', \"token=dummy\" is not valid JSON",
+            "Refused to set unsafe header \"Cookie\": id=dummy",
         ] {
-            let shown = shown_text(&format!(r#"{{"n":1,"value":{value},"name":"Cookie"}}"#));
-            assert!(shown.starts_with(r#"{"n":1,"value":"#), "{shown}");
+            let shown = shown_text(raw);
+            assert!(shown.starts_with("（機密の可能性がある"), "{shown}");
             assert!(!shown.contains("dummy"), "{shown}");
         }
     }
 
     #[test]
-    fn no_text_cut_at_any_place_shows_what_the_whole_text_hides() {
-        let texts = [
-            r#"{"headers":[{"value":"ЖЖ","meta":[1,{"a":"b"}],"name":"Cookie"},{"key":"n","value":["ЖЖ"],"name":"X-Token'Id"}],"token":{"a":"ЖЖ"}}"#,
-            r#"[["cookie","ЖЖ"],["n",{"value":{"value":"ЖЖ","name":"cookie"},"key":"n"}]]"#,
-            r#"sent "{\"value\":\"ЖЖ\",\"n\":1,\"name\":\"Cookie\"}" to https://o'neil:ЖЖ@h.test/?token=ЖЖ'ЖЖ"#,
-            "X-Token`Id: ЖЖ\n\tЖЖ\nHost: h",
-        ];
-        for text in texts {
-            for (cut, _) in text.char_indices().chain([(text.len(), ' ')]) {
-                let shown = without_secrets(&text[..cut], cut < text.len());
-                assert!(!shown.contains('Ж'), "{} became {shown}", &text[..cut]);
-            }
-        }
+    fn a_name_far_behind_the_part_that_is_shown_still_hides_the_text() {
+        let long = "a".repeat(READ_AHEAD * MAX_TEXT_CHARS);
+        let raw = format!(r#"{{"value":"dummy","meta":"{long}","name":"Cookie"}}"#);
+        assert_eq!(shown_text(&raw), hidden_as("cookie"));
+        let raw = format!("x: {long}");
+        assert_eq!(shown_text(&raw).chars().count(), MAX_TEXT_CHARS);
     }
 
     #[test]
-    fn what_stands_between_a_name_and_its_value_does_not_part_them() {
-        let deep = format!(
-            "{}1{}",
-            "[".repeat(2 * MAX_JSON_DEPTH),
-            "]".repeat(2 * MAX_JSON_DEPTH)
-        );
-        for between in [deep.as_str(), r#""\ud83d""#, "1e999", r#""5\" {\"""#] {
-            for (first, last) in [
-                (r#""name":"Cookie""#, r#""value":"dummy""#),
-                (r#""value":"dummy""#, r#""name":"Cookie""#),
-            ] {
-                let shown = shown_text(&format!(
-                    r#"{{"m":{between},{first},"n":{between},{last}}} ok"#
-                ));
-                assert!(!shown.contains("dummy"), "{shown}");
-                assert!(shown.ends_with("} ok"), "{shown}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_quotation_mark_before_json_does_not_hide_it_from_its_reader() {
-        let deep = format!("5\" [{}", "[".repeat(MAX_JSON_DEPTH));
-        let deep = format!("{deep}{}, ", "]".repeat(MAX_JSON_DEPTH));
-        for before in ["5\" ", "say \"hi ", "[\"a ", "{\"a\": \"b ", &deep] {
-            for json in [
-                r#"{"Cookie":"dummy","n":1}"#,
-                r#"{"value":"dummy","name":"Cookie"}"#,
-                r#"[["cookie","dummy"]]"#,
-            ] {
-                let shown = shown_text(&format!("{before}{json}"));
-                assert!(!shown.contains("dummy"), "{shown}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_long_property_shows_nothing_after_the_part_the_browser_left_out() {
+    fn a_thrown_value_is_judged_like_a_logged_one() {
         let mut recorder = Recorder::new();
-        let head = r#"{"user":"u","address":"a street of 50 characters"#;
-        let head = format!("{head:x<50}");
-        let tail = format!("{:x<49}", r#"word":"dummy","n":1}"#);
+        let property = json!({"name": "cookie", "type": "string", "value": "dummy"});
+        for (thrown, shown) in [
+            (
+                json!({"type": "object", "subtype": "error", "description": "Error: token=dummy\n    at f"}),
+                hidden_as("token"),
+            ),
+            (
+                string("password: dummy"),
+                format!("Uncaught {}", hidden_as("password")),
+            ),
+            (
+                json!({"type": "object", "preview": {"properties": [property]}}),
+                format!("Uncaught {}", hidden_as("cookie")),
+            ),
+            (string("no: 1"), "Uncaught no: 1".to_owned()),
+        ] {
+            recorder.on_event(&event(
+                "Runtime.exceptionThrown",
+                json!({"exceptionDetails": {"text": "Uncaught", "exception": thrown}}),
+            ));
+            let entry = recorder.console(&ConsoleFilter::default()).pop().unwrap();
+            assert_eq!(entry.text, shown);
+        }
+    }
+
+    #[test]
+    fn a_shortened_property_is_judged_with_both_parts_and_shows_the_first() {
+        let mut recorder = Recorder::new();
         let mut shown = |value: String| {
             let property = json!({"name": "body", "type": "string", "value": value});
-            let preview = json!({"description": "Object", "properties": [property]});
-            let object = json!({"type": "object", "description": "Object", "preview": preview});
-            log(&mut recorder, "log", json!([object])).text
+            log(
+                &mut recorder,
+                "log",
+                json!([object("Object", json!([property]))]),
+            )
+            .text
         };
-        let long = shown(format!("{head}…{tail}"));
-        assert!(!long.contains("dummy"), "{long}");
-        assert!(
-            long.contains("a street of 50") && long.ends_with("…\"}"),
-            "{long}"
+        let half = |text: &str, units: usize| {
+            format!("{text}{}", "x".repeat(units - text.encode_utf16().count()))
+        };
+        let (head, tail) = (half("… 😀 a street", 50), half("the end", 49));
+        assert_eq!(
+            shown(format!("{head}…{tail}")),
+            format!("{{body: \"{head}…\"}}")
         );
-        assert_eq!(shown("wait… done".into()), r#"{body: "wait… done"}"#);
-        for (start, tail, last) in [
-            (r#"{"title":"…"#, r#"d":"dummy","suffix":""#, "aaa…\"}"),
-            ("… 😀 ", "dummy", "aaa…\"}"),
-            (
-                "…\nAuthorization: Bearer ",
-                "dummy\nHost: h",
-                "Authorization: [非表示]",
-            ),
+        for (head, tail) in [
+            (r#"{"Cookie":"dummy"#, r#"","n":1}"#),
+            (r#"{"value":"dummy"#, r#"","name":"Cookie"}"#),
         ] {
-            let kept = V8_UNITS_BEFORE_ELLIPSIS - start.encode_utf16().count();
-            let head = format!("{start}{}", "a".repeat(kept));
-            let long = shown(format!("{head}…{tail:x>49}"));
-            assert!(!long.contains("dummy"), "{long}");
-            assert!(long.starts_with(r#"{body: ""#), "{long}");
-            assert!(long.contains(last) && !long.contains("Host"), "{long}");
+            let value = format!("{}…{}", half(head, 50), half(tail, 49));
+            assert_eq!(shown(value), hidden_as("cookie"));
         }
+        assert_eq!(shown("wait… done".into()), r#"{body: "wait… done"}"#);
     }
 
     #[test]
@@ -1733,17 +1123,10 @@ mod tests {
             ("https:/alice:dummy@h.test/a", "https:/h.test/a"),
             ("(HTTP:alice:dummy@h.test/a)", "(HTTP:h.test/a)"),
             ("ftp:alice:dummy@h.test", "ftp:h.test"),
-            (
-                "//alice:dummy@h.test/?token=dummy&a=1",
-                "//h.test/?token=[非表示]&a=1",
-            ),
-            (
-                "/login?token=dummy&next=https://h.test/",
-                "/login?token=[非表示]&next=https://h.test/",
-            ),
+            ("//alice:dummy@h.test/?b=2&a=1", "//h.test/?b=2&a=1"),
             ("/login?next=//alice:dummy@h.test/", "/login?next=//h.test/"),
             (
-                r#"{"next":"\/\/alice:dummy@h.test\/a"}"#,
+                r#"{"next":"//alice:dummy@h.test/a"}"#,
                 r#"{"next":"//h.test/a"}"#,
             ),
         ] {
@@ -1761,49 +1144,6 @@ mod tests {
     }
 
     #[test]
-    fn json_without_a_secret_is_kept_as_it_was_written() {
-        for text in [
-            "{ \"a\" : 1.0,\n\t\"big\": 123456789012345678901234567890, \"u\": \"\\u00e9\\/\" }",
-            "[HMR] connected [1, 2] {} [] [object Object] \"it's\" { a: 1 }",
-            r#"["GET","http://h/a","nothing to hide","x"]"#,
-        ] {
-            assert_eq!(shown_text(text), text);
-        }
-    }
-
-    #[test]
-    fn a_logged_secret_is_gone_from_the_answer_to_every_client() {
-        let mut recorder = Recorder::new();
-        for value in [
-            "X-Token.Id: dummy",
-            r#"{"X-Secret.Key":"dummy"}"#,
-            r#"[["authorization","Bearer dummy"],["cookie","id=dummy"]]"#,
-        ] {
-            log(
-                &mut recorder,
-                "log",
-                json!([{"type": "string", "value": value}]),
-            );
-        }
-        let property = |value: &str| json!({"name": "sent", "type": "string", "value": value});
-        log(
-            &mut recorder,
-            "log",
-            json!([{"type": "object", "description": "Object", "preview": {"description": "Object",
-            "properties": [property("[[\"cookie\",\"\u{a0}dummy\"]]"), property("X-Token.Id: dummy")]}}]),
-        );
-        log(
-            &mut recorder,
-            "log",
-            json!([{"type": "string", "value": "Content-Type: text/html"}]),
-        );
-        let stored = serde_json::to_string(&recorder.console(&ConsoleFilter::default())).unwrap();
-        assert!(!stored.contains("dummy"), "{stored}");
-        assert!(stored.contains("X-Token.Id: [非表示]\\\"}"), "{stored}");
-        assert!(stored.contains("Content-Type: text/html"), "{stored}");
-    }
-
-    #[test]
     fn a_text_made_to_be_slow_to_read_is_read_in_a_bounded_time() {
         let time = |text: &str| {
             let started = std::time::Instant::now();
@@ -1814,16 +1154,9 @@ mod tests {
             "[",
             "{\"a\":",
             "\"\\\"",
-            "[0,",
-            "\":",
-            "[\"token\",",
-            "{\"token\":",
-            "[{\"name\":\"token\",\"value\":[",
-            "{\"value\":",
-            "[{\"value\":1,\"n\":",
-            "'token':",
-            "\\':\"",
-            "\"{",
+            "'toke':",
+            "Unexpected token ",
+            "Unexpected token:",
             "https://a@",
             "a://",
         ] {
@@ -1846,10 +1179,6 @@ mod tests {
                 "to HTTPS://h.test/?token=[非表示] now",
             ),
             ("(Wss://h/s?api_key=dummy)", "(Wss://h/s?api_key=[非表示]"),
-            (
-                r#"{"next":"https:\/\/u:dummy@h\/?token=dummy","n":1}"#,
-                r#"{"next":"https://h/?token=[非表示]","n":1}"#,
-            ),
             (
                 "GET /api?access_token=dummy&page=2 500",
                 "GET /api?access_token=[非表示]&page=2 500",
@@ -1877,7 +1206,11 @@ mod tests {
                 "what? a#b 1:2 C:\\\\dir\\\\x",
             ),
         ] {
-            assert_eq!(shown_text(raw), shown);
+            assert_eq!(shown_title(raw), shown);
+            let names = [("token", "token"), ("api_key", "api-key")];
+            let named = names.iter().find(|(written, _)| raw.contains(written));
+            let expected = named.map_or(shown.to_owned(), |(_, name)| hidden_as(name));
+            assert_eq!(shown_text(raw), expected);
         }
     }
 
@@ -1898,17 +1231,31 @@ mod tests {
     }
 
     #[test]
-    fn a_text_without_a_named_secret_is_kept() {
+    fn a_text_without_a_name_or_without_structure_is_kept() {
         for text in [
             "SyntaxError: Unexpected token '<', \"<!DOCTYPE \"... is not valid JSON",
+            "SyntaxError: Unexpected token < in JSON at position 0",
+            "SyntaxError: Invalid or unexpected token",
+            "Uncaught SyntaxError: Unexpected token",
             "Refused to set unsafe header \"Cookie\"",
-            "GET http://token-service:8080/session:1 now",
-            "at load (http://localhost/src/session:12:5)",
-            "authorization:",
+            "SecurityError: Failed to read the 'cookie' property from 'Document': Access is denied.",
+            "SecurityError: Failed to read the 'sessionStorage' property from 'Window': Access is denied.",
+            "Failed to execute 'add' on 'DOMTokenList': The token provided ('a b') contains HTML space characters, which are not valid in tokens.",
+            "the session has ended, no token was sent",
+            "[HMR] connected [1, 2] {} [] [object Object] \"it's\" { a: 1 }",
+            "{ \"a\" : 1.0,\n\t\"big\": 123456789012345678901234567890, \"u\": \"\\u00e9\\/\" }",
             "ダイアログを閉じました（confirm）: ok?",
         ] {
             assert_eq!(shown_text(text), text);
         }
+    }
+
+    #[test]
+    fn a_notice_of_the_preview_is_not_judged_by_its_own_words() {
+        let mut recorder = Recorder::new();
+        let notice = "ポップアップを閉じました: http://h.test/session/new";
+        recorder.note(Level::Warning, notice);
+        assert_eq!(recorder.console(&ConsoleFilter::default())[0].text, notice);
     }
 
     #[test]

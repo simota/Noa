@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::Answer;
-use super::devtools::{shown_exception, shown_title, shown_url, text_of};
+use super::devtools::{shown_exception, shown_text, shown_title, shown_url, text_of};
 use super::host::State;
 use super::inspect::{self, Command, Held, Inquiry, Scrolled, Taken, Turn, keeping_cause};
 use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
@@ -1696,7 +1696,7 @@ impl Page {
                     Level::Warning,
                     &format!(
                         "ダイアログを閉じました（{kind}）: {}",
-                        text_of(params, "message")
+                        shown_text(text_of(params, "message"))
                     ),
                 );
             }

@@ -574,10 +574,16 @@ impl Source {
 }
 
 fn before_abbreviation(value: &str) -> Option<&str> {
-    let units = |text: &str| text.encode_utf16().count();
-    let (start, _) = value.split_once(CUT)?;
-    (units(start) == V8_UNITS_BEFORE_ELLIPSIS && units(value) == V8_ABBREVIATED_UNITS)
-        .then_some(start)
+    let mut units = 0;
+    let (middle, _) = value.char_indices().find(|&(_, character)| {
+        let is_middle = units == V8_UNITS_BEFORE_ELLIPSIS;
+        units += character.len_utf16();
+        is_middle
+    })?;
+    let (start, rest) = value.split_at(middle);
+    let is_abbreviated =
+        rest.starts_with(CUT) && value.encode_utf16().count() == V8_ABBREVIATED_UNITS;
+    is_abbreviated.then_some(start)
 }
 
 fn shown_property(property: &Value) -> String {
@@ -1677,6 +1683,18 @@ mod tests {
             "{long}"
         );
         assert_eq!(shown("wait… done".into()), r#"{body: "wait… done"}"#);
+        for (start, tail) in [
+            (r#"{"title":"…"#, r#"d":"dummy","suffix":""#),
+            ("… 😀 ", "dummy"),
+            ("…\nAuthorization: Bearer ", "dummy\nHost: h"),
+        ] {
+            let kept = V8_UNITS_BEFORE_ELLIPSIS - start.encode_utf16().count();
+            let head = format!("{start}{}", "a".repeat(kept));
+            let long = shown(format!("{head}…{tail:x>49}"));
+            assert!(!long.contains("dummy"), "{long}");
+            assert!(long.starts_with(r#"{body: ""#), "{long}");
+            assert!(long.contains('…') && !long.contains("Host"), "{long}");
+        }
     }
 
     #[test]

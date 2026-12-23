@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use noa_gpui_core::style::{
     AlignItems, FlexDirection, JustifyContent, Size as LayoutSize, auto, length, percent,
 };
@@ -531,9 +533,12 @@ impl Display {
         self.decide();
     }
 
+    fn next_frame_is_of_a_new_connection(&self) -> bool {
+        self.undecoded.is_some()
+    }
+
     fn arrive(&mut self, meta: &FrameMeta) {
-        let is_from_a_new_connection = self.undecoded.is_some();
-        if meta.frozen.is_some() || is_from_a_new_connection {
+        if meta.frozen.is_some() || self.next_frame_is_of_a_new_connection() {
             self.end_live();
         }
         self.undecoded = Some(Undecoded {
@@ -544,9 +549,8 @@ impl Display {
     }
 
     fn adopt(&mut self, meta: FrameMeta, image: Rgba) {
-        let shows = match self.undecoded.take_if(|frame| frame.seq == meta.seq) {
+        let shows = match self.undecoded.take() {
             Some(frame) => frame.shows,
-            None if self.undecoded.is_some() => Shows::of(&meta).once_ended(),
             None => Shows::of(&meta),
         };
         if self.picture.as_ref().map(|last| last.shows) != Some(shows) {
@@ -802,6 +806,7 @@ pub(crate) struct Preview {
     card_widgets: CardWidgets,
     card: Option<Card>,
     surface: Surface,
+    wake: Arc<dyn Fn() + Send + Sync>,
     decoder: Option<Decoder>,
     trouble: Option<String>,
     display: Display,
@@ -840,10 +845,15 @@ impl Preview {
         });
     }
 
+    fn forget_what_is_being_decoded(&mut self) {
+        self.decoder = Some(Decoder::start(self.wake.clone()));
+    }
+
     fn drop_undecoded(&mut self, state: &UiState) -> Option<Action> {
         let seq = self.display.undecoded.take()?.seq;
-        self.decoder = Some(Decoder::start(state.wake.clone()));
-        Some(Action::FrameTaken(seq))
+        self.forget_what_is_being_decoded();
+        let is_still_connected = state.view.is_some();
+        is_still_connected.then_some(Action::FrameTaken(seq))
     }
 
     fn receive(&mut self, decoded: Result<(FrameMeta, Rgba)>) -> Option<u64> {
@@ -1619,6 +1629,7 @@ impl Panel for Preview {
             card_widgets,
             card: None,
             surface: Surface::new(),
+            wake: state.wake.clone(),
             decoder: (!state.demo).then(|| Decoder::start(state.wake.clone())),
             trouble: None,
             display: Display::default(),
@@ -1703,6 +1714,9 @@ impl Panel for Preview {
     }
 
     fn frame(&mut self, meta: FrameMeta, bytes: Vec<u8>) {
+        if self.display.next_frame_is_of_a_new_connection() {
+            self.forget_what_is_being_decoded();
+        }
         self.display.arrive(&meta);
         match &self.decoder {
             Some(decoder) => decoder.put(meta, bytes),
@@ -1727,7 +1741,7 @@ impl Panel for Preview {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use noa_gpui_core::{OverlayOptions, Placement};
@@ -1739,6 +1753,7 @@ mod tests {
     use super::*;
 
     const WINDOW: Size = Size::new(900.0, 700.0);
+    const LONGEST_WAIT: Duration = Duration::from_secs(20);
     const PRIMARY: PointerButton = PointerButton::Primary;
     const NO_MODS: Mods = Mods {
         shift: false,
@@ -1811,11 +1826,18 @@ mod tests {
         Step::Decoded,
     ];
 
+    impl Step {
+        fn is_an_arrival(self) -> bool {
+            matches!(self, Step::LiveArrives | Step::FrozenArrives)
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     struct Seen {
         step: Step,
         page: Option<bool>,
         annotating: bool,
+        is_of_a_new_connection: bool,
         arrived: Option<u64>,
     }
 
@@ -1823,7 +1845,7 @@ mod tests {
         let gone = log.iter().rposition(|seen| seen.page.is_none());
         let first = gone.map_or(0, |gone| gone + 1);
         let decoded = log.iter().rposition(|seen| seen.step == Step::Decoded)?;
-        let arrives = |seen: &Seen| matches!(seen.step, Step::LiveArrives | Step::FrozenArrives);
+        let arrives = |seen: &Seen| seen.step.is_an_arrival();
         let arrival = log[..decoded].iter().rposition(arrives)?;
         (arrival >= first).then_some(arrival)
     }
@@ -1844,7 +1866,10 @@ mod tests {
         let was_live_throughout = log[arrival..]
             .iter()
             .all(|seen| seen.page == Some(false) && seen.step != Step::FrozenArrives);
-        if was_live_throughout && !now.annotating {
+        let is_connected_as_before = !log[arrival + 1..]
+            .iter()
+            .any(|seen| seen.is_of_a_new_connection);
+        if was_live_throughout && is_connected_as_before && !now.annotating {
             Takes::Input
         } else {
             Takes::Nothing
@@ -1932,7 +1957,8 @@ mod tests {
             self.arrived = None;
         }
 
-        fn take(&mut self, step: Step) {
+        fn take(&mut self, step: Step) -> Seen {
+            let is_of_a_new_connection = step.is_an_arrival() && self.arrived.is_some();
             let state = &mut self.state;
             match step {
                 Step::Annotate => state.mode = Mode::Annotate,
@@ -1951,28 +1977,36 @@ mod tests {
                     }
                 }
                 Step::Freeze | Step::Thaw | Step::Crash | Step::Restart => {
-                    let Some(view) = &mut state.view else {
-                        return;
-                    };
-                    match step {
-                        Step::Freeze if view.phase == Phase::Ready => {
-                            self.freezes += 1;
-                            view.frozen = Some(frozen(self.freezes));
+                    if let Some(view) = &mut state.view {
+                        match step {
+                            Step::Freeze if view.phase == Phase::Ready => {
+                                self.freezes += 1;
+                                view.frozen = Some(frozen(self.freezes));
+                            }
+                            Step::Crash => {
+                                view.phase = Phase::Crashed {
+                                    reason: "シグナル 9".into(),
+                                };
+                                view.frozen = None;
+                            }
+                            Step::Restart => (view.phase, view.frozen) = (Phase::Ready, None),
+                            _ => view.frozen = None,
                         }
-                        Step::Crash => {
-                            view.phase = Phase::Crashed {
-                                reason: "シグナル 9".into(),
-                            };
-                            view.frozen = None;
-                        }
-                        Step::Restart => (view.phase, view.frozen) = (Phase::Ready, None),
-                        _ => view.frozen = None,
                     }
                 }
             }
             self.woken();
             if self.preview.display.undecoded.is_none() {
                 self.arrived = None;
+            }
+            let view = self.state.view.as_ref();
+            let ready = view.filter(|view| view.phase == Phase::Ready);
+            Seen {
+                step,
+                page: ready.map(|view| view.frozen.is_some()),
+                annotating: self.state.mode == Mode::Annotate,
+                is_of_a_new_connection,
+                arrived: self.arrived.as_ref().and_then(|meta| meta.frozen),
             }
         }
 
@@ -1981,17 +2015,6 @@ mod tests {
             let meta = meta(self.last_seq, frozen);
             self.preview.display.arrive(&meta);
             self.arrived = Some(meta);
-        }
-
-        fn seen(&self, step: Step) -> Seen {
-            let view = self.state.view.as_ref();
-            let ready = view.filter(|view| view.phase == Phase::Ready);
-            Seen {
-                step,
-                page: ready.map(|view| view.frozen.is_some()),
-                annotating: self.state.mode == Mode::Annotate,
-                arrived: self.arrived.as_ref().and_then(|meta| meta.frozen),
-            }
         }
 
         fn enter(&mut self, phase: Phase) {
@@ -2586,16 +2609,10 @@ mod tests {
                 bench.start_over();
                 let mut log = Vec::new();
                 for step in start.iter().copied().chain((0..4).map(next)) {
-                    let is_possible = match step {
-                        Step::LiveArrives | Step::FrozenArrives => bench.arrived.is_none(),
-                        Step::Decoded => bench.arrived.is_some(),
-                        _ => true,
-                    };
-                    if !is_possible {
+                    if step == Step::Decoded && bench.arrived.is_none() {
                         break;
                     }
-                    bench.take(step);
-                    log.push(bench.seen(step));
+                    log.push(bench.take(step));
                     let takes = bench.preview.display.takes;
                     assert_eq!(takes, what_the_log_allows(&log), "{log:?}");
                 }
@@ -2608,15 +2625,11 @@ mod tests {
         let events = STEPS
             .iter()
             .map(std::slice::from_ref)
-            .filter(|event| !matches!(event, [Step::FrozenArrives | Step::Decoded]))
+            .filter(|event| *event != [Step::Decoded])
             .chain([LIVE_SHOWN, FROZEN_SHOWN]);
-        let one_connection = |[first, second]: &[&[Step]; 2]| {
-            *first != [Step::LiveArrives] || second[0] != Step::LiveArrives && second.len() == 1
-        };
         let orders = events
             .clone()
-            .flat_map(|first| events.clone().map(move |second| [first, second]))
-            .filter(one_connection);
+            .flat_map(|first| events.clone().map(move |second| [first, second]));
         let mut bench = Bench::live();
         for (start, order) in [LIVE_SHOWN, MARKING]
             .into_iter()
@@ -2625,15 +2638,16 @@ mod tests {
             bench.start_over();
             let mut log = Vec::new();
             let mut take = |bench: &mut Bench, event: &[Step]| {
+                let mut seen = Vec::new();
                 for step in event {
-                    bench.take(*step);
-                    log.push(bench.seen(*step));
+                    log.push(bench.take(*step));
+                    let picture = arrival_of_the_picture(&log).map(|at| log[at].arrived);
+                    seen.push((what_the_log_allows(&log), picture));
                 }
                 bench.settle();
-                let picture = arrival_of_the_picture(&log).map(|at| log[at].arrived);
-                (what_the_log_allows(&log), picture)
+                seen
             };
-            let before = take(&mut bench, start);
+            let before = *take(&mut bench, start).last().unwrap();
             let pos = bench.at(150.0, 60.0);
             let wheel = Event::Wheel {
                 pos,
@@ -2642,9 +2656,13 @@ mod tests {
             bench.press(pos);
             bench.move_to(bench.at(300.0, 200.0));
             bench.send(wheel);
-            let after = order.map(|event| take(&mut bench, event));
+            let after = order.map(|event| take(&mut bench, event)).concat();
 
             let is_the_same_picture = after.iter().all(|seen| *seen == before);
+            let takes_input_throughout = [before]
+                .iter()
+                .chain(&after)
+                .all(|(takes, _)| *takes == Takes::Input);
             let held_back = bench.wait(0.1);
             let is_dragging = bench.preview.marks.drag.is_some();
             let expected = match before.0 {
@@ -2654,8 +2672,7 @@ mod tests {
             };
             assert_eq!((held_back.len(), is_dragging), expected, "{order:?}");
             let released = bench.release(pos).len();
-            let is_released = is_the_same_picture && before.0 == Takes::Input;
-            assert_eq!(released, usize::from(is_released), "{order:?}");
+            assert_eq!(released, usize::from(takes_input_throughout), "{order:?}");
 
             bench.click_on(bench.preview.editor.cancel);
             bench.focus_page();
@@ -2665,7 +2682,7 @@ mod tests {
             actions.extend(bench.write("a"));
             let is_input = |a: &&Action| matches!(a, Action::Request(Request::Input { .. }));
             let sent = actions.iter().filter(is_input).count();
-            let expected = match after[1].0 {
+            let expected = match after[after.len() - 1].0 {
                 Takes::Input => (3, 0),
                 Takes::Marks => (0, 1),
                 Takes::Nothing => (0, 0),
@@ -2676,20 +2693,78 @@ mod tests {
 
     #[test]
     fn a_frame_that_comes_before_the_last_was_taken_is_of_a_new_connection() {
-        let mut bench = Bench::live();
-        for step in LIVE_SHOWN {
-            bench.take(*step);
+        let mut newer = picture();
+        newer.pixels.fill(100);
+        let new_png = encode_png(&newer).unwrap();
+        let old_png = encode_png(&picture()).unwrap();
+        for (old_seq, old_bytes, freezes_meanwhile) in [
+            (1, old_png.clone(), false),
+            (1, old_png, true),
+            (9, b"broken".to_vec(), false),
+            (9, b"broken".to_vec(), true),
+        ] {
+            let (woken, wakes) = mpsc::channel();
+            let (release, held) = mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let mut bench = Bench::new(
+                false,
+                Arc::new(move || {
+                    let _ = woken.send(());
+                    let _ = held.lock().unwrap().recv();
+                }),
+            );
+            bench.receive(None);
+            let pos = bench.at(150.0, 60.0);
+            let shown = |bench: &Bench| bench.preview.display.picture.as_ref().unwrap().meta.seq;
+            bench.preview.display.picture.as_mut().unwrap().meta.seq = 0;
+
+            bench.preview.frame(meta(old_seq, None), old_bytes);
+            wakes.recv_timeout(LONGEST_WAIT).unwrap();
+            assert_eq!(inputs(&bench.click(pos)).len(), 2);
+            bench.preview.frame(meta(1, None), new_png.clone());
+            let trouble = bench.preview.trouble.clone();
+            assert_eq!(bench.woken(), []);
+            assert_eq!(bench.preview.trouble, trouble);
+            bench.settle();
+            assert_eq!(bench.click(pos), []);
+            assert_eq!(shown(&bench), 0);
+            if freezes_meanwhile {
+                bench.name_picture(2);
+                bench.view().frozen = None;
+                bench.settle();
+            }
+
+            let taken = loop {
+                release.send(()).unwrap();
+                wakes.recv_timeout(LONGEST_WAIT).unwrap();
+                let actions = bench.woken();
+                if !actions.is_empty() {
+                    break actions;
+                }
+            };
+            assert_eq!(taken, [Action::FrameTaken(1)]);
+            assert_eq!(shown(&bench), 1);
+            bench.settle();
+            let clicks = if freezes_meanwhile { 0 } else { 2 };
+            assert_eq!(bench.click(pos).len(), clicks, "{old_seq}");
+            drop(release);
+            assert_eq!(bench.woken(), []);
         }
-        bench.arrive(None);
-        let old = bench.arrived.clone().unwrap();
-        assert_eq!(bench.preview.display.takes, Takes::Input);
-        bench.last_seq = 0;
-        bench.arrive(None);
-        assert_eq!(bench.preview.display.takes, Takes::Nothing);
-        bench.preview.receive(Ok((old, picture())));
-        assert_eq!(bench.preview.display.takes, Takes::Nothing);
-        bench.take(Step::Decoded);
-        assert_eq!(bench.preview.display.takes, Takes::Input);
+    }
+
+    #[test]
+    fn a_frame_of_a_lost_connection_is_not_taken_from_the_next_one() {
+        let mut bench = Bench::live();
+        let png = encode_png(&picture()).unwrap();
+        for lost in [Some("終了しました".to_owned()), None] {
+            bench.preview.frame(meta(7, None), png.clone());
+            (bench.state.view, bench.state.lost) = (None, lost);
+            assert_eq!(bench.woken(), []);
+            assert!(bench.preview.display.undecoded.is_none());
+            (bench.state.view, bench.state.lost) = (Some(view()), None);
+            assert_eq!(bench.woken(), []);
+            assert!(bench.preview.display.picture.is_none());
+        }
     }
 
     #[test]

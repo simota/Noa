@@ -241,7 +241,7 @@ pub(super) struct State {
     pub(super) load: Load,
     pub(super) can_go_back: bool,
     pub(super) can_go_forward: bool,
-    viewport: Viewport,
+    pub(super) viewport: Viewport,
     pub(super) frozen: Option<FrozenFrame>,
     feedback: Feedback,
     pub(super) recorder: Recorder,
@@ -672,7 +672,7 @@ impl Worker {
         };
         self.state.phase = Phase::Ready;
         self.state.browser = Some(live.product.clone());
-        live.page.set_viewport(self.state.viewport, None);
+        live.page.keep_viewport(&mut self.state);
         live.page.follow_watchers(&self.state);
         let last_address = self.state.url.clone();
         if !last_address.is_empty() {
@@ -828,10 +828,10 @@ impl Worker {
             Request::Open { url, viewport } => return self.open(&url, viewport, answer),
             Request::SetViewport { viewport } => match checked_viewport(viewport) {
                 Ok(viewport) => {
-                    self.state.viewport = viewport;
                     if let Some(live) = &mut self.live {
                         return live.page.set_viewport(viewport, Some(answer));
                     }
+                    self.state.viewport = viewport;
                     Ok(Reply::Done)
                 }
                 Err(error) => Err(error),
@@ -875,12 +875,14 @@ impl Worker {
         if matches!(self.state.phase, Phase::NoBrowser { .. }) {
             return reply(answer, Err(not_ready(&self.state.phase)));
         }
+        if let Some(live) = &mut self.live {
+            if let Some(viewport) = viewport {
+                live.page.set_viewport(viewport, None);
+            }
+            return live.page.open(&mut self.state, url, Some(answer));
+        }
         if let Some(viewport) = viewport {
             self.state.viewport = viewport;
-        }
-        if let Some(live) = &mut self.live {
-            live.page.set_viewport(self.state.viewport, None);
-            return live.page.open(&mut self.state, url, Some(answer));
         }
         self.state.url = url;
         self.state.load = Load::Loading;
@@ -1351,7 +1353,7 @@ mod tests {
     use super::*;
     use crate::model::Target;
     use crate::outbox::Outgoing;
-    use crate::testkit::{FakeLauncher, scratch};
+    use crate::testkit::{FakeBrowser, FakeLauncher, scratch};
 
     fn region(x: f64, y: f64, width: f64, height: f64) -> MarkRequest {
         MarkRequest::Region(CssRect {
@@ -1792,6 +1794,99 @@ mod tests {
         });
         assert_eq!(calls, []);
         assert_eq!(stage.view().viewport, Viewport::DESKTOP);
+    }
+
+    fn metrics(browser: &FakeBrowser) -> Vec<u64> {
+        browser
+            .cdp
+            .calls_of("Emulation.setDeviceMetricsOverride")
+            .iter()
+            .map(|call| call.params["width"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn refuse_the_next_viewport(browser: &FakeBrowser) {
+        browser.cdp.answer_once(
+            "Emulation.setDeviceMetricsOverride",
+            Err(Error::new(ErrorCode::Unavailable, "not supported")),
+        );
+    }
+
+    #[test]
+    fn a_viewport_the_browser_refuses_is_not_shown_and_is_asked_for_again() {
+        let stage = Stage::opened();
+        let viewport = Viewport::MOBILE;
+        let open = |viewport| {
+            stage.ask(Request::Open {
+                url: HOME.into(),
+                viewport,
+            })
+        };
+        refuse_the_next_viewport(&stage.browser);
+        assert_eq!(
+            code(stage.ask(Request::SetViewport { viewport })),
+            ErrorCode::Unavailable
+        );
+        assert_eq!(stage.view().viewport, Viewport::DESKTOP);
+
+        refuse_the_next_viewport(&stage.browser);
+        let Ok(Reply::Session(view)) = open(Some(viewport)) else {
+            panic!("no session")
+        };
+        assert_eq!(view.viewport, Viewport::DESKTOP);
+        assert!(stage.notices().iter().any(|n| n.contains("not supported")));
+
+        open(Some(viewport)).unwrap();
+        assert_eq!(stage.view().viewport, viewport);
+        open(Some(viewport)).unwrap();
+        open(None).unwrap();
+        assert_eq!(metrics(&stage.browser), [1280, 390, 390, 390]);
+    }
+
+    #[test]
+    fn a_viewport_is_shown_once_the_browser_has_taken_it() {
+        let stage = Stage::opened();
+        let method = "Emulation.setDeviceMetricsOverride";
+        stage.browser.cdp.hold(method);
+        let viewport = Viewport::MOBILE;
+        let resized = stage.later(Request::SetViewport { viewport });
+        stage.wait_for_calls(method, 2);
+        stage.settle();
+        assert_eq!(stage.view().viewport, Viewport::DESKTOP);
+        assert!(resized.try_recv().is_err());
+        stage.browser.cdp.release(method);
+        wait_for(&resized).unwrap();
+        assert_eq!(stage.view().viewport, viewport);
+    }
+
+    #[test]
+    fn a_viewport_chosen_while_the_browser_starts_is_shown_only_if_it_is_taken() {
+        for (is_taken, shown) in [(true, Viewport::TABLET), (false, Viewport::DESKTOP)] {
+            let launcher = FakeLauncher::new();
+            let browser = launcher.add();
+            show_a_page(&browser);
+            browser.cdp.hold("Target.getTargets");
+            let stage = Stage::raise(launcher, browser, Setting::default());
+            stage.wait_for_calls("Target.getTargets", 1);
+            let viewport = Viewport::TABLET;
+            stage.ask(Request::SetViewport { viewport }).unwrap();
+            let answered = std::sync::atomic::AtomicBool::new(false);
+            stage
+                .browser
+                .cdp
+                .answer_with("Emulation.setDeviceMetricsOverride", move |_| {
+                    if answered.swap(true, Ordering::Relaxed) && !is_taken {
+                        Err(Error::new(ErrorCode::Unavailable, "not supported"))
+                    } else {
+                        Ok(json!({}))
+                    }
+                });
+            stage.browser.cdp.release("Target.getTargets");
+            stage.until(|view| view.phase == Phase::Ready);
+            stage.settle();
+            assert_eq!(stage.view().viewport, shown);
+            assert_eq!(metrics(&stage.browser), [1280, 820]);
+        }
     }
 
     #[test]

@@ -138,6 +138,7 @@ enum Then {
     CaptureAll,
     Captured,
     Picture(u64, PicturePart),
+    Resized(Viewport),
 }
 
 struct Step {
@@ -198,7 +199,7 @@ pub(super) struct Page {
     history: HistoryView,
     freezing: Option<Freezing>,
     casting: bool,
-    viewport: Viewport,
+    asked_viewport: Viewport,
 }
 
 fn guards() -> [(&'static str, Value); 2] {
@@ -328,7 +329,7 @@ impl Page {
                 history: HistoryView::default(),
                 freezing: None,
                 casting: false,
-                viewport,
+                asked_viewport: viewport,
             }),
             Err(error) => Err(Unprepared { cdp, error }),
         }
@@ -514,18 +515,49 @@ impl Page {
     }
 
     pub(super) fn set_viewport(&mut self, viewport: Viewport, answer: Option<Answers>) {
-        if self.viewport == viewport && answer.is_none() {
+        if self.asked_viewport == viewport && answer.is_none() {
             return;
         }
-        self.viewport = viewport;
+        self.asked_viewport = viewport;
         let job = self.begin(answer, true, WhenLate::Unknown);
         self.send(
             "Emulation.setDeviceMetricsOverride",
             metrics_of(viewport),
             Some(job),
-            Then::Nothing,
+            Then::Resized(viewport),
         );
         self.settle(job);
+    }
+
+    pub(super) fn keep_viewport(&mut self, state: &mut State) {
+        let wanted = std::mem::replace(&mut state.viewport, self.asked_viewport);
+        self.set_viewport(wanted, None);
+    }
+
+    fn on_resized(
+        &mut self,
+        state: &mut State,
+        job: u64,
+        viewport: Viewport,
+        answer: Result<Value>,
+    ) {
+        let Err(error) = answer else {
+            state.viewport = viewport;
+            return;
+        };
+        if self.asked_viewport == viewport {
+            self.asked_viewport = state.viewport;
+        }
+        let error = keeping_cause(
+            error,
+            ErrorCode::Unavailable,
+            "表示サイズを変更できませんでした",
+        );
+        if self.is_wanted(job) {
+            self.finish(job, Err(error));
+        } else {
+            state.recorder.note(Level::Error, &error.message);
+        }
     }
 
     fn walk(&mut self, step: HistoryStep, answer: Answers) -> u64 {
@@ -781,7 +813,7 @@ impl Page {
                 taking.page_scale = positive(&answer["cssVisualViewport"]["scale"]).unwrap_or(1.0);
             }
             PicturePart::Captured => {
-                let css_scale = f64::from(self.viewport.scale) * taking.page_scale;
+                let css_scale = f64::from(state.viewport.scale) * taking.page_scale;
                 match picture_in(&answer)
                     .and_then(|picture| self.store_frozen(state, picture, css_scale))
                 {
@@ -803,7 +835,7 @@ impl Page {
             id,
             url: shown_url(&state.url),
             title: state.title.clone(),
-            viewport: self.viewport,
+            viewport: state.viewport,
             css_width: f64::from(picture.width) / css_scale,
             css_height: f64::from(picture.height) / css_scale,
             path,
@@ -894,6 +926,7 @@ impl Page {
             (Then::Navigated(navigation), Some(job)) => {
                 self.on_navigated(state, job, navigation, answer);
             }
+            (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
             (then, Some(job)) => match answer {
                 Ok(answer) if self.is_wanted(job) => self.go_on(state, job, then, &answer),
                 Ok(_) => {}
@@ -929,10 +962,10 @@ impl Page {
             Then::Insert { text, submit } => self.insert(job, text, submit),
             Then::CaptureAll => {
                 let size = &answer["cssContentSize"];
-                let width = positive(&size["width"]).unwrap_or(self.viewport.width.into());
-                let height = positive(&size["height"]).unwrap_or(self.viewport.height.into());
+                let width = positive(&size["width"]).unwrap_or(state.viewport.width.into());
+                let height = positive(&size["height"]).unwrap_or(state.viewport.height.into());
                 let page_scale = positive(&answer["cssVisualViewport"]["scale"]).unwrap_or(1.0);
-                let pixels = width.max(height) * f64::from(self.viewport.scale) * page_scale;
+                let pixels = width.max(height) * f64::from(state.viewport.scale) * page_scale;
                 let params = json!({
                     "format": "png",
                     "captureBeyondViewport": true,
@@ -965,7 +998,8 @@ impl Page {
             | Then::Guarded(_)
             | Then::ShowHistory
             | Then::Navigated(_)
-            | Then::Picture(..) => {}
+            | Then::Picture(..)
+            | Then::Resized(_) => {}
         }
     }
 

@@ -1152,6 +1152,21 @@ pub(super) mod stage {
         bytes
     }
 
+    pub fn state_of(identity: &str) -> State {
+        let config = Config {
+            identity: identity.into(),
+            file_root: None,
+            state: identity.into(),
+            browser: None,
+            lease: SOON,
+        };
+        State::new(&config, identity.into())
+    }
+
+    pub fn loader_of(url: &str) -> String {
+        format!("loader of {url}")
+    }
+
     pub fn show_a_page(browser: &FakeBrowser) {
         let cdp = &browser.cdp;
         cdp.answer(
@@ -1159,10 +1174,10 @@ pub(super) mod stage {
             Ok(json!({"targetInfos": [{"type": "service_worker", "targetId": "w"}, {"type": "page", "targetId": "main"}]})),
         );
         cdp.answer("Target.attachToTarget", Ok(json!({"sessionId": "page"})));
-        cdp.answer(
-            "Page.navigate",
-            Ok(json!({"frameId": "main", "loaderId": "l"})),
-        );
+        cdp.answer_with("Page.navigate", |call| {
+            let loader = loader_of(call.params["url"].as_str().unwrap());
+            Ok(json!({"frameId": "main", "loaderId": loader}))
+        });
         show_a_button(cdp);
         cdp.answer(
             "Page.captureScreenshot",
@@ -1248,7 +1263,7 @@ pub(super) mod stage {
             self.emit(
                 PAGE,
                 "Page.frameNavigated",
-                json!({"frame": {"id": "main", "url": url}}),
+                json!({"frame": {"id": "main", "loaderId": loader_of(url), "url": url}}),
             );
         }
 

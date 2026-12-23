@@ -25,6 +25,7 @@ const WAKE_INTERVAL: Duration = Duration::from_millis(50);
 const JPEG_QUALITY: u32 = 80;
 const MAX_CLICKS: u32 = 3;
 const MAX_JOBS: usize = 256;
+const MAX_COMMITS_AWAITING_AN_ANSWER: usize = 64;
 const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
 const BLANK: &str = "about:blank";
 
@@ -124,7 +125,7 @@ enum PictureStep {
 enum Then {
     Nothing,
     Guarded(String),
-    ShowHistory,
+    ShowHistory(Option<u64>),
     Navigated(u64),
     Walk(HistoryStep),
     Evaluated,
@@ -185,6 +186,98 @@ struct HistoryView {
     stale: bool,
 }
 
+#[derive(Default)]
+struct Awaited {
+    loader: Option<String>,
+    committed: VecDeque<String>,
+    newest: Option<Value>,
+}
+
+struct Navigation {
+    request: u64,
+    awaited: Option<Awaited>,
+    loading: u64,
+    is_loaded: bool,
+}
+
+impl Navigation {
+    fn of_a_loaded_page() -> Self {
+        Self {
+            request: 0,
+            awaited: None,
+            loading: 0,
+            is_loaded: true,
+        }
+    }
+
+    fn ask(&mut self) -> u64 {
+        self.request += 1;
+        self.awaited = Some(Awaited::default());
+        self.request
+    }
+
+    fn is_unanswered(&self) -> bool {
+        self.awaited.as_ref().is_some_and(|a| a.loader.is_none())
+    }
+
+    fn on_start(&mut self) {
+        self.loading += 1;
+        self.is_loaded = false;
+    }
+
+    fn on_commit(&mut self, commit: Value) -> Option<Value> {
+        self.on_start();
+        self.is_loaded = commit["type"] == "BackForwardCacheRestore";
+        let Some(awaited) = &mut self.awaited else {
+            return Some(commit);
+        };
+        if awaited.committed.len() == MAX_COMMITS_AWAITING_AN_ANSWER {
+            awaited.committed.pop_front();
+        }
+        let loader = text_of(&commit["frame"], "loaderId");
+        awaited.committed.push_back(loader.to_owned());
+        awaited.newest = Some(commit);
+        self.arrived()
+    }
+
+    fn on_answer(&mut self, loader: &str) -> Option<Value> {
+        self.awaited.as_mut()?.loader = Some(loader.to_owned());
+        self.arrived()
+    }
+
+    fn arrived(&mut self) -> Option<Value> {
+        let awaited = self.awaited.as_ref()?;
+        let loader = awaited.loader.as_ref()?;
+        if !awaited.committed.contains(loader) {
+            return None;
+        }
+        self.stop_waiting()
+    }
+
+    fn stop_waiting(&mut self) -> Option<Value> {
+        self.awaited.take()?.newest
+    }
+
+    fn on_address(&mut self, url: &str) -> bool {
+        let Some(awaited) = &mut self.awaited else {
+            return true;
+        };
+        if let Some(commit) = &mut awaited.newest {
+            commit["frame"]["url"] = json!(url);
+            commit["frame"]["urlFragment"] = Value::Null;
+        }
+        false
+    }
+
+    fn on_load(&mut self) {
+        self.is_loaded = true;
+    }
+
+    fn loaded(&self) -> Option<u64> {
+        (self.is_loaded && self.awaited.is_none()).then_some(self.loading)
+    }
+}
+
 pub(super) struct Page {
     cdp: Box<dyn Cdp>,
     limits: Limits,
@@ -198,11 +291,7 @@ pub(super) struct Page {
     waiting: VecDeque<(u64, Request)>,
     typing: Option<u64>,
     last_number: u64,
-    navigation: u64,
-    awaits_commit: bool,
-    ends_with_history: bool,
-    loader: Option<String>,
-    replaced_loader: Option<String>,
+    navigation: Navigation,
     left_for_blank: bool,
     main_request: Option<String>,
     refusal: Option<String>,
@@ -331,11 +420,7 @@ impl Page {
                 waiting: VecDeque::new(),
                 typing: None,
                 last_number: 0,
-                navigation: 0,
-                awaits_commit: false,
-                ends_with_history: false,
-                loader: None,
-                replaced_loader: None,
+                navigation: Navigation::of_a_loaded_page(),
                 left_for_blank: false,
                 main_request: None,
                 refusal: None,
@@ -594,20 +679,25 @@ impl Page {
 
     pub(super) fn open(&mut self, state: &mut State, url: String, answer: Option<Answers>) {
         self.stop_acting();
-        self.navigation += 1;
-        self.awaits_commit = true;
-        self.ends_with_history = false;
-        self.replaced_loader = self.loader.take();
         self.left_for_blank = false;
-        self.main_request = None;
-        self.refusal = None;
-        self.failure = None;
         state.load = Load::Loading;
         state.url.clone_from(&url);
         let job = self.begin(answer, true, WhenLate::ShowSession);
-        let then = Then::Navigated(self.navigation);
-        self.send("Page.navigate", json!({"url": url}), Some(job), then);
+        self.navigate(&url, Some(job));
         self.settle(job);
+    }
+
+    fn navigate(&mut self, url: &str, job: Option<u64>) {
+        self.main_request = None;
+        self.refusal = None;
+        self.failure = None;
+        let request = self.navigation.ask();
+        self.send(
+            "Page.navigate",
+            json!({"url": url}),
+            job,
+            Then::Navigated(request),
+        );
     }
 
     pub(super) fn set_viewport(&mut self, viewport: Viewport, answer: Option<Answers>) {
@@ -824,7 +914,9 @@ impl Page {
 
     fn advance_freeze(&mut self, state: &State) {
         let waits = self.freezing.as_ref().is_some_and(|f| f.taking.is_none());
-        if !waits || self.jobs.values().any(|job| job.changes_page) {
+        let is_changing =
+            self.navigation.is_unanswered() || self.jobs.values().any(|job| job.changes_page);
+        if !waits || is_changing {
             return;
         }
         let number = self.number();
@@ -1078,12 +1170,10 @@ impl Page {
         }
         match (then, job) {
             (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
-            (Then::ShowHistory, _) => self.on_history(state, answer),
+            (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
             (Then::Woken(number, step), _) => self.on_woken(state, number, step, answer),
             (Then::Picture(number, part), _) => self.on_picture(state, number, part, answer),
-            (Then::Navigated(navigation), Some(job)) => {
-                self.on_navigated(state, job, navigation, answer);
-            }
+            (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
             (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
             (then, Some(job)) => match answer {
                 Ok(answer) if self.is_wanted(job) => self.go_on(state, job, then, &answer),
@@ -1155,7 +1245,7 @@ impl Page {
             }
             Then::Nothing
             | Then::Guarded(_)
-            | Then::ShowHistory
+            | Then::ShowHistory(_)
             | Then::Navigated(_)
             | Then::Picture(..)
             | Then::Resized(_)
@@ -1199,48 +1289,73 @@ impl Page {
     fn on_navigated(
         &mut self,
         state: &mut State,
-        job: u64,
-        navigation: u64,
+        job: Option<u64>,
+        request: u64,
         answer: Result<Value>,
     ) {
-        if navigation != self.navigation {
-            return self.finish(
-                job,
-                Err(Error::new(
+        let answered = |page: &mut Self, result| {
+            if let Some(job) = job {
+                page.finish(job, result);
+            }
+        };
+        if request != self.navigation.request {
+            let error = match &state.load {
+                Load::Failed { reason } if self.left_for_blank => {
+                    Error::new(ErrorCode::LoadFailed, reason)
+                }
+                _ => Error::new(
                     ErrorCode::Conflict,
                     "別のアドレスが開かれたため、この読み込みは中止されました",
-                )),
-            );
+                ),
+            };
+            return answered(self, Err(error));
         }
-        if let Ok(answer) = &answer {
-            self.loader = answer["loaderId"].as_str().map(str::to_owned);
-        }
-        let failure = match answer {
-            Ok(answer) => match text_of(&answer, "errorText") {
-                "" => {
-                    if self.loader.is_none() {
-                        self.awaits_commit = false;
-                        self.on_loaded(state);
+        let (loader, failed) = match answer {
+            Ok(answer) => {
+                let loader = answer["loaderId"].as_str().map(str::to_owned);
+                let failed = match text_of(&answer, "errorText") {
+                    "" => None,
+                    _ if answer["isDownload"] == true => {
+                        Some("ダウンロードは許可していないため、開けませんでした".to_owned())
                     }
-                    let view = plain(Reply::Session(Box::new(state.view())));
-                    return self.finish(job, Ok(view));
-                }
-                _ if answer["isDownload"] == true => {
-                    "ダウンロードは許可していないため、開けませんでした".to_owned()
-                }
-                text => match (&self.refusal, &state.load) {
-                    (Some(refusal), _) => refusal.clone(),
-                    (None, Load::Failed { reason }) => reason.clone(),
-                    (None, _) => explained(text),
-                },
-            },
-            Err(error) => error.message,
+                    text => Some(explained(text)),
+                };
+                (loader, failed)
+            }
+            Err(error) => (None, Some(error.message)),
         };
-        self.awaits_commit = false;
+        if let Some(commit) = loader.and_then(|loader| self.navigation.on_answer(&loader)) {
+            self.show_commit(state, &commit);
+        } else if failed.is_none() && self.navigation.is_unanswered() {
+            self.stay_in_document(state);
+        }
+        let Some(failed) = failed else {
+            let view = plain(Reply::Session(Box::new(state.view())));
+            return answered(self, Ok(view));
+        };
+        let reason = match (&self.refusal, &state.load) {
+            (Some(refusal), _) => refusal.clone(),
+            (None, Load::Failed { reason }) => reason.clone(),
+            (None, _) => failed,
+        };
         state.load = Load::Failed {
-            reason: failure.clone(),
+            reason: reason.clone(),
         };
-        self.finish(job, Err(Error::new(ErrorCode::LoadFailed, failure)));
+        answered(self, Err(Error::new(ErrorCode::LoadFailed, reason)));
+        if let Some(commit) = self.navigation.stop_waiting()
+            && self.is_refused(state, &commit)
+        {
+            self.show_commit(state, &commit);
+        }
+    }
+
+    fn stay_in_document(&mut self, state: &mut State) {
+        let url = state.url.clone();
+        if let Some(commit) = self.navigation.stop_waiting() {
+            self.show_commit(state, &commit);
+            state.url = url;
+        }
+        self.show_history();
     }
 
     fn show_history(&mut self) {
@@ -1253,11 +1368,11 @@ impl Page {
             "Page.getNavigationHistory",
             json!({}),
             None,
-            Then::ShowHistory,
+            Then::ShowHistory(self.navigation.loaded()),
         );
     }
 
-    fn on_history(&mut self, state: &mut State, answer: Result<Value>) {
+    fn on_history(&mut self, state: &mut State, loaded: Option<u64>, answer: Result<Value>) {
         self.history.asked = false;
         if let Ok(history) = answer {
             let open = |entry: &Value| {
@@ -1271,10 +1386,12 @@ impl Page {
                 state.title = shown_title(text_of(current, "title"));
             }
         }
+        let is_loaded = loaded.is_some() && loaded == self.navigation.loaded();
+        if is_loaded && state.load == Load::Loading {
+            state.load = Load::Loaded;
+        }
         if std::mem::take(&mut self.history.stale) {
             self.show_history();
-        } else if std::mem::take(&mut self.ends_with_history) && state.load == Load::Loading {
-            state.load = Load::Loaded;
         }
     }
 
@@ -1348,12 +1465,15 @@ impl Page {
             }
             "Page.navigatedWithinDocument" if of_main_frame => {
                 let url = text_of(params, "url");
-                if policy::check(url, state.file_root.as_deref()).is_ok() {
+                if self.navigation.on_address(url)
+                    && policy::check(url, state.file_root.as_deref()).is_ok()
+                {
                     state.url = url.to_owned();
                 }
                 self.show_history();
             }
             "Page.frameStartedLoading" if of_main_frame && !self.left_for_blank => {
+                self.navigation.on_start();
                 state.load = Load::Loading;
             }
             "Page.loadEventFired" => self.on_loaded(state),
@@ -1374,8 +1494,8 @@ impl Page {
     }
 
     fn on_loaded(&mut self, state: &mut State) {
-        if state.load == Load::Loading && !self.awaits_commit {
-            self.ends_with_history = true;
+        self.navigation.on_load();
+        if state.load == Load::Loading && self.navigation.loaded().is_some() {
             self.show_history();
         }
     }
@@ -1383,17 +1503,23 @@ impl Page {
     fn on_commit(&mut self, state: &mut State, params: &Value) {
         self.stop_acting();
         self.typing = None;
-        let frame = &params["frame"];
-        self.main_frame = text_of(frame, "id").to_owned();
-        let url = format!("{}{}", text_of(frame, "url"), text_of(frame, "urlFragment"));
-        let loader = frame["loaderId"].as_str();
-        let replaced = loader.is_some() && loader == self.replaced_loader.as_deref();
-        if self.awaits_commit && (replaced || is_blank(&url)) {
-            return;
-        }
-        self.awaits_commit = false;
-        self.ends_with_history = false;
+        text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.release(state, "ページが別のアドレスへ移動しました");
+        if let Some(commit) = self.navigation.on_commit(params.clone()) {
+            self.show_commit(state, &commit);
+        }
+    }
+
+    fn is_refused(&self, state: &State, commit: &Value) -> bool {
+        let (frame, url) = (&commit["frame"], committed_url(commit));
+        text_of(frame, "unreachableUrl").is_empty()
+            && !is_blank(&url)
+            && policy::check(&url, state.file_root.as_deref()).is_err()
+    }
+
+    fn show_commit(&mut self, state: &mut State, params: &Value) {
+        let frame = &params["frame"];
+        let url = committed_url(params);
         let unreachable = text_of(frame, "unreachableUrl");
         let failure = self.refusal.take().or(self.failure.take());
         if !unreachable.is_empty() {
@@ -1421,7 +1547,6 @@ impl Page {
                     state.url = url;
                     state.title.clear();
                     state.load = Load::Loading;
-                    self.ends_with_history = params["type"] == "BackForwardCacheRestore";
                 }
                 Err(refusal) => {
                     let scheme = url.split(':').next().unwrap_or_default();
@@ -1442,19 +1567,15 @@ impl Page {
 
     fn leave(&mut self, state: &mut State, reason: &str) {
         self.release(state, reason);
-        self.left_for_blank = true;
         state.load = Load::Failed {
             reason: reason.to_owned(),
         };
         state.recorder.note(Level::Error, reason);
-        let job = self.begin(None, true, WhenLate::Unknown);
-        self.send(
-            "Page.navigate",
-            json!({"url": BLANK}),
-            Some(job),
-            Then::Nothing,
-        );
-        self.settle(job);
+        let is_on_its_way =
+            std::mem::replace(&mut self.left_for_blank, true) && self.navigation.is_unanswered();
+        if !is_on_its_way {
+            self.navigate(BLANK, None);
+        }
     }
 
     fn on_paused(&mut self, state: &mut State, from: Option<&str>, params: &Value) {
@@ -1583,6 +1704,11 @@ impl Page {
 fn is_blank(url: &str) -> bool {
     url.strip_prefix(BLANK)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '?']))
+}
+
+fn committed_url(commit: &Value) -> String {
+    let frame = &commit["frame"];
+    format!("{}{}", text_of(frame, "url"), text_of(frame, "urlFragment"))
 }
 
 fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<()> {
@@ -1880,7 +2006,7 @@ mod tests {
     use super::super::host::stage::*;
     use super::*;
     use crate::browser::{Launched, Launcher};
-    use crate::model::{CssRect, Phase};
+    use crate::model::{CssRect, Phase, SessionView};
     use crate::outbox::{Outbox, Outgoing};
     use crate::session::{Origin, Session as _};
     use crate::testkit::{Call, FakeBrowser, FakeCdp, scratch};
@@ -2638,6 +2764,324 @@ mod tests {
         stage.commit(HOME);
         stage.emit(PAGE, "Page.loadEventFired", json!({}));
         stage.until(|view| view.load == Load::Loaded);
+    }
+
+    #[test]
+    fn an_older_page_that_loads_first_does_not_finish_a_newer_open() {
+        let (first, second) = (
+            "http://localhost:3000/first",
+            "http://localhost:3000/second",
+        );
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Page.navigate");
+        let older = stage.later(open(first));
+        let newer = stage.later(open(second));
+        stage.wait_for_calls("Page.navigate", 3);
+        stage.commit(first);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+        let is_loading = |view: &SessionView| view.url == second && view.load == Load::Loading;
+        assert!(is_loading(&stage.view()), "{:?}", stage.view());
+        stage.browser.cdp.release("Page.navigate");
+        assert_eq!(wait_for(&older).unwrap_err().code, ErrorCode::Conflict);
+        let Reply::Session(replied) = wait_for(&newer).unwrap().reply else {
+            panic!("no session")
+        };
+        assert!(is_loading(&replied), "{replied:?}");
+        stage.settle();
+        assert!(is_loading(&stage.view()), "{:?}", stage.view());
+        stage.commit(second);
+        stage.settle();
+        assert!(is_loading(&stage.view()), "{:?}", stage.view());
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        assert_eq!(stage.until(|view| view.load == Load::Loaded).url, second);
+    }
+
+    struct Bench {
+        page: Page,
+        state: State,
+        cdp: FakeCdp,
+        histories_answered: usize,
+        shown: &'static str,
+    }
+
+    const FIRST: &str = "http://localhost:3000/first";
+    const SECOND: &str = "http://localhost:3000/second";
+    const BLOB: &str = "blob:http://localhost:3000/1";
+
+    impl Bench {
+        fn new() -> Self {
+            let browser = FakeBrowser::default();
+            show_a_page(&browser);
+            for method in ["Page.navigate", "Page.getNavigationHistory"] {
+                browser.cdp.hold(method);
+            }
+            let cdp = Box::new(browser.cdp.clone());
+            let Ok(page) = Page::attach(cdp, Viewport::DESKTOP, Limits::default()) else {
+                panic!("the page is not attached")
+            };
+            Self {
+                page,
+                state: state_of("/repo"),
+                cdp: browser.cdp,
+                histories_answered: 0,
+                shown: BLANK,
+            }
+        }
+
+        fn open(&mut self, url: &str) -> mpsc::Receiver<Result<Answer>> {
+            let (answer, answered) = mpsc::channel();
+            self.page
+                .open(&mut self.state, url.to_owned(), Some(answer));
+            answered
+        }
+
+        fn navigated(&mut self, number: usize, answer: Value) {
+            let call = &self.cdp.calls_of("Page.navigate")[number];
+            self.page.on_answer(&mut self.state, call.id, Ok(answer));
+        }
+
+        fn emit(&mut self, method: &str, params: Value) {
+            let event = CdpEvent {
+                session: PAGE.map(str::to_owned),
+                method: method.to_owned(),
+                params,
+            };
+            assert_eq!(self.page.on_event(&mut self.state, &event), None);
+        }
+
+        fn commit(&mut self, url: &'static str) {
+            self.shown = url;
+            self.emit(
+                "Page.frameNavigated",
+                json!({"frame": {"id": "main", "loaderId": loader_of(url), "url": url}}),
+            );
+        }
+
+        fn load(&mut self) {
+            self.emit("Page.loadEventFired", json!({}));
+        }
+
+        fn answer_a_history(&mut self) -> bool {
+            let asked = self.cdp.calls_of("Page.getNavigationHistory");
+            let Some(call) = asked.get(self.histories_answered) else {
+                return false;
+            };
+            self.histories_answered += 1;
+            let entry = json!({"id": 1, "url": self.shown, "title": self.shown});
+            let history = json!({"currentIndex": 0, "entries": [entry]});
+            self.page.on_answer(&mut self.state, call.id, Ok(history));
+            true
+        }
+
+        fn settle(&mut self) {
+            while self.answer_a_history() {}
+        }
+
+        fn shows(&self) -> (&str, &Load) {
+            (&self.state.url, &self.state.load)
+        }
+
+        fn left_for_blank(&self) -> usize {
+            let mut calls = self.cdp.calls_of("Page.navigate");
+            calls.retain(|call| call.params["url"] == BLANK);
+            calls.len()
+        }
+    }
+
+    fn orders(left: &mut [usize], order: &mut Vec<usize>, look: &mut impl FnMut(&[usize])) {
+        if left.iter().all(|&count| count == 0) {
+            return look(order);
+        }
+        for track in 0..left.len() {
+            if left[track] > 0 {
+                left[track] -= 1;
+                order.push(track);
+                orders(left, order, look);
+                order.pop();
+                left[track] += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn in_every_order_only_its_own_page_finishes_an_open() {
+        let aborted = json!({"loaderId": loader_of(FIRST), "errorText": "net::ERR_ABORTED"});
+        let committed = json!({"loaderId": loader_of(FIRST)});
+        let mut tried = 0;
+        orders(&mut [1, 1, 4, 3], &mut Vec::new(), &mut |order| {
+            for first_answer in [&aborted, &committed] {
+                tried += 1;
+                let mut bench = Bench::new();
+                let (older, newer) = (bench.open(FIRST), bench.open(SECOND));
+                let mut happened = 0;
+                for &track in order {
+                    match (track, happened) {
+                        (0, _) => bench.navigated(0, first_answer.clone()),
+                        (1, _) => bench.navigated(1, json!({"loaderId": loader_of(SECOND)})),
+                        (2, 0) => bench.commit(FIRST),
+                        (2, 2) => bench.commit(SECOND),
+                        (2, _) => bench.load(),
+                        _ => {
+                            bench.answer_a_history();
+                        }
+                    }
+                    happened += usize::from(track == 2);
+                    let (url, load) = bench.shows();
+                    assert_eq!(url, SECOND, "{order:?}");
+                    assert!(happened == 4 || *load == Load::Loading, "{order:?}");
+                    if let Ok(replied) = newer.try_recv() {
+                        let Reply::Session(view) = replied.unwrap().reply else {
+                            panic!("no session")
+                        };
+                        assert_eq!(view.url, SECOND, "{order:?}");
+                        assert!(happened == 4 || view.load == Load::Loading, "{order:?}");
+                    }
+                }
+                bench.settle();
+                assert_eq!(bench.shows(), (SECOND, &Load::Loaded), "{order:?}");
+                assert_eq!(bench.state.title, SECOND, "{order:?}");
+                let replied = older.try_recv().unwrap();
+                assert_eq!(replied.unwrap_err().code, ErrorCode::Conflict);
+            }
+        });
+        assert_eq!(tried, 2 * 2520);
+    }
+
+    #[test]
+    fn only_a_history_asked_after_the_load_of_the_page_shown_ends_its_load() {
+        let loading_first = |bench: &Bench| bench.shows() == (FIRST, &Load::Loading);
+        let mut bench = Bench::new();
+        drop(bench.open(FIRST));
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        bench.commit(FIRST);
+        bench.load();
+        assert!(bench.answer_a_history());
+        assert!(loading_first(&bench), "asked before the load");
+
+        bench.emit("Page.frameStartedLoading", json!({"frameId": "main"}));
+        assert!(bench.answer_a_history());
+        assert!(loading_first(&bench), "asked before the page began again");
+        bench.emit("Page.frameStoppedLoading", json!({"frameId": "main"}));
+        bench.commit(SECOND);
+        assert!(bench.answer_a_history());
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
+    }
+
+    #[test]
+    fn a_page_that_moves_on_before_its_open_is_answered_is_shown() {
+        let mut bench = Bench::new();
+        let opened = bench.open(FIRST);
+        bench.commit(FIRST);
+        bench.load();
+        bench.commit(SECOND);
+        bench.settle();
+        assert_eq!(bench.shows(), (FIRST, &Load::Loading));
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        assert!(opened.try_recv().unwrap().is_ok());
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
+    }
+
+    #[test]
+    fn an_open_within_the_page_ends_with_the_load_of_that_page() {
+        let part = "http://localhost:3000/first#part";
+        for is_loaded_before in [true, false] {
+            let mut bench = Bench::new();
+            drop(bench.open(FIRST));
+            bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+            bench.commit(FIRST);
+            if is_loaded_before {
+                bench.load();
+                bench.settle();
+            }
+            drop(bench.open(part));
+            bench.emit(
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "main", "url": part}),
+            );
+            bench.navigated(1, json!({"frameId": "main"}));
+            bench.settle();
+            let expected = if is_loaded_before {
+                Load::Loaded
+            } else {
+                Load::Loading
+            };
+            assert_eq!(bench.shows(), (part, &expected));
+            bench.load();
+            bench.settle();
+            assert_eq!(bench.shows(), (part, &Load::Loaded));
+        }
+    }
+
+    #[test]
+    fn an_older_page_changes_nothing_when_a_newer_open_fails() {
+        let refused = json!({"loaderId": loader_of(SECOND), "errorText": "net::ERR_ABORTED"});
+        for (older, blanked) in [(FIRST, 0), (BLOB, 1)] {
+            let mut bench = Bench::new();
+            drop(bench.open(FIRST));
+            let newer = bench.open(SECOND);
+            bench.commit(older);
+            bench.load();
+            bench.settle();
+            assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+            assert_eq!(bench.left_for_blank(), 0);
+            bench.navigated(1, refused.clone());
+            let error = newer.try_recv().unwrap().unwrap_err();
+            assert_eq!(error.code, ErrorCode::LoadFailed);
+            assert!(error.message.contains("ERR_ABORTED"), "{error}");
+            bench.settle();
+            assert_eq!(bench.left_for_blank(), blanked);
+            let (url, load) = bench.shows();
+            assert_eq!(url, SECOND);
+            assert!(
+                matches!(load, Load::Failed { reason } if reason.contains("blob:") == (blanked == 1)),
+                "{load:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reason_for_leaving_a_page_outlasts_what_that_page_still_reports() {
+        let mut bench = Bench::new();
+        let opened = bench.open(FIRST);
+        bench.emit("Target.attachedToTarget", child("inner", "frame-1"));
+        let guard = bench.cdp.calls_of("Fetch.enable").pop().unwrap();
+        let refused = Err(unavailable("not supported"));
+        bench.page.on_answer(&mut bench.state, guard.id, refused);
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        let error = opened.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::LoadFailed);
+        bench.commit(FIRST);
+        bench.load();
+        bench.navigated(1, json!({"loaderId": loader_of(BLANK)}));
+        bench.commit(BLANK);
+        bench.load();
+        bench.settle();
+        let reason = error.message;
+        assert_eq!(bench.shows(), (FIRST, &Load::Failed { reason }));
+        assert_eq!(bench.left_for_blank(), 1);
+    }
+
+    #[test]
+    fn a_freeze_waits_until_the_page_that_is_left_is_gone() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Page.navigate");
+        stage.commit(BLOB);
+        stage.wait_for_calls("Page.navigate", 2);
+        let freeze = stage.later(Request::Freeze);
+        stage.settle();
+        assert_eq!(lifecycle(&stage), [""; 0]);
+        assert!(freeze.try_recv().is_err());
+        stage.browser.cdp.release("Page.navigate");
+        wait_for(&freeze).unwrap();
+        assert_eq!(lifecycle(&stage), ["frozen"]);
     }
 
     #[test]

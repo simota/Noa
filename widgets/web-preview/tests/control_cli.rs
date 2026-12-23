@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -169,16 +170,20 @@ impl Place {
             .join(format!("{}.sock", paths::key_of(&identity)))
     }
 
+    fn variables(&self) -> [(&'static str, PathBuf); 2] {
+        let directory = self.directory.path();
+        [
+            ("NOA_WEB_PREVIEW_RUNTIME_DIR", directory.into()),
+            ("NOA_WEB_PREVIEW_STATE_DIR", directory.join("state")),
+        ]
+    }
+
     fn command(&self, line: &[&str]) -> Command {
         let mut command = Command::new(CONTROL);
         command
             .args(line)
             .current_dir(&self.repo)
-            .env("NOA_WEB_PREVIEW_RUNTIME_DIR", self.directory.path())
-            .env(
-                "NOA_WEB_PREVIEW_STATE_DIR",
-                self.directory.path().join("state"),
-            )
+            .envs(self.variables())
             .stdin(Stdio::null());
         command
     }
@@ -505,6 +510,18 @@ fn a_screenshot_is_a_path_and_never_replaces_a_file() {
         Request::Screenshot { full_page: false }
     );
 
+    let line = ["screenshot", "--out", "open umask.png"].as_slice();
+    let mut without_a_mask = Command::new("sh");
+    without_a_mask
+        .args(["-c", "umask 0; exec \"$0\" \"$@\"", CONTROL])
+        .args(line)
+        .current_dir(&preview.place.repo)
+        .envs(preview.place.variables());
+    succeeded(line, without_a_mask.output().unwrap());
+    let picture = std::fs::metadata(preview.place.repo.join("open umask.png")).unwrap();
+    assert_eq!(picture.permissions().mode() & 0o777, 0o600);
+
+    let line = ["screenshot", "--out", "copy.png"].as_slice();
     std::fs::write(&copy, b"kept").unwrap();
     let error = failed(line, preview.place.run(line), 1);
     assert_eq!(error["code"], "storage");

@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use super::Answer;
 use super::devtools::{shown_exception, shown_title, shown_url, text_of};
 use super::host::State;
-use super::inspect::{self, Look, keeping_cause};
+use super::inspect::{self, Command, Inquiry, Scrolled, Turn, keeping_cause};
 use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
-use crate::model::{ElementInfo, FrozenFrame, ImageFormat, Level, Load, Target, Viewport};
+use crate::model::{ElementInfo, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport};
 use crate::wire::{Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot};
 use crate::{policy, redact};
 
@@ -128,7 +128,7 @@ enum PictureStep {
     Hidden,
     Frozen,
     Measured,
-    Captured { page_scale: f64 },
+    Captured { page_scale: f64, scrolled: Scrolled },
 }
 
 enum Then {
@@ -151,6 +151,7 @@ enum Then {
     CaptureAll,
     Captured,
     Picture(PictureStep),
+    Look,
     Resized(Viewport),
     Woken(u64, WakeStep),
 }
@@ -165,6 +166,23 @@ struct Freezing {
     until: Instant,
     job: u64,
     is_taking: bool,
+}
+
+pub(super) enum Purpose {
+    Description,
+    Annotation { frame: u64, comment: String },
+}
+
+struct Look {
+    job: u64,
+    target: Target,
+    purpose: Purpose,
+}
+
+struct Looking {
+    job: u64,
+    inquiry: Inquiry<ElementInfo>,
+    purpose: Purpose,
 }
 
 enum WakeStep {
@@ -301,6 +319,9 @@ pub(super) struct Page {
     waiting: VecDeque<(u64, Request)>,
     typing: Option<u64>,
     last_number: u64,
+    looks: VecDeque<Look>,
+    looking: Option<Looking>,
+    scrolled_in_picture: Option<Scrolled>,
     navigation: Navigation,
     left_for_blank: bool,
     main_request: Option<String>,
@@ -430,6 +451,9 @@ impl Page {
                 waiting: VecDeque::new(),
                 typing: None,
                 last_number: 0,
+                looks: VecDeque::new(),
+                looking: None,
+                scrolled_in_picture: None,
                 navigation: Navigation::of_a_loaded_page(),
                 left_for_blank: false,
                 main_request: None,
@@ -569,11 +593,7 @@ impl Page {
                 return self.open(state, last_address, None, Some(answer));
             }
             Request::Inspect { target } => {
-                let element = self.inspect(&target);
-                return reply(
-                    answer,
-                    element.map(|element| plain(Reply::Element(Box::new(element)))),
-                );
+                return self.look(state, target, Purpose::Description, answer);
             }
             _ => {}
         }
@@ -613,7 +633,26 @@ impl Page {
                 .values()
                 .any(|job| job.may_move_focus && job.answer.is_some())
         };
-        is_typing || matches!(request, Request::Type { .. }) && may_lose_focus()
+        let looks_up_an_element = matches!(
+            request,
+            Request::Click {
+                target: Target::Selector(_),
+                ..
+            } | Request::Type {
+                target: Some(_),
+                ..
+            }
+        );
+        is_typing
+            || matches!(request, Request::Type { .. }) && may_lose_focus()
+            || looks_up_an_element && self.is_using_nodes()
+    }
+
+    fn is_using_nodes(&self) -> bool {
+        let is_clicking = |step: &Step| {
+            matches!(step.then, Then::Click { .. }) && step.job.is_some_and(|j| self.is_wanted(j))
+        };
+        self.looking.is_some() || self.steps.values().any(is_clicking)
     }
 
     fn start_waiting(&mut self) {
@@ -693,8 +732,102 @@ impl Page {
         }
     }
 
-    pub(super) fn inspect(&mut self, target: &Target) -> Result<ElementInfo> {
-        inspect::inspect(self.cdp.as_mut(), &self.session, target)
+    pub(super) fn look(
+        &mut self,
+        state: &mut State,
+        target: Target,
+        purpose: Purpose,
+        answer: Answers,
+    ) {
+        let place = match self.reserve() {
+            Ok([place]) => place,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        let job = self.begin(place, Some(answer), false, WhenLate::NotStarted);
+        self.looks.push_back(Look {
+            job,
+            target,
+            purpose,
+        });
+        self.start_looking(state);
+    }
+
+    fn start_looking(&mut self, state: &mut State) {
+        while !self.is_using_nodes()
+            && let Some(look) = self.looks.pop_front()
+        {
+            let Look {
+                job,
+                target,
+                purpose,
+            } = look;
+            if self.is_wanted(job)
+                && let Some(started) = self.jobs.get_mut(&job)
+            {
+                started.until = Instant::now() + self.limits.answer;
+                started.when_late = WhenLate::Timeout;
+                let inquiry = inspect::inquire(target, self.scrolled_in_picture);
+                self.go_on_looking(
+                    state,
+                    Looking {
+                        job,
+                        inquiry,
+                        purpose,
+                    },
+                    None,
+                );
+            }
+            self.settle(job);
+        }
+    }
+
+    fn go_on_looking(
+        &mut self,
+        state: &mut State,
+        mut looking: Looking,
+        answer: Option<Result<Value>>,
+    ) {
+        let job = looking.job;
+        let element = match looking.inquiry.go_on(answer) {
+            Turn::Asks(Command { method, params }) => {
+                self.looking = Some(looking);
+                return self.send(method, params, Some(job), Then::Look);
+            }
+            Turn::Ends(element) => element,
+        };
+        let done = element
+            .map(Box::new)
+            .and_then(|element| match looking.purpose {
+                Purpose::Description => Ok(Reply::Element(element)),
+                Purpose::Annotation { frame, comment } => {
+                    state.annotate(frame, Mark::Element(element), comment)
+                }
+            });
+        self.finish(job, done.map(plain));
+    }
+
+    fn on_look(&mut self, state: &mut State, job: u64, answer: Result<Value>) {
+        if let Some(looking) = self.looking.take_if(|looking| looking.job == job)
+            && self.is_wanted(job)
+        {
+            self.go_on_looking(state, looking, Some(answer));
+        }
+    }
+
+    fn drop_late_look(&mut self) {
+        let is_wanted = |job| self.is_wanted(job);
+        if self.looking.as_ref().is_some_and(|l| !is_wanted(l.job)) {
+            self.looking = None;
+        }
+    }
+
+    fn stop_looking(&mut self, message: &str) {
+        let begun = self.looking.take().map(|looking| looking.job);
+        let waiting = std::mem::take(&mut self.looks);
+        for job in begun.into_iter().chain(waiting.iter().map(|look| look.job)) {
+            self.finish(job, Err(Error::new(ErrorCode::Conflict, message)));
+            self.settle(job);
+        }
     }
 
     pub(super) fn open(
@@ -828,20 +961,17 @@ impl Page {
         match target {
             Target::Point { x, y } => self.click_at(job, (x, y), button, count),
             Target::Selector(_) => {
-                match Look::new(self.cdp.as_mut(), &self.session).find(&target) {
-                    Ok(found) => {
-                        let node = found.node;
-                        self.send(
-                            "DOM.scrollIntoViewIfNeeded",
-                            json!({"nodeId": node}),
-                            Some(job),
-                            Then::Click {
-                                node,
-                                button,
-                                count,
-                            },
-                        );
-                    }
+                match inspect::node_of(self.cdp.as_mut(), &self.session, target) {
+                    Ok(node) => self.send(
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({"nodeId": node}),
+                        Some(job),
+                        Then::Click {
+                            node,
+                            button,
+                            count,
+                        },
+                    ),
                     Err(error) => self.finish(job, Err(error)),
                 }
             }
@@ -881,10 +1011,10 @@ impl Page {
         let Some(target) = target else {
             return self.insert(job, text, submit);
         };
-        match Look::new(self.cdp.as_mut(), &self.session).find(&target) {
-            Ok(found) => self.send(
+        match inspect::node_of(self.cdp.as_mut(), &self.session, target) {
+            Ok(node) => self.send(
                 "DOM.focus",
-                json!({"nodeId": found.node}),
+                json!({"nodeId": node}),
                 Some(job),
                 Then::Insert { text, submit },
             ),
@@ -1055,7 +1185,12 @@ impl Page {
     pub(super) fn release(&mut self, state: &mut State, reason: &str) {
         self.fail_freeze(Error::new(ErrorCode::Conflict, reason));
         let is_still_asleep = self.waking.as_ref().is_some_and(|w| w.is_given_up);
-        if state.thaw() || is_still_asleep {
+        let was_frozen = state.thaw();
+        if was_frozen {
+            self.scrolled_in_picture = None;
+            self.stop_looking("画面が変わりました。今の画面でもう一度選んでください");
+        }
+        if was_frozen || is_still_asleep {
             self.wake(Instant::now() + self.limits.answer);
         }
     }
@@ -1095,16 +1230,21 @@ impl Page {
             PictureStep::Measured => {
                 let captured = PictureStep::Captured {
                     page_scale: page_scale_in(&answer),
+                    scrolled: Scrolled::in_metrics(&answer),
                 };
                 let params = json!({"format": "png"});
                 self.capture(params, Some(job), Then::Picture(captured));
             }
-            PictureStep::Captured { page_scale } => {
+            PictureStep::Captured {
+                page_scale,
+                scrolled,
+            } => {
                 let css_scale = f64::from(state.viewport.scale) * page_scale;
                 match picture_in(&answer)
                     .and_then(|picture| store_frozen(state, picture, css_scale))
                 {
                     Ok(()) => {
+                        self.scrolled_in_picture = Some(scrolled);
                         if let Some(freezing) = self.freezing.take() {
                             reply(freezing.answer, Ok(plain(Reply::Done)));
                         }
@@ -1204,6 +1344,8 @@ impl Page {
             self.fail_freeze(error);
         }
         self.start_waiting();
+        self.drop_late_look();
+        self.start_looking(state);
         self.advance_freeze(state);
     }
 
@@ -1222,6 +1364,7 @@ impl Page {
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
             (Then::Woken(number, step), _) => self.on_woken(state, number, step, answer),
             (Then::Picture(part), Some(job)) => self.on_picture(state, job, part, answer),
+            (Then::Look, Some(job)) => self.on_look(state, job, answer),
             (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
             (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
             (then, Some(job)) => match answer {
@@ -1237,6 +1380,7 @@ impl Page {
         if let Some(job) = job {
             self.settle(job);
         }
+        self.start_looking(state);
         self.advance_freeze(state);
     }
 
@@ -1248,7 +1392,7 @@ impl Page {
                 node,
                 button,
                 count,
-            } => match Look::new(self.cdp.as_mut(), &self.session).rect(node) {
+            } => match inspect::rect_of(self.cdp.as_mut(), &self.session, node) {
                 Ok(Some(rect)) => {
                     let centre = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
                     self.click_at(job, centre, button, count);
@@ -1297,6 +1441,7 @@ impl Page {
             | Then::ShowHistory(_)
             | Then::Navigated(_)
             | Then::Picture(_)
+            | Then::Look
             | Then::Resized(_)
             | Then::Woken(..) => {}
         }
@@ -1554,6 +1699,7 @@ impl Page {
         self.typing = None;
         text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.release(state, "ページが別のアドレスへ移動しました");
+        self.stop_looking("ページが別のアドレスへ移動したため、要素を調べられませんでした");
         if let Some(commit) = self.navigation.on_commit(params.clone()) {
             self.show_commit(state, &commit);
         }
@@ -2055,6 +2201,7 @@ mod tests {
     use super::super::host::stage::*;
     use super::*;
     use crate::browser::{Launched, Launcher};
+    use crate::limits::MAX_ANNOTATIONS;
     use crate::model::{CssRect, Phase, SessionView};
     use crate::outbox::{Outbox, Outgoing};
     use crate::session::{Origin, Session as _};
@@ -3873,6 +4020,9 @@ mod tests {
                 Request::Input {
                     event: InputEvent::Insert { text: "x".into() },
                 },
+                Request::Inspect {
+                    target: selector("#a"),
+                },
                 Request::Screenshot { full_page: false },
                 Request::Screenshot { full_page: true },
                 Request::Freeze,
@@ -3951,6 +4101,190 @@ mod tests {
         stage.commit(BLOB);
         let navigations = stage.wait_for_calls("Page.navigate", 2);
         assert_eq!(navigations[1].params["url"], BLANK);
+    }
+
+    fn mark_at(frame: u64, x: f64, y: f64) -> Request {
+        Request::FeedbackAdd {
+            frame,
+            mark: MarkRequest::Element(Target::Point { x, y }),
+            comment: "広げる".into(),
+        }
+    }
+
+    fn scrolled_by(stage: &Stage, y: f64) {
+        stage.browser.cdp.answer(
+            "Page.getLayoutMetrics",
+            Ok(json!({"cssVisualViewport": {"scale": 1.0, "pageX": 5.0, "pageY": y}})),
+        );
+    }
+
+    #[test]
+    fn a_mark_uses_what_was_measured_at_the_freeze_and_measures_nothing_again() {
+        let stage = Stage::opened();
+        for y in [1200.25, 40.0] {
+            scrolled_by(&stage, y);
+            let frame = stage.freeze().id;
+            stage.browser.cdp.hold("Page.getLayoutMetrics");
+            let calls = stage.calls_during(|| {
+                for _ in 0..3 {
+                    stage.ask(mark_at(frame, 10.4, 20.5)).unwrap();
+                }
+                let target = Target::Point { x: 10.4, y: 20.5 };
+                stage.ask(Request::Inspect { target }).unwrap();
+            });
+            assert!(!methods(&calls).contains(&"Page.getLayoutMetrics"));
+            let mut places = calls;
+            places.retain(|call| call.method == "DOM.getNodeForLocation");
+            assert_eq!(places.len(), 4);
+            let y = (20.5_f64 + y).round() as i64;
+            assert!(places.iter().all(|c| c.params == json!({"x": 15, "y": y})));
+            stage.browser.cdp.release("Page.getLayoutMetrics");
+            stage.ask(Request::Unfreeze).unwrap();
+        }
+        assert_eq!(stage.feedback().annotations.len(), 6);
+        let target = Target::Point { x: 1.0, y: 1.0 };
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Inspect { target }).unwrap();
+        });
+        assert!(methods(&calls).contains(&"Page.getLayoutMetrics"));
+    }
+
+    #[test]
+    fn a_slow_look_at_a_frozen_page_holds_up_no_one_and_still_gives_its_mark() {
+        for slow in [
+            "DOM.getNodeForLocation",
+            "Runtime.callFunctionOn",
+            "DOM.getOuterHTML",
+        ] {
+            let stage = Stage::opened();
+            let frame = stage.freeze().id;
+            stage.browser.cdp.hold(slow);
+            let marked = stage.later(mark_at(frame, 20.0, 30.0));
+            stage.wait_for_calls(slow, 1);
+            stage.emit(PAGE, "Page.screencastFrame", self::frame(1, 1.0));
+            stage.wait_for_calls("Page.screencastFrameAck", 1);
+            stage.settle();
+            assert!(marked.try_recv().is_err(), "{slow}");
+            assert_eq!(stage.feedback().annotations, []);
+            stage.browser.cdp.release(slow);
+            let marked = wait_for(&marked).unwrap().reply;
+            assert!(matches!(marked, Reply::Annotation(_)), "{slow}");
+            assert_eq!(stage.feedback().annotations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_look_that_is_not_answered_in_time_marks_nothing_and_the_next_one_does() {
+        let stage = Stage::set(Setting {
+            limits: at_once(),
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let frame = stage.freeze().id;
+        stage.browser.cdp.hold("DOM.getNodeForLocation");
+        let first = stage.later(mark_at(frame, 1.0, 1.0));
+        assert_eq!(wait_for(&first).unwrap_err().code, ErrorCode::Timeout);
+        assert_eq!(stage.feedback().annotations, []);
+        stage.browser.cdp.release("DOM.getNodeForLocation");
+        stage.ask(mark_at(frame, 2.0, 2.0)).unwrap();
+        assert_eq!(stage.feedback().annotations.len(), 1);
+    }
+
+    #[test]
+    fn a_look_that_outlives_its_picture_marks_nothing() {
+        let ends: [fn(&Stage); 3] = [
+            |stage| drop(stage.ask(Request::Unfreeze)),
+            |stage| stage.commit("http://localhost:3000/late"),
+            |stage| {
+                stage.ask(Request::Unfreeze).unwrap();
+                stage.freeze();
+            },
+        ];
+        for ends in ends {
+            let stage = Stage::opened();
+            let frame = stage.freeze().id;
+            stage.browser.cdp.hold("DOM.getNodeForLocation");
+            let begun = stage.later(mark_at(frame, 1.0, 1.0));
+            let waiting = stage.later(mark_at(frame, 2.0, 2.0));
+            stage.wait_for_calls("DOM.getNodeForLocation", 1);
+            ends(&stage);
+            for refused in [begun, waiting] {
+                assert_eq!(wait_for(&refused).unwrap_err().code, ErrorCode::Conflict);
+            }
+            stage.browser.cdp.release("DOM.getNodeForLocation");
+            stage.settle();
+            assert_eq!(stage.feedback().annotations, []);
+            assert!(stage.browser.cdp.calls_of("DOM.describeNode").is_empty());
+        }
+    }
+
+    #[test]
+    fn looks_and_clicks_use_the_nodes_of_the_page_one_after_the_other() {
+        let stage = Stage::opened();
+        let target = || selector("#save");
+        let inspect = || Request::Inspect { target: target() };
+        let steps = |calls: &[Call]| -> Vec<String> {
+            let known = ["DOM.getDocument", "DOM.getOuterHTML", "DOM.getBoxModel"];
+            let mut names = methods(calls);
+            names.retain(|name| known.contains(name));
+            names.into_iter().map(str::to_owned).collect()
+        };
+        let look = ["DOM.getDocument", "DOM.getBoxModel", "DOM.getOuterHTML"];
+        let clicked = ["DOM.getDocument", "DOM.getBoxModel"];
+
+        stage.browser.cdp.hold("DOM.getOuterHTML");
+        let calls = stage.calls_during(|| {
+            let answers = [inspect(), inspect(), click(target(), 1)].map(|r| stage.later(r));
+            stage.wait_for_calls("DOM.getOuterHTML", 1);
+            stage.settle();
+            assert_eq!(stage.browser.cdp.calls_of("DOM.getDocument").len(), 1);
+            stage.browser.cdp.release("DOM.getOuterHTML");
+            for answer in answers {
+                wait_for(&answer).unwrap();
+            }
+        });
+        let mut order = steps(&calls);
+        assert_eq!(order.drain(..3).as_slice(), look);
+        assert!(
+            order == [&look[..], &clicked[..]].concat()
+                || order == [&clicked[..], &look[..]].concat(),
+            "{order:?}"
+        );
+
+        stage.browser.cdp.hold("DOM.scrollIntoViewIfNeeded");
+        let calls = stage.calls_during(|| {
+            let answers = [click(target(), 1), inspect()].map(|r| stage.later(r));
+            stage.wait_for_calls("DOM.scrollIntoViewIfNeeded", 2);
+            stage.settle();
+            stage.browser.cdp.release("DOM.scrollIntoViewIfNeeded");
+            for answer in answers {
+                wait_for(&answer).unwrap();
+            }
+        });
+        assert_eq!(steps(&calls), [&clicked[..], &look[..]].concat());
+    }
+
+    #[test]
+    fn marks_that_are_looked_up_together_stay_within_the_limit_of_annotations() {
+        let stage = Stage::opened();
+        let frame = stage.freeze().id;
+        stage.browser.cdp.hold("DOM.getNodeForLocation");
+        let marked: Vec<_> = (0..MAX_ANNOTATIONS + 2)
+            .map(|_| stage.later(mark_at(frame, 1.0, 1.0)))
+            .collect();
+        stage.wait_for_calls("DOM.getNodeForLocation", 1);
+        stage.settle();
+        stage.browser.cdp.release("DOM.getNodeForLocation");
+        let mut codes: Vec<_> = marked
+            .iter()
+            .map(|answered| wait_for(answered).err().map(|error| error.code))
+            .collect();
+        assert_eq!(
+            codes.split_off(MAX_ANNOTATIONS),
+            [Some(ErrorCode::TooLarge), Some(ErrorCode::TooLarge)]
+        );
+        assert!(codes.iter().all(Option::is_none));
+        assert_eq!(stage.feedback().annotations.len(), MAX_ANNOTATIONS);
     }
 
     fn typed(text: &str, field: &str, submit: bool) -> Request {

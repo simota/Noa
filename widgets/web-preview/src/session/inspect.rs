@@ -1,3 +1,7 @@
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -87,41 +91,117 @@ pub(super) fn keeping_cause(error: Error, otherwise: ErrorCode, message: &str) -
     }
 }
 
-pub(super) struct Look<'a> {
-    cdp: &'a mut dyn Cdp,
-    session: &'a str,
-    until: Instant,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Scrolled {
+    x: f64,
+    y: f64,
 }
 
-pub(super) struct Found {
-    pub node: i64,
+impl Scrolled {
+    pub(super) fn in_metrics(metrics: &Value) -> Self {
+        let by = |side: &str| {
+            metrics["cssVisualViewport"][side]
+                .as_f64()
+                .unwrap_or_default()
+        };
+        Self {
+            x: by("pageX"),
+            y: by("pageY"),
+        }
+    }
+}
+
+pub(super) struct Command {
+    pub method: &'static str,
+    pub params: Value,
+}
+
+pub(super) enum Turn<T> {
+    Asks(Command),
+    Ends(Result<T>),
+}
+
+pub(super) struct Inquiry<T> {
+    look: Look,
+    course: Pin<Box<dyn Future<Output = Result<T>> + Send>>,
+}
+
+impl<T> Inquiry<T> {
+    fn new<F>(course: impl FnOnce(Look) -> F) -> Self
+    where
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let look = Look::default();
+        Self {
+            course: Box::pin(course(look.clone())),
+            look,
+        }
+    }
+
+    pub(super) fn go_on(&mut self, answer: Option<Result<Value>>) -> Turn<T> {
+        self.look.exchange().answer = answer;
+        let mut context = Context::from_waker(Waker::noop());
+        match self.course.as_mut().poll(&mut context) {
+            Poll::Ready(result) => Turn::Ends(result),
+            Poll::Pending => {
+                let command = self.look.exchange().command.take();
+                Turn::Asks(command.expect("a look waits only for the answer to a command"))
+            }
+        }
+    }
+
+    fn end_at_once(mut self, cdp: &mut dyn Cdp, session: &str) -> Result<T> {
+        let until = Instant::now() + TIME_FOR_ONE_LOOK;
+        let mut answer = None;
+        loop {
+            let Command { method, params } = match self.go_on(answer) {
+                Turn::Asks(command) => command,
+                Turn::Ends(result) => return result,
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            answer = Some(if left.is_zero() {
+                Err(too_slow())
+            } else {
+                cdp.call(Some(session), method, params, left)
+                    .map_err(|error| match error.code {
+                        ErrorCode::Timeout => too_slow(),
+                        _ => error,
+                    })
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct Exchange {
+    command: Option<Command>,
+    answer: Option<Result<Value>>,
+}
+
+#[derive(Clone, Default)]
+struct Look(Arc<Mutex<Exchange>>);
+
+struct Found {
+    node: i64,
     frame: Option<String>,
 }
 
-impl<'a> Look<'a> {
-    pub(super) fn new(cdp: &'a mut dyn Cdp, session: &'a str) -> Self {
-        Self {
-            cdp,
-            session,
-            until: Instant::now() + TIME_FOR_ONE_LOOK,
-        }
+impl Look {
+    fn exchange(&self) -> MutexGuard<'_, Exchange> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(too_slow());
-        }
-        self.cdp
-            .call(Some(self.session), method, params, left)
-            .map_err(|error| match error.code {
-                ErrorCode::Timeout => too_slow(),
-                _ => error,
-            })
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
+        self.exchange().command = Some(Command { method, params });
+        poll_fn(|_| match self.exchange().answer.take() {
+            Some(answer) => Poll::Ready(answer),
+            None => Poll::Pending,
+        })
+        .await
     }
 
-    pub(super) fn find(&mut self, target: &Target) -> Result<Found> {
-        let document = self.call("DOM.getDocument", json!({"depth": 0}))?;
+    async fn find(&self, target: &Target, scrolled: Option<Scrolled>) -> Result<Found> {
+        let document = self.call("DOM.getDocument", json!({"depth": 0})).await?;
         match target {
             Target::Selector(selector) => {
                 let root = &document["root"]["nodeId"];
@@ -130,6 +210,7 @@ impl<'a> Look<'a> {
                         "DOM.querySelector",
                         json!({"nodeId": root, "selector": selector}),
                     )
+                    .await
                     .map_err(|error| {
                         keeping_cause(error, ErrorCode::InvalidRequest, "セレクタを解釈できません")
                     })?;
@@ -147,24 +228,25 @@ impl<'a> Look<'a> {
                     })?;
                 Ok(Found { node, frame: None })
             }
-            Target::Point { x, y } => self.find_at(*x, *y),
+            Target::Point { x, y } => self.find_at((*x, *y), scrolled).await,
         }
     }
 
-    fn find_at(&mut self, x: f64, y: f64) -> Result<Found> {
+    async fn find_at(&self, (x, y): (f64, f64), scrolled: Option<Scrolled>) -> Result<Found> {
         let nothing_there = "この位置に要素はありません";
-        let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
-        let scrolled = &metrics["cssVisualViewport"];
-        let in_document =
-            |at: f64, by: &Value| (at + by.as_f64().unwrap_or_default()).round() as i64;
+        let scrolled = match scrolled {
+            Some(known) => known,
+            None => Scrolled::in_metrics(&self.call("Page.getLayoutMetrics", json!({})).await?),
+        };
         let hit = self
             .call(
                 "DOM.getNodeForLocation",
                 json!({
-                    "x": in_document(x, &scrolled["pageX"]),
-                    "y": in_document(y, &scrolled["pageY"]),
+                    "x": (x + scrolled.x).round() as i64,
+                    "y": (y + scrolled.y).round() as i64,
                 }),
             )
+            .await
             .map_err(|error| keeping_cause(error, ErrorCode::NotFound, nothing_there))?;
         let backend = hit["backendNodeId"]
             .as_i64()
@@ -172,46 +254,55 @@ impl<'a> Look<'a> {
         let frame = hit["frameId"].as_str().map(str::to_owned);
         let node = match hit["nodeId"].as_i64().filter(|&node| node != 0) {
             Some(node) => node,
-            None => self.call(
-                "DOM.pushNodesByBackendIdsToFrontend",
-                json!({"backendNodeIds": [backend]}),
-            )?["nodeIds"][0]
+            None => self
+                .call(
+                    "DOM.pushNodesByBackendIdsToFrontend",
+                    json!({"backendNodeIds": [backend]}),
+                )
+                .await?["nodeIds"][0]
                 .as_i64()
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, nothing_there))?,
         };
-        let described = self.call("DOM.describeNode", json!({"nodeId": node}))?;
+        let described = self
+            .call("DOM.describeNode", json!({"nodeId": node}))
+            .await?;
         let node = if described["node"]["pseudoType"].is_string() {
-            self.owner_of_pseudo(node)?
+            self.owner_of_pseudo(node).await?
         } else {
             node
         };
         Ok(Found { node, frame })
     }
 
-    fn owner_of_pseudo(&mut self, node: i64) -> Result<i64> {
-        let pseudo = self.call(
-            "DOM.resolveNode",
-            json!({"nodeId": node, "objectGroup": WORLD}),
-        )?;
-        let owner = self.call(
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": pseudo["object"]["objectId"],
-                "functionDeclaration": OWNER_OF_PSEUDO,
-                "objectGroup": WORLD,
-            }),
-        )?;
+    async fn owner_of_pseudo(&self, node: i64) -> Result<i64> {
+        let pseudo = self
+            .call(
+                "DOM.resolveNode",
+                json!({"nodeId": node, "objectGroup": WORLD}),
+            )
+            .await?;
+        let owner = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": pseudo["object"]["objectId"],
+                    "functionDeclaration": OWNER_OF_PSEUDO,
+                    "objectGroup": WORLD,
+                }),
+            )
+            .await?;
         self.call(
             "DOM.requestNode",
             json!({"objectId": owner["result"]["objectId"]}),
-        )?["nodeId"]
+        )
+        .await?["nodeId"]
             .as_i64()
             .filter(|&node| node != 0)
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "擬似要素の親を特定できません"))
     }
 
-    pub(super) fn rect(&mut self, node: i64) -> Result<Option<CssRect>> {
-        match self.call("DOM.getBoxModel", json!({"nodeId": node})) {
+    async fn rect(&self, node: i64) -> Result<Option<CssRect>> {
+        match self.call("DOM.getBoxModel", json!({"nodeId": node})).await {
             Ok(result) => Ok(bounds(&result["model"]["border"])),
             Err(error) if matches!(error.code, ErrorCode::Timeout | ErrorCode::BrowserCrashed) => {
                 Err(error)
@@ -220,32 +311,44 @@ impl<'a> Look<'a> {
         }
     }
 
-    fn describe(&mut self, found: &Found) -> Result<Value> {
+    async fn describe(&self, found: &Found) -> Result<Value> {
         let frame = match &found.frame {
             Some(frame) => json!(frame),
-            None => self.call("Page.getFrameTree", json!({}))?["frameTree"]["frame"]["id"].clone(),
+            None => {
+                self.call("Page.getFrameTree", json!({})).await?["frameTree"]["frame"]["id"].clone()
+            }
         };
-        let world = self.call(
-            "Page.createIsolatedWorld",
-            json!({"frameId": frame, "worldName": WORLD}),
-        )?;
-        let element = self.call(
-            "DOM.resolveNode",
-            json!({
-                "nodeId": found.node,
-                "executionContextId": world["executionContextId"],
-                "objectGroup": WORLD,
-            }),
-        )?;
-        let answer = self.call(
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": element["object"]["objectId"],
-                "functionDeclaration": DESCRIBE,
-                "returnByValue": true,
-                "silent": true,
-            }),
-        )?;
+        let world = self
+            .call(
+                "Page.createIsolatedWorld",
+                json!({"frameId": frame, "worldName": WORLD}),
+            )
+            .await?;
+        let element = self
+            .call(
+                "DOM.resolveNode",
+                json!({
+                    "nodeId": found.node,
+                    "executionContextId": world["executionContextId"],
+                    "objectGroup": WORLD,
+                }),
+            )
+            .await?;
+        let answer = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": element["object"]["objectId"],
+                    "functionDeclaration": DESCRIBE,
+                    "returnByValue": true,
+                    "silent": true,
+                }),
+            )
+            .await;
+        let _ = self
+            .call("Runtime.releaseObjectGroup", json!({"objectGroup": WORLD}))
+            .await;
+        let answer = answer?;
         if answer["exceptionDetails"].is_object() {
             return Err(Error::new(
                 ErrorCode::Unavailable,
@@ -255,16 +358,13 @@ impl<'a> Look<'a> {
                 ),
             ));
         }
-        self.cdp.send(
-            Some(self.session),
-            "Runtime.releaseObjectGroup",
-            json!({"objectGroup": WORLD}),
-        )?;
         Ok(answer["result"]["value"].clone())
     }
 
-    fn styles(&mut self, node: i64) -> Result<Vec<(String, String)>> {
-        let answer = self.call("CSS.getComputedStyleForNode", json!({"nodeId": node}))?;
+    async fn styles(&self, node: i64) -> Result<Vec<(String, String)>> {
+        let answer = self
+            .call("CSS.getComputedStyleForNode", json!({"nodeId": node}))
+            .await?;
         let computed = answer["computedStyle"].as_array();
         Ok(STYLE_PROPERTIES
             .iter()
@@ -302,18 +402,40 @@ fn bounds(quad: &Value) -> Option<CssRect> {
     })
 }
 
+pub(super) fn node_of(cdp: &mut dyn Cdp, session: &str, target: Target) -> Result<i64> {
+    Inquiry::new(|look| async move { Ok(look.find(&target, None).await?.node) })
+        .end_at_once(cdp, session)
+}
+
+pub(super) fn rect_of(cdp: &mut dyn Cdp, session: &str, node: i64) -> Result<Option<CssRect>> {
+    Inquiry::new(|look| async move { look.rect(node).await }).end_at_once(cdp, session)
+}
+
+pub(super) fn inquire(target: Target, scrolled: Option<Scrolled>) -> Inquiry<ElementInfo> {
+    Inquiry::new(|look| describe_element(look, target, scrolled))
+}
+
 pub fn inspect(cdp: &mut dyn Cdp, session: &str, target: &Target) -> Result<ElementInfo> {
-    let mut look = Look::new(cdp, session);
-    let found = look.find(target)?;
-    let described = look.describe(&found)?;
-    let rect = look.rect(found.node)?.unwrap_or(CssRect {
+    inquire(target.clone(), None).end_at_once(cdp, session)
+}
+
+async fn describe_element(
+    look: Look,
+    target: Target,
+    scrolled: Option<Scrolled>,
+) -> Result<ElementInfo> {
+    let found = look.find(&target, scrolled).await?;
+    let described = look.describe(&found).await?;
+    let rect = look.rect(found.node).await?.unwrap_or(CssRect {
         x: 0.0,
         y: 0.0,
         width: 0.0,
         height: 0.0,
     });
-    let styles = look.styles(found.node)?;
-    let html = look.call("DOM.getOuterHTML", json!({"nodeId": found.node}))?;
+    let styles = look.styles(found.node).await?;
+    let html = look
+        .call("DOM.getOuterHTML", json!({"nodeId": found.node}))
+        .await?;
     Ok(ElementInfo {
         selector: short(text_of(&described, "selector"), MAX_TEXT_CHARS),
         tag: short(text_of(&described, "tag"), MAX_TAG_CHARS),

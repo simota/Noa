@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use super::devtools::{Recorder, now_ms, shown_text, shown_url};
 use super::page::{
-    Answers, Limits, Page, Unprepared, held_for_annotating, is_answered_while_frozen, plain, reply,
+    Answers, Limits, Page, Purpose, Unprepared, held_for_annotating, is_answered_while_frozen,
+    plain, reply,
 };
 use super::{Answer, Config, Origin, Session};
 use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
@@ -380,6 +381,41 @@ impl State {
             .map(|frame| &frame.path)
             .collect();
         self.shots.keep_newest(&needed)
+    }
+
+    fn picture_to_mark(&self, frame: u64) -> Result<FrozenFrame> {
+        let shown = self.frozen.as_ref().filter(|shown| shown.id == frame);
+        let shown = shown.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Conflict,
+                "画面が変わりました。今の画面でもう一度選んでください",
+            )
+        })?;
+        if self.feedback.annotations.len() >= MAX_ANNOTATIONS {
+            return Err(Error::new(
+                ErrorCode::TooLarge,
+                format!("注釈は {MAX_ANNOTATIONS} 件までです。不要な注釈を削除してください"),
+            ));
+        }
+        Ok(shown.clone())
+    }
+
+    pub(super) fn annotate(&mut self, frame: u64, mark: Mark, comment: String) -> Result<Reply> {
+        let shown = self.picture_to_mark(frame)?;
+        let annotation = Annotation {
+            id: self.shots.next_id(),
+            frame,
+            mark,
+            comment,
+        };
+        let added = annotation.clone();
+        self.change_feedback(move |feedback| {
+            if feedback.frames.iter().all(|known| known.id != shown.id) {
+                feedback.frames.push(shown);
+            }
+            feedback.annotations.push(added);
+        });
+        Ok(Reply::Annotation(Box::new(annotation)))
     }
 
     fn change_feedback(&mut self, change: impl FnOnce(&mut Feedback)) {
@@ -813,7 +849,7 @@ impl Worker {
                 frame,
                 mark,
                 comment,
-            } => self.add_annotation(frame, mark, comment),
+            } => return self.add_annotation(frame, mark, comment, answer),
             Request::FeedbackEdit { id, comment } => self.edit_annotation(id, comment),
             Request::FeedbackDelete { id } => self.delete_annotation(id),
             Request::FeedbackClear => {
@@ -904,39 +940,23 @@ impl Worker {
         }
     }
 
-    fn add_annotation(&mut self, frame: u64, mark: MarkRequest, comment: String) -> Result<Reply> {
-        let shown = self.state.frozen.as_ref().filter(|shown| shown.id == frame);
-        let (Some(shown), Some(live)) = (shown.cloned(), &mut self.live) else {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "画面が変わりました。今の画面でもう一度選んでください",
-            ));
+    fn add_annotation(&mut self, frame: u64, mark: MarkRequest, comment: String, answer: Answers) {
+        let shown = self.state.picture_to_mark(frame);
+        let checked = shown.and_then(|shown| Ok((shown, checked_comment(comment)?)));
+        let (shown, comment) = match checked {
+            Ok(checked) => checked,
+            Err(error) => return reply(answer, Err(error)),
         };
-        let comment = checked_comment(comment)?;
-        if self.state.feedback.annotations.len() >= MAX_ANNOTATIONS {
-            return Err(Error::new(
-                ErrorCode::TooLarge,
-                format!("注釈は {MAX_ANNOTATIONS} 件までです。不要な注釈を削除してください"),
-            ));
-        }
-        let mark = match mark {
-            MarkRequest::Region(region) => Mark::Region(within(region, &shown)?),
-            MarkRequest::Element(target) => Mark::Element(Box::new(live.page.inspect(&target)?)),
-        };
-        let annotation = Annotation {
-            id: self.state.shots.next_id(),
-            frame,
-            mark,
-            comment,
-        };
-        let added = annotation.clone();
-        self.state.change_feedback(move |feedback| {
-            if feedback.frames.iter().all(|known| known.id != shown.id) {
-                feedback.frames.push(shown);
+        let added = match (mark, &mut self.live) {
+            (MarkRequest::Region(region), _) => within(region, &shown)
+                .and_then(|region| self.state.annotate(frame, Mark::Region(region), comment)),
+            (MarkRequest::Element(target), Some(live)) => {
+                let purpose = Purpose::Annotation { frame, comment };
+                return live.page.look(&mut self.state, target, purpose, answer);
             }
-            feedback.annotations.push(added);
-        });
-        Ok(Reply::Annotation(Box::new(annotation)))
+            (MarkRequest::Element(_), None) => Err(not_ready(&self.state.phase)),
+        };
+        reply(answer, added.map(plain));
     }
 
     fn edit_annotation(&mut self, id: u64, comment: String) -> Result<Reply> {

@@ -196,7 +196,7 @@ The host's `SessionView` is the only source of truth; clients never derive the s
 | `Crashed { reason }` | pipe EOF, guard report, `Target.targetCrashed` | `Restart`, or `Open` |
 | `Closed { reason }` | 1.2 | final |
 
-`Load` is `Blank`, `Loading`, `Loaded` or `Failed { reason }`. `SessionView::url` is the last main-frame address that `policy::check` allowed, also when its load failed or the page has left it for another scheme (1.11). `Restart` and 再試行 return to it, `Restart` with the last viewport. Back and forward go to the nearest history entry that `policy::check` allows, and `can_go_back` and `can_go_forward` say whether there is one.
+`Load` is `Blank`, `Loading`, `Loaded` or `Failed { reason }`. `SessionView::url` is the last main-frame address that `policy::check` allowed, also when its load failed or the page has left it for another scheme (1.11). `Restart` and 再試行 return to it, `Restart` with the last viewport. The page of an `Open` that a newer one replaced may still arrive and never counts as the page of the newer one; while 4,096 such pages are outstanding, `Open` is refused with `unavailable`. Chrome answers a replaced `Page.navigate` with `net::ERR_ABORTED`, and such a page is not outstanding. Back and forward go to the nearest history entry that `policy::check` allows, and `can_go_back` and `can_go_forward` say whether there is one.
 
 Console, network and annotations live in the host in bounded rings with a rising `seq`. The widget asks for what follows the last `seq` it has. `frozen` is set from `Freeze` until `Unfreeze`; a crash, `Restart` and the last widget detaching clear it too. Annotations survive `Unfreeze` and reloads, because each belongs to its own stored frame.
 

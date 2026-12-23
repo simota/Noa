@@ -389,10 +389,10 @@ fn open_waits_for_the_load_and_prints_the_session() {
         Some(Ok(match request {
             Request::Status => {
                 looks += 1;
-                let load = if looks < 3 {
-                    Load::Loading
-                } else {
-                    Load::Loaded
+                let load = match looks {
+                    1 => Load::Blank,
+                    2 => Load::Loading,
+                    _ => Load::Loaded,
                 };
                 Reply::Session(Box::new(view(load)))
             }
@@ -420,16 +420,20 @@ fn open_waits_for_the_load_and_prints_the_session() {
 
 #[test]
 fn a_load_that_does_not_end_in_time_is_a_timeout() {
-    let asked = Instant::now();
     let line = ["open", "http://h/", "--timeout-secs=1"].as_slice();
-    let preview = Place::new().preview(|request| {
-        Some(Ok(match request {
-            Request::Status => Reply::Session(Box::new(view(Load::Loading))),
-            _ => Reply::Done,
-        }))
-    });
-    assert_eq!(failed(line, preview.place.run(line), 1)["code"], "timeout");
-    assert!(asked.elapsed() < Duration::from_secs(30));
+    for load in [Load::Loading, Load::Blank] {
+        let preview = Place::new().preview(move |request| {
+            Some(Ok(match request {
+                Request::Status => Reply::Session(Box::new(view(load.clone()))),
+                _ => Reply::Done,
+            }))
+        });
+        let asked = Instant::now();
+        let output = preview.place.run(line);
+        let took = asked.elapsed();
+        assert_eq!(failed(line, output, 1)["code"], "timeout");
+        assert!(took < WELL_BEFORE_THE_DEFAULT_LIMIT, "{took:?}");
+    }
 }
 
 #[test]

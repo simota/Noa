@@ -648,9 +648,9 @@ fn outcome_of_the_load(view: &SessionView) -> Option<Result<Output>> {
             ErrorCode::Unavailable,
             format!("プレビューは終了しました: {reason}"),
         ),
-        (Phase::Starting, _) | (Phase::Ready, Load::Loading) => None,
+        (Phase::Starting, _) | (Phase::Ready, Load::Blank | Load::Loading) => None,
         (Phase::Ready, Load::Failed { reason }) => failed(ErrorCode::LoadFailed, reason.clone()),
-        (Phase::Ready, Load::Blank | Load::Loaded) => Some(Ok(session_output(view))),
+        (Phase::Ready, Load::Loaded) => Some(Ok(session_output(view))),
     }
 }
 
@@ -1351,6 +1351,7 @@ mod tests {
         let reason = || String::from("reason");
         assert_eq!(outcome(Phase::Ready, Load::Loaded), Some(Ok(())));
         assert_eq!(outcome(Phase::Ready, Load::Loading), None);
+        assert_eq!(outcome(Phase::Ready, Load::Blank), None);
         assert_eq!(outcome(Phase::Starting, Load::Loading), None);
         let failed = Load::Failed { reason: reason() };
         assert_eq!(

@@ -23,6 +23,7 @@ pub(super) type Answers = mpsc::Sender<Result<Answer>>;
 
 const TIME_TO_PREPARE: Duration = Duration::from_secs(10);
 const PAGE_LOOK_INTERVAL: Duration = Duration::from_millis(50);
+const WAKE_INTERVAL: Duration = Duration::from_millis(50);
 const JPEG_QUALITY: u32 = 80;
 const MAX_CLICKS: u32 = 3;
 const MAX_JOBS: usize = 256;
@@ -113,6 +114,7 @@ struct Job {
 }
 
 enum PictureStep {
+    Hidden,
     Frozen,
     Measured,
     Captured { page_scale: f64 },
@@ -138,6 +140,7 @@ enum Then {
     Captured,
     Picture(u64, PictureStep),
     Resized(Viewport),
+    Woken(u64, WakeStep),
 }
 
 struct Step {
@@ -149,6 +152,17 @@ struct Freezing {
     answer: Answers,
     until: Instant,
     taking: Option<u64>,
+}
+
+enum WakeStep {
+    Active,
+    Shown,
+}
+
+struct Waking {
+    number: u64,
+    until: Instant,
+    again: Option<Instant>,
 }
 
 struct Child {
@@ -192,6 +206,7 @@ pub(super) struct Page {
     title_seen: String,
     history: HistoryView,
     freezing: Option<Freezing>,
+    waking: Option<Waking>,
     casting: bool,
     asked_viewport: Viewport,
 }
@@ -322,6 +337,7 @@ impl Page {
                 title_seen: String::new(),
                 history: HistoryView::default(),
                 freezing: None,
+                waking: None,
                 casting: false,
                 asked_viewport: viewport,
             }),
@@ -734,8 +750,18 @@ impl Page {
             freezing.until = Instant::now() + self.limits.answer;
             freezing.taking = Some(number);
         }
+        self.waking = None;
         self.follow_watchers(state);
-        self.set_lifecycle("frozen", Then::Picture(number, PictureStep::Frozen));
+        self.keep_shown(false, Then::Picture(number, PictureStep::Hidden));
+    }
+
+    fn keep_shown(&mut self, enabled: bool, then: Then) {
+        self.send(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": enabled}),
+            None,
+            then,
+        );
     }
 
     fn set_lifecycle(&mut self, to: &str, then: Then) {
@@ -747,22 +773,58 @@ impl Page {
         );
     }
 
-    fn fail_freeze(&mut self, state: &State, error: Error) {
+    fn wake(&mut self, until: Instant) {
+        let number = self.number();
+        self.waking = Some(Waking {
+            number,
+            until,
+            again: None,
+        });
+        self.set_lifecycle("active", Then::Woken(number, WakeStep::Active));
+    }
+
+    fn on_woken(&mut self, state: &mut State, number: u64, step: WakeStep, answer: Result<Value>) {
+        let Some(waking) = self.waking.as_mut().filter(|w| w.number == number) else {
+            return;
+        };
+        let now = Instant::now();
+        match answer {
+            Err(_) if now < waking.until => waking.again = Some(now + WAKE_INTERVAL),
+            Err(error) => {
+                self.stop_waking(state);
+                let error = keeping_cause(
+                    error,
+                    ErrorCode::Unavailable,
+                    "ページの固定を解除できませんでした。ブラウザを再起動してください",
+                );
+                state.recorder.note(Level::Error, &error.message);
+            }
+            Ok(_) => match step {
+                WakeStep::Active => self.keep_shown(true, Then::Woken(number, WakeStep::Shown)),
+                WakeStep::Shown => self.stop_waking(state),
+            },
+        }
+    }
+
+    fn stop_waking(&mut self, state: &State) {
+        self.waking = None;
+        self.follow_watchers(state);
+    }
+
+    fn fail_freeze(&mut self, error: Error) {
         let Some(freezing) = self.freezing.take() else {
             return;
         };
         if freezing.taking.is_some() {
-            self.set_lifecycle("active", Then::Nothing);
-            self.follow_watchers(state);
+            self.wake(Instant::now() + self.limits.answer);
         }
         reply(freezing.answer, Err(error));
     }
 
     pub(super) fn release(&mut self, state: &mut State, reason: &str) {
-        self.fail_freeze(state, Error::new(ErrorCode::Conflict, reason));
+        self.fail_freeze(Error::new(ErrorCode::Conflict, reason));
         if state.thaw() {
-            self.set_lifecycle("active", Then::Nothing);
-            self.follow_watchers(state);
+            self.wake(Instant::now() + self.limits.answer);
         }
     }
 
@@ -784,10 +846,13 @@ impl Page {
                     ErrorCode::Unavailable,
                     "ページを固定できませんでした",
                 );
-                return self.fail_freeze(state, error);
+                return self.fail_freeze(error);
             }
         };
         match step {
+            PictureStep::Hidden => {
+                self.set_lifecycle("frozen", Then::Picture(number, PictureStep::Frozen));
+            }
             PictureStep::Frozen => self.send(
                 "Page.getLayoutMetrics",
                 json!({}),
@@ -812,7 +877,7 @@ impl Page {
                             reply(freezing.answer, Ok(plain(Reply::Done)));
                         }
                     }
-                    Err(error) => self.fail_freeze(state, error),
+                    Err(error) => self.fail_freeze(error),
                 }
             }
         }
@@ -820,7 +885,8 @@ impl Page {
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
         let taking = self.freezing.as_ref().is_some_and(|f| f.taking.is_some());
-        let wanted = !state.watchers.is_empty() && state.frozen.is_none() && !taking;
+        let is_live = state.frozen.is_none() && !taking && self.waking.is_none();
+        let wanted = is_live && !state.watchers.is_empty();
         if wanted == self.casting {
             return;
         }
@@ -846,6 +912,15 @@ impl Page {
         let is_late = |child: &Child| child.guarding.as_ref().is_some_and(|g| now >= g.until);
         if self.children.values().any(is_late) {
             self.leave_unguarded(state);
+        }
+        if let Some(&Waking {
+            until,
+            again: Some(again),
+            ..
+        }) = self.waking.as_ref()
+            && now >= again
+        {
+            self.wake(until);
         }
         let late: Vec<u64> = self
             .jobs
@@ -879,7 +954,7 @@ impl Page {
                     "前の操作が終わらないため、ページを固定できませんでした",
                 )
             };
-            self.fail_freeze(state, error);
+            self.fail_freeze(error);
         }
     }
 
@@ -896,6 +971,7 @@ impl Page {
         match (then, job) {
             (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
             (Then::ShowHistory, _) => self.on_history(state, answer),
+            (Then::Woken(number, step), _) => self.on_woken(state, number, step, answer),
             (Then::Picture(number, part), _) => self.on_picture(state, number, part, answer),
             (Then::Navigated(navigation), Some(job)) => {
                 self.on_navigated(state, job, navigation, answer);
@@ -973,7 +1049,8 @@ impl Page {
             | Then::ShowHistory
             | Then::Navigated(_)
             | Then::Picture(..)
-            | Then::Resized(_) => {}
+            | Then::Resized(_)
+            | Then::Woken(..) => {}
         }
     }
 
@@ -2780,12 +2857,14 @@ mod tests {
             methods(&calls),
             [
                 "Page.stopScreencast",
+                "Emulation.setFocusEmulationEnabled",
                 "Page.setWebLifecycleState",
                 "Page.getLayoutMetrics",
                 "Page.captureScreenshot"
             ]
         );
-        assert_eq!(calls[1].params["state"], "frozen");
+        assert_eq!(calls[1].params["enabled"], false);
+        assert_eq!(calls[2].params["state"], "frozen");
         let frozen = frozen.unwrap();
         assert!((frozen.css_width - 1200.0).abs() < 1e-6, "{frozen:?}");
         assert_eq!(std::fs::read(&frozen.path).unwrap(), png(780, 1688));
@@ -2807,15 +2886,21 @@ mod tests {
         });
         assert_eq!(
             methods(&calls),
-            ["Page.setWebLifecycleState", "Page.startScreencast"]
+            [
+                "Page.setWebLifecycleState",
+                "Emulation.setFocusEmulationEnabled",
+                "Page.startScreencast"
+            ]
         );
         assert_eq!(calls[0].params["state"], "active");
+        assert_eq!(calls[1].params["enabled"], true);
         assert_eq!(stage.view().frozen, None);
     }
 
     #[test]
     fn a_picture_is_taken_only_once_the_page_is_frozen_and_measured() {
-        const STEPS: [&str; 3] = [
+        const STEPS: [&str; 4] = [
+            "Emulation.setFocusEmulationEnabled",
             "Page.setWebLifecycleState",
             "Page.getLayoutMetrics",
             "Page.captureScreenshot",
@@ -2840,7 +2925,11 @@ mod tests {
 
     #[test]
     fn a_page_that_is_not_frozen_or_measured_shows_no_picture_and_stays_live() {
-        for refused in ["Page.setWebLifecycleState", "Page.getLayoutMetrics"] {
+        for refused in [
+            "Emulation.setFocusEmulationEnabled",
+            "Page.setWebLifecycleState",
+            "Page.getLayoutMetrics",
+        ] {
             let stage = Stage::opened();
             stage.host.attach(Outbox::new());
             stage.wait_for_calls("Page.startScreencast", 1);
@@ -3026,6 +3115,88 @@ mod tests {
             comment: String::new(),
         };
         assert_eq!(code(stage.ask(late)), ErrorCode::Conflict);
+    }
+
+    fn refuse_to_wake(stage: &Stage, mut times: usize) {
+        let method = "Page.setWebLifecycleState";
+        stage.browser.cdp.answer_with(method, move |call| {
+            if call.params["state"] == "active" && times > 0 {
+                times -= 1;
+                return Err(unavailable("Not attached to an active page"));
+            }
+            Ok(json!({}))
+        });
+    }
+
+    fn lifecycle(stage: &Stage) -> Vec<String> {
+        let calls = stage.browser.cdp.calls_of("Page.setWebLifecycleState");
+        let state = |call: &Call| call.params["state"].as_str().unwrap().to_owned();
+        calls.iter().map(state).collect()
+    }
+
+    #[test]
+    fn a_page_that_moves_while_it_is_frozen_is_woken_until_the_browser_agrees() {
+        let stage = Stage::opened();
+        refuse_to_wake(&stage, 2);
+        stage.freeze();
+        stage.commit("http://localhost:3000/late");
+        stage.wait_for_calls("Page.setWebLifecycleState", 4);
+        std::thread::sleep(3 * WAKE_INTERVAL);
+        stage.settle();
+        assert_eq!(lifecycle(&stage), ["frozen", "active", "active", "active"]);
+        assert_eq!(stage.notices(), [""; 0]);
+    }
+
+    #[test]
+    fn a_page_that_stays_hidden_is_woken_again() {
+        let stage = Stage::opened();
+        stage.freeze();
+        stage.browser.cdp.answer_once(
+            "Emulation.setFocusEmulationEnabled",
+            Err(unavailable("Not attached to an active page")),
+        );
+        stage.ask(Request::Unfreeze).unwrap();
+        let shown = stage.wait_for_calls("Emulation.setFocusEmulationEnabled", 3);
+        let shown: Vec<&Value> = shown.iter().map(|call| &call.params["enabled"]).collect();
+        assert_eq!(shown, [false, true, true]);
+        std::thread::sleep(3 * WAKE_INTERVAL);
+        stage.settle();
+        assert_eq!(lifecycle(&stage), ["frozen", "active", "active"]);
+        assert_eq!(stage.notices(), [""; 0]);
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_woken_is_reported_after_a_bounded_time() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                answer: 2 * WAKE_INTERVAL,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        refuse_to_wake(&stage, usize::MAX);
+        stage.freeze();
+        stage.ask(Request::Unfreeze).unwrap();
+        stage.until(|view| view.console_seq > 0);
+        assert!(stage.notices()[0].contains("Not attached to an active page"));
+        let tried = lifecycle(&stage).len();
+        std::thread::sleep(3 * WAKE_INTERVAL);
+        assert_eq!(lifecycle(&stage).len(), tried);
+    }
+
+    #[test]
+    fn a_page_frozen_again_is_no_longer_woken() {
+        let stage = Stage::opened();
+        refuse_to_wake(&stage, usize::MAX);
+        stage.freeze();
+        stage.ask(Request::Unfreeze).unwrap();
+        stage.freeze();
+        let woken = lifecycle(&stage).len();
+        std::thread::sleep(3 * WAKE_INTERVAL);
+        stage.settle();
+        assert_eq!(lifecycle(&stage).len(), woken);
+        assert_eq!(lifecycle(&stage).last().unwrap(), "frozen");
     }
 
     #[test]

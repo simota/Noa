@@ -690,6 +690,61 @@ fn feedback_list_adds_the_prompt_only_when_asked_and_when_there_is_something_to_
     assert_eq!(empty.last_request(), Request::FeedbackList);
 }
 
+fn edited(revision: u64) -> Feedback {
+    let mut edited = feedback();
+    edited.revision = revision;
+    edited.annotations[0].comment = format!("版 {revision}");
+    edited
+}
+
+fn feedback_edited_by_the_first(edits: u64) -> Preview {
+    let mut revision = 1;
+    Place::new().preview(move |request| {
+        Some(Ok(match request {
+            Request::FeedbackPrompt => {
+                revision = (revision + 1).min(edits + 1);
+                Reply::Prompt(PromptDraft {
+                    text: format!("版 {revision}"),
+                    screenshots: Vec::new(),
+                    shortened: false,
+                })
+            }
+            _ => Reply::Feedback(edited(revision)),
+        }))
+    })
+}
+
+#[test]
+fn a_prompt_belongs_to_the_annotations_it_is_listed_with() {
+    let line = ["feedback", "list", "--prompt"].as_slice();
+    let (result, page) = feedback_edited_by_the_first(1).succeeds(line);
+    assert_eq!(result["revision"], 2);
+    assert_eq!(result["annotations"][0]["comment"], "版 2");
+    assert_eq!(page["prompt"], "版 2");
+
+    let never_still = feedback_edited_by_the_first(u64::MAX - 1);
+    let error = failed(line, never_still.place.run(line), 1);
+    assert_eq!(error["code"], "conflict");
+}
+
+#[test]
+fn a_prompt_for_annotations_deleted_meanwhile_is_not_an_error() {
+    let mut is_deleted = false;
+    let preview = Place::new().preview(move |request| {
+        Some(match request {
+            Request::FeedbackPrompt => {
+                is_deleted = true;
+                Err(Error::new(ErrorCode::InvalidRequest, "注釈がありません"))
+            }
+            _ if is_deleted => Ok(Reply::Feedback(Feedback::default())),
+            _ => Ok(Reply::Feedback(feedback())),
+        })
+    });
+    let (result, _) = preview.succeeds(&["feedback", "list", "--prompt"]);
+    assert_eq!(result["annotations"], json!([]));
+    assert_eq!(result["prompt"], Value::Null);
+}
+
 #[test]
 fn close_returns_once_the_session_is_gone() {
     let preview = Preview::replying(Reply::Done);

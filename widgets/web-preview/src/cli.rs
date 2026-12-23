@@ -87,6 +87,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const LOAD_POLL: Duration = Duration::from_millis(100);
 const HOST_POLL: Duration = Duration::from_millis(50);
 const MOST_CLICKS: u32 = 3;
+const PROMPT_ATTEMPTS: usize = 3;
 
 type Parsed<T> = std::result::Result<T, String>;
 
@@ -744,22 +745,39 @@ fn screenshot(identity: &Path, full_page: bool, out: Option<PathBuf>) -> Result<
     })
 }
 
-fn feedback_list(identity: &Path, prompt: bool) -> Result<Output> {
-    let Reply::Feedback(feedback) = ask(identity, &Request::FeedbackList)? else {
-        return Err(unexpected());
-    };
-    let mut output = feedback_output(&feedback);
-    if prompt && !feedback.annotations.is_empty() {
-        let Reply::Prompt(draft) = ask(identity, &Request::FeedbackPrompt)? else {
-            return Err(unexpected());
-        };
-        output.result["prompt"] = json!({
-            "screenshots": draft.screenshots,
-            "shortened": draft.shortened,
-        });
-        output.page["prompt"] = json!(draft.text);
+fn feedback(identity: &Path) -> Result<Feedback> {
+    match ask(identity, &Request::FeedbackList)? {
+        Reply::Feedback(feedback) => Ok(feedback),
+        _ => Err(unexpected()),
     }
-    Ok(output)
+}
+
+fn feedback_with_prompt(identity: &Path) -> Result<Output> {
+    let mut listed = feedback(identity)?;
+    for _ in 0..PROMPT_ATTEMPTS {
+        if listed.annotations.is_empty() {
+            return Ok(feedback_output(&listed));
+        }
+        let drafted = ask(identity, &Request::FeedbackPrompt);
+        let latest = feedback(identity)?;
+        if latest == listed {
+            let Reply::Prompt(draft) = drafted? else {
+                return Err(unexpected());
+            };
+            let mut output = feedback_output(&listed);
+            output.result["prompt"] = json!({
+                "screenshots": draft.screenshots,
+                "shortened": draft.shortened,
+            });
+            output.page["prompt"] = json!(draft.text);
+            return Ok(output);
+        }
+        listed = latest;
+    }
+    Err(Error::new(
+        ErrorCode::Conflict,
+        "注釈が編集されているため、一覧とプロンプトがそろいません。編集が終わってから実行してください",
+    ))
 }
 
 fn close(identity: &Path) -> Result<Output> {
@@ -945,7 +963,8 @@ fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
                 _ => Err(unexpected()),
             }
         }
-        Command::FeedbackList { prompt } => feedback_list(identity, prompt),
+        Command::FeedbackList { prompt: true } => feedback_with_prompt(identity),
+        Command::FeedbackList { prompt: false } => Ok(feedback_output(&feedback(identity)?)),
         Command::Close => close(identity),
     }?;
     print(output.json())

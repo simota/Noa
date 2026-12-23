@@ -15,7 +15,7 @@ use web_preview::error::Result;
 use web_preview::feedback::annotate::{Overlay, draw};
 use web_preview::frame::{Decoder, Rgba, decode};
 use web_preview::limits::MAX_COMMENT_CHARS;
-use web_preview::model::{Annotation, CssRect, FrameMeta, Load, Phase, Target};
+use web_preview::model::{Annotation, CssRect, ElementInfo, FrameMeta, Load, Phase, Target};
 use web_preview::wire::{
     Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods, Request,
 };
@@ -579,6 +579,7 @@ pub(crate) struct Preview {
     composition: String,
     pointer: Option<(f64, f64)>,
     asked: Option<(f64, f64)>,
+    outdated_element: Option<ElementInfo>,
     marking: Option<Marking>,
     draft: Option<Draft>,
     submitted: Option<Submitted>,
@@ -654,13 +655,24 @@ impl Preview {
         (viewport.width.into(), viewport.height.into())
     }
 
+    fn page_is_the_picture(&self, state: &UiState) -> bool {
+        let frozen = state.view.as_ref().and_then(|view| view.frozen.as_ref());
+        frozen.map(|frozen| frozen.id) == self.frozen_frame()
+    }
+
     fn element_under(&self, state: &UiState, point: (f64, f64)) -> Option<CssRect> {
         self.asked?;
+        if self.outdated_element.is_some() || !self.page_is_the_picture(state) {
+            return None;
+        }
         let rect = state.element.as_ref()?.rect;
         covers(&rect, point).then_some(rect)
     }
 
     fn update_marks(&mut self, state: &UiState) {
+        if self.outdated_element != state.element {
+            self.outdated_element = None;
+        }
         let Some(frame) = self.frozen_frame() else {
             self.marks = Marks::default();
             return;
@@ -934,8 +946,11 @@ impl Preview {
     }
 
     fn inspect(&mut self, (x, y): (f64, f64), state: &UiState) -> Vec<Action> {
-        if state.demo {
+        if state.demo || !self.page_is_the_picture(state) {
             return Vec::new();
+        }
+        if self.asked.is_none() {
+            self.outdated_element.clone_from(&state.element);
         }
         self.asked = Some((x, y));
         vec![Action::Request(Request::Inspect {
@@ -1322,6 +1337,7 @@ impl Panel for Preview {
             composition: String::new(),
             pointer: None,
             asked: None,
+            outdated_element: None,
             marking: None,
             draft: None,
             submitted: None,
@@ -1651,6 +1667,11 @@ mod tests {
             });
             self.settle();
         }
+
+        fn answer(&mut self, rect: CssRect) {
+            self.state.element = Some(element(rect));
+            self.settle();
+        }
     }
 
     const CSS: (f64, f64) = (780.0, 400.0);
@@ -1724,6 +1745,13 @@ mod tests {
             styles: Vec::new(),
         }
     }
+
+    const PAGE: CssRect = CssRect {
+        x: 0.0,
+        y: 0.0,
+        width: CSS.0,
+        height: CSS.1,
+    };
 
     fn inputs(actions: &[Action]) -> Vec<InputEvent> {
         actions
@@ -2328,12 +2356,13 @@ mod tests {
     #[test]
     fn resting_on_the_picture_asks_for_the_element_and_outlines_it() {
         let mut bench = Bench::annotating(1);
-        bench.state.element = Some(element(BOX));
         bench.move_to(bench.at(150.0, 60.0));
         bench.move_to(bench.at(160.0, 60.0));
         assert_eq!(bench.preview.marks.hover, None);
         let asked = bench.wait(0.1);
         assert_eq!(inspections(&asked), 1);
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.answer(BOX);
         assert_eq!(bench.preview.marks.hover, Some(BOX));
         assert_eq!(bench.wait(0.1), []);
         bench.move_to(bench.at(600.0, 300.0));
@@ -2344,6 +2373,56 @@ mod tests {
         assert_eq!(bench.preview.marks.hover, Some(BOX));
         bench.move_to(Point::new(0.0, 699.0));
         bench.wait(0.02);
+        assert_eq!(bench.preview.marks.hover, None);
+    }
+
+    #[test]
+    fn an_element_of_the_last_picture_is_not_outlined_on_the_next_one() {
+        let mut bench = Bench::annotating(1);
+        bench.move_to(bench.at(150.0, 60.0));
+        bench.wait(0.1);
+        bench.answer(BOX);
+        assert_eq!(bench.preview.marks.hover, Some(BOX));
+        bench.name_picture(2);
+        bench.receive(Some(2));
+        bench.move_to(bench.at(160.0, 60.0));
+        assert_eq!(inspections(&bench.wait(0.1)), 1);
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.move_to(bench.at(170.0, 60.0));
+        assert_eq!(inspections(&bench.wait(0.1)), 1);
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.click(bench.at(180.0, 60.0));
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.answer(PAGE);
+        assert_eq!(bench.preview.marks.hover, Some(PAGE));
+        bench.answer(BOX);
+        assert_eq!(bench.preview.marks.hover, Some(BOX));
+    }
+
+    #[test]
+    fn a_late_answer_about_the_last_picture_is_not_outlined_on_the_next_one() {
+        let mut bench = Bench::annotating(1);
+        bench.move_to(bench.at(150.0, 60.0));
+        bench.wait(0.1);
+        bench.name_picture(2);
+        bench.receive(Some(2));
+        bench.answer(BOX);
+        bench.move_to(bench.at(160.0, 60.0));
+        assert_eq!(inspections(&bench.wait(0.1)), 1);
+        assert_eq!(bench.preview.marks.hover, None);
+    }
+
+    #[test]
+    fn no_element_is_looked_up_or_outlined_while_the_page_is_another_picture() {
+        let mut bench = Bench::annotating(1);
+        bench.move_to(bench.at(150.0, 60.0));
+        bench.wait(0.1);
+        bench.name_picture(2);
+        bench.answer(BOX);
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.move_to(bench.at(160.0, 60.0));
+        assert_eq!(inspections(&bench.wait(0.1)), 0);
+        assert_eq!(inspections(&bench.click(bench.at(170.0, 60.0))), 0);
         assert_eq!(bench.preview.marks.hover, None);
     }
 

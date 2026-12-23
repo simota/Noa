@@ -19,6 +19,7 @@ const WORLD: &str = "noa-web-preview";
 const MAX_TAG_CHARS: usize = 64;
 const MAX_STYLE_CHARS: usize = 512;
 const MAX_LISTED_CHARS: u64 = 16 * 1024 * 1024;
+const NEAREST_DEPTH: f64 = 0.001;
 
 const DESCRIBE: &str = r#"function () {
   const getter = (type, name) => {
@@ -272,55 +273,78 @@ struct Found {
 
 type Point = (f64, f64);
 
+type Projection = [[f64; 3]; 3];
+
+fn project(by: &Projection, (x, y): Point) -> [f64; 3] {
+    by.map(|[of_x, of_y, constant]| of_x * x + of_y * y + constant)
+}
+
+fn onto(corners: [Point; 4]) -> Projection {
+    let [origin, right, far, down] = corners;
+    let from_far = |corner: Point| (corner.0 - far.0, corner.1 - far.1);
+    let (to_right, to_down) = (from_far(right), from_far(down));
+    let bend = (
+        origin.0 - right.0 + far.0 - down.0,
+        origin.1 - right.1 + far.1 - down.1,
+    );
+    let area = to_right.0 * to_down.1 - to_down.0 * to_right.1;
+    let along_x = (bend.0 * to_down.1 - to_down.0 * bend.1) / area;
+    let along_y = (to_right.0 * bend.1 - bend.0 * to_right.1) / area;
+    let row = |origin: f64, right: f64, down: f64| {
+        [
+            right - origin + along_x * right,
+            down - origin + along_y * down,
+            origin,
+        ]
+    };
+    [
+        row(origin.0, right.0, down.0),
+        row(origin.1, right.1, down.1),
+        [along_x, along_y, 1.0],
+    ]
+}
+
+fn reversed([a, b, c]: Projection) -> Projection {
+    let cross = |[x1, y1, z1]: [f64; 3], [x2, y2, z2]: [f64; 3]| {
+        [y1 * z2 - z1 * y2, z1 * x2 - x1 * z2, x1 * y2 - y1 * x2]
+    };
+    let columns = [cross(b, c), cross(c, a), cross(a, b)];
+    let size: f64 = std::iter::zip(a, columns[0]).map(|(a, b)| a * b).sum();
+    std::array::from_fn(|row| columns.map(|column| column[row] / size))
+}
+
 #[derive(Clone, Copy)]
 struct Placement {
-    origin: Point,
-    right: Point,
-    down: Point,
+    width: f64,
+    height: f64,
+    outwards: Projection,
+    inwards: Projection,
 }
 
 impl Placement {
     fn of_frame(content: [Point; 4], described: &Value, zoom: f64) -> Option<Self> {
         let length = |name: &str| described[name].as_f64().filter(|&length| length > 0.0);
         let scale = zoom / length("zoom")?;
-        let [origin, top_right, _, bottom_left] = content;
-        let step = |end: Point, length: f64| {
-            let part = scale / length;
-            ((end.0 - origin.0) * part, (end.1 - origin.1) * part)
-        };
+        let outwards = onto(content);
         Some(Self {
-            origin,
-            right: step(top_right, length("contentWidth")?),
-            down: step(bottom_left, length("contentHeight")?),
+            width: length("contentWidth")? / scale,
+            height: length("contentHeight")? / scale,
+            outwards,
+            inwards: reversed(outwards),
         })
     }
 
     fn outwards(&self, (x, y): Point) -> Point {
-        let Self {
-            origin,
-            right,
-            down,
-        } = self;
-        (
-            origin.0 + x * right.0 + y * down.0,
-            origin.1 + x * right.1 + y * down.1,
-        )
+        let [x, y, depth] = project(&self.outwards, (x / self.width, y / self.height));
+        let depth = depth.max(NEAREST_DEPTH);
+        (x / depth, y / depth)
     }
 
-    fn inwards(&self, (x, y): Point) -> Option<Point> {
-        let Self {
-            origin,
-            right,
-            down,
-        } = self;
-        let (x, y) = (x - origin.0, y - origin.1);
-        let area = right.0 * down.1 - right.1 * down.0;
-        let (x, y) = (
-            (x * down.1 - y * down.0) / area,
-            (y * right.0 - x * right.1) / area,
-        );
-        let is_within = |along: f64| along.is_finite() && along >= 0.0;
-        (is_within(x) && is_within(y)).then_some((x, y))
+    fn inwards(&self, point: Point) -> Option<Point> {
+        let [x, y, depth] = project(&self.inwards, point);
+        let (x, y) = (x / depth, y / depth);
+        let is_within = |along: f64| (0.0..=1.0).contains(&along);
+        (is_within(x) && is_within(y)).then_some((x * self.width, y * self.height))
     }
 }
 
@@ -1110,6 +1134,71 @@ pub(super) mod tests {
             height: 15.0,
         };
         assert_eq!(element.rect, rect);
+    }
+
+    fn show_a_frame_in_perspective(cdp: &FakeCdp) {
+        show_a_frame_of_another_process(cdp);
+        cdp.answer_with("DOM.getBoxModel", |call| {
+            let quad = match call.session.as_deref() {
+                Some("page") => json!([0, 0, 160, 40, 160, 160, 0, 200]),
+                _ => json!([100, 50, 200, 50, 200, 100, 100, 100]),
+            };
+            Ok(json!({"model": {"border": quad, "content": quad}}))
+        });
+        cdp.answer("Page.getLayoutMetrics", Ok(json!({})));
+        cdp.answer_with("Runtime.callFunctionOn", |call| {
+            Ok(match call.session.as_deref() {
+                Some("page") => json!({"result": {"value": {"selector": "#f", "tag": "iframe",
+                    "contentWidth": 200, "contentHeight": 100, "zoom": 1}}}),
+                _ => json!({"result": {"value": {"selector": "#save", "tag": "button"}}}),
+            })
+        });
+    }
+
+    #[test]
+    fn a_frame_in_perspective_is_entered_and_left_through_all_four_corners() {
+        let cdp = FakeCdp::new();
+        show_a_frame_in_perspective(&cdp);
+        let inner = [("frame-1", "inner")];
+        let element = pick(&cdp, 100.0, 100.0, &inner).unwrap();
+        let last = hits(&cdp).pop().unwrap();
+        assert_eq!(last, ("inner".to_owned(), json!({"x": 100, "y": 50})));
+        assert_eq!(element.selector, "#f >>> #save");
+        let CssRect {
+            x,
+            y,
+            width,
+            height,
+        } = element.rect;
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(x, 100.0) && near(y, 100.0), "{:?}", element.rect);
+        assert!(
+            near(width, 60.0) && near(height, 75.0),
+            "{:?}",
+            element.rect
+        );
+        for outside in [(161.0, 100.0), (80.0, 10.0), (-1.0, 100.0), (900.0, 100.0)] {
+            let whole = pick(&cdp, outside.0, outside.1, &inner).unwrap();
+            assert_eq!(whole.selector, "#f", "{outside:?}");
+        }
+    }
+
+    #[test]
+    fn a_box_that_reaches_behind_the_viewer_stays_finite() {
+        let placement = Placement::of_frame(
+            [(0.0, 0.0), (160.0, 40.0), (160.0, 160.0), (0.0, 200.0)],
+            &json!({"contentWidth": 200, "contentHeight": 100, "zoom": 1}),
+            1.0,
+        )
+        .unwrap();
+        for x in [-400.0, -300.0, 1e6] {
+            let (x, y) = placement.outwards((x, 50.0));
+            assert!(x.is_finite() && y.is_finite());
+        }
+        let flat = [(0.0, 0.0), (10.0, 0.0), (10.0, 0.0), (0.0, 0.0)];
+        let described = json!({"contentWidth": 200, "contentHeight": 100, "zoom": 1});
+        let edge_on = Placement::of_frame(flat, &described, 1.0).unwrap();
+        assert_eq!(edge_on.inwards((5.0, 0.0)), None);
     }
 
     #[test]

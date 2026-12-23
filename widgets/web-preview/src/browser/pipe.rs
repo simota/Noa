@@ -34,7 +34,9 @@ impl PipeCdp {
                 format!("ブラウザとの通信を開始できません: {error}"),
             )
         };
+        never_block(&input).map_err(failed)?;
         let (interrupted, interrupt) = io::pipe().map_err(failed)?;
+        let writer_interrupted = interrupted.try_clone().map_err(failed)?;
         let (outgoing, queued) = sync_channel(MAX_QUEUED);
         let connection = Arc::new(Connection {
             state: Mutex::new(State {
@@ -54,7 +56,12 @@ impl PipeCdp {
         let writing = connection.clone();
         thread::Builder::new()
             .name("cdp-writer".into())
-            .spawn(move || write_messages(File::from(input), &queued, &writing))
+            .spawn(move || {
+                let input = File::from(input);
+                if let Err(error) = write_messages(input, &queued, &writer_interrupted, &writing) {
+                    writing.close(&format!("ブラウザへ送信できません: {error}"));
+                }
+            })
             .map_err(failed)?;
         thread::Builder::new()
             .name("cdp-reader".into())
@@ -293,6 +300,11 @@ impl Connection {
         self.changed.notify_all();
     }
 
+    fn while_open<T>(&self, act: impl FnOnce() -> T) -> Option<T> {
+        let state = self.state();
+        state.closed.is_none().then(act)
+    }
+
     fn deliver(&self, bytes: &[u8]) -> std::result::Result<(), String> {
         let incoming = Incoming::parse(bytes)
             .map_err(|error| format!("ブラウザの応答を読み取れません: {error}"))?;
@@ -329,20 +341,52 @@ impl Connection {
     }
 }
 
-fn write_messages(mut input: File, queued: &Receiver<Vec<u8>>, connection: &Connection) {
-    for message in queued {
-        if let Err(error) = input.write_all(&message) {
-            connection.close(&format!("ブラウザへ送信できません: {error}"));
-            return;
+fn never_block(pipe: &OwnedFd) -> io::Result<()> {
+    // SAFETY: both calls access no memory of this process, and `pipe` keeps the descriptor open.
+    unsafe {
+        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+        if flags == -1
+            || libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == -1
+        {
+            return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+fn write_messages(
+    mut input: File,
+    queued: &Receiver<Vec<u8>>,
+    interrupted: &PipeReader,
+    connection: &Connection,
+) -> io::Result<()> {
+    for message in queued {
+        let mut rest = message.as_slice();
+        while !rest.is_empty() {
+            if !ready(&input, libc::POLLOUT, interrupted)? {
+                return Ok(());
+            }
+            let part = &rest[..rest.len().min(CHUNK)];
+            match connection.while_open(|| input.write(part)) {
+                None => return Ok(()),
+                Some(Ok(written)) => rest = &rest[written..],
+                Some(Err(error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Some(Err(error)) => return Err(error),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_messages(mut output: File, interrupted: &PipeReader, connection: &Connection) -> String {
     let mut messages = Messages::new(MAX_MESSAGE);
     let mut chunk = vec![0; CHUNK];
     loop {
-        match readable(&output, interrupted) {
+        match ready(&output, libc::POLLIN, interrupted) {
             Ok(true) => {}
             Ok(false) => return "ブラウザとの通信を閉じました".into(),
             Err(error) => return format!("ブラウザから受信できません: {error}"),
@@ -373,13 +417,16 @@ fn read_messages(mut output: File, interrupted: &PipeReader, connection: &Connec
     }
 }
 
-fn readable(output: &File, interrupted: &PipeReader) -> io::Result<bool> {
-    let watch = |fd| libc::pollfd {
+fn ready(pipe: &File, events: libc::c_short, interrupted: &PipeReader) -> io::Result<bool> {
+    let watch = |fd, events| libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
-    let mut watched = [watch(output.as_raw_fd()), watch(interrupted.as_raw_fd())];
+    let mut watched = [
+        watch(pipe.as_raw_fd(), events),
+        watch(interrupted.as_raw_fd(), libc::POLLIN),
+    ];
     loop {
         // SAFETY: `watched` holds two valid entries whose descriptors the arguments keep open.
         if unsafe { libc::poll(watched.as_mut_ptr(), 2, -1) } >= 0 {
@@ -580,6 +627,33 @@ mod tests {
 
     fn code<T>(result: Result<T>) -> Option<ErrorCode> {
         result.err().map(|error| error.code)
+    }
+
+    fn eventually(mut happens: impl FnMut() -> bool) {
+        let deadline = Instant::now() + LONG;
+        while !happens() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn bytes_waiting_in(pipe: &PipeReader) -> usize {
+        let mut waiting: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one int to `waiting`, and `pipe` keeps the descriptor open.
+        let asked = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut waiting) };
+        assert_eq!(asked, 0);
+        waiting.try_into().unwrap()
+    }
+
+    fn send_more_than_the_pipe_holds(cdp: &mut PipeCdp, browser: &Browser) {
+        let expression = " ".repeat(60_000);
+        for _ in 0..12 {
+            cdp.send(None, "Runtime.evaluate", json!({"expression": expression}))
+                .unwrap();
+        }
+        cdp.send(None, "Input.insertText", json!({"text": "queued"}))
+            .unwrap();
+        eventually(|| bytes_waiting_in(browser.input.get_ref()) > 0);
     }
 
     #[test]
@@ -827,6 +901,31 @@ mod tests {
         let (mut cdp, mut browser) = Browser::connect();
         browser.say(b"not json\0");
         assert!(matches!(cdp.next(LONG), Some(CdpSignal::Closed { .. })));
+    }
+
+    #[test]
+    fn nothing_is_written_once_the_connection_is_reported_closed() {
+        let (mut cdp, browser) = Browser::connect();
+        send_more_than_the_pipe_holds(&mut cdp, &browser);
+        let Browser { mut input, output } = browser;
+        drop(output);
+        while !matches!(cdp.next(LONG).unwrap(), CdpSignal::Closed { .. }) {}
+        let written = bytes_waiting_in(input.get_ref());
+        let mut received = Vec::new();
+        input.read_to_end(&mut received).unwrap();
+        assert_eq!(received.len(), written);
+        let text = String::from_utf8(received).unwrap();
+        assert!(!text.contains("Input.insertText"));
+    }
+
+    #[test]
+    fn a_browser_that_reads_nothing_holds_up_neither_thread() {
+        let (mut cdp, browser) = Browser::connect();
+        send_more_than_the_pipe_holds(&mut cdp, &browser);
+        let held_by_threads = Arc::downgrade(&cdp.0);
+        drop(cdp);
+        eventually(|| held_by_threads.strong_count() == 0);
+        assert!(bytes_waiting_in(browser.input.get_ref()) > 0);
     }
 
     #[test]

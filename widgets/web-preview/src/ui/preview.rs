@@ -14,7 +14,7 @@ use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::feedback::annotate::{Overlay, draw};
 use web_preview::frame::{Decoder, Rgba, decode};
-use web_preview::limits::MAX_COMMENT_CHARS;
+use web_preview::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS};
 use web_preview::model::{Annotation, CssRect, ElementInfo, FrameMeta, Load, Mark, Phase, Target};
 use web_preview::wire::{
     Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods, Request,
@@ -632,7 +632,7 @@ pub(crate) struct Preview {
     draft: Option<Draft>,
     submitted: Option<Submitted>,
     sent_earlier: Vec<SentMark>,
-    listed: Vec<u64>,
+    newest_listed: u64,
 }
 
 fn input(event: InputEvent) -> Action {
@@ -1124,11 +1124,10 @@ impl Preview {
     }
 
     fn finish_listed_adds(&mut self, tree: &mut UiTree, state: &UiState) {
-        for annotation in &state.feedback.annotations {
-            if self.listed.contains(&annotation.id) {
-                continue;
-            }
-            self.listed.push(annotation.id);
+        let listed_before = self.newest_listed;
+        let annotations = &state.feedback.annotations;
+        for annotation in annotations.iter().filter(|a| a.id > listed_before) {
+            self.newest_listed = self.newest_listed.max(annotation.id);
             if self.answer_selected(annotation, state.selected) {
                 self.finish_submitted(tree);
                 continue;
@@ -1146,6 +1145,19 @@ impl Preview {
                 None => {}
             }
         }
+        self.forget_old_sends();
+    }
+
+    fn forget_old_sends(&mut self) {
+        let shown = self.frozen_frame();
+        let awaited = self
+            .submitted
+            .as_ref()
+            .map(|submitted| submitted.sent.frame);
+        self.sent_earlier
+            .retain(|sent| [shown, awaited].contains(&Some(sent.frame)));
+        let surplus = self.sent_earlier.len().saturating_sub(MAX_ANNOTATIONS);
+        self.sent_earlier.drain(..surplus);
     }
 
     fn answer_selected(&self, annotation: &Annotation, selected: Option<u64>) -> bool {
@@ -1466,7 +1478,7 @@ impl Panel for Preview {
             draft: None,
             submitted: None,
             sent_earlier: Vec::new(),
-            listed: Vec::new(),
+            newest_listed: 0,
         }
     }
 
@@ -2594,6 +2606,37 @@ mod tests {
         bench.list(7, 1, marked_element(BOX), "余白");
         assert_eq!(bench.comment(), "");
         assert!(bench.preview.draft.is_none());
+    }
+
+    #[test]
+    fn an_annotation_listed_again_after_a_reconnect_does_not_finish_a_mark() {
+        let mut bench = Bench::annotating(1);
+        bench.list(4, 1, marked_element(BOX), "余白");
+        bench.click(bench.at(150.0, 60.0));
+        bench.write("余白");
+        bench.key(Key::Enter, Modifiers::on_apple());
+        let view = bench.state.view.take();
+        bench.state.feedback = Feedback::default();
+        bench.settle();
+        bench.state.view = view;
+        bench.list(4, 1, marked_element(BOX), "余白");
+        assert_eq!(bench.comment(), "余白");
+    }
+
+    #[test]
+    fn marks_that_are_never_listed_are_remembered_for_their_picture_only() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(150.0, 60.0));
+        bench.write("余白");
+        for _ in 0..2 * MAX_ANNOTATIONS {
+            bench.add_element(150.0, 60.0);
+        }
+        assert_eq!(bench.preview.sent_earlier.len(), MAX_ANNOTATIONS);
+        bench.name_picture(2);
+        bench.receive(Some(2));
+        bench.add_element(150.0, 60.0);
+        assert_eq!(bench.preview.sent_earlier.len(), 0);
+        assert_eq!(bench.comment(), "余白");
     }
 
     #[test]

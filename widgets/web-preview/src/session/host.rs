@@ -15,6 +15,7 @@ use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
 use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate::{self, Overlay};
 use crate::feedback::prompt;
+use crate::frame::Rgba;
 use crate::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_SHOTS, STOP_GRACE};
 use crate::model::{
     Annotation, CssRect, Feedback, FrameMeta, FrozenFrame, ImageFormat, Level, Load, Mark, Phase,
@@ -180,13 +181,17 @@ fn annotated(shown: &FrozenFrame, annotations: &[Annotation]) -> Result<Vec<u8>>
         )
     })?;
     let mut image = frame::decode(ImageFormat::Png, &bytes)?;
+    draw_marks(&mut image, shown, annotations);
+    frame::encode_png(&image)
+}
+
+fn draw_marks(image: &mut Rgba, shown: &FrozenFrame, annotations: &[Annotation]) {
     let overlay = Overlay {
         annotations,
         hover: None,
         drag: None,
     };
-    annotate::draw(&mut image, shown.css_width, &overlay);
-    frame::encode_png(&image)
+    annotate::draw(image, shown.css_width, &overlay);
 }
 
 pub(super) struct Shots {
@@ -1386,6 +1391,8 @@ pub(super) mod stage {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
 
     use super::stage::*;
@@ -1791,6 +1798,133 @@ mod tests {
             |_, _| panic!("no picture is drawn for a prompt that does not exist"),
         );
         assert_eq!(refused.unwrap_err().code, ErrorCode::TooLarge);
+    }
+
+    fn white(width: u32, height: u32) -> Rgba {
+        Rgba {
+            width,
+            height,
+            pixels: vec![255; 4 * width as usize * height as usize],
+        }
+    }
+
+    fn written_as_png(image: &Rgba) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, image.width, image.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&image.pixels).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    fn read_from_png(path: &std::path::Path) -> Rgba {
+        let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let mut reader = png::Decoder::new(file).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        Rgba {
+            width: info.width,
+            height: info.height,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn a_prompt_tells_of_each_mark_and_its_picture_shows_them_where_they_were_made() {
+        let directory = scratch();
+        let stage = Stage::opened();
+        let data = STANDARD.encode(written_as_png(&white(800, 600)));
+        let taken = Ok(json!({ "data": data }));
+        stage.browser.cdp.answer("Page.captureScreenshot", taken);
+        let frozen = stage.freeze();
+        assert_eq!((frozen.css_width, frozen.css_height), (400.0, 300.0));
+        let button = MarkRequest::Element(Target::Selector("#save".into()));
+        let element = annotation(stage.ask(add(frozen.id, button)));
+        let region = annotation(stage.ask(add(frozen.id, region(200.0, 150.0, 50.0, 40.0))));
+        stage.ask(Request::Unfreeze).unwrap();
+
+        let annotated = directory.path().join("annotated.png");
+        let shots = [(frozen.clone(), annotated.clone())];
+        let draft = write_prompt(
+            &stage.feedback(),
+            &shots,
+            prompt::compose,
+            |frame, marks| {
+                let mut image = read_from_png(&frame.path);
+                draw_marks(&mut image, frame, marks);
+                Ok(written_as_png(&image))
+            },
+        )
+        .unwrap();
+        assert_eq!(draft.screenshots, std::slice::from_ref(&annotated));
+        assert!(!draft.shortened);
+        for told in [
+            HOME,
+            "#save",
+            "<button id=\"save\">保存</button>",
+            "display: block",
+            annotated.to_str().unwrap(),
+        ] {
+            assert!(draft.text.contains(told), "{told} in {}", draft.text);
+        }
+        assert_eq!(draft.text.matches("余白を広げる").count(), 2);
+
+        let image = read_from_png(&annotated);
+        assert_eq!((image.width, image.height), (800, 600));
+        let is_white = |x: f64, y: f64| {
+            let (x, y) = ((2.0 * x) as usize, (2.0 * y) as usize);
+            let at = 4 * (y * image.width as usize + x);
+            image.pixels[at..at + 4] == [255; 4]
+        };
+        for mark in [&element, &region] {
+            let CssRect {
+                x,
+                y,
+                width,
+                height,
+            } = mark.mark.rect();
+            let (middle, centre) = (x + width / 2.0, y + height / 2.0);
+            for (x, y) in [
+                (middle, y),
+                (middle, y + height),
+                (x, centre),
+                (x + width, centre),
+            ] {
+                let near = (-4..=4).map(|by| f64::from(by) / 2.0);
+                let mut around = near.flat_map(|by| [(x + by, y), (x, y + by)]);
+                assert!(around.any(|(x, y)| !is_white(x, y)), "no edge at {x}, {y}");
+            }
+            assert!(is_white(middle, centre));
+        }
+        assert!(is_white(350.0, 250.0));
+        assert_eq!(read_from_png(&frozen.path), white(800, 600));
+    }
+
+    #[test]
+    fn a_prompt_that_is_too_long_is_refused_until_comments_are_deleted() {
+        let stage = Stage::opened();
+        let frame = stage.freeze().id;
+        let marks: Vec<u64> = (0..MAX_ANNOTATIONS)
+            .map(|_| {
+                let long = Request::FeedbackAdd {
+                    frame,
+                    mark: region(1.0, 1.0, 5.0, 5.0),
+                    comment: "𠮷".repeat(MAX_COMMENT_CHARS),
+                };
+                annotation(stage.ask(long)).id
+            })
+            .collect();
+        assert_eq!(
+            code(stage.ask(Request::FeedbackPrompt)),
+            ErrorCode::TooLarge
+        );
+        for &id in &marks[2..] {
+            stage.ask(Request::FeedbackDelete { id }).unwrap();
+        }
+        let reply = stage.ask(Request::FeedbackPrompt);
+        assert_ne!(reply.map_err(|error| error.code), Err(ErrorCode::TooLarge));
     }
 
     #[test]

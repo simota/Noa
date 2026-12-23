@@ -676,6 +676,16 @@ mod tests {
             Server::start(Arc::new(session), &self.socket).unwrap()
         }
 
+        fn leave_a_dead_socket(&self) {
+            paths::private_dir(self.socket.parent().unwrap()).unwrap();
+            drop(UnixListener::bind(&self.socket).unwrap());
+            eventually(|| {
+                let deadline = Instant::now() + LONG;
+                connect_before(&self.socket, deadline)
+                    .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+            });
+        }
+
         fn code(&self) -> ErrorCode {
             match Server::start(Arc::new(FakeSession::replying(Reply::Done)), &self.socket) {
                 Ok(_) => panic!("{} was taken", self.socket.display()),
@@ -830,10 +840,10 @@ mod tests {
     #[test]
     fn a_dead_socket_is_replaced() {
         let place = Place::new();
-        paths::private_dir(place.socket.parent().unwrap()).unwrap();
-        drop(UnixListener::bind(&place.socket).unwrap());
-        assert!(place.socket.exists());
-        let _server = place.serve(done());
+        place.leave_a_dead_socket();
+        let claim = Claim::take(&place.socket).unwrap();
+        let claim = claim.expect("nobody holds the lock");
+        let _server = claim.serve(Arc::new(done())).unwrap();
         let caller = place.call();
         caller.ask(1, Request::Status);
         assert_eq!(caller.hear_reply().0, 1);

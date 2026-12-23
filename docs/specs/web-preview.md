@@ -5,7 +5,7 @@
 | slug | web-preview |
 | status | plan; deleted by unit `wp-join` once the code says it |
 | as-of | 2026-12-23. Merged: `91d2a33e`. Open units checked against `9a2c46e9` (`wp-session`) and `54f04cd4` (`wp-preview`) |
-| open | `wp-session`, then `wp-preview`, then `wp-join` (3) |
+| open | `wp-session`, `wp-preview`, `wp-marks`, `wp-input` and `wp-join`, one after the other, and `wp-send` beside them (3) |
 | crate | `widgets/web-preview` (binaries `web-preview`, bundled as `Noa Web Preview`, and `web-preview-control`) |
 | ships | macOS only |
 
@@ -557,19 +557,19 @@ pub enum Mark { Element(Box<ElementInfo>), Region(CssRect) }
 impl Mark { pub fn rect(&self) -> CssRect; }
 pub struct Annotation { pub id: u64, pub frame: u64, pub mark: Mark, pub comment: String }
 pub struct Feedback { pub revision: u64, pub frames: Vec<FrozenFrame>, pub annotations: Vec<Annotation> }
-pub struct PromptDraft { pub revision: u64, pub text: String, pub screenshots: Vec<PathBuf>, pub shortened: bool }  // wp-join: revision
+pub struct PromptDraft { pub revision: u64, pub text: String, pub screenshots: Vec<PathBuf>, pub shortened: bool }  // wp-marks, J1: revision
 
 pub struct SessionView {
     pub revision: u64, pub identity: PathBuf, pub phase: Phase, pub browser: Option<String>,
     pub url: String, pub title: String, pub load: Load, pub can_go_back: bool, pub can_go_forward: bool,
     pub viewport: Viewport, pub frozen: Option<FrozenFrame>,
     pub console_seq: u64, pub network_seq: u64, pub feedback_revision: u64,
-    pub live: u64,                                                 // wp-join, J10: the live stretch (1.8)
+    pub live: u64,                                                 // wp-input, J10: the live stretch (1.8)
 }
 pub enum ImageFormat { Jpeg, Png }
 pub struct FrameMeta {
     pub seq: u64, pub format: ImageFormat, pub css_width: f64, pub css_height: f64, pub frozen: Option<u64>,
-    pub live: u64,                                                 // wp-join, J10: the live stretch (1.8)
+    pub live: u64,                                                 // wp-input, J10: the live stretch (1.8)
 }
 ```
 
@@ -579,7 +579,7 @@ pub struct FrameMeta {
 pub enum HistoryStep { Back, Forward, Reload, Stop }
 pub enum Button { Left, Middle, Right }
 pub struct Mods { pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool }
-pub enum InputEvent {                                              // held as lists: wp-join, J16 (1.7)
+pub enum InputEvent {                                              // held as lists: wp-input, J16 (1.7)
     Move { x: f64, y: f64, held: Vec<Button>, mods: Mods },
     Press { x: f64, y: f64, button: Button, count: u32, held: Vec<Button>, mods: Mods },
     Release { x: f64, y: f64, button: Button, count: u32, held: Vec<Button>, mods: Mods },
@@ -592,7 +592,7 @@ pub enum Request {
     SetViewport { viewport: Viewport },                             // a preset
     Resize { width: Option<u32>, height: Option<u32> },             // wp-session: None keeps what the host has (1.8)
     Restart { browser: Option<PathBuf> }, Close,
-    Input { live: u64, event: InputEvent },                         // live: wp-join, J10 (1.8)
+    Input { live: u64, event: InputEvent },                         // live: wp-input, J10 (1.8)
     Click { target: Target, button: Button, count: u32 },
     Type { text: String, target: Option<Target>, submit: bool },
     Console { filter: ConsoleFilter }, Network { filter: NetworkFilter },
@@ -787,7 +787,8 @@ pub(crate) struct UiState {
     pub console: Vec<ConsoleEntry>, pub network: Vec<NetworkEntry>, pub element: Option<ElementInfo>,
     pub feedback: Feedback, pub prompt: Option<Result<PromptDraft>>, pub selected: Option<u64>,
     pub resized: Asked,                                             // wp-session: SetViewport and Resize
-    pub inspected: Asked, pub added: Asked,                         // wp-join: Inspect, FeedbackAdd
+    pub added: Asked,                                               // wp-marks, J6: FeedbackAdd
+    pub inspected: Asked,                                           // wp-input, J13: Inspect
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 /// What became of the newest request of one kind, by the number that `HostLink::request` gave it.
@@ -803,7 +804,7 @@ pub(crate) trait Panel {
     fn woken(&mut self, _tree: &mut UiTree, _state: &UiState) -> Vec<Action> { Vec::new() }
     fn frame(&mut self, _meta: FrameMeta, _bytes: Vec<u8>) {}
     fn placed(&mut self, _tree: &UiTree) {}                         // after each layout
-    /// wp-join, J15: every PointerDown and PointerUp of the window, before the tree has it (1.7).
+    /// wp-input, J15: every PointerDown and PointerUp of the window, before the tree has it (1.7).
     fn pointer(&mut self, _event: &Event, _tree: &mut UiTree, _state: &UiState) -> Vec<Action> { Vec::new() }
 }
 // ui/preview.rs (wp-preview): the pointer state of 1.7
@@ -886,16 +887,19 @@ Every command but `open`, `status` and `serve` needs a running session. Output i
 
 ## 3. Units
 
-Seven units. Four are merged. The three open ones run one after the other, because each builds on files and types of the one before:
+Ten units. Four are merged. Five of the six open ones run one after the other, because each builds on files and types of the one before; `wp-send` runs beside them:
 
-| Order | Unit | State |
-|---|---|---|
-| | wp-foundation, wp-browser, wp-control, wp-feedback | merged at `91d2a33e`; their sections say what was built, and an open unit changes one of their files only where it lists it |
-| 1 | wp-session | open: finished on its branch but for 3.3 |
-| 2 | wp-preview | open: finished on its branch but for 3.5 |
-| 3 | wp-join | open |
+| Order | Unit | Findings | State |
+|---|---|---|---|
+| | wp-foundation, wp-browser, wp-control, wp-feedback | | merged at `91d2a33e`; their sections say what was built, and an open unit changes one of their files only where it lists it |
+| 1 | wp-session | | open: finished on its branch but for 3.3 |
+| 2 | wp-preview | | open: finished on its branch but for 3.5 |
+| 3 | wp-marks | J1, J2, J5, J6, J11, J14 | open |
+| 4 | wp-input | J8, J9, J10, J13, J15, J16 | open |
+| at any time before 5 | wp-send | J12 | open |
+| 5 | wp-join | J3, J4, J7 | open |
 
-`wp-preview` starts when `wp-session` is merged, and changes only the five files of its own branch. What the pointer state needs from merged files (every press of the window, the list of held buttons, the number of the live stretch) is work of the join, one row of its table each (J15, J16, J10). `wp-join` starts when both are merged and may touch the files of all.
+J1 to J16 are what earlier units left; each belongs to the one unit named here. `wp-preview` starts when `wp-session` is merged, and changes only the five files of its own branch. What the pointer state needs from merged files (every press of the window, the list of held buttons, the number of the live stretch) is work of `wp-input`, one row of its table each (J15, J16, J10). `wp-send` changes two files that no other unit before `wp-join` lists. `wp-join` starts when all others are merged and may touch the files of all.
 
 Rules for every unit:
 
@@ -957,7 +961,7 @@ ran-ui() {
 
 ### 3.2 wp-browser
 
-- **State**: merged. `wp-session` adds a launch flag, `wp-join` changes how the pipes reach the guard (3.7, J14).
+- **State**: merged. `wp-session` adds a launch flag, `wp-marks` changes how the pipes reach the guard (3.8, J14).
 - **Covers**: AC2, AC7.
 - **Prerequisites**: wp-foundation.
 - **Files**: `widgets/web-preview/src/browser/find.rs`, `widgets/web-preview/src/browser/guard.rs`, `widgets/web-preview/src/browser/pipe.rs`, `widgets/web-preview/src/browser/chrome.rs`, `widgets/web-preview/tests/guard.rs`
@@ -1056,7 +1060,7 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
      - A `ValueChanged` of a field sends `Resize` with that side only.
      - A field takes the session's side whenever it differs, except while `resized` is `Open` or the person is editing that field (`NumberInput::is_editing`). At `Refused`, and when the fields are hidden or disabled, both take it at once.
      - `asked`, `is_custom`, `shown_viewport`, `Side::settled` and `Side::is_behind` go.
-- **What the table lacks until wp-join.** It holds as written in 1.7, with these differences, which are no findings in this unit:
+- **What the table lacks until wp-input.** It holds as written in 1.7, with these differences, which are no findings in this unit:
 
 | Difference here | Until |
 |---|---|
@@ -1065,7 +1069,7 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | `Move::held` is one `Option<Button>`: the last of the buttons with *page*. A press, a release and a wheel turn name no other button | J16 |
 | A period ends at what the window sees in the view and in the frames, as the branch has it with `Shows::PastLive`. A freeze that ended before the window saw it, 中止, and a restart between two views end nothing yet; the old picture takes input during a navigation; and a press that the host refuses is not known, so its drag and release can follow | J10 |
 
-- **Also left to wp-join, not findings here**: the outline of the same element after a second freeze (J13), the ways to know one's own mark (J6).
+- **Also left to later units, not findings here**: the ways to know one's own mark (J6, wp-marks), the outline of the same element after a second freeze (J13, wp-input).
 - **Acceptance**:
   - `ran frame:: 9`
   - `ran-ui ui::geometry 10`, `ran-ui ui::preview 86`, `ran-ui ui::toolbar 19`, `ran-ui ui::tests 46`
@@ -1092,7 +1096,7 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 
 ### 3.6 wp-feedback
 
-- **State**: merged. `wp-join` teaches `send.rs` the screens seen on real panes (3.7, J12).
+- **State**: merged. `wp-send` teaches `send.rs` the screens seen on real panes (3.7, J12).
 - **Covers**: AC4 (its view), AC5, AC7.
 - **Prerequisites**: wp-foundation.
 - **Files**: `widgets/web-preview/src/feedback/prompt.rs`, `widgets/web-preview/src/feedback/annotate.rs`, `widgets/web-preview/src/feedback/send.rs`, `widgets/web-preview/src/ui/debug.rs`, `widgets/web-preview/src/ui/feedback.rs`
@@ -1108,49 +1112,19 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
   - `cargo run --manifest-path $M --locked --bin web-preview -- --demo=debug --snapshot="$TMPDIR/wp-debug.png"`, and the same with `feedback`; the unit looks at each picture
 - **Test cases that must exist**: HTML with runs of three to ten backticks, with a line that looks like a fence and with bidirectional controls cannot leave its fence; the prompt stays under its limit and says what was shortened; 20 comments of 2,000 four-byte characters give `too_large`, and after deletions the rest composes with every comment whole; without a prompt 送信 and コピー do nothing; a send that passes makes the calls of 1.10 in their order, with their options and the pause; each refusal of steps 2 to 5 sends nothing at all: another server instance, a pane that is gone or has exited, an unsupported agent, an agent that is not ready (`running`, `permission`, `input` with `blocked`, `error`, no report), a typed text, a collapsed paste, an input line that is not found; a faint placeholder counts as empty; a refused paste gets no Enter; after the paste, an agent that is now `running`, asks permission, is blocked, is another one or whose pane has exited gets no Enter, nor does a pane list that cannot be read, and each says that the prompt is in the input line and was not submitted; an Enter that Noa refuses says the same; an `OutcomeUnknown` for the paste is reported as uncertain and gets no Enter; one for the Enter is reported as uncertain; none of these is repeated; no request goes out before the button is pressed.
 
-### 3.7 wp-join
+### 3.7 wp-send
 
-- **Covers**: AC1 to AC8.
-- **State**: open.
-- **Prerequisites**: all six units before it merged.
-- **Files**:
-  - `widgets/web-preview/Cargo.toml` (the `[[test]]` entry)
-  - `widgets/web-preview/tests/e2e.rs`, `widgets/web-preview/tests/fixture/index.html`, `widgets/web-preview/tests/fixture/wide.html`, `widgets/web-preview/tests/fixture/inline.html`, `widgets/web-preview/tests/fixture/pane-samples.json`
-  - the files named in the table below, all below `widgets/web-preview/src/`. New fields also need their values where a test or a canned state builds the type: `PromptDraft::revision` in `wire.rs`, `ui/feedback.rs`, `tests/control_cli.rs` and `session/host.rs`; `SessionView::live` and `FrameMeta::live` in `testkit.rs`, `client.rs`, `outbox.rs`, `service.rs`, `cli.rs`, `frame.rs`, `wire.rs`, `ui/mod.rs`, `ui/feedback.rs`, `ui/toolbar.rs` and `tests/control_cli.rs`
-  - `docs/FEATURES.md`, `docs/SKILLS.md`
-  - `docs/specs/web-preview.md` (deleted)
-  - any file of the units before it, to repair what fails when the parts meet
-- **Findings of earlier units.** Paths are below `widgets/web-preview/src/`. A test marked e2e is a scenario of `tests/e2e.rs`; every other one is a unit test that fails before its step, except where the row says that the behaviour is there already.
+- **Covers**: AC5 (sending to the panes that people really have), AC7.
+- **State**: open. Finding J12.
+- **Prerequisites**: the merged units only. It runs beside every open unit but `wp-join`, since none of them lists one of its files.
+- **Files**: `widgets/web-preview/src/feedback/send.rs`, `widgets/web-preview/tests/fixture/pane-samples.json` (new)
+- **Not changed**: the order of the send steps and their calls (1.10), `Courier` and `AgentPane`, and the screens of agy.
+- **Finding.** Paths in the table are below `widgets/web-preview/src/`, but for `tests/`, which is `widgets/web-preview/tests/`. Every test is a unit test. Those that expect an empty line, a draft or the vim reason fail before their step; those that expect 入力欄が空か確かめられません hold already and have to stay so.
 
 | # | Finding | Files | Step | Test |
 |---|---|---|---|---|
-| J1 | A prompt made right after an edit vanishes on that edit's own late notice | `model.rs`, `feedback/prompt.rs`, `ui/mod.rs` | `PromptDraft::revision`, filled in by `compose` from its `Feedback`; the window compares it as 1.10 says instead of guessing the revision from its own requests | The edit's answer, the prompt, the list and the notice in every order that keeps answers in the order of the requests: the prompt stays and nothing is asked again |
-| J2 | Two quick additions and a prompt end with 注釈が再び変更されました although nothing changed later | `session/host.rs`, `session/page.rs`, and as J1 | `order_prompt` notes the lookups for marks (`Purpose::Annotation`) that are open when the prompt arrives, and composes when the last of them has ended (1.10). The question whether there is any annotation moves behind this wait. In the window, as J1: a prompt with a lower revision is asked for once more, and the message comes only when that one is outdated too | Host, against `FakeCdp`: one annotation at revision 1, then the element marks A and B and a prompt, with the answers to the two lookups held back one by one: no prompt before both have ended, then one of revision 3 with all three marks. The same when B is refused or times out (the prompt has A), when A is the first mark of all, when all marks are refused (注釈がありません), when a mark C arrives after the prompt (it does not hold it back), and when the session ends meanwhile (the prompt is refused). Window: the same order, with the notices separate and merged: the prompt stays and nothing is asked again. A change by another window after it: asked for once more, then the message |
-| J3 | `Look::find` ends the node IDs of a click by selector under way | none | The queue on the session branch (`is_using_nodes`) already keeps lookups and clicks apart; `looks_and_clicks_use_the_nodes_of_the_page_one_after_the_other` tests it. Confirm it in Chrome | e2e: 40 rounds of a click by selector and an `Inspect` by selector sent at once over two connections; none is `not_found` |
-| J4 | After SIGKILL of host and guard together, a helper process of the browser outlived 8 s in 1 of 39 trials | `tests/e2e.rs` | This case alone waits up to 180 s, looks every 100 ms and prints how long it took. The others keep 10 s | e2e, the four endings below |
-| J5 | The reason for a refused address vanishes when the pointer moves over the page | `ui/panel.rs`, `ui/mod.rs` | `Action::is_deliberate`: false for `FrameTaken`, for `Inspect`, and for an `Input` that is a `Move`, `Wheel` or `Release`. `handle` clears the notice only when an action is deliberate, and a refused `Input` that was not deliberate leaves no notice | After a refused `Open`: moves, wheel turns, a release, a hover question and a taken frame leave the notice; a press, a key and a button each clear it. A refused move changes no notice, a refused press shows its reason |
-| J6 | The panels cannot see that a mark was refused | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `UiState::added`. At `Done` the comment is cleared and the draft ends; at `Refused` or `Never` both stay, 追加 works again, and the status line has the reason. `SentMark`, `sent_earlier`, `newest_listed` and `finish_listed_adds`, which recognised a mark by its content, go | A refused mark keeps its comment and its outline and can be sent again; the answer to an earlier mark does not clear the comment of the next; two marks with the same comment; a lost connection. The present tests for recognised marks keep their sequences and get answers instead of lists |
-| J7 | The live picture was checked by structure, never on screen | none | Open the bundled widget in a window on a Retina display, look, and attach a picture: the page is in its place and not upside down, it follows a resize and a move of the split, a menu lies over it, a card replaces it. When macOS does not let the agent take the picture, the report says so and a person looks | Column "Only a person can confirm" in 4 |
-| J8 | Window A freezes and closes, window B has no way to go on | `ui/toolbar.rs` | While the page is frozen and this window is in browse mode, the button 注釈 reads 再開, is enabled, and sends `Unfreeze` | A view frozen by another window: 再開 sends `Unfreeze` once; afterwards the button is 注釈 again. e2e: two attached connections, the one that froze ends, the other sends `Unfreeze`, and live frames come |
-| J9 | A page crash is announced as a browser crash | `ui/mod.rs`, `ui/preview.rs` | The host's reasons already name it: ページがクラッシュしました, ブラウザが終了しました with exit status and last line, ブラウザを起動できません. `what_the_page_does` puts ブラウザが異常終了しました before each of them; it shows the reason alone, and so does the card, whose title stays 異常終了しました | Unit: status line and card for each reason. e2e: kill the renderer, then the browser; `status` names the page, then the browser |
-| J10 | Coalesced views hide a restart and a freeze, during a navigation the old picture still takes input, and a press that the host refused is followed by its drag and its release | `model.rs`, `wire.rs`, `session/host.rs`, `session/page.rs`, `ui/preview.rs` | The live stretch of 1.8. `State` has one method that raises the number and publishes; it is called at `on_ready`, in `thaw`, in `fail_freeze`, at `HistoryStep::Stop` in `walk`, in `on_commit` of the main frame, and where an `Input` of the present stretch is answered without having been sent: `reserve` refuses it, its time runs out in `waiting`, or `stop_acting` drops it. `Page` stops the cast and starts it again at each rise, for a document in `on_arrival` of the main frame or at the commit when `is_restored`; while a resize is unanswered (3.3) it leaves the start to that. `show_frame` writes the number into `FrameMeta`. `start` compares `Input::live` before it sends. In the window `Period::Input` has the number of the view, the picture takes input only when it has the same, every `Input` names it, and `Shows::PastLive` stays only for a picture that a frame of a new connection has ended | See below. e2e: a link to a page that answers after 1 s and paints late; a press on the old place after the commit reaches neither page |
-| J11 | IDs must be higher after a new host | `session/host.rs`, `session/page.rs` | `last-id` of 1.8: `Shots` opens with the directory and the time, reads the file, and `next_id` writes it through `paths::write_private` before it returns the ID, as a `Result` that its four callers pass on | Unit: a host at the time 1000 freezes (1001) and adds three marks (1002 to 1004), makes no prompt and ends; the next one, at the time 900, freezes as 1005 and marks as 1006. The same after SIGKILL in place of the end, played by dropping the counter. A file that cannot be written gives `storage` and no ID; one that holds no number refuses the start. e2e: freeze, three marks, `close`; the test then raises the number in the file by a day, so that the clock lies behind it; start again, freeze and mark: both IDs are higher than every one before and than the raised number |
 | J12 | `send.rs` refuses every real pane | `feedback/send.rs`, `tests/fixture/pane-samples.json` | The screens of 1.10. The fixture is `pane-samples.json` of the task as it is, with every span, attribute and space; the tests turn it into the `Row`s of `noa_ipc` and type no sample by hand | See below |
-| J13 | After a second freeze the outline of the same element does not come back | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `UiState::inspected`: an element is outlined when the question asked in this period is `Done`. `outdated_element` goes | Freeze, rest, answer, unfreeze, freeze, rest at the same place, an equal answer: outlined, and not before the answer |
-| J14 | `a_missing_guard_leaves_no_profile` failed once with `BrowserCrashed` for `Unavailable` | `browser/chrome.rs`, `browser/guard.rs`, `tests/guard.rs` | Cause, reproduced in a small program (29 of 3,000 starts with three threads that open files, 0 without): `pre_exec` puts the CDP pipes on 3 and 4 with `dup2`. `std::process::Command` reports a failed exec over a pipe of its own, and when another thread frees 3 or 4 after `hold_browser_numbers` has looked, that pipe gets the number and is overwritten, so the failed start counts as a start. The host stops using the two numbers: `pre_exec` only clears `FD_CLOEXEC` on the two ends, which lie above 4, and the guard gets their numbers as arguments, `guard PROFILE IN OUT BROWSER …`. The guard, which has one thread then, moves them to 3 and 4 and closes the originals before it starts the browser. `held_numbers` and `hold_browser_numbers` go | 1,000 launches with a missing guard while four threads open and close files: each is `Unavailable` and leaves no profile. `tests/guard.rs` hands the numbers over in the same way, and the browser has no other open descriptor than 0 to 4 |
-| J15 | A press spent on a menu or on another widget is not known to the page area | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `Panel::pointer`, empty by default. `WebPreview::dispatch` overrides `Screen::dispatch`: for a `PointerDown` or `PointerUp` it calls `Panel::pointer` of each panel, carries out the actions and syncs as `handle` does, and then does what the trait's own `dispatch` does. `Preview` calls `pressed` and `released` there; the area only says `given`. Rows 4, 13 and 14 now hold as written in 1.7, and `Seen::counted` goes | See below |
-| J16 | With two buttons down the page is told that the one still held is up | `wire.rs`, `session/page.rs`, `ui/preview.rs` | `held` is a list in all four mouse events (2.3). `input_calls` makes `button` and `buttons` from the event alone, as 1.7 says; `click_at` of the command line sends it empty | Session: the arguments sent to Chrome for left down, right down, right up, left drag, a wheel turn and left up have `buttons` 1, 3, 1, 1, 1 and 0; both buttons in the other order; a click of the command line 1 and 0. Window: the random test compares the whole list |
 
-- **J15, the tests.** The random test of 3.5 loses its limits of J15: the bench's `send` does what `WebPreview::dispatch` does, and the steps gain a press on another widget and a press with a menu open over the page area, which closes it. In its model a button is down when its last event anywhere in the window is a press, it counts only when the area was given that press and has not lost the capture since other than by a release, and any other press of the window breaks a run of clicks. By name:
-  - A press on another widget, and one that closes a menu over the page: moves inside while it is held send nothing, and after its release they hover again.
-  - On the real tree, 0.1 s apart and each released: presses at 14, at 20 to close a menu, and at 17 give the counts 1, nothing and 1. The same with the middle press in the margin.
-  - A press on the button 注釈 sends what waited before it.
-  - In `ui::tests`: a press through `Screen::dispatch` that closes a real menu reaches `Panel::pointer`, and the page gets neither it nor the moves until its release.
-- **J10, the tests.** The random test gets the rise of the number as one more end of a period, with and without the view that would explain it. By name:
-  - **A freeze that a window never saw.** In `ui::preview`: two benches, each behind a real `Outbox` of the library, and a host of a few lines that counts the number as 1.8 says (the fakes of `testkit.rs` exist only in the library's own tests). B holds the right button on the live picture; A freezes and goes on, and a live frame of the same size follows, before B takes anything from its outbox. B then sends nothing for the right button, neither a drag nor a release, and a new left press drags with `held` = `[Left]`. The same with 中止, and with a crash and a new launch, in place of the freeze; and with only the frame, or only the view, delivered first.
-  - **A press that the host refused.** In `session::`, with `Host`, `FakeCdp` and two attached outboxes: an evaluation that does not answer holds A's freeze back; B's left press gets `conflict`; the freeze fails after its limit. B's move with `held` = `[Left]` and its release, still with the old number, are refused too, and `FakeCdp` gets no mouse event; then a right press, its drag and its release with the number of the newest view arrive. The same when the freeze succeeds and ends; and with a press refused because 256 requests are open, one whose time ran out behind a `Type`, and one dropped by an `Open`, each followed by a move and a release that do not arrive. In `ui::preview`: B presses left, then gets the view and the first picture of the next stretch: its move and its left release send nothing, and a new right drag names the new number and `held` = `[Right]`.
-  - Session: the number rises at a launch, at the end of a freeze, at a failed freeze, at 中止, at a commit, at a restored page and once for any number of inputs given up in one stretch; a move within a document, a refused input of an older stretch and an input that Chrome answers with an error do not raise it. At each rise the order is stop, answer, start; a frame before the answer is dropped, and the next one carries the new number.
-  - Window: a press between the commit and the first frame of the new page sends nothing, after it sends; keys go on without a new click; one view that merges crash, start and ready ends the old picture; 中止 by this window while a button is held: the move after the new view sends nothing.
 - **J12, the samples**, span by span: `;` parts two spans, `␣` is one space, U+00A0 is the no-break space that Claude Code draws after its sign, and *faint* and *bold* are the attributes of the span. The fixture is equal to this; its JSON with sorted keys and without spaces has the SHA-256 `b59485962aac29ab5ecd38a41e3fa22a0c60ccbaafbb433f9cbce8a8d995e66e`.
 
 | Row | Spans |
@@ -1175,19 +1149,128 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
   - Refused with the vim reason, nothing sent: `-- NORMAL --` and `-- VISUAL --`.
   - The merged tests stay as they are: `a_collapsed_paste_is_a_draft_even_when_it_is_faint`, `a_typed_text_is_never_pasted_over` (one row is a draft, more rows are unreadable) and the others of `send.rs`. One changes: `one_more_row_anywhere_in_a_known_empty_screen_leaves_it_unsure` leaves out the rows between the lower edge of Claude Code and its last row, which are the person's own, and keeps all others.
 - **Steps**:
-  1. Make the whole crate build without a warning.
-  2. The table, in this order: J14; J5; J15, J16 and J10, which complete the table of 1.7; J11; J1 and J2; J6, J13, J8 and J9; J12. Each is a commit with its test, and after each of them `cargo test --manifest-path $M --locked` passes.
-  3. `tests/e2e.rs` with `harness = false`, so its output is not captured. When `find` finds no browser it prints `e2e: SKIPPED: no Chrome, Chromium, Edge or Brave found` with the paths searched and exits 0. After the last scenario has passed it prints `e2e: ok`. `NOA_WEB_PREVIEW_E2E_ROOTS`, read by this test only, replaces the search roots, so the skip itself can be checked. A browser that is there but does not start is a failure. It runs the real `web-preview-control` binary against a local HTTP server written in the test, with state and runtime directories made with `tempfile`; what the command line does not offer (`Attach`, `Freeze`, `Resize`) goes over the library's `Client` and `Link`.
-  4. Scenarios, all at the one device scale: load and title; click by selector and by point, on `wide.html` too (`pageScaleFactor` below 1); `日本語` typed into a field; a console error with its line; a failed request with its cause; a `Set-Cookie` value that appears in no output, and neither does the value of `console.log(Object.assign([1], {Authorization: …}))` nor of `console.log("Cookie:", …)`; a screenshot of twice the viewport, and one of a full page of 1200×10000 whose lowest element is drawn; a live frame of 390×844 at the mobile preset and of the new size after a `Resize`; an element pick with selector and box, also inside an iframe of another site (`127.0.0.1` and `localhost`), where the picture shows the element at that box; `file:///etc/hosts` refused by `open`, by a link and in an iframe; a page file inside a worktree made with `git init` in a `tempfile` directory opens, and a page file under `--repo` is refused where that is such a directory without `.git`, one with an empty `.git` directory, or `/`; `inline.html` over HTTP, with a worktree and with a directory without `.git` as `--repo`: its `data:` and `blob:` images, `data:` style sheet, `blob:` worker, and `data:`, `blob:`, `srcdoc` and sandboxed frames work, and a click on its link to a `blob:` page ends at `about:blank` with the reason in `status`; a console message from an iframe of another site inside an iframe of another site; a popup that does not stop the frames; at least three frames and the final state of an animation over an attached connection; the e2e rows of the table; the four endings: `close`, SIGKILL of the host, SIGKILL of the guard, and SIGKILL of both, each with no process of the group and no profile left within 10 s, after SIGKILL of both no process within 180 s (J4) and no profile after the next start.
-  5. Bundle and start the widget from Noa's View menu and from the palette (J7).
-  6. `docs/FEATURES.md`: one entry beside Repo Browser. `docs/SKILLS.md`: one table row for `noa-web-preview`, and Web Preview in the opening list. Delete this plan.
+  1. Add the fixture. The tests of `send.rs` read it with `include_str!("../../tests/fixture/pane-samples.json")`; the product does not read it.
+  2. The two samples as tests, which fail with 入力欄が空か確かめられません. Then the rows of Claude Code and its mode row, then those of Codex, each with its tests.
 - **The report says**: no text was ever sent to a real pane; only empty input lines were seen on real ones, in one read that the person allowed. The unit reads no pane itself.
 - **Acceptance**:
-  - `cargo test --manifest-path $M --locked`
-  - `ran-ui ui::preview 92`, `ran-ui ui::tests 47`, `ran session:: 208`, `ran wire:: 8`
-  - `! git grep -n 'cx\.click_count' -- widgets/web-preview/src/ui`
+  - `ran feedback::send 60`
   - `python3 -c 'import hashlib,json; d=json.load(open("widgets/web-preview/tests/fixture/pane-samples.json")); h=hashlib.sha256(json.dumps(d,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()).hexdigest(); print(h); raise SystemExit(h!="b59485962aac29ab5ecd38a41e3fa22a0c60ccbaafbb433f9cbce8a8d995e66e")'`
-  - `ran feedback::send 60`, `ran browser:: 34`, `cargo test --manifest-path $M --locked --test guard`
+  - `git diff --quiet "$BASE" -- widgets/web-preview ':!widgets/web-preview/src/feedback/send.rs' ':!widgets/web-preview/tests/fixture/pane-samples.json'`, where `BASE` is the commit the unit started from
+  - `cargo test --manifest-path $M --locked`
+
+### 3.8 wp-marks
+
+- **Covers**: AC2 (a start that fails, J14), AC3 (the reason of a refused address, J5), AC5 (marks, prompts and their IDs: J1, J2, J6, J11), AC7.
+- **State**: open. Findings J1, J2, J5, J6, J11 and J14. J5 is here and not with the input, because J6 needs it: `handle` clears the notice at every action, and on a frozen picture a pointer at rest asks about the element under it, so without J5 the reason of a refused mark would vanish as soon as the pointer rests on the page.
+- **Prerequisites**: wp-session and wp-preview merged.
+- **Files**, below `widgets/web-preview/`:
+  - J14: `src/browser/chrome.rs`, `src/browser/guard.rs`, `tests/guard.rs`
+  - J5: `src/ui/panel.rs`, `src/ui/mod.rs`
+  - J11: `src/session/host.rs`, `src/session/page.rs`
+  - J1 and J2: `src/model.rs`, `src/feedback/prompt.rs`, `src/session/host.rs`, `src/session/page.rs`, `src/ui/mod.rs`; and, only for the value of `PromptDraft::revision`, `src/wire.rs`, `src/ui/feedback.rs` and `tests/control_cli.rs`
+  - J6: `src/ui/panel.rs`, `src/ui/mod.rs`, `src/ui/preview.rs`; and, only for `UiState::added` in their test benches, `src/ui/debug.rs`, `src/ui/feedback.rs` and `src/ui/toolbar.rs`
+- **Findings.** Paths in the table are below `widgets/web-preview/src/`, but for `tests/`, which is `widgets/web-preview/tests/`. Every test is a unit test that fails before its step.
+
+| # | Finding | Files | Step | Test |
+|---|---|---|---|---|
+| J1 | A prompt made right after an edit vanishes on that edit's own late notice | `model.rs`, `feedback/prompt.rs`, `ui/mod.rs` | `PromptDraft::revision`, filled in by `compose` from its `Feedback`; the window compares it as 1.10 says instead of guessing the revision from its own requests | The edit's answer, the prompt, the list and the notice in every order that keeps answers in the order of the requests: the prompt stays and nothing is asked again |
+| J2 | Two quick additions and a prompt end with 注釈が再び変更されました although nothing changed later | `session/host.rs`, `session/page.rs`, and as J1 | `order_prompt` notes the lookups for marks (`Purpose::Annotation`) that are open when the prompt arrives, and composes when the last of them has ended (1.10). The question whether there is any annotation moves behind this wait. In the window, as J1: a prompt with a lower revision is asked for once more, and the message comes only when that one is outdated too | Host, against `FakeCdp`: one annotation at revision 1, then the element marks A and B and a prompt, with the answers to the two lookups held back one by one: no prompt before both have ended, then one of revision 3 with all three marks. The same when B is refused or times out (the prompt has A), when A is the first mark of all, when all marks are refused (注釈がありません), when a mark C arrives after the prompt (it does not hold it back), and when the session ends meanwhile (the prompt is refused). Window: the same order, with the notices separate and merged: the prompt stays and nothing is asked again. A change by another window after it: asked for once more, then the message |
+| J5 | The reason for a refused address vanishes when the pointer moves over the page | `ui/panel.rs`, `ui/mod.rs` | `Action::is_deliberate`: false for `FrameTaken`, for `Inspect`, and for an `Input` that is a `Move`, `Wheel` or `Release`. `handle` clears the notice only when an action is deliberate, and a refused `Input` that was not deliberate leaves no notice | After a refused `Open`: moves, wheel turns, a release, a hover question and a taken frame leave the notice; a press, a key and a button each clear it. A refused move changes no notice, a refused press shows its reason |
+| J6 | The panels cannot see that a mark was refused | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `UiState::added`. At `Done` the comment is cleared and the draft ends; at `Refused` or `Never` both stay, 追加 works again, and the status line has the reason. `SentMark`, `sent_earlier`, `newest_listed` and `finish_listed_adds`, which recognised a mark by its content, go | A refused mark keeps its comment and its outline and can be sent again; the answer to an earlier mark does not clear the comment of the next; two marks with the same comment; a lost connection. The present tests for recognised marks keep their sequences and get answers instead of lists |
+| J11 | IDs must be higher after a new host | `session/host.rs`, `session/page.rs` | `last-id` of 1.8: `Shots` opens with the directory and the time, reads the file, and `next_id` writes it through `paths::write_private` before it returns the ID, as a `Result` that its four callers pass on | Unit: a host at the time 1000 freezes (1001) and adds three marks (1002 to 1004), makes no prompt and ends; the next one, at the time 900, freezes as 1005 and marks as 1006. The same after SIGKILL in place of the end, played by dropping the counter. A file that cannot be written gives `storage` and no ID; one that holds no number refuses the start. |
+| J14 | `a_missing_guard_leaves_no_profile` failed once with `BrowserCrashed` for `Unavailable` | `browser/chrome.rs`, `browser/guard.rs`, `tests/guard.rs` | Cause, reproduced in a small program (29 of 3,000 starts with three threads that open files, 0 without): `pre_exec` puts the CDP pipes on 3 and 4 with `dup2`. `std::process::Command` reports a failed exec over a pipe of its own, and when another thread frees 3 or 4 after `hold_browser_numbers` has looked, that pipe gets the number and is overwritten, so the failed start counts as a start. The host stops using the two numbers: `pre_exec` only clears `FD_CLOEXEC` on the two ends, which lie above 4, and the guard gets their numbers as arguments, `guard PROFILE IN OUT BROWSER …`. The guard, which has one thread then, moves them to 3 and 4 and closes the originals before it starts the browser. `held_numbers` and `hold_browser_numbers` go | 1,000 launches with a missing guard while four threads open and close files: each is `Unavailable` and leaves no profile. `tests/guard.rs` hands the numbers over in the same way, and the browser has no other open descriptor than 0 to 4 |
+
+- **Left to later units, not findings here**: what 3.5 leaves open for the pointer (J10, J15, J16), 再開 (J8), the words for a crash (J9) and the outline after a second freeze (J13), all in `wp-input`. The scenario in real Chrome for J11 is part of `wp-join` (3.10).
+- **Steps**: J14; J5; J11; J1 and J2; J6. Each is a commit with its test, and after each of them `cargo test --manifest-path $M --locked` passes.
+- **Acceptance**:
+  - `ran browser:: 34`, `cargo test --manifest-path $M --locked --test guard`
+  - `ran session:: 204`, `ran feedback::prompt 15`, `ran model:: 8`, `ran wire:: 8`
+  - `ran-ui ui::preview 88`, `ran-ui ui::tests 48`
+  - `! git grep -nE 'SentMark|sent_earlier|newest_listed|finish_listed_adds|minimum_feedback_revision|held_numbers|hold_browser_numbers' -- widgets/web-preview/src`
+  - `cargo test --manifest-path $M --locked`
+- **Test cases that must exist**: those of the table.
+
+### 3.9 wp-input
+
+- **Covers**: AC2 (which failure it was, J9; a restart that a window did not see, J10), AC3 (J8, J10, J15, J16), AC5 (the outline on a frozen picture, J13), AC7.
+- **State**: open. Findings J8, J9, J10, J13, J15 and J16. With J10, J15 and J16 the pointer state of 3.5 becomes the whole table of 1.7, and the differences that 3.5 lists end.
+- **Prerequisites**: wp-marks merged, and with it wp-session and wp-preview.
+- **Files**, below `widgets/web-preview/`:
+  - J15: `src/ui/panel.rs`, `src/ui/mod.rs`, `src/ui/preview.rs`
+  - J16: `src/wire.rs`, `src/session/page.rs`, `src/ui/preview.rs`
+  - J10: `src/model.rs`, `src/wire.rs`, `src/session/host.rs`, `src/session/page.rs`, `src/ui/preview.rs`; `src/ui/panel.rs`, because `Action::is_deliberate` reads the new `Request::Input`; and, only for the values of `SessionView::live` and `FrameMeta::live`, `src/testkit.rs`, `src/client.rs`, `src/outbox.rs`, `src/service.rs`, `src/cli.rs`, `src/frame.rs`, `src/ui/mod.rs`, `src/ui/feedback.rs`, `src/ui/toolbar.rs` and `tests/control_cli.rs`
+  - J13: `src/ui/panel.rs`, `src/ui/mod.rs`, `src/ui/preview.rs`; and, only for `UiState::inspected` in their test benches, `src/ui/debug.rs`, `src/ui/feedback.rs` and `src/ui/toolbar.rs`
+  - J8: `src/ui/toolbar.rs`
+  - J9: `src/ui/mod.rs`, `src/ui/preview.rs`
+- **Findings.** Paths in the table are below `widgets/web-preview/src/`, but for `tests/`, which is `widgets/web-preview/tests/`. Every test is a unit test that fails before its step.
+
+| # | Finding | Files | Step | Test |
+|---|---|---|---|---|
+| J8 | Window A freezes and closes, window B has no way to go on | `ui/toolbar.rs` | While the page is frozen and this window is in browse mode, the button 注釈 reads 再開, is enabled, and sends `Unfreeze` | A view frozen by another window: 再開 sends `Unfreeze` once; afterwards the button is 注釈 again. |
+| J9 | A page crash is announced as a browser crash | `ui/mod.rs`, `ui/preview.rs` | The host's reasons already name it: ページがクラッシュしました, ブラウザが終了しました with exit status and last line, ブラウザを起動できません. `what_the_page_does` puts ブラウザが異常終了しました before each of them; it shows the reason alone, and so does the card, whose title stays 異常終了しました | Unit: status line and card for each reason. |
+| J10 | Coalesced views hide a restart and a freeze, during a navigation the old picture still takes input, and a press that the host refused is followed by its drag and its release | `model.rs`, `wire.rs`, `session/host.rs`, `session/page.rs`, `ui/preview.rs` | The live stretch of 1.8. `State` has one method that raises the number and publishes; it is called at `on_ready`, in `thaw`, in `fail_freeze`, at `HistoryStep::Stop` in `walk`, in `on_commit` of the main frame, and where an `Input` of the present stretch is answered without having been sent: `reserve` refuses it, its time runs out in `waiting`, or `stop_acting` drops it. `Page` stops the cast and starts it again at each rise, for a document in `on_arrival` of the main frame or at the commit when `is_restored`; while a resize is unanswered (3.3) it leaves the start to that. `show_frame` writes the number into `FrameMeta`. `start` compares `Input::live` before it sends. In the window `Period::Input` has the number of the view, the picture takes input only when it has the same, every `Input` names it, and `Shows::PastLive` stays only for a picture that a frame of a new connection has ended | See below. |
+| J13 | After a second freeze the outline of the same element does not come back | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `UiState::inspected`: an element is outlined when the question asked in this period is `Done`. `outdated_element` goes | Freeze, rest, answer, unfreeze, freeze, rest at the same place, an equal answer: outlined, and not before the answer |
+| J15 | A press spent on a menu or on another widget is not known to the page area | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `Panel::pointer`, empty by default. `WebPreview::dispatch` overrides `Screen::dispatch`: for a `PointerDown` or `PointerUp` it calls `Panel::pointer` of each panel, carries out the actions and syncs as `handle` does, and then does what the trait's own `dispatch` does. `Preview` calls `pressed` and `released` there; the area only says `given`. Rows 4, 13 and 14 now hold as written in 1.7, and `Seen::counted` goes | See below |
+| J16 | With two buttons down the page is told that the one still held is up | `wire.rs`, `session/page.rs`, `ui/preview.rs` | `held` is a list in all four mouse events (2.3). `input_calls` makes `button` and `buttons` from the event alone, as 1.7 says; `click_at` of the command line sends it empty | Session: the arguments sent to Chrome for left down, right down, right up, left drag, a wheel turn and left up have `buttons` 1, 3, 1, 1, 1 and 0; both buttons in the other order; a click of the command line 1 and 0. Window: the random test compares the whole list |
+
+- **J15, the tests.** The random test of 3.5 loses its limits of J15: the bench's `send` does what `WebPreview::dispatch` does, and the steps gain a press on another widget and a press with a menu open over the page area, which closes it. In its model a button is down when its last event anywhere in the window is a press, it counts only when the area was given that press and has not lost the capture since other than by a release, and any other press of the window breaks a run of clicks. By name:
+  - A press on another widget, and one that closes a menu over the page: moves inside while it is held send nothing, and after its release they hover again.
+  - On the real tree, 0.1 s apart and each released: presses at 14, at 20 to close a menu, and at 17 give the counts 1, nothing and 1. The same with the middle press in the margin.
+  - A press on the button 注釈 sends what waited before it.
+  - In `ui::tests`: a press through `Screen::dispatch` that closes a real menu reaches `Panel::pointer`, and the page gets neither it nor the moves until its release.
+- **J10, the tests.** The random test gets the rise of the number as one more end of a period, with and without the view that would explain it. By name:
+  - **A freeze that a window never saw.** In `ui::preview`: two benches, each behind a real `Outbox` of the library, and a host of a few lines that counts the number as 1.8 says (the fakes of `testkit.rs` exist only in the library's own tests). B holds the right button on the live picture; A freezes and goes on, and a live frame of the same size follows, before B takes anything from its outbox. B then sends nothing for the right button, neither a drag nor a release, and a new left press drags with `held` = `[Left]`. The same with 中止, and with a crash and a new launch, in place of the freeze; and with only the frame, or only the view, delivered first.
+  - **A press that the host refused.** In `session::`, with `Host`, `FakeCdp` and two attached outboxes: an evaluation that does not answer holds A's freeze back; B's left press gets `conflict`; the freeze fails after its limit. B's move with `held` = `[Left]` and its release, still with the old number, are refused too, and `FakeCdp` gets no mouse event; then a right press, its drag and its release with the number of the newest view arrive. The same when the freeze succeeds and ends; and with a press refused because 256 requests are open, one whose time ran out behind a `Type`, and one dropped by an `Open`, each followed by a move and a release that do not arrive. In `ui::preview`: B presses left, then gets the view and the first picture of the next stretch: its move and its left release send nothing, and a new right drag names the new number and `held` = `[Right]`.
+  - Session: the number rises at a launch, at the end of a freeze, at a failed freeze, at 中止, at a commit, at a restored page and once for any number of inputs given up in one stretch; a move within a document, a refused input of an older stretch and an input that Chrome answers with an error do not raise it. At each rise the order is stop, answer, start; a frame before the answer is dropped, and the next one carries the new number.
+  - Window: a press between the commit and the first frame of the new page sends nothing, after it sends; keys go on without a new click; one view that merges crash, start and ready ends the old picture; 中止 by this window while a button is held: the move after the new view sends nothing.
+- **Left to a later unit, not findings here**: the scenario in real Chrome for J8, J9 and J10 is part of `wp-join` (3.10).
+- **Steps**: J15; J16; J10; J13; J8; J9. Each is a commit with its test, and after each of them `cargo test --manifest-path $M --locked` passes.
+- **Acceptance**:
+  - `ran-ui ui::preview 92`, `ran-ui ui::toolbar 20`, `ran-ui ui::tests 49`
+  - `ran session:: 208`, `ran wire:: 8`, `ran model:: 8`
+  - `! git grep -n 'cx\.click_count' -- widgets/web-preview/src/ui`
+  - `! git grep -nE 'outdated_element|ブラウザが異常終了しました' -- widgets/web-preview/src/ui`
+  - `cargo test --manifest-path $M --locked`
+- **Test cases that must exist**: those of the table, and those named for J15 and J10 above.
+
+### 3.10 wp-join
+
+- **Covers**: AC1 to AC8.
+- **State**: open. Findings J3, J4 and J7, the end-to-end test, the documents and the bundle.
+- **Prerequisites**: all nine units before it merged.
+- **Files**:
+  - `widgets/web-preview/Cargo.toml` (the `[[test]]` entry)
+  - `widgets/web-preview/tests/e2e.rs`, `widgets/web-preview/tests/fixture/index.html`, `widgets/web-preview/tests/fixture/wide.html`, `widgets/web-preview/tests/fixture/inline.html`
+  - `docs/FEATURES.md`, `docs/SKILLS.md`
+  - `docs/specs/web-preview.md` (deleted)
+  - any file of the units before it, to repair what fails when the parts meet
+- **Findings.** A test marked e2e is a scenario of `tests/e2e.rs`.
+
+| # | Finding | Files | Step | Test |
+|---|---|---|---|---|
+| J3 | `Look::find` ends the node IDs of a click by selector under way | none | The queue on the session branch (`is_using_nodes`) already keeps lookups and clicks apart; `looks_and_clicks_use_the_nodes_of_the_page_one_after_the_other` tests it. Confirm it in Chrome | e2e: 40 rounds of a click by selector and an `Inspect` by selector sent at once over two connections; none is `not_found` |
+| J4 | After SIGKILL of host and guard together, a helper process of the browser outlived 8 s in 1 of 39 trials | `tests/e2e.rs` | This case alone waits up to 180 s, looks every 100 ms and prints how long it took. The others keep 10 s | e2e, the four endings below |
+| J7 | The live picture was checked by structure, never on screen | none | Open the bundled widget in a window on a Retina display, look, and attach a picture: the page is in its place and not upside down, it follows a resize and a move of the split, a menu lies over it, a card replaces it. When macOS does not let the agent take the picture, the report says so and a person looks | Column "Only a person can confirm" in 4 |
+
+- **Scenarios for findings that earlier units have repaired.** Each has its unit tests there; here it runs in real Chrome.
+
+| # | Repaired in | e2e |
+|---|---|---|
+| J8 | wp-input | two attached connections, the one that froze ends, the other sends `Unfreeze`, and live frames come |
+| J9 | wp-input | kill the renderer, then the browser; `status` names the page, then the browser |
+| J10 | wp-input | a link to a page that answers after 1 s and paints late; a press on the old place after the commit reaches neither page |
+| J11 | wp-marks | freeze, three marks, `close`; the test then raises the number in the file by a day, so that the clock lies behind it; start again, freeze and mark: both IDs are higher than every one before and than the raised number |
+
+- **Steps**:
+  1. Make the whole crate build without a warning.
+  2. `tests/e2e.rs` with `harness = false`, so its output is not captured. When `find` finds no browser it prints `e2e: SKIPPED: no Chrome, Chromium, Edge or Brave found` with the paths searched and exits 0. After the last scenario has passed it prints `e2e: ok`. `NOA_WEB_PREVIEW_E2E_ROOTS`, read by this test only, replaces the search roots, so the skip itself can be checked. A browser that is there but does not start is a failure. It runs the real `web-preview-control` binary against a local HTTP server written in the test, with state and runtime directories made with `tempfile`; what the command line does not offer (`Attach`, `Freeze`, `Resize`) goes over the library's `Client` and `Link`.
+  3. Scenarios, all at the one device scale: load and title; click by selector and by point, on `wide.html` too (`pageScaleFactor` below 1); `日本語` typed into a field; a console error with its line; a failed request with its cause; a `Set-Cookie` value that appears in no output, and neither does the value of `console.log(Object.assign([1], {Authorization: …}))` nor of `console.log("Cookie:", …)`; a screenshot of twice the viewport, and one of a full page of 1200×10000 whose lowest element is drawn; a live frame of 390×844 at the mobile preset and of the new size after a `Resize`; an element pick with selector and box, also inside an iframe of another site (`127.0.0.1` and `localhost`), where the picture shows the element at that box; `file:///etc/hosts` refused by `open`, by a link and in an iframe; a page file inside a worktree made with `git init` in a `tempfile` directory opens, and a page file under `--repo` is refused where that is such a directory without `.git`, one with an empty `.git` directory, or `/`; `inline.html` over HTTP, with a worktree and with a directory without `.git` as `--repo`: its `data:` and `blob:` images, `data:` style sheet, `blob:` worker, and `data:`, `blob:`, `srcdoc` and sandboxed frames work, and a click on its link to a `blob:` page ends at `about:blank` with the reason in `status`; a console message from an iframe of another site inside an iframe of another site; a popup that does not stop the frames; at least three frames and the final state of an animation over an attached connection; the e2e rows of the two tables above; the four endings: `close`, SIGKILL of the host, SIGKILL of the guard, and SIGKILL of both, each with no process of the group and no profile left within 10 s, after SIGKILL of both no process within 180 s (J4) and no profile after the next start.
+  4. Bundle and start the widget from Noa's View menu and from the palette (J7).
+  5. `docs/FEATURES.md`: one entry beside Repo Browser. `docs/SKILLS.md`: one table row for `noa-web-preview`, and Web Preview in the opening list. Delete this plan.
+- **The report says**: no text was ever sent to a real pane; only empty input lines were seen on real ones (3.7).
+- **Acceptance**:
+  - `cargo test --manifest-path $M --locked`
+  - `ran-ui ui::preview 92`, `ran-ui ui::toolbar 20`, `ran-ui ui::tests 49`, `ran session:: 208`, `ran wire:: 8`, `ran feedback::send 60`, `ran browser:: 34`, `cargo test --manifest-path $M --locked --test guard`
   - `cargo test --manifest-path $M --locked --test e2e | tee "$TMPDIR/wp-e2e.log"; grep -q '^e2e: ok' "$TMPDIR/wp-e2e.log"` on a machine with a browser
   - `NOA_WEB_PREVIEW_E2E_ROOTS=/nonexistent cargo test --manifest-path $M --locked --test e2e | grep -q 'e2e: SKIPPED'`
   - `python3 -I -B scripts/check-widget-registration.py`
@@ -1201,12 +1284,12 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | AC | Units merged | Units open | Automatic check | Only a person can confirm |
 |---|---|---|---|---|
 | AC1 Launch and registration | wp-foundation | wp-join | Registration checker, `noa-app` tests, bundle contents | The window opens from the View menu and the palette on the focused worktree |
-| AC2 Browser session | wp-foundation, wp-browser | wp-session (session, scale flag), wp-preview (cards), wp-join (J4, J9, J10, J14) | `policy::`, `paths::`, `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup, crash reasons, `file:` refusals, page-made content and the return to `about:blank` | The wording of the failure cards |
-| AC3 Preview | wp-foundation (`outbox`) | wp-session (scale, live frames, `Resize`), wp-preview (pointer, custom size), wp-join (J5, J7, J8, J10, J15, J16) | `ui::geometry`, `ui::preview` with random sequences, `ui::toolbar` with two windows, `outbox::`, `session::`, e2e clicks, frames, sizes and navigation | The picture is sharp, in place and fluid; resizing, moving between displays of different scale; menus over the page; IME with a real input method |
+| AC2 Browser session | wp-foundation, wp-browser | wp-session (session, scale flag), wp-preview (cards), wp-marks (J14), wp-input (J9, J10), wp-join (J4) | `policy::`, `paths::`, `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup, crash reasons, `file:` refusals, page-made content and the return to `about:blank` | The wording of the failure cards |
+| AC3 Preview | wp-foundation (`outbox`) | wp-session (scale, live frames, `Resize`), wp-preview (pointer, custom size), wp-marks (J5), wp-input (J8, J10, J15, J16), wp-join (J7) | `ui::geometry`, `ui::preview` with random sequences, `ui::toolbar` with two windows, `outbox::`, `session::`, e2e clicks, frames, sizes and navigation | The picture is sharp, in place and fluid; resizing, moving between displays of different scale; menus over the page; IME with a real input method |
 | AC4 Debugging | wp-foundation (`redact`), wp-feedback | wp-session (console secrets), wp-join (J3) | `redact::`, `session::`, `ui::debug`, e2e console, failed request, cookie and logged secrets | The tables are easy to read |
-| AC5 Design feedback | wp-feedback | wp-session (freeze, iframes at scale 2), wp-preview (picking), wp-join (J1, J2, J6, J11, J12, J13) | `feedback::`, `ui::feedback`, `session::` (freeze), the live program of 3.3, e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft; the look of the marks |
+| AC5 Design feedback | wp-feedback | wp-session (freeze, iframes at scale 2), wp-preview (picking), wp-send (J12), wp-marks (J1, J2, J6, J11), wp-input (J13), wp-join (e2e) | `feedback::`, `ui::feedback`, `session::` (freeze), the live program of 3.3, e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft; the look of the marks |
 | AC6 Agents from the shell | wp-control | wp-join | `tests/control_cli.rs`, `service::`, skill installation test, e2e through the CLI | An agent follows the skill |
-| AC7 Tests | all four | all three | All of the above without Chrome; `tests/e2e.rs` with it | |
+| AC7 Tests | all four | all six | All of the above without Chrome; `tests/e2e.rs` with it | |
 | AC8 Gate | wp-foundation | wp-join | `scripts/verify.sh --full` | |
 
 What would prove the plan wrong, cheapest first: the live program of 3.3 still finds a wrong pick at the one scale (the flag alone, added to a copy of `9a2c46e9`, gave 30 of 30 right); the random test of 3.5 finds a sequence in which the toolkit loses a capture without a release, without hiding the area and without another widget taking the pointer (row 14 then still releases, but the cause needs a name); an input that the host neither sends nor counts as given up (J10: every answer to an `Input` without a call to Chrome is one of the ends in 1.8); the layer is not visible above wgpu's (J7, by eye); a codex or agy placeholder is not faint (sending is refused and copying remains, see question 4).

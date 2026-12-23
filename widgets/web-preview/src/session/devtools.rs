@@ -118,10 +118,24 @@ fn name_of_a_secret(text: &str) -> Option<&'static str> {
 }
 
 fn name_within(text: &str) -> Option<&'static str> {
-    let text = text.to_ascii_lowercase().replace(['_', ' '], "-");
+    let text = as_header_name(text);
     NAMES_OF_SECRETS
         .into_iter()
         .find(|name| text.contains(name))
+}
+
+fn is_only_a_label(text: &str) -> bool {
+    let Some(name) = text.trim_end().strip_suffix([':', '=']).map(str::trim) else {
+        return false;
+    };
+    let is_one_word = name
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    is_one_word || NAMES_OF_SECRETS.contains(&as_header_name(name).as_str())
+}
+
+fn as_header_name(text: &str) -> String {
+    text.to_ascii_lowercase().replace(['_', ' '], "-")
 }
 
 fn without_phrase(text: &str, phrase: &str) -> String {
@@ -311,7 +325,7 @@ fn shown_arguments(arguments: &[Value]) -> String {
             Some(name) => hidden_as(name),
             None => shown_title(&written(argument, false)),
         });
-        label = own_name.filter(|_| whole.trim_end().ends_with([':', '=']));
+        label = own_name.filter(|_| is_only_a_label(&whole));
     }
     short(&shown.join(" "), MAX_TEXT_CHARS)
 }
@@ -962,23 +976,54 @@ mod tests {
     }
 
     #[test]
-    fn a_value_logged_behind_its_label_is_hidden_with_it() {
+    fn only_what_follows_a_bare_name_is_hidden_with_it() {
         let mut recorder = Recorder::new();
         let mut shown = |arguments: &[&str]| {
             let arguments: Vec<Value> = arguments.iter().map(|text| string(text)).collect();
-            log(&mut recorder, "log", Value::from(arguments)).text
+            log(&mut recorder, "warning", Value::from(arguments)).text
         };
-        let (cookie, token) = (hidden_as("cookie"), hidden_as("token"));
-        assert_eq!(
-            shown(&["Cookie:", "id=dummy", "sent"]),
-            format!("{cookie} {cookie} sent")
-        );
-        assert_eq!(
-            shown(&["X_TOKEN = ", "dummy=", "sent"]),
-            format!("{token} {token} sent")
-        );
+        for (label, name) in [
+            ("Authorization:", "authorization"),
+            ("Cookie: ", "cookie"),
+            ("X_TOKEN = ", "token"),
+            ("API Key:", "api-key"),
+        ] {
+            let hidden = hidden_as(name);
+            let expected = format!("{hidden} {hidden} retry");
+            assert_eq!(shown(&[label, "dummy=", "retry"]), expected, "{label}");
+        }
+        for (first, name) in [
+            ("Authorization: Basic Zg==", "authorization"),
+            ("Authorization: Basic Zm9v", "authorization"),
+            ("token=Zg==", "token"),
+            ("Session expired:", "session"),
+            ("Failed to refresh the token:", "token"),
+        ] {
+            let expected = format!("{} HTTP 401 retry", hidden_as(name));
+            assert_eq!(shown(&[first, "HTTP 401", "retry"]), expected, "{first}");
+        }
         assert_eq!(shown(&["Accept:", "text/html"]), "Accept: text/html");
         assert_eq!(shown(&["the token is", "fresh"]), "the token is fresh");
+    }
+
+    #[test]
+    fn each_kind_of_secret_header_hides_a_logged_text() {
+        for header in [
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-Token",
+            "Client-Secret",
+            "X-Api-Key",
+            "ApiKey",
+            "Password",
+            "Session-Id",
+            "X-Csrf",
+        ] {
+            let shown = shown_text(&format!("{header}: dummy"));
+            assert!(!shown.contains("dummy"), "{shown}");
+        }
     }
 
     #[test]

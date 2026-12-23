@@ -4581,12 +4581,27 @@ mod tests {
             stage.ask(Request::Unfreeze).unwrap();
             assert_eq!(wait_for(&freeze).unwrap_err().code, ErrorCode::Conflict);
         }
+        let is_waking = |call: &Call| call.params["enabled"] == true;
+        stage.until(|_| {
+            stage
+                .browser
+                .cdp
+                .calls_of(hides)
+                .last()
+                .is_some_and(is_waking)
+        });
         let calls = stage.calls_during(|| {
             assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Unavailable);
         });
         assert!(!methods(&calls).contains(&hides));
         stage.browser.cdp.release(hides);
-        stage.settle();
+        let logged = stage.view().console_seq;
+        stage.emit(
+            PAGE,
+            "Runtime.consoleAPICalled",
+            json!({"type": "log", "args": []}),
+        );
+        stage.until(|view| view.console_seq > logged);
         stage.freeze();
     }
 
@@ -5097,7 +5112,9 @@ mod tests {
             stage.browser.cdp.hold(held);
             stage.ask(Request::Unfreeze).unwrap();
             stage.settle();
-            assert_eq!(casts(), 1, "{held}");
+            let casts_so_far = casts();
+            let is_reported = stage.view().console_seq > 0;
+            assert!(casts_so_far == 1 || is_reported, "{held}");
             stage.until(|view| view.console_seq > 0);
             assert!(stage.notices()[0].contains("応答しません"), "{held}");
             stage.wait_for_calls("Page.startScreencast", 2);

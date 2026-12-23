@@ -532,7 +532,7 @@ struct Draft {
 
 #[derive(Default)]
 struct Touch {
-    clicks_before: u32,
+    clicks_before: Option<u32>,
     held: Vec<(MouseButton, u32)>,
     last_css: (f64, f64),
     pointer: Option<(f64, f64)>,
@@ -548,7 +548,6 @@ struct Display {
     picture: Option<Picture>,
     takes: Takes,
     turn: u64,
-    clicks: u32,
     touch: Touch,
     draft: Option<Draft>,
     map: Option<PageMap>,
@@ -645,19 +644,17 @@ impl Display {
     }
 
     fn let_go(&mut self) {
-        self.touch = Touch {
-            clicks_before: self.clicks,
-            ..Default::default()
-        };
+        self.touch = Touch::default();
         self.turn += 1;
     }
 
-    fn count_a_click(&mut self, count: u32) {
-        self.clicks = count;
-        let is_a_new_series = count <= self.touch.clicks_before;
+    fn clicks_on_this_picture(&mut self, count: u32) -> u32 {
+        let before = self.touch.clicks_before.get_or_insert(count - 1);
+        let is_a_new_series = count <= *before;
         if is_a_new_series {
-            self.touch.clicks_before = 0;
+            *before = 0;
         }
+        count - *before
     }
 
     fn leave(&mut self) {
@@ -1050,9 +1047,6 @@ impl Preview {
         tree: &mut UiTree,
         state: &UiState,
     ) -> Vec<Action> {
-        if let PageInput::Pressed { count, .. } = page_input {
-            self.display.count_a_click(*count);
-        }
         match page_input {
             PageInput::Composed(text) => {
                 self.composition.clone_from(text);
@@ -1083,7 +1077,7 @@ impl Preview {
                 let Some((x, y)) = map.and_then(|map| map.to_css(*pos)) else {
                     return Vec::new();
                 };
-                let count = count - self.display.touch.clicks_before;
+                let count = self.display.clicks_on_this_picture(*count);
                 self.display.touch.last_css = (x, y);
                 self.display.touch.held.push((*button, count));
                 vec![input(InputEvent::Press {
@@ -3729,6 +3723,9 @@ mod tests {
             }
             bench.receive(None);
             assert!(bench.preview.surface.placed().is_some());
+            let events = inputs(&bench.press(pos));
+            assert!(matches!(events[..], [InputEvent::Press { count: 1, .. }]));
+            bench.release(pos);
             assert_eq!(act(&mut bench), 4);
         }
     }

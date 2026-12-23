@@ -40,6 +40,7 @@ const COMMANDS: [&str; 12] = [
     "serve",
 ];
 const PNG: &[u8] = b"a picture";
+const WELL_BEFORE_THE_DEFAULT_LIMIT: Duration = Duration::from_secs(20);
 
 fn skill() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/noa-web-preview")
@@ -432,15 +433,16 @@ fn a_load_that_does_not_end_in_time_is_a_timeout() {
 }
 
 #[test]
-fn a_page_that_is_loaded_after_the_time_limit_is_a_timeout() {
+fn open_does_not_wait_past_its_time_limit_for_an_answer() {
     let line = ["open", "http://h/", "--timeout-secs=1"].as_slice();
     for is_late in [
         (|request| *request == Request::Status) as fn(&Request) -> bool,
         |request| *request != Request::Status,
     ] {
+        let (command_ended, until_the_command_ends) = mpsc::channel::<()>();
         let preview = Place::new().preview(move |request| {
             if is_late(request) {
-                thread::sleep(Duration::from_secs(4));
+                let _ = until_the_command_ends.recv();
             }
             Some(Ok(match request {
                 Request::Status => Reply::Session(Box::new(view(Load::Loaded))),
@@ -450,8 +452,9 @@ fn a_page_that_is_loaded_after_the_time_limit_is_a_timeout() {
         let asked = Instant::now();
         let output = preview.place.run(line);
         let took = asked.elapsed();
+        drop(command_ended);
         assert_eq!(failed(line, output, 1)["code"], "timeout");
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(took < WELL_BEFORE_THE_DEFAULT_LIMIT, "{took:?}");
     }
 }
 

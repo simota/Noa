@@ -161,6 +161,7 @@ struct Waking {
     number: u64,
     until: Instant,
     again: Option<Instant>,
+    is_given_up: bool,
 }
 
 struct Child {
@@ -777,6 +778,7 @@ impl Page {
             number,
             until,
             again: None,
+            is_given_up: false,
         });
         self.set_lifecycle("active", Then::Woken(number, WakeStep::Active));
     }
@@ -787,25 +789,32 @@ impl Page {
         };
         let now = Instant::now();
         match answer {
+            Err(_) if waking.is_given_up => {}
             Err(_) if now < waking.until => waking.again = Some(now + WAKE_INTERVAL),
             Err(error) => {
-                self.stop_waking(state);
                 let error = keeping_cause(
                     error,
                     ErrorCode::Unavailable,
                     "ページの固定を解除できませんでした。ブラウザを再起動してください",
                 );
-                state.recorder.note(Level::Error, &error.message);
+                self.give_up_waking(state, &error.message);
             }
             Ok(_) => match step {
                 WakeStep::Active => self.keep_shown(true, Then::Woken(number, WakeStep::Shown)),
-                WakeStep::Shown => self.stop_waking(state),
+                WakeStep::Shown => {
+                    self.waking = None;
+                    self.cast(false);
+                    self.follow_watchers(state);
+                }
             },
         }
     }
 
-    fn stop_waking(&mut self, state: &State) {
-        self.waking = None;
+    fn give_up_waking(&mut self, state: &mut State, reason: &str) {
+        if let Some(waking) = &mut self.waking {
+            waking.is_given_up = true;
+        }
+        state.recorder.note(Level::Error, reason);
         self.follow_watchers(state);
     }
 
@@ -821,7 +830,8 @@ impl Page {
 
     pub(super) fn release(&mut self, state: &mut State, reason: &str) {
         self.fail_freeze(Error::new(ErrorCode::Conflict, reason));
-        if state.thaw() {
+        let is_still_asleep = self.waking.as_ref().is_some_and(|w| w.is_given_up);
+        if state.thaw() || is_still_asleep {
             self.wake(Instant::now() + self.limits.answer);
         }
     }
@@ -883,8 +893,12 @@ impl Page {
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
         let taking = self.freezing.as_ref().is_some_and(|f| f.taking.is_some());
-        let is_live = state.frozen.is_none() && !taking && self.waking.is_none();
-        let wanted = is_live && !state.watchers.is_empty();
+        let is_waking = self.waking.as_ref().is_some_and(|w| !w.is_given_up);
+        let is_live = state.frozen.is_none() && !taking && !is_waking;
+        self.cast(is_live && !state.watchers.is_empty());
+    }
+
+    fn cast(&mut self, wanted: bool) {
         if wanted == self.casting {
             return;
         }
@@ -913,12 +927,19 @@ impl Page {
         }
         if let Some(&Waking {
             until,
-            again: Some(again),
+            again,
+            is_given_up: false,
             ..
         }) = self.waking.as_ref()
-            && now >= again
         {
-            self.wake(until);
+            match again {
+                Some(again) if now >= again => self.wake(until),
+                None if now >= until => self.give_up_waking(
+                    state,
+                    "ページの固定の解除にブラウザが応答しません。もう一度解除するか、ブラウザを再起動してください",
+                ),
+                _ => {}
+            }
         }
         let late: Vec<u64> = self
             .jobs
@@ -3257,6 +3278,55 @@ mod tests {
                 (shown_url, shown_title)
             );
             stage.ask(Request::Unfreeze).unwrap();
+        }
+    }
+    fn at_once() -> Limits {
+        Limits {
+            answer: Duration::from_millis(100),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_page_whose_waking_is_not_answered_is_reported_and_can_be_woken_again() {
+        for held in [
+            "Page.setWebLifecycleState",
+            "Emulation.setFocusEmulationEnabled",
+        ] {
+            let stage = Stage::set(Setting {
+                limits: at_once(),
+                ..Default::default()
+            });
+            stage.open(HOME);
+            stage.host.attach(Outbox::new());
+            stage.freeze();
+            let casts = || stage.browser.cdp.calls_of("Page.startScreencast").len();
+            stage.browser.cdp.hold(held);
+            stage.ask(Request::Unfreeze).unwrap();
+            stage.settle();
+            assert_eq!(casts(), 1, "{held}");
+            stage.until(|view| view.console_seq > 0);
+            assert!(stage.notices()[0].contains("応答しません"), "{held}");
+            stage.wait_for_calls("Page.startScreencast", 2);
+
+            let woken = lifecycle(&stage).len();
+            stage.ask(Request::Unfreeze).unwrap();
+            stage.settle();
+            assert_eq!(lifecycle(&stage).len(), woken + 1, "{held}");
+            stage.until(|view| view.console_seq > 1);
+
+            stage.browser.cdp.release(held);
+            stage.settle();
+            let shown = stage
+                .browser
+                .cdp
+                .calls_of("Emulation.setFocusEmulationEnabled");
+            assert_eq!(shown.last().unwrap().params["enabled"], true, "{held}");
+            assert_eq!(casts(), 3, "{held}");
+            stage.ask(Request::Unfreeze).unwrap();
+            stage.settle();
+            assert_eq!(lifecycle(&stage).len(), woken + 1, "{held}");
+            assert_eq!(stage.notices().len(), 2, "{held}");
         }
     }
 }

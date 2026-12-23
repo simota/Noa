@@ -21,18 +21,40 @@ const MAX_STYLE_CHARS: usize = 512;
 const MAX_LISTED_CHARS: u64 = 16 * 1024 * 1024;
 const NEAREST_DEPTH: f64 = 0.001;
 
-const DESCRIBE: &str = r#"function () {
+// https://html.spec.whatwg.org/#the-form-element: a form and a document have [LegacyOverrideBuiltIns], so an
+// element named "attributes" or "querySelectorAll" takes the place of that property.
+macro_rules! function {
+    ($body:literal) => {
+        concat!(
+            r#"function () {
   const getter = (type, name) => {
-    const get = Object.getOwnPropertyDescriptor(type.prototype, name).get;
-    return (node) => get.call(node);
+    const get = Object.getOwnPropertyDescriptor(type.prototype, name)?.get;
+    return (node) => get?.call(node);
   };
+  const kindOf = getter(Node, 'nodeType');
+  const isDocument = (root) => kindOf(root) === Node.DOCUMENT_NODE;
+  const methodsOf = (root) => (isDocument(root) ? Document : ShadowRoot).prototype;
+  const allIn = (root, selector) => methodsOf(root).querySelectorAll.call(root, selector);
+  const shadowRootOf = getter(Element, 'shadowRoot');"#,
+            $body,
+            "}"
+        )
+    };
+}
+
+const DESCRIBE: &str = function!(
+    r#"
   const parentOf = getter(Node, 'parentElement');
   const nameOf = getter(Element, 'localName');
   const childrenOf = getter(Element, 'children');
+  const childrenOfDocument = getter(Document, 'children');
+  const childrenOfFragment = getter(DocumentFragment, 'children');
+  const outermost = (root) =>
+    isDocument(root) ? childrenOfDocument(root) : childrenOfFragment(root);
   const rootOf = (element) => Node.prototype.getRootNode.call(element);
   const attribute = (element, name) => Element.prototype.getAttribute.call(element, name);
   const unique = (root, selector, element) => {
-    const found = root.querySelectorAll(selector);
+    const found = allIn(root, selector);
     return found.length === 1 && found[0] === element;
   };
   const shortest = (selectors) => selectors.sort((a, b) => a.length - b.length)[0];
@@ -48,7 +70,7 @@ const DESCRIBE: &str = r#"function () {
     const name = nameOf(element);
     const parent = parentOf(element);
     let place = 1;
-    for (const child of parent ? childrenOf(parent) : rootOf(element).children) {
+    for (const child of parent ? childrenOf(parent) : outermost(rootOf(element))) {
       if (child === element) break;
       if (nameOf(child) === name) place += 1;
     }
@@ -68,12 +90,16 @@ const DESCRIBE: &str = r#"function () {
     }
     return steps.join(' > ');
   };
+  const windowOf = getter(Document, 'defaultView');
   const selectorOf = (element) => {
     const root = rootOf(element);
     const selector = shortest([...named(root, element), path(root, element)]);
-    const outer = root.host ?? root.defaultView?.frameElement;
+    const outer = isDocument(root) ? windowOf(root)?.frameElement : root.host;
     return outer ? selectorOf(outer) + ' >>> ' + selector : selector;
   };
+  const isHtml = this instanceof HTMLElement;
+  const innerTextOf = getter(HTMLElement, 'innerText');
+  const textContentOf = getter(Node, 'textContent');
   const style = getComputedStyle(this);
   const px = (name) => parseFloat(style.getPropertyValue(name)) || 0;
   const content = (size, ...sides) => {
@@ -84,17 +110,20 @@ const DESCRIBE: &str = r#"function () {
   return {
     selector: selectorOf(this),
     tag: nameOf(this),
-    text: String(this.innerText ?? this.textContent ?? '').trim().slice(0, 8192),
+    text: String((isHtml ? innerTextOf(this) : textContentOf(this)) ?? '').trim().slice(0, 8192),
     contentWidth: content('width', 'left', 'right'),
     contentHeight: content('height', 'top', 'bottom'),
-    zoom: this.currentCSSZoom ?? 1,
+    zoom: getter(Element, 'currentCSSZoom')(this) ?? 1,
   };
-}"#;
+"#
+);
 
 const OWNER_OF_PSEUDO: &str =
     "function () { return this.element ?? this.parentElement ?? this.parentNode; }";
 
-const HOLD: &str = r#"function () {
+const HOLD: &str = function!(
+    r#"
+  const attributesOf = getter(Element, 'attributes');
   const { held, animations, closed } = (globalThis[Symbol.for('kept')] ??= {
     held: [], animations: [], closed: [],
   });
@@ -103,16 +132,16 @@ const HOLD: &str = r#"function () {
   const roots = [start];
   let size = 0;
   for (const root of roots) {
-    for (const element of root.querySelectorAll('*')) {
+    for (const element of allIn(root, '*')) {
       size += 500;
-      for (const { value } of element.attributes) size += value.length;
-      if (element.shadowRoot) roots.push(element.shadowRoot);
+      for (const { value } of attributesOf(element)) size += value.length;
+      if (shadowRootOf(element)) roots.push(shadowRootOf(element));
       if (element instanceof SVGSVGElement && !element.animationsPaused()) {
         element.pauseAnimations();
         held.push(() => element.unpauseAnimations());
       }
     }
-    for (const animation of root.getAnimations()) {
+    for (const animation of methodsOf(root).getAnimations.call(root)) {
       const rate = animation.playbackRate;
       const isMoving = animation.playState === 'running' && rate !== 0;
       if (isMoving && animation.timeline instanceof DocumentTimeline) {
@@ -123,7 +152,8 @@ const HOLD: &str = r#"function () {
     }
   }
   return size;
-}"#;
+"#
+);
 
 const SHOW_HELD_PLACES: &str = r#"function () {
   const { animations } = globalThis[Symbol.for('kept')];
@@ -137,18 +167,22 @@ const LET_GO: &str = r#"function () {
   for (const go of held) go();
 }"#;
 
-const SCROLLED_ELEMENTS: &str = r#"function () {
+const SCROLLED_ELEMENTS: &str = function!(
+    r#"
+  const leftOf = getter(Element, 'scrollLeft');
+  const topOf = getter(Element, 'scrollTop');
   const roots = [document, ...(globalThis[Symbol.for('kept')]?.closed ?? [])];
   const scrolled = [];
   for (const root of roots) {
-    for (const element of root.querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-      const { scrollLeft, scrollTop } = element;
-      if (scrollLeft || scrollTop) scrolled.push(scrollLeft, scrollTop);
+    for (const element of allIn(root, '*')) {
+      if (shadowRootOf(element)) roots.push(shadowRootOf(element));
+      const [left, top] = [leftOf(element), topOf(element)];
+      if (left || top) scrolled.push(left, top);
     }
   }
   return scrolled.join();
-}"#;
+"#
+);
 
 pub(super) fn keeping_cause(error: Error, otherwise: ErrorCode, message: &str) -> Error {
     match error.code {
@@ -615,29 +649,33 @@ impl Look {
         Ok((frame, size.as_u64().unwrap_or_default()))
     }
 
-    async fn hold_frames(&self, held: &Held) -> Result<Vec<HeldFrame>> {
+    async fn frames(&self) -> Result<Vec<String>> {
         let tree = self.call("Page.getFrameTree", json!({})).await?;
         let mut names = Vec::new();
         add_frames(&tree["frameTree"], &mut names);
+        Ok(names)
+    }
+
+    async fn hold_frames(&self, held: &Held) -> Result<Vec<HeldFrame>> {
         let mut frames = Vec::new();
         let mut size = 0;
-        for name in names {
-            match self.hold_frame(name, held).await {
+        for name in self.frames().await? {
+            match self.hold_frame(&name, held).await {
                 Ok((frame, its_size)) => {
                     frames.push(frame);
                     size += its_size;
                 }
-                Err(error) if frames.is_empty() => return Err(error),
+                Err(error) if self.frames().await?.contains(&name) => return Err(error),
                 Err(_) => {}
             }
         }
         if size <= MAX_LISTED_CHARS {
-            self.hold_closed_roots(&frames).await;
+            self.hold_closed_roots(&frames).await?;
         }
         Ok(frames)
     }
 
-    async fn hold_closed_roots(&self, frames: &[HeldFrame]) {
+    async fn hold_closed_roots(&self, frames: &[HeldFrame]) -> Result<()> {
         let listed = self
             .call(
                 "DOM.getFlattenedDocument",
@@ -650,10 +688,11 @@ impl Look {
             if let Some(HeldFrame { world, .. }) = frames.iter().find(|held| held.frame == frame)
                 && let Ok(root) = self.object_in(world, json!({"backendNodeId": root})).await
             {
-                let _ = self.run(HOLD, On::Object(&root)).await;
+                self.run(HOLD, On::Object(&root)).await?;
             }
         }
         self.forget_objects().await;
+        Ok(())
     }
 
     async fn styles(&self, node: i64) -> Result<Vec<(String, String)>> {
@@ -772,8 +811,8 @@ pub(super) fn too_slow() -> Error {
     )
 }
 
-fn add_frames<'a>(tree: &'a Value, frames: &mut Vec<&'a str>) {
-    frames.push(text_of(&tree["frame"], "id"));
+fn add_frames(tree: &Value, frames: &mut Vec<String>) {
+    frames.push(text_of(&tree["frame"], "id").to_owned());
     for child in tree["childFrames"].as_array().into_iter().flatten() {
         add_frames(child, frames);
     }
@@ -1330,26 +1369,108 @@ pub(super) mod tests {
         assert_eq!(cdp.calls_of("DOM.getOuterHTML"), []);
     }
 
-    fn held_by(cdp: &FakeCdp) -> Held {
+    fn try_to_hold(cdp: &FakeCdp) -> (Held, Result<()>) {
         let held = Held::default();
         let holding = held.clone();
-        Inquiry::new(|look| async move { look.hold_frames(&holding).await.map(drop) })
-            .end_at_once(&mut cdp.clone(), "page")
-            .unwrap();
+        let done = Inquiry::new(|look| async move { look.hold_frames(&holding).await.map(drop) })
+            .end_at_once(&mut cdp.clone(), "page");
+        (held, done)
+    }
+
+    fn held_by(cdp: &FakeCdp) -> Held {
+        let (held, done) = try_to_hold(cdp);
+        done.unwrap();
         held
+    }
+
+    #[test]
+    fn a_frame_that_is_still_there_and_cannot_be_held_is_an_error() {
+        let thrown = json!({"exceptionDetails": {"text": "Uncaught TypeError"}});
+        for (is_root, is_gone) in [(false, false), (false, true), (true, false)] {
+            let cdp = FakeCdp::new();
+            let mut asked = 0;
+            cdp.answer_with("Page.getFrameTree", move |_| {
+                asked += 1;
+                let children = if is_gone && asked > 1 {
+                    json!([])
+                } else {
+                    json!([{"frame": {"id": "inner"}}])
+                };
+                Ok(json!({"frameTree": {"frame": {"id": "main"}, "childFrames": children}}))
+            });
+            cdp.answer_with("Page.createIsolatedWorld", |call| {
+                let is_main = call.params["frameId"] == "main";
+                Ok(json!({"executionContextId": if is_main { 1 } else { 2 }}))
+            });
+            let root = json!({"nodeId": 5, "backendNodeId": 105, "shadowRootType": "closed"});
+            cdp.answer(
+                "DOM.getFlattenedDocument",
+                Ok(
+                    json!({"nodes": [{"nodeId": 4, "nodeName": "DIV", "frameId": "main",
+                    "shadowRoots": [root]}]}),
+                ),
+            );
+            cdp.answer(
+                "DOM.resolveNode",
+                Ok(json!({"object": {"objectId": "root"}})),
+            );
+            let thrown = thrown.clone();
+            cdp.answer_with("Runtime.callFunctionOn", move |call| {
+                let fails = if is_root {
+                    call.params["objectId"] == "root"
+                } else {
+                    call.params["executionContextId"] == 2
+                };
+                Ok(if fails { thrown.clone() } else { json!({}) })
+            });
+            let (held, done) = try_to_hold(&cdp);
+            assert_eq!(done.is_ok(), is_gone, "{done:?}");
+            assert_eq!(held.let_go(None).len(), 2, "what was held is given back");
+        }
+    }
+
+    #[test]
+    fn no_property_that_a_page_can_name_away_is_read_from_a_form_or_a_document() {
+        let names = [
+            "attributes",
+            "shadowRoot",
+            "scrollLeft",
+            "scrollTop",
+            "querySelectorAll",
+            "getAnimations",
+            "children",
+            "innerText",
+            "textContent",
+            "defaultView",
+            "currentCSSZoom",
+            "parentElement",
+            "localName",
+            "getAttribute",
+            "getRootNode",
+        ];
+        for function in [HOLD, SCROLLED_ELEMENTS, DESCRIBE] {
+            for name in names {
+                for node in [
+                    "element", "root", "this", "document", "parent", "at", "start",
+                ] {
+                    let read = format!("{node}.{name}");
+                    assert!(!function.contains(&read), "{read}");
+                }
+            }
+        }
     }
 
     #[test]
     fn every_frame_is_held_in_a_world_of_its_own_and_let_go_there() {
         let cdp = FakeCdp::new();
-        cdp.answer(
+        let left = json!({"frame": {"id": "left"}, "childFrames": [{"frame": {"id": "inner"}}]});
+        let tree = |children: Value| {
+            Ok(json!({"frameTree": {"frame": {"id": "main"}, "childFrames": children}}))
+        };
+        cdp.answer("Page.getFrameTree", tree(json!([left])));
+        cdp.answer_once(
             "Page.getFrameTree",
-            Ok(
-                json!({"frameTree": {"frame": {"id": "main"}, "childFrames": [
-                    {"frame": {"id": "gone"}},
-                    {"frame": {"id": "left"}, "childFrames": [{"frame": {"id": "inner"}}]}
-                ]}}),
-            ),
+            tree(json!([{"frame": {"id": "gone"}}, left])),
         );
         cdp.answer_with(
             "Page.createIsolatedWorld",
